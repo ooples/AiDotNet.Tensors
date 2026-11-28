@@ -162,6 +162,8 @@ public sealed class CudaKernelLookupIntegrityTests
         var runtimeSources = new List<string>();
         if (Regex.IsMatch(backend, @"CompileKernelModule\(\s*\w+\s*,\s*CompiledFusedKernels\.UniversalRowFusedCudaSource\b", RegexOptions.None, RegexTimeout))
             runtimeSources.Add(AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.CompiledFusedKernels.UniversalRowFusedCudaSource);
+        if (Regex.IsMatch(backend, @"CompileKernelModule\(\s*\w+\s*,\s*DevicePredicatedMaskKernels\.CudaSource\b", RegexOptions.None, RegexTimeout))
+            runtimeSources.Add(AiDotNet.Tensors.Engines.Compilation.Codegen.CudaGraph.DevicePredicatedMaskKernels.CudaSource);
         foreach (Match tileCall in Regex.Matches(backend,
             @"(\w+)\s*=\s*FusionTileLinker\.CreateCrossLayerNormResidualRopeTile\(\s*useLayerNorm:\s*(true|false)\s*\)[\s\S]{0,400}?CompileKernelModule\(\s*\w+\s*,\s*\1\.CudaDeviceFragment\b", RegexOptions.None, RegexTimeout))
             runtimeSources.Add(AiDotNet.Tensors.Engines.Compilation.FusionTileIr.FusionTileLinker

@@ -439,8 +439,8 @@ public class GpuEmitterTests
     {
         foreach (CodegenOpKind unsupported in new[]
         {
-            CodegenOpKind.GELU,
-            CodegenOpKind.Constant,
+            CodegenOpKind.Equal,
+            CodegenOpKind.Reshape,
             CodegenOpKind.Transpose
         })
         {
@@ -450,10 +450,9 @@ public class GpuEmitterTests
                 new[] { 4 }, 0));
             int operation = graph.AddNode(new CodegenNode(
                 unsupported,
-                unsupported == CodegenOpKind.Constant ? Array.Empty<int>() : new[] { input },
+                unsupported == CodegenOpKind.Equal ? new[] { input, input } : new[] { input },
                 CodegenElementType.Float32,
-                new[] { 4 },
-                unsupported == CodegenOpKind.Constant ? 1.0f : null));
+                new[] { 4 }));
             graph.AddNode(new CodegenNode(
                 CodegenOpKind.StoreOutput, new[] { operation }, CodegenElementType.Float32,
                 new[] { 4 }, 0));

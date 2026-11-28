@@ -30,8 +30,9 @@ internal sealed class OnnxStepTranslator<T> where T : unmanaged
         "TensorSlice", "TensorSplit", "Concat", "Concatenate", "Gather",
         "Conv2D", "ConvTranspose2D", "MaxPool2D", "AvgPool2D", "Pad",
         "BatchNormInference", "LayerNorm", "LayerNorm[0]", "ReduceSum", "ReduceMean", "FusedLinear",
-        // The compile-time generated elementwise fusions, written back as the ops they fused.
+        // The compile-time generated elementwise and residual/gated fusions, written back as the ops they fused.
         "FusedAddActivation", "FusedBiasActivation", "FusedElementwiseChain",
+        "FusedLayerNormResidual", "FusedRmsNormResidual", "FusedSwiGlu", "FusedGeGlu",
     };
 
     /// <summary>Pads folded into the conv or pool that reads them: the padded tensor, its source and the padding.</summary>
@@ -59,6 +60,12 @@ internal sealed class OnnxStepTranslator<T> where T : unmanaged
         if (step.OpName is "FusedAddActivation" or "FusedBiasActivation"
             && !(step.SavedState is { Length: > 0 } saved && saved[0] is FusedActivationType))
             return false;
+        if (step.OpName == "FusedLayerNormResidual")
+            return step.Inputs.Length == 4 && TryGetSavedEpsilon(step.SavedState, out _);
+        if (step.OpName == "FusedRmsNormResidual")
+            return step.Inputs.Length == 3 && TryGetSavedEpsilon(step.SavedState, out _);
+        if (step.OpName is "FusedSwiGlu" or "FusedGeGlu")
+            return step.Inputs.Length == 2;
         // A fused linear or add translates when its activation has an exact ONNX form without parameters.
         return step.OpName is not ("FusedLinear" or "FusedAddActivation" or "FusedBiasActivation") || FusedActivation(step) is
             FusedActivationType.None or FusedActivationType.ReLU or FusedActivationType.Sigmoid or
@@ -227,9 +234,7 @@ internal sealed class OnnxStepTranslator<T> where T : unmanaged
             {
                 // The engine normalizes over the trailing dimensions gamma spans.
                 int axis = step.Inputs[0].Rank - step.Inputs[1].Rank;
-                // The traced form saves [mean, variance, epsilon]; the inference capture saves [epsilon].
-                int epsilonIndex = step.OpName == "LayerNorm" ? 2 : 0;
-                if (state is null || state.Length <= epsilonIndex || state[epsilonIndex] is not double epsilon)
+                if (!TryGetSavedEpsilon(state, out double epsilon))
                     throw new NotSupportedException($"The {step.OpName} step does not record its epsilon.");
                 _w.AddNode("LayerNormalization", inputs, new[] { output }, Int("axis", axis), Float("epsilon", epsilon));
                 return;
@@ -240,8 +245,90 @@ internal sealed class OnnxStepTranslator<T> where T : unmanaged
             case "FusedAddActivation":
             case "FusedBiasActivation": FusedAddActivation(step, inputs, output); return;
             case "FusedElementwiseChain": ElementwiseChain(step, inputs, output); return;
+            case "FusedLayerNormResidual": FusedLayerNormResidual(step, inputs, output); return;
+            case "FusedRmsNormResidual": FusedRmsNormResidual(step, inputs, output); return;
+            case "FusedSwiGlu": FusedSwiGlu(inputs, output); return;
+            case "FusedGeGlu": FusedGeGlu(inputs, output); return;
         }
         throw new NotSupportedException($"No ONNX translation for '{step.OpName}'.");
+    }
+
+    private static bool TryGetSavedEpsilon(object[]? state, out double epsilon)
+    {
+        epsilon = 0.0;
+        if (state is null || state.Length == 0) return false;
+        const System.Reflection.BindingFlags flags =
+            System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.Public |
+            System.Reflection.BindingFlags.NonPublic;
+        for (int i = state.Length - 1; i >= 0; i--)
+        {
+            object? entry = state[i];
+            if (entry is double d) { epsilon = d; return true; }
+            if (entry is float f) { epsilon = f; return true; }
+            if (entry is not null)
+            {
+                var prop = entry.GetType().GetProperty("Epsilon", flags);
+                if (prop?.GetValue(entry) is float pf) { epsilon = pf; return true; }
+                if (prop?.GetValue(entry) is double pd) { epsilon = pd; return true; }
+                var field = entry.GetType().GetField("Epsilon", flags);
+                if (field?.GetValue(entry) is float ff) { epsilon = ff; return true; }
+                if (field?.GetValue(entry) is double fd) { epsilon = fd; return true; }
+            }
+        }
+        return false;
+    }
+
+    private void FusedLayerNormResidual(CompiledStep<T> step, string[] inputs, string output)
+    {
+        int axis = step.Inputs[0].Rank - step.Inputs[2].Rank;
+        if (!TryGetSavedEpsilon(step.SavedState, out double epsilon))
+            throw new NotSupportedException($"The {step.OpName} step does not record its epsilon.");
+        string sum = _w.NewName("ln_res_sum");
+        _w.AddNode("Add", new[] { inputs[0], inputs[1] }, new[] { sum });
+        _w.AddNode("LayerNormalization", new[] { sum, inputs[2], inputs[3] }, new[] { output },
+            Int("axis", axis), Float("epsilon", epsilon));
+    }
+
+    private void FusedRmsNormResidual(CompiledStep<T> step, string[] inputs, string output)
+    {
+        if (!TryGetSavedEpsilon(step.SavedState, out double epsilon))
+            throw new NotSupportedException($"The {step.OpName} step does not record its epsilon.");
+        int rank = step.Inputs[0].Rank;
+        int normDims = step.Inputs[2].Rank;
+        var axes = Enumerable.Range(rank - normDims, normDims).ToArray();
+        string sum = _w.NewName("rms_res_sum");
+        string sq = _w.NewName("rms_sq");
+        string meanSq = _w.NewName("rms_mean");
+        string varEps = _w.NewName("rms_eps");
+        string rms = _w.NewName("rms_denom");
+        string normed = _w.NewName("rms_norm");
+        _w.AddNode("Add", new[] { inputs[0], inputs[1] }, new[] { sum });
+        _w.AddNode("Pow", new[] { sum, _w.AddScalar(2.0) }, new[] { sq });
+        if (_w.Opset >= 18)
+            _w.AddNode("ReduceMean", new[] { sq, _w.AddInt64(axes) }, new[] { meanSq }, Int("keepdims", 1));
+        else
+            _w.AddNode("ReduceMean", new[] { sq }, new[] { meanSq }, Ints("axes", axes), Int("keepdims", 1));
+        _w.AddNode("Add", new[] { meanSq, _w.AddScalar(epsilon) }, new[] { varEps });
+        _w.AddNode("Sqrt", new[] { varEps }, new[] { rms });
+        _w.AddNode("Div", new[] { sum, rms }, new[] { normed });
+        _w.AddNode("Mul", new[] { normed, inputs[2] }, new[] { output });
+    }
+
+    private void FusedSwiGlu(string[] inputs, string output)
+    {
+        string sig = _w.NewName("swiglu_sig");
+        string swish = _w.NewName("swiglu_swish");
+        _w.AddNode("Sigmoid", new[] { inputs[0] }, new[] { sig });
+        _w.AddNode("Mul", new[] { inputs[0], sig }, new[] { swish });
+        _w.AddNode("Mul", new[] { swish, inputs[1] }, new[] { output });
+    }
+
+    private void FusedGeGlu(string[] inputs, string output)
+    {
+        string gelu = _w.NewName("geglu_act");
+        Gelu(inputs[0], gelu);
+        _w.AddNode("Mul", new[] { gelu, inputs[1] }, new[] { output });
     }
 
     // ── Helpers ────────────────────────────────────────────────────────────────────────────────────────────────────
