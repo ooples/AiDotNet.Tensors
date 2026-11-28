@@ -60,6 +60,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     private int[] _uploadedInputVersions = Array.Empty<int>();
     private bool[] _slotVerifiedUnchanged = Array.Empty<bool>();
     private bool[] _slotDefinitelyChanged = Array.Empty<bool>();
+    private bool[] _slotDeviceAuthoritative = Array.Empty<bool>();
     private Tensor<T>?[] _lastExternalInputTensors = Array.Empty<Tensor<T>?>();
     private object?[] _lastExternalInputStorages = Array.Empty<object?>();
     private object?[] _lastExternalInputBackings = Array.Empty<object?>();
@@ -1091,6 +1092,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                             _uploadedInputs = Array.Empty<float[]?>();
                             _slotVerifiedUnchanged = Array.Empty<bool>();
                             _slotDefinitelyChanged = Array.Empty<bool>();
+                            _slotDeviceAuthoritative = Array.Empty<bool>();
                             _lastExternalInputTensors = Array.Empty<Tensor<T>?>();
                             _lastDeviceCopiedSrcHandles = Array.Empty<IntPtr>();
                             // Refresh inputs in place OUTSIDE the captured region (an HtoD upload inside
@@ -1418,7 +1420,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             if (inT._gpuBuffer is not { } buf || !ReferenceEquals(inT._gpuBackend, cb))
                 throw new InvalidOperationException(
                     $"Captured-graph input {i} has no resident buffer on the capture backend; cannot refresh in place.");
-            if (!DirectGpuTensorEngine.HostMayDifferFromDevice(inT))
+            if (i < _slotDeviceAuthoritative.Length && _slotDeviceAuthoritative[i] && !DirectGpuTensorEngine.HostMayDifferFromDevice(inT))
             {
                 if (_uploadedInputs.Length != inputs.Length)
                 {
@@ -1583,6 +1585,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         {
             if (index < _slotVerifiedUnchanged.Length) _slotVerifiedUnchanged[index] = false;
             if (index < _slotDefinitelyChanged.Length) _slotDefinitelyChanged[index] = false;
+            if (index < _slotDeviceAuthoritative.Length) _slotDeviceAuthoritative[index] = false;
             if (index < _lastDeviceCopiedSrcHandles.Length) _lastDeviceCopiedSrcHandles[index] = IntPtr.Zero;
             return; // the caller refilled the slot itself
         }
@@ -1600,6 +1603,9 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 && src._gpuBuffer is { } srcBuf && ReferenceEquals(src._gpuBackend, backend)
                 && srcBuf.Handle != IntPtr.Zero && srcBuf.Size >= slot.Length && dstBuf.Size >= slot.Length)
             {
+                int devSlotCount = _compiledInputTensors.Length;
+                if (_slotDeviceAuthoritative.Length != devSlotCount)
+                    _slotDeviceAuthoritative = new bool[devSlotCount];
                 if (!DirectGpuTensorEngine.HostMayDifferFromDevice(slot)
                     && dstBuf.Handle != IntPtr.Zero
                     && index < _lastDeviceCopiedSrcHandles.Length
@@ -1609,6 +1615,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                     && _lastDeviceCopiedDstVersions[index] == slot.GpuCacheVersion)
                 {
                     Interlocked.Increment(ref _inputUploadsSkipped);
+                    _slotDeviceAuthoritative[index] = true;
                     if (index < _slotVerifiedUnchanged.Length) _slotVerifiedUnchanged[index] = false;
                     if (index < _slotDefinitelyChanged.Length) _slotDefinitelyChanged[index] = false;
                     return;
@@ -1616,7 +1623,6 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
 
                 backend.Copy(srcBuf, 0, dstBuf, 0, slot.Length);
                 gte.RearmStateAfterReplay(slot, dstBuf);
-                int devSlotCount = _compiledInputTensors.Length;
                 if (_lastDeviceCopiedSrcHandles.Length != devSlotCount)
                 {
                     _lastDeviceCopiedSrcHandles = new IntPtr[devSlotCount];
@@ -1628,11 +1634,14 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 _lastDeviceCopiedDstHandles[index] = dstBuf.Handle;
                 _lastDeviceCopiedSrcVersions[index] = src.GpuCacheVersion;
                 _lastDeviceCopiedDstVersions[index] = slot.GpuCacheVersion;
+                _slotDeviceAuthoritative[index] = true;
                 if (index < _slotVerifiedUnchanged.Length) _slotVerifiedUnchanged[index] = false;
                 if (index < _slotDefinitelyChanged.Length) _slotDefinitelyChanged[index] = false;
                 return;
             }
 
+            if (index < _slotDeviceAuthoritative.Length)
+                _slotDeviceAuthoritative[index] = false;
             if (index < _lastDeviceCopiedSrcHandles.Length)
                 _lastDeviceCopiedSrcHandles[index] = IntPtr.Zero;
             if (src is Tensor<float> srcFloat
@@ -1705,6 +1714,8 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         }
         else
         {
+            if (index < _slotDeviceAuthoritative.Length)
+                _slotDeviceAuthoritative[index] = false;
             if (index < _lastExternalInputTensors.Length)
                 _lastExternalInputTensors[index] = null;
             if (index < _lastDeviceCopiedSrcHandles.Length)

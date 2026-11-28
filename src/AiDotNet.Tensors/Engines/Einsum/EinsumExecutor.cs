@@ -388,51 +388,68 @@ public static class EinsumExecutor
         }
         var result = new Tensor<T>(targetShape);
         FillZero(result, numOps);
+        if (Array.IndexOf(allSizes, 0) >= 0)
+            return result;
 
-        var aShape = A.Shape;
-        var bShape = B.Shape;
+        var aContig = A.IsContiguous ? A : A.Contiguous();
+        var bContig = B.IsContiguous ? B : B.Contiguous();
+        var aShape = aContig.Shape;
+        var bShape = bContig.Shape;
+
+        using var aLease = aContig.Lease();
+        using var bLease = bContig.Lease();
+        using var rLease = result.LeaseWritable();
+        var aSpan = aLease.Span;
+        var bSpan = bLease.Span;
+        var rSpan = rLease.Span;
 
         // A label-less operand is a scalar factor of every term: its VALUE multiplies in, not 1. (Reading it as 1 made
         // einsum ",i->i" ignore the scalar - the backward of a full contraction such as TensorInner/TensorDot, which
         // feeds the scalar upstream gradient as that operand, then dropped the upstream gradient entirely.)
-        var aScalar = la.Length == 0 ? A.GetFlat(0) : numOps.One;
-        var bScalar = lb.Length == 0 ? B.GetFlat(0) : numOps.One;
+        var aScalar = la.Length == 0 ? aSpan[0] : numOps.One;
+        var bScalar = lb.Length == 0 ? bSpan[0] : numOps.One;
+
+        var aMap = new int[la.Length];
+        var aStrides = new int[la.Length];
+        for (int i = 0; i < la.Length; i++)
+        {
+            aMap[i] = allLabels.IndexOf(la[i]);
+            aStrides[i] = aShape[i] == 1 ? 0 : aContig._strides[i];
+        }
+
+        var bMap = new int[lb.Length];
+        var bStrides = new int[lb.Length];
+        for (int i = 0; i < lb.Length; i++)
+        {
+            bMap[i] = allLabels.IndexOf(lb[i]);
+            bStrides[i] = bShape[i] == 1 ? 0 : bContig._strides[i];
+        }
+
+        var tMap = new int[targetLabels.Length];
+        var tStrides = result._strides;
+        for (int i = 0; i < targetLabels.Length; i++)
+            tMap[i] = allLabels.IndexOf(targetLabels[i]);
 
         var iter = new int[allLabels.Count];
-        var aIdx = new int[la.Length];
-        var bIdx = new int[lb.Length];
-        var tIdx = new int[targetLabels.Length];
 
         while (true)
         {
-            // Assemble A index.
-            for (int i = 0; i < la.Length; i++)
-            {
-                int labelPos = allLabels.IndexOf(la[i]);
-                int idx = iter[labelPos];
-                if (aShape[i] == 1) idx = 0;
-                aIdx[i] = idx;
-            }
-            // Assemble B index.
-            for (int i = 0; i < lb.Length; i++)
-            {
-                int labelPos = allLabels.IndexOf(lb[i]);
-                int idx = iter[labelPos];
-                if (bShape[i] == 1) idx = 0;
-                bIdx[i] = idx;
-            }
-            // Assemble target index.
-            for (int i = 0; i < targetLabels.Length; i++)
-            {
-                int labelPos = allLabels.IndexOf(targetLabels[i]);
-                tIdx[i] = iter[labelPos];
-            }
+            int aFlat = 0;
+            for (int i = 0; i < aMap.Length; i++)
+                aFlat += iter[aMap[i]] * aStrides[i];
 
-            var a = la.Length == 0 ? aScalar : A[aIdx];
-            var b = lb.Length == 0 ? bScalar : B[bIdx];
+            int bFlat = 0;
+            for (int i = 0; i < bMap.Length; i++)
+                bFlat += iter[bMap[i]] * bStrides[i];
+
+            int tFlat = 0;
+            for (int i = 0; i < tMap.Length; i++)
+                tFlat += iter[tMap[i]] * tStrides[i];
+
+            var a = aMap.Length == 0 ? aScalar : aSpan[aFlat];
+            var b = bMap.Length == 0 ? bScalar : bSpan[bFlat];
             var prod = numOps.Multiply(a, b);
-            var cur = result[tIdx];
-            result[tIdx] = numOps.Add(cur, prod);
+            rSpan[tFlat] = numOps.Add(rSpan[tFlat], prod);
 
             if (!AdvanceIndex(iter, allSizes)) break;
         }

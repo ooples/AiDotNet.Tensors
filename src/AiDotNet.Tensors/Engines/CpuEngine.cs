@@ -40596,20 +40596,74 @@ public partial class CpuEngine : ITensorLevelEngine
         var outputShape = new[] { batch, n, m };
         if (GraphMode.IsActive) { var scope = GraphMode.Current; scope?.BindEngineIfUnset(this); if (scope is not null) { var c_a = a; var c_b = b; return scope.RecordBinary(LazyNodeType.Custom, "TensorBatchOuterProduct", a, b, outputShape, (eng, output) => { var r = eng.TensorBatchOuterProduct(c_a, c_b); DirectGpuTensorEngine.CopyResultInto(eng, r, output); }, BackwardFunctions<T>.OuterProductBackward); } }
 
-        var result = TensorAllocator.Rent<T>(outputShape);
-        var numOps = MathHelper.GetNumericOperations<T>();
+        var aContig = a.IsContiguous ? a : a.Contiguous();
+        var bContig = b.IsContiguous ? b : b.Contiguous();
+        var result = TensorAllocator.RentUninitialized<T>(outputShape);
+        using var keepA = new KeepAliveScope(aContig);
+        using var keepB = new KeepAliveScope(bContig);
+        using var keepR = new KeepAliveScope(result);
+        var aArr = aContig._storage.GetDataArray();
+        var bArr = bContig._storage.GetDataArray();
+        var rArr = result._storage.GetDataArray();
+        int aBase = aContig._storageOffset;
+        int bBase = bContig._storageOffset;
+        int rBase = result._storageOffset;
 
-        CpuParallelSettings.ParallelForOrSerial(0, batch, (long)batch * n * m, bIdx =>
+        if (typeof(T) == typeof(float))
         {
-            for (int i = 0; i < n; i++)
+            var af = (float[])(object)aArr;
+            var bf = (float[])(object)bArr;
+            var rf = (float[])(object)rArr;
+            CpuParallelSettings.ParallelForOrSerial(0, batch, (long)batch * n * m, bIdx =>
             {
-                T ai = a[bIdx, i];
-                for (int j = 0; j < m; j++)
+                int aRow = aBase + bIdx * n;
+                int bRow = bBase + bIdx * m;
+                int rSlice = rBase + bIdx * n * m;
+                for (int i = 0; i < n; i++)
                 {
-                    result[bIdx, i, j] = numOps.Multiply(ai, b[bIdx, j]);
+                    float ai = af[aRow + i];
+                    int rRow = rSlice + i * m;
+                    for (int j = 0; j < m; j++)
+                        rf[rRow + j] = ai * bf[bRow + j];
                 }
-            }
-        });
+            });
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            var ad = (double[])(object)aArr;
+            var bd = (double[])(object)bArr;
+            var rd = (double[])(object)rArr;
+            CpuParallelSettings.ParallelForOrSerial(0, batch, (long)batch * n * m, bIdx =>
+            {
+                int aRow = aBase + bIdx * n;
+                int bRow = bBase + bIdx * m;
+                int rSlice = rBase + bIdx * n * m;
+                for (int i = 0; i < n; i++)
+                {
+                    double ai = ad[aRow + i];
+                    int rRow = rSlice + i * m;
+                    for (int j = 0; j < m; j++)
+                        rd[rRow + j] = ai * bd[bRow + j];
+                }
+            });
+        }
+        else
+        {
+            var numOps = MathHelper.GetNumericOperations<T>();
+            CpuParallelSettings.ParallelForOrSerial(0, batch, (long)batch * n * m, bIdx =>
+            {
+                int aRow = aBase + bIdx * n;
+                int bRow = bBase + bIdx * m;
+                int rSlice = rBase + bIdx * n * m;
+                for (int i = 0; i < n; i++)
+                {
+                    T ai = aArr[aRow + i];
+                    int rRow = rSlice + i * m;
+                    for (int j = 0; j < m; j++)
+                        rArr[rRow + j] = numOps.Multiply(ai, bArr[bRow + j]);
+                }
+            });
+        }
 
         DifferentiableOps.RecordBinary("TensorBatchOuterProduct", result, a, b, BackwardFunctions<T>.OuterProductBackward);
         { var ca = a; var cb = b; AutoTracer.RecordOp("TensorBatchOuterProduct", result, eng => eng.TensorBatchOuterProduct(ca, cb)); }

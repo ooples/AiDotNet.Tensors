@@ -5739,8 +5739,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// A buffer another of the plan's tensors is bound to (a parameter, a view's base, another output) is kept, and so
     /// are the loss and the outputs a caller retains.
     /// </summary>
-    private static void ReleaseTraceTimeDeviceValues(Engines.DirectGpuTensorEngine gte, List<CompiledStep<T>> forwardSteps,
-        Tensor<T>[] parameters, HashSet<Tensor<T>> retainedOutputs, Tensor<T>? loss)
+    private static void ReleaseTraceTimeDeviceValues(Engines.DirectGpuTensorEngine gte, IReadOnlyList<ILazyNode> recorded,
+        List<CompiledStep<T>> forwardSteps, Tensor<T>[] parameters, HashSet<Tensor<T>> retainedOutputs, Tensor<T>? loss)
     {
         var bindings = new Dictionary<Engines.DirectGpu.IGpuBuffer, int>(
             ReferenceEqualityComparer<Engines.DirectGpu.IGpuBuffer>.Instance);
@@ -5755,6 +5755,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             }
         }
         foreach (var p in parameters) Count(p);
+        foreach (var r in retainedOutputs) Count(r);
+        Count(loss);
         foreach (var step in forwardSteps)
         {
             Count(step.OutputBuffer);
@@ -5765,6 +5767,17 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var output = step.OutputBuffer;
             if (output?._gpuBuffer is not { } buffer || ReferenceEquals(output, loss) || retainedOutputs.Contains(output)
                 || bindings[Engines.DirectGpu.GpuBufferViewRoot.Of(buffer)] != 1)
+                continue;
+            gte.ReleaseTraceTimeDeviceValue(output);
+        }
+        // Recorded intermediates removed by fusion (e.g. Swish absorbed into SwiGlu) are not in forwardSteps at all:
+        // release any unshared trace-time device buffer on them before DropStorageOfRemovedOutputs drops their host array.
+        foreach (var node in recorded)
+        {
+            if (node is not LazyNode<T> lazy) continue;
+            var output = lazy.Output;
+            if (output is null || seen.Contains(output) || output._gpuBuffer is not { } buffer
+                || bindings.ContainsKey(Engines.DirectGpu.GpuBufferViewRoot.Of(buffer)))
                 continue;
             gte.ReleaseTraceTimeDeviceValue(output);
         }
@@ -12200,9 +12213,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     deferrable.Add(fs.OutputBuffer);
             if (deferrable.Count > 0 && engine.Is<DirectGpuTensorEngine>()) plan._gradientDeferral = new Autodiff.GradientDeferral(deferrable);
             scope.ReleaseStorageLeases();
-            DropStorageOfRemovedOutputs(scope.Nodes, optimized, forwardSteps, parameters);
             if (engine.As<DirectGpuTensorEngine>() is { } traceGpu)
-                ReleaseTraceTimeDeviceValues(traceGpu, forwardSteps, parameters, retainedOutputs, lossTarget);
+                ReleaseTraceTimeDeviceValues(traceGpu, scope.Nodes, forwardSteps, parameters, retainedOutputs, lossTarget);
+            DropStorageOfRemovedOutputs(scope.Nodes, optimized, forwardSteps, parameters);
             if (dataReplay is null) plan.ReleaseFusedChainInternals(convEpilogueDeadInternals);
             // Only complete coverage proves a step has no emitted backward. This includes explicit NoGrad forwards
             // and frozen-parameter chains that were excluded by the requested gradient set.

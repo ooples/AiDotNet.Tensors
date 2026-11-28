@@ -83,6 +83,30 @@ public class ArenaWithheldGradientsTests
         return t;
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void ExecuteStep(CpuEngine engine, Tensor<float> x, Tensor<float> w1, Tensor<float> w2)
+    {
+        Tensor<float> t1, h, sq, loss;
+        System.Collections.Generic.Dictionary<Tensor<float>, Tensor<float>> grads;
+        using (var tape = new GradientTape<float>())
+        {
+            t1 = engine.TensorMatMul(x, w1);
+            h = engine.TensorMatMul(t1, w2);
+            sq = engine.TensorMultiply(h, h);
+            loss = engine.ReduceSum(sq, null);
+            grads = tape.ComputeGradients(loss, new[] { w1, w2 });
+            Assert.Equal(2, grads.Count);
+        }
+        // Keep this step's forward and gradient wrappers alive across tape.Dispose() so a concurrent GC on another
+        // test thread cannot collect a subset of them mid-Dispose and cause a transient one-step downward dip, while
+        // NoInlining ensures the popped frame leaves no stale JIT stack-slot roots across iterations.
+        GC.KeepAlive(t1);
+        GC.KeepAlive(h);
+        GC.KeepAlive(sq);
+        GC.KeepAlive(loss);
+        GC.KeepAlive(grads);
+    }
+
     private static int[] RunSteps(bool ownArenaPerStep, int steps)
     {
         var engine = new CpuEngine();
@@ -93,18 +117,9 @@ public class ArenaWithheldGradientsTests
         var counts = new int[steps];
         for (int step = 0; step < steps; step++)
         {
-            void Step()
-            {
-                using var tape = new GradientTape<float>();
-                var h = engine.TensorMatMul(engine.TensorMatMul(x, w1), w2);
-                var loss = engine.ReduceSum(engine.TensorMultiply(h, h), null);
-                var grads = tape.ComputeGradients(loss, new[] { w1, w2 });
-                Assert.Equal(2, grads.Count);
-            }
-
             if (ownArenaPerStep)
             {
-                using (TensorArena.Create()) Step();
+                using (TensorArena.Create()) ExecuteStep(engine, x, w1, w2);
                 counts[step] = WithheldCount();   // the arena's Dispose withholds the handed-over gradients
             }
             else
@@ -113,7 +128,8 @@ public class ArenaWithheldGradientsTests
                 // step's results are collected, this step's Dispose moves them to the pool, leaving only its own.
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
-                Step();
+                GC.Collect();
+                ExecuteStep(engine, x, w1, w2);
                 counts[step] = RetainedCount();
             }
         }
