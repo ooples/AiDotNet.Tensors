@@ -162,9 +162,28 @@ public sealed partial class OpenClBackend
             throw new ArgumentException("Output buffer count does not match the fused graph.", nameof(outputs));
         GpuEmitterCommon.ValidateLaunchElementCount(sourceKernel, elementCount);
 
-        ValidateFusedBuffers(inputs, elementCount, nameof(inputs));
+        ValidateFusedInputBuffers(sourceKernel, inputs, elementCount, nameof(inputs));
         ValidateFusedBuffers(outputs, elementCount, nameof(outputs));
         return GetOrCompileCodegenKernel(sourceKernel);
+    }
+
+    private void ValidateFusedInputBuffers(
+        GpuSourceKernel sourceKernel,
+        IReadOnlyList<IGpuBuffer> buffers,
+        int elementCount,
+        string parameterName)
+    {
+        DirectOpenClContext context = _context ??
+            throw new GpuCapabilityUnavailableException("OpenCL context not available.");
+        for (int i = 0; i < buffers.Count; i++)
+        {
+            if (buffers[i] is not DirectOpenClGpuBuffer buffer ||
+                !ReferenceEquals(buffer.Buffer.OwningContext, context))
+                throw new ArgumentException("Every buffer must belong to this OpenCL backend.", parameterName);
+            int requiredElements = sourceKernel.GetRequiredInputElements(i, elementCount);
+            if (buffer.Size < requiredElements)
+                throw new ArgumentException("A fused pointwise input buffer is smaller than its required element count.", parameterName);
+        }
     }
 
     private void ValidateFusedBuffers(

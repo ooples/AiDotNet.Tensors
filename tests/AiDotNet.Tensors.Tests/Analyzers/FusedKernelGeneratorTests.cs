@@ -29,6 +29,19 @@ public sealed class FusedKernelGeneratorTests
     }
 
     [Fact]
+    public void IntrinsicsInArbitraryNamespace_CompileWithoutGeneratedKernelsImport()
+    {
+        var (diagnostics, output) = Run(Owner("Ns", "Kernels",
+            """
+            [FusedElementwiseKernel("k_intrinsics", "fma(max(x0, x1), min(x0, x1), -swish(gelu(abs(x0))))", inputCount: 2)]
+            public static partial void Intrinsics(ReadOnlySpan<float> a, ReadOnlySpan<float> b, Span<float> destination);
+            """));
+
+        Assert.Empty(diagnostics);
+        Assert.Empty(output.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+    }
+
+    [Fact]
     public void SameTypeNameInTwoNamespaces_GetsTwoSources()
     {
         var (diagnostics, output) = Run(

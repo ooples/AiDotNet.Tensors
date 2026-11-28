@@ -367,7 +367,8 @@ public sealed class FusionTileIrAndAutotuneTests
         Assert.Equal(1, bwd.OutputCount);
 
         var dx = new float[2];
-        bwd.CpuExecutor!(
+        var bwdExec = Assert.IsType<Action<float[][], float[], float[][]>>(bwd.CpuExecutor);
+        bwdExec(
             new[] { new float[] { 0.5f, -1f }, new float[] { 2f, 1f }, new float[] { 3f, 4f } },
             Array.Empty<float>(),
             new[] { dx });
@@ -389,7 +390,8 @@ public sealed class FusionTileIrAndAutotuneTests
             string.Empty);
         var bwd = FusionTileAdjointBuilder.BuildBackwardTile(constTile);
         Assert.Equal(0, bwd.OutputCount);
-        bwd.CpuExecutor!(new[] { new float[] { 1f, 2f } }, Array.Empty<float>(), Array.Empty<float[]>());
+        var bwdConstExec = Assert.IsType<Action<float[][], float[], float[][]>>(bwd.CpuExecutor);
+        bwdConstExec(new[] { new float[] { 1f, 2f } }, Array.Empty<float>(), Array.Empty<float[]>());
     }
 
     [Fact]
@@ -411,12 +413,14 @@ public sealed class FusionTileIrAndAutotuneTests
         Assert.Equal(digest, new FusionTileDescriptor(tile.TileName, tile.Kind, 1, 0, 1, tile.Instructions, string.Empty).Sha256Digest);
 
         var y = new float[2];
-        tile.CpuExecutor!(new[] { new float[] { 1.5f, -2f } }, Array.Empty<float>(), new[] { y });
+        var tileExec = Assert.IsType<Action<float[][], float[], float[][]>>(tile.CpuExecutor);
+        tileExec(new[] { new float[] { 1.5f, -2f } }, Array.Empty<float>(), new[] { y });
         Assert.Equal(new float[] { 1.5f, -2f }, y);
 
         var linked = FusionTileLinker.LinkVertical(tile, IdentityTile("snapshot_consumer"));
         var y2 = new float[2];
-        linked.CpuExecutor!(new[] { new float[] { 1.5f, -2f } }, Array.Empty<float>(), new[] { y2 });
+        var linkedExec = Assert.IsType<Action<float[][], float[], float[][]>>(linked.CpuExecutor);
+        linkedExec(new[] { new float[] { 1.5f, -2f } }, Array.Empty<float>(), new[] { y2 });
         Assert.Equal(new float[] { 1.5f, -2f }, y2);
     }
 
@@ -452,8 +456,9 @@ public sealed class FusionTileIrAndAutotuneTests
         var relu = FusionTileLinker.CreateGemmBiasActivationResidualEpilogueTile(FusionTileOpCode.Relu);
         var y = new float[4];
 
+        var reluExec = Assert.IsType<Action<float[][], float[], float[][]>>(relu.CpuExecutor);
         // 2x2 output with a two-element (unexpanded) bias must be rejected rather than read out of range.
-        Assert.Throws<ArgumentException>(() => relu.CpuExecutor!(
+        Assert.Throws<ArgumentException>(() => reluExec(
             new[] { new float[] { 1f, 2f, 3f, 4f }, new float[] { 0.5f, 0.5f }, new float[4] },
             Array.Empty<float>(),
             new[] { y }));
@@ -462,7 +467,7 @@ public sealed class FusionTileIrAndAutotuneTests
         var gemmOut = new float[] { 1f, 2f, 3f, 4f };
         var biasExpanded = new float[] { 0.5f, 0.25f, 0.5f, 0.25f };
         var residual = new float[] { 1f, 2f, 3f, 4f };
-        relu.CpuExecutor!(new[] { gemmOut, biasExpanded, residual }, Array.Empty<float>(), new[] { y });
+        reluExec(new[] { gemmOut, biasExpanded, residual }, Array.Empty<float>(), new[] { y });
         Assert.Equal(new float[] { 2.5f, 4.25f, 6.5f, 8.25f }, y);
 
         var bwd = FusionTileAdjointBuilder.BuildBackwardTile(relu);
@@ -470,7 +475,8 @@ public sealed class FusionTileIrAndAutotuneTests
         var dBiasExpanded = new float[4];
         var dRes = new float[4];
         var upstream = new float[] { 1f, 2f, 3f, 4f };
-        bwd.CpuExecutor!(new[] { gemmOut, biasExpanded, residual, upstream }, Array.Empty<float>(), new[] { dGemm, dBiasExpanded, dRes });
+        var bwdReluExec = Assert.IsType<Action<float[][], float[], float[][]>>(bwd.CpuExecutor);
+        bwdReluExec(new[] { gemmOut, biasExpanded, residual, upstream }, Array.Empty<float>(), new[] { dGemm, dBiasExpanded, dRes });
         Assert.Equal(upstream, dGemm);
         Assert.Equal(upstream, dBiasExpanded);
         Assert.Equal(upstream, dRes);

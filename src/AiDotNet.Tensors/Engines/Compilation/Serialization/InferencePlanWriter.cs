@@ -115,6 +115,9 @@ internal static class InferencePlanWriter
 
     private static void WriteStep<T>(BinaryWriter writer, CompiledStep<T> step, TensorIdMap<T> tensorMap)
     {
+        if (step.OpType == OpType.Unknown)
+            throw new NotSupportedException($"Step '{step.OpName}' has no serialized OpType codec.");
+
         // OpType byte
         writer.Write((byte)step.OpType);
 

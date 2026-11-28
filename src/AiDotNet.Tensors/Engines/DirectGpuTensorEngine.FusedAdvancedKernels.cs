@@ -1,5 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -8,6 +10,43 @@ namespace AiDotNet.Tensors.Engines;
 
 public partial class DirectGpuTensorEngine
 {
+    private static readonly ConditionalWeakTable<int[], ConcurrentDictionary<IDirectGpuBackend, IGpuBuffer>> s_cachedPackedCsrBuffers = new();
+    private static readonly ConditionalWeakTable<IDirectGpuBackend, StrongBox<IGpuBuffer?>> s_cachedZeroBiasBuffers = new();
+
+    private static IGpuBuffer GetOrCreatePackedCsrBuffer(
+        IDirectGpuBackend backend,
+        int[] sparseRowOffsets,
+        int[] sparseColIndices,
+        int nnz)
+    {
+        var perBackend = s_cachedPackedCsrBuffers.GetValue(
+            sparseRowOffsets,
+            static _ => new ConcurrentDictionary<IDirectGpuBackend, IGpuBuffer>());
+        if (perBackend.TryGetValue(backend, out var existing) && IsLiveDeviceBuffer(existing))
+        {
+            return existing;
+        }
+
+        var created = backend.AllocateIntBuffer(PackCsr(sparseRowOffsets, sparseColIndices, nnz));
+        perBackend[backend] = created;
+        return created;
+    }
+
+    private static IGpuBuffer GetOrCreateZeroBiasBuffer(IDirectGpuBackend backend)
+    {
+        var box = s_cachedZeroBiasBuffers.GetValue(backend, static _ => new StrongBox<IGpuBuffer?>(null));
+        lock (box)
+        {
+            if (box.Value is { } existing && IsLiveDeviceBuffer(existing))
+            {
+                return existing;
+            }
+
+            var created = backend.AllocateBuffer(new[] { 0f });
+            box.Value = created;
+            return created;
+        }
+    }
     public Tensor<float> FusedLoRAForward(
         Tensor<float> input,
         Tensor<float> baseOutput,
@@ -164,19 +203,24 @@ public partial class DirectGpuTensorEngine
         {
             try
             {
-                var gi = UploadTensorRaw(backend, input);
-                var gv = UploadTensorRaw(backend, sparseValues);
-                using var csr = new OwnedBuffer(backend.AllocateIntBuffer(PackCsr(sparseRowOffsets, sparseColIndices, nnz)), true);
-                using var zeroBias = bias is null
-                    ? new OwnedBuffer(backend.AllocateBuffer(new[] { 0f }), true)
+                output.EnsureOwnedForDeviceWrite();
+                using var gi = ResidentStepActive
+                    ? GetResidentOrPersistentInputBuffer(backend, input)
+                    : GetOrAllocateContiguousInputBuffer(backend, input);
+                using var gv = GetWeightBufferPreferResident(backend, sparseValues, PersistentTensorRole.Weights);
+                var csrBuf = GetOrCreatePackedCsrBuffer(backend, sparseRowOffsets, sparseColIndices, nnz);
+                using var biasHandle = bias is not null
+                    ? GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases)
                     : default;
-                var gb = bias is null ? zeroBias.Buffer : UploadTensorRaw(backend, bias);
-                var go = GetOrCreateResidentBuffer(backend, output, batch * outFeat);
+                var gb = bias is not null ? biasHandle.Buffer : GetOrCreateZeroBiasBuffer(backend);
+                var go = GetOrCreateResidentBuffer(backend, output, batch * outFeat, fullyWritten: true);
 
                 fusedBackend.FusedSparseLinear(
-                    gi, csr.Buffer, gv, gb, go,
+                    gi.Buffer, csrBuf, gv.Buffer, gb, go,
                     batch, inFeat, outFeat, nnz, bias is null ? 0 : 1, (int)activation);
 
+                ResidentSyncCheck("FusedSparseLinearInto");
+                output.IncrementVersion();
                 BindResidentBuffer(output, go, backend);
                 return;
             }

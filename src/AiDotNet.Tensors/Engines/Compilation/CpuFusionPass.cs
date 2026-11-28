@@ -131,6 +131,6 @@ internal sealed class CpuFusionPass : ILazyGraphOptimizationPass
                 result.Add(nodes[i]);
         }
 
-        return result;
+        return ReshapeChainFusionPattern.ElideRoundTripReshapes(result, blocked);
     }
 }

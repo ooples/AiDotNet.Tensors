@@ -72,6 +72,12 @@ public partial class CpuEngine
                 new[] { batch, seqLen, modelDim },
                 (eng, output) =>
                 {
+                    if (eng.TryGet<DirectGpuTensorEngine>(out var gpu)
+                        && gpu.TryGlaScanForwardInto(output, capturedQ, capturedK, capturedV, capturedGate, capturedNumHeads))
+                    {
+                        return;
+                    }
+
                     var result = eng.GlaScanForward(
                         capturedQ, capturedK, capturedV, capturedGate, capturedNumHeads);
                     DirectGpuTensorEngine.CopyResultInto(eng, result, output);

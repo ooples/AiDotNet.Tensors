@@ -1442,3 +1442,6 @@ AiDotNet.Tensors.Engines.Compilation.Codegen.CudaGraph.SegmentedBlockCudaGraphRu
 AiDotNet.Tensors.Engines.Compilation.Codegen.CudaGraph.SegmentedBlockCudaGraphRunner.SegmentCount.get -> int
 AiDotNet.Tensors.Engines.Compilation.Codegen.CudaGraph.SegmentedBlockCudaGraphRunner.SegmentedBlockCudaGraphRunner(AiDotNet.Tensors.Engines.DirectGpu.IDirectGpuBackend! backend, int segmentCount, int sharedScratchElements, AiDotNet.Tensors.Engines.Compilation.Codegen.CudaGraph.StaticShapeCudaGraphOptions? options = null) -> void
 AiDotNet.Tensors.Engines.Compilation.Codegen.CudaGraph.SegmentedBlockCudaGraphRunner.SharedBlockScratch.get -> AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer!
+*REMOVED*AiDotNet.Tensors.Engines.CpuEngine.TensorCopy<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! source, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! destination) -> void
+virtual AiDotNet.Tensors.Engines.CpuEngine.TensorCopy<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! source, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! destination) -> void
+override AiDotNet.Tensors.Engines.DirectGpuTensorEngine.TensorCopy<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! source, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! destination) -> void

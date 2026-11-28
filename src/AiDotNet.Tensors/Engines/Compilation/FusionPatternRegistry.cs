@@ -55,6 +55,7 @@ internal static class FusionPatternRegistry
         Register(new SwiGluFusionPattern());
         Register(new BroadcastAddActivationFusionPattern());
         Register(new ElementwiseChainFusionPattern());
+        Register(new ReshapeChainFusionPattern());
     }
 
     /// <summary>

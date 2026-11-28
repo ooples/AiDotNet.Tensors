@@ -71,8 +71,51 @@ public sealed class GeneratedKernelSemanticsTests
         Assert.Equal(System.Numerics.Vector<float>.Zero, GeneratedKernelSimdMath.ReluPortable(nan));
     }
 
-#if NET8_0_OR_GREATER
     [Fact]
+    public void SignedZeroTies_MatchAcrossScalarPortableAndAvxInBothOrders()
+    {
+        const int PosZeroBits = 0;
+        const int NegZeroBits = unchecked((int)0x80000000);
+
+        Assert.Equal(PosZeroBits, SingleBits(GeneratedKernelSimdMath.MaxScalar(-0.0f, +0.0f)));
+        Assert.Equal(PosZeroBits, SingleBits(GeneratedKernelSimdMath.MaxScalar(+0.0f, -0.0f)));
+        Assert.Equal(NegZeroBits, SingleBits(GeneratedKernelSimdMath.MaxScalar(-0.0f, -0.0f)));
+        Assert.Equal(NegZeroBits, SingleBits(GeneratedKernelSimdMath.MinScalar(-0.0f, +0.0f)));
+        Assert.Equal(NegZeroBits, SingleBits(GeneratedKernelSimdMath.MinScalar(+0.0f, -0.0f)));
+        Assert.Equal(PosZeroBits, SingleBits(GeneratedKernelSimdMath.MinScalar(+0.0f, +0.0f)));
+
+        var vNegZero = new System.Numerics.Vector<float>(-0.0f);
+        var vPosZero = new System.Numerics.Vector<float>(+0.0f);
+        for (int lane = 0; lane < System.Numerics.Vector<float>.Count; lane++)
+        {
+            Assert.Equal(PosZeroBits, SingleBits(GeneratedKernelSimdMath.MaxPortable(vNegZero, vPosZero)[lane]));
+            Assert.Equal(PosZeroBits, SingleBits(GeneratedKernelSimdMath.MaxPortable(vPosZero, vNegZero)[lane]));
+            Assert.Equal(NegZeroBits, SingleBits(GeneratedKernelSimdMath.MaxPortable(vNegZero, vNegZero)[lane]));
+            Assert.Equal(NegZeroBits, SingleBits(GeneratedKernelSimdMath.MinPortable(vNegZero, vPosZero)[lane]));
+            Assert.Equal(NegZeroBits, SingleBits(GeneratedKernelSimdMath.MinPortable(vPosZero, vNegZero)[lane]));
+            Assert.Equal(PosZeroBits, SingleBits(GeneratedKernelSimdMath.MinPortable(vPosZero, vPosZero)[lane]));
+        }
+
+#if NET8_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Avx.IsSupported)
+        {
+            var aNeg = System.Runtime.Intrinsics.Vector256.Create(-0.0f);
+            var aPos = System.Runtime.Intrinsics.Vector256.Create(+0.0f);
+            for (int lane = 0; lane < 8; lane++)
+            {
+                Assert.Equal(PosZeroBits, SingleBits(GeneratedKernelSimdMath.Max256(aNeg, aPos).GetElement(lane)));
+                Assert.Equal(PosZeroBits, SingleBits(GeneratedKernelSimdMath.Max256(aPos, aNeg).GetElement(lane)));
+                Assert.Equal(NegZeroBits, SingleBits(GeneratedKernelSimdMath.Max256(aNeg, aNeg).GetElement(lane)));
+                Assert.Equal(NegZeroBits, SingleBits(GeneratedKernelSimdMath.Min256(aNeg, aPos).GetElement(lane)));
+                Assert.Equal(NegZeroBits, SingleBits(GeneratedKernelSimdMath.Min256(aPos, aNeg).GetElement(lane)));
+                Assert.Equal(PosZeroBits, SingleBits(GeneratedKernelSimdMath.Min256(aPos, aPos).GetElement(lane)));
+            }
+        }
+#endif
+    }
+
+#if NET8_0_OR_GREATER
+    [SkippableFact]
     public void AvxHelpers_FollowTheDeviceNaNRuleAndFlipTheSignBit()
     {
         Skip.IfNot(System.Runtime.Intrinsics.X86.Avx.IsSupported, "AVX is not available on this CPU.");
@@ -103,6 +146,15 @@ public sealed class GeneratedKernelSemanticsTests
         Assert.DoesNotContain("expf(-((", source);
         // 64-bit grid-stride indices.
         Assert.Contains("long long idx", source);
+    }
+
+    private static int SingleBits(float value)
+    {
+#if NETCOREAPP3_0_OR_GREATER
+        return BitConverter.SingleToInt32Bits(value);
+#else
+        return BitConverter.ToInt32(BitConverter.GetBytes(value), 0);
+#endif
     }
 
     private static float[] Filled(float value)

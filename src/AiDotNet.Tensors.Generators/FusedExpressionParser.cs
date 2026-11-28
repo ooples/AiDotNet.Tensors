@@ -103,7 +103,7 @@ internal static class FusedExpressionParser
             case ExprNodeKind.Literal:
                 return $"Vector256.Create({FormatFloat(node.Value)})";
             case ExprNodeKind.Negate:
-                return $"GeneratedKernelSimdMath.Negate256({EmitAvx2Expr(node.Children[0], offsetExpr)})";
+                return $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.Negate256({EmitAvx2Expr(node.Children[0], offsetExpr)})";
             case ExprNodeKind.Binary:
             {
                 string lhs = EmitAvx2Expr(node.Children[0], offsetExpr);
@@ -129,11 +129,11 @@ internal static class FusedExpressionParser
                         return $"global::AiDotNet.Tensors.Engines.Simd.SimdKernels.FastSigmoid256({a0})";
                     case "swish":
                     case "silu":
-                        return $"GeneratedKernelSimdMath.Swish256({a0})";
+                        return $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.Swish256({a0})";
                     case "tanh":
                         return $"global::AiDotNet.Tensors.Engines.Simd.SimdKernels.FastTanh256({a0})";
                     case "gelu":
-                        return $"GeneratedKernelSimdMath.Gelu256({a0})";
+                        return $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.Gelu256({a0})";
                     case "exp":
                         return $"global::AiDotNet.Tensors.Engines.Simd.SimdKernels.FastExp256({a0})";
                     case "log":
@@ -145,11 +145,11 @@ internal static class FusedExpressionParser
                     case "abs":
                         return $"Avx.And({a0}, Vector256.Create(int.MaxValue).AsSingle())";
                     case "max":
-                        return $"GeneratedKernelSimdMath.Max256({a0}, {EmitAvx2Expr(node.Children[1], offsetExpr)})";
+                        return $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.Max256({a0}, {EmitAvx2Expr(node.Children[1], offsetExpr)})";
                     case "min":
-                        return $"GeneratedKernelSimdMath.Min256({a0}, {EmitAvx2Expr(node.Children[1], offsetExpr)})";
+                        return $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.Min256({a0}, {EmitAvx2Expr(node.Children[1], offsetExpr)})";
                     case "fma":
-                        return $"GeneratedKernelSimdMath.Fma256({a0}, {EmitAvx2Expr(node.Children[1], offsetExpr)}, {EmitAvx2Expr(node.Children[2], offsetExpr)})";
+                        return $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.Fma256({a0}, {EmitAvx2Expr(node.Children[1], offsetExpr)}, {EmitAvx2Expr(node.Children[2], offsetExpr)})";
                     default:
                         throw new InvalidOperationException($"Unsupported intrinsic '{node.IntrinsicName}'.");
                 }
@@ -178,12 +178,12 @@ internal static class FusedExpressionParser
                 string a0 = EmitPortableVectorExpr(node.Children[0], vecIndex);
                 return node.IntrinsicName switch
                 {
-                    "relu" => $"GeneratedKernelSimdMath.ReluPortable({a0})",
+                    "relu" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.ReluPortable({a0})",
                     "abs" => $"global::System.Numerics.Vector.Abs({a0})",
                     "sqrt" => $"global::System.Numerics.Vector.SquareRoot({a0})",
                     "rsqrt" => $"(new global::System.Numerics.Vector<float>(1.0f) / global::System.Numerics.Vector.SquareRoot({a0}))",
-                    "max" => $"GeneratedKernelSimdMath.MaxPortable({a0}, {EmitPortableVectorExpr(node.Children[1], vecIndex)})",
-                    "min" => $"GeneratedKernelSimdMath.MinPortable({a0}, {EmitPortableVectorExpr(node.Children[1], vecIndex)})",
+                    "max" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.MaxPortable({a0}, {EmitPortableVectorExpr(node.Children[1], vecIndex)})",
+                    "min" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.MinPortable({a0}, {EmitPortableVectorExpr(node.Children[1], vecIndex)})",
                     _ => throw new InvalidOperationException($"Intrinsic '{node.IntrinsicName}' is not supported on portable Vector<float>.")
                 };
             }
@@ -211,19 +211,19 @@ internal static class FusedExpressionParser
                 string a0 = EmitScalarCsExpr(node.Children[0], indexExpr);
                 return node.IntrinsicName switch
                 {
-                    "relu" => $"GeneratedKernelSimdMath.ReluScalar({a0})",
-                    "sigmoid" => $"GeneratedKernelSimdMath.SigmoidScalar({a0})",
-                    "swish" or "silu" => $"GeneratedKernelSimdMath.SwishScalar({a0})",
-                    "tanh" => $"GeneratedKernelSimdMath.TanhScalar({a0})",
-                    "gelu" => $"GeneratedKernelSimdMath.GeluScalar({a0})",
-                    "exp" => $"GeneratedKernelSimdMath.ExpScalar({a0})",
-                    "log" => $"GeneratedKernelSimdMath.LogScalar({a0})",
-                    "sqrt" => $"GeneratedKernelSimdMath.SqrtScalar({a0})",
-                    "rsqrt" => $"(1.0f / GeneratedKernelSimdMath.SqrtScalar({a0}))",
-                    "abs" => $"Math.Abs({a0})",
-                    "max" => $"GeneratedKernelSimdMath.MaxScalar({a0}, {EmitScalarCsExpr(node.Children[1], indexExpr)})",
-                    "min" => $"GeneratedKernelSimdMath.MinScalar({a0}, {EmitScalarCsExpr(node.Children[1], indexExpr)})",
-                    "fma" => $"GeneratedKernelSimdMath.FmaScalar({a0}, {EmitScalarCsExpr(node.Children[1], indexExpr)}, {EmitScalarCsExpr(node.Children[2], indexExpr)})",
+                    "relu" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.ReluScalar({a0})",
+                    "sigmoid" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.SigmoidScalar({a0})",
+                    "swish" or "silu" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.SwishScalar({a0})",
+                    "tanh" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.TanhScalar({a0})",
+                    "gelu" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.GeluScalar({a0})",
+                    "exp" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.ExpScalar({a0})",
+                    "log" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.LogScalar({a0})",
+                    "sqrt" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.SqrtScalar({a0})",
+                    "rsqrt" => $"(1.0f / global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.SqrtScalar({a0}))",
+                    "abs" => $"global::System.Math.Abs({a0})",
+                    "max" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.MaxScalar({a0}, {EmitScalarCsExpr(node.Children[1], indexExpr)})",
+                    "min" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.MinScalar({a0}, {EmitScalarCsExpr(node.Children[1], indexExpr)})",
+                    "fma" => $"global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.FmaScalar({a0}, {EmitScalarCsExpr(node.Children[1], indexExpr)}, {EmitScalarCsExpr(node.Children[2], indexExpr)})",
                     _ => throw new InvalidOperationException($"Unsupported intrinsic '{node.IntrinsicName}'.")
                 };
             }

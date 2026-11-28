@@ -149,7 +149,8 @@ public class CodegenActivationTests
             CodegenElementType.Float32, shape));
 
         Assert.True(CodegenGraphToSpec.TryTranslate(g, "act", out var spec, out string reason), reason);
-        Assert.Equal(expected, spec!.Activation);
+        Assert.NotNull(spec);
+        Assert.Equal(expected, spec.Activation);
     }
 
     /// <summary>
@@ -189,7 +190,8 @@ public class CodegenActivationTests
         epilogue.AddNode(new CodegenNode(CodegenOpKind.StoreOutput, new[] { eact }, CodegenElementType.Float32, shape));
         Assert.True(CodegenGraphToSpec.TryTranslate(epilogue, "epilogue", out var spec, out string epilogueReason),
             epilogueReason);
-        Assert.NotNull(spec!.BiasInput);
+        Assert.NotNull(spec);
+        Assert.NotNull(spec.BiasInput);
     }
 
     /// <summary>

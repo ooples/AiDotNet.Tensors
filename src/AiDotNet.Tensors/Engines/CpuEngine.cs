@@ -2200,6 +2200,8 @@ public partial class CpuEngine : ITensorLevelEngine
             // keep the copying node; their device bindings are per tensor, not per storage. Training traces only: an
             // inference plan's MemoryPlanningPass recycles a tensor's storage once the TENSOR is dead, which a view of
             // it outlives (measured: GraphCaptureParityTests multi-output ops read a recycled buffer).
+            if (scope != null && tensor.LazySource is not null && tensor.IsContiguous && tensor._shape.AsSpan().SequenceEqual(newShape))
+                return tensor;
             if (scope != null && tensor.IsContiguous && this is not DirectGpuTensorEngine && !GraphMode.IsInferenceTrace)
                 return tensor.Reshape(newShape);
             if (scope != null)
@@ -8703,9 +8705,19 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public Tensor<T> TensorMax<T>(Tensor<T> tensor, T value)
     {
-        if (TryRecordCompiledOp("TensorMax", new Tensor<T>?[] { tensor }, e => e.TensorMax(tensor, value), out var compiledNode))
-            return compiledNode;
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
+        if (GraphMode.IsInferenceTrace)
+            return CaptureInferenceKernel(new[] { tensor }, engine => engine.TensorMax(tensor, value));
+        if (GraphMode.IsActive && GraphMode.Current is { } scope)
+        {
+            scope.BindEngineIfUnset(this);
+            var ct = tensor;
+            var cv = value;
+            return scope.RecordUnary(LazyNodeType.Custom, "TensorMax", tensor, (int[])tensor._shape.Clone(),
+                (eng, output) => DirectGpuTensorEngine.CopyResultInto(eng, eng.TensorMax(ct, cv), output),
+                BackwardFunctions<T>.ClampMinBackward,
+                new[] { (object?)cv ?? throw new InvalidOperationException("TensorMax value must not be null") });
+        }
         var tensorOrig = tensor;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
@@ -8813,6 +8825,18 @@ public partial class CpuEngine : ITensorLevelEngine
     public Tensor<T> TensorMin<T>(Tensor<T> tensor, T value)
     {
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
+        if (GraphMode.IsInferenceTrace)
+            return CaptureInferenceKernel(new[] { tensor }, engine => engine.TensorMin(tensor, value));
+        if (GraphMode.IsActive && GraphMode.Current is { } scope)
+        {
+            scope.BindEngineIfUnset(this);
+            var ct = tensor;
+            var cv = value;
+            return scope.RecordUnary(LazyNodeType.Custom, "TensorMin", tensor, (int[])tensor._shape.Clone(),
+                (eng, output) => DirectGpuTensorEngine.CopyResultInto(eng, eng.TensorMin(ct, cv), output),
+                BackwardFunctions<T>.ClampMaxBackward,
+                new[] { (object?)cv ?? throw new InvalidOperationException("TensorMin value must not be null") });
+        }
         var tensorOrig = tensor;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
@@ -28668,18 +28692,77 @@ public partial class CpuEngine : ITensorLevelEngine
 
         if (GraphMode.IsInferenceTrace)
         {
-            Tensor<T>[] outputs = CaptureInferenceKernelOutputsWithState(
-                new[] { input, gamma, beta },
-                engine =>
-                {
-                    Tensor<T> result = engine.LayerNorm(
-                        input, gamma, beta, epsilon, out Tensor<T> freshMean, out Tensor<T> freshVariance);
-                    return new[] { result, freshMean, freshVariance };
-                },
-                savedState: new object[] { epsilon });
-            mean = outputs[1];
-            variance = outputs[2];
-            return outputs[0];
+            var infScope = GraphMode.Current;
+            infScope?.BindEngineIfUnset(this);
+            if (infScope != null)
+            {
+                int infNormDims = gamma.Rank;
+                if (infNormDims > input.Rank)
+                    throw new ArgumentException("Gamma has more dimensions than input.", nameof(gamma));
+                for (int i = 0; i < infNormDims; i++)
+                    if (gamma._shape[i] != input._shape[input.Rank - infNormDims + i])
+                        throw new ArgumentException("Gamma shape must match the trailing input dimensions.", nameof(gamma));
+                var infStatShape = input.Rank == infNormDims
+                    ? new[] { 1 }
+                    : input._shape.Take(input.Rank - infNormDims).ToArray();
+                var ci = input;
+                var cg = gamma;
+                var cb = beta;
+                double ce = epsilon;
+                var lazyResult = infScope.RecordVariadic(
+                    LazyNodeType.Custom,
+                    "LayerNorm",
+                    new[] { input, gamma, beta },
+                    (int[])input._shape.Clone(),
+                    (eng, output) =>
+                    {
+                        if (eng.TryGet<DirectGpuTensorEngine>(out var lnGpu)
+                            && lnGpu.TryExecuteLayerNormInto(output, ci, cg, cb, ce))
+                        {
+                            return;
+                        }
+                        if (typeof(T) == typeof(float)
+                            && !eng.Is<DirectGpuTensorEngine>()
+                            && TryExecuteLayerNormFloatInto(
+                                (Tensor<float>)(object)ci,
+                                (Tensor<float>)(object)cg,
+                                (Tensor<float>)(object)cb,
+                                (float)ce,
+                                (Tensor<float>)(object)output))
+                        {
+                            return;
+                        }
+                        var r = eng.LayerNorm(ci, cg, cb, ce, out _, out _);
+                        DirectGpuTensorEngine.CopyResultInto(eng, r, output);
+                    },
+                    backwardFn: null,
+                    savedState: new object[] { epsilon });
+                mean = infScope.RecordUnary(
+                    LazyNodeType.Custom,
+                    "LayerNormMean",
+                    lazyResult,
+                    infStatShape,
+                    (eng, output) =>
+                    {
+                        _ = eng.LayerNorm(ci, cg, cb, ce, out var freshMean, out _);
+                        DirectGpuTensorEngine.CopyResultInto(eng, freshMean, output);
+                    });
+                variance = infScope.RecordUnary(
+                    LazyNodeType.Custom,
+                    "LayerNormVariance",
+                    lazyResult,
+                    infStatShape,
+                    (eng, output) =>
+                    {
+                        _ = eng.LayerNorm(ci, cg, cb, ce, out _, out var freshVar);
+                        DirectGpuTensorEngine.CopyResultInto(eng, freshVar, output);
+                    });
+                if (mean.LazySource is LazyNode<T> meanNode)
+                    meanNode.PrimaryOutput = lazyResult;
+                if (variance.LazySource is LazyNode<T> varNode)
+                    varNode.PrimaryOutput = lazyResult;
+                return lazyResult;
+            }
         }
 
         if (GraphMode.IsActive)
@@ -31312,19 +31395,6 @@ public partial class CpuEngine : ITensorLevelEngine
         if (input == null) throw new ArgumentNullException(nameof(input));
         if (gamma == null) throw new ArgumentNullException(nameof(gamma));
 
-        if (GraphMode.IsInferenceTrace)
-        {
-            Tensor<T>[] outputs = CaptureInferenceKernelOutputs(
-                new[] { input, gamma },
-                engine =>
-                {
-                    Tensor<T> result = engine.RMSNorm(input, gamma, epsilon, out Tensor<T> freshRms);
-                    return new[] { result, freshRms };
-                });
-            rms = outputs[1];
-            return outputs[0];
-        }
-
         int normalizedDims = gamma._shape.Length;
         int inputRank = input._shape.Length;
 
@@ -31348,6 +31418,58 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         if (batchDims == 0) { batchSize = 1; batchShape = [1]; }
 
+        if (GraphMode.IsInferenceTrace)
+        {
+            var infScope = GraphMode.Current;
+            infScope?.BindEngineIfUnset(this);
+            if (infScope != null)
+            {
+                var ci = input; var cg = gamma; double ce = epsilon;
+                var lazyResult = infScope.RecordBinary(
+                    LazyNodeType.Custom,
+                    "RMSNorm",
+                    input,
+                    gamma,
+                    input._shape,
+                    (eng, output) =>
+                    {
+                        if (eng.TryGet<DirectGpuTensorEngine>(out var rmsGpu)
+                            && rmsGpu.TryExecuteRmsNormInto(output, ci, cg, ce, capturedRms: null))
+                        {
+                            return;
+                        }
+                        if (typeof(T) == typeof(float)
+                            && !eng.Is<DirectGpuTensorEngine>()
+                            && TryExecuteRmsNormFloatInto(
+                                (Tensor<float>)(object)ci,
+                                (Tensor<float>)(object)cg,
+                                (float)ce,
+                                (Tensor<float>)(object)output,
+                                rmsOutput: null))
+                        {
+                            return;
+                        }
+                        var r = eng.RMSNorm(ci, cg, ce, out _);
+                        DirectGpuTensorEngine.CopyResultInto(eng, r, output);
+                    },
+                    savedState: new object[] { epsilon });
+                rms = infScope.RecordUnary(
+                    LazyNodeType.Custom,
+                    "RMSNormRms",
+                    lazyResult,
+                    batchShape,
+                    (eng, output) =>
+                    {
+                        _ = eng.RMSNorm(ci, cg, ce, out var freshRms);
+                        DirectGpuTensorEngine.CopyResultInto(eng, freshRms, output);
+                    },
+                    savedState: new object[] { epsilon });
+                if (rms.LazySource is LazyNode<T> rmsAuxNode)
+                    rmsAuxNode.PrimaryOutput = lazyResult;
+                return lazyResult;
+            }
+        }
+
         if (GraphMode.IsActive)
         {
             var scope = GraphMode.Current; scope?.BindEngineIfUnset(this);
@@ -31360,11 +31482,27 @@ public partial class CpuEngine : ITensorLevelEngine
                 var lazyResult = scope.RecordBinary(LazyNodeType.Custom, "RMSNorm", input, gamma, input._shape,
                     (eng, output) =>
                     {
+                        if (eng.TryGet<DirectGpuTensorEngine>(out var rmsGpu)
+                            && rmsGpu.TryExecuteRmsNormInto(output, ci, cg, ce, capturedRms))
+                        {
+                            return;
+                        }
+                        if (typeof(T) == typeof(float)
+                            && !eng.Is<DirectGpuTensorEngine>()
+                            && TryExecuteRmsNormFloatInto(
+                                (Tensor<float>)(object)ci,
+                                (Tensor<float>)(object)cg,
+                                (float)ce,
+                                (Tensor<float>)(object)output,
+                                (Tensor<float>)(object)capturedRms))
+                        {
+                            return;
+                        }
                         var r = eng.RMSNorm(ci, cg, ce, out var freshRms);
                         DirectGpuTensorEngine.CopyResultInto(eng, r, output);
                         DirectGpuTensorEngine.CopyResultInto(eng, freshRms, capturedRms);
                     },
-                    BackwardFunctions<T>.RMSNormBackward, new object[] { capturedRms, epsilon });
+                    RmsNormBackwardGraph, new object[] { capturedRms, epsilon });
                 rms = BatchStatisticOutput(scope, lazyResult, capturedRms, "RMSNormRms");
                 // The statistic is an auxiliary output: an implicitly compiled forward still returns the normalized
                 // result when this statistic is the last node recorded.
@@ -40337,7 +40475,7 @@ public partial class CpuEngine : ITensorLevelEngine
     #region Loop Elimination Operations
 
     /// <inheritdoc/>
-    public void TensorCopy<T>(Tensor<T> source, Tensor<T> destination)
+    public virtual void TensorCopy<T>(Tensor<T> source, Tensor<T> destination)
     {
         if (source == null) throw new ArgumentNullException(nameof(source));
         if (destination == null) throw new ArgumentNullException(nameof(destination));
@@ -45461,6 +45599,17 @@ public partial class CpuEngine : ITensorLevelEngine
                 return scope.RecordVariadic(nodeType, "FusedLinear", inputs, outShape,
                     (eng, output) =>
                     {
+                        if (eng.TryGet<DirectGpuTensorEngine>(out var flGpu)
+                            && flGpu.TryFusedLinearResidentDestinationInto(
+                                output,
+                                inputs[0],
+                                inputs[1],
+                                inputs.Length > 2 ? inputs[2] : null,
+                                capturedActivation,
+                                capturedParams))
+                        {
+                            return;
+                        }
                         var eager = eng.FusedLinear(inputs[0], inputs[1],
                             inputs.Length > 2 ? inputs[2] : null, capturedActivation, capturedParams);
                         DirectGpuTensorEngine.CopyResultInto(eng, eager, output);

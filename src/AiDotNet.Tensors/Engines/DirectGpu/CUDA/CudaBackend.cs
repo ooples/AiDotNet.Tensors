@@ -19,7 +19,7 @@ using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 
-public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, IChannelBiasAddOutBackend, IUninitializedGpuAllocation, IAsyncGpuBackend, IFusedAdvancedKernels, ICompressedMomentGpuOptimizerBackend, IAdam8BitWeightDecayBackend, IMultiTensorGpuOptimizerBackend, AiDotNet.Tensors.Engines.Gpu.IGpuHalfFusedKernels, IPixelShuffleBackend, INativeGpuCodegenExecutor, IBiasActivationBackend, IDeviceMemoryAccounted, IGatedDeltaNetBackwardBackend, IGatedDeltaRuleForwardBackend
+public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, IChannelBiasAddOutBackend, IUninitializedGpuAllocation, IAsyncGpuBackend, IFusedAdvancedKernels, ICompressedMomentGpuOptimizerBackend, IAdam8BitWeightDecayBackend, IMultiTensorGpuOptimizerBackend, AiDotNet.Tensors.Engines.Gpu.IGpuHalfFusedKernels, IPixelShuffleBackend, INativeGpuCodegenExecutor, IBiasActivationBackend, IFusedRowKernelBackend, IDevicePredicatedMaskBackend, IDeviceMemoryAccounted, IGatedDeltaNetBackwardBackend, IGatedDeltaRuleForwardBackend
 {
     // During teardown the CUDA driver/context may already be destroyed, so calling driver
     // APIs (cuCtxPushCurrent / cuMemFree / cuCtxPopCurrent / cuCtxDestroy / cuModuleUnload)
@@ -4754,10 +4754,32 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     bool IBiasActivationBackend.TryBiasAddActivation(IGpuBuffer A, IGpuBuffer bias, IGpuBuffer C, int M, int N,
         FusedActivationType activation)
     {
-        if (activation != FusedActivationType.ReLU && activation != FusedActivationType.None) return false;
-        if (!IsAvailable || A.Size < (long)M * N || C.Size < (long)M * N || bias.Size < N) return false;
-        LaunchBiasAdd(A, bias, C, M, N, activation == FusedActivationType.ReLU);
-        return true;
+        if (!IsAvailable || M <= 0 || N <= 0 || A.Size < (long)M * N || C.Size < (long)M * N || bias.Size < N)
+            return false;
+        if (activation == FusedActivationType.ReLU || activation == FusedActivationType.None)
+        {
+            LaunchBiasAdd(A, bias, C, M, N, activation == FusedActivationType.ReLU);
+            return true;
+        }
+        Compilation.GeneratedKernels.CompiledFusedKernels.RowActivationKind rowKind;
+        switch (activation)
+        {
+            case FusedActivationType.GELU:
+                rowKind = Compilation.GeneratedKernels.CompiledFusedKernels.RowActivationKind.GELU;
+                break;
+            case FusedActivationType.Swish:
+                rowKind = Compilation.GeneratedKernels.CompiledFusedKernels.RowActivationKind.Swish;
+                break;
+            case FusedActivationType.Sigmoid:
+                rowKind = Compilation.GeneratedKernels.CompiledFusedKernels.RowActivationKind.Sigmoid;
+                break;
+            case FusedActivationType.Tanh:
+                rowKind = Compilation.GeneratedKernels.CompiledFusedKernels.RowActivationKind.Tanh;
+                break;
+            default:
+                return false;
+        }
+        return TryLaunchFusedBiasActivationRow(A, bias, C, M, N, rowKind);
     }
 
     /// <summary>
@@ -19684,10 +19706,13 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return;
         Fill(dQ, 0f, batch * seqLen * modelDim);
         Fill(dK, 0f, batch * seqLen * modelDim);
+        Fill(dV, 0f, batch * seqLen * modelDim);
         Fill(dG, 0f, batch * seqLen * numHeads);
         var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
-        using var ckptBuf = AllocateBuffer(ckptLen);
-        using var scratchBuf = AllocateBuffer(scratchLen);
+        var ckptBuf = EnsureRecurrenceBackwardScratchA(ckptLen);
+        var scratchBuf = EnsureRecurrenceBackwardScratchB(scratchLen);
+        Fill(ckptBuf, 0f, ckptLen);
+        Fill(scratchBuf, 0f, scratchLen);
         uint grid = GatedDeltaNetWarpGrid((long)batch * numHeads * headDim);
 
         IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
@@ -19717,8 +19742,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             || !_kernelCache.TryGetValue("gla_scan_backward_tiled", out var kernel))
             return false;
         var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
-        using var ckptBuf = AllocateBuffer(ckptLen);
-        using var scratchBuf = AllocateBuffer(scratchLen);
+        var ckptBuf = EnsureRecurrenceBackwardScratchA(ckptLen);
+        var scratchBuf = EnsureRecurrenceBackwardScratchB(scratchLen);
         IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
         IntPtr pck = ckptBuf.Handle, psc = scratchBuf.Handle;
         IntPtr pdq = dQ.Handle, pdk = dK.Handle, pdv = dV.Handle, pdg = dG.Handle;
@@ -19878,11 +19903,63 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
     }
 
+    private readonly object _recurrenceBwdScratchSync = new();
+    private IGpuBuffer? _recurrenceBwdScratchA;
+    private IGpuBuffer? _recurrenceBwdScratchB;
+    private readonly List<IGpuBuffer> _retiredRecurrenceScratch = new();
+
+    private IGpuBuffer EnsureRecurrenceBackwardScratchA(int minElements)
+        => EnsureRecurrenceBackwardScratch(ref _recurrenceBwdScratchA, minElements);
+
+    private IGpuBuffer EnsureRecurrenceBackwardScratchB(int minElements)
+        => EnsureRecurrenceBackwardScratch(ref _recurrenceBwdScratchB, minElements);
+
+    private IGpuBuffer EnsureRecurrenceBackwardScratch(ref IGpuBuffer? slot, int minElements)
+    {
+        var current = Volatile.Read(ref slot);
+        if (current is not null && current.Handle != IntPtr.Zero && current.Size >= minElements)
+            return current;
+
+        lock (_recurrenceBwdScratchSync)
+        {
+            if (slot is not null && slot.Handle != IntPtr.Zero && slot.Size >= minElements)
+                return slot;
+
+            IGpuBuffer grown;
+            using (DeviceMemoryReclaim.EnterScopedScratch())
+                grown = AllocateBufferUninitialized(minElements);
+
+            var old = slot;
+            Volatile.Write(ref slot, grown);
+            if (old is not null)
+            {
+                if (IsStreamCapturing())
+                    _retiredRecurrenceScratch.Add(old);
+                else
+                    old.Dispose();
+            }
+
+            return grown;
+        }
+    }
+
     private unsafe bool TryGlaScanBackwardChunkParallel(
         IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
         IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
         int batch, int seqLen, int modelDim, int numHeads, int headDim)
     {
+        if (headDim <= 32 && seqLen < 16 && (long)batch * numHeads <= uint.MaxValue
+            && _kernelCache.TryGetValue("gla_scan_bwd_sram_r1", out var sramKernel))
+        {
+            IntPtr sdo = dOut.Handle, sq = q.Handle, sk = k.Handle, sv = v.Handle, sg = gate.Handle;
+            IntPtr sdq = dQ.Handle, sdk = dK.Handle, sdv = dV.Handle, sdg = dG.Handle;
+            void** sa = stackalloc void*[14];
+            sa[0] = &sdo; sa[1] = &sq; sa[2] = &sk; sa[3] = &sv; sa[4] = &sg;
+            sa[5] = &sdq; sa[6] = &sdk; sa[7] = &sdv; sa[8] = &sdg;
+            sa[9] = &batch; sa[10] = &seqLen; sa[11] = &modelDim; sa[12] = &numHeads; sa[13] = &headDim;
+            LaunchKernel(sramKernel, (uint)(batch * numHeads), (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, sa);
+            return true;
+        }
         if (headDim > 64 || seqLen < 16) return false;
         int chunk = headDim <= 32 ? 8 : 6;
         int nChunks = (seqLen + chunk - 1) / chunk;
@@ -19898,14 +19975,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         IGpuBuffer ckptPair;
         try
         {
-            using (DeviceMemoryReclaim.EnterScopedScratch())
-                ckptPair = AllocateBufferUninitialized((int)(ckptElemsL * 2));
+            ckptPair = EnsureRecurrenceBackwardScratchA((int)(ckptElemsL * 2));
         }
         catch (GpuOutOfMemoryException)
         {
             return false;
         }
-        using var ckptOwner = ckptPair;
 
         IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
         IntPtr phCkpt = ckptPair.Handle;
@@ -19948,14 +20023,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         IGpuBuffer ckptPair;
         try
         {
-            using (DeviceMemoryReclaim.EnterScopedScratch())
-                ckptPair = AllocateBufferUninitialized((int)(ckptElemsL * 2));
+            ckptPair = EnsureRecurrenceBackwardScratchA((int)(ckptElemsL * 2));
         }
         catch (GpuOutOfMemoryException)
         {
             return false;
         }
-        using var ckptOwner = ckptPair;
 
         IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pa = alpha.Handle, pb = beta.Handle;
         IntPtr phCkpt = ckptPair.Handle;
@@ -20736,6 +20809,15 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                 foreach (var table in _retainedAdamTables) table.Dispose();
                 _retainedAdamTables.Clear();
                 _adamTable = null;
+            }
+            lock (_recurrenceBwdScratchSync)
+            {
+                _recurrenceBwdScratchA?.Dispose();
+                _recurrenceBwdScratchA = null;
+                _recurrenceBwdScratchB?.Dispose();
+                _recurrenceBwdScratchB = null;
+                foreach (var retired in _retiredRecurrenceScratch) retired.Dispose();
+                _retiredRecurrenceScratch.Clear();
             }
         }
 

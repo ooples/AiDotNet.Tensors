@@ -7,3 +7,4 @@ Rule ID | Category | Severity | Notes
 --------|----------|----------|-------
 TENSGEN001 | FusedKernelCodegen | Error | FusedKernelGenerator
 TENSGEN002 | FusedKernelCodegen | Error | FusedKernelGenerator
+TENSGEN003 | FusedKernelCodegen | Error | FusedKernelGenerator

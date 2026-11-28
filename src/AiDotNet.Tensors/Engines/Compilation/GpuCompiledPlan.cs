@@ -35,7 +35,8 @@ internal sealed class GpuCompiledPlan<T> : IDisposable
         {
             // Backend discovery under an op lease, so engine disposal cannot free the backend mid-read.
             using var lease = gpuEngine.EnterGpuOp();
-            backend = gpuEngine.GetBackend();
+            if (lease.Held)
+                backend = gpuEngine.GetBackend();
         }
 
         if (backend is not null)
@@ -73,8 +74,13 @@ internal sealed class GpuCompiledPlan<T> : IDisposable
         DirectGpuTensorEngine? gpuEngine = _engine.TryGet<DirectGpuTensorEngine>(out var engineGpu) ? engineGpu : null;
         using var lease = gpuEngine?.EnterGpuOp();
 
-        EnsureGraphScopeInitialized(gpuEngine);
-        if (_graphScope is not null && _watchedTensors.Length > 0)
+        bool gpuOpHeld = lease is { Held: true };
+        if (gpuOpHeld)
+        {
+            EnsureGraphScopeInitialized(gpuEngine);
+        }
+        bool canReplayScope = gpuEngine is null || gpuOpHeld;
+        if (canReplayScope && _graphScope is not null && _watchedTensors.Length > 0)
         {
             long replaysBefore = _graphScope.GraphReplayCount;
             _graphScope.Execute(RunSequentialSteps, _watchedTensors);

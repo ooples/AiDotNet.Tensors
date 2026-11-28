@@ -236,10 +236,25 @@ internal sealed class LayerNormResidualFusionPattern : IHostTrainingFusionPatter
                     return;
                 }
 
-                // Engine fallback (the GPU, or a strided operand): recover the variance LayerNormBackward expects from the
-                // saved inverse standard deviation with engine ops, var = max(0, 1 / invStd^2 - eps), so the statistics
-                // stay where the forward wrote them. Reading them on the host downloaded every step and broke CUDA graph
-                // capture.
+                if (engine.TryGet<DirectGpuTensorEngine>(out var gpuBwd)
+                    && gpuBwd.TryLayerNormBackwardFromInvStd(
+                        gradOutput, x, res, g, meanHolder, invStdHolder, epsilon,
+                        out var gpuGradSum, out var gpuDGamma, out var gpuDBeta))
+                {
+                    if (needX)
+                        DifferentiableOps.AccumulateGrad(grads, x, gpuGradSum, engine);
+                    if (needRes)
+                        DifferentiableOps.AccumulateGrad(grads, res, gpuGradSum, engine);
+                    if (needGamma)
+                        DifferentiableOps.AccumulateGrad(grads, g, gpuDGamma, engine);
+                    if (needBeta)
+                        DifferentiableOps.AccumulateGrad(grads, b, gpuDBeta, engine);
+                    return;
+                }
+
+                // Engine fallback (strided operand or non-DirectGpu): recover the variance LayerNormBackward expects from
+                // the saved inverse standard deviation with engine ops, var = max(0, 1 / invStd^2 - eps), so the statistics
+                // stay where the forward wrote them without host readback.
                 var varTensor = engine.ReLU(engine.TensorAddScalar(
                     engine.TensorReciprocal(engine.TensorMultiply(invStdHolder, invStdHolder)), -epsilon));
                 var sum = engine.TensorAdd(x, res);

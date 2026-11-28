@@ -106,7 +106,7 @@ internal static class FusedRowPatternTemplates
                             global::AiDotNet.Tensors.Engines.Simd.SimdKernels.ReadVector256(xRow, c),
                             global::AiDotNet.Tensors.Engines.Simd.SimdKernels.ReadVector256(resRow, c));
                         global::AiDotNet.Tensors.Engines.Simd.SimdKernels.WriteVector256(sRow, c, sVec);
-                        acc = GeneratedKernelSimdMath.Fma256(sVec, sVec, acc);
+                        acc = global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.Fma256(sVec, sVec, acc);
                     }
                 }
                 else
@@ -116,10 +116,10 @@ internal static class FusedRowPatternTemplates
                         var sVec = Avx.Add(
                             global::AiDotNet.Tensors.Engines.Simd.SimdKernels.ReadVector256(xRow, c),
                             global::AiDotNet.Tensors.Engines.Simd.SimdKernels.ReadVector256(resRow, c));
-                        acc = GeneratedKernelSimdMath.Fma256(sVec, sVec, acc);
+                        acc = global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.Fma256(sVec, sVec, acc);
                     }
                 }
-                sumSq = GeneratedKernelSimdMath.HorizontalSum256(acc);
+                sumSq = global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.HorizontalSum256(acc);
             }
 #endif
             if (c == 0 && Vector.IsHardwareAccelerated && cols >= Vector<float>.Count)
@@ -147,7 +147,7 @@ internal static class FusedRowPatternTemplates
                         vAcc += sv * sv;
                     }
                 }
-                sumSq = GeneratedKernelSimdMath.HorizontalSumPortable(vAcc);
+                sumSq = global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.HorizontalSumPortable(vAcc);
                 c = simdCols;
             }
 
@@ -170,7 +170,7 @@ internal static class FusedRowPatternTemplates
                 }
             }
 
-            float rms = GeneratedKernelSimdMath.SqrtScalar(sumSq * invCols + epsilon);
+            float rms = global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.SqrtScalar(sumSq * invCols + epsilon);
             if (writeRms) rmsOut[r] = rms;
             float invRms = 1.0f / rms;
 
@@ -312,7 +312,7 @@ internal static class FusedRowPatternTemplates
                         global::AiDotNet.Tensors.Engines.Simd.SimdKernels.ReadVector256(resRow, c));
                     acc = Avx.Add(acc, sVec);
                 }
-                sum = GeneratedKernelSimdMath.HorizontalSum256(acc);
+                sum = global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.HorizontalSum256(acc);
             }
 #endif
             for (; c < cols; c++) sum += xRow[c] + resRow[c];
@@ -333,9 +333,9 @@ internal static class FusedRowPatternTemplates
                             global::AiDotNet.Tensors.Engines.Simd.SimdKernels.ReadVector256(xRow, c),
                             global::AiDotNet.Tensors.Engines.Simd.SimdKernels.ReadVector256(resRow, c)),
                         vMean);
-                    accVar = GeneratedKernelSimdMath.Fma256(diff, diff, accVar);
+                    accVar = global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.Fma256(diff, diff, accVar);
                 }
-                varSum = GeneratedKernelSimdMath.HorizontalSum256(accVar);
+                varSum = global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.HorizontalSum256(accVar);
             }
 #endif
             for (; c < cols; c++)
@@ -344,7 +344,7 @@ internal static class FusedRowPatternTemplates
                 varSum += d * d;
             }
 
-            float invStd = 1.0f / GeneratedKernelSimdMath.SqrtScalar(varSum * invCols + epsilon);
+            float invStd = 1.0f / global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.SqrtScalar(varSum * invCols + epsilon);
             if (writeMean) meanOut[r] = mean;
             if (writeInvStd) invStdOut[r] = invStd;
 
@@ -364,7 +364,7 @@ internal static class FusedRowPatternTemplates
                     var gVec = global::AiDotNet.Tensors.Engines.Simd.SimdKernels.ReadVector256(gamma, c);
                     var bVec = global::AiDotNet.Tensors.Engines.Simd.SimdKernels.ReadVector256(beta, c);
                     global::AiDotNet.Tensors.Engines.Simd.SimdKernels.WriteVector256(
-                        yRow, c, GeneratedKernelSimdMath.Fma256(norm, gVec, bVec));
+                        yRow, c, global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.Fma256(norm, gVec, bVec));
                 }
             }
 #endif
@@ -495,8 +495,8 @@ internal static class FusedRowPatternTemplates
                     Vector256<float> res = activationKind switch
                     {
                         RowActivationKind.ReLU => Avx.Max(z, Vector256<float>.Zero),   // NaN -> 0, as ReluScalar and fmaxf(0, z)
-                        RowActivationKind.GELU => GeneratedKernelSimdMath.Gelu256(z),
-                        RowActivationKind.Swish => GeneratedKernelSimdMath.Swish256(z),
+                        RowActivationKind.GELU => global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.Gelu256(z),
+                        RowActivationKind.Swish => global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.Swish256(z),
                         RowActivationKind.Sigmoid => global::AiDotNet.Tensors.Engines.Simd.SimdKernels.FastSigmoid256(z),
                         RowActivationKind.Tanh => global::AiDotNet.Tensors.Engines.Simd.SimdKernels.FastTanh256(z),
                         _ => z
@@ -510,11 +510,11 @@ internal static class FusedRowPatternTemplates
                 float z = xRow[c] + bias[c];
                 yRow[c] = activationKind switch
                 {
-                    RowActivationKind.ReLU => GeneratedKernelSimdMath.ReluScalar(z),
-                    RowActivationKind.GELU => GeneratedKernelSimdMath.GeluScalar(z),
-                    RowActivationKind.Swish => GeneratedKernelSimdMath.SwishScalar(z),
-                    RowActivationKind.Sigmoid => GeneratedKernelSimdMath.SigmoidScalar(z),
-                    RowActivationKind.Tanh => GeneratedKernelSimdMath.TanhScalar(z),
+                    RowActivationKind.ReLU => global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.ReluScalar(z),
+                    RowActivationKind.GELU => global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.GeluScalar(z),
+                    RowActivationKind.Swish => global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.SwishScalar(z),
+                    RowActivationKind.Sigmoid => global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.SigmoidScalar(z),
+                    RowActivationKind.Tanh => global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.TanhScalar(z),
                     _ => z
                 };
             }
@@ -652,15 +652,15 @@ internal static class FusedRowPatternTemplates
                     var shifted = Avx.Subtract(global::AiDotNet.Tensors.Engines.Simd.SimdKernels.ReadVector256(zRow, k), vMax);
                     acc = Avx.Add(acc, global::AiDotNet.Tensors.Engines.Simd.SimdKernels.FastExp256(shifted));
                 }
-                sumExp = GeneratedKernelSimdMath.HorizontalSum256(acc);
+                sumExp = global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.HorizontalSum256(acc);
             }
 #endif
             for (; k < cols; k++)
             {
-                sumExp += GeneratedKernelSimdMath.ExpScalar(zRow[k] - rowMax);
+                sumExp += global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.ExpScalar(zRow[k] - rowMax);
             }
 
-            float lseShifted = GeneratedKernelSimdMath.LogScalar(sumExp);
+            float lseShifted = global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.LogScalar(sumExp);
             if (saveStats)
             {
                 rowMaxOut[r] = rowMax;
@@ -757,7 +757,7 @@ internal static class FusedRowPatternTemplates
 #endif
             for (; k < cols; k++)
             {
-                float prob = GeneratedKernelSimdMath.ExpScalar((zRow[k] - m) - lse);
+                float prob = global::AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelSimdMath.ExpScalar((zRow[k] - m) - lse);
                 gRow[k] = scale * (targetSum * prob - tRow[k]);
             }
         }

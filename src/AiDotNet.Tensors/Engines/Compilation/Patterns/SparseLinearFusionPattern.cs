@@ -176,7 +176,7 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
                 }
             },
             backwardFn: null,
-            savedState: new object[] { weights.RowOffsets, weights.ColIndices, weights.Values, capturedActivation });
+            savedState: new object[] { weights.RowOffsets, weights.ColIndices, weights.Values, capturedActivation, capturedBias is not null });
     }
 
     private static float[] DenseArray(Tensor<float> t)

@@ -360,11 +360,12 @@ public sealed class StaticShapeCudaGraphScopeTests
         using var bRms = backend.AllocateBuffer(2);
 
         var watched = new IGpuBuffer[] { b0, b1, bGamma, bOut, bRms };
+        var rowBackend = (AiDotNet.Tensors.Engines.DirectGpu.IFusedRowKernelBackend)backend;
         for (int iter = 0; iter < 5; iter++)
         {
             scope.Execute(
-                () => Assert.True(AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.TryDispatchRmsNormResidual(
-                    backend, b0, b1, bGamma, bOut, bRms, 2, 4, 1e-5f)),
+                () => Assert.True(rowBackend.TryFusedRmsNormResidual(
+                    b0, b1, bGamma, bOut, bRms, 2, 4, 1e-5f)),
                 watched);
         }
 

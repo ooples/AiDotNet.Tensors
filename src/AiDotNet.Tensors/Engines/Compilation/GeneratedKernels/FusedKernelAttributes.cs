@@ -69,21 +69,22 @@ internal static class GeneratedKernelSimdMath
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static Vector256<float> Negate256(Vector256<float> x) => Avx.Xor(x, Vector256.Create(-0.0f));
 
-    /// <summary>The device maximum (fmaxf): a NaN operand yields the other one.</summary>
+    /// <summary>The device maximum (fmaxf): a NaN operand yields the other one, and +0.0f wins over -0.0f in either order.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static Vector256<float> Max256(Vector256<float> a, Vector256<float> b)
     {
-        // Avx.Max returns its second operand when either is NaN: right for a NaN a, so only a NaN b needs a.
-        var max = Avx.Max(a, b);
-        return Avx.BlendVariable(max, a, Avx.CompareUnordered(b, b));
+        // Avx.Max returns its second operand when either is NaN or on a ±0 tie: restore a when b is NaN, and clear
+        // the sign bit on equal operands unless both are -0.0f (for non-zero equal floats a & b == a).
+        var max = Avx.BlendVariable(Avx.Max(a, b), a, Avx.CompareUnordered(b, b));
+        return Avx.BlendVariable(max, Avx.And(a, b), Avx.CompareEqual(a, b));
     }
 
-    /// <summary>The device minimum (fminf): a NaN operand yields the other one.</summary>
+    /// <summary>The device minimum (fminf): a NaN operand yields the other one, and -0.0f wins over +0.0f in either order.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static Vector256<float> Min256(Vector256<float> a, Vector256<float> b)
     {
-        var min = Avx.Min(a, b);
-        return Avx.BlendVariable(min, a, Avx.CompareUnordered(b, b));
+        var min = Avx.BlendVariable(Avx.Min(a, b), a, Avx.CompareUnordered(b, b));
+        return Avx.BlendVariable(min, Avx.Or(a, b), Avx.CompareEqual(a, b));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -139,25 +140,51 @@ internal static class GeneratedKernelSimdMath
     internal static Vector<float> ReluPortable(Vector<float> x)
         => Vector.ConditionalSelect(Vector.GreaterThan(x, Vector<float>.Zero), x, Vector<float>.Zero);
 
-    /// <summary>The device maximum over a portable vector: a NaN operand yields the other one.</summary>
+    /// <summary>The device maximum over a portable vector: a NaN operand yields the other one, and +0.0f wins over -0.0f.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static Vector<float> MaxPortable(Vector<float> a, Vector<float> b)
-        => Vector.ConditionalSelect(Vector.Equals(a, a),
-            Vector.ConditionalSelect(Vector.Equals(b, b), Vector.ConditionalSelect(Vector.GreaterThan(b, a), b, a), a), b);
+    {
+        var tie = Vector.AsVectorSingle(Vector.BitwiseAnd(Vector.AsVectorInt32(a), Vector.AsVectorInt32(b)));
+        var ordered = Vector.ConditionalSelect(Vector.Equals(a, b), tie, Vector.ConditionalSelect(Vector.GreaterThan(b, a), b, a));
+        return Vector.ConditionalSelect(Vector.Equals(a, a), Vector.ConditionalSelect(Vector.Equals(b, b), ordered, a), b);
+    }
 
-    /// <summary>The device minimum over a portable vector: a NaN operand yields the other one.</summary>
+    /// <summary>The device minimum over a portable vector: a NaN operand yields the other one, and -0.0f wins over +0.0f.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static Vector<float> MinPortable(Vector<float> a, Vector<float> b)
-        => Vector.ConditionalSelect(Vector.Equals(a, a),
-            Vector.ConditionalSelect(Vector.Equals(b, b), Vector.ConditionalSelect(Vector.LessThan(b, a), b, a), a), b);
+    {
+        var tie = Vector.AsVectorSingle(Vector.BitwiseOr(Vector.AsVectorInt32(a), Vector.AsVectorInt32(b)));
+        var ordered = Vector.ConditionalSelect(Vector.Equals(a, b), tie, Vector.ConditionalSelect(Vector.LessThan(b, a), b, a));
+        return Vector.ConditionalSelect(Vector.Equals(a, a), Vector.ConditionalSelect(Vector.Equals(b, b), ordered, a), b);
+    }
 
-    /// <summary>The device maximum (fmaxf): a NaN operand yields the other one, so a NaN never wins.</summary>
+    /// <summary>The device maximum (fmaxf): a NaN operand yields the other one, and +0.0f wins over -0.0f.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static float MaxScalar(float a, float b) => float.IsNaN(a) ? b : float.IsNaN(b) ? a : (b > a ? b : a);
+    internal static float MaxScalar(float a, float b)
+    {
+        if (float.IsNaN(a)) return b;
+        if (float.IsNaN(b)) return a;
+        if (a != b) return b > a ? b : a;
+#if NETCOREAPP3_0_OR_GREATER
+        return BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits(a) & BitConverter.SingleToInt32Bits(b));
+#else
+        return a == 0.0f ? ((1.0f / a < 0.0f && 1.0f / b < 0.0f) ? -0.0f : 0.0f) : a;
+#endif
+    }
 
-    /// <summary>The device minimum (fminf): a NaN operand yields the other one.</summary>
+    /// <summary>The device minimum (fminf): a NaN operand yields the other one, and -0.0f wins over +0.0f.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static float MinScalar(float a, float b) => float.IsNaN(a) ? b : float.IsNaN(b) ? a : (b < a ? b : a);
+    internal static float MinScalar(float a, float b)
+    {
+        if (float.IsNaN(a)) return b;
+        if (float.IsNaN(b)) return a;
+        if (a != b) return b < a ? b : a;
+#if NETCOREAPP3_0_OR_GREATER
+        return BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits(a) | BitConverter.SingleToInt32Bits(b));
+#else
+        return a == 0.0f ? ((1.0f / a < 0.0f || 1.0f / b < 0.0f) ? -0.0f : 0.0f) : a;
+#endif
+    }
 
     /// <summary>
     /// a * b + c with one rounding, as the device's fmaf. Without MathF.FusedMultiplyAdd the product is formed exactly

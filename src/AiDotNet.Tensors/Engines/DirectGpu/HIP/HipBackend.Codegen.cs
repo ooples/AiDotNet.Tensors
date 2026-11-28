@@ -185,7 +185,10 @@ public sealed partial class HipBackend
 
         var buffers = new HipGpuBuffer[checked(inputs.Count + outputs.Count)];
         for (int i = 0; i < inputs.Count; i++)
-            buffers[i] = ValidateCodegenBuffer(inputs[i], elementCount, nameof(inputs));
+        {
+            int requiredElements = sourceKernel.GetRequiredInputElements(i, elementCount);
+            buffers[i] = ValidateCodegenBuffer(inputs[i], requiredElements, nameof(inputs));
+        }
         for (int i = 0; i < outputs.Count; i++)
             buffers[inputs.Count + i] = ValidateCodegenBuffer(outputs[i], elementCount, nameof(outputs));
         return buffers;

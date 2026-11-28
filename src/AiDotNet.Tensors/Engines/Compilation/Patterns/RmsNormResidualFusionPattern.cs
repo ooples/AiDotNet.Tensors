@@ -41,17 +41,44 @@ internal sealed class RmsNormResidualFusionPattern : IFusionPattern
             return false;
         }
 
-        var rmsNode = PatternHelpers.FindNextFloat(
-            nodes,
-            index + 1,
-            index + 6,
-            alreadyRemoved,
-            n => n.OpType == LazyNodeType.Custom
-                && n.OpName == "RMSNorm"
-                && ReferenceEquals(n.Input0, addNode.Output));
+        int rmsIndex = -1;
+        LazyNode<float>? rmsNode = null;
+        int searchEnd = Math.Min(nodes.Count - 1, index + 6);
+        for (int j = index + 1; j <= searchEnd; j++)
+        {
+            if (alreadyRemoved.Contains(nodes[j])) continue;
+            if (nodes[j] is LazyNode<float> candidate
+                && candidate.OpType == LazyNodeType.Custom
+                && candidate.OpName == "RMSNorm"
+                && ReferenceEquals(candidate.Input0, addNode.Output))
+            {
+                rmsNode = candidate;
+                rmsIndex = j;
+                break;
+            }
+        }
 
         if (rmsNode is null || rmsNode.Input1 is null)
             return false;
+
+        LazyNode<float>? rmsAux = null;
+        int statEnd = Math.Min(nodes.Count - 1, rmsIndex + 2);
+        for (int j = rmsIndex + 1; j <= statEnd; j++)
+        {
+            if (nodes[j] is LazyNode<float> statNode && ReferenceEquals(statNode.Input0, rmsNode.Output))
+            {
+                if (alreadyRemoved.Contains(statNode))
+                {
+                    if (statNode.OpName == "RMSNormRms") return false;
+                    continue;
+                }
+                if (statNode.OpName == "RMSNormRms")
+                {
+                    if (consumerCounts.TryGetValue(statNode, out int rc) && rc > 0) return false;
+                    rmsAux = statNode;
+                }
+            }
+        }
 
         var gamma = rmsNode.Input1;
         int cols = gamma.Length;
@@ -153,7 +180,7 @@ internal sealed class RmsNormResidualFusionPattern : IFusionPattern
                     if (needX)
                         DifferentiableOps.AccumulateGrad(grads, x, sharedGrad, engine);
                     if (needRes)
-                        DifferentiableOps.AccumulateGrad(grads, res, needX ? sharedGrad.Clone() : sharedGrad, engine);
+                        DifferentiableOps.AccumulateGrad(grads, res, sharedGrad, engine);
                     if (gammaGrad is not null)
                     {
                         gammaGrad.IncrementVersion();
@@ -163,15 +190,57 @@ internal sealed class RmsNormResidualFusionPattern : IFusionPattern
                 }
 
                 var sum = engine.TensorAdd(x, res);
+                if (engine.TryGet<DirectGpuTensorEngine>(out var gpuRms))
+                {
+                    bool addGamma = false;
+                    var intoGamma = needGamma ? DifferentiableOps.PeekDirectDeviceGradTarget(grads, g, engine, out addGamma) : null;
+                    bool addShared = false;
+                    Tensor<float>? intoShared = null;
+                    if (needX && !needRes)
+                        intoShared = DifferentiableOps.PeekDirectDeviceGradTarget(grads, x, engine, out addShared);
+                    else if (!needX && needRes)
+                        intoShared = DifferentiableOps.PeekDirectDeviceGradTarget(grads, res, engine, out addShared);
+
+                    if (gpuRms.TryRmsNormBackwardDirect(
+                            gradOutput, sum, g, rmsHolder, epsilon,
+                            needX || needRes, needGamma,
+                            intoShared, addShared, intoGamma, addGamma,
+                            out var gpuGradSum, out var gpuDGamma))
+                    {
+                        if (gpuGradSum is not null)
+                        {
+                            if (intoShared is not null && ReferenceEquals(gpuGradSum, intoShared))
+                            {
+                                DifferentiableOps.CommitDirectGradWrite(grads, needX ? x : res, intoShared);
+                            }
+                            else
+                            {
+                                if (needX) DifferentiableOps.AccumulateGrad(grads, x, gpuGradSum, engine);
+                                if (needRes) DifferentiableOps.AccumulateGrad(grads, res, gpuGradSum, engine);
+                            }
+                        }
+                        if (needGamma && gpuDGamma is not null)
+                        {
+                            if (intoGamma is not null && ReferenceEquals(gpuDGamma, intoGamma))
+                                DifferentiableOps.CommitDirectGradWrite(grads, g, intoGamma);
+                            else
+                                DifferentiableOps.AccumulateGrad(grads, g, gpuDGamma, engine);
+                        }
+                        return;
+                    }
+                }
+
                 var gradSum = engine.RMSNormBackward(gradOutput, sum, g, rmsHolder, epsilon, out var dGamma);
                 if (needX)
                     DifferentiableOps.AccumulateGrad(grads, x, gradSum, engine);
                 if (needRes)
-                    DifferentiableOps.AccumulateGrad(grads, res, needX ? gradSum.Clone() : gradSum, engine);
+                    DifferentiableOps.AccumulateGrad(grads, res, gradSum, engine);
                 if (needGamma)
                     DifferentiableOps.AccumulateGrad(grads, g, dGamma, engine);
             },
-            new object[] { rmsHolder, (double)epsilon })
+            GraphMode.IsInferenceTrace
+                ? new object[] { (double)epsilon }
+                : new object[] { rmsHolder, (double)epsilon })
         {
             RecordingEngine = rmsNode.RecordingEngine
         };
@@ -180,6 +249,7 @@ internal sealed class RmsNormResidualFusionPattern : IFusionPattern
         PatternHelpers.SetLazySource(node);
         alreadyRemoved.Add(addNode);
         alreadyRemoved.Add(rmsNode);
+        if (rmsAux is not null) alreadyRemoved.Add(rmsAux);
         return true;
     }
 
@@ -187,14 +257,23 @@ internal sealed class RmsNormResidualFusionPattern : IFusionPattern
     {
         rmsTensor = null;
         epsilon = 1e-5f;
-        if (rmsNode.SavedState is not { Length: >= 2 } state)
+        if (rmsNode.SavedState is not { Length: >= 1 } state)
             return false;
-        rmsTensor = state[0] as Tensor<float>;
-        if (state[1] is null)
+        object? epsObj;
+        if (state.Length >= 2)
+        {
+            rmsTensor = state[0] as Tensor<float>;
+            epsObj = state[1];
+        }
+        else
+        {
+            epsObj = state[0];
+        }
+        if (epsObj is null)
             return false;
         try
         {
-            epsilon = Convert.ToSingle(state[1], CultureInfo.InvariantCulture);
+            epsilon = Convert.ToSingle(epsObj, CultureInfo.InvariantCulture);
             return epsilon >= 0.0f && !float.IsNaN(epsilon) && !float.IsInfinity(epsilon);
         }
         catch
