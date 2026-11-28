@@ -263,8 +263,10 @@ jobs:
           Where-Object Name -ne 'cuda-headers-13.2.86' | ForEach-Object { Write-Output "Removing stale $($_.Name)"; Remove-Item -LiteralPath $_.FullName -Recurse -Force }
 
         if ((Free-Gb) -lt $minFreeGb) {
-          # Regenerable, in order of cost to rebuild: the torch compile cache and NuGet's HTTP cache.
-          foreach ($path in @("$drive\ti", (Join-Path $env:LOCALAPPDATA 'NuGet\v3-cache'))) {
+          # Regenerable, cheapest to rebuild first: the torch compile cache, NuGet's HTTP cache, then the NuGet
+          # global packages folder (restore downloads it again). Stops as soon as there is enough space.
+          foreach ($path in @("$drive\ti", (Join-Path $env:LOCALAPPDATA 'NuGet\v3-cache'), $caches['NuGet packages'])) {
+            if ((Free-Gb) -ge $minFreeGb) { break }
             if (Test-Path -LiteralPath $path) { Write-Output "Low on space: clearing $path"; Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
           }
         }
