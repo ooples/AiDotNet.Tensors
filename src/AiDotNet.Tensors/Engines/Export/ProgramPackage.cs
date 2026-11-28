@@ -104,9 +104,62 @@ public sealed class ProgramPackage
 
     private readonly List<CompiledTarget> _targets = new();
     private readonly ConcurrentDictionary<string, object> _entries = new();
+    private readonly ConcurrentDictionary<SingleInputKey, object> _singleInputEntries = new();
     private readonly object _lock = new();
     private ulong? _programHash;
     private int _builds;
+
+    private readonly struct SingleInputKey : IEquatable<SingleInputKey>
+    {
+        public readonly string Device;
+        public readonly string Fingerprint;
+        public readonly Type ElementType;
+        public readonly int[] ShapeDims;
+        private readonly int _hash;
+
+        public SingleInputKey(string device, string fingerprint, Type elementType, int[] shapeDims)
+        {
+            Device = device;
+            Fingerprint = fingerprint;
+            ElementType = elementType;
+            ShapeDims = shapeDims;
+            unchecked
+            {
+                int h = (device.GetHashCode() * 397) ^ fingerprint.GetHashCode();
+                h = (h * 397) ^ elementType.GetHashCode();
+                h = (h * 397) ^ shapeDims.Length;
+                for (int i = 0; i < shapeDims.Length; i++)
+                    h = (h * 31) + shapeDims[i];
+                _hash = h;
+            }
+        }
+
+        public SingleInputKey ToOwned() => new(Device, Fingerprint, ElementType, (int[])ShapeDims.Clone());
+
+        public bool Equals(SingleInputKey other)
+        {
+            if (_hash != other._hash
+                || !ReferenceEquals(ElementType, other.ElementType)
+                || !string.Equals(Device, other.Device, StringComparison.Ordinal)
+                || !string.Equals(Fingerprint, other.Fingerprint, StringComparison.Ordinal)
+                || ShapeDims.Length != other.ShapeDims.Length)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < ShapeDims.Length; i++)
+            {
+                if (ShapeDims[i] != other.ShapeDims[i])
+                    return false;
+            }
+
+            return true;
+        }
+
+        public override bool Equals(object? obj) => obj is SingleInputKey other && Equals(other);
+
+        public override int GetHashCode() => _hash;
+    }
 
     /// <summary>Wraps a program with no compiled targets.</summary>
     public ProgramPackage(TensorProgram program) => Program = program ?? throw new ArgumentNullException(nameof(program));
@@ -182,23 +235,32 @@ public sealed class ProgramPackage
     /// </summary>
     public Tensor<T>[] Execute<T>(IEngine engine, Tensor<T>[] inputs)
     {
+        if (TryExecuteCompiled(engine, inputs, out var compiledOutputs))
+            return compiledOutputs;
+        return OwnedAll(engine, Program.Run(engine, inputs));
+    }
+
+    internal bool TryExecuteCompiled<T>(IEngine engine, Tensor<T>[] inputs, out Tensor<T>[] outputs)
+    {
+        outputs = Array.Empty<Tensor<T>>();
         var entry = EnsureEntry(engine, inputs);
-        if (entry is null) return Program.Run(engine, inputs).Select(Owned).ToArray();
+        if (entry is null || entry.Eager) return false;
 
         var instance = Acquire(entry, engine, inputs);
-        if (instance is null) return Program.Run(engine, inputs).Select(Owned).ToArray();
+        if (instance is null) return false;
         try
         {
             instance.Plan.SetInputs(inputs);
             var output = instance.Plan.Execute();
             // The plan's output buffer is overwritten by its next run: the caller gets its own copy.
-            return new[] { Owned(output) };
+            outputs = new[] { Owned(engine, output) };
+            return true;
         }
         catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
         {
             Trace.WriteLine($"[ProgramPackage] The plan for {entry.Device} failed ({ex.Message}); this shape now replays eagerly.");
             lock (_lock) entry.Eager = true;
-            return Program.Run(engine, inputs).Select(Owned).ToArray();
+            return false;
         }
         finally
         {
@@ -221,6 +283,7 @@ public sealed class ProgramPackage
             _targets.Clear();
             foreach (var entry in _entries.Values) ((IEntry)entry).Retire();
             _entries.Clear();
+            _singleInputEntries.Clear();
             IsDirty = true;
         }
     }
@@ -330,13 +393,33 @@ public sealed class ProgramPackage
             if (inputs[i] is null) throw new ArgumentNullException(nameof(inputs), $"inputs[{i}] is null.");
         if (Program.Outputs.Count != 1 || inputs.Length != Program.Inputs.Count) return null;
 
-        var shapes = inputs.Select(t => t._shape.ToArray()).ToArray();
-        string elementType = ElementTypes.KeyOf(typeof(T)) ?? typeof(T).Name;
         string device = engine.Name;
         string fingerprint = Helpers.Autotune.HardwareFingerprint.Current;
-        string key = device + "|" + fingerprint + "|" + elementType + "|" + string.Join(";", shapes.Select(s => string.Join(",", s)));
+        Entry<T> entry;
+        if (inputs.Length == 1)
+        {
+            var fastKey = new SingleInputKey(device, fingerprint, typeof(T), inputs[0]._shape);
+            if (_singleInputEntries.TryGetValue(fastKey, out var cachedObj))
+            {
+                entry = (Entry<T>)cachedObj;
+            }
+            else
+            {
+                string singleElemType = ElementTypes.KeyOf(typeof(T)) ?? typeof(T).Name;
+                var singleShapes = new[] { inputs[0]._shape.ToArray() };
+                string singleKey = device + "|" + fingerprint + "|" + singleElemType + "|" + string.Join(",", singleShapes[0]);
+                entry = (Entry<T>)_entries.GetOrAdd(singleKey, _ => new Entry<T>(device, fingerprint, singleElemType, singleShapes));
+                _singleInputEntries.TryAdd(fastKey.ToOwned(), entry);
+            }
+        }
+        else
+        {
+            var shapes = inputs.Select(t => t._shape.ToArray()).ToArray();
+            string elementType = ElementTypes.KeyOf(typeof(T)) ?? typeof(T).Name;
+            string key = device + "|" + fingerprint + "|" + elementType + "|" + string.Join(";", shapes.Select(s => string.Join(",", s)));
+            entry = (Entry<T>)_entries.GetOrAdd(key, _ => new Entry<T>(device, fingerprint, elementType, shapes));
+        }
 
-        var entry = (Entry<T>)_entries.GetOrAdd(key, _ => new Entry<T>(device, fingerprint, elementType, shapes));
         if (entry.Eager) return entry;
         if (entry.Stamp is { } stamp && stamp.IsCurrent(Program)) return entry;
 
@@ -427,7 +510,7 @@ public sealed class ProgramPackage
     {
         // The plan owns its input slots: private copies, never the caller's tensors (SetInputs writes the slots, and a
         // caller's tensor may share storage copy-on-write or be reused).
-        var owned = inputs.Select(Owned).ToArray();
+        var owned = inputs.Select(static t => new Tensor<T>(t.Contiguous().AsSpan().ToArray(), t._shape.ToArray())).ToArray();
         var registered = RegisteredWeights(entry.Externals!);
         ICompiledPlan<T> compiled;
         try
@@ -570,7 +653,20 @@ public sealed class ProgramPackage
         return result;
     }
 
-    private static Tensor<T> Owned<T>(Tensor<T> t) => new(t.Contiguous().AsSpan().ToArray(), t._shape.ToArray());
+    private static Tensor<T> Owned<T>(IEngine engine, Tensor<T> t)
+    {
+        if (engine.TryGet<DirectGpuTensorEngine>(out var gpu) && gpu.TryCloneOwnedOnDevice(t) is { } gpuOwned)
+            return gpuOwned;
+        return new Tensor<T>(t.Contiguous().AsSpan().ToArray(), t._shape.ToArray());
+    }
+
+    private static Tensor<T>[] OwnedAll<T>(IEngine engine, Tensor<T>[] outputs)
+    {
+        var result = new Tensor<T>[outputs.Length];
+        for (int i = 0; i < outputs.Length; i++)
+            result[i] = Owned(engine, outputs[i]);
+        return result;
+    }
 
     /// <summary>
     /// A plan instance for this call, held exclusively until <see cref="Release{T}"/>: an idle pooled one, a new one

@@ -131,8 +131,8 @@ internal sealed class ElementwiseChainFusionPattern : IFusionPattern
                 capturedChain[capturedChain.Length - 1].Execute(eng, output);
             },
             null,
-            // The chain's own operations, for consumers that translate per operation (ONNX export).
-            new object[] { new FusedStepComponents<float>(capturedChain) })
+            // The chain's own operations for ONNX export, followed by compact primitive graph IR for ProgramPackage serialization.
+            new object[] { new FusedStepComponents<float>(capturedChain), EncodeGraphInts(codegenGraph) })
         {
             RecordingEngine = terminal.RecordingEngine
         };
@@ -301,4 +301,212 @@ internal sealed class ElementwiseChainFusionPattern : IFusionPattern
         graph.AddNode(new CodegenNode(CodegenOpKind.StoreOutput, new[] { lastIdx }, CodegenElementType.Float32, shape, 0));
         return true;
     }
+
+    internal static int[] EncodeGraphInts(CodegenGraph graph)
+    {
+        var list = new List<int>(graph.Count * 5 + 1);
+        list.Add(graph.Count);
+        for (int i = 0; i < graph.Count; i++)
+        {
+            var n = graph[i];
+            list.Add((int)n.Op);
+            list.Add(n.Inputs.Length);
+            for (int k = 0; k < n.Inputs.Length; k++)
+                list.Add(n.Inputs[k]);
+            if (n.Attribute is int intAttr)
+            {
+                list.Add(1);
+                list.Add(intAttr);
+            }
+            else if (n.Attribute is float floatAttr)
+            {
+                list.Add(2);
+                list.Add(BitConverter.ToInt32(BitConverter.GetBytes(floatAttr), 0));
+            }
+            else
+            {
+                list.Add(0);
+                list.Add(0);
+            }
+        }
+        return list.ToArray();
+    }
+
+    internal static CodegenGraph DecodeSavedState(object[]? state, int[] shape)
+    {
+        int[]? encoded = state is { Length: >= 1 } && state[0] is int[] arr0
+            ? arr0
+            : (state is { Length: >= 2 } && state[1] is int[] arr1 ? arr1 : null);
+        if (encoded is null || encoded.Length < 1)
+            throw new System.IO.InvalidDataException("FusedElementwiseChain saved state is missing or invalid.");
+
+        int cursor = 0;
+        int nodeCount = encoded[cursor++];
+        if (nodeCount <= 0 || nodeCount > 256)
+            throw new System.IO.InvalidDataException($"FusedElementwiseChain node count {nodeCount} is invalid.");
+
+        var graph = new CodegenGraph();
+        var clonedShape = (int[])shape.Clone();
+        for (int i = 0; i < nodeCount; i++)
+        {
+            if (cursor + 2 > encoded.Length)
+                throw new System.IO.InvalidDataException("FusedElementwiseChain saved state is truncated.");
+            var op = (CodegenOpKind)encoded[cursor++];
+            int inLen = encoded[cursor++];
+            if (inLen < 0 || inLen > 4 || cursor + inLen + 2 > encoded.Length)
+                throw new System.IO.InvalidDataException("FusedElementwiseChain node inputs are invalid.");
+            var inputs = inLen == 0 ? Array.Empty<int>() : new int[inLen];
+            for (int k = 0; k < inLen; k++)
+                inputs[k] = encoded[cursor++];
+            int attrTag = encoded[cursor++];
+            int attrBits = encoded[cursor++];
+            object? attr = attrTag switch
+            {
+                0 => null,
+                1 => attrBits,
+                2 => BitConverter.ToSingle(BitConverter.GetBytes(attrBits), 0),
+                _ => throw new System.IO.InvalidDataException($"FusedElementwiseChain attribute tag {attrTag} is invalid."),
+            };
+            graph.AddNode(new CodegenNode(op, inputs, CodegenElementType.Float32, clonedShape, attr));
+        }
+        return graph;
+    }
+
+    internal static Action<IEngine, Tensor<T>> RebuildClosure<T>(Tensor<T>[] inputs, Tensor<T> output, object[]? state)
+    {
+        if (inputs.Length < 1)
+            throw new System.IO.InvalidDataException("FusedElementwiseChain requires at least 1 input.");
+        var graph = DecodeSavedState(state, output._shape);
+        CodegenKernel? cpuKernel = typeof(T) == typeof(float)
+            ? CodegenDispatcher.TryEmitCpu(graph, CodegenElementType.Float32)
+            : null;
+        return (eng, dst) =>
+        {
+            if (typeof(T) == typeof(float))
+            {
+                var fInputs = (Tensor<float>[])(object)inputs;
+                var fDst = (Tensor<float>)(object)dst;
+                if (eng.TryGet<DirectGpuTensorEngine>(out var gpu)
+                    && gpu.TryExecuteCodegenGraphInto(graph, fInputs, fDst))
+                {
+                    return;
+                }
+                if (!eng.Is<DirectGpuTensorEngine>() && cpuKernel is not null
+                    && TryExecuteCpuCodegenKernel(cpuKernel, fInputs, fDst))
+                {
+                    return;
+                }
+            }
+
+            var replayed = ReplayGraph(eng, graph, inputs);
+            DirectGpuTensorEngine.CopyResultInto(eng, replayed, dst);
+        };
+    }
+
+    internal static Tensor<T> ReplayFromState<T>(IEngine engine, Tensor<T>[] inputs, object[]? state, int[]? outputShape)
+    {
+        if (inputs.Length < 1)
+            throw new System.IO.InvalidDataException("FusedElementwiseChain replay requires at least 1 input.");
+        var shape = outputShape ?? inputs[0]._shape;
+        var graph = DecodeSavedState(state, shape);
+        return ReplayGraph(engine, graph, inputs);
+    }
+
+    [Helpers.ScalarKernel("Converts <=16 scalar immediate metadata constants per fused IR graph before dispatching whole-tensor IEngine ops.")]
+    private static Tensor<T> ReplayGraph<T>(IEngine engine, CodegenGraph graph, Tensor<T>[] inputs)
+    {
+        var ops = Helpers.MathHelper.GetNumericOperations<T>();
+        var values = new Tensor<T>?[graph.Count];
+        var scalars = new float[graph.Count];
+        var isScalar = new bool[graph.Count];
+        Tensor<T>? finalResult = null;
+
+        for (int i = 0; i < graph.Count; i++)
+        {
+            var n = graph[i];
+            switch (n.Op)
+            {
+                case CodegenOpKind.LoadInput:
+                {
+                    int port = n.Attribute is int p ? p : 0;
+                    if ((uint)port >= (uint)inputs.Length)
+                        throw new System.IO.InvalidDataException($"FusedElementwiseChain input port {port} is out of range.");
+                    values[i] = inputs[port];
+                    break;
+                }
+                case CodegenOpKind.Constant:
+                {
+                    scalars[i] = n.Attribute is float f ? f : 0f;
+                    isScalar[i] = true;
+                    break;
+                }
+                case CodegenOpKind.StoreOutput:
+                {
+                    finalResult = values[n.Inputs[0]];
+                    break;
+                }
+                case CodegenOpKind.Negate:
+                    values[i] = engine.TensorNegate(RequireValue(values, n.Inputs[0]));
+                    break;
+                case CodegenOpKind.ReLU:
+                    values[i] = engine.ReLU(RequireValue(values, n.Inputs[0]));
+                    break;
+                case CodegenOpKind.GELU:
+                    values[i] = engine.GELU(RequireValue(values, n.Inputs[0]));
+                    break;
+                case CodegenOpKind.Sigmoid:
+                    values[i] = engine.Sigmoid(RequireValue(values, n.Inputs[0]));
+                    break;
+                case CodegenOpKind.Tanh:
+                    values[i] = engine.Tanh(RequireValue(values, n.Inputs[0]));
+                    break;
+                case CodegenOpKind.Swish:
+                    values[i] = engine.Swish(RequireValue(values, n.Inputs[0]));
+                    break;
+                case CodegenOpKind.ELU:
+                    values[i] = engine.ELU(RequireValue(values, n.Inputs[0]), n.Attribute is float a ? a : 1.0);
+                    break;
+                case CodegenOpKind.Add:
+                case CodegenOpKind.Sub:
+                case CodegenOpKind.Mul:
+                case CodegenOpKind.Div:
+                {
+                    int idx0 = n.Inputs[0];
+                    int idx1 = n.Inputs[1];
+                    if (isScalar[idx1])
+                    {
+                        var lhs = RequireValue(values, idx0);
+                        T sc = ops.FromDouble(scalars[idx1]);
+                        values[i] = n.Op switch
+                        {
+                            CodegenOpKind.Add => engine.TensorAddScalar(lhs, sc),
+                            CodegenOpKind.Sub => engine.TensorAddScalar(lhs, ops.Negate(sc)),
+                            CodegenOpKind.Mul => engine.TensorMultiplyScalar(lhs, sc),
+                            _ => engine.TensorDivideScalar(lhs, sc),
+                        };
+                    }
+                    else
+                    {
+                        var lhs = RequireValue(values, idx0);
+                        var rhs = RequireValue(values, idx1);
+                        values[i] = n.Op switch
+                        {
+                            CodegenOpKind.Add => engine.TensorAdd(lhs, rhs),
+                            CodegenOpKind.Sub => engine.TensorSubtract(lhs, rhs),
+                            CodegenOpKind.Mul => engine.TensorMultiply(lhs, rhs),
+                            _ => engine.TensorDivide(lhs, rhs),
+                        };
+                    }
+                    break;
+                }
+                default:
+                    throw new System.IO.InvalidDataException($"Unsupported CodegenOpKind '{n.Op}' in FusedElementwiseChain.");
+            }
+        }
+
+        return finalResult ?? throw new System.IO.InvalidDataException("FusedElementwiseChain produced no output.");
+    }
+
+    private static Tensor<T> RequireValue<T>(Tensor<T>?[] values, int index)
+        => values[index] ?? throw new System.IO.InvalidDataException($"FusedElementwiseChain missing node value at {index}.");
 }

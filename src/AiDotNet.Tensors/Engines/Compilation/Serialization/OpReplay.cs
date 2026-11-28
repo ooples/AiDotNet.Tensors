@@ -52,6 +52,8 @@ internal static class OpReplay
 
             // ── Metadata views ─────────────────────────────────────────
             OpType.Expand        => ReplayExpand(inputs, outputShape),
+            OpType.Reshape       => ReplayReshape(engine, inputs, savedState, outputShape),
+            OpType.GlaScan       => ReplayGlaScan(engine, inputs, savedState),
 
             // ── Parameterless binary ────────────────────────────────
             OpType.TensorAdd      => engine.TensorAdd(inputs[0], inputs[1]),
@@ -102,6 +104,30 @@ internal static class OpReplay
                 savedState is { Length: > 2 } && savedState[2] is double be ? be : 1e-5, out _, out _),
             OpType.LayerNorm => engine.LayerNorm(inputs[0], inputs[1], inputs[2],
                 savedState is { Length: > 2 } && savedState[2] is double le ? le : 1e-5, out _, out _),
+            OpType.TensorWeightNorm => engine.TensorWeightNorm(
+                inputs[0],
+                inputs[1],
+                savedState is { Length: > 0 } && savedState[0] is double wne ? wne : 1e-24),
+            OpType.RMSNorm => engine.RMSNorm(inputs[0], inputs[1],
+                savedState is { Length: > 1 } && savedState[1] is double re1
+                    ? re1
+                    : (savedState is { Length: > 0 } && savedState[0] is double re0 ? re0 : 1e-5), out _),
+            OpType.FusedRmsNormResidual => engine.RMSNorm(
+                engine.TensorAdd(inputs[0], inputs[1]),
+                inputs[2],
+                savedState is { Length: > 1 } && savedState[1] is double fre1
+                    ? fre1
+                    : (savedState is { Length: > 0 } && savedState[0] is double fre0 ? fre0 : 1e-5), out _),
+            OpType.FusedLayerNormResidual => engine.LayerNorm(
+                engine.TensorAdd(inputs[0], inputs[1]),
+                inputs[2],
+                inputs[3],
+                savedState is { Length: > 0 } && savedState[0] is double flne ? flne : 1e-5, out _, out _),
+            OpType.FusedSwiGlu => engine.TensorMultiply(engine.Swish(inputs[0]), inputs[1]),
+            OpType.FusedGeGlu => engine.TensorMultiply(engine.GELU(inputs[0]), inputs[1]),
+            OpType.FusedAddActivation => ReplayAddActivation(engine, inputs, savedState, trailing1D: false),
+            OpType.FusedBiasActivation => ReplayAddActivation(engine, inputs, savedState, trailing1D: true),
+            OpType.FusedElementwiseChain => ElementwiseChainFusionPattern.ReplayFromState(engine, inputs, savedState, outputShape),
 
             // ── Attention ───────────────────────────────────────────
             // Matches RebuildAttention: scale comes from savedState[0] (nullable
@@ -179,6 +205,25 @@ internal static class OpReplay
         return inputs[0].ExpandTo(outputShape);
     }
 
+    private static Tensor<T> ReplayReshape<T>(IEngine engine, Tensor<T>[] inputs, object[]? savedState, int[]? outputShape)
+    {
+        if (inputs.Length != 1)
+            throw new InvalidDataException($"Reshape replay requires 1 input, got {inputs.Length}.");
+        var shape = outputShape ?? (savedState is { Length: > 0 } && savedState[0] is int[] s ? s : null);
+        if (shape is null)
+            throw new InvalidDataException("Reshape replay requires output shape.");
+        return engine.Reshape(inputs[0], shape);
+    }
+
+    private static Tensor<T> ReplayGlaScan<T>(IEngine engine, Tensor<T>[] inputs, object[]? savedState)
+    {
+        if (inputs.Length != 4)
+            throw new InvalidDataException($"GlaScan replay requires 4 inputs, got {inputs.Length}.");
+        if (savedState is not { Length: > 0 } || savedState[0] is not int numHeads || numHeads < 1)
+            throw new InvalidDataException("GlaScan replay requires positive int numHeads.");
+        return engine.GlaScanForward(inputs[0], inputs[1], inputs[2], inputs[3], numHeads);
+    }
+
     private static Tensor<T> ReplayMean<T>(IEngine engine, Tensor<T> input, object[]? savedState)
     {
         // Parallels RebuildMean: null-axes maps to a scalar TensorMean, wrapped
@@ -196,6 +241,42 @@ internal static class OpReplay
             return scalar;
         }
         return engine.ReduceMean(input, axes, keepDims);
+    }
+
+    private static Tensor<T> ReplayAddActivation<T>(IEngine engine, Tensor<T>[] inputs, object[]? savedState, bool trailing1D)
+    {
+        if (inputs.Length != 2)
+            throw new InvalidDataException($"AddActivation replay requires 2 inputs, got {inputs.Length}.");
+        var kind = savedState is { Length: > 0 } && savedState[0] is FusedActivationType fat
+            ? fat switch
+            {
+                FusedActivationType.ReLU => GeneratedKernels.CompiledFusedKernels.RowActivationKind.ReLU,
+                FusedActivationType.GELU => GeneratedKernels.CompiledFusedKernels.RowActivationKind.GELU,
+                FusedActivationType.Swish => GeneratedKernels.CompiledFusedKernels.RowActivationKind.Swish,
+                FusedActivationType.Sigmoid => GeneratedKernels.CompiledFusedKernels.RowActivationKind.Sigmoid,
+                FusedActivationType.Tanh => GeneratedKernels.CompiledFusedKernels.RowActivationKind.Tanh,
+                _ => GeneratedKernels.CompiledFusedKernels.RowActivationKind.None,
+            }
+            : (GeneratedKernels.CompiledFusedKernels.RowActivationKind)(savedState is { Length: > 0 } && savedState[0] is int ak ? ak : 0);
+        Tensor<T> sum;
+        if (trailing1D)
+        {
+            sum = new Tensor<T>(inputs[0]._shape);
+            engine.TensorBroadcastAddInto(sum, inputs[0], inputs[1]);
+        }
+        else
+        {
+            sum = engine.TensorAdd(inputs[0], inputs[1]);
+        }
+        return kind switch
+        {
+            GeneratedKernels.CompiledFusedKernels.RowActivationKind.ReLU => engine.ReLU(sum),
+            GeneratedKernels.CompiledFusedKernels.RowActivationKind.GELU => engine.GELU(sum),
+            GeneratedKernels.CompiledFusedKernels.RowActivationKind.Swish => engine.Swish(sum),
+            GeneratedKernels.CompiledFusedKernels.RowActivationKind.Sigmoid => engine.Sigmoid(sum),
+            GeneratedKernels.CompiledFusedKernels.RowActivationKind.Tanh => engine.Tanh(sum),
+            _ => sum,
+        };
     }
 
     private static Tensor<T> ReplayFusedLinear<T>(IEngine engine, Tensor<T>[] inputs)

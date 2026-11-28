@@ -31,10 +31,9 @@ public sealed partial class CudaBackend
             input, baseOutput, loraA, loraB, output,
             batchSize, inputFeatures, rank, outputFeatures, scaling))
         {
-            // Preserve this public API's established completion semantics. The
-            // internal Try* entry point remains asynchronous for graph capture
-            // and resident benchmark use.
-            Synchronize();
+            // Preserve this public API's established completion semantics when not capturing a CUDA graph.
+            if (!_backendStreamCaptureActive && !IsCapturingOnThisThread)
+                Synchronize();
             return;
         }
         EnsureFusedAdvancedKernelsAvailable(nameof(FusedLoRAForward));
@@ -56,7 +55,8 @@ public sealed partial class CudaBackend
         args[0] = &pInput; args[1] = &pBase; args[2] = &pA; args[3] = &pB; args[4] = &pOut;
         args[5] = &batchSize; args[6] = &inputFeatures; args[7] = &rank; args[8] = &outputFeatures; args[9] = &scaling;
         LaunchKernelWithSharedMem(kernel, grid, blockX, sharedMemBytes, args);
-        Synchronize();
+        if (!_backendStreamCaptureActive && !IsCapturingOnThisThread)
+            Synchronize();
     }
 
     public unsafe void FusedDDIMStep(
@@ -90,7 +90,8 @@ public sealed partial class CudaBackend
         args[0] = &pX; args[1] = &pE; args[2] = &pOut;
         args[3] = &size; args[4] = &alphaBarT; args[5] = &alphaBarTMinus1;
         LaunchKernel(kernel, grid, DefaultBlockSize, args);
-        Synchronize();
+        if (!_backendStreamCaptureActive && !IsCapturingOnThisThread)
+            Synchronize();
     }
 
     public unsafe void FusedSparseLinear(
@@ -128,6 +129,7 @@ public sealed partial class CudaBackend
         args[5] = &batchSize; args[6] = &inputFeatures; args[7] = &outputFeatures; args[8] = &nnz;
         args[9] = &hasBias; args[10] = &activation;
         LaunchKernel(kernel, grid, DefaultBlockSize, args);
-        Synchronize();
+        if (!_backendStreamCaptureActive && !IsCapturingOnThisThread)
+            Synchronize();
     }
 }

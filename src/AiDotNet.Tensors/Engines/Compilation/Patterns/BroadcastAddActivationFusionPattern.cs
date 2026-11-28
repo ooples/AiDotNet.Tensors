@@ -81,6 +81,15 @@ internal sealed class BroadcastAddActivationFusionPattern : IFusionPattern
         var actKind = MapActivationKind(actNode.OpType, out CodegenOpKind codegenOp);
         if (actKind == RowActivationKind.None)
             return false;
+        FusedActivationType fusedActType = actKind switch
+        {
+            RowActivationKind.ReLU => FusedActivationType.ReLU,
+            RowActivationKind.GELU => FusedActivationType.GELU,
+            RowActivationKind.Swish => FusedActivationType.Swish,
+            RowActivationKind.Sigmoid => FusedActivationType.Sigmoid,
+            RowActivationKind.Tanh => FusedActivationType.Tanh,
+            _ => FusedActivationType.None,
+        };
 
         var outShape = (int[])actNode.Output._shape.Clone();
         var fwdGraph = BuildCodegenGraph(mainInput._shape, biasInput._shape, outShape, codegenOp);
@@ -204,7 +213,7 @@ internal sealed class BroadcastAddActivationFusionPattern : IFusionPattern
                     }
                     else
                     {
-                        DifferentiableOps.AccumulateGrad(grads, b, needA ? dPre.Clone() : dPre, engine);
+                        DifferentiableOps.AccumulateGrad(grads, b, dPre, engine);
                     }
                 }
             },

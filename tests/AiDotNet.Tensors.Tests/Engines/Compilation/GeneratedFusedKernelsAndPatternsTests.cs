@@ -135,7 +135,7 @@ public sealed class GeneratedFusedKernelsAndPatternsTests
         if (biasEmitted.Source is not null)
         {
             Assert.Contains("int cols", biasEmitted.Source);
-            Assert.Contains("int col = idx % cols;", biasEmitted.Source);
+            Assert.Contains("long long col = idx % (long long)cols;", biasEmitted.Source);
             Assert.Contains("in_2[col]", biasEmitted.Source);
             Assert.Contains("in_0[idx]", biasEmitted.Source);
             Assert.DoesNotContain("float4", biasEmitted.Source);
@@ -351,7 +351,8 @@ public sealed class GeneratedFusedKernelsAndPatternsTests
             var lnLazy = engine.LayerNorm(engine.TensorAdd(x, res), gamma, beta, eps, out mean, out _);
             _ = engine.ReduceSum(engine.TensorMultiply(lnLazy, lnLazy), new[] { 0, 1 }, keepDims: false);
             // The caller retains the mean: the training fusion pass blocks that node.
-            var observable = new HashSet<ILazyNode> { mean.LazySource! };
+            var meanSource = Assert.IsAssignableFrom<ILazyNode>(mean.LazySource);
+            var observable = new HashSet<ILazyNode> { meanSource };
             compiledNodes = new LazyGraphCompiler(forTraining: true, observable).Compile(scope.Nodes);
         }
 
@@ -379,8 +380,8 @@ public sealed class GeneratedFusedKernelsAndPatternsTests
             _ = engine.RMSNorm(x, gamma, 0.0, out rms);
             // A consumer of rms alone must schedule the RMSNorm node without anything reading its normalized output.
             consumer = engine.TensorMultiplyScalar(rms, 2.0f);
-            Assert.NotNull(rms.LazySource);
-            Assert.Contains(rms.LazySource!.GetInputNodes(), n => n.OpName == "RMSNorm");
+            var rmsSource = Assert.IsAssignableFrom<ILazyNode>(rms.LazySource);
+            Assert.Contains(rmsSource.GetInputNodes(), n => n.OpName == "RMSNorm");
         }
 
         float expectedRms = (float)Math.Sqrt(12.5);

@@ -98,6 +98,9 @@ internal static class InferencePlanWriter
 
     private static void WriteStep<T>(BinaryWriter writer, CompiledStep<T> step, TensorIdMap<T> tensorMap)
     {
+        if (step.OpType == OpType.Unknown)
+            throw new NotSupportedException($"Step '{step.OpName}' has no serialized OpType codec.");
+
         // OpType byte
         writer.Write((byte)step.OpType);
 
@@ -114,7 +117,21 @@ internal static class InferencePlanWriter
         // Output tensor ID
         writer.Write(tensorMap.GetId(step.OutputBuffer));
 
-        // SavedState
-        SavedStateSerializer.Write(writer, step.SavedState, tensorMap);
+        // SavedState (strip transient in-memory FusedStepComponents<T> used only for ONNX expansion)
+        object[]? serializableState = step.SavedState;
+        if (serializableState is { Length: > 0 } && serializableState[0] is FusedStepComponents<T>)
+        {
+            if (serializableState.Length == 1)
+            {
+                serializableState = null;
+            }
+            else
+            {
+                var trimmed = new object[serializableState.Length - 1];
+                System.Array.Copy(serializableState, 1, trimmed, 0, trimmed.Length);
+                serializableState = trimmed;
+            }
+        }
+        SavedStateSerializer.Write(writer, serializableState, tensorMap);
     }
 }

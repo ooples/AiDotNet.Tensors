@@ -32,7 +32,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.HIP;
 /// <item>RX 6800 XT: 8,000+ GFLOPS (optimized scalar)</item>
 /// </list>
 /// </remarks>
-public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels, ICompressedMomentGpuOptimizerBackend, IAdam8BitWeightDecayBackend, IPixelShuffleBackend, INativeGpuCodegenExecutor, IDeviceMemoryAccounted
+public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels, ICompressedMomentGpuOptimizerBackend, IAdam8BitWeightDecayBackend, IPixelShuffleBackend, INativeGpuCodegenExecutor, IFusedRowKernelBackend, IDevicePredicatedMaskBackend, IBiasActivationBackend, IDeviceMemoryAccounted
 {
     /// <summary>
     /// HIP has no cuDNN-equivalent half/bfloat16 conv path yet — returns
@@ -1577,13 +1577,35 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
     #region Memory Management
 
+    internal int ResolvePooledAllocationCapacity(int requestedSize, int elementSizeBytes)
+    {
+        if (requestedSize <= 0 || _bufferPool is null || (_memoryAccount is not null && _memoryAccount.LimitBytes is not null))
+        {
+            return requestedSize;
+        }
+
+        int rounded = _bufferPool.RoundUpToBucketCapacity(requestedSize);
+        if (rounded <= requestedSize)
+        {
+            return requestedSize;
+        }
+
+        long roundedBytes = (long)rounded * elementSizeBytes;
+        if (roundedBytes <= 0 || roundedBytes > MaxBufferAllocBytes)
+        {
+            return requestedSize;
+        }
+
+        return rounded;
+    }
+
     public unsafe IGpuBuffer AllocateBuffer(float[] data)
     {
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("HIP", BufferAllocationDiagnostics.Primitive32Bytes(data), (this, data),
                 static state => state.Item1.AllocateBuffer(state.Item2));
         IntPtr devicePtr = IntPtr.Zero;
-        var size = (UIntPtr)(data.Length * sizeof(float));
+        var size = (UIntPtr)((ulong)data.Length * sizeof(float));
         // Issue #285: per-allocation cap check before hipMalloc.
         GpuBufferSizeGuard.EnsureFits("HIP", (long)data.Length * sizeof(float), MaxBufferAllocBytes, DeviceName);
         InferenceWorkspaceDemandScope.BeforeAllocation(this, data.Length);
@@ -1607,21 +1629,39 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             return pooled;
         }
 
-        var allocResult = HipMallocReclaiming(ref devicePtr, size, out long reclaimEpoch); // lgtm[cs/call-to-unmanaged-code] HIP interop requires native driver calls.
+        int physicalCapacity = ResolvePooledAllocationCapacity(data.Length, sizeof(float));
+        var allocSize = (UIntPtr)((ulong)physicalCapacity * sizeof(float));
+        var allocResult = HipMallocReclaiming(ref devicePtr, allocSize, out long reclaimEpoch); // lgtm[cs/call-to-unmanaged-code] HIP interop requires native driver calls.
+        if (allocResult == HipError.ErrorOutOfMemory && physicalCapacity > data.Length)
+        {
+            physicalCapacity = data.Length;
+            allocSize = size;
+            allocResult = HipMallocReclaiming(ref devicePtr, allocSize, out reclaimEpoch);
+        }
         HipNativeBindings.CheckError(allocResult, "hipMalloc");
 
         // Copy data to device
-        fixed (float* dataPtr = data)
+        try
         {
-            var copyResult = HipNativeBindings.hipMemcpy(
-                devicePtr,
-                (IntPtr)dataPtr,
-                size,
-                HipMemcpyKind.HostToDevice); // lgtm[cs/call-to-unmanaged-code] HIP interop requires native driver calls.
-            HipNativeBindings.CheckError(copyResult, "hipMemcpy H2D");
+            fixed (float* dataPtr = data)
+            {
+                var copyResult = HipNativeBindings.hipMemcpy(
+                    devicePtr,
+                    (IntPtr)dataPtr,
+                    size,
+                    HipMemcpyKind.HostToDevice); // lgtm[cs/call-to-unmanaged-code] HIP interop requires native driver calls.
+                HipNativeBindings.CheckError(copyResult, "hipMemcpy H2D");
+            }
+        }
+        catch
+        {
+            HipNativeBindings.hipFree(devicePtr);
+            DeviceMemoryAccount.SettleAdmission();
+            DeviceMemoryReclaim.OnDeviceRelease((long)(ulong)allocSize, reclaimEpoch);
+            throw;
         }
 
-        return new HipGpuBuffer(devicePtr, data.Length, this, ReturnBufferToPool, _memoryAccount) { ReclaimEpoch = reclaimEpoch };
+        return new HipGpuBuffer(devicePtr, data.Length, this, ReturnBufferToPool, _memoryAccount, capacity: physicalCapacity) { ReclaimEpoch = reclaimEpoch };
     }
 
     /// <summary>
@@ -1707,14 +1747,32 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             return pooled;
         }
 
-        var allocResult = HipMallocReclaiming(ref devicePtr, sizeBytes, out long reclaimEpoch); // lgtm[cs/call-to-unmanaged-code] HIP interop requires native driver calls.
+        int physicalCapacity = ResolvePooledAllocationCapacity(size, sizeof(float));
+        var allocBytes = (UIntPtr)((ulong)physicalCapacity * sizeof(float));
+        var allocResult = HipMallocReclaiming(ref devicePtr, allocBytes, out long reclaimEpoch); // lgtm[cs/call-to-unmanaged-code] HIP interop requires native driver calls.
+        if (allocResult == HipError.ErrorOutOfMemory && physicalCapacity > size)
+        {
+            physicalCapacity = size;
+            allocBytes = sizeBytes;
+            allocResult = HipMallocReclaiming(ref devicePtr, allocBytes, out reclaimEpoch);
+        }
         HipNativeBindings.CheckError(allocResult, "hipMalloc");
 
         // Zero-initialize
-        var memsetResult = HipNativeBindings.hipMemset(devicePtr, 0, sizeBytes); // lgtm[cs/call-to-unmanaged-code] HIP interop requires native driver calls.
-        HipNativeBindings.CheckError(memsetResult, "hipMemset");
+        try
+        {
+            var memsetResult = HipNativeBindings.hipMemset(devicePtr, 0, sizeBytes); // lgtm[cs/call-to-unmanaged-code] HIP interop requires native driver calls.
+            HipNativeBindings.CheckError(memsetResult, "hipMemset");
+        }
+        catch
+        {
+            HipNativeBindings.hipFree(devicePtr);
+            DeviceMemoryAccount.SettleAdmission();
+            DeviceMemoryReclaim.OnDeviceRelease((long)(ulong)allocBytes, reclaimEpoch);
+            throw;
+        }
 
-        return new HipGpuBuffer(devicePtr, size, this, ReturnBufferToPool, _memoryAccount) { ReclaimEpoch = reclaimEpoch };
+        return new HipGpuBuffer(devicePtr, size, this, ReturnBufferToPool, _memoryAccount, capacity: physicalCapacity) { ReclaimEpoch = reclaimEpoch };
     }
 
     /// <summary>
@@ -1739,9 +1797,17 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             return pooled;
         }
 
-        var allocResult = HipMallocReclaiming(ref devicePtr, sizeBytes, out long reclaimEpoch); // lgtm[cs/call-to-unmanaged-code] HIP interop requires native driver calls.
+        int physicalCapacity = ResolvePooledAllocationCapacity(size, sizeof(float));
+        var allocBytes = (UIntPtr)((ulong)physicalCapacity * sizeof(float));
+        var allocResult = HipMallocReclaiming(ref devicePtr, allocBytes, out long reclaimEpoch); // lgtm[cs/call-to-unmanaged-code] HIP interop requires native driver calls.
+        if (allocResult == HipError.ErrorOutOfMemory && physicalCapacity > size)
+        {
+            physicalCapacity = size;
+            allocBytes = sizeBytes;
+            allocResult = HipMallocReclaiming(ref devicePtr, allocBytes, out reclaimEpoch);
+        }
         HipNativeBindings.CheckError(allocResult, "hipMalloc");
-        return new HipGpuBuffer(devicePtr, size, this, ReturnBufferToPool, _memoryAccount) { ReclaimEpoch = reclaimEpoch };
+        return new HipGpuBuffer(devicePtr, size, this, ReturnBufferToPool, _memoryAccount, capacity: physicalCapacity) { ReclaimEpoch = reclaimEpoch };
     }
 
     public float[] DownloadBuffer(IGpuBuffer buffer)
@@ -6084,20 +6150,38 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             return pooled;
         }
 
-        var result = HipMallocReclaiming(ref devicePtr, sizeBytes, out long reclaimEpoch);
+        int physicalCapacity = ResolvePooledAllocationCapacity(size, sizeof(int));
+        var allocBytes = (UIntPtr)((ulong)physicalCapacity * sizeof(int));
+        var result = HipMallocReclaiming(ref devicePtr, allocBytes, out long reclaimEpoch);
+        if (result == HipError.ErrorOutOfMemory && physicalCapacity > size)
+        {
+            physicalCapacity = size;
+            allocBytes = sizeBytes;
+            result = HipMallocReclaiming(ref devicePtr, allocBytes, out reclaimEpoch);
+        }
         HipNativeBindings.CheckError(result, "hipMalloc(int)");
 
-        fixed (int* dataPtr = data)
+        try
         {
-            result = HipNativeBindings.hipMemcpy(
-                devicePtr,
-                (IntPtr)dataPtr,
-                sizeBytes,
-                HipMemcpyKind.HostToDevice);
-            HipNativeBindings.CheckError(result, "hipMemcpy H2D (int)");
+            fixed (int* dataPtr = data)
+            {
+                result = HipNativeBindings.hipMemcpy(
+                    devicePtr,
+                    (IntPtr)dataPtr,
+                    sizeBytes,
+                    HipMemcpyKind.HostToDevice);
+                HipNativeBindings.CheckError(result, "hipMemcpy H2D (int)");
+            }
+        }
+        catch
+        {
+            HipNativeBindings.hipFree(devicePtr);
+            DeviceMemoryAccount.SettleAdmission();
+            DeviceMemoryReclaim.OnDeviceRelease((long)(ulong)allocBytes, reclaimEpoch);
+            throw;
         }
 
-        return new HipGpuBuffer(devicePtr, size, this, ReturnBufferToPool, _memoryAccount) { ReclaimEpoch = reclaimEpoch };
+        return new HipGpuBuffer(devicePtr, size, this, ReturnBufferToPool, _memoryAccount, capacity: physicalCapacity) { ReclaimEpoch = reclaimEpoch };
     }
 
     #region Locally Connected Convolution Operations
@@ -11872,6 +11956,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         _disposed = true;
 
         DisposeCompiledCodegenKernels();
+        DisposeGeneratedFusedKernels();
         DisposeMultiTensorTable();
 
         if (_normModule != IntPtr.Zero)
@@ -12973,6 +13058,7 @@ internal sealed class HipGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
 {
     // The DeviceMemoryReclaim epoch of this buffer's current charge (set at each allocation or pool hit).
     internal long ReclaimEpoch = -1;
+    private long _reclaimChargeBytes;
 
     // Claims the current charge for crediting, so a buffer whose pool return fails and falls back to Release is
     // credited once.
@@ -13015,12 +13101,16 @@ internal sealed class HipGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
         int size,
         HipBackend owningBackend,
         Action<HipGpuBuffer>? returnToPool = null,
-        DeviceMemoryAccount? account = null)
+        DeviceMemoryAccount? account = null,
+        int capacity = -1)
     {
         Handle = handle;
         _size = size;
-        Capacity = size;
-        _memory.OnAllocated(account, (long)size * sizeof(float));
+        int physicalCapacity = capacity > size ? capacity : size;
+        Capacity = physicalCapacity;
+        long physicalBytes = (long)physicalCapacity * sizeof(float);
+        _reclaimChargeBytes = physicalBytes;
+        _memory.OnAllocated(account, physicalBytes);
         OwningBackend = owningBackend ?? throw new ArgumentNullException(nameof(owningBackend));
         _returnToPool = returnToPool;
     }
@@ -13152,6 +13242,7 @@ internal sealed class HipGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
         if (size <= 0 || size > Capacity)
             throw new ArgumentOutOfRangeException(nameof(size));
         Volatile.Write(ref _size, size);
+        Volatile.Write(ref _reclaimChargeBytes, (long)size * sizeof(float));
         lock (s_exportLock) _releaseStarted = false;
         Interlocked.Exchange(ref _poolState, 0);
         _memory.OnRented();
@@ -13176,7 +13267,7 @@ internal sealed class HipGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
             return;
 
         _memory.OnFreed();
-        DeviceMemoryReclaim.OnDeviceRelease(SizeInBytes, TakeReclaimEpoch());
+        DeviceMemoryReclaim.OnDeviceRelease(Volatile.Read(ref _reclaimChargeBytes), TakeReclaimEpoch());
         if (Handle != IntPtr.Zero) FreeAfterQueuedWork(Handle);
         GC.SuppressFinalize(this);
     }
@@ -13243,7 +13334,7 @@ internal sealed class HipGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
         if (_isExternal) return;
         if (_returnToPool is { } returnToPool && Handle != IntPtr.Zero && Interlocked.CompareExchange(ref _poolState, 2, 0) == 0)
         {
-            DeviceMemoryReclaim.OnDeviceFinalized(SizeInBytes, TakeReclaimEpoch());
+            DeviceMemoryReclaim.OnDeviceFinalized(Volatile.Read(ref _reclaimChargeBytes), TakeReclaimEpoch());
             IntPtr pooledHandle = Handle;
             int capacity = Capacity;
             HipBackend backend = OwningBackend;
@@ -13253,7 +13344,7 @@ internal sealed class HipGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
         }
         if (Interlocked.Exchange(ref _poolState, 2) == 2 || Handle == IntPtr.Zero) return;
         _memory.OnFreed();
-        DeviceMemoryReclaim.OnDeviceFinalized(SizeInBytes, TakeReclaimEpoch());
+        DeviceMemoryReclaim.OnDeviceFinalized(Volatile.Read(ref _reclaimChargeBytes), TakeReclaimEpoch());
         var handle = Handle;
         PendingFrees.Enqueue(() => FreeAfterQueuedWork(handle));
     }
@@ -13275,7 +13366,7 @@ internal sealed class HipGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
         // charged a pooled buffer its size (pool hit or hipMalloc); without the credit a TensorScope's frees still counted
         // toward a forced collection. Return the device pointer under a fresh wrapper (one lease, one wrapper) so any stale
         // holder of this wrapper stays permanently released even after TryRent reuses the pooled memory.
-        DeviceMemoryReclaim.OnDeviceRelease(SizeInBytes, TakeReclaimEpoch());
+        DeviceMemoryReclaim.OnDeviceRelease(Volatile.Read(ref _reclaimChargeBytes), TakeReclaimEpoch());
         var lease = Pooled(Handle, Capacity, OwningBackend, returnToPool, _memory.TransferToLease());
         try
         {

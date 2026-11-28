@@ -177,6 +177,15 @@ internal static partial class BackwardFunctions<T>
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
         DifferentiableOps.AccumulateGrad(grads, inputs[0], gradOutput, engine);
+        if (!CreatesGraph
+            && engine.TryGet<DirectGpuTensorEngine>(out var gpuSub)
+            && DifferentiableOps.PeekDirectDeviceGradTarget(grads, inputs[1], engine, out bool addSub) is { } targetSub
+            && gpuSub.TryExecuteNegateInto(targetSub, gradOutput, addSub))
+        {
+            if (!addSub)
+                DifferentiableOps.CommitDirectGradWrite(grads, inputs[1], targetSub);
+            return;
+        }
         var negGrad = engine.TensorNegate(gradOutput);
         // Phase B.2: pool the negate scratch when accumulation consumed it.
         if (DifferentiableOps.AccumulateGradPoolable(grads, inputs[1], negGrad, engine))
@@ -188,11 +197,19 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
+        if (!CreatesGraph
+            && engine.TryGet<DirectGpuTensorEngine>(out var gpuNeg)
+            && DifferentiableOps.PeekDirectDeviceGradTarget(grads, inputs[0], engine, out bool addNeg) is { } targetNeg
+            && gpuNeg.TryExecuteNegateInto(targetNeg, gradOutput, addNeg))
+        {
+            if (!addNeg)
+                DifferentiableOps.CommitDirectGradWrite(grads, inputs[0], targetNeg);
+            return;
+        }
         var negGrad = engine.TensorNegate(gradOutput);
         if (DifferentiableOps.AccumulateGradPoolable(grads, inputs[0], negGrad, engine))
             TensorPool<T>.Return(negGrad);
     }
-
     /// <summary>d(x+s)/dx = 1</summary>
     internal static void AddScalarBackward(
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
@@ -771,6 +788,15 @@ internal static partial class BackwardFunctions<T>
     {
         var axis = (int)savedState[0];
         Tensor<T> grad;
+        if (!CreatesGraph
+            && engine.TryGet<DirectGpuTensorEngine>(out var gpuSm)
+            && DifferentiableOps.PeekDirectDeviceGradTarget(grads, inputs[0], engine, out bool addSm) is { } targetSm
+            && gpuSm.TryExecuteSoftmaxBackwardInto(targetSm, gradOutput, output, axis, addSm))
+        {
+            if (!addSm)
+                DifferentiableOps.CommitDirectGradWrite(grads, inputs[0], targetSm);
+            return;
+        }
         if (CreatesGraph)
         {
             // y ⊙ (g - Σ_axis g ⊙ y) from recorded ops, differentiable in g and (through y) in x.
@@ -1201,26 +1227,54 @@ internal static partial class BackwardFunctions<T>
             // GPU: both gradients as single GEMMs with transpose flags, no materialized transposes (AiDotNet
             // #1804). Only when nothing records these ops (no outer tape, not tracing a graph): the helper writes
             // its outputs directly and does not record a backward of its own.
-            if (needsInputGradient && needsWeightGradient
-                && engine.TryGet<DirectGpuTensorEngine>(out var gpuBackward)
+            if (engine.TryGet<DirectGpuTensorEngine>(out var gpuBackward)
                 && !DifferentiableOps.IsRecording<T>()
                 && !Compilation.GraphMode.IsActive)
             {
-                // In a resident step the GEMMs write into the gradient accumulators themselves.
-                var intoA = DifferentiableOps.PeekDirectDeviceGradTarget(grads, inputs[0], engine, out bool addA);
-                var intoB = DifferentiableOps.PeekDirectDeviceGradTarget(grads, inputs[1], engine, out bool addB);
-                if (gpuBackward.TryMatMulBackward2D(g2D, a2D, inputs[1], out var gpuGradA, out var gpuGradB, intoA, addA, intoB, addB)
-                    && gpuGradA is not null && gpuGradB is not null)
+                if (needsInputGradient && needsWeightGradient)
                 {
-                    if (intoA is not null && ReferenceEquals(gpuGradA, intoA))
-                        DifferentiableOps.CommitDirectGradWrite(grads, inputs[0], intoA);
-                    else
-                        DifferentiableOps.AccumulateGrad(grads, inputs[0], engine.Reshape(gpuGradA, (int[])inputs[0]._shape.Clone()), engine);
-                    if (intoB is not null && ReferenceEquals(gpuGradB, intoB))
-                        DifferentiableOps.CommitDirectGradWrite(grads, inputs[1], intoB);
-                    else
-                        DifferentiableOps.AccumulateGrad(grads, inputs[1], gpuGradB, engine);
-                    return;
+                    // In a resident step the GEMMs write into the gradient accumulators themselves.
+                    var intoA = DifferentiableOps.PeekDirectDeviceGradTarget(grads, inputs[0], engine, out bool addA);
+                    var intoB = DifferentiableOps.PeekDirectDeviceGradTarget(grads, inputs[1], engine, out bool addB);
+                    if (gpuBackward.TryMatMulBackward2D(g2D, a2D, inputs[1], out var gpuGradA, out var gpuGradB, intoA, addA, intoB, addB)
+                        && gpuGradA is not null && gpuGradB is not null)
+                    {
+                        if (intoA is not null && ReferenceEquals(gpuGradA, intoA))
+                            DifferentiableOps.CommitDirectGradWrite(grads, inputs[0], intoA);
+                        else
+                            DifferentiableOps.AccumulateGrad(grads, inputs[0], engine.Reshape(gpuGradA, (int[])inputs[0]._shape.Clone()), engine);
+                        if (intoB is not null && ReferenceEquals(gpuGradB, intoB))
+                            DifferentiableOps.CommitDirectGradWrite(grads, inputs[1], intoB);
+                        else
+                            DifferentiableOps.AccumulateGrad(grads, inputs[1], gpuGradB, engine);
+                        return;
+                    }
+                }
+                else if (!needsInputGradient && needsWeightGradient)
+                {
+                    var intoB = DifferentiableOps.PeekDirectDeviceGradTarget(grads, inputs[1], engine, out bool addB);
+                    if (gpuBackward.TryMatMulWeightGradient2D(g2D, a2D, Nflat, out var gpuGradBOnly, intoB, addB, null, false, out _)
+                        && gpuGradBOnly is not null)
+                    {
+                        if (intoB is not null && ReferenceEquals(gpuGradBOnly, intoB))
+                            DifferentiableOps.CommitDirectGradWrite(grads, inputs[1], intoB);
+                        else
+                            DifferentiableOps.AccumulateGrad(grads, inputs[1], gpuGradBOnly, engine);
+                        return;
+                    }
+                }
+                else if (needsInputGradient && !needsWeightGradient)
+                {
+                    var intoA = DifferentiableOps.PeekDirectDeviceGradTarget(grads, inputs[0], engine, out bool addA);
+                    if (gpuBackward.TryMatMulInputGradient2D(g2D, inputs[1], out var gpuGradAOnly, intoA, addA)
+                        && gpuGradAOnly is not null)
+                    {
+                        if (intoA is not null && ReferenceEquals(gpuGradAOnly, intoA))
+                            DifferentiableOps.CommitDirectGradWrite(grads, inputs[0], intoA);
+                        else
+                            DifferentiableOps.AccumulateGrad(grads, inputs[0], engine.Reshape(gpuGradAOnly, (int[])inputs[0]._shape.Clone()), engine);
+                        return;
+                    }
                 }
             }
 
@@ -1244,18 +1298,22 @@ internal static partial class BackwardFunctions<T>
             // normal training (no active tape during backward), both
             // checks pass and the pool recycles the buffer for the
             // next backward pass.
-            var bT2 = engine.TensorTranspose(inputs[1]);
-            var gradA2D = engine.TensorMatMul(g2D, bT2);
-            TensorPool<T>.Return(bT2);
+            if (needsInputGradient)
+            {
+                var bT2 = engine.TensorTranspose(inputs[1]);
+                var gradA2D = engine.TensorMatMul(g2D, bT2);
+                TensorPool<T>.Return(bT2);
+                var gradAReshaped = engine.Reshape(gradA2D, (int[])inputs[0]._shape.Clone());
+                DifferentiableOps.AccumulateGrad(grads, inputs[0], gradAReshaped, engine);
+            }
 
-            var aT2 = engine.TensorTranspose(a2D);
-            var gradB2 = engine.TensorMatMul(aT2, g2D);
-            TensorPool<T>.Return(aT2);
-
-            var gradAReshaped = engine.Reshape(gradA2D, (int[])inputs[0]._shape.Clone());
-
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], gradAReshaped, engine);
-            DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB2, engine);
+            if (needsWeightGradient)
+            {
+                var aT2 = engine.TensorTranspose(a2D);
+                var gradB2 = engine.TensorMatMul(aT2, g2D);
+                TensorPool<T>.Return(aT2);
+                DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB2, engine);
+            }
             return;
         }
 
@@ -1403,6 +1461,38 @@ internal static partial class BackwardFunctions<T>
             if (TryMatMulTransposedBackwardHost(gradOutput, inputs, engine, grads, needsInputGradient,
                     needsWeightGradient))
                 return;
+        }
+
+        if (inputs[0].Rank == 2 && inputs[1].Rank == 2 && gradOutput.Rank == 2
+            && engine.TryGet<DirectGpuTensorEngine>(out var gpuTransBwd)
+            && !DifferentiableOps.IsRecording<T>()
+            && !Compilation.GraphMode.IsActive)
+        {
+            bool addA = false, addB = false;
+            var intoA = needsInputGradient
+                ? DifferentiableOps.PeekDirectDeviceGradTarget(grads, inputs[0], engine, out addA) : null;
+            var intoB = needsWeightGradient
+                ? DifferentiableOps.PeekDirectDeviceGradTarget(grads, inputs[1], engine, out addB) : null;
+            if (gpuTransBwd.TryMatMulTransposedBackward2D(
+                    gradOutput, inputs[0], inputs[1], needsInputGradient, needsWeightGradient,
+                    out var gpuGradA, out var gpuGradB, intoA, addA, intoB, addB))
+            {
+                if (needsInputGradient && gpuGradA is not null)
+                {
+                    if (intoA is not null && ReferenceEquals(gpuGradA, intoA))
+                        DifferentiableOps.CommitDirectGradWrite(grads, inputs[0], intoA);
+                    else
+                        DifferentiableOps.AccumulateGrad(grads, inputs[0], gpuGradA, engine);
+                }
+                if (needsWeightGradient && gpuGradB is not null)
+                {
+                    if (intoB is not null && ReferenceEquals(gpuGradB, intoB))
+                        DifferentiableOps.CommitDirectGradWrite(grads, inputs[1], intoB);
+                    else
+                        DifferentiableOps.AccumulateGrad(grads, inputs[1], gpuGradB, engine);
+                }
+                return;
+            }
         }
 
         // Generic fallback: gradA = gradOut · B, gradB = gradOutᵀ · A.
@@ -9238,6 +9328,13 @@ internal static partial class BackwardFunctions<T>
                         weightGradFast = gpuWeightOnly;
                         gpuDone = true;
                     }
+                    else if (needsInputGradient && !needsWeightGradient
+                        && gpuLinear.TryMatMulInputGradient2D(gFlat, inputs[1], out var gpuInputOnly, intoInput, addInput)
+                        && gpuInputOnly is not null)
+                    {
+                        inputGradFlat = gpuInputOnly;
+                        gpuDone = true;
+                    }
                     if (gpuDone && intoInput is not null && ReferenceEquals(inputGradFlat, intoInput))
                     {
                         DifferentiableOps.CommitDirectGradWrite(grads, inputs[0], intoInput);
@@ -9248,27 +9345,33 @@ internal static partial class BackwardFunctions<T>
                         DifferentiableOps.CommitDirectGradWrite(grads, inputs[1], intoWeight);
                         weightGradFast = null;
                     }
-                    if (biasLanded) DifferentiableOps.CommitDirectGradWrite(grads, inputs[2], intoBiasFused!);
+                    if (biasLanded && intoBiasFused is not null) DifferentiableOps.CommitDirectGradWrite(grads, inputs[2], intoBiasFused);
                 }
                 if (!gpuDone)
                 {
-                    var wT = engine.TensorTranspose(inputs[1]); // [N, K] — 2D transpose is cheap
-                    inputGradFlat = engine.TensorMatMul(gFlat, wT);
-                    // dL/dWeight = input^T @ gradOutput   (shapes: [K, rowsI] × [rowsG, N] = [K, N])
-                    var iFlatT = engine.TensorTranspose(iFlat);
-                    weightGradFast = engine.TensorMatMul(iFlatT, gFlat);
+                    if (needsInputGradient)
+                    {
+                        var wT = engine.TensorTranspose(inputs[1]); // [N, K] — 2D transpose is cheap
+                        inputGradFlat = engine.TensorMatMul(gFlat, wT);
+                    }
+                    if (needsWeightGradient)
+                    {
+                        // dL/dWeight = input^T @ gradOutput   (shapes: [K, rowsI] × [rowsG, N] = [K, N])
+                        var iFlatT = engine.TensorTranspose(iFlat);
+                        weightGradFast = engine.TensorMatMul(iFlatT, gFlat);
+                    }
                 }
-                if (inputGradFlat is not null)
+                if (needsInputGradient && inputGradFlat is not null)
                 {
                     var inputGradFast = inputs[0].Rank == 2
                         ? inputGradFlat
                         : engine.Reshape(inputGradFlat, inputs[0]._shape);
                     DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGradFast, engine);
                 }
-                if (weightGradFast is not null)
+                if (needsWeightGradient && weightGradFast is not null)
                     DifferentiableOps.AccumulateGrad(grads, inputs[1], weightGradFast, engine);
 
-                if (inputs.Length > 2 && !biasLanded)
+                if (needsBiasGradient && !biasLanded)
                 {
                     // A bias of N elements (any rank) gets the column sums of [rowsG, N]; in a resident step they are
                     // summed straight into its accumulator.

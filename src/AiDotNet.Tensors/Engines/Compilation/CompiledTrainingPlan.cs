@@ -661,6 +661,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         Stage("optimizer buffers", DisposeGpuOptimizerBuffers);
         Stage("pooled moments", () => { ReturnPooledMoments(_optimizerRuntimeState); _optimizerRuntimeState = null; });
         Stage("step state", DisposeRemainingStepState);
+        try { (_engine.As<Engines.DirectGpuTensorEngine>())?.ReleaseCompiledStepPlan(_planId); }
+        catch (Exception ex) { (failures ??= new List<Exception>()).Add(ex); }
         TeardownCompletedForTests = true;
         // The finalizer stays armed when a stage failed: a graph whose teardown threw is still its to destroy.
         if (failures is null) { GC.SuppressFinalize(this); return; }

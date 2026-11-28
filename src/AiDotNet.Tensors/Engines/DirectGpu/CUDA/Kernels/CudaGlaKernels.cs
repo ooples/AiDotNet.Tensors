@@ -35,7 +35,7 @@ internal static class CudaGlaKernels
             + "#define GLA_CHUNK_WARPS " + ChunkWarpsPerBlock + "\n"
             + "#define GLA_CHUNK_ROWS_PER_WARP " + ChunkRowsPerWarp + "\n"
             + "#define GLA_CHUNK_TILE_ROWS " + ChunkTileRows + "\n"
-            + @"
+            + AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelUtf8.Decode(@"
 #include <math.h>
 
 #define GLA_MAX_HEADDIM 256
@@ -572,6 +572,192 @@ extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan
     const float* Hckpt, const float* dHckpt, float* dQ, float* dK, float* dG,
     int batch, int seqLen, int modelDim, int numHeads, int headDim)
 { gla_bwd_chunk<2, 6, 2>(dOut, Q, K, V, G, Hckpt, dHckpt, dQ, dK, dG, batch, seqLen, modelDim, numHeads, headDim); }
+
+// Single-launch shared-memory + register checkpointed GLA BPTT backward for headDim <= 32, seqLen <= 64 (chunk = 8, <= 8 chunks):
+// one 256-thread block per (batch, head), keeping chunk-boundary states in registers and intra-chunk states in 28 KB shared memory
+// with zero global Hckpt/dHckpt traffic and zero atomics.
+extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_sram_r1(
+    const float* __restrict__ dOut, const float* __restrict__ Q, const float* __restrict__ K,
+    const float* __restrict__ V, const float* __restrict__ G,
+    float* __restrict__ dQ, float* __restrict__ dK, float* __restrict__ dV, float* __restrict__ dG,
+    int batch, int seqLen, int modelDim, int numHeads, int headDim)
+{
+    const int CHUNK = 8;
+    const int W = 32;
+    __shared__ float s_Sprev[(CHUNK - 1) * GLA_CHUNK_TILE_ROWS * W];
+    __shared__ float s_red[GLA_CHUNK_WARPS * W];
+    __shared__ float s_g[GLA_CHUNK_WARPS];
+
+    int bid = (int)blockIdx.x;
+    if (bid >= batch * numHeads) return;
+    int h = bid % numHeads;
+    int b = bid / numHeads;
+    int hOff = h * headDim;
+    int tid = (int)threadIdx.x;
+    int warpId = tid >> 5;
+    int lane = tid & 31;
+    int nChunks = (seqLen + CHUNK - 1) / CHUNK;
+
+    float S[GLA_CHUNK_ROWS_PER_WARP];
+    float H0[GLA_CHUNK_ROWS_PER_WARP], H1[GLA_CHUNK_ROWS_PER_WARP], H2[GLA_CHUNK_ROWS_PER_WARP], H3[GLA_CHUNK_ROWS_PER_WARP];
+    float H4[GLA_CHUNK_ROWS_PER_WARP], H5[GLA_CHUNK_ROWS_PER_WARP], H6[GLA_CHUNK_ROWS_PER_WARP], H7[GLA_CHUNK_ROWS_PER_WARP];
+#pragma unroll
+    for (int r = 0; r < GLA_CHUNK_ROWS_PER_WARP; r++)
+    {
+        S[r] = 0.0f;
+        H0[r] = 0.0f; H1[r] = 0.0f; H2[r] = 0.0f; H3[r] = 0.0f;
+        H4[r] = 0.0f; H5[r] = 0.0f; H6[r] = 0.0f; H7[r] = 0.0f;
+    }
+
+    for (int c = 0; c < nChunks; c++)
+    {
+#pragma unroll
+        for (int r = 0; r < GLA_CHUNK_ROWS_PER_WARP; r++)
+        {
+            if (c == 0) H0[r] = S[r];
+            else if (c == 1) H1[r] = S[r];
+            else if (c == 2) H2[r] = S[r];
+            else if (c == 3) H3[r] = S[r];
+            else if (c == 4) H4[r] = S[r];
+            else if (c == 5) H5[r] = S[r];
+            else if (c == 6) H6[r] = S[r];
+            else H7[r] = S[r];
+        }
+        int t0 = c * CHUNK;
+        int len = min(seqLen, t0 + CHUNK) - t0;
+        for (int lt = 0; lt < len; lt++)
+        {
+            int t = t0 + lt;
+            int baseOff = (b * seqLen + t) * modelDim + hOff;
+            float g = G[(b * seqLen + t) * numHeads + h];
+            float kk = lane < headDim ? K[baseOff + lane] : 0.0f;
+#pragma unroll
+            for (int r = 0; r < GLA_CHUNK_ROWS_PER_WARP; r++)
+            {
+                int localRow = warpId * GLA_CHUNK_ROWS_PER_WARP + r;
+                if (localRow < headDim && lane < headDim)
+                    S[r] = g * S[r] + V[baseOff + localRow] * kk;
+            }
+        }
+    }
+
+    float dS[GLA_CHUNK_ROWS_PER_WARP];
+#pragma unroll
+    for (int r = 0; r < GLA_CHUNK_ROWS_PER_WARP; r++) dS[r] = 0.0f;
+
+    for (int c = nChunks - 1; c >= 0; c--)
+    {
+        float Hc[GLA_CHUNK_ROWS_PER_WARP];
+#pragma unroll
+        for (int r = 0; r < GLA_CHUNK_ROWS_PER_WARP; r++)
+        {
+            float hc = (c == 0) ? H0[r] : (c == 1) ? H1[r] : (c == 2) ? H2[r] : (c == 3) ? H3[r]
+                     : (c == 4) ? H4[r] : (c == 5) ? H5[r] : (c == 6) ? H6[r] : H7[r];
+            Hc[r] = hc;
+            S[r] = hc;
+        }
+
+        int t0 = c * CHUNK;
+        int len = min(seqLen, t0 + CHUNK) - t0;
+        for (int lt = 0; lt < len; lt++)
+        {
+            int t = t0 + lt;
+            int baseOff = (b * seqLen + t) * modelDim + hOff;
+            float g = G[(b * seqLen + t) * numHeads + h];
+            float kk = lane < headDim ? K[baseOff + lane] : 0.0f;
+            float dqPart = 0.0f;
+#pragma unroll
+            for (int r = 0; r < GLA_CHUNK_ROWS_PER_WARP; r++)
+            {
+                int localRow = warpId * GLA_CHUNK_ROWS_PER_WARP + r;
+                if (localRow < headDim)
+                {
+                    if (lt > 0)
+                        s_Sprev[((lt - 1) * GLA_CHUNK_TILE_ROWS + localRow) * W + lane] = S[r];
+                    float vd = V[baseOff + localRow];
+                    float dOutVal = dOut[baseOff + localRow];
+                    if (lane < headDim)
+                    {
+                        S[r] = g * S[r] + vd * kk;
+                        dqPart += dOutVal * S[r];
+                    }
+                }
+            }
+            s_red[warpId * W + lane] = dqPart;
+            __syncthreads();
+            if (warpId == 0 && lane < headDim)
+            {
+                float sum = 0.0f;
+#pragma unroll
+                for (int w = 0; w < GLA_CHUNK_WARPS; w++) sum += s_red[w * W + lane];
+                dQ[baseOff + lane] = sum;
+            }
+            __syncthreads();
+        }
+
+        for (int lt = len - 1; lt >= 0; lt--)
+        {
+            int t = t0 + lt;
+            int baseOff = (b * seqLen + t) * modelDim + hOff;
+            int gIdx = (b * seqLen + t) * numHeads + h;
+            float g = G[gIdx];
+            float qq = lane < headDim ? Q[baseOff + lane] : 0.0f;
+            float kk = lane < headDim ? K[baseOff + lane] : 0.0f;
+            float dkPart = 0.0f;
+            float dgPart = 0.0f;
+#pragma unroll
+            for (int r = 0; r < GLA_CHUNK_ROWS_PER_WARP; r++)
+            {
+                int localRow = warpId * GLA_CHUNK_ROWS_PER_WARP + r;
+                if (localRow < headDim)
+                {
+                    float vd = V[baseOff + localRow];
+                    float dOutVal = dOut[baseOff + localRow];
+                    float dgRow = 0.0f;
+                    float dVacc = 0.0f;
+                    if (lane < headDim)
+                    {
+                        float sp = (lt > 0) ? s_Sprev[((lt - 1) * GLA_CHUNK_TILE_ROWS + localRow) * W + lane] : Hc[r];
+                        dS[r] += dOutVal * qq;
+                        float dStv = dS[r];
+                        dgRow = dStv * sp;
+                        dkPart += dStv * vd;
+                        dVacc = dStv * kk;
+                        dS[r] = dStv * g;
+                    }
+                    dgRow = gla_allsum(dgRow);
+                    dVacc = gla_allsum(dVacc);
+                    if (lane == 0)
+                    {
+                        dgPart += dgRow;
+                        dV[baseOff + localRow] = dVacc;
+                    }
+                }
+            }
+            s_red[warpId * W + lane] = dkPart;
+            if (lane == 0) s_g[warpId] = dgPart;
+            __syncthreads();
+            if (warpId == 0)
+            {
+                if (lane < headDim)
+                {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < GLA_CHUNK_WARPS; w++) sum += s_red[w * W + lane];
+                    dK[baseOff + lane] = sum;
+                }
+                if (lane == 0)
+                {
+                    float sg = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < GLA_CHUNK_WARPS; w++) sg += s_g[w];
+                    dG[gIdx] = sg;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
 
 // Checkpointed BPTT backward. The previous recompute + backward pair kept the whole state
 // trajectory, batch*heads*seqLen*headDim^2 floats (2.1 GB at batch 16, seqLen 256, 8 heads of 128).
@@ -1125,7 +1311,7 @@ extern ""C"" __global__ void minmax_reduce_int32(
         atomicMax(&outMinMax[1], s_max);
     }
 }
-";
+"u8);
     }
 
     public static string[] GetKernelNames()
@@ -1147,6 +1333,7 @@ extern ""C"" __global__ void minmax_reduce_int32(
             "gla_scan_bwd_chunk_r1",
             "gla_scan_bwd_ckpt_r2",
             "gla_scan_bwd_chunk_r2",
+            "gla_scan_bwd_sram_r1",
             "causal_dwconv1d_forward",
             "causal_dwconv1d_backward_input",
             "causal_dwconv1d_backward_kernel",

@@ -129,6 +129,9 @@ internal sealed class NormResidualRopeFusionPattern : IFusionPattern
         int outerCount = rmsNode.Output.Length / (seqLen * headDim);
         int rows = outerCount * seqLen;
         var rmsHolder = savedRmsTensor ?? new Tensor<float>(new[] { rows });
+        bool isInference = GraphMode.IsInferenceTrace;
+        var normHolder = isInference ? null : new Tensor<float>((int[])ropeFused.Output._shape.Clone());
+        var dNormHolder = isInference ? null : new Tensor<float>((int[])xInput._shape.Clone());
 
         addNode.Output.LazySource = null;
         rmsNode.Output.LazySource = null;
@@ -140,7 +143,8 @@ internal sealed class NormResidualRopeFusionPattern : IFusionPattern
             ropeFused.Output,
             (eng, output) =>
             {
-                if (eng.TryGet<DirectGpuTensorEngine>(out var gpuDirect)
+                if (isInference
+                    && eng.TryGet<DirectGpuTensorEngine>(out var gpuDirect)
                     && gpuDirect.TryExecuteFusedRmsNormResidualRopeInto(
                         xInput,
                         resInput,
@@ -190,7 +194,7 @@ internal sealed class NormResidualRopeFusionPattern : IFusionPattern
                     return;
                 }
 
-                var normOut = new Tensor<float>(output._shape);
+                var normOut = normHolder ?? new Tensor<float>(output._shape);
                 if (eng.TryGet<DirectGpuTensorEngine>(out var gpu)
                     && gpu.TryExecuteFusedRmsNormResidualInto(xInput, resInput, gamma, normOut, rmsHolder, rows, headDim, epsilon)
                     && gpu.TryExecuteFusedRotarySplitHalfInto(
@@ -218,6 +222,25 @@ internal sealed class NormResidualRopeFusionPattern : IFusionPattern
                 bool needGamma = DifferentiableOps.IsGradientRequired(g);
                 if (!needX && !needRes && !needGamma)
                     return;
+
+                if (engine.TryGet<DirectGpuTensorEngine>(out var gpuBwd))
+                {
+                    var gpuDNorm = dNormHolder ?? new Tensor<float>(x._shape);
+                    if (gpuBwd.TryExecuteFusedRotarySplitHalfInto(
+                            gradOutput, cos, sin, gpuDNorm, outerCount, seqLen, headDim,
+                            cos._shape[cos.Rank - 1], inverseAdjoint: true))
+                    {
+                        var sum = engine.TensorAdd(x, res);
+                        var gradSum = engine.RMSNormBackward(gpuDNorm, sum, g, rmsHolder, epsilon, out var dGamma);
+                        if (needX)
+                            DifferentiableOps.AccumulateGrad(grads, x, gradSum, engine);
+                        if (needRes)
+                            DifferentiableOps.AccumulateGrad(grads, res, gradSum, engine);
+                        if (needGamma)
+                            DifferentiableOps.AccumulateGrad(grads, g, dGamma, engine);
+                        return;
+                    }
+                }
 
                 var dNorm = TensorAllocator.Rent<float>(x._shape);
                 CompiledFusedKernels.RotaryPositionEmbeddingSplitHalf(
@@ -248,7 +271,7 @@ internal sealed class NormResidualRopeFusionPattern : IFusionPattern
                 if (needX)
                     DifferentiableOps.AccumulateGrad(grads, x, sharedGrad, engine);
                 if (needRes)
-                    DifferentiableOps.AccumulateGrad(grads, res, needX ? sharedGrad.Clone() : sharedGrad, engine);
+                    DifferentiableOps.AccumulateGrad(grads, res, sharedGrad, engine);
                 if (gammaGrad is not null)
                 {
                     gammaGrad.IncrementVersion();

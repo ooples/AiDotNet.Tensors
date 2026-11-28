@@ -3,7 +3,7 @@ using System.Collections.Generic;
 namespace AiDotNet.Tensors.Engines.Compilation;
 
 /// <summary>
-/// The recorded operations a fused step replaced, in execution order, saved as the fused step's only saved-state item.
+/// The recorded operations a fused step replaced, in execution order, saved as the fused step's first saved-state item.
 /// The fused step runs a generated kernel that has no per-operation form; consumers that need the individual
 /// operations (the ONNX exporter) read them from here. Each component keeps its own op name, inputs, output and saved
 /// state, so it translates exactly as it would have without the fusion.
@@ -27,5 +27,5 @@ internal sealed class FusedStepComponents<T>
 
     /// <summary>The operations <paramref name="step"/> replaced, or null when it is not a fused step that saved them.</summary>
     internal static CompiledStep<T>[]? Of(CompiledStep<T> step)
-        => step.SavedState is { Length: 1 } saved && saved[0] is FusedStepComponents<T> components ? components.Steps : null;
+        => step.SavedState is { Length: >= 1 } saved && saved[0] is FusedStepComponents<T> components ? components.Steps : null;
 }

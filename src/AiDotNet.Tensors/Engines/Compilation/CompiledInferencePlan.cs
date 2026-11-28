@@ -58,6 +58,14 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     private float[]?[] _uploadedInputs = Array.Empty<float[]?>();
     private IntPtr[] _uploadedInputHandles = Array.Empty<IntPtr>();
     private int[] _uploadedInputVersions = Array.Empty<int>();
+    private bool[] _slotVerifiedUnchanged = Array.Empty<bool>();
+    private bool[] _slotDefinitelyChanged = Array.Empty<bool>();
+    private Tensor<T>?[] _lastExternalInputTensors = Array.Empty<Tensor<T>?>();
+    private object?[] _lastExternalInputStorages = Array.Empty<object?>();
+    private object?[] _lastExternalInputBackings = Array.Empty<object?>();
+    private int[] _lastExternalInputVersions = Array.Empty<int>();
+    private int[] _lastExternalInputStorageVersions = Array.Empty<int>();
+    private int[] _lastExternalInputGpuVersions = Array.Empty<int>();
     private long _inputUploadsSkipped;
 
     /// <summary>Captured-graph input uploads skipped because the input was unchanged (for tests).</summary>
@@ -1078,6 +1086,9 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
 
                             // A recapture after a failed replay starts the upload bookkeeping afresh.
                             _uploadedInputs = Array.Empty<float[]?>();
+                            _slotVerifiedUnchanged = Array.Empty<bool>();
+                            _slotDefinitelyChanged = Array.Empty<bool>();
+                            _lastExternalInputTensors = Array.Empty<Tensor<T>?>();
                             // Refresh inputs in place OUTSIDE the captured region (an HtoD upload inside
                             // capture is non-capturable), then record the step launches. Capture RECORDS
                             // but does not execute, so launch once afterwards to produce this call's output.
@@ -1403,6 +1414,19 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             if (inT._gpuBuffer is not { } buf || !ReferenceEquals(inT._gpuBackend, cb))
                 throw new InvalidOperationException(
                     $"Captured-graph input {i} has no resident buffer on the capture backend; cannot refresh in place.");
+            if (!DirectGpuTensorEngine.HostMayDifferFromDevice(inT))
+            {
+                if (_uploadedInputs.Length != inputs.Length)
+                {
+                    _uploadedInputs = new float[]?[inputs.Length];
+                    _uploadedInputHandles = new IntPtr[inputs.Length];
+                    _uploadedInputVersions = new int[inputs.Length];
+                }
+                _uploadedInputs[i] = null;
+                _uploadedInputHandles[i] = buf.Handle;
+                _uploadedInputVersions[i] = inT.GpuCacheVersion;
+                continue;
+            }
             var data = inT.GetReadOnlyDataArray();
             if (buf.Size < data.Length)
                 throw new InvalidOperationException(
@@ -1417,9 +1441,21 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 _uploadedInputVersions = new int[inputs.Length];
             }
             int version = inT.GpuCacheVersion;
-            // Bitwise comparison: host writes through spans do not all advance the version, so the data itself
-            // decides (and -0 vs +0 or one NaN payload vs another is a change).
-            if (_uploadedInputs[i] is { } last && _uploadedInputHandles[i] == buf.Handle && _uploadedInputVersions[i] == version
+            if (i < _slotVerifiedUnchanged.Length && _slotVerifiedUnchanged[i])
+            {
+                _slotVerifiedUnchanged[i] = false;
+                if (_uploadedInputs[i] is not null && _uploadedInputHandles[i] == buf.Handle && _uploadedInputVersions[i] == version)
+                {
+                    Interlocked.Increment(ref _inputUploadsSkipped);
+                    continue;
+                }
+            }
+            bool knownDifferent = i < _slotDefinitelyChanged.Length && _slotDefinitelyChanged[i];
+            if (knownDifferent)
+            {
+                _slotDefinitelyChanged[i] = false;
+            }
+            else if (_uploadedInputs[i] is { } last && _uploadedInputHandles[i] == buf.Handle && _uploadedInputVersions[i] == version
                 && System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(host.AsSpan())
                     .SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(last.AsSpan())))
             {
@@ -1446,9 +1482,12 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     {
         var eng = _graphEngine ?? _engine.As<DirectGpuTensorEngine>();
         if (eng is null) return false;
-        var data = _capturedOutputBuffer is { } captured
-            ? eng.DownloadCapturedBuffer(captured, _finalOutput.Length)
-            : eng.DownloadResidentBuffer(_finalOutput);
+        if (_capturedOutputBuffer is { } captured && DirectGpuTensorEngine.IsLiveDeviceBuffer(captured))
+        {
+            eng.RearmStateAfterReplay(_finalOutput, captured);
+            return true;
+        }
+        var data = eng.DownloadResidentBuffer(_finalOutput);
         if (data is null) return false;
         var src = (T[])(object)data;
         using var dstLease = _finalOutput.LeaseWritable();
@@ -1534,13 +1573,108 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// reading the old array, so every later call would return the result for the input the plan was traced on.
     /// That is refused rather than served stale; callers that own the plan recompile.
     /// </summary>
-    private static void CopyIntoSlot(Tensor<T> slot, Tensor<T> src, int index)
+    private void CopyIntoSlot(Tensor<T> slot, Tensor<T> src, int index)
     {
-        if (ReferenceEquals(slot, src)) return; // the caller refilled the slot itself
+        if (ReferenceEquals(slot, src))
+        {
+            if (index < _slotVerifiedUnchanged.Length) _slotVerifiedUnchanged[index] = false;
+            if (index < _slotDefinitelyChanged.Length) _slotDefinitelyChanged[index] = false;
+            return; // the caller refilled the slot itself
+        }
         if (slot.IsCowShared)
             throw new InvalidOperationException(
                 $"Input slot {index} of this compiled plan now shares its storage copy-on-write with another tensor " +
                 "(it was cloned after the plan was compiled), so the plan can no longer be fed through it. Recompile the plan.");
+
+        if (_graphExec != IntPtr.Zero && !(index < _inPlaceInputs.Length && _inPlaceInputs[index]))
+        {
+            if (!DirectGpuTensorEngine.HostMayDifferFromDevice(src)
+                && _graphEngine is { } gte
+                && _graphBackend is Engines.DirectGpu.IDirectGpuBackend backend
+                && slot._gpuBuffer is { } dstBuf && ReferenceEquals(slot._gpuBackend, backend)
+                && src._gpuBuffer is { } srcBuf && ReferenceEquals(src._gpuBackend, backend)
+                && srcBuf.Handle != IntPtr.Zero && srcBuf.Size >= slot.Length && dstBuf.Size >= slot.Length)
+            {
+                backend.Copy(srcBuf, 0, dstBuf, 0, slot.Length);
+                gte.RearmStateAfterReplay(slot, dstBuf);
+                if (index < _slotVerifiedUnchanged.Length) _slotVerifiedUnchanged[index] = false;
+                if (index < _slotDefinitelyChanged.Length) _slotDefinitelyChanged[index] = false;
+                return;
+            }
+
+            if (src is Tensor<float> srcFloat
+                && !(index < _slotDefinitelyChanged.Length && _slotDefinitelyChanged[index])
+                && index < _uploadedInputs.Length && _uploadedInputs[index] is { } lastUploaded
+                && slot._gpuBuffer is { } slotBuf
+                && _uploadedInputHandles[index] == slotBuf.Handle
+                && _uploadedInputVersions[index] == slot.GpuCacheVersion
+                && lastUploaded.Length == slot.Length)
+            {
+                int slotCount = _compiledInputTensors.Length;
+                if (_slotVerifiedUnchanged.Length != slotCount)
+                    _slotVerifiedUnchanged = new bool[slotCount];
+                if (_slotDefinitelyChanged.Length != slotCount)
+                    _slotDefinitelyChanged = new bool[slotCount];
+                if (_lastExternalInputTensors.Length != slotCount)
+                {
+                    _lastExternalInputTensors = new Tensor<T>?[slotCount];
+                    _lastExternalInputStorages = new object?[slotCount];
+                    _lastExternalInputBackings = new object?[slotCount];
+                    _lastExternalInputVersions = new int[slotCount];
+                    _lastExternalInputStorageVersions = new int[slotCount];
+                    _lastExternalInputGpuVersions = new int[slotCount];
+                }
+
+                object? srcStorage = src.StorageIdentity;
+                object? srcBacking = src.GetLiveBackingArrayIdentityOrNull();
+                if (srcFloat.Length > 4096
+                    && ReferenceEquals(_lastExternalInputTensors[index], src)
+                    && ReferenceEquals(_lastExternalInputStorages[index], srcStorage)
+                    && ReferenceEquals(_lastExternalInputBackings[index], srcBacking)
+                    && _lastExternalInputVersions[index] == src.Version
+                    && _lastExternalInputStorageVersions[index] == src.StorageMutationVersion
+                    && _lastExternalInputGpuVersions[index] == src.GpuCacheVersion)
+                {
+                    _slotVerifiedUnchanged[index] = true;
+                    _slotDefinitelyChanged[index] = false;
+                    return;
+                }
+
+                using var srcKeep0 = new KeepAliveScope(src);
+                var srcInts = System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(srcFloat.AsSpanUnmarked());
+                var lastInts = System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(lastUploaded.AsSpan());
+                if (srcInts.SequenceEqual(lastInts))
+                {
+                    _slotVerifiedUnchanged[index] = true;
+                    _slotDefinitelyChanged[index] = false;
+                    _lastExternalInputTensors[index] = src;
+                    _lastExternalInputStorages[index] = srcStorage;
+                    _lastExternalInputBackings[index] = srcBacking;
+                    _lastExternalInputVersions[index] = src.Version;
+                    _lastExternalInputStorageVersions[index] = src.StorageMutationVersion;
+                    _lastExternalInputGpuVersions[index] = src.GpuCacheVersion;
+                    return;
+                }
+                _slotVerifiedUnchanged[index] = false;
+                _slotDefinitelyChanged[index] = true;
+                _lastExternalInputTensors[index] = src;
+                _lastExternalInputStorages[index] = srcStorage;
+                _lastExternalInputBackings[index] = srcBacking;
+                _lastExternalInputVersions[index] = src.Version;
+                _lastExternalInputStorageVersions[index] = src.StorageMutationVersion;
+                _lastExternalInputGpuVersions[index] = src.GpuCacheVersion;
+            }
+            else
+            {
+                if (index < _slotVerifiedUnchanged.Length) _slotVerifiedUnchanged[index] = false;
+                if (index < _lastExternalInputTensors.Length) _lastExternalInputTensors[index] = null;
+            }
+        }
+        else if (index < _lastExternalInputTensors.Length)
+        {
+            _lastExternalInputTensors[index] = null;
+        }
+
         var storageBefore = slot.StorageIdentity;
         var before = slot.GetLiveBackingArrayIdentityOrNull();
         using var srcKeep1 = new KeepAliveScope(src);
@@ -1867,11 +2001,31 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                     "An eager operation escaped graph capture, so compiling would freeze stale data.");
         }
 
+        var consumedOutputs = new HashSet<Tensor<T>>(Autodiff.ReferenceEqualityComparer<Tensor<T>>.Instance);
+        foreach (var node in optimized)
+        {
+            if (node is LazyNode<T> consumer)
+            {
+                foreach (var inp in consumer.GetInputsArray())
+                    consumedOutputs.Add(inp);
+            }
+        }
+
         var steps = new List<CompiledStep<T>>();
         foreach (var node in optimized)
         {
             if (node is LazyNode<T> typed)
             {
+                if (typed.OpName is "RMSNormRms" or "LayerNormMean" or "LayerNormVariance" or "BatchNormBatchMean" or "BatchNormBatchVariance"
+                    && !consumedOutputs.Contains(typed.Output)
+                    && (observableNodes is null || !observableNodes.Contains(typed))
+                    && !ReferenceEquals(typed.Output, explicitOutput))
+                {
+                    typed.IsRealized = true;
+                    typed.Output.LazySource = null;
+                    continue;
+                }
+
                 steps.Add(new CompiledStep<T>(
                     typed.OpName,
                     typed.Execute,

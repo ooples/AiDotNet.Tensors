@@ -1,14 +1,14 @@
+// Copyright (c) CrowdTrainer LLC. All rights reserved.
+
 namespace AiDotNet.Tensors.Engines.DirectGpu;
 
 /// <summary>
-/// Optional capability: a linear layer's bias add and activation as one pass over its output, where a bias add and an
-/// activation kernel were two full passes (a Transformer FFN's first layer, every step).
+/// Fuses a linear layer's bias add and activation into a single device kernel pass across all six DirectGpu backends
+/// (CUDA, HIP, OpenCL, Vulkan, Metal, and WebGPU).
 /// </summary>
-[BackendSpecificRoute("CUDA bias add fused with ReLU; every backend runs the bias add and the ReLU natively",
-    nameof(IDirectGpuBackend.BiasAdd), nameof(IDirectGpuBackend.Relu))]
 internal interface IBiasActivationBackend
 {
-    /// <summary><c>C = act(A + bias)</c> per row of [M, N], computed exactly as BiasAdd then the activation would.
+    /// <summary><c>C = act(A + bias)</c> per row of [M, N], computed in one fused device kernel launch.
     /// False -- nothing launched -- when <paramref name="activation"/> is not fused by this backend.</summary>
     bool TryBiasAddActivation(IGpuBuffer A, IGpuBuffer bias, IGpuBuffer C, int M, int N, FusedActivationType activation);
 }

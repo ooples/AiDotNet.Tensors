@@ -3,18 +3,14 @@
 // that target hipcc / hiprtc.
 
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 using AiDotNet.Tensors.Engines.Compilation.Codegen.Ir;
 
 namespace AiDotNet.Tensors.Engines.Compilation.Codegen.Hip;
 
 /// <summary>
-/// Emits HIP kernel source for pointwise fusions. Source is
-/// C-like — <c>extern "C" __global__ void kernel(...)</c> with
-/// <c>blockIdx.x * blockDim.x + threadIdx.x</c> global-thread-index
-/// addressing. Matches the kernel launch convention already used by
-/// <c>HipBackend</c> for the hand-written kernels the codegen path
-/// will eventually compose with.
+/// Emits HIP kernel source for pointwise and trailing-broadcast fusions.
 /// </summary>
 public sealed class HipEmitter : IKernelEmitter
 {
@@ -44,14 +40,18 @@ public sealed class HipEmitter : IKernelEmitter
     /// <inheritdoc/>
     public CodegenEmitResult Emit(CodegenGraph graph, CodegenElementType dtype)
     {
-        var decline = GpuEmitterCommon.CheckSupport(graph, dtype, Supported);
+        var decline = GpuEmitterCommon.CheckExtendedSupport(
+            graph, dtype, Supported,
+            out _, out int trailingCols, out bool[] inputIsTrailing1D, out int[] inputRequiredElements);
         if (decline != null) return CodegenEmitResult.Decline(decline);
 
         var dialect = dtype == CodegenElementType.Float32 ? DialectFloat : DialectDouble;
         string scalar = dtype == CodegenElementType.Float32 ? "float" : "double";
+        string powFn = dtype == CodegenElementType.Float32 ? "powf" : "pow";
         int inputCount = graph.InputNodes.Count;
         int outputCount = graph.OutputNodes.Count;
         const string entryPoint = "pointwise_kernel";
+        string colsLit = trailingCols.ToString(CultureInfo.InvariantCulture);
 
         var sb = new StringBuilder();
         sb.AppendLine("#include <hip/hip_runtime.h>");
@@ -70,13 +70,17 @@ public sealed class HipEmitter : IKernelEmitter
             switch (node.Op)
             {
                 case CodegenOpKind.LoadInput:
-                    sb.AppendLine($"    {scalar} v{i} = in_{inputPort++}[gid];");
+                {
+                    int port = inputPort++;
+                    string idxExpr = inputIsTrailing1D[port] ? $"gid % {colsLit}" : "gid";
+                    sb.AppendLine($"    {scalar} v{i} = in_{port}[{idxExpr}];");
                     break;
+                }
                 case CodegenOpKind.StoreOutput:
                     sb.AppendLine($"    out_{outputPort++}[gid] = v{node.Inputs[0]};");
                     break;
                 default:
-                    sb.AppendLine($"    {scalar} v{i} = {GpuEmitterCommon.FormatOpExpression(node, dialect)};");
+                    sb.AppendLine($"    {scalar} v{i} = {GpuEmitterCommon.FormatExtendedOpExpression(node, dialect, powFn)};");
                     break;
             }
         }
@@ -84,7 +88,7 @@ public sealed class HipEmitter : IKernelEmitter
 
         var source = sb.ToString();
         return CodegenEmitResult.Succeeded(
-            new GpuSourceKernel(graph, dtype, CodegenTarget.Hip, source, entryPoint),
+            new GpuSourceKernel(graph, dtype, CodegenTarget.Hip, source, entryPoint, inputRequiredElements: inputRequiredElements),
             source);
     }
 }

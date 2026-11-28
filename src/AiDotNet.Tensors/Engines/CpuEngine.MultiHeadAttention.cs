@@ -134,6 +134,13 @@ public partial class CpuEngine
                 (int[])input._shape.Clone(),
                 (eng, output) =>
                 {
+                    if (eng.TryGet<DirectGpuTensorEngine>(out var gpu)
+                        && gpu.TryMultiHeadAttentionForwardInto(
+                            output, graphInputs[0], graphInputs[1], graphInputs[2], graphInputs[3], graphInputs[4],
+                            numHeads, capturedMask))
+                    {
+                        return;
+                    }
                     var eager = eng.MultiHeadAttentionForward(
                         graphInputs[0], graphInputs[1], graphInputs[2], graphInputs[3], graphInputs[4],
                         numHeads, capturedMask);

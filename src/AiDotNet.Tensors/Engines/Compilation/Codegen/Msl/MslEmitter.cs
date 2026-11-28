@@ -2,16 +2,14 @@
 // Metal Shading Language source-emitting codegen target.
 
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 using AiDotNet.Tensors.Engines.Compilation.Codegen.Ir;
 
 namespace AiDotNet.Tensors.Engines.Compilation.Codegen.Msl;
 
 /// <summary>
-/// Emits Metal Shading Language (MSL) compute shader source for
-/// pointwise fusions. Matches the <c>kernel void foo(..., uint gid
-/// [[thread_position_in_grid]])</c> shape already used by the
-/// hand-written Metal kernels in <see cref="Engines.DirectGpu.Metal"/>.
+/// Emits Metal Shading Language (MSL) compute shader source for pointwise and trailing-broadcast fusions.
 /// </summary>
 public sealed class MslEmitter : IKernelEmitter
 {
@@ -19,8 +17,6 @@ public sealed class MslEmitter : IKernelEmitter
     public CodegenTarget Target => CodegenTarget.Msl;
 
     private static readonly GpuTargetDialect Dialect = new(
-        // MSL uses namespace metal:: overloads; unqualified names work
-        // inside `using namespace metal;`.
         exp: "exp", log: "log", sqrt: "sqrt",
         sin: "sin", cos: "cos", tan: "tan", tanh: "tanh",
         abs: "abs", floor: "floor", ceil: "ceil", round: "round",
@@ -30,20 +26,21 @@ public sealed class MslEmitter : IKernelEmitter
     private static readonly HashSet<CodegenElementType> Supported = new()
     {
         CodegenElementType.Float32,
-        // Metal supports doubles only on recent Apple silicon; gate
-        // behind an explicit dialect variant when a target surfaces.
     };
 
     /// <inheritdoc/>
     public CodegenEmitResult Emit(CodegenGraph graph, CodegenElementType dtype)
     {
-        var decline = GpuEmitterCommon.CheckSupport(graph, dtype, Supported);
+        var decline = GpuEmitterCommon.CheckExtendedSupport(
+            graph, dtype, Supported,
+            out _, out int trailingCols, out bool[] inputIsTrailing1D, out int[] inputRequiredElements);
         if (decline != null) return CodegenEmitResult.Decline(decline);
 
         string scalar = "float";
         int inputCount = graph.InputNodes.Count;
         int outputCount = graph.OutputNodes.Count;
         const string entryPoint = "pointwise_kernel";
+        string colsLit = trailingCols.ToString(CultureInfo.InvariantCulture) + "u";
 
         var sb = new StringBuilder();
         sb.AppendLine("#include <metal_stdlib>");
@@ -67,13 +64,17 @@ public sealed class MslEmitter : IKernelEmitter
             switch (node.Op)
             {
                 case CodegenOpKind.LoadInput:
-                    sb.AppendLine($"    {scalar} v{i} = in_{inputPort++}[gid];");
+                {
+                    int port = inputPort++;
+                    string idxExpr = inputIsTrailing1D[port] ? $"gid % {colsLit}" : "gid";
+                    sb.AppendLine($"    {scalar} v{i} = in_{port}[{idxExpr}];");
                     break;
+                }
                 case CodegenOpKind.StoreOutput:
                     sb.AppendLine($"    out_{outputPort++}[gid] = v{node.Inputs[0]};");
                     break;
                 default:
-                    sb.AppendLine($"    {scalar} v{i} = {GpuEmitterCommon.FormatOpExpression(node, Dialect)};");
+                    sb.AppendLine($"    {scalar} v{i} = {GpuEmitterCommon.FormatExtendedOpExpression(node, Dialect)};");
                     break;
             }
         }
@@ -81,7 +82,7 @@ public sealed class MslEmitter : IKernelEmitter
 
         var source = sb.ToString();
         return CodegenEmitResult.Succeeded(
-            new GpuSourceKernel(graph, dtype, CodegenTarget.Msl, source, entryPoint),
+            new GpuSourceKernel(graph, dtype, CodegenTarget.Msl, source, entryPoint, inputRequiredElements: inputRequiredElements),
             source);
     }
 }

@@ -212,7 +212,7 @@ internal sealed class LayerNormResidualFusionPattern : IFusionPattern
                     if (needX)
                         DifferentiableOps.AccumulateGrad(grads, x, sharedGrad, engine);
                     if (needRes)
-                        DifferentiableOps.AccumulateGrad(grads, res, needX ? sharedGrad.Clone() : sharedGrad, engine);
+                        DifferentiableOps.AccumulateGrad(grads, res, sharedGrad, engine);
                     if (gammaGrad is not null)
                     {
                         gammaGrad.IncrementVersion();
@@ -226,21 +226,32 @@ internal sealed class LayerNormResidualFusionPattern : IFusionPattern
                     return;
                 }
 
-                // Device fallback computes true variance from invStdHolder for LayerNormBackward.
-                var varTensor = new Tensor<float>(meanHolder._shape);
-                var invSpan = invStdHolder.AsSpan();
-                var varDst = varTensor.AsWritableSpan();
-                for (int i = 0; i < rows; i++)
+                if (engine.TryGet<DirectGpuTensorEngine>(out var gpuBwd)
+                    && gpuBwd.TryLayerNormBackwardFromInvStd(
+                        gradOutput, x, res, g, meanHolder, invStdHolder, epsilon,
+                        out var gpuGradSum, out var gpuDGamma, out var gpuDBeta))
                 {
-                    float inv = invSpan[i];
-                    varDst[i] = Math.Max(0.0f, (1.0f / (inv * inv)) - epsilon);
+                    if (needX)
+                        DifferentiableOps.AccumulateGrad(grads, x, gpuGradSum, engine);
+                    if (needRes)
+                        DifferentiableOps.AccumulateGrad(grads, res, gpuGradSum, engine);
+                    if (needGamma)
+                        DifferentiableOps.AccumulateGrad(grads, g, gpuDGamma, engine);
+                    if (needBeta)
+                        DifferentiableOps.AccumulateGrad(grads, b, gpuDBeta, engine);
+                    return;
                 }
+
+                // Device-safe fallback computes true variance from invStdHolder via IEngine ops (no host readback).
+                var invSq = engine.TensorMultiply(invStdHolder, invStdHolder);
+                var rcp = engine.TensorReciprocal(invSq);
+                var varTensor = engine.TensorAddScalar(rcp, -epsilon);
                 var sum = engine.TensorAdd(x, res);
                 var gradSum = engine.LayerNormBackward(gradOutput, sum, g, meanHolder, varTensor, epsilon, out var dGamma, out var dBeta);
                 if (needX)
                     DifferentiableOps.AccumulateGrad(grads, x, gradSum, engine);
                 if (needRes)
-                    DifferentiableOps.AccumulateGrad(grads, res, needX ? gradSum.Clone() : gradSum, engine);
+                    DifferentiableOps.AccumulateGrad(grads, res, gradSum, engine);
                 if (needGamma)
                     DifferentiableOps.AccumulateGrad(grads, g, dGamma, engine);
                 if (needBeta)
