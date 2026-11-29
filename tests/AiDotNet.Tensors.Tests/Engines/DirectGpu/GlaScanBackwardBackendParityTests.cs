@@ -42,6 +42,8 @@ public sealed class GlaScanBackwardBackendParityTests
         { 1, 16, 200, 1 }, // CUDA: chunk-parallel, 256-column variant
         { 1, 9, 256, 1 },  // the widest head (CUDA: the slices kernel, 32 registers per thread)
         { 3, 2, 96, 3 },   // two steps, a single 2-step chunk
+        { 2, 3, 4, 4 },    // scalar heads (head 1), as MinLSTM scans its gates
+        { 2, 3, 16, 16 },  // scalar heads, more of them
     };
 
     private static float[] Values(int count, int seed, bool gate)
