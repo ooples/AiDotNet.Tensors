@@ -458,9 +458,11 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// with, which in a browser is the CPU engine. The result is the same tensor <see cref="Execute"/> returns.
     /// </para>
     /// <para>
-    /// A plan compiled for a GPU engine keeps its device-resident buffers and graph replay: it runs exactly as
-    /// <see cref="ExecuteAsync(CancellationToken)"/> does, without <paramref name="asyncEngine"/>. Calls to one plan
-    /// must not overlap.
+    /// A plan compiled for a GPU engine keeps its device-resident buffers and graph replay, and a CPU
+    /// <paramref name="asyncEngine"/> gains nothing from routing: both run exactly as
+    /// <see cref="ExecuteAsync(CancellationToken)"/> does, so the result is <see cref="Execute"/>'s bit for bit. A device
+    /// engine's kernels round as the device does (WebGPU float transcendentals and GEMM accumulation differ from the
+    /// CPU's in the last bits). Calls to one plan must not overlap.
     /// </para>
     /// </remarks>
     /// <param name="asyncEngine">The engine that runs the routed steps.</param>
@@ -468,7 +470,12 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     public ValueTask<Tensor<T>> ExecuteAsync(IAsyncEngine asyncEngine, CancellationToken cancellationToken = default)
     {
         if (asyncEngine is null) throw new ArgumentNullException(nameof(asyncEngine));
-        if (!IsCpuEngine(_engine)) return ExecuteAsync(cancellationToken);
+        // A CPU async engine computes on the calling thread, as the plan's own steps do: run those steps, so the result
+        // is Execute()'s bit for bit. Routing a step to the eager CPU operation instead could round differently (the
+        // plan's matrix-product step is TensorMatMulInto, whose kernel choice differs from TensorMatMul's on .NET
+        // Framework). Likewise a plan compiled for a GPU engine keeps its device-resident buffers and graph replay.
+        if (!IsCpuEngine(_engine) || (asyncEngine is IEngine syncTwin && IsCpuEngine(syncTwin)))
+            return ExecuteAsync(cancellationToken);
         if (_disposed) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
         for (int i = 0; i < _sourcePlans.Length; i++)
         {
@@ -541,7 +548,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// </para>
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsCpuEngine(IEngine engine)
+    internal static bool IsCpuEngine(IEngine engine)
     {
         // Two-pronged check: SupportsGpu must be false (so DirectGpuEngine
         // and similar that claim GPU don't take this fast path) AND the

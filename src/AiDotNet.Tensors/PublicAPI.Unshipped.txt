@@ -1509,3 +1509,12 @@ AiDotNet.Tensors.Engines.IAsyncEngine.TensorTransposeAsync<T>(AiDotNet.Tensors.L
 AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend.MaxAsync(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! A, int size) -> System.Threading.Tasks.Task<float>!
 AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend.MinAsync(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! A, int size) -> System.Threading.Tasks.Task<float>!
 AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend.SumAsync(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! A, int size) -> System.Threading.Tasks.Task<float>!
+AiDotNet.Tensors.Engines.AsyncAdam<T>
+AiDotNet.Tensors.Engines.AsyncAdam<T>.AsyncAdam(double learningRate = 0.001, double beta1 = 0.9, double beta2 = 0.999, double epsilon = 1E-08) -> void
+AiDotNet.Tensors.Engines.AsyncAdam<T>.StepCount.get -> int
+AiDotNet.Tensors.Engines.AsyncOptimizer<T>
+AiDotNet.Tensors.Engines.AsyncOptimizer<T>.AsyncOptimizer() -> void
+AiDotNet.Tensors.Engines.AsyncOptimizer<T>.UpdateAsync(AiDotNet.Tensors.Engines.IAsyncEngine! engine, System.Collections.Generic.IReadOnlyList<AiDotNet.Tensors.LinearAlgebra.Tensor<T>!>! parameters, System.Collections.Generic.IReadOnlyList<AiDotNet.Tensors.LinearAlgebra.Tensor<T>!>! gradients, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+AiDotNet.Tensors.Engines.AsyncSgd<T>
+AiDotNet.Tensors.Engines.AsyncSgd<T>.AsyncSgd(double learningRate, double momentum = 0) -> void
+static AiDotNet.Tensors.Engines.AsyncTrainingSteps.StepAsync<T>(this AiDotNet.Tensors.Engines.Compilation.ICompiledTrainingPlan<T>! plan, AiDotNet.Tensors.Engines.IAsyncEngine! engine, AiDotNet.Tensors.Engines.AsyncOptimizer<T>! optimizer, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<AiDotNet.Tensors.LinearAlgebra.Tensor<T>!>

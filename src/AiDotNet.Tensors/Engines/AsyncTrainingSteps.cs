@@ -38,6 +38,33 @@ public static class AsyncTrainingSteps
             : plan.ExecuteAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// One training step of a compiled training plan with its parameter update awaited on <paramref name="engine"/>:
+    /// the plan's forward and backward run as <see cref="ICompiledTrainingPlan{T}.Step"/> (on the CPU, which is where
+    /// a browser runs every synchronous engine call), then <paramref name="optimizer"/> updates the plan's parameters
+    /// from its gradients through <paramref name="engine"/>. Returns the step's loss.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// The plan is not one this library compiled for the CPU engine, or it has its own optimizer configured (it would
+    /// update the parameters synchronously inside <c>Step()</c>, and then again here).
+    /// </exception>
+    public static async ValueTask<Tensor<T>> StepAsync<T>(this ICompiledTrainingPlan<T> plan, IAsyncEngine engine,
+        AsyncOptimizer<T> optimizer, CancellationToken cancellationToken = default)
+    {
+        if (plan is null) throw new ArgumentNullException(nameof(plan));
+        if (engine is null) throw new ArgumentNullException(nameof(engine));
+        if (optimizer is null) throw new ArgumentNullException(nameof(optimizer));
+        if (plan is not CompiledTrainingPlan<T> builtIn || !CompiledInferencePlan<T>.IsCpuEngine(builtIn.StepEngine))
+            throw new InvalidOperationException("StepAsync needs a training plan compiled for the CPU engine.");
+        if (builtIn.HasConfiguredOptimizer)
+            throw new InvalidOperationException(
+                "The plan has its own optimizer configured; StepAsync applies the given AsyncOptimizer instead.");
+        cancellationToken.ThrowIfCancellationRequested();
+        var loss = plan.Step();
+        await optimizer.UpdateAsync(engine, builtIn.OptimizedParameters, plan.Gradients, cancellationToken).ConfigureAwait(false);
+        return loss;
+    }
+
     /// <summary>Plain SGD: <c>parameter -= learningRate * gradient</c>, in place.</summary>
     public static async ValueTask SgdStepAsync<T>(this IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient, T learningRate,
         CancellationToken cancellationToken = default)

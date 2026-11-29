@@ -86,14 +86,32 @@ public sealed class AsyncEngineParityTests
             var executed = plan.Execute().ToArray();
             plan.SetInputs(new[] { input });
             var actual = (await ((ICompiledPlan<float>)plan).ExecuteAsync(counting)).ToArray();
-            // A routed step computes the eager engine operation, and the plan's own kernel for that step may round
-            // differently (on .NET Framework a compiled activation step differs from the eager one by an ulp), so the
-            // two runs agree within a few ulp, not bit for bit.
+            // A routed step computes the eager engine operation: the matrix product goes through TensorMatMul, while
+            // the plan's own step is TensorMatMulInto, which on .NET Framework picks a GEMM kernel with another
+            // accumulation order. The two runs therefore agree within a few ulp there (bit for bit on .NET 8+); the
+            // CPU async engine itself runs the plan's steps (test above) and is exact everywhere.
             for (int i = 0; i < executed.Length; i++)
                 Assert.True(MathF.Abs(executed[i] - actual[i]) <= 4e-7f * MathF.Max(1f, MathF.Abs(executed[i])),
                     $"element {i}: Execute gave {executed[i]:R}, ExecuteAsync {actual[i]:R}");
         }
         Assert.True(counting.Calls > 0, "no step of the plan went through the async engine");
+    }
+
+    [Fact]
+    public async Task A_compiled_plan_run_through_the_cpu_async_engine_is_execute_bit_for_bit()
+    {
+        var cpu = new CpuEngine();
+        using var plan = CompileChain(cpu, Signed(1, 6, 5), Signed(2, 5, 7), Signed(3, 6, 7));
+        for (int round = 0; round < 2; round++)
+        {
+            var input = Signed(20 + round, 6, 5);
+            plan.SetInputs(new[] { input });
+            var executed = plan.Execute().ToArray();
+            plan.SetInputs(new[] { input });
+            var task = ((ICompiledPlan<float>)plan).ExecuteAsync(new CpuEngine());
+            Assert.True(task.IsCompletedSuccessfully);
+            Assert.Equal(executed, task.Result.ToArray());
+        }
     }
 
     [Fact]
@@ -118,6 +136,111 @@ public sealed class AsyncEngineParityTests
         Assert.Equal(p, adam.ToArray());
         Assert.Equal(m, am.ToArray());
         Assert.Equal(v, av.ToArray());
+    }
+
+    // loss = sum(tanh(x @ w + b) - y)^2) over a training plan compiled for the CPU engine, with no optimizer of its own.
+    internal static ICompiledTrainingPlan<float> CompileTraining(CpuEngine cpu, Tensor<float> w, Tensor<float> b,
+        Tensor<float> x, Tensor<float> y)
+    {
+        var parameters = new[] { w, b };
+        var prior = AiDotNetEngine.Current;
+        AiDotNetEngine.Current = cpu;
+        try
+        {
+            using var scope = GraphMode.EnableTraining(parameters);
+            scope.BindEngineIfUnset(cpu);
+            var d = cpu.TensorSubtract(cpu.Tanh(cpu.TensorAdd(cpu.TensorMatMul(x, w), b)), y);
+            cpu.ReduceSum(cpu.TensorMultiply(d, d));
+            return scope.CompileTraining(parameters);
+        }
+        finally
+        {
+            AiDotNetEngine.Current = prior;
+        }
+    }
+
+    internal static (Tensor<float> W, Tensor<float> B, Tensor<float> X, Tensor<float> Y) TrainingData()
+        => (Signed(1, 5, 7), Signed(2, 6, 7), Signed(3, 6, 5), Signed(4, 6, 7));
+
+    // The reference: the same plan's synchronous Step(), then the update as synchronous engine operations.
+    internal static (float[] Loss, float[][] Parameters) TrainSynchronously(int steps, bool adam)
+    {
+        var cpu = new CpuEngine();
+        var (w, b, x, y) = TrainingData();
+        using var plan = CompileTraining(cpu, w, b, x, y);
+        var parameters = new[] { w, b };
+        var losses = new float[steps];
+        var m = parameters.Select(p => new Tensor<float>(p.Shape.ToArray())).ToArray();
+        var v = parameters.Select(p => new Tensor<float>(p.Shape.ToArray())).ToArray();
+        var velocity = parameters.Select(p => new Tensor<float>(p.Shape.ToArray())).ToArray();
+        for (int step = 1; step <= steps; step++)
+        {
+            losses[step - 1] = plan.Step().GetFlat(0);
+            var gradients = plan.Gradients;
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                Tensor<float> updated;
+                if (adam)
+                {
+                    m[i] = cpu.TensorAdd(cpu.TensorMultiplyScalar(m[i], 0.9f), cpu.TensorMultiplyScalar(gradients[i], (float)(1.0 - (double)0.9f)));
+                    v[i] = cpu.TensorAdd(cpu.TensorMultiplyScalar(v[i], 0.999f),
+                        cpu.TensorMultiplyScalar(cpu.TensorSquare(gradients[i]), (float)(1.0 - (double)0.999f)));
+                    var mHat = cpu.TensorMultiplyScalar(m[i], (float)(1.0 / (1.0 - Math.Pow(0.9f, step))));
+                    var vHat = cpu.TensorMultiplyScalar(v[i], (float)(1.0 / (1.0 - Math.Pow(0.999f, step))));
+                    var direction = cpu.TensorDivide(mHat, cpu.TensorAddScalar(cpu.TensorSqrt(vHat), 1e-8f));
+                    updated = cpu.TensorSubtract(parameters[i], cpu.TensorMultiplyScalar(direction, 0.01f));
+                }
+                else
+                {
+                    velocity[i] = cpu.TensorAdd(cpu.TensorMultiplyScalar(velocity[i], 0.9f), gradients[i]);
+                    updated = cpu.TensorSubtract(parameters[i], cpu.TensorMultiplyScalar(velocity[i], 0.05f));
+                }
+                parameters[i].CopyFromArray(updated.ToArray());
+            }
+        }
+        return (losses, parameters.Select(p => p.ToArray()).ToArray());
+    }
+
+    internal static async Task<(float[] Loss, float[][] Parameters)> TrainAsync(IAsyncEngine engine, int steps, bool adam)
+    {
+        var (w, b, x, y) = TrainingData();
+        using var plan = CompileTraining(new CpuEngine(), w, b, x, y);
+        AsyncOptimizer<float> optimizer = adam ? new AsyncAdam<float>(0.01) : new AsyncSgd<float>(0.05, momentum: 0.9);
+        var losses = new float[steps];
+        for (int step = 0; step < steps; step++)
+            losses[step] = (await plan.StepAsync(engine, optimizer)).GetFlat(0);
+        return (losses, new[] { w.ToArray(), b.ToArray() });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_async_training_step_on_the_cpu_engine_is_the_synchronous_step_bit_for_bit(bool adam)
+    {
+        var expected = TrainSynchronously(3, adam);
+        var actual = await TrainAsync(new CpuEngine(), 3, adam);
+        Assert.Equal(expected.Loss, actual.Loss);
+        Assert.True(expected.Loss[2] < expected.Loss[0], "training did not reduce the loss");
+        for (int i = 0; i < expected.Parameters.Length; i++)
+            Assert.Equal(expected.Parameters[i], actual.Parameters[i]);
+    }
+
+    [Fact]
+    public async Task An_async_training_step_routes_its_update_through_the_async_engine_and_refuses_a_plan_with_its_own_optimizer()
+    {
+        var counting = new CountingAsyncEngine(new CpuEngine());
+        var expected = TrainSynchronously(2, adam: true);
+        var actual = await TrainAsync(counting, 2, adam: true);
+        Assert.True(counting.Calls > 0);
+        Assert.Equal(expected.Loss, actual.Loss);
+        for (int i = 0; i < expected.Parameters.Length; i++)
+            Assert.Equal(expected.Parameters[i], actual.Parameters[i]);
+
+        var (w, b, x, y) = TrainingData();
+        using var plan = CompileTraining(new CpuEngine(), w, b, x, y);
+        plan.ConfigureOptimizer(OptimizerType.SGD, 0.1f);
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => plan.StepAsync(new CpuEngine(), new AsyncSgd<float>(0.1)).AsTask());
     }
 
     // The same sequence of synchronous engine operations AdamStepAsync awaits.
@@ -352,6 +475,25 @@ public sealed class AwaitableGpuParityTests
         AssertClose(m, am.ToArray(), 1e-6f, "m");
         AssertClose(v, av.ToArray(), 1e-6f, "v");
         AssertClose(p, adam.ToArray(), 1e-6f, "parameter");
+    }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_async_training_step_updates_on_the_device_and_matches_the_synchronous_step(bool adam)
+    {
+        var (engine, counter) = await StartAsync();
+        using var _ = engine;
+        var expected = AsyncEngineParityTests.TrainSynchronously(3, adam);
+        var actual = await AsyncEngineParityTests.TrainAsync(engine, 3, adam);
+        Assert.True(counter.Kernels > 0, "no update ran on the device");
+        // The first loss comes before any update, so it is the CPU forward bit for bit; later ones follow updates
+        // whose device elementwise arithmetic (WGSL f32: correctly rounded +, -, *; sqrt and / within an ulp or two)
+        // may differ from the CPU's in the last place.
+        Assert.Equal(expected.Loss[0], actual.Loss[0]);
+        AssertClose(expected.Loss, actual.Loss, 1e-5f, "loss");
+        for (int i = 0; i < expected.Parameters.Length; i++)
+            AssertClose(expected.Parameters[i], actual.Parameters[i], 1e-5f, "parameter " + i);
     }
 }
 #endif
