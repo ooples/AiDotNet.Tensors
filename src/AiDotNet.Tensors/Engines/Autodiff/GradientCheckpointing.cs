@@ -191,7 +191,10 @@ public static class GradientCheckpointing<T>
                 for (int i = 0; i < selected.Count; i++)
                 {
                     var parameter = selected[i];
-                    if (parameter is not null && !ReferenceEquals(parameter, segmentInput) && unique.Add(parameter))
+                    // The segment input itself stays in the list when selected: the recompute detaches the ARGUMENT, so a
+                    // function that also captures the segment input reaches it through a second path, which needs its own
+                    // recompute source (both contributions are accumulated onto the segment input).
+                    if (parameter is not null && unique.Add(parameter))
                         checkpointInputs[write++] = parameter;
                 }
                 if (write != checkpointInputs.Length)
@@ -303,7 +306,7 @@ public static class GradientCheckpointing<T>
                             {
                                 hasInputGrad = true;
                             }
-                            else if (tryConsumeParameterGradient is not null)
+                            else if (tryConsumeParameterGradient is not null && !ReferenceEquals(kvp.Key, reInput))
                             {
                                 bool consumed;
                                 using (TensorScope.Suspend())

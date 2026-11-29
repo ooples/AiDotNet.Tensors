@@ -292,13 +292,39 @@ public class GradientCheckpointingSegmentsTests
         Assert.Equal(6f, output[0]);
         Assert.Equal(12f, output[1]);
     }
+
+    [Fact]
+    public void CheckpointSegments_ExplicitInputThatIsTheSegmentInput_KeepsTheCapturedPathGradient()
+    {
+        // A segment whose function also captures its own input (f(x) = x + x * kv with the segment input h = kv, kv listed
+        // as an explicit input): the recompute detaches the argument, so the captured reference is a second, distinct path
+        // to kv. Dropping kv from the explicit inputs because it equals the segment input lost that path's gradient
+        // (dL/da 2.31 instead of 3.52 for a = [1, 2, 3], d = [0.1, 0.2, 0.3]).
+        var engine = AiDotNetEngine.Current;
+        float[] Run(bool checkpoint, out float[] gradD)
+        {
+            var a = new Tensor<float>(new float[] { 1f, 2f, 3f }, new[] { 3 });
+            var d = new Tensor<float>(new float[] { 0.1f, 0.2f, 0.3f }, new[] { 3 });
+            using var tape = new GradientTape<float>();
+            var kv = engine.TensorAdd(a, engine.TensorMultiply(a, d));
+            Func<Tensor<float>, Tensor<float>> f = x => engine.TensorAdd(x, engine.TensorMultiply(x, kv));
+            var y = checkpoint
+                ? GradientCheckpointing<float>.CheckpointSegments(new[] { f }, kv, new IReadOnlyList<Tensor<float>>[] { new[] { kv } }, segmentSize: 1)
+                : f(kv);
+            var grads = tape.ComputeGradients(engine.ReduceSum(y), new[] { a, d });
+            gradD = grads[d].AsSpan().ToArray();
+            return grads[a].AsSpan().ToArray();
+        }
+        var eagerA = Run(false, out var eagerD);
+        var ckA = Run(true, out var ckD);
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Equal(eagerA[i], ckA[i], 4);
+            Assert.Equal(eagerD[i], ckD[i], 4);
+        }
+    }
 }
 
-/// <summary>
-/// The in-backward consumer on a device-resident engine: consumed gradients come from the recompute's GPU scope and
-/// must be usable inside the callback, and both the consumed and the declined gradients must match the eager values
-/// after that scope has been released.
-/// </summary>
 [Collection("DirectGpuSerial")]
 public class GradientCheckpointingSegmentsGpuTests : IDisposable
 {
