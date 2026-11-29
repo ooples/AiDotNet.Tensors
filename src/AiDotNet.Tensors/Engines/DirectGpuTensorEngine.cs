@@ -10594,9 +10594,13 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         FusedActivationParams? activationParams)
     {
         using var __gpuOp = EnterGpuOp();
-        if (!ResidentStepActive || Gpu.AutocastScope.IsEnabled || typeof(T) != typeof(float)) return false;
+        if (!ResidentStepActive || typeof(T) != typeof(float)) return false;
         if (activationParams is not null || weights.Rank != 2 || !input.IsContiguous || !IsCanonicalDenseAllocation(destination))
             return false;
+        // Under autocast the GEMMs below cast their operands to the scope's 16-bit type (FP32 accumulation), as
+        // torch.autocast runs a linear layer and its gradients; a scope the GEMMs cannot honour keeps the old path.
+        using var __autocastGemm = EnterAutocastGemmCast("FusedLinear", out bool __autocastUsable);
+        if (!__autocastUsable) return false;
         if (!TryGetBackend(out var backend) || !HasResidentReplayRoutes(backend) || backend is not IGpuBatchExecution cb)
             return false;
         int K = weights.Shape._dims[0];
@@ -10655,8 +10659,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         using var __gpuOp = EnterGpuOp();
         result = null;
-        if (!ResidentStepActive || Gpu.AutocastScope.IsEnabled || typeof(T) != typeof(float)) return false;
+        if (!ResidentStepActive || typeof(T) != typeof(float)) return false;
         if (activationParams is not null || bias is null || weights.Rank != 2 || !input.IsContiguous) return false;
+        // Under autocast the GEMMs below cast their operands to the scope's 16-bit type (FP32 accumulation), as
+        // torch.autocast runs a linear layer and its gradients; a scope the GEMMs cannot honour keeps the old path.
+        using var __autocastGemm = EnterAutocastGemmCast("FusedLinear", out bool __autocastUsable);
+        if (!__autocastUsable) return false;
         // All FusedActivationType values are applied below by ApplyGpuActivation as in-place GPU kernels
         // (no host round-trip), so the resident path covers Swish/SiLU (the diffusion ResBlock time-MLP —
         // the first in-capture blocker), Sigmoid, Tanh, ELU, Mish, etc. — not just ReLU/GELU. An activation
@@ -10711,6 +10719,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // default) keeps its precision on the CPU path.
         if (DirectGpuEngine.ShouldFallbackForPrecision<T>())
             return base.FusedLinear(input, weights, bias, activation, activationParams);
+        // Under autocast its GEMMs (fused or not, taped or not) cast their operands to the scope's 16-bit type.
+        using var __autocastGemm = typeof(T) == typeof(float) ? EnterAutocastGemmCast("FusedLinear", out _) : null;
         // GPU-RESIDENT compiled-step path first (no per-call alloc, no download → capture-safe). Falls through to
         // the eager path below when not on the resident step / unsupported activation / no bias.
         if (TryFusedLinearResidentInto(input, weights, bias, activation, activationParams, out var resident) && resident is not null)
@@ -25141,7 +25151,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         gradA = null;
         gradB = null;
         biasWritten = false;
-        if (typeof(T) != typeof(float) || Gpu.AutocastScope.IsEnabled) return false;
+        if (typeof(T) != typeof(float)) return false;
+        // Under autocast the GEMMs below cast their operands to the scope's 16-bit type (FP32 accumulation), as
+        // torch.autocast runs a linear layer and its gradients; a scope the GEMMs cannot honour keeps the old path.
+        using var __autocastGemm = EnterAutocastGemmCast("MatMul", out bool __autocastUsable);
+        if (!__autocastUsable) return false;
         if (!TryGetBackend(out var backend) || backend is not DirectGpu.ITransposedAGemm transposedA) return false;
         if (a.Rank != 2 || b.Rank != 2 || gradOutput.Rank != 2) return false;
         if (!a.IsContiguous || !b.IsContiguous || !gradOutput.IsContiguous
@@ -25252,7 +25266,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         gradA = null;
         gradB = null;
         if (!needsA && !needsB) return true;
-        if (typeof(T) != typeof(float) || Gpu.AutocastScope.IsEnabled) return false;
+        if (typeof(T) != typeof(float)) return false;
+        // Under autocast the GEMMs below cast their operands to the scope's 16-bit type (FP32 accumulation), as
+        // torch.autocast runs a linear layer and its gradients; a scope the GEMMs cannot honour keeps the old path.
+        using var __autocastGemm = EnterAutocastGemmCast("MatMul", out bool __autocastUsable);
+        if (!__autocastUsable) return false;
         if (!TryGetBackend(out var backend)) return false;
         if (needsB && backend is not global::AiDotNet.Tensors.Engines.DirectGpu.ITransposedAGemm) return false;
         if (a.Rank != 2 || b.Rank != 2 || gradOutput.Rank != 2) return false;
@@ -25361,7 +25379,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         using var __gpuOp = EnterGpuOp();
         gradA = null;
-        if (typeof(T) != typeof(float) || Gpu.AutocastScope.IsEnabled || !ResidentStepActive) return false;
+        if (typeof(T) != typeof(float) || !ResidentStepActive) return false;
+        // Under autocast the GEMMs below cast their operands to the scope's 16-bit type (FP32 accumulation), as
+        // torch.autocast runs a linear layer and its gradients; a scope the GEMMs cannot honour keeps the old path.
+        using var __autocastGemm = EnterAutocastGemmCast("MatMul", out bool __autocastUsable);
+        if (!__autocastUsable) return false;
         if (!TryGetBackend(out var backend)) return false;
         if (b.Rank != 2 || gradOutput.Rank != 2) return false;
         if (!b.IsContiguous || !gradOutput.IsContiguous
@@ -25452,7 +25474,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         gradB = null;
         biasWritten = false;
-        if (typeof(T) != typeof(float) || Gpu.AutocastScope.IsEnabled) return false;
+        if (typeof(T) != typeof(float)) return false;
+        // Under autocast the GEMMs below cast their operands to the scope's 16-bit type (FP32 accumulation), as
+        // torch.autocast runs a linear layer and its gradients; a scope the GEMMs cannot honour keeps the old path.
+        using var __autocastGemm = EnterAutocastGemmCast("MatMul", out bool __autocastUsable);
+        if (!__autocastUsable) return false;
         if (!TryGetBackend(out var backend) || backend is not DirectGpu.ITransposedAGemm transposedA) return false;
         if (a.Rank != 2 || gradOutput.Rank != 2) return false;
         if (!a.IsContiguous || !gradOutput.IsContiguous || a._storageOffset != 0 || gradOutput._storageOffset != 0) return false;
@@ -25527,7 +25553,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         using var __gpuOp = EnterGpuOp();
         gradient = null;
-        if (typeof(T) != typeof(float) || Gpu.AutocastScope.IsEnabled) return false;
+        if (typeof(T) != typeof(float)) return false;
+        // Under autocast the GEMMs below cast their operands to the scope's 16-bit type (FP32 accumulation), as
+        // torch.autocast runs a linear layer and its gradients; a scope the GEMMs cannot honour keeps the old path.
+        using var __autocastGemm = EnterAutocastGemmCast("MatMul", out bool __autocastUsable);
+        if (!__autocastUsable) return false;
         if (!TryGetBackend(out var backend)) return false;
         var transposedA = backend as DirectGpu.ITransposedAGemm;
         if (!leftOperand && transposedA is null) return false;
