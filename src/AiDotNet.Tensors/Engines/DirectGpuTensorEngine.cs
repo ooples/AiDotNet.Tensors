@@ -758,7 +758,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <see cref="_capturePathDepth"/>: per execution flow, so another thread's grad accumulation cannot switch
     /// this thread's forward in-place ops onto the resident fast path.</summary>
     private static readonly bool s_graphCaptureDebugEnv =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1";
+        AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
 
     [ThreadStatic] private static DirectGpuTensorEngine? t_gradAccumEngine;
     [ThreadStatic] private static int t_gradAccumDepth;
@@ -5466,7 +5466,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     // DIAGNOSTIC-ONLY map (leak hotfix): strong array keys + per-step writes retained every step's host
     // activations (28.8GB live heap measured) -> only populate under the capture-debug env, hard-capped.
     private static readonly bool s_producerDiagEnabled =
-        (System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") ?? "") == "1";
+        AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
     private const int ProducerDiagCap = 4096;
     /// <summary>Tag a forward-action's OUTPUT with the producing op name (diagnostics), covering ops that write
     /// output directly (no CopyResultInto/BindResidentBuffer). Called by the generic forward action after exec.</summary>
@@ -5479,7 +5479,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     // Read once: AliasDiag runs on every compiled-step CopyResultInto (each replayed forward op on the CPU engine too),
     // where a per-call environment lookup was ~2.6% of a CPU LSTM training step. Debug-only, process-stable flag.
     private static readonly bool s_aliasDiagEnabled =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1";
+        AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
 
     // AIDOTNET_STALE_DROP_TRACE=1 writes through its own sink: AliasDiag also requires the capture-debug variable, so
     // the trace used to pay for its stack walks and then print nothing.
@@ -6361,7 +6361,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // The planner that immediately follows this check can honor PreserveInputType with an
         // exact backend route (for example Half ReLU). Only the legacy process-wide FP64 switch
         // must short-circuit before planning.
-        => !(DirectGpuEngine.StrictFp64Fallback && typeof(T) == typeof(double));
+        => !(GpuBackendOptions.StrictFp64Fallback && typeof(T) == typeof(double));
 
     /// <summary>
     /// Whether a float kernel may compute this op for <typeparamref name="T"/>. Float and Half lose nothing in one;
@@ -24993,7 +24993,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             var bufB = ResolveResidentBufferNoUpload(backend, b, K * N);
             if (bufA is null || bufB is null)
             {
-                if (System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1")
+                if (AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture)
                     AliasDiag($"MatMulResident bail M={M} N={N} K={K} aResident={bufA is not null} bResident={bufB is not null} aRank={a.Rank} bRank={b.Rank}");
                 return null;
             }
@@ -25991,7 +25991,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 {
                     var gR = ResolveResidentBufferNoUpload(backend, gradOutput, gradOutput.Length);
                     var iR = ResolveResidentBufferNoUpload(backend, input, input.Length);
-                    if ((gR is null || iR is null) && System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1")
+                    if ((gR is null || iR is null) && AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture)
                         AliasDiag($"ReluBackward bail gradRes={gR is not null} inputRes={iR is not null} inContig={input.IsContiguous} inShape=[{string.Join(",", input._shape)}]");
                     if (gR is not null && iR is not null)
                     {
@@ -27342,7 +27342,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     }
                     catch (NotSupportedException ex) { GpuLaunchProbe.OnFallback("TensorMatMul", ex); AliasDiag($"BatchedMatMulResident FELLBACK b={batch} M={Mb} N={Nb} K={Kb}: {ex.GetType().Name}: {ex.Message}"); }
                 }
-                else if (System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1")
+                else if (AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture)
                     AliasDiag($"BatchedMatMul bail aResident={aR is not null} bResident={bR is not null} aShape=[{string.Join(",", a._shape)}]");
             }
 
@@ -27366,7 +27366,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // reference semantics until the backend contract can represent them without materializing incorrectly.
         if (a.Rank != 2 || b.Rank != 2)
         {
-            if (ResidentStepActive && System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1")
+            if (ResidentStepActive && AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture)
                 AliasDiag($"MatMul ND-base-fallthrough aShape=[{string.Join(",", a._shape)}] bShape=[{string.Join(",", b._shape)}]");
             return base.TensorMatMul(a, b);
         }
@@ -30888,7 +30888,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 outShape[tensor.Rank - 1] = cols;
                 if (TryResidentOuterBroadcast(tensor, outer, cols, outShape, 1f, onesOnRight: true) is { } r)
                     return r;
-                if (System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1")
+                if (AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture)
                     AliasDiag($"TensorTile-resident bail outer={outer} cols={cols} src=[{string.Join(",", tensor._shape)}]");
             }
         }
@@ -30931,7 +30931,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     void IEngine.TensorSetSliceAxis<T>(Tensor<T> destination, Tensor<T> source, int axis, int index)
     {
         using var __gpuOp = EnterGpuOp();
-        if (System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1")
+        if (AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture)
             AliasDiag($"SetSliceAxis ENTRY residentStep={ResidentStepActive} float={typeof(T) == typeof(float)} dstContig={destination.IsContiguous} axis={axis} idx={index} dst=[{string.Join(",", destination._shape)}]");
         if (destination is null) throw new ArgumentNullException(nameof(destination));
         if (source is null) throw new ArgumentNullException(nameof(source));
@@ -30943,7 +30943,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         {
             var src = IsCanonicalDenseAllocation(source) ? source : source.Contiguous();
             var srcR = ResolveResidentBufferNoUpload(backend, src, src.Length);
-            if (srcR is null && System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1")
+            if (srcR is null && AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture)
                 AliasDiag($"SetSliceAxis bail: srcResident=False srcContig={source.IsContiguous} srcShape=[{string.Join(",", source._shape)}] dstShape=[{string.Join(",", destination._shape)}] axis={axis} index={index}");
             if (srcR is not null && HasResidentReplayRoutes(backend) && backend is IGpuBatchExecution cudaBe && backend is IDeviceZeroFill zeroSlice)
             {
@@ -32730,7 +32730,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 outShape[tensor.Rank - 1] = cols;
                 if (TryResidentOuterBroadcast(tensor, outer, cols, outShape, 1f, onesOnRight: true) is { } r)
                     return r;
-                if (System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1")
+                if (AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture)
                     AliasDiag($"IEngine.TensorTile-resident bail outer={outer} cols={cols} src=[{string.Join(",", tensor._shape)}]");
             }
         }

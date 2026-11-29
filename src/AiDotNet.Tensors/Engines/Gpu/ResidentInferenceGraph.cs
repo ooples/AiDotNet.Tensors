@@ -295,7 +295,7 @@ public sealed class ResidentInferenceGraph : System.IDisposable
         }
         catch (System.Exception ex)
         {
-            if (System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1")
+            if (AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture)
             {
                 try { System.IO.File.AppendAllText(
                     System.IO.Path.Combine(System.IO.Path.GetTempPath(), "aidotnet_graphcapture_diag.txt"),

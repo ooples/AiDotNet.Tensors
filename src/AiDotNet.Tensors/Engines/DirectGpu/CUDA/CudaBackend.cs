@@ -1014,9 +1014,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                         _bufferPool.MaxPooledElements = ComputeDefaultWddmHostPoolMaxElements(
                             _bufferPool.MaxPooledElements, initFreeBytes);
                     }
-                    ulong threshold = ComputeDefaultMemPoolReleaseThreshold(
+                    _defaultPoolReleaseThreshold = ComputeDefaultMemPoolReleaseThreshold(
                         totalMem, initFreeBytes, isWddm,
-                        Environment.GetEnvironmentVariable("AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB")); // CU_MEMPOOL_ATTR_RELEASE_THRESHOLD = 4
+                        Environment.GetEnvironmentVariable("AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB"));
+                    // GpuMemoryBudget.PoolReleaseThresholdBytes, when set, replaces the default (#1803).
+                    ulong threshold = EffectivePoolReleaseThreshold(_defaultPoolReleaseThreshold); // CU_MEMPOOL_ATTR_RELEASE_THRESHOLD = 4
                     var poolAttrStatus = CuBlasNative.cuMemPoolSetAttribute(memPool, 4, ref threshold);
                     if (poolAttrStatus != CudaResult.Success)
                     {
@@ -1051,6 +1053,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                         "or set AIDOTNET_CUDA_ASYNC_ALLOC=0 to silence this warning.");
                 }
             }
+
+            // What else uses the device (other processes, the desktop compositor, contexts), measured now while the
+            // driver's free figure is reliable: under WDDM's sysmem fallback it later reads 0 (#1803).
+            if (CudaNativeBindings.cuMemGetInfo(out ulong freeAtStart, out ulong totalAtStart) == CudaResult.Success // lgtm[cs/call-to-unmanaged-code] CUDA device queries have no managed API.
+                && totalAtStart > 0 && freeAtStart <= totalAtStart)
+                _memoryAccount.NoteDeviceUsedBytes((long)(totalAtStart - freeAtStart));
 
             // #226: the cuBLAS handle is now PER-THREAD (see the _cublasHandle property). We no longer
             // create a single shared handle here — each thread creates its own on first GEMM, bound to
@@ -2080,7 +2088,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // polluting the work-list), this fires ONLY inside CaptureGraph's recorded forward, so it pinpoints the
     // exact op that aborts capture with no pollution. One-shot per process (capture is attempted once).
     private static readonly bool s_captureDebug =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1";
+        AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
     private static int s_captureBlockerLogged;
     internal static void AuditSyncIO(string kind, long bytes)
     {
@@ -2878,8 +2886,45 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     private void NotePoolUse()
     {
         if (_asyncMemPool == IntPtr.Zero) return;
-        try { SamplePool(_asyncMemPool); }
+        try
+        {
+            var pool = SamplePool(_asyncMemPool);
+            // The pool may have grown: is the device now oversubscribed (#1803)?
+            _memoryAccount.CheckOversubscription(pool.Reserved + pool.Unreported);
+        }
         catch (InvalidOperationException) { /* unreadable counters: nothing to learn from this allocation */ }
+    }
+
+    // The release threshold the backend chose for its pool, used while GpuMemoryBudget.PoolReleaseThresholdBytes is null.
+    private ulong _defaultPoolReleaseThreshold = ulong.MaxValue;
+
+    private static ulong EffectivePoolReleaseThreshold(ulong defaultThreshold)
+        => GpuMemoryBudget.PoolReleaseThresholdBytes is { } bytes ? (ulong)bytes : defaultThreshold;
+
+    /// <summary>
+    /// Sets the release threshold of every live backend's stream-ordered pool from
+    /// <see cref="GpuMemoryBudget.PoolReleaseThresholdBytes"/> (its default where that is null).
+    /// </summary>
+    internal static void ApplyPoolReleaseThresholdToLiveBackends()
+    {
+        var backends = new List<CudaBackend>();
+        lock (s_devicePeersLock)
+            foreach (var peer in s_devicePeers)
+                if (peer.TryGetTarget(out var backend)) backends.Add(backend);
+        foreach (var backend in backends) backend.ApplyPoolReleaseThreshold();
+    }
+
+    private void ApplyPoolReleaseThreshold()
+    {
+        if (_asyncMemPool == IntPtr.Zero || !IsAvailable) return;
+        ulong threshold = EffectivePoolReleaseThreshold(_defaultPoolReleaseThreshold);
+        using (PushContext())
+        {
+            var status = CuBlasNative.cuMemPoolSetAttribute(_asyncMemPool, 4, ref threshold); // CU_MEMPOOL_ATTR_RELEASE_THRESHOLD
+            if (status != CudaResult.Success)
+                System.Diagnostics.Trace.TraceWarning(
+                    $"[CudaBackend] cuMemPoolSetAttribute(RELEASE_THRESHOLD = {threshold}) failed: {status}.");
+        }
     }
 
     // The most a stream-ordered request can add to the pool's reservation: what its free blocks do not cover (a lower
@@ -2983,7 +3028,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // AIDOTNET_GRAPH_CAPTURE_DEBUG=1: every device-to-host read made while an engine is on the compiled capture path
     // (the pre-pass or the capture itself) is a whole-step-capture blocker; log each distinct call site once.
     private static readonly bool s_captureHostReadDebug =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1";
+        AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> s_captureHostReadSites = new();
 
     private static void TraceCapturePathHostRead()

@@ -805,7 +805,7 @@ internal static class DifferentiableOps
     // ~5.8% GetEnvironmentVariable hot-path cost in the N-BEATS profile
     // (#728/#1804). Debug-only flag; env vars are process-stable.
     private static readonly bool _graphCaptureDebug =
-        Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1";
+        AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
 
     /// <summary>
     /// Adds a slice's gradient into ONLY its region of <paramref name="tensor"/>'s existing accumulator, instead of

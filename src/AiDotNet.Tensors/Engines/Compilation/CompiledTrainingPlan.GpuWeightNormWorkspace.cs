@@ -7,8 +7,11 @@ namespace AiDotNet.Tensors.Engines.Compilation;
 
 internal sealed partial class CompiledTrainingPlan<T>
 {
-    internal static bool GpuWeightNormWorkspaceEnabled { get; set; } =
-        Environment.GetEnvironmentVariable("AIDOTNET_GPU_WEIGHTNORM_WORKSPACE") == "1";
+    internal static bool GpuWeightNormWorkspaceEnabled
+    {
+        get => CompiledTrainingOptions.GpuWeightNormWorkspace;
+        set => CompiledTrainingOptions.GpuWeightNormWorkspace = value;
+    }
 
     private static bool IsWeightNormWorkspaceConvolution(CompiledStep<T> step)
     {

@@ -89,6 +89,41 @@ public static class GpuMemoryBudget
     // The limit for a device: an explicit byte limit, else a fraction (this class's, else the environment's) of the
     // device's total memory. Null: none, or a fraction with no total to resolve it against. Zero is a limit (a
     // fraction of less than a byte), not the absence of one.
+    internal static readonly LegacyEnvironmentOption<long?> PoolReleaseThresholdOption = new(
+        "AIDOTNET_GPU_POOL_RELEASE_THRESHOLD_BYTES", nameof(GpuMemoryBudget) + "." + nameof(PoolReleaseThresholdBytes),
+        null, ParseLegacyThreshold, readEveryTime: false);
+
+    /// <summary>
+    /// A soft cap on the memory CUDA's stream-ordered pool keeps cached: its release threshold
+    /// (<c>CU_MEMPOOL_ATTR_RELEASE_THRESHOLD</c>). At each stream, event or context synchronization the driver returns
+    /// cached memory past this many bytes to the device, so the pool trims back toward what is in use instead of
+    /// holding the high-water mark of a phase that allocated heavily. Allocations are never refused for it (that is
+    /// <see cref="SetMemoryLimit"/>). Null (the default) keeps the backend's own threshold: unlimited, or on Windows
+    /// (WDDM) half the device's free memory at startup. Applies to existing CUDA backends at once and to new ones as
+    /// they are created. PyTorch's equivalent is <c>PYTORCH_CUDA_ALLOC_CONF</c>.
+    /// </summary>
+    /// <remarks>Replaces the <c>AIDOTNET_GPU_POOL_RELEASE_THRESHOLD_BYTES</c> environment variable, deprecated: it is
+    /// read only while this has never been set, with a warning, and a set threshold (null included) always wins.</remarks>
+    public static long? PoolReleaseThresholdBytes
+    {
+        get => PoolReleaseThresholdOption.Value;
+        set
+        {
+            if (value < 0) throw new ArgumentOutOfRangeException(nameof(value), value, "A number of bytes, at least 0.");
+            PoolReleaseThresholdOption.Set(value);
+            DirectGpu.CUDA.CudaBackend.ApplyPoolReleaseThresholdToLiveBackends();
+        }
+    }
+
+    private static long? ParseLegacyThreshold(string value)
+    {
+        if (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bytes) && bytes >= 0)
+            return bytes;
+        System.Diagnostics.Trace.TraceWarning(
+            $"AIDOTNET_GPU_POOL_RELEASE_THRESHOLD_BYTES is '{value}', not a number of bytes; the default threshold applies.");
+        return null;
+    }
+
     internal static long? LimitFor(string device, long deviceTotalBytes)
     {
         if (s_limits.TryGetValue(device, out long bytes)) return bytes;
