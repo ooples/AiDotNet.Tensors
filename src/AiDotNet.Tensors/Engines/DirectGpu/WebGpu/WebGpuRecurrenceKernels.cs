@@ -304,68 +304,151 @@ struct P { N: i32, d: i32, vocab: i32 };
     rowLoss[r] = -rl;
 }";
 
-    // GLA BPTT backward, checkpointed: pass 1 re-runs the forward scan saving the state entering each chunk of
-    // `chunk` steps (Ckpt, B*H*nChunks*d^2); pass 2 walks chunks in reverse, recomputes the chunk's states into
-    // Scratch (B*H*chunk*d^2) and reverse-sweeps it: O(sqrt(S)) state memory instead of the O(S) trajectory
-    // (GlaScanCheckpoint). WGSL has no float atomics, so dQ/dK/dG are bound as atomic<u32> and accumulated via a
-    // bitcast CAS loop; dV is a plain per-thread store. dQ/dK/dG must be pre-zeroed.
-    public const string GlaBackwardCheckpointed = @"
+    // GLA BPTT backward over key-column slices (the CUDA/HIP/OpenCL/Vulkan gla_scan_backward_slices): one
+    // 256-invocation workgroup per (batch, head, slice of <= 8 columns); lane c = lid % 8 owns column slice*sw + c, row
+    // group w = lid / 8 owns rows di = w + j*32, in registers. Pass 1 re-runs the forward scan saving the state entering
+    // each chunk of `chunk` steps (Ckpt, B*H*nChunks*d^2); pass 2 walks chunks in reverse, recomputes the chunk's states
+    // into Scratch (B*H*chunk*d^2) and reverse-sweeps it: O(sqrt(S)) state memory (GlaScanCheckpoint). Every reduction
+    // runs in a fixed order through workgroup memory: dQ/dK sum a column over the row groups (stored directly), dV sums a
+    // row over the slice's columns and dG everything (one partial per slice in dVp/dGp, slice-major, added in slice
+    // order by GlaBackwardReduceSlices; with one slice they are dV and dG). No atomics (the bitcast-CAS kernel it
+    // replaces serialized every row of a head on the same dQ[ki]/dK[ki]): deterministic, and every output element is
+    // stored, so nothing needs zero-filling. 8 columns keep workgroup memory at 12.3 KB, under WebGPU's 16 KB default.
+    internal const int GlaSliceColumns = 8;
+
+    public const string GlaBackwardSlices = @"
 @group(0) @binding(0) var<storage, read> dOut: array<f32>;
 // QKpk = Q|K and GCS = G|Ckpt|Scratch, each packed: 8 storage buffers, WebGPU's guaranteed per-stage limit.
 @group(0) @binding(1) var<storage, read> QKpk: array<f32>;
 @group(0) @binding(2) var<storage, read> Vd: array<f32>;
 @group(0) @binding(3) var<storage, read_write> GCS: array<f32>;
-@group(0) @binding(4) var<storage, read_write> dQ: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read_write> dK: array<atomic<u32>>;
-@group(0) @binding(6) var<storage, read_write> dV: array<f32>;
-@group(0) @binding(7) var<storage, read_write> dG: array<atomic<u32>>;
-struct P { batch: i32, seqLen: i32, modelDim: i32, numHeads: i32, headDim: i32, chunk: i32 };
+@group(0) @binding(4) var<storage, read_write> dQ: array<f32>;
+@group(0) @binding(5) var<storage, read_write> dK: array<f32>;
+@group(0) @binding(6) var<storage, read_write> dVp: array<f32>;
+@group(0) @binding(7) var<storage, read_write> dGp: array<f32>;
+struct P { batch: i32, seqLen: i32, modelDim: i32, numHeads: i32, headDim: i32, chunk: i32, nSlices: i32 };
 @group(0) @binding(8) var<uniform> p: P;
-fn addDQ(idx: i32, val: f32) { var old = atomicLoad(&dQ[idx]); loop { let nv = bitcast<u32>(bitcast<f32>(old) + val); let r = atomicCompareExchangeWeak(&dQ[idx], old, nv); if (r.exchanged) { break; } old = r.old_value; } }
-fn addDK(idx: i32, val: f32) { var old = atomicLoad(&dK[idx]); loop { let nv = bitcast<u32>(bitcast<f32>(old) + val); let r = atomicCompareExchangeWeak(&dK[idx], old, nv); if (r.exchanged) { break; } old = r.old_value; } }
-fn addDG(idx: i32, val: f32) { var old = atomicLoad(&dG[idx]); loop { let nv = bitcast<u32>(bitcast<f32>(old) + val); let r = atomicCompareExchangeWeak(&dG[idx], old, nv); if (r.exchanged) { break; } old = r.old_value; } }
-@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let gid = i32(gid3.x);
+const SL_THREADS: i32 = 256;
+const SL_CW: i32 = 8;
+const SL_W: i32 = 32;
+const SL_EPT: i32 = 8;
+var<workgroup> red: array<f32, 768>;
+var<workgroup> gsum: array<f32, 8>;
+var<workgroup> tile: array<f32, 2304>;
+@compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let B = p.batch; let SL = p.seqLen; let MD = p.modelDim; let NH = p.numHeads; let HD = p.headDim; let CH = p.chunk;
-    if (gid >= B*NH*HD) { return; }
-    let di = gid % HD; let h = (gid/HD) % NH; let b = gid/(HD*NH); let hOff = h*HD; let hh = HD*HD;
-    let bh = b*NH + h; let rowOff = di*HD; let nChunks = (SL + CH - 1) / CH;
+    let NS = p.nSlices;
+    let grp = i32(wid.x);
+    let bh = grp / NS; let slice = grp % NS;
+    if (bh >= B*NH) { return; }
+    let b = bh / NH; let h = bh % NH;
+    let tid = i32(lid.x);
+    let c = tid % SL_CW; let w = tid / SL_CW;
+    let sw = (HD + NS - 1) / NS;
+    let k0 = slice * sw;
+    let cols = min(sw, HD - k0);
+    let ki = k0 + c;
+    let own = c < cols;
+    let hOff = h*HD; let hh = HD*HD; let nChunks = (SL + CH - 1) / CH;
     let kOff = B*SL*MD;
     let ckBase = B*SL*NH;
     let scBase = ckBase + B*NH*nChunks*hh;
-    var Srow: array<f32, 256>;
-    var dSrow: array<f32, 256>;
-    for (var ki: i32 = 0; ki < HD; ki = ki+1) { Srow[ki] = 0.0; }
-    for (var t: i32 = 0; t < SL; t = t+1) {
-        if (t % CH == 0) { let ck = ckBase + (bh*nChunks + t/CH)*hh + rowOff; for (var ki: i32 = 0; ki < HD; ki = ki+1) { GCS[ck+ki] = Srow[ki]; } }
-        let baseOff = (b*SL+t)*MD + hOff;
-        let g = GCS[(b*SL+t)*NH + h]; let vd = Vd[baseOff+di];
-        for (var ki: i32 = 0; ki < HD; ki = ki+1) { Srow[ki] = g*Srow[ki] + vd*QKpk[kOff+baseOff+ki]; }
-    }
-    for (var ki: i32 = 0; ki < HD; ki = ki+1) { dSrow[ki] = 0.0; }
-    for (var c: i32 = nChunks-1; c >= 0; c = c-1) {
-        let t0 = c*CH; let t1 = min(SL, t0+CH);
-        let ck = ckBase + (bh*nChunks + c)*hh + rowOff;
-        for (var ki: i32 = 0; ki < HD; ki = ki+1) { Srow[ki] = GCS[ck+ki]; }
-        for (var t: i32 = t0; t < t1; t = t+1) {
+    let nV = B*SL*MD; let nG = B*SL*NH;
+    var S: array<f32, 8>;
+    var dS: array<f32, 8>;
+    for (var j: i32 = 0; j < SL_EPT; j = j+1) { S[j] = 0.0; dS[j] = 0.0; }
+    if (own) {
+        for (var t: i32 = 0; t < SL; t = t+1) {
             let baseOff = (b*SL+t)*MD + hOff;
-            let g = GCS[(b*SL+t)*NH + h]; let vd = Vd[baseOff+di];
-            let sc = scBase + (bh*CH + (t-t0))*hh + rowOff;
-            for (var ki: i32 = 0; ki < HD; ki = ki+1) { let s = g*Srow[ki] + vd*QKpk[kOff+baseOff+ki]; Srow[ki] = s; GCS[sc+ki] = s; }
+            let g = GCS[(b*SL+t)*NH + h]; let kk = QKpk[kOff+baseOff+ki];
+            let save = (t % CH) == 0;
+            let ck = ckBase + (bh*nChunks + t/CH)*hh + ki;
+            for (var j: i32 = 0; j < SL_EPT; j = j+1) {
+                let di = w + j*SL_W; if (di >= HD) { break; }
+                if (save) { GCS[ck + di*HD] = S[j]; }
+                S[j] = g*S[j] + Vd[baseOff+di]*kk;
+            }
+        }
+    }
+    for (var cn: i32 = nChunks-1; cn >= 0; cn = cn-1) {
+        let t0 = cn*CH; let t1 = min(SL, t0+CH);
+        let ck = ckBase + (bh*nChunks + cn)*hh + ki;
+        if (own) {
+            for (var j: i32 = 0; j < SL_EPT; j = j+1) { let di = w + j*SL_W; if (di >= HD) { break; } S[j] = GCS[ck + di*HD]; }
+            for (var t: i32 = t0; t < t1; t = t+1) {
+                let baseOff = (b*SL+t)*MD + hOff;
+                let g = GCS[(b*SL+t)*NH + h]; let kk = QKpk[kOff+baseOff+ki];
+                let keep = t + 1 < t1;
+                let sc = scBase + (bh*CH + (t-t0))*hh + ki;
+                for (var j: i32 = 0; j < SL_EPT; j = j+1) {
+                    let di = w + j*SL_W; if (di >= HD) { break; }
+                    S[j] = g*S[j] + Vd[baseOff+di]*kk;
+                    if (keep) { GCS[sc + di*HD] = S[j]; }
+                }
+            }
         }
         for (var t: i32 = t1-1; t >= t0; t = t-1) {
-            let baseOff = (b*SL+t)*MD + hOff; let gOff = (b*SL+t)*NH + h; let g = GCS[gOff];
-            let sc = scBase + (bh*CH + (t-t0))*hh + rowOff;
-            var sp: i32 = ck;
-            if (t > t0) { sp = scBase + (bh*CH + (t-1-t0))*hh + rowOff; }
-            let dOutVal = dOut[baseOff+di];
-            for (var ki: i32 = 0; ki < HD; ki = ki+1) { addDQ(baseOff+ki, dOutVal*GCS[sc+ki]); dSrow[ki] = dSrow[ki] + dOutVal*QKpk[baseOff+ki]; }
-            let vd = Vd[baseOff+di]; var dg: f32 = 0.0; var dVacc: f32 = 0.0;
-            for (var ki: i32 = 0; ki < HD; ki = ki+1) { let dStv = dSrow[ki]; dg = dg + dStv*GCS[sp+ki]; addDK(baseOff+ki, dStv*vd); dVacc = dVacc + dStv*QKpk[kOff+baseOff+ki]; }
-            dV[baseOff+di] = dVacc;
-            addDG(gOff, dg);
-            for (var ki: i32 = 0; ki < HD; ki = ki+1) { dSrow[ki] = dSrow[ki] * g; }
+            let baseOff = (b*SL+t)*MD + hOff; let gOff = (b*SL+t)*NH + h;
+            var dq: f32 = 0.0; var dk: f32 = 0.0; var pg: f32 = 0.0;
+            if (own) {
+                let g = GCS[gOff]; let qk = QKpk[baseOff+ki]; let kk = QKpk[kOff+baseOff+ki];
+                var sp0: i32 = ck;
+                if (t > t0) { sp0 = scBase + (bh*CH + (t-1-t0))*hh + ki; }
+                for (var j: i32 = 0; j < SL_EPT; j = j+1) {
+                    let di = w + j*SL_W; if (di >= HD) { break; }
+                    let dO = dOut[baseOff+di]; let vd = Vd[baseOff+di];
+                    dq = dq + dO*S[j];
+                    let d = dS[j] + dO*qk;
+                    let sp = GCS[sp0 + di*HD];
+                    pg = pg + d*sp; dk = dk + d*vd;
+                    tile[di*(SL_CW+1) + c] = d*kk;
+                    S[j] = sp; dS[j] = d*g;
+                }
+            }
+            red[tid] = dq; red[SL_THREADS + tid] = dk; red[2*SL_THREADS + tid] = pg;
+            workgroupBarrier();
+            if (tid < SL_CW) {
+                var aq: f32 = 0.0; var ak: f32 = 0.0; var ag: f32 = 0.0;
+                for (var r: i32 = 0; r < SL_W; r = r+1) {
+                    aq = aq + red[r*SL_CW + tid]; ak = ak + red[SL_THREADS + r*SL_CW + tid]; ag = ag + red[2*SL_THREADS + r*SL_CW + tid];
+                }
+                if (tid < cols) { dQ[baseOff + k0 + tid] = aq; dK[baseOff + k0 + tid] = ak; }
+                gsum[tid] = ag;
+            }
+            for (var r: i32 = tid; r < HD; r = r + SL_THREADS) {
+                var acc: f32 = 0.0;
+                for (var cc: i32 = 0; cc < cols; cc = cc+1) { acc = acc + tile[r*(SL_CW+1) + cc]; }
+                dVp[slice*nV + baseOff + r] = acc;
+            }
+            workgroupBarrier();
+            if (tid == 0) {
+                var acc: f32 = 0.0;
+                for (var cc: i32 = 0; cc < SL_CW; cc = cc+1) { acc = acc + gsum[cc]; }
+                dGp[slice*nG + gOff] = acc;
+            }
         }
+    }
+}";
+
+    // Adds GlaBackwardSlices' per-slice dV / dG partials in slice order (deterministic).
+    public const string GlaBackwardReduceSlices = @"
+@group(0) @binding(0) var<storage, read> dVp: array<f32>;
+@group(0) @binding(1) var<storage, read> dGp: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dV: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dG: array<f32>;
+struct P { nV: i32, nG: i32, nSlices: i32 };
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
+    let i = i32(gid3.x);
+    if (i < p.nV) {
+        var acc: f32 = 0.0;
+        for (var s: i32 = 0; s < p.nSlices; s = s+1) { acc = acc + dVp[s*p.nV + i]; }
+        dV[i] = acc;
+    } else if (i < p.nV + p.nG) {
+        let j = i - p.nV;
+        var acc: f32 = 0.0;
+        for (var s: i32 = 0; s < p.nSlices; s = s+1) { acc = acc + dGp[s*p.nG + j]; }
+        dG[j] = acc;
     }
 }";
 

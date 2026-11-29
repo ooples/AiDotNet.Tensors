@@ -18,12 +18,27 @@ internal static class HipGlaKernels
     // path's expectation that headDim = modelDim / numHeads is modest.
     public const int MaxHeadDim = 256;
 
+    /// <summary>gla_scan_backward_slices (the CUDA kernel's source, unchanged): threads per block and the most key
+    /// columns one block (slice) owns. Plain shared-memory reductions, so the 64-lane CDNA wavefront needs nothing else.</summary>
+    internal const int SliceThreads = 256;
+    internal const int SliceColumns = 32;
+
+    /// <summary>The column-slice count gla_scan_backward_slices splits a head's state into.</summary>
+    internal static int SliceCount(int headDim) => (headDim + SliceColumns - 1) / SliceColumns;
+
+    /// <summary>gla_scan_backward_slices' dynamic shared memory: dQ/dK/dG partials per thread, the dG column sums and the
+    /// [headDim][SliceColumns + 1] dV tile.</summary>
+    internal static int SliceSharedBytes(int headDim) => (3 * SliceThreads + SliceColumns + headDim * (SliceColumns + 1)) * sizeof(float);
+
+
     public static string GetSource()
     {
         return @"
 #include <hip/hip_runtime.h>
 
 #define GLA_MAX_HEADDIM 256
+#define GLA_SL_THREADS 256
+#define GLA_SL_CW 32
 
 // Forward: output[b,t,h,di] = sum_ki S_t[di,ki] * Q[b,t,h,ki].
 // Thread = (b, h, di). Carries state row S[di,ki] (ki in [0,headDim)) across time.
@@ -58,95 +73,181 @@ extern ""C"" __global__ __launch_bounds__(1024) void gla_scan_forward(
     }
 }
 
-// Checkpointed BPTT backward. The previous recompute + backward pair kept the whole state
-// trajectory, batch*heads*seqLen*headDim^2 floats (2.1 GB at batch 16, seqLen 256, 8 heads of 128).
-// This kernel stores the state only at chunk boundaries (Ckpt, batch*heads*nChunks*headDim^2) and
-// recomputes one chunk at a time into Scratch (batch*heads*chunk*headDim^2), so memory is
-// O(seqLen/chunk + chunk) instead of O(seqLen); chunk = ceil(sqrt(seqLen)) gives O(sqrt(seqLen)).
-// Extra work: one forward pass, the same as the recompute kernel it replaces. Each thread reads and
-// writes only its own state row, so Ckpt/Scratch need no synchronization.
-extern ""C"" __global__ __launch_bounds__(1024) void gla_scan_backward_ckpt(
-    const float* dOut, const float* Q, const float* K, const float* V, const float* G,
-    float* Ckpt, float* Scratch,
-    float* dQ, float* dK, float* dV, float* dG,
-    int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk)
+// Checkpointed BPTT backward over column slices. Each (batch, head) state is split by key column into nSlices slices of
+// at most GLA_SL_CW columns; one GLA_SL_THREADS block per (batch, head, slice): lane c = tid % GLA_SL_CW owns column
+// slice*sw + c and row group w = tid / GLA_SL_CW owns rows di = w + j*SLW, all in registers. The recurrence is
+// elementwise in the state, so a slice's forward pass, checkpoints (Ckpt, the state entering each chunk) and chunk
+// recompute (Scratch) need nothing from other slices. Per position the reductions run in a fixed order through shared
+// memory: dQ/dK sum a column over the row groups, dV sums a row over the slice's columns, dG sums everything. dQ/dK are
+// complete within a slice and are stored directly; dV and dG get one partial per slice (dVpart/dGpart, slice-major),
+// which gla_scan_backward_reduce_slices adds in slice order; with one slice the partials are dV and dG themselves.
+// No atomics: the result is deterministic and every output element is stored, so nothing needs zero-filling.
+// Checkpoint and scratch states are element-contiguous (e = di*headDim + ki), so a row group's accesses are coalesced.
+// (This replaces a kernel whose threads each walked a whole state row and atomically added into the same dQ[ki] and
+// dK[ki] in lockstep: 14.5 ms per call at batch 16, seqLen 256, 4 heads of 65 vs 0.9 ms for the forward.)
+template <int SLW, int SLE>
+__device__ __forceinline__ void gla_bwd_slices(
+    const float* __restrict__ dOut, const float* __restrict__ Q, const float* __restrict__ K,
+    const float* __restrict__ V, const float* __restrict__ G,
+    float* __restrict__ Ckpt, float* __restrict__ Scratch,
+    float* __restrict__ dQ, float* __restrict__ dK, float* __restrict__ dVpart, float* __restrict__ dGpart,
+    int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk, int nSlices)
 {
-    int gid = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = batch * numHeads * headDim;
-    if (gid >= total) return;
+    extern __shared__ float slSmem[];
+    float* red = slSmem;                         // [3][threads] per-thread dQ, dK, dG partials
+    float* gsum = red + 3 * SLW * GLA_SL_CW;     // [GLA_SL_CW]
+    float* tile = gsum + GLA_SL_CW;              // [headDim][GLA_SL_CW + 1] dV terms, odd stride
 
-    int di = gid % headDim;
-    int h  = (gid / headDim) % numHeads;
-    int b  = gid / (headDim * numHeads);
+    long bh = blockIdx.x / nSlices;
+    int slice = (int)(blockIdx.x % nSlices);
+    if (bh >= (long)batch * numHeads) return;
+    int b = (int)(bh / numHeads), h = (int)(bh % numHeads);
+    int tid = threadIdx.x;
+    int c = tid % GLA_SL_CW, w = tid / GLA_SL_CW;
+    int sw = (headDim + nSlices - 1) / nSlices;
+    int k0 = slice * sw;
+    int cols = min(sw, headDim - k0);
+    int ki = k0 + c;
+    bool own = c < cols;
     int hOff = h * headDim;
     long hh = (long)headDim * headDim;
-    long bh = (long)b * numHeads + h;
-    long rowOff = (long)di * headDim;
     int nChunks = (seqLen + chunk - 1) / chunk;
+    long nV = (long)batch * seqLen * modelDim;
+    long nG = (long)batch * seqLen * numHeads;
 
-    float Srow[GLA_MAX_HEADDIM];
-    float dSrow[GLA_MAX_HEADDIM];
-    for (int ki = 0; ki < headDim; ki++) Srow[ki] = 0.0f;
+    float S[SLE], dS[SLE];
+#pragma unroll
+    for (int j = 0; j < SLE; j++) { S[j] = 0.0f; dS[j] = 0.0f; }
 
-    // Pass 1: forward scan, saving S_{t0-1} (the state entering each chunk) at every chunk start.
-    for (int t = 0; t < seqLen; t++) {
-        if (t % chunk == 0) {
-            long ck = (bh * nChunks + t / chunk) * hh + rowOff;
-            for (int ki = 0; ki < headDim; ki++) Ckpt[ck + ki] = Srow[ki];
+    // Pass 1: forward scan of this slice, saving S_{t0-1} at every chunk start.
+    if (own) {
+        for (int t = 0; t < seqLen; t++) {
+            int baseOff = (b * seqLen + t) * modelDim + hOff;
+            float g = G[(b * seqLen + t) * numHeads + h];
+            float kk = K[baseOff + ki];
+            bool save = (t % chunk) == 0;
+            long ck = (bh * nChunks + t / chunk) * hh + ki;
+#pragma unroll
+            for (int j = 0; j < SLE; j++) {
+                int di = w + j * SLW;
+                if (di >= headDim) break;
+                if (save) Ckpt[ck + (long)di * headDim] = S[j];
+                S[j] = g * S[j] + V[baseOff + di] * kk;
+            }
         }
-        int baseOff = (b * seqLen + t) * modelDim + hOff;
-        float g  = G[(b * seqLen + t) * numHeads + h];
-        float vd = V[baseOff + di];
-        for (int ki = 0; ki < headDim; ki++) Srow[ki] = g * Srow[ki] + vd * K[baseOff + ki];
     }
 
-    // Pass 2: chunks in reverse; recompute the chunk's states, then run BPTT over it.
-    for (int ki = 0; ki < headDim; ki++) dSrow[ki] = 0.0f;
-    for (int c = nChunks - 1; c >= 0; c--) {
-        int t0 = c * chunk;
+    // Pass 2: chunks in reverse; recompute the chunk's states into Scratch, then BPTT over it.
+    for (int cn = nChunks - 1; cn >= 0; cn--) {
+        int t0 = cn * chunk;
         int t1 = min(seqLen, t0 + chunk);
-        long ck = (bh * nChunks + c) * hh + rowOff;
-        for (int ki = 0; ki < headDim; ki++) Srow[ki] = Ckpt[ck + ki];
-        for (int t = t0; t < t1; t++) {
-            int baseOff = (b * seqLen + t) * modelDim + hOff;
-            float g  = G[(b * seqLen + t) * numHeads + h];
-            float vd = V[baseOff + di];
-            long sc = (bh * chunk + (t - t0)) * hh + rowOff;
-            for (int ki = 0; ki < headDim; ki++) {
-                float s = g * Srow[ki] + vd * K[baseOff + ki];
-                Srow[ki] = s;
-                Scratch[sc + ki] = s;
+        long ck = (bh * nChunks + cn) * hh + ki;
+        if (own) {
+#pragma unroll
+            for (int j = 0; j < SLE; j++) {
+                int di = w + j * SLW;
+                if (di >= headDim) break;
+                S[j] = Ckpt[ck + (long)di * headDim];
+            }
+            // Scratch row t - t0 holds S_t for t < t1 - 1; S_{t1-1} stays in registers.
+            for (int t = t0; t < t1; t++) {
+                int baseOff = (b * seqLen + t) * modelDim + hOff;
+                float g = G[(b * seqLen + t) * numHeads + h];
+                float kk = K[baseOff + ki];
+                bool keep = t + 1 < t1;
+                long sc = (bh * chunk + (t - t0)) * hh + ki;
+#pragma unroll
+                for (int j = 0; j < SLE; j++) {
+                    int di = w + j * SLW;
+                    if (di >= headDim) break;
+                    S[j] = g * S[j] + V[baseOff + di] * kk;
+                    if (keep) Scratch[sc + (long)di * headDim] = S[j];
+                }
             }
         }
         for (int t = t1 - 1; t >= t0; t--) {
             int baseOff = (b * seqLen + t) * modelDim + hOff;
             int gOff = (b * seqLen + t) * numHeads + h;
-            float g = G[gOff];
-            long sc = (bh * chunk + (t - t0)) * hh + rowOff;
-            // S_{t-1}: the previous scratch row inside the chunk, else the chunk's checkpoint.
-            const float* sprevRow = (t > t0) ? (Scratch + (bh * chunk + (t - 1 - t0)) * hh + rowOff)
-                                             : (Ckpt + ck);
-
-            float dOutVal = dOut[baseOff + di];
-            for (int ki = 0; ki < headDim; ki++) {
-                atomicAdd(&dQ[baseOff + ki], dOutVal * Scratch[sc + ki]);
-                dSrow[ki] += dOutVal * Q[baseOff + ki];
+            float dq = 0.0f, dk = 0.0f, pg = 0.0f;
+            if (own) {
+                float g = G[gOff];
+                float qk = Q[baseOff + ki], kk = K[baseOff + ki];
+                // S_{t-1}: the previous scratch row inside the chunk, else the chunk's checkpoint; it is S_t for t-1.
+                const float* prev = (t > t0) ? Scratch + (bh * chunk + (t - 1 - t0)) * hh + ki : Ckpt + ck;
+#pragma unroll
+                for (int j = 0; j < SLE; j++) {
+                    int di = w + j * SLW;
+                    if (di >= headDim) break;
+                    float dO = dOut[baseOff + di];
+                    float vd = V[baseOff + di];
+                    dq += dO * S[j];                          // dQ[ki] = sum_di dOut[di] S_t[di][ki]
+                    float d = dS[j] + dO * qk;                // dS_t = g_{t+1} dS_{t+1} + dOut_t q_t^T
+                    float sp = prev[(long)di * headDim];
+                    pg += d * sp;                             // dG = sum dS_t . S_{t-1}
+                    dk += d * vd;                             // dK[ki] = sum_di dS_t[di][ki] v[di]
+                    tile[di * (GLA_SL_CW + 1) + c] = d * kk;  // dV[di] = sum_ki dS_t[di][ki] k[ki]
+                    S[j] = sp;
+                    dS[j] = d * g;
+                }
             }
-
-            float vd = V[baseOff + di];
-            float dg = 0.0f;
-            float dVacc = 0.0f;
-            for (int ki = 0; ki < headDim; ki++) {
-                float dStv = dSrow[ki];
-                dg += dStv * sprevRow[ki];
-                atomicAdd(&dK[baseOff + ki], dStv * vd);
-                dVacc += dStv * K[baseOff + ki];
+            red[tid] = dq;
+            red[(SLW * GLA_SL_CW) + tid] = dk;
+            red[2 * (SLW * GLA_SL_CW) + tid] = pg;
+            __syncthreads();
+            if (tid < GLA_SL_CW) {
+                float aq = 0.0f, ak = 0.0f, ag = 0.0f;
+                for (int r = 0; r < SLW; r++) {
+                    aq += red[r * GLA_SL_CW + tid];
+                    ak += red[(SLW * GLA_SL_CW) + r * GLA_SL_CW + tid];
+                    ag += red[2 * (SLW * GLA_SL_CW) + r * GLA_SL_CW + tid];
+                }
+                if (tid < cols) { dQ[baseOff + k0 + tid] = aq; dK[baseOff + k0 + tid] = ak; }
+                gsum[tid] = ag;
             }
-            atomicAdd(&dV[baseOff + di], dVacc);
-            atomicAdd(&dG[gOff], dg);
-
-            for (int ki = 0; ki < headDim; ki++) dSrow[ki] *= g;
+            for (int r = tid; r < headDim; r += SLW * GLA_SL_CW) {
+                float acc = 0.0f;
+                for (int cc = 0; cc < cols; cc++) acc += tile[r * (GLA_SL_CW + 1) + cc];
+                dVpart[slice * nV + baseOff + r] = acc;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                float acc = 0.0f;
+                for (int cc = 0; cc < GLA_SL_CW; cc++) acc += gsum[cc];
+                dGpart[slice * nG + gOff] = acc;
+            }
         }
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(GLA_SL_THREADS) void gla_scan_backward_slices_e16(
+    const float* dOut, const float* Q, const float* K, const float* V, const float* G, float* Ckpt, float* Scratch,
+    float* dQ, float* dK, float* dVpart, float* dGpart,
+    int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk, int nSlices)
+{ gla_bwd_slices<GLA_SL_THREADS / GLA_SL_CW, 16>(dOut, Q, K, V, G, Ckpt, Scratch, dQ, dK, dVpart, dGpart,
+    batch, seqLen, modelDim, numHeads, headDim, chunk, nSlices); }
+
+extern ""C"" __global__ __launch_bounds__(GLA_SL_THREADS) void gla_scan_backward_slices_e32(
+    const float* dOut, const float* Q, const float* K, const float* V, const float* G, float* Ckpt, float* Scratch,
+    float* dQ, float* dK, float* dVpart, float* dGpart,
+    int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk, int nSlices)
+{ gla_bwd_slices<GLA_SL_THREADS / GLA_SL_CW, 32>(dOut, Q, K, V, G, Ckpt, Scratch, dQ, dK, dVpart, dGpart,
+    batch, seqLen, modelDim, numHeads, headDim, chunk, nSlices); }
+
+// Adds the per-slice dV / dG partials of gla_scan_backward_slices in slice order (deterministic).
+extern ""C"" __global__ void gla_scan_backward_reduce_slices(
+    const float* __restrict__ dVpart, const float* __restrict__ dGpart, float* __restrict__ dV, float* __restrict__ dG,
+    int nV, int nG, int nSlices)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nV) {
+        float acc = 0.0f;
+        for (int s = 0; s < nSlices; s++) acc += dVpart[(long)s * nV + i];
+        dV[i] = acc;
+    } else if (i < (long)nV + nG) {
+        long j = i - nV;
+        float acc = 0.0f;
+        for (int s = 0; s < nSlices; s++) acc += dGpart[(long)s * nG + j];
+        dG[j] = acc;
     }
 }
 
@@ -486,7 +587,9 @@ extern ""C"" __global__ void minmax_reduce_int32(
         return new[]
         {
             "gla_scan_forward",
-            "gla_scan_backward_ckpt",
+            "gla_scan_backward_slices_e16",
+            "gla_scan_backward_slices_e32",
+            "gla_scan_backward_reduce_slices",
             "causal_dwconv1d_forward",
             "causal_dwconv1d_backward_input",
             "causal_dwconv1d_backward_kernel",
