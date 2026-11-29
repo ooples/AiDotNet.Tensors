@@ -93,6 +93,12 @@ internal sealed class LegacyEnvironmentOption<T>
     /// <summary>Deprecation warnings written for the variable (at most one per process, until a test reset).</summary>
     internal int WarningCount => Volatile.Read(ref _warnings);
 
+    /// <summary>
+    /// The variable's text as it is now, without parsing or warning: for code that must tell whether the variable is
+    /// present or validate it (a misspelling that fails loudly). Never log it: it may be a secret.
+    /// </summary>
+    internal string? RawLegacyText => Environment.GetEnvironmentVariable(_variable);
+
     /// <summary>Tests: unset, and forget the variable's cached reading and its warning.</summary>
     internal void ResetForTests()
     {
@@ -137,4 +143,11 @@ internal static class LegacyEnvironmentParse
 
     internal static LegacyEnvironmentOption<string?> Path(string variable, string replacement, bool readEveryTime)
         => new(variable, replacement, null, Text, readEveryTime);
+}
+
+/// <summary>Variables that were removed: read only to warn that they no longer have an effect.</summary>
+internal static class RemovedEnvironmentVariables
+{
+    /// <summary>Whether the removed variable is set (to anything).</summary>
+    internal static bool IsSet(string variable) => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(variable));
 }

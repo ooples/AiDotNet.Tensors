@@ -1,139 +1,196 @@
+// Copyright (c) CrowdTrainer LLC. All rights reserved.
 using System;
-using AiDotNet.Tensors.Engines;  // for FusedActivationType
 
 namespace AiDotNet.Tensors.Engines.BlasManaged;
 
-public readonly ref struct BlasOptions<T> where T : unmanaged
+/// <summary>
+/// Process-wide switches of the managed BLAS: GEMM routes, blocking and autotuning. The defaults are what the
+/// library ships tested; the switches exist for A/B comparisons and tuning.
+/// </summary>
+/// <remarks>
+/// Each switch replaces an <c>AIDOTNET_*</c> environment variable, now deprecated: the variable is read only while its
+/// switch has never been set, with a warning (naming the variable, never its value) the first time, and a set switch
+/// always wins over it. They are read once, when the GEMM code is first used, so set them before the first GEMM.
+/// </remarks>
+public static class BlasOptions
 {
-    /// <summary>Packing strategy for A and B. <see cref="PackingMode.Auto"/> is safe for all shapes.</summary>
-    public PackingMode PackingMode { get; init; }
+    internal static readonly LegacyEnvironmentOption<bool> AutotuneMeasurementOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_BLAS_AUTOTUNE_MEASURE", "BlasOptions.AutotuneMeasurement", readEveryTime: false);
 
-    /// <summary>Epilogue operations applied after the matrix multiply (bias, activation, skip, dropout, output scale).</summary>
-    public Epilogue<T> Epilogue { get; init; }
+    /// <summary>GEMM block sizes are measured on first use of a shape (for production warm-up). Default: off. Replaces <c>AIDOTNET_BLAS_AUTOTUNE_MEASURE</c>.</summary>
+    public static bool AutotuneMeasurement { get => AutotuneMeasurementOption.Value; set => AutotuneMeasurementOption.Set(value); }
 
-    /// <summary>
-    /// Caller-supplied scratch memory. Empty (default) = allocate internally via the
-    /// allocator layers (per-thread pool, ArrayPool, etc.). When supplied, must be
-    /// large enough to hold packed A + packed B + any per-thread partials — exact
-    /// minimum depends on packing mode and (M, N, K) shape.
-    /// </summary>
-    public Span<byte> Workspace { get; init; }
+    internal static readonly LegacyEnvironmentOption<bool> AutotuneOfflineOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_AUTOTUNE_OFFLINE", "BlasOptions.AutotuneOffline", readEveryTime: false);
 
-    /// <summary>
-    /// Pre-packed A buffer from <see cref="BlasManaged.PrePackA"/>. Null = pack on
-    /// first call. Reuse across training iterations to amortize pack cost.
-    /// </summary>
-    public WeightPackHandle? PackedA { get; init; }
+    /// <summary>Requests offline block-size autotuning (<see cref="Autotune.BlockSizeSweep"/>). Default: off. Replaces <c>AIDOTNET_AUTOTUNE_OFFLINE</c>.</summary>
+    public static bool AutotuneOffline { get => AutotuneOfflineOption.Value; set => AutotuneOfflineOption.Set(value); }
 
-    internal ConvGemmPacking<T>.Worker? ConvPacking { get; init; }
+    internal static readonly LegacyEnvironmentOption<bool> ForceMachineKernelOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_FORCE_MK", "BlasOptions.ForceMachineKernel", readEveryTime: false);
 
-    /// <summary>
-    /// Pre-packed B buffer from <see cref="BlasManaged.PrePackB"/>. Null = pack on
-    /// first call. Reuse across training iterations to amortize pack cost.
-    /// </summary>
-    public WeightPackHandle? PackedB { get; init; }
+    /// <summary>Diagnostic: every float GEMM takes the machine-code kernel (A/B comparisons). Default: off. Replaces <c>AIDOTNET_FORCE_MK</c>.</summary>
+    public static bool ForceMachineKernel { get => ForceMachineKernelOption.Value; set => ForceMachineKernelOption.Set(value); }
 
-    /// <summary>0 = autotune; -1 = single-thread (deterministic); positive = pin to N.</summary>
-    public int NumThreads { get; init; }
+    internal static readonly LegacyEnvironmentOption<bool> GotoGemmOption = new(
+        "AIDOTNET_DISABLE_GOTO", "BlasOptions.GotoGemm", true,
+        static v => v != "1", readEveryTime: false);
 
-    /// <summary>
-    /// Optional type-safe parallelism-axis override. A missing value lets the dispatcher choose;
-    /// <see cref="BlasManagedGemmConfiguration"/> uses this to replay the exact measured plan.
-    /// </summary>
-    public ParallelismAxis? ParallelismAxis { get; init; }
+    /// <summary>Large float GEMMs take the GotoBLAS-style parallel path. Default: on. (The deprecated variable turned it off with <c>1</c>.) Replaces <c>AIDOTNET_DISABLE_GOTO</c>.</summary>
+    public static bool GotoGemm { get => GotoGemmOption.Value; set => GotoGemmOption.Set(value); }
 
-    /// <summary>Explicit M blocking factor; zero selects the normal autotuned value.</summary>
-    public int Mc { get; init; }
+    internal static readonly LegacyEnvironmentOption<bool> DeterministicGotoGemmOption = LegacyEnvironmentParse.DefaultOn(
+        "AIDOTNET_GEMM_DETERMINISTIC_GOTO", "BlasOptions.DeterministicGotoGemm", readEveryTime: false);
 
-    /// <summary>Explicit N blocking factor; zero selects the normal autotuned value.</summary>
-    public int Nc { get; init; }
+    /// <summary>Deterministic GEMMs may take the GotoBLAS-style path. Default: on. Replaces <c>AIDOTNET_GEMM_DETERMINISTIC_GOTO</c>.</summary>
+    public static bool DeterministicGotoGemm { get => DeterministicGotoGemmOption.Value; set => DeterministicGotoGemmOption.Set(value); }
 
-    /// <summary>Explicit K blocking factor; zero selects the normal autotuned value.</summary>
-    public int Kc { get; init; }
+    internal static readonly LegacyEnvironmentOption<bool> GemmBf16Option = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_GEMM_BF16", "BlasOptions.GemmBf16", readEveryTime: false);
 
-    /// <summary>0 = derive from shape; nonzero = caller-supplied autotune key.</summary>
-    public ulong AutotuneKey { get; init; }
-    /// <summary>0 = use process default (64 MB).</summary>
-    public long MaxJitCacheBytes { get; init; }
+    /// <summary>Large GEMMs pack their operands as bfloat16 (reduced precision). Default: off. Replaces <c>AIDOTNET_GEMM_BF16</c>.</summary>
+    public static bool GemmBf16 { get => GemmBf16Option.Value; set => GemmBf16Option.Set(value); }
 
-    /// <summary>
-    /// Execution mode. Default <see cref="BlasMode.Deterministic"/> preserves bit-exact
-    /// cross-thread-count reproducibility (Gate 3). <see cref="BlasMode.Fast"/> opts into
-    /// non-associative reduction, FMA-on-FP32, and instruction reorder for higher
-    /// throughput at the cost of ±1-2 ULP cross-thread variability.
-    /// </summary>
-    public BlasMode Mode { get; init; }
+    internal static readonly LegacyEnvironmentOption<bool> ForwardPackBothBlockingOption = LegacyEnvironmentParse.DefaultOn(
+        "AIDOTNET_GEMM_FORWARD_PACKBOTH", "BlasOptions.ForwardPackBothBlocking", readEveryTime: false);
 
-    /// <summary>
-    /// beta = 0 hint (write-first, skip output-zeroing). When <see langword="true"/>, the
-    /// caller declares it wants a pure overwrite <c>C := op(A)·op(B)</c> and does NOT need
-    /// C's prior contents preserved or accumulated into — so the dispatcher may skip the
-    /// redundant <c>C.Clear()</c> memset for any path that provably WRITES every element of
-    /// the [m, n] output tile (rather than read-modify-writing it).
-    ///
-    /// <para>
-    /// Bit-exactness: for a write-first path the accumulator starts at <c>+0.0</c> and the
-    /// first fused-multiply-add is <c>fma(a, b, +0.0)</c> — identical to the
-    /// zero-then-accumulate path where the pre-cleared C supplies that same <c>+0.0</c>. So
-    /// the result is bit-for-bit identical, just without the memset.
-    /// </para>
-    ///
-    /// <para>
-    /// Default <see langword="false"/> preserves the historical contract (C is zeroed on
-    /// entry, then accumulated) so every existing caller is unchanged. Paths that cannot be
-    /// proven write-first fall back to a localized clear of the output tile even when this is
-    /// set, so the result is always correct regardless of which strategy the shape routes to.
-    /// </para>
-    /// </summary>
-    public bool BetaZero { get; init; }
-}
+    /// <summary>The forward GEMM takes the PackBoth blocking optimizations. Default: on. Replaces <c>AIDOTNET_GEMM_FORWARD_PACKBOTH</c>.</summary>
+    public static bool ForwardPackBothBlocking { get => ForwardPackBothBlockingOption.Value; set => ForwardPackBothBlockingOption.Set(value); }
 
-public enum PackingMode
-{
-    /// <summary>
-    /// Dispatcher selects a strategy per shape via built-in heuristics
-    /// (K-size thresholds, M·N work cutoff). Once Phase H lands, an autotune
-    /// cache will further refine the choice based on measured per-shape timings.
-    /// </summary>
-    Auto,
-    /// <summary>Always pack both A and B. Forces the 3-level Goto loop nest.</summary>
-    ForcePackBoth,
-    /// <summary>Pack A only; B is read in-place from caller memory.</summary>
-    ForcePackAOnly,
-    /// <summary>No pack. Microkernel reads A and B in native stride. Best for K&lt;32.</summary>
-    ForceStreaming,
-    /// <summary>Use cached autotune choice if present; never benchmark on first call.</summary>
-    DisableAutotune,
-}
+    internal static readonly LegacyEnvironmentOption<bool> WaveQuantizedMcOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_GEMM_WAVE_MC", "BlasOptions.WaveQuantizedMc", readEveryTime: false);
 
-public readonly ref struct Epilogue<T> where T : unmanaged
-{
-    /// <summary>Bias vector of length N. Empty = no bias.</summary>
-    public ReadOnlySpan<T> BiasN { get; init; }
-    /// <summary>
-    /// Fused post-multiplication activation. <see cref="FusedActivationType.None"/> = identity (no activation).
-    /// </summary>
-    public FusedActivationType Activation { get; init; }
-    /// <summary>Skip-connection tensor of shape (M, N) in row-major. Empty = no skip.</summary>
-    public ReadOnlySpan<T> SkipMxN { get; init; }
-    /// <summary>Dropout RNG state. 0 = no dropout (inference).</summary>
-    public uint DropoutMask { get; init; }
-    /// <summary>
-    /// Output scale. When <see cref="HasOutputScale"/> is <c>false</c> (default),
-    /// <c>OutputScale = default(T)</c> means "disabled" and a non-default value
-    /// implicitly enables scaling. Set <see cref="HasOutputScale"/> to <c>true</c>
-    /// to opt in to explicit scaling — including <c>OutputScale = 0</c>, which
-    /// otherwise (and as PR #366 / copilot review pointed out) is indistinguishable
-    /// from "disabled" and so previously couldn't be used to intentionally zero
-    /// the output (useful for masking / debug).
-    /// </summary>
-    public T OutputScale { get; init; }
-    /// <summary>
-    /// Explicit opt-in for output scaling. When <c>true</c>, the dispatcher always
-    /// applies <see cref="OutputScale"/> (including 0); when <c>false</c>, scaling
-    /// is enabled only when <see cref="OutputScale"/> is non-default. Defaults to
-    /// <c>false</c> so existing callers that set <see cref="OutputScale"/> to a
-    /// non-zero value continue to work without changes.
-    /// </summary>
-    public bool HasOutputScale { get; init; }
+    /// <summary>The M-axis GEMM shrinks its row block to split work into even waves across cores. Default: off. Replaces <c>AIDOTNET_GEMM_WAVE_MC</c>.</summary>
+    public static bool WaveQuantizedMc { get => WaveQuantizedMcOption.Value; set => WaveQuantizedMcOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<int?> GemmMcOption = new(
+        "AIDOTNET_GEMM_MC", "BlasOptions.GemmMc", null,
+        static v => int.TryParse(v, out int n) && n > 0 ? n : (int?)null, readEveryTime: false);
+
+    /// <summary>The PackBoth GEMM's row block (mc), or null for the computed value. Replaces <c>AIDOTNET_GEMM_MC</c>.</summary>
+    public static int? GemmMc
+    {
+        get => GemmMcOption.Value;
+        set
+        {
+            if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), value, "Positive.");
+            GemmMcOption.Set(value);
+        }
+    }
+
+    internal static readonly LegacyEnvironmentOption<int?> GemmNcOption = new(
+        "AIDOTNET_GEMM_NC", "BlasOptions.GemmNc", null,
+        static v => int.TryParse(v, out int n) && n > 0 ? n : (int?)null, readEveryTime: false);
+
+    /// <summary>The PackBoth GEMM's column block (nc), or null for the computed value. Replaces <c>AIDOTNET_GEMM_NC</c>.</summary>
+    public static int? GemmNc
+    {
+        get => GemmNcOption.Value;
+        set
+        {
+            if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), value, "Positive.");
+            GemmNcOption.Set(value);
+        }
+    }
+
+    internal static readonly LegacyEnvironmentOption<int?> GemmKcOption = new(
+        "AIDOTNET_GEMM_KC", "BlasOptions.GemmKc", null,
+        static v => int.TryParse(v, out int n) && n >= 0 ? n : (int?)null, readEveryTime: false);
+
+    /// <summary>The GEMMs' depth block (kc), or null for the computed value; 0 turns the 512-bit direct GEMM's strip blocking off. Replaces <c>AIDOTNET_GEMM_KC</c>.</summary>
+    public static int? GemmKc
+    {
+        get => GemmKcOption.Value;
+        set
+        {
+            if (value < 0) throw new ArgumentOutOfRangeException(nameof(value), value, "Not negative.");
+            GemmKcOption.Set(value);
+        }
+    }
+
+    internal static readonly LegacyEnvironmentOption<bool> ThinMGotoOn512Option = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_THINM_GOTO_512", "BlasOptions.ThinMGotoOn512", readEveryTime: false);
+
+    /// <summary>Thin-M GEMMs take the GotoBLAS-style path on AVX-512 hosts too. Default: off. Replaces <c>AIDOTNET_THINM_GOTO_512</c>.</summary>
+    public static bool ThinMGotoOn512 { get => ThinMGotoOn512Option.Value; set => ThinMGotoOn512Option.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> Avx512GemmTileOption = LegacyEnvironmentParse.DefaultOn(
+        "AIDOTNET_AVX512_GEMM_TILE", "BlasOptions.Avx512GemmTile", readEveryTime: false);
+
+    /// <summary>AVX-512 hosts pack for the 16x16 GEMM tile (off: the AVX2 tiles). Default: on. Replaces <c>AIDOTNET_AVX512_GEMM_TILE</c>.</summary>
+    public static bool Avx512GemmTile { get => Avx512GemmTileOption.Value; set => Avx512GemmTileOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> CcxGemmOption = new(
+        "AIDOTNET_DISABLE_CCX", "BlasOptions.CcxGemm", true,
+        static v => v != "1", readEveryTime: false);
+
+    /// <summary>Large GEMMs split across CPU complexes (CCX). Default: on. (The deprecated variable turned it off with <c>1</c>.) Replaces <c>AIDOTNET_DISABLE_CCX</c>.</summary>
+    public static bool CcxGemm { get => CcxGemmOption.Value; set => CcxGemmOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> Ccx1DOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_CCX_1D", "BlasOptions.Ccx1D", readEveryTime: false);
+
+    /// <summary>The CCX GEMM takes its 1D-N split where the strip fits (A/B comparisons). Default: off. Replaces <c>AIDOTNET_CCX_1D</c>.</summary>
+    public static bool Ccx1D { get => Ccx1DOption.Value; set => Ccx1DOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<int> CcxKcOption = new(
+        "AIDOTNET_CCX_KC", "BlasOptions.CcxKc", 0,
+        static v => int.TryParse(v, out int n) ? n : 0, readEveryTime: false);
+
+    /// <summary>The CCX GEMM's 2D-path depth block, or 0 for the computed value. Replaces <c>AIDOTNET_CCX_KC</c>.</summary>
+    public static int CcxKc { get => CcxKcOption.Value; set => CcxKcOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<int> CcxMinMOption = new(
+        "AIDOTNET_CCX_MINM", "BlasOptions.CcxMinM", 512,
+        static v => int.TryParse(v, out int n) && n > 0 ? n : 512, readEveryTime: false);
+
+    /// <summary>Smallest M the CCX GEMM takes. Default: 512. Replaces <c>AIDOTNET_CCX_MINM</c>.</summary>
+    public static int CcxMinM
+    {
+        get => CcxMinMOption.Value;
+        set
+        {
+            if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), value, "Positive.");
+            CcxMinMOption.Set(value);
+        }
+    }
+
+    internal static readonly LegacyEnvironmentOption<bool> GemmShapeHistogramOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_GEMM_HISTOGRAM", "BlasOptions.GemmShapeHistogram", readEveryTime: false);
+
+    /// <summary>Diagnostic: records every GEMM's shape and time (<see cref="GemmShapeHistogram"/>). Default: off. Replaces <c>AIDOTNET_GEMM_HISTOGRAM</c>.</summary>
+    public static bool GemmShapeHistogram { get => GemmShapeHistogramOption.Value; set => GemmShapeHistogramOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<int> GemmPrefetchDistanceOption = new(
+        "AIDOTNET_GEMM_PF_DIST", "BlasOptions.GemmPrefetchDistance", 8,
+        static v => int.TryParse(v, out int n) && n > 0 ? Math.Min(n, 1024) : 8, readEveryTime: false);
+
+    /// <summary>K-steps the AVX2 6x16 GEMM kernel prefetches ahead (at most 1024). Default: 8. Replaces <c>AIDOTNET_GEMM_PF_DIST</c>.</summary>
+    public static int GemmPrefetchDistance
+    {
+        get => GemmPrefetchDistanceOption.Value;
+        set
+        {
+            if (value <= 0 || value > 1024) throw new ArgumentOutOfRangeException(nameof(value), value, "In 1..1024.");
+            GemmPrefetchDistanceOption.Set(value);
+        }
+    }
+
+    internal static readonly LegacyEnvironmentOption<bool> GemmPrefetchOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_GEMM_PREFETCH", "BlasOptions.GemmPrefetch", readEveryTime: false);
+
+    /// <summary>The PackBoth 6x16 tile prefetches its panels. Default: off. Replaces <c>AIDOTNET_GEMM_PREFETCH</c>.</summary>
+    public static bool GemmPrefetch { get => GemmPrefetchOption.Value; set => GemmPrefetchOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> GemmSingleRegionOption = LegacyEnvironmentParse.DefaultOn(
+        "AIDOTNET_GEMM_SINGLE_REGION", "BlasOptions.GemmSingleRegion", readEveryTime: false);
+
+    /// <summary>The M-axis PackBoth GEMM runs one persistent parallel region. Default: on. Replaces <c>AIDOTNET_GEMM_SINGLE_REGION</c>.</summary>
+    public static bool GemmSingleRegion { get => GemmSingleRegionOption.Value; set => GemmSingleRegionOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> Avx512StreamingOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_AVX512_STREAMING", "BlasOptions.Avx512Streaming", readEveryTime: false);
+
+    /// <summary>AVX-512 hosts run the 512-bit streaming kernels ahead of the AVX2 ones. Default: off. Replaces <c>AIDOTNET_AVX512_STREAMING</c>.</summary>
+    public static bool Avx512Streaming { get => Avx512StreamingOption.Value; set => Avx512StreamingOption.Set(value); }
 }
