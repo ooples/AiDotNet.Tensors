@@ -80,7 +80,7 @@ public static class GpuHostWaitOptions
     /// </summary>
     public static TimeSpan PollWindow
     {
-        get => TimeSpan.FromTicks(System.Threading.Interlocked.Read(ref _pollWindowTicks));
+        get => TimeSpan.FromTicks(PollWindowTicks);
         set
         {
             if (value < TimeSpan.Zero)
@@ -88,4 +88,6 @@ public static class GpuHostWaitOptions
             System.Threading.Interlocked.Exchange(ref _pollWindowTicks, value.Ticks);
         }
     }
+
+    internal static long PollWindowTicks => System.Threading.Interlocked.Read(ref _pollWindowTicks);
 }
