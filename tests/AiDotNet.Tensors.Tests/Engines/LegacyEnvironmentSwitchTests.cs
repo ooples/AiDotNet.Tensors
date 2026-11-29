@@ -232,65 +232,110 @@ public sealed class LegacyEnvironmentSwitchTests
         Assert.True(missing.Count == 0, "Not covered: " + string.Join(", ", missing));
     }
 
-    // The files that still read AIDOTNET_* variables directly: subsystems outside the GPU engine and compiled training
-    // (CPU kernels, BLAS, autodiff, helpers, licensing), not converted yet. The list may only shrink.
-    private static readonly string[] s_notYetConverted =
+    // The files that still read AIDOTNET_* variables directly, with how many reads each has: subsystems outside the GPU
+    // engine and compiled training (CPU kernels, BLAS, autodiff, helpers, licensing) plus GPU-side reads through named
+    // constants, not converted yet. The counts may only fall: a new read in a listed file fails as a new file does.
+    private static readonly Dictionary<string, int> s_notYetConverted = new(StringComparer.Ordinal)
     {
-        "src/AiDotNet.Tensors/Engines/AiDotNetEngine.cs",
-        "src/AiDotNet.Tensors/Engines/Autodiff/BackwardParallel.cs",
-        "src/AiDotNet.Tensors/Engines/Autodiff/BackwardRecycler.cs",
-        "src/AiDotNet.Tensors/Engines/Autodiff/CompiledBackwardWalk.cs",
-        "src/AiDotNet.Tensors/Engines/Autodiff/CompiledDelegateChain.cs",
-        "src/AiDotNet.Tensors/Engines/Autodiff/GradientDeferral.cs",
-        "src/AiDotNet.Tensors/Engines/Autodiff/GradientTape.cs",
-        "src/AiDotNet.Tensors/Engines/BlasManaged/Autotune/AutotuneDispatcher.cs",
-        "src/AiDotNet.Tensors/Engines/BlasManaged/Autotune/BlockSizeSweep.cs",
-        "src/AiDotNet.Tensors/Engines/BlasManaged/BlasManaged.cs",
-        "src/AiDotNet.Tensors/Engines/BlasManaged/CcxGemmPool.cs",
-        "src/AiDotNet.Tensors/Engines/BlasManaged/CpuTopology.cs",
-        "src/AiDotNet.Tensors/Engines/BlasManaged/GemmShapeHistogram.cs",
-        "src/AiDotNet.Tensors/Engines/BlasManaged/Microkernels/Avx2/Avx2Fp32_6x16.cs",
-        "src/AiDotNet.Tensors/Engines/BlasManaged/Strategies/PackBothStrategy.cs",
-        "src/AiDotNet.Tensors/Engines/BlasManaged/Strategies/StreamingStrategy.cs",
-        "src/AiDotNet.Tensors/Engines/CpuEngine.LstmSequence.cs",
-        "src/AiDotNet.Tensors/Engines/CpuEngine.Mlp.cs",
-        "src/AiDotNet.Tensors/Engines/CpuEngine.MultiHeadAttention.cs",
-        "src/AiDotNet.Tensors/Engines/CpuEngine.RfftMagnitude.Mkl.cs",
-        "src/AiDotNet.Tensors/Engines/CpuEngine.SingleOutputConvBias.cs",
-        "src/AiDotNet.Tensors/Engines/CpuEngine.cs",
-        "src/AiDotNet.Tensors/Engines/GroupedConvolution.cs",
-        "src/AiDotNet.Tensors/Engines/InferenceWorkspaceDemandScope.cs",
-        "src/AiDotNet.Tensors/Engines/SharedStepScratch.cs",
-        "src/AiDotNet.Tensors/Engines/Simd/AdamMomentKernels.cs",
-        "src/AiDotNet.Tensors/Engines/Simd/Conv1x1Gemm.cs",
-        "src/AiDotNet.Tensors/Engines/Simd/DepthwiseConv3x3.Avx512.cs",
-        "src/AiDotNet.Tensors/Engines/Simd/DirectConvAvx2.cs",
-        "src/AiDotNet.Tensors/Engines/Simd/JitGemmAvx2.cs",
-        "src/AiDotNet.Tensors/Engines/Simd/SimdGemm.NarrowN512.cs",
-        "src/AiDotNet.Tensors/Engines/Simd/SimdGemm.Vector512Direct.cs",
-        "src/AiDotNet.Tensors/Engines/Simd/SimdGemm.cs",
-        "src/AiDotNet.Tensors/Engines/Simd/SmallOutConv.cs",
-        "src/AiDotNet.Tensors/Engines/Simd/WinogradF43.Blocked.cs",
-        "src/AiDotNet.Tensors/Engines/Simd/WinogradF43.FewPatches.cs",
-        "src/AiDotNet.Tensors/Engines/Simd/WinogradF43.Gemm512.cs",
-        "src/AiDotNet.Tensors/Engines/Simd/WinogradF43.cs",
-        "src/AiDotNet.Tensors/Engines/Training/DpSgdFusedStep.cs",
-        "src/AiDotNet.Tensors/Engines/Training/MultiSlotFusedStep.cs",
-        "src/AiDotNet.Tensors/Engines/Training/WganGpFusedStep.cs",
-        "src/AiDotNet.Tensors/Helpers/AutoTensorCache.cs",
-        "src/AiDotNet.Tensors/Helpers/CpuParallelSettings.cs",
-        "src/AiDotNet.Tensors/Helpers/Im2ColHelper.cs",
-        "src/AiDotNet.Tensors/Helpers/PersistentParallelExecutor.cs",
-        "src/AiDotNet.Tensors/Helpers/SimdConvHelper.cs",
-        "src/AiDotNet.Tensors/Helpers/TensorAllocator.cs",
-        "src/AiDotNet.Tensors/Helpers/TensorArena.cs",
-        "src/AiDotNet.Tensors/Licensing/AsymmetricEntitlementVerifier.cs",
-        "src/AiDotNet.Tensors/Licensing/PersistenceGuard.cs",
-        "src/AiDotNet.Tensors/Licensing/SignedEntitlement.cs",
-        "src/AiDotNet.Tensors/LinearAlgebra/StreamingTensorPool.cs",
-        "src/AiDotNet.Tensors/LinearAlgebra/Tensor.cs",
-        "src/AiDotNet.Tensors/LinearAlgebra/TensorBase.cs",
+        ["src/AiDotNet.Tensors/Engines/AiDotNetEngine.cs"] = 3,
+        ["src/AiDotNet.Tensors/Engines/Autodiff/BackwardParallel.cs"] = 2,
+        ["src/AiDotNet.Tensors/Engines/Autodiff/BackwardRecycler.cs"] = 3,
+        ["src/AiDotNet.Tensors/Engines/Autodiff/CompiledBackwardWalk.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Autodiff/CompiledDelegateChain.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Autodiff/GradientDeferral.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Autodiff/GradientTape.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/BlasManaged/Autotune/AutotuneDispatcher.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/BlasManaged/Autotune/BlockSizeSweep.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/BlasManaged/BlasManaged.cs"] = 8,
+        ["src/AiDotNet.Tensors/Engines/BlasManaged/CcxGemmPool.cs"] = 4,
+        ["src/AiDotNet.Tensors/Engines/BlasManaged/CpuTopology.cs"] = 2,
+        ["src/AiDotNet.Tensors/Engines/BlasManaged/GemmShapeHistogram.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/BlasManaged/Microkernels/Avx2/Avx2Fp32_6x16.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/BlasManaged/Strategies/PackBothStrategy.cs"] = 3,
+        ["src/AiDotNet.Tensors/Engines/BlasManaged/Strategies/StreamingStrategy.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Compilation/CompiledTrainingDiagnostics.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/CpuEngine.LstmSequence.cs"] = 2,
+        ["src/AiDotNet.Tensors/Engines/CpuEngine.Mlp.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/CpuEngine.MultiHeadAttention.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/CpuEngine.RfftMagnitude.Mkl.cs"] = 2,
+        ["src/AiDotNet.Tensors/Engines/CpuEngine.SingleOutputConvBias.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/CpuEngine.cs"] = 8,
+        ["src/AiDotNet.Tensors/Engines/DevicePrimitives/GpuMemoryBudget.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/DirectGpu/CUDA/CudaBackend.ExternalKernels.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/DirectGpu/CUDA/CudaContextScheduling.cs"] = 2,
+        ["src/AiDotNet.Tensors/Engines/DirectGpu/CUDA/Ptx/DirectPtxCubinArtifact.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/DirectGpu/CUDA/Ptx/DirectPtxFeatureGate.cs"] = 2,
+        ["src/AiDotNet.Tensors/Engines/DirectGpu/HIP/HipBackend.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/DirectGpu/OpenCL/OpenClBackend.cs"] = 5,
+        ["src/AiDotNet.Tensors/Engines/DirectGpu/Telemetry/SupabaseGpuTuningExchange.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/DirectGpu/Telemetry/SupabaseTelemetryClient.cs"] = 2,
+        ["src/AiDotNet.Tensors/Engines/DirectGpu/Vulkan/VulkanBackend.DeferredSubmit.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Gpu/GpuExecutionOptions.cs"] = 4,
+        ["src/AiDotNet.Tensors/Engines/GroupedConvolution.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/InferenceWorkspaceDemandScope.cs"] = 2,
+        ["src/AiDotNet.Tensors/Engines/SharedStepScratch.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Simd/AdamMomentKernels.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Simd/Conv1x1Gemm.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Simd/DepthwiseConv3x3.Avx512.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Simd/DirectConvAvx2.cs"] = 4,
+        ["src/AiDotNet.Tensors/Engines/Simd/JitGemmAvx2.cs"] = 2,
+        ["src/AiDotNet.Tensors/Engines/Simd/SimdGemm.NarrowN512.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Simd/SimdGemm.Vector512Direct.cs"] = 3,
+        ["src/AiDotNet.Tensors/Engines/Simd/SimdGemm.cs"] = 13,
+        ["src/AiDotNet.Tensors/Engines/Simd/SmallOutConv.cs"] = 2,
+        ["src/AiDotNet.Tensors/Engines/Simd/WinogradF43.Blocked.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Simd/WinogradF43.FewPatches.cs"] = 2,
+        ["src/AiDotNet.Tensors/Engines/Simd/WinogradF43.Gemm512.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Simd/WinogradF43.cs"] = 6,
+        ["src/AiDotNet.Tensors/Engines/Training/DpSgdFusedStep.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Training/MultiSlotFusedStep.cs"] = 1,
+        ["src/AiDotNet.Tensors/Engines/Training/WganGpFusedStep.cs"] = 1,
+        ["src/AiDotNet.Tensors/Helpers/AutoTensorCache.cs"] = 1,
+        ["src/AiDotNet.Tensors/Helpers/Autotune/AutotuneCache.cs"] = 1,
+        ["src/AiDotNet.Tensors/Helpers/Autotune/TunedKernels/TunedKernelRegistry.cs"] = 5,
+        ["src/AiDotNet.Tensors/Helpers/CpuParallelSettings.cs"] = 6,
+        ["src/AiDotNet.Tensors/Helpers/Im2ColHelper.cs"] = 2,
+        ["src/AiDotNet.Tensors/Helpers/PersistentParallelExecutor.cs"] = 5,
+        ["src/AiDotNet.Tensors/Helpers/SimdConvHelper.cs"] = 1,
+        ["src/AiDotNet.Tensors/Helpers/TensorAllocator.cs"] = 1,
+        ["src/AiDotNet.Tensors/Helpers/TensorArena.cs"] = 2,
+        ["src/AiDotNet.Tensors/Licensing/AsymmetricEntitlementVerifier.cs"] = 2,
+        ["src/AiDotNet.Tensors/Licensing/PersistenceGuard.cs"] = 1,
+        ["src/AiDotNet.Tensors/Licensing/SignedEntitlement.cs"] = 2,
+        ["src/AiDotNet.Tensors/LinearAlgebra/StreamingTensorPool.cs"] = 1,
+        ["src/AiDotNet.Tensors/LinearAlgebra/Tensor.cs"] = 1,
+        ["src/AiDotNet.Tensors/LinearAlgebra/TensorBase.cs"] = 1,
     };
+
+    /// <summary>
+    /// Direct AIDOTNET_* reads per source file: <c>GetEnvironmentVariable</c> with an <c>"AIDOTNET_</c> literal or with
+    /// any constant declared anywhere in src as an <c>"AIDOTNET_</c> string (qualified or not), plus one for a file that
+    /// enumerates the environment (<c>GetEnvironmentVariables()</c>) for an <c>"AIDOTNET_</c> prefix.
+    /// </summary>
+    internal static Dictionary<string, int> CountDirectAidotnetReads(string repositoryRoot)
+    {
+        var files = System.IO.Directory.EnumerateFiles(System.IO.Path.Combine(repositoryRoot, "src"), "*.cs",
+                System.IO.SearchOption.AllDirectories)
+            .Where(f => !f.Contains(System.IO.Path.DirectorySeparatorChar + "bin" + System.IO.Path.DirectorySeparatorChar)
+                        && !f.Contains(System.IO.Path.DirectorySeparatorChar + "obj" + System.IO.Path.DirectorySeparatorChar))
+            .ToDictionary(f => f, System.IO.File.ReadAllText);
+        var constantPattern = new System.Text.RegularExpressions.Regex(@"const\s+string\s+(\w+)\s*=\s*""AIDOTNET_");
+        var constants = files.Values.SelectMany(t => constantPattern.Matches(t).Cast<System.Text.RegularExpressions.Match>())
+            .Select(m => m.Groups[1].Value).Distinct().OrderBy(n => n, StringComparer.Ordinal).ToList();
+        string alternatives = constants.Count == 0 ? "(?!)" : string.Join("|", constants);
+        var readPattern = new System.Text.RegularExpressions.Regex(
+            @"GetEnvironmentVariable\(\s*(?:""AIDOTNET_|(?:[\w.]+\.)?(?:" + alternatives + @")\b)");
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var pair in files)
+        {
+            string relative = pair.Key.Substring(repositoryRoot.Length + 1).Replace('\\', '/');
+            if (relative == "src/AiDotNet.Tensors/Engines/LegacyEnvironmentOption.cs") continue;
+            int n = readPattern.Matches(pair.Value).Count;
+            if (pair.Value.Contains("GetEnvironmentVariables(") && pair.Value.Contains("\"AIDOTNET_")) n++;
+            if (n > 0) counts[relative] = n;
+        }
+        return counts;
+    }
 
     [Fact]
     public void No_source_file_reads_an_AIDOTNET_variable_outside_the_legacy_option_helper()
@@ -299,16 +344,80 @@ public sealed class LegacyEnvironmentSwitchTests
         while (root is not null && !System.IO.Directory.Exists(System.IO.Path.Combine(root.FullName, "src", "AiDotNet.Tensors")))
             root = root.Parent;
         Assert.True(root is not null, "The repository root was not found above " + AppContext.BaseDirectory);
-        var readers = System.IO.Directory.EnumerateFiles(System.IO.Path.Combine(root!.FullName, "src"), "*.cs",
-                System.IO.SearchOption.AllDirectories)
-            .Where(f => System.IO.File.ReadAllText(f).Contains("GetEnvironmentVariable(\"AIDOTNET_"))
-            .Select(f => f.Substring(root.FullName.Length + 1).Replace('\\', '/'))
-            .Where(f => f != "src/AiDotNet.Tensors/Engines/LegacyEnvironmentOption.cs")
-            .ToList();
-        var unexpected = readers.Except(s_notYetConverted).OrderBy(f => f).ToList();
-        Assert.True(unexpected.Count == 0, "Read AIDOTNET_* directly; use LegacyEnvironmentOption: " + string.Join(", ", unexpected));
-        var converted = s_notYetConverted.Except(readers).ToList();
-        Assert.True(converted.Count == 0, "No longer read AIDOTNET_* directly; drop them from the list: " + string.Join(", ", converted));
+        var readers = CountDirectAidotnetReads(root!.FullName);
+        var grown = readers.Where(r => !s_notYetConverted.TryGetValue(r.Key, out int allowed) || r.Value > allowed)
+            .Select(r => r.Key + " (" + r.Value + ")").OrderBy(f => f, StringComparer.Ordinal).ToList();
+        Assert.True(grown.Count == 0, "Read AIDOTNET_* directly; use LegacyEnvironmentOption: " + string.Join(", ", grown));
+        var shrunk = s_notYetConverted.Where(l => !readers.TryGetValue(l.Key, out int now) || now < l.Value)
+            .Select(l => l.Key).OrderBy(f => f, StringComparer.Ordinal).ToList();
+        Assert.True(shrunk.Count == 0, "Fewer direct AIDOTNET_* reads now; lower or drop their entries: " + string.Join(", ", shrunk));
+    }
+
+    [Fact]
+    public void The_read_scan_sees_literal_constant_and_qualified_constant_reads()
+    {
+        string root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "aidotnet-scan-" + Guid.NewGuid().ToString("N"));
+        string dir = System.IO.Path.Combine(root, "src", "X");
+        System.IO.Directory.CreateDirectory(dir);
+        try
+        {
+            System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "A.cs"),
+                "class A { const string V = \"AIDOTNET_A\"; void F() { System.Environment.GetEnvironmentVariable(\"AIDOTNET_B\"); System.Environment.GetEnvironmentVariable(V); } }");
+            System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "B.cs"),
+                "class B { void F() { System.Environment.GetEnvironmentVariable(A.V); System.Environment.GetEnvironmentVariable(\"PATH\"); } }");
+            var counts = CountDirectAidotnetReads(root);
+            Assert.Equal(2, counts["src/X/A.cs"]);
+            Assert.Equal(1, counts["src/X/B.cs"]);
+        }
+        finally { System.IO.Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void A_read_once_option_set_after_it_was_first_read_takes_effect_at_once()
+    {
+        var option = new LegacyEnvironmentOption<bool>("AIDOTNET_TEST_LATE_SET_" + Guid.NewGuid().ToString("N"),
+            "Test.LateSet", false, LegacyEnvironmentParse.OnlyIfOne, readEveryTime: false);
+        Assert.False(option.Value);   // resolves (and caches) the unset reading
+        option.Set(true);
+        Assert.True(option.Value);
+        option.SetOrClear(false);    // restoring the unset value leaves the option unset, not pinned
+        Assert.False(option.IsSet);
+        Assert.False(option.Value);
+    }
+
+    [Fact]
+    public void A_set_after_a_one_time_consumer_took_the_value_warns_once()
+    {
+        var option = new LegacyEnvironmentOption<bool>("AIDOTNET_TEST_CONSUMED_" + Guid.NewGuid().ToString("N"),
+            "Test.Consumed", false, LegacyEnvironmentParse.OnlyIfOne, readEveryTime: false);
+        option.Set(true);
+        Assert.Equal(0, option.LateSetWarningCount);
+        Assert.True(option.Consume("the test consumer"));
+        option.Set(false);
+        option.Set(true);
+        Assert.Equal(1, option.LateSetWarningCount);
+    }
+
+    [Fact]
+    public void Released_codegen_architectures_follow_a_late_set_of_the_option()
+    {
+        var option = AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.DeclaredKernelArchitecturesOption;
+        bool wasSet = option.IsSet;
+        var saved = option.Value;
+        try
+        {
+            // 8.9 has the codegen conveyor (>= 7.5) but is not on the documented default lanes (7.5, GA102 8.6).
+            option.Set("all");
+            Assert.True(AiDotNet.Tensors.Engines.DirectGpu.CUDA.Ptx.DirectPtxArchitecture.HasReleasedCodegenKernels(8, 9));
+            option.Set("75");
+            Assert.False(AiDotNet.Tensors.Engines.DirectGpu.CUDA.Ptx.DirectPtxArchitecture.HasReleasedCodegenKernels(8, 9));
+            option.Set("89");
+            Assert.True(AiDotNet.Tensors.Engines.DirectGpu.CUDA.Ptx.DirectPtxArchitecture.HasReleasedCodegenKernels(8, 9));
+        }
+        finally
+        {
+            if (wasSet) option.Set(saved); else option.Clear();
+        }
     }
 
     [Fact]

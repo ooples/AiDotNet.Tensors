@@ -145,7 +145,7 @@ internal sealed class LazyTensorScope : IDisposable
     internal static bool DeferGpuTrainingOutputs
     {
         get => CompiledTrainingOptions.DeferGpuTraceOutputs;
-        set => CompiledTrainingOptions.DeferGpuTraceOutputs = value;
+        set => CompiledTrainingOptions.DeferGpuTraceOutputsOption.SetOrClear(value);
     }
 
     // CPU tracing can postpone primal allocation until a value is actually used.
@@ -153,7 +153,7 @@ internal sealed class LazyTensorScope : IDisposable
     internal static bool DeferCpuTrainingOutputs
     {
         get => CompiledTrainingOptions.DeferCpuTraceOutputs;
-        set => CompiledTrainingOptions.DeferCpuTraceOutputs = value;
+        set => CompiledTrainingOptions.DeferCpuTraceOutputsOption.SetOrClear(value);
     }
 
     /// <summary>Number of lazy operations recorded.</summary>

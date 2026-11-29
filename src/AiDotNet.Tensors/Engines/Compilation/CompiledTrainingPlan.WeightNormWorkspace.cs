@@ -9,7 +9,7 @@ internal sealed partial class CompiledTrainingPlan<T>
     internal static bool CpuWeightNormWorkspaceEnabled
     {
         get => CompiledTrainingOptions.CpuWeightNormWorkspace;
-        set => CompiledTrainingOptions.CpuWeightNormWorkspace = value;
+        set => CompiledTrainingOptions.CpuWeightNormWorkspaceOption.SetOrClear(value);
     }
 
     private WeightNormWorkspaceLayout? _weightNormWorkspace;

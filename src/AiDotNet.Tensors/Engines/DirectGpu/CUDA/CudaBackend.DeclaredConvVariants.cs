@@ -338,7 +338,7 @@ public sealed partial class CudaBackend
         }
     }
 
-    private static readonly bool s_transposeAsConvDisabled =
+    private static bool s_transposeAsConvDisabled =>
         !AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.TransposeAsConvolution;
 
     public void DepthwiseConv2D(IGpuBuffer input, IGpuBuffer kernel, IGpuBuffer output,

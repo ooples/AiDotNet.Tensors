@@ -44,9 +44,9 @@ public static class GpuMemoryTracker
     internal static readonly LegacyEnvironmentOption<bool> DumpAtPeakOption = LegacyEnvironmentParse.DefaultOff(
         "AIDOTNET_GPU_MEMTRACK_PEAKDUMP", Owner + nameof(DumpAtPeak), readEveryTime: false);
     internal static readonly LegacyEnvironmentOption<string?> ReportFileOption = LegacyEnvironmentParse.Path(
-        "AIDOTNET_GPU_MEMTRACK_FILE", Owner + nameof(ReportFile), readEveryTime: false);
+        "AIDOTNET_GPU_MEMTRACK_FILE", Owner + nameof(ReportFile), readEveryTime: true);
     internal static readonly LegacyEnvironmentOption<string?> DownloadTraceFileOption = LegacyEnvironmentParse.Path(
-        "AIDOTNET_GPU_DOWNLOAD_TRACE_FILE", Owner + nameof(DownloadTraceFile), readEveryTime: false);
+        "AIDOTNET_GPU_DOWNLOAD_TRACE_FILE", Owner + nameof(DownloadTraceFile), readEveryTime: true);
     internal static readonly LegacyEnvironmentOption<int> StackDepthOption = new(
         "AIDOTNET_GPU_MEMTRACK_DEPTH", Owner + nameof(StackDepth), DefaultStackDepth,
         static value => int.TryParse(value, out int d) && d > 0 ? d : DefaultStackDepth, readEveryTime: false);

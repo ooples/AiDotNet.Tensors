@@ -10,7 +10,7 @@ internal sealed partial class CompiledTrainingPlan<T>
     internal static bool GpuWeightNormWorkspaceEnabled
     {
         get => CompiledTrainingOptions.GpuWeightNormWorkspace;
-        set => CompiledTrainingOptions.GpuWeightNormWorkspace = value;
+        set => CompiledTrainingOptions.GpuWeightNormWorkspaceOption.SetOrClear(value);
     }
 
     private static bool IsWeightNormWorkspaceConvolution(CompiledStep<T> step)

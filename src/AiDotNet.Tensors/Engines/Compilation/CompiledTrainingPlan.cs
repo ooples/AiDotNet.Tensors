@@ -120,7 +120,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     // Device-resident uncaptured step (StepResident): the capture body run as ordinary launches whenever the
     // captured graph is not in use (warmup, capture disabled, or capture failed). AIDOTNET_COMPILED_RESIDENT_STEP=0
     // restores the host-centric StepEager for those steps.
-    private static readonly bool s_residentStepEnabled =
+    private static bool s_residentStepEnabled =>
         CompiledTrainingOptions.ResidentStep;
     // Graph capture is default-on (s_graphStepEnabled), but the hardcoded-path
     // %TEMP%/aidotnet_graphstep_diag.txt writes must NOT run for ordinary
@@ -5557,7 +5557,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     internal static bool LeaseBackwardScratch
     {
         get => CompiledTrainingOptions.GpuScratchLeases;
-        set => CompiledTrainingOptions.GpuScratchLeases = value;
+        set => CompiledTrainingOptions.GpuScratchLeasesOption.SetOrClear(value);
     }
 
     /// <summary>
@@ -5577,7 +5577,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     internal static bool LendForwardSlots
     {
         get => CompiledTrainingOptions.GpuLendForwardSlots;
-        set => CompiledTrainingOptions.GpuLendForwardSlots = value;
+        set => CompiledTrainingOptions.GpuLendForwardSlotsOption.SetOrClear(value);
     }
 
     /// <summary>
@@ -5690,7 +5690,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     internal static bool LeaseForwardOutputs
     {
         get => CompiledTrainingOptions.GpuForwardLeases;
-        set => CompiledTrainingOptions.GpuForwardLeases = value;
+        set => CompiledTrainingOptions.GpuForwardLeasesOption.SetOrClear(value);
     }
 
     // Forward span leases (ForwardSpanLeasePlan): the forward step each forward action runs (-1: a fused or fixed action),
@@ -5794,7 +5794,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     internal static bool ReleaseUnusedMemoryBeforeCapture
     {
         get => CompiledTrainingOptions.GpuReleaseBeforeCapture;
-        set => CompiledTrainingOptions.GpuReleaseBeforeCapture = value;
+        set => CompiledTrainingOptions.GpuReleaseBeforeCaptureOption.SetOrClear(value);
     }
 
     private int[]? _spanStepOfAction;
@@ -5814,7 +5814,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     internal static bool PoolAliasTargetGradients
     {
         get => CompiledTrainingOptions.GpuPoolAliasGradients;
-        set => CompiledTrainingOptions.GpuPoolAliasGradients = value;
+        set => CompiledTrainingOptions.GpuPoolAliasGradientsOption.SetOrClear(value);
     }
 
     /// <summary>Test hook: the device buffers this plan's step scratch holds now (kept slots, transient arena, free leases).</summary>

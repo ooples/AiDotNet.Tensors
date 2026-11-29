@@ -64,6 +64,61 @@ public sealed class GpuOversubscriptionTests
     }
 
     [Fact]
+    public void Other_usage_is_remeasured_so_a_process_that_starts_later_is_counted_and_one_that_exits_is_not()
+    {
+        var account = DeviceMemoryAccount.CreateDetachedForTests("remeasuretest:0");
+        account.DeviceTotalBytes = 1_000_000;
+        long used = 100_000;   // the device's used memory as the probe reports it (this reserve included)
+        account.SetUsageProbe(() => used, sysmemFallbackPossible: true);
+        account.ResetOversubscriptionForTests(otherUsageBytes: 0);
+        using var warnings = new LegacyEnvironmentSwitchTests.WarningRecorder("remeasuretest:0 is oversubscribed");
+        long reserved = 0;
+        try
+        {
+            // Another process held 500 KB when the reserve was first checked, then exits: with only the first reading
+            // a 550 KB reserve + 500 KB would warn falsely; re-measured (100 KB of other usage) it fits.
+            used = 600_000;
+            account.Reserve(100_000); reserved += 100_000;
+            Assert.Equal(500_000, account.OtherUsageBytes);
+            used = 550_000 + 100_000;
+            account.ResetOversubscriptionForTests(account.OtherUsageBytes);   // forget the rate limit, keep the reading
+            account.Reserve(450_000); reserved += 450_000;
+            Assert.Equal(0, warnings.Count);
+            Assert.Equal(100_000, account.OtherUsageBytes);
+
+            // A process that starts later takes 700 KB: re-measured, a 550 KB reserve + 700 KB other > 1 MB.
+            used = 550_001 + 700_000;
+            account.ResetOversubscriptionForTests(account.OtherUsageBytes);
+            account.Reserve(1); reserved += 1;
+            Assert.Equal(1, warnings.Count);
+        }
+        finally
+        {
+            account.Unreserve(reserved);
+            account.SetUsageProbe(null, sysmemFallbackPossible: true);
+        }
+    }
+
+    [Fact]
+    public void Where_the_driver_fails_an_over_reserve_instead_of_backing_it_nothing_warns()
+    {
+        var account = DeviceMemoryAccount.CreateDetachedForTests("tcctest:0");
+        account.DeviceTotalBytes = 1_000_000;
+        account.SetUsageProbe(null, sysmemFallbackPossible: false);
+        account.ResetOversubscriptionForTests(otherUsageBytes: 900_000);
+        using var warnings = new LegacyEnvironmentSwitchTests.WarningRecorder("tcctest:0 is oversubscribed");
+        try
+        {
+            account.Reserve(500_000);
+            Assert.Equal(0, warnings.Count);
+        }
+        finally
+        {
+            account.Unreserve(500_000);
+        }
+    }
+
+    [Fact]
     public void Stats_report_the_reserve_beside_the_devices_total()
     {
         var total = GpuMemoryStats.Stats();

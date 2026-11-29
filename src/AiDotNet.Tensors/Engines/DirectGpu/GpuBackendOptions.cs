@@ -36,7 +36,9 @@ public static class GpuBackendOptions
     }
 
     private const string Owner = nameof(GpuBackendOptions) + ".";
-    private static readonly GpuBackendType[] DefaultOrder = { GpuBackendType.Cuda, GpuBackendType.OpenCl, GpuBackendType.Hip };
+    // Read-only: handed out as the option's value, so callers must not be able to change the default for everyone.
+    private static readonly IReadOnlyList<GpuBackendType> DefaultOrder =
+        Array.AsReadOnly(new[] { GpuBackendType.Cuda, GpuBackendType.OpenCl, GpuBackendType.Hip });
 
     internal static readonly LegacyEnvironmentOption<IReadOnlyList<GpuBackendType>> BackendOrderOption = new(
         "AIDOTNET_DIRECTGPU_BACKENDS", Owner + nameof(BackendOrder), DefaultOrder, ParseLegacyBackendOrder,
@@ -51,7 +53,8 @@ public static class GpuBackendOptions
     /// The backends a <see cref="DirectGpuEngine"/> tries, in order, taking the first that can be created. Default:
     /// CUDA, OpenCL, HIP (Vulkan only when listed). An empty list disables the direct GPU backends: engines run on the
     /// CPU, and say so with a warning. Ignored while <see cref="RequiredBackend"/> is set. Read when an engine is
-    /// created.
+    /// created, so set it before then: an engine already created keeps the backend it chose (or its CPU fallback),
+    /// and a later change applies only to engines created afterwards.
     /// </summary>
     /// <remarks>
     /// Replaces the <c>AIDOTNET_DIRECTGPU_BACKENDS</c> environment variable (a comma-separated list, or <c>none</c>),
