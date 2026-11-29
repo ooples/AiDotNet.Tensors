@@ -117,6 +117,8 @@ public sealed partial class HipBackend
             WinogradF23KernelTemplate.GetKernelNames(WinogradKernelGroup.Fused), fastMath: false);
         Add("winograd_f43", WinogradF43KernelTemplate.GetModuleSource(WinogradKernelDialect.Hip),
             WinogradF43KernelTemplate.GetKernelNames(), fastMath: false);
+        Add("preactivated_conv", PreActivatedConvKernelTemplate.GetModuleSource(WinogradKernelDialect.Hip),
+            PreActivatedConvKernelTemplate.GetKernelNames(), fastMath: false);
         Add("bn_register", BatchNormRegisterKernelTemplate.GetModuleSourceWithUnpacked(WinogradKernelDialect.Hip),
             BatchNormRegisterKernelTemplate.GetKernelNames().Concat(BatchNormRegisterKernelTemplate.GetUnpackedKernelNames()),
             fastMath: false);
