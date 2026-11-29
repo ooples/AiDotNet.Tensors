@@ -50,9 +50,13 @@ internal static unsafe partial class WinogradF43
     /// A/B at four threads, F(4x4) vs direct: EPYC 7763 (256-bit) 2.47-2.55 vs 3.54-3.72 ms, EPYC 9V74 (Zen 4, half-rate
     /// 512-bit) 2.09-2.10 vs 2.87, but EPYC 9V45 (Zen 5, full-rate) 1.38-1.46 vs 1.29-1.33.
     /// </summary>
-    internal static readonly int s_minPatches =
-        int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_WINOGRAD_MIN_PATCHES"), out int minPatches) && minPatches > 0
-            ? minPatches : DirectKernelIsFullRate512 ? FullRateMinPatches : s_minBackwardPatchesDefault;
+    // Decided on every call (the environment override is read once): which direct tile runs follows
+    // CpuConvolutionOptions.UseAvx512Convolution, which may be set after this type loads.
+    internal static int s_minPatches => s_minPatchesOverride > 0 ? s_minPatchesOverride
+        : DirectKernelIsFullRate512 ? FullRateMinPatches : s_minBackwardPatchesDefault;
+
+    private static readonly int s_minPatchesOverride =
+        int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_WINOGRAD_MIN_PATCHES"), out int minPatches) && minPatches > 0 ? minPatches : 0;
 
     /// <summary>The forward's patch floor where <see cref="DirectKernelIsFullRate512"/>.</summary>
     internal const int FullRateMinPatches = 128;
@@ -80,13 +84,15 @@ internal static unsafe partial class WinogradF43
     /// 1.28 against 1.39 on EPYC 9V45), but not on Zen 4's half-rate unit (2.89 against 2.08 on EPYC 9V74) or the 256-bit
     /// kernel. An explicit AIDOTNET_WINOGRAD_MIN_BACKWARD_PATCHES keeps both gradients on one floor.
     /// </summary>
-    internal static readonly int s_minInputGradientPatches =
-        Environment.GetEnvironmentVariable("AIDOTNET_WINOGRAD_MIN_BACKWARD_PATCHES") is null && DirectKernelIsFullRate512
-            ? FullRateInputGradientMinPatches : s_minBackwardPatches;
+    internal static int s_minInputGradientPatches =>
+        !s_backwardPatchesOverridden && DirectKernelIsFullRate512 ? FullRateInputGradientMinPatches : s_minBackwardPatches;
+
+    private static readonly bool s_backwardPatchesOverridden =
+        Environment.GetEnvironmentVariable("AIDOTNET_WINOGRAD_MIN_BACKWARD_PATCHES") is not null;
 
     /// <summary>Whether the direct forward and input gradient run their 512-bit tile on a full-rate unit: the host is
     /// <see cref="CpuMicroarchitecture.FullRateVector512"/> and <see cref="DirectConvAvx2.UsesAvx512Kernel"/> (.NET 9+,
-    /// CpuConvolutionOptions.UseAvx512DirectConvolution on). Otherwise the direct kernel runs 256-bit or half-rate and F(4x4) takes
+    /// CpuConvolutionOptions.UseAvx512Convolution on). Otherwise the direct kernel runs 256-bit or half-rate and F(4x4) takes
     /// fewer patches.</summary>
     internal static bool DirectKernelIsFullRate512 => CpuMicroarchitecture.FullRateVector512 && DirectConvAvx2.UsesAvx512Kernel;
 

@@ -16,7 +16,16 @@ internal static class CpuMicroarchitecture
     /// AMD Zen 5) win: ResNet-18's 256 -> 256 input gradient on 8x8 planes ran 2.89 ms direct against 2.08 Winograd on
     /// an EPYC 9V74, and 1.76 against 2.12 on a Xeon 8573C.
     /// </summary>
-    internal static readonly bool HalfRateVector512 = DetectHalfRateVector512();
+    internal static bool HalfRateVector512 => s_halfRateOverrideForTest ?? s_detectedHalfRate;
+
+    private static readonly bool s_detectedHalfRate = DetectHalfRateVector512();
+
+    /// <summary>
+    /// Tests only: what <see cref="HalfRateVector512"/> reports instead of the CPUID decision (null: the detected value).
+    /// It changes routing only (Winograd patch floors), never a kernel's arithmetic, so a full-rate host (or Intel SDE) can
+    /// reproduce a Zen 4 host's routes, and with them its allocations.
+    /// </summary>
+    internal static bool? s_halfRateOverrideForTest;
 
     /// <summary>Whether a full-rate 512-bit unit runs the direct kernels: AVX-512 present and not <see cref="HalfRateVector512"/>.</summary>
     internal static bool FullRateVector512 =>
