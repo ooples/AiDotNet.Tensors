@@ -404,10 +404,13 @@ struct P { size: i32 };
 @compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id : vec3<u32>) {
     let gid = i32(id.x);
     if (gid >= p.size) { return; }
-    // Sign-bit transplant so copysign(1.0, -0.0) returns -1.0 (IEEE).
-    let magBits = bitcast<u32>(abs(a[gid])) & 0x7FFFFFFFu;
-    let signBit = bitcast<u32>(b[gid]) & 0x80000000u;
-    o[gid] = bitcast<f32>(magBits | signBit);
+    // IEngine.TensorCopysign semantics: negative only for a sign source below zero (-0 and NaN give |a|). Decided
+    // on the bits, so a device that flushes subnormals in comparisons still sees -1e-45 as negative.
+    let sb = bitcast<u32>(b[gid]);
+    let mag = bitcast<u32>(a[gid]) & 0x7FFFFFFFu;
+    let sm = sb & 0x7FFFFFFFu;
+    let negative = (sb >> 31u) != 0u && sm != 0u && sm <= 0x7F800000u;
+    o[gid] = bitcast<f32>(select(mag, mag | 0x80000000u, negative));
 }
 ";
 
@@ -421,8 +424,8 @@ struct P { size: i32 };
     let gid = i32(id.x);
     if (gid >= p.size) { return; }
     let bv = b[gid];
-    // torch.fmod(x, 0) = NaN for fp; WGSL rejects a NaN constant expression, so NaN comes from wgsl_f32_bits(0x7FC00000u).
-    if (bv == 0.0) { o[gid] = wgsl_f32_bits(0x7FC00000u); return; }
+    // A zero divisor gives 0, as IEngine.TensorFmod does.
+    if (bv == 0.0) { o[gid] = 0.0; return; }
     let av = a[gid];
     let q = trunc(av / bv);
     o[gid] = av - q * bv;
@@ -439,7 +442,7 @@ struct P { size: i32 };
     let gid = i32(id.x);
     if (gid >= p.size) { return; }
     let av = a[gid]; let bv = b[gid];
-    if (bv == 0.0) { o[gid] = wgsl_f32_bits(0x7FC00000u); return; }
+    if (bv == 0.0) { o[gid] = 0.0; return; } // as IEngine.TensorRemainder
     let q = floor(av / bv);
     o[gid] = av - q * bv;
 }

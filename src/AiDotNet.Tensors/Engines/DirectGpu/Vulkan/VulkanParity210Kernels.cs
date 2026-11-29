@@ -378,13 +378,11 @@ layout(push_constant) uniform P { int size; };
 void main() {
     int gid = int(gl_GlobalInvocationID.x);
     if (gid >= size) return;
-    // Sign-bit based copysign so copysign(1.0, -0.0) = -1.0.
-    // GLSL has no direct sign-bit accessor, so reinterpret as int and
-    // transplant the high bit.
-    float mag = abs(a[gid]);
-    uint bBits = floatBitsToUint(b[gid]);
-    uint outBits = (floatBitsToUint(mag) & 0x7FFFFFFFu) | (bBits & 0x80000000u);
-    o[gid] = uintBitsToFloat(outBits);
+    // IEngine.TensorCopysign semantics: negative only for a sign source below zero (-0 and NaN give |a|). Decided
+    // on the bits, so a device that flushes subnormals in comparisons still sees -1e-45 as negative.
+    uint sb = floatBitsToUint(b[gid]); uint mag = floatBitsToUint(a[gid]) & 0x7FFFFFFFu;
+    uint sm = sb & 0x7FFFFFFFu;
+    o[gid] = uintBitsToFloat((sb >> 31) != 0u && sm != 0u && sm <= 0x7F800000u ? (mag | 0x80000000u) : mag);
 }";
 
     public static string Fmod => Header + ThreeBuf + @"
@@ -393,8 +391,8 @@ void main() {
     int gid = int(gl_GlobalInvocationID.x);
     if (gid >= size) return;
     float bv = b[gid];
-    // torch.fmod(x, 0) = NaN for fp. GLSL has no NAN literal; 0.0/0.0 gives NaN.
-    if (bv == 0.0) { o[gid] = 0.0 / 0.0; return; }
+    // A zero divisor gives 0, as IEngine.TensorFmod does.
+    if (bv == 0.0) { o[gid] = 0.0; return; }
     float av = a[gid];
     float q = trunc(av / bv);
     o[gid] = av - q * bv;
@@ -406,7 +404,7 @@ void main() {
     int gid = int(gl_GlobalInvocationID.x);
     if (gid >= size) return;
     float av = a[gid]; float bv = b[gid];
-    if (bv == 0.0) { o[gid] = 0.0 / 0.0; return; }
+    if (bv == 0.0) { o[gid] = 0.0; return; } // as IEngine.TensorRemainder
     float q = floor(av / bv);
     o[gid] = av - q * bv;
 }";
@@ -752,7 +750,8 @@ void main() {
         float av = a[base_ + k]; float bv = b[base_ + k];
         dot += av * bv; na += av * av; nb += bv * bv;
     }
-    float denom = max(sqrt(na * nb), eps);
+    // Each norm clamped on its own (max(|a|, eps) * max(|b|, eps)), as IEngine.TensorCosineSimilarity does.
+    float denom = max(sqrt(na), eps) * max(sqrt(nb), eps);
     o[row] = dot / denom;
 }";
 

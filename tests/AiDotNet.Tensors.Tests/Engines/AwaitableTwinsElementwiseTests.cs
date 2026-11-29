@@ -73,6 +73,11 @@ internal static class ElementwiseTwinCases
             return (float)((s < 0 ? -1 : 1) * (0.3 + scale * Math.Abs(s)));
         });
 
+    // A divisor with the cases IEngine defines specially: +0 and -0 (fmod and remainder give 0 there) and NaN.
+    internal static Tensor<float> WithZeroDivisors(int seed, float scale, params int[] shape)
+        => Make(shape, i => i % 4 == 1 ? (i % 8 == 1 ? 0f : -0f) : i % 11 == 5 ? float.NaN
+            : (float)((Math.Sin(seed + 0.61 * i) < 0 ? -1 : 1) * (0.3 + scale * Math.Abs(Math.Sin(seed + 0.61 * i)))));
+
     internal static readonly float[] Specials =
     {
         float.NaN, float.PositiveInfinity, float.NegativeInfinity, 0f, -0f, float.MaxValue, -float.MaxValue,
@@ -108,7 +113,8 @@ internal static class ElementwiseTwinCases
         var gamma = GammaArgument(4, shape);
         var a = Wave(5, 5f, shape);
         var b = Wave(6, 5f, shape);
-        var divisor = NonZero(7, 2f, shape);
+        var divisor = WithZeroDivisors(7, 2f, shape);
+        var signSource = WithSpecials(13, shape);
         var exponent = Wave(8, 3f, shape);
         var integral = Make(shape, i => (i % 7) - 3f);
         var x = WithZeros(9, shape);
@@ -140,7 +146,8 @@ internal static class ElementwiseTwinCases
             new("i0e", e => e.TensorI0eAsync(a), c => c.TensorI0e(a), 1e-6f, 1e-5f),
             new("i1e", e => e.TensorI1eAsync(a), c => c.TensorI1e(a), 1e-6f, 1e-5f),
             new("hypot", e => e.TensorHypotAsync(a, b), c => c.TensorHypot(a, b), 0f, 1e-5f),
-            new("copysign", e => e.TensorCopysignAsync(a, divisor), c => c.TensorCopysign(a, divisor), 0f, 0f),
+            // Sign sources include -0, +0, NaN and the infinities; magnitudes include them too.
+            new("copysign", e => e.TensorCopysignAsync(special, signSource), c => c.TensorCopysign(special, signSource), 0f, 0f),
             new("fmod", e => e.TensorFmodAsync(a, divisor), c => c.TensorFmod(a, divisor), 1e-6f, 1e-5f),
             new("remainder", e => e.TensorRemainderAsync(a, divisor), c => c.TensorRemainder(a, divisor), 1e-6f, 1e-5f),
             new("float power", e => e.TensorFloatPowerAsync(positive, exponent), c => c.TensorFloatPower(positive, exponent), 0f, 1e-5f),
@@ -371,9 +378,10 @@ internal sealed partial class HostAwaitableBackend
         => Binary(a, b, output, size, (x, y) => (float)Math.Sqrt((double)x * x + (double)y * y));
     public Task Parity210CopysignAsync(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int size)
         => Binary(a, b, output, size, (x, y) => y < 0f ? -Math.Abs(x) : Math.Abs(x));
-    public Task Parity210FmodAsync(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int size) => Binary(a, b, output, size, (x, y) => x % y);
+    public Task Parity210FmodAsync(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int size)
+        => Binary(a, b, output, size, (x, y) => y == 0f ? 0f : x % y);
     public Task Parity210RemainderAsync(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int size)
-        => Binary(a, b, output, size, (x, y) => (float)(x - Math.Floor((double)x / y) * y));
+        => Binary(a, b, output, size, (x, y) => y == 0f ? 0f : (float)(x - Math.Floor((double)x / y) * y));
     public Task Parity210FloatPowerAsync(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int size) => Binary(a, b, output, size, (x, y) => (float)Math.Pow(x, y));
     public Task Parity210LogAddExpAsync(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int size)
         => Binary(a, b, output, size, (x, y) => (float)(Math.Max(x, y) + Math.Log(1.0 + Math.Exp(-Math.Abs((double)x - y)))));
