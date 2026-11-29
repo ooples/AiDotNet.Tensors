@@ -2263,6 +2263,10 @@ public class GpuCpuConsistencyTests : IClassFixture<DirectGpuTensorEngineTestFix
     [InlineData(5, 4097)]
     [InlineData(3, 512)]     // the row-kernel threshold
     [InlineData(4, 511)]     // just below it: the one-thread-per-row kernel
+    [InlineData(5, 513)]     // ragged: one past the threshold, two past a thread slice of 256
+    [InlineData(10, 1000)]   // every row pattern twice
+    [InlineData(4096, 16)]   // many narrow rows: one thread per row
+    [InlineData(1500, 600)]  // many wide rows: one block per row
     public void ArgMaxArgMin_WideRows_MatchCpuScanExactly(int rows, int width)
     {
         SkipIfNoDirectGpu();
