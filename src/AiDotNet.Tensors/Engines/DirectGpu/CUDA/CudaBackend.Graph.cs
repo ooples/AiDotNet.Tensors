@@ -767,6 +767,7 @@ public sealed partial class CudaBackend
     /// </summary>
     public unsafe void UploadBytes(IGpuBuffer buffer, byte[] data)
     {
+        CountHostTransferIfCapturing();
         if (buffer is null) throw new ArgumentNullException(nameof(buffer));
         if (data is null) throw new ArgumentNullException(nameof(data));
         using var _ = PushContext();
@@ -780,6 +781,7 @@ public sealed partial class CudaBackend
     /// <summary>Device→host copy of raw bytes (synchronizes the compute stream first).</summary>
     public unsafe byte[] DownloadBytes(IGpuBuffer buffer, int byteCount)
     {
+        CountHostTransferIfCapturing();
         if (buffer is null) throw new ArgumentNullException(nameof(buffer));
         using var _ = PushContext();
         CuBlasNative.CheckCudaResult(CudaNativeBindings.cuStreamSynchronize(_stream), "cuStreamSynchronize(downloadBytes)");

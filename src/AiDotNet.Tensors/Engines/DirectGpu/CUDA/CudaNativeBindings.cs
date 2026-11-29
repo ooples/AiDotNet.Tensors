@@ -410,6 +410,7 @@ internal static class CudaNativeBindings
     public static CudaResult cuMemcpyHtoDAsync(IntPtr dstDevice, IntPtr srcHost, ulong byteCount, IntPtr stream)
     {
         AiDotNet.Tensors.Engines.DirectGpu.GpuLaunchProbe.OnUpload((long)byteCount);
+        AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();
         return cuMemcpyHtoDAsyncNative(dstDevice, srcHost, byteCount, stream);
     }
 
@@ -674,6 +675,7 @@ internal static class CudaNativeBindings
     public static CudaResult cuMemcpyHtoD(IntPtr dstDevice, IntPtr srcHost, ulong byteCount)
     {
         AiDotNet.Tensors.Engines.DirectGpu.GpuLaunchProbe.OnUpload((long)byteCount);
+        AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();
         var stream = CudaCurrentStream.ForCurrentContext();
         return stream != IntPtr.Zero
             ? cuMemcpyHtoDAsyncNative(dstDevice, srcHost, byteCount, stream)
@@ -699,6 +701,7 @@ internal static class CudaNativeBindings
 
         internal static CudaResult CopyDtoH(IntPtr dstHost, IntPtr srcDevice, ulong byteCount, Copy legacy)
         {
+            CudaBackend.CountRawHostTransferIfCapturing();
             var stream = CudaCurrentStream.ForCurrentContext();
             if (stream == IntPtr.Zero) return legacy(dstHost, srcDevice, byteCount);
             var result = cuMemcpyDtoHAsync(dstHost, srcDevice, byteCount, stream);

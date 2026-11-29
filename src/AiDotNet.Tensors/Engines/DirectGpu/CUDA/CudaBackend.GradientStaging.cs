@@ -132,6 +132,7 @@ public sealed partial class CudaBackend : IGradientHostStagingSource
 
         public void EnqueueDownload(IGpuBuffer buffer, int offset, int count)
         {
+            _owner.CountHostTransferIfCapturing();
             Check(buffer, offset, count);
             if (count == 0) return;
             using var _ = _owner.PushContext();
@@ -145,6 +146,7 @@ public sealed partial class CudaBackend : IGradientHostStagingSource
 
         public void EnqueueUploadAt(IGpuBuffer buffer, int bufferOffset, int hostOffset, int count)
         {
+            _owner.CountHostTransferIfCapturing();
             Check(buffer, hostOffset, count);
             if (bufferOffset < 0 || (long)bufferOffset + count > buffer.Size)
                 throw new ArgumentOutOfRangeException(nameof(bufferOffset), "The transfer does not fit the device buffer.");
