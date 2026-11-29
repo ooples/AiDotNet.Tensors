@@ -50,44 +50,71 @@ extern "C" __global__ __launch_bounds__(AIDN_FFTG_THREADS_PER_BLOCK) void fftg_t
 
 // The same two conversions for a plane one of whose sides is short (at most 16: a filter's 3x3 window against its
 // channels, a 1- or 3-channel image against its pixels), where the 32x32 tiles above leave most of each block idle (a
-// 512x9 filter plane used 9 of every 32 threads; #1751). One thread per position of the long side walks the short
-// side, so the long side stays coalesced and every thread moves data. Same element mapping and the same conversion,
-// so the result is bit-identical to the tiled kernels. Block AIDN_FFTG_THREADS_PER_BLOCK, grid (ceil(long/block), batch).
+// 512x9 filter plane used 9 of every 32 threads; #1751). Each block takes AIDN_FFTG_THREADS_PER_BLOCK positions of the
+// long side, whose source (or destination) is then one contiguous run of block * short elements: it is staged through
+// shared memory so both the reads and the writes are coalesced. Rows are stored at an odd stride (no bank conflicts).
+// Same element mapping and the same conversion, so the result is bit-identical to the tiled kernels.
+// Block AIDN_FFTG_THREADS_PER_BLOCK, grid (ceil(long/block), batch).
+#define AIDN_SKINNY_MAX 16
+#define AIDN_SKINNY_STRIDE(n) ((n) | 1)
+
 extern "C" __global__ __launch_bounds__(AIDN_FFTG_THREADS_PER_BLOCK) void fftg_transpose_from_f32_skinny@SUFFIX@(
     const float* src, STORE_T* dst, int rows, int cols)
 {
+    __shared__ float stage[AIDN_FFTG_THREADS_PER_BLOCK * (AIDN_SKINNY_MAX + 1)];
     size_t plane = (size_t)rows * cols;
     const float* s = src + blockIdx.y * plane;
     STORE_T* d = dst + blockIdx.y * plane;
-    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    int t0 = blockIdx.x * AIDN_FFTG_THREADS_PER_BLOCK;
+    int tx = threadIdx.x;
     if (cols <= rows)
     {
-        if (t >= rows) return;
-        for (int c = 0; c < cols; c++) d[(size_t)c * rows + t] = aidn_st(s[(size_t)t * cols + c]);
+        // Source rows t0.. are contiguous: stage them, then each thread writes its row's cols outputs down the columns.
+        int n = min(AIDN_FFTG_THREADS_PER_BLOCK, rows - t0), stride = AIDN_SKINNY_STRIDE(cols), span = n * cols;
+        const float* base = s + (size_t)t0 * cols;
+        for (int i = tx; i < span; i += AIDN_FFTG_THREADS_PER_BLOCK) stage[(i / cols) * stride + i % cols] = base[i];
+        __syncthreads();
+        if (tx < n)
+            for (int c = 0; c < cols; c++) d[(size_t)c * rows + t0 + tx] = aidn_st(stage[tx * stride + c]);
     }
     else
     {
-        if (t >= cols) return;
-        for (int r = 0; r < rows; r++) d[(size_t)t * rows + r] = aidn_st(s[(size_t)r * cols + t]);
+        // Destination rows t0.. are contiguous: each thread gathers its column down the rows, then the run is written.
+        int n = min(AIDN_FFTG_THREADS_PER_BLOCK, cols - t0), stride = AIDN_SKINNY_STRIDE(rows), span = n * rows;
+        if (tx < n)
+            for (int r = 0; r < rows; r++) stage[tx * stride + r] = s[(size_t)r * cols + t0 + tx];
+        __syncthreads();
+        STORE_T* base = d + (size_t)t0 * rows;
+        for (int i = tx; i < span; i += AIDN_FFTG_THREADS_PER_BLOCK) base[i] = aidn_st(stage[(i / rows) * stride + i % rows]);
     }
 }
 
 extern "C" __global__ __launch_bounds__(AIDN_FFTG_THREADS_PER_BLOCK) void fftg_transpose_to_f32_skinny@SUFFIX@(
     const STORE_T* src, float* dst, int rows, int cols)
 {
+    __shared__ float stage[AIDN_FFTG_THREADS_PER_BLOCK * (AIDN_SKINNY_MAX + 1)];
     size_t plane = (size_t)rows * cols;
     const STORE_T* s = src + blockIdx.y * plane;
     float* d = dst + blockIdx.y * plane;
-    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    int t0 = blockIdx.x * AIDN_FFTG_THREADS_PER_BLOCK;
+    int tx = threadIdx.x;
     if (cols <= rows)
     {
-        if (t >= rows) return;
-        for (int c = 0; c < cols; c++) d[(size_t)c * rows + t] = aidn_ld(s[(size_t)t * cols + c]);
+        int n = min(AIDN_FFTG_THREADS_PER_BLOCK, rows - t0), stride = AIDN_SKINNY_STRIDE(cols), span = n * cols;
+        const STORE_T* base = s + (size_t)t0 * cols;
+        for (int i = tx; i < span; i += AIDN_FFTG_THREADS_PER_BLOCK) stage[(i / cols) * stride + i % cols] = aidn_ld(base[i]);
+        __syncthreads();
+        if (tx < n)
+            for (int c = 0; c < cols; c++) d[(size_t)c * rows + t0 + tx] = stage[tx * stride + c];
     }
     else
     {
-        if (t >= cols) return;
-        for (int r = 0; r < rows; r++) d[(size_t)t * rows + r] = aidn_ld(s[(size_t)r * cols + t]);
+        int n = min(AIDN_FFTG_THREADS_PER_BLOCK, cols - t0), stride = AIDN_SKINNY_STRIDE(rows), span = n * rows;
+        if (tx < n)
+            for (int r = 0; r < rows; r++) stage[tx * stride + r] = aidn_ld(s[(size_t)r * cols + t0 + tx]);
+        __syncthreads();
+        float* base = d + (size_t)t0 * rows;
+        for (int i = tx; i < span; i += AIDN_FFTG_THREADS_PER_BLOCK) base[i] = stage[(i / rows) * stride + i % rows];
     }
 }
 
