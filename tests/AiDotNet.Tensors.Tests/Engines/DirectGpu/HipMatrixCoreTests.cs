@@ -165,8 +165,71 @@ public sealed class HipMatrixCoreTests
         Assert.Contains("*tm = firstM + (pid % inGroup) % rows;", source);
         Assert.Contains("*tn = (pid % inGroup) / rows;", source);
         Assert.Contains("#define TG_GROUP_M 8", source);
-        Assert.Contains("if (split) W[(long long)blockIdx.y * M * N + o] = v;", source);
+        // The swizzle runs over the linear id of the whole (tiles x splits) grid, as WorkgroupTile mirrors.
+        Assert.Contains("const int mapped = aidn_tg_xcd_swizzle((int)blockIdx.y * tilesTotal + (int)blockIdx.x, tilesTotal * (int)gridDim.y, numXcd);", source);
+        Assert.Contains("const int splitIdx = mapped / tilesTotal;", source);
+        Assert.Contains("aidn_tg_tile(mapped % tilesTotal, tilesM, tilesN, &tm, &tn);", source);
+        Assert.Contains("const int kBegin = splitIdx * kChunk;", source);
+        Assert.Contains("if (split) W[(long long)splitIdx * M * N + o] = v;", source);
         Assert.DoesNotContain("atomic", source);
+    }
+
+    [Fact]
+    public void WorkgroupTile_IsABijectionOverTilesAndSplits()
+    {
+        foreach (var (tm, tn) in new[] { (1, 1), (3, 5), (9, 2), (17, 11) })
+            foreach (int splits in new[] { 1, 2, 3, 7 })
+                foreach (int xcds in new[] { 1, 4, 8 })
+                {
+                    var seen = new HashSet<(int, int, int)>();
+                    for (int by = 0; by < splits; by++)
+                        for (int bx = 0; bx < tm * tn; bx++)
+                        {
+                            var t = HipMfmaTunedKernel.WorkgroupTile(bx, by, tm, tn, splits, xcds);
+                            Assert.InRange(t.Split, 0, splits - 1);
+                            Assert.InRange(t.Tm, 0, tm - 1);
+                            Assert.InRange(t.Tn, 0, tn - 1);
+                            Assert.True(seen.Add(t), $"duplicate {t} at ({bx}, {by}) {tm}x{tn} splits {splits} xcds {xcds}");
+                        }
+
+                    Assert.Equal(tm * tn * splits, seen.Count);
+                }
+    }
+
+    [Fact]
+    public void WorkgroupTile_SpreadsEverySplitOverTheXcds()
+    {
+        // Grid y used to be ignored: with tiles < XCDs every split's tiles landed on the same few XCDs. The XCD of a
+        // workgroup is its linear id mod XCDs; each XCD must now get a contiguous run of the (split, tile) order.
+        const int tm = 1, tn = 3, splits = 8, xcds = 8;
+        for (int x = 0; x < xcds; x++)
+        {
+            var mine = new List<int>();
+            for (int linear = x; linear < tm * tn * splits; linear += xcds)
+            {
+                var t = HipMfmaTunedKernel.WorkgroupTile(linear % (tm * tn), linear / (tm * tn), tm, tn, splits, xcds);
+                mine.Add(t.Split * tm * tn + t.Tm * tn + t.Tn);
+            }
+
+            Assert.Equal(Enumerable.Range(mine.Min(), mine.Count), mine.OrderBy(v => v));
+        }
+    }
+
+    [Fact]
+    public void MatrixCoreSources_UseFixedWidth64BitTypes()
+    {
+        // HIP on Windows compiles device code LLP64 (32-bit long); a bare `long` changes meaning there. The offline
+        // gate's host data-model pass catches codegen differences; this pins the sources themselves.
+        var bareLong = new Regex(@"(?<!long\s)\blong\b(?!\s+long)");
+        foreach (var (name, source) in new[]
+        {
+            ("tuned", HipMfmaTunedKernel.GetSource()), ("mx", HipMfmaMxKernel.GetSource()),
+            ("wmma", HipWmmaKernel.GetSource()), ("moe/attention", HipMatrixCoreMoeAttentionKernels.GetSource()),
+        })
+        {
+            var code = string.Join("\n", source.Split('\n').Select(l => l.Contains("//") ? l.Substring(0, l.IndexOf("//", StringComparison.Ordinal)) : l));
+            Assert.False(bareLong.IsMatch(code), $"{name}: bare long at '{bareLong.Match(code).Value}' near index {bareLong.Match(code).Index}");
+        }
     }
 
     // ---- step C: numeric contract ------------------------------------------------------------------------------
@@ -309,6 +372,136 @@ public sealed class HipMatrixCoreTests
         // beta == 0 never reads C0.
         var (r0, _) = HipMatrixCoreNumerics.ReferenceGemm(1, 1, 1, (i, k) => 1, (k, j) => 1, 1f, 0f, new[] { float.NaN });
         Assert.Equal(1.0, r0[0]);
+    }
+
+    [Fact]
+    public void Denormals_FlushOnlyOnGfx90aSixteenBitMfma()
+    {
+        foreach (var target in new[] { "gfx908", "gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1201" })
+            foreach (MatrixCoreGemmInput input in Enum.GetValues(typeof(MatrixCoreGemmInput)))
+                Assert.Equal(target == "gfx90a" && input is MatrixCoreGemmInput.Float16 or MatrixCoreGemmInput.BFloat16,
+                    HipMatrixCoreNumerics.FlushesDenormals(target, input));
+
+        // The flushing reference: a subnormal FP16 input counts as zero, and the bound admits an FP32 result below 2^-126.
+        double sub = Math.Pow(2, -20);
+        var (kept, keptBound) = HipMatrixCoreNumerics.ReferenceGemm(1, 1, 2, (i, k) => k == 0 ? sub : 1.0, (k, j) => 1024.0, 1f, 0f, new float[1]);
+        var (flushed, flushedBound) = HipMatrixCoreNumerics.ReferenceGemm(1, 1, 2, (i, k) => k == 0 ? sub : 1.0, (k, j) => 1024.0, 1f, 0f,
+            new float[1], MatrixCoreGemmInput.Float16);
+        Assert.Equal(1024.0 + sub * 1024, kept[0]);
+        Assert.Equal(1024.0, flushed[0]);
+        Assert.Equal(keptBound[0] - 1024.0 * sub * (2 + 2) * Math.Pow(2, -24) + Math.Pow(2, -126), flushedBound[0], 12);
+    }
+
+    public static IEnumerable<object[]> ExactCases()
+    {
+        // (input, value, exact?)  FP16: max 65504, min subnormal 2^-24.  BF16: 8 bits of precision.
+        yield return new object[] { (int)MatrixCoreGemmInput.Float16, 65504f, true };
+        yield return new object[] { (int)MatrixCoreGemmInput.Float16, 65520f, false };
+        yield return new object[] { (int)MatrixCoreGemmInput.Float16, (float)Math.Pow(2, -24), true };
+        yield return new object[] { (int)MatrixCoreGemmInput.Float16, (float)Math.Pow(2, -25), false };
+        yield return new object[] { (int)MatrixCoreGemmInput.Float16, 1f + (float)Math.Pow(2, -10), true };
+        yield return new object[] { (int)MatrixCoreGemmInput.Float16, 1f + (float)Math.Pow(2, -11), false };
+        yield return new object[] { (int)MatrixCoreGemmInput.BFloat16, 1f + (float)Math.Pow(2, -7), true };
+        yield return new object[] { (int)MatrixCoreGemmInput.BFloat16, 1f + (float)Math.Pow(2, -8), false };
+        yield return new object[] { (int)MatrixCoreGemmInput.BFloat16, float.MaxValue, false };
+        yield return new object[] { (int)MatrixCoreGemmInput.BFloat16, float.NaN, false };
+        yield return new object[] { (int)MatrixCoreGemmInput.BFloat16, float.PositiveInfinity, false };
+    }
+
+    [Theory]
+    [MemberData(nameof(ExactCases))]
+    public void TryEncodeExact_AcceptsExactlyTheRepresentableValues(int inputCode, float value, bool exact)
+    {
+        var input = (MatrixCoreGemmInput)inputCode;
+        Assert.Equal(exact, HipMatrixCoreNumerics.TryEncodeExact(value, input, Fp8E4M3Format.Fn, allowSubnormal: true, out uint code));
+        if (exact)
+        {
+            double decoded = input == MatrixCoreGemmInput.BFloat16
+                ? HipMatrixCoreNumerics.DecodeBf16((ushort)code)
+                : HalfBits((ushort)code);
+            Assert.Equal((double)value, decoded);
+        }
+    }
+
+    private static double HalfBits(ushort bits)
+    {
+        int e = (bits >> 10) & 31, m = bits & 1023;
+        double v = e == 0 ? m * Math.Pow(2, -24) : (1024 + m) * Math.Pow(2, e - 25);
+        return (bits & 0x8000) != 0 ? -v : v;
+    }
+
+    [Theory]
+    [InlineData((int)Fp8E4M3Format.Fn)]
+    [InlineData((int)Fp8E4M3Format.Fnuz)]
+    public void TryEncodeExact_Fp8AgreesWithTheDecoderOnEveryCode(int formatCode)
+    {
+        var format = (Fp8E4M3Format)formatCode;
+        for (int c = 0; c < 256; c++)
+        {
+            double v = HipMatrixCoreNumerics.DecodeFp8((byte)c, format);
+            if (double.IsNaN(v)) continue;
+            Assert.True(HipMatrixCoreNumerics.TryEncodeExact((float)v, MatrixCoreGemmInput.Float8E4M3, format, true, out uint code), $"{format} {c:X2}");
+            Assert.Equal(v, HipMatrixCoreNumerics.DecodeFp8((byte)code, format));
+            // Halfway to the next code up is never exact.
+            double next = HipMatrixCoreNumerics.DecodeFp8((byte)(c + 1 & 0xFF), format);
+            if (!double.IsNaN(next) && Math.Abs(next) > Math.Abs(v) && Math.Sign(next) == Math.Sign(v == 0 ? next : v))
+                Assert.False(HipMatrixCoreNumerics.TryEncodeExact((float)((v + next) / 2), MatrixCoreGemmInput.Float8E4M3, format, true, out _));
+        }
+
+        // Subnormals refused when the device flushes them.
+        double smallest = HipMatrixCoreNumerics.DecodeFp8(1, format);
+        Assert.False(HipMatrixCoreNumerics.TryEncodeExact((float)smallest, MatrixCoreGemmInput.Float8E4M3, format, false, out _));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void TryEncodeExact_MxAgreesWithTheDecoderAndPackMx(int formatCode)
+    {
+        var format = (MxElementFormat)formatCode;
+        int bits = HipMatrixCoreNumerics.MxBits(format);
+        var finite = new List<float>();
+        for (uint c = 0; c < 1u << bits; c++)
+        {
+            double v = HipMatrixCoreNumerics.DecodeMx(c, format);
+            if (double.IsNaN(v) || double.IsInfinity(v)) continue;
+            Assert.True(HipMatrixCoreNumerics.TryEncodeExact((float)v, format, out uint code), $"{format} {c}");
+            Assert.Equal(v, HipMatrixCoreNumerics.DecodeMx(code, format));
+            if (v != 0 || c == 0) finite.Add((float)v);   // -0 encodes as +0 here; PackMx keeps its sign
+        }
+
+        // PackMxCodes lays codes out as PackMx does: pack values whose block scale is 2^0 both ways and compare words.
+        const int rows = 3, k = 64;
+        var values = new float[rows * k];
+        var rng = new Random(formatCode);
+        float top = finite.Max();
+        for (int i = 0; i < values.Length; i++) values[i] = i % 32 == 0 ? top : finite[rng.Next(finite.Count)];
+        var (words, scales) = HipMatrixCoreNumerics.PackMx(values, rows, k, format);
+        Assert.All(scales, s => Assert.Equal(127 + (int)Math.Floor(Math.Log(top, 2)) - HipMatrixCoreNumerics.MxEmax(format), s));
+        if (scales.All(s => s == 127))
+        {
+            var codes = values.Select(v => { HipMatrixCoreNumerics.TryEncodeExact(v, format, out uint c); return c; }).ToArray();
+            Assert.Equal(words, HipMatrixCoreNumerics.PackMxCodes(codes, rows, k, format));
+        }
+    }
+
+    [Fact]
+    public void TryEncodeE8M0_TakesOnlyPowersOfTwoInRange()
+    {
+        Assert.True(HipMatrixCoreNumerics.TryEncodeE8M0(1f, out byte one));
+        Assert.Equal(127, one);
+        Assert.True(HipMatrixCoreNumerics.TryEncodeE8M0((float)Math.Pow(2, -127), out byte min));
+        Assert.Equal(0, min);
+        Assert.True(HipMatrixCoreNumerics.TryEncodeE8M0((float)Math.Pow(2, 127), out byte max));
+        Assert.Equal(254, max);
+        Assert.False(HipMatrixCoreNumerics.TryEncodeE8M0(3f, out _));
+        Assert.False(HipMatrixCoreNumerics.TryEncodeE8M0(0f, out _));
+        Assert.False(HipMatrixCoreNumerics.TryEncodeE8M0(-2f, out _));
+        Assert.False(HipMatrixCoreNumerics.TryEncodeE8M0((float)Math.Pow(2, -128), out _));
+        Assert.False(HipMatrixCoreNumerics.TryEncodeE8M0(float.NaN, out _));
     }
 
     // ---- steps C, E, F: support by architecture ----------------------------------------------------------------

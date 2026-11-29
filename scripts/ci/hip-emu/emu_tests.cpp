@@ -189,6 +189,42 @@ void test_tuned()
     run_tuned<unsigned short>("mfma_tuned_bf16_t128", In::BF16, 32, 128, mfma_tuned_bf16_t128);
     run_tuned<unsigned char>("mfma_tuned_fp8_t64", In::FP8, 64, 64, mfma_tuned_fp8_t64);
     run_tuned<unsigned char>("mfma_tuned_fp8_t128", In::FP8, 64, 128, mfma_tuned_fp8_t128);
+
+    // Subnormal FP16 / BF16 inputs: kept everywhere except gfx90a, whose FP16 / BF16 MFMAs flush them
+    // (HipMatrixCoreNumerics.FlushesDenormals). A is all subnormal and B scales the products into the normal range, so
+    // flushed and kept results differ by far more than the bound.
+#if defined(__gfx90a__)
+    const bool flushes = true;
+#else
+    const bool flushes = false;
+#endif
+    for (int bf = 0; bf < 2; bf++) {
+        Gemm g{37, 45, 70, 1.0f, 0.0f, {}, {}, {}};
+        std::vector<unsigned short> a, b;
+        for (int i = 0; i < g.M * g.K; i++) {
+            const int units = 1 + (int)bits(5);
+            // FP16: units * 2^-24 (subnormal below 2^-14). BF16: units * 2^-133 (subnormal below 2^-126).
+            const float v = bf ? std::ldexp((float)units, -133) : std::ldexp((float)units, -24);
+            const unsigned short raw = bf ? (unsigned short)(__builtin_bit_cast(unsigned, v) >> 16)
+                                          : __builtin_bit_cast(unsigned short, (_Float16)v);
+            a.push_back(raw);
+            const double exact = bf ? (double)aidn_emu::bf16(raw) : (double)(float)__builtin_bit_cast(_Float16, raw);
+            g.a.push_back(flushes ? 0.0 : exact);
+        }
+        for (int i = 0; i < g.K * g.N; i++) {
+            const float v = bf ? std::ldexp(1.0f, 100) : 1024.0f;
+            b.push_back(bf ? (unsigned short)(__builtin_bit_cast(unsigned, v) >> 16) : __builtin_bit_cast(unsigned short, (_Float16)v));
+            g.b.push_back(v);
+        }
+        g.c0.assign((size_t)g.M * g.N, NAN);
+        auto c = g.c0;
+        auto kernel = bf ? mfma_tuned_bf16_t64 : mfma_tuned_f16_t64;
+        aidn_emu::launch({(unsigned)(((g.M + 63) / 64) * ((g.N + 63) / 64)), 1, 1}, {256, 1, 1}, 64, [&] {
+            kernel(a.data(), b.data(), c.data(), nullptr, g.M, g.N, g.K, g.alpha, g.beta, 96, 1);
+        });
+        check(std::string(bf ? "mfma_tuned_bf16" : "mfma_tuned_f16") + " subnormal inputs (" +
+            (flushes ? "flushed" : "kept") + ")", g, c);
+    }
 }
 
 // ---- MX GEMM -------------------------------------------------------------------------------------------------

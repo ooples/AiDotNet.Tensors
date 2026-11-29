@@ -4,8 +4,3 @@
 
 
 
-capability IMatrixCoreGemmBackend CudaBackend #1747
-capability IMatrixCoreGemmBackend MetalBackend #1747
-capability IMatrixCoreGemmBackend OpenClBackend #1747
-capability IMatrixCoreGemmBackend VulkanBackend #1747
-capability IMatrixCoreGemmBackend WebGpuBackend #1747

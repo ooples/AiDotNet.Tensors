@@ -167,6 +167,19 @@ internal static class HipMfmaTunedKernel
         return xcd < tall ? xcd * per + local : tall * per + (xcd - tall) * (per - 1) + local;
     }
 
+    /// <summary>
+    /// The (split, tile row, tile column) workgroup (<paramref name="bx"/>, <paramref name="by"/>) of a
+    /// (tilesM * tilesN) x splits grid computes, as the kernel derives it: the XCD swizzle over the linear workgroup id
+    /// of the whole grid (split index included), then the group-M order within the split.
+    /// </summary>
+    internal static (int Split, int Tm, int Tn) WorkgroupTile(int bx, int by, int tilesM, int tilesN, int splits, int numXcd)
+    {
+        int tilesTotal = tilesM * tilesN;
+        int mapped = XcdSwizzle(by * tilesTotal + bx, tilesTotal * splits, numXcd);
+        var (tm, tn) = GroupTile(mapped % tilesTotal, tilesM, tilesN);
+        return (mapped / tilesTotal, tm, tn);
+    }
+
     /// <summary>The group-M tile order the kernel applies (aidn_tg_tile).</summary>
     internal static (int Tm, int Tn) GroupTile(int pid, int tilesM, int tilesN)
     {
@@ -333,10 +346,12 @@ struct aidn_tg_fp8 {
     {
 #ifdef AIDN_TG_MFMA_FP8
         const int o = (lane % 32) * ld + kk + 8 * (lane / 32);
-        long av = 0, bv = 0;
+        // long long, never long: HIP on a Windows host uses LLP64 for device code too, where long is 32-bit and the
+        // shifts by 32..56 below would be undefined (the offline gate's data-model pass pins this).
+        long long av = 0, bv = 0;
         for (int j = 0; j < 8; j++) {
-            av |= (long)a[o + j] << (8 * j);
-            bv |= (long)b[o + j] << (8 * j);
+            av |= (long long)a[o + j] << (8 * j);
+            bv |= (long long)b[o + j] << (8 * j);
         }
         acc = __builtin_amdgcn_mfma_f32_32x32x16_fp8_fp8(av, bv, acc, 0, 0, 0);
 #else
@@ -422,13 +437,18 @@ __device__ __forceinline__ void aidn_tg_gemm(const typename T::In* __restrict__ 
     const int lane = tid % TG_WAVE;
     const int tilesM = (M + TM - 1) / TM;
     const int tilesN = (N + TN - 1) / TN;
+    // The dispatcher hands out workgroups round-robin over XCDs in linear (x fastest) order over the whole grid,
+    // split index included, so the swizzle runs over that linear id; tiles of one split then stay contiguous per XCD.
+    const int tilesTotal = tilesM * tilesN;
+    const int mapped = aidn_tg_xcd_swizzle((int)blockIdx.y * tilesTotal + (int)blockIdx.x, tilesTotal * (int)gridDim.y, numXcd);
+    const int splitIdx = mapped / tilesTotal;
     int tm, tn;
-    aidn_tg_tile(aidn_tg_xcd_swizzle((int)blockIdx.x, tilesM * tilesN, numXcd), tilesM, tilesN, &tm, &tn);
+    aidn_tg_tile(mapped % tilesTotal, tilesM, tilesN, &tm, &tn);
     const int row0 = tm * TM;
     const int col0 = tn * TN;
     const int waveRow = (wave / 2) * (TM / 2);
     const int waveCol = (wave % 2) * (TN / 2);
-    const int kBegin = (int)blockIdx.y * kChunk;
+    const int kBegin = splitIdx * kChunk;
     const int kEnd = K < kBegin + kChunk ? K : kBegin + kChunk;
     const int tiles = kEnd > kBegin ? (kEnd - kBegin + T::BK - 1) / T::BK : 0;
 
@@ -478,7 +498,7 @@ __device__ __forceinline__ void aidn_tg_gemm(const typename T::In* __restrict__ 
                 if (gr < M && gc < N) {
                     const long long o = (long long)gr * N + gc;
                     const float v = acc[fm][fn][i];
-                    if (split) W[(long long)blockIdx.y * M * N + o] = v;
+                    if (split) W[(long long)splitIdx * M * N + o] = v;
                     else C[o] = beta == 0.0f ? alpha * v : alpha * v + beta * C[o];
                 }
             }

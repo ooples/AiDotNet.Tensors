@@ -22,7 +22,11 @@ internal enum Fp8E4M3Format
 /// <list type="bullet">
 /// <item><b>Rounding of inputs</b> (host side): FP32 to BF16, FP16, FP8 and MX elements round to nearest, ties to even;
 /// FP8 and MX elements saturate to the largest finite value (no infinities are produced); NaN stays NaN.
-/// Subnormals are kept, and the device decodes them exactly.</item>
+/// Subnormal inputs are kept and decoded exactly, except where <see cref="FlushesDenormals"/>: gfx90a's (MI200) FP16
+/// and BF16 MFMA instructions flush denormal inputs and outputs to zero (documented for MI200 by AMD and by the
+/// PyTorch ROCm numerical-accuracy notes; rocBLAS's "fp16 alt impl" flag exists to work around it), so there the
+/// reference flushes subnormal FP16 / BF16 inputs and the bound allows FP32 results below 2^-126 to be zero. The engine's exact routing
+/// (<see cref="TryEncodeExact"/>) never sends a subnormal to a flushing GEMM.</item>
 /// <item><b>Scale layout</b>: FP8 GEMM, one FP32 scale per operand (tensor-wise), folded into alpha. MX GEMM, one E8M0
 /// scale (2^(s - 127); 255 is NaN) per 32 consecutive K elements of each row of A [M x K] and of Bt [N x K]: scaleA
 /// [M x K/32], scaleB [N x K/32], row-major (<see cref="ScalingRecipe.BlockWise1x32"/>, <see cref="ScaleSwizzle.None"/>).
@@ -44,6 +48,110 @@ internal static class HipMatrixCoreNumerics
         "gfx950" => Fp8E4M3Format.Fn,
         _ => null,
     };
+
+    /// <summary>
+    /// Whether the target's matrix GEMM for <paramref name="input"/> flushes denormal inputs (and FP32 outputs) to zero:
+    /// gfx90a's FP16 / BF16 MFMA. The WMMA (RDNA3/4), the CDNA3/4 MFMAs and gfx908's are taken to keep them.
+    /// </summary>
+    internal static bool FlushesDenormals(string architectureTarget, MatrixCoreGemmInput input) =>
+        architectureTarget == "gfx90a" && input is MatrixCoreGemmInput.Float16 or MatrixCoreGemmInput.BFloat16;
+
+    /// <summary>The smallest normal magnitude of <paramref name="input"/>'s element type.</summary>
+    internal static double MinNormal(MatrixCoreGemmInput input) => input switch
+    {
+        MatrixCoreGemmInput.Float16 => Math.Pow(2, -14),
+        MatrixCoreGemmInput.BFloat16 or MatrixCoreGemmInput.Float32 => Math.Pow(2, -126),
+        _ => Math.Pow(2, -7),
+    };
+
+    // ---- exact encoding (engine routing) ---------------------------------------------------------------------
+
+    /// <summary>
+    /// The code of <paramref name="value"/> in a sign / <paramref name="exponentBits"/> / <paramref name="mantissaBits"/>
+    /// minifloat with <paramref name="bias"/> whose largest finite magnitude is <paramref name="maxFinite"/>, when the
+    /// value is exactly representable (zero of either sign encodes as +0); false otherwise, NaN and infinity included.
+    /// O(1): the engine checks every operand element before routing a GEMM to a narrow matrix-core input.
+    /// </summary>
+    internal static bool TryEncodeExact(float value, int exponentBits, int mantissaBits, int bias, double maxFinite,
+        bool allowSubnormal, out uint code)
+    {
+        code = 0;
+        if (value == 0f) return true;
+        double mag = Math.Abs((double)value);
+        if (double.IsNaN(mag) || mag > maxFinite) return false;   // infinity too
+        int e = FloorLog2(mag);
+        int minExp = 1 - bias;
+        if (e < minExp && !allowSubnormal) return false;
+        double quantum = Math.Pow(2, Math.Max(e, minExp) - mantissaBits);
+        double units = mag / quantum;                               // exact: a power-of-two scaling of a double
+        if (units != Math.Floor(units)) return false;
+        uint biased = e < minExp ? 0u : (uint)(e + bias);
+        uint mantissa = e < minExp ? (uint)units : (uint)units - (1u << mantissaBits);
+        code = (value < 0 ? 1u << (exponentBits + mantissaBits) : 0u) | (biased << mantissaBits) | mantissa;
+        return true;
+    }
+
+    private static int FloorLog2(double positive)
+    {
+        long bits = BitConverter.DoubleToInt64Bits(positive);
+        int exp = (int)((bits >> 52) & 0x7FF);
+        if (exp != 0) return exp - 1023;
+        // A double subnormal: below 2^-1022, far outside every format here; any value that small is not exact.
+        return -1075;
+    }
+
+    /// <summary>Exact encoding in a matrix-core GEMM input type (the FP8 one in <paramref name="fp8"/>).</summary>
+    internal static bool TryEncodeExact(float value, MatrixCoreGemmInput input, Fp8E4M3Format fp8, bool allowSubnormal,
+        out uint code) => input switch
+    {
+        MatrixCoreGemmInput.Float16 => TryEncodeExact(value, 5, 10, 15, 65504, allowSubnormal, out code),
+        MatrixCoreGemmInput.BFloat16 => TryEncodeExact(value, 8, 7, 127, 3.3895313892515355e38, allowSubnormal, out code),
+        MatrixCoreGemmInput.Float8E4M3 => fp8 == Fp8E4M3Format.Fnuz
+            ? TryEncodeExact(value, 4, 3, 8, 240, allowSubnormal, out code)
+            : TryEncodeExact(value, 4, 3, 7, 448, allowSubnormal, out code),
+        _ => throw new ArgumentOutOfRangeException(nameof(input)),
+    };
+
+    /// <summary>Exact encoding as an MX element.</summary>
+    internal static bool TryEncodeExact(float value, MxElementFormat format, out uint code) => format switch
+    {
+        MxElementFormat.E4M3 => TryEncodeExact(value, 4, 3, 7, 448, true, out code),
+        MxElementFormat.E5M2 => TryEncodeExact(value, 5, 2, 15, 57344, true, out code),
+        MxElementFormat.E2M3 => TryEncodeExact(value, 2, 3, 1, 7.5, true, out code),
+        MxElementFormat.E3M2 => TryEncodeExact(value, 3, 2, 3, 28, true, out code),
+        MxElementFormat.E2M1 => TryEncodeExact(value, 2, 1, 1, 6, true, out code),
+        _ => throw new ArgumentOutOfRangeException(nameof(format)),
+    };
+
+    /// <summary>The E8M0 code of a power-of-two scale 2^-127 .. 2^127; false for anything else.</summary>
+    internal static bool TryEncodeE8M0(float scale, out byte code)
+    {
+        code = 0;
+        if (!(scale > 0f) || float.IsInfinity(scale)) return false;
+        int e = FloorLog2(scale);
+        if (e < -127 || e > 127 || Math.Pow(2, e) != scale) return false;
+        code = (byte)(e + 127);
+        return true;
+    }
+
+    /// <summary>
+    /// Packs element codes of <paramref name="rows"/> x <paramref name="k"/> (row-major) into the little-endian bit
+    /// stream <see cref="HipMfmaMxKernel"/> reads (element (r, j) at bit (r * k + j) * bits), as <see cref="PackMx"/>.
+    /// </summary>
+    internal static uint[] PackMxCodes(uint[] codes, int rows, int k, MxElementFormat format)
+    {
+        int bits = MxBits(format);
+        var words = new uint[((long)rows * k * bits + 31) / 32];
+        for (long i = 0; i < (long)rows * k; i++)
+        {
+            uint e = codes[i] & ((1u << bits) - 1u);
+            long bit = i * bits;
+            words[bit >> 5] |= e << (int)(bit & 31);
+            if ((bit & 31) + bits > 32) words[(bit >> 5) + 1] |= e >> (int)(32 - (bit & 31));
+        }
+
+        return words;
+    }
 
     // ---- generic minifloats ----------------------------------------------------------------------------------
 
@@ -220,8 +328,27 @@ internal static class HipMatrixCoreNumerics
     /// accessors), and the per-element tolerance of the contract.
     /// </summary>
     internal static (double[] Reference, double[] Bound) ReferenceGemm(int m, int n, int k, Func<int, int, double> a,
-        Func<int, int, double> b, float alpha, float beta, ReadOnlySpan<float> c0)
+        Func<int, int, double> b, float alpha, float beta, ReadOnlySpan<float> c0) =>
+        ReferenceGemm(m, n, k, a, b, alpha, beta, c0, flushInput: null);
+
+    /// <summary>
+    /// <see cref="ReferenceGemm(int, int, int, Func{int, int, double}, Func{int, int, double}, float, float, ReadOnlySpan{float})"/>
+    /// for a GEMM that <see cref="FlushesDenormals"/>: inputs below <paramref name="flushInput"/>'s smallest normal are
+    /// taken as zero and each bound gains 2^-126 (an FP32 result that small may flush to zero).
+    /// </summary>
+    internal static (double[] Reference, double[] Bound) ReferenceGemm(int m, int n, int k, Func<int, int, double> a,
+        Func<int, int, double> b, float alpha, float beta, ReadOnlySpan<float> c0, MatrixCoreGemmInput? flushInput)
     {
+        if (flushInput is { } flushed)
+        {
+            double minNormal = MinNormal(flushed);
+            var rawA = a;
+            var rawB = b;
+            a = (i, kk) => { double v = rawA(i, kk); return Math.Abs(v) < minNormal ? 0.0 : v; };
+            b = (kk, j) => { double v = rawB(kk, j); return Math.Abs(v) < minNormal ? 0.0 : v; };
+        }
+
+        double outputFlush = flushInput is null ? 0 : Math.Pow(2, -126);
         var reference = new double[m * n];
         var bound = new double[m * n];
         for (int i = 0; i < m; i++)
@@ -238,7 +365,7 @@ internal static class HipMatrixCoreNumerics
 
                 double c = beta == 0f ? 0 : c0[i * n + j];
                 reference[i * n + j] = alpha * s + beta * c;
-                bound[i * n + j] = Tolerance(k, Math.Abs(alpha) * mag + Math.Abs(beta * c));
+                bound[i * n + j] = Tolerance(k, Math.Abs(alpha) * mag + Math.Abs(beta * c)) + outputFlush;
             }
         }
 

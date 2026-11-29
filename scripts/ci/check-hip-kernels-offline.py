@@ -19,6 +19,13 @@ included), and fail on any error. Matrix-core modules must also emit their matri
 have them (MATRIX_REQUIREMENTS), so a preprocessor guard that silently drops the matrix-core path fails the gate
 instead of shipping scalar code.
 
+Host data-model pass (--dump-dir mode, DATA_MODEL_MODULES): HIP on a Windows host compiles device code with the
+host's LLP64 data model, where `long` is 32 bits; Linux is LP64. Each listed module is compiled twice with the minimal
+runtime prelude scripts/ci/hip-llp64/hip_llp64_prelude.h (the Linux HIP headers static_assert LP64), once with
+-aux-triple x86_64-pc-windows-msvc and once with x86_64-unknown-linux-gnu, and the two device assemblies must be
+identical. Code whose meaning depends on sizeof(long), such as packing bytes into a `long` with shifts past 31 (UB on
+LLP64), changes codegen and fails here.
+
 Usage: check-hip-kernels-offline.py [--clang clang-20] [--rocm-path /usr] [--targets gfx908,...] [--dump-dir DIR]
 """
 import argparse
@@ -35,7 +42,11 @@ HIP_DIR = ROOT / "src" / "AiDotNet.Tensors" / "Engines" / "DirectGpu" / "HIP"
 CDNA = ("gfx908", "gfx90a", "gfx940", "gfx941", "gfx942", "gfx950")
 CDNA3_PLUS = ("gfx940", "gfx941", "gfx942", "gfx950")
 RDNA_WMMA = ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1200", "gfx1201")
-DEFAULT_TARGETS = "gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100,gfx1201"
+DEFAULT_TARGETS = "gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100,gfx1151,gfx1200,gfx1201"
+LLP64_PRELUDE = ROOT / "scripts" / "ci" / "hip-llp64" / "hip_llp64_prelude.h"
+# Self-contained modules (no HIP header beyond the prelude) checked for host data-model independence.
+DATA_MODEL_MODULES = ("mfma_tuned", "mfma_mx", "wmma_gemm", "matrix_core_moe_attention")
+HOST_TRIPLES = (("x86_64-pc-windows-msvc", 4), ("x86_64-unknown-linux-gnu", 8))
 
 # (module or static-source key, targets, instruction regex). The static mode keys a source "<file stem>.<method>".
 MATRIX_REQUIREMENTS = [
@@ -111,6 +122,42 @@ def compile_one(clang, rocm_path, target, body, fast_math):
         return True, asm.read_text(encoding="utf-8", errors="replace"), []
 
 
+def compile_prelude(clang, target, body, fast_math, host_triple, sizeof_long):
+    """Device-only compile against the minimal prelude with an explicit host aux-triple (no HIP headers)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src = pathlib.Path(tmp) / "k.hip"
+        asm = pathlib.Path(tmp) / "k.s"
+        src.write_text(body, encoding="utf-8", newline="\n")
+        cmd = [clang, "-x", "hip", f"--offload-arch={target}", "--cuda-device-only", "-nogpulib", "-nogpuinc",
+               "-cuid=aidn-data-model", "-Xclang", "-aux-triple", "-Xclang", host_triple,
+               f"-DAIDN_EXPECT_SIZEOF_LONG={sizeof_long}", "-include", str(LLP64_PRELUDE),
+               "-O3", "-S", "-o", str(asm), str(src)]
+        if fast_math:
+            cmd.insert(-4, "-ffast-math")
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            errors = [l for l in proc.stderr.splitlines() if "error" in l]
+            return False, "", errors[:8] or proc.stderr.splitlines()[-8:]
+        text = asm.read_text(encoding="utf-8", errors="replace")
+        return True, "\n".join(l for l in text.splitlines() if not re.match(r"\s*\.(ident|file)\b", l)), []
+
+
+def check_data_model(clang, target, key, body, fast_math):
+    label = f"{key} {target} [host data model]"
+    outputs = []
+    for triple, sizeof_long in HOST_TRIPLES:
+        ok, text, errors = compile_prelude(clang, target, body, fast_math, triple, sizeof_long)
+        if not ok:
+            return False, [f"FAIL {label} ({triple})"] + [f"    {e}" for e in errors]
+        outputs.append(text)
+    if outputs[0] != outputs[1]:
+        a, b = outputs[0].splitlines(), outputs[1].splitlines()
+        first = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), min(len(a), len(b)))
+        return False, [f"FAIL {label}: device code differs between LLP64 (Windows) and LP64 (Linux) hosts; a `long` "
+                       f"is probably used where a fixed-width type is meant (first difference at asm line {first + 1})"]
+    return True, [f"ok   {label}"]
+
+
 def check(clang, rocm_path, target, key, body, fast_math, kernel_names):
     ok, text, errors = compile_one(clang, rocm_path, target, body, fast_math)
     label = f"{key} {target}"
@@ -153,7 +200,7 @@ def main():
     args = ap.parse_args()
     targets = [t for t in args.targets.split(",") if t]
 
-    jobs, dynamic, failures = [], [], 0
+    jobs, model_jobs, dynamic, failures = [], [], [], 0
     if args.dump_dir:
         dumped_text = ""
         for target in targets:
@@ -161,8 +208,14 @@ def main():
             for key, body, fast, names in sources:
                 jobs.append((target, key, body, fast, names))
                 dumped_text += body
+                if key in DATA_MODEL_MODULES:
+                    model_jobs.append((target, key, body, fast))
         if not any(k == "mfma_gemm" for _, k, _, _, _ in jobs):
             print("FAIL: the MFMA GEMM module is not in the dump", file=sys.stderr)
+            return 1
+        absent = sorted(set(DATA_MODEL_MODULES) - {k for _, k, _, _ in model_jobs})
+        if absent:
+            print(f"FAIL: data-model modules not in the dump: {', '.join(absent)}", file=sys.stderr)
             return 1
         # Every literal kernel in the HIP sources belongs to a module the backend compiles.
         for file, names in literal_kernels().items():
@@ -179,13 +232,15 @@ def main():
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         futures = [pool.submit(check, args.clang, args.rocm_path, t, k, b, f, n) for t, k, b, f, n in jobs]
+        futures += [pool.submit(check_data_model, args.clang, t, k, b, f) for t, k, b, f in model_jobs]
         for fut in futures:
             ok, lines = fut.result()
             failures += 0 if ok else 1
             for line in lines:
                 print(line)
 
-    print(f"\n{len(jobs)} compiles ({len(targets)} targets), {failures} failure(s).")
+    print(f"\n{len(jobs)} compiles + {len(model_jobs)} host data-model checks ({len(targets)} targets), "
+          f"{failures} failure(s).")
     if dynamic:
         print("Not covered (sources assembled at runtime; pass --dump-dir to cover them):")
         for d in dynamic:
