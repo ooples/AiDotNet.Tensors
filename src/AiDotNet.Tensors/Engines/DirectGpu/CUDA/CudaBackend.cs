@@ -2144,7 +2144,17 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     /// <summary>Counts one raw driver transfer or synchronous allocation (see <see cref="RawHostTransfersDuringCapture"/>).</summary>
     internal static void CountRawHostTransferIfCapturing()
-        => CountHostTransferIfCapturing(ref s_rawHostTransfersDuringCapture, ownCaptureActive: false);
+    {
+        if (!HostTransferWouldBeCaptured(ownCaptureActive: false)) return;
+        System.Threading.Interlocked.Increment(ref s_rawHostTransfersDuringCapture);
+        t_rawHostTransfersDuringCapture++;
+    }
+
+    [ThreadStatic] private static long t_rawHostTransfersDuringCapture;
+
+    /// <summary>The calling thread's share of <see cref="RawHostTransfersDuringCapture"/>: a test that captures on its own
+    /// thread reads this, so a capture another test runs concurrently on another thread does not count.</summary>
+    internal static long RawHostTransfersDuringCaptureOnThisThread => t_rawHostTransfersDuringCapture;
 
     /// <summary>Counts a host transfer entry point (see <see cref="HostTransfersDuringCapture"/>).</summary>
     internal void CountHostTransferIfCapturing()

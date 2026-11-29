@@ -321,14 +321,19 @@ public class CudaHostTransferCaptureCounterTests
                 foreach (var (name, call) in calls)
                 {
                     long before = CudaBackend.RawHostTransfersDuringCapture;
+                    long beforeThread = CudaBackend.RawHostTransfersDuringCaptureOnThisThread;
                     call();
                     Assert.True(CudaBackend.RawHostTransfersDuringCapture == before, $"{name} counted outside a capture");
+                    Assert.True(CudaBackend.RawHostTransfersDuringCaptureOnThisThread == beforeThread, $"{name} counted outside a capture");
                 }
                 foreach (var (name, call) in calls)
                 {
                     long before = CudaBackend.RawHostTransfersDuringCapture;
+                    long beforeThread = CudaBackend.RawHostTransfersDuringCaptureOnThisThread;
                     UnderCaptureDepth(call);
                     Assert.True(CudaBackend.RawHostTransfersDuringCapture > before, $"{name} did not count under a capture depth");
+                    Assert.True(CudaBackend.RawHostTransfersDuringCaptureOnThisThread > beforeThread,
+                        $"{name} did not count on the capturing thread");
                 }
             }
         }
