@@ -80,6 +80,10 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             kernel.Execute1D(groups * PreActivatedConvKernelTemplate.GroupSize, PreActivatedConvKernelTemplate.GroupSize);
         }
 
+        // Where the convolution slot runs im2col + GEMM for the shape (PortablePreActivatedConv.ResolvesToIm2ColGemm).
+        private bool PreActivatedRouteAdmits(in TunedConv2DArgs a)
+            => PortablePreActivatedConv.ResolvesToIm2ColGemm(Conv2DForwardSlot, a, "opencl.conv2d.im2col_gemm");
+
         // The GEMM from the pre-activated columns, then the bias and ReLU (as the im2col + GEMM route).
         private void PreActivatedColumnsConvolution(in TunedConv2DArgs a, IGpuBuffer col)
         {
@@ -95,7 +99,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             int strideH, int strideW, int padH, int padW,
             int dilationH, int dilationW, FusedActivationType activation)
             => PreActivatedConvReady
-               && PortablePreActivatedConv.TryForward(this, LaunchPreActivatedConv, PreActivatedColumnsConvolution, input,
+               && PortablePreActivatedConv.TryForward(this, LaunchPreActivatedConv, PreActivatedRouteAdmits,
+                PreActivatedColumnsConvolution, input,
                    scale, shift, kernel, bias, output, batch, inChannels, inHeight, inWidth, outChannels, outHeight,
                    outWidth, kernelH, kernelW, strideH, strideW, padH, padW, dilationH, dilationW, activation);
 

@@ -107,6 +107,22 @@ internal static class PortablePreActivatedConv
     /// args' bias and activation.</summary>
     internal delegate void ColumnsConvolution(in TunedConv2DArgs args, IGpuBuffer columns);
 
+    /// <summary>Whether the pre-activated route serves this convolution (see <see cref="ResolvesToIm2ColGemm"/>).</summary>
+    internal delegate bool RouteAdmits(in TunedConv2DArgs args);
+
+    /// <summary>
+    /// The selection rule: the pre-activated route is the im2col + GEMM route with its im2col reading through the batch
+    /// norm and ReLU, so it is taken exactly where the backend's convolution slot (measured per shape, or its profile,
+    /// override or default) runs im2col + GEMM for the shape; there it saves the batch-norm pass and costs nothing more.
+    /// Where the slot runs another route (Winograd, a direct or pointwise kernel), the base path -- the batch-norm pass,
+    /// then that route -- serves. Taken unconditionally on an RTX 1000 Ada (#1749) it was up to 32x slower than the base
+    /// path on Vulkan's 3x3 DenseNet layers, where the slot runs Winograd, and 1.28x slower on OpenCL's 64-channel 1x1.
+    /// </summary>
+    internal static bool ResolvesToIm2ColGemm(
+        AiDotNet.Tensors.Helpers.Autotune.TunedKernels.TunedKernelSlot<TunedConv2DArgs> slot, in TunedConv2DArgs args,
+        string im2colGemmId)
+        => string.Equals(slot.Resolve(args.Shape(), args)?.Id, im2colGemmId, System.StringComparison.Ordinal);
+
     // Every API's guaranteed 1-D grid (WebGPU's 65535 workgroups per dimension).
     private const int MaxGroups = 65535;
 
@@ -141,9 +157,11 @@ internal static class PortablePreActivatedConv
     }
 
     /// <summary>As <see cref="IConvPreActivationBackend.TryConv2DPreActivatedBiasActivation"/>: false (nothing launched)
-    /// for an activation the epilogue does not apply, an empty shape, or a column matrix past the im2col route's
-    /// scratch limit (<see cref="TunedConv2DArgs.GemmScratchFits"/>).</summary>
-    internal static bool TryForward(IDirectGpuBackend backend, Launcher launch, ColumnsConvolution convolve,
+    /// for an activation the epilogue does not apply, an empty shape, a column matrix past the im2col route's scratch
+    /// limit (<see cref="TunedConv2DArgs.GemmScratchFits"/>), or a shape <paramref name="admits"/> leaves to the base
+    /// path.</summary>
+    internal static bool TryForward(IDirectGpuBackend backend, Launcher launch, RouteAdmits admits,
+        ColumnsConvolution convolve,
         IGpuBuffer input, IGpuBuffer scale, IGpuBuffer shift, IGpuBuffer kernel, IGpuBuffer? bias, IGpuBuffer output,
         int batch, int inChannels, int inHeight, int inWidth, int outChannels, int outHeight, int outWidth,
         int kernelH, int kernelW, int strideH, int strideW, int padH, int padW, int dilationH, int dilationW,
@@ -161,7 +179,7 @@ internal static class PortablePreActivatedConv
             || input.Size < (long)batch * inChannels * inHeight * inWidth
             || kernel.Size < (long)outChannels * inChannels * kernelH * kernelW
             || scale.Size < inChannels || shift.Size < inChannels || output.Size < outCount
-            || (bias is not null && bias.Size < outChannels))
+            || (bias is not null && bias.Size < outChannels) || !admits(args))
             return false;
         int columns = checked(batch * inChannels * kernelH * kernelW * outHeight * outWidth);
         using var col = backend.AllocateBuffer(columns);

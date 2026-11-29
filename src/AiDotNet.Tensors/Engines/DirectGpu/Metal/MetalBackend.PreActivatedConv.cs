@@ -60,6 +60,10 @@ public sealed partial class MetalBackend : IConvPreActivationBackend, IRowConcat
             new MTLSize((ulong)PreActivatedConvKernelTemplate.GroupSize, 1, 1));
     }
 
+    // Where the convolution slot runs im2col + GEMM for the shape (PortablePreActivatedConv.ResolvesToIm2ColGemm).
+    private bool PreActivatedRouteAdmits(in TunedConv2DArgs a)
+        => PortablePreActivatedConv.ResolvesToIm2ColGemm(Conv2DForwardSlot, a, "metal.conv2d.im2col_gemm");
+
     // The GEMM from the pre-activated columns, then the bias and ReLU (as the im2col + GEMM route).
     private void PreActivatedColumnsConvolution(in TunedConv2DArgs a, IGpuBuffer col)
     {
@@ -78,7 +82,8 @@ public sealed partial class MetalBackend : IConvPreActivationBackend, IRowConcat
     {
         ThrowIfDisposed();
         return PreActivatedConvReady
-               && PortablePreActivatedConv.TryForward(this, LaunchPreActivatedConv, PreActivatedColumnsConvolution, input,
+               && PortablePreActivatedConv.TryForward(this, LaunchPreActivatedConv, PreActivatedRouteAdmits,
+                PreActivatedColumnsConvolution, input,
                    scale, shift, kernel, bias, output, batch, inChannels, inHeight, inWidth, outChannels, outHeight,
                    outWidth, kernelH, kernelW, strideH, strideW, padH, padW, dilationH, dilationW, activation);
     }

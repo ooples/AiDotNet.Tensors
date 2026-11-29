@@ -50,6 +50,10 @@ public sealed partial class HipBackend : IConvPreActivationBackend, IRowConcatBa
         LaunchKernel(TunedKernel(kernelName), (uint)groups, (uint)PreActivatedConvKernelTemplate.GroupSize, args);
     }
 
+    // Where the convolution slot runs im2col + GEMM for the shape (PortablePreActivatedConv.ResolvesToIm2ColGemm).
+    private bool PreActivatedRouteAdmits(in TunedConv2DArgs a)
+        => PortablePreActivatedConv.ResolvesToIm2ColGemm(Conv2DForwardSlot, a, "hip.conv2d.im2col_gemm");
+
     // The GEMM from the pre-activated columns, then the bias and ReLU (as the im2col + GEMM route).
     private void PreActivatedColumnsConvolution(in TunedConv2DArgs a, IGpuBuffer col)
     {
@@ -67,7 +71,8 @@ public sealed partial class HipBackend : IConvPreActivationBackend, IRowConcatBa
         int dilationH, int dilationW, FusedActivationType activation)
     {
         if (!PreActivatedConvReady) return false;
-        if (!PortablePreActivatedConv.TryForward(this, LaunchPreActivatedConv, PreActivatedColumnsConvolution, input, scale,
+        if (!PortablePreActivatedConv.TryForward(this, LaunchPreActivatedConv, PreActivatedRouteAdmits,
+                PreActivatedColumnsConvolution, input, scale,
                 shift, kernel, bias, output, batch, inChannels, inHeight, inWidth, outChannels, outHeight, outWidth,
                 kernelH, kernelW, strideH, strideW, padH, padW, dilationH, dilationW, activation))
             return false;

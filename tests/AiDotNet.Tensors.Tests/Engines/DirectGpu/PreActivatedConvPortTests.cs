@@ -6,6 +6,7 @@ using AiDotNet.Tensors.Engines.DirectGpu.HIP;
 using AiDotNet.Tensors.Engines.DirectGpu.Metal;
 using AiDotNet.Tensors.Engines.DirectGpu.OpenCL;
 using AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
+using AiDotNet.Tensors.Helpers.Autotune.TunedKernels;
 using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
@@ -28,7 +29,7 @@ public sealed class PreActivatedConvPortTests
         Skip.IfNot(backend.IsAvailable, "CUDA backend did not initialize.");
         // CUDA's convolution engine runs TF32 when the reduced-precision policy asks for it; its concatenation moves
         // float4s only, so the ragged rows are declined there and the engine copies them.
-        CheckAll(backend, ragged: false);
+        CheckAll(backend, ragged: false, slot: null, route: null);
     }
 
     [SkippableFact]
@@ -37,7 +38,7 @@ public sealed class PreActivatedConvPortTests
         Skip.IfNot(DirectOpenClContext.IsAvailable && DirectOpenClContext.GetDeviceCount() > 0, "No OpenCL device.");
         using var backend = new OpenClBackend(deviceIndex: 0);
         Skip.IfNot(backend.IsAvailable, "OpenCL backend did not initialize.");
-        CheckAll(backend, ragged: true);
+        CheckAll(backend, ragged: true, backend.Conv2DForwardSlot, "opencl");
     }
 
     [SkippableFact]
@@ -45,7 +46,7 @@ public sealed class PreActivatedConvPortTests
     {
         var backend = VulkanBackend.Instance;
         Skip.IfNot(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan with a GLSL compiler is not available.");
-        CheckAll(backend, ragged: true);
+        CheckAll(backend, ragged: true, backend.Conv2DForwardSlot, "vulkan");
     }
 
     [SkippableFact]
@@ -55,7 +56,7 @@ public sealed class PreActivatedConvPortTests
             "Metal is only available on macOS.");
         using var backend = new MetalBackend();
         Skip.IfNot(backend.IsAvailable, "Metal is not available.");
-        CheckAll(backend, ragged: true);
+        CheckAll(backend, ragged: true, backend.Conv2DForwardSlot, "metal");
     }
 
     [SkippableFact]
@@ -63,7 +64,7 @@ public sealed class PreActivatedConvPortTests
     {
         using var backend = new HipBackend();
         Skip.IfNot(backend.IsAvailable, "HIP is not available.");
-        CheckAll(backend, ragged: true);
+        CheckAll(backend, ragged: true, backend.Conv2DForwardSlot, "hip");
     }
 
 #if NET7_0_OR_GREATER
@@ -71,7 +72,7 @@ public sealed class PreActivatedConvPortTests
     public void WebGpu_matches_the_host_reference()
     {
         var backend = DawnHostedWebGpu.BackendOrSkip();
-        CheckAll(backend, ragged: true);
+        CheckAll(backend, ragged: true, backend.Conv2DForwardSlot, "webgpu");
     }
 #endif
 
@@ -121,7 +122,26 @@ public sealed class PreActivatedConvPortTests
         new[] { 2, 4, 5, 5, 3, 1, 1, 1, 1, 0, 1 },      // a 1x1 filter padded: the border is relu(conv(0)) + bias
         new[] { 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1 },      // degenerate
         new[] { 2, 7, 17, 19, 33, 3, 1, 1, 1, 1, 1 },   // past a 256 group and a 64 x 64 GEMM tile
+        // 144 x 116964 = 16.8M columns: past one launch's 65535 x 256 grid, so the im2col runs in two chunks (67 MB).
+        new[] { 1, 16, 342, 342, 4, 3, 1, 1, 1, 1, 1 },
     };
+
+    // One launch of the shape on throwaway data: whether the pre-activated route took it.
+    private static bool Launch(IDirectGpuBackend backend, IConvPreActivationBackend pre, int[] s)
+    {
+        int batch = s[0], inC = s[1], h = s[2], w = s[3], outC = s[4], k = s[5], stride = s[6], pad = s[7], dil = s[8];
+        int span = (k - 1) * dil + 1;
+        int oh = (h + 2 * pad - span) / stride + 1, ow = (w + 2 * pad - span) / stride + 1;
+        using var x = backend.AllocateBuffer(batch * inC * h * w);
+        using var sc = backend.AllocateBuffer(inC);
+        using var sh = backend.AllocateBuffer(inC);
+        using var kk = backend.AllocateBuffer(outC * inC * k * k);
+        using var y = backend.AllocateBuffer(batch * outC * oh * ow);
+        bool took = pre.TryConv2DPreActivatedBiasActivation(x, sc, sh, kk, null, y, batch, inC, h, w, outC, oh, ow, k, k,
+            stride, stride, pad, pad, dil, dil, FusedActivationType.ReLU);
+        backend.Synchronize();
+        return took;
+    }
 
     private static float[] Rand(int n, int seed, float lo, float hi)
     {
@@ -131,10 +151,32 @@ public sealed class PreActivatedConvPortTests
         return a;
     }
 
-    private static void CheckAll(IDirectGpuBackend backend, bool ragged)
+    // The pre-activated route serves where the convolution slot runs im2col + GEMM (PortablePreActivatedConv's selection
+    // rule): forced there through the slot's override, every shape runs it; forced onto the direct kernel, it declines and
+    // the engine's base path serves. Decisions are dropped around each so the override applies (a slot decides once).
+    private static void CheckAll(IDirectGpuBackend backend, bool ragged,
+        TunedKernelSlot<TunedConv2DArgs>? slot, string? route)
     {
         var pre = Assert.IsAssignableFrom<IConvPreActivationBackend>(backend);
-        foreach (var s in Shapes) CheckConvolution(backend, pre, s);
+        var op = TunedKernelOp.Conv2DForward;
+        var previous = TunedKernelPolicy.OverrideFor(op);
+        try
+        {
+            if (slot is not null)
+            {
+                TunedKernelPolicy.SetOverride(op, route + ".conv2d.direct");
+                slot.InvalidateDecisions();
+                Assert.False(Launch(backend, pre, Shapes[2]), "the direct route's shape took the pre-activated route");
+                TunedKernelPolicy.SetOverride(op, route + ".conv2d.im2col_gemm");
+                slot.InvalidateDecisions();
+            }
+            foreach (var s in Shapes) CheckConvolution(backend, pre, s);
+        }
+        finally
+        {
+            TunedKernelPolicy.SetOverride(op, previous);
+            slot?.InvalidateDecisions();
+        }
         var concat = Assert.IsAssignableFrom<IRowConcatBackend>(backend);
         CheckConcat(backend, concat, 4, 12 * 64, 20 * 64, expectLaunch: true);
         CheckConcat(backend, concat, 2, 32, 4, expectLaunch: true);
