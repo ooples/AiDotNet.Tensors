@@ -32,6 +32,7 @@ public sealed partial class CudaBackend : IOverlappedUploadBackend
 
     bool IOverlappedUploadBackend.TryUploadOverlapped(float[] data, IGpuBuffer destination)
     {
+        CountHostTransferIfCapturing();
         if (data is null || destination is null || !IsAvailable || _backendStreamCaptureActive || IsStreamCapturing())
             return false;
         int floats = data.Length;

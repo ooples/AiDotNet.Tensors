@@ -2108,13 +2108,24 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     private long _hostTransfersDuringCapture;
 
-    /// <summary>Host transfers (a download, or an upload into a new buffer) requested while this backend's own stream
-    /// capture was active. Each one aborts the capture; a step that captured must have made none (for tests).</summary>
+    /// <summary>
+    /// Host transfers and synchronous allocations requested on this backend while the calling thread was capturing
+    /// (this backend's stream capture, or any capture scope tracked on the thread): every upload or download entry
+    /// point, pinned staging and readback copies included, and every synchronous cuMemAlloc. A synchronous one aborts
+    /// the capture; an asynchronous one would replay the capture-time host data. A step that captured cleanly made
+    /// none (for tests). Stream-ordered allocations (cuMemAllocAsync) are capturable memory nodes and are not counted.
+    /// </summary>
     internal long HostTransfersDuringCapture => System.Threading.Interlocked.Read(ref _hostTransfersDuringCapture);
+
+    /// <summary>Counts a host transfer entry point (see <see cref="HostTransfersDuringCapture"/>); managed state only.</summary>
+    private void CountHostTransferIfCapturing()
+    {
+        if (_backendStreamCaptureActive || IsCapturingOnThisThread)
+            System.Threading.Interlocked.Increment(ref _hostTransfersDuringCapture);
+    }
 
     internal void LogCaptureBlockerIfCapturing(string kind, long bytes)
     {
-        if (_backendStreamCaptureActive) System.Threading.Interlocked.Increment(ref _hostTransfersDuringCapture);
         if (!s_captureDebug) return;
         if (System.Threading.Volatile.Read(ref s_captureBlockerLogged) != 0) return;
         bool capturing;
@@ -2146,6 +2157,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public IGpuBuffer AllocateBuffer(float[] data)
     {
+        CountHostTransferIfCapturing();
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("CUDA", BufferAllocationDiagnostics.Primitive32Bytes(data), (this, data),
                 static state => state.Item1.AllocateBuffer(state.Item2));
@@ -2544,6 +2556,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     private IntPtr AllocAdmittedDeviceMemoryWithRetry(ulong byteSize)
     {
+        CountHostTransferIfCapturing();
         var result = CuBlasNative.cuMemAlloc(out IntPtr devicePtr, byteSize);
         if (result == CudaResult.OutOfMemory)
         {
@@ -2958,6 +2971,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// </remarks>
     public void DownloadIntBuffer(IGpuBuffer buffer, int[] destination)
     {
+        CountHostTransferIfCapturing();
         if (buffer is null) throw new ArgumentNullException(nameof(buffer));
         if (destination is null) throw new ArgumentNullException(nameof(destination));
         if (buffer.Handle == IntPtr.Zero)
@@ -3014,6 +3028,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public void DownloadBuffer(IGpuBuffer buffer, float[] destination)
     {
+        CountHostTransferIfCapturing();
         if (buffer is null) throw new ArgumentNullException(nameof(buffer));
         if (destination is null) throw new ArgumentNullException(nameof(destination));
         if (_disposed) throw new ObjectDisposedException(nameof(CudaBackend));
@@ -3072,6 +3087,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public byte[] DownloadByteBuffer(IGpuBuffer buffer, int byteCount)
     {
+        CountHostTransferIfCapturing();
         if (byteCount < 0)
             throw new ArgumentOutOfRangeException(nameof(byteCount), "Byte count must be non-negative.");
         if (byteCount > buffer.SizeInBytes)
@@ -3083,6 +3099,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public void UploadByteBuffer(IGpuBuffer buffer, byte[] data)
     {
+        CountHostTransferIfCapturing();
         if (data is null)
             throw new ArgumentNullException(nameof(data));
         if (data.LongLength > buffer.SizeInBytes)
@@ -6455,6 +6472,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// <inheritdoc/>
     public unsafe void UploadBufferAsync(float[] data, IGpuBuffer buffer, IGpuStream stream)
     {
+        CountHostTransferIfCapturing();
         OrderAfterStagedUploads(stream);
         if (data == null) throw new ArgumentNullException(nameof(data));
         if (buffer == null) throw new ArgumentNullException(nameof(buffer));
@@ -6508,6 +6526,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// STREAM_CAPTURE_UNSUPPORTED). Keeping the pointer stable preserves the captured graph's validity.</summary>
     public unsafe void UploadBufferInPlace(float[] data, IGpuBuffer buffer)
     {
+        CountHostTransferIfCapturing();
         if (data == null) throw new ArgumentNullException(nameof(data));
         if (buffer == null) throw new ArgumentNullException(nameof(buffer));
         if (_disposed) throw new ObjectDisposedException(nameof(CudaBackend));
@@ -6538,6 +6557,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// step so the per-step path has no <c>cuMemAlloc</c> (which is synchronous and serializes the step).</summary>
     public unsafe void UploadIntBufferInPlace(int[] data, IGpuBuffer buffer)
     {
+        CountHostTransferIfCapturing();
         if (data == null) throw new ArgumentNullException(nameof(data));
         if (buffer == null) throw new ArgumentNullException(nameof(buffer));
         if (!IsAvailable)
@@ -6560,6 +6580,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// <inheritdoc/>
     public unsafe void UploadBufferAsync(ReadOnlySpan<float> data, IGpuBuffer buffer, IGpuStream stream)
     {
+        CountHostTransferIfCapturing();
         OrderAfterStagedUploads(stream);
         if (buffer == null) throw new ArgumentNullException(nameof(buffer));
         if (stream == null) throw new ArgumentNullException(nameof(stream));
@@ -6603,6 +6624,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// <inheritdoc/>
     public unsafe void DownloadBufferAsync(IGpuBuffer buffer, float[] destination, IGpuStream stream)
     {
+        CountHostTransferIfCapturing();
         OrderAfterStagedUploads(stream);
         if (buffer == null) throw new ArgumentNullException(nameof(buffer));
         if (destination == null) throw new ArgumentNullException(nameof(destination));
@@ -10813,6 +10835,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     private IGpuBuffer AllocateIntBufferCore(int[] data)
     {
+        CountHostTransferIfCapturing();
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
             return BufferAllocationDiagnostics.Observe("CUDA", (long)data.Length * sizeof(float), (this, data),
                 static state => state.Item1.AllocateIntBufferCore(state.Item2));

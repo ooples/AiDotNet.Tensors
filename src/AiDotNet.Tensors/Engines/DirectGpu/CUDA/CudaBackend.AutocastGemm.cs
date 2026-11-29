@@ -135,6 +135,7 @@ public sealed partial class CudaBackend
         float bestMs = float.MaxValue;
         try
         {
+            CountHostTransferIfCapturing();   // a synchronous allocation
             if (CudaNativeBindings.cuMemAlloc(out scratch, bytes) != CudaResult.Success
                 || CudaNativeBindings.cuEventCreate(out start, 0) != CudaResult.Success
                 || CudaNativeBindings.cuEventCreate(out stop, 0) != CudaResult.Success)
