@@ -1351,7 +1351,7 @@ public sealed class GradientTape<T> : IDisposable
         // recorded graph — including its dependence on unrequested tensors (a frozen weight), which a later order can
         // still differentiate through. The sets describe this pass's forward graph only: a backward that records new
         // intermediates and walks them itself (BackwardFunctions.TryCompositeBackward) installs its own scope for them.
-        var relevance = BuildGradientRelevance(loss, sources);
+        var relevance = BuildGradientRelevance(loss, sources, createGraph);
         using var gradientRelevance = DifferentiableOps.PushGradientRelevance(relevance);
         // A small tape skips the reachability walk; the walk-free leaf filter still drops the input gradients of
         // leaves nobody asked for (a CNN's first convolution computed a [batch, 1, 28, 28] gradient for the batch).
@@ -1960,13 +1960,17 @@ public sealed class GradientTape<T> : IDisposable
 
     private HashSet<Tensor<T>>? BuildGradientRelevance(
         Tensor<T> loss,
-        IReadOnlyList<Tensor<T>>? sources)
+        IReadOnlyList<Tensor<T>>? sources,
+        bool createGraph = false)
     {
         if (sources is null) return null;
 
         // The forward reachability walk costs more than it saves on small tapes. Explicitly
         // empty sources remain special: they must install an empty set and produce no gradients.
-        if (sources.Count > 0 && _entries.Count < 100) return null;
+        // Create-graph passes always walk: the leaf filter keeps every tensor with a GradFn, so a frozen weight seen
+        // through a reshape or transpose would still be differentiated, and every gradient computed there is also
+        // recorded and carried into the next order (issue #1855).
+        if (sources.Count > 0 && _entries.Count < 100 && !createGraph) return null;
 
         bool canCache = _options.Persistent
             && (_retainGrad is null || _retainGrad.Count == 0)

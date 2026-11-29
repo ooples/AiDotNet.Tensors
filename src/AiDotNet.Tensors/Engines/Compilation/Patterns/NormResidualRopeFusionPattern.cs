@@ -232,7 +232,8 @@ internal sealed class NormResidualRopeFusionPattern : IFusionPattern
                 if (!needX && !needRes && !needGamma && !needCos && !needSin)
                     return;
 
-                if (!isInference && !needCos && !needSin && engine.TryGet<DirectGpuTensorEngine>(out var gpuBwd))
+                if (!isInference && !needCos && !needSin && !BackwardFunctions<float>.CreatesGraph
+                    && engine.TryGet<DirectGpuTensorEngine>(out var gpuBwd))
                 {
                     var gpuDNorm = dNormHolder ?? new Tensor<float>(x._shape);
                     if (gpuBwd.TryExecuteFusedRotarySplitHalfInto(

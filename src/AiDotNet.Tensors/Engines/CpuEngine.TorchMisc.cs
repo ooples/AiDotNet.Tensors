@@ -288,9 +288,9 @@ public partial class CpuEngine
                 else { srcTo.Add(fromSrc[i]); srcFrom.Add(i); }
             }
             var kept = keepTo.ToArray();
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], BackwardFunctions<T>.SparseMap(gradOutput,
+            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], BackwardFunctions<T>.SparseMap(gradOutput,
                 (int[])inputs[0]._shape.Clone(), kept, kept, null), engine);
-            DifferentiableOps.AccumulateGrad(grads, inputs[1], BackwardFunctions<T>.SparseMap(gradOutput,
+            if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], BackwardFunctions<T>.SparseMap(gradOutput,
                 (int[])inputs[1]._shape.Clone(), srcTo.ToArray(), srcFrom.ToArray(), null), engine);
             return;
         }
@@ -306,8 +306,8 @@ public partial class CpuEngine
             if (fromSrc[i] < 0) gi[i] = g[i];
             else gs[fromSrc[i]] = g[i];
         }
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gSrc, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gSrc, engine);
     }
 
     /// <inheritdoc/>

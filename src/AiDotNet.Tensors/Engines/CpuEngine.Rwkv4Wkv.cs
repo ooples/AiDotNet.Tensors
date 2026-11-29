@@ -493,11 +493,11 @@ public partial class CpuEngine
                 batch, seqLen, modelDim);
         }
 
-        DifferentiableOps.AccumulateGrad(grads, rProj, dR, engine);
-        DifferentiableOps.AccumulateGrad(grads, kProj, dK, engine);
-        DifferentiableOps.AccumulateGrad(grads, vProj, dV, engine);
-        DifferentiableOps.AccumulateGrad(grads, timeDecay, dTimeDecay, engine);
-        DifferentiableOps.AccumulateGrad(grads, timeFirst, dTimeFirst, engine);
+        if (DifferentiableOps.IsGradientRequired(rProj)) DifferentiableOps.AccumulateGrad(grads, rProj, dR, engine);
+        if (DifferentiableOps.IsGradientRequired(kProj)) DifferentiableOps.AccumulateGrad(grads, kProj, dK, engine);
+        if (DifferentiableOps.IsGradientRequired(vProj)) DifferentiableOps.AccumulateGrad(grads, vProj, dV, engine);
+        if (DifferentiableOps.IsGradientRequired(timeDecay)) DifferentiableOps.AccumulateGrad(grads, timeDecay, dTimeDecay, engine);
+        if (DifferentiableOps.IsGradientRequired(timeFirst)) DifferentiableOps.AccumulateGrad(grads, timeFirst, dTimeFirst, engine);
     }
 
     // The create-graph path of Rwkv4WkvBackward, kept out of it so its first-order path allocates no closure.

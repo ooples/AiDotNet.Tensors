@@ -365,10 +365,10 @@ public partial class CpuEngine
             }
         }
 
-        DifferentiableOps.AccumulateGrad(grads, input, FromDoubles<T>(gx, new[] { batch, seqLen, inFeatures }), engine);
+        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, FromDoubles<T>(gx, new[] { batch, seqLen, inFeatures }), engine);
         if (h0 is not null) DifferentiableOps.AccumulateGrad(grads, h0, FromDoubles<T>(dh0, new[] { batch, hidden }), engine);
-        DifferentiableOps.AccumulateGrad(grads, wIh, FromDoubles<T>(gwi, new[] { g3, inFeatures }), engine);
-        DifferentiableOps.AccumulateGrad(grads, wHh, FromDoubles<T>(gwh, new[] { g3, hidden }), engine);
+        if (DifferentiableOps.IsGradientRequired(wIh)) DifferentiableOps.AccumulateGrad(grads, wIh, FromDoubles<T>(gwi, new[] { g3, inFeatures }), engine);
+        if (DifferentiableOps.IsGradientRequired(wHh)) DifferentiableOps.AccumulateGrad(grads, wHh, FromDoubles<T>(gwh, new[] { g3, hidden }), engine);
         if (bIh is not null) DifferentiableOps.AccumulateGrad(grads, bIh, FromDoubles<T>(gbi, new[] { g3 }), engine);
         if (bHh is not null) DifferentiableOps.AccumulateGrad(grads, bHh, FromDoubles<T>(gbh, new[] { g3 }), engine);
     }
@@ -669,10 +669,10 @@ public partial class CpuEngine
                 gwhh.AsSpan(2 * hidden * hidden, hidden * hidden), hidden, rows, hidden);
 
         Tensor<T> Wrap(float[] data, params int[] shape) => (Tensor<T>)(object)new Tensor<float>(data, shape);
-        DifferentiableOps.AccumulateGrad(grads, input, Wrap(gx, batch, seqLen, inFeatures), engine);
+        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, Wrap(gx, batch, seqLen, inFeatures), engine);
         if (h0 is not null) DifferentiableOps.AccumulateGrad(grads, h0, Wrap(dh, batch, hidden), engine);
-        DifferentiableOps.AccumulateGrad(grads, wIh, Wrap(gwih, g3, inFeatures), engine);
-        DifferentiableOps.AccumulateGrad(grads, wHh, Wrap(gwhh, g3, hidden), engine);
+        if (DifferentiableOps.IsGradientRequired(wIh)) DifferentiableOps.AccumulateGrad(grads, wIh, Wrap(gwih, g3, inFeatures), engine);
+        if (DifferentiableOps.IsGradientRequired(wHh)) DifferentiableOps.AccumulateGrad(grads, wHh, Wrap(gwhh, g3, hidden), engine);
         if (bIh is not null || bHh is not null)
         {
             var sbi = new float[g3];
