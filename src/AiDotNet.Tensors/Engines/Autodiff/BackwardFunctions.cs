@@ -9564,6 +9564,9 @@ internal static partial class BackwardFunctions<T>
         IEngine engine,
         Dictionary<Tensor<T>, Tensor<T>> grads)
     {
+        // Host kernels record nothing: under create-graph the gradient must come from the recorded engine path, or the
+        // next order sees a constant (create-graph passes filter by requested source too, issue #1855).
+        if (CreatesGraph) return false;
         if (engine.SupportsGpu || inputs.Length < 2 || inputs[0].Rank < 2 || inputs[1].Rank != 2
             || !inputs[0].IsContiguous || !inputs[1].IsContiguous || !gradOutput.IsContiguous)
             return false;
