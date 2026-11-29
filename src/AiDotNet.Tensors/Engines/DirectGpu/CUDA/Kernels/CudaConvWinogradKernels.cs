@@ -347,8 +347,8 @@ extern ""C"" __global__ void wino_f23_output(const float* __restrict__ mm, float
         if (h + i >= outH) break;
         float o0 = s[i][0] + s[i][1] + s[i][2] + bk;
         float o1 = s[i][1] - s[i][2] - s[i][3] + bk;
-        if (relu && o0 < 0.0f) o0 = 0.0f;
-        if (relu && o1 < 0.0f) o1 = 0.0f;
+        if (relu) o0 = (__float_as_int(o0) & 0x7fffffff) > 0x7f800000 ? o0 : (o0 > 0.0f ? o0 : 0.0f);
+        if (relu) o1 = (__float_as_int(o1) & 0x7fffffff) > 0x7f800000 ? o1 : (o1 > 0.0f ? o1 : 0.0f);
         dst[(h + i) * outW + w] = o0;
         if (w + 1 < outW) dst[(h + i) * outW + w + 1] = o1;
     }

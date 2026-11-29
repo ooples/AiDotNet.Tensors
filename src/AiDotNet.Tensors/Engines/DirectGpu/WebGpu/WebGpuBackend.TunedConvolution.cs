@@ -158,7 +158,7 @@ fn conv2d_epilogue(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var r = acc;
     if ((params.epi & 1u) != 0u) { r = r + bias[out_c]; }
-    if ((params.epi & 2u) != 0u && r < 0.0) { r = 0.0; }
+    if ((params.epi & 2u) != 0u) { r = select(select(0.0, r, r > 0.0), r, (bitcast<u32>(r) & 0x7fffffffu) > 0x7f800000u); }
     let out_idx = batch * params.out_channels * params.out_height * params.out_width
                 + out_c * params.out_height * params.out_width
                 + out_y * params.out_width + out_x;
