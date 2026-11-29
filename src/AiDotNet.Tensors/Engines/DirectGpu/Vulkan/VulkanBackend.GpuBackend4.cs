@@ -804,6 +804,11 @@ public sealed unsafe partial class VulkanBackend : IGatedDeltaNetBackwardBackend
         long nVLong = checked((long)batch * seqLen * modelDim), nGLong = checked((long)batch * seqLen * numHeads);
         if (groupsLong * VulkanKernels.WorkgroupSize > int.MaxValue || (nVLong + nGLong) * nSlices > int.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions exceed Vulkan launch/buffer limits.");
+        // One X dimension of workgroups: past the device's limit the op is unavailable here (the engine then runs it
+        // elsewhere), not an error.
+        if (groupsLong > _device.Limits.maxComputeWorkGroupCountX)
+            throw new GpuCapabilityUnavailableException(
+                $"GLA backward needs {groupsLong} workgroups; this Vulkan device dispatches at most {_device.Limits.maxComputeWorkGroupCountX}.");
         int nV = (int)nVLong, nG = (int)nGLong;
         var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
         using var ckpt = AllocateBuffer(ckptLen);
