@@ -47,12 +47,25 @@ public static class CompiledTrainingDiagnostics
     internal static readonly LegacyEnvironmentOption<bool> TimeStepsOption = LegacyEnvironmentParse.DefaultOff(
         "AIDOTNET_STEP_TIMING", Owner + nameof(TimeSteps), readEveryTime: false);
 
+    internal static readonly LegacyEnvironmentOption<bool> TraceInferenceGraphOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_INFGRAPH_DIAG", Owner + nameof(TraceInferenceGraph), readEveryTime: false);
+    internal static readonly LegacyEnvironmentOption<bool> TraceFp16FusedBackwardOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_FP16_FUSED_DIAG", Owner + nameof(TraceFp16FusedBackward), readEveryTime: false);
+
     /// <summary>The on/off diagnostics with a deprecated variable, for tests that cover each one.</summary>
     internal static System.Collections.Generic.IReadOnlyList<LegacyEnvironmentOption<bool>> Switches { get; } = new[]
     {
         MeasureGradientPoolOption, TraceGradientPoolOption, TraceGraphCaptureOption, TraceOptimizerOption,
         DumpOpHistogramOption, ProfileStepsOption, DumpStepProfileOption, SynchronizeProfiledStepsOption, TimeStepsOption,
+        TraceInferenceGraphOption, TraceFp16FusedBackwardOption,
     };
+
+    /// <summary>Traces why a compiled inference plan's CUDA graph captured or replayed, to the graph-capture
+    /// diagnostics file. Replaces <c>AIDOTNET_INFGRAPH_DIAG=1</c>.</summary>
+    public static bool TraceInferenceGraph { get => TraceInferenceGraphOption.Value; set => TraceInferenceGraphOption.Set(value); }
+
+    /// <summary>Traces the mixed-precision graph backward's fused paths. Replaces <c>AIDOTNET_FP16_FUSED_DIAG=1</c>.</summary>
+    public static bool TraceFp16FusedBackward { get => TraceFp16FusedBackwardOption.Value; set => TraceFp16FusedBackwardOption.Set(value); }
 
     /// <summary>The file diagnostics with a deprecated variable, for tests that cover each one.</summary>
     internal static System.Collections.Generic.IReadOnlyList<LegacyEnvironmentOption<string?>> Files { get; } = new[]

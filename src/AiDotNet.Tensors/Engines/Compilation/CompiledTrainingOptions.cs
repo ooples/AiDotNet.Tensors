@@ -1,4 +1,5 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
+using System;
 using System.Collections.Generic;
 
 namespace AiDotNet.Tensors.Engines.Compilation;
@@ -78,6 +79,33 @@ public static class CompiledTrainingOptions
     internal static readonly LegacyEnvironmentOption<bool> WeightedGradientPackingOption = LegacyEnvironmentParse.DefaultOff(
         "AIDOTNET_COMPILED_WEIGHTED_GRADIENT_PACKING", Owner + nameof(WeightedGradientPacking), readEveryTime: true);
 
+    internal static readonly LegacyEnvironmentOption<bool> InferenceCudaGraphOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_INFERENCE_CUDA_GRAPH", Owner + nameof(InferenceCudaGraph), readEveryTime: false);
+    internal static readonly LegacyEnvironmentOption<bool> FusedOptimizerParallelOption = LegacyEnvironmentParse.DefaultOn(
+        "AIDOTNET_FUSED_OPT_PARALLEL", Owner + nameof(FusedOptimizerParallel), readEveryTime: false);
+    internal static readonly LegacyEnvironmentOption<bool> DeferGpuTraceOutputsOption = LegacyEnvironmentParse.DefaultOn(
+        "AIDOTNET_GPU_DEFER_TRACE_OUTPUTS", Owner + nameof(DeferGpuTraceOutputs), readEveryTime: false);
+    internal static readonly LegacyEnvironmentOption<bool> DeferCpuTraceOutputsOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_CPU_DEFER_TRACE_OUTPUTS", Owner + nameof(DeferCpuTraceOutputs), readEveryTime: false);
+    internal static readonly LegacyEnvironmentOption<bool> Fp16PagingOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_FP16_PAGING", Owner + nameof(Fp16Paging), readEveryTime: true);
+    internal static readonly LegacyEnvironmentOption<bool> Fp16GpuPagingCacheOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_FP16_GPU_CACHE", Owner + nameof(Fp16GpuPagingCache), readEveryTime: true);
+    // The two below were "1 turns it off" switches: on unless the variable is 1.
+    internal static readonly LegacyEnvironmentOption<bool> Fp16FreeActivationsOption = new(
+        "AIDOTNET_FP16_NO_FREE", Owner + nameof(Fp16FreeActivations), true, static v => v != "1", readEveryTime: true);
+    internal static readonly LegacyEnvironmentOption<bool> Fp16FreeScratchOption = new(
+        "AIDOTNET_FP16_NO_SCRATCH_FREE", Owner + nameof(Fp16FreeScratch), true, static v => v != "1", readEveryTime: true);
+    private const long DefaultMinCompiledForwardElements = 1_000_000L;
+    internal static readonly LegacyEnvironmentOption<long> MinCompiledForwardElementsOption = new(
+        "AIDOTNET_COMPILE_MIN_ELEMENTS", Owner + nameof(MinCompiledForwardElements), DefaultMinCompiledForwardElements,
+        static v => long.TryParse(v, out long n) && n > 0 ? n : DefaultMinCompiledForwardElements, readEveryTime: false);
+    private const int DefaultFusedOptimizerParallelMinElements = 1 << 15;
+    internal static readonly LegacyEnvironmentOption<int> FusedOptimizerParallelMinElementsOption = new(
+        "AIDOTNET_FUSED_OPT_PARALLEL_MIN", Owner + nameof(FusedOptimizerParallelMinElements),
+        DefaultFusedOptimizerParallelMinElements,
+        static v => int.TryParse(v, out int n) && n > 0 ? n : DefaultFusedOptimizerParallelMinElements, readEveryTime: false);
+
     /// <summary>Every switch, for tests that cover each one.</summary>
     internal static IReadOnlyList<LegacyEnvironmentOption<bool>> All { get; } = new[]
     {
@@ -88,8 +116,72 @@ public static class CompiledTrainingOptions
         GpuActivationOffloadOption, GpuPoolAliasGradientsOption, GpuPreferGenericOption, GpuReleaseBeforeCaptureOption,
         GpuScratchLeasesOption, SgdPingPongOption, SlicePrefixFusionOption, GpuWeightNormWorkspaceOption,
         CpuWeightNormWorkspaceOption, OwnedLeafInputReuseOption, InferencePrivateGradientReturnOption,
-        WeightNormForwardSharingOption, WeightedGradientPackingOption,
+        WeightNormForwardSharingOption, WeightedGradientPackingOption, InferenceCudaGraphOption,
+        FusedOptimizerParallelOption, DeferGpuTraceOutputsOption, DeferCpuTraceOutputsOption, Fp16PagingOption,
+        Fp16GpuPagingCacheOption, Fp16FreeActivationsOption, Fp16FreeScratchOption,
     };
+
+    /// <summary>
+    /// Compiled inference plans on CUDA capture their op sequence as a CUDA graph and replay it. Default: off. Read once.
+    /// Replaces <c>AIDOTNET_INFERENCE_CUDA_GRAPH=1</c>.
+    /// </summary>
+    public static bool InferenceCudaGraph { get => InferenceCudaGraphOption.Value; set => InferenceCudaGraphOption.Set(value); }
+
+    /// <summary>The fused optimizer updates large parameters in parallel chunks. Default: on. Replaces
+    /// <c>AIDOTNET_FUSED_OPT_PARALLEL=0</c> (off).</summary>
+    public static bool FusedOptimizerParallel { get => FusedOptimizerParallelOption.Value; set => FusedOptimizerParallelOption.Set(value); }
+
+    /// <summary>
+    /// The smallest parameter, in elements, the fused optimizer splits into parallel chunks. Default: 32768. Replaces
+    /// <c>AIDOTNET_FUSED_OPT_PARALLEL_MIN</c>.
+    /// </summary>
+    public static int FusedOptimizerParallelMinElements
+    {
+        get => FusedOptimizerParallelMinElementsOption.Value;
+        set
+        {
+            if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), value, "At least one element.");
+            FusedOptimizerParallelMinElementsOption.Set(value);
+        }
+    }
+
+    /// <summary>
+    /// The smallest total forward-activation element count of a training step that the automatic compiler compiles;
+    /// smaller steps run eagerly. Default: 1,000,000. Replaces <c>AIDOTNET_COMPILE_MIN_ELEMENTS</c>.
+    /// </summary>
+    public static long MinCompiledForwardElements
+    {
+        get => MinCompiledForwardElementsOption.Value;
+        set
+        {
+            if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), value, "At least one element.");
+            MinCompiledForwardElementsOption.Set(value);
+        }
+    }
+
+    /// <summary>GPU training traces allocate an output's host array only when the host reads it. Default: on.
+    /// Replaces <c>AIDOTNET_GPU_DEFER_TRACE_OUTPUTS=0</c> (off).</summary>
+    public static bool DeferGpuTraceOutputs { get => DeferGpuTraceOutputsOption.Value; set => DeferGpuTraceOutputsOption.Set(value); }
+
+    /// <summary>CPU training traces allocate an output's array only when its value is used. Default: off. Replaces
+    /// <c>AIDOTNET_CPU_DEFER_TRACE_OUTPUTS=1</c>.</summary>
+    public static bool DeferCpuTraceOutputs { get => DeferCpuTraceOutputsOption.Value; set => DeferCpuTraceOutputsOption.Set(value); }
+
+    /// <summary>Mixed-precision plans page FP32 activations out between forward and backward. Default: off. Replaces
+    /// <c>AIDOTNET_FP16_PAGING=1</c>.</summary>
+    public static bool Fp16Paging { get => Fp16PagingOption.Value; set => Fp16PagingOption.Set(value); }
+
+    /// <summary>With <see cref="Fp16Paging"/> on a GPU engine, paged activations stay in a device-side FP16 cache.
+    /// Default: off. Replaces <c>AIDOTNET_FP16_GPU_CACHE=1</c>.</summary>
+    public static bool Fp16GpuPagingCache { get => Fp16GpuPagingCacheOption.Value; set => Fp16GpuPagingCacheOption.Set(value); }
+
+    /// <summary>Mixed-precision GPU plans free each activation after its last use. Default: on. Replaces
+    /// <c>AIDOTNET_FP16_NO_FREE=1</c> (off).</summary>
+    public static bool Fp16FreeActivations { get => Fp16FreeActivationsOption.Value; set => Fp16FreeActivationsOption.Set(value); }
+
+    /// <summary>With <see cref="Fp16FreeActivations"/>, backward sub-op scratch is freed too. Default: on. Replaces
+    /// <c>AIDOTNET_FP16_NO_SCRATCH_FREE=1</c> (off).</summary>
+    public static bool Fp16FreeScratch { get => Fp16FreeScratchOption.Value; set => Fp16FreeScratchOption.Set(value); }
 
     /// <summary>
     /// CPU float plans: fuses a matmul feeding a summed loss into an analytic forward that skips materializing the
@@ -245,5 +337,7 @@ public static class CompiledTrainingOptions
     internal static void ResetForTests()
     {
         foreach (var option in All) option.ResetForTests();
+        MinCompiledForwardElementsOption.ResetForTests();
+        FusedOptimizerParallelMinElementsOption.ResetForTests();
     }
 }

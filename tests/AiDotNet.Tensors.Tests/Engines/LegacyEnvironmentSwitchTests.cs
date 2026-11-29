@@ -53,8 +53,18 @@ public sealed class LegacyEnvironmentSwitchTests
         "AIDOTNET_GRAPH_CAPTURE_DEBUG", "AIDOTNET_OPT_DIAG", "AIDOTNET_PLAN_HISTOGRAM", "AIDOTNET_PLAN_HISTOGRAM_FILE",
         "AIDOTNET_PROFILE_STEP", "AIDOTNET_STEP_PROF", "AIDOTNET_STEP_PROF_PATH", "AIDOTNET_STEP_PROF_SYNC",
         "AIDOTNET_STEP_TIMING",
-        // #1803.
-        "AIDOTNET_GPU_POOL_RELEASE_THRESHOLD_BYTES",
+        // The rest of compiled training (inference graphs, fused optimizer, auto-compile, trace outputs, FP16 plans).
+        "AIDOTNET_INFERENCE_CUDA_GRAPH", "AIDOTNET_INFGRAPH_DIAG", "AIDOTNET_FUSED_OPT_PARALLEL",
+        "AIDOTNET_FUSED_OPT_PARALLEL_MIN", "AIDOTNET_COMPILE_MIN_ELEMENTS", "AIDOTNET_GPU_DEFER_TRACE_OUTPUTS",
+        "AIDOTNET_CPU_DEFER_TRACE_OUTPUTS", "AIDOTNET_FP16_PAGING", "AIDOTNET_FP16_GPU_CACHE", "AIDOTNET_FP16_NO_FREE",
+        "AIDOTNET_FP16_NO_SCRATCH_FREE", "AIDOTNET_FP16_FUSED_DIAG",
+        // The rest of the direct GPU tensor engine.
+        "AIDOTNET_AUTOCAST_CONV", "AIDOTNET_GPU_INFERENCE_CHANNEL_BIAS_LEAKY", "AIDOTNET_GPU_INFERENCE_CHANNEL_BIAS_RESIDUAL",
+        "AIDOTNET_GPU_INFERENCE_CONV_BIAS_RESIDUAL", "AIDOTNET_SDPA_DECOMPOSE", "AIDOTNET_FP16_CONV", "AIDOTNET_FP16_ACT",
+        "AIDOTNET_FP16_FWD_STORE", "AIDOTNET_RESIDENT_INPLACE", "AIDOTNET_ACT_CACHE_MANAGED_MB", "AIDOTNET_MHA_DIAG",
+        "AIDOTNET_STALE_DROP_TRACE", "AIDOTNET_RESIDENT_SYNC_DEBUG", "AIDOTNET_TAPE_BAIL_STATS",
+        // #1803 (and the older megabyte form of the same threshold).
+        "AIDOTNET_GPU_POOL_RELEASE_THRESHOLD_BYTES", "AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB",
     }.Select(v => new object[] { v });
 
     // A switch under test: its option, a value the variable sets (not the default) as text and as the option's value,
@@ -69,6 +79,15 @@ public sealed class LegacyEnvironmentSwitchTests
         foreach (var o in CompiledTrainingDiagnostics.Files) yield return Text(o);
         foreach (var o in GpuMemoryTracker.Switches) yield return Bool(o);
         foreach (var o in GpuMemoryTracker.Files) yield return Text(o);
+        foreach (var o in DirectGpuEngineOptions.Switches) yield return Bool(o);
+        var cacheMb = DirectGpuEngineOptions.ActivationCacheHostMegabytesOption;
+        yield return new Row(cacheMb, cacheMb.Variable, cacheMb.Replacement, "512", 512L, 0L, cacheMb.ResetForTests);
+        var minElements = CompiledTrainingOptions.MinCompiledForwardElementsOption;
+        yield return new Row(minElements, minElements.Variable, minElements.Replacement, "4096", 4096L, 77L,
+            minElements.ResetForTests);
+        var parallelMin = CompiledTrainingOptions.FusedOptimizerParallelMinElementsOption;
+        yield return new Row(parallelMin, parallelMin.Variable, parallelMin.Replacement, "1024", 1024, 2048,
+            parallelMin.ResetForTests);
         yield return Bool(GpuBackendOptions.StrictFp64FallbackOption);
         yield return Bool(GpuBackendOptions.ValidateGemmOption);
         var depth = GpuMemoryTracker.StackDepthOption;
@@ -76,18 +95,26 @@ public sealed class LegacyEnvironmentSwitchTests
         var order = GpuBackendOptions.BackendOrderOption;
         yield return new Row(order, order.Variable, order.Replacement, "none", Array.Empty<GpuBackendType>(),
             new[] { GpuBackendType.OpenCl }, GpuBackendOptions.ResetForTests);
+        Action resetThreshold = () =>
+        {
+            GpuMemoryBudget.ResetPoolReleaseThresholdForTests();
+            // The typed set reached the live CUDA backends: put their pools back on their own thresholds. That reads
+            // the threshold, so forget the reading again: the next read must see the variable as the test sets it.
+            AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.ApplyPoolReleaseThresholdToLiveBackends();
+            GpuMemoryBudget.ResetPoolReleaseThresholdForTests();
+        };
         var threshold = GpuMemoryBudget.PoolReleaseThresholdOption;
         yield return new Row(threshold, threshold.Variable, threshold.Replacement, "1048576", (long?)1048576, null,
-            () =>
-            {
-                threshold.ResetForTests();
-                // The typed set reached the live CUDA backends: put their pools back on their own thresholds.
-                AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.ApplyPoolReleaseThresholdToLiveBackends();
-            });
+            resetThreshold);
+        var thresholdMb = GpuMemoryBudget.PoolReleaseThresholdMegabytesOption;
+        yield return new Row(thresholdMb, thresholdMb.Variable, thresholdMb.Replacement, "64", (long?)(64L << 20), null,
+            resetThreshold);
     }
 
+    // The variable's text that turns the switch away from its default ("0" or "1", whichever the switch reads so).
     private static Row Bool(LegacyEnvironmentOption<bool> o)
-        => new(o, o.Variable, o.Replacement, o.Default ? "0" : "1", !o.Default, o.Default, o.ResetForTests);
+        => new(o, o.Variable, o.Replacement, new[] { "0", "1" }.First(t => o.Parse(t) != o.Default), !o.Default,
+            o.Default, o.ResetForTests);
 
     private static Row Text(LegacyEnvironmentOption<string?> o)
         => new(o, o.Variable, o.Replacement, "legacy-" + o.Variable + ".txt", "legacy-" + o.Variable + ".txt",

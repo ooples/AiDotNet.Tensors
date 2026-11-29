@@ -53,6 +53,9 @@ internal sealed class LegacyEnvironmentOption<T>
     /// <summary>The typed option that replaces the variable, <c>Class.Property</c>.</summary>
     internal string Replacement => _replacement;
 
+    /// <summary>The variable's (non-empty) text as the option's value.</summary>
+    internal T Parse(string value) => _parse(value);
+
     /// <summary>The value when neither the option nor the variable is set.</summary>
     internal T Default => _default;
 

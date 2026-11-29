@@ -1041,8 +1041,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     // (RTX 3080, primitive relL2 0.028%, UNet relL2 0.67% at the cuBLAS FP32 noise floor, PSNR 60.9 dB);
     // OpenCL/Vulkan have CPU-parity coverage; HIP/Metal/WebGpu compile-and-dispatch but are not yet hardware-
     // validated end-to-end (tracked follow-up). Set AIDOTNET_FP16_CONV=0 to disable globally.
-    private static readonly bool s_fp16ConvEnv =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_FP16_CONV") != "0";
+    private static bool s_fp16ConvEnv => AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.Fp16Convolution;
 
     /// <summary>#1650/#638: runtime override for the FP16-conv gate. Used by the precision-validation tests
     /// (<c>Fp16Conv_PrimitiveMatchesFp32Conv_OnCuda</c> / <c>Fp16Conv_TrajectoryMatchesFp32_OnCuda</c>) to force
@@ -1142,8 +1141,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     // add) read the raw FP16 via TryFp16ResidentInput; every OTHER op up-converts at the gap through the input-
     // fetch helpers. Capture-safe: all FP16 / convert buffers are CACHED stable scratch (pre-allocated in the
     // pre-residency pass, reused on replay).
-    private static readonly bool s_fp16ActEnv =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_FP16_ACT") == "1";
+    private static bool s_fp16ActEnv => AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.Fp16Activations;
     /// <summary>#3: runtime override for the FP16-activations gate (used by the validation test). Null ⇒ env default.</summary>
     internal static bool? Fp16ActOverride;
     private static bool Fp16ActEnabled => Fp16ActOverride ?? s_fp16ActEnv;
@@ -1524,11 +1522,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     // overrides (set to 0 to disable the managed bound and rely on the VRAM cap alone).
     private static long ResolveManagedCacheCapBytes()
     {
-        const long defaultMb = 8192;
-        var env = Environment.GetEnvironmentVariable("AIDOTNET_ACT_CACHE_MANAGED_MB");
-        if (env is not null && long.TryParse(env, out var mb) && mb >= 0)
-            return mb * 1024L * 1024L;
-        return defaultMb * 1024L * 1024L;
+        // DirectGpuEngineOptions.ActivationCacheHostMegabytes (default 8192; the deprecated variable before it is set).
+        return AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.ActivationCacheHostMegabytes * 1024L * 1024L;
     }
 
     public bool IsGpuAvailable => _directGpu?.IsAvailable == true && _opGate.IsOpen;
@@ -2433,7 +2428,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
     }
 
-    private static readonly bool s_staleDropTrace = System.Environment.GetEnvironmentVariable("AIDOTNET_STALE_DROP_TRACE") == "1";
+    private static bool s_staleDropTrace => AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.TraceStaleDrops;
 
     /// <summary>
     /// The float buffers below hold a double tensor only by narrowing it. Under the type-preserving policy (the default
@@ -4315,8 +4310,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     // FORWARD Half-resident activation store (#558 layer 7, opt-in AIDOTNET_FP16_FWD_STORE): keep a matmul's
     // output activation as a HALF GPU buffer (half the VRAM) instead of up-casting it to FP32.
-    private static readonly bool s_fp16FwdStoreEnv =
-        Environment.GetEnvironmentVariable("AIDOTNET_FP16_FWD_STORE") == "1";
+    private static bool s_fp16FwdStoreEnv => AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.Fp16ForwardStore;
     /// <summary>Test override for the forward Half-store flag (null = use the env var).</summary>
     internal static bool? Fp16FwdStoreOverride;
     internal static bool s_fp16FwdStore => Fp16FwdStoreOverride ?? s_fp16FwdStoreEnv;
@@ -5513,16 +5507,14 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
     }
 
-    private static readonly bool s_residentSyncDebug =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_RESIDENT_SYNC_DEBUG") == "1";
+    private static bool s_residentSyncDebug => AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.TraceResidentSyncs;
     // PR #638 A2 kill-switch (default OFF — opt in with AIDOTNET_RESIDENT_INPLACE=1): the GPU-resident IN-PLACE
     // binary fast path (resident grad accumulation). DISABLED by default: in-place mutation of a resident buffer
     // on the capture/pre-residency path triggers an async CUDA-700 even when both operands are resident and the
     // path is gated to grad accumulation (verified: any engagement → 700; A2-off → clean; per-op sync hides it =
     // async hazard). The safe replacement is OUT-OF-PLACE accumulation (TensorAddInto into a stable per-leaf
     // buffer, never mutating an input) — TODO. Code kept behind this flag for that investigation.
-    private static readonly bool s_residentInPlace =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_RESIDENT_INPLACE") == "1";
+    private static bool s_residentInPlace => AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.ResidentInPlace;
     private static int s_residentFaultLogged;
     /// <summary>Debug-only (#38 CUDA-700 localization, no compute-sanitizer on this box): synchronize _stream
     /// right after a resident-step op so an async illegal access surfaces ON THAT OP instead of being deferred
@@ -8610,7 +8602,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     private static System.Collections.Concurrent.ConcurrentDictionary<string, long>? CreateTapeBailStats()
     {
-        if (System.Environment.GetEnvironmentVariable("AIDOTNET_TAPE_BAIL_STATS") != "1") return null;
+        if (!AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.CountTapeBails) return null;
         var stats = new System.Collections.Concurrent.ConcurrentDictionary<string, long>();
         System.AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {

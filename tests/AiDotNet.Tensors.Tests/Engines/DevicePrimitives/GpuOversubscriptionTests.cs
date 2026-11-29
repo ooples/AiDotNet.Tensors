@@ -149,8 +149,9 @@ public sealed class GpuOversubscriptionTests
         }
         finally
         {
-            GpuMemoryBudget.PoolReleaseThresholdOption.ResetForTests();
+            GpuMemoryBudget.ResetPoolReleaseThresholdForTests();
             CudaBackend.ApplyPoolReleaseThresholdToLiveBackends();
+            GpuMemoryBudget.ResetPoolReleaseThresholdForTests();   // forget the reading the apply made
         }
     }
 

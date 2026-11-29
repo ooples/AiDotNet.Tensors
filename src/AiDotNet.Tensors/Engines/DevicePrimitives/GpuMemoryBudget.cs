@@ -102,17 +102,38 @@ public static class GpuMemoryBudget
     /// (WDDM) half the device's free memory at startup. Applies to existing CUDA backends at once and to new ones as
     /// they are created. PyTorch's equivalent is <c>PYTORCH_CUDA_ALLOC_CONF</c>.
     /// </summary>
-    /// <remarks>Replaces the <c>AIDOTNET_GPU_POOL_RELEASE_THRESHOLD_BYTES</c> environment variable, deprecated: it is
-    /// read only while this has never been set, with a warning, and a set threshold (null included) always wins.</remarks>
+    /// <remarks>Replaces the <c>AIDOTNET_GPU_POOL_RELEASE_THRESHOLD_BYTES</c> and older
+    /// <c>AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB</c> environment variables, deprecated: they are read (bytes first) only
+    /// while this has never been set, each with a warning, and a set threshold (null included) always wins.</remarks>
     public static long? PoolReleaseThresholdBytes
     {
-        get => PoolReleaseThresholdOption.Value;
+        // Unset: the deprecated byte variable, else the older megabyte one (AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB).
+        get => PoolReleaseThresholdOption.Value
+            ?? (PoolReleaseThresholdOption.IsSet ? null : PoolReleaseThresholdMegabytesOption.Value);
         set
         {
             if (value < 0) throw new ArgumentOutOfRangeException(nameof(value), value, "A number of bytes, at least 0.");
             PoolReleaseThresholdOption.Set(value);
             DirectGpu.CUDA.CudaBackend.ApplyPoolReleaseThresholdToLiveBackends();
         }
+    }
+
+    internal static readonly LegacyEnvironmentOption<long?> PoolReleaseThresholdMegabytesOption = new(
+        "AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB", nameof(GpuMemoryBudget) + "." + nameof(PoolReleaseThresholdBytes),
+        null, ParseLegacyThresholdMegabytes, readEveryTime: false);
+
+    // Megabytes; a negative value was "unlimited".
+    private static long? ParseLegacyThresholdMegabytes(string value)
+    {
+        if (!long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long mb)) return null;
+        return mb < 0 || mb > long.MaxValue / (1L << 20) ? long.MaxValue : mb << 20;
+    }
+
+    /// <summary>Tests: back to never set, forgetting both deprecated variables' readings and warnings.</summary>
+    internal static void ResetPoolReleaseThresholdForTests()
+    {
+        PoolReleaseThresholdOption.ResetForTests();
+        PoolReleaseThresholdMegabytesOption.ResetForTests();
     }
 
     private static long? ParseLegacyThreshold(string value)

@@ -1015,9 +1015,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                             _bufferPool.MaxPooledElements, initFreeBytes);
                     }
                     _defaultPoolReleaseThreshold = ComputeDefaultMemPoolReleaseThreshold(
-                        totalMem, initFreeBytes, isWddm,
-                        Environment.GetEnvironmentVariable("AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB"));
-                    // GpuMemoryBudget.PoolReleaseThresholdBytes, when set, replaces the default (#1803).
+                        totalMem, initFreeBytes, isWddm, envOverrideMb: null);
+                    // GpuMemoryBudget.PoolReleaseThresholdBytes (or its deprecated variables, including
+                    // AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB), when set, replaces the default (#1803).
                     ulong threshold = EffectivePoolReleaseThreshold(_defaultPoolReleaseThreshold); // CU_MEMPOOL_ATTR_RELEASE_THRESHOLD = 4
                     var poolAttrStatus = CuBlasNative.cuMemPoolSetAttribute(memPool, 4, ref threshold);
                     if (poolAttrStatus != CudaResult.Success)

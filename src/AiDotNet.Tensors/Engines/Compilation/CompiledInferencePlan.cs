@@ -139,8 +139,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     // So graph capture is refused for such plans (TryGetGraphBackend returns false).
     private readonly bool _containsCrossEngineSteps;
     private bool _containsStitchedState;
-    private static readonly bool s_inferenceCudaGraph =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_INFERENCE_CUDA_GRAPH") == "1";
+    private static bool s_inferenceCudaGraph => CompiledTrainingOptions.InferenceCudaGraph;
     /// <summary>Tests: overrides AIDOTNET_INFERENCE_CUDA_GRAPH for this process (null = the environment).</summary>
     internal static bool? InferenceCudaGraphOverride;
     private static bool InferenceCudaGraphEnabled => InferenceCudaGraphOverride ?? s_inferenceCudaGraph;
@@ -900,7 +899,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         var steps = _steps;
         var engine = _engine;
 
-        if (InferenceCudaGraphEnabled && System.Environment.GetEnvironmentVariable("AIDOTNET_INFGRAPH_DIAG") == "1")
+        if (InferenceCudaGraphEnabled && CompiledTrainingDiagnostics.TraceInferenceGraph)
         {
             try
             {
