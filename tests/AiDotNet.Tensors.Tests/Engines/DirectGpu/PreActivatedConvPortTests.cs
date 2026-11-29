@@ -143,6 +143,13 @@ public sealed class PreActivatedConvPortTests
         return took;
     }
 
+    // As Shapes, no activation after the convolution; the inputs get NaNs.
+    private static readonly int[][] NanShapes =
+    {
+        new[] { 2, 3, 6, 5, 4, 3, 1, 1, 1, 1, 0 },     // 3x3 padded, bias: a NaN spreads to its 3x3 neighbourhood
+        new[] { 1, 4, 5, 5, 3, 1, 1, 0, 1, 0, 0 },     // 1x1: a NaN reaches exactly its own pixel
+    };
+
     private static float[] Rand(int n, int seed, float lo, float hi)
     {
         var rng = new Random(seed);
@@ -170,7 +177,10 @@ public sealed class PreActivatedConvPortTests
                 TunedKernelPolicy.SetOverride(op, route + ".conv2d.im2col_gemm");
                 slot.InvalidateDecisions();
             }
-            foreach (var s in Shapes) CheckConvolution(backend, pre, s);
+            foreach (var s in Shapes) CheckConvolution(backend, pre, s, nanInputs: false);
+            // NaN inputs: the pre-activation ReLU passes them (as the CPU batch norm's ReLU does), so every output whose
+            // taps read one is NaN and every other output is finite. No activation after, so only the prologue decides.
+            foreach (var s in NanShapes) CheckConvolution(backend, pre, s, nanInputs: true);
         }
         finally
         {
@@ -191,7 +201,16 @@ public sealed class PreActivatedConvPortTests
         }
     }
 
-    private static void CheckConvolution(IDirectGpuBackend backend, IConvPreActivationBackend pre, int[] s)
+    // A NaN-filled array: an output element a kernel never writes stays NaN and fails the comparison.
+    private static float[] NaNs(int n)
+    {
+        var a = new float[n];
+        for (int i = 0; i < n; i++) a[i] = float.NaN;
+        return a;
+    }
+
+    private static void CheckConvolution(IDirectGpuBackend backend, IConvPreActivationBackend pre, int[] s,
+        bool nanInputs)
     {
         int batch = s[0], inC = s[1], h = s[2], w = s[3], outC = s[4], k = s[5], stride = s[6], pad = s[7], dil = s[8];
         bool withBias = s[9] != 0;
@@ -199,6 +218,8 @@ public sealed class PreActivatedConvPortTests
         int span = (k - 1) * dil + 1;
         int oh = (h + 2 * pad - span) / stride + 1, ow = (w + 2 * pad - span) / stride + 1;
         var x = Rand(batch * inC * h * w, 1, -1f, 1f);
+        if (nanInputs)
+            for (int i = 5; i < x.Length; i += 37) x[i] = float.NaN;
         var scale = Rand(inC, 2, 0.5f, 1.5f);
         var shift = Rand(inC, 3, -0.3f, 0.3f);
         var kernel = Rand(outC * inC * k * k, 4, -0.5f, 0.5f);
@@ -210,7 +231,7 @@ public sealed class PreActivatedConvPortTests
         using var tBuf = backend.AllocateBuffer(shift);
         using var kBuf = backend.AllocateBuffer(kernel);
         using var bBuf = backend.AllocateBuffer(bias);
-        using var yBuf = backend.AllocateBuffer(batch * outC * oh * ow);
+        using var yBuf = backend.AllocateBuffer(NaNs(batch * outC * oh * ow));
         // An activation the epilogue does not apply launches nothing.
         Assert.False(pre.TryConv2DPreActivatedBiasActivation(xBuf, sBuf, tBuf, kBuf, withBias ? bBuf : null, yBuf, batch, inC,
             h, w, outC, oh, ow, k, k, stride, stride, pad, pad, dil, dil, FusedActivationType.Sigmoid), label + " sigmoid");
@@ -244,6 +265,11 @@ public sealed class PreActivatedConvPortTests
                         // A float dot product of K terms: a few ulps of the terms' magnitude (TF32 on CUDA: ~1e-3).
                         double tol = (backend is AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend ? 2e-3 : 1e-5)
                             * (1 + magnitude);
+                        if (double.IsNaN(sum))
+                        {
+                            Assert.True(float.IsNaN(got), $"{label} y[{n},{o},{py},{px}] = {got}, expected NaN (a NaN input tap)");
+                            continue;
+                        }
                         Assert.True(Math.Abs(sum - got) <= tol,
                             $"{label} y[{n},{o},{py},{px}] = {got}, expected {sum} (tol {tol})");
                     }
@@ -256,7 +282,7 @@ public sealed class PreActivatedConvPortTests
         var b = Rand(rows * colsB, 8, -2f, 2f);
         using var aBuf = backend.AllocateBuffer(a);
         using var bBuf = backend.AllocateBuffer(b);
-        using var dBuf = backend.AllocateBuffer(rows * (colsA + colsB));
+        using var dBuf = backend.AllocateBuffer(NaNs(rows * (colsA + colsB)));
         bool launched = concat.TryConcatRows2(aBuf, colsA, bBuf, colsB, dBuf, rows);
         Assert.Equal(expectLaunch, launched);
         if (!launched) return;

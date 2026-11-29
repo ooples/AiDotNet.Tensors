@@ -6,7 +6,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
 
 // The WGSL instance of PreActivatedConvKernelTemplate, restated operation for operation. Each kernel is its own module: the
 // storage buffers in the template's binding order (the written one at 1), then the ints in a uniform struct padded to 16
-// bytes. WGSL's max with a NaN operand is the implementation's choice, as GLSL's is.
+// bytes. The ReLU passes a NaN, tested by its bits (WGSL lets an implementation assume v == v).
 internal static class WebGpuPreActivatedConvKernels
 {
     private static readonly string Im2ColSource = @"
@@ -40,7 +40,8 @@ fn " + PreActivatedConvKernelTemplate.Im2Col + @"(@builtin(global_invocation_id)
         let iw = ow * pm.strideW - pm.padW + kw * pm.dilationW;
         var v: f32 = 0.0;
         if (ih >= 0 && ih < pm.height && iw >= 0 && iw < pm.width) {
-            v = max(fma(xin[((b * pm.channels + c) * pm.height + ih) * pm.width + iw], scl[c], shf[c]), 0.0);
+            v = fma(xin[((b * pm.channels + c) * pm.height + ih) * pm.width + iw], scl[c], shf[c]);
+            v = select(select(0.0, v, v > 0.0), v, (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u);
         }
         colout[i] = v;
     }

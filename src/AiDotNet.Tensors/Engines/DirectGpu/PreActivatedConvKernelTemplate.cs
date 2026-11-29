@@ -11,7 +11,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu;
 /// <summary>
 /// <c>preact_im2col</c>: the convolution's column matrix <c>col[P, B * L]</c> (P = Cin * kH * kW, L = outH * outW, the batch
 /// inside each row so one GEMM covers every image) read through the inference batch norm and ReLU,
-/// <c>relu(x * scale[c] + shift[c])</c> on every in-bounds tap, zero padding applied after it (CUDA's CeAffPro: the
+/// <c>relu(x * scale[c] + shift[c])</c> on every in-bounds tap (a NaN passes, as the CPU batch norm's ReLU passes it),
+/// zero padding applied after it (CUDA's CeAffPro: the
 /// normalized activation is never written). <c>concat_rows2</c>: row r of the destination is row r of a, then row r of b.
 /// One thread per output element over a 1-D grid of 256-wide groups; the element offset lets the host run a tensor past one
 /// launch's grid in chunks (GLSL has no pointer arithmetic).
@@ -24,7 +25,8 @@ internal static class PreActivatedConvKernelTemplate
     /// <summary>Every kernel's group size.</summary>
     internal const int GroupSize = 256;
 
-    // CeAffPro's fmaxf(fmaf(x, s, t), 0).
+    // CeAffPro's relu(fma(x, s, t)) with a NaN passed (the CPU batch norm's ReLU passes it), tested on its bits: a
+    // fast-math compiler (Metal's default) folds v != v to false, and GLSL's max with a NaN is undefined.
     private const string Im2ColBody = @"
     int i = offset + gid;
     if (gid < count)
@@ -45,7 +47,10 @@ internal static class PreActivatedConvKernelTemplate
         int iw = ow * strideW - padW + kw * dilationW;
         float v = 0.0f;
         if (ih >= 0 && ih < height && iw >= 0 && iw < width)
-            v = FMAX(FMA(xin[((b * channels + c) * height + ih) * width + iw], scl[c], shf[c]), 0.0f);
+        {
+            v = FMA(xin[((b * channels + c) * height + ih) * width + iw], scl[c], shf[c]);
+            v = v > 0.0f ? v : ((FBITS(v) & 0x7fffffff) > 0x7f800000 ? v : 0.0f);
+        }
         colout[i] = v;
     }
 ";
