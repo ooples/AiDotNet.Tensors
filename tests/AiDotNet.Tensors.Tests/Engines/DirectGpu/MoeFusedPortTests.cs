@@ -38,7 +38,90 @@ public class MoeFusedPortTests
         Skip.IfNot(CudaBackend.IsCudaAvailable, "CUDA is not available.");
         using var backend = new CudaBackend();
         Skip.IfNot(backend.IsAvailable, "CUDA backend did not initialize.");
-        Check(backend, n, d, g, k, f, b, empty);
+        // The fp32 kernels: TF32 is disabled so the 1e-4 checks stay an exact-fp32 comparison (the tensor-core variants,
+        // on by default on Ampere+, have their own test below).
+        using (Fp32Gemms()) Check(backend, n, d, g, k, f, b, empty);
+    }
+
+    /// <summary>Disables TF32 (CudaDispatchPolicy.AllowTF32) until disposed, so the MoE GEMMs run fp32 FMA.</summary>
+    internal static IDisposable Fp32Gemms()
+    {
+        bool before = CudaDispatchPolicy.AllowTF32;
+        CudaDispatchPolicy.AllowTF32 = false;
+        return new RestoreTf32(before);
+    }
+
+    private sealed class RestoreTf32 : IDisposable
+    {
+        private readonly bool _before;
+        public RestoreTf32(bool before) => _before = before;
+        public void Dispose() => CudaDispatchPolicy.AllowTF32 = _before;
+    }
+
+    /// <summary>
+    /// The tensor-core GEMM variants (TF32 products, fp32 accumulate) on the same shapes: every grouped GEMM launches its
+    /// tensor-core kernel, and the outputs and gradients match the reference within TF32 rounding (a 10-bit mantissa per
+    /// product: about 1e-3 of the largest value). Routing, the sort and the loads stay exact.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(Shapes))]
+    public void Cuda_tensor_core_fused_moe_matches_the_reference(int n, int d, int g, int k, int f, int b, int empty)
+    {
+        Skip.IfNot(CudaBackend.IsCudaAvailable, "CUDA is not available.");
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA backend did not initialize.");
+        bool before = CudaDispatchPolicy.AllowTF32;
+        CudaDispatchPolicy.AllowTF32 = true;
+        try
+        {
+            var moe = (IMoeKernelBackend)backend;
+            Skip.IfNot(moe.MoeKernelsReady && moe.MoeTensorCoreGemm, "No tensor-core MoE GEMMs (compute capability below 8.0).");
+            var recording = new RecordingMoeBackend(moe);
+            Check(backend, n, d, g, k, f, b, empty, recording, gemmTolerance: 3e-3);
+            foreach (var name in new[] { MoeKernelTemplate.Up, MoeKernelTemplate.Down, MoeKernelTemplate.DAct, MoeKernelTemplate.DX })
+            {
+                Assert.Contains(name + MoeKernelTemplate.TensorCoreSuffix, recording.Launched);
+                Assert.DoesNotContain(name, recording.Launched);
+            }
+        }
+        finally
+        {
+            CudaDispatchPolicy.AllowTF32 = before;
+        }
+    }
+
+    // With TF32 disabled (AIDOTNET_DISABLE_TF32, or AllowTF32 = false) the expert GEMMs stay fp32 FMA.
+    [SkippableFact]
+    public void Cuda_moe_gemms_stay_fp32_when_tf32_is_disabled()
+    {
+        Skip.IfNot(CudaBackend.IsCudaAvailable, "CUDA is not available.");
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA backend did not initialize.");
+        bool before = CudaDispatchPolicy.AllowTF32;
+        CudaDispatchPolicy.AllowTF32 = false;
+        try
+        {
+            Assert.False(((IMoeKernelBackend)backend).MoeTensorCoreGemm);
+        }
+        finally
+        {
+            CudaDispatchPolicy.AllowTF32 = before;
+        }
+    }
+
+    private sealed class RecordingMoeBackend : IMoeKernelBackend
+    {
+        private readonly IMoeKernelBackend _inner;
+        public System.Collections.Generic.HashSet<string> Launched { get; } = new();
+        public RecordingMoeBackend(IMoeKernelBackend inner) => _inner = inner;
+        public bool MoeKernelsReady => _inner.MoeKernelsReady;
+        public bool MoeTensorCoreGemm => _inner.MoeTensorCoreGemm;
+
+        public void LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints)
+        {
+            Launched.Add(kernelName);
+            _inner.LaunchMoeKernel(kernelName, groups, buffers, ints);
+        }
     }
 
     [SkippableTheory]
@@ -104,8 +187,27 @@ public class MoeFusedPortTests
     [Fact]
     public void Every_kernel_fits_16_KB_of_shared_memory()
     {
-        foreach (var spec in MoeKernelTemplate.Kernels)
+        foreach (var spec in MoeKernelTemplate.Kernels.Concat(MoeKernelTemplate.TensorCoreKernels))
             Assert.True(spec.SharedFloats * sizeof(float) <= 16384, $"{spec.Name} declares {spec.SharedFloats} floats");
+    }
+
+    [SkippableFact]
+    public void Tensor_core_module_compiles_for_compute_capability_8_0()
+    {
+        Skip.IfNot(NvrtcNativeBindings.IsAvailable, "NVRTC is not available.");
+        string source = MoeKernelTemplate.GetTensorCoreModuleSource();
+        IntPtr program = IntPtr.Zero;
+        Assert.Equal(NvrtcResult.Success, NvrtcNativeBindings.nvrtcCreateProgram(ref program, source, "moe_tc",
+            0, IntPtr.Zero, IntPtr.Zero));
+        try
+        {
+            var result = NvrtcNativeBindings.nvrtcCompileProgram(program, 1, new[] { "--gpu-architecture=compute_80" });
+            Assert.True(result == NvrtcResult.Success, $"the tensor-core module did not compile ({result})");
+        }
+        finally
+        {
+            NvrtcNativeBindings.nvrtcDestroyProgram(ref program);
+        }
     }
 
     private sealed class MaxWorkgroupAssertingMoeBackend : IMoeKernelBackend
@@ -114,6 +216,7 @@ public class MoeFusedPortTests
         public int MaxObservedGroups { get; private set; }
         public MaxWorkgroupAssertingMoeBackend(IMoeKernelBackend inner) => _inner = inner;
         public bool MoeKernelsReady => _inner.MoeKernelsReady;
+        public bool MoeTensorCoreGemm => _inner.MoeTensorCoreGemm;
 
         public void LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints)
         {
@@ -137,7 +240,7 @@ public class MoeFusedPortTests
         Skip.IfNot(CudaBackend.IsCudaAvailable, "CUDA is not available.");
         using var backend = new CudaBackend();
         Skip.IfNot(backend.IsAvailable, "CUDA backend did not initialize.");
-        CheckLargeDispatchLimit(backend);
+        using (Fp32Gemms()) CheckLargeDispatchLimit(backend);
     }
 
     [SkippableFact]
@@ -377,9 +480,10 @@ public class MoeFusedPortTests
         Assert.Equal(0.0f, dsOut[(nRoute - 1) * 2 + 1]);
     }
 
-    private static void Check(IDirectGpuBackend backend, int n, int d, int g, int k, int f, int b, int empty)
+    private static void Check(IDirectGpuBackend backend, int n, int d, int g, int k, int f, int b, int empty,
+        IMoeKernelBackend? launcher = null, double gemmTolerance = 1e-4)
     {
-        var moe = Assert.IsAssignableFrom<IMoeKernelBackend>(backend);
+        var moe = launcher ?? Assert.IsAssignableFrom<IMoeKernelBackend>(backend);
         Assert.True(moe.MoeKernelsReady, "the fused MoE kernels did not build");
         string label = $"N{n} D{d} G{g} K{k} F{f} B{b}";
         var s = new MoeShape(n, d, g, k, f, b);
@@ -429,12 +533,12 @@ public class MoeFusedPortTests
             $"{label}: no expert was left empty");
         Exact($"loads {label}", Ref.D(rLoads), backend.DownloadBuffer(loads));
         Close($"gates {label}", saved.Gates!, backend.DownloadBuffer(gates), 1e-5);
-        Close($"y {label}", Ref.D(ry), backend.DownloadBuffer(y), 1e-4);
-        Close($"dscores {label}", Ref.D(rds), backend.DownloadBuffer(ds), 1e-4);
-        Close($"dx {label}", Ref.D(rdx), backend.DownloadBuffer(dx), 1e-4);
-        Close($"dw1 {label}", Ref.D(rdw1), backend.DownloadBuffer(dw1), 1e-4);
-        Close($"dw3 {label}", Ref.D(rdw3), backend.DownloadBuffer(dw3), 1e-4);
-        Close($"dw2 {label}", Ref.D(rdw2), backend.DownloadBuffer(dw2), 1e-4);
+        Close($"y {label}", Ref.D(ry), backend.DownloadBuffer(y), gemmTolerance);
+        Close($"dscores {label}", Ref.D(rds), backend.DownloadBuffer(ds), gemmTolerance);
+        Close($"dx {label}", Ref.D(rdx), backend.DownloadBuffer(dx), gemmTolerance);
+        Close($"dw1 {label}", Ref.D(rdw1), backend.DownloadBuffer(dw1), gemmTolerance);
+        Close($"dw3 {label}", Ref.D(rdw3), backend.DownloadBuffer(dw3), gemmTolerance);
+        Close($"dw2 {label}", Ref.D(rdw2), backend.DownloadBuffer(dw2), gemmTolerance);
     }
 
     private static void Exact(string what, double[] expected, float[] actual)

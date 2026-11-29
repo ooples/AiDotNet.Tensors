@@ -47,6 +47,12 @@ internal static class MoeKernelTemplate
     internal const string WUp = "moe_wup";
     internal const string WDown = "moe_wdown";
 
+    /// <summary>The suffix of a GEMM kernel's tensor-core variant (<see cref="TensorCoreKernels"/>).</summary>
+    internal const string TensorCoreSuffix = "_tc";
+
+    /// <summary>Shared floats of a tensor-core GEMM group: A 64 x (16 + 4) and B 16 x (64 + 8).</summary>
+    private const int TensorCoreSharedFloats = 64 * 20 + 16 * 72;
+
     // GEMM over expert-grouped rows: rows [0, M), columns [0, N), reduction [0, Kd). loadA(arow, acol), loadB(brow, bcol)
     // (b's expert is g) and store(row, col, v) are expressions/statements in the body conventions; transposedB stages b
     // so that consecutive threads read consecutive reduction indices (b stored [.., n, k]).
@@ -117,6 +123,99 @@ internal static class MoeKernelTemplate
             {
                 float v = acc[i * 4 + j];
                 " + store + @"
+            }
+        }
+    }
+";
+
+    // GroupedRowsBody's GEMM on the tensor cores (CUDA, compute capability 8.0+): the same 64 x 64 tile, operands staged
+    // 16 deep and the same expert walk, but each of the 8 warps owns a 32 x 16 block of the tile as 2 x 2 m16n8k8 TF32
+    // mma.sync products (fp32 accumulate). Rows of other experts are staged as zeros, so each pass adds only its own
+    // expert's rows. Shared rows are padded (A by 4, B by 8) so the fragment reads hit 32 distinct banks.
+    private static string GroupedRowsTensorCoreBody(string loadA, string loadB, string store, bool transposedB) => @"
+    int tid = lid;
+    int t = grp + tileBase;
+    int rt = t / tilesN;
+    int ct = t - rt * tilesN;
+    int row0 = rt * 64, col0 = ct * 64;
+    int rowHi = row0 + 64 < M ? row0 + 64 : M;
+    int warp = tid / 32, lane = tid - (tid / 32) * 32;
+    int wr = warp / 4, wc = warp - (warp / 4) * 4;
+    int fg = lane / 4, ft = lane - (lane / 4) * 4;
+    float acc[16];
+    for (int i = 0; i < 16; i++) acc[i] = 0.0f;
+    int lo = 0, hi = G;
+    while (lo < hi)
+    {
+        int mid = (lo + hi) / 2;
+        if (TOINT(ends[mid]) > row0) hi = mid; else lo = mid + 1;
+    }
+    int g = lo;
+    while (g < G)
+    {
+        int gs = g == 0 ? 0 : TOINT(ends[g - 1]);
+        if (gs >= rowHi) break;
+        int ge = TOINT(ends[g]);
+        int r0 = gs > row0 ? gs : row0;
+        int r1 = ge < rowHi ? ge : rowHi;
+        if (r1 > r0)
+        {
+            for (int k0 = 0; k0 < Kd; k0 += 16)
+            {
+                for (int q = 0; q < 4; q++)
+                {
+                    int idx = tid + q * 256;
+                    int ar = idx / 16;
+                    int ak = idx - ar * 16;
+                    int arow = row0 + ar, acol = k0 + ak;
+                    sm[ar * 20 + ak] = (arow >= r0 && arow < r1 && acol < Kd) ? (" + loadA + @") : 0.0f;
+                    int bc = 0, bk = 0;
+                    " + (transposedB ? "bc = idx / 16; bk = idx - bc * 16;" : "bk = idx / 64; bc = idx - bk * 64;") + @"
+                    int bcol = col0 + bc, brow = k0 + bk;
+                    sm[1280 + bk * 72 + bc] = (bcol < N && brow < Kd) ? (" + loadB + @") : 0.0f;
+                }
+                BARRIER();
+                for (int ks = 0; ks < 16; ks += 8)
+                {
+                    for (int mi = 0; mi < 2; mi++)
+                    {
+                        int ra = (wr * 32 + mi * 16 + fg) * 20 + ks + ft;
+                        unsigned int a0, a1, a2, a3;
+                        asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a0) : ""f""(sm[ra]));
+                        asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a1) : ""f""(sm[ra + 160]));
+                        asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a2) : ""f""(sm[ra + 4]));
+                        asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a3) : ""f""(sm[ra + 164]));
+                        for (int ni = 0; ni < 2; ni++)
+                        {
+                            int rb = 1280 + (ks + ft) * 72 + wc * 16 + ni * 8 + fg;
+                            unsigned int b0, b1;
+                            asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(b0) : ""f""(sm[rb]));
+                            asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(b1) : ""f""(sm[rb + 288]));
+                            float* d = acc + (mi * 2 + ni) * 4;
+                            asm volatile(""mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};""
+                                : ""+f""(d[0]), ""+f""(d[1]), ""+f""(d[2]), ""+f""(d[3])
+                                : ""r""(a0), ""r""(a1), ""r""(a2), ""r""(a3), ""r""(b0), ""r""(b1));
+                        }
+                    }
+                }
+                BARRIER();
+            }
+        }
+        g++;
+    }
+    for (int mi = 0; mi < 2; mi++)
+    {
+        for (int ni = 0; ni < 2; ni++)
+        {
+            for (int e = 0; e < 4; e++)
+            {
+                int row = row0 + wr * 32 + mi * 16 + fg + (e >= 2 ? 8 : 0);
+                int col = col0 + wc * 16 + ni * 8 + ft * 2 + (e & 1);
+                if (row < M && col < N)
+                {
+                    float v = acc[(mi * 2 + ni) * 4 + e];
+                    " + store + @"
+                }
             }
         }
     }
@@ -405,6 +504,75 @@ internal static class MoeKernelTemplate
     // h13 holds 2F floats per row; F2 is spelled out so every kernel keeps the same int list.
     private static string WithF2(string body) => body.Replace("F2", "(2 * F)");
 
+    // The four expert-grouped GEMMs (the forward's up/down projections, the backward's activation and input gradients),
+    // as the portable FMA kernel or its tensor-core variant (named with TensorCoreSuffix).
+    private static WinogradF23KernelTemplate.Spec GroupedGemm(string name, bool tensorCores)
+    {
+        string[] buffers;
+        string loadA, loadB, store;
+        bool transposedB;
+        int[] written;
+        switch (name)
+        {
+            case Up:
+                buffers = new[] { "xin", "perm", "w1", "w3", "ends", "h13" };
+                loadA = "xin[(TOINT(perm[arow]) / TOPK) * Kd + acol]";
+                loadB = "bcol < F ? w1[(g * Kd + brow) * F + bcol] : w3[(g * Kd + brow) * F + bcol - F]";
+                store = "h13[row * F2 + col] = v;";
+                transposedB = false; written = new[] { 5 };
+                break;
+            case Down:
+                buffers = new[] { "h13", "w2", "ends", "o" };
+                loadA = Act;
+                loadB = "w2[(g * Kd + brow) * N + bcol]";
+                store = "o[row * N + col] = v;";
+                transposedB = false; written = new[] { 3 };
+                break;
+            case DAct:
+                buffers = new[] { "dy", "perm", "gates", "w2", "ends", "h13", "dh13" };
+                loadA = "gates[TOINT(perm[arow])] * dy[(TOINT(perm[arow]) / TOPK) * Kd + acol]";
+                loadB = "w2[(g * N + bcol) * Kd + brow]";
+                store = "float h = h13[row * F2 + col]; float u = h13[row * F2 + F + col]; float sg = 1.0f / (1.0f + EXP(-h)); "
+                    + "dh13[row * F2 + col] = v * u * sg * (1.0f + h * (1.0f - sg)); dh13[row * F2 + F + col] = v * h * sg;";
+                transposedB = true; written = new[] { 6 };
+                break;
+            case DX:
+                buffers = new[] { "dh13", "w1", "w3", "ends", "dxs" };
+                loadA = "dh13[arow * Kd + acol]";
+                loadB = "brow < F ? w1[(g * N + bcol) * F + brow] : w3[(g * N + bcol) * F + brow - F]";
+                store = "dxs[row * N + col] = v;";
+                transposedB = true; written = new[] { 4 };
+                break;
+            default:
+                throw new System.ArgumentException($"'{name}' is not a grouped GEMM kernel.", nameof(name));
+        }
+        return tensorCores
+            ? new(name + TensorCoreSuffix, buffers, GemmInts, WithF2(GroupedRowsTensorCoreBody(loadA, loadB, store, transposedB)),
+                TensorCoreSharedFloats, written)
+            : new(name, buffers, GemmInts, WithF2(GroupedRowsBody(loadA, loadB, store, transposedB)), 2048, written);
+    }
+
+    /// <summary>
+    /// The tensor-core variants of the grouped GEMMs (TF32 inputs, fp32 accumulate): HIP-dialect C++ with PTX mma.sync,
+    /// so only the CUDA backend compiles them, and only on compute capability 8.0+.
+    /// </summary>
+    internal static readonly WinogradF23KernelTemplate.Spec[] TensorCoreKernels =
+    {
+        GroupedGemm(Up, tensorCores: true),
+        GroupedGemm(Down, tensorCores: true),
+        GroupedGemm(DAct, tensorCores: true),
+        GroupedGemm(DX, tensorCores: true),
+    };
+
+    internal static string[] GetTensorCoreKernelNames()
+    {
+        var names = new List<string>();
+        foreach (var spec in TensorCoreKernels) names.Add(spec.Name);
+        return names.ToArray();
+    }
+
+    internal static string GetTensorCoreModuleSource() => WinogradF23KernelTemplate.EmitModule(TensorCoreKernels, WinogradKernelDialect.Hip);
+
     internal static readonly WinogradF23KernelTemplate.Spec[] Kernels =
     {
         new(Route, new[] { "scores", "bias", "ids", "gates", "ssum" }, new[] { "N", "G", "TOPK", "biasMode", "baseOffset" },
@@ -412,26 +580,14 @@ internal static class MoeKernelTemplate
         new(Sort, new[] { "ids", "perm", "pos", "ends", "loads" },
             new[] { "NK", "G", "B", "SPS", "slotStart", "slotEnd", "phase", "groupBase" },
             SortBody, 512, new[] { 1, 2, 3, 4 }),
-        new(Up, new[] { "xin", "perm", "w1", "w3", "ends", "h13" }, GemmInts, WithF2(GroupedRowsBody(
-            "xin[(TOINT(perm[arow]) / TOPK) * Kd + acol]",
-            "bcol < F ? w1[(g * Kd + brow) * F + bcol] : w3[(g * Kd + brow) * F + bcol - F]",
-            "h13[row * F2 + col] = v;", transposedB: false)), 2048, new[] { 5 }),
-        new(Down, new[] { "h13", "w2", "ends", "o" }, GemmInts, WithF2(GroupedRowsBody(
-            Act, "w2[(g * Kd + brow) * N + bcol]", "o[row * N + col] = v;", transposedB: false)), 2048, new[] { 3 }),
+        GroupedGemm(Up, tensorCores: false),
+        GroupedGemm(Down, tensorCores: false),
         new(Combine, new[] { "src", "pos", "gates", "y" }, new[] { "N", "D", "TOPK", "useGates", "baseOffset" },
             CombineBody, 0, new[] { 3 }),
         new(DScores, new[] { "o", "dy", "pos", "gates", "ssum", "ids", "ds" }, new[] { "N", "D", "G", "TOPK", "baseOffset" },
             DScoresSource(DScoresBody), GroupSize + MaxTopK, new[] { 6 }),
-        new(DAct, new[] { "dy", "perm", "gates", "w2", "ends", "h13", "dh13" }, GemmInts, WithF2(GroupedRowsBody(
-            "gates[TOINT(perm[arow])] * dy[(TOINT(perm[arow]) / TOPK) * Kd + acol]",
-            "w2[(g * N + bcol) * Kd + brow]",
-            "float h = h13[row * F2 + col]; float u = h13[row * F2 + F + col]; float sg = 1.0f / (1.0f + EXP(-h)); "
-            + "dh13[row * F2 + col] = v * u * sg * (1.0f + h * (1.0f - sg)); dh13[row * F2 + F + col] = v * h * sg;",
-            transposedB: true)), 2048, new[] { 6 }),
-        new(DX, new[] { "dh13", "w1", "w3", "ends", "dxs" }, GemmInts, WithF2(GroupedRowsBody(
-            "dh13[arow * Kd + acol]",
-            "brow < F ? w1[(g * N + bcol) * F + brow] : w3[(g * N + bcol) * F + brow - F]",
-            "dxs[row * N + col] = v;", transposedB: true)), 2048, new[] { 4 }),
+        GroupedGemm(DAct, tensorCores: false),
+        GroupedGemm(DX, tensorCores: false),
         new(WUp, new[] { "xin", "perm", "dh13", "ends", "dw1", "dw3" }, WgradInts, WithF2(WeightGradBody(
             "xin[(TOINT(perm[row]) / TOPK) * P + pa]",
             "dh13[row * Nn + nc]",
