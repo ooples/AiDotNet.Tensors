@@ -213,6 +213,78 @@ public sealed class GlaScanBackwardBackendParityTests
         Check(backend, batch, seqLen, modelDim, numHeads);
     }
 
+    /// <summary>Every deterministic CUDA path that applies to a shape matches the CPU (and is bit-identical across runs,
+    /// which Check asserts); the path the backend picks depends on the shape alone and is the one it ran.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(Shapes))]
+    public void Cuda_GlaBackward_EveryApplicablePath_MatchesCpu(int batch, int seqLen, int modelDim, int numHeads)
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
+        int headDim = modelDim / numHeads;
+        var chosen = CudaBackend.SelectGlaBackwardPath(seqLen, numHeads, headDim);
+        Assert.Equal(chosen, CudaBackend.SelectGlaBackwardPath(seqLen, numHeads, headDim));
+        Check(backend, batch, seqLen, modelDim, numHeads);
+        Assert.Equal(chosen, CudaBackend.LastGlaBackwardPath);
+
+        var paths = new System.Collections.Generic.List<CudaBackend.GlaBackwardPath> { CudaBackend.GlaBackwardPath.Slices };
+        if (seqLen >= 16 && headDim <= 128) paths.Add(CudaBackend.GlaBackwardPath.ChunkParallel);
+        if (headDim <= 32 && seqLen < 16) paths.Add(CudaBackend.GlaBackwardPath.Sram);
+        try
+        {
+            foreach (var path in paths)
+            {
+                CudaBackend.GlaBackwardPathOverride = path;
+                Check(backend, batch, seqLen, modelDim, numHeads);
+                Assert.Equal(path, CudaBackend.LastGlaBackwardPath);
+            }
+        }
+        finally { CudaBackend.GlaBackwardPathOverride = null; }
+    }
+
+    /// <summary>Times each CUDA GLA backward path (median of 9 samples of 5 calls) at the #1773 shapes.</summary>
+    [SkippableFact]
+    [Trait("Category", "Benchmark")]
+    public void Cuda_GlaBackward_PathTimings()
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
+        var shapes = new (int B, int S, int H, int D)[] { (16, 256, 4, 65), (16, 256, 4, 128), (4, 256, 2, 256), (16, 256, 4, 256), (16, 8, 4, 256), (16, 12, 4, 128) };
+        foreach (var (b, sl, h, d) in shapes)
+        {
+            int md = h * d, n = b * sl * md, ng = b * sl * h;
+            var ins = new[] { Values(n, 1, false), Values(n, 2, false), Values(n, 3, false), Values(ng, 4, true) }.Select(backend.AllocateBuffer).ToArray();
+            using var dOutB = backend.AllocateBuffer(Values(n, 5, false));
+            var outs = new[] { n, n, n, ng }.Select(len => backend.AllocateBuffer(new float[len])).ToArray();
+            try
+            {
+                var paths = new System.Collections.Generic.List<CudaBackend.GlaBackwardPath?> { null, CudaBackend.GlaBackwardPath.Slices, CudaBackend.GlaBackwardPath.Atomic };
+                if (sl >= 16 && d <= 128) paths.Add(CudaBackend.GlaBackwardPath.ChunkParallel);
+                foreach (var path in paths)
+                {
+                    CudaBackend.GlaBackwardPathOverride = path;
+                    void Run() => backend.GlaScanBackward(dOutB, ins[0], ins[1], ins[2], ins[3], outs[0], outs[1], outs[2], outs[3], b, sl, md, h, d);
+                    Run(); backend.Synchronize();
+                    var samples = new double[9];
+                    for (int r = 0; r < samples.Length; r++)
+                    {
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        for (int i = 0; i < 5; i++) Run();
+                        backend.Synchronize();
+                        samples[r] = sw.Elapsed.TotalMilliseconds / 5;
+                    }
+                    Array.Sort(samples);
+                    Console.WriteLine($"GLA bwd B{b} S{sl} H{h} d{d} {(path?.ToString() ?? "auto(" + CudaBackend.LastGlaBackwardPath + ")")}: median {samples[4]:F3} ms [{samples[0]:F3}, {samples[8]:F3}]");
+                }
+            }
+            finally
+            {
+                CudaBackend.GlaBackwardPathOverride = null;
+                foreach (var x in ins.Concat(outs)) x.Dispose();
+            }
+        }
+    }
+
     [SkippableTheory]
     [MemberData(nameof(Shapes))]
     public void Hip_GlaBackward_MatchesCpu_OnDevice(int batch, int seqLen, int modelDim, int numHeads)

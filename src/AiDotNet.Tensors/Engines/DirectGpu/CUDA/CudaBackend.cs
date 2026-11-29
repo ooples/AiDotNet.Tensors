@@ -19695,46 +19695,125 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (headDim > Kernels.CudaGlaKernels.MaxHeadDim)
             throw new InvalidOperationException(
                 $"GLA headDim ({headDim}) exceeds max ({Kernels.CudaGlaKernels.MaxHeadDim}).");
-        if (!_kernelCache.TryGetValue(headDim <= 128 ? "gla_scan_backward_slices_e16" : "gla_scan_backward_slices_e32", out var sliceBackward)
-            || !_kernelCache.TryGetValue("gla_scan_backward_reduce_slices", out var reduceSlices))
-            throw new GpuCapabilityUnavailableException("CUDA kernel not found: gla_scan_backward_slices");
 
         using var _ = PushContext();
-        // Chunk-parallel, tiled and slices are deterministic (fixed-order reductions, no atomics) and store every output
-        // element. Chunk-parallel is the fastest but holds a checkpoint pair every 2-8 steps; when it does not apply
-        // (seqLen < 16) or that pair does not fit, the sqrt(seqLen)-checkpoint kernels run: tiled while its tile fits,
-        // else slices, or under SetDeterministicMode(false) the faster atomic warp-per-row kernel.
-        if (TryGlaScanBackwardChunkParallel(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim))
-            return;
-        if (TryGlaScanBackwardTiled(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim))
-            return;
-        if (!GpuDeterminism.IsActive)
+        // The kernel is chosen from the shape alone (never from free memory), so a shape always reduces in the same
+        // fixed order: every path is deterministic (no atomics) and stores every output element.
+        var path = GlaBackwardPathOverride ?? SelectGlaBackwardPath(seqLen, numHeads, headDim);
+        LastGlaBackwardPath = path;
+        switch (path)
         {
-            GlaScanBackwardAtomic(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim);
-            return;
+            case GlaBackwardPath.Sram:
+                GlaScanBackwardSram(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim);
+                break;
+            case GlaBackwardPath.ChunkParallel:
+                GlaScanBackwardChunkParallel(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim);
+                break;
+            case GlaBackwardPath.Atomic:
+                GlaScanBackwardAtomic(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim);
+                break;
+            default:
+                GlaScanBackwardSlices(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim);
+                break;
         }
+    }
 
-        // gla_scan_backward_slices: one block per (batch, head, key-column slice). With several slices dV/dG come out as
-        // per-slice partials (one scratch buffer, dV's then dG's) that gla_scan_backward_reduce_slices adds in order.
-        var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
-        var ckptBuf = EnsureRecurrenceBackwardScratchA(ckptLen);
-        var scratchBuf = EnsureRecurrenceBackwardScratchB(scratchLen);
+    /// <summary>The CUDA GLA backward kernels.</summary>
+    internal enum GlaBackwardPath
+    {
+        /// <summary>gla_scan_bwd_sram_r1: one block per (batch, head) with the trajectory in shared memory (heads of up
+        /// to 32, sequences under 16).</summary>
+        Sram,
+        /// <summary>gla_scan_bwd_ckpt_rN + gla_scan_bwd_chunk_rN: state and state-gradient checkpoints every 2-8 steps,
+        /// then one block per (batch, head, chunk).</summary>
+        ChunkParallel,
+        /// <summary>gla_scan_backward_slices_wNeM + gla_scan_backward_reduce_slices: one block per (batch, head,
+        /// 32-column slice), states replayed in registers from sparse checkpoints.</summary>
+        Slices,
+        /// <summary>gla_scan_backward_warp_rN: atomic accumulation (benchmark reference only; not deterministic).</summary>
+        Atomic,
+    }
+
+    /// <summary>Forces a GLA backward kernel on this thread (tests and benchmarks).</summary>
+    [ThreadStatic] internal static GlaBackwardPath? GlaBackwardPathOverride;
+
+    /// <summary>The kernel the last GlaScanBackward on this thread ran (tests).</summary>
+    [ThreadStatic] internal static GlaBackwardPath LastGlaBackwardPath;
+
+    /// <summary>The GLA backward kernel for a shape; depends on nothing else.</summary>
+    internal static GlaBackwardPath SelectGlaBackwardPath(int seqLen, int numHeads, int headDim)
+    {
+        if (headDim <= 32 && seqLen < 16) return GlaBackwardPath.Sram;
+        if (seqLen >= 16 && headDim <= 128 && GlaChunkParallelRowElements(seqLen, numHeads, headDim) <= int.MaxValue)
+            return GlaBackwardPath.ChunkParallel;
+        return GlaBackwardPath.Slices;
+    }
+
+    /// <summary>Steps per checkpoint of gla_scan_backward_slices: the whole sequence up to 32 steps (the only
+    /// checkpoint is the zero state), else about half of sqrt(seqLen) and at least 8. Each position's S_{t-1} is replayed
+    /// from its chunk's checkpoint, so the chunk trades replay work (chunk/2 steps per position) against checkpoint
+    /// traffic (seqLen/chunk states).</summary>
+    internal static int GlaSliceChunkLength(int seqLen)
+        => seqLen <= 32 ? seqLen : Math.Max(8, (int)Math.Ceiling(Math.Sqrt(seqLen)) / 2);
+
+    private unsafe void GlaScanBackwardSram(
+        IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
+        IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
+        int batch, int seqLen, int modelDim, int numHeads, int headDim)
+    {
+        if (!_kernelCache.TryGetValue("gla_scan_bwd_sram_r1", out var sramKernel))
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: gla_scan_bwd_sram_r1");
+        if ((long)batch * numHeads > uint.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions exceed CUDA launch limits.");
+        IntPtr sdo = dOut.Handle, sq = q.Handle, sk = k.Handle, sv = v.Handle, sg = gate.Handle;
+        IntPtr sdq = dQ.Handle, sdk = dK.Handle, sdv = dV.Handle, sdg = dG.Handle;
+        void** sa = stackalloc void*[14];
+        sa[0] = &sdo; sa[1] = &sq; sa[2] = &sk; sa[3] = &sv; sa[4] = &sg;
+        sa[5] = &sdq; sa[6] = &sdk; sa[7] = &sdv; sa[8] = &sdg;
+        sa[9] = &batch; sa[10] = &seqLen; sa[11] = &modelDim; sa[12] = &numHeads; sa[13] = &headDim;
+        LaunchKernel(sramKernel, (uint)(batch * numHeads), (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, sa);
+    }
+
+    private unsafe void GlaScanBackwardSlices(
+        IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
+        IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
+        int batch, int seqLen, int modelDim, int numHeads, int headDim)
+    {
+        // Heads of up to 64 / 128 use 16-warp blocks (4 / 8 rows per thread), wider heads 32-warp blocks (8 rows).
+        string name = headDim <= 64 ? "gla_scan_backward_slices_w16e4" : headDim <= 128 ? "gla_scan_backward_slices_w16e8"
+            : "gla_scan_backward_slices_w32e8";
+        int warps = headDim <= 128 ? 16 : 32;
+        if (!_kernelCache.TryGetValue(name, out var sliceBackward)
+            || !_kernelCache.TryGetValue("gla_scan_backward_reduce_slices", out var reduceSlices))
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: " + name);
+
+        int chunk = GlaSliceChunkLength(seqLen);
+        int nChunks = (seqLen + chunk - 1) / chunk;
         int nSlices = Kernels.CudaGlaKernels.SliceCount(headDim);
-        int nV = checked(batch * seqLen * modelDim), nG = checked(batch * seqLen * numHeads);
-        IGpuBuffer? parts = nSlices > 1 ? EnsureRecurrenceBackwardScratchC(checked(nSlices * (nV + nG))) : null;
+        long ckptLong = nChunks > 1 ? (long)batch * numHeads * headDim * headDim * nChunks : 1;
+        long nVLong = (long)batch * seqLen * modelDim, nGLong = (long)batch * seqLen * numHeads;
+        long partsLong = nSlices > 1 ? (nVLong + nGLong) * nSlices : 0;
+        long blocks = (long)batch * numHeads * nSlices;
+        if (ckptLong > int.MaxValue || partsLong > int.MaxValue || nVLong > int.MaxValue || blocks > uint.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions exceed CUDA launch/buffer limits.");
+        int nV = (int)nVLong, nG = (int)nGLong;
+
+        // One block per (batch, head, key-column slice). With several slices dV/dG come out as per-slice partials (one
+        // scratch buffer, dV's then dG's) that gla_scan_backward_reduce_slices adds in slice order.
+        var ckptBuf = EnsureRecurrenceBackwardScratchA((int)ckptLong);
+        IGpuBuffer? parts = nSlices > 1 ? EnsureRecurrenceBackwardScratchC((int)partsLong) : null;
 
         IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
-        IntPtr pck = ckptBuf.Handle, psc = scratchBuf.Handle;
+        IntPtr pck = ckptBuf.Handle;
         IntPtr pdq = dQ.Handle, pdk = dK.Handle;
         IntPtr pdv = parts is null ? dV.Handle : parts.Handle;
         IntPtr pdg = parts is null ? dG.Handle : new IntPtr(parts.Handle.ToInt64() + (long)nSlices * nV * sizeof(float));
-        void** ba = stackalloc void*[18];
-        ba[0] = &pdo; ba[1] = &pq; ba[2] = &pk; ba[3] = &pv; ba[4] = &pg; ba[5] = &pck; ba[6] = &psc;
-        ba[7] = &pdq; ba[8] = &pdk; ba[9] = &pdv; ba[10] = &pdg;
-        ba[11] = &batch; ba[12] = &seqLen; ba[13] = &modelDim; ba[14] = &numHeads; ba[15] = &headDim;
-        ba[16] = &chunk; ba[17] = &nSlices;
-        LaunchKernelWithSharedMem(sliceBackward, (uint)checked(batch * numHeads * nSlices),
-            (uint)Kernels.CudaGlaKernels.SliceThreads, (uint)Kernels.CudaGlaKernels.SliceSharedBytes(headDim), ba);
+        void** ba = stackalloc void*[17];
+        ba[0] = &pdo; ba[1] = &pq; ba[2] = &pk; ba[3] = &pv; ba[4] = &pg; ba[5] = &pck;
+        ba[6] = &pdq; ba[7] = &pdk; ba[8] = &pdv; ba[9] = &pdg;
+        ba[10] = &batch; ba[11] = &seqLen; ba[12] = &modelDim; ba[13] = &numHeads; ba[14] = &headDim;
+        ba[15] = &chunk; ba[16] = &nSlices;
+        LaunchKernel(sliceBackward, (uint)blocks, (uint)(warps * 32), ba);
         if (parts is null) return;
 
         IntPtr outV = dV.Handle, outG = dG.Handle;
@@ -19743,8 +19822,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         LaunchKernel(reduceSlices, (uint)((nV + (long)nG + DefaultBlockSize - 1) / DefaultBlockSize), (uint)DefaultBlockSize, ra);
     }
 
-    // gla_scan_backward_warp: one warp per state row; dQ/dK/dG are accumulated with atomicAdd (run-to-run order varies),
-    // so it is used only outside deterministic mode.
+    // gla_scan_backward_warp: one warp per state row; dQ/dK/dG are accumulated with atomicAdd (run-to-run order varies).
+    // Benchmark reference only.
     private unsafe void GlaScanBackwardAtomic(
         IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
         IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
@@ -19771,36 +19850,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         ba[11] = &batch; ba[12] = &seqLen; ba[13] = &modelDim; ba[14] = &numHeads; ba[15] = &headDim;
         ba[16] = &chunk;
         LaunchKernel(warpBackward, grid, (uint)DefaultBlockSize, ba);
-    }
-
-    // gla_scan_backward_tiled: one 1024-thread block per (batch, head), up to 12 state elements per thread (headDim*headDim <= 12,288),
-    // reductions through a shared [headDim][headDim|1] tile (deterministic, no atomics). Used while the tile fits the
-    // default 48 KB per block (headDim <= 108); wider heads take gla_scan_backward_slices.
-    internal static int GlaTiledSharedBytes(int headDim) => (headDim * (headDim | 1) + 4 * headDim + Kernels.CudaGlaKernels.TileWarpPartials) * sizeof(float);
-
-    private unsafe bool TryGlaScanBackwardTiled(
-        IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
-        IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
-        int batch, int seqLen, int modelDim, int numHeads, int headDim)
-    {
-        int shared = GlaTiledSharedBytes(headDim);
-        if (headDim * headDim > Kernels.CudaGlaKernels.TileElementsPerThread * Kernels.CudaGlaKernels.TileThreads
-            || shared > Kernels.CudaGlaKernels.TileSharedMemoryLimitBytes
-            || !_kernelCache.TryGetValue("gla_scan_backward_tiled", out var kernel))
-            return false;
-        var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
-        var ckptBuf = EnsureRecurrenceBackwardScratchA(ckptLen);
-        var scratchBuf = EnsureRecurrenceBackwardScratchB(scratchLen);
-        IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
-        IntPtr pck = ckptBuf.Handle, psc = scratchBuf.Handle;
-        IntPtr pdq = dQ.Handle, pdk = dK.Handle, pdv = dV.Handle, pdg = dG.Handle;
-        void** ba = stackalloc void*[17];
-        ba[0] = &pdo; ba[1] = &pq; ba[2] = &pk; ba[3] = &pv; ba[4] = &pg; ba[5] = &pck; ba[6] = &psc;
-        ba[7] = &pdq; ba[8] = &pdk; ba[9] = &pdv; ba[10] = &pdg;
-        ba[11] = &batch; ba[12] = &seqLen; ba[13] = &modelDim; ba[14] = &numHeads; ba[15] = &headDim;
-        ba[16] = &chunk;
-        LaunchKernelWithSharedMem(kernel, (uint)(batch * numHeads), (uint)Kernels.CudaGlaKernels.TileThreads, (uint)shared, ba);
-        return true;
     }
 
     // ── Fused xLSTM (mLSTM) scan forward (#1464) ───────────────────────────────────────────
@@ -19994,78 +20043,96 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
     }
 
-    private unsafe bool TryGlaScanBackwardChunkParallel(
+    /// <summary>Floats per batch row of the chunk-parallel checkpoint pair (state and state gradient every chunk steps).</summary>
+    internal static long GlaChunkParallelRowElements(int seqLen, int numHeads, int headDim)
+    {
+        int chunk = GlaChunkParallelChunk(headDim);
+        return 2L * numHeads * ((seqLen + chunk - 1) / chunk) * headDim * headDim;
+    }
+
+    private static int GlaChunkParallelChunk(int headDim)
+        => headDim <= 32 ? 8 : headDim <= 64 ? 6 : headDim <= 96 ? Kernels.CudaGlaKernels.ChunkR3
+            : headDim <= 128 ? Kernels.CudaGlaKernels.ChunkR4 : Kernels.CudaGlaKernels.ChunkR8;
+
+    /// <summary>Caps the batch rows per chunk-parallel pass (tests: grouping must not change any bit).</summary>
+    [ThreadStatic] internal static int GlaChunkParallelMaxRowsOverride;
+
+    private long _glaCpRowsKey = -1;
+    private int _glaCpRows;
+
+    private unsafe void GlaScanBackwardChunkParallel(
         IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
         IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
         int batch, int seqLen, int modelDim, int numHeads, int headDim)
     {
-        if (headDim <= 32 && seqLen < 16 && (long)batch * numHeads <= uint.MaxValue
-            && _kernelCache.TryGetValue("gla_scan_bwd_sram_r1", out var sramKernel))
-        {
-            IntPtr sdo = dOut.Handle, sq = q.Handle, sk = k.Handle, sv = v.Handle, sg = gate.Handle;
-            IntPtr sdq = dQ.Handle, sdk = dK.Handle, sdv = dV.Handle, sdg = dG.Handle;
-            void** sa = stackalloc void*[14];
-            sa[0] = &sdo; sa[1] = &sq; sa[2] = &sk; sa[3] = &sv; sa[4] = &sg;
-            sa[5] = &sdq; sa[6] = &sdk; sa[7] = &sdv; sa[8] = &sdg;
-            sa[9] = &batch; sa[10] = &seqLen; sa[11] = &modelDim; sa[12] = &numHeads; sa[13] = &headDim;
-            LaunchKernel(sramKernel, (uint)(batch * numHeads), (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, sa);
-            return true;
-        }
-        if (seqLen < 16) return false;
-        int chunk = headDim <= 32 ? 8 : headDim <= 64 ? 6 : headDim <= 96 ? Kernels.CudaGlaKernels.ChunkR3
-            : headDim <= 128 ? Kernels.CudaGlaKernels.ChunkR4 : Kernels.CudaGlaKernels.ChunkR8;
+        int chunk = GlaChunkParallelChunk(headDim);
         int nChunks = (seqLen + chunk - 1) / chunk;
-        long ckptElemsL = (long)batch * numHeads * nChunks * headDim * headDim;
-        long totalBlocksL = (long)batch * numHeads * nChunks;
-        if (ckptElemsL <= 0 || ckptElemsL * 2 > int.MaxValue || totalBlocksL > uint.MaxValue) return false;
+        long rowPair = GlaChunkParallelRowElements(seqLen, numHeads, headDim);
+        if (rowPair > int.MaxValue || (long)batch * numHeads * nChunks > uint.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions exceed CUDA launch/buffer limits.");
         string ckptName = headDim <= 32 ? "gla_scan_bwd_ckpt_r1" : headDim <= 64 ? "gla_scan_bwd_ckpt_r2"
             : headDim <= 96 ? "gla_scan_bwd_ckpt_r3" : headDim <= 128 ? "gla_scan_bwd_ckpt_r4" : "gla_scan_bwd_ckpt_r8";
         string chunkName = headDim <= 32 ? "gla_scan_bwd_chunk_r1" : headDim <= 64 ? "gla_scan_bwd_chunk_r2"
             : headDim <= 96 ? "gla_scan_bwd_chunk_r3" : headDim <= 128 ? "gla_scan_bwd_chunk_r4" : "gla_scan_bwd_chunk_r8";
         if (!_kernelCache.TryGetValue(ckptName, out var ckptKernel)
             || !_kernelCache.TryGetValue(chunkName, out var chunkKernel))
-            return false;
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: " + ckptName + " / " + chunkName);
 
-        // The 96/128/256-column variants checkpoint every 4/3/2 steps, so their pair is 1/2 to all of the
-        // batch*heads*seqLen*headDim^2 trajectory the sqrt(seqLen) kernels avoid (4.3 GB at batch 16, seqLen 256, 4 heads
-        // of 256). Take them only while the pair fits in half the free device memory: oversubscribed (WDDM paging), that
-        // shape took 178 ms against 100 ms for gla_scan_backward_slices on a 6 GB RTX 1000 Ada.
-        if (headDim > 64)
+        // The checkpoint pair is up to the whole trajectory for 2-4 step chunks, so it is sized for as many batch rows
+        // as fit and the rows run in groups of that size. Rows are independent and each block's reductions are local,
+        // so the grouping changes no bit of the result; it depends on memory only for speed. Growing the buffer
+        // allocates the new one before freeing the old, so a group must fit in half of the free memory; the group size
+        // is kept per shape while the buffer still holds it (no device-memory query per call).
+        int rowsPerPass = (int)Math.Min(batch, int.MaxValue / rowPair);
+        if (GlaChunkParallelMaxRowsOverride > 0) rowsPerPass = Math.Min(rowsPerPass, GlaChunkParallelMaxRowsOverride);
+        long have = _recurrenceBwdScratchA is { } current && current.Handle != IntPtr.Zero ? current.Size : 0;
+        if (rowPair * rowsPerPass > have)
         {
-            long have = _recurrenceBwdScratchA is { } current && current.Handle != IntPtr.Zero ? current.Size : 0;
-            long needBytes = (ckptElemsL * 2 - have) * sizeof(float);
-            if (needBytes > 0 && (!TryGetDeviceMemory(out ulong free, out _) || (ulong)needBytes > free / 2))
-                return false;
+            long key = rowPair * 65536L + batch;
+            if (_glaCpRowsKey == key && rowPair * _glaCpRows <= have && _glaCpRows <= rowsPerPass)
+                rowsPerPass = _glaCpRows;
+            else
+            {
+                int fits = (int)Math.Min(rowsPerPass, have / rowPair);
+                if (TryGetDeviceMemory(out ulong free, out _))
+                    fits = (int)Math.Max(fits, Math.Min(rowsPerPass, (long)(free / 2 / sizeof(float)) / rowPair));
+                rowsPerPass = Math.Max(1, fits);
+                _glaCpRowsKey = key;
+                _glaCpRows = rowsPerPass;
+            }
         }
-        IGpuBuffer ckptPair;
-        try
-        {
-            ckptPair = EnsureRecurrenceBackwardScratchA((int)(ckptElemsL * 2));
-        }
-        catch (GpuOutOfMemoryException)
-        {
-            return false;
-        }
+        int passes = (batch + rowsPerPass - 1) / rowsPerPass;
+        rowsPerPass = (batch + passes - 1) / passes;
+        long ckptElemsL = rowPair / 2 * rowsPerPass;
+        var ckptPair = EnsureRecurrenceBackwardScratchA((int)(ckptElemsL * 2));
 
-        IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
         IntPtr phCkpt = ckptPair.Handle;
         IntPtr pdhCkpt = new IntPtr(ckptPair.Handle.ToInt64() + ckptElemsL * sizeof(float));
-        IntPtr pdq = dQ.Handle, pdk = dK.Handle, pdv = dV.Handle, pdg = dG.Handle;
-
-        uint ckptGrid = GatedDeltaNetWarpGrid(2L * batch * numHeads * headDim);
+        long rowFloats = (long)seqLen * modelDim * sizeof(float), rowGates = (long)seqLen * numHeads * sizeof(float);
         void** ca = stackalloc void*[13];
-        ca[0] = &pdo; ca[1] = &pq; ca[2] = &pk; ca[3] = &pv; ca[4] = &pg;
-        ca[5] = &phCkpt; ca[6] = &pdhCkpt; ca[7] = &pdv;
-        ca[8] = &batch; ca[9] = &seqLen; ca[10] = &modelDim; ca[11] = &numHeads; ca[12] = &headDim;
-        LaunchKernel(ckptKernel, ckptGrid, (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, ca);
-
         void** ba = stackalloc void*[15];
-        ba[0] = &pdo; ba[1] = &pq; ba[2] = &pk; ba[3] = &pv; ba[4] = &pg;
-        ba[5] = &phCkpt; ba[6] = &pdhCkpt;
-        ba[7] = &pdq; ba[8] = &pdk; ba[9] = &pdg;
-        ba[10] = &batch; ba[11] = &seqLen; ba[12] = &modelDim; ba[13] = &numHeads; ba[14] = &headDim;
-        LaunchKernel(chunkKernel, (uint)totalBlocksL, (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, ba);
-        return true;
+        for (int b0 = 0; b0 < batch; b0 += rowsPerPass)
+        {
+            int rows = Math.Min(rowsPerPass, batch - b0);
+            long fo = b0 * rowFloats, go = b0 * rowGates;
+            IntPtr pdo = new IntPtr(dOut.Handle.ToInt64() + fo), pq = new IntPtr(q.Handle.ToInt64() + fo);
+            IntPtr pk = new IntPtr(k.Handle.ToInt64() + fo), pv = new IntPtr(v.Handle.ToInt64() + fo);
+            IntPtr pg = new IntPtr(gate.Handle.ToInt64() + go);
+            IntPtr pdq = new IntPtr(dQ.Handle.ToInt64() + fo), pdk = new IntPtr(dK.Handle.ToInt64() + fo);
+            IntPtr pdv = new IntPtr(dV.Handle.ToInt64() + fo), pdg = new IntPtr(dG.Handle.ToInt64() + go);
+
+            uint ckptGrid = GatedDeltaNetWarpGrid(2L * rows * numHeads * headDim);
+            ca[0] = &pdo; ca[1] = &pq; ca[2] = &pk; ca[3] = &pv; ca[4] = &pg;
+            ca[5] = &phCkpt; ca[6] = &pdhCkpt; ca[7] = &pdv;
+            ca[8] = &rows; ca[9] = &seqLen; ca[10] = &modelDim; ca[11] = &numHeads; ca[12] = &headDim;
+            LaunchKernel(ckptKernel, ckptGrid, (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, ca);
+
+            ba[0] = &pdo; ba[1] = &pq; ba[2] = &pk; ba[3] = &pv; ba[4] = &pg;
+            ba[5] = &phCkpt; ba[6] = &pdhCkpt;
+            ba[7] = &pdq; ba[8] = &pdk; ba[9] = &pdg;
+            ba[10] = &rows; ba[11] = &seqLen; ba[12] = &modelDim; ba[13] = &numHeads; ba[14] = &headDim;
+            LaunchKernel(chunkKernel, (uint)((long)rows * numHeads * nChunks), (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, ba);
+        }
     }
 
     private unsafe bool TryGatedDeltaNetScanBackwardChunkParallel(

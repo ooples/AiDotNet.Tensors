@@ -14105,6 +14105,11 @@ KERNEL VARIANTS (A/B testing):
             if (!_kernelCache.TryGetValue("gla_scan_backward_slices", out var backward)
                 || !_kernelCache.TryGetValue("gla_scan_backward_reduce_slices", out var reduceSlices))
                 throw new GpuCapabilityUnavailableException("OpenCL kernel not found: gla_scan_backward_slices");
+            // The kernel's reductions assume full SliceThreads-item groups; a device or compiled kernel that cannot hold
+            // that many leaves the op to another engine.
+            if (backward.MaxWorkGroupSize < (ulong)Kernels.GlaKernels.SliceThreads)
+                throw new GpuCapabilityUnavailableException(
+                    $"gla_scan_backward_slices needs {Kernels.GlaKernels.SliceThreads} work items per group; this device allows {backward.MaxWorkGroupSize}.");
 
             // gla_scan_backward_slices: one work group per (batch, head, key-column slice), every reduction in a fixed
             // order and every output element stored (deterministic, no atomics, no zero-fill). State checkpoints every
