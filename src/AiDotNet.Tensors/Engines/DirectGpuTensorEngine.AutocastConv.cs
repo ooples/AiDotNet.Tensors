@@ -184,7 +184,7 @@ public partial class DirectGpuTensorEngine
         }
         // #1751: inside a compiled step body, a backward pass reads the copy its convolution's forward narrowed, and
         // the forward narrows into a copy kept for it (StepScratchPool.NarrowedOperands).
-        if (stepNarrowing != StepNarrowing.None && !sourceChannelsLast && s_reuseForwardNarrowings
+        if (stepNarrowing != StepNarrowing.None && !sourceChannelsLast && ReuseForwardNarrowings
             && t_scratchPool is { } stepPool && stepPool.Engine.ResidentStepActive)
         {
             var key = new StepScratchPool.NarrowedOperandKey(source.Handle, shape.Outer, shape.Channels, shape.Spatial,
@@ -229,7 +229,7 @@ public partial class DirectGpuTensorEngine
     }
 
     /// <summary>Whether backward passes reuse the forward's narrowed operands (tests compare both routes).</summary>
-    internal static bool s_reuseForwardNarrowings = true;
+    internal static bool ReuseForwardNarrowings { get; set; } = true;
 
     /// <summary>Narrowings skipped because another pass of the same backward had narrowed that operand.</summary>
     internal static long SharedNarrowings => Interlocked.Read(ref s_sharedNarrowings);

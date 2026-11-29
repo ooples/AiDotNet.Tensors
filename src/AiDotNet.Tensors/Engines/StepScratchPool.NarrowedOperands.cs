@@ -36,6 +36,8 @@ internal sealed partial class StepScratchPool
     internal static long ReusedForwardNarrowings => System.Threading.Interlocked.Read(ref s_reusedForwardNarrowings);
     private static long s_reusedForwardNarrowings;
 
+    private static void CountReusedNarrowing() => System.Threading.Interlocked.Increment(ref s_reusedForwardNarrowings);
+
     /// <summary>Twins <see cref="MirrorNarrowedOperands"/> allocated (tests, diagnostics).</summary>
     internal static long MirroredNarrowedOperands => System.Threading.Interlocked.Read(ref s_mirroredNarrowedOperands);
     private static long s_mirroredNarrowedOperands;
@@ -106,7 +108,7 @@ internal sealed partial class StepScratchPool
         if (!_freshNarrowedOperands.Contains(key) || !_narrowedOperands.TryGetValue(key, out var buffer)) return null;
         if (_narrowedOperandOwners.TryGetValue(key, out var producer) ? !ReferenceEquals(producer, owner) : owner is not null)
             return null;
-        System.Threading.Interlocked.Increment(ref s_reusedForwardNarrowings);
+        CountReusedNarrowing();
         return buffer;
     }
 

@@ -50,10 +50,13 @@ public sealed partial class CudaBackend : IChannelsLastMixedConvBackend, IConvBa
             cols: channels, dataType, narrowing: false);
 
     /// <summary>Whether the forward widening folds the bias and activation in (tests compare both routes).</summary>
-    internal static bool s_channelsLastEpilogueFold = true;
+    internal static bool ChannelsLastEpilogueFold { get; set; } = true;
 
     /// <summary>Forward widenings that folded the bias and activation in (tests, diagnostics).</summary>
-    internal static long ChannelsLastEpilogueWidenings;
+    internal static long ChannelsLastEpilogueWidenings => System.Threading.Interlocked.Read(ref s_channelsLastEpilogueWidenings);
+    private static long s_channelsLastEpilogueWidenings;
+
+    private static void CountEpilogueWidening() => System.Threading.Interlocked.Increment(ref s_channelsLastEpilogueWidenings);
 
     unsafe bool IChannelsLastMixedConvBackend.TryWidenFromChannelsLastBiasActivation(IGpuBuffer source,
         IGpuBuffer destination, IGpuBuffer? bias, int batch, int channels, int spatial, GpuMixedPrecisionDataType dataType,
@@ -61,7 +64,7 @@ public sealed partial class CudaBackend : IChannelsLastMixedConvBackend, IConvBa
     {
         if (source is null) throw new ArgumentNullException(nameof(source));
         if (destination is null) throw new ArgumentNullException(nameof(destination));
-        if (!s_channelsLastEpilogueFold) return false;
+        if (!ChannelsLastEpilogueFold) return false;
         int act = activation switch { FusedActivationType.None => 0, FusedActivationType.ReLU => 1, _ => -1 };
         if (act < 0) return false;
         if (batch < 1 || channels < 1 || spatial < 1) throw new ArgumentOutOfRangeException(nameof(batch), "Extents must be positive.");
@@ -83,7 +86,7 @@ public sealed partial class CudaBackend : IChannelsLastMixedConvBackend, IConvBa
         args[0] = &src; args[1] = &dst; args[2] = &rows; args[3] = &cols; args[4] = &b; args[5] = &act;
         using var _ = PushContext();
         LaunchKernel2D(kernel, (uint)gridX, (uint)gridY, (uint)batch, 32, 8, args);
-        System.Threading.Interlocked.Increment(ref ChannelsLastEpilogueWidenings);
+        CountEpilogueWidening();
         return true;
     }
 
