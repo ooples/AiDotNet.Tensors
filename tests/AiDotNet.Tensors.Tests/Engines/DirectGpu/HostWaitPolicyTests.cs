@@ -44,7 +44,10 @@ WAIT:
     public void StreamWait_OnStalledDevice_DoesNotSpinACore_UnderTheDefaultPolicy()
     {
         Assert.Equal(GpuHostWaitPolicy.PollThenBlock, GpuHostWaitOptions.Policy);
+        long blockedBefore = CudaNativeBindings.PollThenBlockBlockedWaitsForTests;
         var (cpu, wall) = MeasureStalledWait(GpuHostWaitPolicy.PollThenBlock);
+        Assert.True(CudaNativeBindings.PollThenBlockBlockedWaitsForTests > blockedBefore,
+            "stalled PollThenBlock wait did not enter the blocking-event fallback");
         // Spinning reads ~100% of the wall time (measured 98% before the fix); a blocked wait ~0%.
         Assert.True(cpu.TotalMilliseconds < 0.25 * wall.TotalMilliseconds,
             $"the waiting thread used {cpu.TotalMilliseconds:F0} ms of CPU in a {wall.TotalMilliseconds:F0} ms stall");
@@ -98,8 +101,11 @@ LOOP:
             const int warmup = 20, rounds = 200;
             var spin = new List<long>(rounds);
             var pollThenBlock = new List<long>(rounds);
+            long blockedBefore = 0;
             for (int r = 0; r < warmup + rounds; r++)
             {
+                if (r == warmup)
+                    blockedBefore = CudaNativeBindings.PollThenBlockBlockedWaitsForTests;
                 bool spinFirst = (r & 1) == 0;
                 for (int k = 0; k < 2; k++)
                 {
@@ -110,13 +116,18 @@ LOOP:
                     (policy == GpuHostWaitPolicy.Spin ? spin : pollThenBlock).Add(ticks);
                 }
             }
+            long blockedDuringRounds = CudaNativeBindings.PollThenBlockBlockedWaitsForTests - blockedBefore;
             double Median(List<long> v) { var o = v.OrderBy(x => x).ToArray(); return o[o.Length / 2] * 1e6 / Stopwatch.Frequency; }
             double P95(List<long> v) { var o = v.OrderBy(x => x).ToArray(); return o[(int)(o.Length * 0.95)] * 1e6 / Stopwatch.Frequency; }
             double spinMedian = Median(spin), pollMedian = Median(pollThenBlock);
-            string report = $"launch+wait median: Spin {spinMedian:F1} us (p95 {P95(spin):F1}), PollThenBlock {pollMedian:F1} us (p95 {P95(pollThenBlock):F1}), {rounds} paired rounds";
+            string report = $"launch+wait median: Spin {spinMedian:F1} us (p95 {P95(spin):F1}), PollThenBlock {pollMedian:F1} us (p95 {P95(pollThenBlock):F1}), blocked={blockedDuringRounds}, {rounds} paired rounds";
             Console.WriteLine(report);
-            // A wait that blocked instead (an OS wake-up) adds tens of microseconds; the poll adds a query loop.
-            Assert.True(pollMedian <= spinMedian * 1.05 + 10.0, report);
+            Assert.Equal(0L, blockedDuringRounds);
+            // Every short wait finishes inside the poll window (blocked == 0). PollThenBlock still executes cuStreamQuery
+            // plus a trailing cuStreamSynchronize (to retire stream-ordered pool frees; see c783c7a3c), adding one extra
+            // WDDM driver round-trip (~16 us on Windows 11 Ada WDDM) over Spin's single cuStreamSynchronize call, whereas
+            // an OS blocking wake-up adds ~60-500+ us.
+            Assert.True(pollMedian <= spinMedian * 1.10 + 25.0, report);
         }
         finally
         {

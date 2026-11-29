@@ -1177,10 +1177,32 @@ public partial class CpuEngine
         if (b == null) throw new ArgumentNullException(nameof(b));
         if (GraphMode.IsInferenceTrace)
             return CaptureInferenceKernel(new[] { a, b }, engine => engine.TensorInner(a, b));
+        if (a.Rank < 1 || b.Rank < 1)
+            throw new ArgumentException("Inner requires tensors with at least one dimension.");
         if (a._shape[a.Rank - 1] != b._shape[b.Rank - 1])
             throw new ArgumentException(
                 $"Inner: last-axis sizes must match ({a._shape[a.Rank - 1]} vs {b._shape[b.Rank - 1]})");
 
+        int ra = a.Rank, rb = b.Rank;
+        // Flatten free leading axes to [Ma, K] and [Mb, K] and contract via TensorMatMulTransposed (a2 @ b2^T),
+        // matching DirectGpuTensorEngine.TensorInner so 2D+ contractions dispatch to BLAS GEMM rather than O(Ma*Mb*K)
+        // scalar index validation in EinsumExecutor. Rank-1 x Rank-1 returns a rank-0 scalar via einsum below.
+        if (!(ra == 1 && rb == 1) && !IsLowPrecisionFloat<T>() && a.Length > 0 && b.Length > 0)
+        {
+            int k = a._shape[ra - 1];
+            int ma = a.Length / k;
+            int mb = b.Length / k;
+            var a2 = ra == 2 ? a : Reshape(a, new[] { ma, k });
+            var b2 = rb == 2 ? b : Reshape(b, new[] { mb, k });
+            var r2 = TensorMatMulTransposed(a2, b2);
+            if (ra == 2 && rb == 2)
+                return r2;
+
+            var outShape = new int[(ra - 1) + (rb - 1)];
+            for (int i = 0; i < ra - 1; i++) outShape[i] = a._shape[i];
+            for (int i = 0; i < rb - 1; i++) outShape[ra - 1 + i] = b._shape[i];
+            return Reshape(r2, outShape);
+        }
         // Build einsum equation where a's last-dim label and b's last-dim
         // label are equal (contracted). Use two disjoint label alphabets for
         // a's and b's free dims.

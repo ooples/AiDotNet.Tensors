@@ -304,13 +304,19 @@ internal static class CudaNativeBindings
     {
         var result = cuStreamQuery(stream);
         if (result != CudaResult.NotReady) return cuStreamSynchronizeNative(stream);
-        long window = (long)(GpuHostWaitOptions.PollWindow.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
-        long start = System.Diagnostics.Stopwatch.GetTimestamp();
-        while (System.Diagnostics.Stopwatch.GetTimestamp() - start < window)
+        long windowTicks = GpuHostWaitOptions.PollWindowTicks;
+        if (windowTicks > 0)
         {
-            result = cuStreamQuery(stream);
-            if (result != CudaResult.NotReady) return cuStreamSynchronizeNative(stream);
+            long window = (long)((double)windowTicks * System.Diagnostics.Stopwatch.Frequency / TimeSpan.TicksPerSecond);
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            while (System.Diagnostics.Stopwatch.GetTimestamp() - start < window)
+            {
+                System.Threading.Thread.SpinWait(4);
+                result = cuStreamQuery(stream);
+                if (result != CudaResult.NotReady) return cuStreamSynchronizeNative(stream);
+            }
         }
+        System.Threading.Interlocked.Increment(ref s_pollThenBlockBlockedWaits);
         var created = cuEventCreate(out IntPtr done, BlockingWaitEventFlags);
         if (created != CudaResult.Success)
         {
@@ -331,6 +337,8 @@ internal static class CudaNativeBindings
         }
     }
 
+    private static long s_pollThenBlockBlockedWaits;
+    internal static long PollThenBlockBlockedWaitsForTests => System.Threading.Interlocked.Read(ref s_pollThenBlockBlockedWaits);
     private static int s_blockingWaitWarned;
 
     // The blocking event could not be made or recorded: this wait (and any like it) spins in cuStreamSynchronize, which

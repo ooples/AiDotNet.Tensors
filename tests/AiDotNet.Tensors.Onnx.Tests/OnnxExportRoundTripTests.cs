@@ -227,6 +227,25 @@ public class OnnxExportRoundTripTests
         var e = Assert.Throws<NotSupportedException>(() => OnnxExporter.Export(plan));
         Assert.Contains("TensorCumSum", e.Message);
     }
+
+    [Fact]
+    public void Export_FusedRmsNormResidualAndGatedGlu_RoundTripsToSameOutputs()
+    {
+        var (plan, input) = EnginePlans.FusedRmsNormSwiGluGeGlu();
+        var data = RandomArray(seed: 91, n: input.Length);
+        data.AsSpan().CopyTo(input.AsWritableSpan());
+        input.MarkModified();
+        var expected = plan.Execute().ToArray();
+
+        var model = OnnxExporter.Export(plan);
+        var bytes = model.ToByteArray();
+        var feeds = new[] { new RoundTripCases.Feed("input", input._shape, data) };
+        AssertClose(expected, RoundTrip.Run(bytes, feeds));
+        if (OnnxRuntimeReference.IsOrtAvailable)
+        {
+            AssertClose(expected, OnnxRuntimeReference.RunSingleOutput(bytes, new[] { ("input", input._shape, data) }));
+        }
+    }
 }
 
 /// <summary>Plans traced directly from engine calls, as a Tensors-only user builds them.</summary>
@@ -276,6 +295,31 @@ internal static class EnginePlans
         var input = new Tensor<float>(new[] { 2, 4 });
         return new CompiledModelCache<float>().GetOrCompileInference(input, () =>
             engine.ReLU(engine.TensorCumSum(input, 1)));
+    }
+
+    internal static (ICompiledPlan<float> Plan, Tensor<float> Input) FusedRmsNormSwiGluGeGlu()
+    {
+        var engine = new CpuEngine();
+        var input = new Tensor<float>(new[] { 2, 4 });
+        var wRes = new Tensor<float>(RandomArray(seed: 92, n: 16), new[] { 4, 4 });
+        var gamma = new Tensor<float>(RandomArray(seed: 93, n: 4), new[] { 4 });
+        var wGate = new Tensor<float>(RandomArray(seed: 94, n: 16), new[] { 4, 4 });
+        var wUp = new Tensor<float>(RandomArray(seed: 95, n: 16), new[] { 4, 4 });
+        var wGeGate = new Tensor<float>(RandomArray(seed: 96, n: 16), new[] { 4, 4 });
+        var wGeUp = new Tensor<float>(RandomArray(seed: 97, n: 16), new[] { 4, 4 });
+        var plan = new CompiledModelCache<float>().GetOrCompileInference(input, () =>
+        {
+            var proj = engine.TensorMatMul(input, wRes);
+            var sum = engine.TensorAdd(input, proj);
+            var normed = engine.RMSNorm(sum, gamma, 1e-5, out _);
+            var gate = engine.TensorMatMul(normed, wGate);
+            var up = engine.TensorMatMul(normed, wUp);
+            var swiglu = engine.TensorMultiply(engine.TensorMultiply(gate, engine.Sigmoid(gate)), up);
+            var geGate = engine.TensorMatMul(swiglu, wGeGate);
+            var geUp = engine.TensorMatMul(swiglu, wGeUp);
+            return engine.TensorMultiply(engine.GELU(geGate), geUp);
+        });
+        return (plan, input);
     }
 }
 

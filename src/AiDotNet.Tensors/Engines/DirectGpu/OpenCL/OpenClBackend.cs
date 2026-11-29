@@ -32,7 +32,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
     /// <item>Bank-conflict-free shared memory</item>
     /// </list>
     /// </remarks>
-    public sealed partial class OpenClBackend : IAsyncGpuBackend, IFusedAdvancedKernels, ICompressedMomentGpuOptimizerBackend, IAdam8BitWeightDecayBackend, IExtendedConvKernels, IPixelShuffleBackend, INativeGpuCodegenExecutor, IDeviceMemoryAccounted, IGatedDeltaNetBackwardBackend, IGatedDeltaRuleForwardBackend, IArgExtremeRowLaunchCounter
+    public sealed partial class OpenClBackend : IAsyncGpuBackend, IFusedAdvancedKernels, ICompressedMomentGpuOptimizerBackend, IAdam8BitWeightDecayBackend, IExtendedConvKernels, IPixelShuffleBackend, INativeGpuCodegenExecutor, IFusedRowKernelBackend, IDevicePredicatedMaskBackend, IBiasActivationBackend, IDeviceMemoryAccounted, IGatedDeltaNetBackwardBackend, IGatedDeltaRuleForwardBackend, IArgExtremeRowLaunchCounter
     {
         /// <summary>
         /// OpenCL has no cuDNN-equivalent half/bfloat16 conv path —
@@ -1557,6 +1557,29 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
         #region Memory Management
 
+        internal int ResolvePooledAllocationCapacity(int requestedSize, int elementSizeBytes)
+        {
+            if (requestedSize <= 0 || _bufferPool is null || (_memoryAccount is not null && _memoryAccount.LimitBytes is not null))
+            {
+                return requestedSize;
+            }
+
+            int rounded = _bufferPool.RoundUpToBucketCapacity(requestedSize);
+            if (rounded <= requestedSize)
+            {
+                return requestedSize;
+            }
+
+            long roundedBytes = (long)rounded * elementSizeBytes;
+            ulong maxAlloc = _context?.MaxMemAllocSize ?? 0;
+            if (roundedBytes <= 0 || (maxAlloc > 0 && (ulong)roundedBytes > maxAlloc))
+            {
+                return requestedSize;
+            }
+
+            return rounded;
+        }
+
         public IGpuBuffer AllocateBuffer(float[] data)
         {
             if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
@@ -1588,9 +1611,35 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             }
 
             var context = _context;
-            var buffer = AllocateReclaiming(() => new DirectOpenClBuffer(context, data));
-            long reclaimEpoch = DeviceMemoryReclaim.OnDeviceAllocation((long)data.Length * sizeof(float));
-            return new DirectOpenClGpuBuffer(buffer, ReturnOpenClBufferToPool, _memoryAccount) { ReclaimEpoch = reclaimEpoch };
+            int physicalCapacity = ResolvePooledAllocationCapacity(data.Length, sizeof(float));
+            DirectOpenClBuffer buffer;
+            if (physicalCapacity > data.Length)
+            {
+                try
+                {
+                    buffer = AllocateReclaiming(() => new DirectOpenClBuffer(context, physicalCapacity));
+                    try
+                    {
+                        buffer.CopyFromHost(data);
+                    }
+                    catch
+                    {
+                        buffer.Dispose();
+                        throw;
+                    }
+                }
+                catch (GpuOutOfMemoryException)
+                {
+                    physicalCapacity = data.Length;
+                    buffer = AllocateReclaiming(() => new DirectOpenClBuffer(context, data));
+                }
+            }
+            else
+            {
+                buffer = AllocateReclaiming(() => new DirectOpenClBuffer(context, data));
+            }
+            long reclaimEpoch = DeviceMemoryReclaim.OnDeviceAllocation((long)physicalCapacity * sizeof(float));
+            return new DirectOpenClGpuBuffer(buffer, ReturnOpenClBufferToPool, _memoryAccount, logicalSize: data.Length) { ReclaimEpoch = reclaimEpoch };
         }
 
         /// <inheritdoc/>
@@ -1634,9 +1683,19 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             }
 
             var context = _context;
-            var buffer = AllocateReclaiming(() => new DirectOpenClBuffer(context, size));
-            long reclaimEpoch = DeviceMemoryReclaim.OnDeviceAllocation((long)size * sizeof(float));
-            return new DirectOpenClGpuBuffer(buffer, ReturnOpenClBufferToPool, _memoryAccount) { ReclaimEpoch = reclaimEpoch };
+            int physicalCapacity = ResolvePooledAllocationCapacity(size, sizeof(float));
+            DirectOpenClBuffer buffer;
+            try
+            {
+                buffer = AllocateReclaiming(() => new DirectOpenClBuffer(context, physicalCapacity));
+            }
+            catch (GpuOutOfMemoryException) when (physicalCapacity > size)
+            {
+                physicalCapacity = size;
+                buffer = AllocateReclaiming(() => new DirectOpenClBuffer(context, size));
+            }
+            long reclaimEpoch = DeviceMemoryReclaim.OnDeviceAllocation((long)physicalCapacity * sizeof(float));
+            return new DirectOpenClGpuBuffer(buffer, ReturnOpenClBufferToPool, _memoryAccount, logicalSize: size) { ReclaimEpoch = reclaimEpoch };
         }
 
         /// <summary>
@@ -9365,9 +9424,35 @@ KERNEL VARIANTS (A/B testing):
             }
 
             var context = _context;
-            var buffer = AllocateReclaiming(() => new DirectOpenClBuffer(context, floatData));
-            long reclaimEpoch = DeviceMemoryReclaim.OnDeviceAllocation((long)floatData.Length * sizeof(int));
-            return new DirectOpenClGpuBuffer(buffer, ReturnOpenClBufferToPool, _memoryAccount) { ReclaimEpoch = reclaimEpoch };
+            int physicalCapacity = ResolvePooledAllocationCapacity(floatData.Length, sizeof(int));
+            DirectOpenClBuffer buffer;
+            if (physicalCapacity > floatData.Length)
+            {
+                try
+                {
+                    buffer = AllocateReclaiming(() => new DirectOpenClBuffer(context, physicalCapacity));
+                    try
+                    {
+                        buffer.CopyFromHost(floatData);
+                    }
+                    catch
+                    {
+                        buffer.Dispose();
+                        throw;
+                    }
+                }
+                catch (GpuOutOfMemoryException)
+                {
+                    physicalCapacity = floatData.Length;
+                    buffer = AllocateReclaiming(() => new DirectOpenClBuffer(context, floatData));
+                }
+            }
+            else
+            {
+                buffer = AllocateReclaiming(() => new DirectOpenClBuffer(context, floatData));
+            }
+            long reclaimEpoch = DeviceMemoryReclaim.OnDeviceAllocation((long)physicalCapacity * sizeof(int));
+            return new DirectOpenClGpuBuffer(buffer, ReturnOpenClBufferToPool, _memoryAccount, logicalSize: floatData.Length) { ReclaimEpoch = reclaimEpoch };
         }
 
         #endregion
@@ -14002,7 +14087,8 @@ KERNEL VARIANTS (A/B testing):
             kernel.Execute1D(globalSize, localSize);
         }
 
-        // dQ/dK/dV ([batch,seqLen,modelDim]) and dG ([batch,seqLen,numHeads]) MUST be pre-zeroed.
+        // dQ/dK/dV (each [batch,seqLen,modelDim]) and dG ([batch,seqLen,numHeads]); dQ/dK/dG are
+        // atomic accumulators and are zeroed internally below (no caller pre-zeroing required).
         public void GlaScanBackward(
             IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
             IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
@@ -14027,10 +14113,12 @@ KERNEL VARIANTS (A/B testing):
             var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
             using var ckptBuf = AllocateBuffer(ckptLen);
             using var scratchBuf = AllocateBuffer(scratchLen);
+            Fill(dQ, 0f, batch * seqLen * modelDim);
+            Fill(dK, 0f, batch * seqLen * modelDim);
+            Fill(dG, 0f, batch * seqLen * numHeads);
             int total = (int)totalLong;
             int localSize = CalculateOptimalWorkGroupSize1D(total);
             int globalSize = ((total + localSize - 1) / localSize) * localSize;
-
             uint arg = 0;
             backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dOut).Buffer.Handle);
             backward.SetArg(arg++, ((DirectOpenClGpuBuffer)q).Buffer.Handle);
@@ -14689,6 +14777,7 @@ KERNEL VARIANTS (A/B testing):
             _disposed = true;
 
             DisposeCompiledCodegenKernels();
+            DisposeGeneratedFusedKernels();
             _dynamicGemm?.Dispose();
             ReleaseWinogradFilterCache();
             lock (_normPartialsLock)
@@ -14868,6 +14957,9 @@ KERNEL VARIANTS (A/B testing):
 
         // The DeviceMemoryReclaim epoch of this buffer's current charge (set at each allocation or pool hit).
         internal long ReclaimEpoch = -1;
+        private long _reclaimChargeBytes;
+
+        private long TakeReclaimEpoch() => Interlocked.Exchange(ref ReclaimEpoch, -1);
 
         /// <summary>Frees of OpenCL buffers collected without Dispose, run by the backend's next allocation.</summary>
         internal static readonly DeviceFreeQueue PendingFrees = new();
@@ -14877,14 +14969,20 @@ KERNEL VARIANTS (A/B testing):
         /// <summary>Wraps an OpenCL buffer as a GPU buffer that may return itself to a pool on dispose.</summary>
         /// <param name="account">The device's memory counters, for a fresh allocation; null for a view or a pool's new
         /// wrapper of memory already counted.</param>
+        /// <param name="logicalSize">Logical element count when smaller than the rounded physical bucket capacity, or -1 for full buffer length.</param>
         public DirectOpenClGpuBuffer(DirectOpenClBuffer buffer, Action<DirectOpenClGpuBuffer>? returnToPool = null,
-            DeviceMemoryAccount? account = null, IGpuBuffer? viewParent = null)
+            DeviceMemoryAccount? account = null, IGpuBuffer? viewParent = null, int logicalSize = -1)
         {
             Buffer = buffer;
             _viewParent = viewParent;
             _returnToPool = returnToPool;
-            _size = buffer.Length;
-            _memory.OnAllocated(account, (long)buffer.Length * sizeof(float));
+            int resolvedSize = logicalSize >= 0 ? logicalSize : buffer.Length;
+            if (resolvedSize > buffer.Length)
+                throw new ArgumentOutOfRangeException(nameof(logicalSize), "Logical size cannot exceed physical buffer capacity.");
+            _size = resolvedSize;
+            long physicalBytes = (long)buffer.Length * sizeof(float);
+            _reclaimChargeBytes = physicalBytes;
+            _memory.OnAllocated(account, physicalBytes);
         }
 
         // A wrapper for a device buffer the GC collected: it enters the pool as pooled, like a disposed buffer.
@@ -14905,7 +15003,7 @@ KERNEL VARIANTS (A/B testing):
         {
             if (_returnToPool is { } returnToPool && Interlocked.CompareExchange(ref _poolState, 2, 0) == 0)
             {
-                DeviceMemoryReclaim.OnDeviceFinalized((long)Size * sizeof(float), ReclaimEpoch);
+                DeviceMemoryReclaim.OnDeviceFinalized(Volatile.Read(ref _reclaimChargeBytes), TakeReclaimEpoch());
                 var pooledBuffer = Buffer;
                 var memory = _memory.TransferToLease();
                 PendingFrees.Enqueue(() =>
@@ -14924,6 +15022,7 @@ KERNEL VARIANTS (A/B testing):
             }
             if (Interlocked.Exchange(ref _poolState, 2) == 2) return;
             _memory.OnFreed();
+            DeviceMemoryReclaim.OnDeviceFinalized(Volatile.Read(ref _reclaimChargeBytes), TakeReclaimEpoch());
             var inner = Buffer;
             PendingFrees.Enqueue(inner.Dispose);
         }
@@ -14945,6 +15044,7 @@ KERNEL VARIANTS (A/B testing):
             if (size <= 0 || size > Capacity)
                 throw new ArgumentOutOfRangeException(nameof(size));
             Volatile.Write(ref _size, size);
+            Volatile.Write(ref _reclaimChargeBytes, (long)size * sizeof(float));
             Interlocked.Exchange(ref _poolState, 0);
             _memory.OnRented();
         }
@@ -14961,6 +15061,7 @@ KERNEL VARIANTS (A/B testing):
                 return;
             GC.SuppressFinalize(this);
             _memory.OnFreed();
+            DeviceMemoryReclaim.OnDeviceRelease(Volatile.Read(ref _reclaimChargeBytes), TakeReclaimEpoch());
 
             if (GpuBufferReleaseDeferral.IsActive && GpuBufferReleaseDeferral.TryDefer(Buffer.Dispose))
                 return;
@@ -14992,7 +15093,7 @@ KERNEL VARIANTS (A/B testing):
             // Hand the device buffer to the pool under a fresh wrapper (one lease, one wrapper, matching the finalizer
             // and CudaGpuBuffer.DetachForPool) so any stale holder of this wrapper stays permanently released even
             // after TryRent reuses the underlying OpenCL buffer.
-            DeviceMemoryReclaim.OnDeviceRelease((long)Size * sizeof(float), ReclaimEpoch);
+            DeviceMemoryReclaim.OnDeviceRelease(Volatile.Read(ref _reclaimChargeBytes), TakeReclaimEpoch());
             var lease = Pooled(Buffer, returnToPool, _memory.TransferToLease());
             try
             {

@@ -323,17 +323,39 @@ public partial class DirectGpuTensorEngine
     {
         using var __gpuOp = EnterGpuOp();
         if (tensor is null) throw new ArgumentNullException(nameof(tensor));
-        if (typeof(T) != typeof(float) || Compilation.GraphMode.IsActive || !TryGetBackend(out var backend))
+        if (typeof(T) != typeof(float) || tensor.Length == 0 || Compilation.GraphMode.IsActive || !TryGetBackend(out var backend))
             return base.TensorMax(tensor, value);
+
+        float minF = Convert.ToSingle(value);
+        if (ResidentStepActive && !AutocastUsesTypedElementwise)
+        {
+            var rout = CreateResidentOutput<T>(backend, tensor.Shape._dims);
+            if (TryUnaryResidentInto(rout, tensor, (b, i, o, n) =>
+                {
+                    using var scalarLease = AllocateTransientScratch(b, n, fullyWritten: true);
+                    b.Fill(scalarLease.Buffer, minF, n);
+                    b.Max(i, scalarLease.Buffer, o, n);
+                }, "TensorMaxScalarResident"))
+            {
+                Autodiff.DifferentiableOps.RecordUnary("TensorMax", rout, tensor, Autodiff.BackwardFunctions<T>.ClampMinBackward,
+                    savedState: new[] { (object?)value ?? throw new InvalidOperationException("TensorMax value must not be null") });
+                return rout;
+            }
+        }
 
         using var input = GetOrAllocateBuffer(backend, tensor);
         // Transient scratch: shared by the step's actions, so a CUDA-graph capture allocates nothing (AiDotNet#1804).
-        using var scalarLease = AllocateTransientScratch(backend, tensor.Length);
-        var scalar = scalarLease.Buffer;
-        backend.Fill(scalar, Convert.ToSingle(value), tensor.Length);
-        var result = DispatchDeferredGpuOp<T>(backend, tensor.Length, tensor.Shape.ToArray(), output =>
-            backend.Max(input.Buffer, scalar, output, tensor.Length));
-        // Same node CpuEngine records: this is TensorClampMin, whose backward also runs on the device.
+        // Must use backend.Fill + backend.Max rather than Clamp(minF, +Inf): IEEE Max propagates NaN scalar bounds
+        // and orders signed zeros (+0 vs -0), whereas Clamp ignores NaN bounds.
+        using var scalarScratch = AllocateTransientScratch(backend, tensor.Length, fullyWritten: true);
+        var scalar = scalarScratch.Buffer;
+        backend.Fill(scalar, minF, tensor.Length);
+        var result = DispatchDeferredGpuOp<T>(
+            backend,
+            tensor.Length,
+            tensor.Shape.ToArray(),
+            output => backend.Max(input.Buffer, scalar, output, tensor.Length),
+            fullyWritten: true);
         Autodiff.DifferentiableOps.RecordUnary("TensorMax", result, tensor, Autodiff.BackwardFunctions<T>.ClampMinBackward,
             savedState: new[] { (object?)value ?? throw new InvalidOperationException("TensorMax value must not be null") });
         return result;
@@ -343,17 +365,39 @@ public partial class DirectGpuTensorEngine
     {
         using var __gpuOp = EnterGpuOp();
         if (tensor is null) throw new ArgumentNullException(nameof(tensor));
-        if (typeof(T) != typeof(float) || Compilation.GraphMode.IsActive || !TryGetBackend(out var backend))
+        if (typeof(T) != typeof(float) || tensor.Length == 0 || Compilation.GraphMode.IsActive || !TryGetBackend(out var backend))
             return base.TensorMin(tensor, value);
+
+        float maxF = Convert.ToSingle(value);
+        if (ResidentStepActive && !AutocastUsesTypedElementwise)
+        {
+            var rout = CreateResidentOutput<T>(backend, tensor.Shape._dims);
+            if (TryUnaryResidentInto(rout, tensor, (b, i, o, n) =>
+                {
+                    using var scalarLease = AllocateTransientScratch(b, n, fullyWritten: true);
+                    b.Fill(scalarLease.Buffer, maxF, n);
+                    b.Min(i, scalarLease.Buffer, o, n);
+                }, "TensorMinScalarResident"))
+            {
+                Autodiff.DifferentiableOps.RecordUnary("TensorMin", rout, tensor, Autodiff.BackwardFunctions<T>.ClampMaxBackward,
+                    savedState: new[] { (object?)value ?? throw new InvalidOperationException("TensorMin value must not be null") });
+                return rout;
+            }
+        }
 
         using var input = GetOrAllocateBuffer(backend, tensor);
         // Transient scratch: shared by the step's actions, so a CUDA-graph capture allocates nothing (AiDotNet#1804).
-        using var scalarLease = AllocateTransientScratch(backend, tensor.Length);
-        var scalar = scalarLease.Buffer;
-        backend.Fill(scalar, Convert.ToSingle(value), tensor.Length);
-        var result = DispatchDeferredGpuOp<T>(backend, tensor.Length, tensor.Shape.ToArray(), output =>
-            backend.Min(input.Buffer, scalar, output, tensor.Length));
-        // Same node CpuEngine records: this is TensorClampMax, whose backward also runs on the device.
+        // Must use backend.Fill + backend.Min rather than Clamp(-Inf, maxF): IEEE Min propagates NaN scalar bounds
+        // and orders signed zeros (-0 vs +0), whereas Clamp ignores NaN bounds.
+        using var scalarScratch = AllocateTransientScratch(backend, tensor.Length, fullyWritten: true);
+        var scalar = scalarScratch.Buffer;
+        backend.Fill(scalar, maxF, tensor.Length);
+        var result = DispatchDeferredGpuOp<T>(
+            backend,
+            tensor.Length,
+            tensor.Shape.ToArray(),
+            output => backend.Min(input.Buffer, scalar, output, tensor.Length),
+            fullyWritten: true);
         Autodiff.DifferentiableOps.RecordUnary("TensorMin", result, tensor, Autodiff.BackwardFunctions<T>.ClampMaxBackward,
             savedState: new[] { (object?)value ?? throw new InvalidOperationException("TensorMin value must not be null") });
         return result;
@@ -2169,6 +2213,16 @@ public partial class DirectGpuTensorEngine
         {
             // clamp(x, min, +inf) == max(x, min) exactly (no MaxValue capping of large/inf inputs).
             float minF = ToFloatScalar(min);
+            if (ResidentStepActive && !AutocastUsesTypedElementwise && typeof(T) == typeof(float))
+            {
+                var rout = CreateResidentOutput<T>(backend, tensor.Shape._dims);
+                if (TryUnaryResidentInto(rout, tensor, (b, i, o, n) => b.Clamp(i, o, minF, float.PositiveInfinity, n), "TensorClampMinResident"))
+                {
+                    Autodiff.DifferentiableOps.RecordUnary("TensorClampMin", rout, tensor,
+                        Autodiff.BackwardFunctions<T>.ClampMinBackward, savedState: new[] { (object?)min ?? throw new InvalidOperationException("Clamp min must not be null") });
+                    return rout;
+                }
+            }
             using var bufA = GetOrAllocateBuffer(backend, tensor);
             var result = DispatchDeferredGpuOp<T>(
                 backend,
@@ -2196,6 +2250,16 @@ public partial class DirectGpuTensorEngine
         {
             // clamp(x, -inf, max) == min(x, max) exactly.
             float maxF = ToFloatScalar(max);
+            if (ResidentStepActive && !AutocastUsesTypedElementwise && typeof(T) == typeof(float))
+            {
+                var rout = CreateResidentOutput<T>(backend, tensor.Shape._dims);
+                if (TryUnaryResidentInto(rout, tensor, (b, i, o, n) => b.Clamp(i, o, float.NegativeInfinity, maxF, n), "TensorClampMaxResident"))
+                {
+                    Autodiff.DifferentiableOps.RecordUnary("TensorClampMax", rout, tensor,
+                        Autodiff.BackwardFunctions<T>.ClampMaxBackward, savedState: new[] { (object?)max ?? throw new InvalidOperationException("Clamp max must not be null") });
+                    return rout;
+                }
+            }
             using var bufA = GetOrAllocateBuffer(backend, tensor);
             var result = DispatchDeferredGpuOp<T>(
                 backend,
@@ -6707,6 +6771,29 @@ public partial class DirectGpuTensorEngine
         try
         {
             int n = input.Length;
+            if (ResidentStepActive)
+            {
+                var xR = ResolveResidentBufferNoUpload(backend, input, n);
+                var gR = ResolveResidentBufferNoUpload(backend, gradOutput, n);
+                if (xR is not null && gR is not null)
+                {
+                    var outTensor = CreateResidentOutput<T>(backend, input._shape.ToArray());
+                    var outBuf = GetOrCreateResidentBuffer(backend, outTensor, n, fullyWritten: true);
+                    if (outBuf.Handle != IntPtr.Zero)
+                    {
+                        using var bounds = AllocateTransientScratch(backend, n, fullyWritten: true);
+                        using var rejected = AllocateTransientScratch(backend, n, fullyWritten: true);
+                        backend.Fill(bounds.Buffer, bound, n);
+                        if (lowerBound) backend.LessThan(xR, bounds.Buffer, rejected.Buffer, n);
+                        else backend.GreaterThan(xR, bounds.Buffer, rejected.Buffer, n);
+                        backend.Fill(bounds.Buffer, 0f, n);
+                        backend.Where(rejected.Buffer, bounds.Buffer, gR, outBuf, n);
+                        ResidentSyncCheck("OneSidedClampBackwardResident");
+                        BindResidentBuffer(outTensor, outBuf, backend);
+                        return outTensor;
+                    }
+                }
+            }
             var source = input.IsContiguous ? input : input.Contiguous();
             var upstream = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
             using var bufX = GetOrAllocateBuffer(backend, source);

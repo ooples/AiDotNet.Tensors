@@ -48,13 +48,32 @@ public class TraceTimeDeviceValueTests
                 using (var scope = GraphMode.EnableTraining(new[] { x, y, gamma }))
                 {
                     swish = gpu.Swish(x);
-                    var n = gpu.RMSNorm(gpu.TensorMultiply(swish, y), gamma, 1e-6, out _);
+                    var mul = gpu.TensorMultiply(swish, y);
+                    var n = gpu.RMSNorm(mul, gamma, 1e-6, out _);
+                    // RMSNorm now records lazily without realizing its inputs at trace time.
+                    Assert.Null(swish._gpuBuffer);
+
+                    // Simulate an op that suspends GraphMode during tracing to read its input eagerly on the device,
+                    // realizing the lazy Swish -> Multiply chain into an unowned activation-cache device buffer.
+                    GraphMode.SetCurrent(null);
+                    try
+                    {
+                        using (new AiDotNet.Tensors.Engines.Autodiff.NoGradScope<float>())
+                            _ = gpu.RMSNorm(mul, gamma, 1e-6, out _);
+                    }
+                    finally
+                    {
+                        GraphMode.SetCurrent(scope);
+                    }
+
                     traced = swish._gpuBuffer as CudaBackend.CudaGpuBuffer;
                     tracedOwned = swish._ownsGpuBuffer;
                     plan = scope.CompileTraining(new[] { x, y, gamma }, gpu.ReduceSum(gpu.TensorMultiply(n, n), null, false));
                 }
-                Skip.If(traced is null || tracedOwned, "The trace did not leave an unowned device value.");
-                Assert.True(TestRequire.NotNull(traced, "traced").IsReleased || traced.RawDevicePointer == IntPtr.Zero,
+                Assert.NotNull(traced);
+                Assert.False(tracedOwned);
+                var tracedBuf = TestRequire.NotNull(traced, "traced");
+                Assert.True(tracedBuf.IsReleased || tracedBuf.RawDevicePointer == IntPtr.Zero,
                     "after the compile the trace-time Swish value is still allocated; only its finalizer would free it");
                 using (plan as IDisposable)
                 {
@@ -63,8 +82,8 @@ public class TraceTimeDeviceValueTests
                     for (int step = 2; step <= 6; step++)
                         Assert.Equal(first, plan.Step().ToArray()[0]);
                     Assert.True(!float.IsNaN(first) && !float.IsInfinity(first) && first > 0);
-                    Assert.False(ReferenceEquals(swish._gpuBuffer, traced));
-                    Assert.True(TestRequire.NotNull(traced, "traced").IsReleased || traced.RawDevicePointer == IntPtr.Zero,
+                    Assert.False(ReferenceEquals(swish._gpuBuffer, tracedBuf));
+                    Assert.True(tracedBuf.IsReleased || tracedBuf.RawDevicePointer == IntPtr.Zero,
                         "the trace-time Swish value is still allocated; only its finalizer would free it");
                 }
             }

@@ -282,4 +282,76 @@ public partial class DirectGpuTensorEngine
             BindResidentBuffer(state, capturedBuffer, backend);
         }
     }
+
+    /// <inheritdoc/>
+    public override void TensorCopy<T>(Tensor<T> source, Tensor<T> destination)
+    {
+        if (source is null) throw new ArgumentNullException(nameof(source));
+        if (destination is null) throw new ArgumentNullException(nameof(destination));
+        if (!destination.IsContiguous) throw new InvalidOperationException("Output tensor must be contiguous.");
+        if (source.Length != destination.Length)
+            throw new ArgumentException($"Tensor lengths must match. Got {source.Length} and {destination.Length}");
+
+        if (source.Length == 0
+            || Compilation.GraphMode.IsActive
+            || typeof(T) != typeof(float)
+            || DirectGpuEngine.ShouldFallbackForPrecision<T>()
+            || IsPartialView(destination))
+        {
+            base.TensorCopy(source, destination);
+            return;
+        }
+
+        bool sourceOnDevice = source.IsGpuResident
+            || source.HasPendingGpuData
+            || (source._gpuBuffer is { } sb && sb.Handle != IntPtr.Zero && sb.Size >= source.Length && source._gpuBufferVersion == source.GpuCacheVersion);
+        if (!sourceOnDevice && !destination.IsGpuResident)
+        {
+            base.TensorCopy(source, destination);
+            return;
+        }
+
+        using var lease = EnterGpuOp();
+        if (!TryGetBackend(out var backend))
+        {
+            base.TensorCopy(source, destination);
+            return;
+        }
+
+        var contigSource = source.IsContiguous ? source : source.Contiguous();
+        if (ReferenceEquals(contigSource, destination))
+            return;
+
+        try
+        {
+            IGpuBuffer destBuf;
+            if (destination._gpuBuffer is { } boundDest
+                && boundDest.Handle != IntPtr.Zero
+                && ReferenceEquals(destination._gpuBackend, backend)
+                && boundDest.Size >= destination.Length)
+            {
+                destBuf = boundDest;
+            }
+            else
+            {
+                destination.EnsureOwnedForDeviceWrite();
+                destBuf = PersistentBufferFor(backend, destination);
+            }
+
+            using (var srcBuf = GetOrAllocateBuffer(backend, contigSource))
+            {
+                if (srcBuf.Buffer.Handle != destBuf.Handle)
+                    backend.Copy(srcBuf.Buffer, destBuf, destination.Length);
+            }
+
+            NoteResidentInputBinding(destination, destBuf);
+            destination.IncrementVersion();
+            BindResidentBuffer(destination, destBuf, backend, isDeviceModified: true);
+        }
+        catch
+        {
+            if (ThrowOnGpuKernelFallback) throw;
+            base.TensorCopy(source, destination);
+        }
+    }
 }

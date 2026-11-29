@@ -50,24 +50,44 @@ public class CudaFallbackReportingTests
         }
     }
 
-    [SkippableFact]
+    [Fact]
     public void Engine_RecordsTheCudaFailure_AndWarnsWhereverItLands()
     {
-        Skip.If(Environment.GetEnvironmentVariable("AIDOTNET_DIRECTGPU_BACKENDS") is { Length: > 0 },
-            "A backend order from the environment may leave CUDA out.");
-        WithCudaFailing(GpuBackendType.None, () =>
+        string? previousBackends = Environment.GetEnvironmentVariable("AIDOTNET_DIRECTGPU_BACKENDS");
+        try
         {
-            DirectGpuEngine? engine = null;
-            string stderr = CaptureStderr(() => engine = new DirectGpuEngine());
-            using (engine)
+            // Ensure CUDA is tried without enabling backends the caller excluded (e.g. AIDOTNET_DIRECTGPU_BACKENDS=cuda).
+            if (previousBackends is { Length: > 0 } &&
+                previousBackends.IndexOf("cuda", StringComparison.OrdinalIgnoreCase) < 0)
             {
-                Assert.NotNull(engine!.CudaInitializationFailure);
-                Assert.Contains(Simulated, engine.CudaInitializationFailure);
-                Assert.NotEqual("CUDA", engine.BackendName, StringComparer.OrdinalIgnoreCase);
-                Assert.Contains("CUDA backend unavailable", stderr);
-                Assert.Contains(Simulated, stderr);
+                string trimmed = previousBackends.Trim();
+                bool disabled = string.Equals(trimmed, "none", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(trimmed, "disable", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(trimmed, "disabled", StringComparison.OrdinalIgnoreCase);
+                Environment.SetEnvironmentVariable("AIDOTNET_DIRECTGPU_BACKENDS", disabled ? "cuda" : "cuda," + previousBackends);
             }
-        });
+            WithCudaFailing(GpuBackendType.None, () =>
+            {
+                DirectGpuEngine? engine = null;
+                string stderr = CaptureStderr(() => engine = new DirectGpuEngine());
+                using (engine)
+                {
+                    Assert.NotNull(engine);
+                    if (engine is not null)
+                    {
+                        Assert.NotNull(engine.CudaInitializationFailure);
+                        Assert.Contains(Simulated, engine.CudaInitializationFailure);
+                        Assert.NotEqual("CUDA", engine.BackendName, StringComparer.OrdinalIgnoreCase);
+                    }
+                    Assert.Contains("CUDA backend unavailable", stderr);
+                    Assert.Contains(Simulated, stderr);
+                }
+            });
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AIDOTNET_DIRECTGPU_BACKENDS", previousBackends);
+        }
     }
 
     /// <summary>

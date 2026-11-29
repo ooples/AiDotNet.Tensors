@@ -7028,6 +7028,50 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
     }
 
+    internal void ReleaseCompiledStepPlan(long planId)
+    {
+        if (_compiledStepsFromSeveralThreads) return;
+        lock (_graphCaptureGate)
+        {
+            if (!_compiledStepsFromSeveralThreads && _compiledStepPlan == planId)
+            {
+                System.Threading.Volatile.Write(ref _compiledStepThread, 0);
+                System.Threading.Interlocked.Exchange(ref _compiledStepPlan, 0);
+            }
+        }
+    }
+
+    internal Tensor<T>? TryCloneOwnedOnDevice<T>(Tensor<T> source)
+    {
+        if (source is null || typeof(T) != typeof(float) || source.Length == 0
+            || !source.IsContiguous || source._storageOffset != 0)
+        {
+            return null;
+        }
+
+        using var __gpuOp = EnterGpuOp();
+        if (!TryGetBackend(out var backend))
+            return null;
+
+        var srcBuf = ResolveResidentBufferNoUpload(backend, source, source.Length);
+        if (srcBuf is null || srcBuf.Handle == IntPtr.Zero)
+            return null;
+
+        try
+        {
+            using var dst = AllocateFullyWrittenOutputBuffer(backend, source.Length);
+            backend.Copy(srcBuf, 0, dst.Buffer, 0, source.Length);
+            var cloned = DeferTensorResult<T>(backend, dst.Buffer, source.Length, (int[])source._shape.Clone());
+            dst.RelinquishOwnership();
+            return cloned;
+        }
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TryCloneOwnedOnDevice", capabilityGap);
+            return null;
+        }
+    }
+
     /// <summary>
     /// Held around each compiled step on this engine. The steps share the engine's
     /// device caches, resident bindings and stream, and one step's work against another's (a weight re-upload, a
@@ -9599,7 +9643,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     internal bool TrySoftmaxResidentInto<T>(Tensor<T> output, Tensor<T> input, int axis)
     {
         using var __gpuOp = EnterGpuOp();
-        if (!ResidentStepActive || typeof(T) != typeof(float)) return false;
+        if (typeof(T) != typeof(float) || !IsCanonicalDenseAllocation(output)) return false;
         if (!TryGetBackend(out var backend) || !input.IsContiguous || input.Length != output.Length) return false;
         int rank = input.Rank;
         int eff = axis < 0 ? rank + axis : axis;
@@ -9609,12 +9653,16 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int outerSize = input.Length / features;
         try
         {
-            using var bufIn = GetResidentOrPersistentInputBuffer(backend, input);
-            var outBuf = GetOrCreateResidentBuffer(backend, output, input.Length);
+            output.EnsureOwnedForDeviceWrite();
+            using var bufIn = ResidentStepActive
+                ? GetResidentOrPersistentInputBuffer(backend, input)
+                : GetOrAllocateContiguousInputBuffer(backend, input);
+            var outBuf = GetOrCreateResidentBuffer(backend, output, input.Length, fullyWritten: true);
             if (bufIn.Buffer.Handle == System.IntPtr.Zero || bufIn.Buffer.Size < input.Length
                 || outBuf.Handle == System.IntPtr.Zero || outBuf.Size < input.Length) return false;
             backend.Softmax(bufIn.Buffer, outBuf, outerSize, features);
             ResidentSyncCheck("Softmax");
+            output.IncrementVersion();
             BindResidentBuffer(output, outBuf, backend);
             return true;
         }
@@ -10537,6 +10585,71 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// CUDA-906 during capture) and no result download (the host FusedLinear's DownloadBuffer → CUDA-900; the FFN
     /// FusedLinear was the post-attention capture frontier). Bias + None/ReLU/GELU last-dim linear only; else
     /// returns false and the caller takes the existing (eager) path.</summary>
+    internal bool TryFusedLinearResidentDestinationInto<T>(
+        Tensor<T> destination,
+        Tensor<T> input,
+        Tensor<T> weights,
+        Tensor<T>? bias,
+        FusedActivationType activation,
+        FusedActivationParams? activationParams)
+    {
+        using var __gpuOp = EnterGpuOp();
+        if (!ResidentStepActive || Gpu.AutocastScope.IsEnabled || typeof(T) != typeof(float)) return false;
+        if (activationParams is not null || weights.Rank != 2 || !input.IsContiguous || !IsCanonicalDenseAllocation(destination))
+            return false;
+        if (!TryGetBackend(out var backend) || !HasResidentReplayRoutes(backend) || backend is not IGpuBatchExecution cb)
+            return false;
+        int K = weights.Shape._dims[0];
+        int N = weights.Shape._dims[1];
+        if (K <= 0 || N <= 0 || input.Length % K != 0) return false;
+        int M = input.Length / K;
+        if ((long)M * N != destination.Length) return false;
+        try
+        {
+            destination.EnsureOwnedForDeviceWrite();
+            using var inBuf = GetResidentOrPersistentInputBuffer(backend, input);
+            using var wBuf = GetWeightBufferPreferResident(backend, weights, PersistentTensorRole.Weights);
+            using var bBuf = bias is not null ? GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases) : default;
+            var outBuf = GetOrCreateResidentBuffer(backend, destination, M * N, fullyWritten: true);
+            if (inBuf.Buffer.Handle == System.IntPtr.Zero || inBuf.Buffer.Size < (long)M * K
+                || wBuf.Buffer.Handle == System.IntPtr.Zero || wBuf.Buffer.Size < (long)K * N
+                || (bias is not null && (bBuf.Buffer is null || bBuf.Buffer.Handle == System.IntPtr.Zero || bBuf.Buffer.Size < N))
+                || outBuf.Handle == System.IntPtr.Zero || outBuf.Size < (long)M * N)
+                return false;
+
+            if (bias is not null && bBuf.Buffer is { } validBias)
+            {
+                if (!(backend is IGemmBiasActivationBackend oneKernel
+                    && oneKernel.TryGemmBiasActivation(inBuf.Buffer, wBuf.Buffer, validBias, outBuf, M, N, K, activation)))
+                {
+                    cb.Gemm(inBuf.Buffer, wBuf.Buffer, outBuf, M, N, K, 1.0f, 0.0f);
+                    if (!(activation != FusedActivationType.None && backend is IBiasActivationBackend fusedBias
+                        && fusedBias.TryBiasAddActivation(outBuf, validBias, outBuf, M, N, activation)))
+                    {
+                        cb.BiasAdd(outBuf, validBias, outBuf, M, N);
+                        if (activation != FusedActivationType.None)
+                            ApplyGpuActivation(backend, outBuf, M * N, activation);
+                    }
+                }
+            }
+            else
+            {
+                cb.Gemm(inBuf.Buffer, wBuf.Buffer, outBuf, M, N, K, 1.0f, 0.0f);
+                if (activation != FusedActivationType.None)
+                    ApplyGpuActivation(backend, outBuf, M * N, activation);
+            }
+
+            ResidentSyncCheck("FusedLinearInto");
+            BindResidentBuffer(destination, outBuf, backend);
+            return true;
+        }
+        catch (NotSupportedException fex)
+        {
+            GpuLaunchProbe.OnFallback("TryFusedLinearResidentDestinationInto", fex);
+            return false;
+        }
+    }
+
     internal bool TryFusedLinearResidentInto<T>(Tensor<T> input, Tensor<T> weights, Tensor<T>? bias,
         FusedActivationType activation, FusedActivationParams? activationParams, out Tensor<T>? result)
     {
@@ -14637,6 +14750,78 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// [batch, seqLen, numHeads] via backend.GlaScanBackward (gradient buffers pre-zeroed; the kernel accumulates).
     /// Returns null when the GPU path is unavailable so the caller falls back to the managed backward.
     /// </summary>
+    internal bool TryGlaScanForwardInto<T>(
+        Tensor<T> output, Tensor<T> qProj, Tensor<T> kProj, Tensor<T> vProj, Tensor<T> gate, int numHeads)
+    {
+        using var __gpuOp = EnterGpuOp();
+        if (typeof(T) != typeof(float) || !TryGetBackend(out var backend))
+            return false;
+        if (qProj.Rank != 3 || kProj.Rank != 3 || vProj.Rank != 3 || gate.Rank != 3 || numHeads < 1)
+            return false;
+
+        int batch = qProj.Shape._dims[0];
+        int seqLen = qProj.Shape._dims[1];
+        int modelDim = qProj.Shape._dims[2];
+        if (modelDim % numHeads != 0) return false;
+        int headDim = modelDim / numHeads;
+        if (headDim > 256) return false;
+        if (kProj.Shape._dims[0] != batch || kProj.Shape._dims[1] != seqLen || kProj.Shape._dims[2] != modelDim)
+            return false;
+        if (vProj.Shape._dims[0] != batch || vProj.Shape._dims[1] != seqLen || vProj.Shape._dims[2] != modelDim)
+            return false;
+        if (gate.Shape._dims[0] != batch || gate.Shape._dims[1] != seqLen || gate.Shape._dims[2] != numHeads)
+            return false;
+        int total = batch * seqLen * modelDim;
+        if (output.Length != total)
+            return false;
+
+        if (IsCanonicalDenseAllocation(output))
+        {
+            try
+            {
+                output.EnsureOwnedForDeviceWrite();
+                using var qB = ResidentStepActive
+                    ? GetResidentOrPersistentInputBuffer(backend, qProj)
+                    : GetOrAllocateContiguousInputBuffer(backend, qProj);
+                using var kB = ResidentStepActive
+                    ? GetResidentOrPersistentInputBuffer(backend, kProj)
+                    : GetOrAllocateContiguousInputBuffer(backend, kProj);
+                using var vB = ResidentStepActive
+                    ? GetResidentOrPersistentInputBuffer(backend, vProj)
+                    : GetOrAllocateContiguousInputBuffer(backend, vProj);
+                using var gB = ResidentStepActive
+                    ? GetResidentOrPersistentInputBuffer(backend, gate)
+                    : GetOrAllocateContiguousInputBuffer(backend, gate);
+                var outBuf = GetOrCreateResidentBuffer(backend, output, total, fullyWritten: true);
+                if (qB.Buffer.Handle == IntPtr.Zero || kB.Buffer.Handle == IntPtr.Zero
+                    || vB.Buffer.Handle == IntPtr.Zero || gB.Buffer.Handle == IntPtr.Zero
+                    || outBuf.Handle == IntPtr.Zero || outBuf.Size < total)
+                {
+                    return false;
+                }
+
+                backend.GlaScanForward(qB.Buffer, kB.Buffer, vB.Buffer, gB.Buffer, outBuf,
+                    batch, seqLen, modelDim, numHeads, headDim);
+                qB.DisposeAfterQueuedUse(backend);
+                kB.DisposeAfterQueuedUse(backend);
+                vB.DisposeAfterQueuedUse(backend);
+                gB.DisposeAfterQueuedUse(backend);
+                ResidentSyncCheck("GlaScanForwardInto");
+                output.IncrementVersion();
+                BindResidentBuffer(output, outBuf, backend);
+                return true;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                System.Diagnostics.Trace.TraceWarning($"GPU resident GLA forward fallback: {ex.GetType().Name}: {ex.Message}");
+                if (ThrowOnGpuKernelFallback) throw;
+                return false;
+            }
+        }
+
+        return false;
+    }
+
     internal Tensor<T>[]? GlaScanBackwardGpu<T>(Tensor<T> gradOutput, Tensor<T>[] inputs, int numHeads)
     {
         using var __gpuOp = EnterGpuOp();
@@ -14645,6 +14830,50 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int batch = q.Shape._dims[0], seqLen = q.Shape._dims[1], modelDim = q.Shape._dims[2];
         int headDim = modelDim / numHeads;
         int n = batch * seqLen * modelDim, ng = batch * seqLen * numHeads;
+
+        if (ResidentStepActive)
+        {
+            try
+            {
+                using var dOut = GetOrAllocateContiguousInputBuffer(backend, gradOutput);
+                using var qB = GetOrAllocateContiguousInputBuffer(backend, inputs[0]);
+                using var kB = GetOrAllocateContiguousInputBuffer(backend, inputs[1]);
+                using var vB = GetOrAllocateContiguousInputBuffer(backend, inputs[2]);
+                using var gB = GetOrAllocateContiguousInputBuffer(backend, inputs[3]);
+                var qkvShape = new[] { batch, seqLen, modelDim };
+                var gateShape = new[] { batch, seqLen, numHeads };
+                var residentResult = new Tensor<T>[4];
+                var residentBufs = new IGpuBuffer[4];
+                for (int i = 0; i < 4; i++)
+                {
+                    int len = i < 3 ? n : ng;
+                    residentResult[i] = Tensor<T>.CreateGpuResident(i < 3 ? qkvShape : gateShape, backend.DeviceType);
+                    residentBufs[i] = GetOrCreateResidentBuffer(backend, residentResult[i], len, fullyWritten: true);
+                    if (residentBufs[i].Handle == IntPtr.Zero || residentBufs[i].Size < len)
+                        return null;
+                }
+
+                backend.GlaScanBackward(dOut.Buffer, qB.Buffer, kB.Buffer, vB.Buffer, gB.Buffer,
+                    residentBufs[0], residentBufs[1], residentBufs[2], residentBufs[3],
+                    batch, seqLen, modelDim, numHeads, headDim);
+                dOut.DisposeAfterQueuedUse(backend);
+                qB.DisposeAfterQueuedUse(backend);
+                kB.DisposeAfterQueuedUse(backend);
+                vB.DisposeAfterQueuedUse(backend);
+                gB.DisposeAfterQueuedUse(backend);
+                ResidentSyncCheck("GlaScanBackwardResident");
+                for (int i = 0; i < 4; i++)
+                    BindResidentBuffer(residentResult[i], residentBufs[i], backend);
+                return residentResult;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                System.Diagnostics.Trace.TraceWarning($"GPU resident GLA backward fallback: {ex.GetType().Name}: {ex.Message}");
+                if (ThrowOnGpuKernelFallback) throw;
+                return null;
+            }
+        }
+
         var gradBuffers = new OwnedBuffer[4];
         int allocated = 0;
         try
@@ -14657,7 +14886,6 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             using var gB = GetOrAllocateBuffer(backend, inputs[3]);
             for (; allocated < 4; allocated++)
                 gradBuffers[allocated] = AllocateOutputBuffer(backend, allocated < 3 ? n : ng);
-            for (int i = 0; i < 4; i++) backend.Fill(gradBuffers[i].Buffer, 0f, i < 3 ? n : ng);
             backend.GlaScanBackward(dOut.Buffer, qB.Buffer, kB.Buffer, vB.Buffer, gB.Buffer,
                 gradBuffers[0].Buffer, gradBuffers[1].Buffer, gradBuffers[2].Buffer, gradBuffers[3].Buffer,
                 batch, seqLen, modelDim, numHeads, headDim);
@@ -18056,8 +18284,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     var oR = ResolveResidentBufferNoUpload(backend, output, output.Length);
                     if (gR is not null && oR is not null)
                     {
-                        var rOut = new Tensor<T>(new T[output.Length], output.Shape.ToArray());
-                        var giBuf = GetOrCreateResidentBuffer(backend, rOut, output.Length);
+                        var rOut = Helpers.TensorAllocator.RentUninitialized<T>(output.Shape._dims);
+                        var giBuf = GetOrCreateResidentBuffer(backend, rOut, output.Length, fullyWritten: true);
                         if (giBuf.Handle != System.IntPtr.Zero && giBuf.Size >= output.Length)
                         {
                             backend.SoftmaxBackward(gR, oR, giBuf, outerSize, features);
@@ -19101,9 +19329,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                             backend.AddScalar(varR, invVarBuf, (float)epsilon, batchSize); // var + eps
                             backend.Sqrt(invVarBuf, invVarBuf, batchSize);                 // sqrt(var + eps)
                             backend.Reciprocal(invVarBuf, invVarBuf, batchSize);           // 1/sqrt(var + eps) = invVar
-                            var giT = new Tensor<T>(new T[input.Length], input.Shape.ToArray());
-                            var ggT = new Tensor<T>(new T[normalizedSize], gamma.Shape.ToArray());
-                            var gbT = new Tensor<T>(new T[normalizedSize], gamma.Shape.ToArray());
+                            var giT = Tensor<T>.CreateGpuResident(input.Shape.ToArray(), backend.DeviceType);
+                            var ggT = Tensor<T>.CreateGpuResident(gamma.Shape.ToArray(), backend.DeviceType);
+                            var gbT = Tensor<T>.CreateGpuResident(gamma.Shape.ToArray(), backend.DeviceType);
                             // As in the eager path below: gradInput is fully written; gradGamma / gradBeta stay
                             // zero-filled, since they reduce across rows and a tuned candidate may accumulate.
                             var giBuf = GetOrCreateResidentBuffer(backend, giT, input.Length, fullyWritten: true);
@@ -19286,6 +19514,30 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
             if (batchSize * normalizedSize != input.Length)
                 return base.RMSNormBackward(gradOutput, input, gamma, rms, epsilon, out gradGamma);
+
+            if (ResidentStepActive && typeof(T) == typeof(float))
+            {
+                var gR = ResolveResidentBufferNoUpload(backend, gradOutput, input.Length);
+                var iR = ResolveResidentBufferNoUpload(backend, input, input.Length);
+                var gamR = ResolveResidentBufferNoUpload(backend, gamma, normalizedSize);
+                var rmsR = ResolveResidentBufferNoUpload(backend, rms, batchSize);
+                if (gR is not null && iR is not null && gamR is not null && rmsR is not null)
+                {
+                    var giT = CreateResidentOutput<T>(backend, input.Shape.ToArray());
+                    var ggT = CreateResidentOutput<T>(backend, gamma.Shape.ToArray());
+                    var giBuf = GetOrCreateResidentBuffer(backend, giT, input.Length, fullyWritten: true);
+                    var ggBuf = GetOrCreateResidentBuffer(backend, ggT, normalizedSize);
+                    if (giBuf.Handle != System.IntPtr.Zero && ggBuf.Handle != System.IntPtr.Zero)
+                    {
+                        backend.RmsNormBackward(gR, iR, gamR, rmsR, giBuf, ggBuf, batchSize, normalizedSize, (float)epsilon);
+                        ResidentSyncCheck("RMSNormBackwardResident");
+                        BindResidentBuffer(giT, giBuf, backend);
+                        BindResidentBuffer(ggT, ggBuf, backend);
+                        gradGamma = ggT;
+                        return giT;
+                    }
+                }
+            }
 
             using var gradOutBuffer = GetOrAllocateBuffer(backend, gradOutput);
             using var inputBuffer = GetOrAllocateBuffer(backend, input);
@@ -24972,6 +25224,168 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
     }
 
+    internal bool TryMatMulTransposedBackward2D<T>(
+        Tensor<T> gradOutput,
+        Tensor<T> a,
+        Tensor<T> b,
+        bool needsA,
+        bool needsB,
+        out Tensor<T>? gradA,
+        out Tensor<T>? gradB,
+        Tensor<T>? intoA = null,
+        bool addIntoA = false,
+        Tensor<T>? intoB = null,
+        bool addIntoB = false)
+    {
+        using var __gpuOp = EnterGpuOp();
+        gradA = null;
+        gradB = null;
+        if (!needsA && !needsB) return true;
+        if (typeof(T) != typeof(float) || Gpu.AutocastScope.IsEnabled) return false;
+        if (!TryGetBackend(out var backend)) return false;
+        if (needsB && backend is not global::AiDotNet.Tensors.Engines.DirectGpu.ITransposedAGemm) return false;
+        if (a.Rank != 2 || b.Rank != 2 || gradOutput.Rank != 2) return false;
+        if (!a.IsContiguous || !b.IsContiguous || !gradOutput.IsContiguous
+            || a._storageOffset != 0 || b._storageOffset != 0 || gradOutput._storageOffset != 0) return false;
+        int M = a._shape[0], K = a._shape[1], N = b._shape[0];
+        if (b._shape[1] != K || gradOutput._shape[0] != M || gradOutput._shape[1] != N) return false;
+
+        try
+        {
+            if (ResidentStepActive)
+            {
+                var bufG = ResolveResidentBufferNoUpload(backend, gradOutput, M * N);
+                var bufA = needsB ? ResolveResidentBufferNoUpload(backend, a, M * K) : null;
+                var bufB = needsA ? ResolveResidentBufferNoUpload(backend, b, N * K) : null;
+                if (bufG is null || (needsB && bufA is null) || (needsA && bufB is null)) return false;
+
+                global::AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer? targetBufA = null;
+                if (needsA)
+                {
+                    targetBufA = bufA is not null && bufB is not null
+                        ? ResolveDirectGradTarget(backend, intoA, M * K, bufG, bufA, bufB)
+                        : bufB is not null
+                            ? ResolveDirectGradTarget(backend, intoA, M * K, bufG, bufB, null)
+                            : null;
+                }
+
+                global::AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer? targetBufB = null;
+                if (needsB)
+                {
+                    targetBufB = bufA is not null && bufB is not null
+                        ? ResolveDirectGradTarget(backend, intoB, N * K, bufG, bufA, bufB)
+                        : bufA is not null
+                            ? ResolveDirectGradTarget(backend, intoB, N * K, bufG, bufA, null)
+                            : null;
+                }
+
+                if (targetBufA is not null && targetBufB is not null && targetBufA.Handle == targetBufB.Handle)
+                    targetBufB = null;
+
+                Tensor<T>? outA = null;
+                global::AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer? outBufA = null;
+                if (needsA)
+                {
+                    outA = targetBufA is null ? CreateResidentOutput<T>(backend, new[] { M, K }) : intoA;
+                    if (outA is null) return false;
+                    outBufA = targetBufA ?? GetOrCreateResidentBuffer(backend, outA, M * K, fullyWritten: true);
+                    if (outBufA.Handle == IntPtr.Zero || outBufA.Size < (long)M * K) return false;
+                }
+
+                Tensor<T>? outB = null;
+                global::AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer? outBufB = null;
+                if (needsB)
+                {
+                    outB = targetBufB is null ? CreateResidentOutput<T>(backend, new[] { N, K }) : intoB;
+                    if (outB is null) return false;
+                    outBufB = targetBufB ?? GetOrCreateResidentBuffer(backend, outB, N * K, fullyWritten: true);
+                    if (outBufB.Handle == IntPtr.Zero || outBufB.Size < (long)N * K) return false;
+                }
+
+                if (needsA && outBufA is not null && bufB is not null)
+                {
+                    float betaA = targetBufA is not null && addIntoA ? 1f : 0f;
+                    backend.Gemm(bufG, bufB, outBufA, M, K, N, 1f, betaA);
+                }
+
+                if (needsB && outBufB is not null && bufA is not null
+                    && backend is global::AiDotNet.Tensors.Engines.DirectGpu.ITransposedAGemm transABackend)
+                {
+                    float betaB = targetBufB is not null && addIntoB ? 1f : 0f;
+                    transABackend.MatMulTransposedA(bufG, bufA, outBufB, N, K, M, 1f, betaB);
+                }
+
+                ResidentSyncCheck("MatMulTransposedBackward2D");
+                if (needsA && outA is not null && outBufA is not null)
+                {
+                    if (targetBufA is not null) outA.IncrementVersion();
+                    BindResidentBuffer(outA, outBufA, backend);
+                    gradA = outA;
+                }
+                if (needsB && outB is not null && outBufB is not null)
+                {
+                    if (targetBufB is not null) outB.IncrementVersion();
+                    BindResidentBuffer(outB, outBufB, backend);
+                    gradB = outB;
+                }
+                return true;
+            }
+            return false;
+        }
+        catch (NotSupportedException ex)
+        {
+            GpuLaunchProbe.OnFallback("TryMatMulTransposedBackward2D", ex);
+            gradA = null;
+            gradB = null;
+            return false;
+        }
+    }
+
+    internal bool TryMatMulInputGradient2D<T>(
+        Tensor<T> gradOutput,
+        Tensor<T> b,
+        out Tensor<T>? gradA,
+        Tensor<T>? intoA = null,
+        bool addIntoA = false)
+    {
+        using var __gpuOp = EnterGpuOp();
+        gradA = null;
+        if (typeof(T) != typeof(float) || Gpu.AutocastScope.IsEnabled || !ResidentStepActive) return false;
+        if (!TryGetBackend(out var backend)) return false;
+        if (b.Rank != 2 || gradOutput.Rank != 2) return false;
+        if (!b.IsContiguous || !gradOutput.IsContiguous
+            || b._storageOffset != 0 || gradOutput._storageOffset != 0) return false;
+        int M = gradOutput._shape[0], N = gradOutput._shape[1], K = b._shape[0];
+        if (b._shape[1] != N) return false;
+
+        try
+        {
+            var bufG = ResolveResidentBufferNoUpload(backend, gradOutput, M * N);
+            var bufB = ResolveResidentBufferNoUpload(backend, b, K * N);
+            if (bufG is null || bufB is null) return false;
+
+            var targetBufA = ResolveDirectGradTarget(backend, intoA, M * K, bufG, bufB, null);
+            var outA = targetBufA is null ? CreateResidentOutput<T>(backend, new[] { M, K }) : intoA;
+            if (outA is null) return false;
+            var outBufA = targetBufA ?? GetOrCreateResidentBuffer(backend, outA, M * K, fullyWritten: true);
+            if (outBufA.Handle == IntPtr.Zero || outBufA.Size < (long)M * K) return false;
+
+            float betaA = targetBufA is not null && addIntoA ? 1f : 0f;
+            backend.MatMulTransposed(bufG, bufB, outBufA, M, K, N, 1f, betaA);
+            ResidentSyncCheck("MatMulInputGradient2D");
+            if (targetBufA is not null) outA.IncrementVersion();
+            BindResidentBuffer(outA, outBufA, backend);
+            gradA = outA;
+            return true;
+        }
+        catch (NotSupportedException ex)
+        {
+            GpuLaunchProbe.OnFallback("TryMatMulInputGradient2D", ex);
+            gradA = null;
+            return false;
+        }
+    }
+
     /// <summary>
     /// A linear layer's bias gradient written straight into its accumulator in a resident step: the column sums of the
     /// contiguous <paramref name="gradOutput"/> viewed as [rows, cols], as one GEMM against a cached ones row, added to
@@ -25413,7 +25827,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             if (s_graphCaptureDebugEnv
                 && TryGetBackend(out var dbgB) && dbgB is IGpuGraphCapture dbgCb && dbgCb.IsStreamCapturing())
                 AliasDiag($"Negate DURING-CAPTURE residentStep={ResidentStepActive} evictSusp={EvictionSuspended} capDepth>0");
-            var resOut = new Tensor<T>(new T[tensor.Length], tensor.Shape._dims);
+            var resOut = Helpers.TensorAllocator.RentUninitialized<T>(tensor.Shape._dims);
             if (TryUnaryResidentInto(resOut, tensor, static (be, i, o, n) => be.Negate(i, o, n), "Negate"))
             {
                 Autodiff.DifferentiableOps.RecordUnary("TensorNegate", resOut, tensor, Autodiff.BackwardFunctions<T>.NegateBackward);
@@ -27057,7 +27471,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     public override Tensor<T> TensorMatMulTransposed<T>(Tensor<T> a, Tensor<T> b)
     {
         using var __gpuOp = EnterGpuOp();
-        if (a.Rank != 2 || b.Rank != 2 || !TryGetBackend(out var backend))
+        if (Compilation.GraphMode.IsActive || a.Rank != 2 || b.Rank != 2 || !TryGetBackend(out var backend))
             return base.TensorMatMulTransposed(a, b);
 
         var plan = Gpu.GpuPrecisionPlanner.CreatePlan<T>(
@@ -27077,6 +27491,26 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 throw new ArgumentException(
                     $"TensorMatMulTransposed K mismatch: a's trailing dim {K} != b's trailing dim {b._shape[1]}.");
 
+            if (ResidentStepActive && typeof(T) == typeof(float))
+            {
+                var aR = ResolveResidentBufferNoUpload(backend, a, M * K);
+                var bR = ResolveResidentBufferNoUpload(backend, b, N * K);
+                if (aR is not null && bR is not null)
+                {
+                    var outT = CreateResidentOutput<T>(backend, new[] { M, N });
+                    var outB = GetOrCreateResidentBuffer(backend, outT, M * N, fullyWritten: true);
+                    if (outB.Handle != IntPtr.Zero)
+                    {
+                        backend.MatMulTransposed(aR, bR, outB, M, N, K);
+                        ResidentSyncCheck("MatMulTransposedResident");
+                        BindResidentBuffer(outT, outB, backend);
+                        Gpu.GpuPrecisionDiagnostics.Publish(plan);
+                        Autodiff.DifferentiableOps.RecordBinary("TensorMatMulTransposed", outT, a, b,
+                            Autodiff.BackwardFunctions<T>.MatMulTransposedBackward);
+                        return outT;
+                    }
+                }
+            }
             using var bufA = GetOrAllocateBuffer(backend, a);
             using var bufB = GetOrAllocateBuffer(backend, b);
             var bufOut = AllocateFullyWrittenOutputBuffer(backend, M * N);   // A·Bᵀ with beta 0 writes every element
@@ -32162,7 +32596,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             try
             {
                 using var input = GetOrAllocateBuffer(backend, tensor);
-                var rOut = new Tensor<T>(new T[total], outShape);
+                var rOut = Tensor<T>.CreateGpuResident(outShape, backend.DeviceType);
                 var rOutBuf = GetOrCreateResidentBuffer(backend, rOut, total, fullyWritten: true);
                 if (rOutBuf.Handle != System.IntPtr.Zero && rOutBuf.Size >= total)
                 {
@@ -32242,13 +32676,47 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         return base.TensorSlice(tensor,start,length);
     }
 
+    private Tensor<T>? TryTileOnDevice<T>(Tensor<T> tensor, int[] multiples)
+    {
+        if (typeof(T) != typeof(float) || !tensor.IsContiguous || multiples.Length != tensor.Rank)
+            return null;
+
+        int activeAxes = 0;
+        for (int d = 0; d < multiples.Length; d++)
+        {
+            if (multiples[d] < 1) return null;
+            if (multiples[d] > 1) activeAxes++;
+        }
+
+        if (activeAxes <= 1)
+            return TryTileSingleAxisOnDevice(tensor, multiples);
+
+        Tensor<T> current = tensor;
+        var stepMultiples = new int[multiples.Length];
+        for (int i = 0; i < stepMultiples.Length; i++) stepMultiples[i] = 1;
+
+        for (int d = 0; d < multiples.Length; d++)
+        {
+            if (multiples[d] == 1) continue;
+            stepMultiples[d] = multiples[d];
+            var next = TryTileSingleAxisOnDevice(current, stepMultiples);
+            stepMultiples[d] = 1;
+            if (next is null) return null;
+            current = next;
+        }
+
+        return current;
+    }
+
     Tensor<T> IEngine.TensorTile<T>(Tensor<T> tensor, int[] multiples)
     {
-        if (IsTapeActive<T>()) return base.TensorTile(tensor, multiples);
+        if (Compilation.GraphMode.IsActive) return base.TensorTile(tensor, multiples);
+        bool tapeActive = IsTapeActive<T>();
+        if (tapeActive && typeof(T) != typeof(float)) return base.TensorTile(tensor, multiples);
         // PR #638 A1: resident-step trailing-axis tile (the ReduceSum-backward broadcast [..,1]→[..,cols]) via the
         // resident outer-product GEMM — no UploadTensorRaw/DeferTensorResult download. Must live HERE (the explicit
         // interface impl), not the public override: BroadcastGradToShape calls engine.TensorTile via IEngine.
-        if (ResidentStepActive && typeof(T) == typeof(float)
+        if (!tapeActive && ResidentStepActive && typeof(T) == typeof(float)
             && tensor.Rank >= 1 && multiples.Length == tensor.Rank
             && tensor.Shape._dims[tensor.Rank - 1] == 1 && multiples[tensor.Rank - 1] >= 1)
         {
@@ -32266,7 +32734,18 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     AliasDiag($"IEngine.TensorTile-resident bail outer={outer} cols={cols} src=[{string.Join(",", tensor._shape)}]");
             }
         }
-        if (TryTileSingleAxisOnDevice(tensor, multiples) is { } resident) return resident;
+        if (TryTileOnDevice(tensor, multiples) is { } resident)
+        {
+            if (tapeActive)
+            {
+                // Identity tile (all multiples == 1) returns `tensor` itself; Copy into a distinct wrapper so
+                // recording on the tape never aliases producer and output.
+                if (ReferenceEquals(resident, tensor))
+                    return base.TensorTile(tensor, multiples);
+                Autodiff.DifferentiableOps.RecordUnary("Tile", resident, tensor, Autodiff.BackwardFunctions<T>.TileBackward);
+            }
+            return resident;
+        }
         if (ThrowOnGpuKernelFallback)
             throw new InvalidOperationException(
                 $"TensorTile has no resident GPU route for shape [{string.Join(",", tensor.Shape._dims)}], " +

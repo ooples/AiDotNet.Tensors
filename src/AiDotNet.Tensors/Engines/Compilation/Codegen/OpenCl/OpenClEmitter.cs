@@ -1,15 +1,14 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 using AiDotNet.Tensors.Engines.Compilation.Codegen.Ir;
 
 namespace AiDotNet.Tensors.Engines.Compilation.Codegen.OpenCl;
 
 /// <summary>
-/// Emits one OpenCL C device kernel for an entire supported pointwise graph. The selected
-/// OpenCL driver lowers this source to the native instruction set of the physical device
-/// (AMDGPU on AMD, Intel GPU ISA on Intel, or NVIDIA machine code on NVIDIA OpenCL).
+/// Emits one OpenCL C device kernel for an entire supported pointwise or trailing-broadcast graph.
 /// </summary>
 public sealed class OpenClEmitter : IKernelEmitter
 {
@@ -39,7 +38,9 @@ public sealed class OpenClEmitter : IKernelEmitter
     /// <inheritdoc />
     public CodegenEmitResult Emit(CodegenGraph graph, CodegenElementType dtype)
     {
-        string? decline = GpuEmitterCommon.CheckSupport(graph, dtype, Supported);
+        string? decline = GpuEmitterCommon.CheckExtendedSupport(
+            graph, dtype, Supported,
+            out _, out int trailingCols, out bool[] inputIsTrailing1D, out int[] inputRequiredElements);
         if (decline is not null) return CodegenEmitResult.Decline(decline);
 
         GpuTargetDialect dialect = dtype == CodegenElementType.Float32
@@ -47,6 +48,7 @@ public sealed class OpenClEmitter : IKernelEmitter
             : DoubleDialect;
         string scalar = dtype == CodegenElementType.Float32 ? "float" : "double";
         const string entryPoint = "pointwise_kernel";
+        string colsLit = trailingCols.ToString(CultureInfo.InvariantCulture);
 
         var source = new StringBuilder();
         if (dtype == CodegenElementType.Float64)
@@ -69,14 +71,18 @@ public sealed class OpenClEmitter : IKernelEmitter
             switch (node.Op)
             {
                 case CodegenOpKind.LoadInput:
-                    source.AppendLine($"    {scalar} v{i} = in_{inputPort++}[gid];");
+                {
+                    int port = inputPort++;
+                    string idxExpr = inputIsTrailing1D[port] ? $"gid % {colsLit}" : "gid";
+                    source.AppendLine($"    {scalar} v{i} = in_{port}[{idxExpr}];");
                     break;
+                }
                 case CodegenOpKind.StoreOutput:
                     source.AppendLine($"    out_{outputPort++}[gid] = v{node.Inputs[0]};");
                     break;
                 default:
                     source.AppendLine(
-                        $"    {scalar} v{i} = {GpuEmitterCommon.FormatOpExpression(node, dialect)};");
+                        $"    {scalar} v{i} = {GpuEmitterCommon.FormatExtendedOpExpression(node, dialect)};");
                     break;
             }
         }
@@ -84,7 +90,7 @@ public sealed class OpenClEmitter : IKernelEmitter
 
         string text = source.ToString();
         return CodegenEmitResult.Succeeded(
-            new GpuSourceKernel(graph, dtype, CodegenTarget.OpenCl, text, entryPoint),
+            new GpuSourceKernel(graph, dtype, CodegenTarget.OpenCl, text, entryPoint, inputRequiredElements: inputRequiredElements),
             text);
     }
 }

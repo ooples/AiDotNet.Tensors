@@ -359,12 +359,87 @@ internal static class SpecialFunctions
         return sum / points;
     }
 
+    // DLMF 10.8.2 power series for Y_0(x) and Y_1(x) on 0 < x <= 2: converges in ~14 terms with no quadrature loop.
+    private static double BesselYSmall(int n, double x)
+    {
+        double q = -0.25 * x * x;
+        double logTerm = Math.Log(0.5 * x) + EulerGamma;
+        if (n == 0)
+        {
+            double term = 1.0, jSum = 1.0, hSum = 0.0, harmonic = 0.0;
+            for (int k = 1; k < 60; k++)
+            {
+                term *= q / ((double)k * k);
+                harmonic += 1.0 / k;
+                jSum += term;
+                double hAdd = term * harmonic;
+                hSum += hAdd;
+                if (Math.Abs(term) <= 1e-17 * Math.Abs(jSum) && Math.Abs(hAdd) <= 1e-17 * Math.Abs(hSum))
+                    break;
+            }
+            return (2.0 / Math.PI) * (logTerm * jSum - hSum);
+        }
+
+        double term1 = 1.0, jSeries = 1.0, hSum1 = 1.0, hPrev = 0.0, hNext = 1.0;
+        for (int k = 1; k < 60; k++)
+        {
+            term1 *= q / ((double)k * (k + 1));
+            hPrev = hNext;
+            hNext += 1.0 / (k + 1);
+            jSeries += term1;
+            double hAdd = term1 * (hPrev + hNext);
+            hSum1 += hAdd;
+            if (Math.Abs(term1) <= 1e-17 * Math.Abs(jSeries) && Math.Abs(hAdd) <= 1e-17 * Math.Abs(hSum1))
+                break;
+        }
+        double j1 = 0.5 * x * jSeries;
+        return (-2.0 / x + 2.0 * logTerm * j1 - 0.5 * x * hSum1) / Math.PI;
+    }
+
+    // DLMF 10.31.2 power series for K_0(x) and K_1(x) on 0 < x <= 2: converges in ~14 terms with no quadrature loop.
+    private static double BesselKSmall(int n, double x)
+    {
+        double p = 0.25 * x * x;
+        double logTerm = Math.Log(0.5 * x) + EulerGamma;
+        if (n == 0)
+        {
+            double term = 1.0, iSum = 1.0, hSum = 0.0, harmonic = 0.0;
+            for (int k = 1; k < 60; k++)
+            {
+                term *= p / ((double)k * k);
+                harmonic += 1.0 / k;
+                iSum += term;
+                double hAdd = term * harmonic;
+                hSum += hAdd;
+                if (term <= 1e-17 * iSum && hAdd <= 1e-17 * hSum)
+                    break;
+            }
+            return -logTerm * iSum + hSum;
+        }
+
+        double term1 = 1.0, iSeries = 1.0, hSum1 = 1.0, hPrev = 0.0, hNext = 1.0;
+        for (int k = 1; k < 60; k++)
+        {
+            term1 *= p / ((double)k * (k + 1));
+            hPrev = hNext;
+            hNext += 1.0 / (k + 1);
+            iSeries += term1;
+            double hAdd = term1 * (hPrev + hNext);
+            hSum1 += hAdd;
+            if (term1 <= 1e-17 * iSeries && hAdd <= 1e-17 * hSum1)
+                break;
+        }
+        double i1 = 0.5 * x * iSeries;
+        return 1.0 / x + logTerm * i1 - 0.25 * x * hSum1;
+    }
+
     /// <summary>The Bessel function of the second kind Y_n(x), integer n, x &gt; 0.</summary>
     public static double BesselY(int n, double x)
     {
         if (double.IsNaN(x) || x < 0) return double.NaN;
         if (x == 0) return double.NegativeInfinity;
         if (double.IsPositiveInfinity(x)) return 0;
+        if ((n == 0 || n == 1) && x <= 2.0) return BesselYSmall(n, x);
         if (x > 25) return HankelAsymptotic(n, x).Y;
         // Y_n(x) = (1/π)∫₀^π sin(x sin τ - nτ) dτ - (1/π)∫₀^∞ (e^{nt} + (-1)ⁿe^{-nt}) e^{-x sinh t} dt.
         double first = GaussLegendre(0, Math.PI, 96, tau => Math.Sin(x * Math.Sin(tau) - n * tau));
@@ -417,6 +492,7 @@ internal static class SpecialFunctions
     {
         if (double.IsNaN(x) || x < 0) return double.NaN;
         if (x == 0) return double.PositiveInfinity;
+        if ((nu == 0.0 || nu == 1.0) && x <= 2.0) return Math.Exp(x) * BesselKSmall((int)nu, x);
         // e^{x}K_ν(x) ~ √(π/2x) Σ c_k(4ν²)/xᵏ; 0 at infinity. Below the cutoff the trapezoid's aliasing error,
         // about exp(-2π²/(h²x)), is negligible; above it the Gaussian peak at t = 0 gets too narrow for h = 0.02.
         if (x > LargeArgument) return Math.Sqrt(Math.PI / (2 * x)) * ModifiedBesselAsymptotic(4 * nu * nu, x, alternating: false);
@@ -427,7 +503,12 @@ internal static class SpecialFunctions
     }
 
     /// <summary>The modified Bessel function of the second kind K_ν(x), x &gt; 0.</summary>
-    public static double BesselK(double nu, double x) => double.IsPositiveInfinity(x) ? 0 : BesselKScaled(nu, x) * Math.Exp(-x);
+    public static double BesselK(double nu, double x)
+    {
+        if (double.IsPositiveInfinity(x)) return 0;
+        if ((nu == 0.0 || nu == 1.0) && x > 0 && x <= 2.0) return BesselKSmall((int)nu, x);
+        return BesselKScaled(nu, x) * Math.Exp(-x);
+    }
 
     /// <summary>The spherical Bessel function j₀(x) = sin(x)/x.</summary>
     public static double SphericalBesselJ0(double x)

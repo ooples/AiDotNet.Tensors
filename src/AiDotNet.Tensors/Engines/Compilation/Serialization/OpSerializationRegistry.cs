@@ -14,8 +14,52 @@ namespace AiDotNet.Tensors.Engines.Compilation.Serialization;
 /// result to the output buffer. This guarantees the deserialized plan behaves
 /// identically to a freshly compiled one.
 /// </summary>
+/// <summary>Marks the loader's "no plan codec for this op" failure, so the writer can refuse such a plan before saving it.</summary>
+internal static class UnsupportedPlanOp
+{
+    internal const string DataKey = "AiDotNet.Tensors.UnsupportedPlanOp";
+
+    internal static InvalidDataException Create(OpType opType)
+    {
+        var ex = new InvalidDataException(
+            $"OpType {opType} is not yet supported by the plan serialization registry. " +
+            "This plan cannot be deserialized. Re-compile from source instead.");
+        ex.Data[DataKey] = opType;
+        return ex;
+    }
+
+    internal static bool Is(Exception ex) => ex is InvalidDataException && ex.Data.Contains(DataKey);
+}
+
 internal static class OpSerializationRegistry<T>
 {
+    // Per OpType: 0 = not probed, 1 = has a codec, 2 = none.
+    private static readonly int[] s_codecProbe = new int[256];
+
+    /// <summary>
+    /// True when <see cref="RebuildForwardClosure"/> has an arm for <paramref name="opType"/>. Probed once per op with
+    /// empty arguments: an arm may reject those (its argument checks run first), and only the default arm's
+    /// <see cref="UnsupportedPlanOp"/> marker means there is no codec.
+    /// </summary>
+    internal static bool HasCodec(OpType opType)
+    {
+        int known = System.Threading.Volatile.Read(ref s_codecProbe[(byte)opType]);
+        if (known != 0) return known == 1;
+        bool has;
+        try
+        {
+            RebuildForwardClosure(opType, Array.Empty<Tensor<T>>(), new Tensor<T>(new[] { 1 }), null);
+            has = true;
+        }
+        catch (Exception ex)
+        {
+            // The exception is the answer here, not a failure: anything but the marker comes from an arm that exists.
+            has = !UnsupportedPlanOp.Is(ex);
+        }
+        System.Threading.Volatile.Write(ref s_codecProbe[(byte)opType], has ? 1 : 2);
+        return has;
+    }
+
     internal static Action<IEngine, Tensor<T>> RebuildForwardClosure(
         OpType opType,
         Tensor<T>[] inputs,
@@ -46,6 +90,8 @@ internal static class OpSerializationRegistry<T>
 
             // ── Metadata views ─────────────────────────────────────────
             OpType.Expand        => RebuildExpand(inputs, output),
+            OpType.Reshape       => RebuildReshape(inputs, output),
+            OpType.GlaScan       => RebuildGlaScan(inputs, savedState),
 
             // ── Parameterless binary ────────────────────────────────────
             OpType.TensorAdd      => Binary(inputs, (e, a, b) => e.TensorAdd(a, b)),
@@ -53,7 +99,7 @@ internal static class OpSerializationRegistry<T>
             OpType.TensorMultiply => Binary(inputs, (e, a, b) => e.TensorMultiply(a, b)),
             OpType.TensorDivide   => Binary(inputs, (e, a, b) => e.TensorDivide(a, b)),
             OpType.TensorMax      => Binary(inputs, (e, a, b) => e.TensorMax(a, b)),
-            OpType.TensorMatMul   => Binary(inputs, (e, a, b) => e.TensorMatMul(a, b)),
+            OpType.TensorMatMul   => RebuildTensorMatMul(inputs),
 
             // ── Broadcast binary ────────────────────────────────────────
             OpType.TensorBroadcastAdd      => Binary(inputs, (e, a, b) => e.TensorAdd(a, b)),
@@ -80,12 +126,21 @@ internal static class OpSerializationRegistry<T>
             // ── Normalization ───────────────────────────────────────────
             OpType.BatchNorm => RebuildBatchNorm(inputs, savedState),
             OpType.LayerNorm => RebuildLayerNorm(inputs, savedState),
+            OpType.RMSNorm => RebuildRMSNorm(inputs, savedState),
+            OpType.TensorWeightNorm => RebuildTensorWeightNorm(inputs, savedState),
+            OpType.FusedRmsNormResidual => RebuildFusedRmsNormResidual(inputs, savedState),
+            OpType.FusedLayerNormResidual => RebuildFusedLayerNormResidual(inputs, savedState),
+            OpType.FusedSwiGlu => RebuildFusedGatedGlu(inputs, isGelu: false),
+            OpType.FusedGeGlu => RebuildFusedGatedGlu(inputs, isGelu: true),
+            OpType.FusedAddActivation => RebuildFusedAddOrBiasActivation(inputs, savedState, trailing1D: false),
+            OpType.FusedBiasActivation => RebuildFusedAddOrBiasActivation(inputs, savedState, trailing1D: true),
 
             // ── Attention ───────────────────────────────────────────────
             OpType.ScaledDotProductAttention => RebuildAttention(inputs, savedState),
 
             // ── FusedLinear ─────────────────────────────────────────────
-            OpType.FusedLinear => RebuildFusedLinear(inputs),
+            OpType.FusedLinear => RebuildFusedLinear(inputs, savedState),
+            OpType.FusedSparseLinear => RebuildFusedSparseLinear(inputs, savedState),
 
             // Composite inference kernels.
             OpType.MultiHeadAttentionForward => RebuildMultiHeadAttentionForward(inputs, savedState),
@@ -100,6 +155,9 @@ internal static class OpSerializationRegistry<T>
             OpType.TensorMultiplyScalar => RebuildTensorMultiplyScalar(inputs, savedState),
             OpType.GroupedQueryAttention => RebuildGroupedQueryAttention(inputs, savedState),
 
+            // ── Generated fusions ───────────────────────────────────────
+            OpType.FusedElementwiseChain => RebuildFusedElementwiseChain(inputs, savedState),
+
             // ── Loss ────────────────────────────────────────────────────
             OpType.CrossEntropyLoss => Binary(inputs, (e, a, b) => e.TensorCrossEntropyLoss(a, b)),
 
@@ -109,9 +167,7 @@ internal static class OpSerializationRegistry<T>
             // treats this as a cache miss and recompiles — a NotSupportedException
             // would escape past the loader's catch clause and surface to the
             // caller, breaking the "load-or-recompile" contract.
-            _ => throw new InvalidDataException(
-                $"OpType {opType} is not yet supported by the plan serialization registry. " +
-                "This plan cannot be deserialized. Re-compile from source instead."),
+            _ => throw UnsupportedPlanOp.Create(opType),
         };
     }
 
@@ -380,12 +436,251 @@ internal static class OpSerializationRegistry<T>
     private static Action<IEngine, Tensor<T>> RebuildLayerNorm(Tensor<T>[] inputs, object[]? state)
     {
         RequireInputs(inputs, 3, "LayerNorm");
-        double eps = state is { Length: > 2 } && state[2] is double e ? e : 1e-5;
-        var input = inputs[0]; var gamma = inputs[1]; var beta = inputs[2];
+        double eps = state is { Length: > 2 } && state[2] is double e2
+            ? e2
+            : state is { Length: > 0 } && state[0] is double e0 ? e0 : 1e-5;
+        var input = inputs[0];
+        var gamma = inputs[1];
+        var beta = inputs[2];
         return (eng, output) =>
         {
+            if (eng.TryGet<AiDotNet.Tensors.Engines.DirectGpuTensorEngine>(out var lnGpu)
+                && lnGpu.TryExecuteLayerNormInto(output, input, gamma, beta, eps))
+            {
+                return;
+            }
+            if (typeof(T) == typeof(float)
+                && !eng.Is<AiDotNet.Tensors.Engines.DirectGpuTensorEngine>()
+                && AiDotNet.Tensors.Engines.CpuEngine.TryExecuteLayerNormFloatInto(
+                    (Tensor<float>)(object)input,
+                    (Tensor<float>)(object)gamma,
+                    (Tensor<float>)(object)beta,
+                    (float)eps,
+                    (Tensor<float>)(object)output))
+            {
+                return;
+            }
             var r = eng.LayerNorm(input, gamma, beta, eps, out _, out _);
             AiDotNet.Tensors.Engines.DirectGpuTensorEngine.CopyResultInto(eng, r, output);
+        };
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildTensorWeightNorm(Tensor<T>[] inputs, object[]? state)
+    {
+        RequireInputs(inputs, 2, "TensorWeightNorm");
+        double eps = state is { Length: > 0 } && state[0] is double e0 ? e0 : 1e-24;
+        var direction = inputs[0];
+        var gain = inputs[1];
+        return (eng, output) => eng.TensorWeightNormInto(output, direction, gain, eps);
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildRMSNorm(Tensor<T>[] inputs, object[]? state)
+    {
+        RequireInputs(inputs, 2, "RMSNorm");
+        double eps = state is { Length: > 1 } && state[1] is double e1
+            ? e1
+            : state is { Length: > 0 } && state[0] is double e0 ? e0 : 1e-5;
+        var input = inputs[0];
+        var gamma = inputs[1];
+        return (eng, output) =>
+        {
+            if (eng.TryGet<AiDotNet.Tensors.Engines.DirectGpuTensorEngine>(out var rmsGpu)
+                && rmsGpu.TryExecuteRmsNormInto(output, input, gamma, eps, capturedRms: null))
+            {
+                return;
+            }
+            if (typeof(T) == typeof(float)
+                && !eng.Is<AiDotNet.Tensors.Engines.DirectGpuTensorEngine>()
+                && AiDotNet.Tensors.Engines.CpuEngine.TryExecuteRmsNormFloatInto(
+                    (Tensor<float>)(object)input,
+                    (Tensor<float>)(object)gamma,
+                    (float)eps,
+                    (Tensor<float>)(object)output,
+                    rmsOutput: null))
+            {
+                return;
+            }
+            var r = eng.RMSNorm(input, gamma, eps, out _);
+            AiDotNet.Tensors.Engines.DirectGpuTensorEngine.CopyResultInto(eng, r, output);
+        };
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildFusedRmsNormResidual(Tensor<T>[] inputs, object[]? state)
+    {
+        RequireInputs(inputs, 3, "FusedRmsNormResidual");
+        double eps = state is { Length: > 1 } && state[1] is double e1
+            ? e1
+            : state is { Length: > 0 } && state[0] is double e0 ? e0 : 1e-5;
+        var input = inputs[0];
+        var residual = inputs[1];
+        var gamma = inputs[2];
+        float fEps = (float)eps;
+        return (eng, output) =>
+        {
+            int cols = gamma.Length;
+            int rows = cols > 0 ? output.Length / cols : 0;
+            if (typeof(T) == typeof(float)
+                && rows > 0
+                && !eng.Is<AiDotNet.Tensors.Engines.DirectGpuTensorEngine>()
+                && input.IsContiguous
+                && residual.IsContiguous
+                && gamma.IsContiguous
+                && output.IsContiguous)
+            {
+                GeneratedKernels.CompiledFusedKernels.RmsNormResidualForward(
+                    ((Tensor<float>)(object)input).AsSpan(),
+                    ((Tensor<float>)(object)residual).AsSpan(),
+                    ((Tensor<float>)(object)gamma).AsSpan(),
+                    ((Tensor<float>)(object)output).AsWritableSpan(),
+                    System.Span<float>.Empty,
+                    System.Span<float>.Empty,
+                    rows,
+                    cols,
+                    fEps);
+                output.IncrementVersion();
+                return;
+            }
+            var sum = eng.TensorAdd(input, residual);
+            var r = eng.RMSNorm(sum, gamma, eps, out _);
+            AiDotNet.Tensors.Engines.DirectGpuTensorEngine.CopyResultInto(eng, r, output);
+        };
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildFusedLayerNormResidual(Tensor<T>[] inputs, object[]? state)
+    {
+        RequireInputs(inputs, 4, "FusedLayerNormResidual");
+        double eps = state is { Length: > 0 } && state[0] is double e0 ? e0 : 1e-5;
+        var input = inputs[0];
+        var residual = inputs[1];
+        var gamma = inputs[2];
+        var beta = inputs[3];
+        float fEps = (float)eps;
+        return (eng, output) =>
+        {
+            int cols = gamma.Length;
+            int rows = cols > 0 ? output.Length / cols : 0;
+            if (typeof(T) == typeof(float)
+                && rows > 0
+                && !eng.Is<AiDotNet.Tensors.Engines.DirectGpuTensorEngine>()
+                && input.IsContiguous
+                && residual.IsContiguous
+                && gamma.IsContiguous
+                && beta.IsContiguous
+                && output.IsContiguous)
+            {
+                GeneratedKernels.CompiledFusedKernels.LayerNormResidualForward(
+                    ((Tensor<float>)(object)input).AsSpan(),
+                    ((Tensor<float>)(object)residual).AsSpan(),
+                    ((Tensor<float>)(object)gamma).AsSpan(),
+                    ((Tensor<float>)(object)beta).AsSpan(),
+                    ((Tensor<float>)(object)output).AsWritableSpan(),
+                    System.Span<float>.Empty,
+                    System.Span<float>.Empty,
+                    rows,
+                    cols,
+                    fEps);
+                output.IncrementVersion();
+                return;
+            }
+            var sum = eng.TensorAdd(input, residual);
+            var r = eng.LayerNorm(sum, gamma, beta, eps, out _, out _);
+            AiDotNet.Tensors.Engines.DirectGpuTensorEngine.CopyResultInto(eng, r, output);
+        };
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildFusedGatedGlu(Tensor<T>[] inputs, bool isGelu)
+    {
+        RequireInputs(inputs, 2, isGelu ? "FusedGeGlu" : "FusedSwiGlu");
+        var gate = inputs[0];
+        var up = inputs[1];
+        return (eng, output) =>
+        {
+            if (typeof(T) == typeof(float)
+                && !eng.Is<AiDotNet.Tensors.Engines.DirectGpuTensorEngine>()
+                && gate.IsContiguous
+                && up.IsContiguous
+                && output.IsContiguous)
+            {
+                var fg = ((Tensor<float>)(object)gate).AsSpan();
+                var fu = ((Tensor<float>)(object)up).AsSpan();
+                var fo = ((Tensor<float>)(object)output).AsWritableSpan();
+                if (isGelu)
+                    GeneratedKernels.CompiledFusedKernels.GeGluPair(fg, fu, fo);
+                else
+                    GeneratedKernels.CompiledFusedKernels.SwiGluPair(fg, fu, fo);
+                output.IncrementVersion();
+                return;
+            }
+            var act = isGelu ? eng.GELU(gate) : eng.Swish(gate);
+            var prod = eng.TensorMultiply(act, up);
+            AiDotNet.Tensors.Engines.DirectGpuTensorEngine.CopyResultInto(eng, prod, output);
+        };
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildFusedAddOrBiasActivation(
+        Tensor<T>[] inputs,
+        object[]? state,
+        bool trailing1D)
+    {
+        RequireInputs(inputs, 2, trailing1D ? "FusedBiasActivation" : "FusedAddActivation");
+        if (state is not { Length: 1 } || state[0] is not FusedActivationType fat
+            || fat is not (FusedActivationType.ReLU or FusedActivationType.GELU or FusedActivationType.Swish
+                or FusedActivationType.Sigmoid or FusedActivationType.Tanh))
+            throw new InvalidDataException("Fused add+activation saved state is invalid. The plan file is corrupt.");
+        var kind = fat switch
+        {
+            FusedActivationType.ReLU => GeneratedKernels.CompiledFusedKernels.RowActivationKind.ReLU,
+            FusedActivationType.GELU => GeneratedKernels.CompiledFusedKernels.RowActivationKind.GELU,
+            FusedActivationType.Swish => GeneratedKernels.CompiledFusedKernels.RowActivationKind.Swish,
+            FusedActivationType.Sigmoid => GeneratedKernels.CompiledFusedKernels.RowActivationKind.Sigmoid,
+            _ => GeneratedKernels.CompiledFusedKernels.RowActivationKind.Tanh,
+        };
+        var mainInput = inputs[0];
+        var biasInput = inputs[1];
+        return (eng, output) =>
+        {
+            if (typeof(T) == typeof(float)
+                && eng.TryGet<AiDotNet.Tensors.Engines.DirectGpuTensorEngine>(out var gpu))
+            {
+                int cols = output._shape.Length > 0 ? output._shape[output._shape.Length - 1] : 1;
+                int rows = cols > 0 ? output.Length / cols : 0;
+                bool dispatched = trailing1D
+                    ? gpu.TryExecuteFusedBiasActivationRowInto(
+                        (Tensor<float>)(object)mainInput,
+                        (Tensor<float>)(object)biasInput,
+                        (Tensor<float>)(object)output,
+                        rows,
+                        cols,
+                        kind)
+                    : gpu.TryExecuteFusedAddActivationInto(
+                        (Tensor<float>)(object)mainInput,
+                        (Tensor<float>)(object)biasInput,
+                        (Tensor<float>)(object)output,
+                        kind);
+                if (dispatched)
+                    return;
+            }
+
+            Tensor<T> sum;
+            if (trailing1D)
+            {
+                sum = new Tensor<T>(output._shape);
+                eng.TensorBroadcastAddInto(sum, mainInput, biasInput);
+            }
+            else
+            {
+                sum = eng.TensorAdd(mainInput, biasInput);
+            }
+            var res = kind switch
+            {
+                GeneratedKernels.CompiledFusedKernels.RowActivationKind.ReLU => eng.ReLU(sum),
+                GeneratedKernels.CompiledFusedKernels.RowActivationKind.GELU => eng.GELU(sum),
+                GeneratedKernels.CompiledFusedKernels.RowActivationKind.Swish => eng.Swish(sum),
+                GeneratedKernels.CompiledFusedKernels.RowActivationKind.Sigmoid => eng.Sigmoid(sum),
+                GeneratedKernels.CompiledFusedKernels.RowActivationKind.Tanh => eng.Tanh(sum),
+                _ => sum,
+            };
+            AiDotNet.Tensors.Engines.DirectGpuTensorEngine.CopyResultInto(eng, res, output);
         };
     }
 
@@ -420,16 +715,86 @@ internal static class OpSerializationRegistry<T>
     }
 
     // ════════════════════════════════════════════════════════════════════
+    // Generated fusions — rebuilt from the program / activation kind the fused node saved
+    // ════════════════════════════════════════════════════════════════════
+
+    private static Action<IEngine, Tensor<T>> RebuildFusedElementwiseChain(Tensor<T>[] inputs, object[]? savedState)
+    {
+        if (savedState is not { Length: 1 } || savedState[0] is not int[] program)
+            throw new InvalidDataException("FusedElementwiseChain saved state is invalid. The plan file is corrupt.");
+        ElementwiseChainProgram.Validate(program, inputs.Length);
+        if (typeof(T) == typeof(float))
+        {
+            var floatInputs = (Tensor<float>[])(object)inputs;
+            int[] outShape = OutputShapeOf(program, floatInputs);
+            var graph = ElementwiseChainProgram.BuildGraph(program, floatInputs, outShape);
+            var cpuKernel = Codegen.CodegenDispatcher.TryEmitCpu(graph, Codegen.Ir.CodegenElementType.Float32);
+            return (eng, output) =>
+            {
+                var floatOutput = (Tensor<float>)(object)output;
+                if (eng.TryGet<DirectGpuTensorEngine>(out var gpu)
+                    && gpu.TryExecuteCodegenGraphInto(graph, floatInputs, floatOutput))
+                    return;
+                if (!eng.Is<DirectGpuTensorEngine>() && cpuKernel is not null
+                    && ElementwiseChainFusionPattern.TryExecuteCpuCodegenKernel(cpuKernel, floatInputs, floatOutput))
+                    return;
+                DirectGpuTensorEngine.CopyResultInto(eng, ElementwiseChainProgram.Replay(eng, program, inputs), output);
+            };
+        }
+        return (eng, output) =>
+            DirectGpuTensorEngine.CopyResultInto(eng, ElementwiseChainProgram.Replay(eng, program, inputs), output);
+    }
+
+    // Every chain op has the chain's output shape, and the first op's first source is always an external input.
+    private static int[] OutputShapeOf(int[] program, Tensor<float>[] inputs)
+    {
+        int source = program[1];
+        return (int[])inputs[source]._shape.Clone();
+    }
+
+    // ════════════════════════════════════════════════════════════════════
     // FusedLinear — input @ weight + bias
     // ════════════════════════════════════════════════════════════════════
 
-    private static Action<IEngine, Tensor<T>> RebuildFusedLinear(Tensor<T>[] inputs)
+    private static Action<IEngine, Tensor<T>> RebuildTensorMatMul(Tensor<T>[] inputs)
+    {
+        RequireInputs(inputs, 2, "TensorMatMul");
+        var a = inputs[0];
+        var b = inputs[1];
+        return (eng, output) =>
+        {
+            if (eng.TryGet<DirectGpuTensorEngine>(out var mmGpu))
+            {
+                if (mmGpu.TryMatMulResidentInto(output, a, b)) return;
+                if (mmGpu.TryBatchedMatMulResidentInto(output, a, b)) return;
+            }
+            var r = eng.TensorMatMul(a, b);
+            AiDotNet.Tensors.Engines.DirectGpuTensorEngine.CopyResultInto(eng, r, output);
+        };
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildFusedLinear(Tensor<T>[] inputs, object[]? state)
     {
         RequireInputsInRange(inputs, 2, 3, "FusedLinear");
         var input = inputs[0]; var weight = inputs[1];
         var bias = inputs.Length > 2 ? inputs[2] : null;
+        var activation = state is { Length: > 0 } && state[0] is FusedActivationType act
+            ? act
+            : FusedActivationType.None;
+        var actParams = state is { Length: > 2 } ? state[2] as FusedActivationParams : null;
         return (eng, output) =>
         {
+            if (eng.TryGet<DirectGpuTensorEngine>(out var flGpu)
+                && flGpu.TryFusedLinearResidentDestinationInto(output, input, weight, bias, activation, actParams))
+            {
+                return;
+            }
+            if (activation != FusedActivationType.None || actParams is not null)
+            {
+                var fused = eng.FusedLinear(input, weight, bias, activation, actParams);
+                AiDotNet.Tensors.Engines.DirectGpuTensorEngine.CopyResultInto(eng, fused, output);
+                return;
+            }
             var r = eng.TensorMatMul(input, weight);
             if (bias is not null)
             {
@@ -456,6 +821,12 @@ internal static class OpSerializationRegistry<T>
             "MultiHeadAttentionForward mask");
         return (eng, output) =>
         {
+            if (eng.TryGet<DirectGpuTensorEngine>(out var gpu)
+                && gpu.TryMultiHeadAttentionForwardInto(
+                    output, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], numHeads, mask))
+            {
+                return;
+            }
             var result = eng.MultiHeadAttentionForward(
                 inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], numHeads, mask);
             DirectGpuTensorEngine.CopyResultInto(eng, result, output);
@@ -655,6 +1026,69 @@ internal static class OpSerializationRegistry<T>
         {
             var result = eng.TensorMultiplyScalar(inputs[0], scalar);
             DirectGpuTensorEngine.CopyResultInto(eng, result, output);
+        };
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildReshape(Tensor<T>[] inputs, Tensor<T> output)
+    {
+        RequireInputs(inputs, 1, "Reshape");
+        var input = inputs[0];
+        var targetShape = (int[])output._shape.Clone();
+        return (eng, dst) =>
+        {
+            var r = eng.Reshape(input, targetShape);
+            DirectGpuTensorEngine.CopyResultInto(eng, r, dst);
+        };
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildGlaScan(Tensor<T>[] inputs, object[]? state)
+    {
+        RequireInputs(inputs, 4, "GlaScan");
+        if (state is not { Length: >= 1 } || state[0] is not int numHeads || numHeads < 1)
+            throw new InvalidDataException("GlaScan saved state requires positive int numHeads.");
+        var q = inputs[0];
+        var k = inputs[1];
+        var v = inputs[2];
+        var g = inputs[3];
+        return (eng, dst) =>
+        {
+            if (eng.TryGet<DirectGpuTensorEngine>(out var gpu)
+                && gpu.TryGlaScanForwardInto(dst, q, k, v, g, numHeads))
+            {
+                return;
+            }
+            var r = eng.GlaScanForward(q, k, v, g, numHeads);
+            DirectGpuTensorEngine.CopyResultInto(eng, r, dst);
+        };
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildFusedSparseLinear(Tensor<T>[] inputs, object[]? state)
+    {
+        if (typeof(T) != typeof(float))
+            throw new InvalidDataException("FusedSparseLinear only supports float tensors.");
+        if (inputs.Length < 2)
+            throw new InvalidDataException($"FusedSparseLinear requires at least 2 inputs, got {inputs.Length}.");
+        if (state is not { Length: >= 4 }
+            || state[0] is not int[] rowOffsets
+            || state[1] is not int[] colIndices
+            || state[2] is not Tensor<float> values
+            || state[3] is not FusedActivationType activation)
+        {
+            throw new InvalidDataException("FusedSparseLinear saved state is invalid.");
+        }
+        bool hasBias = state.Length >= 5 && state[4] is bool hb && hb;
+        var input = (Tensor<float>)(object)inputs[0];
+        Tensor<float>? bias = hasBias ? (Tensor<float>)(object)inputs[inputs.Length - 1] : null;
+        return (eng, dst) =>
+        {
+            var dstFloat = (Tensor<float>)(object)dst;
+            if (eng.TryGet<DirectGpuTensorEngine>(out var gpu))
+            {
+                gpu.FusedSparseLinearInto(dstFloat, input, rowOffsets, colIndices, values, bias, activation);
+                return;
+            }
+            AiDotNet.Tensors.Helpers.CpuFusedOperations.FusedSparseLinear(
+                input, rowOffsets, colIndices, values, bias, activation, dstFloat);
         };
     }
 

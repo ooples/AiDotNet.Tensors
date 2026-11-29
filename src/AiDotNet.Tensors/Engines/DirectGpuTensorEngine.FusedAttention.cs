@@ -112,10 +112,25 @@ public partial class DirectGpuTensorEngine
                 using var q = gpu.GetOrAllocateBuffer(backend, query);
                 using var k = gpu.GetOrAllocateBuffer(backend, key);
                 using var v = gpu.GetOrAllocateBuffer(backend, value);
+                var lseBuf = node.Lse._gpuBuffer ?? throw new InvalidOperationException("The attention node lost its log-sum-exp buffer.");
+                if (IsCanonicalDenseAllocation(output))
+                {
+                    output.EnsureOwnedForDeviceWrite();
+                    var outBuf = gpu.GetOrCreateResidentBuffer(backend, output, outLength, fullyWritten: true);
+                    if (outBuf.Handle != System.IntPtr.Zero
+                        && outBuf.Handle != q.Buffer.Handle
+                        && outBuf.Handle != k.Buffer.Handle
+                        && outBuf.Handle != v.Buffer.Handle)
+                    {
+                        attention.FusedAttentionForward(q.Buffer, k.Buffer, v.Buffer, outBuf, lseBuf, null, p, headDim);
+                        gpu.ResidentSyncCheck("FusedAttentionForward");
+                        output.IncrementVersion();
+                        gpu.BindResidentBuffer(output, outBuf, backend);
+                        return;
+                    }
+                }
                 using var result = AllocateFullyWrittenOutputBuffer(backend, outLength);
-                attention.FusedAttentionForward(q.Buffer, k.Buffer, v.Buffer, result.Buffer,
-                    node.Lse._gpuBuffer ?? throw new InvalidOperationException("The attention node lost its log-sum-exp buffer."),
-                    null, p, headDim);
+                attention.FusedAttentionForward(q.Buffer, k.Buffer, v.Buffer, result.Buffer, lseBuf, null, p, headDim);
                 var tensor = gpu.DeferTensorResult<T>(backend, result.Buffer, outLength, outputShape);
                 result.RelinquishOwnership();
                 CopyResultInto(eng, tensor, output);
@@ -218,13 +233,25 @@ public partial class DirectGpuTensorEngine
                 using var qView = q;
                 using var kView = k;
                 using var vView = v;
+                var lseBuf = node.Lse._gpuBuffer ?? throw new InvalidOperationException("The attention node lost its log-sum-exp buffer.");
+                if (IsCanonicalDenseAllocation(output))
+                {
+                    output.EnsureOwnedForDeviceWrite();
+                    var outBuf = gpu.GetOrCreateResidentBuffer(backend, output, outLength, fullyWritten: true);
+                    if (outBuf.Handle != System.IntPtr.Zero && outBuf.Handle != x.Buffer.Handle)
+                    {
+                        fused.FusedAttentionForward(q, k, v, outBuf, lseBuf, null, p, headDim);
+                        gpu.ResidentSyncCheck("PackedFusedAttentionForward");
+                        output.IncrementVersion();
+                        gpu.BindResidentBuffer(output, outBuf, backend);
+                        return;
+                    }
+                }
                 var result = AllocateFullyWrittenOutputBuffer(backend, outLength);
                 bool ownsResult = true;
                 try
                 {
-                    fused.FusedAttentionForward(q, k, v, result.Buffer,
-                        node.Lse._gpuBuffer ?? throw new InvalidOperationException("The attention node lost its log-sum-exp buffer."),
-                        null, p, headDim);
+                    fused.FusedAttentionForward(q, k, v, result.Buffer, lseBuf, null, p, headDim);
                     var tensor = gpu.DeferTensorResult<float>(backend, result.Buffer, outLength, outputShape);
                     result.RelinquishOwnership();
                     ownsResult = false;
@@ -552,6 +579,136 @@ public partial class DirectGpuTensorEngine
         }
     }
 
+    internal bool TryMultiHeadAttentionForwardInto<T>(
+        Tensor<T> output,
+        Tensor<T> input,
+        Tensor<T> qWeight,
+        Tensor<T> kWeight,
+        Tensor<T> vWeight,
+        Tensor<T> outWeight,
+        int numHeads,
+        Tensor<bool>? mask)
+    {
+        using var __gpuOp = EnterGpuOp();
+        if (mask is not null
+            || typeof(T) != typeof(float)
+            || Autodiff.DifferentiableOps.IsRecording<T>()
+            || Gpu.AutocastScope.IsEnabled
+            || !IsCanonicalDenseAllocation(output)
+            || !input.IsContiguous
+            || input.Rank != 3
+            || qWeight.Rank != 2 || kWeight.Rank != 2 || vWeight.Rank != 2 || outWeight.Rank != 2
+            || !TryGetBackend(out var backend))
+        {
+            return false;
+        }
+
+        int batch = input._shape[0];
+        int seq = input._shape[1];
+        int width = input._shape[2];
+        if (batch <= 0 || seq <= 0 || numHeads <= 0 || width <= 0 || width % numHeads != 0)
+            return false;
+        int headDim = width / numHeads;
+        if (qWeight._shape[0] != width || qWeight._shape[1] != width
+            || kWeight._shape[0] != width || kWeight._shape[1] != width
+            || vWeight._shape[0] != width || vWeight._shape[1] != width
+            || outWeight._shape[0] != width || outWeight._shape[1] != width)
+        {
+            return false;
+        }
+        if ((long)width > int.MaxValue / 3 || (long)batch * seq > int.MaxValue / (3L * width))
+            return false;
+
+        int rows = batch * seq;
+        int outLength = rows * width;
+        int packedLength = rows * 3 * width;
+        if (output.Length != outLength)
+            return false;
+
+        bool prefersFused = backend is IFusedAttentionPreference preference
+            && preference.PrefersFusedAttention(batch, numHeads, seq, seq, headDim);
+        bool canShort = ShortAttentionEnabled
+            && !prefersFused
+            && backend is IShortAttentionForwardBackend shortCheck
+            && shortCheck.SupportsShortAttention(headDim);
+        bool canFused = backend is IFusedAttentionBackend fusedCheck
+            && fusedCheck.SupportsFusedAttention(headDim)
+            && backend is IGpuBufferViews viewCheck
+            && viewCheck.ViewsAreFreeAtAnyOffset
+            && (width % 4 == 0)
+            && (long)batch * numHeads * seq <= int.MaxValue;
+        if (!canShort && !canFused)
+            return false;
+
+        try
+        {
+            output.EnsureOwnedForDeviceWrite();
+            var fusedWeight = FusedQkvWeight<T>.Get(this, qWeight, kWeight, vWeight);
+            using var x = ResidentStepActive
+                ? GetResidentOrPersistentInputBuffer(backend, input)
+                : GetOrAllocateContiguousInputBuffer(backend, input);
+            using var wQkv = GetWeightBufferPreferResident(backend, fusedWeight, PersistentTensorRole.Weights);
+            using var wOut = GetWeightBufferPreferResident(backend, outWeight, PersistentTensorRole.Weights);
+            var outBuf = GetOrCreateResidentBuffer(backend, output, outLength, fullyWritten: true);
+            if (x.Buffer.Handle == IntPtr.Zero || wQkv.Buffer.Handle == IntPtr.Zero
+                || wOut.Buffer.Handle == IntPtr.Zero || outBuf.Handle == IntPtr.Zero || outBuf.Size < outLength)
+            {
+                return false;
+            }
+
+            using var packed = AllocateTransientScratch(backend, packedLength, fullyWritten: true);
+            using var attnHeads = AllocateTransientScratch(backend, outLength, fullyWritten: true);
+            if (outBuf.Handle == attnHeads.Buffer.Handle || outBuf.Handle == wOut.Buffer.Handle)
+                return false;
+
+            double scaleD = 1.0 / Math.Sqrt(headDim);
+            bool attended = false;
+            if (canShort && backend is IShortAttentionForwardBackend shortAttention)
+            {
+                backend.Gemm(x.Buffer, wQkv.Buffer, packed.Buffer, rows, 3 * width, width);
+                attended = shortAttention.TryShortAttentionForwardPacked(
+                    packed.Buffer, attnHeads.Buffer, batch, numHeads, seq, headDim, (float)scaleD);
+            }
+            if (!attended && canFused && backend is IFusedAttentionBackend fused && backend is IGpuBufferViews views)
+            {
+                using var qView = views.TryCreateView(packed.Buffer, 0, packedLength);
+                using var kView = views.TryCreateView(packed.Buffer, width, packedLength - width);
+                using var vView = views.TryCreateView(packed.Buffer, 2 * width, packedLength - 2 * width);
+                if (qView is null || kView is null || vView is null)
+                    return false;
+                if (!canShort)
+                    backend.Gemm(x.Buffer, wQkv.Buffer, packed.Buffer, rows, 3 * width, width);
+                using var lseScratch = AllocateTransientScratch(backend, batch * numHeads * seq, fullyWritten: true);
+                var p = FusedParams(batch, numHeads, seq, seq, headDim, interleaved: true, scaleD, 0.0, causal: false, causalOffset: 0);
+                long packedRow = 3L * width;
+                p.Qr = p.Kr = p.Vr = packedRow;
+                p.Qb = p.Kb = p.Vb = seq * packedRow;
+                fused.FusedAttentionForward(qView, kView, vView, attnHeads.Buffer, lseScratch.Buffer, null, p, headDim);
+                lseScratch.DisposeAfterQueuedUse(backend);
+                attended = true;
+            }
+            if (!attended)
+                return false;
+
+            backend.Gemm(attnHeads.Buffer, wOut.Buffer, outBuf, rows, width, width);
+            x.DisposeAfterQueuedUse(backend);
+            wQkv.DisposeAfterQueuedUse(backend);
+            wOut.DisposeAfterQueuedUse(backend);
+            packed.DisposeAfterQueuedUse(backend);
+            attnHeads.DisposeAfterQueuedUse(backend);
+            ResidentSyncCheck("MultiHeadAttentionForwardInto");
+            output.IncrementVersion();
+            BindResidentBuffer(output, outBuf, backend);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            GpuLaunchProbe.OnFallback("MultiHeadAttentionForwardInto", ex);
+            if (ThrowOnGpuKernelFallback) throw;
+            return false;
+        }
+    }
+
     private Tensor<T>? TryRecordShortAttention<T>(Tensor<T> query, Tensor<T> key, Tensor<T> value, int batch, int heads,
         int seqQ, int seqK, int headDim, double scale, bool causal, int causalOffset, int[] outputShape)
     {
@@ -575,6 +732,24 @@ public partial class DirectGpuTensorEngine
                 using var q = gpu.GetOrAllocateBuffer(backend, query);
                 using var k = gpu.GetOrAllocateBuffer(backend, key);
                 using var v = gpu.GetOrAllocateBuffer(backend, value);
+                if (IsCanonicalDenseAllocation(output))
+                {
+                    output.EnsureOwnedForDeviceWrite();
+                    var outBuf = gpu.GetOrCreateResidentBuffer(backend, output, outLength, fullyWritten: true);
+                    if (outBuf.Handle != System.IntPtr.Zero
+                        && outBuf.Handle != q.Buffer.Handle
+                        && outBuf.Handle != k.Buffer.Handle
+                        && outBuf.Handle != v.Buffer.Handle)
+                    {
+                        if (!kernel.TryShortAttentionForward(q.Buffer, k.Buffer, v.Buffer, outBuf, batch, heads, seqQ, seqK,
+                                headDim, (float)scale, causal, causalOffset))
+                            throw new InvalidOperationException("The recorded short attention declined at replay.");
+                        gpu.ResidentSyncCheck("ShortAttentionForward");
+                        output.IncrementVersion();
+                        gpu.BindResidentBuffer(output, outBuf, backend);
+                        return;
+                    }
+                }
                 // Disposed unless handed to the result (RelinquishOwnership makes the dispose a no-op).
                 using var result = AllocateFullyWrittenOutputBuffer(backend, outLength);
                 if (!kernel.TryShortAttentionForward(q.Buffer, k.Buffer, v.Buffer, result.Buffer, batch, heads, seqQ, seqK,

@@ -69,7 +69,10 @@ public sealed partial class MetalBackend
         encoder.SetPipelineState(pipeline.Handle);
         int binding = 0;
         for (int i = 0; i < inputs.Count; i++)
-            encoder.SetBuffer(ValidateCodegenBuffer(inputs[i], elementCount, nameof(inputs)), binding++);
+        {
+            int requiredElements = sourceKernel.GetRequiredInputElements(i, elementCount);
+            encoder.SetBuffer(ValidateCodegenBuffer(inputs[i], requiredElements, nameof(inputs)), binding++);
+        }
         for (int i = 0; i < outputs.Count; i++)
             encoder.SetBuffer(ValidateCodegenBuffer(outputs[i], elementCount, nameof(outputs)), binding++);
         encoder.SetBytes(checked((uint)elementCount), (ulong)binding);

@@ -19,7 +19,7 @@ using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 
-public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, IChannelBiasAddOutBackend, IUninitializedGpuAllocation, IAsyncGpuBackend, IFusedAdvancedKernels, ICompressedMomentGpuOptimizerBackend, IAdam8BitWeightDecayBackend, IMultiTensorGpuOptimizerBackend, AiDotNet.Tensors.Engines.Gpu.IGpuHalfFusedKernels, IPixelShuffleBackend, INativeGpuCodegenExecutor, IBiasActivationBackend, IDeviceMemoryAccounted, IGatedDeltaNetBackwardBackend, IGatedDeltaRuleForwardBackend
+public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, IChannelBiasAddOutBackend, IUninitializedGpuAllocation, IAsyncGpuBackend, IFusedAdvancedKernels, ICompressedMomentGpuOptimizerBackend, IAdam8BitWeightDecayBackend, IMultiTensorGpuOptimizerBackend, AiDotNet.Tensors.Engines.Gpu.IGpuHalfFusedKernels, IPixelShuffleBackend, INativeGpuCodegenExecutor, IBiasActivationBackend, IFusedRowKernelBackend, IDevicePredicatedMaskBackend, IDeviceMemoryAccounted, IGatedDeltaNetBackwardBackend, IGatedDeltaRuleForwardBackend
 {
     // During teardown the CUDA driver/context may already be destroyed, so calling driver
     // APIs (cuCtxPushCurrent / cuMemFree / cuCtxPopCurrent / cuCtxDestroy / cuModuleUnload)
@@ -565,6 +565,41 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     {
         if (_backendStreamCaptureActive || _mainStream == IntPtr.Zero) return null;
         return _bufferPool.TryRentForBackend(size, AsyncPoolAffinity, this, out var pooled) ? pooled : null;
+    }
+
+    /// <summary>
+    /// Computes the physical allocation capacity matching <see cref="_bufferPool"/>'s bucket ceiling when pooling is active,
+    /// clamping back to <paramref name="requestedSize"/> during stream capture, under a <c>GpuMemoryBudget</c>, or when
+    /// rounding would exceed the device allocation cap.
+    /// </summary>
+    internal int ResolvePooledAllocationCapacity(int requestedSize, int elementSizeBytes)
+    {
+        if (requestedSize <= 0 || CaptureMemoryPool.Current is not null || _backendStreamCaptureActive || IsCapturingOnThisThread)
+        {
+            return requestedSize;
+        }
+
+        int rounded = _bufferPool.RoundUpToBucketCapacity(requestedSize);
+        if (rounded <= requestedSize)
+        {
+            return requestedSize;
+        }
+
+        long roundedBytes = (long)rounded * elementSizeBytes;
+        if (roundedBytes <= 0 || roundedBytes > MaxBufferAllocBytes)
+        {
+            return requestedSize;
+        }
+
+        // Under a GpuMemoryBudget the padding is charged at admission, so a padded request could be refused while the
+        // requested size alone fits the remaining headroom. Headroom checked here can change before admission (other
+        // threads, reclaim), so the only guarantee that padding never causes a refusal is not to pad under a budget.
+        if (_memoryAccount.LimitBytes is not null)
+        {
+            return requestedSize;
+        }
+
+        return rounded;
     }
     // Event-based deferred buffer free (#555 / #226). A buffer evicted mid-step may still
     // be referenced by an in-flight async kernel; returning it to the pool (for reuse OR a
@@ -2135,9 +2170,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (_asyncAlloc)
         {
             // Reuse a pooled stream-ordered buffer when one fits, and stage the copy so it does not block the host.
+            int allocCapacity = ResolvePooledAllocationCapacity(size, sizeof(float));
             var target = TryRentAsyncBuffer(size)
-                ?? new CudaGpuBuffer(_cudaContext, AllocDeviceMemoryAsync(byteSize), size,
-                    returnToPool: ReturnAsyncBuffer, asyncFreeStream: _mainStream, account: _memoryAccount);
+                ?? new CudaGpuBuffer(_cudaContext, AllocDeviceMemoryAsync((ulong)allocCapacity * sizeof(float)), size,
+                    returnToPool: ReturnAsyncBuffer, asyncFreeStream: _mainStream, account: _memoryAccount, capacity: allocCapacity);
             try
             {
                 if (TryStageUpload(target.Handle, data, byteSize))
@@ -2191,7 +2227,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return pooled;
         }
 
-        IntPtr devicePtr = AllocDeviceMemoryWithRetry(byteSize);
+        int syncAllocCapacity = ResolvePooledAllocationCapacity(size, sizeof(float));
+        IntPtr devicePtr = AllocDeviceMemoryWithRetry((ulong)syncAllocCapacity * sizeof(float));
 
         try
         {
@@ -2212,7 +2249,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             throw;
         }
 
-        return new CudaGpuBuffer(_cudaContext, devicePtr, size, ReturnPooledBuffer, account: _memoryAccount);
+        return new CudaGpuBuffer(_cudaContext, devicePtr, size, ReturnPooledBuffer, account: _memoryAccount, capacity: syncAllocCapacity);
     }
 
     /// <summary>
@@ -2633,9 +2670,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     private IGpuBuffer AllocateBufferFromPool(int size)
     {
         if (TryRentPooledZeroed(size) is { } reused) return reused;
+        int allocCapacity = ResolvePooledAllocationCapacity(size, sizeof(float));
         if (_asyncAlloc)
         {
-            var p = AllocDeviceMemoryAsync((ulong)size * sizeof(float));
+            var p = AllocDeviceMemoryAsync((ulong)allocCapacity * sizeof(float));
             // STREAM-ORDERED-ALLOCATION HAZARD FIX (see AllocateBuffer(float[]) above): p was allocated on
             // _stream via cuMemAllocAsync, so the zero-init MUST also be issued on _stream. The legacy
             // null-stream cuMemsetD32 touches an async pointer not yet valid on the null stream (non-blocking
@@ -2646,11 +2684,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             CuBlasNative.CheckCudaResult(
                 CudaNativeBindings.cuMemsetD8Async(p, 0, (ulong)size * sizeof(float), _stream),
                 "cuMemsetD8Async");
-            return new CudaGpuBuffer(_cudaContext, p, size, returnToPool: ReturnAsyncBuffer, asyncFreeStream: _mainStream, account: _memoryAccount);
+            return new CudaGpuBuffer(_cudaContext, p, size, returnToPool: ReturnAsyncBuffer, asyncFreeStream: _mainStream, account: _memoryAccount, capacity: allocCapacity);
         }
 
-        ulong byteSize = (ulong)size * sizeof(float);
-        IntPtr devicePtr = AllocDeviceMemoryWithRetry(byteSize);
+        ulong allocByteSize = (ulong)allocCapacity * sizeof(float);
+        IntPtr devicePtr = AllocDeviceMemoryWithRetry(allocByteSize);
         // Stream-ordered: a synchronous cuMemset runs on the legacy stream, which is illegal while _stream is being
         // captured (CUDA 906) and serializes the device everywhere else.
         var fill = CudaNativeBindings.cuMemsetD32Async(devicePtr, 0, (ulong)size, _stream);
@@ -2661,7 +2699,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             CuBlasNative.CheckCudaResult(fill, "cuMemsetD32Async");
         }
 
-        return new CudaGpuBuffer(_cudaContext, devicePtr, size, ReturnPooledBuffer, account: _memoryAccount);
+        return new CudaGpuBuffer(_cudaContext, devicePtr, size, ReturnPooledBuffer, account: _memoryAccount, capacity: allocCapacity);
     }
 
     /// <inheritdoc/>
@@ -2694,9 +2732,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
         buffer ??= TryRentIdleLoan(size);
         if (buffer is null)
+        if (buffer is null)
         {
-            buffer = new CudaGpuBuffer(_cudaContext, AllocDeviceMemoryAsync((ulong)size * sizeof(float)), size,
-                returnToPool: ReturnAsyncBuffer, asyncFreeStream: _mainStream, account: _memoryAccount);
+            int allocCapacity = ResolvePooledAllocationCapacity(size, sizeof(float));
+            buffer = new CudaGpuBuffer(_cudaContext, AllocDeviceMemoryAsync((ulong)allocCapacity * sizeof(float)), size,
+                returnToPool: ReturnAsyncBuffer, asyncFreeStream: _mainStream, account: _memoryAccount, capacity: allocCapacity);
             arena?.Track(buffer);
         }
         if (PoisonUninitializedBuffers)
@@ -4714,10 +4754,32 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     bool IBiasActivationBackend.TryBiasAddActivation(IGpuBuffer A, IGpuBuffer bias, IGpuBuffer C, int M, int N,
         FusedActivationType activation)
     {
-        if (activation != FusedActivationType.ReLU && activation != FusedActivationType.None) return false;
-        if (!IsAvailable || A.Size < (long)M * N || C.Size < (long)M * N || bias.Size < N) return false;
-        LaunchBiasAdd(A, bias, C, M, N, activation == FusedActivationType.ReLU);
-        return true;
+        if (!IsAvailable || M <= 0 || N <= 0 || A.Size < (long)M * N || C.Size < (long)M * N || bias.Size < N)
+            return false;
+        if (activation == FusedActivationType.ReLU || activation == FusedActivationType.None)
+        {
+            LaunchBiasAdd(A, bias, C, M, N, activation == FusedActivationType.ReLU);
+            return true;
+        }
+        Compilation.GeneratedKernels.CompiledFusedKernels.RowActivationKind rowKind;
+        switch (activation)
+        {
+            case FusedActivationType.GELU:
+                rowKind = Compilation.GeneratedKernels.CompiledFusedKernels.RowActivationKind.GELU;
+                break;
+            case FusedActivationType.Swish:
+                rowKind = Compilation.GeneratedKernels.CompiledFusedKernels.RowActivationKind.Swish;
+                break;
+            case FusedActivationType.Sigmoid:
+                rowKind = Compilation.GeneratedKernels.CompiledFusedKernels.RowActivationKind.Sigmoid;
+                break;
+            case FusedActivationType.Tanh:
+                rowKind = Compilation.GeneratedKernels.CompiledFusedKernels.RowActivationKind.Tanh;
+                break;
+            default:
+                return false;
+        }
+        return TryLaunchFusedBiasActivationRow(A, bias, C, M, N, rowKind);
     }
 
     /// <summary>
@@ -10767,9 +10829,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         using var _ = PushContext();
         if (_asyncAlloc)
         {
+            int allocCapacity = ResolvePooledAllocationCapacity(size, sizeof(int));
             var target = TryRentAsyncBuffer(size)
-                ?? new CudaGpuBuffer(_cudaContext, AllocDeviceMemoryAsync(byteSize), size,
-                    returnToPool: ReturnAsyncBuffer, asyncFreeStream: _mainStream, account: _memoryAccount);
+                ?? new CudaGpuBuffer(_cudaContext, AllocDeviceMemoryAsync((ulong)allocCapacity * sizeof(int)), size,
+                    returnToPool: ReturnAsyncBuffer, asyncFreeStream: _mainStream, account: _memoryAccount, capacity: allocCapacity);
             try
             {
                 if (TryStageUpload(target.Handle, data, byteSize))
@@ -10820,7 +10883,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
 
         // The shared allocator reclaims and retries once on out-of-memory, then raises GpuOutOfMemoryException.
-        IntPtr devicePtr = AllocDeviceMemoryWithRetry(byteSize);
+        int syncAllocCapacity = ResolvePooledAllocationCapacity(size, sizeof(int));
+        IntPtr devicePtr = AllocDeviceMemoryWithRetry((ulong)syncAllocCapacity * sizeof(int));
 
         try
         {
@@ -10841,7 +10905,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             throw;
         }
 
-        return new CudaGpuBuffer(_cudaContext, devicePtr, size, ReturnPooledBuffer, account: _memoryAccount);
+        return new CudaGpuBuffer(_cudaContext, devicePtr, size, ReturnPooledBuffer, account: _memoryAccount, capacity: syncAllocCapacity);
     }
 
     #endregion
@@ -19642,10 +19706,13 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return;
         Fill(dQ, 0f, batch * seqLen * modelDim);
         Fill(dK, 0f, batch * seqLen * modelDim);
+        Fill(dV, 0f, batch * seqLen * modelDim);
         Fill(dG, 0f, batch * seqLen * numHeads);
         var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
-        using var ckptBuf = AllocateBuffer(ckptLen);
-        using var scratchBuf = AllocateBuffer(scratchLen);
+        var ckptBuf = EnsureRecurrenceBackwardScratchA(ckptLen);
+        var scratchBuf = EnsureRecurrenceBackwardScratchB(scratchLen);
+        Fill(ckptBuf, 0f, ckptLen);
+        Fill(scratchBuf, 0f, scratchLen);
         uint grid = GatedDeltaNetWarpGrid((long)batch * numHeads * headDim);
 
         IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
@@ -19675,8 +19742,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             || !_kernelCache.TryGetValue("gla_scan_backward_tiled", out var kernel))
             return false;
         var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
-        using var ckptBuf = AllocateBuffer(ckptLen);
-        using var scratchBuf = AllocateBuffer(scratchLen);
+        var ckptBuf = EnsureRecurrenceBackwardScratchA(ckptLen);
+        var scratchBuf = EnsureRecurrenceBackwardScratchB(scratchLen);
         IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
         IntPtr pck = ckptBuf.Handle, psc = scratchBuf.Handle;
         IntPtr pdq = dQ.Handle, pdk = dK.Handle, pdv = dV.Handle, pdg = dG.Handle;
@@ -19836,11 +19903,63 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
     }
 
+    private readonly object _recurrenceBwdScratchSync = new();
+    private IGpuBuffer? _recurrenceBwdScratchA;
+    private IGpuBuffer? _recurrenceBwdScratchB;
+    private readonly List<IGpuBuffer> _retiredRecurrenceScratch = new();
+
+    private IGpuBuffer EnsureRecurrenceBackwardScratchA(int minElements)
+        => EnsureRecurrenceBackwardScratch(ref _recurrenceBwdScratchA, minElements);
+
+    private IGpuBuffer EnsureRecurrenceBackwardScratchB(int minElements)
+        => EnsureRecurrenceBackwardScratch(ref _recurrenceBwdScratchB, minElements);
+
+    private IGpuBuffer EnsureRecurrenceBackwardScratch(ref IGpuBuffer? slot, int minElements)
+    {
+        var current = Volatile.Read(ref slot);
+        if (current is not null && current.Handle != IntPtr.Zero && current.Size >= minElements)
+            return current;
+
+        lock (_recurrenceBwdScratchSync)
+        {
+            if (slot is not null && slot.Handle != IntPtr.Zero && slot.Size >= minElements)
+                return slot;
+
+            IGpuBuffer grown;
+            using (DeviceMemoryReclaim.EnterScopedScratch())
+                grown = AllocateBufferUninitialized(minElements);
+
+            var old = slot;
+            Volatile.Write(ref slot, grown);
+            if (old is not null)
+            {
+                if (IsStreamCapturing())
+                    _retiredRecurrenceScratch.Add(old);
+                else
+                    old.Dispose();
+            }
+
+            return grown;
+        }
+    }
+
     private unsafe bool TryGlaScanBackwardChunkParallel(
         IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
         IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
         int batch, int seqLen, int modelDim, int numHeads, int headDim)
     {
+        if (headDim <= 32 && seqLen < 16 && (long)batch * numHeads <= uint.MaxValue
+            && _kernelCache.TryGetValue("gla_scan_bwd_sram_r1", out var sramKernel))
+        {
+            IntPtr sdo = dOut.Handle, sq = q.Handle, sk = k.Handle, sv = v.Handle, sg = gate.Handle;
+            IntPtr sdq = dQ.Handle, sdk = dK.Handle, sdv = dV.Handle, sdg = dG.Handle;
+            void** sa = stackalloc void*[14];
+            sa[0] = &sdo; sa[1] = &sq; sa[2] = &sk; sa[3] = &sv; sa[4] = &sg;
+            sa[5] = &sdq; sa[6] = &sdk; sa[7] = &sdv; sa[8] = &sdg;
+            sa[9] = &batch; sa[10] = &seqLen; sa[11] = &modelDim; sa[12] = &numHeads; sa[13] = &headDim;
+            LaunchKernel(sramKernel, (uint)(batch * numHeads), (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, sa);
+            return true;
+        }
         if (headDim > 64 || seqLen < 16) return false;
         int chunk = headDim <= 32 ? 8 : 6;
         int nChunks = (seqLen + chunk - 1) / chunk;
@@ -19856,14 +19975,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         IGpuBuffer ckptPair;
         try
         {
-            using (DeviceMemoryReclaim.EnterScopedScratch())
-                ckptPair = AllocateBufferUninitialized((int)(ckptElemsL * 2));
+            ckptPair = EnsureRecurrenceBackwardScratchA((int)(ckptElemsL * 2));
         }
         catch (GpuOutOfMemoryException)
         {
             return false;
         }
-        using var ckptOwner = ckptPair;
 
         IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
         IntPtr phCkpt = ckptPair.Handle;
@@ -19906,14 +20023,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         IGpuBuffer ckptPair;
         try
         {
-            using (DeviceMemoryReclaim.EnterScopedScratch())
-                ckptPair = AllocateBufferUninitialized((int)(ckptElemsL * 2));
+            ckptPair = EnsureRecurrenceBackwardScratchA((int)(ckptElemsL * 2));
         }
         catch (GpuOutOfMemoryException)
         {
             return false;
         }
-        using var ckptOwner = ckptPair;
 
         IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pa = alpha.Handle, pb = beta.Handle;
         IntPtr phCkpt = ckptPair.Handle;
@@ -20694,6 +20809,15 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                 foreach (var table in _retainedAdamTables) table.Dispose();
                 _retainedAdamTables.Clear();
                 _adamTable = null;
+            }
+            lock (_recurrenceBwdScratchSync)
+            {
+                _recurrenceBwdScratchA?.Dispose();
+                _recurrenceBwdScratchA = null;
+                _recurrenceBwdScratchB?.Dispose();
+                _recurrenceBwdScratchB = null;
+                foreach (var retired in _retiredRecurrenceScratch) retired.Dispose();
+                _retiredRecurrenceScratch.Clear();
             }
         }
 
@@ -22320,14 +22444,18 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         /// <param name="account">The device's memory counters, for a fresh allocation; null for a pool's new wrapper of
         /// memory already counted.</param>
         public CudaGpuBuffer(IntPtr context, IntPtr devicePtr, int size, Action<CudaGpuBuffer>? returnToPool = null,
-            IntPtr asyncFreeStream = default, DeviceMemoryAccount? account = null)
+            IntPtr asyncFreeStream = default, DeviceMemoryAccount? account = null, int capacity = 0)
         {
+            int resolvedCapacity = capacity > 0 ? capacity : size;
+            if (resolvedCapacity < size)
+                throw new ArgumentOutOfRangeException(nameof(capacity), "Physical capacity cannot be smaller than logical size.");
+            long physicalBytes = (long)resolvedCapacity * sizeof(float);
             // Stream-ordered memory is counted as reserved by the driver pool itself (see _memoryAccount).
-            _memory.OnAllocated(account, (long)size * sizeof(float), countReserved: asyncFreeStream == IntPtr.Zero);
+            _memory.OnAllocated(account, physicalBytes, countReserved: asyncFreeStream == IntPtr.Zero);
             _context = context;
             _devicePtr = devicePtr;
             _size = size;
-            Capacity = size;
+            Capacity = resolvedCapacity;
             _returnToPool = returnToPool;
             _asyncFreeStream = asyncFreeStream;
             if (CaptureMemoryPool.Current is { } capture)
@@ -22339,11 +22467,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                 {
                     var frames = CallerFrames(new System.Diagnostics.StackTrace(1, false), 6, "CudaBackend", "CaptureMemory");
                     AiDotNet.Tensors.Engines.AiDotNetEngine.LogDiagnostic(
-                        $"[CAPTURE-ALLOC] bytes={(long)size * sizeof(float)} at {string.Join(" < ", frames)}");
+                        $"[CAPTURE-ALLOC] bytes={physicalBytes} at {string.Join(" < ", frames)}");
                 }
             }
             InitCudaBufferLifecycle(
-                context, account is not null ? (long)size * sizeof(float) : 0,
+                context, account is not null ? physicalBytes : 0,
                 out _allocatedDuringCapture, out _contextGeneration, out _reclaimCharge, out _reclaimEpoch);
         }
 
