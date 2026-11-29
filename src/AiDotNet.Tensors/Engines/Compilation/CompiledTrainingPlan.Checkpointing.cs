@@ -66,7 +66,8 @@ internal sealed partial class CompiledTrainingPlan<T>
         internal int[]?[] ReleaseAfterForwardAction = Array.Empty<int[]?>();   // segments checked after the action
         internal int[] LastForwardAction = Array.Empty<int>();                 // per segment: its last forward action
         internal (object Item, int ReleaseAfter)[][] ForwardReads = Array.Empty<(object, int)[]>(); // per segment
-        internal int[]?[] StashBeforeForwardAction = Array.Empty<int[]?>();
+        // Per forward action: the (segment, state index) pairs whose value is saved before the action runs.
+        internal (int Segment, int State)[]?[] StashBeforeForwardAction = Array.Empty<(int, int)[]?>();
         // Per forward action: the engine's stochastic seed position when the action's forward started, which its
         // recompute starts from again.
         // The seed positions each forward action's run drew on its thread, replayed by the action's recompute.
@@ -226,7 +227,7 @@ internal sealed partial class CompiledTrainingPlan<T>
             ReleaseAfterForwardAction = new int[]?[forwardActionCount],
             LastForwardAction = Enumerable.Repeat(-1, segments).ToArray(),
             ForwardReads = new (object, int)[segments][],
-            StashBeforeForwardAction = new int[]?[forwardActionCount],
+            StashBeforeForwardAction = new (int, int)[]?[forwardActionCount],
             SeedsDrawnByForwardAction = NewSeedLists(forwardActionCount),
             RecomputeActions = new int[segments][],
             RecomputeSteps = new int[segments][],
@@ -296,20 +297,45 @@ internal sealed partial class CompiledTrainingPlan<T>
             schedule.LastBackward[k] = useEnd;
             schedule.RecomputeActions[k] = actions;
 
-            int firstStep = Array.IndexOf(seg, k);
-            // In-place state a recomputed step reads: restored to the value it had when the segment started.
+            // In-place state a recomputed step reads: restored to the value its first recomputed reader read, saved
+            // just before that reader's action. The plan may order another segment's update of the state ahead of this
+            // segment's readers but after its first step (a weight-tied loop's router bias, nudged by iteration i and
+            // read by iteration i + 1, while iteration i + 1's first ops do not depend on the nudge), so the value at the
+            // segment's start is not the one its readers read. Every recomputed reader must read the same value: an
+            // update between two of them, or between the save and the first, cannot be replayed.
             var state = new List<Tensor<T>>();
+            var firstReader = new List<int>();
             foreach (int s in steps)
                 foreach (var input in forwardSteps[s].Inputs)
                 {
-                    if (input is null || !writers.TryGetValue(input, out var stateWriters)) continue;
-                    if (stateWriters.Any(w => w >= firstStep && w < s))
-                        throw new NotSupportedException(
-                            $"Checkpoint segment {k} updates a state in place and then reads it in {forwardSteps[s].OpName}, "
-                            + "which its backward recomputes: the recompute could not read the value that step read. Keep the "
-                            + "update and its reader in different segments, or the reader outside the segment.");
-                    if (!state.Contains(input, cmp)) state.Add(input);
+                    if (input is null || !writers.TryGetValue(input, out _)) continue;
+                    int index = state.FindIndex(t => ReferenceEquals(t, input));
+                    if (index < 0) { state.Add(input); firstReader.Add(s); }
+                    else firstReader[index] = Math.Min(firstReader[index], s);
                 }
+            var stashAction = new int[state.Count];
+            for (int j = 0; j < state.Count; j++)
+            {
+                int first = firstReader[j];
+                int action = genericActionOfStep[first];
+                stashAction[j] = action;
+                foreach (int s in steps)
+                {
+                    if (!forwardSteps[s].Inputs.Any(input => ReferenceEquals(input, state[j]))) continue;
+                    foreach (int w in writers[state[j]])
+                    {
+                        // A writer the save runs after: before the first reader in step order and in an earlier action.
+                        bool beforeSave = w < first && (genericActionOfStep[w] >= 0
+                            ? genericActionOfStep[w] < action
+                            : PrecedingAction(genericActionOfStep, w, forwardActionCount) < action);
+                        if (w < s && !beforeSave)
+                            throw new NotSupportedException(
+                                $"Checkpoint segment {k} updates a state in place and then reads it in {forwardSteps[s].OpName}, "
+                                + "which its backward recomputes: the recompute could not read the value that step read. Keep the "
+                                + "update and its reader in different segments, or the reader outside the segment.");
+                    }
+                }
+            }
             schedule.State[k] = state.ToArray();
             schedule.Stash[k] = new IGpuBuffer?[state.Count];
             schedule.Current[k] = new IGpuBuffer?[state.Count];
@@ -350,7 +376,13 @@ internal sealed partial class CompiledTrainingPlan<T>
             if (lastAction >= 0)
                 foreach (var (_, release) in forwardReads)
                     if (release < segmentEnd && release >= 0) Append(schedule.ReleaseAfterForwardAction, release, k);
-            if (state.Count > 0 && firstAction >= 0) Append(schedule.StashBeforeForwardAction, firstAction, k);
+            for (int j = 0; j < state.Count; j++)
+            {
+                var prior = schedule.StashBeforeForwardAction[stashAction[j]];
+                schedule.StashBeforeForwardAction[stashAction[j]] = prior is null
+                    ? new[] { (k, j) }
+                    : prior.Concat(new[] { (k, j) }).ToArray();
+            }
             if (steps.Length > 0)
             {
                 Append(schedule.RecomputeBeforeBackward, firstBackward[k], k);
@@ -485,16 +517,13 @@ internal sealed partial class CompiledTrainingPlan<T>
     private void CheckpointBeforeForwardAction(int action, DirectGpuTensorEngine? de, IDirectGpuBackend backend, bool capturing)
     {
         if (_checkpoint is not { } schedule) return;
-        if (schedule.StashBeforeForwardAction[action] is not { } segments) return;
-        foreach (int k in segments)
+        if (schedule.StashBeforeForwardAction[action] is not { } saves) return;
+        foreach (var (k, j) in saves)
         {
-            var state = _checkpoint.State[k];
-            for (int j = 0; j < state.Length; j++)
-            {
-                var source = StateBuffer(state[j], k);
-                var stash = _checkpoint.Stash[k][j] ??= AllocateCheckpointBuffer(backend, state[j].Length, capturing);
-                CopyDevice(backend, source, stash, state[j].Length);
-            }
+            var state = schedule.State[k];
+            var source = StateBuffer(state[j], k);
+            var stash = schedule.Stash[k][j] ??= AllocateCheckpointBuffer(backend, state[j].Length, capturing);
+            CopyDevice(backend, source, stash, state[j].Length);
         }
     }
 
