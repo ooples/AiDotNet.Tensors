@@ -28,6 +28,16 @@ public abstract class StepCountRatchetBase
 
     private protected StepCountRatchetBase(ITestOutputHelper output) => _output = output;
 
+    /// <summary>
+    /// The CPU half of a case's key: the vector ISA, and on AVX-512 whether the 512-bit unit is half-rate (Zen 4). The
+    /// half-rate flag changes the convolution routes (WinogradF43's patch floors), and with them the per-step allocations,
+    /// so a Zen 4 host and a full-rate host (or Intel SDE's Sapphire Rapids) keep separate baselines.
+    /// </summary>
+    internal static string CpuIsaKey =>
+        System.Runtime.Intrinsics.Vector512.IsHardwareAccelerated
+            ? (AiDotNet.Tensors.Engines.Simd.CpuMicroarchitecture.HalfRateVector512 ? "avx512-halfrate" : "avx512")
+            : System.Runtime.Intrinsics.X86.Avx2.IsSupported ? "avx2" : "scalar";
+
     private protected void Ratchet(string network, DirectGpuTensorEngine? gpu)
     {
         string root = PyTorchParityInventory.FindRepositoryRoot()
@@ -50,8 +60,7 @@ public abstract class StepCountRatchetBase
         // same device captures a different number of nodes with and without it (the CNN on an RTX 1000 Ada: 37 without,
         // 43 with). The CUDA lane always installs cuDNN, a developer machine may not, so the two keep separate baselines.
         string device = gpu is null
-            ? "cpu:" + (System.Runtime.Intrinsics.Vector512.IsHardwareAccelerated ? "avx512"
-                : System.Runtime.Intrinsics.X86.Avx2.IsSupported ? "avx2" : "scalar")
+            ? "cpu:" + CpuIsaKey
             : "cuda:" + (gpu.GetBackend() is { } backend ? backend.DeviceName : "unknown")
               + (AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaDispatchPolicy.UseCudnnForConv ? ":cudnn" : "")
               // TF32 convolutions (the default, as PyTorch's cuDNN convolutions) select cuDNN's tensor-op algorithms, whose
@@ -126,6 +135,33 @@ public sealed class StepCountRatchetTests : StepCountRatchetBase
     [InlineData("lstm")]
     [InlineData("transformer")]
     public void CompiledStep_Cpu_CountsDoNotRise(string network) => Ratchet(network, gpu: null);
+
+    /// <summary>
+    /// The half-rate AVX-512 routes (a Zen 4 host's) on a full-rate AVX-512 host or under Intel SDE: the half-rate decision
+    /// changes routing only, never a kernel's arithmetic, so overriding it reproduces that host's allocations. A Zen 4 host
+    /// measures the same key natively in <see cref="CompiledStep_Cpu_CountsDoNotRise"/>.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("mlp")]
+    [InlineData("cnn")]
+    [InlineData("lstm")]
+    [InlineData("transformer")]
+    public void CompiledStep_Cpu_HalfRate512_CountsDoNotRise(string network)
+    {
+        Skip.IfNot(System.Runtime.Intrinsics.Vector512.IsHardwareAccelerated, "Needs Vector512 hardware acceleration (AVX-512 or Intel SDE).");
+        Skip.If(AiDotNet.Tensors.Engines.Simd.CpuMicroarchitecture.HalfRateVector512,
+            "A half-rate host measures this key in CompiledStep_Cpu_CountsDoNotRise.");
+        bool? previous = AiDotNet.Tensors.Engines.Simd.CpuMicroarchitecture.s_halfRateOverrideForTest;
+        try
+        {
+            AiDotNet.Tensors.Engines.Simd.CpuMicroarchitecture.s_halfRateOverrideForTest = true;
+            Ratchet(network, gpu: null);
+        }
+        finally
+        {
+            AiDotNet.Tensors.Engines.Simd.CpuMicroarchitecture.s_halfRateOverrideForTest = previous;
+        }
+    }
 }
 
 /// <summary>The CUDA cases, run by the GPU lane (tools/parity/run-gpu.ps1, <c>Category=PyTorchParityGpu</c>).</summary>

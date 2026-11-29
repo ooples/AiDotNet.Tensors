@@ -71,6 +71,12 @@ jobs:
     uses: ./.github/workflows/build.yml
     secrets: inherit
 
+  # Not a required check, and nothing needs it: it decides itself whether to run natively, under Intel SDE or not at all.
+  avx512-step-count:
+    name: AVX-512 step-count ratchet
+    uses: ./.github/workflows/avx512-step-count.yml
+    secrets: inherit
+
   codeql:
     name: CodeQL
     uses: ./.github/workflows/codeql.yml

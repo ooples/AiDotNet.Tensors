@@ -1435,7 +1435,7 @@ internal static partial class DirectConvAvx2
     /// the 512-bit weight-gradient loop at 0.081 cycles per multiply-add against the AVX2 tile's 0.103 (with the joins it
     /// was 0.099, break-even, which is what #1430 measured as a loss once the tile's other overheads were added).
     /// </summary>
-    /// <remarks>Set through <see cref="CpuConvolutionOptions.UseAvx512DirectConvolution"/> (the deprecated
+    /// <remarks>Set through <see cref="CpuConvolutionOptions.UseAvx512Convolution"/> (the deprecated
     /// AIDOTNET_DIRECT_CONV_AVX512=0 still turns it off while the typed option is unset).</remarks>
     private static bool s_useAvx512 => CpuConvolutionOptions.EffectiveUseAvx512DirectConvolution;
 
@@ -1449,7 +1449,7 @@ internal static partial class DirectConvAvx2
 #endif
 
     /// <summary>Whether the direct kernels run their 512-bit tiles: .NET 9+, Vector512 accelerated (or the test hook),
-    /// and <see cref="CpuConvolutionOptions.UseAvx512DirectConvolution"/> on.</summary>
+    /// and <see cref="CpuConvolutionOptions.UseAvx512Convolution"/> on.</summary>
     internal static bool UsesAvx512Kernel => UseAvx512Forward;
 
     /// <summary>Test hook: run the AVX-512 kernel on hosts without AVX-512 (software Vector512, slow but exact).</summary>
