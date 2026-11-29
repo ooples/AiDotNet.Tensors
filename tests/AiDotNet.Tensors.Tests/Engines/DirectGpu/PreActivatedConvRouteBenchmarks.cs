@@ -16,6 +16,12 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// declines) against the base path it replaces (the batch norm and ReLU as one pass, then the tuned convolution with its
 /// bias and ReLU), median of 9 interleaved samples over DenseNet-121's convolution shapes at batch 8.
 /// </summary>
+/// <remarks>
+/// Run each backend in its own process (filter on the method). With a Vulkan instance alive in the process, Intel's
+/// OpenCL runtime on a RaptorLake iGPU ran every convolution route 4-330x slower and unevenly (fused Winograd 0.24 -> 82 ms,
+/// im2col + GEMM 2.0 -> 21 ms), so the convolution slot's choices, measured or persisted in a clean process, no longer
+/// ranked the routes. The engine never opens Vulkan beside OpenCL (Vulkan is opt-in, one backend per engine).
+/// </remarks>
 [Collection("DirectGpuSerial")]
 [Trait("Category", "Benchmark")]
 public sealed class PreActivatedConvRouteBenchmarks
@@ -43,7 +49,7 @@ public sealed class PreActivatedConvRouteBenchmarks
         Skip.IfNot(DirectOpenClContext.IsAvailable && DirectOpenClContext.GetDeviceCount() > 0, "No OpenCL device.");
         using var backend = new OpenClBackend(deviceIndex: 0);
         Skip.IfNot(backend.IsAvailable, "OpenCL backend did not initialize.");
-        Run("OpenCL", backend);
+        Run("OpenCL", backend, backend.Conv2DForwardSlot);
     }
 
     [SkippableFact]
@@ -51,10 +57,11 @@ public sealed class PreActivatedConvRouteBenchmarks
     {
         var backend = VulkanBackend.Instance;
         Skip.IfNot(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan with a GLSL compiler is not available.");
-        Run("Vulkan", backend);
+        Run("Vulkan", backend, backend.Conv2DForwardSlot);
     }
 
-    private void Run(string name, IDirectGpuBackend backend)
+    private void Run(string name, IDirectGpuBackend backend,
+        AiDotNet.Tensors.Helpers.Autotune.TunedKernels.TunedKernelSlot<TunedConv2DArgs> slot)
     {
         var pre = (IConvPreActivationBackend)backend;
         var epilogue = (IChannelEpilogueBackend)backend;
@@ -100,10 +107,27 @@ public sealed class PreActivatedConvRouteBenchmarks
                 b.Add(Time(backend, NewPath, reps));
             }
             a.Sort(); b.Sort();
+            double tBn = Time(backend, () => epilogue.TryChannelEpilogue(x, null, scale, shift, normalized, Batch, c, hw * hw,
+                ChannelEpilogueActivation.Relu, 0f), reps);
+            double tConv = Time(backend, () => conv.TryConv2DBiasActivation(normalized, w, null, y, Batch, c, hw, hw, o, hw, hw,
+                k, k, 1, 1, pad, pad, 1, 1, act), reps);
+            _output.WriteLine($"  reps {reps} bn {tBn:F3} conv {tConv:F3}");
             _output.WriteLine(
                 $"{name} c{c} {hw}x{hw} o{o} k{k}: base {a[4]:F3} ms [{a[0]:F3}-{a[8]:F3}]  new {b[4]:F3} ms [{b[0]:F3}-{b[8]:F3}]  " +
-                $"ratio {b[4] / a[4]:F2}  route {(took ? "preact" : "base")}");
+                $"ratio {b[4] / a[4]:F2}  route {(took ? "preact" : "base")}  conv {Decision(slot, normalized, w, y, c, hw, o, k, act)}");
         }
+    }
+
+    // The convolution slot's decision for the base path's convolution: route, reason and measured times.
+    private static string Decision(AiDotNet.Tensors.Helpers.Autotune.TunedKernels.TunedKernelSlot<TunedConv2DArgs> slot,
+        IGpuBuffer input, IGpuBuffer kernel, IGpuBuffer output, int c, int hw, int o, int k, FusedActivationType act)
+    {
+        var shape = new TunedConv2DArgs(input, kernel, output, Batch, c, hw, hw, o, hw, hw, k, k, 1, 1, k / 2, k / 2, 1, 1,
+            null, act).Shape();
+        foreach (var d in slot.CachedDecisions)
+            if (d.Shape.Equals(shape))
+                return $"{d.CandidateId} ({d.Reason}; ref {d.ReferenceId} {d.ReferenceMilliseconds:F3} ms, cand {d.CandidateMilliseconds:F3} ms)";
+        return "undecided";
     }
 
     private static double Time(IDirectGpuBackend backend, Action run, int reps)
