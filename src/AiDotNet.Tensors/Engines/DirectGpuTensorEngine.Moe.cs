@@ -20,10 +20,10 @@ public partial class DirectGpuTensorEngine
 
         using var xB = GetOrAllocateBuffer(backend, x);
         using var sB = GetOrAllocateBuffer(backend, scores);
-        using var bB = bias is null ? (OwnedBuffer?)null : GetOrAllocateBuffer(backend, bias);
-        using var w1B = GetOrAllocateBuffer(backend, w1);
-        using var w3B = GetOrAllocateBuffer(backend, w3);
-        using var w2B = GetOrAllocateBuffer(backend, w2);
+        using var bB = bias is null ? (OwnedBuffer?)null : GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
+        using var w1B = GetWeightBufferPreferResident(backend, w1, PersistentTensorRole.Weights);
+        using var w3B = GetWeightBufferPreferResident(backend, w3, PersistentTensorRole.Weights);
+        using var w2B = GetWeightBufferPreferResident(backend, w2, PersistentTensorRole.Weights);
         int nk = s.NK;
         OwnedBuffer ids = default, gates = default, ssum = default, perm = default, pos = default,
             ends = default, load = default, h13 = default, o = default, y = default;
@@ -99,9 +99,9 @@ public partial class DirectGpuTensorEngine
         int n = s.N, d = s.D, g = s.G, f = s.F, nk = s.NK;
         using var dyB = GetOrAllocateBuffer(backend, dy);
         using var xB = GetOrAllocateBuffer(backend, x);
-        using var w1B = GetOrAllocateBuffer(backend, w1);
-        using var w3B = GetOrAllocateBuffer(backend, w3);
-        using var w2B = GetOrAllocateBuffer(backend, w2);
+        using var w1B = GetWeightBufferPreferResident(backend, w1, PersistentTensorRole.Weights);
+        using var w3B = GetWeightBufferPreferResident(backend, w3, PersistentTensorRole.Weights);
+        using var w2B = GetWeightBufferPreferResident(backend, w2, PersistentTensorRole.Weights);
         using var ids = GetOrAllocateBuffer(backend, saved.DIds!);
         using var gates = GetOrAllocateBuffer(backend, saved.DGates!);
         using var ssum = GetOrAllocateBuffer(backend, saved.DSsum!);

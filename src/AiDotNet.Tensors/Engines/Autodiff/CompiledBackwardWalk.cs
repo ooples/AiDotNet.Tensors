@@ -254,10 +254,30 @@ internal static class CompiledBackwardWalk<T>
     // closed generic type) but doing it once amortises across many
     // pattern compilations.
 
-    private static readonly MethodInfo s_initStateMethod = typeof(CompiledBackwardWalkHelpers<T>)
-        .GetMethod(nameof(CompiledBackwardWalkHelpers<T>.InitState),
-            BindingFlags.Public | BindingFlags.Static)!;
+    private static readonly MethodInfo s_initStateWithReleaseMethod = typeof(CompiledBackwardWalkHelpers<T>)
+        .GetMethod(nameof(CompiledBackwardWalkHelpers<T>.InitStateWithRelease),
+            BindingFlags.Public | BindingFlags.Static)
+        ?? throw new InvalidOperationException("Missing InitStateWithRelease");
 
+    private static readonly MethodInfo s_onSkippedSpecEntryMethod = typeof(CompiledBackwardWalkHelpers<T>)
+        .GetMethod(nameof(CompiledBackwardWalkHelpers<T>.OnSkippedSpecEntry),
+            BindingFlags.Public | BindingFlags.Static)
+        ?? throw new InvalidOperationException("Missing OnSkippedSpecEntry");
+
+    private static readonly MethodInfo s_beginSpecStepMethod = typeof(CompiledBackwardWalkHelpers<T>)
+        .GetMethod(nameof(CompiledBackwardWalkHelpers<T>.BeginSpecStep),
+            BindingFlags.Public | BindingFlags.Static)
+        ?? throw new InvalidOperationException("Missing BeginSpecStep");
+
+    private static readonly MethodInfo s_finishSpecStepMethod = typeof(CompiledBackwardWalkHelpers<T>)
+        .GetMethod(nameof(CompiledBackwardWalkHelpers<T>.FinishSpecStep),
+            BindingFlags.Public | BindingFlags.Static)
+        ?? throw new InvalidOperationException("Missing FinishSpecStep");
+
+    private static readonly MethodInfo s_afterSpecStepMethod = typeof(CompiledBackwardWalkHelpers<T>)
+        .GetMethod(nameof(CompiledBackwardWalkHelpers<T>.AfterSpecStep),
+            BindingFlags.Public | BindingFlags.Static)
+        ?? throw new InvalidOperationException("Missing AfterSpecStep");
     private static readonly MethodInfo s_processEntryMethod = typeof(CompiledBackwardWalkHelpers<T>)
         .GetMethod(nameof(CompiledBackwardWalkHelpers<T>.ProcessEntry),
             BindingFlags.Public | BindingFlags.Static)!;
@@ -1552,18 +1572,18 @@ internal static class CompiledBackwardWalk<T>
     {
         if (reverseTopoIndices is null) throw new ArgumentNullException(nameof(reverseTopoIndices));
 
+        int planId = CompiledBackwardWalkHelpers<T>.RegisterPlan(reverseTopoIndices);
+
         // Per-op specialisation is only safe when every backward method is
         // static and the array length matches indices.Length. If either
         // fails, fall through to the helper-dispatch IL path.
-        bool specialise = backwardMethods is not null
-            && backwardMethods.Length == reverseTopoIndices.Length
-            && AllStatic(backwardMethods);
-
         try
         {
-            DynamicMethod dynMethod = specialise
-                ? EmitWalkerILSpecialised(reverseTopoIndices, backwardMethods!)
-                : EmitWalkerIL(reverseTopoIndices);
+            DynamicMethod dynMethod = backwardMethods is { } nonNullMethods
+                && nonNullMethods.Length == reverseTopoIndices.Length
+                && AllStatic(nonNullMethods)
+                ? EmitWalkerILSpecialised(reverseTopoIndices, nonNullMethods, planId)
+                : EmitWalkerIL(reverseTopoIndices, planId);
             return (CompiledWalker)dynMethod.CreateDelegate(typeof(CompiledWalker));
         }
         catch
@@ -1571,7 +1591,7 @@ internal static class CompiledBackwardWalk<T>
             // Fallthrough to closure-based walker — defensive.
         }
 
-        return EmitWalkerClosure(reverseTopoIndices);
+        return EmitWalkerClosure(reverseTopoIndices, planId);
     }
 
     private static bool AllStatic(MethodInfo[] methods)
@@ -1594,7 +1614,7 @@ internal static class CompiledBackwardWalk<T>
     /// Each index is loaded via <c>Ldc.I4</c> — no <c>indices[i]</c>
     /// access in the JITted code.
     /// </summary>
-    private static DynamicMethod EmitWalkerIL(int[] reverseTopoIndices)
+    private static DynamicMethod EmitWalkerIL(int[] reverseTopoIndices, int planId)
     {
         var method = new DynamicMethod(
             name: $"CompiledBackwardWalk_{typeof(T).Name}_{reverseTopoIndices.Length}",
@@ -1614,14 +1634,17 @@ internal static class CompiledBackwardWalk<T>
 
         var il = method.GetILGenerator();
 
-        // Local 0: state — holds grads + per-arity buffer arrays.
+        // Local 0: state — holds grads + per-arity buffer arrays + GPU release plan.
         var stateLocal = il.DeclareLocal(typeof(CompiledBackwardWalkHelpers<T>.WalkState));
 
-        // state = InitState(loss, reservedCount, engine)
+        // state = InitStateWithRelease(entries, planId, loss, sources, reservedCount, engine)
+        il.Emit(OpCodes.Ldarg_0);                              // entries
+        il.Emit(OpCodes.Ldc_I4, planId);                       // planId
         il.Emit(OpCodes.Ldarg_1);                              // loss
+        il.Emit(OpCodes.Ldarg_2);                              // sources
         il.Emit(OpCodes.Ldc_I4, reverseTopoIndices.Length);    // reservedCount
         il.Emit(OpCodes.Ldarg_3);                              // engine (the seed is created where the loss lives)
-        il.Emit(OpCodes.Call, s_initStateMethod);              // -> WalkState
+        il.Emit(OpCodes.Call, s_initStateWithReleaseMethod);   // -> WalkState
         il.Emit(OpCodes.Stloc, stateLocal);
 
         // For each baked-in index, emit:
@@ -1677,7 +1700,7 @@ internal static class CompiledBackwardWalk<T>
     /// </code>
     /// </para>
     /// </summary>
-    private static DynamicMethod EmitWalkerILSpecialised(int[] reverseTopoIndices, MethodInfo[] backwardMethods)
+    private static DynamicMethod EmitWalkerILSpecialised(int[] reverseTopoIndices, MethodInfo[] backwardMethods, int planId)
     {
         var method = new DynamicMethod(
             name: $"CompiledBackwardWalk_Spec_{typeof(T).Name}_{reverseTopoIndices.Length}",
@@ -1706,13 +1729,15 @@ internal static class CompiledBackwardWalk<T>
         var previousAccumulatorOwnersLocal = il.DeclareLocal(
             typeof(Dictionary<Tensor<T>, Tensor<T>>));
 
-        // state = InitState(loss, reservedCount, engine)
+        // state = InitStateWithRelease(entries, planId, loss, sources, reservedCount, engine)
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldc_I4, planId);
         il.Emit(OpCodes.Ldarg_1);
+        il.Emit(OpCodes.Ldarg_2);
         il.Emit(OpCodes.Ldc_I4, reverseTopoIndices.Length);
         il.Emit(OpCodes.Ldarg_3);
-        il.Emit(OpCodes.Call, s_initStateMethod);
+        il.Emit(OpCodes.Call, s_initStateWithReleaseMethod);
         il.Emit(OpCodes.Stloc, stateLocal);
-
         // Single bounds check up front: verify entries.Count is large
         // enough to cover every baked-in index. Replaces per-entry
         // bounds checks (was N callvirts on entries.Count for an N-entry
@@ -1782,6 +1807,8 @@ internal static class CompiledBackwardWalk<T>
         {
             int idx = reverseTopoIndices[i];
             var bwdMethod = backwardMethods[i];
+            bool opaque = bwdMethod.DeclaringType != typeof(BackwardFunctions<T>);
+            var hasGradLabel = il.DefineLabel();
             var skipLabel = il.DefineLabel();
             var savedStateNonNullLabel = il.DefineLabel();
             var savedStateDoneLabel = il.DefineLabel();
@@ -1804,12 +1831,18 @@ internal static class CompiledBackwardWalk<T>
             il.Emit(OpCodes.Ldfld, outputField);       // entry.Output
             il.Emit(OpCodes.Ldloca, gradOutputLocal);
             il.Emit(OpCodes.Callvirt, tryGetValueMethod);
-            il.Emit(OpCodes.Brfalse, skipLabel);
+            il.Emit(OpCodes.Brtrue_S, hasGradLabel);
 
-            // Scope first-write accumulator ownership to exactly one backward
-            // operation. The specialised walker bypasses ProcessEntry, so it
-            // must emit the same begin/finally/end contract as every delegate
-            // execution path.
+            il.Emit(OpCodes.Ldloca, stateLocal);
+            il.Emit(OpCodes.Call, s_onSkippedSpecEntryMethod);
+            il.Emit(OpCodes.Br, skipLabel);
+
+            il.MarkLabel(hasGradLabel);
+
+            // Scope first-write accumulator ownership and GPU step temporaries
+            // to one backward operation.
+            il.Emit(OpCodes.Ldloca, stateLocal);
+            il.Emit(OpCodes.Call, s_beginSpecStepMethod);
             il.Emit(OpCodes.Call, beginBackwardStepMethod);
             il.Emit(OpCodes.Stloc, previousAccumulatorOwnersLocal);
             il.BeginExceptionBlock();
@@ -1868,7 +1901,16 @@ internal static class CompiledBackwardWalk<T>
             il.BeginFinallyBlock();
             il.Emit(OpCodes.Ldloc, previousAccumulatorOwnersLocal);
             il.Emit(OpCodes.Call, endBackwardStepMethod);
+            il.Emit(OpCodes.Ldloca, stateLocal);
+            il.Emit(OpCodes.Ldloc, entryRefLocal);
+            il.Emit(opaque ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Call, s_finishSpecStepMethod);
             il.EndExceptionBlock();
+
+            il.Emit(OpCodes.Ldloca, stateLocal);
+            il.Emit(OpCodes.Ldloc, entryRefLocal);
+            il.Emit(opaque ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Call, s_afterSpecStepMethod);
 
             il.MarkLabel(skipLabel);
         }
@@ -1888,12 +1930,13 @@ internal static class CompiledBackwardWalk<T>
     /// Also serves as the regression-test oracle when env-var-gated
     /// AIDOTNET_COMPILED_BACKWARD is off.
     /// </summary>
-    private static CompiledWalker EmitWalkerClosure(int[] reverseTopoIndices)
+    private static CompiledWalker EmitWalkerClosure(int[] reverseTopoIndices, int planId)
     {
         var indices = reverseTopoIndices;
         return (entries, loss, sources, engine) =>
         {
-            var state = CompiledBackwardWalkHelpers<T>.InitState(loss, indices.Length, engine);
+            var state = CompiledBackwardWalkHelpers<T>.InitStateWithRelease(
+                entries, planId, loss, sources, indices.Length, engine);
             for (int i = 0; i < indices.Length; i++)
             {
                 if (!CompiledBackwardWalkHelpers<T>.ProcessEntry(entries, indices[i], ref state, engine))
@@ -1916,12 +1959,27 @@ internal static class CompiledBackwardWalkHelpers<T>
     /// so the IL emitter can pass it via <c>ldloca</c> and the JIT can
     /// keep its fields in registers across the unrolled walk.
     /// </summary>
+    private static int s_nextPlanId;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, int[]> s_planIndices = new();
+
+    internal static int RegisterPlan(int[] reverseTopoIndices)
+    {
+        int id = System.Threading.Interlocked.Increment(ref s_nextPlanId);
+        s_planIndices[id] = reverseTopoIndices;
+        return id;
+    }
+
     internal struct WalkState
     {
         public Dictionary<Tensor<T>, Tensor<T>> Grads;
         public Tensor<T>[] Buf1;
         public Tensor<T>[] Buf2;
         public Tensor<T>[] Buf3;
+        public GpuBackwardRelease<T>? GpuRelease;
+        public List<Tensor<T>>? StepWrites;
+        public TensorScope? CurrentStepScope;
+        public List<Tensor<T>>? OuterWrites;
+        public int Step;
     }
 
     /// <summary>
@@ -1931,6 +1989,40 @@ internal static class CompiledBackwardWalkHelpers<T>
     /// gradient to ones.
     /// </summary>
     public static WalkState InitState(Tensor<T> loss, int reservedCount, IEngine engine)
+        => InitStateCore(entries: null, indices: null, loss, sources: null, reservedCount, engine);
+
+    public static WalkState InitStateWithRelease(
+        TapeEntryArena<T> entries,
+        int planId,
+        Tensor<T> loss,
+        IReadOnlyList<Tensor<T>>? sources,
+        int reservedCount,
+        IEngine engine)
+    {
+        int[]? indices = null;
+        if (s_planIndices.TryGetValue(planId, out var registered))
+        {
+            bool inBounds = true;
+            for (int i = 0; i < registered.Length; i++)
+            {
+                if ((uint)registered[i] >= (uint)entries.Count)
+                {
+                    inBounds = false;
+                    break;
+                }
+            }
+            if (inBounds) indices = registered;
+        }
+        return InitStateCore(entries, indices, loss, sources, reservedCount, engine);
+    }
+
+    private static WalkState InitStateCore(
+        TapeEntryArena<T>? entries,
+        int[]? indices,
+        Tensor<T> loss,
+        IReadOnlyList<Tensor<T>>? sources,
+        int reservedCount,
+        IEngine engine)
     {
         var numOps = MathHelper.GetNumericOperations<T>();
         var grads = new Dictionary<Tensor<T>, Tensor<T>>(
@@ -1955,13 +2047,50 @@ internal static class CompiledBackwardWalkHelpers<T>
         }
         grads[loss] = seedGrad;
 
+        var gpuRelease = entries is not null && indices is not null
+            ? GpuBackwardRelease<T>.BeginRebound(engine, entries, indices, loss, sources, retainedTensors: null)
+            : null;
+
         return new WalkState
         {
             Grads = grads,
             Buf1 = new Tensor<T>[1],
             Buf2 = new Tensor<T>[2],
             Buf3 = new Tensor<T>[3],
+            GpuRelease = gpuRelease,
+            StepWrites = gpuRelease is not null ? new List<Tensor<T>>() : null,
+            Step = 0,
         };
+    }
+
+    public static void OnSkippedSpecEntry(ref WalkState state)
+    {
+        int step = state.Step++;
+        state.GpuRelease?.ReleaseAfterStep(step);
+    }
+
+    public static void BeginSpecStep(ref WalkState state)
+    {
+        state.CurrentStepScope = state.GpuRelease?.BeginStepScope();
+        state.OuterWrites = state.StepWrites is not null
+            ? DifferentiableOps.BackwardStepGradientWrites<T>.Swap(state.StepWrites)
+            : null;
+    }
+
+    public static void FinishSpecStep(ref WalkState state, ref TapeEntry<T> entry, bool opaque)
+    {
+        var scope = state.CurrentStepScope;
+        state.CurrentStepScope = null;
+        var outer = state.OuterWrites;
+        state.OuterWrites = null;
+        if (scope is not null && state.StepWrites is not null)
+            GpuBackwardRelease<T>.FinishStepScope(scope, state.Grads, ref entry, opaque, outer, state.StepWrites);
+    }
+
+    public static void AfterSpecStep(ref WalkState state, ref TapeEntry<T> entry, bool opaque)
+    {
+        int step = state.Step++;
+        state.GpuRelease?.AfterCompletedEntry(state.Grads, ref entry, step, opaque);
     }
 
     /// <summary>
@@ -1977,11 +2106,21 @@ internal static class CompiledBackwardWalkHelpers<T>
         IEngine engine)
     {
         if ((uint)idx >= (uint)entries.Count) return false;
+        int step = state.Step++;
         ref var entry = ref entries[idx];
 
-        if (!state.Grads.TryGetValue(entry.Output, out var gradOutput))
+        if (!DifferentiableOps.IsGradientRequired(entry.Output)
+            || !state.Grads.TryGetValue(entry.Output, out var gradOutput))
+        {
+            state.GpuRelease?.ReleaseAfterStep(step);
             return true;
+        }
 
+        bool opaque = entry.Backward.Method.DeclaringType != typeof(BackwardFunctions<T>);
+        var stepScope = state.GpuRelease?.BeginStepScope();
+        var outerWrites = state.StepWrites is not null
+            ? DifferentiableOps.BackwardStepGradientWrites<T>.Swap(state.StepWrites)
+            : null;
         var previousAccumulatorOwners = DifferentiableOps.BeginBackwardStep<T>();
         try
         {
@@ -1996,7 +2135,10 @@ internal static class CompiledBackwardWalkHelpers<T>
         finally
         {
             DifferentiableOps.EndBackwardStep(previousAccumulatorOwners);
+            if (stepScope is not null && state.StepWrites is not null)
+                GpuBackwardRelease<T>.FinishStepScope(stepScope, state.Grads, ref entry, opaque, outerWrites, state.StepWrites);
         }
+        state.GpuRelease?.AfterCompletedEntry(state.Grads, ref entry, step, opaque);
         return true;
     }
 

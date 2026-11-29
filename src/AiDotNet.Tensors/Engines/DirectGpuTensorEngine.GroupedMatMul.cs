@@ -20,8 +20,8 @@ public partial class DirectGpuTensorEngine
             return base.GroupedRowsMatMul(a, b, ends, transposeB, bias);
 
         using var aB = GetOrAllocateBuffer(backend, a);
-        using var bB = GetOrAllocateBuffer(backend, b);
-        using var biasB = bias is null ? (OwnedBuffer?)null : GetOrAllocateBuffer(backend, bias);
+        using var bB = GetWeightBufferPreferResident(backend, b, PersistentTensorRole.Weights);
+        using var biasB = bias is null ? (OwnedBuffer?)null : GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
         using var yB = AllocateFullyWrittenOutputBuffer(backend, m * n);
         if (!grouped.TryGroupedRowsGemm(aB.Buffer, bB.Buffer, yB.Buffer, ends, m, n, k, transposeB, biasB?.Buffer, bias?.Rank == 2))
         {

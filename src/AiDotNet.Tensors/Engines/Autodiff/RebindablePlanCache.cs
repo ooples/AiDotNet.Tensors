@@ -244,6 +244,7 @@ internal static class RebindablePlanCache<T>
         // plan every recomputed forward activation across all layers in the segment stays pinned until tape dispose.
         var gpuRelease = GpuBackwardRelease<T>.BeginRebound(
             engine, currentEntries, indices, loss, sources, retainedTensors);
+        var stepWrites = gpuRelease is not null ? new List<Tensor<T>>() : null;
 
         // Walk the cached reverse-topo indices, reading entries from the
         // CURRENT arena. entry.Output is this iteration's tensor, not the
@@ -297,7 +298,12 @@ internal static class RebindablePlanCache<T>
                     continue;
                 }
 
+                bool opaque = entry.Backward.Method.DeclaringType != typeof(BackwardFunctions<T>);
                 long start = timing ? Stopwatch.GetTimestamp() : 0;
+                var stepScope = gpuRelease?.BeginStepScope();
+                var outerWrites = stepWrites is not null
+                    ? DifferentiableOps.BackwardStepGradientWrites<T>.Swap(stepWrites)
+                    : null;
                 var previousAccumulatorOwners = DifferentiableOps.BeginBackwardStep<T>();
                 try
                 {
@@ -312,6 +318,8 @@ internal static class RebindablePlanCache<T>
                 finally
                 {
                     DifferentiableOps.EndBackwardStep(previousAccumulatorOwners);
+                    if (stepScope is not null && stepWrites is not null)
+                        GpuBackwardRelease<T>.FinishStepScope(stepScope, grads, ref entry, opaque, outerWrites, stepWrites);
                 }
                 if (timing)
                 {
@@ -319,7 +327,7 @@ internal static class RebindablePlanCache<T>
                     BackwardTiming.Record(entry.Backward.Method.Name, ticks);
                 }
                 recycler?.AfterStep(grads, entry.Output, i);
-                gpuRelease?.ReleaseAfterStep(i);
+                gpuRelease?.AfterCompletedEntry(grads, ref entry, i, opaque);
             }
         }
         finally

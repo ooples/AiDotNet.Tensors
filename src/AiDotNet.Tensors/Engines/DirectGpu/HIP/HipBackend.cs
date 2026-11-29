@@ -11957,6 +11957,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
         DisposeCompiledCodegenKernels();
         DisposeGeneratedFusedKernels();
+        DisposeKnowledgeDistillationKernels();
         DisposeMultiTensorTable();
 
         if (_normModule != IntPtr.Zero)

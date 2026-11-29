@@ -1096,6 +1096,7 @@ internal static class DifferentiableOps
                         using (new NoGradScope<T>()) // accumulation is not a recorded op; skips the in-place op's pre-mutation clone
                             engine.TensorAddInPlace(existing, GradForInPlace());
                         accumulated = existing;
+                        ReleaseConsumedInPlaceContribution(grad, gradForInPlaceCache, accumulated, grads, engine);
                     }
                 }
                 _indexedGrads[idx] = accumulated;
@@ -1163,6 +1164,7 @@ internal static class DifferentiableOps
                     using (new NoGradScope<T>()) // accumulation is not a recorded op; skips the in-place op's pre-mutation clone
                         engine.TensorAddInPlace(existingDict, GradForInPlace());
                     tensor.Grad = existingDict;
+                    ReleaseConsumedInPlaceContribution(grad, gradForInPlaceCache, existingDict, grads, engine);
                 }
             }
         }
@@ -1258,15 +1260,121 @@ internal static class DifferentiableOps
         return previous;
     }
 
+    private static class PendingDeadContributions<T>
+    {
+        internal readonly struct Entry
+        {
+            internal readonly int StepDepth;
+            internal readonly Tensor<T> Grad;
+            internal readonly Dictionary<Tensor<T>, Tensor<T>> Grads;
+            internal readonly AiDotNet.Tensors.Engines.DirectGpuTensorEngine Engine;
+
+            internal Entry(
+                int stepDepth,
+                Tensor<T> grad,
+                Dictionary<Tensor<T>, Tensor<T>> grads,
+                AiDotNet.Tensors.Engines.DirectGpuTensorEngine engine)
+            {
+                StepDepth = stepDepth;
+                Grad = grad;
+                Grads = grads;
+                Engine = engine;
+            }
+        }
+
+        [ThreadStatic]
+        internal static List<Entry>? Items;
+    }
+
+    private static bool ContainsReferenceValue<T>(Dictionary<Tensor<T>, Tensor<T>> grads, Tensor<T> candidate)
+    {
+        foreach (var val in grads.Values)
+        {
+            if (ReferenceEquals(val, candidate)) return true;
+        }
+        return false;
+    }
+
+    private static bool IsReleasableBackwardContribution<T>(
+        Tensor<T> candidate,
+        AiDotNet.Tensors.Engines.DirectGpuTensorEngine gpuEngine)
+    {
+        if (!candidate._ownsGpuBuffer || candidate.IsView || !candidate.CoversWholeVector)
+            return false;
+        if (candidate._pinnedByTape || candidate.GradFn is not null)
+            return false;
+        if (gpuEngine.IsRegisteredPersistentOrParameter(candidate))
+            return false;
+        if (Helpers.HostSync.IsRetained(candidate.DataVector))
+            return false;
+        if (candidate.GetBackingArrayForCacheLookupUnsafe() is { } arr && Helpers.HostSync.IsRetained(arr))
+            return false;
+        return true;
+    }
+
+    private static void ReleaseConsumedInPlaceContribution<T>(
+        Tensor<T> grad,
+        Tensor<T>? gradForInPlaceCache,
+        Tensor<T> keptAccumulator,
+        Dictionary<Tensor<T>, Tensor<T>> grads,
+        IEngine engine)
+    {
+        if (_isBackwardCreateGraph) return;
+        if (!engine.TryGet<AiDotNet.Tensors.Engines.DirectGpuTensorEngine>(out var gpuEngine)) return;
+
+        // Private Contiguous() materialization created solely for TensorAddInPlace: never escapes AccumulateGrad.
+        if (gradForInPlaceCache is not null
+            && !ReferenceEquals(gradForInPlaceCache, grad)
+            && !ReferenceEquals(gradForInPlaceCache, keptAccumulator)
+            && IsReleasableBackwardContribution(gradForInPlaceCache, gpuEngine))
+        {
+            gpuEngine.ReleaseDeadDeviceStorage(gradForInPlaceCache, afterQueuedWork: true);
+        }
+
+        // When a per-step TensorScope is open, FinishStepScope reclaims dead temporaries after the step ends.
+        // When no TensorScope is open (un-scoped tape walk or direct AccumulateGrad call), reclaim unowned dead dw buffers.
+        if (AiDotNet.Tensors.Engines.TensorScope.Current is not null) return;
+        if (ReferenceEquals(grad, keptAccumulator)) return;
+        if (!IsReleasableBackwardContribution(grad, gpuEngine)) return;
+
+        if (_backwardStepDepth > 0)
+        {
+            (PendingDeadContributions<T>.Items ??= new List<PendingDeadContributions<T>.Entry>())
+                .Add(new PendingDeadContributions<T>.Entry(_backwardStepDepth, grad, grads, gpuEngine));
+        }
+        else if (!IsAccumulatorBufferOwned(grad) && !ContainsReferenceValue(grads, grad))
+        {
+            gpuEngine.ReleaseDeadDeviceStorage(grad, afterQueuedWork: true);
+        }
+    }
+
     /// <summary>
     /// Releases one donation scope and restores the enclosing scope, if any.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void EndBackwardStep<T>(Dictionary<Tensor<T>, Tensor<T>>? previous)
     {
+        int finishingDepth = _backwardStepDepth;
         if (_backwardStepDepth > 0) _backwardStepDepth--;
         var completed = GradientAccumulatorOwnership<T>.Owners;
         GradientAccumulatorOwnership<T>.Owners = previous;
+
+        var pending = PendingDeadContributions<T>.Items;
+        if (pending is { Count: > 0 } && finishingDepth > 0)
+        {
+            for (int i = pending.Count - 1; i >= 0 && pending[i].StepDepth == finishingDepth; i--)
+            {
+                var entry = pending[i];
+                pending.RemoveAt(i);
+                if ((completed is null || !completed.ContainsKey(entry.Grad))
+                    && !ContainsReferenceValue(entry.Grads, entry.Grad)
+                    && IsReleasableBackwardContribution(entry.Grad, entry.Engine))
+                {
+                    entry.Engine.ReleaseDeadDeviceStorage(entry.Grad, afterQueuedWork: true);
+                }
+            }
+        }
+
         if (completed is null || ReferenceEquals(completed, previous))
         {
             return;

@@ -41,7 +41,7 @@ public static class MixtureOfExperts
 }
 
 /// <summary>The tensors a fused MoE forward keeps for its backward.</summary>
-internal sealed class MoeSaved
+internal sealed class MoeSaved : IOwnedSavedStateTensorContainer
 {
     internal MoeSaved(int n, int d, int g, int k, int f, int b) => Shape = new DirectGpu.MoeShape(n, d, g, k, f, b);
 
@@ -54,6 +54,27 @@ internal sealed class MoeSaved
     // Device forward: the same intermediates as resident float tensors (indices as floats).
     internal DirectGpu.IDirectGpuBackend? DeviceBackend;
     internal Tensor<float>? DIds, DGates, DSsum, DPerm, DPos, DEnds, DH13, DO;
+
+    private object[]? _cachedSavedValues;
+
+    IReadOnlyList<object> ISavedStateTensorContainer.SavedStateValues
+    {
+        get
+        {
+            if (_cachedSavedValues is not null) return _cachedSavedValues;
+            var list = new List<object>(8);
+            if (DIds is not null) list.Add(DIds);
+            if (DGates is not null) list.Add(DGates);
+            if (DSsum is not null) list.Add(DSsum);
+            if (DPerm is not null) list.Add(DPerm);
+            if (DPos is not null) list.Add(DPos);
+            if (DEnds is not null) list.Add(DEnds);
+            if (DH13 is not null) list.Add(DH13);
+            if (DO is not null) list.Add(DO);
+            _cachedSavedValues = list.Count == 0 ? Array.Empty<object>() : list.ToArray();
+            return _cachedSavedValues;
+        }
+    }
 }
 
 public partial class CpuEngine
@@ -297,8 +318,14 @@ public partial class CpuEngine
         var gradEngine = ResolveMoeGradEngine(engine, saved);
         var (dx, ds, dw1, dw3, dw2) = gradEngine.MoeSwiGluGradients(gradOutput, inputs[0], inputs[2], inputs[3], inputs[4], saved);
         var outs = new[] { dx, ds, dw1, dw3, dw2 };
+        var gpuUnused = !DifferentiableOps._isBackwardCreateGraph ? gradEngine.As<DirectGpuTensorEngine>() : null;
         for (int i = 0; i < 5; i++)
-            if (DifferentiableOps.IsGradientRequired(inputs[i])) DifferentiableOps.AccumulateGrad(grads, inputs[i], outs[i], engine);
+        {
+            if (DifferentiableOps.IsGradientRequired(inputs[i]))
+                DifferentiableOps.AccumulateGrad(grads, inputs[i], outs[i], engine);
+            else
+                gpuUnused?.ReleaseDeadDeviceStorage(outs[i], afterQueuedWork: true);
+        }
     }
 
     // A compiled MoE node's backward: the plan keeps the gradients it needs (the selection bias gets none).

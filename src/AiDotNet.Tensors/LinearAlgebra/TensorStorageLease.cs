@@ -34,9 +34,23 @@ internal interface ISavedStateTensorContainer
     IReadOnlyList<object> SavedStateValues { get; }
 }
 
+/// <summary>
+/// Marks a saved-state container whose tensors were allocated privately for the op's backward pass
+/// and never returned to external callers, allowing <see cref="Engines.Autodiff.BackwardStorageReleasePlan{T}"/>
+/// to reclaim their device storage immediately after the backward step completes.
+/// </summary>
+internal interface IOwnedSavedStateTensorContainer : ISavedStateTensorContainer
+{
+}
+
 internal interface ISavedStateTensorVisitor
 {
     void Visit(ITensorStorageLeaseSource tensor);
+}
+
+internal interface ISavedStateOwnedTensorVisitor : ISavedStateTensorVisitor
+{
+    void VisitOwned(ITensorStorageLeaseSource tensor);
 }
 
 /// <summary>
@@ -72,6 +86,43 @@ internal static class SavedStateTensorTraversal
             {
                 foreach (var item in container.SavedStateValues)
                     if (item is not null) pending.Push(item);
+            }
+        }
+    }
+
+    internal static void VisitWithOwnership<TVisitor>(object[]? savedState, ref TVisitor visitor)
+        where TVisitor : struct, ISavedStateOwnedTensorVisitor
+    {
+        if (savedState is null || savedState.Length == 0) return;
+        var pending = new Stack<(object Value, bool Owned)>();
+        var seen = new HashSet<object>(Engines.Autodiff.ReferenceEqualityComparer<object>.Instance);
+        pending.Push((savedState, false));
+        while (pending.Count != 0)
+        {
+            var (value, owned) = pending.Pop();
+            if (value is ITensorStorageLeaseSource tensor)
+            {
+                if (owned)
+                {
+                    visitor.VisitOwned(tensor);
+                }
+                else
+                {
+                    visitor.Visit(tensor);
+                }
+                continue;
+            }
+            if (!seen.Add(value)) continue;
+            if (value is Array array && array.GetType().GetElementType() is { IsValueType: false })
+            {
+                foreach (var item in array)
+                    if (item is not null) pending.Push((item, owned));
+            }
+            else if (value is ISavedStateTensorContainer container)
+            {
+                bool containerOwned = owned || container is IOwnedSavedStateTensorContainer;
+                foreach (var item in container.SavedStateValues)
+                    if (item is not null) pending.Push((item, containerOwned));
             }
         }
     }

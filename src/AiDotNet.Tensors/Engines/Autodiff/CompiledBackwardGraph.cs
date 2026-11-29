@@ -145,6 +145,10 @@ public sealed class CompiledBackwardGraph<T>
                 "replay path; only the inline-test usage relies on the cached " +
                 "compilation-time loss, which is still present at that call site).");
 
+        Helpers.HostSync.MarkRetained(loss.DataVector);
+        if (loss.GetBackingArrayForCacheLookupUnsafe() is { } lossArr)
+            Helpers.HostSync.MarkRetained(lossArr);
+
         // Phase C: try optimized backward with CSE + algebraic simplification.
         // OptimizedBackwardPlan applies the same RetainGrad-aware intermediate
         // .Grad cleanup as the non-optimized path below, so taking this branch
@@ -201,6 +205,10 @@ public sealed class CompiledBackwardGraph<T>
         grads[loss] = seedGrad;
         if (loss._gradIndex >= 0) indexedGrads[loss._gradIndex] = seedGrad;
 
+        var gpuRelease = GpuBackwardRelease<T>.BeginEntries(
+            _engine, plan: null, _entries, _reachableEntryIndices, loss, _sources, _retainGrad, persistentTape: true);
+        var stepWrites = gpuRelease is not null ? new System.Collections.Generic.List<Tensor<T>>() : null;
+
         try
         {
             // Execute only reachable entries (dead node elimination applied).
@@ -215,30 +223,45 @@ public sealed class CompiledBackwardGraph<T>
             var inputsBuf1 = BackwardInputBuffers<T>.Get1();
             var inputsBuf2 = BackwardInputBuffers<T>.Get2();
             var inputsBuf3 = BackwardInputBuffers<T>.Get3();
-            foreach (int i in _reachableEntryIndices)
+            for (int stepIdx = 0; stepIdx < _reachableEntryIndices.Length; stepIdx++)
             {
+                int i = _reachableEntryIndices[stepIdx];
                 ref var entry = ref _entries[i];
 
                 if (!DifferentiableOps.IsGradientRequired(entry.Output))
+                {
+                    gpuRelease?.ReleaseAfterStep(stepIdx);
                     continue;
+                }
                 if (!grads.TryGetValue(entry.Output, out var gradOutput))
+                {
+                    gpuRelease?.ReleaseAfterStep(stepIdx);
                     continue;
+                }
 
                 entry.ValidateInputVersions();
                 var inputsArray = entry.GetInputsArrayInto(inputsBuf1, inputsBuf2, inputsBuf3);
+                bool opaque = entry.Backward.Method.DeclaringType != typeof(BackwardFunctions<T>);
                 long _bwdStart = BackwardTiming.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                var stepScope = gpuRelease?.BeginStepScope();
+                var outerWrites = stepWrites is not null
+                    ? DifferentiableOps.BackwardStepGradientWrites<T>.Swap(stepWrites)
+                    : null;
                 var previousAccumulatorOwners = DifferentiableOps.BeginBackwardStep<T>();
                 try
                 {
                     entry.Backward(gradOutput, inputsArray, entry.Output,
-                        entry.SavedState ?? Array.Empty<object>(), _engine, grads);
+                        entry.SavedState ?? System.Array.Empty<object>(), _engine, grads);
                 }
                 finally
                 {
                     DifferentiableOps.EndBackwardStep(previousAccumulatorOwners);
+                    if (stepScope is not null && stepWrites is not null)
+                        GpuBackwardRelease<T>.FinishStepScope(stepScope, grads, ref entry, opaque, outerWrites, stepWrites);
                 }
                 if (BackwardTiming.Enabled)
                     BackwardTiming.Record(entry.Backward.Method.Name, System.Diagnostics.Stopwatch.GetTimestamp() - _bwdStart);
+                gpuRelease?.AfterCompletedEntry(grads, ref entry, stepIdx, opaque);
             }
         }
         finally
@@ -388,6 +411,8 @@ public sealed class CompiledBackwardGraph<T>
                 if (grads.TryGetValue(source, out var grad))
                     filtered[source] = grad;
             }
+            GpuBackwardRelease<T>.ReleaseDroppedGradientsFromEntries(
+                _engine, _entries, _entryCount, grads, filtered, loss, _retainGrad);
             return filtered;
         }
 

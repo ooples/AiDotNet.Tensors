@@ -1,0 +1,1798 @@
+// Copyright (c) CrowdTrainer LLC. All rights reserved.
+
+#if NET7_0_OR_GREATER
+using System;
+using AiDotNet.Tensors.Engines.Compilation.GeneratedKernels;
+
+namespace AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
+
+public sealed partial class WebGpuBackend : IKnowledgeDistillationBackend
+{
+    private static string? s_wgslKdReduceLossStrided;
+    private static string? s_wgslKdFullFwdDense;
+    private static string? s_wgslKdFullFwdIndex;
+    private static string? s_wgslKdFullBwdDense;
+    private static string? s_wgslKdFullBwdIndex;
+    private static string? s_wgslKdSparseFwdDense;
+    private static string? s_wgslKdSparseFwdIndex;
+    private static string? s_wgslKdSparseBwdDense;
+    private static string? s_wgslKdSparseBwdIndex;
+    private static string? s_wgslKdTempSoftmaxTopK;
+
+    internal static string WgslKdReduceLossStrided => s_wgslKdReduceLossStrided ??= GeneratedKernelUtf8.Decode(@"
+@group(0) @binding(0) var<storage, read> row_stats_buf : array<f32>;
+@group(0) @binding(1) var<storage, read_write> loss_out_buf : array<f32>;
+struct Params { rows : u32, stride : u32, slot : u32, pad0 : u32 };
+@group(0) @binding(2) var<uniform> p : Params;
+
+var<workgroup> sdata : array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid : vec3<u32>) {
+    if (p.rows == 0u) { return; }
+    let tid : u32 = lid.x;
+    var localSum : f32 = 0.0;
+    var r : u32 = tid;
+    loop {
+        if (r >= p.rows) { break; }
+        localSum = localSum + row_stats_buf[r * p.stride + p.slot];
+        r = r + 256u;
+    }
+    sdata[tid] = localSum;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sdata[tid] = sdata[tid] + sdata[tid + st];
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    if (tid == 0u) {
+        loss_out_buf[0] = sdata[0] / f32(p.rows);
+    }
+}
+"u8);
+
+    internal static string WgslKdFullFwdDense => s_wgslKdFullFwdDense ??= GeneratedKernelUtf8.Decode(@"
+@group(0) @binding(0) var<storage, read> student_buf : array<f32>;
+@group(0) @binding(1) var<storage, read> teacher_buf : array<f32>;
+@group(0) @binding(2) var<storage, read> dense_targets_buf : array<f32>;
+@group(0) @binding(3) var<storage, read_write> row_stats_buf : array<f32>;
+struct Params {
+    rows : u32,
+    cols : u32,
+    invTemp : f32,
+    tempSq : f32,
+    alphaVal : f32,
+    softWeight : f32,
+    hasLabels : u32,
+    pad0 : u32,
+};
+@group(0) @binding(4) var<uniform> p : Params;
+
+var<workgroup> sdata : array<f32, 256>;
+
+fn aidn_kd_isnan(v : f32) -> bool {
+    let bits : u32 = bitcast<u32>(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+
+fn aidn_kd_max(a : f32, b : f32) -> f32 {
+    if (aidn_kd_isnan(a)) { return a; }
+    if (aidn_kd_isnan(b)) { return b; }
+    return select(a, b, b > a);
+}
+
+fn aidn_kd_reduce_sum(val : f32, tid : u32) -> f32 {
+    sdata[tid] = val;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sdata[tid] = sdata[tid] + sdata[tid + st];
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let res : f32 = sdata[0];
+    workgroupBarrier();
+    return res;
+}
+
+fn aidn_kd_reduce_max(val : f32, tid : u32) -> f32 {
+    sdata[tid] = val;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sdata[tid] = aidn_kd_max(sdata[tid], sdata[tid + st]);
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let res : f32 = sdata[0];
+    workgroupBarrier();
+    return res;
+}
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg : vec3<u32>,
+    @builtin(num_workgroups) numWg : vec3<u32>,
+    @builtin(local_invocation_id) lid : vec3<u32>
+) {
+    if (p.rows == 0u || p.cols == 0u) { return; }
+    let tid : u32 = lid.x;
+    var negInfBits : u32 = 0xff800000u;
+    let negInf : f32 = bitcast<f32>(negInfBits);
+
+    var row : u32 = wg.x;
+    loop {
+        if (row >= p.rows) { break; }
+        let baseIdx : u32 = row * p.cols;
+        var lmaxS : f32 = negInf;
+        var lmaxT : f32 = negInf;
+        var c : u32 = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            lmaxS = aidn_kd_max(lmaxS, student_buf[baseIdx + c]);
+            lmaxT = aidn_kd_max(lmaxT, teacher_buf[baseIdx + c]);
+            c = c + 256u;
+        }
+        let maxS : f32 = aidn_kd_reduce_max(lmaxS, tid);
+        let maxT : f32 = aidn_kd_reduce_max(lmaxT, tid);
+        let maxST : f32 = maxS * p.invTemp;
+        let maxTT : f32 = maxT * p.invTemp;
+
+        var lsumST : f32 = 0.0;
+        var lsumTT : f32 = 0.0;
+        var lsumS1 : f32 = 0.0;
+        c = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            let zs : f32 = student_buf[baseIdx + c];
+            lsumST = lsumST + exp(zs * p.invTemp - maxST);
+            lsumTT = lsumTT + exp(teacher_buf[baseIdx + c] * p.invTemp - maxTT);
+            if (p.hasLabels != 0u) {
+                lsumS1 = lsumS1 + exp(zs - maxS);
+            }
+            c = c + 256u;
+        }
+        let lseST : f32 = maxST + log(aidn_kd_reduce_sum(lsumST, tid));
+        let lseTT : f32 = maxTT + log(aidn_kd_reduce_sum(lsumTT, tid));
+        var lseS1 : f32 = 0.0;
+        if (p.hasLabels != 0u) {
+            lseS1 = maxS + log(aidn_kd_reduce_sum(lsumS1, tid));
+        }
+
+        var lkl : f32 = 0.0;
+        var lhard : f32 = 0.0;
+        c = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            let zs : f32 = student_buf[baseIdx + c];
+            let u : f32 = teacher_buf[baseIdx + c] * p.invTemp - lseTT;
+            let pT : f32 = exp(u);
+            if (pT > 0.0) {
+                let v : f32 = zs * p.invTemp - lseST;
+                lkl = lkl + pT * (u - v);
+            }
+            if (p.hasLabels != 0u) {
+                let tv : f32 = dense_targets_buf[baseIdx + c];
+                if (tv != 0.0) {
+                    lhard = lhard - tv * (zs - lseS1);
+                }
+            }
+            c = c + 256u;
+        }
+        let klRow : f32 = aidn_kd_reduce_sum(lkl, tid);
+        var hardRow : f32 = 0.0;
+        if (p.hasLabels != 0u) {
+            hardRow = aidn_kd_reduce_sum(lhard, tid);
+        }
+        if (tid == 0u) {
+            let st : u32 = row * 4u;
+            row_stats_buf[st] = lseST;
+            row_stats_buf[st + 1u] = lseTT;
+            row_stats_buf[st + 2u] = lseS1;
+            row_stats_buf[st + 3u] = p.softWeight * (klRow * p.tempSq) + p.alphaVal * hardRow;
+        }
+        row = row + numWg.x;
+    }
+}
+"u8);
+
+    internal static string WgslKdFullFwdIndex => s_wgslKdFullFwdIndex ??= GeneratedKernelUtf8.Decode(@"
+@group(0) @binding(0) var<storage, read> student_buf : array<f32>;
+@group(0) @binding(1) var<storage, read> teacher_buf : array<f32>;
+@group(0) @binding(2) var<storage, read> target_idx_buf : array<i32>;
+@group(0) @binding(3) var<storage, read_write> row_stats_buf : array<f32>;
+struct Params {
+    rows : u32,
+    cols : u32,
+    invTemp : f32,
+    tempSq : f32,
+    alphaVal : f32,
+    softWeight : f32,
+    pad0 : u32,
+    pad1 : u32,
+};
+@group(0) @binding(4) var<uniform> p : Params;
+
+var<workgroup> sdata : array<f32, 256>;
+
+fn aidn_kd_isnan(v : f32) -> bool {
+    let bits : u32 = bitcast<u32>(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+
+fn aidn_kd_max(a : f32, b : f32) -> f32 {
+    if (aidn_kd_isnan(a)) { return a; }
+    if (aidn_kd_isnan(b)) { return b; }
+    return select(a, b, b > a);
+}
+
+fn aidn_kd_reduce_sum(val : f32, tid : u32) -> f32 {
+    sdata[tid] = val;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sdata[tid] = sdata[tid] + sdata[tid + st];
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let res : f32 = sdata[0];
+    workgroupBarrier();
+    return res;
+}
+
+fn aidn_kd_reduce_max(val : f32, tid : u32) -> f32 {
+    sdata[tid] = val;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sdata[tid] = aidn_kd_max(sdata[tid], sdata[tid + st]);
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let res : f32 = sdata[0];
+    workgroupBarrier();
+    return res;
+}
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg : vec3<u32>,
+    @builtin(num_workgroups) numWg : vec3<u32>,
+    @builtin(local_invocation_id) lid : vec3<u32>
+) {
+    if (p.rows == 0u || p.cols == 0u) { return; }
+    let tid : u32 = lid.x;
+    var negInfBits : u32 = 0xff800000u;
+    let negInf : f32 = bitcast<f32>(negInfBits);
+
+    var row : u32 = wg.x;
+    loop {
+        if (row >= p.rows) { break; }
+        let baseIdx : u32 = row * p.cols;
+        var lmaxS : f32 = negInf;
+        var lmaxT : f32 = negInf;
+        var c : u32 = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            lmaxS = aidn_kd_max(lmaxS, student_buf[baseIdx + c]);
+            lmaxT = aidn_kd_max(lmaxT, teacher_buf[baseIdx + c]);
+            c = c + 256u;
+        }
+        let maxS : f32 = aidn_kd_reduce_max(lmaxS, tid);
+        let maxT : f32 = aidn_kd_reduce_max(lmaxT, tid);
+        let maxST : f32 = maxS * p.invTemp;
+        let maxTT : f32 = maxT * p.invTemp;
+
+        var lsumST : f32 = 0.0;
+        var lsumTT : f32 = 0.0;
+        var lsumS1 : f32 = 0.0;
+        c = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            let zs : f32 = student_buf[baseIdx + c];
+            lsumST = lsumST + exp(zs * p.invTemp - maxST);
+            lsumTT = lsumTT + exp(teacher_buf[baseIdx + c] * p.invTemp - maxTT);
+            lsumS1 = lsumS1 + exp(zs - maxS);
+            c = c + 256u;
+        }
+        let lseST : f32 = maxST + log(aidn_kd_reduce_sum(lsumST, tid));
+        let lseTT : f32 = maxTT + log(aidn_kd_reduce_sum(lsumTT, tid));
+        let lseS1 : f32 = maxS + log(aidn_kd_reduce_sum(lsumS1, tid));
+
+        var lkl : f32 = 0.0;
+        c = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            let u : f32 = teacher_buf[baseIdx + c] * p.invTemp - lseTT;
+            let pT : f32 = exp(u);
+            if (pT > 0.0) {
+                let v : f32 = student_buf[baseIdx + c] * p.invTemp - lseST;
+                lkl = lkl + pT * (u - v);
+            }
+            c = c + 256u;
+        }
+        let klRow : f32 = aidn_kd_reduce_sum(lkl, tid);
+        if (tid == 0u) {
+            let y : i32 = target_idx_buf[row];
+            var hardRow : f32 = 0.0;
+            if (y >= 0i && u32(y) < p.cols) {
+                hardRow = -(student_buf[baseIdx + u32(y)] - lseS1);
+            }
+            let st : u32 = row * 4u;
+            row_stats_buf[st] = lseST;
+            row_stats_buf[st + 1u] = lseTT;
+            row_stats_buf[st + 2u] = lseS1;
+            row_stats_buf[st + 3u] = p.softWeight * (klRow * p.tempSq) + p.alphaVal * hardRow;
+        }
+        row = row + numWg.x;
+    }
+}
+"u8);
+
+    internal static string WgslKdFullBwdDense => s_wgslKdFullBwdDense ??= GeneratedKernelUtf8.Decode(@"
+@group(0) @binding(0) var<storage, read> student_buf : array<f32>;
+@group(0) @binding(1) var<storage, read> teacher_buf : array<f32>;
+@group(0) @binding(2) var<storage, read> dense_targets_buf : array<f32>;
+@group(0) @binding(3) var<storage, read> row_stats_buf : array<f32>;
+@group(0) @binding(4) var<storage, read> grad_out_buf : array<f32>;
+@group(0) @binding(5) var<storage, read_write> grad_student_buf : array<f32>;
+struct Params {
+    rows : u32,
+    cols : u32,
+    tempVal : f32,
+    invTemp : f32,
+    alphaVal : f32,
+    softWeight : f32,
+    hasLabels : u32,
+    addFlag : u32,
+};
+@group(0) @binding(6) var<uniform> p : Params;
+
+var<workgroup> sdata : array<f32, 256>;
+
+fn aidn_kd_reduce_sum(val : f32, tid : u32) -> f32 {
+    sdata[tid] = val;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sdata[tid] = sdata[tid] + sdata[tid + st];
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let res : f32 = sdata[0];
+    workgroupBarrier();
+    return res;
+}
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg : vec3<u32>,
+    @builtin(num_workgroups) numWg : vec3<u32>,
+    @builtin(local_invocation_id) lid : vec3<u32>
+) {
+    if (p.rows == 0u || p.cols == 0u) { return; }
+    let tid : u32 = lid.x;
+    let upstream : f32 = grad_out_buf[0] / f32(p.rows);
+    let softScale : f32 = upstream * p.softWeight * p.tempVal;
+    let hardScale : f32 = upstream * p.alphaVal;
+
+    var row : u32 = wg.x;
+    loop {
+        if (row >= p.rows) { break; }
+        let baseIdx : u32 = row * p.cols;
+        let st : u32 = row * 4u;
+        let lseST : f32 = row_stats_buf[st];
+        let lseTT : f32 = row_stats_buf[st + 1u];
+        let lseS1 : f32 = row_stats_buf[st + 2u];
+
+        var rowTargetSum : f32 = 0.0;
+        if (p.hasLabels != 0u) {
+            var lts : f32 = 0.0;
+            var c0 : u32 = tid;
+            loop {
+                if (c0 >= p.cols) { break; }
+                lts = lts + dense_targets_buf[baseIdx + c0];
+                c0 = c0 + 256u;
+            }
+            rowTargetSum = aidn_kd_reduce_sum(lts, tid);
+        }
+
+        var c : u32 = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            let zs : f32 = student_buf[baseIdx + c];
+            let pST : f32 = exp(zs * p.invTemp - lseST);
+            let pTT : f32 = exp(teacher_buf[baseIdx + c] * p.invTemp - lseTT);
+            var g : f32 = softScale * (pST - pTT);
+            if (p.hasLabels != 0u) {
+                let pS1 : f32 = exp(zs - lseS1);
+                g = g + hardScale * (rowTargetSum * pS1 - dense_targets_buf[baseIdx + c]);
+            }
+            if (p.addFlag != 0u) {
+                grad_student_buf[baseIdx + c] = grad_student_buf[baseIdx + c] + g;
+            } else {
+                grad_student_buf[baseIdx + c] = g;
+            }
+            c = c + 256u;
+        }
+        row = row + numWg.x;
+    }
+}
+"u8);
+
+    internal static string WgslKdFullBwdIndex => s_wgslKdFullBwdIndex ??= GeneratedKernelUtf8.Decode(@"
+@group(0) @binding(0) var<storage, read> student_buf : array<f32>;
+@group(0) @binding(1) var<storage, read> teacher_buf : array<f32>;
+@group(0) @binding(2) var<storage, read> target_idx_buf : array<i32>;
+@group(0) @binding(3) var<storage, read> row_stats_buf : array<f32>;
+@group(0) @binding(4) var<storage, read> grad_out_buf : array<f32>;
+@group(0) @binding(5) var<storage, read_write> grad_student_buf : array<f32>;
+struct Params {
+    rows : u32,
+    cols : u32,
+    tempVal : f32,
+    invTemp : f32,
+    alphaVal : f32,
+    softWeight : f32,
+    addFlag : u32,
+    pad0 : u32,
+};
+@group(0) @binding(6) var<uniform> p : Params;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg : vec3<u32>,
+    @builtin(num_workgroups) numWg : vec3<u32>,
+    @builtin(local_invocation_id) lid : vec3<u32>
+) {
+    if (p.rows == 0u || p.cols == 0u) { return; }
+    let tid : u32 = lid.x;
+    let upstream : f32 = grad_out_buf[0] / f32(p.rows);
+    let softScale : f32 = upstream * p.softWeight * p.tempVal;
+    let hardScale : f32 = upstream * p.alphaVal;
+
+    var row : u32 = wg.x;
+    loop {
+        if (row >= p.rows) { break; }
+        let baseIdx : u32 = row * p.cols;
+        let st : u32 = row * 4u;
+        let lseST : f32 = row_stats_buf[st];
+        let lseTT : f32 = row_stats_buf[st + 1u];
+        let lseS1 : f32 = row_stats_buf[st + 2u];
+        let y : i32 = target_idx_buf[row];
+        let valid : bool = (y >= 0i) && (u32(y) < p.cols);
+        let uy : u32 = select(0u, u32(y), valid);
+
+        var c : u32 = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            let zs : f32 = student_buf[baseIdx + c];
+            let pST : f32 = exp(zs * p.invTemp - lseST);
+            let pTT : f32 = exp(teacher_buf[baseIdx + c] * p.invTemp - lseTT);
+            var g : f32 = softScale * (pST - pTT);
+            if (valid) {
+                let pS1 : f32 = exp(zs - lseS1);
+                g = g + hardScale * (pS1 - select(0.0, 1.0, c == uy));
+            }
+            if (p.addFlag != 0u) {
+                grad_student_buf[baseIdx + c] = grad_student_buf[baseIdx + c] + g;
+            } else {
+                grad_student_buf[baseIdx + c] = g;
+            }
+            c = c + 256u;
+        }
+        row = row + numWg.x;
+    }
+}
+"u8);
+
+    internal static string WgslKdSparseFwdDense => s_wgslKdSparseFwdDense ??= GeneratedKernelUtf8.Decode(@"
+@group(0) @binding(0) var<storage, read> student_buf : array<f32>;
+@group(0) @binding(1) var<storage, read> top_probs_buf : array<f32>;
+@group(0) @binding(2) var<storage, read> top_idx_buf : array<i32>;
+@group(0) @binding(3) var<storage, read> dense_targets_buf : array<f32>;
+@group(0) @binding(4) var<storage, read_write> row_stats_buf : array<f32>;
+struct Params {
+    rows : u32,
+    cols : u32,
+    kVal : u32,
+    invTemp : f32,
+    tempSq : f32,
+    alphaVal : f32,
+    softWeight : f32,
+    hasLabels : u32,
+};
+@group(0) @binding(5) var<uniform> p : Params;
+
+var<workgroup> sdata : array<f32, 256>;
+var<workgroup> s_topIdx : array<i32, 256>;
+var<workgroup> s_topProb : array<f32, 256>;
+var<workgroup> s_bloom : array<u32, 64>;
+var<workgroup> wg_need_exact : u32;
+var<workgroup> wg_has_tail : u32;
+
+fn aidn_kd_isnan(v : f32) -> bool {
+    let bits : u32 = bitcast<u32>(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+
+fn aidn_kd_isneginf(v : f32) -> bool {
+    return bitcast<u32>(v) == 0xff800000u;
+}
+
+fn aidn_kd_max(a : f32, b : f32) -> f32 {
+    if (aidn_kd_isnan(a)) { return a; }
+    if (aidn_kd_isnan(b)) { return b; }
+    return select(a, b, b > a);
+}
+
+fn aidn_kd_reduce_sum(val : f32, tid : u32) -> f32 {
+    sdata[tid] = val;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sdata[tid] = sdata[tid] + sdata[tid + st];
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let res : f32 = sdata[0];
+    workgroupBarrier();
+    return res;
+}
+
+fn aidn_kd_reduce_max(val : f32, tid : u32) -> f32 {
+    sdata[tid] = val;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sdata[tid] = aidn_kd_max(sdata[tid], sdata[tid + st]);
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let res : f32 = sdata[0];
+    workgroupBarrier();
+    return res;
+}
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg : vec3<u32>,
+    @builtin(num_workgroups) numWg : vec3<u32>,
+    @builtin(local_invocation_id) lid : vec3<u32>
+) {
+    if (p.rows == 0u || p.cols == 0u || p.kVal == 0u) { return; }
+    let tid : u32 = lid.x;
+    var negInfBits : u32 = 0xff800000u;
+    let negInf : f32 = bitcast<f32>(negInfBits);
+
+    var row : u32 = wg.x;
+    loop {
+        if (row >= p.rows) { break; }
+        let baseIdx : u32 = row * p.cols;
+        let kBase : u32 = row * p.kVal;
+        var j0 : u32 = tid;
+        loop {
+            if (j0 >= p.kVal) { break; }
+            s_topIdx[j0] = top_idx_buf[kBase + j0];
+            s_topProb[j0] = top_probs_buf[kBase + j0];
+            j0 = j0 + 256u;
+        }
+        workgroupBarrier();
+
+        var lmaxS : f32 = negInf;
+        var c : u32 = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            lmaxS = aidn_kd_max(lmaxS, student_buf[baseIdx + c]);
+            c = c + 256u;
+        }
+        let maxS : f32 = aidn_kd_reduce_max(lmaxS, tid);
+        let maxST : f32 = maxS * p.invTemp;
+
+        var lsumST : f32 = 0.0;
+        var lsumS1 : f32 = 0.0;
+        c = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            let zs : f32 = student_buf[baseIdx + c];
+            lsumST = lsumST + exp(zs * p.invTemp - maxST);
+            if (p.hasLabels != 0u) {
+                lsumS1 = lsumS1 + exp(zs - maxS);
+            }
+            c = c + 256u;
+        }
+        let lseST : f32 = maxST + log(aidn_kd_reduce_sum(lsumST, tid));
+        var lseS1 : f32 = 0.0;
+        if (p.hasLabels != 0u) {
+            lseS1 = maxS + log(aidn_kd_reduce_sum(lsumS1, tid));
+        }
+
+        var lmT : f32 = 0.0;
+        var lsTop : f32 = 0.0;
+        var ltopKl : f32 = 0.0;
+        var j : u32 = tid;
+        loop {
+            if (j >= p.kVal) { break; }
+            let idx : u32 = u32(s_topIdx[j]);
+            let q : f32 = s_topProb[j];
+            let stuLog : f32 = student_buf[baseIdx + idx] * p.invTemp - lseST;
+            lmT = lmT + q;
+            lsTop = lsTop + exp(stuLog);
+            if (q > 0.0) {
+                ltopKl = ltopKl + q * (log(q) - stuLog);
+            }
+            j = j + 256u;
+        }
+        let mTeacher : f32 = aidn_kd_reduce_sum(lmT, tid);
+        let sTop : f32 = aidn_kd_reduce_sum(lsTop, tid);
+        var rowKl : f32 = aidn_kd_reduce_sum(ltopKl, tid);
+
+        var qTail : f32 = 0.0;
+        var logSTail : f32 = negInf;
+        if (p.kVal < p.cols) {
+            qTail = max(0.0, 1.0 - mTeacher);
+            let fastTail : f32 = 1.0 - sTop;
+            if (tid == 0u) {
+                wg_need_exact = select(0u, 1u, fastTail <= 0.01);
+            }
+            if (workgroupUniformLoad(&wg_need_exact) == 0u) {
+                logSTail = log(fastTail);
+            } else {
+                if (tid < 64u) {
+                    s_bloom[tid] = 0u;
+                }
+                workgroupBarrier();
+                if (tid == 0u) {
+                    var jb : u32 = 0u;
+                    loop {
+                        if (jb >= p.kVal) { break; }
+                        let h : u32 = (u32(s_topIdx[jb]) * 2654435761u) >> 21u;
+                        s_bloom[h >> 5u] = s_bloom[h >> 5u] | (1u << (h & 31u));
+                        jb = jb + 1u;
+                    }
+                }
+                workgroupBarrier();
+
+                var lmaxTail : f32 = negInf;
+                c = tid;
+                loop {
+                    if (c >= p.cols) { break; }
+                    let h : u32 = (c * 2654435761u) >> 21u;
+                    var isTop : bool = false;
+                    if ((s_bloom[h >> 5u] & (1u << (h & 31u))) != 0u) {
+                        var jt : u32 = 0u;
+                        loop {
+                            if (jt >= p.kVal) { break; }
+                            if (u32(s_topIdx[jt]) == c) {
+                                isTop = true;
+                                break;
+                            }
+                            jt = jt + 1u;
+                        }
+                    }
+                    if (!isTop) {
+                        lmaxTail = aidn_kd_max(lmaxTail, student_buf[baseIdx + c] * p.invTemp - lseST);
+                    }
+                    c = c + 256u;
+                }
+                let maxTailLog : f32 = aidn_kd_reduce_max(lmaxTail, tid);
+                if (tid == 0u) {
+                    wg_has_tail = select(0u, 1u, !aidn_kd_isneginf(maxTailLog));
+                }
+                if (workgroupUniformLoad(&wg_has_tail) != 0u) {
+                    var ltailSum : f32 = 0.0;
+                    c = tid;
+                    loop {
+                        if (c >= p.cols) { break; }
+                        let h : u32 = (c * 2654435761u) >> 21u;
+                        var isTop : bool = false;
+                        if ((s_bloom[h >> 5u] & (1u << (h & 31u))) != 0u) {
+                            var jt : u32 = 0u;
+                            loop {
+                                if (jt >= p.kVal) { break; }
+                                if (u32(s_topIdx[jt]) == c) {
+                                    isTop = true;
+                                    break;
+                                }
+                                jt = jt + 1u;
+                            }
+                        }
+                        if (!isTop) {
+                            let l : f32 = student_buf[baseIdx + c] * p.invTemp - lseST;
+                            ltailSum = ltailSum + exp(l - maxTailLog);
+                        }
+                        c = c + 256u;
+                    }
+                    logSTail = maxTailLog + log(aidn_kd_reduce_sum(ltailSum, tid));
+                }
+            }
+            if (qTail > 0.0) {
+                rowKl = rowKl + qTail * (log(qTail) - logSTail);
+            }
+        }
+
+        var hardRow : f32 = 0.0;
+        if (p.hasLabels != 0u) {
+            var lhard : f32 = 0.0;
+            c = tid;
+            loop {
+                if (c >= p.cols) { break; }
+                let tv : f32 = dense_targets_buf[baseIdx + c];
+                if (tv != 0.0) {
+                    lhard = lhard - tv * (student_buf[baseIdx + c] - lseS1);
+                }
+                c = c + 256u;
+            }
+            hardRow = aidn_kd_reduce_sum(lhard, tid);
+        }
+
+        if (tid == 0u) {
+            let st : u32 = row * 6u;
+            row_stats_buf[st] = lseST;
+            row_stats_buf[st + 1u] = lseS1;
+            row_stats_buf[st + 2u] = mTeacher;
+            row_stats_buf[st + 3u] = qTail;
+            row_stats_buf[st + 4u] = logSTail;
+            row_stats_buf[st + 5u] = p.softWeight * (rowKl * p.tempSq) + p.alphaVal * hardRow;
+        }
+        workgroupBarrier();
+        row = row + numWg.x;
+    }
+}
+"u8);
+
+    internal static string WgslKdSparseFwdIndex => s_wgslKdSparseFwdIndex ??= GeneratedKernelUtf8.Decode(@"
+@group(0) @binding(0) var<storage, read> student_buf : array<f32>;
+@group(0) @binding(1) var<storage, read> top_probs_buf : array<f32>;
+@group(0) @binding(2) var<storage, read> top_idx_buf : array<i32>;
+@group(0) @binding(3) var<storage, read> target_idx_buf : array<i32>;
+@group(0) @binding(4) var<storage, read_write> row_stats_buf : array<f32>;
+struct Params {
+    rows : u32,
+    cols : u32,
+    kVal : u32,
+    invTemp : f32,
+    tempSq : f32,
+    alphaVal : f32,
+    softWeight : f32,
+    pad0 : u32,
+};
+@group(0) @binding(5) var<uniform> p : Params;
+
+var<workgroup> sdata : array<f32, 256>;
+var<workgroup> s_topIdx : array<i32, 256>;
+var<workgroup> s_topProb : array<f32, 256>;
+var<workgroup> s_bloom : array<u32, 64>;
+var<workgroup> wg_need_exact : u32;
+var<workgroup> wg_has_tail : u32;
+
+fn aidn_kd_isnan(v : f32) -> bool {
+    let bits : u32 = bitcast<u32>(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+
+fn aidn_kd_isneginf(v : f32) -> bool {
+    return bitcast<u32>(v) == 0xff800000u;
+}
+
+fn aidn_kd_max(a : f32, b : f32) -> f32 {
+    if (aidn_kd_isnan(a)) { return a; }
+    if (aidn_kd_isnan(b)) { return b; }
+    return select(a, b, b > a);
+}
+
+fn aidn_kd_reduce_sum(val : f32, tid : u32) -> f32 {
+    sdata[tid] = val;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sdata[tid] = sdata[tid] + sdata[tid + st];
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let res : f32 = sdata[0];
+    workgroupBarrier();
+    return res;
+}
+
+fn aidn_kd_reduce_max(val : f32, tid : u32) -> f32 {
+    sdata[tid] = val;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sdata[tid] = aidn_kd_max(sdata[tid], sdata[tid + st]);
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let res : f32 = sdata[0];
+    workgroupBarrier();
+    return res;
+}
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg : vec3<u32>,
+    @builtin(num_workgroups) numWg : vec3<u32>,
+    @builtin(local_invocation_id) lid : vec3<u32>
+) {
+    if (p.rows == 0u || p.cols == 0u || p.kVal == 0u) { return; }
+    let tid : u32 = lid.x;
+    var negInfBits : u32 = 0xff800000u;
+    let negInf : f32 = bitcast<f32>(negInfBits);
+
+    var row : u32 = wg.x;
+    loop {
+        if (row >= p.rows) { break; }
+        let baseIdx : u32 = row * p.cols;
+        let kBase : u32 = row * p.kVal;
+        var j0 : u32 = tid;
+        loop {
+            if (j0 >= p.kVal) { break; }
+            s_topIdx[j0] = top_idx_buf[kBase + j0];
+            s_topProb[j0] = top_probs_buf[kBase + j0];
+            j0 = j0 + 256u;
+        }
+        workgroupBarrier();
+
+        var lmaxS : f32 = negInf;
+        var c : u32 = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            lmaxS = aidn_kd_max(lmaxS, student_buf[baseIdx + c]);
+            c = c + 256u;
+        }
+        let maxS : f32 = aidn_kd_reduce_max(lmaxS, tid);
+        let maxST : f32 = maxS * p.invTemp;
+
+        var lsumST : f32 = 0.0;
+        var lsumS1 : f32 = 0.0;
+        c = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            let zs : f32 = student_buf[baseIdx + c];
+            lsumST = lsumST + exp(zs * p.invTemp - maxST);
+            lsumS1 = lsumS1 + exp(zs - maxS);
+            c = c + 256u;
+        }
+        let lseST : f32 = maxST + log(aidn_kd_reduce_sum(lsumST, tid));
+        let lseS1 : f32 = maxS + log(aidn_kd_reduce_sum(lsumS1, tid));
+
+        var lmT : f32 = 0.0;
+        var lsTop : f32 = 0.0;
+        var ltopKl : f32 = 0.0;
+        var j : u32 = tid;
+        loop {
+            if (j >= p.kVal) { break; }
+            let idx : u32 = u32(s_topIdx[j]);
+            let q : f32 = s_topProb[j];
+            let stuLog : f32 = student_buf[baseIdx + idx] * p.invTemp - lseST;
+            lmT = lmT + q;
+            lsTop = lsTop + exp(stuLog);
+            if (q > 0.0) {
+                ltopKl = ltopKl + q * (log(q) - stuLog);
+            }
+            j = j + 256u;
+        }
+        let mTeacher : f32 = aidn_kd_reduce_sum(lmT, tid);
+        let sTop : f32 = aidn_kd_reduce_sum(lsTop, tid);
+        var rowKl : f32 = aidn_kd_reduce_sum(ltopKl, tid);
+
+        var qTail : f32 = 0.0;
+        var logSTail : f32 = negInf;
+        if (p.kVal < p.cols) {
+            qTail = max(0.0, 1.0 - mTeacher);
+            let fastTail : f32 = 1.0 - sTop;
+            if (tid == 0u) {
+                wg_need_exact = select(0u, 1u, fastTail <= 0.01);
+            }
+            if (workgroupUniformLoad(&wg_need_exact) == 0u) {
+                logSTail = log(fastTail);
+            } else {
+                if (tid < 64u) {
+                    s_bloom[tid] = 0u;
+                }
+                workgroupBarrier();
+                if (tid == 0u) {
+                    var jb : u32 = 0u;
+                    loop {
+                        if (jb >= p.kVal) { break; }
+                        let h : u32 = (u32(s_topIdx[jb]) * 2654435761u) >> 21u;
+                        s_bloom[h >> 5u] = s_bloom[h >> 5u] | (1u << (h & 31u));
+                        jb = jb + 1u;
+                    }
+                }
+                workgroupBarrier();
+
+                var lmaxTail : f32 = negInf;
+                c = tid;
+                loop {
+                    if (c >= p.cols) { break; }
+                    let h : u32 = (c * 2654435761u) >> 21u;
+                    var isTop : bool = false;
+                    if ((s_bloom[h >> 5u] & (1u << (h & 31u))) != 0u) {
+                        var jt : u32 = 0u;
+                        loop {
+                            if (jt >= p.kVal) { break; }
+                            if (u32(s_topIdx[jt]) == c) {
+                                isTop = true;
+                                break;
+                            }
+                            jt = jt + 1u;
+                        }
+                    }
+                    if (!isTop) {
+                        lmaxTail = aidn_kd_max(lmaxTail, student_buf[baseIdx + c] * p.invTemp - lseST);
+                    }
+                    c = c + 256u;
+                }
+                let maxTailLog : f32 = aidn_kd_reduce_max(lmaxTail, tid);
+                if (tid == 0u) {
+                    wg_has_tail = select(0u, 1u, !aidn_kd_isneginf(maxTailLog));
+                }
+                if (workgroupUniformLoad(&wg_has_tail) != 0u) {
+                    var ltailSum : f32 = 0.0;
+                    c = tid;
+                    loop {
+                        if (c >= p.cols) { break; }
+                        let h : u32 = (c * 2654435761u) >> 21u;
+                        var isTop : bool = false;
+                        if ((s_bloom[h >> 5u] & (1u << (h & 31u))) != 0u) {
+                            var jt : u32 = 0u;
+                            loop {
+                                if (jt >= p.kVal) { break; }
+                                if (u32(s_topIdx[jt]) == c) {
+                                    isTop = true;
+                                    break;
+                                }
+                                jt = jt + 1u;
+                            }
+                        }
+                        if (!isTop) {
+                            let l : f32 = student_buf[baseIdx + c] * p.invTemp - lseST;
+                            ltailSum = ltailSum + exp(l - maxTailLog);
+                        }
+                        c = c + 256u;
+                    }
+                    logSTail = maxTailLog + log(aidn_kd_reduce_sum(ltailSum, tid));
+                }
+            }
+            if (qTail > 0.0) {
+                rowKl = rowKl + qTail * (log(qTail) - logSTail);
+            }
+        }
+
+        if (tid == 0u) {
+            let y : i32 = target_idx_buf[row];
+            var hardRow : f32 = 0.0;
+            if (y >= 0i && u32(y) < p.cols) {
+                hardRow = -(student_buf[baseIdx + u32(y)] - lseS1);
+            }
+            let st : u32 = row * 6u;
+            row_stats_buf[st] = lseST;
+            row_stats_buf[st + 1u] = lseS1;
+            row_stats_buf[st + 2u] = mTeacher;
+            row_stats_buf[st + 3u] = qTail;
+            row_stats_buf[st + 4u] = logSTail;
+            row_stats_buf[st + 5u] = p.softWeight * (rowKl * p.tempSq) + p.alphaVal * hardRow;
+        }
+        workgroupBarrier();
+        row = row + numWg.x;
+    }
+}
+"u8);
+
+    internal static string WgslKdSparseBwdDense => s_wgslKdSparseBwdDense ??= GeneratedKernelUtf8.Decode(@"
+@group(0) @binding(0) var<storage, read> student_buf : array<f32>;
+@group(0) @binding(1) var<storage, read> top_probs_buf : array<f32>;
+@group(0) @binding(2) var<storage, read> top_idx_buf : array<i32>;
+@group(0) @binding(3) var<storage, read> dense_targets_buf : array<f32>;
+@group(0) @binding(4) var<storage, read> row_stats_buf : array<f32>;
+@group(0) @binding(5) var<storage, read> grad_out_buf : array<f32>;
+@group(0) @binding(6) var<storage, read_write> grad_student_buf : array<f32>;
+struct Params {
+    rows : u32,
+    cols : u32,
+    kVal : u32,
+    tempVal : f32,
+    invTemp : f32,
+    alphaVal : f32,
+    softWeight : f32,
+    hasLabels : u32,
+    addFlag : u32,
+    pad0 : u32,
+    pad1 : u32,
+    pad2 : u32,
+};
+@group(0) @binding(7) var<uniform> p : Params;
+
+var<workgroup> sdata : array<f32, 256>;
+var<workgroup> s_topIdx : array<i32, 256>;
+var<workgroup> s_topProb : array<f32, 256>;
+var<workgroup> s_prevDst : array<f32, 256>;
+
+fn aidn_kd_isneginf(v : f32) -> bool {
+    return bitcast<u32>(v) == 0xff800000u;
+}
+
+fn aidn_kd_reduce_sum(val : f32, tid : u32) -> f32 {
+    sdata[tid] = val;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sdata[tid] = sdata[tid] + sdata[tid + st];
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let res : f32 = sdata[0];
+    workgroupBarrier();
+    return res;
+}
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg : vec3<u32>,
+    @builtin(num_workgroups) numWg : vec3<u32>,
+    @builtin(local_invocation_id) lid : vec3<u32>
+) {
+    if (p.rows == 0u || p.cols == 0u || p.kVal == 0u) { return; }
+    let tid : u32 = lid.x;
+    let upstream : f32 = grad_out_buf[0] / f32(p.rows);
+    let softScale : f32 = upstream * p.softWeight * p.tempVal;
+    let hardScale : f32 = upstream * p.alphaVal;
+
+    var row : u32 = wg.x;
+    loop {
+        if (row >= p.rows) { break; }
+        let baseIdx : u32 = row * p.cols;
+        let kBase : u32 = row * p.kVal;
+        var j0 : u32 = tid;
+        loop {
+            if (j0 >= p.kVal) { break; }
+            let idx : i32 = top_idx_buf[kBase + j0];
+            s_topIdx[j0] = idx;
+            s_topProb[j0] = top_probs_buf[kBase + j0];
+            s_prevDst[j0] = select(0.0, grad_student_buf[baseIdx + u32(idx)], p.addFlag != 0u);
+            j0 = j0 + 256u;
+        }
+        storageBarrier();
+        workgroupBarrier();
+
+        let st : u32 = row * 6u;
+        let lseST : f32 = row_stats_buf[st];
+        let lseS1 : f32 = row_stats_buf[st + 1u];
+        let mTeacher : f32 = row_stats_buf[st + 2u];
+        let qTail : f32 = row_stats_buf[st + 3u];
+        let logSTail : f32 = row_stats_buf[st + 4u];
+        let totalMass : f32 = select(mTeacher + qTail, mTeacher, p.kVal == p.cols);
+        let hasActiveTail : bool = (p.kVal < p.cols) && (qTail > 0.0) && !aidn_kd_isneginf(logSTail);
+
+        var rowTargetSum : f32 = 0.0;
+        if (p.hasLabels != 0u) {
+            var lts : f32 = 0.0;
+            var c0 : u32 = tid;
+            loop {
+                if (c0 >= p.cols) { break; }
+                lts = lts + dense_targets_buf[baseIdx + c0];
+                c0 = c0 + 256u;
+            }
+            rowTargetSum = aidn_kd_reduce_sum(lts, tid);
+        }
+
+        var c : u32 = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            let zs : f32 = student_buf[baseIdx + c];
+            let l : f32 = zs * p.invTemp - lseST;
+            let pST : f32 = exp(l);
+            var tailTarget : f32 = 0.0;
+            if (hasActiveTail) {
+                tailTarget = qTail * exp(min(l - logSTail, 2.0));
+            }
+            var g : f32 = softScale * (totalMass * pST - tailTarget);
+            if (p.hasLabels != 0u) {
+                let pS1 : f32 = exp(zs - lseS1);
+                g = g + hardScale * (rowTargetSum * pS1 - dense_targets_buf[baseIdx + c]);
+            }
+            if (p.addFlag != 0u) {
+                grad_student_buf[baseIdx + c] = grad_student_buf[baseIdx + c] + g;
+            } else {
+                grad_student_buf[baseIdx + c] = g;
+            }
+            c = c + 256u;
+        }
+        storageBarrier();
+        workgroupBarrier();
+
+        var j : u32 = tid;
+        loop {
+            if (j >= p.kVal) { break; }
+            let cu : u32 = u32(s_topIdx[j]);
+            let zs : f32 = student_buf[baseIdx + cu];
+            let pST : f32 = exp(zs * p.invTemp - lseST);
+            var g : f32 = softScale * (totalMass * pST - s_topProb[j]);
+            if (p.hasLabels != 0u) {
+                let pS1 : f32 = exp(zs - lseS1);
+                g = g + hardScale * (rowTargetSum * pS1 - dense_targets_buf[baseIdx + cu]);
+            }
+            grad_student_buf[baseIdx + cu] = s_prevDst[j] + g;
+            j = j + 256u;
+        }
+        storageBarrier();
+        workgroupBarrier();
+        row = row + numWg.x;
+    }
+}
+"u8);
+
+    internal static string WgslKdSparseBwdIndex => s_wgslKdSparseBwdIndex ??= GeneratedKernelUtf8.Decode(@"
+@group(0) @binding(0) var<storage, read> student_buf : array<f32>;
+@group(0) @binding(1) var<storage, read> top_probs_buf : array<f32>;
+@group(0) @binding(2) var<storage, read> top_idx_buf : array<i32>;
+@group(0) @binding(3) var<storage, read> target_idx_buf : array<i32>;
+@group(0) @binding(4) var<storage, read> row_stats_buf : array<f32>;
+@group(0) @binding(5) var<storage, read> grad_out_buf : array<f32>;
+@group(0) @binding(6) var<storage, read_write> grad_student_buf : array<f32>;
+struct Params {
+    rows : u32,
+    cols : u32,
+    kVal : u32,
+    tempVal : f32,
+    invTemp : f32,
+    alphaVal : f32,
+    softWeight : f32,
+    addFlag : u32,
+};
+@group(0) @binding(7) var<uniform> p : Params;
+
+var<workgroup> s_topIdx : array<i32, 256>;
+var<workgroup> s_topProb : array<f32, 256>;
+var<workgroup> s_prevDst : array<f32, 256>;
+
+fn aidn_kd_isneginf(v : f32) -> bool {
+    return bitcast<u32>(v) == 0xff800000u;
+}
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg : vec3<u32>,
+    @builtin(num_workgroups) numWg : vec3<u32>,
+    @builtin(local_invocation_id) lid : vec3<u32>
+) {
+    if (p.rows == 0u || p.cols == 0u || p.kVal == 0u) { return; }
+    let tid : u32 = lid.x;
+    let upstream : f32 = grad_out_buf[0] / f32(p.rows);
+    let softScale : f32 = upstream * p.softWeight * p.tempVal;
+    let hardScale : f32 = upstream * p.alphaVal;
+
+    var row : u32 = wg.x;
+    loop {
+        if (row >= p.rows) { break; }
+        let baseIdx : u32 = row * p.cols;
+        let kBase : u32 = row * p.kVal;
+        var j0 : u32 = tid;
+        loop {
+            if (j0 >= p.kVal) { break; }
+            let idx : i32 = top_idx_buf[kBase + j0];
+            s_topIdx[j0] = idx;
+            s_topProb[j0] = top_probs_buf[kBase + j0];
+            s_prevDst[j0] = select(0.0, grad_student_buf[baseIdx + u32(idx)], p.addFlag != 0u);
+            j0 = j0 + 256u;
+        }
+        storageBarrier();
+        workgroupBarrier();
+
+        let st : u32 = row * 6u;
+        let lseST : f32 = row_stats_buf[st];
+        let lseS1 : f32 = row_stats_buf[st + 1u];
+        let mTeacher : f32 = row_stats_buf[st + 2u];
+        let qTail : f32 = row_stats_buf[st + 3u];
+        let logSTail : f32 = row_stats_buf[st + 4u];
+        let totalMass : f32 = select(mTeacher + qTail, mTeacher, p.kVal == p.cols);
+        let hasActiveTail : bool = (p.kVal < p.cols) && (qTail > 0.0) && !aidn_kd_isneginf(logSTail);
+        let y : i32 = target_idx_buf[row];
+        let valid : bool = (y >= 0i) && (u32(y) < p.cols);
+        let uy : u32 = select(0u, u32(y), valid);
+
+        var c : u32 = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            let zs : f32 = student_buf[baseIdx + c];
+            let l : f32 = zs * p.invTemp - lseST;
+            let pST : f32 = exp(l);
+            var tailTarget : f32 = 0.0;
+            if (hasActiveTail) {
+                tailTarget = qTail * exp(min(l - logSTail, 2.0));
+            }
+            var g : f32 = softScale * (totalMass * pST - tailTarget);
+            if (valid) {
+                let pS1 : f32 = exp(zs - lseS1);
+                g = g + hardScale * (pS1 - select(0.0, 1.0, c == uy));
+            }
+            if (p.addFlag != 0u) {
+                grad_student_buf[baseIdx + c] = grad_student_buf[baseIdx + c] + g;
+            } else {
+                grad_student_buf[baseIdx + c] = g;
+            }
+            c = c + 256u;
+        }
+        storageBarrier();
+        workgroupBarrier();
+
+        var j : u32 = tid;
+        loop {
+            if (j >= p.kVal) { break; }
+            let cu : u32 = u32(s_topIdx[j]);
+            let zs : f32 = student_buf[baseIdx + cu];
+            let pST : f32 = exp(zs * p.invTemp - lseST);
+            var g : f32 = softScale * (totalMass * pST - s_topProb[j]);
+            if (valid) {
+                let pS1 : f32 = exp(zs - lseS1);
+                g = g + hardScale * (pS1 - select(0.0, 1.0, cu == uy));
+            }
+            grad_student_buf[baseIdx + cu] = s_prevDst[j] + g;
+            j = j + 256u;
+        }
+        storageBarrier();
+        workgroupBarrier();
+        row = row + numWg.x;
+    }
+}
+"u8);
+
+    internal static string WgslKdTempSoftmaxTopK => s_wgslKdTempSoftmaxTopK ??= GeneratedKernelUtf8.Decode(@"
+@group(0) @binding(0) var<storage, read> logits_buf : array<f32>;
+@group(0) @binding(1) var<storage, read_write> top_probs_buf : array<f32>;
+@group(0) @binding(2) var<storage, read_write> top_idx_buf : array<i32>;
+struct Params {
+    rows : u32,
+    cols : u32,
+    kVal : u32,
+    invTemp : f32,
+};
+@group(0) @binding(3) var<uniform> p : Params;
+
+var<workgroup> sdata : array<f32, 256>;
+var<workgroup> s_val : array<f32, 256>;
+var<workgroup> s_idx : array<i32, 256>;
+
+fn aidn_kd_isnan(v : f32) -> bool {
+    let bits : u32 = bitcast<u32>(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+
+fn aidn_kd_max(a : f32, b : f32) -> f32 {
+    if (aidn_kd_isnan(a)) { return a; }
+    if (aidn_kd_isnan(b)) { return b; }
+    return select(a, b, b > a);
+}
+
+fn aidn_kd_reduce_sum(val : f32, tid : u32) -> f32 {
+    sdata[tid] = val;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sdata[tid] = sdata[tid] + sdata[tid + st];
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let res : f32 = sdata[0];
+    workgroupBarrier();
+    return res;
+}
+
+fn aidn_kd_reduce_max(val : f32, tid : u32) -> f32 {
+    sdata[tid] = val;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sdata[tid] = aidn_kd_max(sdata[tid], sdata[tid + st]);
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let res : f32 = sdata[0];
+    workgroupBarrier();
+    return res;
+}
+
+fn aidn_kd_topk_before(va : f32, ia : i32, vb : f32, ib : i32) -> bool {
+    if (ia < 0i) { return false; }
+    if (ib < 0i) { return true; }
+    let na : bool = aidn_kd_isnan(va);
+    let nb : bool = aidn_kd_isnan(vb);
+    if (na != nb) { return na; }
+    if (!na && va != vb) { return va > vb; }
+    return ia < ib;
+}
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg : vec3<u32>,
+    @builtin(num_workgroups) numWg : vec3<u32>,
+    @builtin(local_invocation_id) lid : vec3<u32>
+) {
+    if (p.rows == 0u || p.cols == 0u || p.kVal == 0u) { return; }
+    let tid : u32 = lid.x;
+    var negInfBits : u32 = 0xff800000u;
+    let negInf : f32 = bitcast<f32>(negInfBits);
+
+    var row : u32 = wg.x;
+    loop {
+        if (row >= p.rows) { break; }
+        let baseIdx : u32 = row * p.cols;
+        var myVal : array<f32, 8>;
+        var myIdx : array<i32, 8>;
+        var myCount : i32 = 0i;
+        var myTotal : i32 = 0i;
+        var lmax : f32 = negInf;
+
+        var c : u32 = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            let v : f32 = logits_buf[baseIdx + c];
+            let ci : i32 = i32(c);
+            lmax = aidn_kd_max(lmax, v);
+            myTotal = myTotal + 1i;
+            if (myCount < 8i || aidn_kd_topk_before(v, ci, myVal[7], myIdx[7])) {
+                var pos : i32 = myCount;
+                var j : i32 = 0i;
+                loop {
+                    if (j >= myCount) { break; }
+                    if (aidn_kd_topk_before(v, ci, myVal[j], myIdx[j])) {
+                        pos = j;
+                        break;
+                    }
+                    j = j + 1i;
+                }
+                if (pos < 8i) {
+                    let last : i32 = select(7i, myCount, myCount < 8i);
+                    var m : i32 = last;
+                    loop {
+                        if (m <= pos) { break; }
+                        myVal[m] = myVal[m - 1i];
+                        myIdx[m] = myIdx[m - 1i];
+                        m = m - 1i;
+                    }
+                    myVal[pos] = v;
+                    myIdx[pos] = ci;
+                    if (myCount < 8i) {
+                        myCount = myCount + 1i;
+                    }
+                }
+            }
+            c = c + 256u;
+        }
+
+        let maxZ : f32 = aidn_kd_reduce_max(lmax, tid);
+        let maxZT : f32 = maxZ * p.invTemp;
+        var lsum : f32 = 0.0;
+        c = tid;
+        loop {
+            if (c >= p.cols) { break; }
+            lsum = lsum + exp(logits_buf[baseIdx + c] * p.invTemp - maxZT);
+            c = c + 256u;
+        }
+        let lse : f32 = maxZT + log(aidn_kd_reduce_sum(lsum, tid));
+
+        var head : i32 = 0i;
+        var popped : i32 = 0i;
+        let outBase : u32 = row * p.kVal;
+
+        var step : u32 = 0u;
+        loop {
+            if (step >= p.kVal) { break; }
+            if (head < myCount) {
+                s_val[tid] = myVal[head];
+                s_idx[tid] = myIdx[head];
+            } else {
+                s_val[tid] = negInf;
+                s_idx[tid] = -1i;
+            }
+            workgroupBarrier();
+
+            var st : u32 = 128u;
+            loop {
+                if (st == 0u) { break; }
+                if (tid < st) {
+                    let bv : f32 = s_val[tid + st];
+                    let bi : i32 = s_idx[tid + st];
+                    if (aidn_kd_topk_before(bv, bi, s_val[tid], s_idx[tid])) {
+                        s_val[tid] = bv;
+                        s_idx[tid] = bi;
+                    }
+                }
+                workgroupBarrier();
+                st = st >> 1u;
+            }
+
+            let winVal : f32 = s_val[0];
+            let winIdx : i32 = s_idx[0];
+            if (tid == 0u) {
+                top_idx_buf[outBase + step] = winIdx;
+                top_probs_buf[outBase + step] = select(exp(winVal * p.invTemp - lse), winVal, aidn_kd_isnan(winVal));
+            }
+            workgroupBarrier();
+
+            if (head < myCount && myIdx[head] == winIdx) {
+                head = head + 1i;
+                popped = popped + 1i;
+                if (head == myCount && popped < myTotal) {
+                    head = 0i;
+                    myCount = 0i;
+                    var cr : u32 = tid;
+                    loop {
+                        if (cr >= p.cols) { break; }
+                        let v : f32 = logits_buf[baseIdx + cr];
+                        let ci : i32 = i32(cr);
+                        if (aidn_kd_topk_before(winVal, winIdx, v, ci)) {
+                            if (myCount < 8i || aidn_kd_topk_before(v, ci, myVal[7], myIdx[7])) {
+                                var pos : i32 = myCount;
+                                var j : i32 = 0i;
+                                loop {
+                                    if (j >= myCount) { break; }
+                                    if (aidn_kd_topk_before(v, ci, myVal[j], myIdx[j])) {
+                                        pos = j;
+                                        break;
+                                    }
+                                    j = j + 1i;
+                                }
+                                if (pos < 8i) {
+                                    let last : i32 = select(7i, myCount, myCount < 8i);
+                                    var m : i32 = last;
+                                    loop {
+                                        if (m <= pos) { break; }
+                                        myVal[m] = myVal[m - 1i];
+                                        myIdx[m] = myIdx[m - 1i];
+                                        m = m - 1i;
+                                    }
+                                    myVal[pos] = v;
+                                    myIdx[pos] = ci;
+                                    if (myCount < 8i) {
+                                        myCount = myCount + 1i;
+                                    }
+                                }
+                            }
+                        }
+                        cr = cr + 256u;
+                    }
+                }
+            }
+            step = step + 1u;
+        }
+        row = row + numWg.x;
+    }
+}
+"u8);
+
+    private static int ComputeWebGpuKdWorkgroups(int rows)
+        => Math.Min(4096, Math.Max(1, rows));
+
+    bool IKnowledgeDistillationBackend.TryDistillationLossForward(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherLogits,
+        IGpuBuffer? trueTargets,
+        IGpuBuffer? trueTargetIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer lossOut,
+        int rows,
+        int cols,
+        float temperature,
+        float alpha)
+    {
+        if (rows <= 0 || cols <= 0 || !(temperature > 0f) || trueTargets is not null && trueTargetIndices is not null)
+            return false;
+
+        int workgroups = ComputeWebGpuKdWorkgroups(rows);
+        if (!CanLaunchGeneratedFused(4, workgroups) || !CanLaunchGeneratedFused(2, 1))
+            return false;
+
+        long total = (long)rows * cols;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherLogits, total, nameof(teacherLogits));
+        GpuBufferCapacity.Require(rowStats, 4L * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(lossOut, 1, nameof(lossOut));
+
+        bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
+        bool useIndex = hasLabels && trueTargetIndices is not null;
+        float invTemp = 1f / temperature;
+        float tempSq = temperature * temperature;
+        float effAlpha = hasLabels ? alpha : 0f;
+        float softWeight = hasLabels ? (1f - alpha) : 1f;
+
+        if (useIndex && trueTargetIndices is not null)
+        {
+            GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
+            DispatchGeneratedFusedAsync(
+                "KdFullFwdIndex",
+                WgslKdFullFwdIndex,
+                new[] { studentLogits, teacherLogits, trueTargetIndices, rowStats },
+                new[] { U32Bits(rows), U32Bits(cols), invTemp, tempSq, effAlpha, softWeight, 0f, 0f },
+                workgroups).GetAwaiter().GetResult();
+        }
+        else
+        {
+            if (hasLabels && trueTargets is not null)
+                GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
+            IGpuBuffer denseBuf = hasLabels && trueTargets is not null ? trueTargets : studentLogits;
+            DispatchGeneratedFusedAsync(
+                "KdFullFwdDense",
+                WgslKdFullFwdDense,
+                new[] { studentLogits, teacherLogits, denseBuf, rowStats },
+                new[] { U32Bits(rows), U32Bits(cols), invTemp, tempSq, effAlpha, softWeight, U32Bits(hasLabels ? 1 : 0), 0f },
+                workgroups).GetAwaiter().GetResult();
+        }
+
+        DispatchGeneratedFusedAsync(
+            "KdReduceLossStrided",
+            WgslKdReduceLossStrided,
+            new[] { rowStats, lossOut },
+            new[] { U32Bits(rows), U32Bits(4), U32Bits(3), 0f },
+            1).GetAwaiter().GetResult();
+        return true;
+    }
+
+    bool IKnowledgeDistillationBackend.TryDistillationLossBackward(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherLogits,
+        IGpuBuffer? trueTargets,
+        IGpuBuffer? trueTargetIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer gradOutput,
+        IGpuBuffer gradStudentLogits,
+        int rows,
+        int cols,
+        float temperature,
+        float alpha,
+        bool add)
+    {
+        if (rows <= 0 || cols <= 0 || !(temperature > 0f) || trueTargets is not null && trueTargetIndices is not null)
+            return false;
+
+        int workgroups = ComputeWebGpuKdWorkgroups(rows);
+        if (!CanLaunchGeneratedFused(6, workgroups))
+            return false;
+
+        long total = (long)rows * cols;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherLogits, total, nameof(teacherLogits));
+        GpuBufferCapacity.Require(rowStats, 4L * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(gradOutput, 1, nameof(gradOutput));
+        GpuBufferCapacity.Require(gradStudentLogits, total, nameof(gradStudentLogits));
+
+        bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
+        bool useIndex = hasLabels && trueTargetIndices is not null;
+        float invTemp = 1f / temperature;
+        float effAlpha = hasLabels ? alpha : 0f;
+        float softWeight = hasLabels ? (1f - alpha) : 1f;
+        float addBits = U32Bits(add ? 1 : 0);
+
+        if (useIndex && trueTargetIndices is not null)
+        {
+            GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
+            DispatchGeneratedFusedAsync(
+                "KdFullBwdIndex",
+                WgslKdFullBwdIndex,
+                new[] { studentLogits, teacherLogits, trueTargetIndices, rowStats, gradOutput, gradStudentLogits },
+                new[] { U32Bits(rows), U32Bits(cols), temperature, invTemp, effAlpha, softWeight, addBits, 0f },
+                workgroups).GetAwaiter().GetResult();
+            return true;
+        }
+
+        if (hasLabels && trueTargets is not null)
+            GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
+        IGpuBuffer denseBuf = hasLabels && trueTargets is not null ? trueTargets : studentLogits;
+        DispatchGeneratedFusedAsync(
+            "KdFullBwdDense",
+            WgslKdFullBwdDense,
+            new[] { studentLogits, teacherLogits, denseBuf, rowStats, gradOutput, gradStudentLogits },
+            new[] { U32Bits(rows), U32Bits(cols), temperature, invTemp, effAlpha, softWeight, U32Bits(hasLabels ? 1 : 0), addBits },
+            workgroups).GetAwaiter().GetResult();
+        return true;
+    }
+
+    bool IKnowledgeDistillationBackend.TrySparseTopKDistillationLossForward(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs,
+        IGpuBuffer teacherTopIndices,
+        IGpuBuffer? trueTargets,
+        IGpuBuffer? trueTargetIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer lossOut,
+        int rows,
+        int cols,
+        int k,
+        float temperature,
+        float alpha)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
+            || !(temperature > 0f) || trueTargets is not null && trueTargetIndices is not null)
+        {
+            return false;
+        }
+
+        int workgroups = ComputeWebGpuKdWorkgroups(rows);
+        if (!CanLaunchGeneratedFused(5, workgroups) || !CanLaunchGeneratedFused(2, 1))
+            return false;
+
+        long total = (long)rows * cols;
+        long topTotal = (long)rows * k;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
+        GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
+        GpuBufferCapacity.Require(rowStats, 6L * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(lossOut, 1, nameof(lossOut));
+
+        bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
+        bool useIndex = hasLabels && trueTargetIndices is not null;
+        float invTemp = 1f / temperature;
+        float tempSq = temperature * temperature;
+        float effAlpha = hasLabels ? alpha : 0f;
+        float softWeight = hasLabels ? (1f - alpha) : 1f;
+
+        if (useIndex && trueTargetIndices is not null)
+        {
+            GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
+            DispatchGeneratedFusedAsync(
+                "KdSparseFwdIndex",
+                WgslKdSparseFwdIndex,
+                new[] { studentLogits, teacherTopProbs, teacherTopIndices, trueTargetIndices, rowStats },
+                new[] { U32Bits(rows), U32Bits(cols), U32Bits(k), invTemp, tempSq, effAlpha, softWeight, 0f },
+                workgroups).GetAwaiter().GetResult();
+        }
+        else
+        {
+            if (hasLabels && trueTargets is not null)
+                GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
+            IGpuBuffer denseBuf = hasLabels && trueTargets is not null ? trueTargets : studentLogits;
+            DispatchGeneratedFusedAsync(
+                "KdSparseFwdDense",
+                WgslKdSparseFwdDense,
+                new[] { studentLogits, teacherTopProbs, teacherTopIndices, denseBuf, rowStats },
+                new[] { U32Bits(rows), U32Bits(cols), U32Bits(k), invTemp, tempSq, effAlpha, softWeight, U32Bits(hasLabels ? 1 : 0) },
+                workgroups).GetAwaiter().GetResult();
+        }
+
+        DispatchGeneratedFusedAsync(
+            "KdReduceLossStrided",
+            WgslKdReduceLossStrided,
+            new[] { rowStats, lossOut },
+            new[] { U32Bits(rows), U32Bits(6), U32Bits(5), 0f },
+            1).GetAwaiter().GetResult();
+        return true;
+    }
+
+    bool IKnowledgeDistillationBackend.TrySparseTopKDistillationLossBackward(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs,
+        IGpuBuffer teacherTopIndices,
+        IGpuBuffer? trueTargets,
+        IGpuBuffer? trueTargetIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer gradOutput,
+        IGpuBuffer gradStudentLogits,
+        int rows,
+        int cols,
+        int k,
+        float temperature,
+        float alpha,
+        bool add)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
+            || !(temperature > 0f) || trueTargets is not null && trueTargetIndices is not null)
+        {
+            return false;
+        }
+
+        int workgroups = ComputeWebGpuKdWorkgroups(rows);
+        if (!CanLaunchGeneratedFused(7, workgroups))
+            return false;
+
+        long total = (long)rows * cols;
+        long topTotal = (long)rows * k;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
+        GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
+        GpuBufferCapacity.Require(rowStats, 6L * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(gradOutput, 1, nameof(gradOutput));
+        GpuBufferCapacity.Require(gradStudentLogits, total, nameof(gradStudentLogits));
+
+        bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
+        bool useIndex = hasLabels && trueTargetIndices is not null;
+        float invTemp = 1f / temperature;
+        float effAlpha = hasLabels ? alpha : 0f;
+        float softWeight = hasLabels ? (1f - alpha) : 1f;
+        float addBits = U32Bits(add ? 1 : 0);
+
+        if (useIndex && trueTargetIndices is not null)
+        {
+            GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
+            DispatchGeneratedFusedAsync(
+                "KdSparseBwdIndex",
+                WgslKdSparseBwdIndex,
+                new[] { studentLogits, teacherTopProbs, teacherTopIndices, trueTargetIndices, rowStats, gradOutput, gradStudentLogits },
+                new[] { U32Bits(rows), U32Bits(cols), U32Bits(k), temperature, invTemp, effAlpha, softWeight, addBits },
+                workgroups).GetAwaiter().GetResult();
+            return true;
+        }
+
+        if (hasLabels && trueTargets is not null)
+            GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
+        IGpuBuffer denseBuf = hasLabels && trueTargets is not null ? trueTargets : studentLogits;
+        DispatchGeneratedFusedAsync(
+            "KdSparseBwdDense",
+            WgslKdSparseBwdDense,
+            new[] { studentLogits, teacherTopProbs, teacherTopIndices, denseBuf, rowStats, gradOutput, gradStudentLogits },
+            new[] { U32Bits(rows), U32Bits(cols), U32Bits(k), temperature, invTemp, effAlpha, softWeight, U32Bits(hasLabels ? 1 : 0), addBits, 0f, 0f, 0f },
+            workgroups).GetAwaiter().GetResult();
+        return true;
+    }
+
+    bool IKnowledgeDistillationBackend.TryTemperatureSoftmaxTopK(
+        IGpuBuffer logits,
+        IGpuBuffer topProbs,
+        IGpuBuffer topIndices,
+        int rows,
+        int cols,
+        int k,
+        float temperature)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK || !(temperature > 0f))
+            return false;
+
+        int workgroups = ComputeWebGpuKdWorkgroups(rows);
+        if (!CanLaunchGeneratedFused(3, workgroups))
+            return false;
+
+        GpuBufferCapacity.Require(logits, (long)rows * cols, nameof(logits));
+        GpuBufferCapacity.Require(topProbs, (long)rows * k, nameof(topProbs));
+        GpuBufferCapacity.Require(topIndices, (long)rows * k, nameof(topIndices));
+
+        DispatchGeneratedFusedAsync(
+            "KdTempSoftmaxTopK",
+            WgslKdTempSoftmaxTopK,
+            new[] { logits, topProbs, topIndices },
+            new[] { U32Bits(rows), U32Bits(cols), U32Bits(k), 1f / temperature },
+            workgroups).GetAwaiter().GetResult();
+        return true;
+    }
+}
+#endif

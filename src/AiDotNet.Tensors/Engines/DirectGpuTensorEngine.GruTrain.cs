@@ -120,10 +120,10 @@ public partial class DirectGpuTensorEngine
         var (x, h0, wIh, wHh, bIh, bHh) = UnpackGruSequenceInputs(inputs, present);
         var xc = x.IsContiguous ? x : x.Contiguous();
         using var bufX = GetOrAllocateBuffer(backend, xc);
-        using var bufWih = GetOrAllocateBuffer(backend, wIh);
-        using var bufWhh = GetOrAllocateBuffer(backend, wHh);
-        using var bufBih = bIh is null ? default : GetOrAllocateBuffer(backend, bIh);
-        using var bufBhh = bHh is null ? default : GetOrAllocateBuffer(backend, bHh);
+        using var bufWih = GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
+        using var bufWhh = GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
+        using var bufBih = bIh is null ? default : GetWeightBufferPreferResident(backend, bIh, PersistentTensorRole.Biases);
+        using var bufBhh = bHh is null ? default : GetWeightBufferPreferResident(backend, bHh, PersistentTensorRole.Biases);
         using var bufH0 = h0 is null ? default : GetOrAllocateBuffer(backend, h0);
         int n = lastStepOnly ? c.B * c.H : c.B * c.T * c.H;
         if (lastStepOnly) c.SequenceScratch ??= backend.AllocateBuffer(c.B * c.T * c.H);
@@ -158,8 +158,8 @@ public partial class DirectGpuTensorEngine
         using var bufGy = gpu.GetOrAllocateBuffer(backend, gy);
         var xc = x.IsContiguous ? x : x.Contiguous();
         using var bufX = gpu.GetOrAllocateBuffer(backend, xc);
-        using var bufWih = gpu.GetOrAllocateBuffer(backend, wIh);
-        using var bufWhh = gpu.GetOrAllocateBuffer(backend, wHh);
+        using var bufWih = gpu.GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
+        using var bufWhh = gpu.GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
 
         int g3 = 3 * c.H, nIn = c.B * c.T * c.In, nWih = g3 * c.In, nWhh = g3 * c.H, nState = c.B * c.H;
         // The backward writes every gradient output.

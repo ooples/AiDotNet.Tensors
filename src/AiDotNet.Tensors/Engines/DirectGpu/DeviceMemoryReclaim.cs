@@ -112,6 +112,12 @@ internal static class DeviceMemoryReclaim
     internal const long CollectGen2AfterDeviceBytes = 4 * CollectAfterDeviceBytes;
 
     /// <summary>
+    /// Emergency Gen-2 threshold inside an open <c>GradientTape</c> when cumulative unreleased Gen-2 device bytes reach
+    /// four times the step-boundary Gen-2 threshold (e.g., long unrolled or shared-parameter looped tapes).
+    /// </summary>
+    internal const long MidTapeGen2EscapeBytes = 4 * CollectGen2AfterDeviceBytes;
+
+    /// <summary>
     /// Emergency ceiling inside an open or suspended <see cref="TensorScope"/>. Below it, device allocations stay in the
     /// current epoch so <see cref="TensorScope.Dispose"/> can return and credit the scope's intermediates back to the
     /// pool without mid-scope forced blocking Gen-2 collections (which scan multi-GB live weights and reset the epoch).
@@ -238,7 +244,7 @@ internal static class DeviceMemoryReclaim
         // batch 8 x 256, with the backward-step and last-use releases): the step's in-tape Gen-2 collections were ~23% of
         // its training thread; a Gen-1 one costs a fraction of that, and the boundary's Gen-2 collection (due because
         // this one promoted what the tape held) returns everything that died meanwhile.
-        bool gen2 = !tapeOpen && sinceGen2 >= CollectGen2AfterDeviceBytes;
+        bool gen2 = (!tapeOpen && sinceGen2 >= CollectGen2AfterDeviceBytes) || sinceGen2 >= MidTapeGen2EscapeBytes;
         ResetDeviceBytes(resetGen2: gen2);
         Interlocked.Exchange(ref s_allocationsSinceCollection, 0);
         if (tapeOpen)
