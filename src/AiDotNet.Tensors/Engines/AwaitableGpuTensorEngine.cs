@@ -29,7 +29,7 @@ namespace AiDotNet.Tensors.Engines;
 /// synchronous engine.
 /// </para>
 /// </remarks>
-public sealed class AwaitableGpuTensorEngine : IAsyncEngine, IDisposable
+public sealed partial class AwaitableGpuTensorEngine : IAsyncEngine, IDisposable
 {
     private readonly IAwaitableGpuBackend _backend;
     private readonly bool _ownsBackend;
@@ -214,15 +214,18 @@ public sealed class AwaitableGpuTensorEngine : IAsyncEngine, IDisposable
 
     /// <inheritdoc/>
     public ValueTask<T> TensorSumAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default)
-        => Reduce(tensor, cancellationToken, (be, x, n) => be.SumFloat64Async(x, n), () => _cpu.TensorSum(tensor));
+        => Reduce(tensor, cancellationToken, (be, x, n) => be.SumAsync(x, n), (be, x, n) => be.SumFloat64Async(x, n),
+            () => _cpu.TensorSum(tensor));
 
     /// <inheritdoc/>
     public ValueTask<T> TensorMaxValueAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default)
-        => Reduce(tensor, cancellationToken, (be, x, n) => be.MaxFloat64Async(x, n), () => _cpu.TensorMaxValue(tensor));
+        => Reduce(tensor, cancellationToken, (be, x, n) => be.MaxAsync(x, n), (be, x, n) => be.MaxFloat64Async(x, n),
+            () => _cpu.TensorMaxValue(tensor));
 
     /// <inheritdoc/>
     public ValueTask<T> TensorMinValueAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default)
-        => Reduce(tensor, cancellationToken, (be, x, n) => be.MinFloat64Async(x, n), () => _cpu.TensorMinValue(tensor));
+        => Reduce(tensor, cancellationToken, (be, x, n) => be.MinAsync(x, n), (be, x, n) => be.MinFloat64Async(x, n),
+            () => _cpu.TensorMinValue(tensor));
 
     // ---- Routing -----------------------------------------------------------------------------------------------
 
@@ -235,6 +238,8 @@ public sealed class AwaitableGpuTensorEngine : IAsyncEngine, IDisposable
     private delegate Task Launch(IAwaitableGpuBackend backend, IGpuBuffer[] inputs, IGpuBuffer output);
 
     private delegate Task<double> Float64Reduction(IAwaitableGpuBackend backend, IGpuBuffer input, int size);
+
+    private delegate Task<float> FloatReduction(IAwaitableGpuBackend backend, IGpuBuffer input, int size);
 
     private static UnaryKernel Float64Unary(GpuFloat64UnaryOperation operation)
         => (be, x, o, n) => be.UnaryFloat64Async(operation, x, o, n);
@@ -285,24 +290,31 @@ public sealed class AwaitableGpuTensorEngine : IAsyncEngine, IDisposable
             onCpu);
     }
 
-    // Float sums keep the CPU's answer: the device has no float reduction kernel here whose rounding matches it. Double
-    // reductions run on the device (#1807).
-    private ValueTask<T> Reduce<T>(Tensor<T> tensor, CancellationToken cancellationToken, Float64Reduction reduction, Func<T> onCpu)
+    // A whole-tensor reduction. A float sum on the device adds in a different order than the CPU, so it can differ from
+    // the CPU's in the last bits; a maximum or minimum is exact.
+    private ValueTask<T> Reduce<T>(Tensor<T> tensor, CancellationToken cancellationToken, FloatReduction floatReduction,
+        Float64Reduction float64Reduction, Func<T> onCpu)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (tensor is null) throw new ArgumentNullException(nameof(tensor));
-        if (DeviceKind<T>() != GpuElementType.Float64 || tensor.Length == 0) return new ValueTask<T>(onCpu());
-        return ReduceOnDevice(tensor, reduction, onCpu);
+        var kind = DeviceKind<T>();
+        if (kind is null || tensor.Length == 0) return new ValueTask<T>(onCpu());
+        return ReduceOnDevice(tensor, kind.Value, floatReduction, float64Reduction, onCpu);
     }
 
-    private async ValueTask<T> ReduceOnDevice<T>(Tensor<T> tensor, Float64Reduction reduction, Func<T> onCpu)
+    private async ValueTask<T> ReduceOnDevice<T>(Tensor<T> tensor, GpuElementType kind, FloatReduction floatReduction,
+        Float64Reduction float64Reduction, Func<T> onCpu)
     {
         ThrowIfDisposed();
-        double? result;
+        object? result;
         try
         {
-            using var input = Upload(tensor, GpuElementType.Float64);
-            result = await reduction(_backend, input, tensor.Length).ConfigureAwait(false);
+            using var input = Upload(tensor, kind);
+            // Boxed per branch: a conditional expression would widen the float to double.
+            if (kind == GpuElementType.Float32)
+                result = await floatReduction(_backend, input, tensor.Length).ConfigureAwait(false);
+            else
+                result = await float64Reduction(_backend, input, tensor.Length).ConfigureAwait(false);
         }
         catch (NotSupportedException)
         {
@@ -312,7 +324,7 @@ public sealed class AwaitableGpuTensorEngine : IAsyncEngine, IDisposable
         {
             result = null;
         }
-        return result is { } value ? (T)(object)value : onCpu();
+        return result is not null ? (T)result : onCpu();
     }
 
     private async ValueTask<Tensor<T>> OnDevice<T>(Tensor<T>[] operands, int size, int[] shape, GpuElementType kind, Launch launch,

@@ -140,7 +140,7 @@ public sealed class AsyncEngineParityTests
 }
 
 /// <summary>An <see cref="IAsyncEngine"/> that counts its calls and answers through another.</summary>
-internal sealed class CountingAsyncEngine : IAsyncEngine
+internal sealed partial class CountingAsyncEngine : IAsyncEngine
 {
     private readonly IAsyncEngine _inner;
     private int _calls;
@@ -257,6 +257,14 @@ public sealed class AwaitableGpuParityTests
             Assert.Equal(expected.Shape.ToArray(), actual.Shape.ToArray());
             AssertClose(expected.ToArray(), actual.ToArray(), tolerance, name);
         }
+
+        // Whole-tensor reductions over more than one workgroup: the sum adds in another order than the CPU.
+        var many = AsyncEngineParityTests.Signed(4, 1000, 3);
+        int beforeReductions = counter.Kernels;
+        Assert.True(MathF.Abs(cpu.TensorSum(many) - await engine.TensorSumAsync(many)) <= 1e-3f);
+        Assert.Equal(cpu.TensorMaxValue(many), await engine.TensorMaxValueAsync(many));
+        Assert.Equal(cpu.TensorMinValue(many), await engine.TensorMinValueAsync(many));
+        Assert.Equal(beforeReductions + 3, counter.Kernels);
     }
 
     [SkippableFact]

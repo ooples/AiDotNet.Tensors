@@ -15,7 +15,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
 /// The kernels are <see cref="WebGpuBackend"/>'s own: this object holds a private instance of it and calls only its
 /// task-returning members, never the synchronous ones, which wait on those tasks.
 /// </remarks>
-public sealed class WebGpuAwaitableBackend : IAwaitableGpuBackend
+public sealed partial class WebGpuAwaitableBackend : IAwaitableGpuBackend
 {
     private readonly WebGpuBackend _core = new(allowSynchronousUse: false);
 
@@ -133,6 +133,15 @@ public sealed class WebGpuAwaitableBackend : IAwaitableGpuBackend
 
     /// <inheritdoc/>
     public Task TransposeAsync(IGpuBuffer input, IGpuBuffer output, int rows, int columns) => _core.TransposeAsync(input, output, rows, columns);
+
+    /// <inheritdoc/>
+    public Task<float> SumAsync(IGpuBuffer A, int size) => _core.SumAsync(A, size);
+
+    /// <inheritdoc/>
+    public Task<float> MaxAsync(IGpuBuffer A, int size) => _core.MaxAsync(A, size);
+
+    /// <inheritdoc/>
+    public Task<float> MinAsync(IGpuBuffer A, int size) => _core.MinAsync(A, size);
 
     /// <inheritdoc/>
     /// <remarks>WGSL has no 64-bit float: the double kernels compute IEEE binary64 in integer arithmetic (#1807).</remarks>

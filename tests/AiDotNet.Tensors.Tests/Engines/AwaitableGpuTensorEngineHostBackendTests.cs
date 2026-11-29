@@ -269,10 +269,13 @@ public sealed class AwaitableGpuTensorEngineHostBackendTests
         AssertClose(cpu.TensorTranspose(a), await engine.TensorTransposeAsync(a));
         AssertClose(cpu.Softmax(a), await engine.SoftmaxAsync(a));
         Assert.Equal(9, backend.Kernels);
-        // A softmax over another axis and a float reduction are the CPU's.
+        // Whole-tensor reductions run on the backend; a softmax over another axis is the CPU's.
+        Assert.Equal(cpu.TensorSum(a), await engine.TensorSumAsync(a), 4);
+        Assert.Equal(cpu.TensorMaxValue(a), await engine.TensorMaxValueAsync(a));
+        Assert.Equal(cpu.TensorMinValue(a), await engine.TensorMinValueAsync(a));
+        Assert.Equal(12, backend.Kernels);
         AssertClose(cpu.Softmax(a, 0), await engine.SoftmaxAsync(a, 0));
-        Assert.Equal(cpu.TensorSum(a), await engine.TensorSumAsync(a));
-        Assert.Equal(9, backend.Kernels);
+        Assert.Equal(12, backend.Kernels);
         Assert.Equal(0, backend.LiveBuffers);
     }
 
@@ -405,7 +408,7 @@ public sealed class AwaitableGpuTensorEngineBufferCapTests
 
 }
 
-internal sealed class HostAwaitableBackend : IAwaitableGpuBackend
+internal sealed partial class HostAwaitableBackend : IAwaitableGpuBackend
 {
     private int _kernels, _allocations, _live, _disposals;
 
@@ -571,6 +574,17 @@ internal sealed class HostAwaitableBackend : IAwaitableGpuBackend
             for (int r = 0; r < rows; r++)
                 for (int c = 0; c < columns; c++) o[c * rows + r] = x[r * columns + c];
         });
+
+    private async Task<float> ReduceFloat(IGpuBuffer a, int size, Func<float[], int, float> reduce)
+    {
+        float result = 0;
+        await Run(() => result = reduce(Data(a), size));
+        return result;
+    }
+
+    public Task<float> SumAsync(IGpuBuffer A, int size) => ReduceFloat(A, size, (x, n) => x.Take(n).Sum());
+    public Task<float> MaxAsync(IGpuBuffer A, int size) => ReduceFloat(A, size, (x, n) => x.Take(n).Max());
+    public Task<float> MinAsync(IGpuBuffer A, int size) => ReduceFloat(A, size, (x, n) => x.Take(n).Min());
 
     // Doubles are held in host arrays too, and computed in double, as the device's binary64 kernels compute them.
     public bool SupportsFloat64 { get; set; }

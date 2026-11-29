@@ -209,7 +209,7 @@ public sealed class AwaitableGpuTensorEngineTests
 }
 
 /// <summary>Counts the kernels an <see cref="AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend"/> is asked to run.</summary>
-internal sealed class CountingAwaitableBackend : AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend
+internal sealed partial class CountingAwaitableBackend : AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend
 {
     private readonly AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend _inner;
     private int _kernels;
@@ -269,6 +269,9 @@ internal sealed class CountingAwaitableBackend : AiDotNet.Tensors.Engines.Direct
     public Task LeakyReluAsync(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer A, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer B, int size, float alpha) => Count(_inner.LeakyReluAsync(A, B, size, alpha));
     public Task SoftmaxAsync(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer input, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer output, int rows, int columns) => Count(_inner.SoftmaxAsync(input, output, rows, columns));
     public Task TransposeAsync(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer input, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer output, int rows, int columns) => Count(_inner.TransposeAsync(input, output, rows, columns));
+    public Task<float> SumAsync(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer A, int size) => Count(_inner.SumAsync(A, size));
+    public Task<float> MaxAsync(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer A, int size) => Count(_inner.MaxAsync(A, size));
+    public Task<float> MinAsync(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer A, int size) => Count(_inner.MinAsync(A, size));
     public bool SupportsFloat64 => _inner.SupportsFloat64;
     public void UploadFloat64(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer buffer, double[] data) => _inner.UploadFloat64(buffer, data);
     public Task<double[]> DownloadFloat64Async(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer buffer, int count) => _inner.DownloadFloat64Async(buffer, count);

@@ -21,7 +21,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu;
 /// <see cref="IDirectGpuBackend"/> member.
 /// </para>
 /// </remarks>
-public interface IAwaitableGpuBackend : IGpuDevice
+public partial interface IAwaitableGpuBackend : IGpuDevice
 {
     /// <summary>Reads a buffer's float elements back to the host.</summary>
     Task<float[]> DownloadBufferAsync(IGpuBuffer buffer);
@@ -91,6 +91,15 @@ public interface IAwaitableGpuBackend : IGpuDevice
 
     /// <summary>output[columns, rows] = input[rows, columns] transposed, row-major.</summary>
     Task TransposeAsync(IGpuBuffer input, IGpuBuffer output, int rows, int columns);
+
+    /// <summary>The sum of the first <paramref name="size"/> floats.</summary>
+    Task<float> SumAsync(IGpuBuffer A, int size);
+
+    /// <summary>The largest of the first <paramref name="size"/> floats.</summary>
+    Task<float> MaxAsync(IGpuBuffer A, int size);
+
+    /// <summary>The smallest of the first <paramref name="size"/> floats.</summary>
+    Task<float> MinAsync(IGpuBuffer A, int size);
 
     /// <summary>
     /// Whether the double-precision operations below run on this device. When false each of them throws
