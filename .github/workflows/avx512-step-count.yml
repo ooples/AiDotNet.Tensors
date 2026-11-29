@@ -54,6 +54,8 @@ jobs:
               files="$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')"
             elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]; then
               files="$(gh api "repos/$REPO/compare/$PUSH_BEFORE...$PUSH_AFTER" --jq '.files[].filename')"
+              # The compare endpoint lists at most 300 files: a list that long may omit a CPU-side change, so run.
+              if [ "$(printf '%s\n' "$files" | grep -c .)" -ge 300 ]; then files="src/AiDotNet.Tensors/"; fi
             else
               files="src/AiDotNet.Tensors/"   # a new branch: no base to compare, so run
             fi

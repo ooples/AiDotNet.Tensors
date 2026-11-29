@@ -278,6 +278,37 @@ public sealed class GeneratedFusedKernelsAndPatternsTests
         AssertClose(expectedSum, declaredSum.AsSpan(), 1e-6f);
     }
 
+    // The fused RMSNorm-residual-RoPE node's create-graph backward differentiates this composite of recorded ops, so it
+    // must be the function the fused kernels compute, for half-width and full-width tables (#1855 review).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NormResidualRopeRecordedForward_MatchesTheFusedKernels(bool fullWidthTables)
+    {
+        var engine = new CpuEngine();
+        var rng = new Random(911);
+        const int rows = 2, seqLen = 4, headDim = 16, halfDim = headDim / 2;
+        const float eps = 1e-5f;
+        int width = fullWidthTables ? headDim : halfDim, n = rows * seqLen * headDim;
+        var shape = new[] { rows, seqLen, headDim };
+        var x = new Tensor<float>(RandomArray(rng, n, -1f, 1f), shape);
+        var res = new Tensor<float>(RandomArray(rng, n, -1f, 1f), shape);
+        var gamma = new Tensor<float>(RandomArray(rng, headDim, 0.5f, 1.5f), new[] { headDim });
+        var cos = new Tensor<float>(RandomArray(rng, seqLen * width, -1f, 1f), new[] { seqLen, width });
+        var sin = new Tensor<float>(RandomArray(rng, seqLen * width, -1f, 1f), new[] { seqLen, width });
+
+        var normed = new float[n];
+        var expected = new float[n];
+        CompiledFusedKernels.RmsNormResidualForward(x.AsSpan(), res.AsSpan(), gamma.AsSpan(), normed, Span<float>.Empty,
+            new float[rows * seqLen], rows * seqLen, headDim, eps);
+        CompiledFusedKernels.RotaryPositionEmbeddingSplitHalf(normed, cos.AsSpan(), sin.AsSpan(), expected, rows, seqLen,
+            headDim);
+
+        var actual = NormResidualRopeFusionPattern.RecordedForward(engine, x, res, gamma, cos, sin, eps, headDim);
+        Assert.Equal(shape, actual._shape);
+        AssertClose(expected, actual.AsSpan(), 1e-5f);
+    }
+
     [Fact]
     public void LayerNormResidualFusionPattern_CollapsesNodes_AndMatchesEagerForwardAndBackward()
     {

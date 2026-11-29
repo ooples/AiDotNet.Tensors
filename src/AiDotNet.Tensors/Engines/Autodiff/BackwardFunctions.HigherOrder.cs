@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -169,6 +170,18 @@ internal static partial class BackwardFunctions<T>
     /// composite's entries itself.
     /// </para>
     /// </remarks>
+    // Whether one of the entry's inputs is in the set.
+    private static bool EntryReaches(ref TapeEntry<T> entry, HashSet<Tensor<T>> relevant)
+    {
+        if (entry.InputsOverflow is not null)
+            return entry.InputsOverflow.Where(input => input is not null).Any(relevant.Contains);
+        if (IsIn(entry.Input0, relevant)) return true;
+        if (entry.InputCount >= 2 && IsIn(entry.Input1, relevant)) return true;
+        return entry.InputCount >= 3 && IsIn(entry.Input2, relevant);
+    }
+
+    private static bool IsIn(Tensor<T>? input, HashSet<Tensor<T>> relevant) => input is not null && relevant.Contains(input);
+
     internal static bool TryCompositeBackward(Tensor<T> gradOutput, Tensor<T>[] inputs, IEngine engine,
         Dictionary<Tensor<T>, Tensor<T>> grads, Func<IEngine, Tensor<T>> composite)
     {
@@ -179,9 +192,8 @@ internal static partial class BackwardFunctions<T>
         // Only the inputs the running pass needs (issue #1855): an input no requested source reaches (a frozen weight,
         // a constant) gets no gradient, so neither its accumulation nor the part of the walk leading only to it runs.
         var sources = new List<Tensor<T>>(inputs.Length);
-        foreach (var input in inputs)
-            if (input is not null && DifferentiableOps.IsGradientRequired(input)
-                && !sources.Exists(s => ReferenceEquals(s, input))) sources.Add(input);
+        foreach (var input in inputs.Where(i => i is not null && DifferentiableOps.IsGradientRequired(i)))
+            if (!sources.Exists(s => ReferenceEquals(s, input))) sources.Add(input);
         if (sources.Count == 0) return true;
 
         var entries = tape.Entries;
@@ -210,25 +222,7 @@ internal static partial class BackwardFunctions<T>
         {
             ref var entry = ref entries[i];
             if (entry.Output is null) continue;
-            bool reached = false;
-            if (entry.InputsOverflow is not null)
-            {
-                foreach (var entryInput in entry.InputsOverflow)
-                {
-                    if (entryInput is not null && relevant.Contains(entryInput))
-                    {
-                        reached = true;
-                        break;
-                    }
-                }
-            }
-            else
-            {
-                reached = entry.Input0 is not null && relevant.Contains(entry.Input0)
-                    || entry.InputCount >= 2 && entry.Input1 is not null && relevant.Contains(entry.Input1)
-                    || entry.InputCount >= 3 && entry.Input2 is not null && relevant.Contains(entry.Input2);
-            }
-            if (reached) relevant.Add(entry.Output);
+            if (EntryReaches(ref entry, relevant)) relevant.Add(entry.Output);
         }
 
         var local = new Dictionary<Tensor<T>, Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance) { [result] = gradOutput };

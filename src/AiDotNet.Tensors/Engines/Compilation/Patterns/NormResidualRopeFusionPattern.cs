@@ -232,6 +232,13 @@ internal sealed class NormResidualRopeFusionPattern : IFusionPattern
                 if (!needX && !needRes && !needGamma && !needCos && !needSin)
                     return;
 
+                // Under create-graph every gradient must stay differentiable in the inputs: the fused kernels below
+                // record nothing, so the fused forward is differentiated as recorded engine ops instead.
+                if (BackwardFunctions<float>.CreatesGraph
+                    && BackwardFunctions<float>.TryCompositeBackward(gradOutput, inputs, engine, grads,
+                        e => RecordedForward(e, x, res, g, cos, sin, epsilon, headDim)))
+                    return;
+
                 if (!isInference && !needCos && !needSin && !BackwardFunctions<float>.CreatesGraph
                     && engine.TryGet<DirectGpuTensorEngine>(out var gpuBwd))
                 {
@@ -339,5 +346,21 @@ internal sealed class NormResidualRopeFusionPattern : IFusionPattern
             alreadyRemoved.Add(rmsStat);
         }
         return true;
+    }
+
+    // The fused node's forward as recorded engine ops: RMSNorm(x + residual) then split-half RoPE, whose tables' first
+    // half-row holds each position's angles (a full-width table repeats them).
+    internal static Tensor<float> RecordedForward(IEngine e, Tensor<float> x, Tensor<float> res, Tensor<float> gamma,
+        Tensor<float> cos, Tensor<float> sin, float epsilon, int headDim)
+    {
+        var normed = e.RMSNorm(e.TensorAdd(x, res), gamma, epsilon, out _);
+        int last = normed.Rank - 1, half = headDim / 2;
+        var x0 = e.TensorNarrow(normed, last, 0, half);
+        var x1 = e.TensorNarrow(normed, last, half, half);
+        var c = cos._shape[cos.Rank - 1] == half ? cos : e.TensorNarrow(cos, cos.Rank - 1, 0, half);
+        var s = sin._shape[sin.Rank - 1] == half ? sin : e.TensorNarrow(sin, sin.Rank - 1, 0, half);
+        var y0 = e.TensorSubtract(e.TensorMultiply(x0, c), e.TensorMultiply(x1, s));
+        var y1 = e.TensorAdd(e.TensorMultiply(x1, c), e.TensorMultiply(x0, s));
+        return e.Concat(new[] { y0, y1 }, last);
     }
 }
