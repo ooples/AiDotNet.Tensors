@@ -804,7 +804,7 @@ internal static class DifferentiableOps
     // short-circuited, so it fired on every CPU backward op too — part of the
     // ~5.8% GetEnvironmentVariable hot-path cost in the N-BEATS profile
     // (#728/#1804). Debug-only flag; env vars are process-stable.
-    private static readonly bool _graphCaptureDebug =
+    private static bool _graphCaptureDebug =>
         AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
 
     /// <summary>

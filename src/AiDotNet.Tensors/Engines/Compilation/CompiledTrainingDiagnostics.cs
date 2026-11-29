@@ -25,17 +25,17 @@ public static class CompiledTrainingDiagnostics
     private const string Owner = nameof(CompiledTrainingDiagnostics) + ".";
 
     internal static readonly LegacyEnvironmentOption<bool> MeasureGradientPoolOption = LegacyEnvironmentParse.DefaultOff(
-        "AIDOTNET_COMPILED_GRAD_POOL_MEASURE", Owner + nameof(MeasureGradientPool), readEveryTime: false);
+        "AIDOTNET_COMPILED_GRAD_POOL_MEASURE", Owner + nameof(MeasureGradientPool), readEveryTime: true);
     internal static readonly LegacyEnvironmentOption<bool> TraceGradientPoolOption = LegacyEnvironmentParse.DefaultOff(
-        "AIDOTNET_GRAD_POOL_DIAG", Owner + nameof(TraceGradientPool), readEveryTime: false);
+        "AIDOTNET_GRAD_POOL_DIAG", Owner + nameof(TraceGradientPool), readEveryTime: true);
     internal static readonly LegacyEnvironmentOption<bool> TraceGraphCaptureOption = LegacyEnvironmentParse.DefaultOff(
         "AIDOTNET_GRAPH_CAPTURE_DEBUG", Owner + nameof(TraceGraphCapture), readEveryTime: false);
     internal static readonly LegacyEnvironmentOption<bool> TraceOptimizerOption = LegacyEnvironmentParse.DefaultOff(
-        "AIDOTNET_OPT_DIAG", Owner + nameof(TraceOptimizer), readEveryTime: false);
+        "AIDOTNET_OPT_DIAG", Owner + nameof(TraceOptimizer), readEveryTime: true);
     internal static readonly LegacyEnvironmentOption<bool> DumpOpHistogramOption = LegacyEnvironmentParse.DefaultOff(
-        "AIDOTNET_PLAN_HISTOGRAM", Owner + nameof(DumpOpHistogram), readEveryTime: false);
+        "AIDOTNET_PLAN_HISTOGRAM", Owner + nameof(DumpOpHistogram), readEveryTime: true);
     internal static readonly LegacyEnvironmentOption<string?> OpHistogramFileOption = LegacyEnvironmentParse.Path(
-        "AIDOTNET_PLAN_HISTOGRAM_FILE", Owner + nameof(OpHistogramFile), readEveryTime: false);
+        "AIDOTNET_PLAN_HISTOGRAM_FILE", Owner + nameof(OpHistogramFile), readEveryTime: true);
     internal static readonly LegacyEnvironmentOption<bool> ProfileStepsOption = LegacyEnvironmentParse.DefaultOff(
         "AIDOTNET_PROFILE_STEP", Owner + nameof(ProfileSteps), readEveryTime: false);
     internal static readonly LegacyEnvironmentOption<bool> DumpStepProfileOption = LegacyEnvironmentParse.DefaultOff(
@@ -48,7 +48,7 @@ public static class CompiledTrainingDiagnostics
         "AIDOTNET_STEP_TIMING", Owner + nameof(TimeSteps), readEveryTime: false);
 
     internal static readonly LegacyEnvironmentOption<bool> TraceInferenceGraphOption = LegacyEnvironmentParse.DefaultOff(
-        "AIDOTNET_INFGRAPH_DIAG", Owner + nameof(TraceInferenceGraph), readEveryTime: false);
+        "AIDOTNET_INFGRAPH_DIAG", Owner + nameof(TraceInferenceGraph), readEveryTime: true);
     internal static readonly LegacyEnvironmentOption<bool> TraceFp16FusedBackwardOption = LegacyEnvironmentParse.DefaultOff(
         "AIDOTNET_FP16_FUSED_DIAG", Owner + nameof(TraceFp16FusedBackward), readEveryTime: false);
 

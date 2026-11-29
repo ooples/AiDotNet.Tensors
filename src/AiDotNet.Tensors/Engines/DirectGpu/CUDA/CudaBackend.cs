@@ -1059,6 +1059,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             if (CudaNativeBindings.cuMemGetInfo(out ulong freeAtStart, out ulong totalAtStart) == CudaResult.Success // lgtm[cs/call-to-unmanaged-code] CUDA device queries have no managed API.
                 && totalAtStart > 0 && freeAtStart <= totalAtStart)
                 _memoryAccount.NoteDeviceUsedBytes((long)(totalAtStart - freeAtStart));
+            // Re-measured (rate-limited) as the reserve grows, so processes that start or exit later are counted;
+            // the free figure is trusted only while it is nonzero. Only WDDM backs an over-reserve with system memory
+            // silently; elsewhere the allocation fails, so there is nothing to warn about.
+            bool sysmemFallbackPossible = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                && (CuBlasNative.cuDeviceGetAttribute(out int tccDriver, 35 /* CU_DEVICE_ATTRIBUTE_TCC_DRIVER */, device) != CudaResult.Success // lgtm[cs/call-to-unmanaged-code] CUDA device queries have no managed API.
+                    || tccDriver == 0);
+            _memoryAccount.SetUsageProbe(() =>
+            {
+                if (CudaNativeBindings.cuMemGetInfo(out ulong free, out ulong total) != CudaResult.Success // lgtm[cs/call-to-unmanaged-code] CUDA device queries have no managed API.
+                    || total == 0 || free == 0 || free > total)
+                    return null;
+                return (long)(total - free);
+            }, sysmemFallbackPossible);
 
             // #226: the cuBLAS handle is now PER-THREAD (see the _cublasHandle property). We no longer
             // create a single shared handle here — each thread creates its own on first GEMM, bound to
@@ -2087,7 +2100,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // Unlike AIDOTNET_RESIDENT_AUDIT (which also logs the eager passes that run AFTER capture is disabled,
     // polluting the work-list), this fires ONLY inside CaptureGraph's recorded forward, so it pinpoints the
     // exact op that aborts capture with no pollution. One-shot per process (capture is attempted once).
-    private static readonly bool s_captureDebug =
+    private static bool s_captureDebug =>
         AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
     private static int s_captureBlockerLogged;
     internal static void AuditSyncIO(string kind, long bytes)
@@ -3027,7 +3040,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     // AIDOTNET_GRAPH_CAPTURE_DEBUG=1: every device-to-host read made while an engine is on the compiled capture path
     // (the pre-pass or the capture itself) is a whole-step-capture blocker; log each distinct call site once.
-    private static readonly bool s_captureHostReadDebug =
+    private static bool s_captureHostReadDebug =>
         AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> s_captureHostReadSites = new();
 

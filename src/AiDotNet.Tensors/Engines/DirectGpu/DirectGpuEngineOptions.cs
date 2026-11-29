@@ -141,7 +141,7 @@ public static class DirectGpuEngineOptions
     public static bool CountTapeBails { get => CountTapeBailsOption.Value; set => CountTapeBailsOption.Set(value); }
 
     internal static readonly LegacyEnvironmentOption<bool> AuditResidencyOption = LegacyEnvironmentParse.DefaultOff(
-        "AIDOTNET_RESIDENT_AUDIT", "DirectGpuEngineOptions.AuditResidency", readEveryTime: false);
+        "AIDOTNET_RESIDENT_AUDIT", "DirectGpuEngineOptions.AuditResidency", readEveryTime: true);
 
     /// <summary>Diagnostic: records every non-resident access on the resident path (and in inference-graph capture) to <see cref="ResidentAuditFile"/>. Default: off. Replaces <c>AIDOTNET_RESIDENT_AUDIT</c>.</summary>
     public static bool AuditResidency { get => AuditResidencyOption.Value; set => AuditResidencyOption.Set(value); }
@@ -163,7 +163,7 @@ public static class DirectGpuEngineOptions
         "AIDOTNET_GPU_DIAGNOSTICS_DUMP", "DirectGpuEngineOptions.KernelDiagnosticsDumpFile", null,
         LegacyEnvironmentParse.Text, readEveryTime: true);
 
-    /// <summary>Diagnostic: where the GPU kernel diagnostics are dumped, or null for no dump. Read when the diagnostics are first used. Replaces <c>AIDOTNET_GPU_DIAGNOSTICS_DUMP</c>.</summary>
+    /// <summary>Diagnostic: where the GPU kernel diagnostics are dumped, or null for no dump. Read once, when the library loads (a module initializer installs the journal so crashes before any GPU use are still recorded), so set it before then; a later set has no effect and warns once. Replaces <c>AIDOTNET_GPU_DIAGNOSTICS_DUMP</c>.</summary>
     public static string? KernelDiagnosticsDumpFile { get => KernelDiagnosticsDumpFileOption.Value; set => KernelDiagnosticsDumpFileOption.Set(value); }
 
     internal static readonly LegacyEnvironmentOption<string?> FallbackLogFileOption = new(

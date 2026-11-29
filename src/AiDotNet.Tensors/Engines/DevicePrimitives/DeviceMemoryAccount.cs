@@ -87,6 +87,44 @@ internal sealed class DeviceMemoryAccount
     // contexts), as last measured where the driver's free figure is reliable (0 until a backend measures it).
     private long _otherUsageBytes;
     private int _oversubscriptionWarned;
+    // Re-measures the device's used memory (total minus the driver's free figure), or null when the figure is not
+    // reliable now (the call failed, or free reads 0 under WDDM's sysmem fallback). Null until a backend installs one.
+    private Func<long?>? _measureDeviceUsed;
+    private long _lastUsageMeasureTimestamp;
+    // 1 when the driver can back an over-reserve with system memory instead of failing it (Windows WDDM), so an
+    // oversubscription is silent and worth a warning; 0 where the driver fails the allocation instead (Linux, TCC).
+    // Unknown (no backend has said) counts as possible.
+    private int _sysmemFallbackPossible = 1;
+
+    /// <summary>
+    /// Installs the backend's probe of the device's used memory and says whether this driver can silently back an
+    /// over-reserve with system memory (#1803). Other usage is then re-measured, at most once a second, whenever the
+    /// reserve is checked, so processes that start or exit after the backend was created are counted correctly.
+    /// </summary>
+    internal void SetUsageProbe(Func<long?>? measureDeviceUsed, bool sysmemFallbackPossible)
+    {
+        Volatile.Write(ref _measureDeviceUsed, measureDeviceUsed);
+        Volatile.Write(ref _sysmemFallbackPossible, sysmemFallbackPossible ? 1 : 0);
+        Interlocked.Exchange(ref _lastUsageMeasureTimestamp, 0);
+    }
+
+    /// <summary>Whether the driver can silently back an over-reserve with system memory (then oversubscription warns).</summary>
+    internal bool SysmemFallbackPossible => Volatile.Read(ref _sysmemFallbackPossible) != 0;
+
+    // Rate-limited re-measure of other usage: one driver query a second at most, from whichever thread wins.
+    private void RefreshOtherUsage()
+    {
+        var probe = Volatile.Read(ref _measureDeviceUsed);
+        if (probe is null) return;
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        long last = Interlocked.Read(ref _lastUsageMeasureTimestamp);
+        if (last != 0 && now - last < System.Diagnostics.Stopwatch.Frequency) return;
+        if (Interlocked.CompareExchange(ref _lastUsageMeasureTimestamp, now, last) != last) return;
+        long? used;
+        try { used = probe(); }
+        catch { return; }   // best-effort: a failed query keeps the last measurement
+        if (used is long u) NoteDeviceUsedBytes(u);
+    }
 
     /// <summary>Device memory other than this process's reserve in use when last measured, or 0 when not measured.</summary>
     internal long OtherUsageBytes => Interlocked.Read(ref _otherUsageBytes);
@@ -109,8 +147,10 @@ internal sealed class DeviceMemoryAccount
     internal void CheckOversubscription(long? driverReserved = null)
     {
         if (_isTotal || Volatile.Read(ref _oversubscriptionWarned) != 0) return;
+        if (Volatile.Read(ref _sysmemFallbackPossible) == 0) return;   // the driver fails the allocation instead
         long total = DeviceTotalBytes;
         if (total <= 0) return;
+        RefreshOtherUsage();
         long reserved = Interlocked.Read(ref _reserved) + (driverReserved ?? Interlocked.Read(ref _lastDriverCurrent));
         long other = OtherUsageBytes;
         if (reserved + other <= total) return;
@@ -123,6 +163,7 @@ internal sealed class DeviceMemoryAccount
     {
         Interlocked.Exchange(ref _otherUsageBytes, otherUsageBytes);
         Volatile.Write(ref _oversubscriptionWarned, 0);
+        Interlocked.Exchange(ref _lastUsageMeasureTimestamp, 0);
     }
 
     /// <summary>Tests: an account of its own, registered under nothing, so a test can drive its counters.</summary>

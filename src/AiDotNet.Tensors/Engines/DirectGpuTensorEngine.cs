@@ -757,7 +757,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// mutation would corrupt (the A2 forward-hijack that threw CUDA-700). Instance field + Interlocked to match
     /// <see cref="_capturePathDepth"/>: per execution flow, so another thread's grad accumulation cannot switch
     /// this thread's forward in-place ops onto the resident fast path.</summary>
-    private static readonly bool s_graphCaptureDebugEnv =
+    private static bool s_graphCaptureDebugEnv =>
         AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
 
     [ThreadStatic] private static DirectGpuTensorEngine? t_gradAccumEngine;
@@ -5459,7 +5459,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<object, string> s_producerOf = new();
     // DIAGNOSTIC-ONLY map (leak hotfix): strong array keys + per-step writes retained every step's host
     // activations (28.8GB live heap measured) -> only populate under the capture-debug env, hard-capped.
-    private static readonly bool s_producerDiagEnabled =
+    private static bool s_producerDiagEnabled =>
         AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
     private const int ProducerDiagCap = 4096;
     /// <summary>Tag a forward-action's OUTPUT with the producing op name (diagnostics), covering ops that write
@@ -5472,7 +5472,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     }
     // Read once: AliasDiag runs on every compiled-step CopyResultInto (each replayed forward op on the CPU engine too),
     // where a per-call environment lookup was ~2.6% of a CPU LSTM training step. Debug-only, process-stable flag.
-    private static readonly bool s_aliasDiagEnabled =
+    private static bool s_aliasDiagEnabled =>
         AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
 
     // AIDOTNET_STALE_DROP_TRACE=1 writes through its own sink: AliasDiag also requires the capture-debug variable, so

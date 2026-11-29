@@ -44,7 +44,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         public static bool PreciseMath
         {
             get => AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClPreciseMath;
-            set => AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClPreciseMath = value;
+            set => AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClPreciseMathOption.SetOrClear(value);
         }
 
         // Aggressive optimization flags for maximum performance, or the precise IEEE-leaning
