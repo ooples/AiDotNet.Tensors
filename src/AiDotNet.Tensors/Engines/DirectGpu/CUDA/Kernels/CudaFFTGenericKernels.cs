@@ -33,6 +33,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels
             "fftg_transpose_from_f32",
             "fftg_transpose_to_f32",
             "fftg_transpose_to_f32_bias_act",
+            "fftg_transpose_from_f32_skinny",
+            "fftg_transpose_to_f32_skinny",
             "fftg_channel_pad",
             "fftg_batched_bit_reverse",
             "fftg_batched_butterfly",

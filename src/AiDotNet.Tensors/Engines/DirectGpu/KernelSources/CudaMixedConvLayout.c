@@ -48,6 +48,49 @@ extern "C" __global__ __launch_bounds__(AIDN_FFTG_THREADS_PER_BLOCK) void fftg_t
     }
 }
 
+// The same two conversions for a plane one of whose sides is short (at most 16: a filter's 3x3 window against its
+// channels, a 1- or 3-channel image against its pixels), where the 32x32 tiles above leave most of each block idle (a
+// 512x9 filter plane used 9 of every 32 threads; #1751). One thread per position of the long side walks the short
+// side, so the long side stays coalesced and every thread moves data. Same element mapping and the same conversion,
+// so the result is bit-identical to the tiled kernels. Block AIDN_FFTG_THREADS_PER_BLOCK, grid (ceil(long/block), batch).
+extern "C" __global__ __launch_bounds__(AIDN_FFTG_THREADS_PER_BLOCK) void fftg_transpose_from_f32_skinny@SUFFIX@(
+    const float* src, STORE_T* dst, int rows, int cols)
+{
+    size_t plane = (size_t)rows * cols;
+    const float* s = src + blockIdx.y * plane;
+    STORE_T* d = dst + blockIdx.y * plane;
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (cols <= rows)
+    {
+        if (t >= rows) return;
+        for (int c = 0; c < cols; c++) d[(size_t)c * rows + t] = aidn_st(s[(size_t)t * cols + c]);
+    }
+    else
+    {
+        if (t >= cols) return;
+        for (int r = 0; r < rows; r++) d[(size_t)t * rows + r] = aidn_st(s[(size_t)r * cols + t]);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(AIDN_FFTG_THREADS_PER_BLOCK) void fftg_transpose_to_f32_skinny@SUFFIX@(
+    const STORE_T* src, float* dst, int rows, int cols)
+{
+    size_t plane = (size_t)rows * cols;
+    const STORE_T* s = src + blockIdx.y * plane;
+    float* d = dst + blockIdx.y * plane;
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (cols <= rows)
+    {
+        if (t >= rows) return;
+        for (int c = 0; c < cols; c++) d[(size_t)c * rows + t] = aidn_ld(s[(size_t)t * cols + c]);
+    }
+    else
+    {
+        if (t >= cols) return;
+        for (int r = 0; r < rows; r++) d[(size_t)t * rows + r] = aidn_ld(s[(size_t)r * cols + t]);
+    }
+}
+
 // fftg_transpose_to_f32 with the forward convolution's epilogue folded in (#1751): each widened value gets its output
 // channel's bias (bias may be null) and then the activation (act 0: none, 1: ReLU with NaN propagated, as relu_nan_safe).
 // rows = H*W, cols = C: dst[b][c][s] = act(float(src[b][s][c]) + bias[c]). The same float adds as the widen followed by

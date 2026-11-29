@@ -87,6 +87,16 @@ public sealed partial class CudaBackend : IChannelsLastMixedConvBackend
         return true;
     }
 
+    /// <summary>Whether transposing conversions with a short side take the one-thread-per-row kernels (tests compare).</summary>
+    internal static bool s_skinnyTransposes = true;
+
+    /// <summary>Transposing conversions launched on the short-side kernels (tests, diagnostics).</summary>
+    internal static long SkinnyTransposeLaunches;
+
+    // The short side up to which the skinny kernels run: past 16 a 32x32 tile keeps at least half its threads busy.
+    private const int SkinnyTransposeSide = 16;
+    private const int SkinnyTransposeBlock = 256;   // AIDN_FFTG_THREADS_PER_BLOCK
+
     // [batch][rows][cols] -> [batch][cols][rows], converting between FP32 and the 16-bit storage type.
     private unsafe void LaunchTransposingConversion(string baseName, IGpuBuffer source, IGpuBuffer destination,
         int batch, int rows, int cols, GpuMixedPrecisionDataType dataType, bool narrowing)
@@ -100,14 +110,28 @@ public sealed partial class CudaBackend : IChannelsLastMixedConvBackend
         long wideSlots = count, narrowSlots = (count + 1) / 2;
         if ((narrowing ? source : destination).Size < wideSlots || (narrowing ? destination : source).Size < narrowSlots)
             throw new ArgumentException("A buffer is smaller than the conversion it was given.");
-        long gridX = (cols + 31) / 32, gridY = (rows + 31) / 32;
-        if (gridY > MaxGridDimY || batch > MaxGridDimY)
-            throw new ArgumentOutOfRangeException(nameof(rows), "The conversion's grid exceeds the device's limits.");
         var storage = StorageOf(dataType);
-        IntPtr kernel = RequireGenericFftKernel(baseName + storage.KernelSuffix(), storage);
         IntPtr src = source.Handle, dst = destination.Handle;
         void** args = stackalloc void*[4];
         args[0] = &src; args[1] = &dst; args[2] = &rows; args[3] = &cols;
+        // A short side (a filter's window, a 1- or 3-channel image) leaves the 32x32 tiles mostly idle: one thread per
+        // position of the long side instead, bit-identical.
+        string skinny = baseName + "_skinny" + storage.KernelSuffix();
+        if (s_skinnyTransposes && Math.Min(rows, cols) <= SkinnyTransposeSide && batch <= MaxGridDimY
+            && _kernelCache.ContainsKey(skinny))
+        {
+            int longSide = Math.Max(rows, cols);
+            IntPtr skinnyKernel = RequireGenericFftKernel(skinny, storage);
+            using var __ = PushContext();
+            LaunchKernel2D(skinnyKernel, (uint)((longSide + SkinnyTransposeBlock - 1) / SkinnyTransposeBlock), (uint)batch, 1,
+                SkinnyTransposeBlock, 1, args);
+            System.Threading.Interlocked.Increment(ref SkinnyTransposeLaunches);
+            return;
+        }
+        long gridX = (cols + 31) / 32, gridY = (rows + 31) / 32;
+        if (gridY > MaxGridDimY || batch > MaxGridDimY)
+            throw new ArgumentOutOfRangeException(nameof(rows), "The conversion's grid exceeds the device's limits.");
+        IntPtr kernel = RequireGenericFftKernel(baseName + storage.KernelSuffix(), storage);
         using var _ = PushContext();
         LaunchKernel2D(kernel, (uint)gridX, (uint)gridY, (uint)batch, 32, 8, args);
     }
