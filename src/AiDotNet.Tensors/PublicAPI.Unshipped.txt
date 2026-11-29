@@ -708,6 +708,7 @@ AiDotNet.Tensors.Engines.Compilation.FusedOptimizerExtras.VelocityIncludesLearni
 AiDotNet.Tensors.Engines.Autodiff.GradientTapeOptions.ReleaseDeviceActivationsAtLastUse.get -> bool
 AiDotNet.Tensors.Engines.Autodiff.GradientTapeOptions.ReleaseDeviceActivationsAtLastUse.init -> void
 AiDotNet.Tensors.Engines.DirectGpu.HIP.AmdGpuArchitecture.MI350 = 8 -> AiDotNet.Tensors.Engines.DirectGpu.HIP.AmdGpuArchitecture
+AiDotNet.Tensors.Engines.DirectGpu.HIP.AmdGpuArchitecture.RDNA4 = 9 -> AiDotNet.Tensors.Engines.DirectGpu.HIP.AmdGpuArchitecture
 AiDotNet.Tensors.Engines.HashGridAlignment
 AiDotNet.Tensors.Engines.HashGridAlignment.Paper = 1 -> AiDotNet.Tensors.Engines.HashGridAlignment
 AiDotNet.Tensors.Engines.HashGridAlignment.TinyCudaNn = 0 -> AiDotNet.Tensors.Engines.HashGridAlignment
