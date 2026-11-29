@@ -61,14 +61,20 @@ internal static partial class BackwardFunctions<T>
     /// the gradient it gives each input, null where it gives none. Used to reuse a backward's fast kernel unchanged as
     /// the value of a <see cref="LinearGrad"/> node.
     /// </summary>
+    /// <remarks>
+    /// The running pass's requested-source filter applies (issue #1855): an input no requested source reaches gets
+    /// null and its kernel does not run, so a caller using slot i as input i's gradient skips frozen inputs. A caller
+    /// using a slot as a plain linear map's value whatever that slot's input is (an adjoint applying the backward to a
+    /// cotangent) passes <paramref name="unfiltered"/>.
+    /// </remarks>
     internal static Tensor<T>?[] KernelGrads(BackwardFunction<T> backward, Tensor<T> gradOutput, Tensor<T>[] inputs,
-        Tensor<T> output, object[] savedState, IEngine engine)
+        Tensor<T> output, object[] savedState, IEngine engine, bool unfiltered = false)
     {
         var scratch = new Dictionary<Tensor<T>, Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
-        // Callers read a value for every input, and some pass substituted inputs the running pass's relevance filter has
-        // never seen (its sets describe the pass's own graph), so the kernel runs unfiltered here.
-        using var noRelevance = DifferentiableOps.PushGradientRelevance<T>(null);
-        using var noLeafFilter = DifferentiableOps.PushGradientLeafSources<T>(null);
+        using var relevance = DifferentiableOps.PushGradientRelevance(
+            unfiltered ? null : DifferentiableOps.CurrentGradientRelevance<T>());
+        using var leaves = DifferentiableOps.PushGradientLeafSources(
+            unfiltered ? null : DifferentiableOps.CurrentGradientLeafSources<T>());
         var savedIndexed = DifferentiableOps._indexedGrads;
         DifferentiableOps._indexedGrads = null;
         try
@@ -96,6 +102,8 @@ internal static partial class BackwardFunctions<T>
         Func<IEngine, Tensor<T>, Tensor<T>> adjoint)
     {
         if (!CreatesGraph) return false;
+        // A frozen input gets no gradient (issue #1855): neither the kernel nor the recorded node.
+        if (!DifferentiableOps.IsGradientRequired(inputs[0])) return true;
         var grad = LinearGrad(opName, gradOutput,
             () => KernelGrads(backward, gradOutput, inputs, output, savedState, engine)[0]
                   ?? throw new InvalidOperationException($"{opName}: the backward gave its input no gradient."),

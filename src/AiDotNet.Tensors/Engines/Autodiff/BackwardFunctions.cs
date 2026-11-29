@@ -1374,16 +1374,11 @@ internal static partial class BackwardFunctions<T>
         // Generic fallback for rank mismatch or non-contiguous: transpose
         // last two dims (works for all ranks). Slower because it allocates
         // the full ND transpose AND dispatches rank-3+ matmul per-batch.
-        var bT = TransposeLastTwoDims(inputs[1], engine);
-        var gradAFallback = engine.TensorMatMul(gradOutput, bT);
-
-        var aT = TransposeLastTwoDims(inputs[0], engine);
-        var gradBFallback = engine.TensorMatMul(aT, gradOutput);
 
         // Reduce each gradient back to its operand's shape before accumulating.
         //
         // When one operand is rank-3 and the other rank-2 — e.g. a non-contiguous
-        // [1, S, K] narrow times a [K, N] weight — the batched matmul above emits a
+        // [1, S, K] narrow times a [K, N] weight — the batched matmul below emits a
         // PER-BATCH [1, K, N] gradient for a [K, N] leaf. Non-contiguity is precisely what
         // lands a caller here: TrySelectiveLinearBackward, the rank-3 fast path and the
         // collapsed-2D path all require IsContiguous, so a Tensor.Slice narrow skips every
@@ -1397,11 +1392,19 @@ internal static partial class BackwardFunctions<T>
         // VALUES were already correct ([1, K, N] flattens to the same elements as [K, N]),
         // so this is a pure rank reduction, not a numerical change. SumToShape early-returns
         // when the shapes already match, so the common case costs one shape comparison.
-        gradAFallback = SumToShape(gradAFallback, inputs[0]._shape, engine);
-        gradBFallback = SumToShape(gradBFallback, inputs[1]._shape, engine);
-
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradAFallback, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradBFallback, engine);
+        // Only the required gradients (a frozen operand's GEMM is skipped, under create-graph too: issue #1855).
+        if (needsInputGradient)
+        {
+            var bT = TransposeLastTwoDims(inputs[1], engine);
+            DifferentiableOps.AccumulateGrad(grads, inputs[0],
+                SumToShape(engine.TensorMatMul(gradOutput, bT), inputs[0]._shape, engine), engine);
+        }
+        if (needsWeightGradient)
+        {
+            var aT = TransposeLastTwoDims(inputs[0], engine);
+            DifferentiableOps.AccumulateGrad(grads, inputs[1],
+                SumToShape(engine.TensorMatMul(aT, gradOutput), inputs[1]._shape, engine), engine);
+        }
     }
 
     /// <summary>
@@ -6750,7 +6753,7 @@ internal static partial class BackwardFunctions<T>
         var fullShape = (int[])tensor._shape.Clone();
         void Route(Tensor<T>? input, int slot, int target)
         {
-            if (input is null || kernelGrads[slot] is not { } value) return;
+            if (input is null || kernelGrads[slot] is not { } value || !DifferentiableOps.IsGradientRequired(input)) return;
             var mask = RoIAlignPlan.FromDoubles<T>(selection[target], (int[])fullShape.Clone());
             var inputShape = (int[])input._shape.Clone();
             var routed = LinearGrad("ClampTensorBackward", gradOutput, () => value,
@@ -13186,6 +13189,7 @@ internal static partial class BackwardFunctions<T>
         {
             if (IsConstantSynthesisPhase(phase))
             {
+                if (!DifferentiableOps.IsGradientRequired(magnitude)) return;
                 // A call IstftComposite made with a constant phase: linear in the magnitude, so its gradient is the
                 // kernel's magnitude gradient recorded with the synthesis itself as the adjoint; the phase has none.
                 var connected = CreatesGraph ? IstftBackwardCreateGraph(gradOutput, inputs, output, savedState, engine, phase, nFft, hopLength, window, center, outputLength) : KernelGrads(IstftBackward, gradOutput, inputs, output, savedState, engine)[0]
