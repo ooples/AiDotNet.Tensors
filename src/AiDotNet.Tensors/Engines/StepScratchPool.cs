@@ -629,6 +629,7 @@ internal sealed partial class StepScratchPool
         foreach (var buffer in Transient.Values) DisposeReleased(buffer);
         foreach (var buffer in _retiredTransient) DisposeReleased(buffer);
         foreach (var buffer in _free) DisposeReleased(buffer);
+        ReleaseNarrowedOperands();
         Slots.Clear();
         Keys.Clear();
         Transient.Clear();

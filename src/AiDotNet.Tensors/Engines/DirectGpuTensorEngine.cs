@@ -12116,9 +12116,20 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // its FP32 output here; bias and activation below then run as for any FP32 convolution. Every FP32 route
             // that follows is skipped for it.
             AutocastConvRoute executedRoute = default;
+            // #1751: the bias add and a ReLU fold into the pass that widens the 16-bit output (bit-identical to the
+            // separate conv2d_bias_add and activation passes below, which it then skips).
+            bool offerEpilogue = typeof(T) == typeof(float)
+                && (activation == FusedActivationType.None || activation == FusedActivationType.ReLU)
+                && AutocastRunsChannelsLast(backend);
+            using var epilogueBiasBuffer = offerEpilogue && bias is not null
+                ? GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases)
+                : default;
+            bool epilogueFused = false;
             bool autocastConv = typeof(T) == typeof(float) && TryAutocastConv2DForward(backend, inputBuffer.Buffer,
                 kernelBuffer.Buffer, outputBuffer.Buffer, batch, inChannels, inHeight, inWidth, outChannels, outHeight,
-                outWidth, kernelH, kernelW, strideH, strideW, padH, padW, dilationH, dilationW, out executedRoute);
+                outWidth, kernelH, kernelW, strideH, strideW, padH, padW, dilationH, dilationW, out executedRoute,
+                offerEpilogue && bias is not null ? epilogueBiasBuffer.Buffer : null, activation, offerEpilogue,
+                out epilogueFused);
             t_lastForwardConvPrecision = autocastConv ? new RecordedConvPrecision(executedRoute) : RecordedConvPrecision.Fp32;
 
             // Issue #841 golden slice: the direct PTX path owns the complete
@@ -12234,7 +12245,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             }
 
             // Add bias if present
-            if (bias != null)
+            if (bias != null && !epilogueFused)
             {
                 // Bias is added per output channel, broadcast across batch and spatial dimensions
                 int outputSize = batch * outChannels * outHeight * outWidth;
@@ -12269,10 +12280,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             }
             else
             {
-                // No bias - apply activation directly
+                // No bias - apply activation directly (unless the autocast widening already applied the epilogue)
                 int outputSize = batch * outChannels * outHeight * outWidth;
 
-                if (activation != FusedActivationType.None)
+                if (activation != FusedActivationType.None && !epilogueFused)
                 {
                     ApplyGpuActivation(backend, outputBuffer.Buffer, outputSize, activation);
                 }

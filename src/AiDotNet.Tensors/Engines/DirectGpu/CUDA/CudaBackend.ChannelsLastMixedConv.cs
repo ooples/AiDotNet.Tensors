@@ -49,6 +49,44 @@ public sealed partial class CudaBackend : IChannelsLastMixedConvBackend
         => LaunchTransposingConversion("fftg_transpose_to_f32", source, destination, batch, rows: spatial,
             cols: channels, dataType, narrowing: false);
 
+    /// <summary>Whether the forward widening folds the bias and activation in (tests compare both routes).</summary>
+    internal static bool s_channelsLastEpilogueFold = true;
+
+    /// <summary>Forward widenings that folded the bias and activation in (tests, diagnostics).</summary>
+    internal static long ChannelsLastEpilogueWidenings;
+
+    unsafe bool IChannelsLastMixedConvBackend.TryWidenFromChannelsLastBiasActivation(IGpuBuffer source,
+        IGpuBuffer destination, IGpuBuffer? bias, int batch, int channels, int spatial, GpuMixedPrecisionDataType dataType,
+        FusedActivationType activation)
+    {
+        if (source is null) throw new ArgumentNullException(nameof(source));
+        if (destination is null) throw new ArgumentNullException(nameof(destination));
+        if (!s_channelsLastEpilogueFold) return false;
+        int act = activation switch { FusedActivationType.None => 0, FusedActivationType.ReLU => 1, _ => -1 };
+        if (act < 0) return false;
+        if (batch < 1 || channels < 1 || spatial < 1) throw new ArgumentOutOfRangeException(nameof(batch), "Extents must be positive.");
+        var storage = StorageOf(dataType);
+        string name = "fftg_transpose_to_f32_bias_act" + storage.KernelSuffix();
+        if (!_kernelCache.ContainsKey(name)) return false;
+        long count = (long)batch * channels * spatial;
+        if (count > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(batch), "Too many elements for one pass.");
+        if (destination.Size < count || source.Size < (count + 1) / 2 || (bias is not null && bias.Size < channels))
+            throw new ArgumentException("A buffer is smaller than the conversion it was given.");
+        // Rows are the spatial positions and columns the channels of the channels-last source (WidenFromChannelsLast).
+        int rows = spatial, cols = channels;
+        long gridX = (cols + 31) / 32, gridY = (rows + 31) / 32;
+        if (gridY > MaxGridDimY || batch > MaxGridDimY)
+            throw new ArgumentOutOfRangeException(nameof(spatial), "The conversion's grid exceeds the device's limits.");
+        IntPtr kernel = RequireGenericFftKernel(name, storage);
+        IntPtr src = source.Handle, dst = destination.Handle, b = bias?.Handle ?? IntPtr.Zero;
+        void** args = stackalloc void*[6];
+        args[0] = &src; args[1] = &dst; args[2] = &rows; args[3] = &cols; args[4] = &b; args[5] = &act;
+        using var _ = PushContext();
+        LaunchKernel2D(kernel, (uint)gridX, (uint)gridY, (uint)batch, 32, 8, args);
+        System.Threading.Interlocked.Increment(ref ChannelsLastEpilogueWidenings);
+        return true;
+    }
+
     // [batch][rows][cols] -> [batch][cols][rows], converting between FP32 and the 16-bit storage type.
     private unsafe void LaunchTransposingConversion(string baseName, IGpuBuffer source, IGpuBuffer destination,
         int batch, int rows, int cols, GpuMixedPrecisionDataType dataType, bool narrowing)
