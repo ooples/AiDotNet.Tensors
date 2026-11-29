@@ -136,6 +136,7 @@ public sealed partial class CudaBackend
         try
         {
             CountHostTransferIfCapturing();   // a synchronous allocation
+            CountRawHostTransferIfCapturing();
             if (CudaNativeBindings.cuMemAlloc(out scratch, bytes) != CudaResult.Success
                 || CudaNativeBindings.cuEventCreate(out start, 0) != CudaResult.Success
                 || CudaNativeBindings.cuEventCreate(out stop, 0) != CudaResult.Success)

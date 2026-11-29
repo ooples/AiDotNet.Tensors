@@ -2134,6 +2134,18 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             System.Threading.Interlocked.Increment(ref counter);
     }
 
+    private static long s_rawHostTransfersDuringCapture;
+
+    /// <summary>Process-wide count of raw driver host transfers and synchronous allocations issued while the calling
+    /// thread was capturing, from any caller (the binding wrappers, cuRAND, NCCL, cuDNN workspaces, cuBLAS device
+    /// memory, the semi-structured sparse dispatch). Backend entry points that reach the same wrappers count here too,
+    /// so this is a superset of every backend's <see cref="HostTransfersDuringCapture"/> (for tests).</summary>
+    internal static long RawHostTransfersDuringCapture => System.Threading.Interlocked.Read(ref s_rawHostTransfersDuringCapture);
+
+    /// <summary>Counts one raw driver transfer or synchronous allocation (see <see cref="RawHostTransfersDuringCapture"/>).</summary>
+    internal static void CountRawHostTransferIfCapturing()
+        => CountHostTransferIfCapturing(ref s_rawHostTransfersDuringCapture, ownCaptureActive: false);
+
     /// <summary>Counts a host transfer entry point (see <see cref="HostTransfersDuringCapture"/>).</summary>
     internal void CountHostTransferIfCapturing()
         => CountHostTransferIfCapturing(ref _hostTransfersDuringCapture, _backendStreamCaptureActive);
@@ -2571,6 +2583,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     private IntPtr AllocAdmittedDeviceMemoryWithRetry(ulong byteSize)
     {
         CountHostTransferIfCapturing();
+        CountRawHostTransferIfCapturing();
         var result = CuBlasNative.cuMemAlloc(out IntPtr devicePtr, byteSize);
         if (result == CudaResult.OutOfMemory)
         {
@@ -2595,6 +2608,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                     System.Diagnostics.Trace.TraceWarning(
                         $"[CudaBackend] cuMemPoolTrimTo failed during sync-path OOM reclamation: {trimStatus}; the cuMemAlloc retry may still OOM.");
             }
+            CountRawHostTransferIfCapturing();
             result = CuBlasNative.cuMemAlloc(out devicePtr, byteSize);
             if (result != CudaResult.Success)
             {

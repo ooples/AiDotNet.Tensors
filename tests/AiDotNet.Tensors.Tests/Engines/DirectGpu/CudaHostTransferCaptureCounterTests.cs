@@ -290,4 +290,52 @@ public class CudaHostTransferCaptureCounterTests
         UnderCaptureDepth(() => probe.Invoke(backend, null));
         Assert.Equal(before + 2, backend.HostTransfersDuringCapture);
     }
+    /// <summary>The raw driver wrappers every other caller reaches (cuRAND, NCCL, cuDNN workspaces, cuBLAS device memory,
+    /// the semi-structured sparse dispatch): each counts on <see cref="CudaBackend.RawHostTransfersDuringCapture"/> under a
+    /// capture depth, and none counts outside a capture.</summary>
+    [SkippableFact]
+    public unsafe void Raw_driver_wrappers_count_under_a_capture_depth_and_not_outside()
+    {
+        using var backend = OpenBackendOrSkip();
+        backend.Synchronize();
+        var host = new float[64];
+        Assert.Equal(AiDotNet.Tensors.Engines.CudaResult.Success, CudaAccountedMemory.Alloc(out IntPtr dev, (ulong)(host.Length * sizeof(float))));
+        try
+        {
+            fixed (float* h = host)
+            {
+                var hp = (IntPtr)h;
+                ulong bytes = (ulong)(host.Length * sizeof(float));
+                var calls = new (string Name, Action Call)[]
+                {
+                    ("CudaNativeBindings.cuMemcpyHtoD", () => CudaNativeBindings.cuMemcpyHtoD(dev, hp, bytes)),
+                    ("CudaNativeBindings.cuMemcpyDtoH", () => CudaNativeBindings.cuMemcpyDtoH(hp, dev, bytes)),
+                    ("CuBlasNative.cuMemcpyHtoD", () => AiDotNet.Tensors.Engines.CuBlasNative.cuMemcpyHtoD(dev, hp, bytes)),
+                    ("CuBlasNative.cuMemcpyDtoH", () => AiDotNet.Tensors.Engines.CuBlasNative.cuMemcpyDtoH(hp, dev, bytes)),
+                    ("CudaAccountedMemory.Alloc", () =>
+                    {
+                        if (CudaAccountedMemory.Alloc(out IntPtr extra, 256) == AiDotNet.Tensors.Engines.CudaResult.Success)
+                            CudaAccountedMemory.Free(extra);
+                    }),
+                };
+                foreach (var (name, call) in calls)
+                {
+                    long before = CudaBackend.RawHostTransfersDuringCapture;
+                    call();
+                    Assert.True(CudaBackend.RawHostTransfersDuringCapture == before, $"{name} counted outside a capture");
+                }
+                foreach (var (name, call) in calls)
+                {
+                    long before = CudaBackend.RawHostTransfersDuringCapture;
+                    UnderCaptureDepth(call);
+                    Assert.True(CudaBackend.RawHostTransfersDuringCapture > before, $"{name} did not count under a capture depth");
+                }
+            }
+        }
+        finally
+        {
+            backend.Synchronize();
+            CudaAccountedMemory.Free(dev);
+        }
+    }
 }
