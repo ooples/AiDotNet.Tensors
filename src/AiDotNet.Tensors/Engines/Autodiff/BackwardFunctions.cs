@@ -1877,6 +1877,19 @@ internal static partial class BackwardFunctions<T>
             if (DifferentiableOps.IsGradientRequired(inputs[2]))
                 DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBias, engine);
         }
+        else if (engine.TryGet<DirectGpuTensorEngine>(out var gpu)
+                 && gpu.TryConvBackwardPrologue(gradOutput, output, relu, DifferentiableOps.IsGradientRequired(inputs[2]),
+                     savedState, out var fusedPre, out var fusedBias, out var prologueScope))
+        {
+            // One pass for the activation's backward, the bias gradient and dY's 16-bit copy, which the convolution's
+            // backward passes read while the scope holds it (#1751).
+            using (prologueScope)
+            {
+                if (fusedBias is not null) DifferentiableOps.AccumulateGrad(grads, inputs[2], fusedBias, engine);
+                Conv2DBackward(fusedPre!, new[] { inputs[0], inputs[1] }, output, savedState, engine, grads);
+            }
+            return;
+        }
         else
         {
             gradPreActivation = relu ? engine.ReluBackward(gradOutput, output) : gradOutput;

@@ -10620,6 +10620,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 || (bias is not null && (bBuf.Buffer is null || bBuf.Buffer.Handle == System.IntPtr.Zero || bBuf.Buffer.Size < N))
                 || outBuf.Handle == System.IntPtr.Zero || outBuf.Size < (long)M * N)
                 return false;
+            // The input's and weights' casts kept for the backward's GEMMs (#1751).
+            using var __casts = EnterStepGemmCasts(input, inBuf.Buffer, weights, wBuf.Buffer, StepGemmCastRole.Produce);
 
             if (bias is not null && bBuf.Buffer is { } validBias)
             {
@@ -10689,6 +10691,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 || bBuf.Buffer.Handle == System.IntPtr.Zero || bBuf.Buffer.Size < N
                 || outBuf.Handle == System.IntPtr.Zero || outBuf.Size < (long)M * N)
                 return false;
+            // The input's and weights' casts kept for the backward's GEMMs (#1751).
+            using var __casts = EnterStepGemmCasts(input, inBuf.Buffer, weights, wBuf.Buffer, StepGemmCastRole.Produce);
             // The whole layer in one kernel where the backend has it (CUDA's narrow GEMM with a bias/ReLU epilogue).
             if (!(backend is IGemmBiasActivationBackend oneKernel
                 && oneKernel.TryGemmBiasActivation(inBuf.Buffer, wBuf.Buffer, bBuf.Buffer, outBuf, M, N, K, activation)))
@@ -25191,6 +25195,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     || outBufB.Handle == IntPtr.Zero || outBufB.Size < (long)K * N) return false;
                 float betaA = targetBufA is not null && addIntoA ? 1f : 0f;
                 float betaB = targetBufB is not null && addIntoB ? 1f : 0f;
+                // The forward's casts of A and B where it kept them, and one cast of dY for both GEMMs (#1751).
+                using var __casts = EnterStepGemmCasts(a, bufA, b, bufB, StepGemmCastRole.Consume, gradOutput, bufG);
                 backend.MatMulTransposed(bufG, bufB, outBufA, M, K, N, 1f, betaA);  // dA[M,K] = dY[M,N] · B[K,N]ᵀ
                 // dB[K,N] = A[M,K]ᵀ · dY[M,N], with the bias gradient Σ_m dY[m, :] in the same launch where served.
                 biasWritten = targetBias is not null
@@ -25404,6 +25410,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             if (outBufA.Handle == IntPtr.Zero || outBufA.Size < (long)M * K) return false;
 
             float betaA = targetBufA is not null && addIntoA ? 1f : 0f;
+            using var __casts = EnterStepGemmCasts(b, bufB, null, null, StepGemmCastRole.Consume);   // #1751
             backend.MatMulTransposed(bufG, bufB, outBufA, M, K, N, 1f, betaA);
             ResidentSyncCheck("MatMulInputGradient2D");
             if (targetBufA is not null) outA.IncrementVersion();
@@ -25501,6 +25508,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 var outBufB = targetBufB ?? GetOrCreateResidentBuffer(backend, outB, K * n, fullyWritten: true);
                 if (outBufB.Handle == IntPtr.Zero || outBufB.Size < (long)K * n) return false;
                 float betaB = targetBufB is not null && addIntoB ? 1f : 0f;
+                using var __casts = EnterStepGemmCasts(a, bufA, null, null, StepGemmCastRole.Consume);   // #1751
                 biasWritten = targetBias is not null
                     && ((DirectGpu.IWeightBiasGradientBackend)backend).TryWeightAndBiasGradient(bufA, bufG, outBufB, targetBias,
                         K, n, M, betaB, addIntoBias ? 1f : 0f);

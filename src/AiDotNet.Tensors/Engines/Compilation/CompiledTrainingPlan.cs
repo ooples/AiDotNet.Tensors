@@ -5530,6 +5530,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         try
         {
             using var _cap = gte.EnterCompiledCapturePath();
+            // The 16-bit filter copies the even graph's forward keeps for its backward, for the second weights too:
+            // none can be allocated inside the capture below (#1751).
+            if (cb is Engines.DirectGpu.IDirectGpuBackend mirrorBackend)
+                _scratchPool?.MirrorNarrowedOperands(mirrorBackend, first, second);
             bind(1);
             try
             {

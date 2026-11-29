@@ -144,12 +144,17 @@ public partial class DirectGpuTensorEngine
             _copies.Clear();
         }
 
+        // This backward's copies, then those of the backward enclosing it: a convolution's backward runs inside the
+        // backward function of its bias and activation epilogue, whose prologue narrows dY for it (#1751). An
+        // enclosing backward reads its operands and writes only its gradients too, so its copies stay current.
         internal IGpuBuffer? Find(IGpuBuffer source, int outer, int channels, int spatial, int type)
         {
-            foreach (var copy in _copies)
-                if (ReferenceEquals(copy.Source, source) && copy.Outer == outer && copy.Channels == channels
-                    && copy.Spatial == spatial && copy.Type == type)
-                    return copy.Copy.Buffer;
+            for (var share = this; share is not null; share = share._prior)
+                foreach (var copy in share._copies)
+                    if ((ReferenceEquals(copy.Source, source) || copy.Source.Handle == source.Handle)
+                        && copy.Outer == outer && copy.Channels == channels && copy.Spatial == spatial
+                        && copy.Type == type)
+                        return copy.Copy.Buffer;
             return null;
         }
 

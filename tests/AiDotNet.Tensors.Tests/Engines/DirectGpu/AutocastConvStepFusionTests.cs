@@ -21,7 +21,14 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// tape, on every shape the channels-last route takes (ragged channel counts, planes that are not a multiple of the
 /// 32x32 tile, one output channel), and agree with the CPU convolution of the rounded operands.</item>
 /// <item>Inside a compiled step a backward pass reads the 16-bit filter and input the forward narrowed instead of
-/// narrowing them again. Trained with and without it, the losses and gradients must be bit-identical.</item>
+/// narrowing them again (on a ping-pong plan's odd replays too, through the copies mirrored for its second weights);
+/// a linear layer's backward GEMMs read the casts of its input and weights its forward kept. Trained with and without
+/// either, the losses and gradients must be bit-identical.</item>
+/// <item>A convolution's backward prologue (the ReLU backward, the bias gradient and dY's 16-bit channels-last copy)
+/// runs in one pass: the pre-activation gradient and the copy bit-identical to the separate passes, the bias gradient
+/// a sum of the same values in another fixed order.</item>
+/// <item>16-bit channels-last passes run the cuDNN backend-API engine plan timed fastest: the same convolution as the
+/// legacy algorithm's to accumulation order.</item>
 /// </list>
 /// </summary>
 [Collection("DirectGpuSerial")]
@@ -32,6 +39,9 @@ public sealed class AutocastConvStepFusionTests : IDisposable
     private readonly bool _priorFold = CudaBackend.s_channelsLastEpilogueFold;
     private readonly bool _priorReuse = DirectGpuTensorEngine.s_reuseForwardNarrowings;
     private readonly bool _priorDeterministic = AiDotNetEngine.DeterministicMode;
+    private readonly bool _priorPrologue = CudaBackend.s_convBackwardPrologue;
+    private readonly bool _priorEnginePlans = CuDnnConvolution.s_channelsLastEnginePlans;
+    private readonly bool _priorGemmCasts = DirectGpuTensorEngine.s_reuseLinearGemmCasts;
 
     public AutocastConvStepFusionTests(ITestOutputHelper output) => _output = output;
 
@@ -39,6 +49,9 @@ public sealed class AutocastConvStepFusionTests : IDisposable
     {
         CudaBackend.s_channelsLastEpilogueFold = _priorFold;
         DirectGpuTensorEngine.s_reuseForwardNarrowings = _priorReuse;
+        CudaBackend.s_convBackwardPrologue = _priorPrologue;
+        CuDnnConvolution.s_channelsLastEnginePlans = _priorEnginePlans;
+        DirectGpuTensorEngine.s_reuseLinearGemmCasts = _priorGemmCasts;
         AiDotNetEngine.SetDeterministicMode(_priorDeterministic);
         AiDotNetEngine.Current = _prior;
         DirectGpuTensorEngine.AutocastConvOverride = null;
@@ -215,9 +228,9 @@ public sealed class AutocastConvStepFusionTests : IDisposable
     {
         using var engine = RequireChannelsLastCudnnEngine();
         AiDotNetEngine.SetDeterministicMode(true);
-        const int batch = 4, steps = 4;
+        const int batch = 4, steps = 6;
 
-        (float[] Losses, float[][] Grads, long Reused) Train(bool reuse)
+        (float[] Losses, float[][] Grads, long Reused, long Mirrored) Train(bool reuse)
         {
             DirectGpuTensorEngine.s_reuseForwardNarrowings = reuse;
             AiDotNetEngine.Current = engine;
@@ -239,6 +252,7 @@ public sealed class AutocastConvStepFusionTests : IDisposable
             }
             plan.ConfigureOptimizer(AiDotNet.Tensors.Engines.Compilation.OptimizerType.SGD, 1e-3);
             long reusedBefore = StepScratchPool.ReusedForwardNarrowings;
+            long mirroredBefore = StepScratchPool.MirroredNarrowedOperands;
             var losses = new float[steps];
             float[][] grads = [];
             using (plan)
@@ -247,16 +261,229 @@ public sealed class AutocastConvStepFusionTests : IDisposable
                     losses[st] = plan.Step().ToArray()[0];
                     grads = plan.Gradients.Select(g => g.ToArray()).ToArray();
                 }
-            return (losses, grads, StepScratchPool.ReusedForwardNarrowings - reusedBefore);
+            return (losses, grads, StepScratchPool.ReusedForwardNarrowings - reusedBefore,
+                StepScratchPool.MirroredNarrowedOperands - mirroredBefore);
         }
 
         var again = Train(reuse: false);
         var reused = Train(reuse: true);
-        _output.WriteLine($"backward narrowings reused: {reused.Reused} (off: {again.Reused})");
+        _output.WriteLine($"backward narrowings reused: {reused.Reused} (off: {again.Reused}); mirrored copies: " +
+                          $"{reused.Mirrored} (off: {again.Mirrored})");
         Assert.Equal(0, again.Reused);
+        Assert.Equal(0, again.Mirrored);
         Assert.True(reused.Reused > 0, "no backward pass read the forward's narrowed operands");
+        // The odd-parity graph binds the second weight buffers: each kept filter copy got a twin for them.
+        Assert.True(reused.Mirrored > 0, "no narrowed copy was mirrored for the ping-pong plan's second weights");
         AssertBitIdentical(again.Losses, reused.Losses, "losses");
         for (int i = 0; i < again.Grads.Length; i++) AssertBitIdentical(again.Grads[i], reused.Grads[i], $"gradient {i}");
+    }
+
+    // A compiled FP16 MLP: each linear backward reads the casts of its input and weights its forward kept (the counter)
+    // and casts its output gradient once for both GEMMs; the losses and gradients are bit-identical to casting every
+    // GEMM operand afresh.
+    [SkippableFact]
+    public void CompiledStep_LinearBackwardReadsTheForwardsGemmCasts_BitIdentically()
+    {
+        using var engine = RequireChannelsLastCudnnEngine();
+        AiDotNetEngine.SetDeterministicMode(true);
+        const int rows = 64, width = 96, steps = 6;
+
+        (float[] Losses, float[][] Grads, long Reused) Train(bool reuse)
+        {
+            DirectGpuTensorEngine.s_reuseLinearGemmCasts = reuse;
+            AiDotNetEngine.Current = engine;
+            var x = Random([rows, width], 61);
+            var y = Random([rows, 10], 62);
+            var w1 = Random([width, 128], 63, 0.1f).Gpu();
+            var b1 = Random([128], 64, 0.1f).Gpu();
+            var w2 = Random([128, 10], 65, 0.1f).Gpu();
+            var b2 = Random([10], 66, 0.1f).Gpu();
+            var parameters = new[] { w1, b1, w2, b2 };
+            using var scope16 = new AutocastScope(PrecisionMode.Float16);
+            AiDotNet.Tensors.Engines.Compilation.ICompiledTrainingPlan<float> plan;
+            using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.EnableTraining(parameters))
+            {
+                var h = engine.FusedLinear(x, w1, b1, FusedActivationType.ReLU);
+                engine.TensorMSELoss(engine.FusedLinear(h, w2, b2, FusedActivationType.None), y);
+                plan = scope.CompileTraining(parameters);
+            }
+            plan.ConfigureOptimizer(AiDotNet.Tensors.Engines.Compilation.OptimizerType.SGD, 1e-2);
+            long before = StepScratchPool.ReusedForwardNarrowings;
+            var losses = new float[steps];
+            float[][] grads = [];
+            using (plan)
+                for (int st = 0; st < steps; st++)
+                {
+                    losses[st] = plan.Step().ToArray()[0];
+                    grads = plan.Gradients.Select(g => g.ToArray()).ToArray();
+                }
+            return (losses, grads, StepScratchPool.ReusedForwardNarrowings - before);
+        }
+
+        var fresh = Train(reuse: false);
+        var kept = Train(reuse: true);
+        _output.WriteLine($"GEMM casts reused: {kept.Reused} (off: {fresh.Reused})");
+        Assert.Equal(0, fresh.Reused);
+        Assert.True(kept.Reused > 0, "no linear backward read its forward's GEMM casts");
+        AssertBitIdentical(fresh.Losses, kept.Losses, "losses");
+        for (int i = 0; i < fresh.Grads.Length; i++) AssertBitIdentical(fresh.Grads[i], kept.Grads[i], $"gradient {i}");
+    }
+
+    public static TheoryData<int, int, int> PrologueShapes => new()
+    {
+        // batch, channels, spatial
+        { 2, 16, 144 },
+        { 3, 40, 1089 },   // channels past one 32-row tile, a plane that is not a multiple of 32
+        { 64, 32, 784 },   // the parity CNN's first convolution
+        { 1, 5, 7 },       // smaller than one tile both ways
+        { 2, 64, 49 },
+    };
+
+    // The fused prologue against the passes it replaces, on the backend: relu_backward's gradient and the channels-last
+    // narrowing of it bit for bit, and the bias gradient against a double-precision sum of that gradient.
+    [SkippableTheory]
+    [MemberData(nameof(PrologueShapes))]
+    public void BackwardPrologue_MatchesTheSeparatePasses(int batch, int channels, int spatial)
+    {
+        using var engine = RequireChannelsLastCudnnEngine();
+        var backend = (CudaBackend)engine.GetBackend()!;
+        var prologue = (AiDotNet.Tensors.Engines.DirectGpu.IConvBackwardPrologueBackend)backend;
+        var layout = (AiDotNet.Tensors.Engines.DirectGpu.IChannelsLastMixedConvBackend)backend;
+        var fft = (AiDotNet.Tensors.Engines.DirectGpu.IGenericFftBackend)backend;
+        int n = batch * channels * spatial;
+        var dy = Random([n], 71 + n).ToArray();
+        var y = Random([n], 72 + n).ToArray();
+        for (int i = 0; i < n; i++) y[i] = i % 7 == 0 ? 0f : Math.Max(0f, y[i]);   // ReLU outputs, some exactly 0
+        foreach (bool relu in new[] { true, false })
+        {
+            string what = $"[{batch},{channels},{spatial}] relu={relu}";
+            using var g = backend.AllocateBuffer(dy);
+            using var o = backend.AllocateBuffer(y);
+            using var pre = backend.AllocateBuffer(n);
+            using var narrowed = backend.AllocateBuffer((n + 1) / 2);
+            using var scratch = backend.AllocateBuffer(prologue.ConvBackwardPrologueScratchFloats(batch, channels, spatial));
+            using var bias = backend.AllocateBuffer(channels);
+            long before = Interlocked.Read(ref CudaBackend.ConvBackwardPrologues);
+            Assert.True(prologue.TryConvBackwardPrologue(g, o, pre, narrowed, scratch, bias, batch, channels, spatial,
+                GpuMixedPrecisionDataType.Half, relu), what);
+            Assert.Equal(1, Interlocked.Read(ref CudaBackend.ConvBackwardPrologues) - before);
+
+            using var preRef = backend.AllocateBuffer(n);
+            using var narrowedRef = backend.AllocateBuffer((n + 1) / 2);
+            if (relu) backend.ReluBackward(g, o, preRef, n);
+            else backend.Copy(g, preRef, n);
+            layout.NarrowToChannelsLast(preRef, narrowedRef, batch, channels, spatial, GpuMixedPrecisionDataType.Half);
+            using var wide = backend.AllocateBuffer(n);
+            using var wideRef = backend.AllocateBuffer(n);
+            fft.ConvertFftStorageToFloat(narrowed, wide, n, global::AiDotNet.Tensors.Engines.DirectGpu.FftElementType.Float16);
+            fft.ConvertFftStorageToFloat(narrowedRef, wideRef, n, global::AiDotNet.Tensors.Engines.DirectGpu.FftElementType.Float16);
+            var preHost = backend.DownloadBuffer(pre);
+            AssertBitIdentical(backend.DownloadBuffer(preRef), preHost, what + " pre-activation gradient");
+            AssertBitIdentical(backend.DownloadBuffer(wideRef), backend.DownloadBuffer(wide), what + " narrowed copy");
+
+            var biasHost = backend.DownloadBuffer(bias);
+            for (int c = 0; c < channels; c++)
+            {
+                double sum = 0, magnitude = 0;
+                for (int b = 0; b < batch; b++)
+                for (int s2 = 0; s2 < spatial; s2++)
+                {
+                    double v = preHost[(b * channels + c) * spatial + s2];
+                    sum += v;
+                    magnitude += Math.Abs(v);
+                }
+                Assert.True(Math.Abs(biasHost[c] - sum) <= 1e-5 * Math.Max(1, magnitude),
+                    $"{what} bias[{c}]: {biasHost[c]:R} vs {sum:R}");
+            }
+        }
+    }
+
+    // A compiled FP16 net of biased ReLU convolutions: their backward prologues run fused (the counter), the loss and
+    // the filter gradients are bit-identical to the separate passes (the same dY copy reaches the same convolutions),
+    // and the bias gradients agree to summation order.
+    [SkippableFact]
+    public void CompiledStep_FusedBackwardPrologue_MatchesTheSeparatePasses()
+    {
+        using var engine = RequireChannelsLastCudnnEngine();
+        AiDotNetEngine.SetDeterministicMode(true);
+        const int batch = 4;
+
+        (float Loss, float[][] Grads, long Fused) Train(bool fused)
+        {
+            CudaBackend.s_convBackwardPrologue = fused;
+            AiDotNetEngine.Current = engine;
+            var x = Random([batch, 3, 16, 16], 81).Gpu();
+            var w1 = Random([16, 3, 3, 3], 82, 0.3f).Gpu();
+            var b1 = Random([16], 83, 0.1f).Gpu();
+            var w2 = Random([40, 16, 3, 3], 84, 0.1f).Gpu();
+            var b2 = Random([40], 85, 0.1f).Gpu();
+            var w3 = Random([8, 40, 1, 1], 86, 0.2f).Gpu();
+            using var scope16 = new AutocastScope(PrecisionMode.Float16);
+            AiDotNet.Tensors.Engines.Compilation.ICompiledTrainingPlan<float> plan;
+            using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.Enable())
+            {
+                var h1 = engine.FusedConv2D(x, w1, b1, 1, 1, 1, 1, 1, 1, FusedActivationType.ReLU);
+                var h2 = engine.FusedConv2D(h1, w2, b2, 2, 2, 1, 1, 1, 1, FusedActivationType.ReLU);
+                var h3 = engine.Conv2D(h2, w3, new[] { 1, 1 }, new[] { 0, 0 }, new[] { 1, 1 });
+                engine.ReduceSum(engine.TensorMultiply(h3, h3), new[] { 0, 1, 2, 3 }, keepDims: false);
+                plan = scope.CompileTraining(new[] { w1, b1, w2, b2, w3 });
+            }
+            plan.ConfigureOptimizer(AiDotNet.Tensors.Engines.Compilation.OptimizerType.SGD, 1e-3);
+            long before = engine.ConvBackwardPrologueCount;
+            using (plan)
+            {
+                float loss = plan.Step().ToArray()[0];
+                return (loss, plan.Gradients.Select(g => g.ToArray()).ToArray(), engine.ConvBackwardPrologueCount - before);
+            }
+        }
+
+        var separate = Train(fused: false);
+        var fused = Train(fused: true);
+        _output.WriteLine($"fused prologues: {fused.Fused} (off: {separate.Fused})");
+        Assert.Equal(0, separate.Fused);
+        Assert.True(fused.Fused >= 2, $"expected both biased convolutions' prologues fused, got {fused.Fused}");
+        Assert.Equal(separate.Loss, fused.Loss);
+        foreach (int i in new[] { 0, 2, 4 }) AssertBitIdentical(separate.Grads[i], fused.Grads[i], $"filter gradient {i}");
+        foreach (int i in new[] { 1, 3 }) AssertClose(separate.Grads[i], fused.Grads[i], $"bias gradient {i}");
+    }
+
+    // Each 16-bit channels-last pass on the engine plan cuDNN's backend API timed fastest (the counter) against the
+    // legacy algorithm, on fresh engines (plans are kept per backend): forward and both gradients agree to accumulation
+    // order.
+    [SkippableTheory]
+    [MemberData(nameof(Shapes))]
+    public void EnginePlans_MatchTheLegacyAlgorithms(int batch, int inC, int outC, int size, int k, int stride, int pad)
+    {
+        var x = Random([batch, inC, size, size], 91 + size);
+        var w = Random([outC, inC, k, k], 92 + size, 0.3f);
+        var b = Random([outC], 93 + size, 0.5f);
+        (float[] Y, float[] Dx, float[] Dw, float[] Db, long Built) Run(bool enginePlans)
+        {
+            CuDnnConvolution.s_channelsLastEnginePlans = enginePlans;
+            using var engine = RequireChannelsLastCudnnEngine();
+            AiDotNetEngine.Current = engine;
+            long before = Interlocked.Read(ref CuDnnConvolution.ChannelsLastEnginePlansBuilt);
+            using (new AutocastScope(PrecisionMode.Float16))
+            using (var tape = new GradientTape<float>())
+            {
+                var y = engine.FusedConv2D(x, w, b, stride, stride, pad, pad, 1, 1, FusedActivationType.ReLU);
+                var loss = engine.ReduceSum(engine.TensorMultiply(y, y), null);
+                var g = tape.ComputeGradients(loss, sources: new[] { x, w, b });
+                return (y.ToArray(), g[x].ToArray(), g[w].ToArray(), g[b].ToArray(),
+                    Interlocked.Read(ref CuDnnConvolution.ChannelsLastEnginePlansBuilt) - before);
+            }
+        }
+
+        var legacy = Run(enginePlans: false);
+        var plans = Run(enginePlans: true);
+        string what = $"[{batch},{inC},{size},{size}] k{k} s{stride} p{pad} -> {outC}";
+        _output.WriteLine($"{what}: engine plans built {plans.Built} (off: {legacy.Built})");
+        Assert.Equal(0, legacy.Built);
+        Assert.True(plans.Built > 0, what + ": no pass ran an engine plan");
+        AssertClose(legacy.Y, plans.Y, what + " y");
+        AssertClose(legacy.Dx, plans.Dx, what + " dX");
+        AssertClose(legacy.Dw, plans.Dw, what + " dW");
+        AssertClose(legacy.Db, plans.Db, what + " db");
     }
 }
 #endif

@@ -153,6 +153,52 @@ extern "C" __global__ __launch_bounds__(AIDN_FFTG_THREADS_PER_BLOCK) void fftg_t
     }
 }
 
+// A convolution's backward prologue in one pass (#1751): over dY of the bias and activation epilogue, rows = C and
+// cols = H*W per batch plane, g = relu ? (out > 0 ? dy : 0) : dy (relu_backward's rule, out the post-activation
+// output) is written in FP32 NCHW to gradPre and narrowed channels-last into dst as fftg_transpose_from_f32 does; and
+// each block's 32 positions of each channel are summed in position order into
+// partials[(batch * tilesX + tileX) * C + c], which sum_around_kept_finish adds in that order into the bias gradient.
+// Before, the relu backward, the bias gradient's reduction and the narrowing read dY's plane three times.
+// Block 32x8, grid (ceil(cols/32), ceil(rows/32), batch).
+extern "C" __global__ __launch_bounds__(AIDN_FFTG_THREADS_PER_BLOCK) void fftg_act_grad_narrow_bias@SUFFIX@(
+    const float* grad, const float* out, float* gradPre, STORE_T* dst, float* partials, int rows, int cols, int relu)
+{
+    __shared__ float tile[32][33];
+    size_t plane = (size_t)rows * cols;
+    size_t offset = blockIdx.z * plane;
+    int c0 = blockIdx.x * 32, r0 = blockIdx.y * 32;
+    for (int i = threadIdx.y; i < 32; i += 8)
+    {
+        int r = r0 + i, c = c0 + threadIdx.x;
+        float g = 0.0f;
+        if (r < rows && c < cols)
+        {
+            size_t e = offset + (size_t)r * cols + c;
+            g = grad[e];
+            if (relu) g = out[e] > 0.0f ? g : 0.0f;
+            gradPre[e] = g;
+        }
+        tile[i][threadIdx.x] = g;
+    }
+    __syncthreads();
+    if (threadIdx.y == 0)
+    {
+        int r = r0 + threadIdx.x;
+        if (r < rows)
+        {
+            float t = 0.0f;
+            for (int j = 0; j < 32; j++) t += tile[threadIdx.x][j];
+            partials[((size_t)blockIdx.z * gridDim.x + blockIdx.x) * rows + r] = t;
+        }
+    }
+    STORE_T* d = dst + offset;
+    for (int i = threadIdx.y; i < 32; i += 8)
+    {
+        int c = c0 + i, r = r0 + threadIdx.x;
+        if (c < cols && r < rows) d[(size_t)c * rows + r] = aidn_st(tile[threadIdx.x][i]);
+    }
+}
+
 // Channels-last rows re-strided between channel counts: dst[r][c] = src[r][c] where r < srcRows and c < srcC, else 0.
 // Padding a channel count to the tensor cores' multiple of 8 (zeros contribute nothing to a convolution's sums), and
 // with srcC > dstC dropping the padding again. Rows past srcRows (padded filters) are zero.
