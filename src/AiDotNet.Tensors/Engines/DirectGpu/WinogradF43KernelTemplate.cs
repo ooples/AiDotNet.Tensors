@@ -142,7 +142,7 @@ internal static class WinogradF43KernelTemplate
         {
             if (w4 + j >= outW) break;
             float ov = o[j] + bk;
-            if (relu) ov = (FBITS(ov) & 0x7fffffff) > 0x7f800000 ? ov : (ov > 0.0f ? ov : 0.0f);
+            if (relu && ov < 0.0f) ov = 0.0f;
             y[row + w4 + j] = ov;
         }
     }

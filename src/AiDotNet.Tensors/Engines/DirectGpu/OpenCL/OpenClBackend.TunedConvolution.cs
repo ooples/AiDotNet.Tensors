@@ -500,14 +500,6 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             k.SetArg(arg++, a.PadH); k.SetArg(arg++, a.PadW); k.SetArg(arg++, a.DilationH); k.SetArg(arg++, a.DilationW);
             k.SetArg(arg++, a.OutHeight); k.SetArg(arg++, a.OutWidth);
             k.Execute1D(RoundUpToMultiple(a.Batch * l * p, 64), 64);   // one work item per col element
-            return Conv2DColumnsGemm(a, col);
-        }
-
-        // y = W[Cout, P] * col[P, B * L] as ONE GEMM, then the layout back to NCHW. True when the bias and ReLU were
-        // applied too (conv_gemm_epilogue); false when the caller still runs them.
-        private bool Conv2DColumnsGemm(in TunedConv2DArgs a, IGpuBuffer col)
-        {
-            int l = a.OutHeight * a.OutWidth, p = a.InChannels * a.KernelH * a.KernelW;
             if (a.Batch == 1)
             {
                 Gemm(a.Kernel, col, a.Output, a.OutChannels, l, p);

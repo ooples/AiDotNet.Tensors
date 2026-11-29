@@ -21,8 +21,7 @@ extern ""C"" __global__ __launch_bounds__(256) void relu(const float* input, flo
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
     float x = input[idx];
-    // NaN passes (tested on its bits: the module compiles with fast math, which may fold x != x).
-    output[idx] = (__float_as_int(x) & 0x7fffffff) > 0x7f800000 ? x : (x > 0.0f ? x : 0.0f);
+    output[idx] = x > 0.0f ? x : 0.0f;
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void sigmoid(const float* input, float* output, int size)
@@ -1282,10 +1281,8 @@ extern ""C"" __global__ __launch_bounds__(256) void relu_vec4(const float* input
     if (idx >= size4) return;
     float4 v = reinterpret_cast<const float4*>(input)[idx];
     float4 r;
-    r.x = (__float_as_int(v.x) & 0x7fffffff) > 0x7f800000 ? v.x : (v.x > 0.0f ? v.x : 0.0f);
-    r.y = (__float_as_int(v.y) & 0x7fffffff) > 0x7f800000 ? v.y : (v.y > 0.0f ? v.y : 0.0f);
-    r.z = (__float_as_int(v.z) & 0x7fffffff) > 0x7f800000 ? v.z : (v.z > 0.0f ? v.z : 0.0f);
-    r.w = (__float_as_int(v.w) & 0x7fffffff) > 0x7f800000 ? v.w : (v.w > 0.0f ? v.w : 0.0f);
+    r.x = v.x > 0.0f ? v.x : 0.0f; r.y = v.y > 0.0f ? v.y : 0.0f;
+    r.z = v.z > 0.0f ? v.z : 0.0f; r.w = v.w > 0.0f ? v.w : 0.0f;
     reinterpret_cast<float4*>(output)[idx] = r;
 }
 

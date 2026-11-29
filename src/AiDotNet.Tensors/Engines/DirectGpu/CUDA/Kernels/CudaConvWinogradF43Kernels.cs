@@ -183,7 +183,7 @@ extern ""C"" __global__ void wino_f43_output(const float* __restrict__ mm, float
             if (ww >= outW) continue;
             float v = o[j];
             if (epi & 1) v += bias[k];
-            if (epi & 2) v = (__float_as_int(v) & 0x7fffffff) > 0x7f800000 ? v : (v > 0.0f ? v : 0.0f);
+            if ((epi & 2) && v < 0.0f) v = 0.0f;
             dst[h * outW + ww] = v;
         }
     }

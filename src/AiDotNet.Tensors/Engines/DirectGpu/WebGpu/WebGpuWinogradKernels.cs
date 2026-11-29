@@ -170,11 +170,11 @@ fn wino_f23_output(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var i = 0; i < 2; i = i + 1) {
         if (h + i >= pm.outH) { break; }
         var o0 = s[i * 4] + s[i * 4 + 1] + s[i * 4 + 2] + bk;
-        if (relu) { o0 = select(select(0.0, o0, o0 > 0.0), o0, (bitcast<u32>(o0) & 0x7fffffffu) > 0x7f800000u); }
+        if (relu && o0 < 0.0) { o0 = 0.0; }
         y[dst + (h + i) * pm.outW + w2] = o0;
         if (w2 + 1 < pm.outW) {
             var o1 = s[i * 4 + 1] - s[i * 4 + 2] - s[i * 4 + 3] + bk;
-            if (relu) { o1 = select(select(0.0, o1, o1 > 0.0), o1, (bitcast<u32>(o1) & 0x7fffffffu) > 0x7f800000u); }
+            if (relu && o1 < 0.0) { o1 = 0.0; }
             y[dst + (h + i) * pm.outW + w2 + 1] = o1;
         }
     }

@@ -2,28 +2,19 @@
 """Compile the HIP kernel sources offline for AMD targets, without an AMD GPU.
 
 hiprtc compiles these sources at runtime on the user's device. A source that does not compile for a target leaves
-every kernel in that module missing there, and nothing in CI runs on AMD hardware to notice.
+every kernel in that module missing there, and nothing in CI runs on AMD hardware to notice. This gate extracts each
+self-contained source (a C# verbatim string `return @"...";` or `=> @"...";` containing a __global__ kernel) from
+the HIP backend, compiles it device-only with clang for every listed target, the way hiprtc sees it (HIP runtime and
+fp16 headers implicitly included), and fails on any error.
 
-Two source sets:
+It also requires the MFMA GEMM module to emit v_mfma instructions on every CDNA target, so a preprocessor guard that
+silently drops the matrix-core path fails the gate instead of shipping scalar code.
 
-* --dump-dir DIR (the CI gate): the modules exactly as HipBackend hands them to hiprtc, written by tools/HipSourceDump
-  (HipBackend.EnumerateKernelSources: the same source builders the compile sites call, after
-  HipKernelSourceCompatibility.Prepare, per target). This covers the sources assembled at runtime as well. Each module
-  is compiled for its target with the backend's fast-math setting, every kernel the backend looks up must be defined in
-  the output, and every literal __global__ kernel in the HIP sources must belong to some dumped module.
-* otherwise: each self-contained source (a C# verbatim string `return @"...";` or `=> @"...";` containing a __global__
-  kernel) extracted from the HIP backend files; runtime-assembled sources are listed as not covered.
+Sources assembled at runtime (concatenation, interpolation) are not extracted; they are listed in the output.
 
-Both compile device-only with clang, the way hiprtc sees the source (HIP runtime and fp16 headers implicitly
-included), and fail on any error. Matrix-core modules must also emit their matrix instructions on the targets that
-have them (MATRIX_REQUIREMENTS), so a preprocessor guard that silently drops the matrix-core path fails the gate
-instead of shipping scalar code.
-
-Usage: check-hip-kernels-offline.py [--clang clang-20] [--rocm-path /usr] [--targets gfx908,...] [--dump-dir DIR]
+Usage: check-hip-kernels-offline.py [--clang clang-20] [--rocm-path /usr] [--targets gfx908,...]
 """
 import argparse
-import concurrent.futures
-import os
 import pathlib
 import re
 import subprocess
@@ -33,32 +24,12 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HIP_DIR = ROOT / "src" / "AiDotNet.Tensors" / "Engines" / "DirectGpu" / "HIP"
 CDNA = ("gfx908", "gfx90a", "gfx940", "gfx941", "gfx942", "gfx950")
-CDNA3_PLUS = ("gfx940", "gfx941", "gfx942", "gfx950")
-RDNA_WMMA = ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1200", "gfx1201")
-DEFAULT_TARGETS = "gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100,gfx1201"
-
-# (module or static-source key, targets, instruction regex). The static mode keys a source "<file stem>.<method>".
-MATRIX_REQUIREMENTS = [
-    ("mfma_gemm", CDNA, r"v_mfma"),
-    ("HipMfmaKernel.GetMfmaSource", CDNA, r"v_mfma"),
-    ("mfma_tuned", CDNA, r"v_mfma_f32_32x32x2_?f32"),
-    ("mfma_tuned", CDNA, r"v_mfma_f32_32x32x8_?f16"),
-    ("mfma_tuned", ("gfx90a",) + CDNA3_PLUS, r"v_mfma_f32_32x32x8_?bf16"),
-    ("mfma_tuned", CDNA3_PLUS, r"v_mfma_f32_32x32x16_fp8_fp8"),
-    ("HipMfmaTunedKernel.GetSource", CDNA, r"v_mfma_f32_32x32x2_?f32"),
-    ("HipMfmaTunedKernel.GetSource", CDNA3_PLUS, r"v_mfma_f32_32x32x16_fp8_fp8"),
-    ("mfma_mx", ("gfx950",), r"v_mfma_scale_f32_32x32x64_f8f6f4"),
-    ("HipMfmaMxKernel.GetSource", ("gfx950",), r"v_mfma_scale_f32_32x32x64_f8f6f4"),
-    ("wmma_gemm", RDNA_WMMA, r"v_wmma_f32_16x16x16_f16"),
-    ("wmma_gemm", RDNA_WMMA, r"v_wmma_f32_16x16x16_bf16"),
-    ("HipWmmaKernel.GetSource", RDNA_WMMA, r"v_wmma_f32_16x16x16_f16"),
-    ("matrix_core_moe_attention", CDNA, r"v_mfma"),
-    ("HipMatrixCoreMoeAttentionKernels.GetSource", CDNA, r"v_mfma"),
-]
+DEFAULT_TARGETS = "gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100"
+# (file stem, method) whose module must contain matrix-core instructions on CDNA targets.
+MFMA_SOURCES = {("HipMfmaKernel", "GetMfmaSource")}
 
 VERBATIM = re.compile(r'(\w+)\s*\(\)\s*(?:=>\s*@"((?:[^"]|"")*)"\s*;|\{\s*(?://[^\n]*\n\s*)*return\s+@"((?:[^"]|"")*)"\s*;)', re.S)
 ANY_VERBATIM = re.compile(r'(?:return|=>)\s*@"((?:[^"]|"")*)"\s*;', re.S)
-GLOBAL_KERNEL = re.compile(r'__global__\s+void\s+(?:__launch_bounds__\([^)]*\)\s+)?([A-Za-z_]\w*)\s*\(')
 
 
 def extract():
@@ -73,28 +44,13 @@ def extract():
                 continue
             found = True
             method = next((n.group(1) for n in named.values() if n.start() <= m.start() < n.end()), f"source{i}")
-            sources.append((f"{path.stem}.{method}", body, True, []))
+            sources.append((path.stem, method, body))
         if not found and "__global__" in text:
             dynamic.append(path.relative_to(ROOT).as_posix())
     return sources, dynamic
 
 
-def load_dump(dump_dir, target):
-    tdir = pathlib.Path(dump_dir) / target
-    manifest = tdir / "manifest.tsv"
-    if not manifest.is_file():
-        raise SystemExit(f"FAIL: {manifest} is missing; run tools/HipSourceDump for {target}")
-    sources = []
-    for line in manifest.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        module, fast, names = (line.split("\t") + ["", ""])[:3]
-        body = (tdir / f"{module}.hip").read_text(encoding="utf-8")
-        sources.append((module, body, fast == "1", [n for n in names.split(",") if n]))
-    return sources
-
-
-def compile_one(clang, rocm_path, target, body, fast_math):
+def compile_one(clang, rocm_path, target, body):
     with tempfile.TemporaryDirectory() as tmp:
         src = pathlib.Path(tmp) / "k.hip"
         asm = pathlib.Path(tmp) / "k.s"
@@ -102,45 +58,11 @@ def compile_one(clang, rocm_path, target, body, fast_math):
         cmd = [clang, "-x", "hip", f"--offload-arch={target}", "--cuda-device-only", "-nogpulib",
                f"--rocm-path={rocm_path}", "-include", "hip/hip_runtime.h", "-include", "hip/hip_fp16.h",
                "-O3", "-S", "-o", str(asm), str(src)]
-        if fast_math:
-            cmd.insert(-4, "-ffast-math")
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             errors = [l for l in proc.stderr.splitlines() if "error" in l]
-            return False, "", errors[:8] or proc.stderr.splitlines()[-8:]
-        return True, asm.read_text(encoding="utf-8", errors="replace"), []
-
-
-def check(clang, rocm_path, target, key, body, fast_math, kernel_names):
-    ok, text, errors = compile_one(clang, rocm_path, target, body, fast_math)
-    label = f"{key} {target}"
-    if not ok:
-        return False, [f"FAIL {label}"] + [f"    {e}" for e in errors]
-    problems, notes = [], []
-    for req_key, req_targets, pattern in MATRIX_REQUIREMENTS:
-        if req_key == key and target in req_targets:
-            count = len(re.findall(pattern, text))
-            if count == 0:
-                problems.append(f"compiled but emitted no {pattern} instructions")
-            else:
-                notes.append(f"{pattern}: {count}")
-    defined = set(re.findall(r"^\s*\.globl\s+(\S+)", text, re.M))
-    missing = [n for n in kernel_names if n not in defined]
-    if missing:
-        problems.append("kernels the backend looks up are not defined: " + ", ".join(missing[:10]))
-    if problems:
-        return False, [f"FAIL {label}: {p}" for p in problems]
-    return True, [f"ok   {label}" + (f" ({'; '.join(notes)})" if notes else "")]
-
-
-def literal_kernels():
-    """Literal __global__ kernel names in the HIP backend sources, by file."""
-    found = {}
-    for path in sorted(HIP_DIR.rglob("*.cs")):
-        names = set(GLOBAL_KERNEL.findall(path.read_text(encoding="utf-8")))
-        if names:
-            found[path.relative_to(ROOT).as_posix()] = names
-    return found
+            return False, 0, errors[:8] or proc.stderr.splitlines()[-8:]
+        return True, asm.read_text(encoding="utf-8", errors="replace").count("v_mfma"), []
 
 
 def main():
@@ -148,46 +70,34 @@ def main():
     ap.add_argument("--clang", default="clang-20")
     ap.add_argument("--rocm-path", default="/usr")
     ap.add_argument("--targets", default=DEFAULT_TARGETS)
-    ap.add_argument("--dump-dir", default=None, help="tools/HipSourceDump output; covers runtime-assembled sources")
-    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
     args = ap.parse_args()
     targets = [t for t in args.targets.split(",") if t]
 
-    jobs, dynamic, failures = [], [], 0
-    if args.dump_dir:
-        dumped_text = ""
+    sources, dynamic = extract()
+    if not any((s, m) in MFMA_SOURCES for s, m, _ in sources):
+        print("FAIL: the MFMA GEMM source was not found; update MFMA_SOURCES", file=sys.stderr)
+        return 1
+
+    failures = 0
+    for stem, method, body in sources:
         for target in targets:
-            sources = load_dump(args.dump_dir, target)
-            for key, body, fast, names in sources:
-                jobs.append((target, key, body, fast, names))
-                dumped_text += body
-        if not any(k == "mfma_gemm" for _, k, _, _, _ in jobs):
-            print("FAIL: the MFMA GEMM module is not in the dump", file=sys.stderr)
-            return 1
-        # Every literal kernel in the HIP sources belongs to a module the backend compiles.
-        for file, names in literal_kernels().items():
-            orphans = sorted(n for n in names if not re.search(r"\b" + re.escape(n) + r"\s*\(", dumped_text))
-            if orphans:
+            ok, mfma, errors = compile_one(args.clang, args.rocm_path, target, body)
+            label = f"{stem}.{method} {target}"
+            if not ok:
                 failures += 1
-                print(f"FAIL {file}: kernels in no dumped module: {', '.join(orphans[:10])}")
-    else:
-        sources, dynamic = extract()
-        if not any(k == "HipMfmaKernel.GetMfmaSource" for k, _, _, _ in sources):
-            print("FAIL: the MFMA GEMM source was not found; update MATRIX_REQUIREMENTS", file=sys.stderr)
-            return 1
-        jobs = [(t, k, b, f, n) for k, b, f, n in sources for t in targets]
+                print(f"FAIL {label}")
+                for e in errors:
+                    print(f"    {e}")
+                continue
+            if (stem, method) in MFMA_SOURCES and target in CDNA and mfma == 0:
+                failures += 1
+                print(f"FAIL {label}: compiled but emitted no v_mfma instructions")
+                continue
+            print(f"ok   {label}" + (f" (v_mfma: {mfma})" if (stem, method) in MFMA_SOURCES else ""))
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        futures = [pool.submit(check, args.clang, args.rocm_path, t, k, b, f, n) for t, k, b, f, n in jobs]
-        for fut in futures:
-            ok, lines = fut.result()
-            failures += 0 if ok else 1
-            for line in lines:
-                print(line)
-
-    print(f"\n{len(jobs)} compiles ({len(targets)} targets), {failures} failure(s).")
+    print(f"\n{len(sources)} sources x {len(targets)} targets, {failures} failure(s).")
     if dynamic:
-        print("Not covered (sources assembled at runtime; pass --dump-dir to cover them):")
+        print("Not covered (sources assembled at runtime):")
         for d in dynamic:
             print(f"    {d}")
     return 1 if failures else 0

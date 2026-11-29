@@ -184,7 +184,7 @@ __kernel void conv2d_direct(
     // The convolution's epilogue: epi bit 0 adds bias[oc], bit 1 applies ReLU (r < 0 is false for NaN, which passes).
     float r = sum;
     if (epi & 1) r += bias[oc];
-    if (epi & 2) r = (as_int(r) & 0x7fffffff) > 0x7f800000 ? r : (r > 0.0f ? r : 0.0f);
+    if ((epi & 2) && r < 0.0f) r = 0.0f;
     output[((b * outChannels + oc) * outHeight + oh) * outWidth + ow] = r;
 }
 
@@ -587,7 +587,7 @@ __kernel void conv2d_tiled(
         // The convolution's epilogue: epi bit 0 adds bias[oc], bit 1 applies ReLU (r < 0 is false for NaN, which passes).
         float r = sum;
         if (epi & 1) r += bias[oc];
-        if (epi & 2) r = (as_int(r) & 0x7fffffff) > 0x7f800000 ? r : (r > 0.0f ? r : 0.0f);
+        if ((epi & 2) && r < 0.0f) r = 0.0f;
         output[((b * outChannels + oc) * outHeight + outY) * outWidth + outX] = r;
     }
 }

@@ -522,9 +522,7 @@ const PI: f32 = 3.14159265358979323846;
 fn relu(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
-        // NaN passes, tested on its bits (WGSL lets an implementation assume v == v; max with NaN is its choice).
-        let v = A[idx];
-        B[idx] = select(max(0.0, v), v, (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u);
+        B[idx] = max(0.0, A[idx]);
     }
 }
 

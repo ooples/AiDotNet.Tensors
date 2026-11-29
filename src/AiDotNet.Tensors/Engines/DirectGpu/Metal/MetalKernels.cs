@@ -700,9 +700,7 @@ kernel void relu(
     uint gid [[thread_position_in_grid]])
 {
     if (gid < size) {
-        // NaN passes, tested on its bits (Metal compiles with fast math, which folds v != v).
-        float v = A[gid];
-        B[gid] = (as_type<int>(v) & 0x7fffffff) > 0x7f800000 ? v : max(0.0f, v);
+        B[gid] = max(0.0f, A[gid]);
     }
 }
 
@@ -3418,7 +3416,7 @@ kernel void conv2d_direct(
         }
     float r = sum;
     if ((epi & 1u) != 0u) r += bias[oc];
-    if ((epi & 2u) != 0u) r = (as_type<int>(r) & 0x7fffffff) > 0x7f800000 ? r : (r > 0.0f ? r : 0.0f);
+    if ((epi & 2u) != 0u && r < 0.0f) r = 0.0f;
     outp[((b * int(outChannels) + oc) * int(outHeight) + oh) * int(outWidth) + ow] = r;
 }
 

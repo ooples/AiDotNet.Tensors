@@ -481,7 +481,7 @@ void main() {
             }
     float r = sum;
     if ((epi & 1) != 0) r += bias[oc];
-    if ((epi & 2) != 0) r = (floatBitsToInt(r) & 0x7fffffff) > 0x7f800000 ? r : (r > 0.0 ? r : 0.0);
+    if ((epi & 2) != 0 && r < 0.0) r = 0.0;
     outp[((b * outChannels + oc) * outHeight + oh) * outWidth + ow] = r;
 }";
 

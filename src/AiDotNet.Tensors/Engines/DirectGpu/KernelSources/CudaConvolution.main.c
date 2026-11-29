@@ -132,7 +132,7 @@ extern "C" __global__ __launch_bounds__(256) void conv2d_direct(
     // The convolution's epilogue: epi bit 0 adds bias[oc], bit 1 applies ReLU (r < 0 is false for NaN, which passes).
     float r = sum;
     if (epi & 1) r += bias[oc];
-    if (epi & 2) r = (__float_as_int(r) & 0x7fffffff) > 0x7f800000 ? r : (r > 0.0f ? r : 0.0f);
+    if ((epi & 2) && r < 0.0f) r = 0.0f;
     output[((b * outChannels + oc) * outHeight + oh) * outWidth + ow] = r;
 }
 
@@ -494,7 +494,7 @@ __device__ __forceinline__ void conv2d_tiled_at(
         // The convolution's epilogue: epi bit 0 adds bias[oc], bit 1 applies ReLU (r < 0 is false for NaN, which passes).
         float r = sum;
         if (epi & 1) r += bias[oc];
-        if (epi & 2) r = (__float_as_int(r) & 0x7fffffff) > 0x7f800000 ? r : (r > 0.0f ? r : 0.0f);
+        if ((epi & 2) && r < 0.0f) r = 0.0f;
         output[((b * outChannels + oc) * outHeight + oh) * outWidth + ow] = r;
     }
 }
@@ -1190,10 +1190,8 @@ extern "C" __global__ __launch_bounds__(256) void conv2d_fprop_splitk_reduce_epi
     float sum = 0.0f;
     for (int z = 0; z < splits; z++) sum += partials[(long long)z * count + i];
     if (ef & 1) sum += __ldg(&bias[(i / spatial) % channels]);
-    // ReLU / ReLU6 pass a NaN (the relu kernel's bit test, which fast math cannot fold).
-    bool nan = (__float_as_int(sum) & 0x7fffffff) > 0x7f800000;
-    if ((ef & 2) && !nan) sum = fmaxf(sum, 0.0f);
-    if ((ef & 4) && !nan) sum = fminf(sum, 6.0f);
+    if (ef & 2) sum = fmaxf(sum, 0.0f);
+    if (ef & 4) sum = fminf(sum, 6.0f);
     y[i] = sum;
 }
 

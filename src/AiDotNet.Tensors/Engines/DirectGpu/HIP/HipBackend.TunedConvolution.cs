@@ -122,13 +122,6 @@ public sealed partial class HipBackend : IConvBiasActivationBackend
         args[6] = &kh; args[7] = &kw; args[8] = &sh; args[9] = &sw; args[10] = &ph; args[11] = &pw;
         args[12] = &dh; args[13] = &dw; args[14] = &oh; args[15] = &ow;
         LaunchKernel(kernel, (uint)((batch * l * p + 63) / 64), 64, args);   // one thread per col element
-        Conv2DColumnsGemm(a, col);
-    }
-
-    // y = W[Cout, P] * col[P, B * L] as ONE GEMM, then a permute to the output's [B, Cout, L] (none for B = 1).
-    private void Conv2DColumnsGemm(in TunedConv2DArgs a, IGpuBuffer col)
-    {
-        int l = a.OutHeight * a.OutWidth, p = a.InChannels * a.KernelH * a.KernelW;
         if (a.Batch == 1)
         {
             Gemm(a.Kernel, col, a.Output, a.OutChannels, l, p);

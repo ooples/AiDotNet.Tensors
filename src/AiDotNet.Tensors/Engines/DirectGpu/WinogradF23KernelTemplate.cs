@@ -409,12 +409,12 @@ internal static class WinogradF23KernelTemplate
     {
         if (h + i >= outH) break;
         float o0 = s[i * 4] + s[i * 4 + 1] + s[i * 4 + 2] + bk;
-        if (relu) o0 = (FBITS(o0) & 0x7fffffff) > 0x7f800000 ? o0 : (o0 > 0.0f ? o0 : 0.0f);
+        if (relu && o0 < 0.0f) o0 = 0.0f;
         y[dst + (h + i) * outW + w2] = o0;
         if (w2 + 1 < outW)
         {
             float o1 = s[i * 4 + 1] - s[i * 4 + 2] - s[i * 4 + 3] + bk;
-            if (relu) o1 = (FBITS(o1) & 0x7fffffff) > 0x7f800000 ? o1 : (o1 > 0.0f ? o1 : 0.0f);
+            if (relu && o1 < 0.0f) o1 = 0.0f;
             y[dst + (h + i) * outW + w2 + 1] = o1;
         }
     }

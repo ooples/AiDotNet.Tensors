@@ -537,7 +537,7 @@ __kernel void batchnorm_relu(
 
     float normalized = (input[idx] - mean) * invStd;
     float result = g * normalized + b;
-    output[idx] = (as_int(result) & 0x7fffffff) > 0x7f800000 ? result : fmax(0.0f, result);  // ReLU, NaN passing
+    output[idx] = fmax(0.0f, result);  // ReLU
 }
 
 // BatchNorm (Inference), no activation: one work-item per element. The per-channel
@@ -567,8 +567,7 @@ __kernel void batchnorm_inference(
     // so the routes agree up to the compiler's multiply-add contraction.
     float invVar = 1.0f / sqrt(runningVar[c] + epsilon);
     float r = gamma[c] * ((input[idx] - runningMean[c]) * invVar) + beta[c];
-    output[idx] = activation == 1 ? ((as_int(r) & 0x7fffffff) > 0x7f800000 ? r : fmax(0.0f, r))
-        : activation == 2 ? fmin(fmax(0.0f, r), 6.0f) : r;
+    output[idx] = activation == 1 ? fmax(0.0f, r) : activation == 2 ? fmin(fmax(0.0f, r), 6.0f) : r;
 }
 // batchnorm_inference over a spatial size that is a multiple of 4: work item (q, bc) takes elements 4q..4q+3 of plane bc
 // (= b * channels + c) with one vload4/vstore4, its channel's statistics read once. The one-element form paid an integer
@@ -595,7 +594,7 @@ __kernel void batchnorm_inference4(
     const long at = (long)bc * spatialSize + 4 * q;
     float4 x = vload4(0, input + at);
     float4 r = g * ((x - m) * invVar) + b;
-    if (activation == 1) r = select(fmax((float4)(0.0f), r), r, (as_int4(r) & 0x7fffffff) > 0x7f800000);
+    if (activation == 1) r = fmax((float4)(0.0f), r);
     else if (activation == 2) r = fmin(fmax((float4)(0.0f), r), (float4)(6.0f));
     vstore4(r, 0, output + at);
 }
@@ -725,7 +724,7 @@ __kernel void residual_batchnorm_relu(
     // BatchNorm the input, then add residual
     float normalized = (input[idx] - mean) * invStd;
     float result = g * normalized + b + residual[idx];
-    output[idx] = (as_int(result) & 0x7fffffff) > 0x7f800000 ? result : fmax(0.0f, result);  // ReLU, NaN passing
+    output[idx] = fmax(0.0f, result);  // ReLU
 }
 
 // ===========================================================================

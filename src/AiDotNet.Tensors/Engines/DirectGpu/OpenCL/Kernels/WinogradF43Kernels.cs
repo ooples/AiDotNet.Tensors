@@ -102,7 +102,7 @@ __kernel void wino_f43_input(__global const float* restrict x, __global float* r
 float conv_epilogue(float v, __global const float* bias, int channel, int epi)
 {
     if (epi & 1) v += bias[channel];
-    if (epi & 2) v = (as_int(v) & 0x7fffffff) > 0x7f800000 ? v : fmax(0.0f, v);
+    if (epi & 2) v = isnan(v) ? v : fmax(0.0f, v);
     return v;
 }
 __kernel void wino_f43_output(__global const float* restrict mm, __global float* restrict y, const int N, const int K,

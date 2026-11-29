@@ -158,7 +158,7 @@ fn conv2d_epilogue(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var r = acc;
     if ((params.epi & 1u) != 0u) { r = r + bias[out_c]; }
-    if ((params.epi & 2u) != 0u) { r = select(select(0.0, r, r > 0.0), r, (bitcast<u32>(r) & 0x7fffffffu) > 0x7f800000u); }
+    if ((params.epi & 2u) != 0u && r < 0.0) { r = 0.0; }
     let out_idx = batch * params.out_channels * params.out_height * params.out_width
                 + out_c * params.out_height * params.out_width
                 + out_y * params.out_width + out_x;
@@ -180,13 +180,6 @@ fn conv2d_epilogue(@builtin(global_invocation_id) gid: vec3<u32>) {
         var bits = new float[uniforms.Length];
         for (int i = 0; i < uniforms.Length; i++) bits[i] = BitConverter.Int32BitsToSingle(uniforms[i]);
         TunedDispatch("conv2d_im2col", Im2ColSource, new[] { a.Input, col }, bits, workgroups);
-        Conv2DColumnsGemm(a, col);
-    }
-
-    // y = W[Cout, P] * col[P, B * L] as ONE GEMM, then a permute to the output's [B, Cout, L] (none for B = 1).
-    private void Conv2DColumnsGemm(in TunedConv2DArgs a, IGpuBuffer col)
-    {
-        int l = a.OutHeight * a.OutWidth, p = a.InChannels * a.KernelH * a.KernelW;
         if (a.Batch == 1)
         {
             // The GEMM writes alpha * acc + beta * C; zero the output so a stale NaN cannot survive beta = 0.

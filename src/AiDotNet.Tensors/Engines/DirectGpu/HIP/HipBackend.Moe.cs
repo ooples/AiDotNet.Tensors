@@ -40,7 +40,6 @@ public sealed partial class HipBackend : IMoeKernelBackend
         void** args = stackalloc void*[buffers.Length + ints.Length];
         for (int i = 0; i < buffers.Length; i++) { handles[i] = buffers[i].Handle; args[i] = &handles[i]; }
         for (int i = 0; i < ints.Length; i++) { values[i] = ints[i]; args[buffers.Length + i] = &values[i]; }
-        // CDNA: the forward grouped GEMMs on matrix cores (same arguments and geometry; #1747 step F).
-        LaunchKernel(TunedKernel(MatrixCoreMoeKernel(kernelName)), (uint)groups, (uint)MoeKernelTemplate.GroupSize, args);
+        LaunchKernel(TunedKernel(kernelName), (uint)groups, (uint)MoeKernelTemplate.GroupSize, args);
     }
 }

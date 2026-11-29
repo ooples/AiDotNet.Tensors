@@ -162,20 +162,20 @@ fn " + Name + @"(@builtin(local_invocation_index) lidU: u32, @builtin(workgroup_
                 if ((pm.epi & 1) != 0) { bk = bias[o]; }
                 let relu = (pm.epi & 2) != 0;
                 var v00 = t0[0] + t0[1] + t0[2] + bk;
-                if (relu) { v00 = select(select(0.0, v00, v00 > 0.0), v00, (bitcast<u32>(v00) & 0x7fffffffu) > 0x7f800000u); }
+                if (relu && v00 < 0.0) { v00 = 0.0; }
                 y[dst] = v00;
                 if (w + 1 < pm.OW) {
                     var v01 = t0[1] - t0[2] - t0[3] + bk;
-                    if (relu) { v01 = select(select(0.0, v01, v01 > 0.0), v01, (bitcast<u32>(v01) & 0x7fffffffu) > 0x7f800000u); }
+                    if (relu && v01 < 0.0) { v01 = 0.0; }
                     y[dst + 1] = v01;
                 }
                 if (h + 1 < pm.OH) {
                     var v10 = t1[0] + t1[1] + t1[2] + bk;
-                    if (relu) { v10 = select(select(0.0, v10, v10 > 0.0), v10, (bitcast<u32>(v10) & 0x7fffffffu) > 0x7f800000u); }
+                    if (relu && v10 < 0.0) { v10 = 0.0; }
                     y[dst + pm.OW] = v10;
                     if (w + 1 < pm.OW) {
                         var v11 = t1[1] - t1[2] - t1[3] + bk;
-                        if (relu) { v11 = select(select(0.0, v11, v11 > 0.0), v11, (bitcast<u32>(v11) & 0x7fffffffu) > 0x7f800000u); }
+                        if (relu && v11 < 0.0) { v11 = 0.0; }
                         y[dst + pm.OW + 1] = v11;
                     }
                 }

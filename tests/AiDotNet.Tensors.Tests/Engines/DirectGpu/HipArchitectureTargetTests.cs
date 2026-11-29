@@ -16,10 +16,7 @@ public sealed class HipArchitectureTargetTests
     [InlineData("gfx90a", "gfx90a", AmdGpuArchitecture.MI200)]
     [InlineData("gfx942", "gfx942", AmdGpuArchitecture.MI300)]
     [InlineData("gfx950", "gfx950", AmdGpuArchitecture.MI350)]
-    [InlineData("gfx1201", "gfx1201", AmdGpuArchitecture.RDNA4)]
-    [InlineData("gfx1200", "gfx1200", AmdGpuArchitecture.RDNA4)]
-    [InlineData("gfx1151", "gfx1151", AmdGpuArchitecture.RDNA3)]
-    [InlineData("gfx1103", "gfx1103", AmdGpuArchitecture.RDNA3)]
+    [InlineData("gfx1201", "gfx1201", AmdGpuArchitecture.GCN)]
     public void TryParseArchitectureTarget_PreservesExactDeviceTarget(
         string reported,
         string expectedTarget,

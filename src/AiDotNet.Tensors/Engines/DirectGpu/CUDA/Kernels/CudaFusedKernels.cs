@@ -831,7 +831,7 @@ extern ""C"" __global__ __launch_bounds__(256) void batchnorm_relu(
 
     float normalized = (input[idx] - mean) * invStd;
     float result = g * normalized + b;
-    output[idx] = (__float_as_int(result) & 0x7fffffff) > 0x7f800000 ? result : fmaxf(0.0f, result);
+    output[idx] = fmaxf(0.0f, result);
 }
 
 // Fused BatchNorm + GELU (Inference)
@@ -962,7 +962,7 @@ extern ""C"" __global__ __launch_bounds__(256) void residual_batchnorm_relu(
 
     float normalized = (input[idx] - mean) * invStd;
     float result = g * normalized + b + residual[idx];
-    output[idx] = (__float_as_int(result) & 0x7fffffff) > 0x7f800000 ? result : fmaxf(0.0f, result);
+    output[idx] = fmaxf(0.0f, result);
 }
 
 // ===========================================================================

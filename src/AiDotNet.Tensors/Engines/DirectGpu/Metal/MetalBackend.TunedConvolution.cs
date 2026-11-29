@@ -81,13 +81,6 @@ public sealed partial class MetalBackend : IConvBiasActivationBackend
             for (int i = 0; i < geometry.Length; i++) encoder.SetBytes(geometry[i], (ulong)(i + 2));
             encoder.DispatchThreadgroups(groups, threads);
         }
-        Conv2DColumnsGemm(a, col);
-    }
-
-    // y = W[Cout, P] * col[P, B * L] as ONE GEMM, then a permute to the output's [B, Cout, L] (none for B = 1).
-    private void Conv2DColumnsGemm(in TunedConv2DArgs a, IGpuBuffer col)
-    {
-        int l = a.OutHeight * a.OutWidth, p = a.InChannels * a.KernelH * a.KernelW;
         if (a.Batch == 1)
         {
             Gemm(a.Kernel, col, a.Output, a.OutChannels, l, p);
