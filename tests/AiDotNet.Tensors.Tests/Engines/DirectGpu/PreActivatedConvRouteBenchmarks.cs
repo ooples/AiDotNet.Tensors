@@ -60,6 +60,59 @@ public sealed class PreActivatedConvRouteBenchmarks
         Run("Vulkan", backend, backend.Conv2DForwardSlot);
     }
 
+    [SkippableFact]
+    public void Vulkan_one_pass_gemm_epilogue_vs_separate_passes()
+    {
+        var backend = VulkanBackend.Instance;
+        Skip.IfNot(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan with a GLSL compiler is not available.");
+        RunEpilogue("Vulkan", backend);
+    }
+
+    // The im2col + GEMM output step as one pass (layout, bias, ReLU) against the permute, bias-add and ReLU passes it
+    // replaced, through the pre-activated route (always im2col + GEMM), with a bias so all three passes are in play.
+    // Shapes the route declines are reported and skipped. Median of 9 interleaved samples.
+    private void RunEpilogue(string name, IDirectGpuBackend backend)
+    {
+        var pre = (IConvPreActivationBackend)backend;
+        _output.WriteLine($"{name} device: {backend.DeviceName}");
+        var rng = new Random(5);
+        float[] Rand(int n) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() - 0.5); return a; }
+        try
+        {
+            foreach (var s in DenseNetShapes)
+            {
+                int c = s[0], hw = s[1], o = s[2], k = s[3], pad = k / 2;
+                using var x = backend.AllocateBuffer(Rand(Batch * c * hw * hw));
+                using var scale = backend.AllocateBuffer(Rand(c));
+                using var shift = backend.AllocateBuffer(Rand(c));
+                using var w = backend.AllocateBuffer(Rand(o * c * k * k));
+                using var bias = backend.AllocateBuffer(Rand(o));
+                using var y = backend.AllocateBuffer(Batch * o * hw * hw);
+                bool Conv() => pre.TryConv2DPreActivatedBiasActivation(x, scale, shift, w, bias, y, Batch, c, hw, hw, o, hw, hw,
+                    k, k, 1, 1, pad, pad, 1, 1, FusedActivationType.ReLU);
+                bool took = false;
+                for (int i = 0; i < 3; i++) took = Conv();
+                if (!took) { _output.WriteLine($"{name} c{c} {hw}x{hw} o{o} k{k}: route declined (slot runs another route)"); continue; }
+                var probe = Stopwatch.StartNew();
+                Conv();
+                backend.Synchronize();
+                int reps = Math.Max(1, Math.Min(50, (int)(20.0 / Math.Max(0.01, probe.Elapsed.TotalMilliseconds))));
+                var passes = new List<double>(); var onePass = new List<double>();
+                for (int sample = 0; sample < 9; sample++)
+                {
+                    PortablePreActivatedConv.SeparateEpiloguePassesForBenchmarks = true;
+                    passes.Add(Time(backend, () => Conv(), reps));
+                    PortablePreActivatedConv.SeparateEpiloguePassesForBenchmarks = false;
+                    onePass.Add(Time(backend, () => Conv(), reps));
+                }
+                passes.Sort(); onePass.Sort();
+                _output.WriteLine($"{name} c{c} {hw}x{hw} o{o} k{k}: passes {passes[4]:F3} ms [{passes[0]:F3}-{passes[8]:F3}]  " +
+                    $"one pass {onePass[4]:F3} ms [{onePass[0]:F3}-{onePass[8]:F3}]  ratio {onePass[4] / passes[4]:F2}");
+            }
+        }
+        finally { PortablePreActivatedConv.SeparateEpiloguePassesForBenchmarks = false; }
+    }
+
     private void Run(string name, IDirectGpuBackend backend,
         AiDotNet.Tensors.Helpers.Autotune.TunedKernels.TunedKernelSlot<TunedConv2DArgs> slot)
     {

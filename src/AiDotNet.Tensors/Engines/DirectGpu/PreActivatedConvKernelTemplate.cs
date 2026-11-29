@@ -14,6 +14,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu;
 /// <c>relu(x * scale[c] + shift[c])</c> on every in-bounds tap (a NaN passes, as the CPU batch norm's ReLU passes it),
 /// zero padding applied after it (CUDA's CeAffPro: the
 /// normalized activation is never written). <c>concat_rows2</c>: row r of the destination is row r of a, then row r of b.
+/// <c>conv_gemm_epilogue</c> / <c>conv_nchw_epilogue</c>: the im2col + GEMM convolution's layout back to NCHW, bias and
+/// ReLU in one pass (out of place from the GEMM's <c>[Cout, B * L]</c>, or in place when B = 1).
 /// One thread per output element over a 1-D grid of 256-wide groups; the element offset lets the host run a tensor past one
 /// launch's grid in chunks (GLSL has no pointer arithmetic).
 /// </summary>
@@ -21,6 +23,8 @@ internal static class PreActivatedConvKernelTemplate
 {
     internal const string Im2Col = "preact_im2col";
     internal const string ConcatRows2 = "concat_rows2";
+    internal const string GemmEpilogue = "conv_gemm_epilogue";
+    internal const string NchwEpilogue = "conv_nchw_epilogue";
 
     /// <summary>Every kernel's group size.</summary>
     internal const int GroupSize = 256;
@@ -66,6 +70,41 @@ internal static class PreActivatedConvKernelTemplate
     }
 ";
 
+    // The im2col + GEMM convolution's output step in one pass (OpenCL's conv_gemm_epilogue): the GEMM leaves
+    // gin[Cout, B * L]; this writes the NCHW output [B, Cout, L] with bias[c] (epi bit 0) and the ReLU (bit 1, a NaN
+    // passing) applied. It replaces a permute, a bias-add and a ReLU pass. B = 1 runs NchwEpilogueBody in place instead:
+    // WebGPU rejects one buffer bound both read-only and writable in a dispatch.
+    private const string GemmEpilogueBody = @"
+    int i = offset + gid;
+    if (gid < count)
+    {
+        int p = i % plane;
+        int bc = i / plane;
+        int c = bc % cout;
+        int b = bc / cout;
+        float v = gin[(c * batch + b) * plane + p];
+        if ((epi & 1) != 0) v = v + bias[c];
+        if ((epi & 2) != 0) v = v > 0.0f ? v : ((FBITS(v) & 0x7fffffff) > 0x7f800000 ? v : 0.0f);
+        outp[i] = v;
+    }
+";
+
+    private const string NchwEpilogueBody = @"
+    int i = offset + gid;
+    if (gid < count)
+    {
+        float v = outp[i];
+        if ((epi & 1) != 0) v = v + bias[(i / plane) % cout];
+        if ((epi & 2) != 0) v = v > 0.0f ? v : ((FBITS(v) & 0x7fffffff) > 0x7f800000 ? v : 0.0f);
+        outp[i] = v;
+    }
+";
+
+    // Eight ints each: WGSL's uniform struct is a multiple of 16 bytes.
+    internal static readonly string[] GemmEpilogueInts = { "count", "offset", "cout", "batch", "plane", "epi", "pad0", "pad1" };
+
+    internal static readonly string[] NchwEpilogueInts = { "count", "offset", "cout", "plane", "epi", "pad0", "pad1", "pad2" };
+
     internal static readonly string[] Im2ColInts =
     {
         "count", "offset", "batch", "channels", "height", "width", "kH", "kW",
@@ -79,9 +118,11 @@ internal static class PreActivatedConvKernelTemplate
     {
         new(Im2Col, new[] { "xin", "colout", "scl", "shf" }, Im2ColInts, Im2ColBody),
         new(ConcatRows2, new[] { "ain", "dst", "bin" }, ConcatInts, ConcatBody),
+        new(GemmEpilogue, new[] { "gin", "outp", "bias" }, GemmEpilogueInts, GemmEpilogueBody),
+        new(NchwEpilogue, new[] { "bias", "outp" }, NchwEpilogueInts, NchwEpilogueBody),
     };
 
-    internal static string[] GetKernelNames() => new[] { Im2Col, ConcatRows2 };
+    internal static string[] GetKernelNames() => new[] { Im2Col, ConcatRows2, GemmEpilogue, NchwEpilogue };
 
     /// <summary>The kernels in one OpenCL C, HIP C++ or Metal Shading Language module.</summary>
     internal static string GetModuleSource(WinogradKernelDialect dialect)
@@ -194,6 +235,36 @@ internal static class PortablePreActivatedConv
             outHeight, outWidth,
         });
         convolve(args, col);
+        return true;
+    }
+
+    /// <summary>Benchmarks: the permute, bias and ReLU as separate passes (the A arm against the one-pass epilogue).</summary>
+    internal static volatile bool SeparateEpiloguePassesForBenchmarks;
+
+    /// <summary>
+    /// The im2col + GEMM convolution's output step: <paramref name="gemmOutput"/> is the GEMM's <c>[Cout, B * L]</c>
+    /// (the output itself when B = 1); writes the NCHW output with the args' bias and ReLU in one pass. False (nothing
+    /// launched) when the activation is not one the epilogue applies; the caller then permutes and runs the passes.
+    /// </summary>
+    internal static bool TryGemmEpilogue(Launcher launch, IGpuBuffer gemmOutput, in TunedConv2DArgs a)
+    {
+        if (SeparateEpiloguePassesForBenchmarks || !ConvEpilogue.Fuses(a.Activation)) return false;
+        int total = a.OutputCount;
+        if (total <= 0) return true;
+        int flags = ConvEpilogue.Flags(a);
+        int plane = a.OutHeight * a.OutWidth;
+        // Without a bias the filter stands in for its binding (never read): a distinct read-only buffer on every API.
+        var bias = a.Bias ?? a.Kernel;
+        if (a.Batch == 1 || ReferenceEquals(gemmOutput, a.Output))
+        {
+            if (!ReferenceEquals(gemmOutput, a.Output)) return false;
+            if (flags != 0)
+                Run(launch, PreActivatedConvKernelTemplate.NchwEpilogue, new[] { bias, a.Output }, total,
+                    new[] { a.OutChannels, plane, flags, 0, 0, 0 });
+            return true;
+        }
+        Run(launch, PreActivatedConvKernelTemplate.GemmEpilogue, new[] { gemmOutput, a.Output, bias }, total,
+            new[] { a.OutChannels, a.Batch, plane, flags, 0, 0 });
         return true;
     }
 }

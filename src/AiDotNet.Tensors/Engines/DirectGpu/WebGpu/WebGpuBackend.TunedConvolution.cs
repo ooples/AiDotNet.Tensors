@@ -63,7 +63,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                             _ => true, (in TunedConv2DArgs a) => Conv2DDirectReference(a)),
                         new DelegateTunedKernelCandidate<TunedConv2DArgs>("webgpu.conv2d.im2col_gemm", TunedKernelOrigin.Generated, true,
                             shape => IsAvailable && TunedConv2DArgs.GemmScratchFits(shape),
-                            (in TunedConv2DArgs a) => { Conv2DIm2ColGemm(a); ConvEpilogue.RunPasses(this, a); }),
+                            (in TunedConv2DArgs a) => { if (!Conv2DIm2ColGemm(a)) ConvEpilogue.RunPasses(this, a); }),
                         // #1372: Winograd F(2x2,3x3) as transforms around one batched GEMM.
                         new DelegateTunedKernelCandidate<TunedConv2DArgs>("webgpu.conv2d.winograd_gemm", TunedKernelOrigin.Builtin, true,
                             shape => WinogradF23Pipeline.AdmitsShape(shape) && WinogradKernelsReady,
@@ -167,7 +167,7 @@ fn conv2d_epilogue(@builtin(global_invocation_id) gid: vec3<u32>) {
 ";
 
     // tmp[Cout, B * L] = W[Cout, P] * col[P, B * L] as ONE GEMM, then a permute to the output's [B, Cout, L] (none for B = 1).
-    private void Conv2DIm2ColGemm(in TunedConv2DArgs a)
+    private bool Conv2DIm2ColGemm(in TunedConv2DArgs a)
     {
         int l = a.OutHeight * a.OutWidth, p = a.InChannels * a.KernelH * a.KernelW;
         long workgroups = ((long)a.Batch * l + 255) / 256;   // past 65535 the dispatch folds (WebGpuDispatchFold)
@@ -180,11 +180,13 @@ fn conv2d_epilogue(@builtin(global_invocation_id) gid: vec3<u32>) {
         var bits = new float[uniforms.Length];
         for (int i = 0; i < uniforms.Length; i++) bits[i] = BitConverter.Int32BitsToSingle(uniforms[i]);
         TunedDispatch("conv2d_im2col", Im2ColSource, new[] { a.Input, col }, bits, workgroups);
-        Conv2DColumnsGemm(a, col);
+        return Conv2DColumnsGemm(a, col);
     }
 
-    // y = W[Cout, P] * col[P, B * L] as ONE GEMM, then a permute to the output's [B, Cout, L] (none for B = 1).
-    private void Conv2DColumnsGemm(in TunedConv2DArgs a, IGpuBuffer col)
+    // y = W[Cout, P] * col[P, B * L] as ONE GEMM, then the layout back to NCHW with the bias and ReLU in one pass
+    // (PortablePreActivatedConv.TryGemmEpilogue). True when the epilogue was applied; false when the caller still runs
+    // the passes (the epilogue kernels unavailable: then a permute, none for B = 1).
+    private bool Conv2DColumnsGemm(in TunedConv2DArgs a, IGpuBuffer col)
     {
         int l = a.OutHeight * a.OutWidth, p = a.InChannels * a.KernelH * a.KernelW;
         if (a.Batch == 1)
@@ -192,11 +194,13 @@ fn conv2d_epilogue(@builtin(global_invocation_id) gid: vec3<u32>) {
             // The GEMM writes alpha * acc + beta * C; zero the output so a stale NaN cannot survive beta = 0.
             Fill(a.Output, 0f, checked(a.OutChannels * l));
             Gemm(a.Kernel, col, a.Output, a.OutChannels, l, p);
-            return;
+            return TryFusedConvEpilogue(a.Output, a);
         }
         using var tmp = AllocateBuffer(checked(a.OutChannels * a.Batch * l));
         Gemm(a.Kernel, col, tmp, a.OutChannels, a.Batch * l, p);
+        if (TryFusedConvEpilogue(tmp, a)) return true;
         Permute(tmp, a.Output, new[] { a.OutChannels, a.Batch, l }, new[] { 1, 0, 2 });
+        return false;
     }
 
     /// <inheritdoc/>

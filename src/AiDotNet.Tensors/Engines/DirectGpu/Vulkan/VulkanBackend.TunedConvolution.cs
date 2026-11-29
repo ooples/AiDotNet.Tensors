@@ -51,7 +51,7 @@ void main()
                             _ => true, (in TunedConv2DArgs a) => Conv2DDirectReference(a)),
                         new DelegateTunedKernelCandidate<TunedConv2DArgs>("vulkan.conv2d.im2col_gemm", TunedKernelOrigin.Generated, true,
                             shape => TunedConv2DArgs.GemmScratchFits(shape) && TunedVariantsAvailable,
-                            (in TunedConv2DArgs a) => { Conv2DIm2ColGemm(a); ConvEpilogue.RunPasses(this, a); }),
+                            (in TunedConv2DArgs a) => { if (!Conv2DIm2ColGemm(a)) ConvEpilogue.RunPasses(this, a); }),
                         // #1371: Winograd F(2x2,3x3) as transforms around one batched GEMM.
                         new DelegateTunedKernelCandidate<TunedConv2DArgs>("vulkan.conv2d.winograd_gemm", TunedKernelOrigin.Builtin, true,
                             shape => WinogradF23Pipeline.AdmitsShape(shape) && WinogradKernelsReady,
@@ -92,7 +92,7 @@ void main()
     }
 
     // tmp[Cout, B * L] = W[Cout, P] * col[P, B * L] as ONE GEMM, then a permute to the output's [B, Cout, L] (none for B = 1).
-    private void Conv2DIm2ColGemm(in TunedConv2DArgs a)
+    private bool Conv2DIm2ColGemm(in TunedConv2DArgs a)
     {
         int l = a.OutHeight * a.OutWidth, p = a.InChannels * a.KernelH * a.KernelW;
         using var col = AllocateBuffer(checked(a.Batch * p * l));
@@ -101,21 +101,25 @@ void main()
             (uint)a.Batch, (uint)a.InChannels, (uint)a.InHeight, (uint)a.InWidth, (uint)a.KernelH, (uint)a.KernelW, (uint)a.StrideH,
             (uint)a.StrideW, (uint)a.PadH, (uint)a.PadW, (uint)a.DilationH, (uint)a.DilationW, (uint)a.OutHeight, (uint)a.OutWidth,
         });
-        Conv2DColumnsGemm(a, col);
+        return Conv2DColumnsGemm(a, col);
     }
 
-    // y = W[Cout, P] * col[P, B * L] as ONE GEMM, then a permute to the output's [B, Cout, L] (none for B = 1).
-    private void Conv2DColumnsGemm(in TunedConv2DArgs a, IGpuBuffer col)
+    // y = W[Cout, P] * col[P, B * L] as ONE GEMM, then the layout back to NCHW with the bias and ReLU in one pass
+    // (PortablePreActivatedConv.TryGemmEpilogue). True when the epilogue was applied; false when the caller still runs
+    // the passes (the epilogue kernels unavailable: then a permute, none for B = 1).
+    private bool Conv2DColumnsGemm(in TunedConv2DArgs a, IGpuBuffer col)
     {
         int l = a.OutHeight * a.OutWidth, p = a.InChannels * a.KernelH * a.KernelW;
         if (a.Batch == 1)
         {
             Gemm(a.Kernel, col, a.Output, a.OutChannels, l, p);
-            return;
+            return TryFusedConvEpilogue(a.Output, a);
         }
         using var tmp = AllocateBuffer(checked(a.OutChannels * a.Batch * l));
         Gemm(a.Kernel, col, tmp, a.OutChannels, a.Batch * l, p);
+        if (TryFusedConvEpilogue(tmp, a)) return true;
         Permute(tmp, a.Output, new[] { a.OutChannels, a.Batch, l }, new[] { 1, 0, 2 });
+        return false;
     }
 
     /// <inheritdoc/>

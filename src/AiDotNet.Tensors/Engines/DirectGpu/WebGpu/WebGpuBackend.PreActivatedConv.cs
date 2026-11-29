@@ -67,10 +67,53 @@ fn " + PreActivatedConvKernelTemplate.ConcatRows2 + @"(@builtin(global_invocatio
 }
 ";
 
+    private static readonly string GemmEpilogueSource = @"
+@group(0) @binding(0) var<storage, read> gin: array<f32>;
+@group(0) @binding(1) var<storage, read_write> outp: array<f32>;
+@group(0) @binding(2) var<storage, read> bias: array<f32>;
+struct Params { count: i32, offset: i32, cout: i32, batch: i32, plane: i32, epi: i32, pad0: i32, pad1: i32, }
+@group(0) @binding(3) var<uniform> pm: Params;
+@compute @workgroup_size(256)
+fn " + PreActivatedConvKernelTemplate.GemmEpilogue + @"(@builtin(global_invocation_id) gidv: vec3<u32>) {
+    let gid = i32(gidv.x);
+    if (gid < pm.count) {
+        let i = pm.offset + gid;
+        let p = i % pm.plane;
+        let bc = i / pm.plane;
+        let c = bc % pm.cout;
+        let b = bc / pm.cout;
+        var v: f32 = gin[(c * pm.batch + b) * pm.plane + p];
+        if ((pm.epi & 1) != 0) { v = v + bias[c]; }
+        if ((pm.epi & 2) != 0) { v = select(select(0.0, v, v > 0.0), v, (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u); }
+        outp[i] = v;
+    }
+}
+";
+
+    private static readonly string NchwEpilogueSource = @"
+@group(0) @binding(0) var<storage, read> bias: array<f32>;
+@group(0) @binding(1) var<storage, read_write> outp: array<f32>;
+struct Params { count: i32, offset: i32, cout: i32, plane: i32, epi: i32, pad0: i32, pad1: i32, pad2: i32, }
+@group(0) @binding(2) var<uniform> pm: Params;
+@compute @workgroup_size(256)
+fn " + PreActivatedConvKernelTemplate.NchwEpilogue + @"(@builtin(global_invocation_id) gidv: vec3<u32>) {
+    let gid = i32(gidv.x);
+    if (gid < pm.count) {
+        let i = pm.offset + gid;
+        var v: f32 = outp[i];
+        if ((pm.epi & 1) != 0) { v = v + bias[(i / pm.plane) % pm.cout]; }
+        if ((pm.epi & 2) != 0) { v = select(select(0.0, v, v > 0.0), v, (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u); }
+        outp[i] = v;
+    }
+}
+";
+
     internal static string SourceFor(string name) => name switch
     {
         PreActivatedConvKernelTemplate.Im2Col => Im2ColSource,
         PreActivatedConvKernelTemplate.ConcatRows2 => ConcatSource,
+        PreActivatedConvKernelTemplate.GemmEpilogue => GemmEpilogueSource,
+        PreActivatedConvKernelTemplate.NchwEpilogue => NchwEpilogueSource,
         _ => throw new ArgumentOutOfRangeException(nameof(name), name, "Not a pre-activated convolution kernel."),
     };
 }
@@ -130,9 +173,12 @@ public sealed partial class WebGpuBackend : IConvPreActivationBackend, IRowConca
     // The GEMM from the pre-activated columns, then the bias and ReLU (as the im2col + GEMM route).
     private void PreActivatedColumnsConvolution(in TunedConv2DArgs a, IGpuBuffer col)
     {
-        Conv2DColumnsGemm(a, col);
-        ConvEpilogue.RunPasses(this, a);
+        if (!Conv2DColumnsGemm(a, col)) ConvEpilogue.RunPasses(this, a);
     }
+
+    // The im2col + GEMM convolution's layout, bias and ReLU in one pass, through this module's epilogue kernels.
+    private bool TryFusedConvEpilogue(IGpuBuffer gemmOutput, in TunedConv2DArgs a)
+        => PreActivatedConvReady && PortablePreActivatedConv.TryGemmEpilogue(LaunchPreActivatedConv, gemmOutput, a);
 
     /// <inheritdoc/>
     bool IConvPreActivationBackend.TryConv2DPreActivatedBiasActivation(IGpuBuffer input, IGpuBuffer scale, IGpuBuffer shift,

@@ -27,7 +27,7 @@ public sealed partial class HipBackend : IConvBiasActivationBackend
                             _ => true, (in TunedConv2DArgs a) => { Conv2DGeneric(a); ConvEpilogue.RunPasses(this, a); }),
                         new DelegateTunedKernelCandidate<TunedConv2DArgs>("hip.conv2d.im2col_gemm", TunedKernelOrigin.Generated, true,
                             shape => TunedConv2DArgs.GemmScratchFits(shape) && HasTunedKernel(HipTunedRowKernels.Im2ColName),
-                            (in TunedConv2DArgs a) => { Conv2DIm2ColGemm(a); ConvEpilogue.RunPasses(this, a); }),
+                            (in TunedConv2DArgs a) => { if (!Conv2DIm2ColGemm(a)) ConvEpilogue.RunPasses(this, a); }),
                         new DelegateTunedKernelCandidate<TunedConv2DArgs>("hip.conv2d.winograd_f2x2_3x3", TunedKernelOrigin.Builtin, true,
                             shape => IsWinogradShape(shape) && HasTunedKernel("conv2d_winograd_f2x2_3x3"),
                             (in TunedConv2DArgs a) => { Conv2DWinograd(a); ConvEpilogue.RunPasses(this, a); }),
@@ -108,7 +108,7 @@ public sealed partial class HipBackend : IConvBiasActivationBackend
         LaunchKernel3D(kernel, gx, gy, gz, Tile, Tile, 1, args, (uint)(tileInH * tileInW * sizeof(float)));
     }
 
-    private unsafe void Conv2DIm2ColGemm(in TunedConv2DArgs a)
+    private unsafe bool Conv2DIm2ColGemm(in TunedConv2DArgs a)
     {
         int l = a.OutHeight * a.OutWidth, p = a.InChannels * a.KernelH * a.KernelW;
         using var col = AllocateBuffer(checked(a.Batch * p * l));
@@ -122,21 +122,25 @@ public sealed partial class HipBackend : IConvBiasActivationBackend
         args[6] = &kh; args[7] = &kw; args[8] = &sh; args[9] = &sw; args[10] = &ph; args[11] = &pw;
         args[12] = &dh; args[13] = &dw; args[14] = &oh; args[15] = &ow;
         LaunchKernel(kernel, (uint)((batch * l * p + 63) / 64), 64, args);   // one thread per col element
-        Conv2DColumnsGemm(a, col);
+        return Conv2DColumnsGemm(a, col);
     }
 
-    // y = W[Cout, P] * col[P, B * L] as ONE GEMM, then a permute to the output's [B, Cout, L] (none for B = 1).
-    private void Conv2DColumnsGemm(in TunedConv2DArgs a, IGpuBuffer col)
+    // y = W[Cout, P] * col[P, B * L] as ONE GEMM, then the layout back to NCHW with the bias and ReLU in one pass
+    // (PortablePreActivatedConv.TryGemmEpilogue). True when the epilogue was applied; false when the caller still runs
+    // the passes (the epilogue kernels unavailable: then a permute, none for B = 1).
+    private bool Conv2DColumnsGemm(in TunedConv2DArgs a, IGpuBuffer col)
     {
         int l = a.OutHeight * a.OutWidth, p = a.InChannels * a.KernelH * a.KernelW;
         if (a.Batch == 1)
         {
             Gemm(a.Kernel, col, a.Output, a.OutChannels, l, p);
-            return;
+            return TryFusedConvEpilogue(a.Output, a);
         }
         using var tmp = AllocateBuffer(checked(a.OutChannels * a.Batch * l));
         Gemm(a.Kernel, col, tmp, a.OutChannels, a.Batch * l, p);
+        if (TryFusedConvEpilogue(tmp, a)) return true;
         Permute(tmp, a.Output, new[] { a.OutChannels, a.Batch, l }, new[] { 1, 0, 2 });
+        return false;
     }
 
     /// <inheritdoc/>

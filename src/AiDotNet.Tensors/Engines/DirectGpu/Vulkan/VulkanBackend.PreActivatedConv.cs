@@ -73,9 +73,12 @@ public sealed unsafe partial class VulkanBackend : IConvPreActivationBackend, IR
     // The GEMM from the pre-activated columns, then the bias and ReLU (as the im2col + GEMM route).
     private void PreActivatedColumnsConvolution(in TunedConv2DArgs a, IGpuBuffer col)
     {
-        Conv2DColumnsGemm(a, col);
-        ConvEpilogue.RunPasses(this, a);
+        if (!Conv2DColumnsGemm(a, col)) ConvEpilogue.RunPasses(this, a);
     }
+
+    // The im2col + GEMM convolution's layout, bias and ReLU in one pass, through this module's epilogue kernels.
+    private bool TryFusedConvEpilogue(IGpuBuffer gemmOutput, in TunedConv2DArgs a)
+        => PreActivatedConvReady && PortablePreActivatedConv.TryGemmEpilogue(LaunchPreActivatedConv, gemmOutput, a);
 
     /// <inheritdoc/>
     bool IConvPreActivationBackend.TryConv2DPreActivatedBiasActivation(IGpuBuffer input, IGpuBuffer scale, IGpuBuffer shift,
