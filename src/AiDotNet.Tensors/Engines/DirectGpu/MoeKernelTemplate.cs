@@ -50,6 +50,17 @@ internal static class MoeKernelTemplate
     /// <summary>The suffix of a GEMM kernel's tensor-core variant (<see cref="TensorCoreKernels"/>).</summary>
     internal const string TensorCoreSuffix = "_tc";
 
+    /// <summary>
+    /// The suffix of a forward GEMM's variant whose expert weights are bf16 (<see cref="TensorCoreKernels"/>): two values
+    /// per 32-bit word, the lower-addressed in the low half, widened as the operand loads, so no fp32 copy of the weights
+    /// is made.
+    /// </summary>
+    internal const string Bf16WeightSuffix = "_bf16w";
+
+    // Element e of a bf16 array packed two per 32-bit word, as fp32 (exact).
+    private static string Bf16At(string buffer, string index) =>
+        "__uint_as_float(((__float_as_uint(" + buffer + "[(" + index + ") >> 1]) >> (((" + index + ") & 1) * 16)) & 0xFFFFu) << 16)";
+
     /// <summary>Shared floats of a tensor-core GEMM group: A 64 x (16 + 4) and B 16 x (64 + 8).</summary>
     private const int TensorCoreSharedFloats = 64 * 20 + 16 * 72;
 
@@ -506,7 +517,7 @@ internal static class MoeKernelTemplate
 
     // The four expert-grouped GEMMs (the forward's up/down projections, the backward's activation and input gradients),
     // as the portable FMA kernel or its tensor-core variant (named with TensorCoreSuffix).
-    private static WinogradF23KernelTemplate.Spec GroupedGemm(string name, bool tensorCores)
+    private static WinogradF23KernelTemplate.Spec GroupedGemm(string name, bool tensorCores, bool bf16Weights = false)
     {
         string[] buffers;
         string loadA, loadB, store;
@@ -517,14 +528,16 @@ internal static class MoeKernelTemplate
             case Up:
                 buffers = new[] { "xin", "perm", "w1", "w3", "ends", "h13" };
                 loadA = "xin[(TOINT(perm[arow]) / TOPK) * Kd + acol]";
-                loadB = "bcol < F ? w1[(g * Kd + brow) * F + bcol] : w3[(g * Kd + brow) * F + bcol - F]";
+                loadB = bf16Weights
+                    ? "bcol < F ? " + Bf16At("w1", "(g * Kd + brow) * F + bcol") + " : " + Bf16At("w3", "(g * Kd + brow) * F + bcol - F")
+                    : "bcol < F ? w1[(g * Kd + brow) * F + bcol] : w3[(g * Kd + brow) * F + bcol - F]";
                 store = "h13[row * F2 + col] = v;";
                 transposedB = false; written = new[] { 5 };
                 break;
             case Down:
                 buffers = new[] { "h13", "w2", "ends", "o" };
                 loadA = Act;
-                loadB = "w2[(g * Kd + brow) * N + bcol]";
+                loadB = bf16Weights ? Bf16At("w2", "(g * Kd + brow) * N + bcol") : "w2[(g * Kd + brow) * N + bcol]";
                 store = "o[row * N + col] = v;";
                 transposedB = false; written = new[] { 3 };
                 break;
@@ -546,15 +559,19 @@ internal static class MoeKernelTemplate
             default:
                 throw new System.ArgumentException($"'{name}' is not a grouped GEMM kernel.", nameof(name));
         }
+        if (bf16Weights && name != Up && name != Down)
+            throw new System.ArgumentException($"'{name}' has no bf16-weight variant.", nameof(name));
+        string kernel = name + (tensorCores ? TensorCoreSuffix : "") + (bf16Weights ? Bf16WeightSuffix : "");
         return tensorCores
-            ? new(name + TensorCoreSuffix, buffers, GemmInts, WithF2(GroupedRowsTensorCoreBody(loadA, loadB, store, transposedB)),
+            ? new(kernel, buffers, GemmInts, WithF2(GroupedRowsTensorCoreBody(loadA, loadB, store, transposedB)),
                 TensorCoreSharedFloats, written)
-            : new(name, buffers, GemmInts, WithF2(GroupedRowsBody(loadA, loadB, store, transposedB)), 2048, written);
+            : new(kernel, buffers, GemmInts, WithF2(GroupedRowsBody(loadA, loadB, store, transposedB)), 2048, written);
     }
 
     /// <summary>
-    /// The tensor-core variants of the grouped GEMMs (TF32 inputs, fp32 accumulate): HIP-dialect C++ with PTX mma.sync,
-    /// so only the CUDA backend compiles them, and only on compute capability 8.0+.
+    /// The CUDA-only grouped GEMM variants: the tensor-core GEMMs (TF32 inputs, fp32 accumulate; HIP-dialect C++ with PTX
+    /// mma.sync, compute capability 8.0+), and the forward GEMMs over bf16 expert weights, both on fp32 FMA and on the
+    /// tensor cores (a bf16 value is exact in TF32, so only the activations are rounded).
     /// </summary>
     internal static readonly WinogradF23KernelTemplate.Spec[] TensorCoreKernels =
     {
@@ -562,6 +579,10 @@ internal static class MoeKernelTemplate
         GroupedGemm(Down, tensorCores: true),
         GroupedGemm(DAct, tensorCores: true),
         GroupedGemm(DX, tensorCores: true),
+        GroupedGemm(Up, tensorCores: false, bf16Weights: true),
+        GroupedGemm(Down, tensorCores: false, bf16Weights: true),
+        GroupedGemm(Up, tensorCores: true, bf16Weights: true),
+        GroupedGemm(Down, tensorCores: true, bf16Weights: true),
     };
 
     internal static string[] GetTensorCoreKernelNames()

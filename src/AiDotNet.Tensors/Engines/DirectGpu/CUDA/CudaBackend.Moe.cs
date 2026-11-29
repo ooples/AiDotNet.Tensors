@@ -16,6 +16,9 @@ public sealed partial class CudaBackend : IMoeKernelBackend
     bool IMoeKernelBackend.MoeTensorCoreGemm =>
         CudaDispatchPolicy.AllowTF32 && ((IMoeKernelBackend)this).MoeKernelsReady && _moeTensorCoresBuilt;
 
+    // The bf16-weight forward GEMMs are in the same module (compute capability 8.0+), FMA and tensor-core variants alike.
+    bool IMoeKernelBackend.MoeBf16WeightGemm => ((IMoeKernelBackend)this).MoeKernelsReady && _moeTensorCoresBuilt;
+
     bool IMoeKernelBackend.MoeKernelsReady
     {
         get

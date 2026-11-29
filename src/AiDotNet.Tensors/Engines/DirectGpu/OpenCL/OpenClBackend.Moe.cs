@@ -9,7 +9,10 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         // 0 not yet asked, 1 ready, 2 declined.
         private int _moeReady;
 
+        bool IMoeKernelBackend.MoeBf16WeightGemm => false;
+
         bool IMoeKernelBackend.MoeTensorCoreGemm => false;
+
 
 
         bool IMoeKernelBackend.MoeKernelsReady

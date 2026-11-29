@@ -116,6 +116,7 @@ public class MoeFusedPortTests
         public RecordingMoeBackend(IMoeKernelBackend inner) => _inner = inner;
         public bool MoeKernelsReady => _inner.MoeKernelsReady;
         public bool MoeTensorCoreGemm => _inner.MoeTensorCoreGemm;
+        public bool MoeBf16WeightGemm => _inner.MoeBf16WeightGemm;
 
         public void LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints)
         {
@@ -217,6 +218,7 @@ public class MoeFusedPortTests
         public MaxWorkgroupAssertingMoeBackend(IMoeKernelBackend inner) => _inner = inner;
         public bool MoeKernelsReady => _inner.MoeKernelsReady;
         public bool MoeTensorCoreGemm => _inner.MoeTensorCoreGemm;
+        public bool MoeBf16WeightGemm => _inner.MoeBf16WeightGemm;
 
         public void LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints)
         {

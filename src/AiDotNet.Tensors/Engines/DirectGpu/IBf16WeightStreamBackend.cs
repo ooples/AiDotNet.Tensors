@@ -21,4 +21,14 @@ internal interface IBf16WeightStreamBackend
     /// 32-bit words), into <paramref name="fp32"/> on the compute stream. The bytes are copied out before this returns.
     /// </summary>
     bool TryStreamBf16Widen(ReadOnlySpan<byte> bf16Bytes, IGpuBuffer fp32, int count);
+
+    /// <summary>
+    /// The bytes (<paramref name="words"/> 32-bit words, the last possibly half filled) in a device slot for an op that
+    /// reads bf16 directly, ordered on the compute stream after their copy; null when no slot is free. The slot is the
+    /// caller's until <see cref="ReleaseStreamedBf16"/>, which it calls once every op that reads it is queued.
+    /// </summary>
+    IGpuBuffer? TryStreamBf16Bits(ReadOnlySpan<byte> bf16Bytes, int words);
+
+    /// <summary>Returns a slot from <see cref="TryStreamBf16Bits"/>; its next copy waits for the ops queued so far.</summary>
+    void ReleaseStreamedBf16(IGpuBuffer bits);
 }

@@ -150,6 +150,65 @@ public class StreamingBf16InferenceTests
     }
 
     /// <summary>
+    /// The fused mixture-of-experts forward over bf16-streamed expert banks reads the banks as bf16 (kept device copies,
+    /// or copies streamed for the call under KeepAdmitted), with no fp32 copy of a bank: it matches the host forward over
+    /// the same values, and with a budget smaller than one bank every bank is streamed and none is kept.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Gpu_moe_forward_reads_bf16_expert_banks_directly(bool streamed)
+    {
+        DirectGpuTensorEngine gpu;
+        try { gpu = new DirectGpuTensorEngine(); }
+        catch { Skip.If(true, "No GPU backend"); return; }
+        if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
+        if (gpu.GetBackend() is not IMoeKernelBackend { MoeKernelsReady: true, MoeBf16WeightGemm: true })
+        { gpu.Dispose(); Skip.If(true, "The backend has no bf16-weight MoE GEMMs"); return; }
+        const int n = 70, d = 24, g = 6, k = 2, f = 20;
+        var cpu = new CpuEngine();
+        var x = Filled(new[] { n, d }, 11, v => v);
+        var scores = Filled(new[] { n, g }, 12, v => 0.5f + 0.4f * v);
+        var dir = Configure();
+        try
+        {
+            var w1 = Stream(Filled(new[] { g, d, f }, 13, v => 0.5f * v));
+            var w3 = Stream(Filled(new[] { g, d, f }, 14, v => 0.5f * v));
+            var w2 = Stream(Filled(new[] { g, f, d }, 15, v => 0.5f * v));
+            // The reference reads the streamed weights' own (bf16-rounded) values on the host.
+            var expected = MixtureOfExperts.SwiGluExperts(cpu, x, scores, null, w1.Clone(), w3.Clone(), w2.Clone(), k, 1, out _);
+            long bank = 4L * ((2L * g * d * f + 3) / 4);
+            if (streamed)
+            {
+                gpu.Bf16WeightDeviceBudgetBytes = bank / 2;
+                gpu.Bf16WeightResidencyPolicy = Bf16WeightResidency.KeepAdmitted;
+            }
+            long streamed0 = gpu.Bf16WeightBytesStreamed;
+            for (int rep = 0; rep < 3; rep++)
+            {
+                var y = MixtureOfExperts.SwiGluExperts(gpu, x, scores, null, w1, w3, w2, k, 1, out _);
+                double scale = 1;
+                for (int i = 0; i < expected.Length; i++) scale = Math.Max(scale, Math.Abs(expected.GetFlat(i)));
+                for (int i = 0; i < expected.Length; i++)
+                    Assert.True(Math.Abs(y.GetFlat(i) - expected.GetFlat(i)) <= 3e-3 * scale,
+                        $"rep {rep} [{i}] {y.GetFlat(i)} vs {expected.GetFlat(i)}");
+            }
+            if (streamed)
+            {
+                Assert.Equal(3 * 3 * 2L * g * d * f, gpu.Bf16WeightBytesStreamed - streamed0);
+                Assert.Equal(0, gpu.Bf16WeightDeviceBytes);
+            }
+            else
+            {
+                Assert.Equal(0, gpu.Bf16WeightBytesStreamed - streamed0);
+                Assert.NotNull(gpu.Bf16DeviceCopyOf(w1));
+                Assert.Equal(3 * bank, gpu.Bf16WeightDeviceBytes);
+            }
+        }
+        finally { gpu.Dispose(); Cleanup(dir); }
+    }
+
+    /// <summary>
     /// KeepAdmitted under a budget for two of three layers, over passes in layer order: the first two layers' copies stay
     /// (no eviction, no re-upload), the third is streamed on every use, and every output equals the unbounded result.
     /// Least-recently-used eviction re-uploads every layer on every pass of the same loop.
