@@ -29,16 +29,16 @@ public sealed class AutocastConvStepFusionTests : IDisposable
 {
     private readonly ITestOutputHelper _output;
     private readonly IEngine _prior = AiDotNetEngine.Current;
-    private readonly bool _priorFold = CudaBackend.s_channelsLastEpilogueFold;
-    private readonly bool _priorReuse = DirectGpuTensorEngine.s_reuseForwardNarrowings;
+    private readonly bool _priorFold = CudaBackend.ChannelsLastEpilogueFold;
+    private readonly bool _priorReuse = DirectGpuTensorEngine.ReuseForwardNarrowings;
     private readonly bool _priorDeterministic = AiDotNetEngine.DeterministicMode;
 
     public AutocastConvStepFusionTests(ITestOutputHelper output) => _output = output;
 
     public void Dispose()
     {
-        CudaBackend.s_channelsLastEpilogueFold = _priorFold;
-        DirectGpuTensorEngine.s_reuseForwardNarrowings = _priorReuse;
+        CudaBackend.ChannelsLastEpilogueFold = _priorFold;
+        DirectGpuTensorEngine.ReuseForwardNarrowings = _priorReuse;
         AiDotNetEngine.SetDeterministicMode(_priorDeterministic);
         AiDotNetEngine.Current = _prior;
         DirectGpuTensorEngine.AutocastConvOverride = null;
@@ -131,12 +131,12 @@ public sealed class AutocastConvStepFusionTests : IDisposable
             string what = $"[{batch},{inC},{size},{size}] k{k} s{stride} p{pad} -> {outC} {activation} bias={bias is not null}";
             float[] Run(bool fold, out long folded)
             {
-                CudaBackend.s_channelsLastEpilogueFold = fold;
-                long before = Interlocked.Read(ref CudaBackend.ChannelsLastEpilogueWidenings);
+                CudaBackend.ChannelsLastEpilogueFold = fold;
+                long before = CudaBackend.ChannelsLastEpilogueWidenings;
                 using (new AutocastScope(PrecisionMode.Float16))
                 {
                     var y = engine.FusedConv2D(x, w, bias, stride, stride, pad, pad, 1, 1, activation).ToArray();
-                    folded = Interlocked.Read(ref CudaBackend.ChannelsLastEpilogueWidenings) - before;
+                    folded = CudaBackend.ChannelsLastEpilogueWidenings - before;
                     return y;
                 }
             }
@@ -167,7 +167,7 @@ public sealed class AutocastConvStepFusionTests : IDisposable
         var b = Random([16], 23);
         float[] Run(bool fold)
         {
-            CudaBackend.s_channelsLastEpilogueFold = fold;
+            CudaBackend.ChannelsLastEpilogueFold = fold;
             using (new AutocastScope(PrecisionMode.Float16))
                 return engine.FusedConv2D(x, w, b, 1, 1, 0, 0, 1, 1, FusedActivationType.ReLU).ToArray();
         }
@@ -189,7 +189,7 @@ public sealed class AutocastConvStepFusionTests : IDisposable
         var b = Random([16], 33, 0.2f);
         (float[] Dx, float[] Dw, float[] Db) Grads(bool fold)
         {
-            CudaBackend.s_channelsLastEpilogueFold = fold;
+            CudaBackend.ChannelsLastEpilogueFold = fold;
             using (new AutocastScope(PrecisionMode.Float16))
             using (var tape = new GradientTape<float>())
             {
@@ -219,7 +219,7 @@ public sealed class AutocastConvStepFusionTests : IDisposable
 
         (float[] Losses, float[][] Grads, long Reused) Train(bool reuse)
         {
-            DirectGpuTensorEngine.s_reuseForwardNarrowings = reuse;
+            DirectGpuTensorEngine.ReuseForwardNarrowings = reuse;
             AiDotNetEngine.Current = engine;
             var x = Random([batch, 3, 16, 16], 41).Gpu();
             var w1 = Random([16, 3, 3, 3], 42, 0.3f).Gpu();
@@ -256,6 +256,8 @@ public sealed class AutocastConvStepFusionTests : IDisposable
         Assert.Equal(0, again.Reused);
         Assert.True(reused.Reused > 0, "no backward pass read the forward's narrowed operands");
         AssertBitIdentical(again.Losses, reused.Losses, "losses");
+        Assert.Equal(5, again.Grads.Length);   // every parameter's gradient, so the loop below compares all five
+        Assert.Equal(5, reused.Grads.Length);
         for (int i = 0; i < again.Grads.Length; i++) AssertBitIdentical(again.Grads[i], reused.Grads[i], $"gradient {i}");
     }
 }

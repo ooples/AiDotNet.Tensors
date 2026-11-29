@@ -33,6 +33,8 @@ internal sealed partial class StepScratchPool
     internal static long ReusedForwardNarrowings => System.Threading.Interlocked.Read(ref s_reusedForwardNarrowings);
     private static long s_reusedForwardNarrowings;
 
+    private static void CountReusedNarrowing() => System.Threading.Interlocked.Increment(ref s_reusedForwardNarrowings);
+
     /// <summary>Narrowed copies this pool holds for its backward passes (tests).</summary>
     internal int NarrowedOperandCount => _narrowedOperands.Count;
 
@@ -61,7 +63,7 @@ internal sealed partial class StepScratchPool
     internal IGpuBuffer? ConsumeNarrowedOperand(NarrowedOperandKey key)
     {
         if (!_freshNarrowedOperands.Contains(key) || !_narrowedOperands.TryGetValue(key, out var buffer)) return null;
-        System.Threading.Interlocked.Increment(ref s_reusedForwardNarrowings);
+        CountReusedNarrowing();
         return buffer;
     }
 
