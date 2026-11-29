@@ -2106,8 +2106,15 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         catch { }
     }
 
+    private long _hostTransfersDuringCapture;
+
+    /// <summary>Host transfers (a download, or an upload into a new buffer) requested while this backend's own stream
+    /// capture was active. Each one aborts the capture; a step that captured must have made none (for tests).</summary>
+    internal long HostTransfersDuringCapture => System.Threading.Interlocked.Read(ref _hostTransfersDuringCapture);
+
     internal void LogCaptureBlockerIfCapturing(string kind, long bytes)
     {
+        if (_backendStreamCaptureActive) System.Threading.Interlocked.Increment(ref _hostTransfersDuringCapture);
         if (!s_captureDebug) return;
         if (System.Threading.Volatile.Read(ref s_captureBlockerLogged) != 0) return;
         bool capturing;
