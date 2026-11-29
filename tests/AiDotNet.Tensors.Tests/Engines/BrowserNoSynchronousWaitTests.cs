@@ -52,7 +52,7 @@ public sealed class BrowserNoSynchronousWaitTests
         foreach (var type in new[]
                  {
                      typeof(WebGpuAwaitableBackend), typeof(AwaitableGpuTensorEngine), typeof(AsyncEngine),
-                     typeof(AsyncTrainingSteps),
+                     typeof(AsyncTrainingSteps), typeof(AsyncOptimizer<>), typeof(AsyncSgd<>), typeof(AsyncAdam<>),
                      Library.GetType("AiDotNet.Tensors.Engines.Compilation.AsyncStepRouting", throwOnError: true)!,
                  })
             roots.AddRange(type.GetMethods(Declared).Cast<MethodBase>().Concat(type.GetConstructors(Declared)));
