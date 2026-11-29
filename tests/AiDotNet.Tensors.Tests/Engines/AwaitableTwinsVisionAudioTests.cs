@@ -356,14 +356,6 @@ internal sealed partial class HostAwaitableBackend
 {
     private static readonly CpuEngine Reference = new();
 
-    public IGpuBuffer AllocateIntBuffer(int[] data)
-    {
-        // Int32 bits in a float-width buffer, as on WebGPU.
-        var bits = new float[data.Length];
-        Buffer.BlockCopy(data, 0, bits, 0, data.Length * sizeof(int));
-        return AllocateBuffer(bits);
-    }
-
     private static Tensor<float> Read(IGpuBuffer buffer, params int[] shape)
     {
         int n = shape.Aggregate(1, (x, y) => x * y);
@@ -486,9 +478,9 @@ internal sealed partial class HostAwaitableBackend
     public Task MuLawDecodingAsync(IGpuBuffer input, IGpuBuffer output, int length, int qc)
         => Run(() =>
         {
-            float[] bits = Data(input), o = Data(output);
-            var codes = new int[length];
-            Buffer.BlockCopy(bits, 0, codes, 0, length * sizeof(int));
+            // The codes come from AllocateIntBuffer (the ShapeIndex part of this fake): an Int32 host buffer.
+            int[] codes = Ints(input);
+            float[] o = Data(output);
             double mu = qc - 1;
             for (int i = 0; i < length; i++)
             {
@@ -567,7 +559,6 @@ internal sealed partial class CountingAsyncEngine
 #if NET7_0_OR_GREATER
 internal sealed partial class CountingAwaitableBackend
 {
-    public IGpuBuffer AllocateIntBuffer(int[] data) => _inner.AllocateIntBuffer(data);
 
     public Task Interpolate2DAsync(IGpuBuffer input, IGpuBuffer output, int N, int C, int Hin, int Win, int Hout, int Wout, int mode, bool alignCorners)
         => Count(_inner.Interpolate2DAsync(input, output, N, C, Hin, Win, Hout, Wout, mode, alignCorners));

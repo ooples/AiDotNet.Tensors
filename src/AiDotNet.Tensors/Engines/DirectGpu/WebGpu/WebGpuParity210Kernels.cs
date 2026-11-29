@@ -779,7 +779,9 @@ struct P { n: i32, d: i32, eps: f32 };
         na = na + av * av;
         nb = nb + bv * bv;
     }
-    let denom = max(sqrt(na * nb), p.eps);
+    // Each norm clamped on its own, as torch.nn.functional.cosine_similarity and IEngine.TensorCosineSimilarity do:
+    // clamping the product instead differs when one vector's norm is below eps.
+    let denom = max(sqrt(na), p.eps) * max(sqrt(nb), p.eps);
     o[row] = dotv / denom;
 }
 ";
