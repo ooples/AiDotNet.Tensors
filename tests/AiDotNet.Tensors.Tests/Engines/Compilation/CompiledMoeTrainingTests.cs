@@ -57,10 +57,14 @@ public class CompiledMoeTrainingTests : IDisposable
         public readonly Tensor<float> Bias = new([1, G]);
         public Tensor<float>[] Parameters => new[] { Router, W1, W3, W2 };
         private readonly bool _readMidTrace;
+        private readonly int _loops;
+        private readonly bool _checkpoint;
 
-        public Model(IEngine engine, bool readMidTrace = false, bool hostBias = false)
+        public Model(IEngine engine, bool readMidTrace = false, bool hostBias = false, int loops = 0, bool checkpoint = false)
         {
             _readMidTrace = readMidTrace;
+            _loops = loops;
+            _checkpoint = checkpoint;
             if (engine is DirectGpuTensorEngine)
                 foreach (var t in hostBias ? Parameters : Parameters.Concat(new[] { Bias })) t.Gpu();
         }
@@ -68,6 +72,12 @@ public class CompiledMoeTrainingTests : IDisposable
         /// <summary>The training forward: route, run the experts, nudge the bias toward balance, return the loss.</summary>
         public Tensor<float> Loss(IEngine e)
         {
+            if (_loops > 0)
+            {
+                // A weight-tied loop over one residual MoE block: iteration i + 1 routes with the bias iteration i nudged.
+                var h = WeightTiedLoop.Run(e, X, _loops, (state, _) => e.TensorAdd(state, Block(e, state)), _checkpoint);
+                return e.TensorMSELoss(h, Y);
+            }
             var scores = e.Sigmoid(e.TensorMatMul(X, Router));
             var y = MixtureOfExperts.SwiGluExperts(e, X, scores, Bias, W1, W3, W2, K, Sequences, out var loads);
             using (new NoGradScope<float>())
@@ -81,11 +91,27 @@ public class CompiledMoeTrainingTests : IDisposable
             if (_readMidTrace) _ = y.ToArray();
             return e.TensorMSELoss(y, Y);
         }
+
+        /// <summary>One routed block on <paramref name="h"/> that nudges the shared bias from its loads.</summary>
+        private Tensor<float> Block(IEngine e, Tensor<float> h)
+        {
+            var scores = e.Sigmoid(e.TensorMatMul(h, Router));
+            var y = MixtureOfExperts.SwiGluExperts(e, h, scores, Bias, W1, W3, W2, K, Sequences, out var loads);
+            // A downstream router keeps the loads for a later host read, detached from the trace scope.
+            _ = TensorScope.Detach(loads);
+            using (new NoGradScope<float>())
+            {
+                var total = e.Reshape(e.ReduceSum(loads, [0], true), [1, G]);
+                var below = e.TensorAddScalar(e.TensorNegate(total), (float)N * K / G);
+                e.TensorAddInPlace(Bias, e.TensorMultiplyScalar(e.TensorSign(below), BiasRate));
+            }
+            return y;
+        }
     }
 
-    private static (double[] Losses, float[][] Weights, float[] Bias) TrainEager(IEngine e)
+    private static (double[] Losses, float[][] Weights, float[] Bias) TrainEager(IEngine e, int loops = 0, bool checkpoint = false)
     {
-        var m = new Model(e);
+        var m = new Model(e, loops: loops, checkpoint: checkpoint);
         var losses = new double[Steps];
         for (int s = 0; s < Steps; s++)
         {
@@ -105,9 +131,9 @@ public class CompiledMoeTrainingTests : IDisposable
     }
 
     private static (double[] Losses, float[][] Weights, float[] Bias, bool Replayed) TrainCompiled(IEngine e, bool capture,
-        bool readMidTrace = false, bool hopThreads = false, bool hostBias = false)
+        bool readMidTrace = false, bool hopThreads = false, bool hostBias = false, int loops = 0, bool checkpoint = false)
     {
-        var m = new Model(e, readMidTrace, hostBias);
+        var m = new Model(e, readMidTrace, hostBias, loops, checkpoint);
         ICompiledTrainingPlan<float> plan;
         Feed(m.X, m.Y, 0);
         using (var scope = GraphMode.EnableTraining(m.Parameters))
@@ -182,6 +208,55 @@ public class CompiledMoeTrainingTests : IDisposable
         AssertNotVacuous(eager);
         var compiled = TrainCompiled(cpu, capture: false, readMidTrace);
         AssertSameTraining("cpu", eager, (compiled.Losses, compiled.Weights, compiled.Bias), 1e-5);
+    }
+
+    // A weight-tied loop of the routed block: each iteration's MoE node must route with the bias the previous
+    // iteration's in-place nudge left, inside the same step. A trace that read the bias before those nudges trained
+    // away from eager from the first step (two iterations: compiled loss 0.685286 against 0.687544 eager).
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void Cpu_CompiledLoopedMoePlan_TrainsLikeTheEagerTape(int loops)
+    {
+        var cpu = new CpuEngine();
+        AiDotNetEngine.Current = cpu;
+        var eager = TrainEager(cpu, loops);
+        Assert.True(eager.Losses.Distinct().Count() == Steps, "the eager losses repeat; the comparison would be vacuous");
+        var compiled = TrainCompiled(cpu, capture: false, loops: loops);
+        AssertSameTraining($"cpu-loop{loops}", eager, (compiled.Losses, compiled.Weights, compiled.Bias), 1e-5);
+    }
+
+    // The same loop with each iteration an activation-checkpoint segment (a device plan only): the backward recompute
+    // must neither nudge the bias again nor route with a later bias than the forward did.
+    [SkippableTheory]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    [InlineData(3, true)]
+    public void Gpu_CompiledLoopedMoePlan_TrainsLikeTheEagerTape(int loops, bool checkpoint)
+    {
+        DirectGpuTensorEngine? gpu = null;
+        try
+        {
+            gpu = new DirectGpuTensorEngine();
+            Skip.IfNot(gpu.IsGpuAvailable, "GPU backend did not resolve.");
+        }
+        catch (Exception ex) when (ex is PlatformNotSupportedException or DllNotFoundException)
+        {
+            Skip.If(true, "GPU backend did not resolve.");
+        }
+        if (gpu is null)
+        {
+            Skip.If(true, "GPU backend did not resolve.");
+            return;
+        }
+        using (gpu)
+        {
+            AiDotNetEngine.Current = gpu;
+            var eager = TrainEager(gpu, loops, checkpoint);
+            Assert.True(eager.Losses.Distinct().Count() == Steps, "the eager losses repeat; the comparison would be vacuous");
+            var compiled = TrainCompiled(gpu, capture: false, loops: loops, checkpoint: checkpoint);
+            AssertSameTraining($"gpu-loop{loops}{(checkpoint ? "-ckpt" : "")}", eager, (compiled.Losses, compiled.Weights, compiled.Bias), 1e-4);
+        }
     }
 
     [SkippableTheory]
