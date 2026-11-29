@@ -52,19 +52,24 @@ public static partial class BlasManaged
     // PrefersStrategyOverMachineKernel gate would route to the managed strategy, so the two paths
     // can be A/B-benchmarked on the SAME shape without trusting stale routing comments. Diagnostic
     // only (default off); does NOT change production routing.
-    private static readonly bool s_forceMachineKernel =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_FORCE_MK") == "1";
+    private static bool s_forceMachineKernel => BlasGemmOptions.ForceMachineKernel;
 
     // GotoBLAS FP32 parallel path (the rewrite) is the default for large float GEMM (see the hook in
     // Gemm{T}). Tests that must exercise the UNDERLYING strategy paths (N-axis vs M-axis parity, the
     // machine-kernel dispatch, etc.) set this to true to disable the GotoGemm interception, mirroring
     // PackBothStrategy.s_disableNAxis. Production leaves it false. Opt-out env: AIDOTNET_DISABLE_GOTO=1.
-    internal static bool s_disableGotoGemm =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_DISABLE_GOTO") == "1";
+    internal static bool s_disableGotoGemm
+    {
+        get => !BlasGemmOptions.GotoGemm;
+        set => BlasGemmOptions.GotoGemmOption.SetOrClear(!value);
+    }
 
     // AIDOTNET_GEMM_DETERMINISTIC_GOTO=0 keeps deterministic DisableAutotune calls off GotoGemm (the previous routing).
-    internal static bool s_disableDeterministicGoto =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GEMM_DETERMINISTIC_GOTO") == "0";
+    internal static bool s_disableDeterministicGoto
+    {
+        get => !BlasGemmOptions.DeterministicGotoGemm;
+        set => BlasGemmOptions.DeterministicGotoGemmOption.SetOrClear(!value);
+    }
 
     // Deterministic DisableAutotune products run on GotoGemm on this thread (test observable).
     [ThreadStatic] internal static int t_deterministicGotoRuns;
@@ -75,8 +80,7 @@ public static partial class BlasManaged
     // benefit (measured: sq2048 1.13×, sq4096 1.19×, BEATS MKL 147% on sq4096; HURTS the compute-bound
     // sq1024 0.80×). Gated to the GotoGemm regime + GotoGemmFp32.ShouldUseBf16 (large work). For users
     // who accept bf16 precision (common in diffusion inference) and want the bandwidth win on big GEMMs.
-    internal static bool s_gemmBf16 =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GEMM_BF16") == "1";
+    internal static bool s_gemmBf16 => BlasGemmOptions.GemmBf16;
 
     // #653: extend the PackBoth parallelism-floor + wide-N blocking optimizations to the
     // DisableAutotune shim path the forward GEMM uses (CpuEngine.BatchMatMul -> 6-arg
@@ -93,25 +97,21 @@ public static partial class BlasManaged
     // noisy to validate" concern was measuring the off-path SgemmTiled SmallM lever (which the
     // forward never reaches); the PackBoth path here measures cleanly on min-of-many. Only
     // affects the DisableAutotune path; direct ForcePackBoth callers already had these.
-    private static readonly bool s_forwardPackBothBlocking =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GEMM_FORWARD_PACKBOTH") != "0";
+    private static bool s_forwardPackBothBlocking => BlasGemmOptions.ForwardPackBothBlocking;
 
     // #653 wave-quantization mc guard: when the M-axis path's block count lands JUST above the
     // physical-core count (e.g. numMB=18 on 16 cores → 1 full wave + a 2-block straggler wave that
     // idles 14 cores), shrink mc so the work splits into ~2 even waves. Catches the catastrophic
     // numMB ∈ (cores, cores+cores/4] case WITHOUT touching well-quantized shapes (e.g. numMB=26).
     // Measured: 1024³ FP32 493→~600 GF/s (scaling 7.0×→~8.6×). Opt-in for A/B; default-off.
-    private static readonly bool s_waveMc =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GEMM_WAVE_MC") == "1";
+    private static bool s_waveMc => BlasGemmOptions.WaveQuantizedMc;
 
     // #653 cache-blocking sweep hook: env overrides for the PackBoth Mc/Nc/Kc so the
     // cache-residency-optimal blocking can be found empirically (the MKL/BLIS tuning art).
     // 0 = unset (use the computed value). Only applied on the effective-PackBoth path.
-    private static readonly int s_envMc = EnvBlock("AIDOTNET_GEMM_MC");
-    private static readonly int s_envNc = EnvBlock("AIDOTNET_GEMM_NC");
-    private static readonly int s_envKc = EnvBlock("AIDOTNET_GEMM_KC");
-    private static int EnvBlock(string name) =>
-        int.TryParse(System.Environment.GetEnvironmentVariable(name), out var v) && v > 0 ? v : 0;
+    private static int s_envMc => BlasGemmOptions.GemmMc is int mc and > 0 ? mc : 0;
+    private static int s_envNc => BlasGemmOptions.GemmNc is int nc and > 0 ? nc : 0;
+    private static int s_envKc => BlasGemmOptions.GemmKc is int kc and > 0 ? kc : 0;
 
     /// <summary>
     /// #368 thin-M fast path bounds. The no-pack direct 6×16 parallel kernel
@@ -150,7 +150,11 @@ public static partial class BlasManaged
         true;
 #endif
 
-    internal static bool s_thinMGotoOn512 = System.Environment.GetEnvironmentVariable("AIDOTNET_THINM_GOTO_512") == "1";
+    internal static bool s_thinMGotoOn512
+    {
+        get => BlasGemmOptions.ThinMGotoOn512Option.Value;
+        set => BlasGemmOptions.ThinMGotoOn512Option.SetOrClear(value);
+    }
 
     /// <summary>GEMMs on this thread that the thin-M route handed to PackBoth via <see cref="ThinMTransAYieldsToPackBoth"/>; a test probe.</summary>
     [ThreadStatic] internal static int t_thinMTransAYieldRuns;
@@ -1812,7 +1816,7 @@ public static partial class BlasManaged
     }
 
     /// <summary>A/B switch (AIDOTNET_AVX512_GEMM_TILE=0): AVX-512 hosts pack for the AVX2 tiles instead of 16x16.</summary>
-    internal static readonly bool s_avx512Fp32Tile = Environment.GetEnvironmentVariable("AIDOTNET_AVX512_GEMM_TILE") != "0";
+    internal static bool s_avx512Fp32Tile => BlasGemmOptions.Avx512GemmTile;
 
     /// <summary>
     /// Pick the microkernel (mr, nr) tile widths based on element type and

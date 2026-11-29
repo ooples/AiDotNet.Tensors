@@ -112,11 +112,11 @@ internal static class AsymmetricEntitlementVerifier
     {
         var now = DateTimeOffset.UtcNow;
 
-        // (a) AIDOTNET_LICENSE_KEY, only when it is an aidn2. token (a server AIDN-* / aidn. key is handled
+        // (a) LicensingOptions.LicenseKey (or the deprecated AIDOTNET_LICENSE_KEY), only when it is an aidn2. token (a server AIDN-* / aidn. key is handled
         // by the existing online key path — we must not mis-route it here).
         try
         {
-            string? envKey = Environment.GetEnvironmentVariable("AIDOTNET_LICENSE_KEY");
+            string? envKey = LicensingOptions.LicenseKey;
             if (envKey is not null && IsAsymmetricKeyFormat(envKey.Trim()))
             {
                 var r = Verify(envKey.Trim(), now);
@@ -126,7 +126,7 @@ internal static class AsymmetricEntitlementVerifier
         catch (Exception ex)
         {
             System.Diagnostics.Trace.TraceWarning(
-                "AsymmetricEntitlementVerifier: unable to read AIDOTNET_LICENSE_KEY: " + ex.Message);
+                "AsymmetricEntitlementVerifier: unable to read LicensingOptions.LicenseKey: " + ex.Message);
         }
 
         // (b) Cached offline tokens minted by a prior successful online validation in the main SDK.
@@ -317,19 +317,19 @@ internal static class AsymmetricEntitlementVerifier
     }
 
     /// <summary>
-    /// The scope this host expects a scoped license token to declare, from <c>AIDOTNET_LICENSE_SCOPE</c>
+    /// The scope this host expects a scoped license token to declare, from <see cref="LicensingOptions.LicenseScope"/>
     /// (empty when unset). A token carrying a <c>scope</c> claim is accepted only when it equals this value.
     /// </summary>
     private static string ResolveExpectedScope()
     {
         try
         {
-            return Environment.GetEnvironmentVariable("AIDOTNET_LICENSE_SCOPE")?.Trim() ?? string.Empty;
+            return LicensingOptions.LicenseScope?.Trim() ?? string.Empty;
         }
         catch (Exception ex)
         {
             System.Diagnostics.Trace.TraceWarning(
-                "AsymmetricEntitlementVerifier: unable to read AIDOTNET_LICENSE_SCOPE: " + ex.Message);
+                "AsymmetricEntitlementVerifier: unable to read LicensingOptions.LicenseScope: " + ex.Message);
             return string.Empty;
         }
     }

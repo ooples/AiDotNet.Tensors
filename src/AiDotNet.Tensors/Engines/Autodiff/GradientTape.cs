@@ -146,8 +146,11 @@ public sealed class GradientTape<T> : IDisposable
     // It was opt-in because the arena holds every activation it issues until the tape is disposed, which defeated
     // ComputeGradientsStreaming's activation release; a streaming backward now makes the arena give them up first
     // (TensorArena.DisownIssued). Gradient checkpointing replays each segment under its own nested arena.
-    internal static bool EnableTapeOwnedArena { get; set; }
-        = System.Environment.GetEnvironmentVariable("AIDOTNET_TAPE_OWNED_ARENA") != "0";
+    internal static bool EnableTapeOwnedArena
+    {
+        get => AutodiffOptions.TapeOwnedArena;
+        set => AutodiffOptions.TapeOwnedArenaOption.SetOrClear(value);
+    }
 
 
     /// <summary>

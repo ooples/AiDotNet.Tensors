@@ -45,7 +45,7 @@ public static class GemmShapeHistogram
     public sealed class Stat { public long Count; public long TicksTotal; public long TicksMin = long.MaxValue; }
 
     /// <summary>Toggle recording. Initialized from AIDOTNET_GEMM_HISTOGRAM=1.</summary>
-    public static bool Enabled = Environment.GetEnvironmentVariable("AIDOTNET_GEMM_HISTOGRAM") == "1";
+    public static bool Enabled = BlasGemmOptions.GemmShapeHistogramOption.Value;   // a public field: BlasGemmOptions.GemmShapeHistogram reads and writes it
 
     private static readonly ConcurrentDictionary<Key, Stat> Stats = new();
 

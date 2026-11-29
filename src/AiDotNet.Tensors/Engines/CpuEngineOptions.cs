@@ -11,7 +11,7 @@ namespace AiDotNet.Tensors.Engines;
 /// <remarks>
 /// Each switch replaces an <c>AIDOTNET_*</c> environment variable, now deprecated: the variable is read only while its
 /// switch has never been set, with a warning (naming the variable, never its value) the first time, and a set switch
-/// always wins over it. Most are read once, when their kernel is first used, so set them before the first CPU work.
+/// always wins over it. The variable is read once; a set switch applies from the next kernel call.
 /// </remarks>
 public static class CpuEngineOptions
 {
@@ -480,6 +480,14 @@ public static class CpuEngineOptions
 
     /// <summary>oneDNN may be loaded where it is present; false keeps the managed kernels. Default: on. (The deprecated variable turned it off with <c>1</c> or <c>true</c>.) Replaces <c>AIDOTNET_DISABLE_ONEDNN</c>.</summary>
     public static bool OneDnn { get => OneDnnOption.Value; set => OneDnnOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> TraceOneDnnOption = new(
+        "AIDOTNET_ONEDNN_TRACE", "CpuEngineOptions.TraceOneDnn", false,
+        static v => string.Equals(v, "1", StringComparison.OrdinalIgnoreCase) || string.Equals(v, "true", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(v, "yes", StringComparison.OrdinalIgnoreCase), readEveryTime: true);
+
+    /// <summary>Diagnostic: traces oneDNN loading and dispatch to the console. Default: off. Replaces <c>AIDOTNET_ONEDNN_TRACE</c>.</summary>
+    public static bool TraceOneDnn { get => TraceOneDnnOption.Value; set => TraceOneDnnOption.Set(value); }
 
     internal static readonly LegacyEnvironmentOption<int?> MatMulBlockSizeOption = new(
         "AIDOTNET_MATMUL_BLOCK_SIZE", "CpuEngineOptions.MatMulBlockSize", null,

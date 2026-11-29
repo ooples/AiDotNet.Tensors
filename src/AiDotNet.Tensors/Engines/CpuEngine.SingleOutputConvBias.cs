@@ -11,7 +11,11 @@ namespace AiDotNet.Tensors.Engines;
 
 public partial class CpuEngine
 {
-    internal static bool SingleOutputConvBiasEnabled = Environment.GetEnvironmentVariable("AIDOTNET_CPU_FUSED_OUTPUT_BIAS") == "1";
+    internal static bool SingleOutputConvBiasEnabled
+    {
+        get => CpuEngineOptions.SingleOutputConvBiasOption.Value;
+        set => CpuEngineOptions.SingleOutputConvBiasOption.SetOrClear(value);
+    }
     [ThreadStatic] internal static int SingleOutputConvBiasRuns;
 
     // Long, narrow waveform projections do not benefit from a general im2col/GEMM

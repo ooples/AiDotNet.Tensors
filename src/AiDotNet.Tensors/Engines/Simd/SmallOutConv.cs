@@ -26,7 +26,7 @@ internal static unsafe class SmallOutConv
     /// <summary>Calls of <see cref="Forward"/> on this thread (engagement probe for tests).</summary>
     [ThreadStatic] internal static int t_runs;
 
-    private static readonly bool s_env = Environment.GetEnvironmentVariable("AIDOTNET_SMALL_OUT_CONV") != "0";
+    private static bool s_env => CpuEngineOptions.SmallOutputConvolution;
 
     private const int Run = 32;   // positions per run and row (four vectors)
 
@@ -176,7 +176,11 @@ internal static unsafe class SmallOutConv
     internal static bool s_forceAvx512ForTest;
 
     /// <summary>Whether the AVX-512 run is taken where the hardware has it (A/B switch, and for tests).</summary>
-    internal static bool s_useAvx512 = Environment.GetEnvironmentVariable("AIDOTNET_SMALL_OUT_CONV_AVX512") != "0";
+    internal static bool s_useAvx512
+    {
+        get => CpuEngineOptions.SmallOutputConvolutionAvx512Option.Value;
+        set => CpuEngineOptions.SmallOutputConvolutionAvx512Option.SetOrClear(value);
+    }
 
     private static bool UseAvx512 => s_useAvx512 && (Vector512.IsHardwareAccelerated || s_forceAvx512ForTest);
 

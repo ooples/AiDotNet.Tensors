@@ -14,10 +14,14 @@ public static class TensorPool
 {
     /// <summary>
     /// Single source of truth for whether pooled/optimized tensor allocation is enabled.
-    /// Defaults to true. Can be disabled via AIDOTNET_DISABLE_TENSOR_POOL=1 environment variable.
+    /// Defaults to true. Setting it replaces the deprecated AIDOTNET_DISABLE_TENSOR_POOL=1.
     /// When disabled, all Rent overloads fall back to standard <c>new Tensor&lt;T&gt;(shape)</c>.
     /// </summary>
-    public static bool Enabled { get; set; } = !IsEnvTrue("AIDOTNET_DISABLE_TENSOR_POOL");
+    public static bool Enabled
+    {
+        get => TensorMemoryOptions.TensorPoolEnabledOption.Value;
+        set => TensorMemoryOptions.TensorPoolEnabledOption.Set(value);
+    }
 
     /// <summary>
     /// When true, every <see cref="Rent{T}(int[])"/> /
@@ -62,7 +66,16 @@ public static class TensorPool
         set => _forceFreshDefault = value;
     }
 
-    private static bool _forceFreshDefault = IsEnvTrue("AIDOTNET_FORCE_FRESH_ALLOCATIONS");
+    private static bool _forceFreshDefault
+    {
+        get => ForceFreshAllocationsOption.Value;
+        set => ForceFreshAllocationsOption.Set(value);
+    }
+
+    internal static readonly AiDotNet.Tensors.Engines.LegacyEnvironmentOption<bool> ForceFreshAllocationsOption = new(
+        "AIDOTNET_FORCE_FRESH_ALLOCATIONS", nameof(TensorPool) + "." + nameof(ForceFreshAllocations), false,
+        static v => string.Equals(v, "1", StringComparison.OrdinalIgnoreCase) || string.Equals(v, "true", StringComparison.OrdinalIgnoreCase),
+        readEveryTime: false);
 
     // 0: follow the process default; 1: force fresh; -1: force pooling. Per thread, set by ForceFreshAllocationsScope.
     [ThreadStatic] private static int _threadForceFresh;
@@ -124,14 +137,10 @@ public static class TensorPool
     /// allocating and zeroing them again every call; beyond it the least recently touched buckets are dropped first.
     /// 0 restores pure generation eviction. Default 256 MiB, or <c>AIDOTNET_ARENA_IDLE_RETENTION_MB</c>.
     /// </summary>
-    public static long ArenaIdleRetentionBytes { get; set; } = EnvMegabytes("AIDOTNET_ARENA_IDLE_RETENTION_MB", 256);
-
-    private static long EnvMegabytes(string name, long defaultMb)
+    public static long ArenaIdleRetentionBytes
     {
-        var text = Environment.GetEnvironmentVariable(name);
-        long mb = long.TryParse(text, out var v) && v >= 0 ? v : defaultMb;
-        // Saturate rather than wrap: a huge setting means "no practical budget", never a negative one.
-        return mb > long.MaxValue / (1024L * 1024L) ? long.MaxValue : mb * 1024L * 1024L;
+        get => TensorMemoryOptions.ArenaIdleRetentionOption.Value;
+        set => TensorMemoryOptions.ArenaIdleRetentionOption.Set(value);
     }
 
     /// <summary>
@@ -186,12 +195,5 @@ public static class TensorPool
     public static void Return<T>(Tensor<T>? tensor)
     {
         TensorAllocator.Return(tensor);
-    }
-
-    private static bool IsEnvTrue(string name)
-    {
-        string? val = Environment.GetEnvironmentVariable(name);
-        return string.Equals(val, "1", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(val, "true", StringComparison.OrdinalIgnoreCase);
     }
 }

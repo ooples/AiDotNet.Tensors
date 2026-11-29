@@ -13,7 +13,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 /// </summary>
 public sealed partial class CudaBackend
 {
-    /// <summary>Directory of <c>*.kernel.json</c> artifacts loaded when the first tuned-kernel slot is created.</summary>
+    /// <summary>The deprecated variable naming a directory of <c>*.kernel.json</c> artifacts loaded when the first
+    /// tuned-kernel slot is created; set <see cref="DirectPtxOptions.ExternalKernelArtifactsDirectory"/> instead.</summary>
     public const string ExternalKernelArtifactsEnvironmentVariable = "AIDOTNET_KERNEL_ARTIFACTS_DIR";
 
     private readonly List<IntPtr> _externalKernelModules = new();
@@ -135,7 +136,7 @@ public sealed partial class CudaBackend
     private void EnsureExternalKernelArtifactsLoaded()
     {
         if (System.Threading.Interlocked.Exchange(ref _externalArtifactsLoaded, 1) != 0) return;
-        string? dir = Environment.GetEnvironmentVariable(ExternalKernelArtifactsEnvironmentVariable);
+        string? dir = DirectPtxOptions.ExternalKernelArtifactsDirectory;
         if (dir is null || dir.Length == 0) return;
         foreach (var artifact in ExternalKernelArtifact.LoadDirectory(dir, ExternalKernelArtifactErrors))
         {

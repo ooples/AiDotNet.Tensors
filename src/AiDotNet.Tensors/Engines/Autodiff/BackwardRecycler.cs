@@ -30,25 +30,22 @@ namespace AiDotNet.Tensors.Engines.Autodiff;
 /// </remarks>
 internal sealed class BackwardRecycler<T>
 {
-    private static readonly bool s_enabled =
-        Environment.GetEnvironmentVariable("AIDOTNET_BACKWARD_RECYCLE") is not ("0" or "false" or "False");
+    private static bool s_enabled => AutodiffOptions.BackwardRecycling;
 
-    /// <summary>Test override for whether recycling runs; null follows <c>AIDOTNET_BACKWARD_RECYCLE</c>.</summary>
+    /// <summary>Test override for whether recycling runs; null follows <see cref="AutodiffOptions.BackwardRecycling"/>.</summary>
     internal static bool? EnabledOverride;
 
-    /// <summary>Test override for the poisoning mode; null follows <c>AIDOTNET_BACKWARD_RECYCLE_STRESS</c>.</summary>
+    /// <summary>Test override for the poisoning mode; null follows <see cref="AutodiffOptions.BackwardRecyclingStress"/>.</summary>
     internal static bool? StressOverride;
 
-    private static readonly bool s_stress =
-        Environment.GetEnvironmentVariable("AIDOTNET_BACKWARD_RECYCLE_STRESS") is "1" or "true" or "True";
+    private static bool s_stress => AutodiffOptions.BackwardRecyclingStress;
 
     // Diagnostic: fill each returned buffer with NaN and still hand it out again, so a kernel that reads a rented
     // buffer before writing it (relying on fresh arrays being zero) turns its output NaN. Stress mode never reuses a
     // released buffer, so it cannot find those.
-    private static readonly bool s_dirty =
-        Environment.GetEnvironmentVariable("AIDOTNET_BACKWARD_RECYCLE_DIRTY") is "1" or "true" or "True";
+    private static bool s_dirty => AutodiffOptions.BackwardRecyclingDirty;
 
-    /// <summary>Test override for the dirty-reuse mode; null follows <c>AIDOTNET_BACKWARD_RECYCLE_DIRTY</c>.</summary>
+    /// <summary>Test override for the dirty-reuse mode; null follows <see cref="AutodiffOptions.BackwardRecyclingDirty"/>.</summary>
     internal static bool? DirtyOverride;
 
     [ThreadStatic] private static bool t_active;

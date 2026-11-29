@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 using System;
+using AiDotNet.Tensors.Engines;
 
 namespace AiDotNet.Tensors.Helpers;
 
@@ -10,7 +11,8 @@ namespace AiDotNet.Tensors.Helpers;
 /// <remarks>
 /// Each switch replaces an <c>AIDOTNET_*</c> environment variable, now deprecated: the variable is read only while its
 /// switch has never been set, with a warning (naming the variable, never its value) the first time, and a set switch
-/// always wins over it. Most are read once, when their pool is first used, so set them before the first tensor work.
+/// always wins over it. The variable is read once; a set switch applies from its next use, except
+/// <see cref="ResultRecycling"/>, which is decided when it is first used (a later set warns that it does not apply).
 /// </remarks>
 public static class TensorMemoryOptions
 {
@@ -32,7 +34,7 @@ public static class TensorMemoryOptions
     internal static readonly LegacyEnvironmentOption<bool> AllocationDiagnosticsOption = LegacyEnvironmentParse.DefaultOff(
         "AIDOTNET_ALLOC_DIAG", "TensorMemoryOptions.AllocationDiagnostics", readEveryTime: false);
 
-    /// <summary>Diagnostic: counts arena hits and misses. Read once at startup. Default: off. Replaces <c>AIDOTNET_ALLOC_DIAG</c>.</summary>
+    /// <summary>Diagnostic: counts arena hits and misses. Default: off. Replaces <c>AIDOTNET_ALLOC_DIAG</c>.</summary>
     public static bool AllocationDiagnostics { get => AllocationDiagnosticsOption.Value; set => AllocationDiagnosticsOption.Set(value); }
 
     internal static readonly LegacyEnvironmentOption<bool> ArenaInducedCollectionOption = LegacyEnvironmentParse.DefaultOn(
@@ -146,7 +148,7 @@ public static class TensorMemoryOptions
     internal static readonly LegacyEnvironmentOption<bool> DebugContiguousOption = LegacyEnvironmentParse.DefaultOff(
         "AIDOTNET_DEBUG_CONTIG", "TensorMemoryOptions.DebugContiguous", readEveryTime: false);
 
-    /// <summary>Diagnostic: traces every copying <c>Contiguous()</c>. Read once at startup. Default: off. Replaces <c>AIDOTNET_DEBUG_CONTIG</c>.</summary>
+    /// <summary>Diagnostic: traces every copying <c>Contiguous()</c>. Default: off. Replaces <c>AIDOTNET_DEBUG_CONTIG</c>.</summary>
     public static bool DebugContiguous { get => DebugContiguousOption.Value; set => DebugContiguousOption.Set(value); }
 
     internal static readonly LegacyEnvironmentOption<bool> CopyOnWriteCloneOption = new(

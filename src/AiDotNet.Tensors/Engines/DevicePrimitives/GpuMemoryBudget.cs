@@ -30,10 +30,29 @@ public static class GpuMemoryBudget
     private static readonly ConcurrentDictionary<string, long> s_limits = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, double> s_fractions = new(StringComparer.Ordinal);
     // Parsed on first use; a malformed value throws there, every time, rather than failing the type initializer.
-    private static readonly Lazy<double> s_environmentFraction = new(ReadEnvironmentFraction);
+    // The deprecated process-wide fraction (AIDOTNET_GPU_MEMORY_FRACTION), every device's default; replaced by
+    // SetPerProcessMemoryFraction. A malformed value throws where the budget is first resolved.
+    internal static readonly LegacyEnvironmentOption<double?> EnvironmentFractionOption = new(
+        FractionEnvironmentVariable, nameof(GpuMemoryBudget) + "." + nameof(DefaultMemoryFraction), null,
+        ParseEnvironmentFraction, readEveryTime: false);
 
     /// <summary>The environment variable that sets a fraction budget for every device.</summary>
     public const string FractionEnvironmentVariable = "AIDOTNET_GPU_MEMORY_FRACTION";
+
+    /// <summary>
+    /// The fraction of each device's total memory this process may reserve on a device that has no limit or fraction of
+    /// its own, or null for none. Default: null. Replaces <c>AIDOTNET_GPU_MEMORY_FRACTION</c>.
+    /// </summary>
+    public static double? DefaultMemoryFraction
+    {
+        get => EnvironmentFractionOption.Value;
+        set
+        {
+            if (value is { } f && !(f > 0 && f <= 1))
+                throw new ArgumentOutOfRangeException(nameof(value), value, "A fraction in (0, 1], or null for none.");
+            EnvironmentFractionOption.Set(value);
+        }
+    }
 
     /// <summary>
     /// Caps this process's reserved memory on <paramref name="device"/> at <paramref name="fraction"/> of the
@@ -148,7 +167,7 @@ public static class GpuMemoryBudget
     internal static long? LimitFor(string device, long deviceTotalBytes)
     {
         if (s_limits.TryGetValue(device, out long bytes)) return bytes;
-        double fraction = s_fractions.TryGetValue(device, out double f) ? f : s_environmentFraction.Value;
+        double fraction = s_fractions.TryGetValue(device, out double f) ? f : EnvironmentFractionOption.Value ?? 0;
         if (fraction <= 0 || deviceTotalBytes <= 0) return null;
         return (long)Math.Floor(deviceTotalBytes * fraction);
     }
@@ -159,10 +178,8 @@ public static class GpuMemoryBudget
         return device.Trim().ToLowerInvariant();
     }
 
-    private static double ReadEnvironmentFraction()
+    private static double? ParseEnvironmentFraction(string text)
     {
-        string? text = Environment.GetEnvironmentVariable(FractionEnvironmentVariable);
-        if (string.IsNullOrWhiteSpace(text)) return 0;
         if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double fraction)
             && fraction > 0 && fraction <= 1)
             return fraction;

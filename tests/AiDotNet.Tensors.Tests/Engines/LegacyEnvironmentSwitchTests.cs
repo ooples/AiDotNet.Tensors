@@ -93,6 +93,70 @@ public sealed class LegacyEnvironmentSwitchTests
         "AIDOTNET_VALIDATE_SPARSE_INDICES", "AIDOTNET_DIRECTGPU_EXACT_TYPES_SPEED_FIRST", "AIDOTNET_INFGRAPH_TIMING",
         "AIDOTNET_INFGRAPH_TIMING_BREAKDOWN", "AIDOTNET_REPLAY_VERIFY", "AIDOTNET_RESIDENT_VERIFY",
         "AIDOTNET_INFGRAPH_WARMUP", "AIDOTNET_AUTOCAST", "AIDOTNET_VERBOSE_INIT", "AIDOTNET_GPU_COUNT",
+        // Direct GPU engine residency and inference workspaces (DirectGpuEngineOptions).
+        "AIDOTNET_GPU_RESIDENT_PARAMS", "AIDOTNET_GPU_SHARE_STEP_SCRATCH", "AIDOTNET_INFERENCE_BEST_FIT_IDLE_BUFFERS",
+        "AIDOTNET_INFERENCE_WORKSPACE_HANDOFF",
+        // Licensing (LicensingOptions).
+        "AIDOTNET_LICENSE_KEY", "AIDOTNET_LICENSE_TOKEN", "AIDOTNET_LICENSE_SCOPE",
+        // CPU parallelism (CpuParallelOptions).
+        "AIDOTNET_CPU_CORES", "AIDOTNET_CPU_SPAN_GROUPS", "AIDOTNET_CPU_THREADS", "AIDOTNET_PIN_WORKERS",
+        "AIDOTNET_POOL_THREADS", "AIDOTNET_ELEMENTWISE_GRAIN", "AIDOTNET_PFOS_CHUNK_CAP", "AIDOTNET_COOP_POOL",
+        "AIDOTNET_PPE_SPINCOUNT", "AIDOTNET_PPE_COMPLETION_SPIN_US", "AIDOTNET_PPE_WARMWINDOW_US",
+        "AIDOTNET_PPE_WARM_FULL_WIDTH", "AIDOTNET_PPE_STEAL_AFTER_US",
+        // Tensor memory: pools, arenas, result recycling (TensorMemoryOptions).
+        "AIDOTNET_AUTOTENSORCACHE_MAX_BYTES", "AIDOTNET_ALLOC_DIAG", "AIDOTNET_TAPE_ARENA_COLLECT",
+        "AIDOTNET_ARENA_DIAG", "AIDOTNET_DISABLE_RESULT_RECYCLING", "AIDOTNET_RESULT_RECYCLE_MIN_BYTES",
+        "AIDOTNET_RESULT_RECYCLE_COLLECT_BYTES", "AIDOTNET_RESULT_RECYCLE_CAP_BYTES",
+        "AIDOTNET_RESULT_RECYCLE_FREE_BYTES", "AIDOTNET_RECYCLE_STRESS", "AIDOTNET_RECYCLE_TRACE_ESCAPES",
+        "AIDOTNET_DISABLE_TENSOR_POOL", "AIDOTNET_ARENA_IDLE_RETENTION_MB", "AIDOTNET_STREAMING_POOL_NO_SWEEP",
+        "AIDOTNET_DEBUG_CONTIG", "AIDOTNET_COW_CLONE", "AIDOTNET_FORCE_FRESH_ALLOCATIONS",
+        // Autotuning and the tuned-kernel registry (AutotuneCache, TunedKernelPolicy, TunedKernelRegistry).
+        "AIDOTNET_AUTOTUNE_CACHE_PATH", "AIDOTNET_KERNEL_REGISTRY", "AIDOTNET_KERNEL_REGISTRY_PERSIST",
+        "AIDOTNET_KERNEL_TUNE_BUDGET_MS", "AIDOTNET_KERNEL_REGISTRY_LOG",
+        // CPU engine kernels (CpuEngineOptions).
+        "AIDOTNET_CACHEDB_MAXM", "AIDOTNET_ONEDNN_GEMM", "AIDOTNET_JIT_GEMM", "AIDOTNET_LAYERNORM_FUSED_FS64",
+        "AIDOTNET_LN_FUSED_MAXBATCH", "AIDOTNET_LN_PARALLEL_MINWORK", "AIDOTNET_LN_PARALLEL_MINROWS",
+        "AIDOTNET_LSTM_PARALLEL", "AIDOTNET_LSTM_PARALLEL_MINROWS", "AIDOTNET_MLP_ROW_STRIPES",
+        "AIDOTNET_MHA_BATCH_FUSED", "AIDOTNET_MKL_RFFT", "AIDOTNET_MKL_RFFT_LIBRARY", "AIDOTNET_CPU_FUSED_OUTPUT_BIAS",
+        "AIDOTNET_GROUPED_CONV2D", "AIDOTNET_FAST_MATH", "AIDOTNET_CONV1X1_GEMM", "AIDOTNET_DW_AVX512",
+        "AIDOTNET_DIRECT_CONV_FWD_TASKS", "AIDOTNET_DIRECT_CONV_ROW512", "AIDOTNET_DIRECT_CONV_IL512",
+        "AIDOTNET_DIRECT_CONV_AVX512", "AIDOTNET_JIT_GEMM_GRAIN", "AIDOTNET_GEMM_SMALLM_TILING", "AIDOTNET_JIT_SMALLK",
+        "AIDOTNET_JIT_SMALLK_MAXK", "AIDOTNET_JIT_SMALLK_MINWORK", "AIDOTNET_JIT_SMALLK_MAXWORK",
+        "AIDOTNET_JIT_SMALLK_MAXM", "AIDOTNET_JIT_SMALLK_MAXBTRAFFIC", "AIDOTNET_JIT_SPLITK",
+        "AIDOTNET_GEMM_PARALLEL_MINWORK", "AIDOTNET_GEMM_MIN_FMAS_PER_CHUNK", "AIDOTNET_TRANSA_PACK_A",
+        "AIDOTNET_NARROW512", "AIDOTNET_V512_DIRECT", "AIDOTNET_GEMM_PACK_STRIP", "AIDOTNET_SMALL_OUT_CONV",
+        "AIDOTNET_SMALL_OUT_CONV_AVX512", "AIDOTNET_CONV_WINOGRAD", "AIDOTNET_WINOGRAD_BLOCKED",
+        "AIDOTNET_WINOGRAD_MIN_PATCHES", "AIDOTNET_WINOGRAD_MIN_BACKWARD_PATCHES", "AIDOTNET_WINOGRAD_FEW512",
+        "AIDOTNET_WINOGRAD_FEW_MAX_PATCHES", "AIDOTNET_WINOGRAD_GEMM512", "AIDOTNET_CONV_TRANSPOSE_BATCHED_GEMM",
+        "AIDOTNET_CONV_TRANSPOSE_COL_CAP", "AIDOTNET_CONV3X3_VARIANT", "AIDOTNET_DISABLE_ONEDNN",
+        "AIDOTNET_ONEDNN_TRACE", "AIDOTNET_MATMUL_BLOCK_SIZE", "AIDOTNET_MATMUL_BLAS_THRESHOLD",
+        "AIDOTNET_MATMUL_BLOCKED_THRESHOLD", "AIDOTNET_MATMUL_PARALLEL_THRESHOLD", "AIDOTNET_MATMUL_TRACE",
+        // Engine selection (EngineOptions).
+        "AIDOTNET_DISABLE_GPU", "AIDOTNET_QUIET",
+        // Direct-PTX kernels (DirectPtxOptions).
+        "AIDOTNET_DIRECT_PTX", "AIDOTNET_DIRECT_PTX_AUTOTUNE", "AIDOTNET_DIRECT_PTX_CACHE_CAPACITY",
+        "AIDOTNET_DIRECT_PTX_CACHE_PATH", "AIDOTNET_KERNEL_ARTIFACTS_DIR",
+        // The other GPU backends, continued (GpuBackendOptions).
+        "AIDOTNET_DISABLE_KERNEL_CACHE", "AIDOTNET_VULKAN_SYNC_SUBMIT",
+        // GPU GEMM selection and tuning (GpuGemmOptions).
+        "AIDOTNET_GPU_GEMM_IMPL", "AIDOTNET_GPU_GEMM_VENDOR_THRESHOLD", "AIDOTNET_GPU_TUNE", "AIDOTNET_GPU_TUNE_TRIALS",
+        "AIDOTNET_GPU_TUNE_DIAG", "AIDOTNET_GPU_TUNE_LOG", "AIDOTNET_GPU_TUNE_CSV", "AIDOTNET_GPU_TUNE_PROGRESS",
+        "AIDOTNET_GPU_TUNE_HEARTBEAT", "AIDOTNET_GPU_TUNE_RESET", "AIDOTNET_GEMM_PROFILE",
+        // Host waits, kernel diagnostics, telemetry, memory budget, graph-step tracing.
+        "AIDOTNET_CUDA_CONTEXT_SCHEDULING", "AIDOTNET_GPU_KERNEL_DIAGNOSTICS", "AIDOTNET_GPU_SYNC_LAUNCHES",
+        "AIDOTNET_TELEMETRY", "AIDOTNET_TELEMETRY_URL", "AIDOTNET_TELEMETRY_KEY", "AIDOTNET_TELEMETRY_NOTICE_SUPPRESS",
+        "AIDOTNET_GPU_MEMORY_FRACTION", "AIDOTNET_GRAPHSTEP_DIAG",
+        // Managed BLAS GEMM (BlasGemmOptions).
+        "AIDOTNET_BLAS_AUTOTUNE_MEASURE", "AIDOTNET_AUTOTUNE_OFFLINE", "AIDOTNET_FORCE_MK", "AIDOTNET_DISABLE_GOTO",
+        "AIDOTNET_GEMM_DETERMINISTIC_GOTO", "AIDOTNET_GEMM_BF16", "AIDOTNET_GEMM_FORWARD_PACKBOTH",
+        "AIDOTNET_GEMM_WAVE_MC", "AIDOTNET_GEMM_MC", "AIDOTNET_GEMM_NC", "AIDOTNET_GEMM_KC", "AIDOTNET_THINM_GOTO_512",
+        "AIDOTNET_AVX512_GEMM_TILE", "AIDOTNET_DISABLE_CCX", "AIDOTNET_CCX_1D", "AIDOTNET_CCX_KC", "AIDOTNET_CCX_MINM",
+        "AIDOTNET_GEMM_HISTOGRAM", "AIDOTNET_GEMM_PF_DIST", "AIDOTNET_GEMM_PREFETCH", "AIDOTNET_GEMM_SINGLE_REGION",
+        "AIDOTNET_AVX512_STREAMING",
+        // Autodiff (AutodiffOptions).
+        "AIDOTNET_BWD_MIN_WORK", "AIDOTNET_BWD_MAX_DOP", "AIDOTNET_BACKWARD_RECYCLE",
+        "AIDOTNET_BACKWARD_RECYCLE_STRESS", "AIDOTNET_BACKWARD_RECYCLE_DIRTY", "AIDOTNET_COMPILED_BACKWARD",
+        "AIDOTNET_BWD_TIMING", "AIDOTNET_GRAD_DEFER", "AIDOTNET_TAPE_OWNED_ARENA",
         // #1803 (and the older megabyte form of the same threshold).
         "AIDOTNET_GPU_POOL_RELEASE_THRESHOLD_BYTES", "AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB",
     }.Select(v => new object[] { v });
@@ -166,7 +230,7 @@ public sealed class LegacyEnvironmentSwitchTests
     // Any option: the first of these texts the option reads as something other than its default, and the default as the
     // typed value that must win over it.
     private static readonly string[] s_legacyCandidates =
-        { "0", "1", "3", "12", "64", "128", "512", "2048", "auto", "driver", "probe", "fp16", "bf16", "legacy-text" };
+        { "0", "1", "3", "12", "64", "128", "512", "2048", "auto", "driver", "probe", "fp16", "bf16", "vendor", "true", "pinned", "legacy-text" };
 
     private static Row Generic(object option)
     {
@@ -175,7 +239,14 @@ public sealed class LegacyEnvironmentSwitchTests
         var parse = type.GetMethod("Parse", BindingFlags.Instance | BindingFlags.NonPublic)!;
         object? defaultValue = type.GetProperty("Default", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(option);
         string variable = Get<string>("Variable");
-        string? text = s_legacyCandidates.FirstOrDefault(t => !Equals(parse.Invoke(option, new object[] { t }), defaultValue));
+        // A candidate the option rejects (a parser that throws on a malformed value, as the variable always did) is not
+        // a value it can be set to: try the next.
+        bool Differs(string t)
+        {
+            try { return !Equals(parse.Invoke(option, new object[] { t }), defaultValue); }
+            catch (TargetInvocationException e) when (e.InnerException is InvalidOperationException) { return false; }
+        }
+        string? text = s_legacyCandidates.FirstOrDefault(Differs);
         Assert.True(text is not null, $"No test text sets {variable} away from its default.");
         var reset = type.GetMethod("ResetForTests", BindingFlags.Instance | BindingFlags.NonPublic)!;
         return new Row(option, variable, Get<string>("Replacement"), text!, parse.Invoke(option, new object[] { text! }),
@@ -232,85 +303,19 @@ public sealed class LegacyEnvironmentSwitchTests
         Assert.True(missing.Count == 0, "Not covered: " + string.Join(", ", missing));
     }
 
-    // The files that still read AIDOTNET_* variables directly, with how many reads each has: subsystems outside the GPU
-    // engine and compiled training (CPU kernels, BLAS, autodiff, helpers, licensing) plus GPU-side reads through named
-    // constants, not converted yet. The counts may only fall: a new read in a listed file fails as a new file does.
-    private static readonly Dictionary<string, int> s_notYetConverted = new(StringComparer.Ordinal)
+    // Files that read variables through a computed name, all of them the platform's (PATH, LD_LIBRARY_PATH, VIRTUAL_ENV,
+    // CONDA_PREFIX, ROCM_PATH, HIP_PATH), none of the library's.
+    private static readonly HashSet<string> s_platformVariableReaders = new(StringComparer.Ordinal)
     {
-        ["src/AiDotNet.Tensors/Engines/AiDotNetEngine.cs"] = 3,
-        ["src/AiDotNet.Tensors/Engines/Autodiff/BackwardParallel.cs"] = 2,
-        ["src/AiDotNet.Tensors/Engines/Autodiff/BackwardRecycler.cs"] = 3,
-        ["src/AiDotNet.Tensors/Engines/Autodiff/CompiledBackwardWalk.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Autodiff/CompiledDelegateChain.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Autodiff/GradientDeferral.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Autodiff/GradientTape.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/BlasManaged/Autotune/AutotuneDispatcher.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/BlasManaged/Autotune/BlockSizeSweep.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/BlasManaged/BlasManaged.cs"] = 8,
-        ["src/AiDotNet.Tensors/Engines/BlasManaged/CcxGemmPool.cs"] = 4,
-        ["src/AiDotNet.Tensors/Engines/BlasManaged/CpuTopology.cs"] = 2,
-        ["src/AiDotNet.Tensors/Engines/BlasManaged/GemmShapeHistogram.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/BlasManaged/Microkernels/Avx2/Avx2Fp32_6x16.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/BlasManaged/Strategies/PackBothStrategy.cs"] = 3,
-        ["src/AiDotNet.Tensors/Engines/BlasManaged/Strategies/StreamingStrategy.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Compilation/CompiledTrainingDiagnostics.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/CpuEngine.LstmSequence.cs"] = 2,
-        ["src/AiDotNet.Tensors/Engines/CpuEngine.Mlp.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/CpuEngine.MultiHeadAttention.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/CpuEngine.RfftMagnitude.Mkl.cs"] = 2,
-        ["src/AiDotNet.Tensors/Engines/CpuEngine.SingleOutputConvBias.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/CpuEngine.cs"] = 8,
-        ["src/AiDotNet.Tensors/Engines/DevicePrimitives/GpuMemoryBudget.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/DirectGpu/CUDA/CudaBackend.ExternalKernels.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/DirectGpu/CUDA/CudaContextScheduling.cs"] = 2,
-        ["src/AiDotNet.Tensors/Engines/DirectGpu/CUDA/Ptx/DirectPtxCubinArtifact.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/DirectGpu/CUDA/Ptx/DirectPtxFeatureGate.cs"] = 2,
-        ["src/AiDotNet.Tensors/Engines/DirectGpu/HIP/HipBackend.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/DirectGpu/OpenCL/OpenClBackend.cs"] = 5,
-        ["src/AiDotNet.Tensors/Engines/DirectGpu/Telemetry/SupabaseGpuTuningExchange.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/DirectGpu/Telemetry/SupabaseTelemetryClient.cs"] = 2,
-        ["src/AiDotNet.Tensors/Engines/DirectGpu/Vulkan/VulkanBackend.DeferredSubmit.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Gpu/GpuExecutionOptions.cs"] = 4,
-        ["src/AiDotNet.Tensors/Engines/GroupedConvolution.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/InferenceWorkspaceDemandScope.cs"] = 2,
-        ["src/AiDotNet.Tensors/Engines/SharedStepScratch.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Simd/AdamMomentKernels.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Simd/Conv1x1Gemm.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Simd/DepthwiseConv3x3.Avx512.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Simd/DirectConvAvx2.cs"] = 4,
-        ["src/AiDotNet.Tensors/Engines/Simd/JitGemmAvx2.cs"] = 2,
-        ["src/AiDotNet.Tensors/Engines/Simd/SimdGemm.NarrowN512.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Simd/SimdGemm.Vector512Direct.cs"] = 3,
-        ["src/AiDotNet.Tensors/Engines/Simd/SimdGemm.cs"] = 13,
-        ["src/AiDotNet.Tensors/Engines/Simd/SmallOutConv.cs"] = 2,
-        ["src/AiDotNet.Tensors/Engines/Simd/WinogradF43.Blocked.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Simd/WinogradF43.FewPatches.cs"] = 2,
-        ["src/AiDotNet.Tensors/Engines/Simd/WinogradF43.Gemm512.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Simd/WinogradF43.cs"] = 6,
-        ["src/AiDotNet.Tensors/Engines/Training/DpSgdFusedStep.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Training/MultiSlotFusedStep.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Training/WganGpFusedStep.cs"] = 1,
-        ["src/AiDotNet.Tensors/Helpers/AutoTensorCache.cs"] = 1,
-        ["src/AiDotNet.Tensors/Helpers/Autotune/AutotuneCache.cs"] = 1,
-        ["src/AiDotNet.Tensors/Helpers/Autotune/TunedKernels/TunedKernelRegistry.cs"] = 5,
-        ["src/AiDotNet.Tensors/Helpers/CpuParallelSettings.cs"] = 6,
-        ["src/AiDotNet.Tensors/Helpers/Im2ColHelper.cs"] = 2,
-        ["src/AiDotNet.Tensors/Helpers/PersistentParallelExecutor.cs"] = 5,
-        ["src/AiDotNet.Tensors/Helpers/SimdConvHelper.cs"] = 1,
-        ["src/AiDotNet.Tensors/Helpers/TensorAllocator.cs"] = 1,
-        ["src/AiDotNet.Tensors/Helpers/TensorArena.cs"] = 2,
-        ["src/AiDotNet.Tensors/Licensing/AsymmetricEntitlementVerifier.cs"] = 2,
-        ["src/AiDotNet.Tensors/Licensing/PersistenceGuard.cs"] = 1,
-        ["src/AiDotNet.Tensors/Licensing/SignedEntitlement.cs"] = 2,
-        ["src/AiDotNet.Tensors/LinearAlgebra/StreamingTensorPool.cs"] = 1,
-        ["src/AiDotNet.Tensors/LinearAlgebra/Tensor.cs"] = 1,
-        ["src/AiDotNet.Tensors/LinearAlgebra/TensorBase.cs"] = 1,
+        "src/AiDotNet.Tensors/Engines/DirectGpu/CUDA/NvrtcNativeBindings.cs",
+        "src/AiDotNet.Tensors/Engines/DirectGpu/HIP/HipBlasNative.cs",
     };
 
     /// <summary>
     /// Direct AIDOTNET_* reads per source file: <c>GetEnvironmentVariable</c> with an <c>"AIDOTNET_</c> literal or with
     /// any constant declared anywhere in src as an <c>"AIDOTNET_</c> string (qualified or not), plus one for a file that
-    /// enumerates the environment (<c>GetEnvironmentVariables()</c>) for an <c>"AIDOTNET_</c> prefix.
+    /// enumerates the environment (<c>GetEnvironmentVariables()</c>) for an <c>"AIDOTNET_</c> prefix, plus every read
+    /// through a computed name outside the platform-variable readers.
     /// </summary>
     internal static Dictionary<string, int> CountDirectAidotnetReads(string repositoryRoot)
     {
@@ -325,12 +330,24 @@ public sealed class LegacyEnvironmentSwitchTests
         string alternatives = constants.Count == 0 ? "(?!)" : string.Join("|", constants);
         var readPattern = new System.Text.RegularExpressions.Regex(
             @"GetEnvironmentVariable\(\s*(?:""AIDOTNET_|(?:[\w.]+\.)?(?:" + alternatives + @")\b)");
+        // A read through a computed name (a helper taking the variable as a parameter) hides which variable it reads, so
+        // it counts too, except in the files that read only the platform's own variables that way.
+        var dynamicPattern = new System.Text.RegularExpressions.Regex(@"GetEnvironmentVariable\(\s*(?!"")([^)]*)\)");
+        // A string constant names its variable (the AIDOTNET_ ones are counted above), so it is not a computed name.
+        var anyConstantPattern = new System.Text.RegularExpressions.Regex(@"const\s+string\s+(\w+)\s*=\s*""");
+        string anyConstant = string.Join("|", files.Values
+            .SelectMany(t => anyConstantPattern.Matches(t).Cast<System.Text.RegularExpressions.Match>())
+            .Select(m => m.Groups[1].Value).Distinct().DefaultIfEmpty("(?!)"));
+        var constantArgument = new System.Text.RegularExpressions.Regex(@"^\s*(?:[\w.]+\.)?(?:" + anyConstant + @")\s*$");
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var pair in files)
         {
             string relative = pair.Key.Substring(repositoryRoot.Length + 1).Replace('\\', '/');
             if (relative == "src/AiDotNet.Tensors/Engines/LegacyEnvironmentOption.cs") continue;
             int n = readPattern.Matches(pair.Value).Count;
+            if (!s_platformVariableReaders.Contains(relative))
+                n += dynamicPattern.Matches(pair.Value).Cast<System.Text.RegularExpressions.Match>()
+                    .Count(m => !constantArgument.IsMatch(m.Groups[1].Value));
             if (pair.Value.Contains("GetEnvironmentVariables(") && pair.Value.Contains("\"AIDOTNET_")) n++;
             if (n > 0) counts[relative] = n;
         }
@@ -345,12 +362,8 @@ public sealed class LegacyEnvironmentSwitchTests
             root = root.Parent;
         Assert.True(root is not null, "The repository root was not found above " + AppContext.BaseDirectory);
         var readers = CountDirectAidotnetReads(root!.FullName);
-        var grown = readers.Where(r => !s_notYetConverted.TryGetValue(r.Key, out int allowed) || r.Value > allowed)
-            .Select(r => r.Key + " (" + r.Value + ")").OrderBy(f => f, StringComparer.Ordinal).ToList();
-        Assert.True(grown.Count == 0, "Read AIDOTNET_* directly; use LegacyEnvironmentOption: " + string.Join(", ", grown));
-        var shrunk = s_notYetConverted.Where(l => !readers.TryGetValue(l.Key, out int now) || now < l.Value)
-            .Select(l => l.Key).OrderBy(f => f, StringComparer.Ordinal).ToList();
-        Assert.True(shrunk.Count == 0, "Fewer direct AIDOTNET_* reads now; lower or drop their entries: " + string.Join(", ", shrunk));
+        var direct = readers.Select(r => r.Key + " (" + r.Value + ")").OrderBy(f => f, StringComparer.Ordinal).ToList();
+        Assert.True(direct.Count == 0, "Read AIDOTNET_* directly; use LegacyEnvironmentOption: " + string.Join(", ", direct));
     }
 
     [Fact]
@@ -365,11 +378,43 @@ public sealed class LegacyEnvironmentSwitchTests
                 "class A { const string V = \"AIDOTNET_A\"; void F() { System.Environment.GetEnvironmentVariable(\"AIDOTNET_B\"); System.Environment.GetEnvironmentVariable(V); } }");
             System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "B.cs"),
                 "class B { void F() { System.Environment.GetEnvironmentVariable(A.V); System.Environment.GetEnvironmentVariable(\"PATH\"); } }");
+            System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "C.cs"),
+                "class C { static string? R(string name) => System.Environment.GetEnvironmentVariable(name); bool F() => R(\"AIDOTNET_C\") == \"1\"; }");
             var counts = CountDirectAidotnetReads(root);
             Assert.Equal(2, counts["src/X/A.cs"]);
             Assert.Equal(1, counts["src/X/B.cs"]);
+            Assert.Equal(1, counts["src/X/C.cs"]);
         }
         finally { System.IO.Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void Direct_ptx_feature_set_wins_over_its_deprecated_variable_even_when_empty()
+    {
+        string suffix = "TESTFEATURE_" + Guid.NewGuid().ToString("N").ToUpperInvariant();
+        string variable = "AIDOTNET_DIRECT_PTX_" + suffix;
+        var previous = DirectPtxOptions.EnabledFeatures;
+        Environment.SetEnvironmentVariable(variable, "1");
+        try
+        {
+            DirectPtxOptions.ResetFeaturesForTests();
+            Assert.True(DirectPtxOptions.IsFeatureEnabled(variable));    // unset: the deprecated variable decides
+
+            DirectPtxOptions.EnabledFeatures = Array.Empty<string>();
+            Assert.False(DirectPtxOptions.IsFeatureEnabled(variable));   // a set collection, even empty, wins
+
+            DirectPtxOptions.EnabledFeatures = new[] { " " + suffix.ToLowerInvariant() + " " };
+            Assert.True(DirectPtxOptions.IsFeatureEnabled(variable));    // trimmed, case-insensitive
+            Assert.False(DirectPtxOptions.IsFeatureEnabled("AIDOTNET_DIRECT_PTX_OTHER_" + suffix));
+
+            Assert.Throws<ArgumentException>(() => DirectPtxOptions.IsFeatureEnabled("AIDOTNET_GPU_OFFLOAD"));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+            DirectPtxOptions.ResetFeaturesForTests();
+            DirectPtxOptions.EnabledFeatures = previous;
+        }
     }
 
     [Fact]

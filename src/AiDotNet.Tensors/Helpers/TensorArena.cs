@@ -1475,8 +1475,7 @@ public sealed class TensorArena : IDisposable
     /// </summary>
     private const long InducedCollectMinBytes = 1L << 20;
 
-    private static readonly bool InducedCollectEnabled =
-        Environment.GetEnvironmentVariable("AIDOTNET_TAPE_ARENA_COLLECT") != "0";
+    private static bool InducedCollectEnabled => TensorMemoryOptions.ArenaInducedCollection;
 
     [ThreadStatic] private static int t_lastSweepCollectionCount;
 
@@ -1656,7 +1655,7 @@ public sealed class TensorArena : IDisposable
             if (_pendingCarryReturn is { } carry)
                 ReturnCarry(carry.type, carry.size, carry.arr);
         }
-        if (System.Environment.GetEnvironmentVariable("AIDOTNET_ARENA_DIAG") == "1")
+        if (TensorMemoryOptions.ArenaDiagnostics)
             System.Console.Error.WriteLine($"[ARENA-DISPOSE] pooled={( _previous is null || _poolWhenNested)} poolWhenNested={_poolWhenNested} prevNull={_previous is null} ringBackings={_ringBackingArrays.Count} poolBuckets={_pool.Count} peakMB={_peakBackingBytes / BytesPerMiB:F1} reuseHitsTotal={_persistentReuseHits}");
         _pendingCarryReturn = null;
         RecycleUnvisitedWatches();

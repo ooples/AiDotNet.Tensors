@@ -10,7 +10,7 @@ namespace AiDotNet.Tensors.Engines.Autodiff;
 /// <remarks>
 /// Each switch replaces an <c>AIDOTNET_*</c> environment variable, now deprecated: the variable is read only while its
 /// switch has never been set, with a warning (naming the variable, never its value) the first time, and a set switch
-/// always wins over it. They are read once, when the backward code is first used, so set them before the first backward pass.
+/// always wins over it. The variable is read once; a set switch applies from the next backward pass.
 /// </remarks>
 public static class AutodiffOptions
 {

@@ -62,8 +62,11 @@ internal static unsafe class CcxGemmPool
     private const long CcxMaxWork = 4_500_000_000L;
 
     /// <summary>Test/diagnostic toggle (env AIDOTNET_DISABLE_CCX=1): force per-tile, for in-process A/B.</summary>
-    internal static bool s_disable =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_DISABLE_CCX") == "1";
+    internal static bool s_disable
+    {
+        get => !BlasGemmOptions.CcxGemm;
+        set => BlasGemmOptions.CcxGemmOption.SetOrClear(!value);
+    }
 
     /// <summary>Bench-only: bypass the [2G,4.5G] work window so CCX fires at any size (for spin-barrier A/B).</summary>
     internal static bool s_ignoreWorkGate;
@@ -315,20 +318,29 @@ internal static unsafe class CcxGemmPool
 
     /// <summary>A/B knob (env AIDOTNET_CCX_1D=1): force the 1D-N path where its strip fits (huge shapes
     /// still take 2D), to compare against the production 2D default.</summary>
-    internal static bool s_force1D =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_CCX_1D") == "1";
+    internal static bool s_force1D
+    {
+        get => BlasGemmOptions.Ccx1DOption.Value;
+        set => BlasGemmOptions.Ccx1DOption.SetOrClear(value);
+    }
 
     /// <summary>A/B knob (env AIDOTNET_CCX_KC): override the 2D-path kc to sweep the barrier-vs-L1-fit tradeoff.</summary>
-    internal static int s_kc2dOverride =
-        int.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_CCX_KC"), out var v) ? v : 0;
+    internal static int s_kc2dOverride
+    {
+        get => BlasGemmOptions.CcxKc;
+        set => BlasGemmOptions.CcxKcOption.SetOrClear(value);
+    }
 
     /// <summary>A/B knob: override the 2D-path mc to sweep ic-block count (load balance) vs A-panel reuse.</summary>
     internal static int s_mc2dOverride;
 
     /// <summary>A/B knob (env AIDOTNET_CCX_MINM): override the min-M gate (default 512) to test CCX on the
     /// wide-N small-M DiT shapes (m=256). Lets the 1D-N path (pack B once per CCX) be measured there.</summary>
-    internal static int s_minM =
-        int.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_CCX_MINM"), out var mm) && mm > 0 ? mm : 512;
+    internal static int s_minM
+    {
+        get => BlasGemmOptions.CcxMinM;
+        set => BlasGemmOptions.CcxMinMOption.SetOrClear(value);
+    }
 
     private const int Nr32 = 16;
     // mc: enough ic-blocks for the CCX's lanes (≈2·tpc) while keeping the A-panel cache-friendly.

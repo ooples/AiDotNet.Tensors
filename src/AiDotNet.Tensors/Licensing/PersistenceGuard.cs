@@ -362,7 +362,7 @@ public static class PersistenceGuard
                 "AiDotNet.Tensors SECURITY: a signed entitlement was presented but FAILED verification (" +
                 (entitlement.Message ?? "no detail") + "). Possible forged/tampered license token.");
             throw new LicenseRequiredException(
-                "Signed entitlement (AIDOTNET_LICENSE_TOKEN / ~/.aidotnet/tensors-entitlement.json) " +
+                "Signed entitlement (LicensingOptions.LicenseToken / ~/.aidotnet/tensors-entitlement.json) " +
                 "failed verification: " + (entitlement.Message ?? "(no detail)") +
                 " Remove it to fall back to key/trial licensing, or obtain a valid entitlement from admin@aidotnet.dev.",
                 trialDaysElapsed: null, operationsPerformed: null,
@@ -442,7 +442,7 @@ public static class PersistenceGuard
                 int daysElapsed = (int)(now - trial.StartedAt).TotalDays;
                 throw new LicenseRequiredException(
                     $"Free trial for AiDotNet.Tensors has expired ({trial.OperationsConsumed} operations / {daysElapsed} days). " +
-                    "Set AIDOTNET_LICENSE_KEY or call PersistenceGuard.SetActiveLicenseKey to continue.",
+                    "Set LicensingOptions.LicenseKey or call PersistenceGuard.SetActiveLicenseKey to continue.",
                     trialDaysElapsed: daysElapsed,
                     operationsPerformed: trial.OperationsConsumed,
                     keyStatus: null,
@@ -461,11 +461,11 @@ public static class PersistenceGuard
         if (_activeKey.Value is { } explicitKey) return explicitKey;
         if (_testConfiguredLicenseSourcesSuppressed.Value) return null;
 
-        // Env var: AIDOTNET_LICENSE_KEY (same name upstream uses, so
-        // setting it once configures both packages).
+        // LicensingOptions.LicenseKey, or while it is unset the deprecated AIDOTNET_LICENSE_KEY (the name upstream
+        // uses, so setting the variable once still configures both packages).
         try
         {
-            string? envKey = Environment.GetEnvironmentVariable("AIDOTNET_LICENSE_KEY");
+            string? envKey = LicensingOptions.LicenseKey;
             if (!string.IsNullOrWhiteSpace(envKey))
                 return new AiDotNetTensorsLicenseKey(envKey!);
         }

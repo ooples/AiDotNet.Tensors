@@ -170,6 +170,14 @@ internal sealed class LegacyEnvironmentOption<T>
     /// </summary>
     internal string? RawLegacyText => Environment.GetEnvironmentVariable(_variable);
 
+    /// <summary>Tests: forget the variable's cached reading and its warning, keeping a set value.</summary>
+    internal void ForgetLegacyReadingForTests()
+    {
+        if (Volatile.Read(ref _set) is null) Volatile.Write(ref _resolved, null);
+        Volatile.Write(ref _warned, 0);
+        Volatile.Write(ref _warnings, 0);
+    }
+
     /// <summary>Tests: unset, and forget the variable's cached reading, its warning and any consumption.</summary>
     internal void ResetForTests()
     {

@@ -95,11 +95,17 @@ namespace AiDotNet.Tensors.Engines.DirectGpu
             return markers;
         }
 
-        private static readonly bool _deepChecks =
-            IsSet("AIDOTNET_GPU_KERNEL_DIAGNOSTICS");
+        internal static readonly LegacyEnvironmentOption<bool> DeepChecksOption = new(
+            "AIDOTNET_GPU_KERNEL_DIAGNOSTICS", nameof(GpuKernelDiagnostics) + "." + nameof(DeepChecksEnabled), false,
+            IsOn, readEveryTime: false);
 
-        private static readonly bool _synchronousLaunches =
-            IsSet("AIDOTNET_GPU_SYNC_LAUNCHES");
+        internal static readonly LegacyEnvironmentOption<bool> SynchronousLaunchesOption = new(
+            "AIDOTNET_GPU_SYNC_LAUNCHES", nameof(GpuKernelDiagnostics) + "." + nameof(SynchronousLaunches), false,
+            IsOn, readEveryTime: false);
+
+        private static bool _deepChecks => DeepChecksOption.Value;
+
+        private static bool _synchronousLaunches => SynchronousLaunchesOption.Value;
 
         /// <summary>
         /// When <c>AIDOTNET_GPU_DIAGNOSTICS_DUMP</c> names a path, the journal and the buffer
@@ -198,22 +204,22 @@ namespace AiDotNet.Tensors.Engines.DirectGpu
                 typeof(GpuKernelDiagnostics).TypeHandle);
         }
 
-        private static bool IsSet(string name)
+        // As the variables were read: set to anything but 0 or false.
+        private static bool IsOn(string value)
         {
-            var value = Environment.GetEnvironmentVariable(name);
             return !string.IsNullOrEmpty(value)
                    && !string.Equals(value, "0", StringComparison.Ordinal)
                    && !string.Equals(value, "false", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>Whether the opt-in deep checks are enabled.</summary>
-        public static bool DeepChecksEnabled => _deepChecks;
+        public static bool DeepChecksEnabled { get => DeepChecksOption.Value; set => DeepChecksOption.Set(value); }
 
         /// <summary>
         /// Whether every launch should be followed by a device synchronise so asynchronous faults
         /// are attributed to the launch that caused them.
         /// </summary>
-        public static bool SynchronousLaunches => _synchronousLaunches;
+        public static bool SynchronousLaunches { get => SynchronousLaunchesOption.Value; set => SynchronousLaunchesOption.Set(value); }
 
         private struct LaunchRecord
         {

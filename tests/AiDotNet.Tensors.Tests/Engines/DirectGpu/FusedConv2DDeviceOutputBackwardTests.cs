@@ -46,6 +46,16 @@ public class FusedConv2DDeviceOutputBackwardTests
     [SkippableFact]
     public void A_device_output_backpropagates_on_a_cpu_engine_as_on_the_cpu()
     {
+        // Compare in FP32: by default a CUDA convolution runs TF32 (10-bit mantissa products), which moved the kernel
+        // gradient ~6e-4 relative, above this tolerance; the test is about the backward's fallback, not the precision.
+        bool priorConvTF32 = AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaDispatchPolicy.ConvReducedPrecisionTF32;
+        AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaDispatchPolicy.ConvReducedPrecisionTF32 = false;
+        try { CompareOnCpuBackward(); }
+        finally { AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaDispatchPolicy.ConvReducedPrecisionTF32 = priorConvTF32; }
+    }
+
+    private static void CompareOnCpuBackward()
+    {
         DirectGpuTensorEngine gpu;
         try { gpu = new DirectGpuTensorEngine(); }
         catch { Skip.If(true, "No GPU backend"); return; }

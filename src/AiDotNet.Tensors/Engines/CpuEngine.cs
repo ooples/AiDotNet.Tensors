@@ -15061,22 +15061,18 @@ public partial class CpuEngine : ITensorLevelEngine
     // TensorMatMul2D (see the SgemmWithCachedB route below). At/below this M the
     // packed managed kernel beats native BLAS; above it native's raw throughput
     // wins. Calibrated from the GFLOP/s-vs-M crossover; env-overridable.
-    private static readonly int _cachedBMaxM =
-        int.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_CACHEDB_MAXM"), out var cbm) && cbm >= 0
-            ? cbm : 1024;
+    private static int _cachedBMaxM => CpuEngineOptions.CachedBMaxM;
 
     // Opt-in head-to-head (AIDOTNET_ONEDNN_GEMM=1): route float 2D matmul through
     // oneDNN's JIT'd dnnl_sgemm (shape-specialized brgemm microkernel, the MKL-
     // class reference) instead of the managed SimdGemm kernel. Lets us measure
     // how far a JIT'd kernel closes the small-K/N GFLOP/s gap. Default OFF.
-    private static readonly bool _oneDnnGemm =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_ONEDNN_GEMM") == "1";
+    private static bool _oneDnnGemm => CpuEngineOptions.OneDnnGemm;
 
     // Opt-in (AIDOTNET_JIT_GEMM=1): route float matmul through the runtime-JIT'd
     // AVX2 kernel (Simd.JitGemmAvx2) — beats managed + oneDNN on small-K/N, on our
     // own thread pool (no oversubscription). Default OFF.
-    private static readonly bool _jitGemm =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_JIT_GEMM") == "1";
+    private static bool _jitGemm => CpuEngineOptions.JitGemm;
 
     /// <summary>
     /// Standard 2D matrix multiplication: [M, N] @ [N, P] = [M, P]
@@ -29057,8 +29053,7 @@ public partial class CpuEngine : ITensorLevelEngine
     // #209 close-parity A/B: toggle the fused fs=64 LayerNorm fast path.
     // Set env var AIDOTNET_LAYERNORM_FUSED_FS64=0 to disable (use 2-pass form
     // for direct comparison). Default: enabled.
-    private static readonly bool _layerNormFusedFs64Enabled =
-        Environment.GetEnvironmentVariable("AIDOTNET_LAYERNORM_FUSED_FS64") != "0";
+    private static bool _layerNormFusedFs64Enabled => CpuEngineOptions.LayerNormFusedFs64;
 
     // Batch-size ceiling for the register-resident single-pass fs=64 LayerNorm.
     // A/B verdict (recorded inline at the fast path): the fused form WINS at small
@@ -29067,9 +29062,7 @@ public partial class CpuEngine : ITensorLevelEngine
     // streaming prefetcher already hides the second read and the fused form's larger
     // register footprint/code dominates. So the fused path is gated to batchSize at or
     // below this ceiling; larger LayerNorms take the 4-way-unrolled 2-pass form.
-    private static readonly int _lnFusedFs64MaxBatch =
-        int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_LN_FUSED_MAXBATCH"), out var lfm) && lfm > 0
-            ? lfm : 8192;
+    private static int _lnFusedFs64MaxBatch => CpuEngineOptions.LayerNormFusedMaxBatch;
 
     [MethodImpl(Hot)]
     internal void LayerNormFloatInto(
@@ -29116,9 +29109,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// </summary>
     // LayerNorm parallel break-even (elements). Below this, run serial to avoid the
     // worker-pool park/wakeup floor that dominates small-op latency. Env-tunable.
-    private static readonly long _lnParallelMinWork =
-        long.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_LN_PARALLEL_MINWORK"), out var lnw) && lnw > 0
-            ? lnw : 524_288;
+    private static long _lnParallelMinWork => CpuEngineOptions.LayerNormParallelMinWork;
 
     // Row-count parallel gate: a LayerNorm over many independent rows parallelizes
     // well even when total elements are below _lnParallelMinWork — the work-only
@@ -29127,9 +29118,7 @@ public partial class CpuEngine : ITensorLevelEngine
     // on the bs128 forward). Gate on rows so large-row/small-feature LayerNorms
     // parallelize while small-row ones (e.g. [1024,64], where the park/wakeup floor
     // dominated) stay serial. Env-tunable.
-    private static readonly int _lnParallelMinRows =
-        int.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_LN_PARALLEL_MINROWS"), out var lnr) && lnr > 0
-            ? lnr : 2048;
+    private static int _lnParallelMinRows => CpuEngineOptions.LayerNormParallelMinRows;
 
     /// <inheritdoc/>
     /// <remarks>
@@ -53314,7 +53303,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // primitive ops still record for autodiff.
         if (typeof(T) == typeof(float) && query.Rank == 4 && key.Rank == 4 && value.Rank == 4
             && !GraphMode.IsActive
-            && System.Environment.GetEnvironmentVariable("AIDOTNET_SDPA_DECOMPOSE") != "1") // =1 forces old path for A/B
+            && !AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.DecomposeScaledDotProductAttention) // forces the old path for A/B
         {
             int b = query._shape[0], h = query._shape[1], sq = query._shape[2], dv = value._shape[3];
             var outT = new Tensor<T>(new[] { b, h, sq, dv });

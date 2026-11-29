@@ -41,7 +41,7 @@ internal static unsafe partial class WinogradF43
     internal static bool s_disable;
 
     // Operator opt-out (A/B switch).
-    private static readonly bool s_env = Environment.GetEnvironmentVariable("AIDOTNET_CONV_WINOGRAD") != "0";
+    private static bool s_env => CpuEngineOptions.Winograd;
 
     /// <summary>
     /// Fewest patches (batch x tiles) the forward's transform-domain GEMMs take: below it the direct kernel stays. 128
@@ -50,9 +50,8 @@ internal static unsafe partial class WinogradF43
     /// A/B at four threads, F(4x4) vs direct: EPYC 7763 (256-bit) 2.47-2.55 vs 3.54-3.72 ms, EPYC 9V74 (Zen 4, half-rate
     /// 512-bit) 2.09-2.10 vs 2.87, but EPYC 9V45 (Zen 5, full-rate) 1.38-1.46 vs 1.29-1.33.
     /// </summary>
-    internal static readonly int s_minPatches =
-        int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_WINOGRAD_MIN_PATCHES"), out int minPatches) && minPatches > 0
-            ? minPatches : DirectKernelIsFullRate512 ? FullRateMinPatches : s_minBackwardPatchesDefault;
+    internal static int s_minPatches => CpuEngineOptions.WinogradMinPatches
+        ?? (DirectKernelIsFullRate512 ? FullRateMinPatches : s_minBackwardPatchesDefault);
 
     /// <summary>The forward's patch floor where <see cref="DirectKernelIsFullRate512"/>.</summary>
     internal const int FullRateMinPatches = 128;
@@ -62,15 +61,13 @@ internal static unsafe partial class WinogradF43
     /// <summary>Whether every patch floor is at its default (no AIDOTNET_WINOGRAD_MIN_PATCHES or
     /// AIDOTNET_WINOGRAD_MIN_BACKWARD_PATCHES).</summary>
     internal static bool PatchFloorsAreDefault
-        => Environment.GetEnvironmentVariable("AIDOTNET_WINOGRAD_MIN_PATCHES") is null
-           && Environment.GetEnvironmentVariable("AIDOTNET_WINOGRAD_MIN_BACKWARD_PATCHES") is null;
+        => CpuEngineOptions.WinogradMinPatches is null && CpuEngineOptions.WinogradMinBackwardPatches is null;
 
     /// <summary>Fewest patches the input and weight gradients take. Lower than the forward's: the direct backward kernels
     /// cost more than the direct forward, so the transforms pay off sooner (ResNet-18 256 -> 256 on 8x8 planes at batch 8,
     /// 32 patches, ran the input gradient in 0.55-0.85x and the weight gradient in 0.5-0.7x the direct kernels' time on
     /// four EPYC hosts, where the forward ran up to 1.8x slower).</summary>
-    internal static readonly int s_minBackwardPatches =
-        int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_WINOGRAD_MIN_BACKWARD_PATCHES"), out int minBackward) && minBackward > 0 ? minBackward : s_minBackwardPatchesDefault;
+    internal static int s_minBackwardPatches => CpuEngineOptions.WinogradMinBackwardPatches ?? s_minBackwardPatchesDefault;
 
     /// <summary>
     /// Fewest patches the input gradient takes: <see cref="s_minBackwardPatches"/>, except 64 where a full-rate 512-bit
@@ -80,8 +77,8 @@ internal static unsafe partial class WinogradF43
     /// 1.28 against 1.39 on EPYC 9V45), but not on Zen 4's half-rate unit (2.89 against 2.08 on EPYC 9V74) or the 256-bit
     /// kernel. An explicit AIDOTNET_WINOGRAD_MIN_BACKWARD_PATCHES keeps both gradients on one floor.
     /// </summary>
-    internal static readonly int s_minInputGradientPatches =
-        Environment.GetEnvironmentVariable("AIDOTNET_WINOGRAD_MIN_BACKWARD_PATCHES") is null && DirectKernelIsFullRate512
+    internal static int s_minInputGradientPatches =>
+        CpuEngineOptions.WinogradMinBackwardPatches is null && DirectKernelIsFullRate512
             ? FullRateInputGradientMinPatches : s_minBackwardPatches;
 
     /// <summary>Whether the direct forward and input gradient run their 512-bit tile on a full-rate unit: the host is

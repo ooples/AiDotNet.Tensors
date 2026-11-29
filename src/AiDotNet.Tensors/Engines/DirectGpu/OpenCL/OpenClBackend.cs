@@ -87,18 +87,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         private const int MaxPooledBuffersPerSize = 4096;
         private readonly GpuBufferPool<DirectOpenClGpuBuffer> _bufferPool =
             new GpuBufferPool<DirectOpenClGpuBuffer>(MaxPooledBuffersPerSize, MaxPooledBufferElements);
-        private const string OfflineTuningEnvVar = "AIDOTNET_GPU_TUNE";
-        private const string OfflineTuningTrialsEnvVar = "AIDOTNET_GPU_TUNE_TRIALS";
-        private const string OfflineTuningDiagEnvVar = "AIDOTNET_GPU_TUNE_DIAG";
-        private const string OfflineTuningLogEnvVar = "AIDOTNET_GPU_TUNE_LOG";
-        private const string OfflineTuningCsvEnvVar = "AIDOTNET_GPU_TUNE_CSV";
-        private const string OfflineTuningProgressEnvVar = "AIDOTNET_GPU_TUNE_PROGRESS";
-        private const string OfflineTuningResetEnvVar = "AIDOTNET_GPU_TUNE_RESET";
-        private const string OfflineTuningHeartbeatEnvVar = "AIDOTNET_GPU_TUNE_HEARTBEAT";
-        private const string GemmVendorImplEnvVar = "AIDOTNET_GPU_GEMM_IMPL";
-        private const string GemmVendorThresholdEnvVar = "AIDOTNET_GPU_GEMM_VENDOR_THRESHOLD";
         private const int DefaultBayesianTrials = 500;
-        private const long DefaultVendorGemmThreshold = 128L * 128L * 128L;
 
         private enum OfflineTuningMode
         {
@@ -1357,43 +1346,6 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             return $"{_context.DeviceVendor}|{_context.DeviceName}|{_context.DriverVersion}|{_context.OpenClVersion}";
         }
 
-        private static int GetEnvInt(string name, int defaultValue)
-        {
-            var value = Environment.GetEnvironmentVariable(name);
-            return int.TryParse(value, out var parsed) && parsed > 0 ? parsed : defaultValue;
-        }
-
-        private static bool GetEnvBool(string name, bool defaultValue = false)
-        {
-            var value = Environment.GetEnvironmentVariable(name);
-            if (string.IsNullOrWhiteSpace(value))
-                return defaultValue;
-
-            if (value.Equals("1", StringComparison.OrdinalIgnoreCase) ||
-                value.Equals("true", StringComparison.OrdinalIgnoreCase) ||
-                value.Equals("yes", StringComparison.OrdinalIgnoreCase) ||
-                value.Equals("on", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            if (value.Equals("0", StringComparison.OrdinalIgnoreCase) ||
-                value.Equals("false", StringComparison.OrdinalIgnoreCase) ||
-                value.Equals("no", StringComparison.OrdinalIgnoreCase) ||
-                value.Equals("off", StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            return defaultValue;
-        }
-
-        private static long GetEnvLong(string name, long defaultValue)
-        {
-            var value = Environment.GetEnvironmentVariable(name);
-            return long.TryParse(value, out var parsed) && parsed > 0 ? parsed : defaultValue;
-        }
-
         private static bool ShouldUseVendorGemm(int m, int n, int k, bool offlineEnabled)
         {
             GemmImplementationPreference preference = GetGemmImplementationPreference();
@@ -1421,71 +1373,41 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             {
                 work = long.MaxValue;
             }
-            return work >= GetEnvLong(GemmVendorThresholdEnvVar, DefaultVendorGemmThreshold);
+            return work >= GpuGemmOptions.VendorGemmThreshold;
         }
 
-        private static GemmImplementationPreference GetGemmImplementationPreference()
+        private static GemmImplementationPreference GetGemmImplementationPreference() => GpuGemmOptions.Implementation switch
         {
-            string? value = Environment.GetEnvironmentVariable(GemmVendorImplEnvVar);
-            if (string.Equals(value, "vendor", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(value, "clblast", StringComparison.OrdinalIgnoreCase))
-            {
-                return GemmImplementationPreference.Vendor;
-            }
-            if (string.Equals(value, "builtin", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(value, "internal", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(value, "kernel", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(value, "custom", StringComparison.OrdinalIgnoreCase))
-            {
-                return GemmImplementationPreference.BuiltIn;
-            }
-            return GemmImplementationPreference.Automatic;
-        }
+            GpuGemmImplementation.Vendor => GemmImplementationPreference.Vendor,
+            GpuGemmImplementation.BuiltIn => GemmImplementationPreference.BuiltIn,
+            _ => GemmImplementationPreference.Automatic,
+        };
 
-        private static OfflineTuningMode GetOfflineTuningMode()
+        private static OfflineTuningMode GetOfflineTuningMode() => GpuGemmOptions.TuningMode switch
         {
-            string? value = Environment.GetEnvironmentVariable(OfflineTuningEnvVar);
-            if (string.IsNullOrWhiteSpace(value))
-                return OfflineTuningMode.Disabled;
-
-            if (value.Equals("0", StringComparison.OrdinalIgnoreCase) ||
-                value.Equals("false", StringComparison.OrdinalIgnoreCase) ||
-                value.Equals("off", StringComparison.OrdinalIgnoreCase))
-            {
-                return OfflineTuningMode.Disabled;
-            }
-
-            if (value.Equals("exhaustive", StringComparison.OrdinalIgnoreCase) ||
-                value.Equals("full", StringComparison.OrdinalIgnoreCase) ||
-                value.Equals("all", StringComparison.OrdinalIgnoreCase))
-            {
-                return OfflineTuningMode.Exhaustive;
-            }
-
-            return OfflineTuningMode.Evolutionary;
-        }
+            GpuGemmTuningMode.Exhaustive => OfflineTuningMode.Exhaustive,
+            GpuGemmTuningMode.Evolutionary => OfflineTuningMode.Evolutionary,
+            _ => OfflineTuningMode.Disabled,
+        };
 
         private void ConfigureOfflineTuning()
         {
-            bool enableDiag = GetEnvBool(OfflineTuningDiagEnvVar);
+            bool enableDiag = GpuGemmOptions.TuningDiagnostics;
             if (enableDiag)
                 EnableTuningDiagnostics = true;
 
-            var logPath = Environment.GetEnvironmentVariable(OfflineTuningLogEnvVar);
+            var logPath = GpuGemmOptions.TuningLogFile;
             if (!string.IsNullOrWhiteSpace(logPath))
                 GemmAutoTuner.LogFilePath = logPath;
 
-            var csvPath = Environment.GetEnvironmentVariable(OfflineTuningCsvEnvVar);
+            var csvPath = GpuGemmOptions.TuningTrialCsvFile;
             if (!string.IsNullOrWhiteSpace(csvPath))
                 GemmAutoTuner.TrialLogFilePath = csvPath;
 
-            var progressEnv = Environment.GetEnvironmentVariable(OfflineTuningProgressEnvVar);
-            if (!string.IsNullOrWhiteSpace(progressEnv))
-                GemmAutoTuner.ProgressInterval = GetEnvInt(OfflineTuningProgressEnvVar, GemmAutoTuner.ProgressInterval);
+            if (GpuGemmOptions.TuningProgressInterval is { } progress)
+                GemmAutoTuner.ProgressInterval = progress;
 
-            GemmAutoTuner.TrialHeartbeatSeconds = GetEnvInt(
-                OfflineTuningHeartbeatEnvVar,
-                GemmAutoTuner.EnableProgress ? 10 : 0);
+            GemmAutoTuner.TrialHeartbeatSeconds = GpuGemmOptions.TuningHeartbeatSeconds ?? (GemmAutoTuner.EnableProgress ? 10 : 0);
 
             if (_logger != null)
             {
@@ -1917,7 +1839,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             {
                 string deviceSignature = GetDeviceSignature();
                 using var database = new GemmTuningDatabase(deviceSignature: deviceSignature);
-                if (offlineEnabled && GetEnvBool(OfflineTuningResetEnvVar) && !_tuningDbResetDone)
+                if (offlineEnabled && GpuGemmOptions.ResetTuningDatabase && !_tuningDbResetDone)
                 {
                     database.Clear();
                     lock (_tunedConfigLock)
@@ -1986,7 +1908,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                     return false;
                 }
 
-                int maxTrials = GetEnvInt(OfflineTuningTrialsEnvVar, DefaultBayesianTrials);
+                int maxTrials = GpuGemmOptions.TuningTrials ?? DefaultBayesianTrials;
                 var tunedResults = RunBayesianGemmOptimization(M, N, K, maxTrials);
                 if (tunedResults.Length > 0 && tunedResults[0].IsValid)
                 {
@@ -6016,7 +5938,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
             string deviceSignature = GetDeviceSignature();
             using var database = new GemmTuningDatabase(deviceSignature: deviceSignature);
-            if (GetEnvBool(OfflineTuningResetEnvVar) && !_tuningDbResetDone)
+            if (GpuGemmOptions.ResetTuningDatabase && !_tuningDbResetDone)
             {
                 database.Clear();
                 lock (_tunedConfigLock)
@@ -6206,7 +6128,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
             string deviceSignature = GetDeviceSignature();
             using var database = new GemmTuningDatabase(deviceSignature: deviceSignature);
-            if (GetEnvBool(OfflineTuningResetEnvVar) && !_tuningDbResetDone)
+            if (GpuGemmOptions.ResetTuningDatabase && !_tuningDbResetDone)
             {
                 database.Clear();
                 lock (_tunedConfigLock)
@@ -6497,19 +6419,16 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         /// Environment variable to enable deep profiling: AIDOTNET_GEMM_PROFILE=1
         /// This enables detailed roofline model analysis and bottleneck detection.
         /// </summary>
-        private const string GemmProfileEnvVar = "AIDOTNET_GEMM_PROFILE";
 
         /// <summary>
         /// Environment variable to set theoretical peak GFLOPS: AIDOTNET_GPU_PEAK_GFLOPS=5196
         /// If not set, estimates based on compute units and assumed clock speed.
         /// </summary>
-        private const string GpuPeakGflopsEnvVar = "AIDOTNET_GPU_PEAK_GFLOPS";
 
         /// <summary>
         /// Environment variable to set memory bandwidth in GB/s: AIDOTNET_GPU_BANDWIDTH_GBS=224
         /// If not set, uses a conservative estimate of 200 GB/s.
         /// </summary>
-        private const string GpuBandwidthEnvVar = "AIDOTNET_GPU_BANDWIDTH_GBS";
 
         /// <summary>
         /// Roofline model analysis result containing bottleneck information.
@@ -6598,7 +6517,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 throw new GpuCapabilityUnavailableException("OpenCL context not available");
 
             // Get GPU specs from environment or estimate
-            double peakGflops = GetEnvInt(GpuPeakGflopsEnvVar, 0);
+            double peakGflops = GpuGemmOptions.PeakGflops ?? 0;
             if (peakGflops <= 0)
             {
                 // Use architecture-specific clock speed for accurate peak GFLOPS
@@ -6606,7 +6525,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 peakGflops = arch.CalculatePeakGflops(ComputeUnits);
             }
 
-            double bandwidthGBs = GetEnvInt(GpuBandwidthEnvVar, 0);
+            double bandwidthGBs = GpuGemmOptions.BandwidthGBs ?? 0;
             if (bandwidthGBs <= 0)
             {
                 // Conservative estimate for GDDR6
@@ -6720,7 +6639,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             };
 
             // Auto-print if profiling is enabled
-            if (GetEnvBool(GemmProfileEnvVar))
+            if (GpuGemmOptions.GemmProfile)
             {
                 WriteDiag(result.ToString());
             }

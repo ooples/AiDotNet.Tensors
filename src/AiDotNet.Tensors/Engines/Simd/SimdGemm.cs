@@ -142,8 +142,7 @@ internal static partial class SimdGemm
     // a quiet-box bench of the small-m-AND-small-n regime where it would matter.
     // The guard is safe-by-construction when enabled (square excluded; fires only
     // on severe under-tiling).
-    private static readonly bool SmallMRowBlockTargeting =
-        Environment.GetEnvironmentVariable("AIDOTNET_GEMM_SMALLM_TILING") == "1";
+    private static bool SmallMRowBlockTargeting => CpuEngineOptions.GemmSmallMTiling;
     private const int MinParallelMc = 48; // 8 × Mr — floor for the shrunk small-M Mc
 
     // Micro-kernel register block: 6 rows x 16 columns
@@ -160,14 +159,12 @@ internal static partial class SimdGemm
     // oneDNN's JIT'd dnnl_sgemm (shape-specialized brgemm, 5-8× the managed kernel
     // on small-K/N). Default OFF — managed kernel keeps the supply-chain-independent
     // path. See the head-to-head in OneDnnProvider.TrySgemm.
-    private static readonly bool _oneDnnGemm =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_ONEDNN_GEMM") == "1";
+    private static bool _oneDnnGemm => CpuEngineOptions.OneDnnGemm;
 
     // Opt-in (AIDOTNET_JIT_GEMM=1): route large no-transpose float GEMMs through
     // the runtime-JIT'd AVX2 kernel (JitGemmAvx2) — 600-700 GFLOP/s on small-K/N,
     // beats both the managed kernel and oneDNN, on our own pool. Default OFF.
-    private static readonly bool _jitGemm =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_JIT_GEMM") == "1";
+    private static bool _jitGemm => CpuEngineOptions.JitGemm;
 
     // Small-K asm panel kernel (JitGemmAvx2 6xN). Measured to beat BOTH the managed
     // RyuJIT kernel AND OpenBLAS at small contraction depth with enough row-blocks to
@@ -178,14 +175,9 @@ internal static partial class SimdGemm
     // Gated to: K <= JitSmallKMaxK (above it A[6,K] spills L1 and OpenBLAS/managed win),
     // work >= JitSmallKMinWork (below it the serial path loses — needs parallel row-blocks),
     // and the no-transpose contiguous top-level path.
-    private static readonly bool _jitSmallK =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_JIT_SMALLK") != "0";
-    internal static readonly int JitSmallKMaxK =
-        int.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_JIT_SMALLK_MAXK"), out var jk) && jk > 0
-            ? jk : 128;
-    internal static readonly long JitSmallKMinWork =
-        long.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_JIT_SMALLK_MINWORK"), out var jw) && jw > 0
-            ? jw : 4_000_000;
+    private static bool _jitSmallK => CpuEngineOptions.JitSmallK;
+    internal static int JitSmallKMaxK => CpuEngineOptions.JitSmallKMaxK;
+    internal static long JitSmallKMinWork => CpuEngineOptions.JitSmallKMinWork;
 
     // Work CEILING for the panel route. The 6xN panel re-reads the whole B panel
     // once per 6-row block (it is unpacked by design); B traffic = (M/6)*K*N*4 bytes.
@@ -194,9 +186,7 @@ internal static partial class SimdGemm
     // 22-33MB B re-reads per GEMM) it saturates memory bandwidth and an interleaved
     // end-to-end A/B showed a 16% regression — those shapes fall through to the
     // managed kernel, whose packed/blocked path handles large M. Env-tunable.
-    internal static readonly long JitSmallKMaxWork =
-        long.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_JIT_SMALLK_MAXWORK"), out var jmw) && jmw > 0
-            ? jmw : 16_000_000;
+    internal static long JitSmallKMaxWork => CpuEngineOptions.JitSmallKMaxWork;
 
     // Row ceiling for the panel route. B-reread traffic scales with the row-block
     // count (M/6), so giant-M shapes (transformer bs=128: M=4096, 682 row-blocks)
@@ -204,9 +194,7 @@ internal static partial class SimdGemm
     // the input projection) while the proven M~1024 regime kept a 22-24% end-to-end
     // win. Cap M so the route engages exactly where the bake-off + end-to-end A/Bs
     // validated it; larger M falls through to the managed packed/blocked kernel.
-    internal static readonly int JitSmallKMaxM =
-        int.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_JIT_SMALLK_MAXM"), out var jmm) && jmm > 0
-            ? jmm : 2048;
+    internal static int JitSmallKMaxM => CpuEngineOptions.JitSmallKMaxM;
 
     /// <summary>
     /// C[m,n] = op(A)·op(B) (overwrite) through the small-K asm panel kernel, for the layouts of a linear layer's
@@ -345,17 +333,14 @@ internal static partial class SimdGemm
     }
 
     // B re-read traffic ceiling for the panel route (bytes): the giant-M regressions were at 22-33 MB.
-    internal static readonly long JitSmallKMaxBTrafficBytes =
-        long.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_JIT_SMALLK_MAXBTRAFFIC"), out var jbt) && jbt > 0
-            ? jbt : 16L * 1024 * 1024;
+    internal static long JitSmallKMaxBTrafficBytes => CpuEngineOptions.JitSmallKMaxBTrafficBytes;
 
     // Split-k weight-gradient route of TryGemmSmallJit (AIDOTNET_JIT_SPLITK=0 disables) and its output-size ceiling
     // per dimension (each chunk's partial is mPad x n).
 #if NETCOREAPP
     [ThreadStatic] private static float[]? t_splitKScratch;
 #endif
-    private static readonly bool s_splitKTransA =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_JIT_SPLITK") != "0";
+    private static bool s_splitKTransA => CpuEngineOptions.JitSplitK;
 
     /// <summary>Whether the small-K routes of <see cref="TryGemmSmallJit"/> are switched on (AIDOTNET_JIT_SMALLK).</summary>
     internal static bool JitSmallKEnabled => _jitSmallK;
@@ -1584,9 +1569,9 @@ internal static partial class SimdGemm
     /// <c>BackwardFunctions</c>) can mirror the gate exactly instead of
     /// hardcoding a duplicate value that drifts when this changes.
     /// </summary>
-    internal static readonly long ParallelWorkThreshold =
-        long.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_GEMM_PARALLEL_MINWORK"), out var gpw) && gpw > 0
-            ? gpw : ComputeParallelWorkThreshold();
+    internal static long ParallelWorkThreshold => CpuEngineOptions.GemmParallelMinWork ?? s_defaultParallelWorkThreshold;
+
+    private static readonly long s_defaultParallelWorkThreshold = ComputeParallelWorkThreshold();
 
     /// <summary>
     /// Minimum FMAs a single parallel chunk must carry to justify waking a
@@ -1603,9 +1588,7 @@ internal static partial class SimdGemm
     /// genuinely large GEMM (tens of M+ FMAs) still fans out. Env override:
     /// AIDOTNET_GEMM_MIN_FMAS_PER_CHUNK.
     /// </summary>
-    internal static readonly long MinFmasPerParallelChunk =
-        long.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_GEMM_MIN_FMAS_PER_CHUNK"), out var mfpc) && mfpc > 0
-            ? mfpc : 1L * 1024 * 1024; // 1M FMAs/chunk — a [64x96]x[96x256]≈1.5M stays serial,
+    internal static long MinFmasPerParallelChunk => CpuEngineOptions.GemmMinFmasPerChunk; // 1M FMAs/chunk — a [64x96]x[96x256]≈1.5M stays serial,
                                        // a [64x256]x[256x256]≈4.2M fans to ~4 chunks (its measured
                                        // sweet spot), a large MLP/attention GEMM still fans wide.
 
@@ -3756,7 +3739,11 @@ internal static partial class SimdGemm
 
     /// <summary>Whether the 512-bit transposed-A tile reads its six-row panels of At from a contiguous copy
     /// (AIDOTNET_TRANSA_PACK_A=0 reads them in place). Same FMA chains either way: bit-identical.</summary>
-    internal static bool s_transAPackA = System.Environment.GetEnvironmentVariable("AIDOTNET_TRANSA_PACK_A") != "0";
+    internal static bool s_transAPackA
+    {
+        get => CpuEngineOptions.TransposedAPackAOption.Value;
+        set => CpuEngineOptions.TransposedAPackAOption.SetOrClear(value);
+    }
 
     private const long TransAPackMaxFloats = 1L << 20;
 

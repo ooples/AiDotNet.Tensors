@@ -49,27 +49,19 @@ internal static class BackwardParallel
     // dispatch + resident-pool re-arm spin, which dominates. Raised to 256K so small
     // (N-BEATS-scale) backward elementwise ops run serial; genuinely large backward ops
     // (transformer/diffusion scale) still clear the bar and parallelize on top of #729's
-    // cooperative-pool routing. Env override via AIDOTNET_BWD_MIN_WORK.
-    internal static readonly long MinWorkForParallel =
-        long.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_BWD_MIN_WORK"), out var bmw) && bmw > 0
-            ? bmw : 256L * 1024;
+    // cooperative-pool routing. Set through AutodiffOptions.BackwardMinWorkForParallel.
+    internal static long MinWorkForParallel => AutodiffOptions.BackwardMinWorkForParallel;
 
     /// <summary>
     /// Max parallelism for backward operations. Capped lower than
     /// the global <see cref="CpuParallelSettings.MaxDegreeOfParallelism"/>
     /// because most backward ops have diminishing returns past 8 threads
     /// at d=128 transformer shapes (per-row work is small, pool overhead
-    /// dominates). Tuneable via env var <c>AIDOTNET_BWD_MAX_DOP</c>.
+    /// dominates). Set through <see cref="AutodiffOptions.BackwardMaxDegreeOfParallelism"/>.
     /// </summary>
-    internal static readonly int MaxDegreeOfParallelism = ReadMaxDop();
-
-    private static int ReadMaxDop()
-    {
-        var raw = Environment.GetEnvironmentVariable("AIDOTNET_BWD_MAX_DOP");
-        if (int.TryParse(raw, out int n) && n > 0)
-            return Math.Min(n, Environment.ProcessorCount);
-        return Math.Min(8, Math.Max(1, Environment.ProcessorCount));
-    }
+    internal static int MaxDegreeOfParallelism => AutodiffOptions.BackwardMaxDegreeOfParallelism is { } n
+        ? Math.Min(n, Environment.ProcessorCount)
+        : Math.Min(8, Math.Max(1, Environment.ProcessorCount));
 
     [ThreadStatic]
     private static bool _inBackwardParallel;

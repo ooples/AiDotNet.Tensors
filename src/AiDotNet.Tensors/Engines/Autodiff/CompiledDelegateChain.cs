@@ -12,8 +12,7 @@ namespace AiDotNet.Tensors.Engines.Autodiff;
 /// </summary>
 internal static class BackwardTiming
 {
-    private static readonly bool _enabled =
-        Environment.GetEnvironmentVariable("AIDOTNET_BWD_TIMING") == "1";
+    private static bool _enabled => AutodiffOptions.TimeBackward;
     [ThreadStatic]
     private static Dictionary<string, (long ticks, int calls)>? _aggregator;
 
