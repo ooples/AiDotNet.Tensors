@@ -2114,15 +2114,29 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// point, pinned staging and readback copies included, and every synchronous cuMemAlloc. A synchronous one aborts
     /// the capture; an asynchronous one would replay the capture-time host data. A step that captured cleanly made
     /// none (for tests). Stream-ordered allocations (cuMemAllocAsync) are capturable memory nodes and are not counted.
+    /// The backend's Direct-PTX runtime (same context and stream) counts its own transfers, included here; the runtime
+    /// is replaced only when the backend is disposed.
     /// </summary>
-    internal long HostTransfersDuringCapture => System.Threading.Interlocked.Read(ref _hostTransfersDuringCapture);
+    internal long HostTransfersDuringCapture => System.Threading.Interlocked.Read(ref _hostTransfersDuringCapture)
+        + (_directPtxRuntime?.HostTransfersDuringCapture ?? 0);
 
-    /// <summary>Counts a host transfer entry point (see <see cref="HostTransfersDuringCapture"/>); managed state only.</summary>
-    private void CountHostTransferIfCapturing()
+    /// <summary>Whether a host transfer issued now on this thread would land in a capture: <paramref name="ownCaptureActive"/>
+    /// (the caller's own stream capture), any CUDA backend capture scope, or a Direct-PTX runtime capture on this
+    /// thread. Managed state only.</summary>
+    internal static bool HostTransferWouldBeCaptured(bool ownCaptureActive)
+        => ownCaptureActive || IsCapturingOnThisThread || DirectPtxRuntime.IsCapturingOnThisThread;
+
+    /// <summary>The one counting rule for every host transfer entry point (CudaBackend, CudaSparseBackend,
+    /// DirectPtxRuntime): bumps <paramref name="counter"/> when the transfer would land in a capture.</summary>
+    internal static void CountHostTransferIfCapturing(ref long counter, bool ownCaptureActive)
     {
-        if (_backendStreamCaptureActive || IsCapturingOnThisThread)
-            System.Threading.Interlocked.Increment(ref _hostTransfersDuringCapture);
+        if (HostTransferWouldBeCaptured(ownCaptureActive))
+            System.Threading.Interlocked.Increment(ref counter);
     }
+
+    /// <summary>Counts a host transfer entry point (see <see cref="HostTransfersDuringCapture"/>).</summary>
+    internal void CountHostTransferIfCapturing()
+        => CountHostTransferIfCapturing(ref _hostTransfersDuringCapture, _backendStreamCaptureActive);
 
     internal void LogCaptureBlockerIfCapturing(string kind, long bytes)
     {
@@ -6291,6 +6305,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         try
         {
             const ulong N = 4096;
+            // Runs only from the constructor, before the backend is published, so this backend's own capture cannot be
+            // open; another backend's or runtime's capture on this thread can, and these synchronous allocations count.
+            System.Diagnostics.Debug.Assert(!_backendStreamCaptureActive, "the graph probe runs before any capture of this backend");
+            CountHostTransferIfCapturing();
+            CountHostTransferIfCapturing();
             Log($"alloc src={CudaNativeBindings.cuMemAlloc(out src, N)} dst={CudaNativeBindings.cuMemAlloc(out dst, N)}");
             const int OPS = 16;
             var rb = CudaNativeBindings.cuStreamBeginCapture(_stream, CudaNativeBindings.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);

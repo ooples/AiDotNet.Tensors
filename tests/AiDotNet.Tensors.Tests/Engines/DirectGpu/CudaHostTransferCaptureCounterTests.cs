@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
+using AiDotNet.Tensors.Engines.DirectGpu.CUDA.Ptx;
 using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
@@ -80,13 +81,35 @@ public class CudaHostTransferCaptureCounterTests
         typeof(CudaBackend).GetField("t_captureDepth", BindingFlags.NonPublic | BindingFlags.Static)
         ?? throw new InvalidOperationException("CudaBackend.t_captureDepth not found.");
 
-    /// <summary>Runs <paramref name="call"/> with only the thread's capture depth raised (no stream capture open).</summary>
-    private static void UnderCaptureDepth(Action call)
+    private static readonly FieldInfo PostCaptureReleases =
+        typeof(CudaBackend).GetField("t_postCaptureReleases", BindingFlags.NonPublic | BindingFlags.Static)
+        ?? throw new InvalidOperationException("CudaBackend.t_postCaptureReleases not found.");
+
+    private static readonly FieldInfo RuntimeCaptureDepth =
+        typeof(DirectPtxRuntime).GetField("t_captureDepth", BindingFlags.NonPublic | BindingFlags.Static)
+        ?? throw new InvalidOperationException("DirectPtxRuntime.t_captureDepth not found.");
+
+    /// <summary>Runs <paramref name="call"/> with only the thread's CUDA backend capture depth raised (no stream capture
+    /// open), then runs the releases a capture would have run when it ended.</summary>
+    private static void UnderCaptureDepth(Action call) => UnderDepth(CaptureDepth, call);
+
+    /// <summary>As <see cref="UnderCaptureDepth"/>, for the thread's Direct-PTX runtime capture depth.</summary>
+    private static void UnderRuntimeCaptureDepth(Action call) => UnderDepth(RuntimeCaptureDepth, call);
+
+    private static void UnderDepth(FieldInfo depth, Action call)
     {
-        int before = (int)CaptureDepth.GetValue(null)!;
-        CaptureDepth.SetValue(null, before + 1);
+        int before = (int)depth.GetValue(null)!;
+        depth.SetValue(null, before + 1);
         try { call(); }
-        finally { CaptureDepth.SetValue(null, before); }
+        finally
+        {
+            depth.SetValue(null, before);
+            if ((int)CaptureDepth.GetValue(null)! == 0 && PostCaptureReleases.GetValue(null) is List<Action> releases)
+            {
+                PostCaptureReleases.SetValue(null, null);
+                foreach (var release in releases) release();
+            }
+        }
     }
 
     [SkippableFact]
@@ -173,5 +196,98 @@ public class CudaHostTransferCaptureCounterTests
             backend.Synchronize();
             foreach (var d in owned) d?.Dispose();
         }
+    }
+
+    [SkippableFact]
+    public void A_backend_transfer_counts_under_a_direct_ptx_runtime_capture_depth()
+    {
+        using var backend = OpenBackendOrSkip();
+        using var buffer = backend.AllocateBuffer(new float[N]);
+        long before = backend.HostTransfersDuringCapture;
+        UnderRuntimeCaptureDepth(() => backend.DownloadBuffer(buffer, new float[N]));
+        Assert.True(backend.HostTransfersDuringCapture > before, "a backend download did not count under a runtime capture");
+    }
+
+    [SkippableFact]
+    public void Direct_ptx_runtime_transfers_count_under_every_capture_tracker()
+    {
+        Skip.IfNot(CudaBackend.IsCudaAvailable, "CUDA driver or NVRTC is unavailable.");
+        using var runtime = new DirectPtxRuntime();
+        using var buffer = runtime.AllocateBytes((nuint)(N * sizeof(float)));
+        var host = new float[N];
+        var calls = new List<(string Name, Action Call)>
+        {
+            ("AllocateBytes", () => runtime.AllocateBytes((nuint)(N * sizeof(float))).Dispose()),
+            ("Upload", () => buffer.Upload<float>(host)),
+            ("Download", () => buffer.Download<float>(host)),
+        };
+        foreach (var (name, call) in calls)
+        {
+            long before = runtime.HostTransfersDuringCapture;
+            call();
+            Assert.True(runtime.HostTransfersDuringCapture == before, $"{name} counted outside a capture");
+            UnderCaptureDepth(call);
+            Assert.True(runtime.HostTransfersDuringCapture == before + 1, $"{name} did not count under a backend capture depth");
+            UnderRuntimeCaptureDepth(call);
+            Assert.True(runtime.HostTransfersDuringCapture == before + 2, $"{name} did not count under a runtime capture depth");
+        }
+        // Under the runtime's own stream capture the synchronous transfer counts (and aborts the capture).
+        long beforeCapture = runtime.HostTransfersDuringCapture;
+        Assert.ThrowsAny<Exception>(() => runtime.CaptureGraph(() => buffer.Upload<float>(host)).Dispose());
+        Assert.True(runtime.HostTransfersDuringCapture > beforeCapture, "Upload did not count under the runtime's stream capture");
+        buffer.Upload<float>(host);   // the runtime still works after the aborted capture
+    }
+
+    [SkippableFact]
+    public void A_backend_reports_its_direct_ptx_runtime_transfers()
+    {
+        using var backend = OpenBackendOrSkip();
+        var runtime = backend.GetDirectPtxRuntime();
+        long before = backend.HostTransfersDuringCapture;
+        UnderCaptureDepth(() => runtime.AllocateBytes(16).Dispose());
+        Assert.True(backend.HostTransfersDuringCapture > before, "the backend did not report its runtime's transfer");
+    }
+
+    [SkippableFact]
+    public void Sparse_backend_raw_copies_count_under_a_capture_depth()
+    {
+        Skip.IfNot(CudaSparseBackend.IsAvailable, "CUDA driver or NVRTC is unavailable.");
+        int[] rowPtr = { 0, 1, 2 };
+        int[] colIdx = { 0, 1 };
+        double[] values = { 1.0, 2.0 };
+        double[] b = { 1.0, 2.0, 3.0, 4.0 };
+        var expected = CudaSparseBackend.SpMM(rowPtr, colIdx, values, b, rows: 2, cols: 2, n: 2);   // creates the shared backend
+        long outside = CudaSparseBackend.HostTransfersDuringCapture;
+        CudaSparseBackend.SpMM(rowPtr, colIdx, values, b, rows: 2, cols: 2, n: 2);
+        Assert.Equal(outside, CudaSparseBackend.HostTransfersDuringCapture);
+        long asyncAllocated = AsyncAlloc(CudaSparseBackendSharedBackend()) ? 0 : 5;   // five synchronous byte-buffer allocations
+        double[]? result = null;
+        UnderCaptureDepth(() => result = CudaSparseBackend.SpMM(rowPtr, colIdx, values, b, rows: 2, cols: 2, n: 2));
+        // Four raw uploads (values, b, rowPtr, colIdx) and one raw download.
+        Assert.Equal(outside + 5 + asyncAllocated, CudaSparseBackend.HostTransfersDuringCapture);
+        Assert.Equal(expected, result);
+    }
+
+    private static CudaBackend CudaSparseBackendSharedBackend() =>
+        (CudaBackend)(typeof(CudaSparseBackend).GetField("_sharedBackend", BindingFlags.NonPublic | BindingFlags.Static)
+            ?? throw new InvalidOperationException("CudaSparseBackend._sharedBackend not found.")).GetValue(null)!;
+
+    private static bool AsyncAlloc(CudaBackend backend) =>
+        (bool)(typeof(CudaBackend).GetField("_asyncAlloc", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("CudaBackend._asyncAlloc not found.")).GetValue(backend)!;
+
+    /// <summary>The graph probe runs only from the constructor, so this backend's own capture cannot be open; another
+    /// capture on the thread can, and the probe's two synchronous allocations then count.</summary>
+    [SkippableFact]
+    public void The_graph_probe_allocations_count_under_a_capture_depth()
+    {
+        using var backend = OpenBackendOrSkip();
+        var probe = typeof(CudaBackend).GetMethod("RunCudaGraphProbe", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("CudaBackend.RunCudaGraphProbe not found.");
+        long before = backend.HostTransfersDuringCapture;
+        probe.Invoke(backend, null);
+        Assert.Equal(before, backend.HostTransfersDuringCapture);
+        UnderCaptureDepth(() => probe.Invoke(backend, null));
+        Assert.Equal(before + 2, backend.HostTransfersDuringCapture);
     }
 }
