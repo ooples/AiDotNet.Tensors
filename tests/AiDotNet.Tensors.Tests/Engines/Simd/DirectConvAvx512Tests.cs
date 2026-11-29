@@ -58,7 +58,58 @@ public class DirectConvAvx512Tests
         { 2, 64, 32, 8, 2, 0, 1, 1 },
         { 2, 32, 64, 10, 3, 1, 3, 1 },
         { 3, 64, 32, 13, 1, 1, 3, 1 },
+        // Widths that are not a multiple of four: the row kernel takes groups of four from several rows in one call and the
+        // sextet the rows' last one to three positions (and groups left over at a run's end), so the stage slots it writes
+        // are not consecutive. The parity CNN's 14x14 (two 32-channel tiles, runs spanning images), ResNet's 7x7, a
+        // 10-wide plane (two groups and two loose positions a row), a 3-wide one (no group at all) and a stride-2 conv
+        // onto a 7-wide grid.
+        { 4, 32, 64, 14, 1, 1, 3, 1 },
+        { 3, 64, 64, 7, 1, 1, 3, 1 },
+        { 5, 32, 32, 10, 1, 1, 3, 1 },
+        { 6, 32, 32, 3, 1, 1, 3, 1 },
+        { 3, 32, 64, 13, 2, 1, 3, 1 },
     };
+
+    // The typed switch decides; the deprecated environment variable only while it is unset, and the 512-bit tiles run
+    // only where Vector512 is accelerated (or the test hook forces the software fallback).
+    [Fact]
+    public void TheTypedOptionWinsOverTheDeprecatedEnvironmentVariable()
+    {
+        bool? previous = CpuConvolutionOptions.SetUseAvx512DirectConvolution;
+        string? previousEnvironment = Environment.GetEnvironmentVariable(CpuConvolutionOptions.DeprecatedAvx512EnvironmentVariable);
+        bool previousForce = DirectConvAvx2.s_forceAvx512ForTest;
+        try
+        {
+            DirectConvAvx2.s_forceAvx512ForTest = true;
+            CpuConvolutionOptions.SetUseAvx512DirectConvolution = null;
+            Environment.SetEnvironmentVariable(CpuConvolutionOptions.DeprecatedAvx512EnvironmentVariable, "0");
+            CpuConvolutionOptions.ResetEnvironmentCacheForTests();
+            Assert.False(CpuConvolutionOptions.UseAvx512DirectConvolution);
+            Assert.False(DirectConvAvx2.UsesAvx512Kernel);
+
+            CpuConvolutionOptions.UseAvx512DirectConvolution = true;
+            Assert.True(CpuConvolutionOptions.UseAvx512DirectConvolution);
+            Assert.True(DirectConvAvx2.UsesAvx512Kernel);
+
+            Environment.SetEnvironmentVariable(CpuConvolutionOptions.DeprecatedAvx512EnvironmentVariable, null);
+            CpuConvolutionOptions.ResetEnvironmentCacheForTests();
+            CpuConvolutionOptions.UseAvx512DirectConvolution = false;
+            Assert.False(DirectConvAvx2.UsesAvx512Kernel);
+            CpuConvolutionOptions.SetUseAvx512DirectConvolution = null;
+            Assert.True(CpuConvolutionOptions.UseAvx512DirectConvolution);
+
+            // Without the hook the tiles follow the hardware.
+            DirectConvAvx2.s_forceAvx512ForTest = false;
+            Assert.Equal(System.Runtime.Intrinsics.Vector512.IsHardwareAccelerated, DirectConvAvx2.UsesAvx512Kernel);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(CpuConvolutionOptions.DeprecatedAvx512EnvironmentVariable, previousEnvironment);
+            CpuConvolutionOptions.ResetEnvironmentCacheForTests();
+            CpuConvolutionOptions.SetUseAvx512DirectConvolution = previous;
+            DirectConvAvx2.s_forceAvx512ForTest = previousForce;
+        }
+    }
 
     // The sixteen-wide weight-gradient packing on its own: 48 input channels (three wide blocks, not a multiple of the
     // 32-channel tiles the forward and input gradient need), so only the weight gradient is compared.
@@ -79,19 +130,20 @@ public class DirectConvAvx512Tests
                 size, outChannels, kernel, kernel, stride, stride, padding, padding, 1, 1, o, o);
             return dw;
         }
-        bool previous = DirectConvAvx2.s_useAvx512, previousForce = DirectConvAvx2.s_forceAvx512ForTest;
+        bool? previous = CpuConvolutionOptions.SetUseAvx512DirectConvolution;
+        bool previousForce = DirectConvAvx2.s_forceAvx512ForTest;
         try
         {
-            DirectConvAvx2.s_useAvx512 = true;
+            CpuConvolutionOptions.UseAvx512DirectConvolution = true;
             DirectConvAvx2.s_forceAvx512ForTest = !System.Runtime.Intrinsics.Vector512.IsHardwareAccelerated;
             var wide = Dw();
-            DirectConvAvx2.s_useAvx512 = false;
+            CpuConvolutionOptions.UseAvx512DirectConvolution = false;
             var avx2 = Dw();
             Assert.Equal(avx2, wide);
         }
         finally
         {
-            DirectConvAvx2.s_useAvx512 = previous;
+            CpuConvolutionOptions.SetUseAvx512DirectConvolution = previous;
             DirectConvAvx2.s_forceAvx512ForTest = previousForce;
         }
     }
@@ -108,18 +160,19 @@ public class DirectConvAvx512Tests
         var x = Random(rng, batch, inChannels, size, size);
         var w = Random(rng, outChannels, inChannels, kernel, kernel);
         var dy = Random(rng, batch, outChannels, o, o);
-        bool previous = DirectConvAvx2.s_useAvx512, previousForce = DirectConvAvx2.s_forceAvx512ForTest;
+        bool? previous = CpuConvolutionOptions.SetUseAvx512DirectConvolution;
+        bool previousForce = DirectConvAvx2.s_forceAvx512ForTest;
         bool previousInterleave = DirectConvAvx2.s_interleave512;
         try
         {
-            DirectConvAvx2.s_useAvx512 = true;
+            CpuConvolutionOptions.UseAvx512DirectConvolution = true;
             DirectConvAvx2.s_forceAvx512ForTest = !System.Runtime.Intrinsics.Vector512.IsHardwareAccelerated;
             DirectConvAvx2.s_interleave512 = true;
             var (y512, dx512, dw512) = Run(x, w, dy, batch, inChannels, outChannels, size, stride, padding, kernel, dilation, o);
             // The 512-bit tile over the AVX2 weight layout (each 16-lane vector joined from two 8-lane blocks).
             DirectConvAvx2.s_interleave512 = false;
             var (y512b, dx512b, _) = Run(x, w, dy, batch, inChannels, outChannels, size, stride, padding, kernel, dilation, o);
-            DirectConvAvx2.s_useAvx512 = false;
+            CpuConvolutionOptions.UseAvx512DirectConvolution = false;
             var (y256, dx256, dw256) = Run(x, w, dy, batch, inChannels, outChannels, size, stride, padding, kernel, dilation, o);
             Assert.Equal(y256, y512);
             Assert.Equal(dx256, dx512);
@@ -129,7 +182,7 @@ public class DirectConvAvx512Tests
         }
         finally
         {
-            DirectConvAvx2.s_useAvx512 = previous;
+            CpuConvolutionOptions.SetUseAvx512DirectConvolution = previous;
             DirectConvAvx2.s_forceAvx512ForTest = previousForce;
             DirectConvAvx2.s_interleave512 = previousInterleave;
         }
