@@ -1,5 +1,5 @@
 {
-  "description": "Per-step counts of each reference network's compiled training step (#1096 P0.7), from StepCountRatchetTests. CPU: managed bytes allocated per steady-state step on one thread, keyed by vector ISA. CUDA: the captured step graph's kernel, memcpy and memset nodes, plus allocated bytes, keyed by device and measured with every tuned-kernel slot on its reference route, with a ':cudnn' suffix when cuDNN serves the convolutions (its kernels change the graph). A count may fall (lower it here) but never rise; a machine without an entry defers with its measured value.",
+  "description": "Per-step counts of each reference network's compiled training step (#1096 P0.7), from StepCountRatchetTests. CPU: managed bytes allocated per steady-state step on one thread, keyed by vector ISA. CUDA: the captured step graph's kernel, memcpy and memset nodes, plus allocated bytes, keyed by device and measured with every tuned-kernel slot on its reference route, with a ':cudnn' suffix when cuDNN serves the convolutions (its kernels change the graph). A count may fall (lower it here) but never rise; a machine without an entry defers with its measured value. The cpu:avx512 entries were measured with Vector512 hardware-accelerated under Intel SDE 9.58 -spr (Sapphire Rapids) on Linux (#1706); allocations do not depend on emulation speed, and build.yml's avx512-verify job re-checks them on every run, natively on an AVX-512 runner.",
   "protocol": 1,
   "cases": {
     "mlp:cuda:NVIDIA GeForce RTX 3080:cudnn:tf32": { "allocatedBytesPerStep": 896, "kernelNodes": 24, "memcpyNodes": 0, "memsetNodes": 0 },
@@ -17,6 +17,10 @@
     "cnn:cpu:avx2": { "allocatedBytesPerStep": 12680 },
     "lstm:cpu:avx2": { "allocatedBytesPerStep": 108160 },
     "transformer:cpu:avx2": { "allocatedBytesPerStep": 832972 },
+    "mlp:cpu:avx512": { "allocatedBytesPerStep": 1800 },
+    "cnn:cpu:avx512": { "allocatedBytesPerStep": 5088 },
+    "lstm:cpu:avx512": { "allocatedBytesPerStep": 103752 },
+    "transformer:cpu:avx512": { "allocatedBytesPerStep": 828708 },
     "mlp:cuda:NVIDIA RTX 1000 Ada Generation Laptop GPU": { "allocatedBytesPerStep": 896, "kernelNodes": 21, "memcpyNodes": 0, "memsetNodes": 0 },
     "cnn:cuda:NVIDIA RTX 1000 Ada Generation Laptop GPU": { "allocatedBytesPerStep": 1152, "kernelNodes": 38, "memcpyNodes": 0, "memsetNodes": 2 },
     "lstm:cuda:NVIDIA RTX 1000 Ada Generation Laptop GPU": { "allocatedBytesPerStep": 896, "kernelNodes": 9, "memcpyNodes": 0, "memsetNodes": 0 },
