@@ -149,6 +149,158 @@ public static class GpuBackendOptions
         catch (ObjectDisposedException) { }
     }
 
+    internal static readonly LegacyEnvironmentOption<string?> KernelCacheDirectoryOption = new(
+        "AIDOTNET_KERNEL_CACHE_DIR", "GpuBackendOptions.KernelCacheDirectory", null,
+        LegacyEnvironmentParse.Text, readEveryTime: true);
+
+    /// <summary>Where CUDA and OpenCL kernel binaries are cached, or null for the per-user default. Replaces <c>AIDOTNET_KERNEL_CACHE_DIR</c>.</summary>
+    public static string? KernelCacheDirectory { get => KernelCacheDirectoryOption.Value; set => KernelCacheDirectoryOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> MetalBufferPoolingOption = LegacyEnvironmentParse.DefaultOn(
+        "AIDOTNET_METAL_BUFFER_POOL", "GpuBackendOptions.MetalBufferPooling", readEveryTime: false);
+
+    /// <summary>Metal buffers are pooled for reuse. Default: on. Replaces <c>AIDOTNET_METAL_BUFFER_POOL</c>.</summary>
+    public static bool MetalBufferPooling { get => MetalBufferPoolingOption.Value; set => MetalBufferPoolingOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> VulkanBufferPoolingOption = LegacyEnvironmentParse.DefaultOn(
+        "AIDOTNET_VULKAN_BUFFER_POOL", "GpuBackendOptions.VulkanBufferPooling", readEveryTime: false);
+
+    /// <summary>Vulkan buffers are pooled for reuse. Default: on. Replaces <c>AIDOTNET_VULKAN_BUFFER_POOL</c>.</summary>
+    public static bool VulkanBufferPooling { get => VulkanBufferPoolingOption.Value; set => VulkanBufferPoolingOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> WebGpuBufferPoolingOption = LegacyEnvironmentParse.DefaultOn(
+        "AIDOTNET_WEBGPU_BUFFER_POOL", "GpuBackendOptions.WebGpuBufferPooling", readEveryTime: false);
+
+    /// <summary>WebGPU buffers are pooled for reuse. Default: on. Replaces <c>AIDOTNET_WEBGPU_BUFFER_POOL</c>.</summary>
+    public static bool WebGpuBufferPooling { get => WebGpuBufferPoolingOption.Value; set => WebGpuBufferPoolingOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<int?> PeakGflopsOption = new(
+        "AIDOTNET_GPU_PEAK_GFLOPS", "GpuBackendOptions.PeakGflops", null,
+        static v => int.TryParse(v, out int n) && n > 0 ? n : (int?)null, readEveryTime: true);
+
+    /// <summary>The device's peak GFLOPS for GEMM profiling and roofline estimates, or null to estimate it. Replaces <c>AIDOTNET_GPU_PEAK_GFLOPS</c>.</summary>
+    public static int? PeakGflops
+    {
+        get => PeakGflopsOption.Value;
+        set
+        {
+            if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), value, "Positive.");
+            PeakGflopsOption.Set(value);
+        }
+    }
+
+    internal static readonly LegacyEnvironmentOption<int?> BandwidthGbsOption = new(
+        "AIDOTNET_GPU_BANDWIDTH_GBS", "GpuBackendOptions.BandwidthGbs", null,
+        static v => int.TryParse(v, out int n) && n > 0 ? n : (int?)null, readEveryTime: true);
+
+    /// <summary>The device's memory bandwidth in GB/s for GEMM profiling and roofline estimates, or null to estimate it. Replaces <c>AIDOTNET_GPU_BANDWIDTH_GBS</c>.</summary>
+    public static int? BandwidthGbs
+    {
+        get => BandwidthGbsOption.Value;
+        set
+        {
+            if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), value, "Positive.");
+            BandwidthGbsOption.Set(value);
+        }
+    }
+
+    internal static readonly LegacyEnvironmentOption<int?> OpenClComputeUnitsOption = new(
+        "AIDOTNET_GPU_COMPUTE_UNITS", "GpuBackendOptions.OpenClComputeUnits", null,
+        static v => int.TryParse(v, out int n) && n > 0 && n <= 256 ? n : (int?)null, readEveryTime: true);
+
+    /// <summary>OpenCL: the compute-unit count kernels are tuned for, or null for what the device reports. In 1..256. Replaces <c>AIDOTNET_GPU_COMPUTE_UNITS</c>.</summary>
+    public static int? OpenClComputeUnits
+    {
+        get => OpenClComputeUnitsOption.Value;
+        set
+        {
+            if (value is <= 0 or > 256) throw new ArgumentOutOfRangeException(nameof(value), value, "In 1..256.");
+            OpenClComputeUnitsOption.Set(value);
+        }
+    }
+
+    internal static readonly LegacyEnvironmentOption<int?> OpenClGemmMinSwizzleSizeOption = new(
+        "AIDOTNET_GEMM_MIN_SWIZZLE_SIZE", "GpuBackendOptions.OpenClGemmMinSwizzleSize", null,
+        static v => int.TryParse(v, out int n) && n >= 64 && n <= 4096 ? n : (int?)null, readEveryTime: false);
+
+    /// <summary>OpenCL: the smallest GEMM dimension that uses the swizzled dynamic kernel, or null for the default. In 64..4096. Read when the dynamic GEMM is first used. Replaces <c>AIDOTNET_GEMM_MIN_SWIZZLE_SIZE</c>.</summary>
+    public static int? OpenClGemmMinSwizzleSize
+    {
+        get => OpenClGemmMinSwizzleSizeOption.Value;
+        set
+        {
+            if (value is < 64 or > 4096) throw new ArgumentOutOfRangeException(nameof(value), value, "In 64..4096.");
+            OpenClGemmMinSwizzleSizeOption.Set(value);
+        }
+    }
+
+    internal static readonly LegacyEnvironmentOption<int?> OpenClGemmMinDynamicSizeOption = new(
+        "AIDOTNET_GEMM_MIN_DYNAMIC_SIZE", "GpuBackendOptions.OpenClGemmMinDynamicSize", null,
+        static v => int.TryParse(v, out int n) && n >= 32 && n <= 1024 ? n : (int?)null, readEveryTime: false);
+
+    /// <summary>OpenCL: the smallest GEMM dimension that uses the dynamic kernel, or null for 256. In 32..1024. Read when the dynamic GEMM is first used. Replaces <c>AIDOTNET_GEMM_MIN_DYNAMIC_SIZE</c>.</summary>
+    public static int? OpenClGemmMinDynamicSize
+    {
+        get => OpenClGemmMinDynamicSizeOption.Value;
+        set
+        {
+            if (value is < 32 or > 1024) throw new ArgumentOutOfRangeException(nameof(value), value, "In 32..1024.");
+            OpenClGemmMinDynamicSizeOption.Set(value);
+        }
+    }
+
+    internal static readonly LegacyEnvironmentOption<string?> OpenClGemmVariantOption = new(
+        "AIDOTNET_GEMM_VARIANT", "GpuBackendOptions.OpenClGemmVariant", null,
+        LegacyEnvironmentParse.Text, readEveryTime: false);
+
+    /// <summary>OpenCL: the dynamic GEMM kernel variant by name (case-insensitive), or null for <c>Adaptive</c>. Read when the dynamic GEMM is first used. Replaces <c>AIDOTNET_GEMM_VARIANT</c>.</summary>
+    public static string? OpenClGemmVariant { get => OpenClGemmVariantOption.Value; set => OpenClGemmVariantOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> OpenClTraceGemmOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_GEMM_TRACE", "GpuBackendOptions.OpenClTraceGemm", readEveryTime: true);
+
+    /// <summary>Diagnostic, OpenCL: traces each GEMM's kernel choice. Default: off. Replaces <c>AIDOTNET_GEMM_TRACE</c>.</summary>
+    public static bool OpenClTraceGemm { get => OpenClTraceGemmOption.Value; set => OpenClTraceGemmOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> OpenClForceDirectGemmOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_FORCE_DIRECT", "GpuBackendOptions.OpenClForceDirectGemm", readEveryTime: true);
+
+    /// <summary>OpenCL: every GEMM takes the direct kernel. Default: off. Replaces <c>AIDOTNET_FORCE_DIRECT</c>.</summary>
+    public static bool OpenClForceDirectGemm { get => OpenClForceDirectGemmOption.Value; set => OpenClForceDirectGemmOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> OpenClTimeGemmOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_GEMM_TIMING", "GpuBackendOptions.OpenClTimeGemm", readEveryTime: true);
+
+    /// <summary>Diagnostic, OpenCL: times the phases of each packed GEMM. Default: off. Replaces <c>AIDOTNET_GEMM_TIMING</c>.</summary>
+    public static bool OpenClTimeGemm { get => OpenClTimeGemmOption.Value; set => OpenClTimeGemmOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> OpenClDiagnosticOutputOption = new(
+        "AIDOTNET_GPU_VERBOSE", "OpenClBackend.DiagnosticOutput", true,
+        static v => !(v.Equals("0", StringComparison.OrdinalIgnoreCase) || v.Equals("false", StringComparison.OrdinalIgnoreCase) || v.Equals("no", StringComparison.OrdinalIgnoreCase) || v.Equals("off", StringComparison.OrdinalIgnoreCase)), readEveryTime: false);
+    internal static readonly LegacyEnvironmentOption<bool> OpenClPreciseMathOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_GPU_PRECISE_MATH", "GpuBackendOptions.OpenClPreciseMath", readEveryTime: true);
+
+    /// <summary>OpenCL: programs build with precise IEEE-leaning math flags instead of fast math. Set before a backend is created. Default: off. Replaces <c>AIDOTNET_GPU_PRECISE_MATH</c>.</summary>
+    public static bool OpenClPreciseMath { get => OpenClPreciseMathOption.Value; set => OpenClPreciseMathOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> OpenClAllowCpuDeviceOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_OPENCL_ALLOW_CPU", "GpuBackendOptions.OpenClAllowCpuDevice", readEveryTime: true);
+
+    /// <summary>OpenCL: a CPU OpenCL device may be selected. Default: off. Replaces <c>AIDOTNET_OPENCL_ALLOW_CPU</c>.</summary>
+    public static bool OpenClAllowCpuDevice { get => OpenClAllowCpuDeviceOption.Value; set => OpenClAllowCpuDeviceOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> DisableOpenClOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_DISABLE_OPENCL", "GpuBackendOptions.DisableOpenCl", readEveryTime: true);
+
+    /// <summary>OpenCL is never probed. Default: off. Replaces <c>AIDOTNET_DISABLE_OPENCL</c>.</summary>
+    public static bool DisableOpenCl { get => DisableOpenClOption.Value; set => DisableOpenClOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> OpenClTraceContextsOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_OPENCL_TRACE_CONTEXTS", "GpuBackendOptions.OpenClTraceContexts", readEveryTime: false);
+
+    /// <summary>Diagnostic, OpenCL: records where each context was created and reports the live ones at exit. Default: off. Replaces <c>AIDOTNET_OPENCL_TRACE_CONTEXTS</c>.</summary>
+    public static bool OpenClTraceContexts { get => OpenClTraceContextsOption.Value; set => OpenClTraceContextsOption.Set(value); }
+
     internal static string NameOf(GpuBackendType backend) => backend switch
     {
         GpuBackendType.Cuda => "cuda",

@@ -41,8 +41,7 @@ public sealed class ResidentInferenceGraph : System.IDisposable
         _engine = engine ?? throw new System.ArgumentNullException(nameof(engine));
         // Benchmarking knob: AIDOTNET_INFGRAPH_WARMUP overrides the eager-warmup count so a timing run can
         // collect many eager-forward samples before capture (see AIDOTNET_INFGRAPH_TIMING).
-        var wenv = System.Environment.GetEnvironmentVariable("AIDOTNET_INFGRAPH_WARMUP");
-        if (wenv is not null && int.TryParse(wenv, out var w) && w >= 1) warmupRuns = w;
+        if (AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.InferenceGraphWarmupRuns is int w) warmupRuns = w;
         _warmupRuns = warmupRuns < 1 ? 1 : warmupRuns;
     }
 
@@ -69,7 +68,7 @@ public sealed class ResidentInferenceGraph : System.IDisposable
         // Serialize the whole forward/capture/replay on this instance (shared mutable graph state — see _gate).
         lock (_gate)
         {
-        if (System.Environment.GetEnvironmentVariable("AIDOTNET_INFGRAPH_DIAG") == "1")
+        if (AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceInferenceGraph)
         {
             var sh = new System.Text.StringBuilder();
             for (int i = 0; i < inputs.Length; i++) sh.Append($"[{string.Join("x", inputs[i].Shape._dims)}]");
@@ -115,8 +114,8 @@ public sealed class ResidentInferenceGraph : System.IDisposable
         {
           try
           {
-            bool timing = System.Environment.GetEnvironmentVariable("AIDOTNET_INFGRAPH_TIMING") == "1";
-            bool breakdown = timing && System.Environment.GetEnvironmentVariable("AIDOTNET_INFGRAPH_TIMING_BREAKDOWN") == "1";
+            bool timing = AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.TimeInferenceGraph;
+            bool breakdown = timing && AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.TimeInferenceGraphBreakdown;
             double freq = System.Diagnostics.Stopwatch.Frequency / 1_000_000.0;
             long t0 = timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             for (int i = 0; i < s.Length; i++) _engine.RefreshResidentInputInPlace(s[i]);
@@ -133,7 +132,7 @@ public sealed class ResidentInferenceGraph : System.IDisposable
                     : $"REPLAY {us:F1} us\n";
                 try { System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "aidotnet_infgraph_timing.txt"), line); } catch { }
             }
-            if (System.Environment.GetEnvironmentVariable("AIDOTNET_REPLAY_VERIFY") == "1")
+            if (AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.VerifyGraphReplay)
             {
                 double inSum = 0; var isp = s[0].AsSpan();
                 for (int i = 0; i < isp.Length; i++) inSum += System.Convert.ToDouble(isp[i]);
@@ -168,7 +167,7 @@ public sealed class ResidentInferenceGraph : System.IDisposable
         _warmup++;
         if (_warmup <= _warmupRuns)
         {
-            if (System.Environment.GetEnvironmentVariable("AIDOTNET_INFGRAPH_TIMING") == "1")
+            if (AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.TimeInferenceGraph)
             {
                 long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 var w = forward(s);
@@ -189,7 +188,7 @@ public sealed class ResidentInferenceGraph : System.IDisposable
             // the scope → ResidentStepActive off → CPU/host reference), then compare the resident pre-residency
             // forward to it. Localizes a wrong resident op immediately, per build, with NO capture needed.
             float[]? verifyRef = null;
-            bool verify = System.Environment.GetEnvironmentVariable("AIDOTNET_RESIDENT_VERIFY") == "1";
+            bool verify = AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.VerifyResidentGraph;
             if (verify)
             {
                 var refOut = forward(s);
@@ -222,7 +221,7 @@ public sealed class ResidentInferenceGraph : System.IDisposable
             // RESIDENCY AUDIT (AIDOTNET_RESIDENT_AUDIT=1): run one more resident pass with the audit log
             // cleared first, so only GENUINELY non-resident ops (sync HtoD/DtoH every pass — not one-time
             // cache fills) are recorded. Lists the whole residency work-list in ONE run; then bail (no capture).
-            if (System.Environment.GetEnvironmentVariable("AIDOTNET_RESIDENT_AUDIT") == "1")
+            if (AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.AuditResidency)
             {
                 try { System.IO.File.Delete(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "aidotnet_resident_audit.txt")); } catch { }
                 var auditOut = forward(s);
@@ -246,7 +245,7 @@ public sealed class ResidentInferenceGraph : System.IDisposable
                 // input buffers and compare. Identical ⇒ replay is bit-stable (any later run-vs-run divergence is
                 // from input refresh, not the graph). Nonzero ⇒ the graph replay itself corrupts (AUTO_FREE
                 // realloc moving a buffer's VA, or a captured pointer into a non-graph-managed buffer).
-                if (System.Environment.GetEnvironmentVariable("AIDOTNET_REPLAY_VERIFY") == "1")
+                if (AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.VerifyGraphReplay)
                 {
                     _engine.LaunchGpuGraph(exec);
                     var out2 = DownloadOutput<T>();

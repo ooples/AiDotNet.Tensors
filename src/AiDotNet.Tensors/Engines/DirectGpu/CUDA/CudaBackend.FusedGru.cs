@@ -54,7 +54,7 @@ public sealed partial class CudaBackend : IFusedGruSequence
     internal static long FusedGruForwardRuns, FusedGruBackwardRuns;
 
     /// <summary>A/B and test switch: false sends every GRU sequence to the portable kernels.</summary>
-    internal static bool UseFusedGru = Environment.GetEnvironmentVariable("AIDOTNET_CUDA_FUSED_GRU") != "0";
+    internal static bool UseFusedGru = AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.FusedGru;
 
     private bool TryGetGruKernels(int hiddenSize, bool lastStepOnly, out IntPtr forward, out IntPtr backward, out IntPtr gemms)
     {

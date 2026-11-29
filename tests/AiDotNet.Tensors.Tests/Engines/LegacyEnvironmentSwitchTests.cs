@@ -63,6 +63,36 @@ public sealed class LegacyEnvironmentSwitchTests
         "AIDOTNET_GPU_INFERENCE_CONV_BIAS_RESIDUAL", "AIDOTNET_SDPA_DECOMPOSE", "AIDOTNET_FP16_CONV", "AIDOTNET_FP16_ACT",
         "AIDOTNET_FP16_FWD_STORE", "AIDOTNET_RESIDENT_INPLACE", "AIDOTNET_ACT_CACHE_MANAGED_MB", "AIDOTNET_MHA_DIAG",
         "AIDOTNET_STALE_DROP_TRACE", "AIDOTNET_RESIDENT_SYNC_DEBUG", "AIDOTNET_TAPE_BAIL_STATS",
+        // CUDA backend and its code generation (CudaBackendOptions).
+        "AIDOTNET_ALLOW_VENDOR_LIBRARIES", "AIDOTNET_CODEGEN_AUTOTUNE_CACHE", "AIDOTNET_REDUCTION_UNROLL",
+        "AIDOTNET_FUSION_TILE_CACHE_DIR", "AIDOTNET_DECLARED_KERNELS_ARCH", "AIDOTNET_CUDNN_FWD_HEURISTIC",
+        "AIDOTNET_CUBLASLT_AUTOTUNE", "AIDOTNET_CUBLASLT_FUSED", "AIDOTNET_BN_MASK_FROM_INPUT", "AIDOTNET_BN_SPLIT",
+        "AIDOTNET_DISABLE_CUBLAS", "AIDOTNET_CONV_ENGINE_FPROP", "AIDOTNET_CONV_ENGINE_BACKWARD",
+        "AIDOTNET_CE_WGRAD_BLOCKS_PER_SM", "AIDOTNET_CONV_TENSOR_CORES", "AIDOTNET_CONV_IMPLICIT_WGRAD",
+        "AIDOTNET_CONV_IMPLICIT_DGRAD", "AIDOTNET_CONV_TRANSPOSE_GEMM", "AIDOTNET_CONV_GEMM_BACKWARD",
+        "AIDOTNET_CUDNN_EXECUTION_DIAGNOSTICS", "AIDOTNET_CUDNN_NHWC_EPILOGUE", "AIDOTNET_TRANSPOSE_AS_CONV",
+        "AIDOTNET_DECLARED_CSR_SPMM", "AIDOTNET_DECLARED_KERNELS", "AIDOTNET_DECLARED_SCRATCH_BUDGET_MB",
+        "AIDOTNET_DECLARED_SCATTER_ROWS", "AIDOTNET_DECLARED_STRIDED", "AIDOTNET_CONV_S2K3_DGRAD", "AIDOTNET_CONV_S2K1_DGRAD",
+        "AIDOTNET_GEMM_ROUTES", "AIDOTNET_MMA_RATE_SOURCE", "AIDOTNET_FP16_ACCUMULATE", "AIDOTNET_CONV_R8_FPROP",
+        "AIDOTNET_CONV_R8_WGRAD", "AIDOTNET_CUDA_FUSED_GRU", "AIDOTNET_IMPLICIT_CONV", "AIDOTNET_SKINNY_GEMM",
+        "AIDOTNET_SORTED_SCATTER", "AIDOTNET_GRAPH_STEP_IO", "AIDOTNET_CONV_PREACTIVATION", "AIDOTNET_TUNE_CAPTURED",
+        "AIDOTNET_CUDA_GRAPH_PROBE", "AIDOTNET_CUDA_INCLUDE", "AIDOTNET_CUDA_DIR", "AIDOTNET_FP16_SETUP_DIAG",
+        "AIDOTNET_GPU_POISON_UNINITIALIZED", "AIDOTNET_NO_VEC4", "AIDOTNET_CUBLAS_WORKSPACE", "AIDOTNET_CUBLAS_PREWARM",
+        "AIDOTNET_KERNEL_LAUNCH_CHECK", "AIDOTNET_CUDA_ASYNC_ALLOC", "AIDOTNET_DISABLE_TF32", "AIDOTNET_CONV_TF32",
+        "AIDOTNET_CONV_WINOGRAD_F4",
+        // The other GPU backends (GpuBackendOptions).
+        "AIDOTNET_KERNEL_CACHE_DIR", "AIDOTNET_METAL_BUFFER_POOL", "AIDOTNET_VULKAN_BUFFER_POOL",
+        "AIDOTNET_WEBGPU_BUFFER_POOL", "AIDOTNET_GPU_PEAK_GFLOPS", "AIDOTNET_GPU_BANDWIDTH_GBS",
+        "AIDOTNET_GPU_COMPUTE_UNITS", "AIDOTNET_GEMM_MIN_SWIZZLE_SIZE", "AIDOTNET_GEMM_MIN_DYNAMIC_SIZE",
+        "AIDOTNET_GEMM_VARIANT", "AIDOTNET_GEMM_TRACE", "AIDOTNET_FORCE_DIRECT", "AIDOTNET_GEMM_TIMING",
+        "AIDOTNET_GPU_VERBOSE", "AIDOTNET_GPU_PRECISE_MATH", "AIDOTNET_OPENCL_ALLOW_CPU", "AIDOTNET_DISABLE_OPENCL",
+        "AIDOTNET_OPENCL_TRACE_CONTEXTS",
+        // Direct GPU engine diagnostics and resident inference graphs (DirectGpuEngineOptions).
+        "AIDOTNET_RESIDENT_AUDIT", "AIDOTNET_RESIDENT_AUDIT_PATH", "AIDOTNET_BUFFER_ALLOC_DIAG",
+        "AIDOTNET_GPU_DIAGNOSTICS_DUMP", "AIDOTNET_GPU_FALLBACK_LOG", "AIDOTNET_GPU_LEASE_STRICT",
+        "AIDOTNET_VALIDATE_SPARSE_INDICES", "AIDOTNET_DIRECTGPU_EXACT_TYPES_SPEED_FIRST", "AIDOTNET_INFGRAPH_TIMING",
+        "AIDOTNET_INFGRAPH_TIMING_BREAKDOWN", "AIDOTNET_REPLAY_VERIFY", "AIDOTNET_RESIDENT_VERIFY",
+        "AIDOTNET_INFGRAPH_WARMUP", "AIDOTNET_AUTOCAST", "AIDOTNET_VERBOSE_INIT", "AIDOTNET_GPU_COUNT",
         // #1803 (and the older megabyte form of the same threshold).
         "AIDOTNET_GPU_POOL_RELEASE_THRESHOLD_BYTES", "AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB",
     }.Select(v => new object[] { v });
@@ -111,6 +141,47 @@ public sealed class LegacyEnvironmentSwitchTests
             resetThreshold);
     }
 
+    // All rows: the ones above, then one for each other deprecated variable, found through the option fields themselves
+    // so that a new option cannot go untested.
+    private static IEnumerable<Row> AllRows()
+    {
+        var rows = Rows().ToList();
+        var seen = new HashSet<string>(rows.Select(r => r.Variable));
+        foreach (var option in OptionFields())
+        {
+            string variable = (string)option.GetType()
+                .GetProperty("Variable", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(option)!;
+            if (seen.Add(variable)) rows.Add(Generic(option));
+        }
+        return rows;
+    }
+
+    // Every static LegacyEnvironmentOption field of the library.
+    private static IEnumerable<object> OptionFields()
+        => typeof(CompiledTrainingOptions).Assembly.GetTypes()
+            .SelectMany(t => t.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            .Where(f => f.FieldType.IsGenericType && f.FieldType.GetGenericTypeDefinition() == typeof(LegacyEnvironmentOption<>))
+            .Select(f => f.GetValue(null)!);
+
+    // Any option: the first of these texts the option reads as something other than its default, and the default as the
+    // typed value that must win over it.
+    private static readonly string[] s_legacyCandidates =
+        { "0", "1", "3", "12", "64", "128", "512", "2048", "auto", "driver", "probe", "fp16", "bf16", "legacy-text" };
+
+    private static Row Generic(object option)
+    {
+        var type = option.GetType();
+        T Get<T>(string name) => (T)type.GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(option)!;
+        var parse = type.GetMethod("Parse", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        object? defaultValue = type.GetProperty("Default", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(option);
+        string variable = Get<string>("Variable");
+        string? text = s_legacyCandidates.FirstOrDefault(t => !Equals(parse.Invoke(option, new object[] { t }), defaultValue));
+        Assert.True(text is not null, $"No test text sets {variable} away from its default.");
+        var reset = type.GetMethod("ResetForTests", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        return new Row(option, variable, Get<string>("Replacement"), text!, parse.Invoke(option, new object[] { text! }),
+            defaultValue, () => reset.Invoke(option, null));
+    }
+
     // The variable's text that turns the switch away from its default ("0" or "1", whichever the switch reads so).
     private static Row Bool(LegacyEnvironmentOption<bool> o)
         => new(o, o.Variable, o.Replacement, new[] { "0", "1" }.First(t => o.Parse(t) != o.Default), !o.Default,
@@ -124,7 +195,7 @@ public sealed class LegacyEnvironmentSwitchTests
     [MemberData(nameof(Variables))]
     public void The_typed_option_overrides_the_deprecated_variable_which_warns_once(string variable)
     {
-        var row = Rows().SingleOrDefault(r => r.Variable == variable);
+        var row = AllRows().SingleOrDefault(r => r.Variable == variable);
         Assert.True(row is not null, $"{variable} has no typed option.");
         var property = PublicProperty(row!.Replacement);
         string? previous = Environment.GetEnvironmentVariable(variable);
@@ -157,8 +228,87 @@ public sealed class LegacyEnvironmentSwitchTests
     public void Every_option_with_a_deprecated_variable_is_covered()
     {
         var covered = new HashSet<string>(Variables().Select(v => (string)v[0]));
-        var missing = Rows().Select(r => r.Variable).Where(v => !covered.Contains(v)).ToList();
+        var missing = AllRows().Select(r => r.Variable).Where(v => !covered.Contains(v)).ToList();
         Assert.True(missing.Count == 0, "Not covered: " + string.Join(", ", missing));
+    }
+
+    // The files that still read AIDOTNET_* variables directly: subsystems outside the GPU engine and compiled training
+    // (CPU kernels, BLAS, autodiff, helpers, licensing), not converted yet. The list may only shrink.
+    private static readonly string[] s_notYetConverted =
+    {
+        "src/AiDotNet.Tensors/Engines/AiDotNetEngine.cs",
+        "src/AiDotNet.Tensors/Engines/Autodiff/BackwardParallel.cs",
+        "src/AiDotNet.Tensors/Engines/Autodiff/BackwardRecycler.cs",
+        "src/AiDotNet.Tensors/Engines/Autodiff/CompiledBackwardWalk.cs",
+        "src/AiDotNet.Tensors/Engines/Autodiff/CompiledDelegateChain.cs",
+        "src/AiDotNet.Tensors/Engines/Autodiff/GradientDeferral.cs",
+        "src/AiDotNet.Tensors/Engines/Autodiff/GradientTape.cs",
+        "src/AiDotNet.Tensors/Engines/BlasManaged/Autotune/AutotuneDispatcher.cs",
+        "src/AiDotNet.Tensors/Engines/BlasManaged/Autotune/BlockSizeSweep.cs",
+        "src/AiDotNet.Tensors/Engines/BlasManaged/BlasManaged.cs",
+        "src/AiDotNet.Tensors/Engines/BlasManaged/CcxGemmPool.cs",
+        "src/AiDotNet.Tensors/Engines/BlasManaged/CpuTopology.cs",
+        "src/AiDotNet.Tensors/Engines/BlasManaged/GemmShapeHistogram.cs",
+        "src/AiDotNet.Tensors/Engines/BlasManaged/Microkernels/Avx2/Avx2Fp32_6x16.cs",
+        "src/AiDotNet.Tensors/Engines/BlasManaged/Strategies/PackBothStrategy.cs",
+        "src/AiDotNet.Tensors/Engines/BlasManaged/Strategies/StreamingStrategy.cs",
+        "src/AiDotNet.Tensors/Engines/CpuEngine.LstmSequence.cs",
+        "src/AiDotNet.Tensors/Engines/CpuEngine.Mlp.cs",
+        "src/AiDotNet.Tensors/Engines/CpuEngine.MultiHeadAttention.cs",
+        "src/AiDotNet.Tensors/Engines/CpuEngine.RfftMagnitude.Mkl.cs",
+        "src/AiDotNet.Tensors/Engines/CpuEngine.SingleOutputConvBias.cs",
+        "src/AiDotNet.Tensors/Engines/CpuEngine.cs",
+        "src/AiDotNet.Tensors/Engines/GroupedConvolution.cs",
+        "src/AiDotNet.Tensors/Engines/InferenceWorkspaceDemandScope.cs",
+        "src/AiDotNet.Tensors/Engines/SharedStepScratch.cs",
+        "src/AiDotNet.Tensors/Engines/Simd/AdamMomentKernels.cs",
+        "src/AiDotNet.Tensors/Engines/Simd/Conv1x1Gemm.cs",
+        "src/AiDotNet.Tensors/Engines/Simd/DepthwiseConv3x3.Avx512.cs",
+        "src/AiDotNet.Tensors/Engines/Simd/DirectConvAvx2.cs",
+        "src/AiDotNet.Tensors/Engines/Simd/JitGemmAvx2.cs",
+        "src/AiDotNet.Tensors/Engines/Simd/SimdGemm.NarrowN512.cs",
+        "src/AiDotNet.Tensors/Engines/Simd/SimdGemm.Vector512Direct.cs",
+        "src/AiDotNet.Tensors/Engines/Simd/SimdGemm.cs",
+        "src/AiDotNet.Tensors/Engines/Simd/SmallOutConv.cs",
+        "src/AiDotNet.Tensors/Engines/Simd/WinogradF43.Blocked.cs",
+        "src/AiDotNet.Tensors/Engines/Simd/WinogradF43.FewPatches.cs",
+        "src/AiDotNet.Tensors/Engines/Simd/WinogradF43.Gemm512.cs",
+        "src/AiDotNet.Tensors/Engines/Simd/WinogradF43.cs",
+        "src/AiDotNet.Tensors/Engines/Training/DpSgdFusedStep.cs",
+        "src/AiDotNet.Tensors/Engines/Training/MultiSlotFusedStep.cs",
+        "src/AiDotNet.Tensors/Engines/Training/WganGpFusedStep.cs",
+        "src/AiDotNet.Tensors/Helpers/AutoTensorCache.cs",
+        "src/AiDotNet.Tensors/Helpers/CpuParallelSettings.cs",
+        "src/AiDotNet.Tensors/Helpers/Im2ColHelper.cs",
+        "src/AiDotNet.Tensors/Helpers/PersistentParallelExecutor.cs",
+        "src/AiDotNet.Tensors/Helpers/SimdConvHelper.cs",
+        "src/AiDotNet.Tensors/Helpers/TensorAllocator.cs",
+        "src/AiDotNet.Tensors/Helpers/TensorArena.cs",
+        "src/AiDotNet.Tensors/Licensing/AsymmetricEntitlementVerifier.cs",
+        "src/AiDotNet.Tensors/Licensing/PersistenceGuard.cs",
+        "src/AiDotNet.Tensors/Licensing/SignedEntitlement.cs",
+        "src/AiDotNet.Tensors/LinearAlgebra/StreamingTensorPool.cs",
+        "src/AiDotNet.Tensors/LinearAlgebra/Tensor.cs",
+        "src/AiDotNet.Tensors/LinearAlgebra/TensorBase.cs",
+    };
+
+    [Fact]
+    public void No_source_file_reads_an_AIDOTNET_variable_outside_the_legacy_option_helper()
+    {
+        var root = new System.IO.DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !System.IO.Directory.Exists(System.IO.Path.Combine(root.FullName, "src", "AiDotNet.Tensors")))
+            root = root.Parent;
+        Assert.True(root is not null, "The repository root was not found above " + AppContext.BaseDirectory);
+        var readers = System.IO.Directory.EnumerateFiles(System.IO.Path.Combine(root!.FullName, "src"), "*.cs",
+                System.IO.SearchOption.AllDirectories)
+            .Where(f => System.IO.File.ReadAllText(f).Contains("GetEnvironmentVariable(\"AIDOTNET_"))
+            .Select(f => f.Substring(root.FullName.Length + 1).Replace('\\', '/'))
+            .Where(f => f != "src/AiDotNet.Tensors/Engines/LegacyEnvironmentOption.cs")
+            .ToList();
+        var unexpected = readers.Except(s_notYetConverted).OrderBy(f => f).ToList();
+        Assert.True(unexpected.Count == 0, "Read AIDOTNET_* directly; use LegacyEnvironmentOption: " + string.Join(", ", unexpected));
+        var converted = s_notYetConverted.Except(readers).ToList();
+        Assert.True(converted.Count == 0, "No longer read AIDOTNET_* directly; drop them from the list: " + string.Join(", ", converted));
     }
 
     [Fact]

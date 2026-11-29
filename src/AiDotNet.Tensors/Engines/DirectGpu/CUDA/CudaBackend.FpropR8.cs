@@ -11,8 +11,8 @@ public sealed partial class CudaBackend
     private IGpuBuffer? _fpropR8Partials;
 
     // Operator opt-out for the r8 forward candidates alone.
-    private static readonly bool s_convR8FpropEnv =
-        Environment.GetEnvironmentVariable("AIDOTNET_CONV_R8_FPROP") != "0";
+    private static bool s_convR8FpropEnv =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvR8Forward;
 
     /// <summary>Compiles the 8x8-micro-tile forward kernels (<see cref="Kernels.CudaConvFpropR8Kernels"/>) once.</summary>
     internal bool EnsureFpropR8Module()

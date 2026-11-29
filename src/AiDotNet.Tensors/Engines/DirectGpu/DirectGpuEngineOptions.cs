@@ -140,6 +140,117 @@ public static class DirectGpuEngineOptions
     /// used. Replaces <c>AIDOTNET_TAPE_BAIL_STATS=1</c>.</summary>
     public static bool CountTapeBails { get => CountTapeBailsOption.Value; set => CountTapeBailsOption.Set(value); }
 
+    internal static readonly LegacyEnvironmentOption<bool> AuditResidencyOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_RESIDENT_AUDIT", "DirectGpuEngineOptions.AuditResidency", readEveryTime: false);
+
+    /// <summary>Diagnostic: records every non-resident access on the resident path (and in inference-graph capture) to <see cref="ResidentAuditFile"/>. Default: off. Replaces <c>AIDOTNET_RESIDENT_AUDIT</c>.</summary>
+    public static bool AuditResidency { get => AuditResidencyOption.Value; set => AuditResidencyOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<string?> ResidentAuditFileOption = new(
+        "AIDOTNET_RESIDENT_AUDIT_PATH", "DirectGpuEngineOptions.ResidentAuditFile", null,
+        LegacyEnvironmentParse.Text, readEveryTime: false);
+
+    /// <summary>Where <see cref="AuditResidency"/> writes, or null for a per-process file under the temp directory. Replaces <c>AIDOTNET_RESIDENT_AUDIT_PATH</c>.</summary>
+    public static string? ResidentAuditFile { get => ResidentAuditFileOption.Value; set => ResidentAuditFileOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> TraceBufferAllocationsOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_BUFFER_ALLOC_DIAG", "DirectGpuEngineOptions.TraceBufferAllocations", readEveryTime: false);
+
+    /// <summary>Diagnostic: records every buffer allocation request by size and site. Default: off. Replaces <c>AIDOTNET_BUFFER_ALLOC_DIAG</c>.</summary>
+    public static bool TraceBufferAllocations { get => TraceBufferAllocationsOption.Value; set => TraceBufferAllocationsOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<string?> KernelDiagnosticsDumpFileOption = new(
+        "AIDOTNET_GPU_DIAGNOSTICS_DUMP", "DirectGpuEngineOptions.KernelDiagnosticsDumpFile", null,
+        LegacyEnvironmentParse.Text, readEveryTime: true);
+
+    /// <summary>Diagnostic: where the GPU kernel diagnostics are dumped, or null for no dump. Read when the diagnostics are first used. Replaces <c>AIDOTNET_GPU_DIAGNOSTICS_DUMP</c>.</summary>
+    public static string? KernelDiagnosticsDumpFile { get => KernelDiagnosticsDumpFileOption.Value; set => KernelDiagnosticsDumpFileOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<string?> FallbackLogFileOption = new(
+        "AIDOTNET_GPU_FALLBACK_LOG", "DirectGpuEngineOptions.FallbackLogFile", null,
+        LegacyEnvironmentParse.Text, readEveryTime: false);
+
+    /// <summary>Diagnostic: a file every GPU-to-CPU fallback is appended to, or null for none. Replaces <c>AIDOTNET_GPU_FALLBACK_LOG</c>.</summary>
+    public static string? FallbackLogFile { get => FallbackLogFileOption.Value; set => FallbackLogFileOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> StrictGpuLeasesOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_GPU_LEASE_STRICT", "DirectGpuEngineOptions.StrictGpuLeases", readEveryTime: false);
+
+    /// <summary>Diagnostic: an op that runs without leasing the GPU fails instead of racing a release. Default: off. Replaces <c>AIDOTNET_GPU_LEASE_STRICT</c>.</summary>
+    public static bool StrictGpuLeases { get => StrictGpuLeasesOption.Value; set => StrictGpuLeasesOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> ValidateSparseIndicesOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_VALIDATE_SPARSE_INDICES", "DirectGpuEngineOptions.ValidateSparseIndices", readEveryTime: false);
+
+    /// <summary>Sparse optimizer updates check their indices are unique (a sync). Default: off. Replaces <c>AIDOTNET_VALIDATE_SPARSE_INDICES</c>.</summary>
+    public static bool ValidateSparseIndices { get => ValidateSparseIndicesOption.Value; set => ValidateSparseIndicesOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> ExactTypesSpeedFirstOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_DIRECTGPU_EXACT_TYPES_SPEED_FIRST", "DirectGpuEngineOptions.ExactTypesSpeedFirst", readEveryTime: false);
+
+    /// <summary>The default precision policy runs exact element types speed-first. Default: off. Replaces <c>AIDOTNET_DIRECTGPU_EXACT_TYPES_SPEED_FIRST</c>.</summary>
+    public static bool ExactTypesSpeedFirst { get => ExactTypesSpeedFirstOption.Value; set => ExactTypesSpeedFirstOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> TimeInferenceGraphOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_INFGRAPH_TIMING", "DirectGpuEngineOptions.TimeInferenceGraph", readEveryTime: true);
+
+    /// <summary>Diagnostic: times resident inference-graph replays. Default: off. Replaces <c>AIDOTNET_INFGRAPH_TIMING</c>.</summary>
+    public static bool TimeInferenceGraph { get => TimeInferenceGraphOption.Value; set => TimeInferenceGraphOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> TimeInferenceGraphBreakdownOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_INFGRAPH_TIMING_BREAKDOWN", "DirectGpuEngineOptions.TimeInferenceGraphBreakdown", readEveryTime: true);
+
+    /// <summary>Diagnostic: with <see cref="TimeInferenceGraph"/>, splits each replay's time by phase. Default: off. Replaces <c>AIDOTNET_INFGRAPH_TIMING_BREAKDOWN</c>.</summary>
+    public static bool TimeInferenceGraphBreakdown { get => TimeInferenceGraphBreakdownOption.Value; set => TimeInferenceGraphBreakdownOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> VerifyGraphReplayOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_REPLAY_VERIFY", "DirectGpuEngineOptions.VerifyGraphReplay", readEveryTime: true);
+
+    /// <summary>Diagnostic: checks each inference-graph replay against an eager run. Default: off. Replaces <c>AIDOTNET_REPLAY_VERIFY</c>.</summary>
+    public static bool VerifyGraphReplay { get => VerifyGraphReplayOption.Value; set => VerifyGraphReplayOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> VerifyResidentGraphOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_RESIDENT_VERIFY", "DirectGpuEngineOptions.VerifyResidentGraph", readEveryTime: true);
+
+    /// <summary>Diagnostic: checks the resident inference graph against a reference forward before capture. Default: off. Replaces <c>AIDOTNET_RESIDENT_VERIFY</c>.</summary>
+    public static bool VerifyResidentGraph { get => VerifyResidentGraphOption.Value; set => VerifyResidentGraphOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<int?> InferenceGraphWarmupRunsOption = new(
+        "AIDOTNET_INFGRAPH_WARMUP", "DirectGpuEngineOptions.InferenceGraphWarmupRuns", null,
+        static v => int.TryParse(v, out int n) && n >= 1 ? n : (int?)null, readEveryTime: true);
+
+    /// <summary>Eager runs before a resident inference graph captures, or null for the caller's count. Replaces <c>AIDOTNET_INFGRAPH_WARMUP</c>.</summary>
+    public static int? InferenceGraphWarmupRuns
+    {
+        get => InferenceGraphWarmupRunsOption.Value;
+        set
+        {
+            if (value < 1) throw new ArgumentOutOfRangeException(nameof(value), value, "At least 1.");
+            InferenceGraphWarmupRunsOption.Set(value);
+        }
+    }
+
+    internal static readonly LegacyEnvironmentOption<Gpu.PrecisionMode?> AutocastPrecisionOption = new(
+        "AIDOTNET_AUTOCAST", "DirectGpuEngineOptions.AutocastPrecision", null,
+        static v => Gpu.AutocastScope.TryParsePrecision(v, out var p) ? p : (Gpu.PrecisionMode?)null, readEveryTime: true);
+
+    /// <summary>The autocast precision <see cref="Gpu.AutocastScope.EnableFromEnvironment"/> enables, or null for none. Replaces <c>AIDOTNET_AUTOCAST</c>.</summary>
+    public static Gpu.PrecisionMode? AutocastPrecision { get => AutocastPrecisionOption.Value; set => AutocastPrecisionOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> VerboseInitializationOption = new(
+        "AIDOTNET_VERBOSE_INIT", "DirectGpuEngineOptions.VerboseInitialization", false,
+        static v => true, readEveryTime: false);
+
+    /// <summary>GPU auto-detection logs its steps (the deprecated variable turned it on when set to anything). Read at assembly load, so only the variable can affect that first detection. Default: off. Replaces <c>AIDOTNET_VERBOSE_INIT</c>.</summary>
+    public static bool VerboseInitialization { get => VerboseInitializationOption.Value; set => VerboseInitializationOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<int?> SimulatedGpuCountOption = new(
+        "AIDOTNET_GPU_COUNT", "DirectGpuEngineOptions.SimulatedGpuCount", null,
+        static v => int.TryParse(v, out int n) ? n : (int?)null, readEveryTime: true);
+
+    /// <summary>Testing: the GPU count the multi-GPU manager reports where it cannot enumerate devices, or null. Replaces <c>AIDOTNET_GPU_COUNT</c>.</summary>
+    public static int? SimulatedGpuCount { get => SimulatedGpuCountOption.Value; set => SimulatedGpuCountOption.Set(value); }
+
     /// <summary>Tests: every switch back to never set, forgetting the deprecated variables' readings and warnings.</summary>
     internal static void ResetForTests()
     {

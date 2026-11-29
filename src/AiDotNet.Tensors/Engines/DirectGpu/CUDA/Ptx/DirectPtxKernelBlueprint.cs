@@ -69,7 +69,7 @@ internal static class DirectPtxArchitecture
     // Null when AIDOTNET_DECLARED_KERNELS_ARCH is unset (the documented lanes); empty for "all"; otherwise the
     // capabilities it lists. Read once: the variable is a deployment decision, not a per-call one.
     private static readonly HashSet<int>? s_releasedCodegenArchitectures = ParseReleasedArchitectures(
-        Environment.GetEnvironmentVariable("AIDOTNET_DECLARED_KERNELS_ARCH"));
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.DeclaredKernelArchitectures);
 
     private static HashSet<int>? ParseReleasedArchitectures(string? configured)
     {

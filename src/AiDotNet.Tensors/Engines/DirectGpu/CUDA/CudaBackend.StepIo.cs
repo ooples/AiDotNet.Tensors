@@ -45,7 +45,7 @@ public sealed partial class CudaBackend
     {
         if (inputs is null) throw new ArgumentNullException(nameof(inputs));
         if (lengths is null || lengths.Count != inputs.Count) throw new ArgumentException("One length per input.", nameof(lengths));
-        if (!IsAvailable || inputs.Count > StepIoMaxInputs || Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_STEP_IO") == "0"
+        if (!IsAvailable || inputs.Count > StepIoMaxInputs || !AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.GraphStepIo
             || !EnsureStepIoModule())
             return null;
         long total = 0;

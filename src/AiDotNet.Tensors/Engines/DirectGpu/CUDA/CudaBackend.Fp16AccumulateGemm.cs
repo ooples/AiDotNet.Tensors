@@ -29,10 +29,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 /// </summary>
 public sealed partial class CudaBackend
 {
-    private static readonly bool s_fp16AccumulateEnabled =
-        Environment.GetEnvironmentVariable("AIDOTNET_FP16_ACCUMULATE") != "0";
-    private static readonly bool s_fp16AccumulateForced =
-        Environment.GetEnvironmentVariable("AIDOTNET_FP16_ACCUMULATE") == "1";
+    private static bool s_fp16AccumulateEnabled => AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.Fp16Accumulate != false;
+    private static bool s_fp16AccumulateForced => AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.Fp16Accumulate == true;
 
     // Below this much work the GEMM is bound by memory or latency, not the MMA rate, so FP16 accumulation buys nothing
     // (RTX 3080 probe: 3136x64x576 0.99x), and timing it against cuBLAS would cost more than it can return.
@@ -192,8 +190,8 @@ public sealed partial class CudaBackend
 
     // AIDOTNET_MMA_RATE_SOURCE: "auto" (default) asks the driver first and measures when it cannot answer; "driver"
     // never measures; "probe" never asks the driver. An unrecognised value keeps the default.
-    private static readonly MmaRateSourcePolicy s_defaultMmaRateSource =
-        ParseMmaRateSource(Environment.GetEnvironmentVariable("AIDOTNET_MMA_RATE_SOURCE"));
+    private static MmaRateSourcePolicy s_defaultMmaRateSource =>
+        ParseMmaRateSource(AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.MmaRateSource);
 
     internal static MmaRateSourcePolicy ParseMmaRateSource(string? value) =>
         (value ?? string.Empty).Trim().ToLowerInvariant() switch

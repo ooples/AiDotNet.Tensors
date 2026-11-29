@@ -126,7 +126,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu
         /// </remarks>
         static GpuKernelDiagnostics()
         {
-            var path = Environment.GetEnvironmentVariable("AIDOTNET_GPU_DIAGNOSTICS_DUMP");
+            var path = AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.KernelDiagnosticsDumpFile;
             if (string.IsNullOrEmpty(path)) return;
 
             // Pin the location NOW. A relative dump path resolves against the working directory at the

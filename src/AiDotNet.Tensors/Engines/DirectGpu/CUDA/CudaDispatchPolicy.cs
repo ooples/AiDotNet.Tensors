@@ -92,7 +92,7 @@ internal static class CudaDispatchPolicy
         get
         {
             if (_allowTF32Override.HasValue) return _allowTF32Override.Value;
-            return string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AIDOTNET_DISABLE_TF32"));
+            return AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.AllowTf32;
         }
         set => _allowTF32Override = value;
     }
@@ -109,7 +109,7 @@ internal static class CudaDispatchPolicy
     /// </summary>
     public static bool ConvReducedPrecisionTF32
     {
-        get => _convTF32Override ?? Environment.GetEnvironmentVariable("AIDOTNET_CONV_TF32") != "0";
+        get => _convTF32Override ?? AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvTf32;
         set => _convTF32Override = value;
     }
 
@@ -123,7 +123,7 @@ internal static class CudaDispatchPolicy
     /// </summary>
     public static bool ConvWinogradF4
     {
-        get => _convWinogradF4Override ?? Environment.GetEnvironmentVariable("AIDOTNET_CONV_WINOGRAD_F4") == "1";
+        get => _convWinogradF4Override ?? AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvWinogradF4;
         set => _convWinogradF4Override = value;
     }
 
