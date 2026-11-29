@@ -9,7 +9,11 @@ struct CeAffPro { const float* s; const float* t;
         float v = fmaf(x, s[c], t[c]);
         return v > 0.0f ? v : ((__float_as_int(v) & 0x7fffffff) > 0x7f800000 ? v : 0.0f); } };
 struct CeBiasEpi { const float* b; int f;
-    __device__ __forceinline__ float operator()(int, int c, int, float y) const { if (f & 1) y += b[c]; if (f & 2) y = fmaxf(y, 0.0f); return (f & 4) ? fminf(y, 6.0f) : y; } };
+    __device__ __forceinline__ float operator()(int, int c, int, float y) const {
+        if (f & 1) y += b[c];
+        bool nan = (__float_as_int(y) & 0x7fffffff) > 0x7f800000;   // ReLU / ReLU6 pass a NaN, as the CPU's do
+        if ((f & 2) && !nan) y = fmaxf(y, 0.0f);
+        return ((f & 4) && !nan) ? fminf(y, 6.0f) : y; } };
 #define CE_FPROP_KERNEL(NAME, BM, TAPU, MAIN) \
 extern "C" __global__ __launch_bounds__(256) void NAME( \
     const float* __restrict__ input, const float* __restrict__ kernel, float* __restrict__ out, \

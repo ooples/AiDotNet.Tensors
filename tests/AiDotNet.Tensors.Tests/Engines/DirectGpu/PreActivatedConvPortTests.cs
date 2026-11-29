@@ -76,6 +76,66 @@ public sealed class PreActivatedConvPortTests
     }
 #endif
 
+    // NaN through the unfused path's pieces and every convolution route's epilogue (see CheckNanSemantics).
+    [SkippableFact]
+    public void Cuda_nan_passes_batch_norm_relu_and_conv_epilogues()
+    {
+        Skip.IfNot(AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.IsCudaAvailable, "CUDA is not available.");
+        using var backend = new AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA backend did not initialize.");
+        var ids = new List<string>(backend.Conv2DForwardSlot.CandidateIds);
+        ids.AddRange(backend.Conv2DForwardVendorSlot.CandidateIds);
+        CheckNanSemantics(backend, ids, () =>
+        {
+            backend.Conv2DForwardSlot.InvalidateDecisions();
+            backend.Conv2DForwardVendorSlot.InvalidateDecisions();
+        });
+    }
+
+    [SkippableFact]
+    public void OpenCl_nan_passes_batch_norm_relu_and_conv_epilogues()
+    {
+        Skip.IfNot(DirectOpenClContext.IsAvailable && DirectOpenClContext.GetDeviceCount() > 0, "No OpenCL device.");
+        using var backend = new OpenClBackend(deviceIndex: 0);
+        Skip.IfNot(backend.IsAvailable, "OpenCL backend did not initialize.");
+        CheckNanSemantics(backend, backend.Conv2DForwardSlot.CandidateIds, backend.Conv2DForwardSlot.InvalidateDecisions);
+    }
+
+    [SkippableFact]
+    public void Vulkan_nan_passes_batch_norm_relu_and_conv_epilogues()
+    {
+        var backend = VulkanBackend.Instance;
+        Skip.IfNot(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan with a GLSL compiler is not available.");
+        CheckNanSemantics(backend, backend.Conv2DForwardSlot.CandidateIds, backend.Conv2DForwardSlot.InvalidateDecisions);
+    }
+
+    [SkippableFact]
+    public void Metal_nan_passes_batch_norm_relu_and_conv_epilogues()
+    {
+        Skip.IfNot(System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.OSX),
+            "Metal is only available on macOS.");
+        using var backend = new MetalBackend();
+        Skip.IfNot(backend.IsAvailable, "Metal is not available.");
+        CheckNanSemantics(backend, backend.Conv2DForwardSlot.CandidateIds, backend.Conv2DForwardSlot.InvalidateDecisions);
+    }
+
+    [SkippableFact]
+    public void Hip_nan_passes_batch_norm_relu_and_conv_epilogues()
+    {
+        using var backend = new HipBackend();
+        Skip.IfNot(backend.IsAvailable, "HIP is not available.");
+        CheckNanSemantics(backend, backend.Conv2DForwardSlot.CandidateIds, backend.Conv2DForwardSlot.InvalidateDecisions);
+    }
+
+#if NET7_0_OR_GREATER
+    [SkippableFact]
+    public void WebGpu_nan_passes_batch_norm_relu_and_conv_epilogues()
+    {
+        var backend = DawnHostedWebGpu.BackendOrSkip();
+        CheckNanSemantics(backend, backend.Conv2DForwardSlot.CandidateIds, backend.Conv2DForwardSlot.InvalidateDecisions);
+    }
+#endif
+
     [SkippableFact]
     public void Hip_module_compiles_as_cuda_cxx()
     {
@@ -143,12 +203,144 @@ public sealed class PreActivatedConvPortTests
         return took;
     }
 
-    // As Shapes, no activation after the convolution; the inputs get NaNs.
+    // As Shapes; the inputs get NaNs. With and without the ReLU after the convolution: it passes a NaN too.
     private static readonly int[][] NanShapes =
     {
         new[] { 2, 3, 6, 5, 4, 3, 1, 1, 1, 1, 0 },     // 3x3 padded, bias: a NaN spreads to its 3x3 neighbourhood
         new[] { 1, 4, 5, 5, 3, 1, 1, 0, 1, 0, 0 },     // 1x1: a NaN reaches exactly its own pixel
+        new[] { 2, 3, 6, 5, 4, 3, 1, 1, 1, 1, 1 },
+        new[] { 1, 4, 5, 5, 3, 1, 1, 0, 1, 0, 1 },
     };
+
+    // NaN through the pieces of the unfused path and every convolution route, as the CPU engine computes it (its ReLU,
+    // batch norm + ReLU and convolution ReLU all pass a NaN), so the fused pre-activated convolution and the unfused
+    // batch norm, ReLU, convolution, bias, ReLU agree on NaN on every backend:
+    // 1. batch norm + ReLU (inference): NaN where the input is NaN, else the host's value;
+    // 2. the ReLU kernel (the unfused activation pass): NaN passes, negatives clamp;
+    // 3. the convolution with bias and ReLU (TryConv2DBiasActivation) through every candidate route of the slot, forced
+    //    by override: every output whose taps read a NaN is NaN, every other matches the host.
+    // Outputs start at a finite sentinel, so a NaN must have been written.
+    private static void CheckNanSemantics(IDirectGpuBackend backend, IReadOnlyList<string> routes, Action invalidate)
+    {
+        const float Sentinel = 12345f;
+        float[] Filled(int n) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = Sentinel; return a; }
+
+        int batch = 2, channels = 3, spatial = 20;
+        int count = batch * channels * spatial;
+        var x = Rand(count, 11, -2f, 2f);
+        for (int i = 3; i < count; i += 7) x[i] = float.NaN;
+        var gamma = Rand(channels, 12, 0.5f, 1.5f);
+        var beta = Rand(channels, 13, -0.3f, 0.3f);
+        var mean = Rand(channels, 14, -0.2f, 0.2f);
+        var variance = Rand(channels, 15, 0.1f, 2f);
+        const float eps = 1e-5f;
+        using (var xb = backend.AllocateBuffer(x))
+        using (var gb = backend.AllocateBuffer(gamma))
+        using (var bb = backend.AllocateBuffer(beta))
+        using (var mb = backend.AllocateBuffer(mean))
+        using (var vb = backend.AllocateBuffer(variance))
+        using (var sm = backend.AllocateBuffer(channels))
+        using (var si = backend.AllocateBuffer(channels))
+        using (var yb = backend.AllocateBuffer(Filled(count)))
+        using (var rb = backend.AllocateBuffer(Filled(count)))
+        {
+            bool fused = backend.TryFusedBatchNormActivation(xb, yb, gb, bb, mb, vb, sm, si, batch, channels, spatial, eps,
+                0.1f, training: false, FusedActivationType.ReLU);
+            backend.Relu(xb, rb, count);
+            backend.Synchronize();
+            var y = backend.DownloadBuffer(yb);
+            var r = backend.DownloadBuffer(rb);
+            for (int i = 0; i < count; i++)
+            {
+                int c = i / spatial % channels;
+                if (float.IsNaN(x[i]))
+                {
+                    if (fused) Assert.True(float.IsNaN(y[i]), $"batch norm + ReLU [{i}] = {y[i]}, expected NaN");
+                    Assert.True(float.IsNaN(r[i]), $"ReLU [{i}] = {r[i]}, expected NaN");
+                    continue;
+                }
+                Assert.Equal(x[i] > 0f ? x[i] : 0f, r[i]);
+                if (!fused) continue;
+                double v = (x[i] - mean[c]) * gamma[c] / Math.Sqrt(variance[c] + eps) + beta[c];
+                if (v < 0) v = 0;
+                Assert.True(Math.Abs(v - y[i]) <= 1e-4 * (1 + Math.Abs(v)), $"batch norm + ReLU [{i}] = {y[i]}, expected {v}");
+            }
+        }
+
+        var conv = Assert.IsAssignableFrom<IConvBiasActivationBackend>(backend);
+        var op = TunedKernelOp.Conv2DForward;
+        var previous = TunedKernelPolicy.OverrideFor(op);
+        try
+        {
+            // batch, inC, H(=W), outC, k: shapes the 3x3 (Winograd, tiled) and the 1x1 (pointwise, batch-1 GEMM) routes admit.
+            foreach (var s in new[] { new[] { 2, 8, 6, 8, 3 }, new[] { 1, 8, 6, 8, 3 }, new[] { 2, 8, 6, 8, 1 }, new[] { 1, 8, 6, 8, 1 } })
+                foreach (var route in routes)
+                {
+                    TunedKernelPolicy.SetOverride(op, route);
+                    invalidate();
+                    int nb = s[0], ci = s[1], hw = s[2], co = s[3], k = s[4], pad = k / 2;
+                    var input = Rand(nb * ci * hw * hw, 21, -1f, 1f);
+                    for (int i = 4; i < input.Length; i += 53) input[i] = float.NaN;
+                    var w = Rand(co * ci * k * k, 22, -0.5f, 0.5f);
+                    var bias = Rand(co, 23, -0.2f, 0.2f);
+                    using var ib = backend.AllocateBuffer(input);
+                    using var wb = backend.AllocateBuffer(w);
+                    using var bb = backend.AllocateBuffer(bias);
+                    using var ob = backend.AllocateBuffer(Filled(nb * co * hw * hw));
+                    Assert.True(conv.TryConv2DBiasActivation(ib, wb, bb, ob, nb, ci, hw, hw, co, hw, hw, k, k, 1, 1, pad, pad,
+                        1, 1, FusedActivationType.ReLU), route);
+                    backend.Synchronize();
+                    var o = backend.DownloadBuffer(ob);
+                    for (int n = 0; n < nb; n++)
+                        for (int oc = 0; oc < co; oc++)
+                            for (int py = 0; py < hw; py++)
+                                for (int px = 0; px < hw; px++)
+                                {
+                                    double sum = bias[oc], magnitude = Math.Abs(bias[oc]);
+                                    for (int c = 0; c < ci; c++)
+                                        for (int ky = 0; ky < k; ky++)
+                                            for (int kx = 0; kx < k; kx++)
+                                            {
+                                                int iy = py - pad + ky, ix = px - pad + kx;
+                                                if (iy < 0 || iy >= hw || ix < 0 || ix >= hw) continue;
+                                                double term = (double)input[((n * ci + c) * hw + iy) * hw + ix]
+                                                    * w[((oc * ci + c) * k + ky) * k + kx];
+                                                sum += term;
+                                                magnitude += Math.Abs(term);
+                                            }
+                                    float got = o[((n * co + oc) * hw + py) * hw + px];
+                                    string at = $"{route} [{string.Join(",", s)}] y[{n},{oc},{py},{px}] = {got}";
+                                    if (double.IsNaN(sum)) { Assert.True(float.IsNaN(got), at + ", expected NaN"); continue; }
+                                    // A Winograd route transforms a whole (m + k - 1)^2 input tile per m x m output tile, so
+                                    // a NaN anywhere in that input tile (any channel) reaches every output of the tile, as in
+                                    // cuDNN and oneDNN. Only there may an output that reads no NaN tap be NaN.
+                                    if (float.IsNaN(got) && WinogradTileReadsNaN(route, input, n, ci, hw, k, pad, py, px)) continue;
+                                    if (sum < 0) sum = 0;
+                                    // TF32, Winograd, reassociated GEMMs: a few 1e-3 of the terms' magnitude.
+                                    Assert.True(Math.Abs(sum - got) <= 5e-3 * (1 + magnitude), at + $", expected {sum}");
+                                }
+                }
+        }
+        finally
+        {
+            TunedKernelPolicy.SetOverride(op, previous);
+            invalidate();
+        }
+    }
+
+    /// <summary>Whether the Winograd output tile holding (py, px) transforms an input tile with a NaN in it; false for
+    /// routes that are not Winograd. F(4x4, 3x3) for the F43 routes, F(2x2, 3x3) for the others.</summary>
+    private static bool WinogradTileReadsNaN(string route, float[] input, int n, int ci, int hw, int k, int pad, int py, int px)
+    {
+        if (!route.Contains("winograd")) return false;
+        int m = route.Contains("f43") ? 4 : 2, span = m + k - 1;
+        int y0 = py / m * m - pad, x0 = px / m * m - pad;
+        for (int c = 0; c < ci; c++)
+            for (int iy = Math.Max(0, y0); iy < Math.Min(hw, y0 + span); iy++)
+                for (int ix = Math.Max(0, x0); ix < Math.Min(hw, x0 + span); ix++)
+                    if (float.IsNaN(input[((n * ci + c) * hw + iy) * hw + ix])) return true;
+        return false;
+    }
 
     private static float[] Rand(int n, int seed, float lo, float hi)
     {
