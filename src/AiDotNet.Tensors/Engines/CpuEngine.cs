@@ -44870,11 +44870,11 @@ public partial class CpuEngine : ITensorLevelEngine
                             e => BackwardFunctions<T>.SpiralConvRecorded(e, ins[0], indices, spiralLength, ins[1], ins[2])))
                         return;
                     var indexTensor = new Tensor<int>(indices, new[] { indices.Length / spiralLength, spiralLength });
-                    DifferentiableOps.AccumulateGrad(grads, ins[0],
+                    if (DifferentiableOps.IsGradientRequired(ins[0])) DifferentiableOps.AccumulateGrad(grads, ins[0],
                         MeshConvolutionOperations.SpiralConvBackwardInput(gradOutput, indexTensor, ins[1], inputChannels), eng);
-                    DifferentiableOps.AccumulateGrad(grads, ins[1],
+                    if (DifferentiableOps.IsGradientRequired(ins[1])) DifferentiableOps.AccumulateGrad(grads, ins[1],
                         MeshConvolutionOperations.SpiralConvBackwardWeights(gradOutput, ins[0], indexTensor), eng);
-                    DifferentiableOps.AccumulateGrad(grads, ins[2], MeshConvolutionOperations.SpiralConvBackwardBias(gradOutput), eng);
+                    if (DifferentiableOps.IsGradientRequired(ins[2])) DifferentiableOps.AccumulateGrad(grads, ins[2], MeshConvolutionOperations.SpiralConvBackwardBias(gradOutput), eng);
                 });
         }
         return result;

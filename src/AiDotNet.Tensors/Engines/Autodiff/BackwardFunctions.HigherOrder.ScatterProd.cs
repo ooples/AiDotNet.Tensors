@@ -94,7 +94,7 @@ internal static partial class BackwardFunctions<T>
             for (int i = 0; i < from.Length; i++) from[i] = i;
             return SparseMap(packed, (int[])shape.Clone(), targets.ToArray(), from, null);
         }
-        DifferentiableOps.AccumulateGrad(grads, tensor, Assemble(selfParts, selfPositions, tensor._shape), engine);
-        DifferentiableOps.AccumulateGrad(grads, source, Assemble(sourceParts, sourceTargets, source._shape), engine);
+        if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, Assemble(selfParts, selfPositions, tensor._shape), engine);
+        if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, Assemble(sourceParts, sourceTargets, source._shape), engine);
     }
 }

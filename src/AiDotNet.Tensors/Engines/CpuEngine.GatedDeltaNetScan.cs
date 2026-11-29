@@ -841,10 +841,10 @@ public partial class CpuEngine
                 batch, seqLen, modelDim, numHeads, headDim, keyScale, decayFirst);
         }
 
-        DifferentiableOps.AccumulateGrad(grads, qProj, dQ, engine);
-        DifferentiableOps.AccumulateGrad(grads, kProj, dK, engine);
-        DifferentiableOps.AccumulateGrad(grads, vProj, dV, engine);
-        DifferentiableOps.AccumulateGrad(grads, alpha, dA, engine);
-        DifferentiableOps.AccumulateGrad(grads, beta, dB, engine);
+        if (DifferentiableOps.IsGradientRequired(qProj)) DifferentiableOps.AccumulateGrad(grads, qProj, dQ, engine);
+        if (DifferentiableOps.IsGradientRequired(kProj)) DifferentiableOps.AccumulateGrad(grads, kProj, dK, engine);
+        if (DifferentiableOps.IsGradientRequired(vProj)) DifferentiableOps.AccumulateGrad(grads, vProj, dV, engine);
+        if (DifferentiableOps.IsGradientRequired(alpha)) DifferentiableOps.AccumulateGrad(grads, alpha, dA, engine);
+        if (DifferentiableOps.IsGradientRequired(beta)) DifferentiableOps.AccumulateGrad(grads, beta, dB, engine);
     }
 }

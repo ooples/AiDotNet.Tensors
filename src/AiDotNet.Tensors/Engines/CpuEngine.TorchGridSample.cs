@@ -84,8 +84,8 @@ public partial class CpuEngine
                     }
                 }
             }
-        DifferentiableOps.AccumulateGrad(grads, input, FromDoubles<T>((int[])input._shape.Clone(), i => dx[i]), engine);
-        DifferentiableOps.AccumulateGrad(grads, grid, FromDoubles<T>((int[])grid._shape.Clone(), i => dg[i]), engine);
+        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, FromDoubles<T>((int[])input._shape.Clone(), i => dx[i]), engine);
+        if (DifferentiableOps.IsGradientRequired(grid)) DifferentiableOps.AccumulateGrad(grads, grid, FromDoubles<T>((int[])grid._shape.Clone(), i => dg[i]), engine);
     }
 
     // The create-graph path of GridSample3DBackward, kept out of it so its first-order path allocates no closure.
