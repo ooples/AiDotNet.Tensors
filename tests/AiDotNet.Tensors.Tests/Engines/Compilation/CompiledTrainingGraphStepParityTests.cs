@@ -2015,10 +2015,15 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
         }
     }
 
-    /// <summary>Host transfers the engine's CUDA backend made inside its own stream captures so far.</summary>
+    /// <summary>
+    /// Host transfers made inside a stream capture so far: the engine's CUDA backend entry points, plus every raw driver
+    /// transfer or synchronous allocation this thread issued while capturing (cuDNN workspaces, cuBLAS memory, the binding
+    /// wrappers), which no backend counter sees.
+    /// </summary>
     private static long CaptureHostTransfers(IEngine engine) =>
-        engine is DirectGpuTensorEngine g && g.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend cuda
-            ? cuda.HostTransfersDuringCapture : 0;
+        (engine is DirectGpuTensorEngine g && g.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend cuda
+            ? cuda.HostTransfersDuringCapture : 0)
+        + AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.RawHostTransfersDuringCaptureOnThisThread;
 
     /// <summary>
     /// A null <see cref="CompiledTrainingPlan{T}.GraphCaptureFailureReason"/> also means capture was never tried (an
