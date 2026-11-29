@@ -168,13 +168,40 @@ public partial class DirectGpuTensorEngine
     // one layout, so a shared copy is the same whichever way it was made.
     private static IGpuBuffer NarrowOperand(IChannelsLastMixedConvBackend channelsLast, IDirectGpuBackend backend,
         IGpuBuffer source, OwnedBuffer scratch, (int Outer, int Channels, int Spatial) shape,
-        GpuMixedPrecisionDataType type, in AutocastConvRoute route = default, bool sourceChannelsLast = false)
+        GpuMixedPrecisionDataType type, in AutocastConvRoute route = default, bool sourceChannelsLast = false,
+        StepNarrowing stepNarrowing = StepNarrowing.None)
     {
         var share = NarrowedOperandShare.Current;
         if (share?.Find(source, shape.Outer, shape.Channels, shape.Spatial, (int)type) is { } shared)
         {
             Interlocked.Increment(ref s_sharedNarrowings);
             return shared;
+        }
+        // #1751: inside a compiled step body, a backward pass reads the copy its convolution's forward narrowed, and
+        // the forward narrows into a copy kept for it (StepScratchPool.NarrowedOperands).
+        if (stepNarrowing != StepNarrowing.None && !sourceChannelsLast && s_reuseForwardNarrowings
+            && t_scratchPool is { } stepPool && stepPool.Engine.ResidentStepActive)
+        {
+            var key = new StepScratchPool.NarrowedOperandKey(source.Handle, shape.Outer, shape.Channels, shape.Spatial,
+                (int)type);
+            if (stepNarrowing == StepNarrowing.Consume)
+            {
+                if (stepPool.ConsumeNarrowedOperand(key) is { } kept) return kept;
+            }
+            // Only a forward's narrowing is kept: inside a backward function (a transposed convolution's input
+            // gradient runs a forward pass there) the operand is a gradient a later action may overwrite.
+            else if (share is null)
+            {
+                bool capturing = backend is IGpuGraphCapture { SupportsGraphCapture: true } capture
+                                 && capture.IsStreamCapturing();
+                if (stepPool.ProduceNarrowedOperand(backend, key,
+                        HalfStorageFloats(checked(shape.Outer * shape.Channels * shape.Spatial)),
+                        mayAllocate: !capturing) is { } target)
+                {
+                    channelsLast.NarrowToChannelsLast(source, target, shape.Outer, shape.Channels, shape.Spatial, type);
+                    return target;
+                }
+            }
         }
         if (sourceChannelsLast)
             route.Convert.ConvertFloatToFftStorage(source, scratch.Buffer, checked(shape.Outer * shape.Channels * shape.Spatial),
@@ -184,6 +211,20 @@ public partial class DirectGpuTensorEngine
         share?.Adopt(source, shape.Outer, shape.Channels, shape.Spatial, (int)type, scratch, backend);
         return scratch.Buffer;
     }
+
+    /// <summary>How a narrowing takes part in the compiled step's forward-to-backward reuse (#1751).</summary>
+    private enum StepNarrowing
+    {
+        /// <summary>Not shared across the step.</summary>
+        None,
+        /// <summary>A forward operand a backward pass reads again (the filter, the input): narrowed into a kept copy.</summary>
+        Produce,
+        /// <summary>A backward operand the forward narrowed: read from the kept copy when this step made it.</summary>
+        Consume,
+    }
+
+    /// <summary>Whether backward passes reuse the forward's narrowed operands (tests compare both routes).</summary>
+    internal static bool s_reuseForwardNarrowings = true;
 
     /// <summary>Narrowings skipped because another pass of the same backward had narrowed that operand.</summary>
     internal static long SharedNarrowings => Interlocked.Read(ref s_sharedNarrowings);
@@ -340,8 +381,24 @@ public partial class DirectGpuTensorEngine
         IGpuBuffer output, int batch, int inChannels, int inHeight, int inWidth, int outChannels, int outHeight,
         int outWidth, int kernelH, int kernelW, int strideH, int strideW, int padH, int padW, int dilationH,
         int dilationW, out AutocastConvRoute executedRoute)
+        => TryAutocastConv2DForward(backend, input, kernel, output, batch, inChannels, inHeight, inWidth, outChannels,
+            outHeight, outWidth, kernelH, kernelW, strideH, strideW, padH, padW, dilationH, dilationW, out executedRoute,
+            epilogueBias: null, FusedActivationType.None, wantEpilogue: false, out _);
+
+    /// <summary>
+    /// The autocast forward convolution that, when <paramref name="wantEpilogue"/>, also offers the convolution's
+    /// epilogue (the per-channel <paramref name="epilogueBias"/>, null for none, then <paramref name="epilogueActivation"/>)
+    /// to the pass that widens the 16-bit output (#1751). <paramref name="epilogueFused"/> says whether it was applied
+    /// there; when false the caller adds the bias and applies the activation itself, as before.
+    /// </summary>
+    private bool TryAutocastConv2DForward(IDirectGpuBackend backend, IGpuBuffer input, IGpuBuffer kernel,
+        IGpuBuffer output, int batch, int inChannels, int inHeight, int inWidth, int outChannels, int outHeight,
+        int outWidth, int kernelH, int kernelW, int strideH, int strideW, int padH, int padW, int dilationH,
+        int dilationW, out AutocastConvRoute executedRoute, IGpuBuffer? epilogueBias,
+        FusedActivationType epilogueActivation, bool wantEpilogue, out bool epilogueFused)
     {
         executedRoute = default;
+        epilogueFused = false;
         if (!TryResolveAutocastConvRoute(backend, out var route)) return false;
         int inputCount = checked(batch * inChannels * inHeight * inWidth);
         int kernelCount = checked(outChannels * inChannels * kernelH * kernelW);
@@ -354,7 +411,8 @@ public partial class DirectGpuTensorEngine
             output16 = AllocateTransientScratch(backend, HalfStorageFloats(outputCount), fullyWritten: true);
             if (!TryAutocastConvChannelsLast(backend, route, 0, input, kernel, output, input16, kernel16,
                     output16.Buffer, batch, inChannels, inHeight, inWidth, outChannels, outHeight, outWidth, kernelH,
-                    kernelW, strideH, strideW, padH, padW, dilationH, dilationW))
+                    kernelW, strideH, strideW, padH, padW, dilationH, dilationW, wantEpilogue, epilogueBias,
+                    epilogueActivation, out epilogueFused))
             {
                 route.Convert.ConvertFloatToFftStorage(input, input16.Buffer, inputCount, route.Storage);
                 route.Convert.ConvertFloatToFftStorage(kernel, kernel16.Buffer, kernelCount, route.Storage);
@@ -560,7 +618,19 @@ public partial class DirectGpuTensorEngine
         IGpuBuffer a, IGpuBuffer b, IGpuBuffer c, OwnedBuffer a16Scratch, OwnedBuffer b16Scratch, IGpuBuffer c16, int batch, int inChannels, int inHeight,
         int inWidth, int outChannels, int outHeight, int outWidth, int kernelH, int kernelW, int strideH, int strideW,
         int padH, int padW, int dilationH, int dilationW)
+        => TryAutocastConvChannelsLast(backend, route, pass, a, b, c, a16Scratch, b16Scratch, c16, batch, inChannels,
+            inHeight, inWidth, outChannels, outHeight, outWidth, kernelH, kernelW, strideH, strideW, padH, padW,
+            dilationH, dilationW, wantEpilogue: false, epilogueBias: null, FusedActivationType.None, out _);
+
+    // wantEpilogue (forward pass only): widen the output with the bias and activation folded in when the backend can
+    // (IChannelsLastMixedConvBackend.TryWidenFromChannelsLastBiasActivation); epilogueFused reports whether it did.
+    private static bool TryAutocastConvChannelsLast(IDirectGpuBackend backend, in AutocastConvRoute route, int pass,
+        IGpuBuffer a, IGpuBuffer b, IGpuBuffer c, OwnedBuffer a16Scratch, OwnedBuffer b16Scratch, IGpuBuffer c16, int batch, int inChannels, int inHeight,
+        int inWidth, int outChannels, int outHeight, int outWidth, int kernelH, int kernelW, int strideH, int strideW,
+        int padH, int padW, int dilationH, int dilationW, bool wantEpilogue, IGpuBuffer? epilogueBias,
+        FusedActivationType epilogueActivation, out bool epilogueFused)
     {
+        epilogueFused = false;
         if (route.Conv is not IChannelsLastMixedConvBackend channelsLast
             || !channelsLast.SupportsChannelsLastMixedConv(route.DataType))
             return false;
@@ -579,9 +649,13 @@ public partial class DirectGpuTensorEngine
             _ => (x, y, w),
         };
         var type = route.DataType;
-        // Shared only inside a convolution's backward function (outside one there is no share).
-        var a16 = NarrowOperand(channelsLast, backend, a, a16Scratch, aShape, type);
-        var b16 = NarrowOperand(channelsLast, backend, b, b16Scratch, bShape, type);
+        // Shared only inside a convolution's backward function (outside one there is no share). Across the compiled
+        // step: the forward's filter and input are the data gradient's filter (pass 1, a) and the filter gradient's
+        // input (pass 2, a).
+        var a16 = NarrowOperand(channelsLast, backend, a, a16Scratch, aShape, type,
+            stepNarrowing: pass == 0 ? StepNarrowing.Produce : StepNarrowing.Consume);
+        var b16 = NarrowOperand(channelsLast, backend, b, b16Scratch, bShape, type,
+            stepNarrowing: pass == 0 ? StepNarrowing.Produce : StepNarrowing.None);
         ThrowIfAutocastConvFaultInjected();
         if (!channelsLast.TryConv2DMixedChannelsLast(pass, a16, b16, c16, batch, inChannels, inHeight, inWidth,
                 outChannels, outHeight, outWidth, kernelH, kernelW, strideH, strideW, padH, padW, dilationH, dilationW,
@@ -589,6 +663,13 @@ public partial class DirectGpuTensorEngine
         {
             if (shapeUnsupported) s_channelsLastAutocastDeclined.TryAdd(key, 0);
             return false;
+        }
+        if (wantEpilogue && pass == 0
+            && channelsLast.TryWidenFromChannelsLastBiasActivation(c16, c, epilogueBias, cShape.Outer, cShape.Channels,
+                cShape.Spatial, type, epilogueActivation))
+        {
+            epilogueFused = true;
+            return true;
         }
         channelsLast.WidenFromChannelsLast(c16, c, cShape.Outer, cShape.Channels, cShape.Spatial, type);
         return true;

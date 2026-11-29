@@ -16,6 +16,12 @@ public sealed partial class VulkanBackend : IChannelsLastMixedConvBackend
         int channels, int spatial, GpuMixedPrecisionDataType dataType)
         => PortableChannelsLastMixedConv.Widen(this, source, destination, batch, channels, spatial, dataType);
 
+    bool IChannelsLastMixedConvBackend.TryWidenFromChannelsLastBiasActivation(IGpuBuffer source, IGpuBuffer destination,
+        IGpuBuffer? bias, int batch, int channels, int spatial, GpuMixedPrecisionDataType dataType,
+        FusedActivationType activation)
+        => PortableChannelsLastMixedConv.WidenBiasActivation(this, source, destination, bias, batch, channels, spatial,
+            dataType, activation);
+
     bool IChannelsLastMixedConvBackend.TryConv2DMixedChannelsLast(int pass, IGpuBuffer a, IGpuBuffer b, IGpuBuffer c,
         int batch, int inChannels, int inHeight, int inWidth, int outChannels, int outHeight, int outWidth, int kernelH,
         int kernelW, int strideH, int strideW, int padH, int padW, int dilationH, int dilationW,

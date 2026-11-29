@@ -48,6 +48,41 @@ extern "C" __global__ __launch_bounds__(AIDN_FFTG_THREADS_PER_BLOCK) void fftg_t
     }
 }
 
+// fftg_transpose_to_f32 with the forward convolution's epilogue folded in (#1751): each widened value gets its output
+// channel's bias (bias may be null) and then the activation (act 0: none, 1: ReLU with NaN propagated, as relu_nan_safe).
+// rows = H*W, cols = C: dst[b][c][s] = act(float(src[b][s][c]) + bias[c]). The same float adds as the widen followed by
+// conv2d_bias_add and the activation kernel, so the result is bit-identical to those three passes, in one.
+extern "C" __global__ __launch_bounds__(AIDN_FFTG_THREADS_PER_BLOCK) void fftg_transpose_to_f32_bias_act@SUFFIX@(
+    const STORE_T* src, float* dst, int rows, int cols, const float* bias, int act)
+{
+    __shared__ float tile[32][33];
+    size_t plane = (size_t)rows * cols;
+    const STORE_T* s = src + blockIdx.z * plane;
+    float* d = dst + blockIdx.z * plane;
+    int c0 = blockIdx.x * 32, r0 = blockIdx.y * 32;
+    for (int i = threadIdx.y; i < 32; i += 8)
+    {
+        int r = r0 + i, c = c0 + threadIdx.x;
+        if (r < rows && c < cols) tile[i][threadIdx.x] = aidn_ld(s[(size_t)r * cols + c]);
+    }
+    __syncthreads();
+    for (int i = threadIdx.y; i < 32; i += 8)
+    {
+        int c = c0 + i, r = r0 + threadIdx.x;
+        if (c < cols && r < rows)
+        {
+            float v = tile[threadIdx.x][i];
+            if (bias != 0) v = __fadd_rn(v, bias[c]);
+            if (act == 1)
+            {
+                unsigned int bits = __float_as_uint(v) & 0x7fffffffu;
+                v = (bits > 0x7f800000u) ? v : (v > 0.0f ? v : 0.0f);
+            }
+            d[(size_t)c * rows + r] = v;
+        }
+    }
+}
+
 // Channels-last rows re-strided between channel counts: dst[r][c] = src[r][c] where r < srcRows and c < srcC, else 0.
 // Padding a channel count to the tensor cores' multiple of 8 (zeros contribute nothing to a convolution's sums), and
 // with srcC > dstC dropping the padding again. Rows past srcRows (padded filters) are zero.
