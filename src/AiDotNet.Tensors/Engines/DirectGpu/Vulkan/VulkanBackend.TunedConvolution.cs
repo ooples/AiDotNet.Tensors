@@ -101,6 +101,13 @@ void main()
             (uint)a.Batch, (uint)a.InChannels, (uint)a.InHeight, (uint)a.InWidth, (uint)a.KernelH, (uint)a.KernelW, (uint)a.StrideH,
             (uint)a.StrideW, (uint)a.PadH, (uint)a.PadW, (uint)a.DilationH, (uint)a.DilationW, (uint)a.OutHeight, (uint)a.OutWidth,
         });
+        Conv2DColumnsGemm(a, col);
+    }
+
+    // y = W[Cout, P] * col[P, B * L] as ONE GEMM, then a permute to the output's [B, Cout, L] (none for B = 1).
+    private void Conv2DColumnsGemm(in TunedConv2DArgs a, IGpuBuffer col)
+    {
+        int l = a.OutHeight * a.OutWidth, p = a.InChannels * a.KernelH * a.KernelW;
         if (a.Batch == 1)
         {
             Gemm(a.Kernel, col, a.Output, a.OutChannels, l, p);
