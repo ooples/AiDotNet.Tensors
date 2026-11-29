@@ -578,30 +578,40 @@ public sealed partial class HipBackend : IGatedDeltaNetBackwardBackend, IGatedDe
         if (headDim > Kernels.HipGlaKernels.MaxHeadDim)
             throw new InvalidOperationException(
                 $"GLA headDim ({headDim}) exceeds max ({Kernels.HipGlaKernels.MaxHeadDim}).");
-        if (!_kernelCache.TryGetValue("gla_scan_backward_ckpt", out var backward))
-            throw new GpuCapabilityUnavailableException("HIP kernel not found: gla_scan_backward_ckpt");
+        if (!_kernelCache.TryGetValue(headDim <= 128 ? "gla_scan_backward_slices_e16" : "gla_scan_backward_slices_e32", out var backward)
+            || !_kernelCache.TryGetValue("gla_scan_backward_reduce_slices", out var reduceSlices))
+            throw new GpuCapabilityUnavailableException("HIP kernel not found: gla_scan_backward_slices");
 
-        // State checkpoints every `chunk` steps plus one chunk of recomputed states instead of the full
-        // batch*heads*seqLen*headDim^2 trajectory (GlaScanCheckpoint).
+        // gla_scan_backward_slices: one block per (batch, head, key-column slice), every reduction in a fixed order and
+        // every output element stored (deterministic, no atomics, no zero-fill). State checkpoints every `chunk` steps
+        // plus one chunk of recomputed states instead of the full trajectory (GlaScanCheckpoint). With several slices
+        // dV/dG come out as per-slice partials that gla_scan_backward_reduce_slices adds in slice order.
         var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
         using var ckptBuf = AllocateBuffer(ckptLen);
         using var scratchBuf = AllocateBuffer(scratchLen);
-        // dQ/dK/dG are the atomicAdd accumulators — zero them here so the method is
-        // self-contained and correct even if the caller reuses dirty buffers.
-        Fill(dQ, 0f, batch * seqLen * modelDim);
-        Fill(dK, 0f, batch * seqLen * modelDim);
-        Fill(dG, 0f, batch * seqLen * numHeads);
-        uint total = (uint)(batch * numHeads * headDim);
-        uint grid = (total + (uint)DefaultBlockSize - 1) / (uint)DefaultBlockSize;
+        int nSlices = Kernels.HipGlaKernels.SliceCount(headDim);
+        int nV = checked(batch * seqLen * modelDim), nG = checked(batch * seqLen * numHeads);
+        using var vParts = nSlices > 1 ? AllocateBuffer(checked(nSlices * nV)) : null;
+        using var gParts = nSlices > 1 ? AllocateBuffer(checked(nSlices * nG)) : null;
 
         IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
         IntPtr pck = ckptBuf.Handle, psc = scratchBuf.Handle;
-        IntPtr pdq = dQ.Handle, pdk = dK.Handle, pdv = dV.Handle, pdg = dG.Handle;
-        void** ba = stackalloc void*[17];
+        IntPtr pdq = dQ.Handle, pdk = dK.Handle;
+        IntPtr pdv = vParts is null ? dV.Handle : vParts.Handle;
+        IntPtr pdg = gParts is null ? dG.Handle : gParts.Handle;
+        void** ba = stackalloc void*[18];
         ba[0] = &pdo; ba[1] = &pq; ba[2] = &pk; ba[3] = &pv; ba[4] = &pg; ba[5] = &pck; ba[6] = &psc;
         ba[7] = &pdq; ba[8] = &pdk; ba[9] = &pdv; ba[10] = &pdg;
-        ba[11] = &batch; ba[12] = &seqLen; ba[13] = &modelDim; ba[14] = &numHeads; ba[15] = &headDim; ba[16] = &chunk;
-        LaunchKernel(backward, grid, (uint)DefaultBlockSize, ba);
+        ba[11] = &batch; ba[12] = &seqLen; ba[13] = &modelDim; ba[14] = &numHeads; ba[15] = &headDim;
+        ba[16] = &chunk; ba[17] = &nSlices;
+        LaunchKernelWithSharedMem(backward, (uint)checked(batch * numHeads * nSlices),
+            (uint)Kernels.HipGlaKernels.SliceThreads, (uint)Kernels.HipGlaKernels.SliceSharedBytes(headDim), ba);
+        if (vParts is null) return;
+
+        IntPtr outV = dV.Handle, outG = dG.Handle;
+        void** ra = stackalloc void*[7];
+        ra[0] = &pdv; ra[1] = &pdg; ra[2] = &outV; ra[3] = &outG; ra[4] = &nV; ra[5] = &nG; ra[6] = &nSlices;
+        LaunchKernel(reduceSlices, (uint)((nV + (long)nG + DefaultBlockSize - 1) / DefaultBlockSize), (uint)DefaultBlockSize, ra);
     }
 
     // ── Fused xLSTM (mLSTM) scan forward (#1464) ───────────────────────────────────────────

@@ -854,8 +854,9 @@ public sealed partial class WebGpuBackend : IGatedDeltaNetBackwardBackend, IGate
         => DispatchRecurrence("gla", WebGpuRecurrenceKernels.GlaScan, batch * numHeads * headDim,
             new[] { q, k, v, gate, output }, new[] { batch, seqLen, modelDim, numHeads, headDim });
 
-    // GLA BPTT backward — real WGSL kernel (checkpointed recompute + reverse sweep with bitcast-CAS
-    // u32 float atomics for the cross-row dQ/dK/dG). dQ/dK/dG must be pre-zeroed (the accumulators).
+    // GLA BPTT backward — real WGSL kernels: GlaBackwardSlices, one workgroup per (batch, head, key-column slice), every
+    // reduction in a fixed order and every output element stored (deterministic, no atomics, no zero-fill); with several
+    // slices dV/dG come out as per-slice partials that GlaBackwardReduceSlices adds in slice order.
     public void GlaScanBackward(
         IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
         IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
@@ -863,26 +864,31 @@ public sealed partial class WebGpuBackend : IGatedDeltaNetBackwardBackend, IGate
     {
         if (batch <= 0 || seqLen <= 0 || modelDim <= 0 || numHeads <= 0 || headDim <= 0)
             throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions must be positive.");
-        long totalLong = checked((long)batch * numHeads * headDim);
-        if (totalLong > int.MaxValue)
+        if (modelDim != numHeads * headDim)
+            throw new ArgumentException($"modelDim ({modelDim}) must equal numHeads * headDim ({numHeads * headDim}).");
+        if (headDim > 256)
+            throw new InvalidOperationException($"GLA headDim ({headDim}) exceeds max (256).");
+        int nSlices = (headDim + WebGpuRecurrenceKernels.GlaSliceColumns - 1) / WebGpuRecurrenceKernels.GlaSliceColumns;
+        long groupsLong = checked((long)batch * numHeads * nSlices);
+        long nVLong = checked((long)batch * seqLen * modelDim), nGLong = checked((long)batch * seqLen * numHeads);
+        if (groupsLong * 256 > int.MaxValue || (nVLong + nGLong) * nSlices > int.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions exceed WebGPU launch/buffer limits.");
-        int total = (int)totalLong;
-        // dQ/dK/dG are atomic accumulators in the backward kernel; zero them here so the
-        // method is self-contained and correct even if the caller reuses dirty buffers.
-        Fill(dQ, 0f, batch * seqLen * modelDim);
-        Fill(dK, 0f, batch * seqLen * modelDim);
-        Fill(dG, 0f, batch * seqLen * numHeads);
+        int nV = (int)nVLong, nG = (int)nGLong;
         // State checkpoints every `chunk` steps plus one chunk of recomputed states instead of the full
         // batch*heads*seqLen*headDim^2 trajectory (GlaScanCheckpoint).
         var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
-        var pc = new[] { batch, seqLen, modelDim, numHeads, headDim, chunk };
+        var pc = new[] { batch, seqLen, modelDim, numHeads, headDim, chunk, nSlices };
         // Q|K and gate|checkpoints|scratch are packed: 8 storage bindings, WebGPU's guaranteed per-stage limit.
-        int qkCount = checked(batch * seqLen * modelDim), gateCount = checked(batch * seqLen * numHeads);
-        using var qk = PackPair(q, k, qkCount);
-        using var gcs = AllocateBuffer(checked(gateCount + ckptLen + scratchLen));
-        Copy(gate, 0, gcs, 0, gateCount);
-        DispatchRecurrence("gla_backward_ckpt", WebGpuRecurrenceKernels.GlaBackwardCheckpointed, total,
-            new[] { dOut, qk, v, gcs, dQ, dK, dV, dG }, pc);
+        using var qk = PackPair(q, k, nV);
+        using var gcs = AllocateBuffer(checked(nG + ckptLen + scratchLen));
+        Copy(gate, 0, gcs, 0, nG);
+        using var vParts = nSlices > 1 ? AllocateBuffer(nSlices * nV) : null;
+        using var gParts = nSlices > 1 ? AllocateBuffer(nSlices * nG) : null;
+        DispatchRecurrence("gla_backward_slices", WebGpuRecurrenceKernels.GlaBackwardSlices, (int)groupsLong * 256,
+            new[] { dOut, qk, v, gcs, dQ, dK, vParts ?? dV, gParts ?? dG }, pc);
+        if (vParts is null) return;
+        DispatchRecurrence("gla_backward_reduce_slices", WebGpuRecurrenceKernels.GlaBackwardReduceSlices, nV + nG,
+            new[] { vParts, gParts!, dV, dG }, new[] { nV, nG, nSlices });
     }
 
     public void XLstmScanForward(

@@ -791,23 +791,32 @@ public sealed unsafe partial class VulkanBackend : IGatedDeltaNetBackwardBackend
     {
         if (batch <= 0 || seqLen <= 0 || modelDim <= 0 || numHeads <= 0 || headDim <= 0)
             throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions must be positive.");
-        long totalLong = checked((long)batch * numHeads * headDim);
-        if (totalLong > int.MaxValue)
+        if (modelDim != numHeads * headDim)
+            throw new ArgumentException($"modelDim ({modelDim}) must equal numHeads * headDim ({numHeads * headDim}).");
+        if (headDim > 256)
+            throw new InvalidOperationException($"GLA headDim ({headDim}) exceeds max (256).");
+        // GlaBackwardSlices: one workgroup per (batch, head, key-column slice), every reduction in a fixed order and
+        // every output element stored (deterministic, no atomics, no zero-fill). State checkpoints every `chunk` steps
+        // plus one chunk of recomputed states instead of the full trajectory (GlaScanCheckpoint). With several slices
+        // dV/dG come out as per-slice partials that GlaBackwardReduceSlices adds in slice order.
+        int nSlices = (headDim + VulkanRecurrenceKernels.GlaSliceColumns - 1) / VulkanRecurrenceKernels.GlaSliceColumns;
+        long groupsLong = checked((long)batch * numHeads * nSlices);
+        long nVLong = checked((long)batch * seqLen * modelDim), nGLong = checked((long)batch * seqLen * numHeads);
+        if (groupsLong * VulkanKernels.WorkgroupSize > int.MaxValue || (nVLong + nGLong) * nSlices > int.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions exceed Vulkan launch/buffer limits.");
-        int total = (int)totalLong;
-        // dQ/dK/dG are atomic accumulators in the backward kernel; zero them here so the
-        // method is self-contained and correct even if the caller reuses dirty buffers.
-        Fill(dQ, 0f, batch * seqLen * modelDim);
-        Fill(dK, 0f, batch * seqLen * modelDim);
-        Fill(dG, 0f, batch * seqLen * numHeads);
-        // State checkpoints every `chunk` steps plus one chunk of recomputed states instead of the full
-        // batch*heads*seqLen*headDim^2 trajectory (GlaScanCheckpoint).
+        int nV = (int)nVLong, nG = (int)nGLong;
         var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
         using var ckpt = AllocateBuffer(ckptLen);
         using var scratch = AllocateBuffer(scratchLen);
-        var pc = new[] { (uint)batch, (uint)seqLen, (uint)modelDim, (uint)numHeads, (uint)headDim, (uint)chunk };
-        GlslNaryOp(VulkanRecurrenceKernels.GlaBackwardCheckpointed,
-            new[] { dOut, q, k, v, gate, ckpt, scratch, dQ, dK, dV, dG }, total, pc);
+        using var vParts = nSlices > 1 ? AllocateBuffer(nSlices * nV) : null;
+        using var gParts = nSlices > 1 ? AllocateBuffer(nSlices * nG) : null;
+        var pc = new[] { (uint)batch, (uint)seqLen, (uint)modelDim, (uint)numHeads, (uint)headDim, (uint)chunk, (uint)nSlices };
+        GlslNaryOp(VulkanRecurrenceKernels.GlaBackwardSlices,
+            new[] { dOut, q, k, v, gate, ckpt, scratch, dQ, dK, vParts ?? dV, gParts ?? dG },
+            (int)groupsLong * VulkanKernels.WorkgroupSize, pc);
+        if (vParts is null) return;
+        GlslNaryOp(VulkanRecurrenceKernels.GlaBackwardReduceSlices, new[] { vParts, gParts!, dV, dG }, nV + nG,
+            new[] { (uint)nV, (uint)nG, (uint)nSlices });
     }
 
     public void XLstmScanForward(

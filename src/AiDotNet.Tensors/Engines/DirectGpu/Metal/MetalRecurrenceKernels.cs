@@ -398,85 +398,166 @@ kernel void fused_linear_ce_dense(
     rowLoss[r] = -rl;
 }
 
-// ── GLA BPTT backward (recompute trajectory + reverse sweep) ─────────────────────────────────
-// Cross-row dQ/dK/dG accumulation uses a CAS-on-uint float atomic add (portable across GPUs that
-// lack native float atomics). dV[baseOff+di] is written by a single (b,h,di) thread → plain store.
-inline void gla_atomic_add_f(device atomic_uint* buf, int idx, float val) {
-    uint oldv = atomic_load_explicit(&buf[idx], memory_order_relaxed);
-    while (true) {
-        uint newv = as_type<uint>(as_type<float>(oldv) + val);
-        if (atomic_compare_exchange_weak_explicit(&buf[idx], &oldv, newv,
-                memory_order_relaxed, memory_order_relaxed)) break;
-    }
-}
-
-// Checkpointed: pass 1 re-runs the forward scan saving the state entering each chunk of `chunk` steps (Ckpt,
-// B*H*nChunks*d^2); pass 2 walks chunks in reverse, recomputes the chunk's states into Scratch (B*H*chunk*d^2) and
-// runs BPTT over it: O(sqrt(S)) state memory instead of the O(S) trajectory (GlaScanCheckpoint).
-kernel void gla_scan_backward_ckpt(
+// ── GLA BPTT backward over key-column slices (the CUDA/HIP/OpenCL gla_scan_backward_slices) ─────────────────────
+// One GLA_SL_THREADS threadgroup per (batch, head, slice of <= GLA_SL_CW columns): lane c = tid % GLA_SL_CW owns column
+// slice*sw + c, row group w = tid / GLA_SL_CW owns rows di = w + j*GLA_SL_W, in registers. Pass 1 re-runs the forward
+// scan saving the state entering each chunk of `chunk` steps (Ckpt, B*H*nChunks*d^2); pass 2 walks chunks in reverse,
+// recomputes the chunk's states into Scratch (B*H*chunk*d^2) and reverse-sweeps it: O(sqrt(S)) state memory
+// (GlaScanCheckpoint). Every reduction runs in a fixed order through threadgroup memory: dQ/dK sum a column over the
+// row groups (stored directly), dV sums a row over the slice's columns and dG everything (one partial per slice in
+// dVpart/dGpart, slice-major, added in slice order by gla_scan_backward_reduce_slices; with one slice they are dV and
+// dG). No atomics (the CAS float-add kernel it replaces serialized every row of a head on the same dQ[ki]/dK[ki]):
+// deterministic, and every output element is stored, so nothing needs zero-filling. 16 columns keep threadgroup memory
+// near 20 KB, under Metal's 32 KB.
+#define GLA_SL_THREADS 256
+#define GLA_SL_CW 16
+#define GLA_SL_W 16
+#define GLA_SL_EPT 16
+kernel void gla_scan_backward_slices(
     device const float* dOut [[buffer(0)]], device const float* Q [[buffer(1)]], device const float* K [[buffer(2)]],
     device const float* V [[buffer(3)]], device const float* G [[buffer(4)]],
     device float* Ckpt [[buffer(5)]], device float* Scratch [[buffer(6)]],
-    device atomic_uint* dQ [[buffer(7)]], device atomic_uint* dK [[buffer(8)]], device float* dV [[buffer(9)]], device atomic_uint* dG [[buffer(10)]],
+    device float* dQ [[buffer(7)]], device float* dK [[buffer(8)]], device float* dVpart [[buffer(9)]], device float* dGpart [[buffer(10)]],
     constant int& batch [[buffer(11)]], constant int& seqLen [[buffer(12)]], constant int& modelDim [[buffer(13)]],
     constant int& numHeads [[buffer(14)]], constant int& headDim [[buffer(15)]], constant int& chunk [[buffer(16)]],
-    uint gid [[thread_position_in_grid]])
+    constant int& nSlices [[buffer(17)]],
+    uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]])
 {
-    int total = batch * numHeads * headDim;
-    if ((int)gid >= total) return;
-    int di = (int)gid % headDim; int h = ((int)gid / headDim) % numHeads; int b = (int)gid / (headDim * numHeads);
-    int hOff = h * headDim; int hh = headDim * headDim;
-    int bh = b * numHeads + h; int rowOff = di * headDim;
+    threadgroup float red[3 * GLA_SL_THREADS];
+    threadgroup float gsum[GLA_SL_CW];
+    threadgroup float tile[REC_MAX_HEADDIM * (GLA_SL_CW + 1)];
+
+    int bh = (int)tgid / nSlices;
+    int slice = (int)tgid % nSlices;
+    if (bh >= batch * numHeads) return;
+    int b = bh / numHeads, h = bh % numHeads;
+    int tid = (int)lid;
+    int c = tid % GLA_SL_CW, w = tid / GLA_SL_CW;
+    int sw = (headDim + nSlices - 1) / nSlices;
+    int k0 = slice * sw;
+    int cols = min(sw, headDim - k0);
+    int ki = k0 + c;
+    bool own = c < cols;
+    int hOff = h * headDim;
+    int hh = headDim * headDim;
     int nChunks = (seqLen + chunk - 1) / chunk;
-    float Srow[REC_MAX_HEADDIM];
-    float dSrow[REC_MAX_HEADDIM];
-    for (int ki = 0; ki < headDim; ki++) Srow[ki] = 0.0f;
-    for (int t = 0; t < seqLen; t++) {
-        if (t % chunk == 0) {
-            int ck = (bh * nChunks + t / chunk) * hh + rowOff;
-            for (int ki = 0; ki < headDim; ki++) Ckpt[ck + ki] = Srow[ki];
-        }
-        int baseOff = (b * seqLen + t) * modelDim + hOff;
-        float g = G[(b * seqLen + t) * numHeads + h];
-        float vd = V[baseOff + di];
-        for (int ki = 0; ki < headDim; ki++) Srow[ki] = g * Srow[ki] + vd * K[baseOff + ki];
-    }
-    for (int ki = 0; ki < headDim; ki++) dSrow[ki] = 0.0f;
-    for (int c = nChunks - 1; c >= 0; c--) {
-        int t0 = c * chunk;
-        int t1 = min(seqLen, t0 + chunk);
-        int ck = (bh * nChunks + c) * hh + rowOff;
-        for (int ki = 0; ki < headDim; ki++) Srow[ki] = Ckpt[ck + ki];
-        for (int t = t0; t < t1; t++) {
+    int nV = batch * seqLen * modelDim;
+    int nG = batch * seqLen * numHeads;
+
+    float S[GLA_SL_EPT], dS[GLA_SL_EPT];
+    for (int j = 0; j < GLA_SL_EPT; j++) { S[j] = 0.0f; dS[j] = 0.0f; }
+
+    if (own) {
+        for (int t = 0; t < seqLen; t++) {
             int baseOff = (b * seqLen + t) * modelDim + hOff;
             float g = G[(b * seqLen + t) * numHeads + h];
-            float vd = V[baseOff + di];
-            int sc = (bh * chunk + (t - t0)) * hh + rowOff;
-            for (int ki = 0; ki < headDim; ki++) { float s = g * Srow[ki] + vd * K[baseOff + ki]; Srow[ki] = s; Scratch[sc + ki] = s; }
+            float kk = K[baseOff + ki];
+            bool save = (t % chunk) == 0;
+            int ck = (bh * nChunks + t / chunk) * hh + ki;
+            for (int j = 0; j < GLA_SL_EPT; j++) {
+                int di = w + j * GLA_SL_W;
+                if (di >= headDim) break;
+                if (save) Ckpt[ck + di * headDim] = S[j];
+                S[j] = g * S[j] + V[baseOff + di] * kk;
+            }
+        }
+    }
+
+    for (int cn = nChunks - 1; cn >= 0; cn--) {
+        int t0 = cn * chunk;
+        int t1 = min(seqLen, t0 + chunk);
+        int ck = (bh * nChunks + cn) * hh + ki;
+        if (own) {
+            for (int j = 0; j < GLA_SL_EPT; j++) {
+                int di = w + j * GLA_SL_W;
+                if (di >= headDim) break;
+                S[j] = Ckpt[ck + di * headDim];
+            }
+            // Scratch row t - t0 holds S_t for t < t1 - 1; S_{t1-1} stays in registers.
+            for (int t = t0; t < t1; t++) {
+                int baseOff = (b * seqLen + t) * modelDim + hOff;
+                float g = G[(b * seqLen + t) * numHeads + h];
+                float kk = K[baseOff + ki];
+                bool keep = t + 1 < t1;
+                int sc = (bh * chunk + (t - t0)) * hh + ki;
+                for (int j = 0; j < GLA_SL_EPT; j++) {
+                    int di = w + j * GLA_SL_W;
+                    if (di >= headDim) break;
+                    S[j] = g * S[j] + V[baseOff + di] * kk;
+                    if (keep) Scratch[sc + di * headDim] = S[j];
+                }
+            }
         }
         for (int t = t1 - 1; t >= t0; t--) {
             int baseOff = (b * seqLen + t) * modelDim + hOff;
             int gOff = (b * seqLen + t) * numHeads + h;
-            float g = G[gOff];
-            int sc = (bh * chunk + (t - t0)) * hh + rowOff;
-            int sp = (t > t0) ? (bh * chunk + (t - 1 - t0)) * hh + rowOff : -1;
-            float dOutVal = dOut[baseOff + di];
-            for (int ki = 0; ki < headDim; ki++) {
-                gla_atomic_add_f(dQ, baseOff + ki, dOutVal * Scratch[sc + ki]);
-                dSrow[ki] += dOutVal * Q[baseOff + ki];
+            float dq = 0.0f, dk = 0.0f, pg = 0.0f;
+            if (own) {
+                float g = G[gOff];
+                float qk = Q[baseOff + ki], kk = K[baseOff + ki];
+                // S_{t-1}: the previous scratch row inside the chunk, else the chunk's checkpoint; it is S_t for t-1.
+                device const float* prev = (t > t0) ? Scratch + (bh * chunk + (t - 1 - t0)) * hh + ki : Ckpt + ck;
+                for (int j = 0; j < GLA_SL_EPT; j++) {
+                    int di = w + j * GLA_SL_W;
+                    if (di >= headDim) break;
+                    float dO = dOut[baseOff + di];
+                    float vd = V[baseOff + di];
+                    dq += dO * S[j];
+                    float d = dS[j] + dO * qk;
+                    float sp = prev[di * headDim];
+                    pg += d * sp;
+                    dk += d * vd;
+                    tile[di * (GLA_SL_CW + 1) + c] = d * kk;
+                    S[j] = sp;
+                    dS[j] = d * g;
+                }
             }
-            float vd = V[baseOff + di]; float dg = 0.0f; float dVacc = 0.0f;
-            for (int ki = 0; ki < headDim; ki++) {
-                float dStv = dSrow[ki];
-                float sprev = (sp >= 0) ? Scratch[sp + ki] : Ckpt[ck + ki];
-                dg += dStv * sprev;
-                gla_atomic_add_f(dK, baseOff + ki, dStv * vd);
-                dVacc += dStv * K[baseOff + ki];
+            red[tid] = dq;
+            red[GLA_SL_THREADS + tid] = dk;
+            red[2 * GLA_SL_THREADS + tid] = pg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < GLA_SL_CW) {
+                float aq = 0.0f, ak = 0.0f, ag = 0.0f;
+                for (int r = 0; r < GLA_SL_W; r++) {
+                    aq += red[r * GLA_SL_CW + tid];
+                    ak += red[GLA_SL_THREADS + r * GLA_SL_CW + tid];
+                    ag += red[2 * GLA_SL_THREADS + r * GLA_SL_CW + tid];
+                }
+                if (tid < cols) { dQ[baseOff + k0 + tid] = aq; dK[baseOff + k0 + tid] = ak; }
+                gsum[tid] = ag;
             }
-            dV[baseOff + di] = dVacc;
-            gla_atomic_add_f(dG, gOff, dg);
-            for (int ki = 0; ki < headDim; ki++) dSrow[ki] *= g;
+            for (int r = tid; r < headDim; r += GLA_SL_THREADS) {
+                float acc = 0.0f;
+                for (int cc = 0; cc < cols; cc++) acc += tile[r * (GLA_SL_CW + 1) + cc];
+                dVpart[slice * nV + baseOff + r] = acc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float acc = 0.0f;
+                for (int cc = 0; cc < GLA_SL_CW; cc++) acc += gsum[cc];
+                dGpart[slice * nG + gOff] = acc;
+            }
         }
+    }
+}
+
+// Adds the per-slice dV / dG partials of gla_scan_backward_slices in slice order (deterministic).
+kernel void gla_scan_backward_reduce_slices(
+    device const float* dVpart [[buffer(0)]], device const float* dGpart [[buffer(1)]],
+    device float* dV [[buffer(2)]], device float* dG [[buffer(3)]],
+    constant int& nV [[buffer(4)]], constant int& nG [[buffer(5)]], constant int& nSlices [[buffer(6)]],
+    uint gid [[thread_position_in_grid]])
+{
+    int i = (int)gid;
+    if (i < nV) {
+        float acc = 0.0f;
+        for (int s = 0; s < nSlices; s++) acc += dVpart[s * nV + i];
+        dV[i] = acc;
+    } else if (i < nV + nG) {
+        int j = i - nV;
+        float acc = 0.0f;
+        for (int s = 0; s < nSlices; s++) acc += dGpart[s * nG + j];
+        dG[j] = acc;
     }
 }
 

@@ -20,9 +20,12 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 
 /// <summary>
 /// The checkpointed GLA BPTT backward of every backend, driven directly rather than through whichever backend the
-/// engine picked: all four gradients must match the managed backward, and the launch must move nothing across the
-/// host-device boundary. The sequence lengths cover one step, a whole number of <c>ceil(sqrt(S))</c> chunks, and a
-/// partial last chunk.
+/// engine picked: all four gradients must match the managed backward and a finite-difference derivative of an
+/// independent double-precision forward, every gradient element must be written (the outputs start as NaN), and the
+/// launch must move nothing across the host-device boundary. The sequence lengths cover one step, a whole number of
+/// <c>ceil(sqrt(S))</c> chunks, and a partial last chunk; the head sizes cover one key-column slice, several slices
+/// with a short last one (65, 113, 200), the 256 maximum, and on CUDA each kernel the backward picks (chunk-parallel
+/// for heads up to 32 / 64 / 96 / 128 / 256 at 16+ steps, else the 1024-thread tile up to 108, else the slices).
 /// </summary>
 [Collection("DirectGpuSerial")]
 public sealed class GlaScanBackwardBackendParityTests
@@ -32,6 +35,13 @@ public sealed class GlaScanBackwardBackendParityTests
         { 1, 1, 8, 2 },    // chunk 1, one chunk
         { 2, 16, 32, 4 },  // chunk 4, four whole chunks
         { 1, 37, 16, 2 },  // chunk 7, five whole chunks and a 2-step tail
+        { 2, 20, 130, 2 }, // head 65: several slices, the last one short (CUDA: chunk-parallel, 96-column variant)
+        { 1, 12, 65, 1 },  // head 65 under 16 steps (CUDA: the 1024-thread tile)
+        { 1, 17, 128, 1 }, // CUDA: chunk-parallel, 128-column variant
+        { 1, 11, 113, 1 }, // head 113 under 16 steps (CUDA: the slices kernel, 4 slices of <= 29 columns)
+        { 1, 16, 200, 1 }, // CUDA: chunk-parallel, 256-column variant
+        { 1, 9, 256, 1 },  // the widest head (CUDA: the slices kernel, 32 registers per thread)
+        { 3, 2, 96, 3 },   // two steps, a single 2-step chunk
     };
 
     private static float[] Values(int count, int seed, bool gate)
@@ -65,7 +75,8 @@ public sealed class GlaScanBackwardBackendParityTests
 
         var bufs = host.Select(backend.AllocateBuffer).ToArray();
         using var dOutB = backend.AllocateBuffer(dOut);
-        var gradBufs = new[] { n, n, n, ng }.Select(backend.AllocateBuffer).ToArray();
+        // NaN-filled outputs: the backward overwrites every element, it does not accumulate into them.
+        var gradBufs = new[] { n, n, n, ng }.Select(len => backend.AllocateBuffer(Enumerable.Repeat(float.NaN, len).ToArray())).ToArray();
         try
         {
             GpuResidencyScope scope;
@@ -88,12 +99,91 @@ public sealed class GlaScanBackwardBackendParityTests
                     Assert.True(Math.Abs(expected[g][i] - actual[i]) <= 2e-4 * scale,
                         $"{names[g]}[{i}]: cpu {expected[g][i]}, gpu {actual[i]} (scale {scale})");
             }
+            var first = gradBufs.Select(backend.DownloadBuffer).ToArray();
+            CheckFiniteDifferences(host, dOut, first, batch, seqLen, modelDim, numHeads);
+
+            // Deterministic mode (the default): a second run reproduces every bit.
+            if (GpuDeterminism.IsActive)
+            {
+                var again = new[] { n, n, n, ng }.Select(len => backend.AllocateBuffer(Enumerable.Repeat(float.NaN, len).ToArray())).ToArray();
+                try
+                {
+                    backend.GlaScanBackward(dOutB, bufs[0], bufs[1], bufs[2], bufs[3], again[0], again[1], again[2], again[3],
+                        batch, seqLen, modelDim, numHeads, headDim);
+                    for (int g = 0; g < 4; g++)
+                    {
+                        var second = backend.DownloadBuffer(again[g]);
+                        for (int i = 0; i < second.Length; i++)
+                            Assert.True(BitConverter.SingleToInt32Bits(first[g][i]) == BitConverter.SingleToInt32Bits(second[i]),
+                                $"{names[g]}[{i}] differs between two runs: {first[g][i]} vs {second[i]}");
+                    }
+                }
+                finally
+                {
+                    foreach (var b in again) b.Dispose();
+                }
+            }
         }
         finally
         {
             foreach (var b in bufs) b.Dispose();
             foreach (var b in gradBufs) b.Dispose();
         }
+    }
+
+    // loss = sum(out * dOut) of an independent double-precision forward, out_t[di] = sum_ki S_t[di][ki] q_t[ki] with
+    // S_t = g_t S_{t-1} + v_t k_t^T.
+    private static double Loss(double[][] x, float[] dOut, int batch, int seqLen, int modelDim, int numHeads)
+    {
+        int headDim = modelDim / numHeads;
+        var state = new double[headDim * headDim];
+        double loss = 0;
+        for (int b = 0; b < batch; b++)
+            for (int h = 0; h < numHeads; h++)
+            {
+                Array.Clear(state, 0, state.Length);
+                for (int t = 0; t < seqLen; t++)
+                {
+                    int off = (b * seqLen + t) * modelDim + h * headDim;
+                    double g = x[3][(b * seqLen + t) * numHeads + h];
+                    for (int di = 0; di < headDim; di++)
+                    {
+                        double o = 0;
+                        for (int ki = 0; ki < headDim; ki++)
+                        {
+                            int e = di * headDim + ki;
+                            state[e] = g * state[e] + x[2][off + di] * x[1][off + ki];
+                            o += state[e] * x[0][off + ki];
+                        }
+                        loss += o * dOut[off + di];
+                    }
+                }
+            }
+        return loss;
+    }
+
+    // Central differences at a few entries of each input (the loss is linear in q, k and v, a polynomial in the gate).
+    private static void CheckFiniteDifferences(float[][] host, float[] dOut, float[][] gpu,
+        int batch, int seqLen, int modelDim, int numHeads)
+    {
+        var x = host.Select(a => a.Select(f => (double)f).ToArray()).ToArray();
+        var rng = RandomHelper.CreateSeededRandom(46);
+        string[] names = { "dQ", "dK", "dV", "dGate" };
+        const double step = 1e-4;
+        for (int g = 0; g < 4; g++)
+            for (int probe = 0; probe < 6; probe++)
+            {
+                int i = rng.Next(x[g].Length);
+                double saved = x[g][i];
+                x[g][i] = saved + step;
+                double up = Loss(x, dOut, batch, seqLen, modelDim, numHeads);
+                x[g][i] = saved - step;
+                double down = Loss(x, dOut, batch, seqLen, modelDim, numHeads);
+                x[g][i] = saved;
+                double fd = (up - down) / (2 * step);
+                Assert.True(Math.Abs(fd - gpu[g][i]) <= 1e-3 * (1 + Math.Abs(fd)),
+                    $"{names[g]}[{i}]: finite difference {fd}, gpu {gpu[g][i]}");
+            }
     }
 
     [SkippableTheory]
