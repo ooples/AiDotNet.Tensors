@@ -64,4 +64,68 @@ public interface IAwaitableGpuBackend : IGpuDevice
 
     /// <summary>C = alpha * A[M,K] x B[K,N] + beta * C[M,N], row-major.</summary>
     Task GemmAsync(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int M, int N, int K, float alpha = 1.0f, float beta = 0.0f);
+
+    /// <summary>C = max(A, B), elementwise.</summary>
+    Task MaximumAsync(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int size);
+
+    /// <summary>C = min(A, B), elementwise.</summary>
+    Task MinimumAsync(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int size);
+
+    /// <summary>B = A + scalar.</summary>
+    Task AddScalarAsync(IGpuBuffer A, IGpuBuffer B, float scalar, int size);
+
+    /// <summary>B = A * scalar.</summary>
+    Task ScaleAsync(IGpuBuffer A, IGpuBuffer B, float scalar, int size);
+
+    /// <summary>B = A * A.</summary>
+    Task SquareAsync(IGpuBuffer A, IGpuBuffer B, int size);
+
+    /// <summary>B = A * sigmoid(A).</summary>
+    Task SwishAsync(IGpuBuffer A, IGpuBuffer B, int size);
+
+    /// <summary>B = A when A &gt; 0, otherwise alpha * A.</summary>
+    Task LeakyReluAsync(IGpuBuffer A, IGpuBuffer B, int size, float alpha);
+
+    /// <summary>Row-wise softmax of a row-major [rows, columns] matrix.</summary>
+    Task SoftmaxAsync(IGpuBuffer input, IGpuBuffer output, int rows, int columns);
+
+    /// <summary>output[columns, rows] = input[rows, columns] transposed, row-major.</summary>
+    Task TransposeAsync(IGpuBuffer input, IGpuBuffer output, int rows, int columns);
+
+    /// <summary>
+    /// Whether the double-precision operations below run on this device. When false each of them throws
+    /// <see cref="System.NotSupportedException"/>.
+    /// </summary>
+    bool SupportsFloat64 { get; }
+
+    /// <summary>Writes <paramref name="data"/> into the start of a <see cref="GpuElementType.Float64"/> buffer.</summary>
+    /// <remarks>An upload is queued, not waited on: the next operation on the device sees it.</remarks>
+    void UploadFloat64(IGpuBuffer buffer, double[] data);
+
+    /// <summary>Reads the first <paramref name="count"/> elements of a <see cref="GpuElementType.Float64"/> buffer.</summary>
+    Task<double[]> DownloadFloat64Async(IGpuBuffer buffer, int count);
+
+    /// <summary>output = a op b over <paramref name="size"/> doubles (see <see cref="IGpuFloat64Elementwise.BinaryFloat64"/>).</summary>
+    Task BinaryFloat64Async(GpuFloat64BinaryOperation operation, IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int size);
+
+    /// <summary>output = f(a) over <paramref name="size"/> doubles (see <see cref="IGpuFloat64Elementwise.UnaryFloat64"/>).</summary>
+    Task UnaryFloat64Async(GpuFloat64UnaryOperation operation, IGpuBuffer a, IGpuBuffer output, int size);
+
+    /// <summary>output = a op scalar over <paramref name="size"/> doubles (see <see cref="IGpuFloat64Elementwise.ScalarFloat64"/>).</summary>
+    Task ScalarFloat64Async(GpuFloat64BinaryOperation operation, IGpuBuffer a, double scalar, IGpuBuffer output, int size);
+
+    /// <summary>The sum of the first <paramref name="size"/> doubles (see <see cref="IGpuFloat64Reductions.SumFloat64"/>).</summary>
+    Task<double> SumFloat64Async(IGpuBuffer a, int size);
+
+    /// <summary>The largest of the first <paramref name="size"/> doubles, NaN when one is NaN.</summary>
+    Task<double> MaxFloat64Async(IGpuBuffer a, int size);
+
+    /// <summary>The smallest of the first <paramref name="size"/> doubles, NaN when one is NaN.</summary>
+    Task<double> MinFloat64Async(IGpuBuffer a, int size);
+
+    /// <summary>The dot product of the first <paramref name="size"/> doubles of two buffers.</summary>
+    Task<double> DotFloat64Async(IGpuBuffer a, IGpuBuffer b, int size);
+
+    /// <summary>Row-major C[m, n] = A[m, k] x B[k, n] in doubles (see <see cref="IGpuFloat64MatrixMultiply.MatrixMultiplyFloat64"/>).</summary>
+    Task MatrixMultiplyFloat64Async(IGpuBuffer a, IGpuBuffer b, IGpuBuffer c, int m, int n, int k);
 }

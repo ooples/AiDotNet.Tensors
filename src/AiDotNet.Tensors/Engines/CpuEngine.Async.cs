@@ -100,4 +100,88 @@ public partial class CpuEngine : IAsyncEngine
         cancellationToken.ThrowIfCancellationRequested();
         return new ValueTask<Tensor<T>>(Tanh(tensor));
     }
+
+    /// <inheritdoc/>
+    public ValueTask<Tensor<T>> TensorMaxAsync<T>(Tensor<T> a, Tensor<T> b, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ValueTask<Tensor<T>>(TensorMax(a, b));
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<Tensor<T>> TensorMinAsync<T>(Tensor<T> a, Tensor<T> b, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ValueTask<Tensor<T>>(TensorMin(a, b));
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<Tensor<T>> TensorSquareAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ValueTask<Tensor<T>>(TensorSquare(tensor));
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<Tensor<T>> SwishAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ValueTask<Tensor<T>>(Swish(tensor));
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<Tensor<T>> LeakyReLUAsync<T>(Tensor<T> tensor, T alpha, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ValueTask<Tensor<T>>(LeakyReLU(tensor, alpha));
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<Tensor<T>> TensorAddScalarAsync<T>(Tensor<T> tensor, T scalar, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ValueTask<Tensor<T>>(TensorAddScalar(tensor, scalar));
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<Tensor<T>> TensorMultiplyScalarAsync<T>(Tensor<T> tensor, T scalar, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ValueTask<Tensor<T>>(TensorMultiplyScalar(tensor, scalar));
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<Tensor<T>> TensorTransposeAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ValueTask<Tensor<T>>(TensorTranspose(tensor));
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<Tensor<T>> SoftmaxAsync<T>(Tensor<T> input, int axis = -1, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ValueTask<Tensor<T>>(Softmax(input, axis));
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<T> TensorSumAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ValueTask<T>(TensorSum(tensor));
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<T> TensorMaxValueAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ValueTask<T>(TensorMaxValue(tensor));
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<T> TensorMinValueAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ValueTask<T>(TensorMinValue(tensor));
+    }
 }

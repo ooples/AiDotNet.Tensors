@@ -108,6 +108,71 @@ public sealed class WebGpuAwaitableBackend : IAwaitableGpuBackend
         => _core.GemmAsync(A, B, C, M, N, K, alpha, beta);
 
     /// <inheritdoc/>
+    public Task MaximumAsync(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int size) => _core.MaximumAsync(A, B, C, size);
+
+    /// <inheritdoc/>
+    public Task MinimumAsync(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int size) => _core.MinimumAsync(A, B, C, size);
+
+    /// <inheritdoc/>
+    public Task AddScalarAsync(IGpuBuffer A, IGpuBuffer B, float scalar, int size) => _core.AddScalarAsync(A, B, scalar, size);
+
+    /// <inheritdoc/>
+    public Task ScaleAsync(IGpuBuffer A, IGpuBuffer B, float scalar, int size) => _core.ScaleAsync(A, B, scalar, size);
+
+    /// <inheritdoc/>
+    public Task SquareAsync(IGpuBuffer A, IGpuBuffer B, int size) => _core.SquareAsync(A, B, size);
+
+    /// <inheritdoc/>
+    public Task SwishAsync(IGpuBuffer A, IGpuBuffer B, int size) => _core.SwishAsync(A, B, size);
+
+    /// <inheritdoc/>
+    public Task LeakyReluAsync(IGpuBuffer A, IGpuBuffer B, int size, float alpha) => _core.LeakyReLUAsync(A, B, size, alpha);
+
+    /// <inheritdoc/>
+    public Task SoftmaxAsync(IGpuBuffer input, IGpuBuffer output, int rows, int columns) => _core.SoftmaxAsync(input, output, rows, columns);
+
+    /// <inheritdoc/>
+    public Task TransposeAsync(IGpuBuffer input, IGpuBuffer output, int rows, int columns) => _core.TransposeAsync(input, output, rows, columns);
+
+    /// <inheritdoc/>
+    /// <remarks>WGSL has no 64-bit float: the double kernels compute IEEE binary64 in integer arithmetic (#1807).</remarks>
+    public bool SupportsFloat64 => _core.IsAvailable;
+
+    /// <inheritdoc/>
+    public void UploadFloat64(IGpuBuffer buffer, double[] data) => _core.UploadFloat64(buffer, data);
+
+    /// <inheritdoc/>
+    public Task<double[]> DownloadFloat64Async(IGpuBuffer buffer, int count) => _core.DownloadFloat64Async(buffer, count);
+
+    /// <inheritdoc/>
+    public Task BinaryFloat64Async(GpuFloat64BinaryOperation operation, IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int size)
+        => _core.BinaryFloat64Async(operation, a, b, output, size);
+
+    /// <inheritdoc/>
+    public Task UnaryFloat64Async(GpuFloat64UnaryOperation operation, IGpuBuffer a, IGpuBuffer output, int size)
+        => _core.UnaryFloat64Async(operation, a, output, size);
+
+    /// <inheritdoc/>
+    public Task ScalarFloat64Async(GpuFloat64BinaryOperation operation, IGpuBuffer a, double scalar, IGpuBuffer output, int size)
+        => _core.ScalarFloat64Async(operation, a, scalar, output, size);
+
+    /// <inheritdoc/>
+    public Task<double> SumFloat64Async(IGpuBuffer a, int size) => _core.SumFloat64Async(a, size);
+
+    /// <inheritdoc/>
+    public Task<double> MaxFloat64Async(IGpuBuffer a, int size) => _core.MaxFloat64Async(a, size);
+
+    /// <inheritdoc/>
+    public Task<double> MinFloat64Async(IGpuBuffer a, int size) => _core.MinFloat64Async(a, size);
+
+    /// <inheritdoc/>
+    public Task<double> DotFloat64Async(IGpuBuffer a, IGpuBuffer b, int size) => _core.DotFloat64Async(a, b, size);
+
+    /// <inheritdoc/>
+    public Task MatrixMultiplyFloat64Async(IGpuBuffer a, IGpuBuffer b, IGpuBuffer c, int m, int n, int k)
+        => _core.MatrixMultiplyFloat64Async(a, b, c, m, n, k);
+
+    /// <inheritdoc/>
     public void Dispose() => _core.Dispose();
 }
 #endif

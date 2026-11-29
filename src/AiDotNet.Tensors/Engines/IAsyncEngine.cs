@@ -63,4 +63,40 @@ public interface IAsyncEngine
 
     /// <summary>Elementwise tanh (see <see cref="IEngine.Tanh{T}(Tensor{T})"/>).</summary>
     ValueTask<Tensor<T>> TanhAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default);
+
+    /// <summary>Elementwise max(a, b) (see <see cref="IEngine.TensorMax{T}(Tensor{T}, Tensor{T})"/>).</summary>
+    ValueTask<Tensor<T>> TensorMaxAsync<T>(Tensor<T> a, Tensor<T> b, CancellationToken cancellationToken = default);
+
+    /// <summary>Elementwise min(a, b) (see <see cref="IEngine.TensorMin{T}(Tensor{T}, Tensor{T})"/>).</summary>
+    ValueTask<Tensor<T>> TensorMinAsync<T>(Tensor<T> a, Tensor<T> b, CancellationToken cancellationToken = default);
+
+    /// <summary>Elementwise x * x (see <see cref="IEngine.TensorSquare{T}"/>).</summary>
+    ValueTask<Tensor<T>> TensorSquareAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default);
+
+    /// <summary>Elementwise x * sigmoid(x) (see <see cref="IEngine.Swish{T}(Tensor{T})"/>).</summary>
+    ValueTask<Tensor<T>> SwishAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default);
+
+    /// <summary>Elementwise leaky ReLU (see <see cref="IEngine.LeakyReLU{T}(Tensor{T}, T)"/>).</summary>
+    ValueTask<Tensor<T>> LeakyReLUAsync<T>(Tensor<T> tensor, T alpha, CancellationToken cancellationToken = default);
+
+    /// <summary>tensor + scalar (see <see cref="IEngine.TensorAddScalar{T}"/>).</summary>
+    ValueTask<Tensor<T>> TensorAddScalarAsync<T>(Tensor<T> tensor, T scalar, CancellationToken cancellationToken = default);
+
+    /// <summary>tensor * scalar (see <see cref="IEngine.TensorMultiplyScalar{T}"/>).</summary>
+    ValueTask<Tensor<T>> TensorMultiplyScalarAsync<T>(Tensor<T> tensor, T scalar, CancellationToken cancellationToken = default);
+
+    /// <summary>Matrix transpose (see <see cref="IEngine.TensorTranspose{T}"/>).</summary>
+    ValueTask<Tensor<T>> TensorTransposeAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default);
+
+    /// <summary>Softmax along <paramref name="axis"/> (see <see cref="IEngine.Softmax{T}(Tensor{T}, int)"/>).</summary>
+    ValueTask<Tensor<T>> SoftmaxAsync<T>(Tensor<T> input, int axis = -1, CancellationToken cancellationToken = default);
+
+    /// <summary>The sum of every element (see <see cref="IEngine.TensorSum{T}"/>).</summary>
+    ValueTask<T> TensorSumAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default);
+
+    /// <summary>The largest element (see <see cref="IEngine.TensorMaxValue{T}"/>).</summary>
+    ValueTask<T> TensorMaxValueAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default);
+
+    /// <summary>The smallest element (see <see cref="IEngine.TensorMinValue{T}"/>).</summary>
+    ValueTask<T> TensorMinValueAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default);
 }

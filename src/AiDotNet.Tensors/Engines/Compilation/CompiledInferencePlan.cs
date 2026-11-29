@@ -446,6 +446,64 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         return ExecuteAsyncStreamed(cancellationToken);
     }
 
+    /// <summary>
+    /// Runs the plan with every step that is one plain engine operation awaited on <paramref name="asyncEngine"/>, so a
+    /// device that completes work through an event loop (WebGPU in a browser) is never waited on synchronously (#1811).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A step routed to <paramref name="asyncEngine"/> (elementwise arithmetic, the unary activations, transpose and
+    /// matrix product with their async twins on <see cref="IAsyncEngine"/>) is awaited and its result written into the
+    /// step's buffer. Every other step (fused, parameterized, in place) runs through the engine the plan was compiled
+    /// with, which in a browser is the CPU engine. The result is the same tensor <see cref="Execute"/> returns.
+    /// </para>
+    /// <para>
+    /// A plan compiled for a GPU engine keeps its device-resident buffers and graph replay: it runs exactly as
+    /// <see cref="ExecuteAsync(CancellationToken)"/> does, without <paramref name="asyncEngine"/>. Calls to one plan
+    /// must not overlap.
+    /// </para>
+    /// </remarks>
+    /// <param name="asyncEngine">The engine that runs the routed steps.</param>
+    /// <param name="cancellationToken">Checked before each step; a step already started runs to completion.</param>
+    public ValueTask<Tensor<T>> ExecuteAsync(IAsyncEngine asyncEngine, CancellationToken cancellationToken = default)
+    {
+        if (asyncEngine is null) throw new ArgumentNullException(nameof(asyncEngine));
+        if (!IsCpuEngine(_engine)) return ExecuteAsync(cancellationToken);
+        if (_disposed) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
+        for (int i = 0; i < _sourcePlans.Length; i++)
+        {
+            if (_sourcePlans[i]._disposed)
+                throw new ObjectDisposedException(
+                    nameof(CompiledInferencePlan<T>),
+                    $"Stitched plan's source at index {i} has been disposed.");
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        return ExecuteStepsAsync(asyncEngine, cancellationToken);
+    }
+
+    private async ValueTask<Tensor<T>> ExecuteStepsAsync(IAsyncEngine asyncEngine, CancellationToken cancellationToken)
+    {
+        var steps = _steps;
+        for (int i = 0; i < steps.Length; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var step = steps[i];
+            // Recording is suspended around each synchronous part only: the suspension is thread-local, and the
+            // continuation after an await may run on another thread.
+            ValueTask<Tensor<T>>? routed;
+            using (GraphMode.SuspendRecording())
+                routed = AsyncStepRouting.TryStart(asyncEngine, step, cancellationToken);
+            if (routed is { } pending)
+            {
+                var result = await pending.ConfigureAwait(false);
+                if (AsyncStepRouting.TryWrite(result, step.OutputBuffer)) continue;
+            }
+            using (GraphMode.SuspendRecording())
+                step.Execute(_engine, step.OutputBuffer);
+        }
+        return _finalOutput;
+    }
+
     private async ValueTask<Tensor<T>> ExecuteAsyncStreamed(CancellationToken cancellationToken)
     {
         // GPU/streaming path. Reuse the plan's cached stream — every call
