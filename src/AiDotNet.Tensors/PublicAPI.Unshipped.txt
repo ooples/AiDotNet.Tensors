@@ -1252,6 +1252,12 @@ static AiDotNet.Tensors.Engines.AiDotNetEngine.UseInCurrentContext(AiDotNet.Tens
 static AiDotNet.Tensors.LinearAlgebra.WeightRegistry.StreamingExecutionTraining.get -> bool?
 AiDotNet.Tensors.Engines.DirectGpuTensorEngine.Bf16WeightDeviceBudgetBytes.get -> long
 AiDotNet.Tensors.Engines.DirectGpuTensorEngine.Bf16WeightDeviceBudgetBytes.set -> void
+AiDotNet.Tensors.Engines.DirectGpuTensorEngine.Bf16WeightResidencyPolicy.get -> AiDotNet.Tensors.Engines.Bf16WeightResidency
+AiDotNet.Tensors.Engines.DirectGpuTensorEngine.Bf16WeightResidencyPolicy.set -> void
+AiDotNet.Tensors.Engines.DirectGpuTensorEngine.Bf16WeightBytesStreamed.get -> long
+AiDotNet.Tensors.Engines.Bf16WeightResidency
+AiDotNet.Tensors.Engines.Bf16WeightResidency.KeepAdmitted = 1 -> AiDotNet.Tensors.Engines.Bf16WeightResidency
+AiDotNet.Tensors.Engines.Bf16WeightResidency.LeastRecentlyUsed = 0 -> AiDotNet.Tensors.Engines.Bf16WeightResidency
 AiDotNet.Tensors.Engines.DirectGpuTensorEngine.Bf16WeightDeviceBytes.get -> long
 AiDotNet.Tensors.Engines.DirectGpuTensorEngine.Bf16WeightEvictions.get -> long
 AiDotNet.Tensors.Engines.DirectGpu.GpuHostWaitPolicy

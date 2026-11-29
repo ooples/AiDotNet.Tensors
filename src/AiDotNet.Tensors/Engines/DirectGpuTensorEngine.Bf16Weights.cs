@@ -24,6 +24,14 @@ namespace AiDotNet.Tensors.Engines;
 /// the least recently used copies are released to admit a new one, and an evicted weight is uploaded again from the
 /// host store on its next use. Values are unchanged; only the upload traffic grows.
 /// </para>
+/// <para>
+/// A forward reads its weights in the same order every pass, and least-recently-used eviction then keeps none of them
+/// (each copy is evicted before its next use). <see cref="Bf16WeightResidencyPolicy"/> =
+/// <see cref="Bf16WeightResidency.KeepAdmitted"/> keeps the copies admitted while the budget had room and streams the
+/// rest on each use, so a budget of a fraction f of the weights saves f of the traffic. On a backend that streams
+/// (<see cref="IBf16WeightStreamBackend"/>), a streamed weight is copied on a copy stream into a reused device slot while
+/// the device computes, instead of a synchronous upload that waited for every queued kernel.
+/// </para>
 /// </summary>
 public partial class DirectGpuTensorEngine
 {
@@ -48,6 +56,8 @@ public partial class DirectGpuTensorEngine
     private readonly LinkedList<Bf16DeviceWeight> _bf16Lru = new();
     private readonly object _bf16WeightsLock = new();
     private long _bf16WeightBytesUploaded, _bf16WeightDeviceBytes, _bf16WeightEvictions, _bf16WeightDeviceBudget;
+    private long _bf16WeightBytesStreamed;
+    private int _bf16WeightResidency;
 
     /// <summary>The bf16 device copy this engine holds for <paramref name="weight"/>, or null (diagnostics, tests).</summary>
     internal IGpuBuffer? Bf16DeviceCopyOf(object weight)
@@ -70,6 +80,26 @@ public partial class DirectGpuTensorEngine
             Interlocked.Exchange(ref _bf16WeightDeviceBudget, value);
         }
     }
+
+    /// <summary>
+    /// Which bf16 copies stay on the device under <see cref="Bf16WeightDeviceBudgetBytes"/>: the least recently used are
+    /// evicted (the default), or the copies admitted while the budget had room are kept and the other weights are
+    /// streamed on each use (<see cref="Bf16WeightResidency.KeepAdmitted"/>). Takes effect at the next upload.
+    /// </summary>
+    public Bf16WeightResidency Bf16WeightResidencyPolicy
+    {
+        get => (Bf16WeightResidency)Volatile.Read(ref _bf16WeightResidency);
+        set
+        {
+            if (value != Bf16WeightResidency.LeastRecentlyUsed && value != Bf16WeightResidency.KeepAdmitted)
+                throw new ArgumentOutOfRangeException(nameof(value), value, "Unknown bf16 weight residency policy.");
+            Volatile.Write(ref _bf16WeightResidency, (int)value);
+        }
+    }
+
+    /// <summary>Bytes of bf16 weight data streamed (uploaded for one use, not kept) under
+    /// <see cref="Bf16WeightResidency.KeepAdmitted"/>.</summary>
+    public long Bf16WeightBytesStreamed => Interlocked.Read(ref _bf16WeightBytesStreamed);
 
     /// <summary>Device bytes currently held by bf16 copies of streamed weights.</summary>
     public long Bf16WeightDeviceBytes => Interlocked.Read(ref _bf16WeightDeviceBytes);
@@ -150,6 +180,44 @@ public partial class DirectGpuTensorEngine
         }
     }
 
+    // Caller holds _bf16WeightsLock. A weight the budget has no room for under KeepAdmitted: widened for this use from
+    // a streamed copy that is not kept. Through the backend's copy-stream slots when it has them; otherwise an upload into
+    // a temporary released once the widen has read it.
+    private bool TryStreamBf16Weight<T>(IDirectGpuBackend backend, IBf16WidenBackend widen, Tensor<T> t, int words,
+        out OwnedBuffer buffer)
+    {
+        buffer = default;
+        var fp32 = backend is IUninitializedGpuAllocation raw ? raw.AllocateBufferUninitialized(t.Length) : backend.AllocateBuffer(t.Length);
+        try
+        {
+            bool done = false;
+            if (backend is IBf16WeightStreamBackend streamer && streamer.CanStreamBf16Weights)
+            {
+                if (!WeightRegistry.TryReadBf16Store(t, bytes => done = streamer.TryStreamBf16Widen(bytes, fp32, t.Length)))
+                {
+                    fp32.Dispose();
+                    return false;
+                }
+            }
+            if (!done)
+            {
+                var bits = UploadBf16Store(backend, t, words);
+                if (bits is null) { fp32.Dispose(); return false; }
+                widen.WidenBf16ToFp32(bits, fp32, t.Length);
+                DisposeBufferAfterQueuedUse(backend, bits);
+            }
+            Interlocked.Add(ref _bf16WeightBytesStreamed, 2L * t.Length);
+            Interlocked.Add(ref _bf16WeightBytesUploaded, 2L * t.Length);
+            buffer = new OwnedBuffer(fp32, ownsBuffer: true);
+            return true;
+        }
+        catch
+        {
+            fp32.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Whether this engine keeps bf16 device copies of bf16-stored weights, so their ops need no fp32 host copy.
     /// A lease-free capability query: MaterializeForForward reads it before any operation lease is held.</summary>
     internal bool ServesBf16WeightCopies
@@ -206,6 +274,9 @@ public partial class DirectGpuTensorEngine
                 int words = checked((int)((byteLength + 3) / 4));
                 long size = 4L * words;
                 long budget = Bf16WeightDeviceBudgetBytes;
+                if (budget > 0 && Bf16WeightDeviceBytes + size > budget
+                    && Bf16WeightResidencyPolicy == Bf16WeightResidency.KeepAdmitted)
+                    return TryStreamBf16Weight(backend, widen, t, words, out buffer);
                 if (budget > 0)
                     while (_bf16Lru.Last is { } oldest && Bf16WeightDeviceBytes + size > budget)
                     {

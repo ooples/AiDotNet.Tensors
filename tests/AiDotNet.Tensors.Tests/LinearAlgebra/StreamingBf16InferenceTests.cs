@@ -149,6 +149,71 @@ public class StreamingBf16InferenceTests
         finally { gpu.Dispose(); Cleanup(dir); }
     }
 
+    /// <summary>
+    /// KeepAdmitted under a budget for two of three layers, over passes in layer order: the first two layers' copies stay
+    /// (no eviction, no re-upload), the third is streamed on every use, and every output equals the unbounded result.
+    /// Least-recently-used eviction re-uploads every layer on every pass of the same loop.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(Bf16WeightResidency.KeepAdmitted)]
+    [InlineData(Bf16WeightResidency.LeastRecentlyUsed)]
+    public void Gpu_bf16_keep_admitted_streams_only_what_the_budget_cannot_hold(Bf16WeightResidency policy)
+    {
+        DirectGpuTensorEngine gpu;
+        try { gpu = new DirectGpuTensorEngine(); }
+        catch { Skip.If(true, "No GPU backend"); return; }
+        if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
+        if (gpu.GetBackend() is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        var cpu = new CpuEngine();
+        var x = Filled(new[] { M, K }, 1, v => v);
+        var dir = Configure();
+        try
+        {
+            const int layers = 3, passes = 4;
+            var w = new Tensor<float>[layers];
+            var b = new Tensor<float>[layers];
+            var expected = new Tensor<float>[layers];
+            for (int l = 0; l < layers; l++)
+            {
+                expected[l] = cpu.FusedLinear(x, Filled(new[] { K, N }, 2 + l, v => v), Filled(new[] { N }, 7 + l, v => v), FusedActivationType.None);
+                w[l] = Stream(Filled(new[] { K, N }, 2 + l, v => v));
+                b[l] = Stream(Filled(new[] { N }, 7 + l, v => v));
+            }
+            long pair = 4L * ((2 * K * N + 3) / 4) + 4L * ((2 * N + 3) / 4);   // one layer's device copies
+            gpu.Bf16WeightDeviceBudgetBytes = 2 * pair;
+            gpu.Bf16WeightResidencyPolicy = policy;
+            long evictions0 = gpu.Bf16WeightEvictions, uploaded0 = gpu.Bf16WeightBytesUploaded, streamed0 = gpu.Bf16WeightBytesStreamed;
+            for (int pass = 0; pass < passes; pass++)
+                for (int l = 0; l < layers; l++)
+                {
+                    var y = gpu.FusedLinear(x, w[l], b[l], FusedActivationType.None);
+                    for (int i = 0; i < M * N; i++)
+                        Assert.True(Math.Abs(y.GetFlat(i) - expected[l].GetFlat(i)) <= 1e-5,
+                            $"pass {pass} layer {l} [{i}] {y.GetFlat(i)} vs {expected[l].GetFlat(i)}");
+                    Assert.True(gpu.Bf16WeightDeviceBytes <= 2 * pair,
+                        $"pass {pass} layer {l}: {gpu.Bf16WeightDeviceBytes} device bytes held, budget {2 * pair}");
+                }
+            long layerBytes = 2L * (K * N + N);
+            if (policy == Bf16WeightResidency.KeepAdmitted)
+            {
+                Assert.Equal(0, gpu.Bf16WeightEvictions - evictions0);
+                Assert.Equal(passes * layerBytes, gpu.Bf16WeightBytesStreamed - streamed0);
+                // Layers 0 and 1 once each, layer 2 on every pass.
+                Assert.Equal((2 + passes) * layerBytes, gpu.Bf16WeightBytesUploaded - uploaded0);
+                Assert.NotNull(gpu.Bf16DeviceCopyOf(w[0]));
+                Assert.NotNull(gpu.Bf16DeviceCopyOf(w[1]));
+                Assert.Null(gpu.Bf16DeviceCopyOf(w[2]));
+            }
+            else
+            {
+                // A cyclic scan under least-recently-used eviction: every use after the first two misses.
+                Assert.Equal(0, gpu.Bf16WeightBytesStreamed - streamed0);
+                Assert.Equal(layers * passes * layerBytes, gpu.Bf16WeightBytesUploaded - uploaded0);
+            }
+        }
+        finally { gpu.Dispose(); Cleanup(dir); }
+    }
+
 #if NET5_0_OR_GREATER
     /// <summary>
     /// Evicting and re-uploading bf16 copies under a device budget makes no host copy of the weight. Each upload used to
