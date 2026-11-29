@@ -38,11 +38,15 @@ internal static partial class BackwardFunctions<T>
         {
             if (i >= inputs.Length) continue;
             var input = inputs[i];
-            if (input is not null && !sources.Exists(s => ReferenceEquals(s, input))) sources.Add(input);
+            // Only the inputs the running pass needs (issue #1855); the nested pass below installs its own filter for
+            // the composite's graph, so the running pass's sets do not leak into it.
+            if (input is not null && DifferentiableOps.IsGradientRequired(input)
+                && !sources.Exists(s => ReferenceEquals(s, input))) sources.Add(input);
         }
         if (sources.Count == 0) return true;
         using (var tape = new GradientTape<T>())
         {
+            tape.RelevanceFromOwnEntries = true;
             var result = composite(engine);
             if (!ShapesEqual(result._shape, gradOutput._shape))
                 result = engine.Reshape(result, (int[])gradOutput._shape.Clone());

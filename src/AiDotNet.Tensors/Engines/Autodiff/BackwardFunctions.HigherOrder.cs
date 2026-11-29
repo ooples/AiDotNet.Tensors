@@ -65,6 +65,10 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> output, object[] savedState, IEngine engine)
     {
         var scratch = new Dictionary<Tensor<T>, Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+        // Callers read a value for every input, and some pass substituted inputs the running pass's relevance filter has
+        // never seen (its sets describe the pass's own graph), so the kernel runs unfiltered here.
+        using var noRelevance = DifferentiableOps.PushGradientRelevance<T>(null);
+        using var noLeafFilter = DifferentiableOps.PushGradientLeafSources<T>(null);
         var savedIndexed = DifferentiableOps._indexedGrads;
         DifferentiableOps._indexedGrads = null;
         try
@@ -164,9 +168,13 @@ internal static partial class BackwardFunctions<T>
         var tape = GradientTape<T>.Current;
         // A bounded tape with no room left would drop the composite's ops, so walking it could reach no input at all.
         if (tape is null || tape.IsAtCapacity) return false;
+        // Only the inputs the running pass needs (issue #1855): an input no requested source reaches (a frozen weight,
+        // a constant) gets no gradient, so neither its accumulation nor the part of the walk leading only to it runs.
         var sources = new List<Tensor<T>>(inputs.Length);
         foreach (var input in inputs)
-            if (input is not null && !sources.Exists(s => ReferenceEquals(s, input))) sources.Add(input);
+            if (input is not null && DifferentiableOps.IsGradientRequired(input)
+                && !sources.Exists(s => ReferenceEquals(s, input))) sources.Add(input);
+        if (sources.Count == 0) return true;
 
         var entries = tape.Entries;
         int start = entries.Count;
@@ -183,18 +191,52 @@ internal static partial class BackwardFunctions<T>
         }
         int end = entries.Count;
 
+        // The running pass's relevance filter describes its own graph: the composite's intermediates were recorded after
+        // it was built, so under it every one of them would look unreachable and the walk would drop the gradients the
+        // composite needs. Scope the filter to this walk instead: the composite's entries reachable from the needed
+        // inputs, in recording (forward topological) order. Only the walk's gradient work is pruned; the composite's
+        // ops, and the backward ops of every reachable entry, are recorded as before.
+        var relevant = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+        foreach (var source in sources) relevant.Add(source);
+        for (int i = start; i < end; i++)
+        {
+            ref var entry = ref entries[i];
+            if (entry.Output is null) continue;
+            bool reached = false;
+            if (entry.InputsOverflow is not null)
+            {
+                foreach (var entryInput in entry.InputsOverflow)
+                {
+                    if (entryInput is not null && relevant.Contains(entryInput))
+                    {
+                        reached = true;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                reached = entry.Input0 is not null && relevant.Contains(entry.Input0)
+                    || entry.InputCount >= 2 && entry.Input1 is not null && relevant.Contains(entry.Input1)
+                    || entry.InputCount >= 3 && entry.Input2 is not null && relevant.Contains(entry.Input2);
+            }
+            if (reached) relevant.Add(entry.Output);
+        }
+
         var local = new Dictionary<Tensor<T>, Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance) { [result] = gradOutput };
         var savedIndexed = DifferentiableOps._indexedGrads;
         var savedSparse = DifferentiableOps._indexedSparseGrads;
         DifferentiableOps._indexedGrads = null;
         DifferentiableOps._indexedSparseGrads = null;
+        using var localRelevance = DifferentiableOps.PushGradientRelevance(relevant);
         try
         {
             for (int i = end - 1; i >= start; i--)
             {
                 // Copy what the backward needs: the walk's own backward ops append to (and may grow) the arena.
                 var entry = entries[i];
-                if (entry.Output is null || !local.TryGetValue(entry.Output, out var upstream)) continue;
+                if (entry.Output is null || !relevant.Contains(entry.Output)
+                    || !local.TryGetValue(entry.Output, out var upstream)) continue;
                 var entryInputs = entry.GetInputsArray();
                 var previousOwners = DifferentiableOps.BeginBackwardStep<T>();
                 try

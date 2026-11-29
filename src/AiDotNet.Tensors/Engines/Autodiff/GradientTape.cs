@@ -170,6 +170,13 @@ public sealed class GradientTape<T> : IDisposable
     internal bool IsAtCapacity => _options.MaxEntries > 0 && _entries.Count >= _options.MaxEntries;
 
     /// <summary>
+    /// Builds requested-source reachability from this tape's own entries instead of the loss's GradFn graph. Set by a
+    /// nested tape that recorded every op between its sources and its loss (a composite backward's private tape): the
+    /// GradFn walk would cross into, and topologically sort, the entire outer graph behind the sources on every call.
+    /// </summary>
+    internal bool RelevanceFromOwnEntries { get; set; }
+
+    /// <summary>
     /// Removes the last entry from the tape. Used by fused operations to replace
     /// individual entries with a single fused entry.
     /// </summary>
@@ -1338,12 +1345,18 @@ public sealed class GradientTape<T> : IDisposable
         // and discarded them at the end. This scope lets heavyweight backward functions skip
         // individual irrelevant inputs and makes AccumulateGrad stop upstream traversal at a
         // frozen boundary.
-        var relevance = createGraph ? null : BuildGradientRelevance(loss, sources);
+        //
+        // Create-graph passes filter too (issue #1855): the filter only decides which gradients this pass computes and
+        // accumulates, never what the backward ops record, so every gradient a requested source receives keeps its full
+        // recorded graph — including its dependence on unrequested tensors (a frozen weight), which a later order can
+        // still differentiate through. The sets describe this pass's forward graph only: a backward that records new
+        // intermediates and walks them itself (BackwardFunctions.TryCompositeBackward) installs its own scope for them.
+        var relevance = BuildGradientRelevance(loss, sources);
         using var gradientRelevance = DifferentiableOps.PushGradientRelevance(relevance);
         // A small tape skips the reachability walk; the walk-free leaf filter still drops the input gradients of
         // leaves nobody asked for (a CNN's first convolution computed a [batch, 1, 28, 28] gradient for the batch).
         using var gradientLeaves = DifferentiableOps.PushGradientLeafSources(
-            relevance is null && !createGraph && sources is { Count: > 0 } ? BuildGradientLeafSources(sources) : null);
+            relevance is null && sources is { Count: > 0 } ? BuildGradientLeafSources(sources) : null);
 
         // Auto-training compiler: highest priority — use compiled backward if available.
         // Must be checked BEFORE the graph path because DifferentiableOps always records
@@ -1985,7 +1998,7 @@ public sealed class GradientTape<T> : IDisposable
         // inner tape; the outer tape records only the operations that consume that gradient.
         // Building reachability from this tape's entries alone therefore misses the entire
         // differentiable-gradient chain and incorrectly prunes HVP/Hessian contributions.
-        if (loss.GradFn is not null)
+        if (loss.GradFn is not null && !RelevanceFromOwnEntries)
         {
             var visited = new HashSet<GradNode<T>>();
             var topoOrder = new List<GradNode<T>>();
