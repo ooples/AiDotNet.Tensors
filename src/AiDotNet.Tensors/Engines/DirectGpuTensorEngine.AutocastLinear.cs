@@ -20,7 +20,7 @@ public partial class DirectGpuTensorEngine
     internal static bool s_autocastLinearGemmCast = true;
 
     // Tests and A/B measurement: false casts every autocast GEMM operand afresh (no forward-to-backward reuse).
-    internal static bool s_reuseLinearGemmCasts = true;
+    internal static bool ReuseLinearGemmCasts { get; set; } = true;
 
     // Key tags of the GEMM casts a compiled step keeps (StepScratchPool.NarrowedOperands; Channels 0 sets them apart
     // from a convolution's narrowed operands): a forward's operand, and an output gradient shared by two GEMMs.
@@ -39,7 +39,7 @@ public partial class DirectGpuTensorEngine
     internal IDisposable? EnterStepGemmCasts(object? first, IGpuBuffer? firstBuffer, object? second,
         IGpuBuffer? secondBuffer, StepGemmCastRole role, object? shared = null, IGpuBuffer? sharedBuffer = null)
     {
-        if (!s_reuseLinearGemmCasts || !AutocastScope.IsEnabled || !ResidentStepActive
+        if (!ReuseLinearGemmCasts || !AutocastScope.IsEnabled || !ResidentStepActive
             || t_scratchPool is not { } pool || !ReferenceEquals(pool.Engine, this))
             return null;
         return GemmCastOperands.Enter(new StepGemmCasts(pool, role, first, firstBuffer?.Handle ?? IntPtr.Zero, second,

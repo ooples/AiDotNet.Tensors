@@ -39,9 +39,9 @@ public sealed class AutocastConvStepFusionTests : IDisposable
     private readonly bool _priorFold = CudaBackend.ChannelsLastEpilogueFold;
     private readonly bool _priorReuse = DirectGpuTensorEngine.ReuseForwardNarrowings;
     private readonly bool _priorDeterministic = AiDotNetEngine.DeterministicMode;
-    private readonly bool _priorPrologue = CudaBackend.s_convBackwardPrologue;
-    private readonly bool _priorEnginePlans = CuDnnConvolution.s_channelsLastEnginePlans;
-    private readonly bool _priorGemmCasts = DirectGpuTensorEngine.s_reuseLinearGemmCasts;
+    private readonly bool _priorPrologue = CudaBackend.ConvBackwardPrologueEnabled;
+    private readonly bool _priorEnginePlans = CuDnnConvolution.ChannelsLastEnginePlans;
+    private readonly bool _priorGemmCasts = DirectGpuTensorEngine.ReuseLinearGemmCasts;
 
     public AutocastConvStepFusionTests(ITestOutputHelper output) => _output = output;
 
@@ -49,9 +49,9 @@ public sealed class AutocastConvStepFusionTests : IDisposable
     {
         CudaBackend.ChannelsLastEpilogueFold = _priorFold;
         DirectGpuTensorEngine.ReuseForwardNarrowings = _priorReuse;
-        CudaBackend.s_convBackwardPrologue = _priorPrologue;
-        CuDnnConvolution.s_channelsLastEnginePlans = _priorEnginePlans;
-        DirectGpuTensorEngine.s_reuseLinearGemmCasts = _priorGemmCasts;
+        CudaBackend.ConvBackwardPrologueEnabled = _priorPrologue;
+        CuDnnConvolution.ChannelsLastEnginePlans = _priorEnginePlans;
+        DirectGpuTensorEngine.ReuseLinearGemmCasts = _priorGemmCasts;
         AiDotNetEngine.SetDeterministicMode(_priorDeterministic);
         AiDotNetEngine.Current = _prior;
         DirectGpuTensorEngine.AutocastConvOverride = null;
@@ -292,7 +292,7 @@ public sealed class AutocastConvStepFusionTests : IDisposable
 
         (float[] Losses, float[][] Grads, long Reused) Train(bool reuse)
         {
-            DirectGpuTensorEngine.s_reuseLinearGemmCasts = reuse;
+            DirectGpuTensorEngine.ReuseLinearGemmCasts = reuse;
             AiDotNetEngine.Current = engine;
             var x = Random([rows, width], 61);
             var y = Random([rows, 10], 62);
@@ -365,10 +365,10 @@ public sealed class AutocastConvStepFusionTests : IDisposable
             using var narrowed = backend.AllocateBuffer((n + 1) / 2);
             using var scratch = backend.AllocateBuffer(prologue.ConvBackwardPrologueScratchFloats(batch, channels, spatial));
             using var bias = backend.AllocateBuffer(channels);
-            long before = Interlocked.Read(ref CudaBackend.ConvBackwardPrologues);
+            long before = CudaBackend.ConvBackwardPrologues;
             Assert.True(prologue.TryConvBackwardPrologue(g, o, pre, narrowed, scratch, bias, batch, channels, spatial,
                 GpuMixedPrecisionDataType.Half, relu), what);
-            Assert.Equal(1, Interlocked.Read(ref CudaBackend.ConvBackwardPrologues) - before);
+            Assert.Equal(1, CudaBackend.ConvBackwardPrologues - before);
 
             using var preRef = backend.AllocateBuffer(n);
             using var narrowedRef = backend.AllocateBuffer((n + 1) / 2);
@@ -412,7 +412,7 @@ public sealed class AutocastConvStepFusionTests : IDisposable
 
         (float Loss, float[][] Grads, long Fused) Train(bool fused)
         {
-            CudaBackend.s_convBackwardPrologue = fused;
+            CudaBackend.ConvBackwardPrologueEnabled = fused;
             AiDotNetEngine.Current = engine;
             var x = Random([batch, 3, 16, 16], 81).Gpu();
             var w1 = Random([16, 3, 3, 3], 82, 0.3f).Gpu();
@@ -461,10 +461,10 @@ public sealed class AutocastConvStepFusionTests : IDisposable
         var b = Random([outC], 93 + size, 0.5f);
         (float[] Y, float[] Dx, float[] Dw, float[] Db, long Built) Run(bool enginePlans)
         {
-            CuDnnConvolution.s_channelsLastEnginePlans = enginePlans;
+            CuDnnConvolution.ChannelsLastEnginePlans = enginePlans;
             using var engine = RequireChannelsLastCudnnEngine();
             AiDotNetEngine.Current = engine;
-            long before = Interlocked.Read(ref CuDnnConvolution.ChannelsLastEnginePlansBuilt);
+            long before = CuDnnConvolution.ChannelsLastEnginePlansBuilt;
             using (new AutocastScope(PrecisionMode.Float16))
             using (var tape = new GradientTape<float>())
             {
@@ -472,7 +472,7 @@ public sealed class AutocastConvStepFusionTests : IDisposable
                 var loss = engine.ReduceSum(engine.TensorMultiply(y, y), null);
                 var g = tape.ComputeGradients(loss, sources: new[] { x, w, b });
                 return (y.ToArray(), g[x].ToArray(), g[w].ToArray(), g[b].ToArray(),
-                    Interlocked.Read(ref CuDnnConvolution.ChannelsLastEnginePlansBuilt) - before);
+                    CuDnnConvolution.ChannelsLastEnginePlansBuilt - before);
             }
         }
 

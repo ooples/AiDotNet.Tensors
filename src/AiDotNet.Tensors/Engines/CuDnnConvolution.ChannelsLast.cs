@@ -163,7 +163,7 @@ public sealed partial class CuDnnConvolution
                 // convolutions in 1.8 ms against the 1.2 ms of the CUTLASS/xmma kernels PyTorch's cudnn_frontend
                 // times (one backward filter pass took cuDNN's wgrad_alg0 engine, 0.15 ms per call) (#1751).
                 // It runs the pass where its fastest plan beats the algorithm's measured time.
-                if (!capturing && s_channelsLastEnginePlans && dataType != CuDnnNative.CudnnDataType.Float)
+                if (!capturing && ChannelsLastEnginePlans && dataType != CuDnnNative.CudnnDataType.Float)
                 {
                     plan.Engine = BuildChannelsLastEnginePlan(pass, a, b, c, n, channels, h, w, k, filterH, filterW,
                         outputHeight, outputWidth, padH, padW, strideH, strideW, dilationH, dilationW, inputNhwc,

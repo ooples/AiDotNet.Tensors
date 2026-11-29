@@ -42,6 +42,8 @@ internal sealed partial class StepScratchPool
     internal static long MirroredNarrowedOperands => System.Threading.Interlocked.Read(ref s_mirroredNarrowedOperands);
     private static long s_mirroredNarrowedOperands;
 
+    private static void CountMirrored(int added) => System.Threading.Interlocked.Add(ref s_mirroredNarrowedOperands, added);
+
     /// <summary>Narrowed copies this pool holds for its backward passes (tests).</summary>
     internal int NarrowedOperandCount => _narrowedOperands.Count;
 
@@ -98,7 +100,7 @@ internal sealed partial class StepScratchPool
             _narrowedOperands[twinKey] = backend.AllocateBuffer(entry.Value.Size);
             added++;
         }
-        System.Threading.Interlocked.Add(ref s_mirroredNarrowedOperands, added);
+        CountMirrored(added);
         return added;
     }
 

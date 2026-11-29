@@ -91,15 +91,18 @@ public sealed partial class CudaBackend : IChannelsLastMixedConvBackend, IConvBa
     }
 
     /// <summary>Whether convolution backward prologues run fused (tests compare both routes).</summary>
-    internal static bool s_convBackwardPrologue = true;
+    internal static bool ConvBackwardPrologueEnabled { get; set; } = true;
 
     /// <summary>Fused convolution backward prologues launched (tests, diagnostics).</summary>
-    internal static long ConvBackwardPrologues;
+    internal static long ConvBackwardPrologues => System.Threading.Interlocked.Read(ref s_convBackwardPrologues);
+    private static long s_convBackwardPrologues;
+
+    private static void CountConvBackwardPrologue() => System.Threading.Interlocked.Increment(ref s_convBackwardPrologues);
 
     int IConvBackwardPrologueBackend.ConvBackwardPrologueScratchFloats(int batch, int channels, int spatial)
     {
         // 0 where the kernels did not compile, so the engine declines before it allocates the prologue's outputs.
-        if (!s_convBackwardPrologue || !IsAvailable || batch < 1 || channels < 1 || spatial < 1
+        if (!ConvBackwardPrologueEnabled || !IsAvailable || batch < 1 || channels < 1 || spatial < 1
             || !_kernelCache.ContainsKey("sum_around_kept_finish")
             || !_kernelCache.ContainsKey("fftg_act_grad_narrow_bias" + FftElementType.Float16.KernelSuffix()))
             return 0;
@@ -115,7 +118,7 @@ public sealed partial class CudaBackend : IChannelsLastMixedConvBackend, IConvBa
         if (gradPreActivation is null) throw new ArgumentNullException(nameof(gradPreActivation));
         if (narrowed is null) throw new ArgumentNullException(nameof(narrowed));
         if (scratch is null) throw new ArgumentNullException(nameof(scratch));
-        if (!s_convBackwardPrologue || !IsAvailable || batch < 1 || channels < 1 || spatial < 1) return false;
+        if (!ConvBackwardPrologueEnabled || !IsAvailable || batch < 1 || channels < 1 || spatial < 1) return false;
         if (relu && output is null) return false;
         if (dataType is not (GpuMixedPrecisionDataType.Half or GpuMixedPrecisionDataType.BFloat16)) return false;
         var storage = StorageOf(dataType);
@@ -149,7 +152,7 @@ public sealed partial class CudaBackend : IChannelsLastMixedConvBackend, IConvBa
             LaunchKernel(finishKernel, (uint)((channels + DefaultBlockSize - 1) / DefaultBlockSize), DefaultBlockSize,
                 fargs);
         }
-        System.Threading.Interlocked.Increment(ref ConvBackwardPrologues);
+        CountConvBackwardPrologue();
         return true;
     }
 

@@ -63,10 +63,13 @@ public sealed partial class CuDnnConvolution
     /// <summary>
     /// Tests and A/B measurement: false runs 16-bit channels-last passes on the legacy API's measured algorithm only.
     /// </summary>
-    internal static bool s_channelsLastEnginePlans = true;
+    internal static bool ChannelsLastEnginePlans { get; set; } = true;
 
     /// <summary>Engine plans timed for channels-last passes (tests).</summary>
-    internal static long ChannelsLastEnginePlansBuilt;
+    internal static long ChannelsLastEnginePlansBuilt => System.Threading.Interlocked.Read(ref s_channelsLastEnginePlansBuilt);
+    private static long s_channelsLastEnginePlansBuilt;
+
+    private static void CountEnginePlanBuilt() => System.Threading.Interlocked.Increment(ref s_channelsLastEnginePlansBuilt);
 
     // Heuristic and fallback engine configurations timed per pass: the instant heuristic's leaders cover the fastest
     // kernels (cuDNN's CUTLASS and xmma implicit GEMMs), the fallback list the engines it does not rank.
@@ -366,7 +369,7 @@ public sealed partial class CuDnnConvolution
             {
                 best.Descriptors.AddRange(shared);   // the plan's graph, operation and tensors live as long as it
                 shared.Clear();
-                System.Threading.Interlocked.Increment(ref ChannelsLastEnginePlansBuilt);
+                CountEnginePlanBuilt();
             }
             return best;
         }
