@@ -12907,6 +12907,121 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         return null;
     }
 
+    // destination[c] (+)= sum over r of source[r * columns + c], one vectorized row at a time.
+    private static void SumRowsInto(float[] source, float[] destination, int rows, int columns, bool accumulate)
+    {
+        var dst = new Span<float>(destination, 0, columns);
+        if (!accumulate) dst.Clear();
+        int width = System.Numerics.Vector<float>.Count;
+        for (int r = 0; r < rows; r++)
+        {
+            var row = new ReadOnlySpan<float>(source, r * columns, columns);
+            int c = 0;
+            if (System.Numerics.Vector.IsHardwareAccelerated)
+            {
+                var rowVectors = System.Runtime.InteropServices.MemoryMarshal.Cast<float, System.Numerics.Vector<float>>(row);
+                var dstVectors = System.Runtime.InteropServices.MemoryMarshal.Cast<float, System.Numerics.Vector<float>>(dst);
+                for (int v = 0; v < rowVectors.Length; v++) dstVectors[v] += rowVectors[v];
+                c = rowVectors.Length * width;
+            }
+            for (; c < columns; c++) dst[c] += row[c];
+        }
+    }
+
+    private static void SumRowsInto(double[] source, double[] destination, int rows, int columns, bool accumulate)
+    {
+        var dst = new Span<double>(destination, 0, columns);
+        if (!accumulate) dst.Clear();
+        int width = System.Numerics.Vector<double>.Count;
+        for (int r = 0; r < rows; r++)
+        {
+            var row = new ReadOnlySpan<double>(source, r * columns, columns);
+            int c = 0;
+            if (System.Numerics.Vector.IsHardwareAccelerated)
+            {
+                var rowVectors = System.Runtime.InteropServices.MemoryMarshal.Cast<double, System.Numerics.Vector<double>>(row);
+                var dstVectors = System.Runtime.InteropServices.MemoryMarshal.Cast<double, System.Numerics.Vector<double>>(dst);
+                for (int v = 0; v < rowVectors.Length; v++) dstVectors[v] += rowVectors[v];
+                c = rowVectors.Length * width;
+            }
+            for (; c < columns; c++) dst[c] += row[c];
+        }
+    }
+
+    // dx (+)= y * (dy - sum(dy * y)) over each row of width columns. The row dot product is summed in double.
+    private static void SoftmaxLastAxisBackwardInto(float[] y, float[] dy, float[] dx, int rows, int width, bool accumulate)
+    {
+        for (int r = 0; r < rows; r++)
+        {
+            int start = r * width;
+            double dot = 0.0;
+            for (int i = 0; i < width; i++) dot += (double)dy[start + i] * y[start + i];
+            float dotF = (float)dot;
+            if (accumulate)
+                for (int i = 0; i < width; i++) dx[start + i] += y[start + i] * (dy[start + i] - dotF);
+            else
+                for (int i = 0; i < width; i++) dx[start + i] = y[start + i] * (dy[start + i] - dotF);
+        }
+    }
+
+    private static void SoftmaxLastAxisBackwardInto(double[] y, double[] dy, double[] dx, int rows, int width, bool accumulate)
+    {
+        for (int r = 0; r < rows; r++)
+        {
+            int start = r * width;
+            double dot = 0.0;
+            for (int i = 0; i < width; i++) dot += dy[start + i] * y[start + i];
+            if (accumulate)
+                for (int i = 0; i < width; i++) dx[start + i] += y[start + i] * (dy[start + i] - dot);
+            else
+                for (int i = 0; i < width; i++) dx[start + i] = y[start + i] * (dy[start + i] - dot);
+        }
+    }
+
+    // destination = left * right (or += when accumulating), element for element, over same-shaped dense host tensors. False when the shapes
+    // differ (a broadcast product) or a tensor has no zero-offset host backing; the caller then takes the engine path.
+    private static bool TryMultiplyInto(Tensor<T> destination, Tensor<T> left, Tensor<T> right, bool accumulate)
+    {
+        int n = destination.Length;
+        if (left.Length != n || right.Length != n
+            || !destination.IsContiguous || !left.IsContiguous || !right.IsContiguous
+            || !System.Linq.Enumerable.SequenceEqual(destination._shape, left._shape)
+            || !System.Linq.Enumerable.SequenceEqual(destination._shape, right._shape))
+            return false;
+        if (typeof(T) == typeof(float))
+        {
+            if (TryGetLiveFloatBacking(destination) is not float[] d || TryGetLiveFloatBacking(left) is not float[] l
+                || TryGetLiveFloatBacking(right) is not float[] r)
+                return false;
+            var dst = new Span<float>(d, 0, n);
+            var ls = new ReadOnlySpan<float>(l, 0, n);
+            var rs = new ReadOnlySpan<float>(r, 0, n);
+            int i = 0;
+            if (System.Numerics.Vector.IsHardwareAccelerated)
+            {
+                var dv = System.Runtime.InteropServices.MemoryMarshal.Cast<float, System.Numerics.Vector<float>>(dst);
+                var lv = System.Runtime.InteropServices.MemoryMarshal.Cast<float, System.Numerics.Vector<float>>(ls);
+                var rv = System.Runtime.InteropServices.MemoryMarshal.Cast<float, System.Numerics.Vector<float>>(rs);
+                if (accumulate) for (int v = 0; v < dv.Length; v++) dv[v] += lv[v] * rv[v];
+                else for (int v = 0; v < dv.Length; v++) dv[v] = lv[v] * rv[v];
+                i = dv.Length * System.Numerics.Vector<float>.Count;
+            }
+            if (accumulate) for (; i < n; i++) dst[i] += ls[i] * rs[i];
+            else for (; i < n; i++) dst[i] = ls[i] * rs[i];
+            return true;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            if (TryGetLiveDoubleBacking(destination) is not double[] d || TryGetLiveDoubleBacking(left) is not double[] l
+                || TryGetLiveDoubleBacking(right) is not double[] r)
+                return false;
+            if (accumulate) for (int i = 0; i < n; i++) d[i] += l[i] * r[i];
+            else for (int i = 0; i < n; i++) d[i] = l[i] * r[i];
+            return true;
+        }
+        return false;
+    }
+
     private static float[]? TryGetLiveFloatBacking(Tensor<T> tensor)
     {
         MaterializeIfGradPlaceholder(tensor);
@@ -16356,24 +16471,32 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (claimsFirstWrite is not null) claimsFirstWrite.Value = true;
             return eng =>
             {
+                // An operand used more than once (x * x, or x feeding several ops) adds its product into the gradient
+                // buffer in one pass rather than through a product tensor rented and handed back every step.
                 if (AccumulatesInto(gradA, accumA))
                 {
                     // gradA += gradOut * inputB
-                    var temp = eng.TensorMultiply(gradOut, inputB);
-                    eng.TensorAddInto(gradA, gradA, temp);
-                    ReleaseStepTemporary(temp, gradOut, gradA);
+                    if (!TryMultiplyInto(gradA, gradOut, inputB, accumulate: true))
+                    {
+                        var temp = eng.TensorMultiply(gradOut, inputB);
+                        eng.TensorAddInto(gradA, gradA, temp);
+                        ReleaseStepTemporary(temp, gradOut, gradA);
+                    }
                 }
-                else
+                else if (!TryMultiplyInto(gradA, gradOut, inputB, accumulate: false))
                     eng.TensorMultiplyInto(gradA, gradOut, inputB);
 
                 if (AccumulatesInto(gradB, accumB))
                 {
                     // gradB += gradOut * inputA
-                    var temp = eng.TensorMultiply(gradOut, inputA);
-                    eng.TensorAddInto(gradB, gradB, temp);
-                    ReleaseStepTemporary(temp, gradOut, gradB);
+                    if (!TryMultiplyInto(gradB, gradOut, inputA, accumulate: true))
+                    {
+                        var temp = eng.TensorMultiply(gradOut, inputA);
+                        eng.TensorAddInto(gradB, gradB, temp);
+                        ReleaseStepTemporary(temp, gradOut, gradB);
+                    }
                 }
-                else
+                else if (!TryMultiplyInto(gradB, gradOut, inputA, accumulate: false))
                     eng.TensorMultiplyInto(gradB, gradOut, inputA);
 
                 inputA.Grad = gradA;
@@ -16744,6 +16867,24 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 isPerRowReduce = rowSumSource is not null && rowSumDestination is not null;
             }
 
+            // The [..., C] + [C] bias of a dense layer (FullyConnected/Linear, and any bias broadcast over every leading
+            // axis): the bias gradient is the column sums of dY seen as [rows, C]. The generic reduce below builds them
+            // in a rented tensor every step and then copies or adds that in; summing the rows straight into the
+            // gradient buffer gives the same sums without the per-step allocation. An accumulating bias adds its rows
+            // on top of what earlier consumers left there.
+            int columnCount = outShape.Length > 0 ? outShape[outShape.Length - 1] : 0;
+            bool isPerColumnReduce = outShape.Length >= 2
+                && reduceAxesArr.Length == outShape.Length - 1
+                && bShape[rank - 1] == columnCount && columnCount > 0
+                && gradOut.IsContiguous && gradInputB.IsContiguous
+                && (typeof(T) == typeof(float) || typeof(T) == typeof(double));
+            if (isPerColumnReduce)
+            {
+                for (int d = 0; d < reduceAxesArr.Length; d++)
+                    if (reduceAxesArr[d] != d) { isPerColumnReduce = false; break; }
+            }
+            int columnRows = isPerColumnReduce ? (int)(output.Length / columnCount) : 0;
+
             return eng =>
             {
                 // gradInputA: identity copy (or in-place add) of gradOut.
@@ -16841,6 +16982,20 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                         ReleaseStepTemporary(reducedGeneric, gradOut, gradInputB);
                         if (!ReferenceEquals(reducedGenericSum, reducedGeneric)) ReleaseStepTemporary(reducedGenericSum, gradOut, gradInputB);
                     }
+                }
+                else if (isPerColumnReduce
+                    && typeof(T) == typeof(float)
+                    && TryGetLiveFloatBacking(gradOut) is float[] columnSource
+                    && TryGetLiveFloatBacking(gradInputB) is float[] columnDestination)
+                {
+                    SumRowsInto(columnSource, columnDestination, columnRows, columnCount, accumB);
+                }
+                else if (isPerColumnReduce
+                    && typeof(T) == typeof(double)
+                    && TryGetLiveDoubleBacking(gradOut) is double[] columnSourceD
+                    && TryGetLiveDoubleBacking(gradInputB) is double[] columnDestinationD)
+                {
+                    SumRowsInto(columnSourceD, columnDestinationD, columnRows, columnCount, accumB);
                 }
                 else if (isPerRowReduce)
                 {
@@ -17199,6 +17354,42 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             };
         }
 
+        // Multiply-by-scalar backward: dX = dY * s, written straight into the planned gradient buffer instead of through
+        // a scaled tensor rented every step. The unary guard above makes this step the buffer's sole writer.
+        if (step.OpType == OpType.TensorMultiplyScalar && step.Inputs.Length == 1
+            && step.SavedState is { Length: >= 1 } && step.SavedState[0] is T scalar
+            && (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            && engine.Is<CpuEngine>() && !engine.SupportsGpu)
+        {
+            var input = step.Inputs[0];
+            var output = step.OutputBuffer;
+            if (!gradMap.TryGetValue(output, out var gradOut) || !gradMap.TryGetValue(input, out var gradIn)) return null;
+            if (!gradOut.IsContiguous || !gradIn.IsContiguous || gradOut.Length != gradIn.Length) return null;
+            int length = gradIn.Length;
+            return eng =>
+            {
+                if (typeof(T) == typeof(float)
+                    && TryGetLiveFloatBacking(gradOut) is float[] dy && TryGetLiveFloatBacking(gradIn) is float[] dx)
+                {
+                    float sf = (float)(object)scalar;
+                    var src = new ReadOnlySpan<float>(dy, 0, length);
+                    var dst = new Span<float>(dx, 0, length);
+                    SimdKernels.MultiplyScalar(src, sf, dst);
+                }
+                else if (typeof(T) == typeof(double)
+                    && TryGetLiveDoubleBacking(gradOut) is double[] dyD && TryGetLiveDoubleBacking(gradIn) is double[] dxD)
+                {
+                    double sd = (double)(object)scalar;
+                    SimdKernels.MultiplyScalar(new ReadOnlySpan<double>(dyD, 0, length), sd, new Span<double>(dxD, 0, length));
+                }
+                else
+                {
+                    eng.TensorMultiplyScalarInto(gradIn, gradOut, scalar);
+                }
+                input.Grad = gradIn;
+            };
+        }
+
         // Softmax backward
         if (step.OpType == OpType.Softmax && step.Inputs.Length == 1)
         {
@@ -17208,6 +17399,47 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var gradOut = gradMap[output];
             var gradIn = gradMap[input];
             int axis = step.SavedState != null && step.SavedState.Length > 0 ? (int)step.SavedState[0] : -1;
+            // Over the last axis of a dense float or double tensor the gradient is dX = y * (dY - sum(dY * y)) row by
+            // row: written straight into the plan's gradient buffer, with no per-step result tensor; the unary guard
+            // above makes this step the buffer's sole writer.
+            int softmaxRank = output._shape.Length;
+            int softmaxWidth = softmaxRank > 0 ? output._shape[softmaxRank - 1] : 0;
+            bool softmaxLastAxis = softmaxRank > 0 && (axis == -1 || axis == softmaxRank - 1) && softmaxWidth > 0
+                && output.IsContiguous && gradOut.IsContiguous && gradIn.IsContiguous
+                && (typeof(T) == typeof(float) || typeof(T) == typeof(double));
+            bool softmaxAccumulate = UnaryAccumulates(input);
+            if (softmaxLastAxis)
+            {
+                int softmaxRows = (int)(output.Length / softmaxWidth);
+                return eng =>
+                {
+                    bool accumulate = AccumulatesInto(gradIn, softmaxAccumulate);
+                    if (typeof(T) == typeof(float)
+                        && TryGetLiveFloatBacking(output) is float[] y
+                        && TryGetLiveFloatBacking(gradOut) is float[] dy
+                        && TryGetLiveFloatBacking(gradIn) is float[] dx)
+                    {
+                        SoftmaxLastAxisBackwardInto(y, dy, dx, softmaxRows, softmaxWidth, accumulate);
+                    }
+                    else if (typeof(T) == typeof(double)
+                        && TryGetLiveDoubleBacking(output) is double[] yD
+                        && TryGetLiveDoubleBacking(gradOut) is double[] dyD
+                        && TryGetLiveDoubleBacking(gradIn) is double[] dxD)
+                    {
+                        SoftmaxLastAxisBackwardInto(yD, dyD, dxD, softmaxRows, softmaxWidth, accumulate);
+                    }
+                    else
+                    {
+                        var fallback = eng.SoftmaxBackward(gradOut, output, axis);
+                        using var fallbackKeep = new KeepAliveScope(fallback);
+                        using var gradInKeep = new KeepAliveScope(gradIn);
+                        if (accumulate) eng.TensorAddInto(gradIn, gradIn, fallback);
+                        else fallback.AsSpanUnmarked().CopyTo(gradIn.AsWritableSpanUnmarked());
+                        ReleaseStepTemporary(fallback, gradOut, gradIn);
+                    }
+                    input.Grad = gradIn;
+                };
+            }
             return eng =>
             {
                 var grad = eng.SoftmaxBackward(gradOut, output, axis);
