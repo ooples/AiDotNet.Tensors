@@ -35,11 +35,28 @@ internal enum MxElementFormat
 /// <para>Storage: each row packs its K elements little-endian into 32-bit words, element j at bits
 /// <c>[j * bits, (j + 1) * bits)</c> of the row's bit stream (a 32-element block is <c>bits</c> words: 8 for FP8, 6 for
 /// FP6, 4 for FP4); K must be a multiple of 32. <see cref="HipMatrixCoreNumerics.PackMx"/> builds this layout.</para>
-/// <para>Register layout assumed (AMD Matrix Instruction Calculator, CDNA4 ISA): for lane l of 64, the A operand is the
-/// 32-element block <c>A[l % 32][32 * (l / 32) .. +32)</c> of the 64-deep K step, packed as stored, with its block
-/// scale in byte 0 of the lane's scale register (opsel 0); B likewise over Bt; the accumulator is the 32 x 32 layout of
-/// <see cref="HipMfmaKernel"/>. Validated by clang (gfx950 emits the instruction) and lane-level emulation of that
-/// layout against <see cref="HipMatrixCoreNumerics.ReferenceMxGemm"/>; not yet run on MI350 hardware.</para>
+/// <para>Register layout: for lane l of 64, the A operand is the 32-element block
+/// <c>A[l % 32][32 * (l / 32) .. +32)</c> of the 64-deep K step, packed as stored, with its block scale in byte 0 of
+/// the lane's scale register (opsel 0); B likewise over Bt; the accumulator is the 32 x 32 layout of
+/// <see cref="HipMfmaKernel"/>. Sources, and how far each confirms it:</para>
+/// <list type="bullet">
+/// <item>K split and scale: ROCm/aiter PR #3222 (FlyDSL sage MXFP4, probes
+/// op_tests/flydsl_tests/probes/probe_mfma_32x32x64_fp4_{layout,opselhi,perlane_scale}.py, run on gfx950): "klane=0 ->
+/// K[0:32], klane=1 -> K[32:64]", "the scale operand is a per-lane VGPR", "opselA selects exactly one of four e8m0
+/// bytes ... applied to all K=64 in the call". That the K half is lane / 32 (rows/columns by lane % 32) is our reading
+/// of "klane", consistent with every 32 x 32 MFMA's documented layout; the PR does not spell it out.</item>
+/// <item>The scale-operand semantics (opsel byte of a 32-bit E8M0 register, per operand): LLVM's definition of
+/// <c>llvm.amdgcn.mfma.scale.f32.32x32x64.f8f6f4</c> (PR #116723 and AMDGPUUsage).</item>
+/// <item>FP4 element order within a byte, element 0 in the low nibble: composable_kernel ck_tile pk_fp4.hpp
+/// (<c>pack(x0, x1) = (x1 &lt;&lt; 4) | (x0 &amp; 0xF)</c>), which feeds this instruction.</item>
+/// <item>FP8 (one byte per element, in K order) follows the non-scaled FP8 MFMAs.</item>
+/// <item>NOT confirmed by any primary source we found: the FP6 (E2M3 / E3M2) bit order across the six operand
+/// registers. We assume the same little-endian bit stream as FP4 / FP8 (element j at bits [6j, 6j + 6)). Until an
+/// MI350 run or AMD's CDNA4 ISA section 7 tables confirm it, the FP6 kernels rest on that assumption; the backend's one-time
+/// self-test against the CPU reference disables any format whose layout is wrong on the device.</item>
+/// </list>
+/// <para>Validated by clang (gfx950 emits the instruction) and lane-level emulation of that layout against
+/// <see cref="HipMatrixCoreNumerics.ReferenceMxGemm"/>; not run on MI350 hardware.</para>
 /// </remarks>
 internal static class HipMfmaMxKernel
 {

@@ -7,7 +7,7 @@ name: HIP Offline Compile Gate
 # (__builtin_amdgcn_mfma_f32_32x32x8f32), which failed the module on every CDNA GPU and left the HIP backend
 # unavailable there. clang compiles HIP device code for any AMD target on an ordinary ubuntu runner, so this gate
 # compiles every module the HIP backend builds (dumped through the backend's own source assembly, tools/HipSourceDump) for
-# CDNA (gfx908, gfx90a, gfx942, gfx950) and RDNA (gfx1030, gfx1100, gfx1201), requires the matrix-core modules to emit
+# CDNA (gfx908, gfx90a, gfx942, gfx950) and RDNA (gfx1030, gfx1100, gfx1151, gfx1200, gfx1201), requires the matrix-core modules to emit
 # their MFMA / WMMA instructions, and runs the matrix-core kernels through a lane-level layout emulation.
 
 on:
@@ -51,7 +51,7 @@ jobs:
       - name: Dump the HIP kernel modules
         run: |
           dotnet build tools/HipSourceDump/HipSourceDump.csproj --configuration Release
-          dotnet tools/HipSourceDump/bin/Release/net10.0/HipSourceDump.dll "$RUNNER_TEMP/hip-src" gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100,gfx1201
+          dotnet tools/HipSourceDump/bin/Release/net10.0/HipSourceDump.dll "$RUNNER_TEMP/hip-src" gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100,gfx1151,gfx1200,gfx1201
 
       - name: Compile every HIP kernel module for CDNA and RDNA targets
         run: python3 scripts/ci/check-hip-kernels-offline.py --clang clang-20 --rocm-path /usr --dump-dir "$RUNNER_TEMP/hip-src"

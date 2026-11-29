@@ -416,6 +416,12 @@ extern ""C"" __global__ void __launch_bounds__(MFMA_BLOCK) mfma_gemm_f16(
     /// <summary>
     /// Gets the HIP compilation flags for different AMD architectures.
     /// </summary>
+    /// <remarks>
+    /// One representative target per family (RDNA4 gfx1201, RDNA3 gfx1100): a code object for it does not load on the
+    /// family's other members (gfx1200; gfx1101-1103, gfx1150-1151). The backend compiles with
+    /// <see cref="GetCompileFlags(string)"/> over the device's reported target and uses this only when none was
+    /// reported.
+    /// </remarks>
     public static string GetCompileFlags(AmdGpuArchitecture arch)
     {
         return arch switch

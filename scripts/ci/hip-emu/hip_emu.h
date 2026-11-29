@@ -260,27 +260,41 @@ inline v16f mfma_f32_32x32x2f32(float a, float b, v16f c, int, int, int)
     return mfma32(c, 2, [&](int i, int k) { return all[i + 32 * k].a; }, [&](int k, int j) { return all[j + 32 * k].b; });
 }
 
+// gfx90a's (MI200) FP16 / BF16 MFMAs flush denormal inputs to zero (HipMatrixCoreNumerics.FlushesDenormals); the
+// other targets' keep them.
+#if defined(__gfx90a__)
+constexpr bool kMfma16FlushesDenormals = true;
+#else
+constexpr bool kMfma16FlushesDenormals = false;
+#endif
+inline float mfma16_input(float v, float minNormal)
+{
+    return kMfma16FlushesDenormals && v != 0.0f && __builtin_fabsf(v) < minNormal ? 0.0f * v : v;
+}
+
 inline v16f mfma_f32_32x32x8f16(v4h a, v4h b, v16f c, int, int, int)
 {
     struct P { v4h a, b; };
     auto all = exchange(P{a, b});
-    return mfma32(c, 8, [&](int i, int k) { return (float)all[i + 32 * (k / 4)].a[k % 4]; },
-        [&](int k, int j) { return (float)all[j + 32 * (k / 4)].b[k % 4]; });
+    const float minNormal = 0x1p-14f;
+    return mfma32(c, 8, [&](int i, int k) { return mfma16_input((float)all[i + 32 * (k / 4)].a[k % 4], minNormal); },
+        [&](int k, int j) { return mfma16_input((float)all[j + 32 * (k / 4)].b[k % 4], minNormal); });
 }
 
 inline v16f mfma_f32_32x32x8bf16_1k(v4s a, v4s b, v16f c, int, int, int)
 {
     struct P { v4s a, b; };
     auto all = exchange(P{a, b});
-    return mfma32(c, 8, [&](int i, int k) { return bf16((unsigned short)all[i + 32 * (k / 4)].a[k % 4]); },
-        [&](int k, int j) { return bf16((unsigned short)all[j + 32 * (k / 4)].b[k % 4]); });
+    const float minNormal = 0x1p-126f;
+    return mfma32(c, 8, [&](int i, int k) { return mfma16_input(bf16((unsigned short)all[i + 32 * (k / 4)].a[k % 4]), minNormal); },
+        [&](int k, int j) { return mfma16_input(bf16((unsigned short)all[j + 32 * (k / 4)].b[k % 4]), minNormal); });
 }
 
-inline v16f mfma_f32_32x32x16_fp8_fp8(long a, long b, v16f c, int, int, int)
+inline v16f mfma_f32_32x32x16_fp8_fp8(long long a, long long b, v16f c, int, int, int)
 {
-    struct P { long a, b; };
+    struct P { long long a, b; };
     auto all = exchange(P{a, b});
-    auto byte = [](long v, int j) { return (unsigned)(((unsigned long)v >> (8 * j)) & 0xFFu); };
+    auto byte = [](long long v, int j) { return (unsigned)(((unsigned long long)v >> (8 * j)) & 0xFFu); };
     return mfma32(c, 16, [&](int i, int k) { return native_fp8(byte(all[i + 32 * (k / 8)].a, k % 8)); },
         [&](int k, int j) { return native_fp8(byte(all[j + 32 * (k / 8)].b, k % 8)); });
 }

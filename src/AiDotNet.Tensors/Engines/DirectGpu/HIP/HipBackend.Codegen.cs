@@ -237,7 +237,10 @@ public sealed partial class HipBackend
         IntPtr module = IntPtr.Zero;
         try
         {
-            string flags = HipMfmaKernel.GetCompileFlags(_architecture);
+            // The device's own code-object target (gfx1101, gfx1151, gfx1200...), not its family's representative.
+            string flags = !string.IsNullOrWhiteSpace(_architectureTarget)
+                ? HipMfmaKernel.GetCompileFlags(_architectureTarget)
+                : HipMfmaKernel.GetCompileFlags(_architecture);
             var options = new List<string>(
                 flags.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
             {

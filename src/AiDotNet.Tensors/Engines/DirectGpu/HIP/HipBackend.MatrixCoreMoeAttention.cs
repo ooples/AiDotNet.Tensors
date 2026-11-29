@@ -10,8 +10,9 @@ public sealed partial class HipBackend
     private IntPtr _matrixCoreMoeAttentionModule;
     private int _matrixCoreMoeAttentionState;
 
-    /// <summary>Whether the MFMA MoE / attention module is built (CDNA only; compiled on first use).</summary>
-    private bool MatrixCoreMoeAttentionReady => HipMfmaKernel.SupportsMfma(_architecture)
+    /// <summary>Whether the MFMA MoE / attention module is built (CDNA only; compiled on first use) and
+    /// <see cref="HipMatrixCoreOptions.EnableTunedKernels"/> is on.</summary>
+    private bool MatrixCoreMoeAttentionReady => HipMatrixCoreOptions.EnableTunedKernels && HipMfmaKernel.SupportsMfma(_architecture)
         && EnsureMatrixCoreModule(ref _matrixCoreMoeAttentionState, ref _matrixCoreMoeAttentionModule,
             HipMatrixCoreMoeAttentionKernels.ModuleName, HipMatrixCoreMoeAttentionKernels.GetSource(),
             HipMatrixCoreMoeAttentionKernels.GetKernelNames());
