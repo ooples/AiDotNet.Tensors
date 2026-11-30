@@ -153,6 +153,9 @@ public sealed partial class HipBackend
         Add("resident_program", ResidentProgramKernelTemplate.GetModuleSource(ResidentKernelDialect.Hip),
             ResidentProgramKernelTemplate.GetKernelNames(ResidentKernelDialect.Hip), fastMath: false);
         Add(GeneratedFusedModuleName, GeneratedFusedHipSource, Array.Empty<string>(), fastMath: true);
+        // Knowledge-distillation losses (HipBackend.KnowledgeDistillation), compiled -O3 without fast math.
+        Add("knowledge_distillation", KnowledgeDistillationHipSource, HipKnowledgeDistillationKernels.GetKernelNames(),
+            fastMath: false);
 
         // Matrix-core GEMMs (HipBackend.MatrixCoreGemm), compiled on first use where the architecture has them.
         Add(HipMfmaTunedKernel.ModuleName, HipMfmaTunedKernel.GetSource(), HipMfmaTunedKernel.GetKernelNames());

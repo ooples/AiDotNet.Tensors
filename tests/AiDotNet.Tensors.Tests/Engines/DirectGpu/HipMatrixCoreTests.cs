@@ -42,7 +42,7 @@ public sealed class HipMatrixCoreTests
         var missing = named.Where(n => !catalog.Contains(n)).ToList();
         Assert.True(missing.Count == 0, "modules compiled but not in HipBackend.EnumerateKernelSources: " + string.Join(", ", missing));
         foreach (string module in new[] { HipMfmaTunedKernel.ModuleName, HipMfmaMxKernel.ModuleName, HipWmmaKernel.ModuleName,
-                     HipMatrixCoreMoeAttentionKernels.ModuleName })
+                     HipMatrixCoreMoeAttentionKernels.ModuleName, "knowledge_distillation" })
             Assert.Contains(module, catalog);
     }
 
