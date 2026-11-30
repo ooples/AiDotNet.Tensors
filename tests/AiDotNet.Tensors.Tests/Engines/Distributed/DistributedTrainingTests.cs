@@ -642,11 +642,15 @@ public class DistributedTrainingTests
     {
         // A worker that loses the bind race can connect before the winner listens and be refused (on Linux the kernel
         // marks a socket listening before it can accept, and a refused connect fails at once). Reproduce that window
-        // deterministically: worker 0 takes the client path while nothing listens on the port, so its first connects
-        // are refused; worker 1 starts half a second later and becomes the coordinator. Worker 0 must keep retrying.
+        // deterministically: worker 0 takes the client path while nothing listens on the port, so its connects fail;
+        // worker 1 becomes the coordinator only after worker 0 has reported a failed attempt. Worker 0 must keep
+        // retrying. (Windows retries a refused loopback connect itself for about two seconds, so its attempt may end
+        // as a timeout; Linux refuses at once, which is the path the fix covers.)
         int port = FreeLoopbackPort();
         var nonces = new[] { "alpha", "bravo" };
         var assigned = new int?[2];
+        var failedAttempts = new System.Collections.Concurrent.ConcurrentQueue<Exception?>();
+        using var firstFailure = new System.Threading.ManualResetEventSlim(false);
         RunWorkers(2, idx =>
         {
             var launcher = new ElasticLauncher(new ElasticLauncherOptions
@@ -658,17 +662,24 @@ public class DistributedTrainingTests
             });
             if (idx == 0)
             {
+                launcher.TcpConnectAttemptFailed = error => { failedAttempts.Enqueue(error); firstFailure.Set(); };
                 assigned[0] = launcher.TcpClient("127.0.0.1", port, nonces[0]).Rank;
             }
             else
             {
-                System.Threading.Thread.Sleep(500);
+                Assert.True(firstFailure.Wait(TimeSpan.FromSeconds(30)), "worker 0 never reported a failed connect");
                 assigned[1] = launcher.Rendezvous(nonces[1]).Rank;
             }
         }, timeout: TimeSpan.FromSeconds(75), opName: "ElasticLauncher_TcpBackend_RefusedConnect");
 
         Assert.Equal(0, assigned[0]);
         Assert.Equal(1, assigned[1]);
+        Assert.True(failedAttempts.TryPeek(out var first));
+        if (!System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
+        {
+            var refused = Assert.IsType<System.Net.Sockets.SocketException>(first);
+            Assert.Equal(System.Net.Sockets.SocketError.ConnectionRefused, refused.SocketErrorCode);
+        }
     }
 
     private static int FreeLoopbackPort()
