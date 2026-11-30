@@ -5069,6 +5069,19 @@ public partial class DirectGpuTensorEngine
         }
     }
 
+    internal bool IsCapturedWithBakedHandle(Tensor<int> indices)
+    {
+        lock (_hostIndexLock)
+        {
+            foreach (var r in _capturedResidentIndices)
+            {
+                if (r.Handle != IntPtr.Zero && r.Tensor.TryGetTarget(out var t) && ReferenceEquals(t, indices))
+                    return true;
+            }
+            return false;
+        }
+    }
+
     private void RefreshCapturedResidentIndicesNow(IDirectGpuBackend backend)
     {
         CapturedResidentIndex[] entries;
@@ -5107,8 +5120,8 @@ public partial class DirectGpuTensorEngine
     {
         if (indices.IsGpuResident) return true;
         var backingArray = indices.GetBackingArrayForCacheLookupUnsafe();
-        return backingArray is not null &&
-            Helpers.HostSync.IsPending(backingArray);
+        if (backingArray is not null && Helpers.HostSync.IsPending(backingArray)) return true;
+        return indices.LazySource is null && indices.DataVector is { } dataVec && Helpers.HostSync.IsPending(dataVec);
     }
 
     private static OwnedBuffer ConvertNumericIndicesToInt32(

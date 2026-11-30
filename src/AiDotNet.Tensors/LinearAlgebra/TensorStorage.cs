@@ -212,6 +212,16 @@ internal sealed class TensorStorage<T>
     }
 
     /// <summary>
+    /// Atomically replaces any attached GPU buffer owner on this storage and returns the previous
+    /// owner (if any) so the caller can release it after queued GPU work completes.
+    /// </summary>
+    internal IDisposable? ReplaceGpuBufferOwner(IDisposable owner)
+    {
+        if (owner is null) throw new ArgumentNullException(nameof(owner));
+        return Interlocked.Exchange(ref _gpuBufferOwner, owner);
+    }
+
+    /// <summary>
     /// Creates a new storage wrapping an existing Vector (zero-copy).
     /// </summary>
     /// <exception cref="ArgumentNullException">Thrown when data is null.</exception>

@@ -451,6 +451,8 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
     public void ClearOutputLazySource()
     {
         Output.LazySource = null;
+        if (AuxiliaryOutput is Tensor<int> aux && ReferenceEquals(aux.LazySource, this))
+            aux.LazySource = null;
     }
 
     /// <summary>
@@ -469,6 +471,10 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
         {
             Output.LazySource = _externalPrerequisite;
         }
+        if (AuxiliaryOutput is Tensor<int> aux && ReferenceEquals(aux.LazySource, this))
+        {
+            aux.LazySource = null;
+        }
     }
 
     public void AddStorageLeases(TensorStorageLeaseSet leases)
@@ -479,6 +485,7 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
         if (InputsOverflow is not null)
             for (int i = 0; i < InputsOverflow.Length; i++) leases.Add(InputsOverflow[i]);
         leases.Add(Output);
+        if (AuxiliaryOutput is Tensor<int> aux) leases.Add(aux);
         leases.AddSavedState(SavedState);
     }
 

@@ -589,6 +589,156 @@ public sealed class GpuCpuCorrectnessTests : IClassFixture<GpuCpuCorrectnessFixt
         for (int i = 0; i < n; i++)
             Assert.True(System.Math.Abs(subD[i] - subDc[i]) < Tol, $"Subtract<double>[{n}] idx {i}: gpu {subD[i]} vs cpu {subDc[i]}");
     }
+
+    [Theory]
+    [InlineData(1, 7, 2.0, 0.35)]
+    [InlineData(4, 19, 1.5, 0.5)]
+    [InlineData(9, 257, 3.0, 0.25)]
+    public void TensorDistillationKlCrossEntropy_Gpu_Matches_Cpu(int rows, int cols, double temperature, double alpha)
+    {
+        if (!EnsureGpuReady()) return;
+
+        var student = Rand(7100 + rows * 31 + cols, rows, cols);
+        var teacher = Rand(7200 + rows * 31 + cols, rows, cols);
+
+        var rng = new Random(7300 + rows * 31 + cols);
+        var denseTargets = new float[rows * cols];
+        var indexTargets = new int[rows];
+        for (int r = 0; r < rows; r++)
+        {
+            double rowSum = 0.0;
+            for (int c = 0; c < cols; c++)
+            {
+                float v = (float)(rng.NextDouble() * 0.9 + 0.05);
+                denseTargets[r * cols + c] = v;
+                rowSum += v;
+            }
+            for (int c = 0; c < cols; c++)
+            {
+                denseTargets[r * cols + c] = (float)(denseTargets[r * cols + c] / rowSum);
+            }
+            indexTargets[r] = (rows > 1 && r == rows - 1) ? -1 : rng.Next(cols);
+        }
+        var trueTargets = new Tensor<float>(denseTargets, new[] { rows, cols });
+        var trueTargetIndices = new Tensor<int>(indexTargets, new[] { rows });
+
+        var cpuPureKl = _cpu.TensorDistillationKlCrossEntropy(student, teacher, null, null, temperature, 0.0);
+        var gpuPureKl = _gpu.TensorDistillationKlCrossEntropy(student, teacher, null, null, temperature, 0.0);
+        AssertGpuMatchesCpu(gpuPureKl, cpuPureKl, $"TensorDistillationKlCrossEntropy(PureKL)[{rows}x{cols}]");
+
+        var cpuDense = _cpu.TensorDistillationKlCrossEntropy(student, teacher, trueTargets, null, temperature, alpha);
+        var gpuDense = _gpu.TensorDistillationKlCrossEntropy(student, teacher, trueTargets, null, temperature, alpha);
+        AssertGpuMatchesCpu(gpuDense, cpuDense, $"TensorDistillationKlCrossEntropy(Dense)[{rows}x{cols}]");
+
+        var cpuIdx = _cpu.TensorDistillationKlCrossEntropy(student, teacher, null, trueTargetIndices, temperature, alpha);
+        var gpuIdx = _gpu.TensorDistillationKlCrossEntropy(student, teacher, null, trueTargetIndices, temperature, alpha);
+        AssertGpuMatchesCpu(gpuIdx, cpuIdx, $"TensorDistillationKlCrossEntropy(Index)[{rows}x{cols}]");
+
+        var prevEngine = AiDotNetEngine.Current;
+        try
+        {
+            var sCpu = student.Clone();
+            var tCpu = teacher.Clone();
+            AiDotNetEngine.Current = _cpu;
+            Dictionary<Tensor<float>, Tensor<float>> cpuGrads;
+            using (var cpuTape = new AiDotNet.Tensors.Engines.Autodiff.GradientTape<float>())
+            {
+                var lCpu = _cpu.TensorDistillationKlCrossEntropy(sCpu, tCpu, null, trueTargetIndices, temperature, alpha);
+                cpuGrads = cpuTape.ComputeGradients(lCpu, new[] { sCpu, tCpu });
+            }
+
+            var sGpu = student.Clone();
+            var tGpu = teacher.Clone();
+            AiDotNetEngine.Current = _gpu;
+            Dictionary<Tensor<float>, Tensor<float>> gpuGrads;
+            using (var gpuTape = new AiDotNet.Tensors.Engines.Autodiff.GradientTape<float>())
+            {
+                var lGpu = _gpu.TensorDistillationKlCrossEntropy(sGpu, tGpu, null, trueTargetIndices, temperature, alpha);
+                gpuGrads = gpuTape.ComputeGradients(lGpu, new[] { sGpu, tGpu });
+            }
+
+            AssertGpuMatchesCpu(gpuGrads[sGpu], cpuGrads[sCpu], $"TensorDistillationKlCrossEntropy.GradStudent[{rows}x{cols}]");
+            AssertGpuMatchesCpu(gpuGrads[tGpu], cpuGrads[tCpu], $"TensorDistillationKlCrossEntropy.GradTeacher[{rows}x{cols}]");
+        }
+        finally
+        {
+            AiDotNetEngine.Current = prevEngine;
+        }
+    }
+
+    [Theory]
+    [InlineData(2, 11, 4, 2.0, 0.3)]
+    [InlineData(4, 8, 8, 1.5, 0.4)]
+    [InlineData(6, 129, 8, 2.5, 0.2)]
+    public void TensorSparseTopKTailDistillationLoss_And_TemperatureSoftmaxTopK_Gpu_Matches_Cpu(
+        int rows, int cols, int k, double temperature, double alpha)
+    {
+        if (!EnsureGpuReady()) return;
+
+        // Build distinct per-row teacher logits so Top-K tie-breaking cannot swap indices.
+        var rng = new Random(8100 + rows * 37 + cols * 7 + k);
+        var tData = new float[rows * cols];
+        for (int r = 0; r < rows; r++)
+        {
+            for (int c = 0; c < cols; c++)
+            {
+                tData[r * cols + c] = (float)(rng.NextDouble() * 3.0 - 1.5) + c * 0.01f;
+            }
+        }
+        var teacher = new Tensor<float>(tData, new[] { rows, cols });
+        var student = Rand(8200 + rows * 37 + cols, rows, cols);
+
+        var (cpuTopProbs, cpuTopIndices) = _cpu.TensorTemperatureSoftmaxTopK(teacher, temperature, k);
+        var (gpuTopProbs, gpuTopIndices) = _gpu.TensorTemperatureSoftmaxTopK(teacher, temperature, k);
+        AssertGpuMatchesCpu(gpuTopProbs, cpuTopProbs, $"TensorTemperatureSoftmaxTopK.Probs[{rows}x{cols},k={k}]");
+        Assert.Equal(cpuTopIndices.ToArray(), gpuTopIndices.ToArray());
+
+        var indexTargets = new int[rows];
+        for (int r = 0; r < rows; r++)
+        {
+            indexTargets[r] = (rows > 1 && r == rows - 1) ? -1 : rng.Next(cols);
+        }
+        var trueTargetIndices = new Tensor<int>(indexTargets, new[] { rows });
+
+        var cpuLoss = _cpu.TensorSparseTopKTailDistillationLoss(
+            student, cpuTopProbs, cpuTopIndices, null, trueTargetIndices, temperature, alpha);
+        var gpuLoss = _gpu.TensorSparseTopKTailDistillationLoss(
+            student, gpuTopProbs, gpuTopIndices, null, trueTargetIndices, temperature, alpha);
+        AssertGpuMatchesCpu(gpuLoss, cpuLoss, $"TensorSparseTopKTailDistillationLoss[{rows}x{cols},k={k}]");
+
+        var prevEngine = AiDotNetEngine.Current;
+        try
+        {
+            var sCpu = student.Clone();
+            var pCpu = cpuTopProbs.Clone();
+            AiDotNetEngine.Current = _cpu;
+            Dictionary<Tensor<float>, Tensor<float>> cpuGrads;
+            using (var cpuTape = new AiDotNet.Tensors.Engines.Autodiff.GradientTape<float>())
+            {
+                var lCpu = _cpu.TensorSparseTopKTailDistillationLoss(
+                    sCpu, pCpu, cpuTopIndices, null, trueTargetIndices, temperature, alpha);
+                cpuGrads = cpuTape.ComputeGradients(lCpu, new[] { sCpu, pCpu });
+            }
+
+            var sGpu = student.Clone();
+            var pGpu = gpuTopProbs.Clone();
+            AiDotNetEngine.Current = _gpu;
+            Dictionary<Tensor<float>, Tensor<float>> gpuGrads;
+            using (var gpuTape = new AiDotNet.Tensors.Engines.Autodiff.GradientTape<float>())
+            {
+                var lGpu = _gpu.TensorSparseTopKTailDistillationLoss(
+                    sGpu, pGpu, gpuTopIndices, null, trueTargetIndices, temperature, alpha);
+                gpuGrads = gpuTape.ComputeGradients(lGpu, new[] { sGpu, pGpu });
+            }
+
+            AssertGpuMatchesCpu(gpuGrads[sGpu], cpuGrads[sCpu], $"TensorSparseTopKTailDistillationLoss.GradStudent[{rows}x{cols},k={k}]");
+            AssertGpuMatchesCpu(gpuGrads[pGpu], cpuGrads[pCpu], $"TensorSparseTopKTailDistillationLoss.GradTopProbs[{rows}x{cols},k={k}]");
+        }
+        finally
+        {
+            AiDotNetEngine.Current = prevEngine;
+        }
+    }
 }
 
 /// <summary>

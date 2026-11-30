@@ -18,10 +18,9 @@ using AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
 using AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
 #endif
 using AiDotNet.Tensors.LinearAlgebra;
-using AiDotNet.Tensors.Tests.Engines.DirectGpu;
 using Xunit;
 
-namespace AiDotNet.Tensors.Tests.Engines;
+namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 
 public sealed class KnowledgeDistillationFusedKernelTests
 {
@@ -376,8 +375,10 @@ public sealed class KnowledgeDistillationFusedKernelTests
             var gradsD = tapeD.ComputeGradients(lossD, sourcesD);
             AssertCloseDouble(refGradS, gradsD[sTD].GetDataArray(), 1e-12);
             AssertCloseDouble(refGradT, gradsD[tTD].GetDataArray(), 1e-12);
-            if (yTD is not null && refGradY is not null)
-                AssertCloseDouble(refGradY, gradsD[yTD].GetDataArray(), 1e-12);
+            AssertCloseDouble(
+                refGradY ?? Array.Empty<double>(),
+                yTD is not null ? gradsD[yTD].GetDataArray() : Array.Empty<double>(),
+                1e-12);
         }
 
         // Float check (SIMD + parallel path)
@@ -396,8 +397,10 @@ public sealed class KnowledgeDistillationFusedKernelTests
             var gradsF = tapeF.ComputeGradients(lossF, sourcesF);
             AssertCloseFloat(refGradS.Select(v => (float)v).ToArray(), gradsF[sTF].GetDataArray(), 3e-5f);
             AssertCloseFloat(refGradT.Select(v => (float)v).ToArray(), gradsF[tTF].GetDataArray(), 3e-5f);
-            if (yTF is not null && refGradY is not null)
-                AssertCloseFloat(refGradY.Select(v => (float)v).ToArray(), gradsF[yTF].GetDataArray(), 3e-5f);
+            AssertCloseFloat(
+                refGradY is not null ? refGradY.Select(v => (float)v).ToArray() : Array.Empty<float>(),
+                yTF is not null ? gradsF[yTF].GetDataArray() : Array.Empty<float>(),
+                3e-5f);
         }
     }
 
@@ -627,9 +630,9 @@ public sealed class KnowledgeDistillationFusedKernelTests
 
         var idxOut = topIndices.GetDataArray();
         var probOut = topProbs.GetDataArray();
-        Assert.Equal(5, idxOut[0]);
-        if (k >= 2) Assert.Equal(19, idxOut[1]);
-        if (k >= 3) Assert.Equal(vocab - 3, idxOut[2]);
+        var expectedTop3 = new[] { 5, 19, vocab - 3 };
+        int checkTop = Math.Min(k, expectedTop3.Length);
+        Assert.Equal(expectedTop3.Take(checkTop).ToArray(), idxOut.Take(checkTop).ToArray());
 
         // Verify probabilities match exact full softmax at selected indices.
         var fullProbs = engine.TensorSoftmax(engine.TensorMultiplyScalar(logits, (float)(1.0 / temperature)), -1).GetDataArray();
@@ -640,8 +643,10 @@ public sealed class KnowledgeDistillationFusedKernelTests
                 int col = idxOut[r * k + j];
                 Assert.InRange(col, 0, vocab - 1);
                 Assert.True(Math.Abs(fullProbs[r * vocab + col] - probOut[r * k + j]) <= 6e-6f);
-                if (j > 0)
-                    Assert.True(probOut[r * k + j - 1] >= probOut[r * k + j] - 1e-7f);
+            }
+            for (int j = 1; j < k; j++)
+            {
+                Assert.True(probOut[r * k + j - 1] >= probOut[r * k + j] - 1e-7f);
             }
         }
     }
@@ -996,9 +1001,9 @@ public sealed class KnowledgeDistillationFusedKernelTests
             foreach (var (name, source) in shaders)
             {
                 uint[]? spirv = compiler.CompileToSpirv(source);
-                Assert.True(spirv is { Length: > 5 }, $"{name} failed SPIR-V compilation: {compiler.LastError}");
-                if (spirv is not null)
-                    Assert.Equal(0x07230203u, spirv[0]);
+                Assert.NotNull(spirv);
+                Assert.True(spirv.Length > 5, $"{name} failed SPIR-V compilation: {compiler.LastError}");
+                Assert.Equal(0x07230203u, spirv[0]);
             }
         }
     }
@@ -1039,6 +1044,322 @@ public sealed class KnowledgeDistillationFusedKernelTests
         Assert.Throws<ArgumentException>(() => engine.TensorSparseTopKTailDistillationLoss(s, q, dupIdx, null, null, 1.0, 0.0));
         Assert.Throws<ArgumentOutOfRangeException>(() => engine.TensorTemperatureSoftmaxTopK(s, 1.0, 0));
         Assert.Throws<ArgumentOutOfRangeException>(() => engine.TensorTemperatureSoftmaxTopK(s, 1.0, 4));
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(16)]
+    public void ExtremeFiniteLogits_WithSubUnitTemperature_ProduceFiniteLossAndGradients(int cols)
+    {
+        var cpu = new CpuEngine();
+        using var mockGpu = new MockKdGpuFixture();
+        double temperature = 0.5;
+        double alpha = 0.25;
+
+        var sArr = new float[2 * cols];
+        var tArr = new float[2 * cols];
+        sArr[0] = float.MaxValue;
+        tArr[0] = float.MaxValue;
+        sArr[cols + (cols - 1)] = float.MaxValue * 0.5f;
+        tArr[cols + 0] = float.MaxValue;
+
+        foreach (IEngine eng in new IEngine[] { cpu, mockGpu.Engine })
+        {
+            var s = new Tensor<float>((float[])sArr.Clone(), new[] { 2, cols });
+            var t = new Tensor<float>((float[])tArr.Clone(), new[] { 2, cols });
+            var targets = new Tensor<int>(new[] { 0, -1 }, new[] { 2 });
+
+            using (var tape = new GradientTape<float>())
+            {
+                var loss = eng.TensorDistillationKlCrossEntropy(s, t, null, targets, temperature, alpha);
+                float lossVal = loss.ToArray()[0];
+                Assert.True(!float.IsNaN(lossVal) && !float.IsInfinity(lossVal), $"Full KD non-finite loss ({eng.GetType().Name}, cols={cols}): {lossVal}");
+
+                var grads = tape.ComputeGradients(loss, new[] { s, t });
+                Assert.All(grads[s].ToArray(), g => Assert.True(!float.IsNaN(g) && !float.IsInfinity(g)));
+                Assert.All(grads[t].ToArray(), g => Assert.True(!float.IsNaN(g) && !float.IsInfinity(g)));
+            }
+
+            var (topProbs, topIndices) = eng.TensorTemperatureSoftmaxTopK(t, temperature, Math.Min(2, cols));
+            Assert.All(topProbs.ToArray(), p => Assert.True(!float.IsNaN(p) && !float.IsInfinity(p)));
+            Assert.Equal(0, topIndices.ToArray()[0]);
+
+            var sSparse = new Tensor<float>((float[])sArr.Clone(), new[] { 2, cols });
+            using (var tapeSparse = new GradientTape<float>())
+            {
+                var sparseLoss = eng.TensorSparseTopKTailDistillationLoss(
+                    sSparse, topProbs, topIndices, null, targets, temperature, alpha);
+                float sparseVal = sparseLoss.ToArray()[0];
+                Assert.True(!float.IsNaN(sparseVal) && !float.IsInfinity(sparseVal));
+                var sGrads = tapeSparse.ComputeGradients(sparseLoss, new[] { sSparse });
+                Assert.All(sGrads[sSparse].ToArray(), g => Assert.True(!float.IsNaN(g) && !float.IsInfinity(g)));
+            }
+        }
+    }
+
+    [Fact]
+    public void IndexValidation_RejectsDuplicateAndOutOfRangeIndices_AcrossCpuDecomposedAndDirectGpu()
+    {
+        var cpu = new CpuEngine();
+        using var mockGpu = new MockKdGpuFixture();
+
+        foreach (IEngine eng in new IEngine[] { cpu, mockGpu.Engine })
+        {
+            var s = new Tensor<float>(new float[6], new[] { 2, 3 });
+            var t = new Tensor<float>(new float[6], new[] { 2, 3 });
+            var q = new Tensor<float>(new[] { 0.6f, 0.3f, 0.5f, 0.4f }, new[] { 2, 2 });
+            var validTop = new Tensor<int>(new[] { 0, 1, 1, 2 }, new[] { 2, 2 });
+            var badTarget = new Tensor<int>(new[] { 0, 3 }, new[] { 2 });
+
+            // Even when alpha == 0.0, out-of-bounds targetIndices must throw consistently.
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                eng.TensorDistillationKlCrossEntropy(s, t, null, badTarget, 1.0, 0.0));
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                eng.TensorSparseTopKTailDistillationLoss(s, q, validTop, null, badTarget, 1.0, 0.0));
+
+            // Negative, out-of-range, and duplicate teacherTopIndices must throw on both CPU and DirectGpu.
+            var negTop = new Tensor<int>(new[] { -1, 1, 0, 2 }, new[] { 2, 2 });
+            var oobTop = new Tensor<int>(new[] { 0, 3, 0, 2 }, new[] { 2, 2 });
+            var dupTop = new Tensor<int>(new[] { 2, 2, 0, 1 }, new[] { 2, 2 });
+
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                eng.TensorSparseTopKTailDistillationLoss(s, q, negTop, null, null, 1.0, 0.0));
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                eng.TensorSparseTopKTailDistillationLoss(s, q, oobTop, null, null, 1.0, 0.0));
+            Assert.Throws<ArgumentException>(() =>
+                eng.TensorSparseTopKTailDistillationLoss(s, q, dupTop, null, null, 1.0, 0.0));
+        }
+
+#if NET5_0_OR_GREATER
+        var sHalf = new Tensor<Half>(new Half[6], new[] { 2, 3 });
+        var tHalf = new Tensor<Half>(new Half[6], new[] { 2, 3 });
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            cpu.TensorDistillationKlCrossEntropy(sHalf, tHalf, null, new Tensor<int>(new[] { 0, 3 }, new[] { 2 }), 1.0, 0.0));
+#endif
+    }
+
+    [Fact]
+    public void GraphMode_NonContiguousTransposedInputs_UpdateOnSecondReplay()
+    {
+        var cpu = new CpuEngine();
+        using var mockGpu = new MockKdGpuFixture();
+
+        foreach (IEngine eng in new IEngine[] { cpu, mockGpu.Engine })
+        {
+            var rawS = new Tensor<float>(new[] { 1.0f, -0.5f, 0.2f, -1.0f, 0.8f, 0.4f }, new[] { 3, 2 });
+            var rawT = new Tensor<float>(new[] { 0.3f, 1.2f, -0.4f, 0.9f, -0.2f, -0.7f }, new[] { 3, 2 });
+
+            var prevEngine = AiDotNetEngine.Current;
+            try
+            {
+                AiDotNetEngine.Current = eng;
+                AiDotNet.Tensors.Engines.Compilation.ICompiledPlan<float> plan;
+                using (var scope = GraphMode.Enable())
+                {
+                    var sView = eng.TensorTranspose(rawS); // non-contiguous [2, 3]
+                    var tView = eng.TensorTranspose(rawT); // non-contiguous [2, 3]
+                    var outLoss = eng.TensorDistillationKlCrossEntropy(sView, tView, null, null, 1.5, 0.0);
+                    plan = scope.CompileInference<float>(outLoss);
+                }
+
+                using (plan)
+                {
+                    float loss1 = plan.Execute().ToArray()[0];
+                    rawS[0, 0] = -3.5f;
+                    rawS[2, 1] = 4.2f;
+                    float loss2 = plan.Execute().ToArray()[0];
+
+                    float expected2 = cpu.TensorDistillationKlCrossEntropy(
+                        cpu.TensorTranspose(rawS), cpu.TensorTranspose(rawT), null, null, 1.5, 0.0).ToArray()[0];
+
+                    Assert.NotEqual(loss1, loss2);
+                    Assert.True(Math.Abs(expected2 - loss2) <= 2e-5f, $"Expected {expected2}, got {loss2} on {eng.GetType().Name}");
+                }
+            }
+            finally
+            {
+                AiDotNetEngine.Current = prevEngine;
+            }
+        }
+    }
+
+    [Fact]
+    public void GraphMode_TemperatureSoftmaxTopK_ConsumingOnlyTopIndices_SchedulesProducerCleanly()
+    {
+        var cpu = new CpuEngine();
+        using var mockGpu = new MockKdGpuFixture();
+
+        foreach (IEngine eng in new IEngine[] { cpu, mockGpu.Engine })
+        {
+            var teacher = new Tensor<float>(new[]
+            {
+                0.1f, 3.5f, -1.0f, 1.2f,
+                2.8f, -0.5f, 0.9f, -2.0f,
+            }, new[] { 2, 4 });
+            var table = new Tensor<float>(new[] { 10f, 20f, 30f, 40f }, new[] { 4 });
+
+            Tensor<float> gathered;
+            using (var scope = GraphMode.Enable())
+            {
+                var (_, topIndices) = eng.TensorTemperatureSoftmaxTopK(teacher, 1.5, 2);
+                var flatIdx = eng.Reshape(topIndices, new[] { 4 });
+                gathered = eng.TensorGather(table, flatIdx, 0);
+            }
+
+            // Row 0 top-2 indices: [1, 3] -> [20, 40]; Row 1 top-2 indices: [0, 2] -> [10, 30]
+            AssertCloseFloat(new[] { 20f, 40f, 10f, 30f }, gathered.ToArray(), 1e-6f);
+        }
+    }
+
+    [Fact]
+    public void GraphMode_TemperatureSoftmaxTopK_ReallocatesIndicesOwnerCleanlyAfterGpuBindingCleared()
+    {
+        using var mockGpu = new MockKdGpuFixture();
+        var eng = mockGpu.Engine;
+        var prevEngine = AiDotNetEngine.Current;
+        try
+        {
+            AiDotNetEngine.Current = eng;
+            var teacher = new Tensor<float>(new[]
+            {
+                0.1f, 3.5f, -1.0f, 1.2f,
+                2.8f, -0.5f, 0.9f, -2.0f,
+            }, new[] { 2, 4 });
+
+            Tensor<int> heldIndices;
+            AiDotNet.Tensors.Engines.Compilation.ICompiledPlan<float> plan;
+            using (var scope = GraphMode.Enable())
+            {
+                var (topProbs, topIndices) = eng.TensorTemperatureSoftmaxTopK(teacher, 1.5, 2);
+                heldIndices = topIndices;
+                plan = scope.CompileInference<float>(topProbs, teacher);
+            }
+
+            using (plan)
+            {
+                _ = plan.Execute();
+                Assert.Equal(new[] { 1, 3, 0, 2 }, heldIndices.ToArray());
+
+                // Force indicesHolder down the second-allocation path while _storage already holds the first owner
+                // (simulating ClearGpuBinding / dynamic shape growth / backend rebind).
+                heldIndices._gpuBuffer = null;
+                heldIndices._gpuBackend = null;
+                heldIndices._gpuBufferContainsRawInt32 = false;
+
+                teacher[0, 1] = -5.0f;
+                teacher[0, 3] = 6.0f;
+                teacher[0, 2] = 4.0f;
+                teacher[1, 0] = -5.0f;
+                teacher[1, 1] = 7.0f;
+                teacher[1, 3] = 5.0f;
+
+                _ = plan.Execute();
+                Assert.Equal(new[] { 3, 2, 1, 3 }, heldIndices.ToArray());
+            }
+        }
+        finally
+        {
+            AiDotNetEngine.Current = prevEngine;
+        }
+    }
+
+    [SkippableFact]
+    public void RealDirectGpuHardware_FusedKnowledgeDistillationAndTopK_MatchCpuReference()
+    {
+        using var gpu = new DirectGpuTensorEngine();
+        Skip.IfNot(gpu.IsGpuAvailable, "No DirectGPU hardware backend is enabled in this environment.");
+
+        var cpu = new CpuEngine();
+        var rng = new Random(2026);
+        int b = 2, seq = 3, vocab = 64, rows = b * seq, k = 8;
+        double temperature = 2.0, alpha = 0.3;
+
+        var sArr = RandomFloats(rng, rows * vocab, -3.0f, 3.0f);
+        var tArr = RandomFloats(rng, rows * vocab, -3.0f, 3.0f);
+        var idxArr = new[] { 5, -1, 17, 0, vocab - 1, 31 };
+
+        var sCpu = new Tensor<float>((float[])sArr.Clone(), new[] { b, seq, vocab });
+        var tCpu = new Tensor<float>((float[])tArr.Clone(), new[] { b, seq, vocab });
+        var iCpu = new Tensor<int>((int[])idxArr.Clone(), new[] { b, seq });
+
+        var sGpu = new Tensor<float>((float[])sArr.Clone(), new[] { b, seq, vocab });
+        var tGpu = new Tensor<float>((float[])tArr.Clone(), new[] { b, seq, vocab });
+        var iGpu = new Tensor<int>((int[])idxArr.Clone(), new[] { b, seq });
+
+        float cpuFullLoss;
+        float[] cpuFullGrad;
+        using (var tape = new GradientTape<float>())
+        {
+            var l = cpu.TensorDistillationKlCrossEntropy(sCpu, tCpu, null, iCpu, temperature, alpha);
+            cpuFullLoss = l.ToArray()[0];
+            cpuFullGrad = tape.ComputeGradients(l, new[] { sCpu })[sCpu].ToArray();
+        }
+
+        using (var tape = new GradientTape<float>())
+        {
+            var l = gpu.TensorDistillationKlCrossEntropy(sGpu, tGpu, null, iGpu, temperature, alpha);
+            float gpuFullLoss = l.ToArray()[0];
+            var gpuFullGrad = tape.ComputeGradients(l, new[] { sGpu })[sGpu].ToArray();
+            Assert.True(Math.Abs(cpuFullLoss - gpuFullLoss) <= 1e-4f, $"Full KD loss diff: cpu={cpuFullLoss}, gpu={gpuFullLoss}");
+            AssertCloseFloat(cpuFullGrad, gpuFullGrad, 2e-4f);
+        }
+
+        var (cpuTopP, cpuTopI) = cpu.TensorTemperatureSoftmaxTopK(tCpu, temperature, k);
+        var (gpuTopP, gpuTopI) = gpu.TensorTemperatureSoftmaxTopK(tGpu, temperature, k);
+        Assert.Equal(cpuTopI.ToArray(), gpuTopI.ToArray());
+        AssertCloseFloat(cpuTopP.ToArray(), gpuTopP.ToArray(), 1e-4f);
+
+        var sCpu2 = new Tensor<float>((float[])sArr.Clone(), new[] { b, seq, vocab });
+        var sGpu2 = new Tensor<float>((float[])sArr.Clone(), new[] { b, seq, vocab });
+        float cpuSparseLoss;
+        float[] cpuSparseGrad;
+        using (var tape = new GradientTape<float>())
+        {
+            var l = cpu.TensorSparseTopKTailDistillationLoss(sCpu2, cpuTopP, cpuTopI, null, iCpu, temperature, alpha);
+            cpuSparseLoss = l.ToArray()[0];
+            cpuSparseGrad = tape.ComputeGradients(l, new[] { sCpu2 })[sCpu2].ToArray();
+        }
+
+        using (var tape = new GradientTape<float>())
+        {
+            var l = gpu.TensorSparseTopKTailDistillationLoss(sGpu2, gpuTopP, gpuTopI, null, iGpu, temperature, alpha);
+            float gpuSparseLoss = l.ToArray()[0];
+            var gpuSparseGrad = tape.ComputeGradients(l, new[] { sGpu2 })[sGpu2].ToArray();
+            Assert.True(Math.Abs(cpuSparseLoss - gpuSparseLoss) <= 1e-4f, $"Sparse KD loss diff: cpu={cpuSparseLoss}, gpu={gpuSparseLoss}");
+            AssertCloseFloat(cpuSparseGrad, gpuSparseGrad, 2e-4f);
+        }
+
+        // Also verify GraphMode second-allocation owner replacement on live GPU hardware.
+        var prevEngine = AiDotNetEngine.Current;
+        try
+        {
+            AiDotNetEngine.Current = gpu;
+            Tensor<int> liveHeldIdx;
+            AiDotNet.Tensors.Engines.Compilation.ICompiledPlan<float> livePlan;
+            using (var scope = GraphMode.Enable())
+            {
+                var (tp, ti) = gpu.TensorTemperatureSoftmaxTopK(tGpu, temperature, k);
+                liveHeldIdx = ti;
+                livePlan = scope.CompileInference<float>(tp, tGpu);
+            }
+
+            using (livePlan)
+            {
+                _ = livePlan.Execute();
+                Assert.Equal(cpuTopI.ToArray(), liveHeldIdx.ToArray());
+
+                liveHeldIdx._gpuBuffer = null;
+                liveHeldIdx._gpuBackend = null;
+                liveHeldIdx._gpuBufferContainsRawInt32 = false;
+
+                _ = livePlan.Execute();
+                Assert.Equal(cpuTopI.ToArray(), liveHeldIdx.ToArray());
+            }
+        }
+        finally
+        {
+            AiDotNetEngine.Current = prevEngine;
+        }
     }
 
     // =========================================================================
@@ -1281,6 +1602,105 @@ public sealed class KnowledgeDistillationFusedKernelTests
                     for (int i = 0; i < n; i++) s += a[i];
                     return (float)s;
                 }
+                case "CopyBuffer":
+                {
+                    var src = Buf(callArgs[0]).Data;
+                    var dst = Buf(callArgs[1]).Data;
+                    int n = Convert.ToInt32(callArgs[2]);
+                    Array.Copy(src, 0, dst, 0, n);
+                    return null;
+                }
+                case "MaxAxis":
+                {
+                    var a = Buf(callArgs[0]).Data;
+                    var b = Buf(callArgs[1]).Data;
+                    int outerSize = Convert.ToInt32(callArgs[2]);
+                    int reduceSize = Convert.ToInt32(callArgs[3]);
+                    for (int o = 0; o < outerSize; o++)
+                    {
+                        float m = float.NegativeInfinity;
+                        int baseOff = o * reduceSize;
+                        for (int r = 0; r < reduceSize; r++)
+                        {
+                            float v = a[baseOff + r];
+                            if (float.IsNaN(v)) { m = float.NaN; break; }
+                            if (v > m) m = v;
+                        }
+                        b[o] = m;
+                    }
+                    return null;
+                }
+                case "Subtract":
+                {
+                    var a = Buf(callArgs[0]).Data;
+                    var b = Buf(callArgs[1]).Data;
+                    var c = Buf(callArgs[2]).Data;
+                    int n = Convert.ToInt32(callArgs[3]);
+                    for (int i = 0; i < n; i++) c[i] = a[i] - b[i];
+                    return null;
+                }
+                case "Exp":
+                {
+                    var a = Buf(callArgs[0]).Data;
+                    var b = Buf(callArgs[1]).Data;
+                    int n = Convert.ToInt32(callArgs[2]);
+                    for (int i = 0; i < n; i++) b[i] = (float)Math.Exp(a[i]);
+                    return null;
+                }
+                case "Log":
+                {
+                    var a = Buf(callArgs[0]).Data;
+                    var b = Buf(callArgs[1]).Data;
+                    int n = Convert.ToInt32(callArgs[2]);
+                    for (int i = 0; i < n; i++) b[i] = (float)Math.Log(a[i]);
+                    return null;
+                }
+                case "GreaterThan":
+                {
+                    var a = Buf(callArgs[0]).Data;
+                    var b = Buf(callArgs[1]).Data;
+                    var c = Buf(callArgs[2]).Data;
+                    int n = Convert.ToInt32(callArgs[3]);
+                    for (int i = 0; i < n; i++) c[i] = a[i] > b[i] ? 1f : 0f;
+                    return null;
+                }
+                case "Gather":
+                {
+                    var src = Buf(callArgs[0]).Data;
+                    var idx = ReadInt32(Buf(callArgs[1]), Convert.ToInt32(callArgs[3]));
+                    var dst = Buf(callArgs[2]).Data;
+                    int numIdx = Convert.ToInt32(callArgs[3]);
+                    int feat = Convert.ToInt32(callArgs[4]);
+                    for (int i = 0; i < numIdx; i++)
+                    {
+                        Array.Copy(src, idx[i] * feat, dst, i * feat, feat);
+                    }
+                    return null;
+                }
+                case "BroadcastMultiplyFirstAxis":
+                {
+                    var a = Buf(callArgs[0]).Data;
+                    var b = Buf(callArgs[1]).Data;
+                    var c = Buf(callArgs[2]).Data;
+                    int outer = Convert.ToInt32(callArgs[3]);
+                    int inner = Convert.ToInt32(callArgs[4]);
+                    for (int o = 0; o < outer; o++)
+                        for (int r = 0; r < inner; r++)
+                            c[o * inner + r] = a[o * inner + r] * b[o];
+                    return null;
+                }
+                case "BroadcastMultiplyLastAxis":
+                {
+                    var a = Buf(callArgs[0]).Data;
+                    var b = Buf(callArgs[1]).Data;
+                    var c = Buf(callArgs[2]).Data;
+                    int outer = Convert.ToInt32(callArgs[3]);
+                    int inner = Convert.ToInt32(callArgs[4]);
+                    for (int o = 0; o < outer; o++)
+                        for (int r = 0; r < inner; r++)
+                            c[o * inner + r] = a[o * inner + r] * b[r];
+                    return null;
+                }
                 case "SumAxis":
                 {
                     var a = Buf(callArgs[0]).Data;
@@ -1391,23 +1811,26 @@ public sealed class KnowledgeDistillationFusedKernelTests
             {
                 int off = r * cols;
                 double invT = 1.0 / temp;
-                double mST = double.NegativeInfinity, mTT = double.NegativeInfinity, mS1 = double.NegativeInfinity;
+                double mS1 = double.NegativeInfinity, mT1 = double.NegativeInfinity;
                 for (int c = 0; c < cols; c++)
                 {
-                    mST = Math.Max(mST, s[off + c] * invT);
-                    mTT = Math.Max(mTT, t[off + c] * invT);
                     mS1 = Math.Max(mS1, s[off + c]);
+                    mT1 = Math.Max(mT1, t[off + c]);
                 }
                 double sST = 0, sTT = 0, sS1 = 0;
                 for (int c = 0; c < cols; c++)
                 {
-                    sST += Math.Exp(s[off + c] * invT - mST);
-                    sTT += Math.Exp(t[off + c] * invT - mTT);
+                    sST += Math.Exp((s[off + c] - mS1) * invT);
+                    sTT += Math.Exp((t[off + c] - mT1) * invT);
                     sS1 += Math.Exp(s[off + c] - mS1);
                 }
-                stats.Data[r * 4] = (float)(mST + Math.Log(sST));
-                stats.Data[r * 4 + 1] = (float)(mTT + Math.Log(sTT));
-                stats.Data[r * 4 + 2] = (float)(mS1 + Math.Log(sS1));
+                int st = r * KnowledgeDistillationKernelLimits.FullRowStatsStride;
+                stats.Data[st] = (float)mS1;
+                stats.Data[st + 1] = (float)Math.Log(sST);
+                stats.Data[st + 2] = (float)mT1;
+                stats.Data[st + 3] = (float)Math.Log(sTT);
+                stats.Data[st + 4] = (float)Math.Log(sS1);
+                stats.Data[st + 5] = (float)loss;
             }
             lossOut[0] = (float)loss;
             return true;

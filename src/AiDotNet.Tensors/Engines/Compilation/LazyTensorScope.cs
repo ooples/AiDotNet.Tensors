@@ -368,14 +368,28 @@ internal sealed class LazyTensorScope : IDisposable
     {
         _auxiliaryProducers.Remove(auxiliary);
         _auxiliaryProducers.Add(auxiliary, producerOutput);
+        if (auxiliary is Tensor<int> intAux && intAux._storage is { } storage && !ReferenceEquals(storage, auxiliary))
+        {
+            _auxiliaryProducers.Remove(storage);
+            _auxiliaryProducers.Add(storage, producerOutput);
+        }
     }
 
     /// <summary>The primary output of the node whose replay refreshes <paramref name="auxiliary"/>, if one does.</summary>
     internal bool TryGetAuxiliaryProducer(object auxiliary, out object? producerOutput)
     {
-        bool found = _auxiliaryProducers.TryGetValue(auxiliary, out var output);
-        producerOutput = output;
-        return found;
+        if (_auxiliaryProducers.TryGetValue(auxiliary, out var output))
+        {
+            producerOutput = output;
+            return true;
+        }
+        if (auxiliary is Tensor<int> intAux && intAux._storage is { } storage && _auxiliaryProducers.TryGetValue(storage, out output))
+        {
+            producerOutput = output;
+            return true;
+        }
+        producerOutput = null;
+        return false;
     }
 
     /// <summary>

@@ -592,7 +592,7 @@ internal sealed class GpuBackwardRelease<T>
         ref TapeEntry<T> entry,
         bool opaque,
         List<Tensor<T>>? outerWrites,
-        List<Tensor<T>> stepWrites)
+        List<Tensor<T>>? stepWrites)
     {
         if (opaque)
         {
@@ -615,10 +615,13 @@ internal sealed class GpuBackwardRelease<T>
                 stepScope.Keep(g2);
         }
         var written = DifferentiableOps.BackwardStepGradientWrites<T>.Swap(outerWrites) ?? stepWrites;
-        foreach (var key in written)
-            if (grads.TryGetValue(key, out var writtenGrad) && writtenGrad is not null)
-                stepScope.Keep(writtenGrad);
-        stepWrites.Clear();
+        if (written is not null)
+        {
+            foreach (var key in written)
+                if (grads.TryGetValue(key, out var writtenGrad) && writtenGrad is not null)
+                    stepScope.Keep(writtenGrad);
+        }
+        stepWrites?.Clear();
         stepScope.Dispose();
     }
 

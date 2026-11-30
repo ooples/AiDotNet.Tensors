@@ -1807,7 +1807,8 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
             // Reporting false here made callers treat such a parameter as host-current and invalidate it, which
             // dropped the device update for every parameter in the buffer.
             var identity = GetBackingArrayForCacheLookupUnsafe();
-            return identity is not null && Helpers.HostSync.IsPending(identity);
+            if (identity is not null && Helpers.HostSync.IsPending(identity)) return true;
+            return _data is not null && Helpers.HostSync.IsPending(_data);
         }
     }
 

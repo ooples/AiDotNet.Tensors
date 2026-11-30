@@ -268,6 +268,45 @@ public sealed class ProgramPackage
         }
     }
 
+    /// <summary>
+    /// Executes the compiled plan and invokes <paramref name="consumer"/> synchronously on the borrowed plan output
+    /// while holding the plan slot exclusively. Callers must not retain the borrowed output tensor past return.
+    /// </summary>
+    internal bool TryExecuteCompiledBorrowed<T>(
+        IEngine engine,
+        Tensor<T>[] inputs,
+        Action<Tensor<T>> consumer)
+    {
+        if (consumer is null) throw new ArgumentNullException(nameof(consumer));
+        var entry = EnsureEntry(engine, inputs);
+        if (entry is null || entry.Eager) return false;
+
+        var instance = Acquire(entry, engine, inputs);
+        if (instance is null) return false;
+        try
+        {
+            Tensor<T> output;
+            try
+            {
+                instance.Plan.SetInputs(inputs);
+                output = instance.Plan.Execute();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
+            {
+                Trace.WriteLine($"[ProgramPackage] The plan for {entry.Device} failed ({ex.Message}); this shape now replays eagerly.");
+                lock (_lock) entry.Eager = true;
+                return false;
+            }
+
+            consumer(output);
+            return true;
+        }
+        finally
+        {
+            Release(entry, instance);
+        }
+    }
+
     /// <summary>Compiles (or loads) a target for each shape set now, so the saved package starts warm on this device.</summary>
     public void Precompile<T>(IEngine engine, IEnumerable<Tensor<T>[]> inputSets)
     {
