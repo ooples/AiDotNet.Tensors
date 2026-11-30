@@ -252,6 +252,37 @@ public static class MetalNativeBindings
     [DllImport(LibObjc, EntryPoint = "objc_release")]
     public static extern void Release(IntPtr obj);
 
+    [DllImport(LibObjc, EntryPoint = "objc_autoreleasePoolPush")]
+    internal static extern IntPtr AutoreleasePoolPush();
+
+    [DllImport(LibObjc, EntryPoint = "objc_autoreleasePoolPop")]
+    internal static extern void AutoreleasePoolPop(IntPtr pool);
+
+    /// <summary>
+    /// An Objective-C autorelease pool around one synchronous span of native calls. A .NET thread has no pool of its
+    /// own: what Metal autoreleases on it (command buffers, encoders, and the framework's own temporaries) goes to the
+    /// implicit per-thread pool, which drains only when the thread exits, so a long-lived thread accumulated every
+    /// command buffer it ever made, each holding its MTLBuffers. Scope every call that can autorelease with
+    /// <c>using var pool = MetalNativeBindings.AutoreleasePool.Enter();</c>, and retain (or copy into managed memory)
+    /// anything returned at +0 that must outlive the scope.
+    /// </summary>
+    /// <remarks>Pools must pop in reverse order on the thread that pushed them: keep a scope within one synchronous
+    /// method body, never across an await or in a field.</remarks>
+    internal readonly struct AutoreleasePool : IDisposable
+    {
+        private readonly IntPtr _token;
+
+        private AutoreleasePool(IntPtr token) => _token = token;
+
+        /// <summary>Pushes a pool; <see cref="Dispose"/> pops it, releasing what was autoreleased since.</summary>
+        public static AutoreleasePool Enter() => new AutoreleasePool(AutoreleasePoolPush());
+
+        public void Dispose()
+        {
+            if (_token != IntPtr.Zero) AutoreleasePoolPop(_token);
+        }
+    }
+
     #endregion
 
     #region Metal Types
