@@ -54,7 +54,8 @@ public sealed unsafe partial class VulkanBackend
         Clamp,
         NotEqualScalar,
         PowerToDb,
-        DbToPower
+        DbToPower,
+        Tanh
     }
 
     private enum ResidentBinaryOp : uint
@@ -942,8 +943,10 @@ void main()
     public void Sigmoid(IGpuBuffer A, IGpuBuffer B, int size)
         => GpuUnaryOp(A, B, size, VulkanKernelType.Sigmoid);
 
-    public void Tanh(IGpuBuffer A, IGpuBuffer B, int size)
-        => GpuUnaryOp(A, B, size, VulkanKernelType.Tanh);
+    // Not the hand-assembled SPIR-V Tanh kernel: GLSL.std.450 Tanh is evaluated by drivers as
+    // (e^2x - 1) / (e^2x + 1), which is Inf / Inf = NaN once |x| passes ~44, so a saturated pre-activation
+    // (a 129-wide linear layer, an RNN cell) came back NaN where tanh is exactly +-1.
+    public void Tanh(IGpuBuffer A, IGpuBuffer B, int size) => ResidentUnary(ResidentUnaryOp.Tanh, A, B, size);
 
     public void DotProduct(IGpuBuffer a, IGpuBuffer b, IGpuBuffer result, int size)
     {

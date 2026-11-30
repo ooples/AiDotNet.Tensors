@@ -135,7 +135,8 @@ __kernel void sigmoid(
     }
 }
 
-// Tanh: clamp to [-20, 20] to avoid NaN, then use hardware tanh
+// Tanh: clamp to [-20, 20] to avoid NaN, then use hardware tanh. clamp of a NaN is undefined (fmax/fmin return the
+// bound, so tanh(NaN) came back -1); select keeps a NaN input as the result.
 __kernel void tanh_activation(
     __global const float* input,
     __global float* output,
@@ -144,10 +145,11 @@ __kernel void tanh_activation(
     const int idx = get_global_id(0);
     const int idx4 = idx * 4;
     if (idx4 + 3 < size) {
-        float4 x = clamp(vload4(idx, input), (float4)(-20.0f), (float4)(20.0f));
-        vstore4(tanh(x), idx, output);
+        float4 v = vload4(idx, input);
+        float4 y = tanh(clamp(v, (float4)(-20.0f), (float4)(20.0f)));
+        vstore4(select(y, v, isnan(v)), idx, output);
     } else {
-        for (int i = idx4; i < size; i++) output[i] = tanh(clamp(input[i], -20.0f, 20.0f));
+        for (int i = idx4; i < size; i++) { float v = input[i]; output[i] = isnan(v) ? v : tanh(clamp(v, -20.0f, 20.0f)); }
     }
 }
 

@@ -127,6 +127,14 @@ void main() {
         }
         case 41u: y = max(v1, 10.0 * log(max(1e-10, x / v0)) * 0.4342944819032518); break;
         case 42u: y = v0 * pow(10.0, x / 10.0); break;
+        case 43u: {
+            // tanh: a driver's exp-based tanh overflows to Inf / Inf = NaN for large |x|. In float tanh is
+            // exactly +-1 from |x| >= 9.01, so clamping to 10 is exact; NaN is passed through (GLSL clamp of NaN is
+            // undefined).
+            uint xa = floatBitsToUint(x) & F32_ABS_MASK;
+            y = xa > F32_POS_INF_BITS ? x : tanh(clamp(x, -10.0, 10.0));
+            break;
+        }
         default: y = x; break;
     }
     b[idx] = y;
