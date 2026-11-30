@@ -52,7 +52,9 @@ public sealed class MixtureOfExpertsGpuTests : IClassFixture<GpuCpuCorrectnessFi
         }
 
         var host = Run(new CpuEngine());
-        var dev = Run(gpu);
+        // An exact-fp32 comparison: TF32 disabled, so the expert GEMMs run fp32 FMA on every backend.
+        (double[] Y, double[] Loads, double[][] Grads) dev;
+        using (MoeFusedPortTests.Fp32Gemms()) dev = Run(gpu);
         Assert.Equal(host.Loads, dev.Loads);
         Close("y", host.Y, dev.Y);
         string[] names = { "dx", "dscores", "dw1", "dw3", "dw2" };

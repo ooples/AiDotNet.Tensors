@@ -71,6 +71,8 @@ internal static class CudaDispatchPolicy
     /// fp32, and runs on the Tensor Cores. The result is ~5× the throughput
     /// of strict fp32 with bit-comparable training-loss curves on every
     /// published benchmark (NVIDIA: BERT, ResNet-50, Mask-R-CNN, T5).
+    /// The fused mixture-of-experts GEMMs (<c>MixtureOfExperts.SwiGluExperts</c>) follow the same policy, read at each
+    /// launch: their TF32 tensor-core kernels run on Ampere+ while it is true, fp32 FMA otherwise.
     /// </summary>
     /// <remarks>
     /// <para>Default: true. Opt out by:

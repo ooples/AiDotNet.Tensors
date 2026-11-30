@@ -9,6 +9,12 @@ public sealed partial class CudaBackend : IMoeKernelBackend
     private IntPtr _moeModule;
     // 0 not yet asked, 1 ready, 2 declined.
     private int _moeReady;
+    private IntPtr _moeTensorCoreModule;
+    // Set once with _moeReady: the tensor-core GEMM variants built (compute capability 8.0+).
+    private bool _moeTensorCoresBuilt;
+
+    bool IMoeKernelBackend.MoeTensorCoreGemm =>
+        CudaDispatchPolicy.AllowTF32 && ((IMoeKernelBackend)this).MoeKernelsReady && _moeTensorCoresBuilt;
 
     bool IMoeKernelBackend.MoeKernelsReady
     {
@@ -28,6 +34,7 @@ public sealed partial class CudaBackend : IMoeKernelBackend
                             "moe_kernels", MoeKernelTemplate.GetKernelNames(), useFastMath: false);
                         ok = _moeModule != IntPtr.Zero;
                         foreach (var name in MoeKernelTemplate.GetKernelNames()) ok &= _kernelCache.ContainsKey(name);
+                        if (ok && _ccMajor >= 8) _moeTensorCoresBuilt = TryBuildMoeTensorCoreKernels();
                     }
                     catch (Exception ex) when (PortableGroupedGemm.IsBuildFailure(ex))
                     {
@@ -37,6 +44,25 @@ public sealed partial class CudaBackend : IMoeKernelBackend
                 }
                 return _moeReady == 1;
             }
+        }
+    }
+
+    // The tensor-core GEMM variants (PTX mma.sync, compute capability 8.0+) as their own module, so a build failure there
+    // leaves the portable kernels serving every call.
+    private bool TryBuildMoeTensorCoreKernels()
+    {
+        try
+        {
+            _moeTensorCoreModule = CompileKernelModule(_cuDevice, MoeKernelTemplate.GetTensorCoreModuleSource(),
+                "moe_tensor_core_kernels", MoeKernelTemplate.GetTensorCoreKernelNames(), useFastMath: false);
+            bool built = _moeTensorCoreModule != IntPtr.Zero;
+            foreach (var name in MoeKernelTemplate.GetTensorCoreKernelNames()) built &= _kernelCache.ContainsKey(name);
+            return built;
+        }
+        catch (Exception ex) when (PortableGroupedGemm.IsBuildFailure(ex))
+        {
+            System.Diagnostics.Trace.TraceWarning($"CUDA tensor-core MoE GEMMs unavailable: {ex.Message}");
+            return false;
         }
     }
 

@@ -208,6 +208,8 @@ public class MixtureOfExpertsTests
         }
 
         System.Collections.Generic.Dictionary<Tensor<float>, Tensor<float>> gpuGrads;
+        // An exact-fp32 comparison: TF32 disabled, so the expert GEMMs run fp32 FMA.
+        using (DirectGpu.MoeFusedPortTests.Fp32Gemms())
         using (var cpuBoundTape = new GradientTape<float>())
         {
             cpuBoundTape.BindEngineIfUnset(cpu);
