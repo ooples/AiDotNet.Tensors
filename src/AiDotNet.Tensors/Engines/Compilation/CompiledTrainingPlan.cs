@@ -262,6 +262,62 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// <summary>True once one eager step has run with every candidate zeroed and recorded which ones it wrote.</summary>
     private bool _eagerFirstWriteVerified;
 
+    /// <summary>Per backward action, the first-write candidates (gradient indices) whose contents it reads: the output
+    /// gradients of the steps it covers, or every candidate when that is not known. Null when there are no candidates.
+    /// </summary>
+    private int[][]? _eagerCandidateReadsByAction;
+
+    /// <summary>
+    /// Once the candidate set is verified, a candidate is not zeroed before the step: its first contribution copies in.
+    /// A step whose backward writes no contribution to it (a data-dependent backward, which one verification run cannot
+    /// rule out) would leave the previous step's values in it. Just before backward action
+    /// <paramref name="actionIndex"/> reads such a buffer, zero it and mark it written, as the zeroing would have.
+    /// </summary>
+    private void ZeroUnwrittenCandidateReads(int actionIndex, T[][] gradArrays, int generation)
+    {
+        var reads = _eagerCandidateReadsByAction;
+        if (reads is null || actionIndex >= reads.Length) return;
+        foreach (int g in reads[actionIndex])
+            ZeroUnwrittenCandidate(g, gradArrays, generation);
+    }
+
+    private void ZeroUnwrittenCandidate(int g, T[][] gradArrays, int generation)
+    {
+        var buffer = _preAllocatedGrads[g];
+        if (buffer._gradWriteGeneration == generation) return;
+        Array.Clear(gradArrays[g], 0, buffer.Length);
+        _lastClearedGradElements += buffer.Length;
+        InvalidateStaleDeviceCopy(buffer);
+        buffer._gradWriteGeneration = generation;
+    }
+
+    /// <summary>Builds <see cref="_eagerCandidateReadsByAction"/>; null when there are no candidates or the coverage
+    /// does not line up with the actions.</summary>
+    private static int[][]? EagerCandidateReadsByAction(int actions, List<int[]?> coverage,
+        Dictionary<int, int[]> readOverrides, List<CompiledStep<T>> forwardSteps, Dictionary<Tensor<T>, Tensor<T>> gradMap,
+        Tensor<T>[] grads, bool[]? candidates)
+    {
+        if (candidates is null || coverage.Count != actions) return null;
+        var index = new Dictionary<Tensor<T>, int>(Autodiff.ReferenceEqualityComparer<Tensor<T>>.Instance);
+        for (int g = 0; g < candidates.Length && g < grads.Length; g++)
+            if (candidates[g]) index[grads[g]] = g;
+        if (index.Count == 0) return null;
+        int[] all = index.Values.OrderBy(g => g).ToArray();
+        var result = new int[actions][];
+        for (int a = 0; a < actions; a++)
+        {
+            int[]? steps = readOverrides.TryGetValue(a, out var known) ? known : coverage[a];
+            if (steps is null) { result[a] = all; continue; }
+            var reads = new List<int>(steps.Length);
+            foreach (int s in steps)
+                if (gradMap.TryGetValue(forwardSteps[s].OutputBuffer, out var grad) && index.TryGetValue(grad, out int g)
+                    && !reads.Contains(g))
+                    reads.Add(g);
+            result[a] = reads.Count == 0 ? Array.Empty<int>() : reads.ToArray();
+        }
+        return result;
+    }
+
     // Gradient pooling (PoolGradientBuffers): which preallocated gradients share arrays with other tenants, per backward
     // action the pooled gradients whose lifetime starts there, and which of those this step decided need zeroing.
     private bool[]? _pooledGradients;
@@ -6439,16 +6495,22 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// <summary>
     /// After an eager first-write step: a candidate buffer the backward did not write this step received no first
     /// contribution, so skipping its zeroing would leave a previous step's values in it. Drop it from the candidate
-    /// set for good (it is zeroed from the next step on), then mark the set verified.
+    /// set for good (it is zeroed from the next step on), then mark the set verified. After a verified step it was not
+    /// zeroed either: zero it now, before the optimizer reads it (a read during the backward was already zeroed by
+    /// <see cref="ZeroUnwrittenCandidateReads"/>).
     /// </summary>
-    private void RecordEagerFirstWriteCoverage(int generation)
+    private void RecordEagerFirstWriteCoverage(int generation, T[][] gradArrays)
     {
         var candidates = _eagerFirstWriteCandidates;
         if (candidates is null) return;
+        bool verified = _eagerFirstWriteVerified;
         for (int i = 0; i < candidates.Length; i++)
         {
             if (candidates[i] && _preAllocatedGrads[i]._gradWriteGeneration != generation)
+            {
+                if (verified) ZeroUnwrittenCandidate(i, gradArrays, generation);
                 candidates[i] = false;
+            }
         }
         _eagerFirstWriteVerified = true;
     }
@@ -6682,11 +6744,13 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // first run zeroes everything and records which of those buffers the backward actually wrote; any it did
         // not write keep being zeroed (see RecordEagerFirstWriteCoverage).
         int eagerGradWriteGeneration = 0;
+        bool eagerFirstWriteWasVerified = false;
         var eagerCandidates = _eagerFirstWriteCandidates;
         if (eagerCandidates is not null && !engine.Is<Engines.DirectGpuTensorEngine>())
         {
             eagerGradWriteGeneration = Autodiff.DifferentiableOps.NextGradWriteGeneration();
             bool verified = _eagerFirstWriteVerified;
+            eagerFirstWriteWasVerified = verified;
             // Buffers nothing accumulates into are overwritten whole by their (specialized, beta = 0) writers, exactly
             // as in the accumulating-only branch below, so they need no clear either. Clearing every non-candidate
             // instead was 59 of 77 buffers, 3.5M floats and ~2 ms of a 15 ms CPU Transformer step.
@@ -6808,6 +6872,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var bwdProbe = StepProbe;
         if (bwdProbe != null) bwdProbe("BEGIN-BWD");
         if (eagerGradWriteGeneration != 0) Autodiff.DifferentiableOps.GradWriteGeneration = eagerGradWriteGeneration;
+        // Only a verified set skips zeroing candidates; the verification run zeroed them all.
+        bool guardCandidateReads = eagerGradWriteGeneration != 0 && eagerFirstWriteWasVerified;
         try
         {
         if (_profileStepEnabled)
@@ -6832,6 +6898,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 long si = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (_gradPoolReZeroByStep != null) ApplyGradPoolReZero(i, gradArrays);
                 if (_deferredZeroByAction != null) ApplyDeferredZero(i, gradArrays);
+                if (guardCandidateReads) ZeroUnwrittenCandidateReads(i, gradArrays, eagerGradWriteGeneration);
                 ProfSync(engine);
                 si = System.Diagnostics.Stopwatch.GetTimestamp();
                 bwd[i](engine);
@@ -6852,6 +6919,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             {
                 if (_gradPoolReZeroByStep != null) ApplyGradPoolReZero(i, gradArrays);
                 if (_deferredZeroByAction != null) ApplyDeferredZero(i, gradArrays);
+                if (guardCandidateReads) ZeroUnwrittenCandidateReads(i, gradArrays, eagerGradWriteGeneration);
                 bwd[i](engine);
                 if (bwdProbe != null) bwdProbe($"AFTER-BWD-{i}");
             }
@@ -6865,7 +6933,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             AiDotNet.Tensors.Engines.DirectGpu.GpuMemoryTracker.DumpDownloadTrace("backward");
             if (eagerGradWriteGeneration != 0) Autodiff.DifferentiableOps.GradWriteGeneration = 0;
         }
-        if (eagerGradWriteGeneration != 0) RecordEagerFirstWriteCoverage(eagerGradWriteGeneration);
+        if (eagerGradWriteGeneration != 0) RecordEagerFirstWriteCoverage(eagerGradWriteGeneration, gradArrays);
         long t3 = _profileStepEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         if (stepTiming) StepTiming.RecordBackward(Stopwatch.GetTimestamp() - bwdStart);
         CommitReplacedParameterGradients(engine);
@@ -11652,6 +11720,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // Per backward action, the forward steps whose gradients it reads and writes; null when not modeled (gradient
         // pooling is then off for the plan). Parallel to backwardActions.
         var actionCoverage = new List<int[]?>();
+        // For a backward action whose coverage is null but whose gradient reads are known: the forward steps whose
+        // OUTPUT gradient it reads (EagerCandidateReadsByAction). Keyed by action index.
+        var gradientReadOverrides = new Dictionary<int, int[]>();
         var backwardStepNames = new List<string>();
         int genericBackwardCount = 0;
         // Steps whose backward is the generic accumulator: AccumulateGrad ADDS into their inputs' gradient buffers.
@@ -11724,6 +11795,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             {
                 backwardActions.Add(analyticAction);
                 actionCoverage.Add(null);
+                gradientReadOverrides[backwardActions.Count - 1] = Array.Empty<int>();   // its gradOut is a scaled ones, not read
                 continue;
             }
             // Phase G.7: skip ReduceSum backward when its output gradient
@@ -11740,6 +11812,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             {
                 backwardActions.Add(slicePrefixBwd);
                 actionCoverage.Add(null);
+                gradientReadOverrides[backwardActions.Count - 1] = new[] { i };   // reads this MatMul's output gradient
                 continue;
             }
             if (consumedBySlicePrefix.Contains(i))
@@ -11751,6 +11824,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             {
                 backwardActions.Add(convEpilogueBwd);
                 actionCoverage.Add(convEpilogueChains.TryGetValue(i, out var chain) ? chain : null);
+                if (chain is null) gradientReadOverrides[backwardActions.Count - 1] = new[] { i };   // the chain's output gradient
                 backwardStepNames.Add("fused:Conv2D+ChannelBias" + (step.OpType == OpType.ReLU ? "+ReLU"
                     : step.OpName == "TensorChannelBiasAdd" ? "" : "+ReLU+" + step.OpName));
                 continue;
@@ -12215,6 +12289,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 weightNormWorkspace.ProtectDeviceOutputs(workspaceLastReads);
             plan._aliasedGradViews = aliasedGradViews?.ToArray();
             plan._eagerFirstWriteCandidates = eagerFirstWriteCandidates;
+            plan._eagerCandidateReadsByAction = EagerCandidateReadsByAction(plan._backwardActions.Length, actionCoverage,
+                gradientReadOverrides, forwardSteps, gradMap, plan._preAllocatedGrads, eagerFirstWriteCandidates);
+            // Actions and coverage that do not line up: the reads cannot be guarded, so every buffer keeps being zeroed.
+            if (plan._eagerCandidateReadsByAction is null) plan._eagerFirstWriteCandidates = null;
             plan.PrunedGradientBufferCount = prunedGradientBufferCount;
 
             plan._pooledGradients = pooledGradients;
