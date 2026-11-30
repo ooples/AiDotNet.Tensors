@@ -243,8 +243,8 @@ internal readonly struct DeclaredBindings
 
 public sealed partial class CudaBackend
 {
-    private static readonly bool s_declaredKernels =
-        Environment.GetEnvironmentVariable("AIDOTNET_DECLARED_KERNELS") != "0";
+    private static bool s_declaredKernels =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.DeclaredKernels;
 
     // Lowered programs by key; a null entry records a shape that declined, so it is not lowered again.
     private readonly Dictionary<DeclaredKey, DeclaredProgram?> _declaredPrograms = new();
@@ -283,10 +283,7 @@ public sealed partial class CudaBackend
     {
         if (_declaredScratchBudget != 0) return _declaredScratchBudget;
         const long floor = 256L * 1024 * 1024;
-        string? configured = Environment.GetEnvironmentVariable("AIDOTNET_DECLARED_SCRATCH_BUDGET_MB");
-        if (configured is not null &&
-            long.TryParse(configured, System.Globalization.NumberStyles.Integer,
-                System.Globalization.CultureInfo.InvariantCulture, out long megabytes) && megabytes > 0)
+        if (AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.DeclaredScratchBudgetMegabytes is long megabytes)
             return _declaredScratchBudget = megabytes * 1024 * 1024;
         _declaredScratchBudget = TryGetDeviceMemory(out _, out ulong total) && total != 0
             ? Math.Max(floor, (long)(total / 8))

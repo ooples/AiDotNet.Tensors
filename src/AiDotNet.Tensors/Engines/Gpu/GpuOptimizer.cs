@@ -1288,7 +1288,7 @@ public static partial class GpuOptimizer
     /// invariant); enable via <c>AIDOTNET_VALIDATE_SPARSE_INDICES=1</c> for debugging or staged fallback.
     /// </summary>
     internal static bool ValidateSparseIndexUniqueness { get; set; } =
-        Environment.GetEnvironmentVariable("AIDOTNET_VALIDATE_SPARSE_INDICES") == "1";
+        AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.ValidateSparseIndices;
 
     internal static void EnsureUniqueSparseDispatchIndices(IDirectGpuBackend backend, IGpuBuffer sparseIndices, int nnz, int paramLength)
     {

@@ -1014,10 +1014,7 @@ public sealed partial class PtxAffineEmitter
     /// How many trips of a long inversion's reduction are unrolled into one loop trip (1 leaves it rolled); see
     /// CodegenReductionUnroll.
     /// </summary>
-    public int ReductionUnroll { get; set; } = s_reductionUnroll;
-
-    private static readonly int s_reductionUnroll =
-        int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_REDUCTION_UNROLL"), out int unroll) && unroll >= 1 ? unroll : 16;
+    public int ReductionUnroll { get; set; } = AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.PtxReductionUnroll;
 
     /// <summary>
     /// True when <paramref name="axis"/> indexes the binding's unit-stride dimension

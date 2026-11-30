@@ -410,9 +410,9 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
         private static string GetCacheDirectory()
         {
-            string? customDir = Environment.GetEnvironmentVariable("AIDOTNET_KERNEL_CACHE_DIR");
+            string? customDir = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.KernelCacheDirectory;
             if (!string.IsNullOrWhiteSpace(customDir))
-                return customDir;
+                return customDir!;
 
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             return Path.Combine(appData, "AiDotNet", "KernelCache");

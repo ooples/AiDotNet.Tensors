@@ -88,8 +88,7 @@ internal static class GpuAutoDetectModuleInit
             // log lines emitted by AutoDetectAndConfigureGpu / ResetToCpu
             // calls made AFTER the assembly is loaded. AIDOTNET_QUIET
             // overrides AIDOTNET_VERBOSE_INIT for callers who want zero noise.
-            var verboseInit = !string.IsNullOrEmpty(
-                Environment.GetEnvironmentVariable("AIDOTNET_VERBOSE_INIT"));
+            var verboseInit = AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.VerboseInitialization;
             // The detection itself is owed, not run here: it happens on the first read of
             // AiDotNetEngine.Current. Probing at assembly load made every consumer pay for it -- about two
             // seconds and a page of driver log -- including the ones that call only the SIMD kernels or the

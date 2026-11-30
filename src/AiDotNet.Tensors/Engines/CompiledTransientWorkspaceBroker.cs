@@ -129,7 +129,7 @@ internal sealed partial class CompiledTransientWorkspaceBroker
         }
         NativeReturnedForInferenceBytes += returned;
         NativeReturnedForInferenceCells += cells;
-        if (cells > 0 && Environment.GetEnvironmentVariable("AIDOTNET_GRAD_POOL_DIAG") == "1")
+        if (cells > 0 && AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGradientPool)
             Console.Error.WriteLine($"[WORKSPACE-INFERENCE-RETURN] requested_bytes={requestedBytes} largest_cell_bytes={largest} cells={cells} native_bytes={returned} broker_remaining_bytes={RetainedBytes}");
         return returned;
     }

@@ -275,8 +275,8 @@ public sealed partial class CudaBackend
     }
 
     // Set false to time candidates as eager launches (the previous behaviour), e.g. to compare the two.
-    private static readonly bool s_tuneInCapturedGraph =
-        Environment.GetEnvironmentVariable("AIDOTNET_TUNE_CAPTURED") != "0";
+    private static bool s_tuneInCapturedGraph =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.TuneInCapturedGraph;
 
     /// <summary>Whether candidates are timed in a captured graph here: not opted out, and the driver has graphs (tests).</summary>
     internal static bool TimingGraphCaptureEnabled => s_tuneInCapturedGraph && CudaNativeBindings.SupportsGraphCapture;

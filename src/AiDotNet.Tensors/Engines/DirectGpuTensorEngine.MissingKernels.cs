@@ -9580,7 +9580,7 @@ public partial class DirectGpuTensorEngine
 
     // PR #638 diag: pin the residual MHA leak source — count tape-active vs tapeless MHA-forward calls (the
     // tapeless ones get DropTransientActivationsCreatedAfter; tape-active are skipped). AIDOTNET_MHA_DIAG=1.
-    private static readonly bool s_mhaDiag = System.Environment.GetEnvironmentVariable("AIDOTNET_MHA_DIAG") == "1";
+    private static bool s_mhaDiag => AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.TraceAttentionTape;
     private static long s_mhaTotal, s_mhaTapeActive;
     private const int MhaDiagDumpInterval = 500;                    // dump every N MHA calls
     private const string MhaDiagFileName = "aidotnet_mha_diag.txt"; // under Path.GetTempPath()
@@ -10747,7 +10747,7 @@ public partial class DirectGpuTensorEngine
     Tensor<T> IEngine.TensorScaledDotProductAttention<T>(Tensor<T> query, Tensor<T> key, Tensor<T> value)
     {
         if (typeof(T) != typeof(float) || query.Rank != 4 || key.Rank != 4 || value.Rank != 4
-            || Environment.GetEnvironmentVariable("AIDOTNET_SDPA_DECOMPOSE") == "1")
+            || AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.DecomposeScaledDotProductAttention)
             return base.TensorScaledDotProductAttention(query, key, value);
         return ((IEngine)this).ScaledDotProductAttention(query, key, value, null, null, out _);
     }

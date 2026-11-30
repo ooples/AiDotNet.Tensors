@@ -23,7 +23,7 @@ internal static unsafe partial class DepthwiseConv3x3
     /// <summary>Whether the sixteen-channel kernels take a plane of <paramref name="wd"/> columns (internal so tests
     /// can prove they ran).</summary>
     internal static bool UseAvx512Blocks(int channels, int wd)
-        => UseChannelBlocks(channels, wd) && (channels & 15) == 0 && s_avx512Env && CpuConvolutionOptions.UseAvx512Convolution
+        => UseChannelBlocks(channels, wd) && (channels & 15) == 0 && s_avx512Env && CpuConvolutionOptions.TypedUseAvx512Convolution
             && (Vector512.IsHardwareAccelerated || s_forceAvx512ForTest);
 
     /// <summary>Sixteen planes [hw] (plane stride hw) into d [hw, 16].</summary>

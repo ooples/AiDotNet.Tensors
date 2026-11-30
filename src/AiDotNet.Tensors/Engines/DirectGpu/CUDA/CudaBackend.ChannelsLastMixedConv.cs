@@ -11,7 +11,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 /// straight into 16-bit NHWC, and widening back, folds that layout change into the conversion the autocast path runs
 /// anyway.
 /// </summary>
-public sealed partial class CudaBackend : IChannelsLastMixedConvBackend
+public sealed partial class CudaBackend : IChannelsLastMixedConvBackend, IConvBackwardPrologueBackend
 {
     /// <summary>Whether autocast convolutions stage channels-last where they can (tests compare both routes).</summary>
     internal static bool s_channelsLastMixedConv = true;
@@ -90,6 +90,82 @@ public sealed partial class CudaBackend : IChannelsLastMixedConvBackend
         return true;
     }
 
+    /// <summary>Whether convolution backward prologues run fused (tests compare both routes).</summary>
+    internal static bool ConvBackwardPrologueEnabled { get; set; } = true;
+
+    /// <summary>Fused convolution backward prologues launched (tests, diagnostics).</summary>
+    internal static long ConvBackwardPrologues => System.Threading.Interlocked.Read(ref s_convBackwardPrologues);
+    private static long s_convBackwardPrologues;
+
+    private static void CountConvBackwardPrologue() => System.Threading.Interlocked.Increment(ref s_convBackwardPrologues);
+
+    int IConvBackwardPrologueBackend.ConvBackwardPrologueScratchFloats(int batch, int channels, int spatial)
+    {
+        // 0 where the kernels did not compile, so the engine declines before it allocates the prologue's outputs.
+        if (!ConvBackwardPrologueEnabled || !IsAvailable || batch < 1 || channels < 1 || spatial < 1
+            || !_kernelCache.ContainsKey("sum_around_kept_finish")
+            || !_kernelCache.ContainsKey("fftg_act_grad_narrow_bias" + FftElementType.Float16.KernelSuffix()))
+            return 0;
+        long floats = (long)batch * ((spatial + 31) / 32) * channels;
+        return floats > int.MaxValue ? 0 : (int)floats;
+    }
+
+    unsafe bool IConvBackwardPrologueBackend.TryConvBackwardPrologue(IGpuBuffer gradOutput, IGpuBuffer? output,
+        IGpuBuffer gradPreActivation, IGpuBuffer narrowed, IGpuBuffer scratch, IGpuBuffer? gradBias, int batch,
+        int channels, int spatial, GpuMixedPrecisionDataType dataType, bool relu)
+    {
+        if (gradOutput is null) throw new ArgumentNullException(nameof(gradOutput));
+        if (gradPreActivation is null) throw new ArgumentNullException(nameof(gradPreActivation));
+        if (narrowed is null) throw new ArgumentNullException(nameof(narrowed));
+        if (scratch is null) throw new ArgumentNullException(nameof(scratch));
+        if (!ConvBackwardPrologueEnabled || !IsAvailable || batch < 1 || channels < 1 || spatial < 1) return false;
+        if (relu && output is null) return false;
+        if (dataType is not (GpuMixedPrecisionDataType.Half or GpuMixedPrecisionDataType.BFloat16)) return false;
+        var storage = StorageOf(dataType);
+        string name = "fftg_act_grad_narrow_bias" + storage.KernelSuffix();
+        if (!_kernelCache.ContainsKey(name)
+            || !_kernelCache.TryGetValue("sum_around_kept_finish", out var finishKernel))
+            return false;
+        long count = (long)batch * channels * spatial;
+        int tilesX = (spatial + 31) / 32, tilesY = (channels + 31) / 32;
+        long partials = (long)batch * tilesX * channels;
+        if (count > int.MaxValue || partials > int.MaxValue || tilesY > MaxGridDimY || batch > MaxGridDimY) return false;
+        if (gradOutput.Size < count || (output is not null && output.Size < count) || gradPreActivation.Size < count
+            || narrowed.Size < (count + 1) / 2 || scratch.Size < partials || (gradBias is not null && gradBias.Size < channels))
+            throw new ArgumentException("A buffer is smaller than the prologue it was given.");
+        IntPtr kernel = RequireGenericFftKernel(name, storage);
+        IntPtr g = gradOutput.Handle, o = output?.Handle ?? IntPtr.Zero, pre = gradPreActivation.Handle,
+            dst = narrowed.Handle, part = scratch.Handle;
+        int rows = channels, cols = spatial, act = relu ? 1 : 0;
+        void** args = stackalloc void*[8];
+        args[0] = &g; args[1] = &o; args[2] = &pre; args[3] = &dst; args[4] = &part; args[5] = &rows; args[6] = &cols;
+        args[7] = &act;
+        using var _ = PushContext();
+        LaunchKernel2D(kernel, (uint)tilesX, (uint)tilesY, (uint)batch, 32, 8, args);
+        if (gradBias is not null)
+        {
+            IntPtr bias = gradBias.Handle;
+            int c = channels, chunks = (int)(partials / channels);
+            float scale = 1f;
+            void** fargs = stackalloc void*[5];
+            fargs[0] = &part; fargs[1] = &bias; fargs[2] = &c; fargs[3] = &chunks; fargs[4] = &scale;
+            LaunchKernel(finishKernel, (uint)((channels + DefaultBlockSize - 1) / DefaultBlockSize), DefaultBlockSize,
+                fargs);
+        }
+        CountConvBackwardPrologue();
+        return true;
+    }
+
+    /// <summary>Whether transposing conversions with a short side take the one-thread-per-row kernels (tests compare).</summary>
+    internal static bool s_skinnyTransposes = true;
+
+    /// <summary>Transposing conversions launched on the short-side kernels (tests, diagnostics).</summary>
+    internal static long SkinnyTransposeLaunches;
+
+    // The short side up to which the skinny kernels run: past 16 a 32x32 tile keeps at least half its threads busy.
+    private const int SkinnyTransposeSide = 16;
+    private const int SkinnyTransposeBlock = 256;   // AIDN_FFTG_THREADS_PER_BLOCK
+
     // [batch][rows][cols] -> [batch][cols][rows], converting between FP32 and the 16-bit storage type.
     private unsafe void LaunchTransposingConversion(string baseName, IGpuBuffer source, IGpuBuffer destination,
         int batch, int rows, int cols, GpuMixedPrecisionDataType dataType, bool narrowing)
@@ -103,14 +179,28 @@ public sealed partial class CudaBackend : IChannelsLastMixedConvBackend
         long wideSlots = count, narrowSlots = (count + 1) / 2;
         if ((narrowing ? source : destination).Size < wideSlots || (narrowing ? destination : source).Size < narrowSlots)
             throw new ArgumentException("A buffer is smaller than the conversion it was given.");
-        long gridX = (cols + 31) / 32, gridY = (rows + 31) / 32;
-        if (gridY > MaxGridDimY || batch > MaxGridDimY)
-            throw new ArgumentOutOfRangeException(nameof(rows), "The conversion's grid exceeds the device's limits.");
         var storage = StorageOf(dataType);
-        IntPtr kernel = RequireGenericFftKernel(baseName + storage.KernelSuffix(), storage);
         IntPtr src = source.Handle, dst = destination.Handle;
         void** args = stackalloc void*[4];
         args[0] = &src; args[1] = &dst; args[2] = &rows; args[3] = &cols;
+        // A short side (a filter's window, a 1- or 3-channel image) leaves the 32x32 tiles mostly idle: one thread per
+        // position of the long side instead, bit-identical.
+        string skinny = baseName + "_skinny" + storage.KernelSuffix();
+        if (s_skinnyTransposes && Math.Min(rows, cols) <= SkinnyTransposeSide && batch <= MaxGridDimY
+            && _kernelCache.ContainsKey(skinny))
+        {
+            int longSide = Math.Max(rows, cols);
+            IntPtr skinnyKernel = RequireGenericFftKernel(skinny, storage);
+            using var __ = PushContext();
+            LaunchKernel2D(skinnyKernel, (uint)((longSide + SkinnyTransposeBlock - 1) / SkinnyTransposeBlock), (uint)batch, 1,
+                SkinnyTransposeBlock, 1, args);
+            System.Threading.Interlocked.Increment(ref SkinnyTransposeLaunches);
+            return;
+        }
+        long gridX = (cols + 31) / 32, gridY = (rows + 31) / 32;
+        if (gridY > MaxGridDimY || batch > MaxGridDimY)
+            throw new ArgumentOutOfRangeException(nameof(rows), "The conversion's grid exceeds the device's limits.");
+        IntPtr kernel = RequireGenericFftKernel(baseName + storage.KernelSuffix(), storage);
         using var _ = PushContext();
         LaunchKernel2D(kernel, (uint)gridX, (uint)gridY, (uint)batch, 32, 8, args);
     }

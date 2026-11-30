@@ -11,8 +11,8 @@ public sealed partial class CudaBackend
     // AIDOTNET_DECLARED_CSR_SPMM=1 opts CsrSpMM (every layout, fp64 and the segmented reductions) into the declared
     // route. It is verified on an NVIDIA GPU but off by default: walking each row's entries it measured 0.45-1.0x of the
     // hand-written kernels on an RTX 3080, never robustly faster (see CsrSpMMDeclaredPromoted).
-    private static readonly bool s_declaredCsrSpMMOptIn =
-        Environment.GetEnvironmentVariable("AIDOTNET_DECLARED_CSR_SPMM") == "1";
+    private static bool s_declaredCsrSpMMOptIn =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.DeclaredCsrSpMM;
 
     /// <summary>
     /// Whether the declared CSR SpMM family (#1441) runs by default. It is verified on an NVIDIA GPU

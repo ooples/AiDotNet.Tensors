@@ -1,7 +1,4 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
-using System;
-using System.Threading;
-
 namespace AiDotNet.Tensors.Engines;
 
 /// <summary>
@@ -17,11 +14,10 @@ public static class CpuConvolutionOptions
 {
     internal const string DeprecatedAvx512EnvironmentVariable = "AIDOTNET_DIRECT_CONV_AVX512";
 
-    // 0 unset, 1 set false, 2 set true.
-    private static int s_useAvx512Convolution;
-    // The deprecated environment variable, read once: 0 unread, 1 unset (or anything but "0"), 2 "0".
-    private static int s_environment;
-    private static int s_warned;
+    /// <summary>The typed setting and its deprecated variable (read once, warned once by name).</summary>
+    internal static readonly LegacyEnvironmentOption<bool> UseAvx512ConvolutionOption = LegacyEnvironmentParse.DefaultOn(
+        DeprecatedAvx512EnvironmentVariable, nameof(CpuConvolutionOptions) + "." + nameof(UseAvx512Convolution),
+        readEveryTime: false);
 
     /// <summary>
     /// Whether the CPU convolutions run their 512-bit tiles: the direct convolution (forward, input gradient, weight
@@ -29,55 +25,41 @@ public static class CpuConvolutionOptions
     /// <c>true</c>. The tiles run only where the hardware accelerates 512-bit vectors (.NET 9+ and
     /// <c>Vector512.IsHardwareAccelerated</c>, which on x64 means AVX-512F); elsewhere this setting changes nothing.
     /// Their results are bit-identical to the 256-bit tiles', so <c>false</c> is a speed setting only: it keeps an
-    /// AVX-512 host on the AVX2 tiles. Reading it returns the typed setting (<c>true</c> until set otherwise); the deprecated
-    /// environment variable, which reaches the direct convolution only, is not reflected here.
+    /// AVX-512 host on the AVX2 tiles. Reading it returns the setting in effect: the typed value once set, else the
+    /// deprecated environment variable (which reaches the direct convolution only), else <c>true</c>.
     /// </summary>
     public static bool UseAvx512Convolution
     {
-        get => Volatile.Read(ref s_useAvx512Convolution) != 1;
-        set => Volatile.Write(ref s_useAvx512Convolution, value ? 2 : 1);
+        get => UseAvx512ConvolutionOption.Value;
+        set => UseAvx512ConvolutionOption.Set(value);
     }
+
+    /// <summary>The typed setting alone (<c>true</c> until set): the convolutions the deprecated variable never reached
+    /// (small-output, depthwise) follow this.</summary>
+    internal static bool TypedUseAvx512Convolution => !UseAvx512ConvolutionOption.IsSet || UseAvx512ConvolutionOption.Value;
 
     /// <summary>
     /// The direct convolution's setting: <see cref="UseAvx512Convolution"/> once it has been set; before that, false when
     /// the deprecated environment variable is <c>0</c> (warned once), else true.
     /// </summary>
-    internal static bool EffectiveUseAvx512DirectConvolution
-    {
-        get
-        {
-            int set = Volatile.Read(ref s_useAvx512Convolution);
-            if (set != 0) return set == 2;
-            int state = Volatile.Read(ref s_environment);
-            if (state == 0)
-            {
-                state = Environment.GetEnvironmentVariable(DeprecatedAvx512EnvironmentVariable) == "0" ? 2 : 1;
-                Volatile.Write(ref s_environment, state);
-            }
-            if (state == 1) return true;
-            if (Interlocked.Exchange(ref s_warned, 1) == 0)
-                System.Diagnostics.Trace.TraceWarning(
-                    $"{DeprecatedAvx512EnvironmentVariable} is deprecated and will be removed: set "
-                    + $"{nameof(CpuConvolutionOptions)}.{nameof(UseAvx512Convolution)} instead, which wins over it once set.");
-            return false;
-        }
-    }
+    internal static bool EffectiveUseAvx512DirectConvolution => UseAvx512ConvolutionOption.Value;
 
     /// <summary>Whether <see cref="UseAvx512Convolution"/> has been set (tests save and restore it).</summary>
     internal static bool? SetUseAvx512Convolution
     {
-        get
+        get => UseAvx512ConvolutionOption.IsSet ? UseAvx512ConvolutionOption.Value : null;
+        set
         {
-            int set = Volatile.Read(ref s_useAvx512Convolution);
-            return set == 0 ? null : set == 2;
+            if (value is null) UseAvx512ConvolutionOption.Clear();
+            else UseAvx512ConvolutionOption.Set(value.Value);
         }
-        set => Volatile.Write(ref s_useAvx512Convolution, value is null ? 0 : value.Value ? 2 : 1);
     }
 
-    /// <summary>Tests: forgets the environment variable's cached reading and the warning.</summary>
+    /// <summary>Tests: forgets the environment variable's cached reading and the warning (a typed setting stays).</summary>
     internal static void ResetEnvironmentCacheForTests()
     {
-        Volatile.Write(ref s_environment, 0);
-        Volatile.Write(ref s_warned, 0);
+        bool? set = SetUseAvx512Convolution;
+        UseAvx512ConvolutionOption.ResetForTests();
+        SetUseAvx512Convolution = set;
     }
 }
