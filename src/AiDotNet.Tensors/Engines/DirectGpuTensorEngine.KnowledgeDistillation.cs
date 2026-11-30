@@ -184,16 +184,14 @@ public partial class DirectGpuTensorEngine
         int rows,
         Tensor<T> accumulator)
     {
-        if (accumulator is Tensor<float> accF && EnsureDistillationAccumulatorResident(backend, accF) is { } accBuf)
+        if (accumulator is Tensor<float> accF && EnsureDistillationAccumulatorResident(backend, accF) is { } accBuf
+            && kd.TryAccumulateDistillationComponents(rowStats, componentOffset, rows, accBuf))
         {
-            if (kd.TryAccumulateDistillationComponents(rowStats, componentOffset, rows, accBuf))
-            {
-                accF.IncrementVersion();
-                BindResidentBuffer(accF, accBuf, backend);
-                if (!ResidentStepActive)
-                    StampInPlaceGpuBuffer(accF, backend, accBuf);
-                return;
-            }
+            accF.IncrementVersion();
+            BindResidentBuffer(accF, accBuf, backend);
+            if (!ResidentStepActive)
+                StampInPlaceGpuBuffer(accF, backend, accBuf);
+            return;
         }
 
         // The backend has no accumulate kernel: read the per-row components the forward kernel already wrote.

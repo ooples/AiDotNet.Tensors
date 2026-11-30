@@ -716,6 +716,12 @@ public partial class CpuEngine
         }
     }
 
+    private static (Tensor<T> Accumulator, T[] Values)? CreateDistillationComponentRows<T>(Tensor<T>? accumulator, int rows)
+    {
+        if (accumulator is null) return null;
+        return (accumulator, new T[checked(rows * DistillationLossComponents.Count)]);
+    }
+
     // Per-row components [rows, Count] -> batch sums, summed serially in row order so the result is deterministic.
     private protected static void AddDistillationComponentRows<T>(IEngine engine, float[] rowComponents, int rows, Tensor<T> accumulator)
     {
@@ -965,10 +971,10 @@ public partial class CpuEngine
                     state.EnsureShape(liveRows, liveCols);
                     if (state.TargetIndices is { } liveIdx)
                         ValidateHostTargetIndices(liveIdx, liveRows, liveCols);
-                    float[]? liveComps = componentAccumulator is null ? null : new float[checked(liveRows * DistillationLossComponents.Count)];
-                    float loss = FullDistillationForwardFloat(s, t, d, state.TargetIndices, state, liveComps);
-                    if (componentAccumulator is not null && liveComps is not null)
-                        AddDistillationComponentRows(eng, liveComps, liveRows, componentAccumulator);
+                    var liveComps = CreateDistillationComponentRows(componentAccumulator, liveRows);
+                    float loss = FullDistillationForwardFloat(s, t, d, state.TargetIndices, state, liveComps?.Values);
+                    if (liveComps is { } liveBatch)
+                        AddDistillationComponentRows(eng, liveBatch.Values, liveRows, liveBatch.Accumulator);
                     WriteScalarFloatInto(eng, loss, output);
                 },
                 FullDistillationBackwardFloat,
@@ -983,10 +989,10 @@ public partial class CpuEngine
                 new Tensor<int>(trueTargetIndices.ToArray(), (int[])trueTargetIndices._shape.Clone()));
         }
 
-        float[]? comps = componentAccumulator is null ? null : new float[checked(rows * DistillationLossComponents.Count)];
-        float lossVal = FullDistillationForwardFloat(studentLogits, teacherLogits, trueTargets, state.TargetIndices, state, comps);
-        if (componentAccumulator is not null && comps is not null)
-            AddDistillationComponentRows(this, comps, rows, componentAccumulator);
+        var comps = CreateDistillationComponentRows(componentAccumulator, rows);
+        float lossVal = FullDistillationForwardFloat(studentLogits, teacherLogits, trueTargets, state.TargetIndices, state, comps?.Values);
+        if (comps is { } batch)
+            AddDistillationComponentRows(this, batch.Values, rows, batch.Accumulator);
         var result = new Tensor<float>(new[] { lossVal }, Array.Empty<int>());
         var tapeInputs = trueTargets is not null
             ? new[] { studentLogits, teacherLogits, trueTargets }
@@ -1127,7 +1133,8 @@ public partial class CpuEngine
                     if (comps is not null)
                     {
                         if (pT > 0f) entRow -= pT * u;
-                        if (zs[so + c0 + i] == maxS && zt[to + c0 + i] == maxT) agreeRow = 1f;
+                        // Both maxima come from these logits, so >= includes exactly the tied maxima.
+                        if (zs[so + c0 + i] >= maxS && zt[to + c0 + i] >= maxT) agreeRow = 1f;
                     }
                     if (pT > 0f)
                     {
@@ -1600,10 +1607,10 @@ public partial class CpuEngine
                     ValidateHostSparseTopIndices(state.TopIndices, liveRows, liveCols, liveK);
                     if (state.TargetIndices is { } liveIdx)
                         ValidateHostTargetIndices(liveIdx, liveRows, liveCols);
-                    float[]? liveComps = componentAccumulator is null ? null : new float[checked(liveRows * DistillationLossComponents.Count)];
-                    float loss = SparseDistillationForwardFloat(s, q, state.TopIndices, d, state.TargetIndices, state, liveComps);
-                    if (componentAccumulator is not null && liveComps is not null)
-                        AddDistillationComponentRows(eng, liveComps, liveRows, componentAccumulator);
+                    var liveComps = CreateDistillationComponentRows(componentAccumulator, liveRows);
+                    float loss = SparseDistillationForwardFloat(s, q, state.TopIndices, d, state.TargetIndices, state, liveComps?.Values);
+                    if (liveComps is { } liveBatch)
+                        AddDistillationComponentRows(eng, liveBatch.Values, liveRows, liveBatch.Accumulator);
                     WriteScalarFloatInto(eng, loss, output);
                 },
                 SparseDistillationBackwardFloat,
@@ -1618,10 +1625,10 @@ public partial class CpuEngine
             state = new SparseDistillationFloatState(rows, cols, k, temperature, alpha, trueTargets is not null, snapTop, snapTgt);
         }
 
-        float[]? comps = componentAccumulator is null ? null : new float[checked(rows * DistillationLossComponents.Count)];
-        float lossVal = SparseDistillationForwardFloat(studentLogits, teacherTopProbs, state.TopIndices, trueTargets, state.TargetIndices, state, comps);
-        if (componentAccumulator is not null && comps is not null)
-            AddDistillationComponentRows(this, comps, rows, componentAccumulator);
+        var comps = CreateDistillationComponentRows(componentAccumulator, rows);
+        float lossVal = SparseDistillationForwardFloat(studentLogits, teacherTopProbs, state.TopIndices, trueTargets, state.TargetIndices, state, comps?.Values);
+        if (comps is { } batch)
+            AddDistillationComponentRows(this, batch.Values, rows, batch.Accumulator);
         var result = new Tensor<float>(new[] { lossVal }, Array.Empty<int>());
         var tapeInputs = trueTargets is not null
             ? new[] { studentLogits, teacherTopProbs, trueTargets }
@@ -1795,7 +1802,7 @@ public partial class CpuEngine
                     float q = qTop[qo + j];
                     if (idx >= 0 && idx < cols && (topJ < 0 || q > topQ)) { topJ = idx; topQ = q; }
                 }
-                if (topJ >= 0 && zs[so + topJ] == maxS) agreeRow = 1f;
+                if (topJ >= 0 && zs[so + topJ] >= maxS) agreeRow = 1f;
             }
             if (comps is not null)
             {
@@ -2549,10 +2556,10 @@ public partial class CpuEngine
                     state.EnsureShape(liveRows, liveCols);
                     if (state.TargetIndices is { } liveIdx)
                         ValidateHostTargetIndices(liveIdx, liveRows, liveCols);
-                    double[]? liveComps = componentAccumulator is null ? null : new double[checked(liveRows * DistillationLossComponents.Count)];
-                    double loss = FullDistillationForwardDouble(s, t, d, state.TargetIndices, state, liveComps);
-                    if (componentAccumulator is not null && liveComps is not null)
-                        AddDistillationComponentRows(eng, liveComps, liveRows, componentAccumulator);
+                    var liveComps = CreateDistillationComponentRows(componentAccumulator, liveRows);
+                    double loss = FullDistillationForwardDouble(s, t, d, state.TargetIndices, state, liveComps?.Values);
+                    if (liveComps is { } liveBatch)
+                        AddDistillationComponentRows(eng, liveBatch.Values, liveRows, liveBatch.Accumulator);
                     WriteScalarDoubleInto(eng, loss, output);
                 },
                 FullDistillationBackwardDouble,
@@ -2567,10 +2574,10 @@ public partial class CpuEngine
                 new Tensor<int>(trueTargetIndices.ToArray(), (int[])trueTargetIndices._shape.Clone()));
         }
 
-        double[]? comps = componentAccumulator is null ? null : new double[checked(rows * DistillationLossComponents.Count)];
-        double lossVal = FullDistillationForwardDouble(studentLogits, teacherLogits, trueTargets, state.TargetIndices, state, comps);
-        if (componentAccumulator is not null && comps is not null)
-            AddDistillationComponentRows(this, comps, rows, componentAccumulator);
+        var comps = CreateDistillationComponentRows(componentAccumulator, rows);
+        double lossVal = FullDistillationForwardDouble(studentLogits, teacherLogits, trueTargets, state.TargetIndices, state, comps?.Values);
+        if (comps is { } batch)
+            AddDistillationComponentRows(this, batch.Values, rows, batch.Accumulator);
         var result = new Tensor<double>(new[] { lossVal }, Array.Empty<int>());
         var tapeInputs = trueTargets is not null
             ? new[] { studentLogits, teacherLogits, trueTargets }
@@ -2671,7 +2678,7 @@ public partial class CpuEngine
                 if (comps is not null)
                 {
                     if (pT > 0.0) entRow -= pT * u;
-                    if (zs[so + c] == maxS && zt[to + c] == maxT) agreeRow = 1.0;
+                    if (zs[so + c] >= maxS && zt[to + c] >= maxT) agreeRow = 1.0;
                 }
                 if (pT > 0.0)
                 {
@@ -3064,10 +3071,10 @@ public partial class CpuEngine
                     ValidateHostSparseTopIndices(state.TopIndices, liveRows, liveCols, liveK);
                     if (state.TargetIndices is { } liveIdx)
                         ValidateHostTargetIndices(liveIdx, liveRows, liveCols);
-                    double[]? liveComps = componentAccumulator is null ? null : new double[checked(liveRows * DistillationLossComponents.Count)];
-                    double loss = SparseDistillationForwardDouble(s, q, state.TopIndices, d, state.TargetIndices, state, liveComps);
-                    if (componentAccumulator is not null && liveComps is not null)
-                        AddDistillationComponentRows(eng, liveComps, liveRows, componentAccumulator);
+                    var liveComps = CreateDistillationComponentRows(componentAccumulator, liveRows);
+                    double loss = SparseDistillationForwardDouble(s, q, state.TopIndices, d, state.TargetIndices, state, liveComps?.Values);
+                    if (liveComps is { } liveBatch)
+                        AddDistillationComponentRows(eng, liveBatch.Values, liveRows, liveBatch.Accumulator);
                     WriteScalarDoubleInto(eng, loss, output);
                 },
                 SparseDistillationBackwardDouble,
@@ -3082,10 +3089,10 @@ public partial class CpuEngine
             state = new SparseDistillationDoubleState(rows, cols, k, temperature, alpha, trueTargets is not null, snapTop, snapTgt);
         }
 
-        double[]? comps = componentAccumulator is null ? null : new double[checked(rows * DistillationLossComponents.Count)];
-        double lossVal = SparseDistillationForwardDouble(studentLogits, teacherTopProbs, state.TopIndices, trueTargets, state.TargetIndices, state, comps);
-        if (componentAccumulator is not null && comps is not null)
-            AddDistillationComponentRows(this, comps, rows, componentAccumulator);
+        var comps = CreateDistillationComponentRows(componentAccumulator, rows);
+        double lossVal = SparseDistillationForwardDouble(studentLogits, teacherTopProbs, state.TopIndices, trueTargets, state.TargetIndices, state, comps?.Values);
+        if (comps is { } batch)
+            AddDistillationComponentRows(this, batch.Values, rows, batch.Accumulator);
         var result = new Tensor<double>(new[] { lossVal }, Array.Empty<int>());
         var tapeInputs = trueTargets is not null
             ? new[] { studentLogits, teacherTopProbs, trueTargets }
@@ -3240,7 +3247,7 @@ public partial class CpuEngine
                     double q = qTop[qo + j];
                     if (idx >= 0 && idx < cols && (topJ < 0 || q > topQ)) { topJ = idx; topQ = q; }
                 }
-                if (topJ >= 0 && zs[so + topJ] == maxS) agreeRow = 1.0;
+                if (topJ >= 0 && zs[so + topJ] >= maxS) agreeRow = 1.0;
             }
             if (comps is not null)
             {

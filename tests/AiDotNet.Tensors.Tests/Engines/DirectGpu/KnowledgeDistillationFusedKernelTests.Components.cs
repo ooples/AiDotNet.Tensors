@@ -233,6 +233,35 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
         }
     }
 
+    [Fact]
+    public void Top1Agreement_UsesExactMaximaForFullAndSparseLoss()
+    {
+        var cpu = new CpuEngine();
+
+        void Check<T>(T[] student, T zero, T one, T expected)
+        {
+            var logits = new Tensor<T>(student, new[] { 1, 2 });
+            // Both teachers select column 1. A student tie at that column counts.
+            var teacher = new Tensor<T>(new[] { zero, one }, new[] { 1, 2 });
+            var full = new Tensor<T>(new[] { C });
+            cpu.TensorDistillationKlCrossEntropy(logits, teacher, null, null, 1.0, 0.0, full);
+            Assert.Equal(expected, full.ToArray()[DistillationLossComponents.Top1Agreement]);
+
+            var probability = new Tensor<T>(new[] { one }, new[] { 1, 1 });
+            var index = new Tensor<int>(new[] { 1 }, new[] { 1, 1 });
+            var sparse = new Tensor<T>(new[] { C });
+            cpu.TensorSparseTopKTailDistillationLoss(logits, probability, index, null, null, 1.0, 0.0, sparse);
+            Assert.Equal(expected, sparse.ToArray()[DistillationLossComponents.Top1Agreement]);
+        }
+
+        Check(new[] { 0f, -0f }, 0f, 1f, 1f);
+        Check(new[] { 1f, 0.99999994f }, 0f, 1f, 0f); // Immediately below 1 in binary32.
+        Check(new[] { 0f, float.NaN }, 0f, 1f, float.NaN);
+        Check(new[] { 0d, -0d }, 0d, 1d, 1d);
+        Check(new[] { 1d, 0.9999999999999999d }, 0d, 1d, 0d); // Immediately below 1 in binary64.
+        Check(new[] { 0d, double.NaN }, 0d, 1d, double.NaN);
+    }
+
     // loss = ((1 - alpha) * softSum + alpha * hardSum) / rows when labels are present, softSum / rows otherwise.
     private static void AssertLossConsistent(double loss, double[] acc, ComponentCase cc, double tol)
     {
