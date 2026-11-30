@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.DevicePrimitives;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -56,6 +57,25 @@ public partial class DifferentiableOpsGradCheckSweep
             null,
             2.0,
             0.35);
+        // The loss-component overloads differentiate exactly like the plain forms; the trailing accumulator is an
+        // output the loss never reads, so the gradient check sees the student gradient alone.
+        cases["TensorDistillationKlCrossEntropy|T,T,T,Ti,double,double,T"] = r => WrapNullableArgs(
+            SafeTensor([3, 5], r),
+            SafeTensor([3, 5], r),
+            NormalizedProbRows(3, 5, r),
+            null,
+            2.0,
+            0.35,
+            new Tensor<double>(new[] { DistillationLossComponents.Count }));
+        cases["TensorSparseTopKTailDistillationLoss|T,T,Ti,T,Ti,double,double,T"] = r => WrapNullableArgs(
+            SafeTensor([3, 6], r),
+            InteriorTopKProbRows(3, 3, r),
+            new Tensor<int>(new[] { 0, 2, 4, 1, 3, 5, 0, 4, 5 }, new[] { 3, 3 }),
+            NormalizedProbRows(3, 6, r),
+            null,
+            2.0,
+            0.35,
+            new Tensor<double>(new[] { DistillationLossComponents.Count }));
         cases["TensorTemperatureSoftmaxTopK"] = r => [WellSeparatedRows(3, 6, r), 1.7, 3];
     }
 
