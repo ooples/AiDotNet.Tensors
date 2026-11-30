@@ -633,7 +633,10 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         using var registration = token.Register(() => cancelled.TrySetResult(true));
         if (await Task.WhenAny(work, cancelled.Task).ConfigureAwait(false) != work)
         {
-            _ = work.ContinueWith(t => TraceGraphTeardownFailure("drain cancelled inference", t.Exception!),
+            _ = work.ContinueWith(t =>
+                {
+                    if (t.Exception is { } fault) TraceGraphTeardownFailure("drain cancelled inference", fault);
+                },
                 CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
             token.ThrowIfCancellationRequested();
@@ -1085,7 +1088,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             try
             {
                 File.AppendAllText(Path.Combine(Path.GetTempPath(), "aidotnet_infgraph_diag.txt"),
-                    $"Execute: enabled={InferenceCudaGraphEnabled} disabled={_graphCaptureDisabled} backendOk={TryGetGraphBackend(out _)} warmup={_graphWarmupCalls} hasGraph={_graphExec != IntPtr.Zero} steps={steps.Length} engine={_engine.GetType().Name}\n");
+                    $"Execute: enabled={InferenceCudaGraphEnabled} disabled={_graphCaptureDisabled} backendOk={GraphBackendOrNull() is not null} warmup={_graphWarmupCalls} hasGraph={_graphExec != IntPtr.Zero} steps={steps.Length} engine={_engine.GetType().Name}\n");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
             {
@@ -1093,7 +1096,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             }
         }
 
-        if (InferenceCudaGraphEnabled && !_graphCaptureDisabled && TryGetGraphBackend(out var cb))
+        if (InferenceCudaGraphEnabled && !_graphCaptureDisabled && GraphBackendOrNull() is { } cb)
         {
             // REPLAY: refresh the input buffer contents in place (stable pointers) â€” the caller's
             // SetInputs already copied this call's data into the captured input tensor's host array â€”
@@ -1564,18 +1567,15 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             throw new InvalidOperationException("The state writes of a stateful plan did not survive compilation as its last steps.");
     }
 
-    /// <summary>True when this plan is float + running on a CUDA backend that can capture graphs.</summary>
-    private bool TryGetGraphBackend(out Engines.DirectGpu.IGpuGraphCapture cb)
+    /// <summary>The capturing backend when this plan is float + running on a CUDA backend that can capture graphs, else null.</summary>
+    private Engines.DirectGpu.IGpuGraphCapture? GraphBackendOrNull()
     {
-        cb = null!;
         // A cross-engine stitched plan runs some steps on a non-_engine backend; capturing only _engine's
         // CUDA work would skip those steps on replay and serve stale downstream outputs. Refuse capture.
-        if (_containsCrossEngineSteps || _containsStitchedState) return false;
-        if (typeof(T) != typeof(float)) return false;
-        if (!_engine.TryGet<DirectGpuTensorEngine>(out var gte)) return false;
-        if (gte.GetBackend() is not Engines.DirectGpu.IGpuGraphCapture { SupportsGraphCapture: true } backend) return false;
-        cb = backend;
-        return true;
+        if (_containsCrossEngineSteps || _containsStitchedState) return null;
+        if (typeof(T) != typeof(float)) return null;
+        if (!_engine.TryGet<DirectGpuTensorEngine>(out var gte)) return null;
+        return gte.GetBackend() is Engines.DirectGpu.IGpuGraphCapture { SupportsGraphCapture: true } backend ? backend : null;
     }
 
     /// <summary>

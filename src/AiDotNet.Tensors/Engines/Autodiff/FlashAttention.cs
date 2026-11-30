@@ -140,9 +140,9 @@ public static class FlashAttention<T> where T : unmanaged
         if (typeof(T) == typeof(float))
         {
             ForwardFloat(
-                (float[])(object)qArr!, (float[])(object)kArr!, (float[])(object)vArr!,
+                (float[])(object)qArr, (float[])(object)kArr, (float[])(object)vArr,
                 AttentionBiasReader<float>.From(attentionBias),
-                (float[])(object)outArr!, (float[])(object)lseArr!,
+                (float[])(object)outArr, (float[])(object)lseArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, (float)scaleVal, isCausal, queryOffset,
                 prefixShape, biasPrefixStrides);
@@ -150,9 +150,9 @@ public static class FlashAttention<T> where T : unmanaged
         else if (typeof(T) == typeof(double))
         {
             ForwardDouble(
-                (double[])(object)qArr!, (double[])(object)kArr!, (double[])(object)vArr!,
+                (double[])(object)qArr, (double[])(object)kArr, (double[])(object)vArr,
                 AttentionBiasReader<double>.From(attentionBias),
-                (double[])(object)outArr!, (double[])(object)lseArr!,
+                (double[])(object)outArr, (double[])(object)lseArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
                 prefixShape, biasPrefixStrides);
@@ -237,10 +237,10 @@ public static class FlashAttention<T> where T : unmanaged
         if (typeof(T) == typeof(float))
         {
             BackwardFloat(
-                (float[])(object)dOArr!, (float[])(object)qArr!, (float[])(object)kArr!,
-                (float[])(object)vArr!, (float[])(object)oArr!, (float[])(object)lseArr!,
+                (float[])(object)dOArr, (float[])(object)qArr, (float[])(object)kArr,
+                (float[])(object)vArr, (float[])(object)oArr, (float[])(object)lseArr,
                 AttentionBiasReader<float>.From(attentionBias),
-                (float[])(object)dQArr!, (float[])(object)dKArr!, (float[])(object)dVArr!,
+                (float[])(object)dQArr, (float[])(object)dKArr, (float[])(object)dVArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, (float)scaleVal, isCausal, queryOffset,
                 prefixShape, biasPrefixStrides);
@@ -248,10 +248,10 @@ public static class FlashAttention<T> where T : unmanaged
         else if (typeof(T) == typeof(double))
         {
             BackwardDouble(
-                (double[])(object)dOArr!, (double[])(object)qArr!, (double[])(object)kArr!,
-                (double[])(object)vArr!, (double[])(object)oArr!, (double[])(object)lseArr!,
+                (double[])(object)dOArr, (double[])(object)qArr, (double[])(object)kArr,
+                (double[])(object)vArr, (double[])(object)oArr, (double[])(object)lseArr,
                 AttentionBiasReader<double>.From(attentionBias),
-                (double[])(object)dQArr!, (double[])(object)dKArr!, (double[])(object)dVArr!,
+                (double[])(object)dQArr, (double[])(object)dKArr, (double[])(object)dVArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
                 prefixShape, biasPrefixStrides);
@@ -595,7 +595,8 @@ public static class FlashAttention<T> where T : unmanaged
                     wide = new ScaledNumerator[Br * Dv];
                     break;
                 }
-                double[]? wideMass = wide is null ? null : new double[Br];
+                // Empty when the narrow path runs: only the wide path reads the per-row mass.
+                double[] wideMass = wide is null ? Array.Empty<double>() : new double[Br];
                 int oBase = b * Sq * Dv;
                 int lseBase = b * Sq;
                 int biasBase = bias is not null ? BiasPrefixOffsetFor(b, prefixShape, biasPrefixStrides) : 0;
@@ -614,7 +615,7 @@ public static class FlashAttention<T> where T : unmanaged
                     if (wide is not null)
                     {
                         Array.Clear(wide, 0, qLen * Dv);
-                        Array.Clear(wideMass!, 0, qLen);
+                        Array.Clear(wideMass, 0, qLen);
                     }
 
                     for (int kStart = 0; kStart < Sk; kStart += Bc)
@@ -647,11 +648,12 @@ public static class FlashAttention<T> where T : unmanaged
                         {
                             float* tileBias = null;
                             int biasRowStride = Sk;
-                            if (biasTile is not null)
+                            // biasTile exists only for a strided bias, so a gathered tile always has its source.
+                            if (biasTile is not null && bias is not null)
                             {
                                 for (int i = 0; i < qLen; i++)
                                     for (int j = 0; j < kLen; j++)
-                                        biasTile[i * kLen + j] = bias![biasBase + (qStart + i) * Sk + kStart + j];
+                                        biasTile[i * kLen + j] = bias[biasBase + (qStart + i) * Sk + kStart + j];
                                 tileBias = pBias;
                                 biasRowStride = kLen;
                             }
@@ -680,7 +682,7 @@ public static class FlashAttention<T> where T : unmanaged
                                     for (int j = 0; j < kLen; j++) max = Math.Max(max, scores[j]);
                                     if (float.IsNegativeInfinity(max)) continue;
                                     double rescale = Math.Exp((double)previousMax - max);
-                                    double mass = rescale * wideMass![ii];
+                                    double mass = rescale * wideMass[ii];
                                     for (int j = 0; j < kLen; j++)
                                     {
                                         scores[j] = MathF.Exp(scores[j] - max);
@@ -728,7 +730,7 @@ public static class FlashAttention<T> where T : unmanaged
                         for (int d = 0; d < Dv; d++)
                             oRowPtr[d] = wide is null
                                 ? (lRow[ii] == 0f ? 0f : oBlockRowPtr[d] / lRow[ii])
-                                : (float)wide[ii * Dv + d].Mean(wideMass![ii]);
+                                : (float)wide[ii * Dv + d].Mean(wideMass[ii]);
                         pLse[lseBase + qStart + ii] = mRow[ii] + MathF.Log(lRow[ii] == 0f ? 1e-30f : lRow[ii]);
                     }
                 }

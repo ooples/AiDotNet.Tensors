@@ -532,6 +532,12 @@ public sealed class AwaitableReviewRegressionTests
 
     private static readonly TimeSpan Bound = TimeSpan.FromSeconds(5);
 
+    // The plan's cached execution stream, replaced with a gated fake so a test controls when the device drains.
+    private static System.Reflection.FieldInfo CachedStreamField() =>
+        typeof(CompiledInferencePlan<float>).GetField("_cachedStream",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+        ?? throw new InvalidOperationException("CompiledInferencePlan<float> no longer has a _cachedStream field.");
+
     // Runs the synchronous part of a call (an execution's startup, or disposal) off the test's thread under a deadline,
     // so a call that blocks on a gate the test opens only in its finally fails instead of hanging the run.
     private static Task<TResult> Bounded<TResult>(Func<TResult> call) =>
@@ -551,8 +557,7 @@ public sealed class AwaitableReviewRegressionTests
         using var prefix = AsyncEngineParityTests.CompileChain(engine, Values(1, 3, 2), Values(2, 2, 4), Values(3, 3, 4));
         using var suffix = AsyncEngineParityTests.CompileChain(engine, Values(4, 3, 4), Values(5, 4, 2), Values(6, 3, 2));
         using var stitched = prefix.Stitch(suffix);
-        var streamField = typeof(CompiledInferencePlan<float>).GetField("_cachedStream",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var streamField = CachedStreamField();
         var work = new DelayedStream { FailSubmission = failSubmission };
         var source = new DelayedStream();
         streamField.SetValue(stitched, work);
@@ -596,8 +601,7 @@ public sealed class AwaitableReviewRegressionTests
         using var prefix = AsyncEngineParityTests.CompileChain(prefixEngine, Values(1, 3, 2), Values(2, 2, 4), Values(3, 3, 4));
         using var suffix = AsyncEngineParityTests.CompileChain(suffixEngine, Values(4, 3, 4), Values(5, 4, 2), Values(6, 3, 2));
         using var stitched = prefix.Stitch(suffix);
-        var streamField = typeof(CompiledInferencePlan<float>).GetField("_cachedStream",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var streamField = CachedStreamField();
         var first = new DelayedStream();
         var last = new DelayedStream();
         streamField.SetValue(prefix, first);
@@ -645,9 +649,7 @@ public sealed class AwaitableReviewRegressionTests
         using var prefix = AsyncEngineParityTests.CompileChain(new CpuEngine(), Values(1, 3, 2), Values(2, 2, 4), Values(3, 3, 4));
         using var suffix = AsyncEngineParityTests.CompileChain(suffixEngine, Values(4, 3, 4), Values(5, 4, 2), Values(6, 3, 2));
         using var stitched = prefix.Stitch(suffix);
-        var streamField = typeof(CompiledInferencePlan<float>).GetField("_cachedStream",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        Assert.NotNull(streamField);
+        var streamField = CachedStreamField();
         var last = new DelayedStream();
         streamField.SetValue(suffix, last);
         var boundary = prefix.FinalOutputBuffer;
