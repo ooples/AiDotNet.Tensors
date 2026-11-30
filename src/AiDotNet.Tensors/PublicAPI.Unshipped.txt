@@ -1864,8 +1864,6 @@ static AiDotNet.Tensors.Engines.CpuEngineOptions.ConvTransposeColumnCap.get -> l
 static AiDotNet.Tensors.Engines.CpuEngineOptions.ConvTransposeColumnCap.set -> void
 static AiDotNet.Tensors.Engines.CpuEngineOptions.DepthwiseConvAvx512.get -> bool
 static AiDotNet.Tensors.Engines.CpuEngineOptions.DepthwiseConvAvx512.set -> void
-static AiDotNet.Tensors.Engines.CpuEngineOptions.DirectConvAvx512.get -> bool
-static AiDotNet.Tensors.Engines.CpuEngineOptions.DirectConvAvx512.set -> void
 static AiDotNet.Tensors.Engines.CpuEngineOptions.DirectConvForwardTasks.get -> int?
 static AiDotNet.Tensors.Engines.CpuEngineOptions.DirectConvForwardTasks.set -> void
 static AiDotNet.Tensors.Engines.CpuEngineOptions.DirectConvInterleave512.get -> bool
@@ -2106,3 +2104,6 @@ static AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClKernelBinaryCa
 static AiDotNet.Tensors.Engines.DirectGpu.GpuKernelDiagnostics.DeepChecksEnabled.set -> void
 static AiDotNet.Tensors.Engines.DirectGpu.GpuKernelDiagnostics.SynchronousLaunches.set -> void
 static AiDotNet.Tensors.Helpers.Autotune.TunedKernels.TunedKernelPolicy.Mode.set -> void
+AiDotNet.Tensors.Engines.CpuConvolutionOptions
+static AiDotNet.Tensors.Engines.CpuConvolutionOptions.UseAvx512Convolution.get -> bool
+static AiDotNet.Tensors.Engines.CpuConvolutionOptions.UseAvx512Convolution.set -> void

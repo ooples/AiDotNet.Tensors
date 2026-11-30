@@ -196,11 +196,7 @@ public static class CpuEngineOptions
     /// <summary>The 512-bit direct convolution forward packs its weights tile-interleaved. Default: on. Replaces <c>AIDOTNET_DIRECT_CONV_IL512</c>.</summary>
     public static bool DirectConvInterleave512 { get => DirectConvInterleave512Option.Value; set => DirectConvInterleave512Option.Set(value); }
 
-    internal static readonly LegacyEnvironmentOption<bool> DirectConvAvx512Option = LegacyEnvironmentParse.DefaultOn(
-        "AIDOTNET_DIRECT_CONV_AVX512", "CpuEngineOptions.DirectConvAvx512", readEveryTime: false);
-
-    /// <summary>The direct convolution uses its 512-bit kernels where the hardware has them. Default: on. Replaces <c>AIDOTNET_DIRECT_CONV_AVX512</c>.</summary>
-    public static bool DirectConvAvx512 { get => DirectConvAvx512Option.Value; set => DirectConvAvx512Option.Set(value); }
+    // AIDOTNET_DIRECT_CONV_AVX512 is CpuConvolutionOptions.UseAvx512Convolution.
 
     internal static readonly LegacyEnvironmentOption<long> JitGemmParallelGrainOption = new(
         "AIDOTNET_JIT_GEMM_GRAIN", "CpuEngineOptions.JitGemmParallelGrain", 512 * 1024,

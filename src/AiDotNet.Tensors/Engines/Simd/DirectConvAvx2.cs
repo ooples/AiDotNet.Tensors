@@ -1409,8 +1409,8 @@ internal static partial class DirectConvAvx2
     /// </summary>
     internal static bool s_useAvx512
     {
-        get => CpuEngineOptions.DirectConvAvx512Option.Value;
-        set => CpuEngineOptions.DirectConvAvx512Option.SetOrClear(value);
+        get => CpuConvolutionOptions.EffectiveUseAvx512DirectConvolution;
+        set => CpuConvolutionOptions.UseAvx512ConvolutionOption.SetOrClear(value);
     }
 
     // Vector512.FusedMultiplyAdd (one rounding, like Fma.MultiplyAdd) is .NET 9+. Written with the cross-platform
