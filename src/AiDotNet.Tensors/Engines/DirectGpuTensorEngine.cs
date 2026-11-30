@@ -5410,16 +5410,23 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             || _pendingPersistentRoles.TryGetValue(ft.DataVector, out _);
         if (!shouldResolve) return false;
 
+        // A device-pending flat array holds its current values on the device; the host copy is stale. Only the flat
+        // array's own persistent device buffer can serve the view then. Without one (an activation or gradient the
+        // device produced, cached elsewhere), decline: uploading or slicing the host copy would read stale values
+        // (zeros for a freshly rented array), and the caller's general path downloads it first.
+        IGpuBuffer? pendingFlatBuffer = null;
+        if (devicePending)
+        {
+            lock (_persistentBufferLock)
+                if (_persistentBufferCache.TryGetValue(flat, out var entry) && IsLiveDeviceBuffer(entry.Buffer)
+                    && entry.Buffer.Size >= (long)offset + length)
+                    pendingFlatBuffer = entry.Buffer;
+            if (pendingFlatBuffer is null) return false;
+        }
+
         if (backend is IGpuBufferViews { ViewsAreFreeAtAnyOffset: true } freeViews)
         {
-            IGpuBuffer? flatBuffer = null;
-            if (devicePending)
-            {
-                lock (_persistentBufferLock)
-                    if (_persistentBufferCache.TryGetValue(flat, out var entry) && IsLiveDeviceBuffer(entry.Buffer))
-                        flatBuffer = entry.Buffer;
-            }
-            flatBuffer ??= AcquireFlatDeviceBuffer(flat, backend, hostVersion);
+            var flatBuffer = pendingFlatBuffer ?? AcquireFlatDeviceBuffer(flat, backend, hostVersion);
             if (freeViews.TryCreateView(flatBuffer, offset, length) is { } v)
             {
                 view = v;
@@ -5431,6 +5438,16 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // serve from the versioned persistent slice cache so repeated reads pay 0 host allocations, 0 PCIe uploads,
         // and 0 D2D copies regardless of byte-offset alignment.
         bool capturing = backend is IGpuGraphCapture cudaCap && cudaCap.IsStreamCapturing();
+        if (pendingFlatBuffer is not null)
+        {
+            // The device-authoritative values change without the host version moving, so a cached slice could be
+            // stale: copy the view out of the flat buffer on the device for this read.
+            var deviceCopy = backend.AllocateBuffer(length);
+            backend.Copy(pendingFlatBuffer, offset, deviceCopy, 0, length);
+            view = deviceCopy;
+            owned = true;
+            return true;
+        }
         var sliceMap = _persistentSliceCache.GetValue(
             flat,
             static _ => new ConcurrentDictionary<(int Offset, int Length), VersionedSliceEntry>());
@@ -5460,21 +5477,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 _retiredWeightBuffers.Add(existingSlice.Buffer);
             }
 
-            IGpuBuffer sliceBuffer;
-            if (devicePending
-                && _persistentBufferCache.TryGetValue(flat, out var pendingFlatEntry)
-                && IsLiveDeviceBuffer(pendingFlatEntry.Buffer)
-                && pendingFlatEntry.Buffer.Size >= (long)offset + length)
-            {
-                sliceBuffer = backend.AllocateBuffer(length);
-                backend.Copy(pendingFlatEntry.Buffer, offset, sliceBuffer, 0, length);
-            }
-            else
-            {
-                var sliceData = new float[length];
-                ft.AsSpan().CopyTo(sliceData);
-                sliceBuffer = backend.AllocateBuffer(sliceData);
-            }
+            // Host-current here (a device-pending flat array was served above).
+            var sliceData = new float[length];
+            ft.AsSpan().CopyTo(sliceData);
+            IGpuBuffer sliceBuffer = backend.AllocateBuffer(sliceData);
             if (!capturing)
                 backend.Synchronize();
 
@@ -8655,7 +8661,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // slice 1 read slice 0 (a GRU sequence's input gradient was off by ~1). GetOrAllocateBuffer materializes the
         // view's own elements.
         if (IsPartialView(t))
-            return IsRegisteredPersistentOrParameter(t)
+            // Only a contiguous view: the weight path uploads a strided one from the host, where GetOrAllocateBuffer
+            // gathers a device-resident one on the device.
+            return t.IsContiguous && IsRegisteredPersistentOrParameter(t)
                 ? GetWeightBufferPreferResident(backend, t, PersistentTensorRole.Weights)
                 : GetOrAllocateBuffer(backend, t);
         // #3 FP16-act CONVERT-AT-GAP: if t holds FP16 activation data, transparently up-convert to a STABLE FP32
@@ -27605,10 +27613,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] outputShape,
         Gpu.GpuComputePlan plan)
     {
-        using var bufferA = IsRegisteredPersistentOrParameter(a)
+        using var bufferA = a.IsContiguous && IsRegisteredPersistentOrParameter(a)
             ? GetWeightBufferPreferResident(backend, a, PersistentTensorRole.Weights)
             : GetOrAllocateBuffer(backend, a);
-        using var bufferB = IsRegisteredPersistentOrParameter(b)
+        using var bufferB = b.IsContiguous && IsRegisteredPersistentOrParameter(b)
             ? GetWeightBufferPreferResident(backend, b, PersistentTensorRole.Weights)
             : GetOrAllocateBuffer(backend, b);
         var bufferOut = AllocateFullyWrittenOutputBuffer(backend, checked(m * n));
@@ -27660,10 +27668,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (plan.InputStorage != Gpu.GpuScalarType.Float32)
             throw new NotSupportedException($"No batched GEMM dispatch exists for {plan.InputStorage} storage.");
 
-        using var bufferA = IsRegisteredPersistentOrParameter(a)
+        using var bufferA = a.IsContiguous && IsRegisteredPersistentOrParameter(a)
             ? GetWeightBufferPreferResident(backend, a, PersistentTensorRole.Weights)
             : GetOrAllocateBuffer(backend, a);
-        using var bufferB = IsRegisteredPersistentOrParameter(b)
+        using var bufferB = b.IsContiguous && IsRegisteredPersistentOrParameter(b)
             ? GetWeightBufferPreferResident(backend, b, PersistentTensorRole.Weights)
             : GetOrAllocateBuffer(backend, b);
         var outputLength = checked(batchCount * m * n);
