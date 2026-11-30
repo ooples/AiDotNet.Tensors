@@ -415,7 +415,15 @@ internal static class CudaNativeBindings
     }
 
     [DllImport(CudaLibrary, EntryPoint = "cuMemcpyDtoHAsync_v2")]
-    public static extern CudaResult cuMemcpyDtoHAsync(IntPtr dstHost, IntPtr srcDevice, ulong byteCount, IntPtr stream);
+    private static extern CudaResult cuMemcpyDtoHAsyncNative(IntPtr dstHost, IntPtr srcDevice, ulong byteCount, IntPtr stream);
+
+    /// <summary>Device-to-host copy; counted by <see cref="AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.RawHostTransfersDuringCapture"/>
+    /// while a capture is open, so a readback that bypasses <see cref="StreamOrdered.CopyDtoH"/> is still seen.</summary>
+    public static CudaResult cuMemcpyDtoHAsync(IntPtr dstHost, IntPtr srcDevice, ulong byteCount, IntPtr stream)
+    {
+        AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();
+        return cuMemcpyDtoHAsyncNative(dstHost, srcDevice, byteCount, stream);
+    }
 
     [DllImport(CudaLibrary, EntryPoint = "cuMemcpyDtoDAsync_v2")]
     public static extern CudaResult cuMemcpyDtoDAsync(IntPtr dstDevice, IntPtr srcDevice, ulong byteCount, IntPtr stream);
@@ -704,7 +712,7 @@ internal static class CudaNativeBindings
             CudaBackend.CountRawHostTransferIfCapturing();
             var stream = CudaCurrentStream.ForCurrentContext();
             if (stream == IntPtr.Zero) return legacy(dstHost, srcDevice, byteCount);
-            var result = cuMemcpyDtoHAsync(dstHost, srcDevice, byteCount, stream);
+            var result = cuMemcpyDtoHAsyncNative(dstHost, srcDevice, byteCount, stream);
             return result != CudaResult.Success ? result : cuStreamSynchronize(stream);
         }
 

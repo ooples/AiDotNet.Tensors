@@ -72,6 +72,14 @@ public class CreateGraphGradientPruningTests : IDisposable
             (x, p) => E.Tanh(E.TensorKron(x, p[0]))),
         ["Sdpa"] = new(new[] { 1, 1, 3, 4 }, () => new[] { T(new[] { 1, 1, 3, 4 }, 2, 0.7), T(new[] { 1, 1, 3, 4 }, 3, 0.7) },
             (x, p) => E.ScaledDotProductAttention(x, p[0], p[1], null, null, out _)),
+        // The gated delta scan's create-graph backward records one op chain per gradient; the input is the values
+        // (the state adjoint is swept, the other chains are not) or the queries (no state adjoint at all).
+        ["GatedDeltaNetValues"] = new(new[] { 1, 3, 4 },
+            () => new[] { T(new[] { 1, 3, 4 }, 2, 0.7), T(new[] { 1, 3, 4 }, 3, 0.7), T(new[] { 1, 3, 2 }, 4), T(new[] { 1, 3, 2 }, 5) },
+            (x, p) => E.Tanh(E.GatedDeltaNetScanForward(p[0], p[1], x, E.Sigmoid(p[2]), E.Sigmoid(p[3]), 2, GatedDeltaRule.Standard))),
+        ["GatedDeltaNetQueries"] = new(new[] { 1, 3, 4 },
+            () => new[] { T(new[] { 1, 3, 4 }, 2, 0.7), T(new[] { 1, 3, 4 }, 3, 0.7), T(new[] { 1, 3, 2 }, 4), T(new[] { 1, 3, 2 }, 5) },
+            (x, p) => E.Tanh(E.GatedDeltaNetScanForward(x, p[0], p[1], E.Sigmoid(p[2]), E.Sigmoid(p[3]), 2, GatedDeltaRule.ScaledKeys))),
     };
 
     public static IEnumerable<object[]> Cases()
