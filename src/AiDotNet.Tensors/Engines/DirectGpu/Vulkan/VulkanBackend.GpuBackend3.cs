@@ -39,7 +39,7 @@ public sealed unsafe partial class VulkanBackend
     private void AttentionForwardCore(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer output, IGpuBuffer? attentionWeights, IGpuBuffer? mask,
         int batch, int queryHeads, int kvHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        int maskBatchStride = 0, float softcap = 0.0f)
+        int maskBatchStride = 0, float softcap = 0.0f, bool additiveBias = false)
     {
         if (queryHeads <= 0 || kvHeads <= 0 || queryHeads % kvHeads != 0)
             throw new ArgumentException("queryHeads must be a positive multiple of kvHeads.");
@@ -49,9 +49,14 @@ public sealed unsafe partial class VulkanBackend
         {
             IGpuBuffer weights = attentionWeights ?? (dummyWeights = AllocateBuffer(1));
             IGpuBuffer maskBuffer = mask ?? (dummyMask = AllocateBuffer(1));
+            // A FlashAttention bias is ADDED to the scaled scores (maskMode 3, per-head layout, batch stride as given:
+            // 0 broadcasts one [heads, seqQ, seqK] bias across the batch). Read as a keep-mask it dropped only the
+            // keys whose bias was exactly zero and ignored its values, so the output disagreed with the stats.
             uint maskMode = mask is null ? 0u :
+                additiveBias ? 3u :
                 mask.Size >= batch * queryHeads * seqQ * seqK ? 2u : 1u;
-            uint effectiveMaskBatchStride = maskMode == 2u
+            uint effectiveMaskBatchStride = maskMode == 3u ? (uint)Math.Max(0, maskBatchStride)
+                : maskMode == 2u
                 ? (uint)(maskBatchStride > 0 ? maskBatchStride : queryHeads * seqQ * seqK)
                 : 0u;
             GlslNaryOp(VulkanGlslKernels.AttentionForward,
@@ -117,7 +122,7 @@ public sealed unsafe partial class VulkanBackend
         if (batch <= 0 || numHeads <= 0 || seqQ <= 0 || seqK <= 0 || headDim <= 0)
             throw new ArgumentOutOfRangeException(nameof(batch), "FlashAttention dimensions must be positive.");
         AttentionForwardCore(query, key, value, output, null, attentionBias,
-            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride);
+            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride, additiveBias: true);
         IGpuBuffer? dummyBias = null;
         try
         {
@@ -145,7 +150,7 @@ public sealed unsafe partial class VulkanBackend
     {
         using var attentionWeights = AllocateBuffer(checked(batch * numHeads * seqQ * seqK));
         AttentionForwardCore(query, key, value, output, attentionWeights, attentionBias,
-            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride);
+            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride, additiveBias: true);
         AttentionBackwardGeneral(gradOutput, query, key, value, attentionWeights, gradQuery, gradKey, gradValue,
             batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal);
     }

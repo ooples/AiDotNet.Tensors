@@ -580,10 +580,15 @@ float attentionScore(uint batchIndex, uint queryHead, uint kvHead, uint queryInd
     for (uint d0 = 0u; d0 < headDim; ++d0) score += queryData[queryOffset + d0] * keyData[keyOffset + d0];
     float logit = score * scale;
     // Attention-logit soft-cap (Gemma-2): softcap * tanh(logit / softcap); softcap<=0 disables.
-    return softcap > 0.0 ? softcap * tanh(clamp(logit / softcap, -10.0, 10.0)) : logit;
+    logit = softcap > 0.0 ? softcap * tanh(clamp(logit / softcap, -10.0, 10.0)) : logit;
+    // maskMode 3: an ADDITIVE per-head bias [batch?, heads, seqQ, seqK] (FlashAttention's attentionBias), batch
+    // stride maskBatchStride (0 when shared across the batch). Modes 1 and 2 are boolean keep-masks instead.
+    if (maskMode == 3u)
+        logit += maskData[batchIndex * maskBatchStride + (queryHead * seqQ + queryIndex) * seqK + keyIndex];
+    return logit;
 }
 bool attentionMasked(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex) {
-    if (maskMode == 0u) return false;
+    if (maskMode == 0u || maskMode == 3u) return false;
     uint maskOffset = maskMode == 2u ? batchIndex * maskBatchStride + queryHead * seqQ * seqK : 0u;
     return maskData[maskOffset + queryIndex * seqK + keyIndex] == 0.0;
 }
