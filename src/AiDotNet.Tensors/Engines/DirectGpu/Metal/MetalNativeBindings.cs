@@ -478,6 +478,11 @@ public static class MetalNativeBindings
 
         // NSString selectors
         public static readonly IntPtr StringWithUTF8String = RegisterSelector("stringWithUTF8String:");
+        // alloc + initWithUTF8String: makes a string the caller owns (+1). stringWithUTF8String: makes one the current
+        // autorelease pool owns (+0); CreateNSString's callers release what it returns, so with that selector the pool
+        // kept a dangling pointer and released it again when it drained (on a .NET thread, when the thread exits):
+        // SIGSEGV in objc_release under AutoreleasePoolPage::releaseUntil.
+        internal static readonly IntPtr InitWithUTF8String = RegisterSelector("initWithUTF8String:");
         public static readonly IntPtr UTF8String = RegisterSelector("UTF8String");
 
         // NSError selectors
@@ -527,7 +532,7 @@ public static class MetalNativeBindings
     #region Helper Methods
 
     /// <summary>
-    /// Creates an NSString from a C# string.
+    /// Creates an NSString from a C# string. The caller owns the result and must <see cref="Release"/> it.
     /// </summary>
     public static IntPtr CreateNSString(string str)
     {
@@ -540,7 +545,10 @@ public static class MetalNativeBindings
         var handle = GCHandle.Alloc(utf8Bytes, GCHandleType.Pinned);
         try
         {
-            return SendMessage(Classes.NSString, Selectors.StringWithUTF8String, handle.AddrOfPinnedObject());
+            IntPtr allocated = SendMessage(Classes.NSString, Selectors.Alloc);
+            if (allocated == IntPtr.Zero) return IntPtr.Zero;
+            // On failure init releases the allocation itself and returns nil.
+            return SendMessage(allocated, Selectors.InitWithUTF8String, handle.AddrOfPinnedObject());
         }
         finally
         {
