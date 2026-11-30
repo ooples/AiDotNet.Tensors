@@ -101,7 +101,8 @@ internal sealed partial class CompiledTrainingPlan<T>
     {
         try
         {
-            var steps = _forwardSteps!;
+            if (_forwardSteps is not { } steps)
+                throw new InvalidOperationException("The step cannot be routed: the plan keeps no structural steps.");
             var needed = NeededSteps(steps);
 
             // Forward.

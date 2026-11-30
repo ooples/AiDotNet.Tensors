@@ -16,13 +16,23 @@ namespace AiDotNet.Tensors.Engines;
 /// </summary>
 public abstract class AsyncOptimizer<T>
 {
-    private int _updating;
-    private protected int CompletedSteps { get; private set; }
+    private int _step;
+    private int _updating; // 1 while an UpdateAsync runs
+
+    /// <summary>Steps completed so far: each successful <see cref="UpdateAsync"/> is one.</summary>
+    public int StepCount => Volatile.Read(ref _step);
 
     /// <summary>Updates each parameter in place from its gradient.</summary>
     /// <remarks>
-    /// The step is all or nothing: every update is computed first and written only once all of them succeed, so a
-    /// cancellation or an engine failure leaves the parameters, the optimizer's state and its step count unchanged.
+    /// <para>
+    /// The step is all or nothing: every update is computed, and every destination checked writable, before the first
+    /// write, so a cancellation or an engine failure leaves the parameters, the optimizer's state and
+    /// <see cref="StepCount"/> unchanged.
+    /// </para>
+    /// <para>
+    /// Each step reads the state the previous one wrote, so calls on one optimizer must not overlap: a call made while
+    /// another is still running throws <see cref="InvalidOperationException"/> before it reads anything.
+    /// </para>
     /// </remarks>
     public async ValueTask UpdateAsync(IAsyncEngine engine, IReadOnlyList<Tensor<T>> parameters, IReadOnlyList<Tensor<T>> gradients,
         CancellationToken cancellationToken = default)
@@ -32,20 +42,27 @@ public abstract class AsyncOptimizer<T>
         if (gradients is null) throw new ArgumentNullException(nameof(gradients));
         if (parameters.Count != gradients.Count)
             throw new ArgumentException("Every parameter needs exactly one gradient.", nameof(gradients));
-        cancellationToken.ThrowIfCancellationRequested();
-        if (Interlocked.CompareExchange(ref _updating, 1, 0) != 0)
-            throw new InvalidOperationException("An update is already running on this optimizer.");
+        // The same tensor twice would be written twice, the second update overwriting the first.
+        var distinct = new HashSet<Tensor<T>>(Autodiff.ReferenceEqualityComparer<Tensor<T>>.Instance);
+        for (int i = 0; i < parameters.Count; i++)
+            if (parameters[i] is { } parameter && !distinct.Add(parameter))
+                throw new ArgumentException($"Parameter {i} is the same tensor as an earlier parameter.", nameof(parameters));
+        if (Interlocked.Exchange(ref _updating, 1) != 0)
+            throw new InvalidOperationException("An update on this optimizer is still running; await it before the next.");
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var commits = new Action[parameters.Count];
             for (int i = 0; i < parameters.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                commits[i] = await ComputeUpdateAsync(engine, i, parameters[i], gradients[i], cancellationToken).ConfigureAwait(false);
+                commits[i] = await ComputeUpdateAsync(engine, i, _step + 1, parameters[i], gradients[i], cancellationToken)
+                    .ConfigureAwait(false);
             }
+            // The last check: from the first write on, the step runs to its end.
             cancellationToken.ThrowIfCancellationRequested();
             foreach (var commit in commits) commit();
-            CompletedSteps++;
+            Volatile.Write(ref _step, _step + 1);
         }
         finally
         {
@@ -54,11 +71,11 @@ public abstract class AsyncOptimizer<T>
     }
 
     /// <summary>
-    /// Computes parameter <paramref name="index"/>'s update for the coming step without writing anything: the returned
-    /// action writes the parameter and its state.
+    /// Computes parameter <paramref name="index"/>'s update for step <paramref name="step"/> (1 for the first) without
+    /// writing anything: the returned action writes the parameter and its state, and cannot fail.
     /// </summary>
-    private protected abstract ValueTask<Action> ComputeUpdateAsync(IAsyncEngine engine, int index, Tensor<T> parameter,
-        Tensor<T> gradient, CancellationToken cancellationToken);
+    private protected abstract ValueTask<Action> ComputeUpdateAsync(IAsyncEngine engine, int index, int step,
+        Tensor<T> parameter, Tensor<T> gradient, CancellationToken cancellationToken);
 
     private protected static T Scalar(double value) => MathHelper.GetNumericOperations<T>().FromDouble(value);
 }
@@ -81,8 +98,8 @@ public sealed class AsyncSgd<T> : AsyncOptimizer<T>
         _hasMomentum = momentum != 0.0;
     }
 
-    private protected override async ValueTask<Action> ComputeUpdateAsync(IAsyncEngine engine, int index, Tensor<T> parameter,
-        Tensor<T> gradient, CancellationToken cancellationToken)
+    private protected override async ValueTask<Action> ComputeUpdateAsync(IAsyncEngine engine, int index, int step,
+        Tensor<T> parameter, Tensor<T> gradient, CancellationToken cancellationToken)
     {
         if (!_hasMomentum)
             return await AsyncTrainingSteps.ComputeSgdStepAsync(engine, parameter, gradient, _learningRate, cancellationToken).ConfigureAwait(false);
@@ -112,15 +129,12 @@ public sealed class AsyncAdam<T> : AsyncOptimizer<T>
         _epsilon = Scalar(epsilon);
     }
 
-    /// <summary>Steps taken so far.</summary>
-    public int StepCount => CompletedSteps;
-
-    private protected override async ValueTask<Action> ComputeUpdateAsync(IAsyncEngine engine, int index, Tensor<T> parameter,
-        Tensor<T> gradient, CancellationToken cancellationToken)
+    private protected override async ValueTask<Action> ComputeUpdateAsync(IAsyncEngine engine, int index, int step,
+        Tensor<T> parameter, Tensor<T> gradient, CancellationToken cancellationToken)
     {
         bool initialize = index >= _moments.Count;
         var (m, v) = initialize ? (new Tensor<T>(parameter._shape), new Tensor<T>(parameter._shape)) : _moments[index];
-        var commit = await AsyncTrainingSteps.ComputeAdamStepAsync(engine, parameter, gradient, m, v, CompletedSteps + 1, _learningRate,
+        var commit = await AsyncTrainingSteps.ComputeAdamStepAsync(engine, parameter, gradient, m, v, step, _learningRate,
             _beta1, _beta2, _epsilon, cancellationToken).ConfigureAwait(false);
         if (!initialize) return commit;
         return () => { commit(); _moments.Add((m, v)); };

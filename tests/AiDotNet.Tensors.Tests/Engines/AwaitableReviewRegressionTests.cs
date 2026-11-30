@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 #if NET7_0_OR_GREATER
 using System;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -25,52 +26,19 @@ public sealed class AwaitableReviewRegressionTests
         return new Tensor<float>(Enumerable.Range(0, n).Select(i => 0.25f + MathF.Abs(MathF.Sin(seed + 0.37f * i))).ToArray(), shape);
     }
 
+    // Polls for a kernel launch, failing instead of hanging when it never comes (or the operation ends first).
+    private static async Task WaitUntil(Func<bool> condition, Task operation)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (!condition())
+        {
+            if (operation.IsCompleted) { await operation; throw new Xunit.Sdk.XunitException("the operation ended before the condition held"); }
+            if (DateTime.UtcNow > deadline) throw new TimeoutException("the condition never held");
+            await Task.Delay(1);
+        }
+    }
+
     // ---- Optimizer steps ---------------------------------------------------------------------------------------
-
-    [Fact]
-    public async Task An_overlapping_update_is_rejected_before_it_changes_optimizer_state()
-    {
-        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var backend = new HostAwaitableBackend { Gate = gate.Task };
-        using var engine = new AwaitableGpuTensorEngine(backend);
-        var optimizer = new AsyncAdam<float>();
-        var parameters = new[] { Values(1, 4) };
-        var gradients = new[] { Values(2, 4) };
-        var first = optimizer.UpdateAsync(engine, parameters, gradients).AsTask();
-        try
-        {
-            Assert.False(first.IsCompleted);
-            var second = optimizer.UpdateAsync(engine, parameters, gradients).AsTask();
-            Assert.True(second.IsCompleted);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => second);
-            Assert.Equal(0, optimizer.StepCount);
-        }
-        finally
-        {
-            gate.SetResult(true);
-            await first;
-        }
-        Assert.Equal(1, optimizer.StepCount);
-    }
-
-    [Fact]
-    public async Task An_optimizer_rejects_aliased_state_before_writing_it()
-    {
-        IAsyncEngine engine = new CpuEngine();
-        var parameter = Values(1, 3);
-        var gradient = Values(2, 3);
-        var moment = Values(3, 3);
-        var before = parameter.ToArray();
-        var momentBefore = moment.ToArray();
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            engine.SgdMomentumStepAsync(parameter, gradient, parameter, 0.01f, 0.9f).AsTask());
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            engine.AdamStepAsync(parameter, gradient, moment, moment, 1, 0.01f, 0.9f, 0.999f, 1e-8f).AsTask());
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            engine.AdamStepAsync(parameter, gradient, moment, parameter, 1, 0.01f, 0.9f, 0.999f, 1e-8f).AsTask());
-        Assert.Equal(before, parameter.ToArray());
-        Assert.Equal(momentBefore, moment.ToArray());
-    }
 
     [Fact]
     public async Task An_adam_step_cancelled_partway_changes_nothing_and_does_not_count()
@@ -111,6 +79,113 @@ public sealed class AwaitableReviewRegressionTests
         await adam.UpdateAsync(engine, parameters, gradients);
         Assert.Equal(1, adam.StepCount);
         for (int i = 0; i < parameters.Length; i++) Assert.Equal(fresh[i].ToArray(), parameters[i].ToArray());
+    }
+
+    [Fact]
+    public async Task A_cancellation_while_the_last_kernel_runs_stops_the_step_before_it_writes()
+    {
+        var backend = new HostAwaitableBackend();
+        using var engine = new AwaitableGpuTensorEngine(backend);
+        var parameter = Values(1, 4);
+        var before = parameter.ToArray();
+        // Plain SGD is two kernels (scale, subtract): each waits on its own gate, so the test can cancel while the
+        // second one runs and then let it complete normally.
+        var first = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        backend.Gate = first.Task;
+        var sgd = new AsyncSgd<float>(0.1);
+        using var cancellation = new CancellationTokenSource();
+        var step = sgd.UpdateAsync(engine, new[] { parameter }, new[] { Values(2, 4) }, cancellation.Token).AsTask();
+        await WaitUntil(() => backend.Kernels == 1, step);
+        backend.Gate = second.Task;
+        first.SetResult(true);
+        await WaitUntil(() => backend.Kernels == 2, step);
+        cancellation.Cancel();
+        second.SetResult(true);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step);
+        Assert.Equal(before, parameter.ToArray());
+        Assert.Equal(0, sgd.StepCount);
+    }
+
+    [Fact]
+    public async Task An_update_started_while_another_runs_is_refused_before_it_reads_the_state()
+    {
+        var backend = new HostAwaitableBackend();
+        using var engine = new AwaitableGpuTensorEngine(backend);
+        var parameters = new[] { Values(1, 4) };
+        var gradients = new[] { Values(2, 4) };
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        backend.Gate = gate.Task;
+        var adam = new AsyncAdam<float>(0.01);
+        var first = adam.UpdateAsync(engine, parameters, gradients).AsTask();
+        await WaitUntil(() => backend.Kernels > 0, first);
+        int launched = backend.Kernels;
+        // Refused at once: a call that started would wait on the held kernel instead of completing.
+        var second = adam.UpdateAsync(engine, parameters, gradients).AsTask();
+        bool refusedAtOnce = second.IsFaulted;
+        int launchedBySecond = backend.Kernels - launched;
+        gate.SetResult(true);
+        await first;
+        Assert.True(refusedAtOnce, "a second update started while the first was running");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => second);
+        Assert.Equal(0, launchedBySecond);
+        backend.Gate = null;
+        Assert.Equal(1, adam.StepCount);
+        await adam.UpdateAsync(engine, parameters, gradients); // the guard is released
+        Assert.Equal(2, adam.StepCount);
+    }
+
+    [Fact]
+    public async Task A_destination_the_commit_cannot_write_is_refused_before_any_parameter_changes()
+    {
+        const int n = 4;
+        var path = Path.Combine(Path.GetTempPath(), $"aidotnet-ro-{Guid.NewGuid():N}.bin");
+        var bytes = new byte[n * sizeof(float)];
+        Buffer.BlockCopy(new[] { 1f, 2f, 3f, 4f }, 0, bytes, 0, bytes.Length);
+        File.WriteAllBytes(path, bytes);
+        var manager = new MmapTensorMemoryManager<float>(path, 0, bytes.Length, n, writable: false);
+        try
+        {
+            var readOnly = new Tensor<float>(new[] { n });
+            readOnly.AliasStorageFromMmap(Vector<float>.WrapMemory(manager.Memory), manager, writable: false);
+            var parameters = new[] { Values(1, 3), readOnly };
+            var gradients = new[] { Values(2, 3), Values(3, n) };
+            var first = parameters[0].ToArray();
+            foreach (AsyncOptimizer<float> optimizer in new AsyncOptimizer<float>[]
+                     { new AsyncSgd<float>(0.1), new AsyncSgd<float>(0.1, momentum: 0.9), new AsyncAdam<float>(0.01) })
+            {
+                await Assert.ThrowsAsync<ArgumentException>(() => optimizer.UpdateAsync(new CpuEngine(), parameters, gradients).AsTask());
+                Assert.Equal(first, parameters[0].ToArray());
+                Assert.Equal(0, optimizer.StepCount);
+            }
+        }
+        finally
+        {
+            ((IDisposable)manager).Dispose();
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task Optimizer_state_that_aliases_its_parameter_or_the_other_moment_is_refused()
+    {
+        var engine = new CpuEngine();
+        var parameter = Values(1, 4);
+        var gradient = Values(2, 4);
+        var before = parameter.ToArray();
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => engine.SgdMomentumStepAsync(parameter, gradient, parameter, 0.25f, 0.5f).AsTask());
+        var moment = new Tensor<float>(new[] { 4 });
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => engine.AdamStepAsync(parameter, gradient, moment, moment, 1, 0.01f, 0.5f, 0.5f, 1e-8f).AsTask());
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => engine.AdamStepAsync(parameter, gradient, parameter, moment, 1, 0.01f, 0.9f, 0.999f, 1e-8f).AsTask());
+        Assert.Equal(before, parameter.ToArray());
+        Assert.Equal(new float[4], moment.ToArray());
+        // The same parameter twice in one update.
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => new AsyncSgd<float>(0.1).UpdateAsync(engine, new[] { parameter, parameter }, new[] { gradient, gradient }).AsTask());
+        Assert.Equal(before, parameter.ToArray());
     }
 
     [Fact]
@@ -179,16 +254,17 @@ public sealed class AwaitableReviewRegressionTests
         var column = Values(1, 2, 1);
 
         // A diagonal of side 2^31 and padded extents of 2^31 each: the products wrapped past the old guards.
+        // Both engines must refuse (a call that returns would pass a bare type comparison), with the same exception.
         var diagonal = Record.Exception(() => cpu.TensorDiagEmbed(Values(1, 2, 1), int.MaxValue));
         var diagonalAsync = await Record.ExceptionAsync(() => engine.TensorDiagEmbedAsync(Values(1, 2, 1), int.MaxValue).AsTask());
-        Assert.NotNull(diagonal);
-        Assert.NotNull(diagonalAsync);
+        if (diagonal is null) throw new Xunit.Sdk.XunitException("the CPU engine accepted a diagonal of side 2^31");
+        if (diagonalAsync is null) throw new Xunit.Sdk.XunitException("the async engine accepted a diagonal of side 2^31");
         Assert.Equal(diagonal.GetType(), diagonalAsync.GetType());
 
         var pad = Record.Exception(() => cpu.Pad(column, int.MaxValue, 0, int.MaxValue, 0, 0f));
         var padAsync = await Record.ExceptionAsync(() => engine.PadAsync(column, int.MaxValue, 0, int.MaxValue, 0, 0f).AsTask());
-        Assert.NotNull(pad);
-        Assert.NotNull(padAsync);
+        if (pad is null) throw new Xunit.Sdk.XunitException("the CPU engine accepted padded extents of 2^31");
+        if (padAsync is null) throw new Xunit.Sdk.XunitException("the async engine accepted padded extents of 2^31");
         Assert.Equal(pad.GetType(), padAsync.GetType());
         Assert.Equal(0, backend.Kernels);
     }
@@ -214,15 +290,18 @@ public sealed class AwaitableReviewRegressionTests
     }
 
     [Fact]
-    public async Task A_scatter_invalidates_a_peer_upload_of_the_same_external_array()
+    public async Task A_scatter_into_an_unobserved_vector_invalidates_device_copies_of_its_array()
     {
-        using var engine = new AwaitableGpuTensorEngine(new HostAwaitableBackend());
-        var backing = new float[5];
-        var peer = Tensor<float>.FromMemory(backing, new[] { 5 });
-        int cachedAt = peer.GpuCacheVersion;
-        await engine.StridedScatterAsync(Vector<float>.Wrap(backing), new Vector<float>(new[] { 2f, 3f }), 1, 2);
-        Assert.Equal(new[] { 0f, 2f, 0f, 3f, 0f }, backing);
-        Assert.True(peer.GpuCacheVersion > cachedAt);
+        var backend = new HostAwaitableBackend();
+        using var engine = new AwaitableGpuTensorEngine(backend);
+        var backing = Enumerable.Range(0, 20).Select(i => (float)i).ToArray();
+        // A tensor over the same array: a device copy of it is cached under this version.
+        using var tensor = new Tensor<float>(backing, new[] { 20 });
+        int version = tensor.GpuCacheVersion;
+        var plain = Vector<float>.Wrap(backing, 0, 20); // no write observer
+        await engine.StridedScatterAsync(plain, new Vector<float>(new[] { -1f, -2f }), 1, 6);
+        Assert.Equal(-2f, backing[7]);
+        Assert.NotEqual(version, tensor.GpuCacheVersion);
     }
 
     // ---- Routes the CPU would refuse -------------------------------------------------------------------------

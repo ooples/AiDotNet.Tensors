@@ -14,7 +14,7 @@ namespace AiDotNet.Tensors.Tests.Engines;
 
 /// <summary>
 /// #1811: the async twins of the shape, scan and index operations (cumulative scans, flip, roll, triu/tril,
-/// diag_embed, take, take_along_dim, index_fill/index_copy, cdist, cosine similarity, layer norm, pad, A·Bᵀ, strided
+/// diag_embed, take, take_along_dim, index_fill/index_copy, cdist, cosine similarity, layer norm, pad, AÂ·Báµ€, strided
 /// gather/scatter, FFT) on the host-array backend: each runs its backend kernel and gives the CPU's answer, and every
 /// case the kernel does not cover goes to the CPU.
 /// </summary>
@@ -42,7 +42,7 @@ public sealed class AwaitableTwinsShapeIndexTests
 
     // A radix-2 FFT of n points accumulates log2(n) butterfly roundings and its twiddles' error (WGSL sin/cos are not
     // correctly rounded) on every output; each is a sum of n inputs, so the error is bounded relative to the row's
-    // magnitude Σ|x|, not the output element's.
+    // magnitude Î£|x|, not the output element's.
     internal static void AssertFft(Tensor<float> expected, Tensor<float> actual, string name)
     {
         Assert.Equal(expected.Shape.ToArray(), actual.Shape.ToArray());
@@ -801,7 +801,7 @@ public sealed class AwaitableGpuShapeIndexParityTests
         "logcumsumexp" => 4e-6f,
         // A sum of d squares then sqrt (WGSL sqrt: 2.5 ulp; division 2.5 ulp); d is small here.
         "cdist" or "cosine" or "cosine small norm" or "cosine vector" => 2e-6f,
-        // A dot product of K terms whose order and fusing (FMA) the driver picks: K ulps of Σ|a·b| ≈ K² ulps of |a·b|.
+        // A dot product of K terms whose order and fusing (FMA) the driver picks: K ulps of Î£|aÂ·b| â‰ˆ KÂ² ulps of |aÂ·b|.
         "matmul transposed" => 1e-5f,
         _ => 0f,
     };
@@ -814,9 +814,9 @@ public sealed class AwaitableGpuShapeIndexParityTests
         // 3 x 37 x 7 = 777 elements and 300 take indices: ragged tails past 256; 9 x 37 matrices.
         foreach (var (name, run, expected) in AwaitableTwinsShapeIndexTests.SingleKernelCases(new[] { 3, 37, 7 }, new[] { 2, 9, 37 }, 300))
         {
-            int before = counter.CompletedKernels;
+            int before = counter.Kernels;
             var actual = await run(engine);
-            Assert.True(counter.CompletedKernels == before + 1, $"{name} ran {counter.CompletedKernels - before} kernels on the device");
+            Assert.True(counter.Kernels == before + 1, $"{name} ran {counter.Kernels - before} kernels on the device");
             if (name.StartsWith("fft", StringComparison.Ordinal) || name.StartsWith("ifft", StringComparison.Ordinal))
                 AwaitableTwinsShapeIndexTests.AssertFft(expected, actual, name);
             else
@@ -832,10 +832,10 @@ public sealed class AwaitableGpuShapeIndexParityTests
         var cpu = new CpuEngine();
         var x = AwaitableTwinsShapeIndexTests.Signed(1, 5, 17, 9);
         AwaitableTwinsShapeIndexTests.AssertClose(cpu.TensorFlip(x, new[] { 0, 1, 2 }), await engine.TensorFlipAsync(x, new[] { 0, 1, 2 }), 0f, "flip");
-        Assert.Equal(3, counter.CompletedKernels);
+        Assert.Equal(3, counter.Kernels);
         AwaitableTwinsShapeIndexTests.AssertClose(cpu.TensorRoll(x, new[] { 7, -3 }, new[] { 1, 2 }),
             await engine.TensorRollAsync(x, new[] { 7, -3 }, new[] { 1, 2 }), 0f, "roll");
-        Assert.Equal(5, counter.CompletedKernels);
+        Assert.Equal(5, counter.Kernels);
     }
 
     [SkippableFact]
@@ -851,11 +851,11 @@ public sealed class AwaitableGpuShapeIndexParityTests
         var expected = cpu.LayerNorm(x, gamma, beta, 1e-5, out var mean, out var variance);
         var actual = await engine.LayerNormAsync(x, gamma, beta, 1e-5);
         Assert.Equal(1, counter.LayerNormLaunches);
-        Assert.Equal(5, counter.CompletedKernels);
-        // Row sums of 300 terms in another association than the CPU's: a few ulps of Σ|x| / n for the mean.
+        Assert.Equal(5, counter.Kernels);
+        // Row sums of 300 terms in another association than the CPU's: a few ulps of Î£|x| / n for the mean.
         AwaitableTwinsShapeIndexTests.AssertClose(mean, actual.Mean, 2e-6f, "mean");
         AwaitableTwinsShapeIndexTests.AssertClose(variance, actual.Variance, 2e-6f, "variance");
-        // The normalized value carries those relative errors times |gamma| ≤ 2, plus the kernel's 1/sqrt.
+        // The normalized value carries those relative errors times |gamma| â‰¤ 2, plus the kernel's 1/sqrt.
         AwaitableTwinsShapeIndexTests.AssertClose(expected, actual.Output, 1e-5f, "output");
     }
 
@@ -867,14 +867,14 @@ public sealed class AwaitableGpuShapeIndexParityTests
         var cpu = new CpuEngine();
         var source = new Vector<float>(Enumerable.Range(0, 1000).Select(i => MathF.Sin(i)));
         Assert.Equal(cpu.StridedGather(source, 3, 3).ToArray(), (await engine.StridedGatherAsync(source, 3, 3)).ToArray());
-        Assert.Equal(1, counter.CompletedKernels);
+        Assert.Equal(1, counter.Kernels);
         var expected = new Vector<float>(Enumerable.Range(0, 1000).Select(i => MathF.Cos(i)));
         var actual = new Vector<float>(Enumerable.Range(0, 1000).Select(i => MathF.Cos(i)));
         var values = new Vector<float>(Enumerable.Range(0, 300).Select(i => -1f * i));
         cpu.StridedScatter(expected, values, 1, 3);
         await engine.StridedScatterAsync(actual, values, 1, 3);
         Assert.Equal(expected.ToArray(), actual.ToArray());
-        Assert.Equal(2, counter.CompletedKernels);
+        Assert.Equal(2, counter.Kernels);
     }
 }
 #endif

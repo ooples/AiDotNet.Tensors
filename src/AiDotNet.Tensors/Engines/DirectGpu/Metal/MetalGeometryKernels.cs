@@ -122,8 +122,8 @@ kernel void geometry_interpolate_2d(
         // not correctly rounded here and could open the window a pixel wide with a spurious sliver of weight.
         int yLo = y * Hin, yHi = (y + 1) * Hin;
         int xLo = x * Win, xHi = (x + 1) * Win;
-        int yL = yLo / Hout, yH = min((yHi + Hout - 1) / Hout, Hin);
-        int xL = xLo / Wout, xH = min((xHi + Wout - 1) / Wout, Win);
+        int yL = yLo / Hout, yH = min((yHi - 1) / Hout + 1, Hin); // ceil without passing int
+        int xL = xLo / Wout, xH = min((xHi - 1) / Wout + 1, Win);
         float acc = 0.0f;
         for (int yy = yL; yy < yH; yy++) {
             int oy = min(yHi, (yy + 1) * Hout) - max(yLo, yy * Hout);

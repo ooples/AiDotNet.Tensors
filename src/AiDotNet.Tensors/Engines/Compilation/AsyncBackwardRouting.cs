@@ -71,6 +71,11 @@ internal static class AsyncBackwardRouting
 
     private static async ValueTask<Tensor<T>?[]> UnaryAsync<T>(IAsyncEngine e, string op, Tensor<T> x, Tensor<T> y,
         Tensor<T> g, CancellationToken ct)
+        => new Tensor<T>?[] { await UnaryGradientAsync(e, op, x, y, g, ct).ConfigureAwait(false) };
+
+    // The input gradient of y = op(x) for the output gradient g.
+    private static async ValueTask<Tensor<T>> UnaryGradientAsync<T>(IAsyncEngine e, string op, Tensor<T> x, Tensor<T> y,
+        Tensor<T> g, CancellationToken ct)
     {
         var ops = MathHelper.GetNumericOperations<T>();
         T one = ops.One, two = ops.FromDouble(2.0);
@@ -82,18 +87,15 @@ internal static class AsyncBackwardRouting
         switch (op)
         {
             case "TensorNegate":
-                return new Tensor<T>?[] { await e.TensorNegateAsync(g, ct).ConfigureAwait(false) };
+                return await e.TensorNegateAsync(g, ct).ConfigureAwait(false);
             case "TensorExp":
                 local = y;
                 break;
             case "TensorLog":
-                return new Tensor<T>?[] { await e.TensorDivideAsync(g, x, ct).ConfigureAwait(false) };
+                return await e.TensorDivideAsync(g, x, ct).ConfigureAwait(false);
             case "TensorSqrt":
-                return new Tensor<T>?[]
-                {
-                    await e.TensorDivideAsync(g, await e.TensorMultiplyScalarAsync(y, two, ct).ConfigureAwait(false), ct)
-                        .ConfigureAwait(false),
-                };
+                return await e.TensorDivideAsync(g, await e.TensorMultiplyScalarAsync(y, two, ct).ConfigureAwait(false), ct)
+                    .ConfigureAwait(false);
             case "TensorSquare":
                 local = await e.TensorMultiplyScalarAsync(x, two, ct).ConfigureAwait(false);
                 break;
@@ -122,7 +124,7 @@ internal static class AsyncBackwardRouting
             default:
                 throw new InvalidOperationException($"No routed backward for {op}.");
         }
-        return new Tensor<T>?[] { await e.TensorMultiplyAsync(g, local, ct).ConfigureAwait(false) };
+        return await e.TensorMultiplyAsync(g, local, ct).ConfigureAwait(false);
     }
 
     // y = act(a + b): the activation's gradient, passed to both inputs. ReLU, sigmoid and tanh read it off y; swish
@@ -132,7 +134,7 @@ internal static class AsyncBackwardRouting
     {
         if (!wanted[0] && !wanted[1]) return new Tensor<T>?[2];
         var pre = activation == "Swish" ? await e.TensorAddAsync(a, b, ct).ConfigureAwait(false) : y; // ReLU, sigmoid, tanh read y
-        var dPre = (await UnaryAsync(e, activation, pre, y, g, ct).ConfigureAwait(false))[0]!;
+        var dPre = await UnaryGradientAsync(e, activation, pre, y, g, ct).ConfigureAwait(false);
         return new[] { wanted[0] ? dPre : null, wanted[1] ? (wanted[0] ? Copy(dPre) : dPre) : null };
     }
 

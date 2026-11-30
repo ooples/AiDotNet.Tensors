@@ -51,7 +51,8 @@ public class BrowserBackendRefusalTests
 
                 var arguments = new object?[] { "cuda", null };
                 Assert.Null(EngineCreate.Invoke(null, arguments));
-                Assert.Contains("browser", (string)arguments[1]!);
+                var reason = Assert.IsType<string>(arguments[1]);
+                Assert.Contains("browser", reason);
             }
             Assert.Equal(0, attempts);
 

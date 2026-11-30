@@ -124,7 +124,7 @@ struct P {
             acc = acc + wy[yy] * rowAcc;
         }
         output_[gid] = acc;
-    } else {  // Area — overlap-weighted averaging
+    } else {  // Area â€” overlap-weighted averaging
         // Positions in units of 1/Hout (1/Wout): output cell y covers [y * Hin, (y + 1) * Hin) and input pixel yy
         // covers [yy * Hout, (yy + 1) * Hout), so every bound and overlap is an exact integer; a float division is
         // not correctly rounded here and could open the window a pixel wide with a spurious sliver of weight.
@@ -192,7 +192,7 @@ struct P {
 ";
 
     // -----------------------------------------------------------------------
-    // GridSample 2D, NCHW input/output — 3 SSBO.
+    // GridSample 2D, NCHW input/output â€” 3 SSBO.
     // -----------------------------------------------------------------------
 
     public static string GridSample2D => @"
