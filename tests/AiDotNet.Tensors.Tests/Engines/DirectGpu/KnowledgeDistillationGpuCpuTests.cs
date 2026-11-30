@@ -150,4 +150,33 @@ public class KnowledgeDistillationGpuCpuTests
             Assert.True(Math.Abs(expected[i] - actual[i]) <= 2e-4f * Math.Max(1f, Math.Abs(expected[i])),
                 $"component {i}: cpu {expected[i]} gpu {actual[i]}");
     }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Gpu_IgnoredNonfiniteRowsPreserveHardLossAndExactLabelCount(bool sparse)
+    {
+        using var gpu = new DirectGpuTensorEngine();
+        Skip.If(!gpu.IsGpuAvailable, "Needs a DirectGpu backend.");
+        var student = new Tensor<float>(new[] { 0f, 0f, float.NegativeInfinity, float.NegativeInfinity }, new[] { 2, 2 });
+        var targets = new Tensor<int>(new[] { 0, -100 }, new[] { 2 });
+        float cap = DistillationLossComponents.MaxExactFloatCount;
+        var acc = new Tensor<float>(new[] { 0f, 0f, 0f, 0f, cap - 1f, cap - 1f }, new[] { DistillationLossComponents.Count });
+        if (sparse)
+        {
+            var probabilities = new Tensor<float>(new[] { 1f, 1f }, new[] { 2, 1 });
+            var indices = new Tensor<int>(new[] { 2, 1 });
+            gpu.TensorSparseTopKTailDistillationLoss(student, probabilities, indices, null, targets, 1.0, 0.5, acc);
+        }
+        else
+        {
+            var teacher = new Tensor<float>(new[] { 2, 2 });
+            gpu.TensorDistillationKlCrossEntropy(student, teacher, null, targets, 1.0, 0.5, acc);
+        }
+        Assert.True(acc.HasPendingGpuData);
+        float[] totals = acc.ToArray();
+        Assert.Equal(Math.Log(2), totals[DistillationLossComponents.HardCrossEntropy], 5);
+        Assert.Equal(cap, totals[DistillationLossComponents.LabeledRows]);
+        Assert.True(float.IsNaN(totals[DistillationLossComponents.Rows]));
+    }
 }

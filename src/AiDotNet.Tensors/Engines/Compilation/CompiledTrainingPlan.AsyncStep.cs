@@ -176,7 +176,8 @@ internal sealed partial class CompiledTrainingPlan<T>
                 teardown = --_routedInFlight == 0 && _disposeDeferred;
                 if (teardown) _disposeDeferred = false;
             }
-            if (teardown) DisposeCore();
+            if (teardown)
+                CompiledInferencePlan<T>.BestEffortTeardown(DisposeCore, "finish deferred training plan disposal");
         }
     }
 

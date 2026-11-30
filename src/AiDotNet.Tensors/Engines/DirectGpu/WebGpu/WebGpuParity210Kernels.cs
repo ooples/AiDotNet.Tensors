@@ -135,7 +135,10 @@ struct P { outerSize: i32, axisSize: i32, innerSize: i32, shift: i32 };
     let tmp = gid / p.innerSize;
     let ax = tmp % p.axisSize;
     let outer = tmp / p.axisSize;
-    let src = ((ax - p.shift) % p.axisSize + p.axisSize) % p.axisSize;
+    var shift = p.shift % p.axisSize;
+    if (shift < 0) { shift += p.axisSize; }
+    var src = ax - shift;
+    if (src < 0) { src += p.axisSize; }
     o[gid] = a[(outer * p.axisSize + src) * p.innerSize + inner];
 }
 ";
@@ -350,9 +353,9 @@ struct P { outerSize: i32, dstAxis: i32, innerSize: i32, idxLen: i32 };
 ";
 
     public static string IndexFill => @"
-@group(0) @binding(0) var<storage, read_write> o : array<f32>;
+@group(0) @binding(0) var<storage, read_write> o : array<atomic<u32>>;
 @group(0) @binding(1) var<storage, read> idx : array<i32>;
-struct P { outerSize: i32, dstAxis: i32, innerSize: i32, idxLen: i32, fillValue: f32 };
+struct P { outerSize: i32, dstAxis: i32, innerSize: i32, idxLen: i32, fillValue: u32 };
 @group(0) @binding(2) var<uniform> p : P;
 @compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id : vec3<u32>) {
     let gid = i32(id.x);
@@ -364,7 +367,7 @@ struct P { outerSize: i32, dstAxis: i32, innerSize: i32, idxLen: i32, fillValue:
     let outer = tmp / p.idxLen;
     let tgt = idx[i];
     if (tgt < 0 || tgt >= p.dstAxis) { return; }
-    o[(outer * p.dstAxis + tgt) * p.innerSize + inner] = p.fillValue;
+    atomicStore(&o[(outer * p.dstAxis + tgt) * p.innerSize + inner], p.fillValue);
 }
 ";
 
@@ -748,16 +751,16 @@ struct P { size: i32 };
     public static string NanToNum => @"
 @group(0) @binding(0) var<storage, read> a : array<u32>;
 @group(0) @binding(1) var<storage, read_write> o : array<u32>;
-struct P { size: i32, nanVal: f32, posInfVal: f32, negInfVal: f32 };
+struct P { size: i32, nanVal: u32, posInfVal: u32, negInfVal: u32 };
 @group(0) @binding(2) var<uniform> p : P;
 @compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id : vec3<u32>) {
     let gid = i32(id.x);
     if (gid >= p.size) { return; }
     let x = a[gid];
     let mag = x & 0x7FFFFFFFu;
-    if (mag > 0x7F800000u) { o[gid] = bitcast<u32>(p.nanVal); }
+    if (mag > 0x7F800000u) { o[gid] = p.nanVal; }
     else if (mag == 0x7F800000u) {
-        if ((x & 0x80000000u) == 0u) { o[gid] = bitcast<u32>(p.posInfVal); } else { o[gid] = bitcast<u32>(p.negInfVal); }
+        if ((x & 0x80000000u) == 0u) { o[gid] = p.posInfVal; } else { o[gid] = p.negInfVal; }
     }
     else { o[gid] = x; }
 }

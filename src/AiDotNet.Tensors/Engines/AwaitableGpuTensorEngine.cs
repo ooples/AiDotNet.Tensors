@@ -28,6 +28,9 @@ namespace AiDotNet.Tensors.Engines;
 /// Doubles honour <see cref="DirectGpuEngine.StrictFp64Fallback"/>: when it is set they stay on the CPU, as on the
 /// synchronous engine.
 /// </para>
+/// <para>Disposal releases the owned GPU backend. Operations routed entirely to the CPU, such as an unsupported
+/// transpose type, can still complete. An operation that needs the disposed backend throws
+/// <see cref="ObjectDisposedException"/>.</para>
 /// </remarks>
 public sealed partial class AwaitableGpuTensorEngine : IAsyncEngine, IDisposable
 {

@@ -28,7 +28,7 @@ public partial class CpuEngine
         Tensor<int>? trueTargetIndices,
         double temperature,
         double alpha)
-        => TensorDistillationKlCrossEntropy(
+        => DistillationKlCrossEntropyCpuCore(
             studentLogits, teacherLogits, trueTargets, trueTargetIndices, temperature, alpha, componentAccumulator: null);
 
     /// <inheritdoc/>
@@ -40,6 +40,18 @@ public partial class CpuEngine
         double temperature = 1.0,
         double alpha = 0.0,
         Tensor<T>? componentAccumulator = null)
+        => componentAccumulator is null
+            ? TensorDistillationKlCrossEntropy(studentLogits, teacherLogits, trueTargets, trueTargetIndices, temperature, alpha)
+            : DistillationKlCrossEntropyCpuCore(studentLogits, teacherLogits, trueTargets, trueTargetIndices, temperature, alpha, componentAccumulator);
+
+    private protected Tensor<T> DistillationKlCrossEntropyCpuCore<T>(
+        Tensor<T> studentLogits,
+        Tensor<T> teacherLogits,
+        Tensor<T>? trueTargets,
+        Tensor<int>? trueTargetIndices,
+        double temperature,
+        double alpha,
+        Tensor<T>? componentAccumulator)
     {
         ValidateFullDistillation(
             studentLogits, teacherLogits, trueTargets, trueTargetIndices, temperature, alpha,
@@ -87,7 +99,7 @@ public partial class CpuEngine
         Tensor<int>? trueTargetIndices,
         double temperature,
         double alpha)
-        => TensorSparseTopKTailDistillationLoss(
+        => SparseTopKTailDistillationLossCpuCore(
             studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, temperature, alpha,
             componentAccumulator: null);
 
@@ -101,6 +113,21 @@ public partial class CpuEngine
         double temperature = 1.0,
         double alpha = 0.0,
         Tensor<T>? componentAccumulator = null)
+        => componentAccumulator is null
+            ? TensorSparseTopKTailDistillationLoss(
+                studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, temperature, alpha)
+            : SparseTopKTailDistillationLossCpuCore(
+                studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, temperature, alpha, componentAccumulator);
+
+    private protected Tensor<T> SparseTopKTailDistillationLossCpuCore<T>(
+        Tensor<T> studentLogits,
+        Tensor<T> teacherTopProbs,
+        Tensor<int> teacherTopIndices,
+        Tensor<T>? trueTargets,
+        Tensor<int>? trueTargetIndices,
+        double temperature,
+        double alpha,
+        Tensor<T>? componentAccumulator)
     {
         ValidateSparseDistillation(
             studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices,
@@ -489,11 +516,12 @@ public partial class CpuEngine
         if (!hasLabels)
         {
             if (componentAccumulator is not null)
-                AccumulateFullComponentsDecomposed(engine, studentLogits, teacherLogits, teaSoft, safeTeaLog, softSum, null, temperature, rows, componentAccumulator);
+                AccumulateFullComponentsDecomposed(engine, studentLogits, teacherLogits, teaSoft, safeTeaLog, softSum, null, temperature, rows, 0, componentAccumulator);
             return softLoss;
         }
 
-        Tensor<T> denseLabels = trueTargets ?? BuildDenseTargetsFromIndices<T>(trueTargetIndices, studentLogits._shape, rows, cols);
+        int labeledRows = rows;
+        Tensor<T> denseLabels = trueTargets ?? BuildDenseTargetsFromIndices<T>(trueTargetIndices, studentLogits._shape, rows, cols, out labeledRows);
         var stuHardShifted = engine.TensorSubtract(
             studentLogits,
             engine.TensorBroadcastTo(engine.StopGradient(engine.ReduceMax(studentLogits, new[] { classAxis }, keepDims: true)), (int[])studentLogits._shape.Clone()));
@@ -505,7 +533,11 @@ public partial class CpuEngine
         var hardSum = engine.ReduceSum(hardTerms, allAxes, keepDims: false);
         var hardLoss = engine.TensorMultiplyScalar(hardSum, numOps.FromDouble(1.0 / rows));
         if (componentAccumulator is not null)
-            AccumulateFullComponentsDecomposed(engine, studentLogits, teacherLogits, teaSoft, safeTeaLog, softSum, hardSum, temperature, rows, componentAccumulator);
+        {
+            var componentHardSum = trueTargetIndices is null ? hardSum
+                : engine.ReduceSum(engine.TensorWhere(nonZeroLabels, hardTerms, zero), allAxes, keepDims: false);
+            AccumulateFullComponentsDecomposed(engine, studentLogits, teacherLogits, teaSoft, safeTeaLog, softSum, componentHardSum, temperature, rows, labeledRows, componentAccumulator);
+        }
 
         if (alpha >= 1.0)
             return hardLoss;
@@ -588,13 +620,14 @@ public partial class CpuEngine
         if (!hasLabels)
         {
             if (componentAccumulator is not null && rowEntropy is not null)
-                AccumulateSparseComponentsDecomposed(engine, stu2D, qTop, flatIdx, rowEntropy, softSum, null, temperature, rows, k, componentAccumulator);
+                AccumulateSparseComponentsDecomposed(engine, stu2D, qTop, flatIdx, rowEntropy, softSum, null, temperature, rows, 0, k, componentAccumulator);
             return softLoss;
         }
 
+        int labeledRows = rows;
         Tensor<T> denseLabels = trueTargets is not null
             ? (trueTargets.Rank == 2 ? trueTargets : engine.Reshape(trueTargets, new[] { rows, cols }))
-            : BuildDenseTargetsFromIndices<T>(trueTargetIndices, new[] { rows, cols }, rows, cols);
+            : BuildDenseTargetsFromIndices<T>(trueTargetIndices, new[] { rows, cols }, rows, cols, out labeledRows);
         var stuHardShifted = engine.TensorSubtract(
             stu2D,
             engine.TensorBroadcastTo(engine.StopGradient(engine.ReduceMax(stu2D, new[] { 1 }, keepDims: true)), new[] { rows, cols }));
@@ -607,7 +640,11 @@ public partial class CpuEngine
         var hardSum = engine.ReduceSum(hardTerms, new[] { 0, 1 }, keepDims: false);
         var hardLoss = engine.TensorMultiplyScalar(hardSum, numOps.FromDouble(1.0 / rows));
         if (componentAccumulator is not null && rowEntropy is not null)
-            AccumulateSparseComponentsDecomposed(engine, stu2D, qTop, flatIdx, rowEntropy, softSum, hardSum, temperature, rows, k, componentAccumulator);
+        {
+            var componentHardSum = trueTargetIndices is null ? hardSum
+                : engine.ReduceSum(engine.TensorWhere(nonZeroLabels, hardTerms, zero2D), new[] { 0, 1 }, keepDims: false);
+            AccumulateSparseComponentsDecomposed(engine, stu2D, qTop, flatIdx, rowEntropy, softSum, componentHardSum, temperature, rows, labeledRows, k, componentAccumulator);
+        }
 
         if (alpha >= 1.0)
             return hardLoss;
@@ -676,8 +713,10 @@ public partial class CpuEngine
         Tensor<int>? targetIndices,
         int[] shape,
         int rows,
-        int cols)
+        int cols,
+        out int labeledRows)
     {
+        labeledRows = 0;
         var numOps = MathHelper.GetNumericOperations<T>();
         var data = new T[checked(rows * cols)];
         if (targetIndices is null)
@@ -689,7 +728,10 @@ public partial class CpuEngine
         {
             int y = idxArr[idxOff + r];
             if (y >= 0 && y < cols)
+            {
                 data[r * cols + y] = one;
+                labeledRows++;
+            }
         }
         return new Tensor<T>(data, (int[])shape.Clone());
     }
@@ -755,7 +797,13 @@ public partial class CpuEngine
             && accumulator.GetCpuBackingForContiguousWrite(out int off) is { } arr)
         {
             for (int i = 0; i < DistillationLossComponents.Count; i++)
-                arr[off + i] = numOps.Add(arr[off + i], numOps.FromDouble(sums[i]));
+            {
+                if (typeof(T) == typeof(float) && i is DistillationLossComponents.Rows or DistillationLossComponents.LabeledRows
+                    && numOps.ToDouble(arr[off + i]) + sums[i] > DistillationLossComponents.MaxExactFloatCount)
+                    arr[off + i] = numOps.FromDouble(double.NaN);
+                else
+                    arr[off + i] = numOps.Add(arr[off + i], numOps.FromDouble(sums[i]));
+            }
             accumulator.IncrementVersion();
             return;
         }
@@ -764,7 +812,8 @@ public partial class CpuEngine
         for (int i = 0; i < delta.Length; i++)
             delta[i] = numOps.FromDouble(sums[i]);
         using (GradientTape<T>.NoGrad())
-            engine.TensorAddInPlace(accumulator, new Tensor<T>(delta, new[] { DistillationLossComponents.Count }));
+            AddDistillationDelta(engine, accumulator, new Tensor<T>(delta, new[] { DistillationLossComponents.Count }),
+                (int)sums[DistillationLossComponents.Rows], (int)sums[DistillationLossComponents.LabeledRows]);
     }
 
     // Engine-composed components for the decomposed full-vocabulary path; runs lazily under GraphMode and on device
@@ -779,6 +828,7 @@ public partial class CpuEngine
         Tensor<T>? hardSum,
         double temperature,
         int rows,
+        int labeledRows,
         Tensor<T> accumulator)
     {
         using var noGrad = GradientTape<T>.NoGrad();
@@ -792,7 +842,7 @@ public partial class CpuEngine
         var agreeRows = engine.ReduceMax(engine.TensorMultiply(atMaxS, atMaxT), new[] { classAxis }, keepDims: false);
         var agreement = engine.ReduceSum(agreeRows, Enumerable.Range(0, agreeRows.Rank).ToArray(), keepDims: false);
         AddComposedComponents(engine, numOps, engine.TensorMultiplyScalar(softKlSum, numOps.FromDouble(temperature * temperature)),
-            hardSum, entropy, agreement, rows, accumulator);
+            hardSum, entropy, agreement, rows, labeledRows, accumulator);
     }
 
     private static void AccumulateSparseComponentsDecomposed<T>(
@@ -805,6 +855,7 @@ public partial class CpuEngine
         Tensor<T>? hardSum,
         double temperature,
         int rows,
+        int labeledRows,
         int k,
         Tensor<T> accumulator)
     {
@@ -821,7 +872,7 @@ public partial class CpuEngine
         var stuMax = engine.Reshape(engine.ReduceMax(stu2D, new[] { 1 }, keepDims: false), new[] { rows });
         var agreement = engine.ReduceSum(engine.TensorEquals(stuAtBest, stuMax), new[] { 0 }, keepDims: false);
         AddComposedComponents(engine, numOps, engine.TensorMultiplyScalar(softKlSum, numOps.FromDouble(temperature * temperature)),
-            hardSum, entropy, agreement, rows, accumulator);
+            hardSum, entropy, agreement, rows, labeledRows, accumulator);
     }
 
     private static void AddComposedComponents<T>(
@@ -832,6 +883,7 @@ public partial class CpuEngine
         Tensor<T> entropy,
         Tensor<T> agreement,
         int rows,
+        int labeledRows,
         Tensor<T> accumulator)
     {
         var one = new[] { 1 };
@@ -842,12 +894,28 @@ public partial class CpuEngine
             engine.Reshape(entropy, one),
             engine.Reshape(agreement, one),
             new Tensor<T>(new[] { numOps.FromDouble(rows) }, one),
-            new Tensor<T>(new[] { hard is null ? numOps.Zero : numOps.FromDouble(rows) }, one),
+            new Tensor<T>(new[] { numOps.FromDouble(labeledRows) }, one),
         };
         // On a device engine the sums stay on the device: a resident accumulator takes the device in-place add.
         if (engine.TryGet<DirectGpuTensorEngine>(out var gpu) && accumulator is Tensor<float> accF)
             gpu.EnsureDistillationAccumulatorResident(accF);
-        engine.TensorAddInPlace(accumulator, engine.TensorConcatenate(parts, 0));
+        AddDistillationDelta(engine, accumulator, engine.TensorConcatenate(parts, 0), rows, labeledRows);
+    }
+
+    private static void AddDistillationDelta<T>(IEngine engine, Tensor<T> accumulator, Tensor<T> delta, int rows, int labeledRows)
+    {
+        if (typeof(T) == typeof(float))
+        {
+            // Compare the existing count with the remaining exact capacity before the FP32 addition can round.
+            // NaN thresholds leave the four non-counter slots unchanged under the ordered comparison.
+            var ops = MathHelper.GetNumericOperations<T>();
+            var limits = Enumerable.Repeat(ops.FromDouble(double.NaN), DistillationLossComponents.Count).ToArray();
+            limits[DistillationLossComponents.Rows] = ops.FromDouble(DistillationLossComponents.MaxExactFloatCount - rows);
+            limits[DistillationLossComponents.LabeledRows] = ops.FromDouble(DistillationLossComponents.MaxExactFloatCount - labeledRows);
+            var overLimit = engine.TensorGreaterThan(accumulator, new Tensor<T>(limits, new[] { limits.Length }));
+            delta = engine.TensorWhere(overLimit, Tensor<T>.CreateDefault(new[] { limits.Length }, ops.FromDouble(double.NaN)), delta);
+        }
+        engine.TensorAddInPlace(accumulator, delta);
     }
 
     private static void WriteScalarFloatInto(IEngine eng, float value, Tensor<float> output)
@@ -1036,6 +1104,7 @@ public partial class CpuEngine
             int so = zsOff + r * cols;
             int to = ztOff + r * cols;
             int stBase = r * FullDistillationFloatState.Stride;
+            bool rowLabeled = comps is not null && hasLabels && (idxArr is null || (uint)idxArr[idxOff + r] < (uint)cols);
 
             float maxS = SimdRowMax(zs, so, cols);
             float maxT = SimdRowMax(zt, to, cols);
@@ -1052,11 +1121,11 @@ public partial class CpuEngine
                 {
                     int cb = r * DistillationLossComponents.Count;
                     comps[cb + DistillationLossComponents.SoftKlTemperatureScaled] = float.NaN;
-                    comps[cb + DistillationLossComponents.HardCrossEntropy] = float.NaN;
+                    comps[cb + DistillationLossComponents.HardCrossEntropy] = rowLabeled ? float.NaN : 0;
                     comps[cb + DistillationLossComponents.TeacherEntropy] = float.NaN;
                     comps[cb + DistillationLossComponents.Top1Agreement] = float.NaN;
                     comps[cb + DistillationLossComponents.Rows] = 1f;
-                    comps[cb + DistillationLossComponents.LabeledRows] = hasLabels ? 1f : 0f;
+                    comps[cb + DistillationLossComponents.LabeledRows] = rowLabeled ? 1f : 0f;
                 }
                 return;
             }
@@ -1165,7 +1234,7 @@ public partial class CpuEngine
                 comps[cb + DistillationLossComponents.TeacherEntropy] = entRow;
                 comps[cb + DistillationLossComponents.Top1Agreement] = agreeRow;
                 comps[cb + DistillationLossComponents.Rows] = 1f;
-                comps[cb + DistillationLossComponents.LabeledRows] = hasLabels ? 1f : 0f;
+                comps[cb + DistillationLossComponents.LabeledRows] = rowLabeled ? 1f : 0f;
             }
             float rowTotal = softWeight * (klRow * tempSq) + alpha * hardRow;
             stats[stBase] = maxS;
@@ -1677,6 +1746,7 @@ public partial class CpuEngine
             int qo = qOff + r * k;
             int io = topOff + r * k;
             int stBase = r * SparseDistillationFloatState.Stride;
+            bool rowLabeled = comps is not null && hasLabels && (tgtIdx is null || (uint)tgtIdx[tgtOff + r] < (uint)cols);
 
             float maxS = SimdRowMax(zs, so, cols);
             if (float.IsNaN(maxS) || float.IsPositiveInfinity(maxS) || float.IsNegativeInfinity(maxS))
@@ -1687,11 +1757,11 @@ public partial class CpuEngine
                 {
                     int cb = r * DistillationLossComponents.Count;
                     comps[cb + DistillationLossComponents.SoftKlTemperatureScaled] = float.NaN;
-                    comps[cb + DistillationLossComponents.HardCrossEntropy] = float.NaN;
+                    comps[cb + DistillationLossComponents.HardCrossEntropy] = rowLabeled ? float.NaN : 0;
                     comps[cb + DistillationLossComponents.TeacherEntropy] = float.NaN;
                     comps[cb + DistillationLossComponents.Top1Agreement] = float.NaN;
                     comps[cb + DistillationLossComponents.Rows] = 1f;
-                    comps[cb + DistillationLossComponents.LabeledRows] = hasLabels ? 1f : 0f;
+                    comps[cb + DistillationLossComponents.LabeledRows] = rowLabeled ? 1f : 0f;
                 }
                 return;
             }
@@ -1748,7 +1818,7 @@ public partial class CpuEngine
                     sumTopKl = float.NaN;
                 else if (q > 0f)
                     sumTopKl += q * ((float)Math.Log(q) - stuLog);
-                if (comps is not null && q > 0f) entRow -= q * (float)Math.Log(q);
+                if (comps is not null && (q > 0f || float.IsNaN(q))) entRow -= q * (float)Math.Log(q);
             }
 
             float qTail = 0f;
@@ -1812,7 +1882,7 @@ public partial class CpuEngine
                 comps[cb + DistillationLossComponents.TeacherEntropy] = entRow;
                 comps[cb + DistillationLossComponents.Top1Agreement] = agreeRow;
                 comps[cb + DistillationLossComponents.Rows] = 1f;
-                comps[cb + DistillationLossComponents.LabeledRows] = hasLabels ? 1f : 0f;
+                comps[cb + DistillationLossComponents.LabeledRows] = rowLabeled ? 1f : 0f;
             }
             float rowTotal = softWeight * (rowKl * tempSq) + alpha * hardRow;
             stats[stBase] = maxS;
@@ -2621,6 +2691,7 @@ public partial class CpuEngine
             int so = zsOff + r * cols;
             int to = ztOff + r * cols;
             int stBase = r * FullDistillationDoubleState.Stride;
+            bool rowLabeled = comps is not null && hasLabels && (idxArr is null || (uint)idxArr[idxOff + r] < (uint)cols);
             double maxS = double.NegativeInfinity;
             double maxT = double.NegativeInfinity;
             for (int c = 0; c < cols; c++)
@@ -2642,11 +2713,11 @@ public partial class CpuEngine
                 {
                     int cb = r * DistillationLossComponents.Count;
                     comps[cb + DistillationLossComponents.SoftKlTemperatureScaled] = double.NaN;
-                    comps[cb + DistillationLossComponents.HardCrossEntropy] = double.NaN;
+                    comps[cb + DistillationLossComponents.HardCrossEntropy] = rowLabeled ? double.NaN : 0;
                     comps[cb + DistillationLossComponents.TeacherEntropy] = double.NaN;
                     comps[cb + DistillationLossComponents.Top1Agreement] = double.NaN;
                     comps[cb + DistillationLossComponents.Rows] = 1.0;
-                    comps[cb + DistillationLossComponents.LabeledRows] = hasLabels ? 1.0 : 0.0;
+                    comps[cb + DistillationLossComponents.LabeledRows] = rowLabeled ? 1.0 : 0.0;
                 }
                 return;
             }
@@ -2708,7 +2779,7 @@ public partial class CpuEngine
                 comps[cb + DistillationLossComponents.TeacherEntropy] = entRow;
                 comps[cb + DistillationLossComponents.Top1Agreement] = agreeRow;
                 comps[cb + DistillationLossComponents.Rows] = 1.0;
-                comps[cb + DistillationLossComponents.LabeledRows] = hasLabels ? 1.0 : 0.0;
+                comps[cb + DistillationLossComponents.LabeledRows] = rowLabeled ? 1.0 : 0.0;
             }
             stats[stBase] = maxS;
             stats[stBase + 1] = logSumST;
@@ -3140,6 +3211,7 @@ public partial class CpuEngine
             int qo = qOff + r * k;
             int io = topOff + r * k;
             int stBase = r * SparseDistillationDoubleState.Stride;
+            bool rowLabeled = comps is not null && hasLabels && (tgtIdx is null || (uint)tgtIdx[tgtOff + r] < (uint)cols);
 
             double maxS = double.NegativeInfinity;
             for (int c = 0; c < cols; c++)
@@ -3157,11 +3229,11 @@ public partial class CpuEngine
                 {
                     int cb = r * DistillationLossComponents.Count;
                     comps[cb + DistillationLossComponents.SoftKlTemperatureScaled] = double.NaN;
-                    comps[cb + DistillationLossComponents.HardCrossEntropy] = double.NaN;
+                    comps[cb + DistillationLossComponents.HardCrossEntropy] = rowLabeled ? double.NaN : 0;
                     comps[cb + DistillationLossComponents.TeacherEntropy] = double.NaN;
                     comps[cb + DistillationLossComponents.Top1Agreement] = double.NaN;
                     comps[cb + DistillationLossComponents.Rows] = 1.0;
-                    comps[cb + DistillationLossComponents.LabeledRows] = hasLabels ? 1.0 : 0.0;
+                    comps[cb + DistillationLossComponents.LabeledRows] = rowLabeled ? 1.0 : 0.0;
                 }
                 return;
             }
@@ -3193,7 +3265,7 @@ public partial class CpuEngine
                     sumTopKl = double.NaN;
                 else if (q > 0.0)
                     sumTopKl += q * (Math.Log(q) - stuLog);
-                if (comps is not null && q > 0.0) entRow -= q * Math.Log(q);
+                if (comps is not null && (q > 0.0 || double.IsNaN(q))) entRow -= q * Math.Log(q);
             }
 
             double qTail = 0.0;
@@ -3257,7 +3329,7 @@ public partial class CpuEngine
                 comps[cb + DistillationLossComponents.TeacherEntropy] = entRow;
                 comps[cb + DistillationLossComponents.Top1Agreement] = agreeRow;
                 comps[cb + DistillationLossComponents.Rows] = 1.0;
-                comps[cb + DistillationLossComponents.LabeledRows] = hasLabels ? 1.0 : 0.0;
+                comps[cb + DistillationLossComponents.LabeledRows] = rowLabeled ? 1.0 : 0.0;
             }
             stats[stBase] = maxS;
             stats[stBase + 1] = logSumST;

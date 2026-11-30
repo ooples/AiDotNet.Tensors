@@ -79,9 +79,8 @@ internal static class CudaDispatchPolicy
     /// <list type="bullet">
     /// <item>setting <c>AIDOTNET_DISABLE_TF32</c> to any non-empty value
     /// before process startup (checked at <see cref="CudaBackend"/> init time), or</item>
-    /// <item>flipping the static <see cref="AllowTF32"/> property at runtime —
-    /// changes take effect on the next <see cref="CudaBackend"/> instance
-    /// (current backends keep the math mode they were initialized with).</item>
+    /// <item>setting <see cref="AllowTF32"/> at runtime. Fused MoE dispatch reads it on each launch.
+    /// cuBLAS handles retain their math mode until a new <see cref="CudaBackend"/> is created.</item>
     /// </list></para>
     /// <para>When to disable: numerical-reproducibility runs that need bit-exact
     /// fp32 arithmetic (regression tests pinned to a reference output), Volta or

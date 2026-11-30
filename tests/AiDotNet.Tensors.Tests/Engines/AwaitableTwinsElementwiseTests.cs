@@ -221,7 +221,10 @@ public sealed class AwaitableTwinsElementwiseCpuTests
         {
             var task = c.Run(engine);
             Assert.True(task.IsCompletedSuccessfully, c.Name);
-            Assert.Equal(c.Expected(cpu).ToArray(), task.Result.ToArray());
+            var expected = c.Expected(cpu);
+            var actual = task.Result;
+            Assert.Equal(expected.Shape.ToArray(), actual.Shape.ToArray());
+            Assert.Equal(expected.ToArray(), actual.ToArray());
         }
     }
 

@@ -392,31 +392,32 @@ __kernel void parity210_copysign(
     out[gid] = as_float((sb >> 31) != 0u && sm != 0u && sm <= 0x7F800000u ? (mag | 0x80000000u) : mag);
 }
 
+// Keep exceptional values as raw bits under -cl-finite-math-only. Both operations
+// return +0 for a zero divisor (including a NaN dividend) and NaN for other nonfinite pairs.
+inline uint parity210_mod_bits(uint aBits, uint bBits, int useFloor)
+{
+    uint aMagnitude = aBits & 0x7FFFFFFFu, bMagnitude = bBits & 0x7FFFFFFFu;
+    if (bMagnitude == 0u) return 0u;
+    if (aMagnitude >= 0x7F800000u || bMagnitude >= 0x7F800000u) return 0x7FC00000u;
+    float a = as_float(aBits), b = as_float(bBits);
+    float quotient = a / b;
+    return as_uint(a - (useFloor ? floor(quotient) : trunc(quotient)) * b);
+}
+
 __kernel void parity210_fmod(
-    __global const float* a, __global const float* b,
-    __global float* out, const int size)
+    __global const uint* a, __global const uint* b,
+    __global uint* out, const int size)
 {
     int gid = get_global_id(0);
-    if (gid >= size) return;
-    // IEngine.TensorFmod: a zero divisor gives 0, otherwise a - trunc(a / b) * b (so an infinite divisor gives NaN).
-    float av = a[gid], bv = b[gid];
-    out[gid] = bv == 0.0f ? 0.0f : av - trunc(av / bv) * bv;
+    if (gid < size) out[gid] = parity210_mod_bits(a[gid], b[gid], 0);
 }
 
 __kernel void parity210_remainder(
-    __global const float* a, __global const float* b,
-    __global float* out, const int size)
+    __global const uint* a, __global const uint* b,
+    __global uint* out, const int size)
 {
     int gid = get_global_id(0);
-    if (gid >= size) return;
-    float av = a[gid], bv = b[gid];
-    // A zero divisor gives 0 whatever the dividend, NaN included, as IEngine.TensorRemainder; tested on the bits, since
-    // -cl-finite-math-only lets the compiler assume no operand is NaN.
-    if ((as_uint(bv) & 0x7FFFFFFFu) == 0u) { out[gid] = 0.0f; return; }
-    // Otherwise NaN in either operand gives NaN, which the same flag would let a floor-based remainder drop.
-    if (xf_isnan(as_uint(av)) || xf_isnan(as_uint(bv))) { out[gid] = as_float(0x7FC00000u); return; }
-    float q = floor(av / bv);
-    out[gid] = av - q * bv;
+    if (gid < size) out[gid] = parity210_mod_bits(a[gid], b[gid], 1);
 }
 
 __kernel void parity210_float_power(

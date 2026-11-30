@@ -27,7 +27,14 @@ public sealed partial class WebGpuAwaitableBackend
         => _core.Parity210FlipAxisAsync(input, output, outerSize, axisSize, innerSize);
 
     Task IAwaitableGpuBackend.Parity210Roll1DAsync(IGpuBuffer input, IGpuBuffer output, int outerSize, int axisSize, int innerSize, int shift)
-        => _core.Parity210Roll1DAsync(input, output, outerSize, axisSize, innerSize, shift);
+    {
+        if (axisSize > 0)
+        {
+            shift %= axisSize;
+            if (shift < 0) shift += axisSize;
+        }
+        return _core.Parity210Roll1DAsync(input, output, outerSize, axisSize, innerSize, shift);
+    }
 
     Task IAwaitableGpuBackend.Parity210TriuAsync(IGpuBuffer input, IGpuBuffer output, int batchSize, int rows, int cols, int diagonal)
         => _core.Parity210TriuAsync(input, output, batchSize, rows, cols, diagonal);

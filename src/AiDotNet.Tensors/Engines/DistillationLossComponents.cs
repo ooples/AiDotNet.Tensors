@@ -9,12 +9,24 @@ namespace AiDotNet.Tensors.Engines;
 /// for <see cref="HardCrossEntropy"/>) when it reads the accumulator, typically once per epoch or log interval.
 /// </summary>
 /// <remarks>
-/// The components come out of the loss kernel's own pass over the logits (the same softmax and log-sum-exp the loss
-/// uses), so requesting them adds no pass over the logits and no host synchronization: the accumulator stays on the
-/// engine's device until the caller reads it.
+/// Supported fused kernels collect components during the forward pass and update a contiguous device accumulator
+/// without a host read. Decomposed execution can make extra passes, including for agreement. A sliced accumulator
+/// or backend fallback can require host transfers. For FP32, each row counter independently becomes NaN when its
+/// total exceeds <see cref="MaxExactFloatCount"/>. Reset the accumulator between logging windows to restart counting.
 /// </remarks>
 public static class DistillationLossComponents
 {
+    internal static readonly string CKernelDefines = $@"
+#define KD_SOFT_KL {SoftKlTemperatureScaled}
+#define KD_HARD_CE {HardCrossEntropy}
+#define KD_ENTROPY {TeacherEntropy}
+#define KD_AGREEMENT {Top1Agreement}
+#define KD_ROWS {Rows}
+#define KD_LABELED_ROWS {LabeledRows}
+#define KD_COUNT {Count}
+#define KD_MAX_EXACT_COUNT {MaxExactFloatCount}
+";
+
     /// <summary>Sum over rows of <c>T^2 * KL(teacher_T || student_T)</c>, the soft term at its usual scale.</summary>
     public const int SoftKlTemperatureScaled = 0;
 
@@ -38,6 +50,9 @@ public static class DistillationLossComponents
 
     /// <summary>Number of accumulated rows that carried a hard-label term.</summary>
     public const int LabeledRows = 5;
+
+    /// <summary>Largest consecutive integer exactly representable by an FP32 counter.</summary>
+    public const int MaxExactFloatCount = 1 << 24;
 
     /// <summary>Length of the accumulator tensor.</summary>
     public const int Count = 6;

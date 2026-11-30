@@ -47,6 +47,33 @@ public sealed class AsyncTrainingRoutingTests
     }
 
     [Fact]
+    public async Task Routed_division_preserves_representable_divisor_gradients()
+    {
+        var cpu = new CpuEngine();
+        var numerator = new Tensor<float>(new[] { 1e-16f, 1e30f }, new[] { 2 });
+        var divisor = new Tensor<float>(new[] { 1e16f, 1e30f }, new[] { 2 });
+        var upstream = new Tensor<float>(new[] { 1e28f, 1e30f }, new[] { 2 });
+        var parameters = new[] { divisor };
+        using var current = AiDotNetEngine.UseInCurrentContext(cpu);
+        ICompiledTrainingPlan<float> plan;
+        using (var scope = GraphMode.EnableTraining(parameters))
+        {
+            scope.BindEngineIfUnset(cpu);
+            cpu.ReduceSum(cpu.TensorMultiply(cpu.TensorDivide(numerator, divisor), upstream));
+            plan = scope.CompileTraining(parameters);
+        }
+        using (plan)
+        {
+            Assert.Null(((CompiledTrainingPlan<float>)plan).RoutedStepBlocker);
+            await plan.StepAsync(new CountingAsyncEngine(cpu), new AsyncSgd<float>(0.0));
+            var gradient = plan.Gradients[0].ToArray();
+            // (a / b) / b underflows in the first lane; b * b overflows in the second.
+            Assert.InRange(gradient[0], -1.001e-20f, -0.999e-20f);
+            Assert.InRange(gradient[1], -1.001f, -0.999f);
+        }
+    }
+
+    [Fact]
     public async Task The_forward_and_backward_run_on_the_async_engine_not_only_the_update()
     {
         var (w, b, x, y) = AsyncEngineParityTests.TrainingData();
@@ -159,12 +186,18 @@ public sealed class AsyncTrainingRoutingTests
         backend.Gate = gate.Task;
         var before = w.ToArray();
         var running = ((ICompiledTrainingPlan<float>)plan).StepAsync(engine, new AsyncSgd<float>(0.05)).AsTask();
-        while (backend.Kernels == 0) await Task.Delay(1);
-        int launched = backend.Kernels;
-
-        plan.Dispose(); // returns at once
-        Assert.False(running.IsCompleted);
-        gate.SetResult(true);
+        int launched;
+        try
+        {
+            await HostAwaitableBackend.WaitUntil(() => backend.Kernels > 0, running);
+            launched = backend.Kernels;
+            plan.Dispose(); // returns at once
+            Assert.False(running.IsCompleted);
+        }
+        finally
+        {
+            gate.TrySetResult(true);
+        }
         await Assert.ThrowsAsync<ObjectDisposedException>(() => running);
         Assert.Equal(launched, backend.Kernels);
         Assert.Equal(before, w.ToArray()); // no update was applied

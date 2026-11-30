@@ -60,6 +60,9 @@ internal static class KnowledgeDistillationKernelLimits
 /// </remarks>
 internal interface IKnowledgeDistillationBackend
 {
+    /// <summary>Whether this backend accepts a resident accumulator in its forward command.</summary>
+    bool AccumulatesComponentsInForward { get; }
+
     /// <summary>
     /// Computes the forward pass of full-vocabulary temperature-scaled KL + optional hard cross-entropy distillation loss,
     /// writing per-row statistics to <paramref name="rowStats"/> (<c>6 * rows</c> floats) and the batch-mean scalar loss
@@ -76,7 +79,8 @@ internal interface IKnowledgeDistillationBackend
         int cols,
         float temperature,
         float alpha,
-        int componentOffset = 0);
+        int componentOffset = 0,
+        IGpuBuffer? inlineAccumulator = null);
 
     /// <summary>
     /// Computes the one-pass backward gradient with respect to <paramref name="studentLogits"/> for full-vocabulary
@@ -114,7 +118,8 @@ internal interface IKnowledgeDistillationBackend
         int k,
         float temperature,
         float alpha,
-        int componentOffset = 0);
+        int componentOffset = 0,
+        IGpuBuffer? inlineAccumulator = null);
 
     /// <summary>
     /// Computes the <c>O(cols + k)</c> backward gradient with respect to <paramref name="studentLogits"/> for sparse Top-K

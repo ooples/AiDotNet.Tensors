@@ -9,6 +9,19 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
 
 public sealed partial class WebGpuBackend : IKnowledgeDistillationBackend
 {
+    bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => false;
+
+    private static readonly string WgslComponentLayout = $@"
+const KD_SOFT_KL: u32 = {DistillationLossComponents.SoftKlTemperatureScaled}u;
+const KD_HARD_CE: u32 = {DistillationLossComponents.HardCrossEntropy}u;
+const KD_ENTROPY: u32 = {DistillationLossComponents.TeacherEntropy}u;
+const KD_AGREEMENT: u32 = {DistillationLossComponents.Top1Agreement}u;
+const KD_ROWS: u32 = {DistillationLossComponents.Rows}u;
+const KD_LABELED_ROWS: u32 = {DistillationLossComponents.LabeledRows}u;
+const KD_COUNT: u32 = {DistillationLossComponents.Count}u;
+const KD_MAX_EXACT_COUNT: u32 = {DistillationLossComponents.MaxExactFloatCount}u;
+";
+
     private static string? s_wgslKdReduceLossStrided;
     private static string? s_wgslKdAccumulateComponents;
     private static string? s_wgslKdFullFwdDense;
@@ -57,44 +70,57 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>) {
 }
 "u8);
 
-    internal static string WgslKdAccumulateComponents => s_wgslKdAccumulateComponents ??= GeneratedKernelUtf8.Decode(@"
+    internal static string WgslKdAccumulateComponents => s_wgslKdAccumulateComponents ??= WgslComponentLayout + GeneratedKernelUtf8.Decode(@"
 @group(0) @binding(0) var<storage, read> row_stats_buf : array<f32>;
 @group(0) @binding(1) var<storage, read_write> acc_buf : array<f32>;
 struct Params { rows : u32, compOffset : u32, pad0 : u32, pad1 : u32 };
 @group(0) @binding(2) var<uniform> p : Params;
 
 var<workgroup> sdata : array<f32, 256>;
+var<workgroup> counts : array<u32, 256>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_id) lid : vec3<u32>) {
     let tid : u32 = lid.x;
     var slot : u32 = 0u;
     loop {
-        if (slot >= 6u) { break; }
+        if (slot >= KD_COUNT) { break; }
+        let isCount = slot == KD_ROWS || slot == KD_LABELED_ROWS;
+        var count = 0u;
         var localSum : f32 = 0.0;
         var r : u32 = tid;
         loop {
             if (r >= p.rows) { break; }
-            localSum = localSum + row_stats_buf[p.compOffset + r * 6u + slot];
+            let value = row_stats_buf[p.compOffset + r * KD_COUNT + slot];
+            if (isCount) { count += u32(value); } else { localSum += value; }
             r = r + 256u;
         }
         sdata[tid] = localSum;
+        counts[tid] = count;
         workgroupBarrier();
         var st : u32 = 128u;
         loop {
             if (st == 0u) { break; }
-            if (tid < st) { sdata[tid] = sdata[tid] + sdata[tid + st]; }
+            if (tid < st) {
+                if (isCount) { counts[tid] += counts[tid + st]; } else { sdata[tid] += sdata[tid + st]; }
+            }
             workgroupBarrier();
             st = st >> 1u;
         }
-        if (tid == 0u) { acc_buf[slot] = acc_buf[slot] + sdata[0]; }
+        if (tid == 0u) {
+            if (isCount) {
+                let n = counts[0];
+                let overflow = n > KD_MAX_EXACT_COUNT || acc_buf[slot] > f32(KD_MAX_EXACT_COUNT - n);
+                acc_buf[slot] = select(acc_buf[slot] + f32(n), bitcast<f32>(0x7fc00000u), overflow);
+            } else { acc_buf[slot] += sdata[0]; }
+        }
         workgroupBarrier();
         slot = slot + 1u;
     }
 }
 "u8);
 
-    internal static string WgslKdFullFwdDense => s_wgslKdFullFwdDense ??= GeneratedKernelUtf8.Decode(@"
+    internal static string WgslKdFullFwdDense => s_wgslKdFullFwdDense ??= WgslComponentLayout + GeneratedKernelUtf8.Decode(@"
 @group(0) @binding(0) var<storage, read> student_buf : array<f32>;
 @group(0) @binding(1) var<storage, read> teacher_buf : array<f32>;
 @group(0) @binding(2) var<storage, read> dense_targets_buf : array<f32>;
@@ -204,13 +230,13 @@ fn main(
                     sIdx = sIdx + 1u;
                 }
                 if (p.compOffset > 0u) {
-                    let cb : u32 = p.compOffset + row * 6u;
-                    row_stats_buf[cb] = qnan;
-                    row_stats_buf[cb + 1u] = qnan;
-                    row_stats_buf[cb + 2u] = qnan;
-                    row_stats_buf[cb + 3u] = qnan;
-                    row_stats_buf[cb + 4u] = 1.0;
-                    row_stats_buf[cb + 5u] = select(0.0, 1.0, p.hasLabels != 0u);
+                    let cb : u32 = p.compOffset + row * KD_COUNT;
+                    row_stats_buf[cb + KD_SOFT_KL] = qnan;
+                    row_stats_buf[cb + KD_HARD_CE] = select(0.0, qnan, p.hasLabels != 0u);
+                    row_stats_buf[cb + KD_ENTROPY] = qnan;
+                    row_stats_buf[cb + KD_AGREEMENT] = qnan;
+                    row_stats_buf[cb + KD_ROWS] = 1.0;
+                    row_stats_buf[cb + KD_LABELED_ROWS] = select(0.0, 1.0, p.hasLabels != 0u);
                 }
             }
             workgroupBarrier();
@@ -284,13 +310,13 @@ fn main(
             row_stats_buf[st + 4u] = logSumS1;
             row_stats_buf[st + 5u] = p.softWeight * (klRow * p.tempSq) + p.alphaVal * hardRow;
             if (p.compOffset > 0u) {
-                let cb : u32 = p.compOffset + row * 6u;
-                row_stats_buf[cb] = klRow * p.tempSq;
-                row_stats_buf[cb + 1u] = select(0.0, hardRow, p.hasLabels != 0u);
-                row_stats_buf[cb + 2u] = entRow;
-                row_stats_buf[cb + 3u] = agreeRow;
-                row_stats_buf[cb + 4u] = 1.0;
-                row_stats_buf[cb + 5u] = select(0.0, 1.0, p.hasLabels != 0u);
+                let cb : u32 = p.compOffset + row * KD_COUNT;
+                row_stats_buf[cb + KD_SOFT_KL] = klRow * p.tempSq;
+                row_stats_buf[cb + KD_HARD_CE] = select(0.0, hardRow, p.hasLabels != 0u);
+                row_stats_buf[cb + KD_ENTROPY] = entRow;
+                row_stats_buf[cb + KD_AGREEMENT] = agreeRow;
+                row_stats_buf[cb + KD_ROWS] = 1.0;
+                row_stats_buf[cb + KD_LABELED_ROWS] = select(0.0, 1.0, p.hasLabels != 0u);
             }
         }
         workgroupBarrier();
@@ -299,7 +325,7 @@ fn main(
 }
 "u8);
 
-    internal static string WgslKdFullFwdIndex => s_wgslKdFullFwdIndex ??= GeneratedKernelUtf8.Decode(@"
+    internal static string WgslKdFullFwdIndex => s_wgslKdFullFwdIndex ??= WgslComponentLayout + GeneratedKernelUtf8.Decode(@"
 @group(0) @binding(0) var<storage, read> student_buf : array<f32>;
 @group(0) @binding(1) var<storage, read> teacher_buf : array<f32>;
 @group(0) @binding(2) var<storage, read> target_idx_buf : array<i32>;
@@ -409,13 +435,13 @@ fn main(
                     sIdx = sIdx + 1u;
                 }
                 if (p.compOffset > 0u) {
-                    let cb : u32 = p.compOffset + row * 6u;
-                    row_stats_buf[cb] = qnan;
-                    row_stats_buf[cb + 1u] = qnan;
-                    row_stats_buf[cb + 2u] = qnan;
-                    row_stats_buf[cb + 3u] = qnan;
-                    row_stats_buf[cb + 4u] = 1.0;
-                    row_stats_buf[cb + 5u] = 1.0;
+                    let cb : u32 = p.compOffset + row * KD_COUNT;
+                    row_stats_buf[cb + KD_SOFT_KL] = qnan;
+                    row_stats_buf[cb + KD_HARD_CE] = select(0.0, qnan, u32(target_idx_buf[row]) < p.cols);
+                    row_stats_buf[cb + KD_ENTROPY] = qnan;
+                    row_stats_buf[cb + KD_AGREEMENT] = qnan;
+                    row_stats_buf[cb + KD_ROWS] = 1.0;
+                    row_stats_buf[cb + KD_LABELED_ROWS] = select(0.0, 1.0, u32(target_idx_buf[row]) < p.cols);
                 }
             }
             workgroupBarrier();
@@ -477,13 +503,13 @@ fn main(
             row_stats_buf[st + 4u] = logSumS1;
             row_stats_buf[st + 5u] = p.softWeight * (klRow * p.tempSq) + p.alphaVal * hardRow;
             if (p.compOffset > 0u) {
-                let cb : u32 = p.compOffset + row * 6u;
-                row_stats_buf[cb] = klRow * p.tempSq;
-                row_stats_buf[cb + 1u] = hardRow;
-                row_stats_buf[cb + 2u] = entRow;
-                row_stats_buf[cb + 3u] = agreeRow;
-                row_stats_buf[cb + 4u] = 1.0;
-                row_stats_buf[cb + 5u] = 1.0;
+                let cb : u32 = p.compOffset + row * KD_COUNT;
+                row_stats_buf[cb + KD_SOFT_KL] = klRow * p.tempSq;
+                row_stats_buf[cb + KD_HARD_CE] = hardRow;
+                row_stats_buf[cb + KD_ENTROPY] = entRow;
+                row_stats_buf[cb + KD_AGREEMENT] = agreeRow;
+                row_stats_buf[cb + KD_ROWS] = 1.0;
+                row_stats_buf[cb + KD_LABELED_ROWS] = select(0.0, 1.0, u32(target_idx_buf[row]) < p.cols);
             }
         }
         workgroupBarrier();
@@ -699,7 +725,7 @@ fn main(
 }
 "u8);
 
-    internal static string WgslKdSparseFwdDense => s_wgslKdSparseFwdDense ??= GeneratedKernelUtf8.Decode(@"
+    internal static string WgslKdSparseFwdDense => s_wgslKdSparseFwdDense ??= WgslComponentLayout + GeneratedKernelUtf8.Decode(@"
 @group(0) @binding(0) var<storage, read> student_buf : array<f32>;
 @group(0) @binding(1) var<storage, read> top_probs_buf : array<f32>;
 @group(0) @binding(2) var<storage, read> top_idx_buf : array<i32>;
@@ -831,13 +857,13 @@ fn main(
                     sIdx = sIdx + 1u;
                 }
                 if (p.compOffset > 0u) {
-                    let cb : u32 = p.compOffset + row * 6u;
-                    row_stats_buf[cb] = qnan;
-                    row_stats_buf[cb + 1u] = qnan;
-                    row_stats_buf[cb + 2u] = qnan;
-                    row_stats_buf[cb + 3u] = qnan;
-                    row_stats_buf[cb + 4u] = 1.0;
-                    row_stats_buf[cb + 5u] = select(0.0, 1.0, p.hasLabels != 0u);
+                    let cb : u32 = p.compOffset + row * KD_COUNT;
+                    row_stats_buf[cb + KD_SOFT_KL] = qnan;
+                    row_stats_buf[cb + KD_HARD_CE] = select(0.0, qnan, p.hasLabels != 0u);
+                    row_stats_buf[cb + KD_ENTROPY] = qnan;
+                    row_stats_buf[cb + KD_AGREEMENT] = qnan;
+                    row_stats_buf[cb + KD_ROWS] = 1.0;
+                    row_stats_buf[cb + KD_LABELED_ROWS] = select(0.0, 1.0, p.hasLabels != 0u);
                 }
             }
             workgroupBarrier();
@@ -885,6 +911,7 @@ fn main(
                 if (isFirst) { lsTop = lsTop + exp(stuLog); }
                 if (aidn_kd_isnan(q)) {
                     ltopKl = qnan;
+                    lent = qnan;
                 } else if (q > 0.0) {
                     ltopKl = ltopKl + q * (log(q) - stuLog);
                 }
@@ -1034,13 +1061,13 @@ fn main(
                 var agreeRow : f32 = 0.0;
                 if (topIdx >= 0i && student_buf[baseIdx + u32(topIdx)] == maxS) { agreeRow = 1.0; }
                 if (p.compOffset > 0u) {
-                    let cb : u32 = p.compOffset + row * 6u;
-                    row_stats_buf[cb] = rowKl * p.tempSq;
-                    row_stats_buf[cb + 1u] = select(0.0, hardRow, p.hasLabels != 0u);
-                    row_stats_buf[cb + 2u] = entRow;
-                    row_stats_buf[cb + 3u] = agreeRow;
-                    row_stats_buf[cb + 4u] = 1.0;
-                    row_stats_buf[cb + 5u] = select(0.0, 1.0, p.hasLabels != 0u);
+                    let cb : u32 = p.compOffset + row * KD_COUNT;
+                    row_stats_buf[cb + KD_SOFT_KL] = rowKl * p.tempSq;
+                    row_stats_buf[cb + KD_HARD_CE] = select(0.0, hardRow, p.hasLabels != 0u);
+                    row_stats_buf[cb + KD_ENTROPY] = entRow;
+                    row_stats_buf[cb + KD_AGREEMENT] = agreeRow;
+                    row_stats_buf[cb + KD_ROWS] = 1.0;
+                    row_stats_buf[cb + KD_LABELED_ROWS] = select(0.0, 1.0, p.hasLabels != 0u);
                 }
             }
         }
@@ -1050,7 +1077,7 @@ fn main(
 }
 "u8);
 
-    internal static string WgslKdSparseFwdIndex => s_wgslKdSparseFwdIndex ??= GeneratedKernelUtf8.Decode(@"
+    internal static string WgslKdSparseFwdIndex => s_wgslKdSparseFwdIndex ??= WgslComponentLayout + GeneratedKernelUtf8.Decode(@"
 @group(0) @binding(0) var<storage, read> student_buf : array<f32>;
 @group(0) @binding(1) var<storage, read> top_probs_buf : array<f32>;
 @group(0) @binding(2) var<storage, read> top_idx_buf : array<i32>;
@@ -1178,13 +1205,13 @@ fn main(
                     sIdx = sIdx + 1u;
                 }
                 if (p.compOffset > 0u) {
-                    let cb : u32 = p.compOffset + row * 6u;
-                    row_stats_buf[cb] = qnan;
-                    row_stats_buf[cb + 1u] = qnan;
-                    row_stats_buf[cb + 2u] = qnan;
-                    row_stats_buf[cb + 3u] = qnan;
-                    row_stats_buf[cb + 4u] = 1.0;
-                    row_stats_buf[cb + 5u] = 1.0;
+                    let cb : u32 = p.compOffset + row * KD_COUNT;
+                    row_stats_buf[cb + KD_SOFT_KL] = qnan;
+                    row_stats_buf[cb + KD_HARD_CE] = select(0.0, qnan, u32(target_idx_buf[row]) < p.cols);
+                    row_stats_buf[cb + KD_ENTROPY] = qnan;
+                    row_stats_buf[cb + KD_AGREEMENT] = qnan;
+                    row_stats_buf[cb + KD_ROWS] = 1.0;
+                    row_stats_buf[cb + KD_LABELED_ROWS] = select(0.0, 1.0, u32(target_idx_buf[row]) < p.cols);
                 }
             }
             workgroupBarrier();
@@ -1227,6 +1254,7 @@ fn main(
                 if (isFirst) { lsTop = lsTop + exp(stuLog); }
                 if (aidn_kd_isnan(q)) {
                     ltopKl = qnan;
+                    lent = qnan;
                 } else if (q > 0.0) {
                     ltopKl = ltopKl + q * (log(q) - stuLog);
                 }
@@ -1366,13 +1394,13 @@ fn main(
                 var agreeRow : f32 = 0.0;
                 if (topIdx >= 0i && student_buf[baseIdx + u32(topIdx)] == maxS) { agreeRow = 1.0; }
                 if (p.compOffset > 0u) {
-                    let cb : u32 = p.compOffset + row * 6u;
-                    row_stats_buf[cb] = rowKl * p.tempSq;
-                    row_stats_buf[cb + 1u] = hardRow;
-                    row_stats_buf[cb + 2u] = entRow;
-                    row_stats_buf[cb + 3u] = agreeRow;
-                    row_stats_buf[cb + 4u] = 1.0;
-                    row_stats_buf[cb + 5u] = 1.0;
+                    let cb : u32 = p.compOffset + row * KD_COUNT;
+                    row_stats_buf[cb + KD_SOFT_KL] = rowKl * p.tempSq;
+                    row_stats_buf[cb + KD_HARD_CE] = hardRow;
+                    row_stats_buf[cb + KD_ENTROPY] = entRow;
+                    row_stats_buf[cb + KD_AGREEMENT] = agreeRow;
+                    row_stats_buf[cb + KD_ROWS] = 1.0;
+                    row_stats_buf[cb + KD_LABELED_ROWS] = select(0.0, 1.0, u32(target_idx_buf[row]) < p.cols);
                 }
             }
         }
@@ -2045,8 +2073,10 @@ fn main(
         int cols,
         float temperature,
         float alpha,
-        int componentOffset)
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || IsInvalidWebGpuTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
             return false;
 
@@ -2129,13 +2159,21 @@ fn main(
 
         GpuBufferCapacity.Require(rowStats, statsElements, nameof(rowStats));
         GpuBufferCapacity.Require(accumulator, KnowledgeDistillationKernelLimits.ComponentStride, nameof(accumulator));
-        DispatchGeneratedFusedAsync(
-            "KdAccumulateComponents",
-            WgslKdAccumulateComponents,
-            new[] { rowStats, accumulator },
-            new[] { U32Bits(rows), U32Bits(componentOffset), 0f, 0f },
-            1).GetAwaiter().GetResult();
+        if (rowStats is not WebGpuBuffer stats || accumulator is not WebGpuBuffer acc || !stats.IsValid || !acc.IsValid)
+            return false;
+        EnqueueKdComponentSumsAsync(stats, acc, rows, componentOffset).GetAwaiter().GetResult();
         return true;
+    }
+
+    private async Task EnqueueKdComponentSumsAsync(WebGpuBuffer stats, WebGpuBuffer accumulator, int rows, int componentOffset)
+    {
+        int pipeline = await GetOrCreatePipelineAsync("KdAccumulateComponents", WgslKdAccumulateComponents, "main").ConfigureAwait(false);
+        using var uniforms = new WebGpuBuffer(new[] { U32Bits(rows), U32Bits(componentOffset), 0f, 0f },
+            WebGpuBufferUsage.Uniform | WebGpuBufferUsage.CopyDst);
+        using var bindings = new WebGpuBindGroup(pipeline, new[] { stats, accumulator });
+        // Dispatch submits to the queue before returning. Subsequent work and readbacks observe the queue order.
+        await WebGpuNativeBindings.DispatchComputeWithUniformsAsync(
+            pipeline, bindings.BindGroupId, uniforms.BufferId, 1, 1, 1).ConfigureAwait(false);
     }
 
     bool IKnowledgeDistillationBackend.TryDistillationLossBackward(
@@ -2213,8 +2251,10 @@ fn main(
         int k,
         float temperature,
         float alpha,
-        int componentOffset)
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
             || IsInvalidWebGpuTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
         {

@@ -3647,6 +3647,8 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         if (_storage.IsReadOnlyMapped)
             throw new InvalidOperationException("The tensor aliases a read-only memory-mapped weight.");
         EnsureOwnedForWrite();
+        if (Length != 0)
+            _ = _storage.AsWritableSpan(); // Drain pending host synchronization before any destination is committed.
     }
 
     /// <summary>

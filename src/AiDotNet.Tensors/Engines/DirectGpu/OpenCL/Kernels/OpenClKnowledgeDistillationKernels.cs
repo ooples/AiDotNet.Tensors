@@ -23,7 +23,7 @@ internal static class OpenClKnowledgeDistillationKernels
         "kd_temp_softmax_topk_f32",
     };
 
-    public static string GetSource() => @"
+    public static string GetSource() => DistillationLossComponents.CKernelDefines + @"
 inline int aidn_kd_isnan(float v) {
     uint bits = as_uint(v);
     return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
@@ -114,14 +114,25 @@ __kernel void kd_accumulate_components_f32(
     __local float sdata[256];
     int tid = (int)get_local_id(0);
     int blockSize = (int)get_local_size(0);
-    for (int slot = 0; slot < 6; slot++) {
-        float localSum = 0.0f;
-        for (int r = tid; r < rows; r += blockSize) {
-            localSum += row_stats[(ulong)comp_offset + (ulong)r * 6ul + (ulong)slot];
+    // Each chunk's count is exactly representable throughout the FP32 reduction.
+    for (int start = 0; start < rows; ) {
+        int length = rows - start;
+        if (length > KD_MAX_EXACT_COUNT) length = KD_MAX_EXACT_COUNT;
+        for (int slot = 0; slot < KD_COUNT; slot++) {
+            float localSum = 0.0f;
+            for (int r = tid; r < length; r += blockSize) {
+                ulong cb = (ulong)comp_offset + (ulong)(start + r) * KD_COUNT;
+                localSum += row_stats[cb + slot];
+            }
+            float total = aidn_kd_wg_reduce_sum(localSum, sdata, tid, blockSize);
+            if (tid == 0) {
+                float old = accumulator[slot];
+                accumulator[slot] = (slot == KD_ROWS || slot == KD_LABELED_ROWS) && total > KD_MAX_EXACT_COUNT - old
+                    ? as_float(0x7fc00000u) : old + total;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
         }
-        float total = aidn_kd_wg_reduce_sum(localSum, sdata, tid, blockSize);
-        if (tid == 0) accumulator[slot] += total;
-        barrier(CLK_LOCAL_MEM_FENCE);
+        start += length;
     }
 }
 
@@ -163,10 +174,13 @@ __kernel void kd_full_fwd_dense_f32(
             if (tid == 0) {
                 for (int sIdx = 0; sIdx < 6; sIdx++) row_stats[st + (ulong)sIdx] = qnan;
                 if (comp_offset > 0) {
-                    ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
-                    for (int cIdx = 0; cIdx < 4; cIdx++) row_stats[cb + (ulong)cIdx] = qnan;
-                    row_stats[cb + 4ul] = 1.0f;
-                    row_stats[cb + 5ul] = (has_labels != 0) ? 1.0f : 0.0f;
+                    ulong cb = (ulong)comp_offset + (ulong)row * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = qnan;
+                    row_stats[cb + KD_HARD_CE] = (has_labels != 0) ? qnan : 0.0f;
+                    row_stats[cb + KD_ENTROPY] = qnan;
+                    row_stats[cb + KD_AGREEMENT] = qnan;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (has_labels != 0) ? 1.0f : 0.0f;
                 }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
@@ -227,13 +241,13 @@ __kernel void kd_full_fwd_dense_f32(
             row_stats[st + 4ul] = logSumS1;
             row_stats[st + 5ul] = soft_weight * (klRow * temp_sq) + alpha * hardRow;
             if (comp_offset > 0) {
-                ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
-                row_stats[cb] = klRow * temp_sq;
-                row_stats[cb + 1ul] = (has_labels != 0) ? hardRow : 0.0f;
-                row_stats[cb + 2ul] = entRow;
-                row_stats[cb + 3ul] = agreeRow;
-                row_stats[cb + 4ul] = 1.0f;
-                row_stats[cb + 5ul] = (has_labels != 0) ? 1.0f : 0.0f;
+                ulong cb = (ulong)comp_offset + (ulong)row * KD_COUNT;
+                row_stats[cb + KD_SOFT_KL] = klRow * temp_sq;
+                row_stats[cb + KD_HARD_CE] = (has_labels != 0) ? hardRow : 0.0f;
+                row_stats[cb + KD_ENTROPY] = entRow;
+                row_stats[cb + KD_AGREEMENT] = agreeRow;
+                row_stats[cb + KD_ROWS] = 1.0f;
+                row_stats[cb + KD_LABELED_ROWS] = (has_labels != 0) ? 1.0f : 0.0f;
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -277,10 +291,13 @@ __kernel void kd_full_fwd_index_f32(
             if (tid == 0) {
                 for (int sIdx = 0; sIdx < 6; sIdx++) row_stats[st + (ulong)sIdx] = qnan;
                 if (comp_offset > 0) {
-                    ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
-                    for (int cIdx = 0; cIdx < 4; cIdx++) row_stats[cb + (ulong)cIdx] = qnan;
-                    row_stats[cb + 4ul] = 1.0f;
-                    row_stats[cb + 5ul] = 1.0f;
+                    ulong cb = (ulong)comp_offset + (ulong)row * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = qnan;
+                    row_stats[cb + KD_HARD_CE] = (target_indices[row] >= 0 && target_indices[row] < cols) ? qnan : 0.0f;
+                    row_stats[cb + KD_ENTROPY] = qnan;
+                    row_stats[cb + KD_AGREEMENT] = qnan;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (target_indices[row] >= 0 && target_indices[row] < cols) ? 1.0f : 0.0f;
                 }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
@@ -336,13 +353,13 @@ __kernel void kd_full_fwd_index_f32(
             row_stats[st + 4ul] = logSumS1;
             row_stats[st + 5ul] = soft_weight * (klRow * temp_sq) + alpha * hardRow;
             if (comp_offset > 0) {
-                ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
-                row_stats[cb] = klRow * temp_sq;
-                row_stats[cb + 1ul] = hardRow;
-                row_stats[cb + 2ul] = entRow;
-                row_stats[cb + 3ul] = agreeRow;
-                row_stats[cb + 4ul] = 1.0f;
-                row_stats[cb + 5ul] = 1.0f;
+                ulong cb = (ulong)comp_offset + (ulong)row * KD_COUNT;
+                row_stats[cb + KD_SOFT_KL] = klRow * temp_sq;
+                row_stats[cb + KD_HARD_CE] = hardRow;
+                row_stats[cb + KD_ENTROPY] = entRow;
+                row_stats[cb + KD_AGREEMENT] = agreeRow;
+                row_stats[cb + KD_ROWS] = 1.0f;
+                row_stats[cb + KD_LABELED_ROWS] = (target_indices[row] >= 0 && target_indices[row] < cols) ? 1.0f : 0.0f;
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -520,10 +537,13 @@ __kernel void kd_sparse_fwd_dense_f32(
             if (tid == 0) {
                 for (int sIdx = 0; sIdx < 8; sIdx++) row_stats[st + (ulong)sIdx] = qnan;
                 if (comp_offset > 0) {
-                    ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
-                    for (int cIdx = 0; cIdx < 4; cIdx++) row_stats[cb + (ulong)cIdx] = qnan;
-                    row_stats[cb + 4ul] = 1.0f;
-                    row_stats[cb + 5ul] = (has_labels != 0) ? 1.0f : 0.0f;
+                    ulong cb = (ulong)comp_offset + (ulong)row * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = qnan;
+                    row_stats[cb + KD_HARD_CE] = (has_labels != 0) ? qnan : 0.0f;
+                    row_stats[cb + KD_ENTROPY] = qnan;
+                    row_stats[cb + KD_AGREEMENT] = qnan;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (has_labels != 0) ? 1.0f : 0.0f;
                 }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
@@ -557,7 +577,7 @@ __kernel void kd_sparse_fwd_dense_f32(
                 if (isFirst != 0) lsTop += exp(stuLog);
                 if (aidn_kd_isnan(q)) ltopKl = qnan;
                 else if (q > 0.0f) ltopKl += q * (log(q) - stuLog);
-                if (comp_offset > 0 && q > 0.0f) lent -= q * log(q);
+                if (comp_offset > 0 && (aidn_kd_isnan(q) || q > 0.0f)) lent -= q * log(q);
             }
         }
         float mTeacher = aidn_kd_wg_reduce_sum(lmT, sdata, tid, blockSize);
@@ -658,13 +678,13 @@ __kernel void kd_sparse_fwd_dense_f32(
                 }
                 float agreeRow = (topIdx >= 0 && student_logits[baseIdx + (ulong)topIdx] == maxS) ? 1.0f : 0.0f;
                 if (comp_offset > 0) {
-                    ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
-                    row_stats[cb] = rowKl * temp_sq;
-                    row_stats[cb + 1ul] = (has_labels != 0) ? hardRow : 0.0f;
-                    row_stats[cb + 2ul] = entRow;
-                    row_stats[cb + 3ul] = agreeRow;
-                    row_stats[cb + 4ul] = 1.0f;
-                    row_stats[cb + 5ul] = (has_labels != 0) ? 1.0f : 0.0f;
+                    ulong cb = (ulong)comp_offset + (ulong)row * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = rowKl * temp_sq;
+                    row_stats[cb + KD_HARD_CE] = (has_labels != 0) ? hardRow : 0.0f;
+                    row_stats[cb + KD_ENTROPY] = entRow;
+                    row_stats[cb + KD_AGREEMENT] = agreeRow;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (has_labels != 0) ? 1.0f : 0.0f;
                 }
             }
         }
@@ -719,10 +739,13 @@ __kernel void kd_sparse_fwd_index_f32(
             if (tid == 0) {
                 for (int sIdx = 0; sIdx < 8; sIdx++) row_stats[st + (ulong)sIdx] = qnan;
                 if (comp_offset > 0) {
-                    ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
-                    for (int cIdx = 0; cIdx < 4; cIdx++) row_stats[cb + (ulong)cIdx] = qnan;
-                    row_stats[cb + 4ul] = 1.0f;
-                    row_stats[cb + 5ul] = 1.0f;
+                    ulong cb = (ulong)comp_offset + (ulong)row * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = qnan;
+                    row_stats[cb + KD_HARD_CE] = (target_indices[row] >= 0 && target_indices[row] < cols) ? qnan : 0.0f;
+                    row_stats[cb + KD_ENTROPY] = qnan;
+                    row_stats[cb + KD_AGREEMENT] = qnan;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (target_indices[row] >= 0 && target_indices[row] < cols) ? 1.0f : 0.0f;
                 }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
@@ -756,7 +779,7 @@ __kernel void kd_sparse_fwd_index_f32(
                 if (isFirst != 0) lsTop += exp(stuLog);
                 if (aidn_kd_isnan(q)) ltopKl = qnan;
                 else if (q > 0.0f) ltopKl += q * (log(q) - stuLog);
-                if (comp_offset > 0 && q > 0.0f) lent -= q * log(q);
+                if (comp_offset > 0 && (aidn_kd_isnan(q) || q > 0.0f)) lent -= q * log(q);
             }
         }
         float mTeacher = aidn_kd_wg_reduce_sum(lmT, sdata, tid, blockSize);
@@ -848,13 +871,13 @@ __kernel void kd_sparse_fwd_index_f32(
                 }
                 float agreeRow = (topIdx >= 0 && student_logits[baseIdx + (ulong)topIdx] == maxS) ? 1.0f : 0.0f;
                 if (comp_offset > 0) {
-                    ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
-                    row_stats[cb] = rowKl * temp_sq;
-                    row_stats[cb + 1ul] = hardRow;
-                    row_stats[cb + 2ul] = entRow;
-                    row_stats[cb + 3ul] = agreeRow;
-                    row_stats[cb + 4ul] = 1.0f;
-                    row_stats[cb + 5ul] = 1.0f;
+                    ulong cb = (ulong)comp_offset + (ulong)row * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = rowKl * temp_sq;
+                    row_stats[cb + KD_HARD_CE] = hardRow;
+                    row_stats[cb + KD_ENTROPY] = entRow;
+                    row_stats[cb + KD_AGREEMENT] = agreeRow;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (target_indices[row] >= 0 && target_indices[row] < cols) ? 1.0f : 0.0f;
                 }
             }
         }

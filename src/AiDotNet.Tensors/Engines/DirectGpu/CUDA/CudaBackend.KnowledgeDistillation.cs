@@ -8,6 +8,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 
 public sealed partial class CudaBackend : IKnowledgeDistillationBackend
 {
+    bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => false;
+
     internal const string KnowledgeDistillationCudaModuleName = "aidn_cuda_knowledge_distillation_kernels";
 
     internal static string[] KnowledgeDistillationCudaKernelNames => CudaKnowledgeDistillationKernels.GetKernelNames();
@@ -61,8 +63,10 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
         int cols,
         float temperature,
         float alpha,
-        int componentOffset)
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || IsInvalidTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
             return false;
         if (!EnsureKnowledgeDistillationKernelsLoaded()
@@ -333,8 +337,10 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
         int k,
         float temperature,
         float alpha,
-        int componentOffset)
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
             || IsInvalidTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
         {

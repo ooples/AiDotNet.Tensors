@@ -8,6 +8,112 @@ namespace AiDotNet.Tensors.Tests.Engines;
 public class CpuFlashAttentionTileTests
 {
     [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void WeightedMeanOfLargeFiniteValuesStaysFinite(int tile)
+    {
+        void CheckMean<T>(T value, T masked) where T : unmanaged
+        {
+            var shape = new[] { 1, 1, 2, 1 };
+            var q = new Tensor<T>(shape);
+            var k = new Tensor<T>(shape);
+            var v = new Tensor<T>(new[] { value, value }, shape);
+            var bias = new Tensor<T>(new[] { default(T), default(T), masked, masked }, new[] { 2, 2 });
+            var (output, lse) = FlashAttention<T>.Forward(q, k, v, blockSizeKV: tile, attentionBias: bias);
+            Assert.Equal(value, output.GetFlat(0));
+            Assert.Equal(default(T), output.GetFlat(1));
+            Assert.Equal(masked, lse.GetFlat(1));
+        }
+
+        CheckMean(2e38f, float.NegativeInfinity);
+        CheckMean(1e308, double.NegativeInfinity);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(11)]
+    public void Means_at_the_finite_limits_stay_bounded_across_tiles(int tile)
+    {
+        void Check<TValue>(TValue max, TValue min, TValue tiny, TValue masked) where TValue : unmanaged
+        {
+            const int keys = 22;
+            var q = new Tensor<TValue>(new[] { 1, 1, 4, 1 });
+            var k = new Tensor<TValue>(new[] { 1, 1, keys, 1 });
+            var v = new Tensor<TValue>(new[] { 1, 1, keys, 3 });
+            var bias = new Tensor<TValue>(new[] { 4, keys });
+            for (int j = 0; j < keys; j++)
+            {
+                v.SetFlat(j * 3, max);
+                v.SetFlat(j * 3 + 1, j < 11 ? min : max);
+                v.SetFlat(j * 3 + 2, j == keys - 1 ? tiny : max);
+                if (j >= (typeof(TValue) == typeof(float) ? 10 : 11)) bias.SetFlat(j, masked);
+                if (j != keys - 1) bias.SetFlat(keys + j, masked);
+                bias.SetFlat(2 * keys + j, masked);
+            }
+            var (output, lse) = FlashAttention<TValue>.Forward(q, k, v, blockSizeKV: tile, attentionBias: bias);
+            for (int row = 0; row < 2; row++)
+            {
+                Assert.Equal(max, output.GetFlat(3 * row));
+                Assert.Equal(row == 0 ? min : max, output.GetFlat(3 * row + 1));
+                Assert.Equal(row == 0 ? max : tiny, output.GetFlat(3 * row + 2));
+            }
+            for (int d = 0; d < 3; d++) Assert.Equal(default(TValue), output.GetFlat(6 + d));
+            Assert.Equal(masked, lse.GetFlat(2));
+            // Equal counts of opposite extrema cancel, including when the sign changes at a tile boundary.
+            double cancellation = Convert.ToDouble(output.GetFlat(10)) / Convert.ToDouble(max);
+            Assert.InRange(Math.Abs(cancellation), 0.0, typeof(TValue) == typeof(float) ? 1e-6 : 1e-14);
+        }
+        Check(float.MaxValue, -float.MaxValue, float.Epsilon, float.NegativeInfinity);
+        Check(double.MaxValue, -double.MaxValue, double.Epsilon, double.NegativeInfinity);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void Infinite_values_contribute_only_when_their_weight_is_positive(int tile)
+    {
+        void Check<TValue>(TValue positive, TValue negative, TValue one) where TValue : unmanaged
+        {
+            var shape = new[] { 1, 1, 2, 1 };
+            var q = new Tensor<TValue>(shape);
+            var k = new Tensor<TValue>(shape);
+            var v = new Tensor<TValue>(new[] { positive, positive, one, negative, negative,
+                positive, one, positive, negative, positive }, new[] { 1, 1, 2, 5 });
+            var bias = new Tensor<TValue>(new[] { default(TValue), default(TValue), negative, default(TValue) }, new[] { 2, 2 });
+            var (output, _) = FlashAttention<TValue>.Forward(q, k, v, blockSizeKV: tile, attentionBias: bias);
+            Assert.Equal(positive, output.GetFlat(0));
+            Assert.Equal(positive, output.GetFlat(1));
+            Assert.Equal(positive, output.GetFlat(2));
+            Assert.Equal(negative, output.GetFlat(3));
+            Assert.True(double.IsNaN(Convert.ToDouble(output.GetFlat(4))));
+            Assert.Equal(one, output.GetFlat(6)); // The first key's positive infinity was masked.
+            Assert.Equal(positive, output.GetFlat(9)); // The first key's negative infinity was masked.
+        }
+        Check(float.PositiveInfinity, float.NegativeInfinity, 1f);
+        Check(double.PositiveInfinity, double.NegativeInfinity, 1d);
+    }
+
+    [Theory]
+    [InlineData(7)]
+    [InlineData(8)]
+    public void ScaleThenBiasMatchesBackwardAtCancellation(int keys)
+    {
+        var q = new Tensor<float>(new[] { 1f }, new[] { 1, 1, 1, 1 });
+        var shape = new[] { 1, 1, keys, 1 };
+        var k = new Tensor<float>(shape);
+        var v = new Tensor<float>(shape);
+        var bias = new Tensor<float>(new[] { 1, keys });
+        k.SetFlat(0, 4097f);
+        v.SetFlat(0, 1f);
+        bias.SetFlat(0, -16785408f);
+        var (output, lse) = FlashAttention<float>.Forward(q, k, v, blockSizeKV: keys, scale: 4097, attentionBias: bias);
+        var grads = FlashAttention<float>.Backward(q, q, k, v, output, lse, scale: 4097, attentionBias: bias);
+        Assert.InRange(Math.Abs(output.GetFlat(0) - 1f / keys), 0f, 1e-6f);
+        for (int i = 0; i < keys; i++)
+            Assert.InRange(Math.Abs(grads.GradValue.GetFlat(i) - 1f / keys), 0f, 1e-6f);
+    }
+
+    [Theory]
     [InlineData(false, false, 2, 69)]
     [InlineData(false, true, 2, 69)]
     [InlineData(true, false, 2, 69)]

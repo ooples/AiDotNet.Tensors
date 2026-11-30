@@ -26,18 +26,6 @@ public sealed class AwaitableReviewRegressionTests
         return new Tensor<float>(Enumerable.Range(0, n).Select(i => 0.25f + MathF.Abs(MathF.Sin(seed + 0.37f * i))).ToArray(), shape);
     }
 
-    // Polls for a kernel launch, failing instead of hanging when it never comes (or the operation ends first).
-    private static async Task WaitUntil(Func<bool> condition, Task operation)
-    {
-        var deadline = DateTime.UtcNow.AddSeconds(30);
-        while (!condition())
-        {
-            if (operation.IsCompleted) { await operation; throw new Xunit.Sdk.XunitException("the operation ended before the condition held"); }
-            if (DateTime.UtcNow > deadline) throw new TimeoutException("the condition never held");
-            await Task.Delay(1);
-        }
-    }
-
     // ---- Optimizer steps ---------------------------------------------------------------------------------------
 
     [Fact]
@@ -65,8 +53,15 @@ public sealed class AwaitableReviewRegressionTests
         using (var cancellation = new CancellationTokenSource())
         {
             var step = adam.UpdateAsync(engine, parameters, gradients, cancellation.Token).AsTask();
-            cancellation.Cancel();
-            gate.SetResult(true);
+            try
+            {
+                await HostAwaitableBackend.WaitUntil(() => backend.Kernels > 0, step);
+                cancellation.Cancel();
+            }
+            finally
+            {
+                gate.TrySetResult(true);
+            }
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step);
         }
         backend.Gate = null;
@@ -96,10 +91,10 @@ public sealed class AwaitableReviewRegressionTests
         var sgd = new AsyncSgd<float>(0.1);
         using var cancellation = new CancellationTokenSource();
         var step = sgd.UpdateAsync(engine, new[] { parameter }, new[] { Values(2, 4) }, cancellation.Token).AsTask();
-        await WaitUntil(() => backend.Kernels == 1, step);
+        await HostAwaitableBackend.WaitUntil(() => backend.Kernels == 1, step);
         backend.Gate = second.Task;
         first.SetResult(true);
-        await WaitUntil(() => backend.Kernels == 2, step);
+        await HostAwaitableBackend.WaitUntil(() => backend.Kernels == 2, step);
         cancellation.Cancel();
         second.SetResult(true);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step);
@@ -118,7 +113,7 @@ public sealed class AwaitableReviewRegressionTests
         backend.Gate = gate.Task;
         var adam = new AsyncAdam<float>(0.01);
         var first = adam.UpdateAsync(engine, parameters, gradients).AsTask();
-        await WaitUntil(() => backend.Kernels > 0, first);
+        await HostAwaitableBackend.WaitUntil(() => backend.Kernels > 0, first);
         int launched = backend.Kernels;
         // Refused at once: a call that started would wait on the held kernel instead of completing.
         var second = adam.UpdateAsync(engine, parameters, gradients).AsTask();
@@ -186,6 +181,97 @@ public sealed class AwaitableReviewRegressionTests
         await Assert.ThrowsAsync<ArgumentException>(
             () => new AsyncSgd<float>(0.1).UpdateAsync(engine, new[] { parameter, parameter }, new[] { gradient, gradient }).AsTask());
         Assert.Equal(before, parameter.ToArray());
+    }
+
+    [Fact]
+    public async Task Overlapping_parameter_slices_are_rejected_and_disjoint_siblings_can_update()
+    {
+        var backing = new[] { 1f, 2f, 3f, 4f };
+        Tensor<float> Slice(int offset) => new(new[] { 2 }, Vector<float>.WrapMemory(backing.AsMemory(offset, 2)));
+        var first = Slice(0);
+        var gradient = new Tensor<float>(new[] { 1f, 1f }, new[] { 2 });
+        var gradients = new[] { gradient, gradient };
+        var optimizer = new AsyncSgd<float>(0.5);
+        var cpu = new CpuEngine();
+        await Assert.ThrowsAsync<ArgumentException>(() => optimizer.UpdateAsync(cpu, new[] { first, Slice(1) }, gradients).AsTask());
+        Assert.Equal(new[] { 1f, 2f, 3f, 4f }, backing);
+        Assert.Equal(0, optimizer.StepCount);
+        await optimizer.UpdateAsync(cpu, new[] { first, Slice(2) }, gradients);
+        Assert.Equal(new[] { 0.5f, 1.5f, 2.5f, 3.5f }, backing);
+        Assert.Equal(1, optimizer.StepCount);
+    }
+
+    private sealed class MalformedUpdateEngine : CpuEngine
+    {
+        public bool MalformedMoment { get; set; }
+        private int _subtractions;
+
+        public override Tensor<T> TensorSubtract<T>(Tensor<T> a, Tensor<T> b)
+        {
+            // Emulate an engine that computes a result without touching the host parameter.
+            var result = new Tensor<T>(a.Shape.ToArray());
+            return !MalformedMoment && ++_subtractions == 2 ? result.Reshape(1, a.Length) : result;
+        }
+
+        public override Tensor<T> TensorAdd<T>(Tensor<T> a, Tensor<T> b)
+        {
+            var sum = base.TensorAdd(a, b);
+            return MalformedMoment ? sum.Reshape(1, sum.Length) : sum;
+        }
+    }
+
+    [Fact]
+    public async Task A_wrong_shaped_second_update_or_moment_leaves_all_destinations_unchanged()
+    {
+        var parameters = new[] { Values(1, 3), Values(2, 3) };
+        var gradients = new[] { Values(3, 3), Values(4, 3) };
+        var original = parameters.Select(p => p.ToArray()).ToArray();
+        var optimizer = new AsyncSgd<float>(0.25);
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => optimizer.UpdateAsync(new MalformedUpdateEngine(), parameters, gradients).AsTask());
+        Assert.Equal(0, optimizer.StepCount);
+        Assert.Equal(original[0], parameters[0].ToArray());
+        Assert.Equal(original[1], parameters[1].ToArray());
+
+        var engine = new MalformedUpdateEngine { MalformedMoment = true };
+        var velocity = Values(5, 3);
+        var before = velocity.ToArray();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            engine.SgdMomentumStepAsync(parameters[0], gradients[0], velocity, 0.25f, 0.5f).AsTask());
+        Assert.Equal(original[0], parameters[0].ToArray());
+        Assert.Equal(before, velocity.ToArray());
+    }
+
+    [Fact]
+    public async Task A_failing_destination_download_prevents_an_earlier_parameter_commit()
+    {
+        var first = Values(1, 3);
+        var original = first.ToArray();
+        var backing = new[] { 1f, 2f, 3f };
+        var second = new Tensor<float>(backing, new[] { 3 });
+        var failure = new IOException("destination download failed");
+        AiDotNet.Tensors.Helpers.HostSync.Register(backing, _ => throw failure);
+        try
+        {
+            var optimizer = new AsyncSgd<float>(0.25);
+            var error = await Assert.ThrowsAsync<IOException>(() => optimizer.UpdateAsync(new MalformedUpdateEngine(),
+                new[] { first, second }, new[] { Values(2, 3), Values(3, 3) }).AsTask());
+            Assert.Same(failure, error);
+            Assert.Equal(0, optimizer.StepCount);
+            Assert.Equal(original, first.ToArray());
+            Assert.Equal(new[] { 1f, 2f, 3f }, backing);
+        }
+        finally
+        {
+            AiDotNet.Tensors.Helpers.HostSync.Remove(backing);
+        }
+    }
+
+    [Fact]
+    public void Adam_rejects_hyperparameters_that_become_invalid_in_float()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new AsyncAdam<float>(0.01, beta1: 0.99999999));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new AsyncAdam<float>(0.01, epsilon: 1e-100));
     }
 
     [Fact]
@@ -290,6 +376,31 @@ public sealed class AwaitableReviewRegressionTests
     }
 
     [Fact]
+    public async Task Scatter_fallback_uses_the_source_snapshot_from_before_the_await()
+    {
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var backend = new HostAwaitableBackend { Gate = gate.Task, Unsupported = true };
+        using var engine = new AwaitableGpuTensorEngine(backend);
+        var source = new Vector<float>(new[] { 7f, 8f });
+        var destination = new Vector<float>(new[] { 1f, 2f, 3f, 4f });
+        var scatter = engine.StridedScatterAsync(destination, source, 1, 2).AsTask();
+        try
+        {
+            await HostAwaitableBackend.WaitUntil(() => backend.Kernels == 1, scatter);
+            source[0] = 70f;
+            source[1] = 80f;
+            destination[0] = 10f;
+        }
+        finally
+        {
+            gate.TrySetResult(true);
+        }
+        await scatter;
+        Assert.Equal(new[] { 10f, 7f, 3f, 8f }, destination.ToArray());
+        Assert.Equal(0, backend.LiveBuffers);
+    }
+
+    [Fact]
     public async Task A_scatter_into_an_unobserved_vector_invalidates_device_copies_of_its_array()
     {
         var backend = new HostAwaitableBackend();
@@ -316,6 +427,22 @@ public sealed class AwaitableReviewRegressionTests
         Assert.Throws<ArgumentException>(() => new CpuEngine().PsRoIPool(input, boxes, 2, 2, 1, 1f));
         await Assert.ThrowsAsync<ArgumentException>(() => engine.PsRoIPoolAsync(input, boxes, 2, 2, 1, 1f).AsTask());
         await Assert.ThrowsAsync<ArgumentException>(() => engine.PsRoIAlignAsync(input, boxes, 2, 2, 1, 1f, 2).AsTask());
+        Assert.Equal(0, backend.Kernels);
+    }
+
+    [Theory]
+    [InlineData(-1f)]
+    [InlineData(1f)]
+    public async Task All_roi_routes_reject_a_box_outside_the_batch_before_dispatch(float batch)
+    {
+        var backend = new HostAwaitableBackend();
+        using var engine = new AwaitableGpuTensorEngine(backend);
+        var input = Values(1, 1, 4, 4, 4);
+        var boxes = new Tensor<float>(new[] { batch, 0f, 0f, 3f, 3f }, new[] { 1, 5 });
+        await Assert.ThrowsAsync<ArgumentException>(() => engine.RoIAlignAsync(input, boxes, 2, 2, 1f, 2, false).AsTask());
+        await Assert.ThrowsAsync<ArgumentException>(() => engine.RoIPoolAsync(input, boxes, 2, 2, 1f).AsTask());
+        await Assert.ThrowsAsync<ArgumentException>(() => engine.PsRoIAlignAsync(input, boxes, 2, 2, 1, 1f, 2).AsTask());
+        await Assert.ThrowsAsync<ArgumentException>(() => engine.PsRoIPoolAsync(input, boxes, 2, 2, 1, 1f).AsTask());
         Assert.Equal(0, backend.Kernels);
     }
 
@@ -356,28 +483,52 @@ public sealed class AwaitableReviewRegressionTests
         Assert.Equal(4, engine.Calls);
     }
 
+    [Fact]
+    public async Task A_cross_engine_stitch_executes_on_its_bound_engines()
+    {
+        var input = Values(1, 3, 2);
+        using var prefix = AsyncEngineParityTests.CompileChain(new CpuEngine(), input, Values(2, 2, 4), Values(3, 3, 4));
+        using var suffix = AsyncEngineParityTests.CompileChain(new CpuEngine(), Values(4, 3, 4), Values(5, 4, 2), Values(6, 3, 2));
+        using var stitched = prefix.Stitch(suffix);
+        stitched.SetInputs(new[] { input });
+        var expected = stitched.Execute().ToArray();
+        var routed = new CountingAsyncEngine(new CpuEngine());
+        var actual = await stitched.ExecuteAsync(routed);
+        Assert.Equal(expected, actual.ToArray());
+        Assert.Equal(0, routed.Calls);
+    }
+
     // ---- Disposal under a routed execution -------------------------------------------------------------------
 
-    [Fact]
-    public async Task Dispose_during_a_routed_execution_keeps_its_buffers_and_starts_no_further_step()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Dispose_during_a_routed_execution_keeps_its_buffers_and_starts_no_further_step(bool disposeStitchedSource)
     {
         var cpu = new CpuEngine();
         var x = Values(1, 6, 5);
-        var w = Values(2, 5, 7);
-        var c = Values(3, 6, 7);
-        var plan = AsyncEngineParityTests.CompileChain(cpu, x, w, c);
+        using var prefix = AsyncEngineParityTests.CompileChain(cpu, x, Values(2, 5, 7), Values(3, 6, 7));
+        using var suffix = disposeStitchedSource
+            ? AsyncEngineParityTests.CompileChain(cpu, Values(4, 6, 7), Values(5, 7, 3), Values(6, 6, 3)) : null;
+        using var plan = suffix is null ? (ICompiledPlan<float>)prefix : prefix.Stitch(suffix);
         var backend = new HostAwaitableBackend();
         using var engine = new AwaitableGpuTensorEngine(backend);
         var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         backend.Gate = gate.Task;
         plan.SetInputs(new[] { x });
-        var running = ((ICompiledPlan<float>)plan).ExecuteAsync(engine).AsTask();
-        while (backend.Kernels == 0) await Task.Delay(1);
-        int launched = backend.Kernels;
-
-        plan.Dispose(); // returns at once: it does not wait for the execution
-        Assert.False(running.IsCompleted);
-        gate.SetResult(true);
+        var running = plan.ExecuteAsync(engine).AsTask();
+        int launched;
+        try
+        {
+            await HostAwaitableBackend.WaitUntil(() => backend.Kernels > 0, running);
+            launched = backend.Kernels;
+            (suffix ?? prefix).Dispose();
+            Assert.False(running.IsCompleted);
+        }
+        finally
+        {
+            gate.TrySetResult(true);
+        }
         await Assert.ThrowsAsync<ObjectDisposedException>(() => running);
         // The step in flight finished; none started after Dispose.
         Assert.Equal(launched, backend.Kernels);

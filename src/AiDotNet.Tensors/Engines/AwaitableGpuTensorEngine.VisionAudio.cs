@@ -325,6 +325,12 @@ public sealed partial class AwaitableGpuTensorEngine
             return Completed(onCpu);
         int n = input._shape[0], c = input._shape[1], h = input._shape[2], w = input._shape[3];
         int k = boxes._shape[0];
+        var floatBoxes = (Tensor<float>)(object)boxes;
+        for (int i = 0; i < k; i++)
+        {
+            double image = Math.Truncate(floatBoxes.GetFlat(i * 5));
+            if (!(image >= 0 && image < n)) return Completed(onCpu);
+        }
         int channels = outputChannels ?? c;
         if (channels <= 0 || !FitsInt(out int size, k, channels, outputHeight, outputWidth)) return Completed(onCpu);
         // Position-sensitive pooling needs one input channel per output channel and bin; the CPU reports any other count.

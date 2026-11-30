@@ -12,6 +12,7 @@ namespace AiDotNet.Tensors.Tests.Engines;
 /// independent per-token loop (no sort, no grouping), its per-sequence loads, the selection bias and tie rule, and every
 /// gradient against central finite differences in double.
 /// </summary>
+[Collection("DirectGpuSerial")]
 public class MixtureOfExpertsTests
 {
     internal static Tensor<T> Random<T>(int seed, double lo, double hi, params int[] shape)

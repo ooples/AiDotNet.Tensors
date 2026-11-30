@@ -59,7 +59,7 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
             }
             if (hasLabels && dense is null && idx is not null && idx[r] >= 0 && idx[r] < cols)
                 hard = -(s[off + idx[r]] - maxS - Math.Log(sumS1));
-            WriteRow(outRows, r, temperature * temperature * kl, hasLabels ? hard : 0, ent, agree, hasLabels);
+            WriteRow(outRows, r, temperature * temperature * kl, hasLabels ? hard : 0, ent, agree, hasLabels && (idx is null || (uint)idx[r] < (uint)cols));
         }
         return outRows;
     }
@@ -113,7 +113,7 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
             else if (hasLabels && idx is not null && idx[r] >= 0 && idx[r] < cols)
                 hard = -(s[off + idx[r]] - maxS - Math.Log(sumS1));
             double agree = s[off + best] == maxS ? 1 : 0;
-            WriteRow(outRows, r, temperature * temperature * kl, hard, ent, agree, hasLabels);
+            WriteRow(outRows, r, temperature * temperature * kl, hard, ent, agree, hasLabels && (idx is null || (uint)idx[r] < (uint)cols));
         }
         return outRows;
     }
@@ -328,7 +328,7 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
 
                 using (plan)
                 {
-                    var before = acc.ToArray().Select(v => (double)v).ToArray();
+                    Assert.All(acc.ToArray(), value => Assert.Equal(0f, value));
                     plan.Execute();
                     var afterOne = acc.ToArray().Select(v => (double)v).ToArray();
                     plan.Execute();
@@ -336,8 +336,8 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
 
                     var expected = SumRows(ReferenceFullComponents(D(s), D(t), null, idx,
                         cc.Rows, cc.Cols, cc.Temperature, cc.Alpha), cc.Rows);
-                    AssertComponents(expected, afterOne.Zip(before, (a, b) => a - b).ToArray(), 2e-4, $"replay 1 on {eng.GetType().Name}");
-                    AssertComponents(expected, afterTwo.Zip(afterOne, (a, b) => a - b).ToArray(), 2e-4, $"replay 2 on {eng.GetType().Name}");
+                    AssertComponents(expected, afterOne, 2e-4, $"replay 1 on {eng.GetType().Name}");
+                    AssertComponents(expected.Select(value => 2 * value).ToArray(), afterTwo, 2e-4, $"replay 2 on {eng.GetType().Name}");
                 }
             }
             finally
@@ -365,10 +365,11 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
             var acc = new Tensor<float>(new[] { C });
 
             int accumulateCalls = fixture.State.AccumulateComponentCalls;
+            int downloadCalls = fixture.State.DownloadCalls;
             gpu.TensorDistillationKlCrossEntropy(sT, tT, dT, idxT, cc.Temperature, cc.Alpha, acc);
             gpu.TensorDistillationKlCrossEntropy(sT, tT, dT, idxT, cc.Temperature, cc.Alpha, acc);
             Assert.Equal(accumulateCalls + 2, fixture.State.AccumulateComponentCalls);
-            // The sums live on the device until read: no download happened between the two steps.
+            Assert.Equal(downloadCalls, fixture.State.DownloadCalls);
             Assert.NotNull(acc._gpuBuffer);
 
             var expected = SumRows(ReferenceFullComponents(D(s), D(t), dense is null ? null : D(dense), idx,
@@ -382,6 +383,95 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
                 dense is null ? null : D(dense), idx, cc.Rows, cc.Cols, cc.K, cc.Temperature, cc.Alpha), cc.Rows);
             AssertComponents(expectedS, accS.ToArray().Select(v => (double)v).ToArray(), 2e-4, $"device sparse {cc}");
         }
+    }
+
+    [Fact]
+    public void OmittedLossArguments_ReachOriginalVirtualOverloads()
+    {
+        var custom = new OriginalLossOverrides();
+        IEngine engine = custom;
+        CpuEngine baseEngine = custom;
+        var logits = new Tensor<float>(new[] { 1, 1 });
+        var topIndices = new Tensor<int>(new[] { 1, 1 });
+        Assert.Same(logits, engine.TensorDistillationKlCrossEntropy(logits, logits));
+        Assert.Same(logits, engine.TensorSparseTopKTailDistillationLoss(logits, logits, topIndices));
+        Assert.Same(logits, baseEngine.TensorDistillationKlCrossEntropy(logits, logits));
+        Assert.Same(logits, baseEngine.TensorSparseTopKTailDistillationLoss(logits, logits, topIndices));
+    }
+
+    private sealed class OriginalLossOverrides : CpuEngine
+    {
+        public override Tensor<T> TensorDistillationKlCrossEntropy<T>(
+            Tensor<T> studentLogits, Tensor<T> teacherLogits, Tensor<T>? trueTargets = null,
+            Tensor<int>? trueTargetIndices = null, double temperature = 1.0, double alpha = 0.0) => studentLogits;
+
+        public override Tensor<T> TensorSparseTopKTailDistillationLoss<T>(
+            Tensor<T> studentLogits, Tensor<T> teacherTopProbs, Tensor<int> teacherTopIndices,
+            Tensor<T>? trueTargets = null, Tensor<int>? trueTargetIndices = null,
+            double temperature = 1.0, double alpha = 0.0) => studentLogits;
+    }
+
+    [Fact]
+    public void ComponentAccumulator_OnlyCountsValidTargetsAndPreservesHardSumForIgnoredRows()
+    {
+        var cpu = new CpuEngine();
+        foreach (bool sparse in new[] { false, true })
+        {
+            var logits = new Tensor<float>(new[] { 0f, 0f, float.NaN, 0f }, new[] { 2, 2 });
+            var target = new Tensor<int>(new[] { 0, -100 }, new[] { 2 });
+            var acc = new Tensor<float>(new[] { C });
+            if (sparse)
+            {
+                var q = new Tensor<float>(new[] { float.NaN, 1f }, new[] { 2, 1 });
+                var indices = new Tensor<int>(new[] { 1, 1 }, new[] { 2, 1 });
+                cpu.TensorSparseTopKTailDistillationLoss(logits, q, indices, null, target, 1.0, 0.5, acc);
+            }
+            else
+            {
+                var teacher = new Tensor<float>(new[] { 2, 2 });
+                cpu.TensorDistillationKlCrossEntropy(logits, teacher, null, target, 1.0, 0.5, acc);
+            }
+            var totals = acc.ToArray();
+            Assert.Equal(2f, totals[DistillationLossComponents.Rows]);
+            Assert.Equal(1f, totals[DistillationLossComponents.LabeledRows]);
+            Assert.Equal(Math.Log(2), totals[DistillationLossComponents.HardCrossEntropy], 5);
+        }
+        var student = new Tensor<double>(new[] { 1, 2 });
+        var probability = new Tensor<double>(new[] { double.NaN }, new[] { 1, 1 });
+        var index = new Tensor<int>(new[] { 0 }, new[] { 1, 1 });
+        var sparseAcc = new Tensor<double>(new[] { C });
+        cpu.TensorSparseTopKTailDistillationLoss(student, probability, index, null, null, 1.0, 0.0, sparseAcc);
+        Assert.True(double.IsNaN(sparseAcc.ToArray()[DistillationLossComponents.TeacherEntropy]));
+    }
+
+    [Fact]
+    public void ComponentAccumulator_FloatCountsIndependentlyReachCapThenStayNaN()
+    {
+        var cpu = new CpuEngine();
+        float cap = DistillationLossComponents.MaxExactFloatCount;
+        var logits = new Tensor<float>(new[] { 1, 2 });
+        var labels = new Tensor<int>(new[] { 0 }, new[] { 1 });
+        var acc = new Tensor<float>(new[] { 0f, 0f, 0f, 0f, cap - 1f, cap - 1f }, new[] { C });
+        cpu.TensorDistillationKlCrossEntropy(logits, logits, null, null, 1.0, 0.0, acc);
+        Assert.Equal(cap, acc.ToArray()[DistillationLossComponents.Rows]);
+        cpu.TensorDistillationKlCrossEntropy(logits, logits, null, labels, 1.0, 1.0, acc);
+        Assert.True(float.IsNaN(acc.ToArray()[DistillationLossComponents.Rows]));
+        Assert.Equal(cap, acc.ToArray()[DistillationLossComponents.LabeledRows]);
+        cpu.TensorDistillationKlCrossEntropy(logits, logits, null, labels, 1.0, 1.0, acc);
+        Assert.True(float.IsNaN(acc.ToArray()[DistillationLossComponents.Rows]));
+        Assert.True(float.IsNaN(acc.ToArray()[DistillationLossComponents.LabeledRows]));
+    }
+
+    [Fact]
+    public void ComponentAccumulator_DeviceWriteDetachesSharedClone()
+    {
+        using var fixture = new MockKdGpuFixture();
+        var logits = new Tensor<float>(new[] { 1, 2 });
+        using var acc = new Tensor<float>(new[] { C });
+        using var peer = (Tensor<float>)acc.CloneShared();
+        fixture.Engine.TensorDistillationKlCrossEntropy(logits, logits, null, null, 1.0, 0.0, acc);
+        Assert.Equal(1f, acc.ToArray()[DistillationLossComponents.Rows]);
+        Assert.All(peer.ToArray(), value => Assert.Equal(0f, value));
     }
 
     [Fact]

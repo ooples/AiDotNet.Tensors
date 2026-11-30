@@ -9234,8 +9234,8 @@ public partial interface IEngine
     /// When supplied, this batch's per-row loss components are summed and ADDED to it, indexed by
     /// <see cref="DistillationLossComponents"/>: the temperature-scaled soft KL <c>T^2 * KL</c>, the hard cross-entropy, the
     /// teacher entropy at <paramref name="temperature"/>, the top-1 agreement count, the row count and the labeled-row count.
-    /// Device engines compute the components inside the fused forward kernel and accumulate them on the device, so reading
-    /// the accumulator once per logging interval is the only host synchronization. Divide a sum by its row count for a mean.</param>
+    /// A supported fused kernel updates a contiguous device accumulator without a host read. A sliced accumulator or
+    /// backend fallback may copy data to the host. See <see cref="DistillationLossComponents"/> for counter limits.</param>
     /// <returns>Scalar batch-averaged distillation loss tensor.</returns>
     Tensor<T> TensorDistillationKlCrossEntropy<T>(
         Tensor<T> studentLogits,
@@ -9282,8 +9282,8 @@ public partial interface IEngine
     /// When supplied, this batch's per-row loss components are summed and ADDED to it, indexed by
     /// <see cref="DistillationLossComponents"/>: the temperature-scaled soft KL <c>T^2 * KL</c>, the hard cross-entropy, the
     /// teacher entropy at <paramref name="temperature"/>, the top-1 agreement count, the row count and the labeled-row count.
-    /// Device engines compute the components inside the fused forward kernel and accumulate them on the device, so reading
-    /// the accumulator once per logging interval is the only host synchronization. Divide a sum by its row count for a mean.</param>
+    /// A supported fused kernel updates a contiguous device accumulator without a host read. A sliced accumulator or
+    /// backend fallback may copy data to the host. See <see cref="DistillationLossComponents"/> for counter limits.</param>
     /// <returns>Scalar batch-averaged sparse distillation loss tensor.</returns>
     Tensor<T> TensorSparseTopKTailDistillationLoss<T>(
         Tensor<T> studentLogits,

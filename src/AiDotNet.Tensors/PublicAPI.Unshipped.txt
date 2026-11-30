@@ -2513,3 +2513,4 @@ const AiDotNet.Tensors.Engines.DistillationLossComponents.Top1Agreement = 3 -> i
 const AiDotNet.Tensors.Engines.DistillationLossComponents.Rows = 4 -> int
 const AiDotNet.Tensors.Engines.DistillationLossComponents.LabeledRows = 5 -> int
 const AiDotNet.Tensors.Engines.DistillationLossComponents.Count = 6 -> int
+const AiDotNet.Tensors.Engines.DistillationLossComponents.MaxExactFloatCount = 16777216 -> int

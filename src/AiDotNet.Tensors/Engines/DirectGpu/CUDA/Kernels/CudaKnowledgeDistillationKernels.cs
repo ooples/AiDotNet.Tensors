@@ -23,7 +23,7 @@ internal static class CudaKnowledgeDistillationKernels
         "kd_temp_softmax_topk_f32",
     };
 
-    public static string GetSource() => @"
+    public static string GetSource() => DistillationLossComponents.CKernelDefines + @"
 __device__ __forceinline__ int aidn_kd_isnan(float v) {
     unsigned int bits = __float_as_uint(v);
     return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
@@ -132,13 +132,25 @@ extern ""C"" __global__ void kd_accumulate_components_f32(
 {
     __shared__ float s_warp[8];
     int tid = (int)threadIdx.x;
-    for (int slot = 0; slot < 6; slot++) {
-        float localSum = 0.0f;
-        for (int r = tid; r < rows; r += 256) {
-            localSum += row_stats[(unsigned long long)comp_offset + (unsigned long long)r * 6ULL + (unsigned long long)slot];
+    // Each chunk's count is exactly representable throughout the FP32 reduction.
+    for (int start = 0; start < rows; ) {
+        int length = rows - start;
+        if (length > KD_MAX_EXACT_COUNT) length = KD_MAX_EXACT_COUNT;
+        for (int slot = 0; slot < KD_COUNT; slot++) {
+            float localSum = 0.0f;
+            for (int r = tid; r < length; r += 256) {
+                unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)(start + r) * KD_COUNT;
+                localSum += row_stats[cb + slot];
+            }
+            float total = aidn_kd_block_reduce_sum(localSum, s_warp, tid);
+            if (tid == 0) {
+                float old = accumulator[slot];
+                accumulator[slot] = (slot == KD_ROWS || slot == KD_LABELED_ROWS) && total > KD_MAX_EXACT_COUNT - old
+                    ? __uint_as_float(0x7fc00000u) : old + total;
+            }
+            __syncthreads();
         }
-        float total = aidn_kd_block_reduce_sum(localSum, s_warp, tid);
-        if (tid == 0) accumulator[slot] += total;
+        start += length;
     }
 }
 
@@ -179,10 +191,13 @@ extern ""C"" __global__ void kd_full_fwd_dense_f32(
             if (tid == 0) {
                 for (int sIdx = 0; sIdx < 6; sIdx++) row_stats[st + (unsigned long long)sIdx] = qnan;
                 if (comp_offset > 0) {
-                    unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * 6ULL;
-                    for (int cIdx = 0; cIdx < 4; cIdx++) row_stats[cb + (unsigned long long)cIdx] = qnan;
-                    row_stats[cb + 4ULL] = 1.0f;
-                    row_stats[cb + 5ULL] = (has_labels != 0) ? 1.0f : 0.0f;
+                    unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = qnan;
+                    row_stats[cb + KD_HARD_CE] = (has_labels != 0) ? qnan : 0.0f;
+                    row_stats[cb + KD_ENTROPY] = qnan;
+                    row_stats[cb + KD_AGREEMENT] = qnan;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (has_labels != 0) ? 1.0f : 0.0f;
                 }
             }
             __syncthreads();
@@ -244,13 +259,13 @@ extern ""C"" __global__ void kd_full_fwd_dense_f32(
             row_stats[st + 4ULL] = logSumS1;
             row_stats[st + 5ULL] = soft_weight * (klRow * temp_sq) + alpha * hardRow;
             if (comp_offset > 0) {
-                unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * 6ULL;
-                row_stats[cb] = klRow * temp_sq;
-                row_stats[cb + 1ULL] = (has_labels != 0) ? hardRow : 0.0f;
-                row_stats[cb + 2ULL] = entRow;
-                row_stats[cb + 3ULL] = agreeRow;
-                row_stats[cb + 4ULL] = 1.0f;
-                row_stats[cb + 5ULL] = (has_labels != 0) ? 1.0f : 0.0f;
+                unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * KD_COUNT;
+                row_stats[cb + KD_SOFT_KL] = klRow * temp_sq;
+                row_stats[cb + KD_HARD_CE] = (has_labels != 0) ? hardRow : 0.0f;
+                row_stats[cb + KD_ENTROPY] = entRow;
+                row_stats[cb + KD_AGREEMENT] = agreeRow;
+                row_stats[cb + KD_ROWS] = 1.0f;
+                row_stats[cb + KD_LABELED_ROWS] = (has_labels != 0) ? 1.0f : 0.0f;
             }
         }
         __syncthreads();
@@ -293,10 +308,13 @@ extern ""C"" __global__ void kd_full_fwd_index_f32(
             if (tid == 0) {
                 for (int sIdx = 0; sIdx < 6; sIdx++) row_stats[st + (unsigned long long)sIdx] = qnan;
                 if (comp_offset > 0) {
-                    unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * 6ULL;
-                    for (int cIdx = 0; cIdx < 4; cIdx++) row_stats[cb + (unsigned long long)cIdx] = qnan;
-                    row_stats[cb + 4ULL] = 1.0f;
-                    row_stats[cb + 5ULL] = 1.0f;
+                    unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = qnan;
+                    row_stats[cb + KD_HARD_CE] = (target_indices[row] >= 0 && target_indices[row] < cols) ? qnan : 0.0f;
+                    row_stats[cb + KD_ENTROPY] = qnan;
+                    row_stats[cb + KD_AGREEMENT] = qnan;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (target_indices[row] >= 0 && target_indices[row] < cols) ? 1.0f : 0.0f;
                 }
             }
             __syncthreads();
@@ -352,13 +370,13 @@ extern ""C"" __global__ void kd_full_fwd_index_f32(
             row_stats[st + 4ULL] = logSumS1;
             row_stats[st + 5ULL] = soft_weight * (klRow * temp_sq) + alpha * hardRow;
             if (comp_offset > 0) {
-                unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * 6ULL;
-                row_stats[cb] = klRow * temp_sq;
-                row_stats[cb + 1ULL] = hardRow;
-                row_stats[cb + 2ULL] = entRow;
-                row_stats[cb + 3ULL] = agreeRow;
-                row_stats[cb + 4ULL] = 1.0f;
-                row_stats[cb + 5ULL] = 1.0f;
+                unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * KD_COUNT;
+                row_stats[cb + KD_SOFT_KL] = klRow * temp_sq;
+                row_stats[cb + KD_HARD_CE] = hardRow;
+                row_stats[cb + KD_ENTROPY] = entRow;
+                row_stats[cb + KD_AGREEMENT] = agreeRow;
+                row_stats[cb + KD_ROWS] = 1.0f;
+                row_stats[cb + KD_LABELED_ROWS] = (target_indices[row] >= 0 && target_indices[row] < cols) ? 1.0f : 0.0f;
             }
         }
         __syncthreads();
@@ -546,10 +564,13 @@ extern ""C"" __global__ void kd_sparse_fwd_dense_f32(
             if (tid == 0) {
                 for (int sIdx = 0; sIdx < 8; sIdx++) row_stats[st + (unsigned long long)sIdx] = qnan;
                 if (comp_offset > 0) {
-                    unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * 6ULL;
-                    for (int cIdx = 0; cIdx < 4; cIdx++) row_stats[cb + (unsigned long long)cIdx] = qnan;
-                    row_stats[cb + 4ULL] = 1.0f;
-                    row_stats[cb + 5ULL] = (has_labels != 0) ? 1.0f : 0.0f;
+                    unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = qnan;
+                    row_stats[cb + KD_HARD_CE] = (has_labels != 0) ? qnan : 0.0f;
+                    row_stats[cb + KD_ENTROPY] = qnan;
+                    row_stats[cb + KD_AGREEMENT] = qnan;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (has_labels != 0) ? 1.0f : 0.0f;
                 }
             }
             __syncthreads();
@@ -581,7 +602,7 @@ extern ""C"" __global__ void kd_sparse_fwd_dense_f32(
                 if (isFirst != 0) lsTop += expf(stuLog);
                 if (aidn_kd_isnan(q)) ltopKl = qnan;
                 else if (q > 0.0f) ltopKl += q * (logf(q) - stuLog);
-                if (comp_offset > 0 && q > 0.0f) lent -= q * logf(q);
+                if (comp_offset > 0 && (aidn_kd_isnan(q) || q > 0.0f)) lent -= q * logf(q);
             }
         }
         float mTeacher = aidn_kd_block_reduce_sum(lmT, s_warp, tid);
@@ -682,13 +703,13 @@ extern ""C"" __global__ void kd_sparse_fwd_dense_f32(
                 }
                 float agreeRow = (topIdx >= 0 && student_logits[baseIdx + (unsigned long long)topIdx] == maxS) ? 1.0f : 0.0f;
                 if (comp_offset > 0) {
-                    unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * 6ULL;
-                    row_stats[cb] = rowKl * temp_sq;
-                    row_stats[cb + 1ULL] = (has_labels != 0) ? hardRow : 0.0f;
-                    row_stats[cb + 2ULL] = entRow;
-                    row_stats[cb + 3ULL] = agreeRow;
-                    row_stats[cb + 4ULL] = 1.0f;
-                    row_stats[cb + 5ULL] = (has_labels != 0) ? 1.0f : 0.0f;
+                    unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = rowKl * temp_sq;
+                    row_stats[cb + KD_HARD_CE] = (has_labels != 0) ? hardRow : 0.0f;
+                    row_stats[cb + KD_ENTROPY] = entRow;
+                    row_stats[cb + KD_AGREEMENT] = agreeRow;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (has_labels != 0) ? 1.0f : 0.0f;
                 }
             }
         }
@@ -757,10 +778,13 @@ extern ""C"" __global__ void kd_sparse_fwd_index_f32(
             if (tid == 0) {
                 for (int sIdx = 0; sIdx < 8; sIdx++) row_stats[st + (unsigned long long)sIdx] = qnan;
                 if (comp_offset > 0) {
-                    unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * 6ULL;
-                    for (int cIdx = 0; cIdx < 4; cIdx++) row_stats[cb + (unsigned long long)cIdx] = qnan;
-                    row_stats[cb + 4ULL] = 1.0f;
-                    row_stats[cb + 5ULL] = 1.0f;
+                    unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = qnan;
+                    row_stats[cb + KD_HARD_CE] = (target_indices[row] >= 0 && target_indices[row] < cols) ? qnan : 0.0f;
+                    row_stats[cb + KD_ENTROPY] = qnan;
+                    row_stats[cb + KD_AGREEMENT] = qnan;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (target_indices[row] >= 0 && target_indices[row] < cols) ? 1.0f : 0.0f;
                 }
             }
             __syncthreads();
@@ -789,7 +813,7 @@ extern ""C"" __global__ void kd_sparse_fwd_index_f32(
                 if (isFirst != 0) lsTop += expf(stuLog);
                 if (aidn_kd_isnan(q)) ltopKl = qnan;
                 else if (q > 0.0f) ltopKl += q * (logf(q) - stuLog);
-                if (comp_offset > 0 && q > 0.0f) lent -= q * logf(q);
+                if (comp_offset > 0 && (aidn_kd_isnan(q) || q > 0.0f)) lent -= q * logf(q);
             }
         }
         float mTeacher = aidn_kd_block_reduce_sum(lmT, s_warp, tid);
@@ -881,13 +905,13 @@ extern ""C"" __global__ void kd_sparse_fwd_index_f32(
                 }
                 float agreeRow = (topIdx >= 0 && student_logits[baseIdx + (unsigned long long)topIdx] == maxS) ? 1.0f : 0.0f;
                 if (comp_offset > 0) {
-                    unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * 6ULL;
-                    row_stats[cb] = rowKl * temp_sq;
-                    row_stats[cb + 1ULL] = hardRow;
-                    row_stats[cb + 2ULL] = entRow;
-                    row_stats[cb + 3ULL] = agreeRow;
-                    row_stats[cb + 4ULL] = 1.0f;
-                    row_stats[cb + 5ULL] = 1.0f;
+                    unsigned long long cb = (unsigned long long)comp_offset + (unsigned long long)row * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = rowKl * temp_sq;
+                    row_stats[cb + KD_HARD_CE] = hardRow;
+                    row_stats[cb + KD_ENTROPY] = entRow;
+                    row_stats[cb + KD_AGREEMENT] = agreeRow;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (target_indices[row] >= 0 && target_indices[row] < cols) ? 1.0f : 0.0f;
                 }
             }
         }

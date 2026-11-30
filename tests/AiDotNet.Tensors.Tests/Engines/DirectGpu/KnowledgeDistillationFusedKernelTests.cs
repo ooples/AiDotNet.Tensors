@@ -1485,6 +1485,7 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
         public int SparseBwdCalls;
         public int TempSoftmaxTopKCalls;
         public int AccumulateComponentCalls;
+        public int DownloadCalls;
         public int LogSoftmaxCeFwdCalls;
         public int LogSoftmaxCeBwdCalls;
         public bool ObservedBackwardAddTrue;
@@ -1543,9 +1544,13 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
             if (targetMethod is null || _inner is null || _telemetry is null)
                 throw new InvalidOperationException("Proxy not initialized.");
             var callArgs = args ?? Array.Empty<object?>();
+            if (targetMethod.Name is nameof(IDirectGpuBackend.DownloadBuffer) or nameof(IDirectGpuBackend.DownloadByteBuffer))
+                _telemetry.DownloadCalls++;
 
             switch (targetMethod.Name)
             {
+                case "get_AccumulatesComponentsInForward":
+                    return false;
                 case nameof(IDirectGpuBackend.AllocateByteBuffer):
                 {
                     int byteCount = Convert.ToInt32(callArgs[0]);

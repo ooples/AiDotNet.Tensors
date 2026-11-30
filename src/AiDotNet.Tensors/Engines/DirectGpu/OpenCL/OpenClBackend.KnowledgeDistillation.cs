@@ -9,6 +9,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL;
 
 public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
 {
+    bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => false;
+
     internal static string[] KnowledgeDistillationOpenClKernelNames => OpenClKnowledgeDistillationKernels.GetKernelNames();
 
     internal static string KnowledgeDistillationOpenClSource => OpenClKnowledgeDistillationKernels.GetSource();
@@ -184,8 +186,10 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
         int cols,
         float temperature,
         float alpha,
-        int componentOffset)
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || IsInvalidOpenClTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
             return false;
         CompiledOpenClKdModule? mod = EnsureKnowledgeDistillationKernelsLoaded(out DirectOpenClContext? context);
@@ -418,8 +422,10 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
         int k,
         float temperature,
         float alpha,
-        int componentOffset)
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
             || IsInvalidOpenClTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
         {

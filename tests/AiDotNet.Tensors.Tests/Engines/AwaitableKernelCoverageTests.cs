@@ -27,7 +27,6 @@ public sealed class AwaitableKernelCoverageTests
                     && typeof(Task).IsAssignableFrom(m.ReturnType)
                     && m.GetParameters().Any(p => p.ParameterType == typeof(IGpuBuffer)))
         .Select(m => m.Name)
-        .Distinct()
         .OrderBy(n => n, StringComparer.Ordinal)
         .ToArray();
 
@@ -58,6 +57,9 @@ public sealed class AwaitableKernelCoverageTests
     {
         var kernels = WebGpuKernels();
         Assert.NotEmpty(kernels);
+        var overloaded = kernels.GroupBy(n => n, StringComparer.Ordinal).Where(g => g.Count() > 1).Select(g => g.Key);
+        Assert.True(!overloaded.Any(), "Overloaded WebGPU kernels require a signature-specific twin or exclusion: "
+            + string.Join(", ", overloaded));
         var twins = Twins();
         var exclusions = Exclusions();
         var missing = kernels.Where(k => !twins.ContainsKey(k) && !exclusions.ContainsKey(k)).ToArray();
@@ -77,8 +79,9 @@ public sealed class AwaitableKernelCoverageTests
         {
             Assert.EndsWith("Async", method.Name);
             Assert.Contains(method.Name.Substring(0, method.Name.Length - "Async".Length), engineNames);
-            Assert.True(method.GetCustomAttributes().Any(a => a.GetType().Name == "AwaitableKernelAttribute"),
-                $"{method.Name} names no WebGPU kernel");
+            var attribute = Assert.Single(method.GetCustomAttributes().Where(a => a.GetType().Name == "AwaitableKernelAttribute"));
+            var kernels = (string[])attribute.GetType().GetProperty("Kernels")!.GetValue(attribute)!;
+            Assert.True(kernels.Length > 0, $"{method.Name} names no WebGPU kernel");
         }
     }
 }

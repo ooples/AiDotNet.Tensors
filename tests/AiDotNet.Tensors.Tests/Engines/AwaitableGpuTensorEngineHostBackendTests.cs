@@ -231,6 +231,10 @@ public sealed class AwaitableGpuTensorEngineHostBackendTests
         var m = Values(2, 2, 2);
         await Assert.ThrowsAsync<ObjectDisposedException>(() => owner.TensorMatMulAsync(m, m).AsTask());
 
+        var doubles = new Tensor<double>(new[] { 1d, 2d, 3d, 4d }, new[] { 2, 2 });
+        Assert.Equal(new[] { 1d, 3d, 2d, 4d }, (await owner.TensorTransposeAsync(doubles)).ToArray());
+        Assert.Equal(0, owned.Kernels);
+
         var borrowed = new HostAwaitableBackend();
         new AwaitableGpuTensorEngine(borrowed).Dispose();
         Assert.Equal(0, borrowed.Disposals);
@@ -522,11 +526,24 @@ internal sealed partial class HostAwaitableBackend : IAwaitableGpuBackend
     /// <summary>When set, every kernel waits for this task before computing: holds an operation in flight.</summary>
     public Task? Gate { get; set; }
 
+    // Polls for a kernel launch, failing instead of hanging when it never comes (or the operation ends first).
+    internal static async Task WaitUntil(Func<bool> condition, Task operation)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (!condition())
+        {
+            if (operation.IsCompleted) { await operation; throw new Xunit.Sdk.XunitException("the operation ended before the condition held"); }
+            if (DateTime.UtcNow > deadline) throw new TimeoutException("the condition never held");
+            await Task.Delay(1);
+        }
+    }
+
     private async Task Run(Action compute)
     {
+        var gate = Gate;
         Interlocked.Increment(ref _kernels);
         await Task.Yield();
-        if (Gate is { } gate) await gate.ConfigureAwait(false);
+        if (gate is not null) await gate.ConfigureAwait(false);
         if (Failure is { } failure) throw failure;
         if (Unsupported) throw new NotSupportedException("The host backend was told not to support this.");
         compute();

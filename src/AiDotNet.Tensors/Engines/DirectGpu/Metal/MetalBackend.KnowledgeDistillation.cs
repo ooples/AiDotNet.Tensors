@@ -7,6 +7,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.Metal;
 
 public sealed partial class MetalBackend : IKnowledgeDistillationBackend
 {
+    bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => true;
+
     private const string KnowledgeDistillationLibraryName = "KnowledgeDistillationKernels";
 
     internal static readonly string[] KnowledgeDistillationMetalKernelNames =
@@ -24,7 +26,7 @@ public sealed partial class MetalBackend : IKnowledgeDistillationBackend
         "kd_temp_softmax_topk_f32",
     };
 
-    internal const string MslKnowledgeDistillationSource = @"#include <metal_stdlib>
+    internal static readonly string MslKnowledgeDistillationSource = DistillationLossComponents.CKernelDefines + @"#include <metal_stdlib>
 using namespace metal;
 
 inline bool aidn_kd_isnan(float v)
@@ -126,15 +128,36 @@ kernel void kd_accumulate_components_f32(
     uint blockSize [[threads_per_threadgroup]])
 {
     threadgroup float sdata[256];
-    for (uint slot = 0u; slot < 6u; ++slot)
+    threadgroup uint counts[256];
+    for (uint slot = 0u; slot < KD_COUNT; ++slot)
     {
-        float localSum = 0.0f;
-        for (uint r = tid; r < rows; r += blockSize)
+        if (slot == KD_ROWS || slot == KD_LABELED_ROWS)
         {
-            localSum += row_stats[ulong(comp_offset) + ulong(r) * 6ul + ulong(slot)];
+            uint count = 0u;
+            for (uint r = tid; r < rows; r += blockSize)
+                count += uint(row_stats[ulong(comp_offset) + ulong(r) * KD_COUNT + slot]);
+            counts[tid] = count;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint stride = blockSize / 2u; stride > 0u; stride >>= 1u)
+            {
+                if (tid < stride) counts[tid] += counts[tid + stride];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid == 0u)
+            {
+                uint n = counts[0];
+                accumulator[slot] = n > KD_MAX_EXACT_COUNT || accumulator[slot] > float(KD_MAX_EXACT_COUNT - n)
+                    ? as_type<float>(0x7fc00000u) : accumulator[slot] + float(n);
+            }
         }
-        float total = aidn_kd_tg_reduce_sum(localSum, sdata, tid, blockSize);
-        if (tid == 0u) accumulator[slot] += total;
+        else
+        {
+            float localSum = 0.0f;
+            for (uint r = tid; r < rows; r += blockSize)
+                localSum += row_stats[ulong(comp_offset) + ulong(r) * KD_COUNT + slot];
+            float total = aidn_kd_tg_reduce_sum(localSum, sdata, tid, blockSize);
+            if (tid == 0u) accumulator[slot] += total;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
@@ -184,10 +207,11 @@ kernel void kd_full_fwd_dense_f32(
                 for (uint sIdx = 0u; sIdx < 6u; ++sIdx) row_stats[st + ulong(sIdx)] = qnan;
                 if (comp_offset > 0u)
                 {
-                    ulong cb = ulong(comp_offset) + ulong(row) * 6ul;
-                    for (uint cIdx = 0u; cIdx < 4u; ++cIdx) row_stats[cb + ulong(cIdx)] = qnan;
-                    row_stats[cb + 4ul] = 1.0f;
-                    row_stats[cb + 5ul] = (has_labels != 0u) ? 1.0f : 0.0f;
+                    ulong cb = ulong(comp_offset) + ulong(row) * KD_COUNT;
+                    for (uint cIdx = 0u; cIdx < KD_ROWS; ++cIdx) row_stats[cb + ulong(cIdx)] = qnan;
+                    row_stats[cb + KD_HARD_CE] = (has_labels != 0u) ? qnan : 0.0f;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (has_labels != 0u) ? 1.0f : 0.0f;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -257,13 +281,13 @@ kernel void kd_full_fwd_dense_f32(
             row_stats[st + 5ul] = soft_weight * (klRow * temp_sq) + alpha * hardRow;
             if (comp_offset > 0u)
             {
-                ulong cb = ulong(comp_offset) + ulong(row) * 6ul;
-                row_stats[cb] = klRow * temp_sq;
-                row_stats[cb + 1ul] = (has_labels != 0u) ? hardRow : 0.0f;
-                row_stats[cb + 2ul] = entRow;
-                row_stats[cb + 3ul] = agreeRow;
-                row_stats[cb + 4ul] = 1.0f;
-                row_stats[cb + 5ul] = (has_labels != 0u) ? 1.0f : 0.0f;
+                ulong cb = ulong(comp_offset) + ulong(row) * KD_COUNT;
+                row_stats[cb + KD_SOFT_KL] = klRow * temp_sq;
+                row_stats[cb + KD_HARD_CE] = (has_labels != 0u) ? hardRow : 0.0f;
+                row_stats[cb + KD_ENTROPY] = entRow;
+                row_stats[cb + KD_AGREEMENT] = agreeRow;
+                row_stats[cb + KD_ROWS] = 1.0f;
+                row_stats[cb + KD_LABELED_ROWS] = (has_labels != 0u) ? 1.0f : 0.0f;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -314,10 +338,11 @@ kernel void kd_full_fwd_index_f32(
                 for (uint sIdx = 0u; sIdx < 6u; ++sIdx) row_stats[st + ulong(sIdx)] = qnan;
                 if (comp_offset > 0u)
                 {
-                    ulong cb = ulong(comp_offset) + ulong(row) * 6ul;
-                    for (uint cIdx = 0u; cIdx < 4u; ++cIdx) row_stats[cb + ulong(cIdx)] = qnan;
-                    row_stats[cb + 4ul] = 1.0f;
-                    row_stats[cb + 5ul] = 1.0f;
+                    ulong cb = ulong(comp_offset) + ulong(row) * KD_COUNT;
+                    for (uint cIdx = 0u; cIdx < KD_ROWS; ++cIdx) row_stats[cb + ulong(cIdx)] = qnan;
+                    row_stats[cb + KD_HARD_CE] = (uint(target_indices[row]) < cols) ? qnan : 0.0f;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (uint(target_indices[row]) < cols) ? 1.0f : 0.0f;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -380,13 +405,13 @@ kernel void kd_full_fwd_index_f32(
             row_stats[st + 5ul] = soft_weight * (klRow * temp_sq) + alpha * hardRow;
             if (comp_offset > 0u)
             {
-                ulong cb = ulong(comp_offset) + ulong(row) * 6ul;
-                row_stats[cb] = klRow * temp_sq;
-                row_stats[cb + 1ul] = hardRow;
-                row_stats[cb + 2ul] = entRow;
-                row_stats[cb + 3ul] = agreeRow;
-                row_stats[cb + 4ul] = 1.0f;
-                row_stats[cb + 5ul] = 1.0f;
+                ulong cb = ulong(comp_offset) + ulong(row) * KD_COUNT;
+                row_stats[cb + KD_SOFT_KL] = klRow * temp_sq;
+                row_stats[cb + KD_HARD_CE] = hardRow;
+                row_stats[cb + KD_ENTROPY] = entRow;
+                row_stats[cb + KD_AGREEMENT] = agreeRow;
+                row_stats[cb + KD_ROWS] = 1.0f;
+                row_stats[cb + KD_LABELED_ROWS] = (uint(target_indices[row]) < cols) ? 1.0f : 0.0f;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -588,10 +613,11 @@ kernel void kd_sparse_fwd_dense_f32(
                 for (uint sIdx = 0u; sIdx < 8u; ++sIdx) row_stats[st + ulong(sIdx)] = qnan;
                 if (comp_offset > 0u)
                 {
-                    ulong cb = ulong(comp_offset) + ulong(row) * 6ul;
-                    for (uint cIdx = 0u; cIdx < 4u; ++cIdx) row_stats[cb + ulong(cIdx)] = qnan;
-                    row_stats[cb + 4ul] = 1.0f;
-                    row_stats[cb + 5ul] = (has_labels != 0u) ? 1.0f : 0.0f;
+                    ulong cb = ulong(comp_offset) + ulong(row) * KD_COUNT;
+                    for (uint cIdx = 0u; cIdx < KD_ROWS; ++cIdx) row_stats[cb + ulong(cIdx)] = qnan;
+                    row_stats[cb + KD_HARD_CE] = (has_labels != 0u) ? qnan : 0.0f;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (has_labels != 0u) ? 1.0f : 0.0f;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -627,7 +653,7 @@ kernel void kd_sparse_fwd_dense_f32(
                 float stuLog = (student_logits[baseIdx + ulong(uint(idx))] - maxS) * inv_temp - logSumST;
                 lmT += q;
                 if (isFirst) lsTop += exp(stuLog);
-                if (aidn_kd_isnan(q)) ltopKl = qnan;
+                if (aidn_kd_isnan(q)) { ltopKl = qnan; lent = qnan; }
                 else if (q > 0.0f) ltopKl += q * (log(q) - stuLog);
                 if (comp_offset > 0u && q > 0.0f) lent -= q * log(q);
             }
@@ -755,13 +781,13 @@ kernel void kd_sparse_fwd_dense_f32(
                 float agreeRow = (topIdx >= 0 && student_logits[baseIdx + ulong(topIdx)] == maxS) ? 1.0f : 0.0f;
                 if (comp_offset > 0u)
                 {
-                    ulong cb = ulong(comp_offset) + ulong(row) * 6ul;
-                    row_stats[cb] = rowKl * temp_sq;
-                    row_stats[cb + 1ul] = (has_labels != 0u) ? hardRow : 0.0f;
-                    row_stats[cb + 2ul] = entRow;
-                    row_stats[cb + 3ul] = agreeRow;
-                    row_stats[cb + 4ul] = 1.0f;
-                    row_stats[cb + 5ul] = (has_labels != 0u) ? 1.0f : 0.0f;
+                    ulong cb = ulong(comp_offset) + ulong(row) * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = rowKl * temp_sq;
+                    row_stats[cb + KD_HARD_CE] = (has_labels != 0u) ? hardRow : 0.0f;
+                    row_stats[cb + KD_ENTROPY] = entRow;
+                    row_stats[cb + KD_AGREEMENT] = agreeRow;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (has_labels != 0u) ? 1.0f : 0.0f;
                 }
             }
         }
@@ -824,10 +850,11 @@ kernel void kd_sparse_fwd_index_f32(
                 for (uint sIdx = 0u; sIdx < 8u; ++sIdx) row_stats[st + ulong(sIdx)] = qnan;
                 if (comp_offset > 0u)
                 {
-                    ulong cb = ulong(comp_offset) + ulong(row) * 6ul;
-                    for (uint cIdx = 0u; cIdx < 4u; ++cIdx) row_stats[cb + ulong(cIdx)] = qnan;
-                    row_stats[cb + 4ul] = 1.0f;
-                    row_stats[cb + 5ul] = 1.0f;
+                    ulong cb = ulong(comp_offset) + ulong(row) * KD_COUNT;
+                    for (uint cIdx = 0u; cIdx < KD_ROWS; ++cIdx) row_stats[cb + ulong(cIdx)] = qnan;
+                    row_stats[cb + KD_HARD_CE] = (uint(target_indices[row]) < cols) ? qnan : 0.0f;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (uint(target_indices[row]) < cols) ? 1.0f : 0.0f;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -863,7 +890,7 @@ kernel void kd_sparse_fwd_index_f32(
                 float stuLog = (student_logits[baseIdx + ulong(uint(idx))] - maxS) * inv_temp - logSumST;
                 lmT += q;
                 if (isFirst) lsTop += exp(stuLog);
-                if (aidn_kd_isnan(q)) ltopKl = qnan;
+                if (aidn_kd_isnan(q)) { ltopKl = qnan; lent = qnan; }
                 else if (q > 0.0f) ltopKl += q * (log(q) - stuLog);
                 if (comp_offset > 0u && q > 0.0f) lent -= q * log(q);
             }
@@ -979,13 +1006,13 @@ kernel void kd_sparse_fwd_index_f32(
                 float agreeRow = (topIdx >= 0 && student_logits[baseIdx + ulong(topIdx)] == maxS) ? 1.0f : 0.0f;
                 if (comp_offset > 0u)
                 {
-                    ulong cb = ulong(comp_offset) + ulong(row) * 6ul;
-                    row_stats[cb] = rowKl * temp_sq;
-                    row_stats[cb + 1ul] = hardRow;
-                    row_stats[cb + 2ul] = entRow;
-                    row_stats[cb + 3ul] = agreeRow;
-                    row_stats[cb + 4ul] = 1.0f;
-                    row_stats[cb + 5ul] = 1.0f;
+                    ulong cb = ulong(comp_offset) + ulong(row) * KD_COUNT;
+                    row_stats[cb + KD_SOFT_KL] = rowKl * temp_sq;
+                    row_stats[cb + KD_HARD_CE] = hardRow;
+                    row_stats[cb + KD_ENTROPY] = entRow;
+                    row_stats[cb + KD_AGREEMENT] = agreeRow;
+                    row_stats[cb + KD_ROWS] = 1.0f;
+                    row_stats[cb + KD_LABELED_ROWS] = (uint(target_indices[row]) < cols) ? 1.0f : 0.0f;
                 }
             }
         }
@@ -1476,7 +1503,8 @@ kernel void kd_temp_softmax_topk_f32(
         int cols,
         float temperature,
         float alpha,
-        int componentOffset)
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
         if (!IsAvailable || rows <= 0 || cols <= 0 || IsInvalidMetalTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
             return false;
@@ -1537,6 +1565,8 @@ kernel void kd_temp_softmax_topk_f32(
             encoder.SetBytes((uint)KnowledgeDistillationKernelLimits.FullRowStatsStride, 3);
             encoder.SetBytes((uint)KnowledgeDistillationKernelLimits.FullRowLossSlot, 4);
             encoder.DispatchThreadgroups(new MTLSize(1, 1, 1), new MTLSize((ulong)reduceGroupSize, 1, 1));
+            if (inlineAccumulator is not null && !TryEncodeKdComponentSums(encoder, mbStats, inlineAccumulator, rows, componentOffset))
+                return false;
             encoder.Complete();
             return true;
         }
@@ -1574,6 +1604,8 @@ kernel void kd_temp_softmax_topk_f32(
             encoder.SetBytes((uint)KnowledgeDistillationKernelLimits.FullRowStatsStride, 3);
             encoder.SetBytes((uint)KnowledgeDistillationKernelLimits.FullRowLossSlot, 4);
             encoder.DispatchThreadgroups(new MTLSize(1, 1, 1), new MTLSize((ulong)reduceGroupSize, 1, 1));
+            if (inlineAccumulator is not null && !TryEncodeKdComponentSums(encoder, mbStats, inlineAccumulator, rows, componentOffset))
+                return false;
             encoder.Complete();
         }
         return true;
@@ -1584,26 +1616,23 @@ kernel void kd_temp_softmax_topk_f32(
         int componentOffset,
         int rows,
         IGpuBuffer accumulator)
-    {
-        if (!IsAvailable || rows <= 0 || componentOffset <= 0)
-            return false;
+        => false; // The engine submits resident Metal accumulation with the forward pass.
 
-        GpuBufferCapacity.Require(rowStats, (long)componentOffset + (long)KnowledgeDistillationKernelLimits.ComponentStride * rows, nameof(rowStats));
+    private bool TryEncodeKdComponentSums(
+        MetalKdEncoderScope encoder, MetalGpuBuffer mbStats, IGpuBuffer accumulator, int rows, int componentOffset)
+    {
         GpuBufferCapacity.Require(accumulator, KnowledgeDistillationKernelLimits.ComponentStride, nameof(accumulator));
-        var mbStats = AsMetalGeneratedBuffer(rowStats, nameof(rowStats));
         var mbAcc = AsMetalGeneratedBuffer(accumulator, nameof(accumulator));
         var pipe = GetKnowledgeDistillationPipeline("kd_accumulate_components_f32");
         if (!TrySelectRowReductionGroupSize(pipe, out int groupSize))
             return false;
 
-        using var encoder = new MetalKdEncoderScope(_commandQueue);
         encoder.SetPipelineState(pipe.Handle);
         encoder.SetBuffer(mbStats, 0);
         encoder.SetBuffer(mbAcc, 1);
         encoder.SetBytes((uint)rows, 2);
         encoder.SetBytes((uint)componentOffset, 3);
         encoder.DispatchThreadgroups(new MTLSize(1, 1, 1), new MTLSize((ulong)groupSize, 1, 1));
-        encoder.Complete();
         return true;
     }
 
@@ -1717,7 +1746,8 @@ kernel void kd_temp_softmax_topk_f32(
         int k,
         float temperature,
         float alpha,
-        int componentOffset)
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
         if (!IsAvailable || rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
             || IsInvalidMetalTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
@@ -1786,6 +1816,8 @@ kernel void kd_temp_softmax_topk_f32(
             encoder.SetBytes((uint)KnowledgeDistillationKernelLimits.SparseRowStatsStride, 3);
             encoder.SetBytes((uint)KnowledgeDistillationKernelLimits.SparseRowLossSlot, 4);
             encoder.DispatchThreadgroups(new MTLSize(1, 1, 1), new MTLSize((ulong)reduceGroupSize, 1, 1));
+            if (inlineAccumulator is not null && !TryEncodeKdComponentSums(encoder, mbStats, inlineAccumulator, rows, componentOffset))
+                return false;
             encoder.Complete();
             return true;
         }
@@ -1825,6 +1857,8 @@ kernel void kd_temp_softmax_topk_f32(
             encoder.SetBytes((uint)KnowledgeDistillationKernelLimits.SparseRowStatsStride, 3);
             encoder.SetBytes((uint)KnowledgeDistillationKernelLimits.SparseRowLossSlot, 4);
             encoder.DispatchThreadgroups(new MTLSize(1, 1, 1), new MTLSize((ulong)reduceGroupSize, 1, 1));
+            if (inlineAccumulator is not null && !TryEncodeKdComponentSums(encoder, mbStats, inlineAccumulator, rows, componentOffset))
+                return false;
             encoder.Complete();
         }
         return true;

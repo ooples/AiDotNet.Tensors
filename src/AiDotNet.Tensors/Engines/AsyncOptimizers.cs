@@ -40,18 +40,14 @@ public abstract class AsyncOptimizer<T>
         if (engine is null) throw new ArgumentNullException(nameof(engine));
         if (parameters is null) throw new ArgumentNullException(nameof(parameters));
         if (gradients is null) throw new ArgumentNullException(nameof(gradients));
-        if (parameters.Count != gradients.Count)
-            throw new ArgumentException("Every parameter needs exactly one gradient.", nameof(gradients));
-        // The same tensor twice would be written twice, the second update overwriting the first.
-        var distinct = new HashSet<Tensor<T>>(Autodiff.ReferenceEqualityComparer<Tensor<T>>.Instance);
-        for (int i = 0; i < parameters.Count; i++)
-            if (parameters[i] is { } parameter && !distinct.Add(parameter))
-                throw new ArgumentException($"Parameter {i} is the same tensor as an earlier parameter.", nameof(parameters));
         if (Interlocked.Exchange(ref _updating, 1) != 0)
             throw new InvalidOperationException("An update on this optimizer is still running; await it before the next.");
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (parameters.Count != gradients.Count)
+                throw new ArgumentException("Every parameter needs exactly one gradient.", nameof(gradients));
+            AsyncTrainingSteps.ValidateDestinations(parameters, nameof(parameters));
             var commits = new Action[parameters.Count];
             for (int i = 0; i < parameters.Count; i++)
             {
@@ -127,6 +123,9 @@ public sealed class AsyncAdam<T> : AsyncOptimizer<T>
         _beta1 = Scalar(beta1);
         _beta2 = Scalar(beta2);
         _epsilon = Scalar(epsilon);
+        var ops = MathHelper.GetNumericOperations<T>();
+        AsyncTrainingSteps.ValidateLearningRate(ops.ToDouble(_learningRate), nameof(learningRate));
+        AsyncTrainingSteps.ValidateAdamHyperparameters(ops.ToDouble(_beta1), ops.ToDouble(_beta2), ops.ToDouble(_epsilon));
     }
 
     private protected override async ValueTask<Action> ComputeUpdateAsync(IAsyncEngine engine, int index, int step,

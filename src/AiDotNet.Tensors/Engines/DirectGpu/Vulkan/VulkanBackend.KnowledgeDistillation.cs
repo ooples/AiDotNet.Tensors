@@ -7,6 +7,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
 
 public sealed unsafe partial class VulkanBackend : IKnowledgeDistillationBackend
 {
+    bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => false;
+
     private static string? s_glslKdReduceLossStrided;
     private static string? s_glslKdFullFwdDense;
     private static string? s_glslKdFullFwdIndex;
@@ -50,39 +52,52 @@ void main()
 }
 "u8);
 
-    internal static string GlslKdAccumulateComponents => s_glslKdAccumulateComponents ??= GeneratedKernelUtf8.Decode(@"#version 450
+    internal static string GlslKdAccumulateComponents => s_glslKdAccumulateComponents ??= "#version 450\n" + DistillationLossComponents.CKernelDefines + GeneratedKernelUtf8.Decode(@"
 layout(local_size_x = 256) in;
 layout(std430, set = 0, binding = 0) readonly buffer B0 { float row_stats_buf[]; };
 layout(std430, set = 0, binding = 1) buffer B1 { float acc_buf[]; };
 layout(push_constant) uniform Params { uint rows; uint compOffset; } p;
 shared float sdata[256];
+shared uint counts[256];
 void main()
 {
     uint tid = gl_LocalInvocationID.x;
-    for (uint slot = 0u; slot < 6u; ++slot)
+    for (uint slot = 0u; slot < KD_COUNT; ++slot)
     {
+        bool isCount = slot == KD_ROWS || slot == KD_LABELED_ROWS;
+        uint count = 0u;
         float localSum = 0.0;
         for (uint r = tid; r < p.rows; r += 256u)
         {
-            localSum += row_stats_buf[p.compOffset + r * 6u + slot];
+            float value = row_stats_buf[p.compOffset + r * KD_COUNT + slot];
+            if (isCount) count += uint(value); else localSum += value;
         }
         sdata[tid] = localSum;
+        counts[tid] = count;
         memoryBarrierShared();
         barrier();
         for (uint st = 128u; st > 0u; st >>= 1u)
         {
-            if (tid < st) sdata[tid] += sdata[tid + st];
+            if (tid < st) {
+                if (isCount) counts[tid] += counts[tid + st]; else sdata[tid] += sdata[tid + st];
+            }
             memoryBarrierShared();
             barrier();
         }
-        if (tid == 0u) acc_buf[slot] += sdata[0];
+        if (tid == 0u) {
+            if (isCount) {
+                uint n = counts[0];
+                acc_buf[slot] = n > KD_MAX_EXACT_COUNT || acc_buf[slot] > float(KD_MAX_EXACT_COUNT - n)
+                    ? uintBitsToFloat(0x7fc00000u) : acc_buf[slot] + float(n);
+            } else acc_buf[slot] += sdata[0];
+        }
         memoryBarrierShared();
         barrier();
     }
 }
 "u8);
 
-    internal static string GlslKdFullFwdDense => s_glslKdFullFwdDense ??= GeneratedKernelUtf8.Decode(@"#version 450
+    internal static string GlslKdFullFwdDense => s_glslKdFullFwdDense ??= "#version 450\n" + DistillationLossComponents.CKernelDefines + GeneratedKernelUtf8.Decode(@"
 layout(local_size_x = 256) in;
 layout(std430, set = 0, binding = 0) readonly buffer B0 { float student_buf[]; };
 layout(std430, set = 0, binding = 1) readonly buffer B1 { float teacher_buf[]; };
@@ -179,10 +194,11 @@ void main()
                 for (uint sIdx = 0u; sIdx < 6u; ++sIdx) row_stats_buf[st + sIdx] = qnan;
                 if (p.compOffset > 0u)
                 {
-                    uint cb = p.compOffset + row * 6u;
-                    for (uint cIdx = 0u; cIdx < 4u; ++cIdx) row_stats_buf[cb + cIdx] = qnan;
-                    row_stats_buf[cb + 4u] = 1.0;
-                    row_stats_buf[cb + 5u] = (p.hasLabels != 0u) ? 1.0 : 0.0;
+                    uint cb = p.compOffset + row * KD_COUNT;
+                    for (uint cIdx = 0u; cIdx < KD_ROWS; ++cIdx) row_stats_buf[cb + cIdx] = qnan;
+                    row_stats_buf[cb + KD_HARD_CE] = (p.hasLabels != 0u) ? qnan : 0.0;
+                    row_stats_buf[cb + KD_ROWS] = 1.0;
+                    row_stats_buf[cb + KD_LABELED_ROWS] = (p.hasLabels != 0u) ? 1.0 : 0.0;
                 }
             }
             memoryBarrierShared();
@@ -251,13 +267,13 @@ void main()
             row_stats_buf[st + 5u] = softWeight * (klRow * tempSq) + alphaVal * hardRow;
             if (p.compOffset > 0u)
             {
-                uint cb = p.compOffset + row * 6u;
-                row_stats_buf[cb] = klRow * tempSq;
-                row_stats_buf[cb + 1u] = (p.hasLabels != 0u) ? hardRow : 0.0;
-                row_stats_buf[cb + 2u] = entRow;
-                row_stats_buf[cb + 3u] = agreeRow;
-                row_stats_buf[cb + 4u] = 1.0;
-                row_stats_buf[cb + 5u] = (p.hasLabels != 0u) ? 1.0 : 0.0;
+                uint cb = p.compOffset + row * KD_COUNT;
+                row_stats_buf[cb + KD_SOFT_KL] = klRow * tempSq;
+                row_stats_buf[cb + KD_HARD_CE] = (p.hasLabels != 0u) ? hardRow : 0.0;
+                row_stats_buf[cb + KD_ENTROPY] = entRow;
+                row_stats_buf[cb + KD_AGREEMENT] = agreeRow;
+                row_stats_buf[cb + KD_ROWS] = 1.0;
+                row_stats_buf[cb + KD_LABELED_ROWS] = (p.hasLabels != 0u) ? 1.0 : 0.0;
             }
         }
         memoryBarrierShared();
@@ -266,7 +282,7 @@ void main()
 }
 "u8);
 
-    internal static string GlslKdFullFwdIndex => s_glslKdFullFwdIndex ??= GeneratedKernelUtf8.Decode(@"#version 450
+    internal static string GlslKdFullFwdIndex => s_glslKdFullFwdIndex ??= "#version 450\n" + DistillationLossComponents.CKernelDefines + GeneratedKernelUtf8.Decode(@"
 layout(local_size_x = 256) in;
 layout(std430, set = 0, binding = 0) readonly buffer B0 { float student_buf[]; };
 layout(std430, set = 0, binding = 1) readonly buffer B1 { float teacher_buf[]; };
@@ -362,10 +378,11 @@ void main()
                 for (uint sIdx = 0u; sIdx < 6u; ++sIdx) row_stats_buf[st + sIdx] = qnan;
                 if (p.compOffset > 0u)
                 {
-                    uint cb = p.compOffset + row * 6u;
-                    for (uint cIdx = 0u; cIdx < 4u; ++cIdx) row_stats_buf[cb + cIdx] = qnan;
-                    row_stats_buf[cb + 4u] = 1.0;
-                    row_stats_buf[cb + 5u] = 1.0;
+                    uint cb = p.compOffset + row * KD_COUNT;
+                    for (uint cIdx = 0u; cIdx < KD_ROWS; ++cIdx) row_stats_buf[cb + cIdx] = qnan;
+                    row_stats_buf[cb + KD_HARD_CE] = (uint(target_idx_buf[row]) < p.cols) ? qnan : 0.0;
+                    row_stats_buf[cb + KD_ROWS] = 1.0;
+                    row_stats_buf[cb + KD_LABELED_ROWS] = (uint(target_idx_buf[row]) < p.cols) ? 1.0 : 0.0;
                 }
             }
             memoryBarrierShared();
@@ -427,13 +444,13 @@ void main()
             row_stats_buf[st + 5u] = softWeight * (klRow * tempSq) + alphaVal * hardRow;
             if (p.compOffset > 0u)
             {
-                uint cb = p.compOffset + row * 6u;
-                row_stats_buf[cb] = klRow * tempSq;
-                row_stats_buf[cb + 1u] = hardRow;
-                row_stats_buf[cb + 2u] = entRow;
-                row_stats_buf[cb + 3u] = agreeRow;
-                row_stats_buf[cb + 4u] = 1.0;
-                row_stats_buf[cb + 5u] = 1.0;
+                uint cb = p.compOffset + row * KD_COUNT;
+                row_stats_buf[cb + KD_SOFT_KL] = klRow * tempSq;
+                row_stats_buf[cb + KD_HARD_CE] = hardRow;
+                row_stats_buf[cb + KD_ENTROPY] = entRow;
+                row_stats_buf[cb + KD_AGREEMENT] = agreeRow;
+                row_stats_buf[cb + KD_ROWS] = 1.0;
+                row_stats_buf[cb + KD_LABELED_ROWS] = (uint(target_idx_buf[row]) < p.cols) ? 1.0 : 0.0;
             }
         }
         memoryBarrierShared();
@@ -620,7 +637,7 @@ void main()
 }
 "u8);
 
-    internal static string GlslKdSparseFwdDense => s_glslKdSparseFwdDense ??= GeneratedKernelUtf8.Decode(@"#version 450
+    internal static string GlslKdSparseFwdDense => s_glslKdSparseFwdDense ??= "#version 450\n" + DistillationLossComponents.CKernelDefines + GeneratedKernelUtf8.Decode(@"
 layout(local_size_x = 256) in;
 layout(std430, set = 0, binding = 0) readonly buffer B0 { float student_buf[]; };
 layout(std430, set = 0, binding = 1) readonly buffer B1 { float top_probs_buf[]; };
@@ -733,10 +750,11 @@ void main()
                 for (uint sIdx = 0u; sIdx < 8u; ++sIdx) row_stats_buf[st + sIdx] = qnan;
                 if (p.compOffset > 0u)
                 {
-                    uint cb = p.compOffset + row * 6u;
-                    for (uint cIdx = 0u; cIdx < 4u; ++cIdx) row_stats_buf[cb + cIdx] = qnan;
-                    row_stats_buf[cb + 4u] = 1.0;
-                    row_stats_buf[cb + 5u] = (p.hasLabels != 0u) ? 1.0 : 0.0;
+                    uint cb = p.compOffset + row * KD_COUNT;
+                    for (uint cIdx = 0u; cIdx < KD_ROWS; ++cIdx) row_stats_buf[cb + cIdx] = qnan;
+                    row_stats_buf[cb + KD_HARD_CE] = (p.hasLabels != 0u) ? qnan : 0.0;
+                    row_stats_buf[cb + KD_ROWS] = 1.0;
+                    row_stats_buf[cb + KD_LABELED_ROWS] = (p.hasLabels != 0u) ? 1.0 : 0.0;
                 }
             }
             memoryBarrierShared();
@@ -773,7 +791,7 @@ void main()
                 float stuLog = (student_buf[baseIdx + uint(idx)] - maxS) * invTemp - logSumST;
                 lmT += q;
                 if (isFirst) lsTop += exp(stuLog);
-                if (aidn_kd_isnan(q)) ltopKl = qnan;
+                if (aidn_kd_isnan(q)) { ltopKl = qnan; lent = qnan; }
                 else if (q > 0.0) ltopKl += q * (log(q) - stuLog);
                 if (p.compOffset > 0u && q > 0.0) lent -= q * log(q);
             }
@@ -902,13 +920,13 @@ void main()
                 float agreeRow = (topIdx >= 0 && student_buf[baseIdx + uint(topIdx)] == maxS) ? 1.0 : 0.0;
                 if (p.compOffset > 0u)
                 {
-                    uint cb = p.compOffset + row * 6u;
-                    row_stats_buf[cb] = rowKl * tempSq;
-                    row_stats_buf[cb + 1u] = (p.hasLabels != 0u) ? hardRow : 0.0;
-                    row_stats_buf[cb + 2u] = entRow;
-                    row_stats_buf[cb + 3u] = agreeRow;
-                    row_stats_buf[cb + 4u] = 1.0;
-                    row_stats_buf[cb + 5u] = (p.hasLabels != 0u) ? 1.0 : 0.0;
+                    uint cb = p.compOffset + row * KD_COUNT;
+                    row_stats_buf[cb + KD_SOFT_KL] = rowKl * tempSq;
+                    row_stats_buf[cb + KD_HARD_CE] = (p.hasLabels != 0u) ? hardRow : 0.0;
+                    row_stats_buf[cb + KD_ENTROPY] = entRow;
+                    row_stats_buf[cb + KD_AGREEMENT] = agreeRow;
+                    row_stats_buf[cb + KD_ROWS] = 1.0;
+                    row_stats_buf[cb + KD_LABELED_ROWS] = (p.hasLabels != 0u) ? 1.0 : 0.0;
                 }
             }
         }
@@ -918,7 +936,7 @@ void main()
 }
 "u8);
 
-    internal static string GlslKdSparseFwdIndex => s_glslKdSparseFwdIndex ??= GeneratedKernelUtf8.Decode(@"#version 450
+    internal static string GlslKdSparseFwdIndex => s_glslKdSparseFwdIndex ??= "#version 450\n" + DistillationLossComponents.CKernelDefines + GeneratedKernelUtf8.Decode(@"
 layout(local_size_x = 256) in;
 layout(std430, set = 0, binding = 0) readonly buffer B0 { float student_buf[]; };
 layout(std430, set = 0, binding = 1) readonly buffer B1 { float top_probs_buf[]; };
@@ -1030,10 +1048,11 @@ void main()
                 for (uint sIdx = 0u; sIdx < 8u; ++sIdx) row_stats_buf[st + sIdx] = qnan;
                 if (p.compOffset > 0u)
                 {
-                    uint cb = p.compOffset + row * 6u;
-                    for (uint cIdx = 0u; cIdx < 4u; ++cIdx) row_stats_buf[cb + cIdx] = qnan;
-                    row_stats_buf[cb + 4u] = 1.0;
-                    row_stats_buf[cb + 5u] = 1.0;
+                    uint cb = p.compOffset + row * KD_COUNT;
+                    for (uint cIdx = 0u; cIdx < KD_ROWS; ++cIdx) row_stats_buf[cb + cIdx] = qnan;
+                    row_stats_buf[cb + KD_HARD_CE] = (uint(target_idx_buf[row]) < p.cols) ? qnan : 0.0;
+                    row_stats_buf[cb + KD_ROWS] = 1.0;
+                    row_stats_buf[cb + KD_LABELED_ROWS] = (uint(target_idx_buf[row]) < p.cols) ? 1.0 : 0.0;
                 }
             }
             memoryBarrierShared();
@@ -1070,7 +1089,7 @@ void main()
                 float stuLog = (student_buf[baseIdx + uint(idx)] - maxS) * invTemp - logSumST;
                 lmT += q;
                 if (isFirst) lsTop += exp(stuLog);
-                if (aidn_kd_isnan(q)) ltopKl = qnan;
+                if (aidn_kd_isnan(q)) { ltopKl = qnan; lent = qnan; }
                 else if (q > 0.0) ltopKl += q * (log(q) - stuLog);
                 if (p.compOffset > 0u && q > 0.0) lent -= q * log(q);
             }
@@ -1188,13 +1207,13 @@ void main()
                 float agreeRow = (topIdx >= 0 && student_buf[baseIdx + uint(topIdx)] == maxS) ? 1.0 : 0.0;
                 if (p.compOffset > 0u)
                 {
-                    uint cb = p.compOffset + row * 6u;
-                    row_stats_buf[cb] = rowKl * tempSq;
-                    row_stats_buf[cb + 1u] = hardRow;
-                    row_stats_buf[cb + 2u] = entRow;
-                    row_stats_buf[cb + 3u] = agreeRow;
-                    row_stats_buf[cb + 4u] = 1.0;
-                    row_stats_buf[cb + 5u] = 1.0;
+                    uint cb = p.compOffset + row * KD_COUNT;
+                    row_stats_buf[cb + KD_SOFT_KL] = rowKl * tempSq;
+                    row_stats_buf[cb + KD_HARD_CE] = hardRow;
+                    row_stats_buf[cb + KD_ENTROPY] = entRow;
+                    row_stats_buf[cb + KD_AGREEMENT] = agreeRow;
+                    row_stats_buf[cb + KD_ROWS] = 1.0;
+                    row_stats_buf[cb + KD_LABELED_ROWS] = (uint(target_idx_buf[row]) < p.cols) ? 1.0 : 0.0;
                 }
             }
         }
@@ -1760,8 +1779,10 @@ void main()
         int cols,
         float temperature,
         float alpha,
-        int componentOffset)
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || IsInvalidVulkanTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
             return false;
 
@@ -1929,8 +1950,10 @@ void main()
         int k,
         float temperature,
         float alpha,
-        int componentOffset)
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
             || IsInvalidVulkanTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
         {

@@ -531,7 +531,7 @@ extern ""C"" __global__ __launch_bounds__(256) void parity210_fmod(
     if (idx >= size) return;
     // IEngine.TensorFmod: a zero divisor gives 0, otherwise a - trunc(a / b) * b (so an infinite divisor gives NaN).
     float av = a[idx], bv = b[idx];
-    out[idx] = bv == 0.0f ? 0.0f : av - truncf(av / bv) * bv;
+    out[idx] = bv == 0.0f ? 0.0f : av - __fmul_rn(truncf(av / bv), bv);
 }
 
 // torch.remainder: floor-based mod (result has the same sign as divisor).

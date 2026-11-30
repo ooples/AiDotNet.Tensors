@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -114,6 +115,47 @@ public static class AsyncTrainingSteps
 
     // Computes the update without writing it: the returned action writes it. Nothing is written if the computation
     // is cancelled or fails, so an optimizer can commit every parameter of a step together.
+    // Prepare copy-on-write destinations first: independent clones may separate, but true views still alias.
+    internal static void ValidateDestinations<T>(IReadOnlyList<Tensor<T>> destinations, string name)
+    {
+        var groups = new Dictionary<object, List<(Tensor<T> Tensor, int Offset)>>();
+        for (int i = 0; i < destinations.Count; i++)
+        {
+            var tensor = destinations[i] ?? throw new ArgumentNullException(name, $"Destination {i} is null.");
+            EnsureWritable(tensor, name);
+            var data = tensor.GetCpuBackingForStridedRead(out int offset);
+            object identity = data is null ? tensor.StorageIdentity : data;
+            if (data is null) offset = tensor._storageOffset;
+            if (!groups.TryGetValue(identity, out var views))
+                groups.Add(identity, views = new List<(Tensor<T>, int)>());
+            foreach (var other in views)
+                if (ReferenceEquals(tensor, other.Tensor) || Overlaps(tensor, offset, other.Tensor, other.Offset))
+                    throw new ArgumentException($"Destination {i} overlaps an earlier destination.", name);
+            views.Add((tensor, offset));
+        }
+    }
+
+    private static bool Overlaps<T>(Tensor<T> a, int aOffset, Tensor<T> b, int bOffset)
+    {
+        if (a.Length == 0 || b.Length == 0) return false;
+        if (a.IsContiguous && b.IsContiguous)
+            return (long)aOffset < (long)bOffset + b.Length && (long)bOffset < (long)aOffset + a.Length;
+        if (a.Length > b.Length) return Overlaps(b, bOffset, a, aOffset);
+        var occupied = new HashSet<long>();
+        for (int i = 0; i < a.Length; i++)
+            occupied.Add((long)aOffset + a.LogicalToStorageIndex(i) - a._storageOffset);
+        for (int i = 0; i < b.Length; i++)
+            if (occupied.Contains((long)bOffset + b.LogicalToStorageIndex(i) - b._storageOffset)) return true;
+        return false;
+    }
+
+    private static T[] PrepareResult<T>(Tensor<T> result, Tensor<T> destination)
+    {
+        if (result is null || !result._shape.AsSpan().SequenceEqual(destination._shape))
+            throw new InvalidOperationException("The engine returned an optimizer result with an unexpected shape.");
+        return result.ToArray();
+    }
+
     internal static async ValueTask<Action> ComputeSgdStepAsync<T>(IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient,
         T learningRate, CancellationToken cancellationToken)
     {
@@ -122,7 +164,8 @@ public static class AsyncTrainingSteps
         EnsureWritable(parameter, nameof(parameter));
         var step = await engine.TensorMultiplyScalarAsync(gradient, learningRate, cancellationToken).ConfigureAwait(false);
         var updated = await engine.TensorSubtractAsync(parameter, step, cancellationToken).ConfigureAwait(false);
-        return () => parameter.CopyFromArray(updated.ToArray());
+        var weights = PrepareResult(updated, parameter);
+        return () => parameter.CopyFromArray(weights);
     }
 
     /// <summary>
@@ -141,16 +184,17 @@ public static class AsyncTrainingSteps
         ValidateState(parameter, velocity, nameof(velocity));
         ValidateLearningRate(learningRate);
         ValidateSgdMomentum(MathHelper.GetNumericOperations<T>().ToDouble(momentum), nameof(momentum));
-        EnsureWritable(parameter, nameof(parameter));
-        EnsureWritable(velocity, nameof(velocity));
+        ValidateDestinations(new[] { parameter, velocity }, nameof(velocity));
         var decayed = await engine.TensorMultiplyScalarAsync(velocity, momentum, cancellationToken).ConfigureAwait(false);
         var nextVelocity = await engine.TensorAddAsync(decayed, gradient, cancellationToken).ConfigureAwait(false);
         var step = await engine.TensorMultiplyScalarAsync(nextVelocity, learningRate, cancellationToken).ConfigureAwait(false);
         var updated = await engine.TensorSubtractAsync(parameter, step, cancellationToken).ConfigureAwait(false);
+        var velocityData = PrepareResult(nextVelocity, velocity);
+        var weights = PrepareResult(updated, parameter);
         return () =>
         {
-            velocity.CopyFromArray(nextVelocity.ToArray());
-            parameter.CopyFromArray(updated.ToArray());
+            velocity.CopyFromArray(velocityData);
+            parameter.CopyFromArray(weights);
         };
     }
 
@@ -181,9 +225,7 @@ public static class AsyncTrainingSteps
         double b2 = ops.ToDouble(beta2);
         ValidateLearningRate(learningRate);
         ValidateAdamHyperparameters(b1, b2, ops.ToDouble(epsilon));
-        EnsureWritable(parameter, nameof(parameter));
-        EnsureWritable(firstMoment, nameof(firstMoment));
-        EnsureWritable(secondMoment, nameof(secondMoment));
+        ValidateDestinations(new[] { parameter, firstMoment, secondMoment }, nameof(secondMoment));
         T oneMinusB1 = ops.FromDouble(1.0 - b1);
         T oneMinusB2 = ops.FromDouble(1.0 - b2);
         T correction1 = ops.FromDouble(1.0 / (1.0 - Math.Pow(b1, step)));
@@ -206,11 +248,14 @@ public static class AsyncTrainingSteps
         var delta = await engine.TensorMultiplyScalarAsync(direction, learningRate, cancellationToken).ConfigureAwait(false);
         var updated = await engine.TensorSubtractAsync(parameter, delta, cancellationToken).ConfigureAwait(false);
 
+        var firstData = PrepareResult(m, firstMoment);
+        var secondData = PrepareResult(v, secondMoment);
+        var weights = PrepareResult(updated, parameter);
         return () =>
         {
-            firstMoment.CopyFromArray(m.ToArray());
-            secondMoment.CopyFromArray(v.ToArray());
-            parameter.CopyFromArray(updated.ToArray());
+            firstMoment.CopyFromArray(firstData);
+            secondMoment.CopyFromArray(secondData);
+            parameter.CopyFromArray(weights);
         };
     }
 

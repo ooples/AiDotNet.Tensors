@@ -10,6 +10,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.HIP;
 
 public sealed partial class HipBackend : IKnowledgeDistillationBackend
 {
+    bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => false;
+
     private const string KnowledgeDistillationHipModuleName = "aidn_hip_knowledge_distillation_kernels";
 
     internal static string KnowledgeDistillationHipSource => HipKnowledgeDistillationKernels.GetSource();
@@ -201,8 +203,10 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
         int cols,
         float temperature,
         float alpha,
-        int componentOffset)
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || IsInvalidHipTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
             return false;
         CompiledHipKdModule? mod = EnsureKnowledgeDistillationKernelsLoaded();
@@ -377,8 +381,10 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
         int k,
         float temperature,
         float alpha,
-        int componentOffset)
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
             || IsInvalidHipTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
         {

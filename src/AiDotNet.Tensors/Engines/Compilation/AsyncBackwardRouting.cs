@@ -161,11 +161,12 @@ internal static class AsyncBackwardRouting
                 break;
             case "TensorDivide":
                 // d(a/b)/da = 1/b; d(a/b)/db = -a/b^2 = -y/b.
-                if (wanted[0]) ga = await e.TensorDivideAsync(g, b, ct).ConfigureAwait(false);
+                if (!wanted[0] && !wanted[1]) break;
+                var gOverB = await e.TensorDivideAsync(g, b, ct).ConfigureAwait(false);
+                if (wanted[0]) ga = gOverB;
                 if (wanted[1])
                     gb = await e.TensorNegateAsync(
-                        await e.TensorMultiplyAsync(g, await e.TensorDivideAsync(y, b, ct).ConfigureAwait(false), ct)
-                            .ConfigureAwait(false), ct).ConfigureAwait(false);
+                        await e.TensorMultiplyAsync(gOverB, y, ct).ConfigureAwait(false), ct).ConfigureAwait(false);
                 break;
         }
         return new[] { ga, gb };

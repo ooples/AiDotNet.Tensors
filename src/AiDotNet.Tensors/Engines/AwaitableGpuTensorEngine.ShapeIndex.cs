@@ -120,7 +120,7 @@ public sealed partial class AwaitableGpuTensorEngine
             if (d == 0) continue;
             int s = shifts[i] % d;
             if (s < 0) s += d;
-            net[a] = (net[a] + s) % d;
+            net[a] = (int)(((long)net[a] + s) % d);
         }
         var passes = new List<AxisPass>();
         for (int a = 0; valid && a < shape.Length; a++)
@@ -144,11 +144,11 @@ public sealed partial class AwaitableGpuTensorEngine
         {
             int size = tensor.Length;
             var current = Track(buffers, UploadFloat(tensor));
+            var next = Track(buffers, be.AllocateBuffer(size));
             foreach (var pass in passes)
             {
-                var next = Track(buffers, be.AllocateBuffer(size));
                 await pass(be, current, next).ConfigureAwait(false);
-                current = next;
+                (current, next) = (next, current);
             }
             return await DownloadTensor<T>(current, size, shape).ConfigureAwait(false);
         }, onCpu);
@@ -276,7 +276,7 @@ public sealed partial class AwaitableGpuTensorEngine
             return Completed(onCpu);
         var positions = indices.ToArray();
         int dstAxis = shape[normalized];
-        // A repeated index writes the same value twice: the result is defined.
+        // The WebGPU fill kernel uses atomic stores: all occurrences of an index publish the same bits.
         if (!AllWithin(positions, dstAxis)) return Completed(onCpu);
         var (outer, _, inner) = AxisLayout(shape, normalized);
         float fill = (float)(object)value!;
@@ -572,7 +572,8 @@ public sealed partial class AwaitableGpuTensorEngine
             return default;
         }
         var target = (float[])(object)destination.ToArray();
-        var values = (float[])(object)source.ToArray();
+        var snapshot = source.ToArray();
+        var values = (float[])(object)snapshot;
         return new ValueTask(OnDeviceScope<object?>(async (be, buffers) =>
         {
             var src = Track(buffers, be.AllocateBuffer(values));
@@ -583,7 +584,7 @@ public sealed partial class AwaitableGpuTensorEngine
             return null;
         }, () =>
         {
-            _cpu.StridedScatter(destination, source, offset, stride);
+            _cpu.StridedScatter(destination, new Vector<T>(snapshot), offset, stride);
             return null;
         }).AsTask());
     }

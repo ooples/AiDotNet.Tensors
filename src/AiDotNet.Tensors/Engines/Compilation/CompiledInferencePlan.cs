@@ -481,39 +481,50 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // is Execute()'s bit for bit. Routing a step to the eager CPU operation instead could round differently (the
         // plan's matrix-product step is TensorMatMulInto, whose kernel choice differs from TensorMatMul's on .NET
         // Framework). A GPU plan submits its existing steps to the stream.
-        if (!IsCpuEngine(_engine) || (asyncEngine is IEngine syncTwin && IsCpuEngine(syncTwin)))
-            return ExecuteAsync(cancellationToken);
-        for (int i = 0; i < _sourcePlans.Length; i++)
-        {
-            if (_sourcePlans[i]._disposed)
-                throw new ObjectDisposedException(
-                    nameof(CompiledInferencePlan<T>),
-                    $"Stitched plan's source at index {i} has been disposed.");
-        }
+        bool useBoundEngine = !IsCpuEngine(_engine) || (asyncEngine is IEngine syncTwin && IsCpuEngine(syncTwin));
+        foreach (var source in _sourcePlans)
+            if (!ReferenceEquals(_engine, source._engine)) useBoundEngine = true;
+        if (useBoundEngine && _sourcePlans.Length == 0) return ExecuteAsync(cancellationToken);
+
         cancellationToken.ThrowIfCancellationRequested();
+        AcquireRoutedLease();
+        return ExecuteStepsAsync(asyncEngine, useBoundEngine, cancellationToken);
+    }
+
+    private void AcquireRoutedLease()
+    {
         lock (_routedLock)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
             _routedInFlight++;
         }
-        return ExecuteStepsAsync(asyncEngine, cancellationToken);
     }
 
-    private async ValueTask<Tensor<T>> ExecuteStepsAsync(IAsyncEngine asyncEngine, CancellationToken cancellationToken)
+    private void ReleaseRoutedLease()
     {
+        bool release;
+        lock (_routedLock)
+        {
+            release = --_routedInFlight == 0 && _releaseDeferred;
+            if (release) _releaseDeferred = false;
+        }
+        if (release) BestEffortTeardown(ReleasePinnedStorage, "release deferred inference plan storage");
+    }
+
+    private async ValueTask<Tensor<T>> ExecuteStepsAsync(IAsyncEngine asyncEngine, bool useBoundEngine, CancellationToken cancellationToken)
+    {
+        int held = 0;
         try
         {
-            return await ExecuteRoutedStepsAsync(asyncEngine, cancellationToken).ConfigureAwait(false);
+            for (; held < _sourcePlans.Length; held++) _sourcePlans[held].AcquireRoutedLease();
+            return useBoundEngine
+                ? await ExecuteAsync(cancellationToken).ConfigureAwait(false)
+                : await ExecuteRoutedStepsAsync(asyncEngine, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            bool release;
-            lock (_routedLock)
-            {
-                release = --_routedInFlight == 0 && _releaseDeferred;
-                if (release) _releaseDeferred = false;
-            }
-            if (release) ReleasePinnedStorage();
+            while (held > 0) _sourcePlans[--held].ReleaseRoutedLease();
+            ReleaseRoutedLease();
         }
     }
 
@@ -525,6 +536,9 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             cancellationToken.ThrowIfCancellationRequested();
             // No step starts once Dispose has begun; the buffers stay valid until this execution ends.
             if (Volatile.Read(ref _disposed)) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
+            foreach (var source in _sourcePlans)
+                if (Volatile.Read(ref source._disposed))
+                    throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>), "A stitched source was disposed.");
             var step = steps[i];
             // Recording is suspended around each synchronous part only: the suspension is thread-local, and the
             // continuation after an await may run on another thread.

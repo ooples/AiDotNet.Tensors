@@ -201,7 +201,10 @@ public sealed class AwaitableTwinsShapeIndexTests
         var gamma2 = Signed(5, 3, 10);
         var beta2 = Signed(6, 3, 10);
         var expected2 = cpu.LayerNorm(single, gamma2, beta2, 1e-3, out var mean2, out var variance2);
+        int beforeLayerNorm = backend.LayerNormLaunches;
         var actual2 = await engine.LayerNormAsync(single, gamma2, beta2, 1e-3);
+        Assert.Equal(beforeLayerNorm + 1, backend.LayerNormLaunches);
+        Assert.Equal(0, backend.LiveBuffers);
         AssertClose(expected2, actual2.Output, 1e-5f, "output 2");
         AssertClose(mean2, actual2.Mean, 1e-6f, "mean 2");
         AssertClose(variance2, actual2.Variance, 1e-6f, "variance 2");

@@ -83,9 +83,13 @@ public sealed class AsyncEngineParityTests
         {
             var input = Signed(10 + round, 6, 5);
             plan.SetInputs(new[] { input });
-            var executed = plan.Execute().ToArray();
+            var expected = plan.Execute();
+            var expectedShape = expected.Shape.ToArray();
+            var executed = expected.ToArray();
             plan.SetInputs(new[] { input });
-            var actual = (await ((ICompiledPlan<float>)plan).ExecuteAsync(counting)).ToArray();
+            var routed = await ((ICompiledPlan<float>)plan).ExecuteAsync(counting);
+            Assert.Equal(expectedShape, routed.Shape.ToArray());
+            var actual = routed.ToArray();
             // A routed step computes the eager engine operation: the matrix product goes through TensorMatMul, while
             // the plan's own step is TensorMatMulInto, which on .NET Framework picks a GEMM kernel with another
             // accumulation order. The two runs therefore agree within a few ulp there (bit for bit on .NET 8+); the
@@ -143,20 +147,12 @@ public sealed class AsyncEngineParityTests
         Tensor<float> x, Tensor<float> y)
     {
         var parameters = new[] { w, b };
-        var prior = AiDotNetEngine.Current;
-        AiDotNetEngine.Current = cpu;
-        try
-        {
-            using var scope = GraphMode.EnableTraining(parameters);
-            scope.BindEngineIfUnset(cpu);
-            var d = cpu.TensorSubtract(cpu.Tanh(cpu.TensorAdd(cpu.TensorMatMul(x, w), b)), y);
-            cpu.ReduceSum(cpu.TensorMultiply(d, d));
-            return scope.CompileTraining(parameters);
-        }
-        finally
-        {
-            AiDotNetEngine.Current = prior;
-        }
+        using var current = AiDotNetEngine.UseInCurrentContext(cpu);
+        using var scope = GraphMode.EnableTraining(parameters);
+        scope.BindEngineIfUnset(cpu);
+        var d = cpu.TensorSubtract(cpu.Tanh(cpu.TensorAdd(cpu.TensorMatMul(x, w), b)), y);
+        cpu.ReduceSum(cpu.TensorMultiply(d, d));
+        return scope.CompileTraining(parameters);
     }
 
     internal static (Tensor<float> W, Tensor<float> B, Tensor<float> X, Tensor<float> Y) TrainingData()
@@ -437,9 +433,15 @@ public sealed class AwaitableGpuParityTests
 
         // Reductions across more than one 64-element block, so the multi-pass fold runs.
         var big = Doubles(6, 1000);
+        int beforeSum = counter.Kernels;
         Assert.Equal(cpu.TensorSum(big), await engine.TensorSumAsync(big), 1e-11);
+        Assert.True(counter.Kernels > beforeSum, "sum completed no device kernel");
+        int beforeMax = counter.Kernels;
         Assert.Equal(cpu.TensorMaxValue(big), await engine.TensorMaxValueAsync(big));
+        Assert.True(counter.Kernels > beforeMax, "max completed no device kernel");
+        int beforeMin = counter.Kernels;
         Assert.Equal(cpu.TensorMinValue(big), await engine.TensorMinValueAsync(big));
+        Assert.True(counter.Kernels > beforeMin, "min completed no device kernel");
     }
 
     [SkippableFact]
