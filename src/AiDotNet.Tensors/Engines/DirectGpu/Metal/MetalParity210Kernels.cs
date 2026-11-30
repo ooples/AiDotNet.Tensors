@@ -1452,7 +1452,7 @@ kernel void parity210_hsoftmax_paths(
     constant int& numClasses [[buffer(4)]],
     uint gid [[thread_position_in_grid]]) {
     int idx = (int)gid; if (idx>=rows*numClasses) return; int c=idx%numClasses; int r=idx/numClasses; int gbase=r*treeDepth; float prob=1.0f; int node=1;
-    for (int level=0; level<treeDepth; level++) { int goRight=(c&(1<<(treeDepth-level-1)))!=0; float g=1.0f/(1.0f+exp(-acts[gbase+level])); prob*=goRight?g:(1.0f-g); node=node*2+(goRight?1:0); if (node>=numClasses) break; }
+    for (int level=0; level<treeDepth; level++) { int sh=treeDepth-level-1; int goRight=sh<32 && (c&(1<<sh))!=0; /* a shift >= 32 is undefined, bits past 31 are 0 */ float g=1.0f/(1.0f+exp(-acts[gbase+level])); prob*=goRight?g:(1.0f-g); node=node*2+(goRight?1:0); if (node>=numClasses) break; }
     out[idx]=prob;
 }
 

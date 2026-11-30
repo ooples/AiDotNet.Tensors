@@ -428,7 +428,7 @@ struct P { rows: i32, treeDepth: i32, numClasses: i32 };
 @compute @workgroup_size(256) fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
   let idx = i32(gid.x); if (idx >= pc.rows * pc.numClasses) { return; } let c = idx % pc.numClasses; let r = idx / pc.numClasses; let gbase = r * pc.treeDepth; var prob = 1.0; var node = 1;
   for (var level = 0; level < pc.treeDepth; level = level + 1) {
-    let goRight = (c & (1 << u32(pc.treeDepth - level - 1))) != 0; let g = 1.0 / (1.0 + exp(-acts[gbase + level]));
+    let sh = pc.treeDepth - level - 1; let goRight = sh < 32 && (c & (1 << u32(min(sh, 31)))) != 0; /* WGSL takes the shift mod 32; bits past 31 are 0 */ let g = 1.0 / (1.0 + exp(-acts[gbase + level]));
     prob = prob * select(1.0 - g, g, goRight); node = node * 2 + select(0, 1, goRight); if (node >= pc.numClasses) { break; }
   }
   outp[idx] = prob;
