@@ -667,7 +667,7 @@ layout(set = 0, binding = 4) readonly buffer Weights { float weightData[]; };
 layout(set = 0, binding = 5) writeonly buffer Grad { float gradData[]; };
 layout(push_constant) uniform Params {
     uint batch; uint queryHeads; uint kvHeads; uint seqQ; uint seqK; uint headDim;
-    float scale; uint causal; uint operation;
+    float scale; uint causal; uint operation; uint queriesPerKv;
 };
 float gradAttention(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex, uint kvHead) {
     uint goOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
@@ -688,7 +688,9 @@ float gradScore(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex,
 }
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    uint queriesPerKv = queryHeads / kvHeads;
+    // KV head h owns query heads [h * queriesPerKv, (h + 1) * queriesPerKv) clipped to queryHeads, the CPU
+    // reference's mapping. queriesPerKv is the caller's, not queryHeads / kvHeads: a query head past
+    // kvHeads * queriesPerKv belongs to no KV head and has a zero gradient.
     if (operation == 0u) {
         if (idx >= batch * queryHeads * seqQ * headDim) return;
         uint dim = idx % headDim;
@@ -696,6 +698,7 @@ void main() {
         uint queryIndex = q % seqQ; q /= seqQ;
         uint queryHead = q % queryHeads; uint batchIndex = q / queryHeads;
         uint kvHead = queryHead / queriesPerKv;
+        if (kvHead >= kvHeads) { gradData[idx] = 0.0; return; }
         uint keyBase = (batchIndex * kvHeads + kvHead) * seqK * headDim;
         float sum = 0.0;
         for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex)
@@ -708,7 +711,8 @@ void main() {
         uint keyIndex = q % seqK; q /= seqK;
         uint kvHead = q % kvHeads; uint batchIndex = q / kvHeads;
         float sum = 0.0;
-        for (uint queryHead = kvHead * queriesPerKv; queryHead < (kvHead + 1u) * queriesPerKv; ++queryHead) {
+        uint queryHeadEnd = min((kvHead + 1u) * queriesPerKv, queryHeads);
+        for (uint queryHead = kvHead * queriesPerKv; queryHead < queryHeadEnd; ++queryHead) {
             uint weightHeadOffset = (batchIndex * queryHeads + queryHead) * seqQ * seqK;
             for (uint queryIndex = 0u; queryIndex < seqQ; ++queryIndex) {
                 if (operation == 2u) {

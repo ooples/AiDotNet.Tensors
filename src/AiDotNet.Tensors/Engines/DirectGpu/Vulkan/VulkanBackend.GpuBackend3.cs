@@ -87,10 +87,26 @@ public sealed unsafe partial class VulkanBackend
     {
         if (queryHeads <= 0 || kvHeads <= 0 || queryHeads % kvHeads != 0)
             throw new ArgumentException("queryHeads must be a positive multiple of kvHeads.");
+        AttentionBackwardGrouped(gradOutput, query, key, value, attentionWeights, gradQuery, gradKey, gradValue,
+            batch, queryHeads, kvHeads, seqQ, seqK, headDim, scale, isCausal, queryHeads / kvHeads);
+    }
+
+    /// <summary>
+    /// The attention backward with an explicit query-heads-per-KV-head count. KV head <c>h</c> owns query heads
+    /// <c>[h * queriesPerKv, (h + 1) * queriesPerKv)</c> clipped to <paramref name="queryHeads"/>, as the CPU
+    /// reference does; that need not tile the query heads exactly, so no divisibility is required.
+    /// </summary>
+    private void AttentionBackwardGrouped(IGpuBuffer gradOutput, IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
+        IGpuBuffer attentionWeights, IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
+        int batch, int queryHeads, int kvHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
+        int queriesPerKv)
+    {
+        if (queryHeads <= 0 || kvHeads <= 0 || queriesPerKv <= 0)
+            throw new ArgumentException("queryHeads, kvHeads and queriesPerKv must be positive.");
         var common = new uint[]
         {
             (uint)batch, (uint)queryHeads, (uint)kvHeads, (uint)seqQ, (uint)seqK, (uint)headDim,
-            FloatBits(scale), isCausal ? 1u : 0u, 0
+            FloatBits(scale), isCausal ? 1u : 0u, 0, (uint)queriesPerKv
         };
         var buffers = new[] { gradOutput, query, key, value, attentionWeights, gradQuery };
         GlslNaryOp(VulkanGlslKernels.AttentionBackward, buffers, batch * queryHeads * seqQ * headDim, common);
@@ -173,16 +189,12 @@ public sealed unsafe partial class VulkanBackend
             throw new ArgumentOutOfRangeException(nameof(numQueriesPerKV), numQueriesPerKV, "numQueriesPerKV must be positive.");
         if (numQHeads <= 0 || numKVHeads <= 0)
             throw new ArgumentOutOfRangeException(nameof(numQHeads), "GQA head counts must be positive.");
-        // True GQA (numQHeads != numKVHeads) needs a KV-head-aware backward (kvh = qh / numQueriesPerKV)
-        // that accumulates gradKey/gradValue across the query heads sharing each KV head. The Vulkan backend
-        // has no such kernel yet (its attention backward is the host reference AttentionBackwardCore). The
-        // previous fallback ran that with numQHeads, which mis-indexed K/V and wrote gradKey/gradValue
-        // (sized for numKVHeads) OUT OF BOUNDS — silently wrong gradients. Reject it loudly instead; standard
-        // multi-head attention (equal head counts) is correct via the shared backward.
-        if (numQueriesPerKV != numQHeads / numKVHeads)
-            throw new ArgumentException("numQueriesPerKV does not match numQHeads / numKVHeads.", nameof(numQueriesPerKV));
-        AttentionBackwardGeneral(gradOutput, query, key, value, attentionWeights, gradQuery, gradKey, gradValue,
-            batch, numQHeads, numKVHeads, seqQ, seqK, headDim, scale, false);
+        // The kernel takes numQueriesPerKV as given (kvh = qh / numQueriesPerKV, gradKey/gradValue accumulated
+        // over each KV head's query heads clipped to numQHeads), the CPU reference's mapping, so a count that
+        // does not tile the heads exactly (3 query heads, 3 KV heads, 2 per KV) matches the CPU too. Every
+        // index stays inside the buffers: a query head whose KV head is past numKVHeads gets a zero gradient.
+        AttentionBackwardGrouped(gradOutput, query, key, value, attentionWeights, gradQuery, gradKey, gradValue,
+            batch, numQHeads, numKVHeads, seqQ, seqK, headDim, scale, false, numQueriesPerKV);
     }
 
     #endregion
