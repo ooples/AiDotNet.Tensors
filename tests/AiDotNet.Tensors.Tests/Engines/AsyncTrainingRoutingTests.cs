@@ -50,9 +50,10 @@ public sealed class AsyncTrainingRoutingTests
     public async Task Routed_division_preserves_representable_divisor_gradients()
     {
         var cpu = new CpuEngine();
-        var numerator = new Tensor<float>(new[] { 1e-16f, 1e30f, 1e-30f }, new[] { 3 });
-        var divisor = new Tensor<float>(new[] { 1e16f, 1e30f, 1e-20f }, new[] { 3 });
-        var upstream = new Tensor<float>(new[] { 1e28f, 1e30f, 1e20f }, new[] { 3 });
+        var numerator = new Tensor<float>(new[] { 1e-16f, 1e30f, 1e-30f, 13f }, new[] { 4 });
+        var divisor = new Tensor<float>(new[] { 1e16f, 1e30f, 1e-20f, 3f }, new[] { 4 });
+        float endpoint = BitConverter.ToSingle(BitConverter.GetBytes(0x7f313b13), 0);
+        var upstream = new Tensor<float>(new[] { 1e28f, 1e30f, 1e20f, endpoint }, new[] { 4 });
         var parameters = new[] { divisor };
         using var current = AiDotNetEngine.UseInCurrentContext(cpu);
         ICompiledTrainingPlan<float> plan;
@@ -71,6 +72,7 @@ public sealed class AsyncTrainingRoutingTests
             Assert.InRange(gradient[0], -1.001e-20f, -0.999e-20f);
             Assert.InRange(gradient[1], -1.001f, -0.999f);
             Assert.InRange(gradient[2], -1.001e30f, -0.999e30f);
+            Assert.Equal(-float.MaxValue, gradient[3]);
         }
     }
 
@@ -78,9 +80,9 @@ public sealed class AsyncTrainingRoutingTests
     public async Task Routed_double_division_balances_extreme_finite_factors()
     {
         var cpu = new CpuEngine();
-        var a = new Tensor<double>(new[] { 1e-280, 1e190 }, new[] { 2 });
-        var b = new Tensor<double>(new[] { -1e-140, 1e-140 }, new[] { 2 });
-        var g = new Tensor<double>(new[] { 1e190, -1e-280 }, new[] { 2 });
+        var a = new Tensor<double>(new[] { 1e-280, 1e190, 9d, 10d, 1d, 1d }, new[] { 6 });
+        var b = new Tensor<double>(new[] { -1e-140, 1e-140, 3d, 3d, 2d, 2d }, new[] { 6 });
+        var g = new Tensor<double>(new[] { 1e190, -1e-280, double.MaxValue, double.MaxValue, 2 * double.Epsilon, 6 * double.Epsilon }, new[] { 6 });
         var parameters = new[] { b };
         using var current = AiDotNetEngine.UseInCurrentContext(cpu);
         ICompiledTrainingPlan<double> plan;
@@ -96,6 +98,10 @@ public sealed class AsyncTrainingRoutingTests
             var gradient = plan.Gradients[0].ToArray();
             Assert.InRange(gradient[0] / 1e190, -1.000000000001, -0.999999999999);
             Assert.InRange(gradient[1] / 1e190, 0.999999999999, 1.000000000001);
+            Assert.Equal(-double.MaxValue, gradient[2]);
+            Assert.Equal(double.NegativeInfinity, gradient[3]);
+            Assert.Equal(0d, gradient[4]);
+            Assert.Equal(-2 * double.Epsilon, gradient[5]);
         }
     }
 

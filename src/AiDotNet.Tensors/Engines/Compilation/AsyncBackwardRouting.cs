@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 using AiDotNet.Tensors.Helpers;
@@ -200,8 +201,8 @@ internal static class AsyncBackwardRouting
         const double minNormal = 1.1754943508222875e-38;
         for (int i = 0; i < gradient.Length; i++)
         {
-            if (!NeedsDivisorRangeCorrection(y.GetFlat(i), gOverB.GetFlat(i), minNormal)) continue;
-            if (TryCorrectedDivisorGradient(a.GetFlat(i), b.GetFlat(i), g.GetFlat(i), rebalance: false, out double value))
+            if (!NeedsDivisorRangeCorrection(y.GetFlat(i), gOverB.GetFlat(i), gradient.GetFlat(i), minNormal, float.MaxValue)) continue;
+            if (TryCorrectedDivisorGradient(a.GetFlat(i), b.GetFlat(i), g.GetFlat(i), doublePrecision: false, out double value))
                 gradient.SetFlat(i, (float)value);
         }
     }
@@ -212,17 +213,18 @@ internal static class AsyncBackwardRouting
         const double minNormal = 2.2250738585072014e-308;
         for (int i = 0; i < gradient.Length; i++)
         {
-            if (!NeedsDivisorRangeCorrection(y.GetFlat(i), gOverB.GetFlat(i), minNormal)) continue;
-            if (TryCorrectedDivisorGradient(a.GetFlat(i), b.GetFlat(i), g.GetFlat(i), rebalance: true, out double value))
+            if (!NeedsDivisorRangeCorrection(y.GetFlat(i), gOverB.GetFlat(i), gradient.GetFlat(i), minNormal, double.MaxValue)) continue;
+            if (TryCorrectedDivisorGradient(a.GetFlat(i), b.GetFlat(i), g.GetFlat(i), doublePrecision: true, out double value))
                 gradient.SetFlat(i, value);
         }
     }
 
-    private static bool NeedsDivisorRangeCorrection(double q, double r, double minNormal) =>
-        !(Math.Abs(q) >= minNormal && Math.Abs(r) >= minNormal && !double.IsInfinity(q) && !double.IsInfinity(r));
+    private static bool NeedsDivisorRangeCorrection(double q, double r, double result, double minNormal, double max) =>
+        !(Math.Abs(q) >= minNormal && Math.Abs(r) >= minNormal && !double.IsInfinity(q) && !double.IsInfinity(r)
+          && Math.Abs(result) >= minNormal && Math.Abs(result) < max);
 
     // -(x/d)(u/d) for one lane; false leaves the engine's value in place (non-finite or zero divisor inputs).
-    private static bool TryCorrectedDivisorGradient(double x, double d, double u, bool rebalance, out double value)
+    private static bool TryCorrectedDivisorGradient(double x, double d, double u, bool doublePrecision, out double value)
     {
         value = 0;
         if (d == 0 || double.IsInfinity(d) || double.IsNaN(d) ||
@@ -232,17 +234,49 @@ internal static class AsyncBackwardRouting
             value = -(x * u);
             return true;
         }
-        if (rebalance)
-        {
-            // Move powers of two between the factors until their exponents are comparable.
-            // Split the shift so even the full subnormal-to-MaxValue distance needs only finite scales.
-            int shift = (int)((Math.Log(Math.Abs(x), 2) - Math.Log(Math.Abs(u), 2)) / 2);
-            double first = Math.Pow(2, shift / 2), second = Math.Pow(2, shift - shift / 2);
-            x = (x / first) / second;
-            u = (u * first) * second;
-        }
-        value = -(x / d) * (u / d);
+        // Two single-precision significands multiply exactly in double, with ample exponent range.
+        value = doublePrecision ? DivisorGradientAtDoubleBoundary(x, d, u) : -(x * u) / (d * d);
         return true;
+    }
+
+    // For exceptional finite doubles, form the exact rational -a*g/b^2 and round once, ties to even.
+    // This also distinguishes MaxValue from genuine overflow when two separately rounded quotients cannot.
+    private static double DivisorGradientAtDoubleBoundary(double a, double b, double g)
+    {
+        static long Significand(double value, out int exponent)
+        {
+            long bits = BitConverter.DoubleToInt64Bits(Math.Abs(value));
+            int biased = (int)(bits >> 52);
+            exponent = Math.Max(1, biased) - 1075;
+            return (bits & 0xfffffffffffffL) | (biased == 0 ? 0L : 1L << 52);
+        }
+
+        static int BitLength(BigInteger n)
+        {
+            var bytes = n.ToByteArray();
+            int bits = 8 * (bytes.Length - 1);
+            for (int high = bytes[bytes.Length - 1]; high != 0; high >>= 1) bits++;
+            return bits;
+        }
+
+        var numerator = (BigInteger)Significand(a, out int ea) * Significand(g, out int eg);
+        BigInteger divisor = Significand(b, out int eb);
+        var denominator = divisor * divisor;
+        int scale = ea + eg - 2 * eb;
+        int power = BitLength(numerator) - BitLength(denominator);
+        if ((numerator << Math.Max(0, -power)) < (denominator << Math.Max(0, power))) power--;
+        int exponent = power + scale;
+        double sign = (a < 0) == (g < 0) ? -1d : 1d;
+        if (exponent > 1023) return sign * double.PositiveInfinity;
+        if (exponent < -1075) return sign * 0d;
+        int unit = Math.Max(-1074, exponent - 52);
+        int shift = scale - unit;
+        numerator <<= Math.Max(0, shift);
+        denominator <<= Math.Max(0, -shift);
+        var rounded = BigInteger.DivRem(numerator, denominator, out var remainder);
+        int halfway = (remainder << 1).CompareTo(denominator);
+        if (halfway > 0 || (halfway == 0 && !rounded.IsEven)) rounded++;
+        return sign * (double)rounded * Math.Pow(2, unit);
     }
 
     // C = A B: dA = dC B^T, dB = A^T dC.
