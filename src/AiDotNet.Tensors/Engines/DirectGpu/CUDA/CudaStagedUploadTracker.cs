@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 
@@ -27,7 +28,7 @@ internal sealed class CudaStagedUploadTracker<TPinned, TEvent> : IDisposable
     private readonly Action _reclaimOnOom;
 
     private long _bytesInFlight;
-    private bool _disposed;
+    private volatile bool _disposed;
     private int _reclaimDepth;
 
     internal CudaStagedUploadTracker(
@@ -104,6 +105,18 @@ internal sealed class CudaStagedUploadTracker<TPinned, TEvent> : IDisposable
         return false;
     }
 
+    private static void DisposeEventSafely(TEvent evt)
+    {
+        try
+        {
+            evt.Dispose();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.WriteLine($"CudaStagedUploadTracker event dispose failed: {ex.Message}");
+        }
+    }
+
     internal TEvent RentRecordedEvent()
     {
         TEvent? reused = null;
@@ -124,7 +137,7 @@ internal sealed class CudaStagedUploadTracker<TPinned, TEvent> : IDisposable
             }
             catch
             {
-                try { reused.Dispose(); } catch { }
+                DisposeEventSafely(reused);
                 throw;
             }
         }
@@ -146,7 +159,7 @@ internal sealed class CudaStagedUploadTracker<TPinned, TEvent> : IDisposable
 
         if (!pooled)
         {
-            try { evt.Dispose(); } catch { }
+            DisposeEventSafely(evt);
         }
     }
 
@@ -200,6 +213,9 @@ internal sealed class CudaStagedUploadTracker<TPinned, TEvent> : IDisposable
 
             lock (_queueLock)
             {
+                if (_disposed)
+                    return false;
+
                 while (_inFlight.Count > 0 && _bytesInFlight + bytes > _maxBytesInFlight)
                 {
                     var (pinnedOld, bytesOld, evtOld) = _inFlight.Peek();
@@ -216,11 +232,39 @@ internal sealed class CudaStagedUploadTracker<TPinned, TEvent> : IDisposable
             {
                 copyAndEnqueueAsync(slot);
                 TEvent evt = RentRecordedEvent();
+                bool enqueued = false;
                 lock (_queueLock)
                 {
-                    _inFlight.Enqueue((slot, bytes, evt));
-                    _bytesInFlight += bytes;
+                    if (!_disposed)
+                    {
+                        _inFlight.Enqueue((slot, bytes, evt));
+                        _bytesInFlight += bytes;
+                        enqueued = true;
+                    }
                 }
+
+                if (!enqueued)
+                {
+                    try
+                    {
+                        _synchronizeEvent(evt);
+                        _returnPinned(slot, bytes);
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        if (_trySynchronizeStream())
+                        {
+                            _returnPinned(slot, bytes);
+                        }
+                        Trace.WriteLine($"CudaStagedUploadTracker post-dispose synchronize failed: {ex.Message}");
+                    }
+                    finally
+                    {
+                        DisposeEventSafely(evt);
+                    }
+                    return false;
+                }
+
                 return true;
             }
             catch
@@ -269,9 +313,9 @@ internal sealed class CudaStagedUploadTracker<TPinned, TEvent> : IDisposable
         {
             _reclaimOnOom();
         }
-        catch
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            // Best-effort memory reclamation before synchronous fallback.
+            Trace.WriteLine($"CudaStagedUploadTracker reclaim callback failed: {ex.Message}");
         }
         finally
         {
@@ -281,7 +325,19 @@ internal sealed class CudaStagedUploadTracker<TPinned, TEvent> : IDisposable
 
     public void Dispose()
     {
-        try { Drain(blockAll: true); } catch { }
+        lock (_queueLock)
+        {
+            _disposed = true;
+        }
+
+        try
+        {
+            Drain(blockAll: true);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.WriteLine($"CudaStagedUploadTracker.Dispose drain failed: {ex.Message}");
+        }
 
         lock (_queueLock)
         {
@@ -309,7 +365,7 @@ internal sealed class CudaStagedUploadTracker<TPinned, TEvent> : IDisposable
         {
             for (int i = 0; i < toDispose.Count; i++)
             {
-                try { toDispose[i].Dispose(); } catch { }
+                DisposeEventSafely(toDispose[i]);
             }
         }
     }

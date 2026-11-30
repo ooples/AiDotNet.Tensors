@@ -11255,7 +11255,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 // so clearing LazySource doesn't lose anything — the plan
                 // owns the materialization lifecycle from this point on.
                 typed.IsRealized = true;
-                typed.Output.LazySource = null;
+                typed.ClearOutputLazySource();
             }
         }
 

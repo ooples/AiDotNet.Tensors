@@ -219,5 +219,46 @@ public class Persistent3DWeightResidencyTests
             Assert.Equal(2, state.FloatHostUploadCount);
         }
     }
+
+    [Fact]
+    public void PreTouchedActivationWeight_MutatedOnCpuBeforeRegisterPersistentTensor_UploadsUpdatedHostValues()
+    {
+        var (engine, _, _) = TestBufferViewsMockBackend.CreateEngine(viewsAreFreeAtAnyOffset: true);
+        using (engine)
+        {
+            var weight = MakeTensor(1101, 4, 6);
+            var dummyW = MakeTensor(1102, 6, 5);
+            var dummyB = MakeTensor(1103, 5);
+            engine.RegisterPersistentTensor(dummyW, PersistentTensorRole.Weights);
+            engine.RegisterPersistentTensor(dummyB, PersistentTensorRole.Biases);
+
+            // Populate weight in _activationCache at version V1.
+            _ = engine.FusedLinearReLU(weight, dummyW, dummyB);
+            Assert.True(engine.IsInActivationCache(weight), "weight should sit in _activationCache at V1 before mutation.");
+
+            // Mutate weight on CPU (bumps GpuCacheVersion to V2 while V1 buffer still resides in _activationCache).
+            weight[0, 0] += 10.0f;
+            weight[3, 5] -= 7.5f;
+
+            // RegisterPersistentTensor must NOT promote the stale V1 activation buffer!
+            engine.RegisterPersistentTensor(weight, PersistentTensorRole.Weights);
+            Assert.False(engine.IsInActivationCache(weight), "Stale activation cache entry should be evicted during registration.");
+            engine.DropActivationCache();
+
+            var x = MakeTensor(1104, 3, 4);
+            var gpuOut = engine.TensorMatMul(x, weight);
+            var cpuOut = new CpuEngine().TensorMatMul(x, weight);
+
+            var gpuArr = gpuOut.ToArray();
+            var cpuArr = cpuOut.ToArray();
+            Assert.Equal(cpuArr.Length, gpuArr.Length);
+            for (int i = 0; i < cpuArr.Length; i++)
+            {
+                Assert.True(
+                    Math.Abs(cpuArr[i] - gpuArr[i]) <= 1e-4f,
+                    $"Mismatch at index {i}: expected V2 CPU value {cpuArr[i]}, got GPU value {gpuArr[i]} (stale V1 promotion regression).");
+            }
+        }
+    }
 }
 #endif

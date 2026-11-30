@@ -17,166 +17,73 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels
 // TOP-K SELECTION KERNEL
 // ===========================================================================
 
-// TopK selection using partial sort (efficient for small K)
-// Each thread block handles one row of the input
+// TopK selection: one block per row, k rounds of a block-wide arg-best. Round r keeps, per thread, the best element
+// strictly after the (r-1)-th selection in the output order, then reduces those across the block; the order is
+// value descending, NaN above every number, ties to the lower index (the host engine's TopK order). Exact for any
+// k <= reduceSize and any input (all negative, ties, +-inf, NaN); output is best-first whether or not sorted is set.
+// The block size must be a power of two no larger than 256.
+__device__ __forceinline__ int topk_before(float a, int ia, float b, int ib)
+{
+    int na = a != a, nb = b != b;
+    if (na != nb) return na;
+    if (!na && a != b) return a > b;
+    return ia < ib;
+}
+
+__device__ void topk_rows_select(
+    const float* input, float* values, int* indices, int outerSize, int reduceSize, int k)
+{
+    __shared__ float bestValue[256];
+    __shared__ int bestIndex[256];
+    int row = blockIdx.x;
+    if (row >= outerSize) return;
+    const float* rowData = input + (long long)row * reduceSize;
+    float* outValues = values + (long long)row * k;
+    int* outIndices = indices + (long long)row * k;
+    float lastValue = 0.0f;
+    int lastIndex = -1;   // -1 before the first selection
+    for (int r = 0; r < k; r++) {
+        float v = 0.0f;
+        int vi = -1;
+        for (int i = threadIdx.x; i < reduceSize; i += blockDim.x) {
+            float x = rowData[i];
+            if (lastIndex >= 0 && !topk_before(lastValue, lastIndex, x, i)) continue;
+            if (vi < 0 || topk_before(x, i, v, vi)) { v = x; vi = i; }
+        }
+        bestValue[threadIdx.x] = v;
+        bestIndex[threadIdx.x] = vi;
+        __syncthreads();
+        for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+            if (threadIdx.x < s) {
+                int oi = bestIndex[threadIdx.x + s];
+                float ov = bestValue[threadIdx.x + s];
+                int ci = bestIndex[threadIdx.x];
+                if (oi >= 0 && (ci < 0 || topk_before(ov, oi, bestValue[threadIdx.x], ci))) {
+                    bestValue[threadIdx.x] = ov;
+                    bestIndex[threadIdx.x] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        lastValue = bestValue[0];
+        lastIndex = bestIndex[0];
+        if (threadIdx.x == 0) { outValues[r] = lastValue; outIndices[r] = lastIndex; }
+        __syncthreads();
+    }
+}
+
 extern ""C"" __global__ __launch_bounds__(256) void topk(
     const float* input, float* values, int* indices,
     int outerSize, int reduceSize, int k, int sorted)
 {
-    int row = blockIdx.x;
-    if (row >= outerSize) return;
-
-    // Shared memory for top-k candidates
-    extern __shared__ float shared[];
-    float* topValues = shared;
-    int* topIndices = (int*)(shared + k);
-
-    const float* rowData = input + row * reduceSize;
-
-    // Initialize with -infinity
-    for (int i = threadIdx.x; i < k; i += blockDim.x) {
-        topValues[i] = -INFINITY;
-        topIndices[i] = -1;
-    }
-    __syncthreads();
-
-    // Each thread processes a portion of the row
-    for (int i = threadIdx.x; i < reduceSize; i += blockDim.x) {
-        float val = rowData[i];
-
-        // Check if this value should be in top-k
-        // Find the minimum in current top-k
-        int minIdx = 0;
-        float minVal = topValues[0];
-        for (int j = 1; j < k; j++) {
-            if (topValues[j] < minVal) {
-                minVal = topValues[j];
-                minIdx = j;
-            }
-        }
-
-        // If current value is larger than minimum in top-k, replace it
-        if (val > minVal) {
-            // Use atomic operations for thread safety
-            atomicMax((int*)&topValues[minIdx], __float_as_int(val));
-            atomicExch(&topIndices[minIdx], i);
-        }
-    }
-    __syncthreads();
-
-    // Sort the top-k if requested (simple bubble sort for small k)
-    if (sorted && threadIdx.x == 0) {
-        for (int i = 0; i < k - 1; i++) {
-            for (int j = 0; j < k - i - 1; j++) {
-                if (topValues[j] < topValues[j + 1]) {
-                    float tmpVal = topValues[j];
-                    topValues[j] = topValues[j + 1];
-                    topValues[j + 1] = tmpVal;
-
-                    int tmpIdx = topIndices[j];
-                    topIndices[j] = topIndices[j + 1];
-                    topIndices[j + 1] = tmpIdx;
-                }
-            }
-        }
-    }
-    __syncthreads();
-
-    // Write output
-    float* outValues = values + row * k;
-    int* outIndices = indices + row * k;
-    for (int i = threadIdx.x; i < k; i += blockDim.x) {
-        outValues[i] = topValues[i];
-        outIndices[i] = topIndices[i];
-    }
+    topk_rows_select(input, values, indices, outerSize, reduceSize, k);
 }
 
-// Optimized TopK for small K using warp-level operations
 extern ""C"" __global__ __launch_bounds__(256) void topk_small(
     const float* input, float* values, int* indices,
     int outerSize, int reduceSize, int k)
 {
-    int row = blockIdx.x;
-    if (row >= outerSize) return;
-
-    const float* rowData = input + row * reduceSize;
-    float* outValues = values + row * k;
-    int* outIndices = indices + row * k;
-
-    // Local top-k storage per thread
-    float localTop[8];  // Max k=8 per thread
-    int localIdx[8];
-
-    for (int i = 0; i < k && i < 8; i++) {
-        localTop[i] = -INFINITY;
-        localIdx[i] = -1;
-    }
-
-    // Scan through data
-    for (int i = threadIdx.x; i < reduceSize; i += blockDim.x) {
-        float val = rowData[i];
-
-        // Insert into local top-k
-        for (int j = 0; j < k && j < 8; j++) {
-            if (val > localTop[j]) {
-                // Shift down
-                for (int m = k - 1; m > j && m < 8; m--) {
-                    localTop[m] = localTop[m - 1];
-                    localIdx[m] = localIdx[m - 1];
-                }
-                localTop[j] = val;
-                localIdx[j] = i;
-                break;
-            }
-        }
-    }
-
-    // Reduce across threads (simplified - first thread writes)
-    __shared__ float sharedTop[256 * 8];
-    __shared__ int sharedIdx[256 * 8];
-
-    int tid = threadIdx.x;
-    for (int i = 0; i < k && i < 8; i++) {
-        sharedTop[tid * 8 + i] = localTop[i];
-        sharedIdx[tid * 8 + i] = localIdx[i];
-    }
-    __syncthreads();
-
-    // Thread 0 merges all results
-    if (tid == 0) {
-        float finalTop[8];
-        int finalIdx[8];
-        for (int i = 0; i < k && i < 8; i++) {
-            finalTop[i] = -INFINITY;
-            finalIdx[i] = -1;
-        }
-
-        for (int t = 0; t < blockDim.x; t++) {
-            for (int i = 0; i < k && i < 8; i++) {
-                float val = sharedTop[t * 8 + i];
-                int idx = sharedIdx[t * 8 + i];
-
-                // Insert into final top-k
-                for (int j = 0; j < k && j < 8; j++) {
-                    if (val > finalTop[j]) {
-                        for (int m = k - 1; m > j && m < 8; m--) {
-                            finalTop[m] = finalTop[m - 1];
-                            finalIdx[m] = finalIdx[m - 1];
-                        }
-                        finalTop[j] = val;
-                        finalIdx[j] = idx;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Write output
-        for (int i = 0; i < k && i < 8; i++) {
-            outValues[i] = finalTop[i];
-            outIndices[i] = finalIdx[i];
-        }
-    }
+    topk_rows_select(input, values, indices, outerSize, reduceSize, k);
 }
 
 // ===========================================================================

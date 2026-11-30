@@ -39,6 +39,7 @@ public sealed class BackendCapabilityParityTests
         "IAdaptiveMaxPool2DKernels", "IGaussianSplatKernels", "IResidentIndexBackend",
         // closed in #1142: every backend now carries the full extended-conv composite and GNN scatter rows
         "IScatterRowsKernels", "IExtendedConvKernels",
+        "IKnowledgeDistillationBackend",
     };
 
     public static TheoryData<string> Families()

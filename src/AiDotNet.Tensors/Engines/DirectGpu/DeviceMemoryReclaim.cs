@@ -112,8 +112,9 @@ internal static class DeviceMemoryReclaim
     internal const long CollectGen2AfterDeviceBytes = 4 * CollectAfterDeviceBytes;
 
     /// <summary>
-    /// Emergency Gen-2 threshold inside an open <c>GradientTape</c> when cumulative unreleased Gen-2 device bytes reach
-    /// four times the step-boundary Gen-2 threshold (e.g., long unrolled or shared-parameter looped tapes).
+    /// Emergency Gen-2 threshold (1 GiB = 1,073,741,824 bytes = <c>4 * CollectGen2AfterDeviceBytes</c>) inside an open
+    /// <c>GradientTape</c> when cumulative unreleased Gen-2 device bytes reach four times the step-boundary Gen-2
+    /// threshold (e.g., long unrolled or shared-parameter looped tapes).
     /// </summary>
     internal const long MidTapeGen2EscapeBytes = 4 * CollectGen2AfterDeviceBytes;
 

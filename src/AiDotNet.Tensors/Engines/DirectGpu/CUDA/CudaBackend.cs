@@ -660,37 +660,50 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     private CudaStagedUploadTracker<IntPtr, CudaEvent> GetOrCreateStagedUploadTracker()
     {
-        var existing = _stagedUploadTracker;
+        var existing = Volatile.Read(ref _stagedUploadTracker);
         if (existing is not null) return existing;
 
-        var created = new CudaStagedUploadTracker<IntPtr, CudaEvent>(
-            maxBytesInFlight: MaxStagedUploadBytes,
-            maxSingleUploadBytes: MaxStagedUploadSingleBytes,
-            maxPooledEvents: MaxPooledNonTimingEvents,
-            rentPinned: bytes => _pinnedPool.Rent(bytes),
-            returnPinned: (pinned, bytes) => _pinnedPool.Return(pinned, bytes),
-            createAndRecordEvent: () =>
-            {
-                var stream = _defaultStream ?? throw new InvalidOperationException("CUDA default stream is not initialized.");
-                return new CudaEvent(this, stream, enableTiming: false);
-            },
-            recordExistingEvent: evt =>
-            {
-                var stream = _defaultStream ?? throw new InvalidOperationException("CUDA default stream is not initialized.");
-                evt.Record(stream);
-            },
-            isEventComplete: evt => evt.IsComplete,
-            synchronizeEvent: evt => evt.Synchronize(),
-            trySynchronizeStream: TrySynchronizeMainStream,
-            reclaimOnOom: ReclaimNow);
-
-        var prior = Interlocked.CompareExchange(ref _stagedUploadTracker, created, null);
-        if (prior is not null)
+        lock (_stagedUploadLock)
         {
-            created.Dispose();
-            return prior;
+            existing = _stagedUploadTracker;
+            if (existing is not null) return existing;
+
+            var created = new CudaStagedUploadTracker<IntPtr, CudaEvent>(
+                maxBytesInFlight: MaxStagedUploadBytes,
+                maxSingleUploadBytes: MaxStagedUploadSingleBytes,
+                maxPooledEvents: MaxPooledNonTimingEvents,
+                rentPinned: bytes => _pinnedPool.Rent(bytes),
+                returnPinned: (pinned, bytes) => _pinnedPool.Return(pinned, bytes),
+                createAndRecordEvent: () =>
+                {
+                    var stream = _defaultStream ?? throw new InvalidOperationException("CUDA default stream is not initialized.");
+                    return new CudaEvent(this, stream, enableTiming: false);
+                },
+                recordExistingEvent: evt =>
+                {
+                    var stream = _defaultStream ?? throw new InvalidOperationException("CUDA default stream is not initialized.");
+                    evt.Record(stream);
+                },
+                isEventComplete: evt => evt.IsComplete,
+                synchronizeEvent: evt => evt.Synchronize(),
+                trySynchronizeStream: TrySynchronizeMainStream,
+                reclaimOnOom: ReclaimNow);
+
+            bool published = false;
+            try
+            {
+                Volatile.Write(ref _stagedUploadTracker, created);
+                published = true;
+                return created;
+            }
+            finally
+            {
+                if (!published)
+                {
+                    created.Dispose();
+                }
+            }
         }
-        return created;
     }
 
     private CudaEvent RentRecordedNonTimingEvent()
@@ -705,7 +718,14 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
         else
         {
-            try { evt.Dispose(); } catch { }
+            try
+            {
+                evt.Dispose();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                System.Diagnostics.Trace.WriteLine($"CudaBackend.ReturnNonTimingEvent dispose failed: {ex.Message}");
+            }
         }
     }
 
@@ -717,8 +737,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             EnsureContextCurrent();
             return CudaNativeBindings.cuStreamSynchronize(_stream) == CudaResult.Success;
         }
-        catch
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            System.Diagnostics.Trace.WriteLine($"CudaBackend.TrySynchronizeMainStream failed: {ex.Message}");
             return false;
         }
     }
@@ -1627,6 +1648,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         {
             _octonionModule = IntPtr.Zero;
             System.Diagnostics.Trace.TraceWarning($"CUDA octonion kernels unavailable; those ops use the CPU path: {ex.Message}");
+        }
+        // Fused knowledge distillation kernels (IKnowledgeDistillationBackend): pre-compiled at backend init so
+        // first-call CUDA Graph stream capture never fails on lazy NVRTC compilation.
+        try
+        {
+            _knowledgeDistillationModule = CompileKernelModule(device, Kernels.CudaKnowledgeDistillationKernels.GetSource(),
+                KnowledgeDistillationCudaModuleName, Kernels.CudaKnowledgeDistillationKernels.GetKernelNames(), useFastMath: false);
+            Volatile.Write(ref _knowledgeDistillationModuleCompiled, 1);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _knowledgeDistillationModule = IntPtr.Zero;
+            System.Diagnostics.Trace.TraceWarning($"CUDA knowledge distillation kernels unavailable; those ops use the CPU path: {ex.Message}");
         }
         // PyTorch-parity elementwise ops that computed on the host (#1112). useFastMath:false -- erff, log1pf, expf
         // and sinpif must be the accurate versions to match the CPU's double-precision reference.
@@ -15512,46 +15546,28 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public unsafe void TopK(IGpuBuffer A, IGpuBuffer values, IGpuBuffer indices, int outerSize, int reduceSize, int k, bool sorted = true)
     {
-        // Use optimized small-k kernel for k <= 8
+        if (outerSize <= 0 || reduceSize <= 0 || k <= 0) return;
+        if (k > reduceSize) throw new ArgumentOutOfRangeException(nameof(k), "k cannot exceed reduceSize.");
+        // Both kernels run the exact row selection (topk_rows_select); its block reduction needs a power-of-two block.
         string kernelName = k <= 8 ? "topk_small" : "topk";
         if (!_kernelCache.TryGetValue(kernelName, out var kernel))
             throw new GpuCapabilityUnavailableException($"CUDA kernel not found: {kernelName}");
 
         using var _ = PushContext();
-        // One block per row
         uint gridX = (uint)outerSize;
         IntPtr aPtr = A.Handle;
         IntPtr valPtr = values.Handle;
         IntPtr idxPtr = indices.Handle;
-
-        if (k <= 8)
-        {
-            // topk_small kernel: input, values, indices, outerSize, reduceSize, k
-            int paramK = k;
-            void** args = stackalloc void*[6];
-            args[0] = &aPtr;
-            args[1] = &valPtr;
-            args[2] = &idxPtr;
-            args[3] = &outerSize;
-            args[4] = &reduceSize;
-            args[5] = &paramK;
-            LaunchKernel(kernel, gridX, (uint)Math.Min(256, reduceSize), args);
-        }
-        else
-        {
-            // topk kernel needs shared memory for top-k values and indices
-            int sortedInt = sorted ? 1 : 0;
-            void** args = stackalloc void*[7];
-            args[0] = &aPtr;
-            args[1] = &valPtr;
-            args[2] = &idxPtr;
-            args[3] = &outerSize;
-            args[4] = &reduceSize;
-            args[5] = &k;
-            args[6] = &sortedInt;
-            uint sharedMem = (uint)(k * (sizeof(float) + sizeof(int)));
-            LaunchKernelWithSharedMem(kernel, gridX, (uint)Math.Min(256, reduceSize), sharedMem, args);
-        }
+        int sortedInt = sorted ? 1 : 0;
+        void** args = stackalloc void*[7];
+        args[0] = &aPtr;
+        args[1] = &valPtr;
+        args[2] = &idxPtr;
+        args[3] = &outerSize;
+        args[4] = &reduceSize;
+        args[5] = &k;
+        args[6] = &sortedInt;   // topk_small takes the first six
+        LaunchKernel(kernel, gridX, 256, args);
     }
 
     public unsafe void BroadcastMultiplyLastAxis(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int outerSize, int innerSize)
@@ -21255,7 +21271,14 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
         // In-flight staged uploads still own pinned slots; wait for them before the pool frees its memory.
         try { DrainStagedUploads(blockAll: true); } catch { }
-        try { _stagedUploadTracker?.Dispose(); } catch { }
+        try
+        {
+            _stagedUploadTracker?.Dispose();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            System.Diagnostics.Trace.WriteLine($"CudaBackend.Dispose StagedUploadTracker failed: {ex.Message}");
+        }
         try { DisposeOverlappedUploads(); } catch { }
         if (_streamOrderEvent != IntPtr.Zero)
         {
@@ -21431,6 +21454,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         {
             UnloadModule(_octonionModule);
             _octonionModule = IntPtr.Zero;
+        }
+        if (_knowledgeDistillationModule != IntPtr.Zero)
+        {
+            UnloadModule(_knowledgeDistillationModule);
+            _knowledgeDistillationModule = IntPtr.Zero;
+            Volatile.Write(ref _knowledgeDistillationModuleCompiled, 0);
         }
 
         if (_parity210Module != IntPtr.Zero)

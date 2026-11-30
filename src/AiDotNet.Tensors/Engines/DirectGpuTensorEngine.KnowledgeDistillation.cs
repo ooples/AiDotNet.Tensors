@@ -12,33 +12,90 @@ namespace AiDotNet.Tensors.Engines;
 
 public partial class DirectGpuTensorEngine
 {
-    private sealed class FullDistillationRecordedNode
+    private abstract class FullDistillationNodeBase : ISavedStateTensorContainer
     {
-        public FullDistillationRecordedNode(int rows, int cols, double temperature, double alpha, Tensor<int>? targetIndices)
+        protected FullDistillationNodeBase(
+            int rows,
+            int cols,
+            double temperature,
+            double alpha,
+            bool hasDenseTargets,
+            Tensor<int>? targetIndices)
         {
             Rows = rows;
             Cols = cols;
             Temperature = temperature;
             Alpha = alpha;
+            HasDenseTargets = hasDenseTargets;
             TargetIndices = targetIndices;
         }
 
-        public int Rows { get; }
-        public int Cols { get; }
+        public int Rows { get; private set; }
+        public int Cols { get; private set; }
         public double Temperature { get; }
         public double Alpha { get; }
+        public bool HasDenseTargets { get; }
         public Tensor<int>? TargetIndices { get; }
         public Tensor<float>? RowStats { get; set; }
+
+        public void UpdateShape(int rows, int cols)
+        {
+            Rows = rows;
+            Cols = cols;
+        }
+
+        public IReadOnlyList<object> SavedStateValues
+        {
+            get
+            {
+                if (RowStats is not null && TargetIndices is not null)
+                    return new object[] { RowStats, TargetIndices };
+                if (RowStats is not null)
+                    return new object[] { RowStats };
+                if (TargetIndices is not null)
+                    return new object[] { TargetIndices };
+                return Array.Empty<object>();
+            }
+        }
     }
 
-    private sealed class SparseDistillationRecordedNode
+    private sealed class GraphFullDistillationNode : FullDistillationNodeBase
     {
-        public SparseDistillationRecordedNode(
+        public GraphFullDistillationNode(
+            int rows,
+            int cols,
+            double temperature,
+            double alpha,
+            bool hasDenseTargets,
+            Tensor<int>? targetIndices)
+            : base(rows, cols, temperature, alpha, hasDenseTargets, targetIndices)
+        {
+        }
+    }
+
+    private sealed class EagerFullDistillationNode : FullDistillationNodeBase, IOwnedSavedStateTensorContainer
+    {
+        public EagerFullDistillationNode(
+            int rows,
+            int cols,
+            double temperature,
+            double alpha,
+            bool hasDenseTargets,
+            Tensor<int>? targetIndices)
+            : base(rows, cols, temperature, alpha, hasDenseTargets, targetIndices)
+        {
+        }
+    }
+
+    private abstract class SparseDistillationNodeBase : ISavedStateTensorContainer
+    {
+        protected SparseDistillationNodeBase(
             int rows,
             int cols,
             int k,
             double temperature,
             double alpha,
+            bool hasDenseTargets,
             Tensor<int> topIndices,
             Tensor<int>? targetIndices)
         {
@@ -47,18 +104,83 @@ public partial class DirectGpuTensorEngine
             K = k;
             Temperature = temperature;
             Alpha = alpha;
+            HasDenseTargets = hasDenseTargets;
             TopIndices = topIndices;
             TargetIndices = targetIndices;
         }
 
-        public int Rows { get; }
-        public int Cols { get; }
-        public int K { get; }
+        public int Rows { get; private set; }
+        public int Cols { get; private set; }
+        public int K { get; private set; }
         public double Temperature { get; }
         public double Alpha { get; }
+        public bool HasDenseTargets { get; }
         public Tensor<int> TopIndices { get; }
         public Tensor<int>? TargetIndices { get; }
         public Tensor<float>? RowStats { get; set; }
+
+        public void UpdateShape(int rows, int cols, int k)
+        {
+            Rows = rows;
+            Cols = cols;
+            K = k;
+        }
+
+        public IReadOnlyList<object> SavedStateValues
+        {
+            get
+            {
+                if (RowStats is not null && TargetIndices is not null)
+                    return new object[] { RowStats, TopIndices, TargetIndices };
+                if (RowStats is not null)
+                    return new object[] { RowStats, TopIndices };
+                if (TargetIndices is not null)
+                    return new object[] { TopIndices, TargetIndices };
+                return new object[] { TopIndices };
+            }
+        }
+    }
+
+    private sealed class GraphSparseDistillationNode : SparseDistillationNodeBase
+    {
+        public GraphSparseDistillationNode(
+            int rows,
+            int cols,
+            int k,
+            double temperature,
+            double alpha,
+            bool hasDenseTargets,
+            Tensor<int> topIndices,
+            Tensor<int>? targetIndices)
+            : base(rows, cols, k, temperature, alpha, hasDenseTargets, topIndices, targetIndices)
+        {
+        }
+    }
+
+    private sealed class EagerSparseDistillationNode : SparseDistillationNodeBase, IOwnedSavedStateTensorContainer
+    {
+        public EagerSparseDistillationNode(
+            int rows,
+            int cols,
+            int k,
+            double temperature,
+            double alpha,
+            bool hasDenseTargets,
+            Tensor<int> topIndices,
+            Tensor<int>? targetIndices)
+            : base(rows, cols, k, temperature, alpha, hasDenseTargets, topIndices, targetIndices)
+        {
+        }
+    }
+
+    private static int[]? BuildKdDifferentiableInputIndices(int diffCount, int totalCount)
+    {
+        if (totalCount <= diffCount)
+            return null;
+        var indices = new int[diffCount];
+        for (int i = 0; i < diffCount; i++)
+            indices[i] = i;
+        return indices;
     }
 
     /// <inheritdoc/>
@@ -73,6 +195,9 @@ public partial class DirectGpuTensorEngine
         ValidateFullDistillation(
             studentLogits, teacherLogits, trueTargets, trueTargetIndices, temperature, alpha,
             out int rows, out int cols);
+
+        if (trueTargetIndices is not null && IsEagerHostReadable(trueTargetIndices))
+            ValidateHostTargetIndices(trueTargetIndices, rows, cols);
 
         if (TryRecordFullDistillationGpu(studentLogits, teacherLogits, trueTargets, trueTargetIndices, rows, cols, temperature, alpha) is { } recorded)
             return recorded;
@@ -97,6 +222,11 @@ public partial class DirectGpuTensorEngine
             studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices,
             temperature, alpha, out int rows, out int cols, out int k);
 
+        if (IsEagerHostReadable(teacherTopIndices))
+            ValidateHostSparseTopIndices(teacherTopIndices, rows, cols, k);
+        if (trueTargetIndices is not null && IsEagerHostReadable(trueTargetIndices))
+            ValidateHostTargetIndices(trueTargetIndices, rows, cols);
+
         if (TryRecordSparseDistillationGpu(studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, rows, cols, k, temperature, alpha) is { } recorded)
             return recorded;
 
@@ -106,7 +236,7 @@ public partial class DirectGpuTensorEngine
         if (typeof(T) == typeof(float) && TryGetBackend(out _))
         {
             // Keep large-K (k > 256) sparse distillation executing on the GPU via composed device ops.
-            return CpuEngine.SparseTopKTailDistillationLossDecomposed(
+            return SparseTopKTailDistillationLossDecomposed(
                 this, studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, temperature, alpha);
         }
 
@@ -123,22 +253,16 @@ public partial class DirectGpuTensorEngine
         ValidateTemperatureSoftmaxTopK(logits, temperature, k, out int rows, out int cols, out int[] outShape);
 
         if (!GraphMode.IsActive && DifferentiableOps.IsRecording<T>())
-            return CpuEngine.TemperatureSoftmaxTopKDecomposed(this, logits, temperature, k);
+            return TemperatureSoftmaxTopKDecomposed(this, logits, temperature, k);
 
-        if (TryRecordTemperatureSoftmaxTopKGpu(logits, rows, cols, k, temperature, outShape, out var recProbs, out var recIndices)
-            && recProbs is not null && recIndices is not null)
-        {
-            return (recProbs, recIndices);
-        }
+        if (TryRecordTemperatureSoftmaxTopKGpu(logits, rows, cols, k, temperature, outShape) is { } recorded)
+            return recorded;
 
-        if (TryExecuteTemperatureSoftmaxTopKEagerGpu(logits, rows, cols, k, temperature, outShape, out var eagerProbs, out var eagerIndices)
-            && eagerProbs is not null && eagerIndices is not null)
-        {
-            return (eagerProbs, eagerIndices);
-        }
+        if (TryExecuteTemperatureSoftmaxTopKEagerGpu(logits, rows, cols, k, temperature, outShape) is { } eager)
+            return eager;
 
         if (typeof(T) == typeof(float) && TryGetBackend(out _))
-            return CpuEngine.TemperatureSoftmaxTopKDecomposed(this, logits, temperature, k);
+            return TemperatureSoftmaxTopKDecomposed(this, logits, temperature, k);
 
         return base.TensorTemperatureSoftmaxTopK(logits, temperature, k);
     }
@@ -162,10 +286,6 @@ public partial class DirectGpuTensorEngine
             || Gpu.AutocastScope.IsEnabled
             || GraphMode.Current is not { } scope
             || PlacementBackend is not IKnowledgeDistillationBackend
-            || !studentLogits.IsContiguous
-            || !teacherLogits.IsContiguous
-            || (trueTargets is not null && !trueTargets.IsContiguous)
-            || (trueTargetIndices is not null && !trueTargetIndices.IsContiguous)
             || !scope.BindEngine(this))
         {
             return null;
@@ -174,10 +294,18 @@ public partial class DirectGpuTensorEngine
         if (trueTargetIndices is not null && HasResidentIndexStorage(trueTargetIndices) && TryGetBackend(out var prepBackend))
             PrepareResidentIndexForCompiledStep(prepBackend, trueTargetIndices);
 
-        var node = new FullDistillationRecordedNode(rows, cols, temperature, alpha, trueTargetIndices);
-        var recordedInputs = trueTargets is not null
-            ? new[] { studentLogits, teacherLogits, trueTargets }
-            : new[] { studentLogits, teacherLogits };
+        var refreshTargetIdx = trueTargetIndices is null
+            ? null
+            : CaptureIndexProducers(trueTargetIndices, "DistillationKlCrossEntropy");
+        bool hasDenseTargets = trueTargets is not null;
+        var node = new GraphFullDistillationNode(rows, cols, temperature, alpha, hasDenseTargets, trueTargetIndices);
+
+        var operands = hasDenseTargets && trueTargets is not null
+            ? new List<Tensor<T>> { studentLogits, teacherLogits, trueTargets }
+            : new List<Tensor<T>> { studentLogits, teacherLogits };
+        int diffCount = operands.Count;
+        DependOnIndexTensor(scope, trueTargetIndices, operands);
+        var recordedInputs = operands.ToArray();
 
         return scope.RecordVariadic(
             LazyNodeType.Custom,
@@ -186,73 +314,64 @@ public partial class DirectGpuTensorEngine
             Array.Empty<int>(),
             (eng, output) =>
             {
+                refreshTargetIdx?.Invoke(eng);
                 var gpu = eng.Cast<DirectGpuTensorEngine>();
                 using var __op = gpu.EnterGpuOp();
                 var backend = gpu.GetBackend() ?? throw new InvalidOperationException("No GPU backend.");
                 var kd = (IKnowledgeDistillationBackend)backend;
-                node.RowStats ??= Tensor<float>.FromGpuBuffer(
-                    backend,
-                    backend.AllocateBuffer(KnowledgeDistillationKernelLimits.FullRowStatsStride * rows),
-                    new[] { KnowledgeDistillationKernelLimits.FullRowStatsStride * rows },
-                    Gpu.GpuTensorRole.Intermediate,
-                    ownsBuffer: true);
+
+                int liveCols = recordedInputs[0]._shape[recordedInputs[0].Rank - 1];
+                int liveRows = recordedInputs[0].Length / liveCols;
+                node.UpdateShape(liveRows, liveCols);
+                if (node.TargetIndices is { } hostCheckIdx && IsEagerHostReadable(hostCheckIdx))
+                    ValidateHostTargetIndices(hostCheckIdx, liveRows, liveCols);
+
+                int requiredStatsLen = checked(KnowledgeDistillationKernelLimits.FullRowStatsStride * liveRows);
+                if (node.RowStats is null || node.RowStats.Length < requiredStatsLen || node.RowStats._gpuBuffer is null)
+                {
+                    node.RowStats?.Dispose();
+                    node.RowStats = Tensor<float>.FromGpuBuffer(
+                        backend,
+                        backend.AllocateBuffer(requiredStatsLen),
+                        new[] { requiredStatsLen },
+                        Gpu.GpuTensorRole.Intermediate,
+                        ownsBuffer: true);
+                }
                 var stats = node.RowStats._gpuBuffer ?? throw new InvalidOperationException("The distillation loss node lost its row statistics.");
 
-                using var sBuf = gpu.GetOrAllocateBuffer(backend, recordedInputs[0]);
-                using var tBuf = gpu.GetOrAllocateBuffer(backend, recordedInputs[1]);
-                OwnedBuffer denseOwned = default;
-                OwnedBuffer idxOwned = default;
-                IGpuBuffer? denseBuf = null;
-                IGpuBuffer? idxBuf = null;
-                bool hasLabels = alpha > 0.0 && (recordedInputs.Length > 2 || node.TargetIndices is not null);
-                try
-                {
-                    if (hasLabels)
-                    {
-                        if (recordedInputs.Length > 2)
-                        {
-                            denseOwned = gpu.GetOrAllocateBuffer(backend, recordedInputs[2]);
-                            denseBuf = denseOwned.Buffer;
-                        }
-                        else if (node.TargetIndices is { } tgtIdx)
-                        {
-                            idxOwned = gpu.GetOrAllocateInt32IndexBuffer(backend, tgtIdx, originalIndices: tgtIdx);
-                            idxBuf = idxOwned.Buffer;
-                        }
-                    }
+                var sContig = recordedInputs[0].IsContiguous ? recordedInputs[0] : recordedInputs[0].Contiguous();
+                var tContig = recordedInputs[1].IsContiguous ? recordedInputs[1] : recordedInputs[1].Contiguous();
+                var dInput = node.HasDenseTargets ? recordedInputs[2] : null;
+                var dContig = dInput is null ? null : (dInput.IsContiguous ? dInput : dInput.Contiguous());
+                var iContig = node.TargetIndices is null
+                    ? null
+                    : (node.TargetIndices.IsContiguous ? node.TargetIndices : node.TargetIndices.Contiguous());
 
-                    var loss = AllocateFullyWrittenOutputBuffer(backend, 1);
-                    bool ownsLoss = true;
-                    try
-                    {
-                        if (!kd.TryDistillationLossForward(
-                                sBuf.Buffer, tBuf.Buffer, denseBuf, idxBuf, stats, loss.Buffer,
-                                rows, cols, (float)temperature, hasLabels ? (float)alpha : 0f))
-                        {
-                            throw new NotSupportedException("The GPU backend declined fused full-vocabulary distillation forward.");
-                        }
+                bool hasLabels = alpha > 0.0 && (dContig is not null || iContig is not null);
+                using var sBuf = gpu.GetOrAllocateBuffer(backend, sContig);
+                using var tBuf = gpu.GetOrAllocateBuffer(backend, tContig);
+                using var denseOwned = hasLabels && dContig is not null ? gpu.GetOrAllocateBuffer(backend, dContig) : default;
+                using var idxOwned = hasLabels && dContig is null && iContig is not null
+                    ? gpu.GetOrAllocateInt32IndexBuffer(backend, iContig, originalIndices: node.TargetIndices)
+                    : default;
+                IGpuBuffer? denseBuf = hasLabels && dContig is not null ? denseOwned.Buffer : null;
+                IGpuBuffer? idxBuf = hasLabels && dContig is null && iContig is not null ? idxOwned.Buffer : null;
 
-                        var tensor = gpu.DeferTensorResult<T>(backend, loss.Buffer, 1, Array.Empty<int>());
-                        loss.RelinquishOwnership();
-                        ownsLoss = false;
-                        CopyResultInto(eng, tensor, output);
-                    }
-                    finally
-                    {
-                        if (ownsLoss) loss.Dispose();
-                    }
-                }
-                finally
+                using var loss = AllocateFullyWrittenOutputBuffer(backend, 1);
+                if (!kd.TryDistillationLossForward(
+                        sBuf.Buffer, tBuf.Buffer, denseBuf, idxBuf, stats, loss.Buffer,
+                        liveRows, liveCols, (float)temperature, hasLabels ? (float)alpha : 0f))
                 {
-                    denseOwned.Dispose();
-                    idxOwned.Dispose();
+                    throw new NotSupportedException("The GPU backend declined fused full-vocabulary distillation forward.");
                 }
+
+                var tensor = gpu.DeferTensorResult<T>(backend, loss.Buffer, 1, Array.Empty<int>());
+                loss.RelinquishOwnership();
+                CopyResultInto(eng, tensor, output);
             },
-            (gradOutput, inputs, _, _, engine, grads) =>
-            {
-                ExecuteFullDistillationGpuBackward(gradOutput, inputs, engine, grads, node);
-            },
-            new object[] { node });
+            ExecuteFullDistillationGpuBackwardEntry<T>,
+            new object[] { node },
+            differentiableInputIndices: BuildKdDifferentiableInputIndices(diffCount, recordedInputs.Length));
     }
 
     private Tensor<T>? TryExecuteFullDistillationEagerGpu<T>(
@@ -282,35 +401,22 @@ public partial class DirectGpuTensorEngine
         bool hasLabels = alpha > 0.0 && (dContig is not null || iContig is not null);
         bool recording = DifferentiableOps.IsRecording<T>();
 
-        OwnedBuffer denseOwned = default;
-        OwnedBuffer idxOwned = default;
-        OwnedBuffer scratchStats = default;
         Tensor<float>? savedStatsTensor = null;
-        var lossBuf = default(OwnedBuffer);
-        bool ownsLoss = false;
+        bool publishedSavedStats = false;
 
         try
         {
             using var sBuf = GetOrAllocateBuffer(backend, sContig);
             using var tBuf = GetOrAllocateBuffer(backend, tContig);
-            IGpuBuffer? denseBuf = null;
-            IGpuBuffer? idxBuf = null;
+            using var denseOwned = hasLabels && dContig is not null ? GetOrAllocateBuffer(backend, dContig) : default;
+            using var idxOwned = hasLabels && dContig is null && iContig is not null
+                ? GetOrAllocateInt32IndexBuffer(backend, iContig, originalIndices: trueTargetIndices)
+                : default;
+            IGpuBuffer? denseBuf = hasLabels && dContig is not null ? denseOwned.Buffer : null;
+            IGpuBuffer? idxBuf = hasLabels && dContig is null && iContig is not null ? idxOwned.Buffer : null;
 
-            if (hasLabels)
-            {
-                if (dContig is not null)
-                {
-                    denseOwned = GetOrAllocateBuffer(backend, dContig);
-                    denseBuf = denseOwned.Buffer;
-                }
-                else if (iContig is not null)
-                {
-                    idxOwned = GetOrAllocateInt32IndexBuffer(backend, iContig, originalIndices: trueTargetIndices);
-                    idxBuf = idxOwned.Buffer;
-                }
-            }
-
-            int statsLen = KnowledgeDistillationKernelLimits.FullRowStatsStride * rows;
+            int statsLen = checked(KnowledgeDistillationKernelLimits.FullRowStatsStride * rows);
+            using var scratchStats = recording ? default : AllocateFullyWrittenOutputBuffer(backend, statsLen);
             IGpuBuffer statsBuffer;
             if (recording)
             {
@@ -324,31 +430,25 @@ public partial class DirectGpuTensorEngine
             }
             else
             {
-                scratchStats = AllocateFullyWrittenOutputBuffer(backend, statsLen);
                 statsBuffer = scratchStats.Buffer;
             }
 
-            lossBuf = AllocateFullyWrittenOutputBuffer(backend, 1);
-            ownsLoss = true;
-
+            using var lossBuf = AllocateFullyWrittenOutputBuffer(backend, 1);
             if (!kd.TryDistillationLossForward(
                     sBuf.Buffer, tBuf.Buffer, denseBuf, idxBuf, statsBuffer, lossBuf.Buffer,
                     rows, cols, (float)temperature, hasLabels ? (float)alpha : 0f))
             {
-                lossBuf.Dispose();
-                ownsLoss = false;
-                savedStatsTensor?.Dispose();
                 return null;
             }
 
             var result = DeferTensorResult<T>(backend, lossBuf.Buffer, 1, Array.Empty<int>());
             lossBuf.RelinquishOwnership();
-            ownsLoss = false;
 
             if (recording)
             {
                 var snapIndices = iContig is not null && hasLabels ? SnapshotIndices(backend, iContig) : null;
-                var eagerNode = new FullDistillationRecordedNode(rows, cols, temperature, alpha, snapIndices)
+                var eagerNode = new EagerFullDistillationNode(
+                    rows, cols, temperature, alpha, trueTargets is not null, snapIndices)
                 {
                     RowStats = savedStatsTensor
                 };
@@ -359,25 +459,35 @@ public partial class DirectGpuTensorEngine
                     "DistillationKlCrossEntropy",
                     result,
                     tapeInputs,
-                    (gradOut, ins, _, _, eng, grads) => ExecuteFullDistillationGpuBackward(gradOut, ins, eng, grads, eagerNode),
+                    ExecuteFullDistillationGpuBackwardEntry<T>,
                     new object[] { eagerNode });
+                publishedSavedStats = true;
             }
 
             return result;
         }
-        catch
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            if (ownsLoss) lossBuf.Dispose();
-            savedStatsTensor?.Dispose();
             if (ThrowOnGpuKernelFallback) throw;
+            GpuLaunchProbe.OnFallback("TensorDistillationKlCrossEntropy", ex);
             return null;
         }
         finally
         {
-            scratchStats.Dispose();
-            denseOwned.Dispose();
-            idxOwned.Dispose();
+            if (!publishedSavedStats)
+                savedStatsTensor?.Dispose();
         }
+    }
+
+    private static void ExecuteFullDistillationGpuBackwardEntry<T>(
+        Tensor<T> gradOutput,
+        Tensor<T>[] inputs,
+        Tensor<T> output,
+        object[] savedState,
+        IEngine engine,
+        Dictionary<Tensor<T>, Tensor<T>> grads)
+    {
+        ExecuteFullDistillationGpuBackward(gradOutput, inputs, engine, grads, (FullDistillationNodeBase)savedState[0]);
     }
 
     private static void ExecuteFullDistillationGpuBackward<T>(
@@ -385,18 +495,21 @@ public partial class DirectGpuTensorEngine
         Tensor<T>[] inputs,
         IEngine engine,
         Dictionary<Tensor<T>, Tensor<T>> grads,
-        FullDistillationRecordedNode node)
+        FullDistillationNodeBase node)
     {
         var student = inputs[0];
         var teacher = inputs[1];
-        var denseTargets = inputs.Length > 2 ? inputs[2] : null;
+        var denseTargets = node.HasDenseTargets && inputs.Length > 2 ? inputs[2] : null;
+        var diffInputs = denseTargets is not null
+            ? new[] { student, teacher, denseTargets }
+            : new[] { student, teacher };
 
         if (BackwardFunctions<T>.TryCompositeBackward(
                 gradOutput,
-                inputs,
+                diffInputs,
                 engine,
                 grads,
-                e => CpuEngine.DistillationKlCrossEntropyDecomposed(
+                e => DistillationKlCrossEntropyDecomposed(
                     e, student, teacher, denseTargets, node.TargetIndices, node.Temperature, node.Alpha)))
         {
             return;
@@ -409,22 +522,27 @@ public partial class DirectGpuTensorEngine
         if (!needStudent && !needTeacher && !needTargets)
             return;
 
-        int rows = node.Rows;
-        int cols = node.Cols;
+        int cols = student._shape[student.Rank - 1];
+        int rows = student.Length / cols;
         int classAxis = student.Rank - 1;
         var numOps = Helpers.MathHelper.GetNumericOperations<T>();
 
-        // Secondary gradients (when teacherLogits or soft trueTargets are themselves trainable) use device-resident ops.
+        // Secondary gradients (when teacherLogits or soft trueTargets are themselves trainable) use device-resident ops
+        // with pre-shifted temperature scaling and zero-probability masking so FLT_MAX / T and 0 * (-Inf) never produce NaN.
         if (needTeacher)
         {
             double softWeight = hasLabels ? (1.0 - node.Alpha) : 1.0;
-            T invT = numOps.FromDouble(1.0 / node.Temperature);
-            var stuLog = engine.TensorLogSoftmax(engine.TensorMultiplyScalar(student, invT), classAxis);
-            var teaLog = engine.TensorLogSoftmax(engine.TensorMultiplyScalar(teacher, invT), classAxis);
+            var stuLog = TemperatureScaledLogSoftmaxSafe(engine, student, node.Temperature, classAxis);
+            var teaLog = TemperatureScaledLogSoftmaxSafe(engine, teacher, node.Temperature, classAxis);
             var teaSoft = engine.TensorExp(teaLog);
-            var delta = engine.TensorSubtract(teaLog, stuLog);
-            var rowKl = engine.ReduceSum(engine.TensorMultiply(teaSoft, delta), new[] { classAxis }, keepDims: true);
-            var centered = engine.TensorSubtract(delta, engine.TensorBroadcastTo(rowKl, (int[])student._shape.Clone()));
+            var zero = Tensor<T>.CreateDefault((int[])teacher._shape.Clone(), numOps.Zero);
+            var posTea = engine.TensorGreaterThan(teaSoft, zero);
+            var safeDelta = engine.TensorWhere(posTea, engine.TensorSubtract(teaLog, stuLog), zero);
+            var rowKl = engine.ReduceSum(engine.TensorMultiply(teaSoft, safeDelta), new[] { classAxis }, keepDims: true);
+            var centered = engine.TensorWhere(
+                posTea,
+                engine.TensorSubtract(safeDelta, engine.TensorBroadcastTo(rowKl, (int[])teacher._shape.Clone())),
+                zero);
             var scaleScalar = engine.TensorMultiplyScalar(
                 engine.Reshape(gradOutput, new[] { 1 }),
                 numOps.FromDouble(softWeight * node.Temperature / rows));
@@ -435,14 +553,15 @@ public partial class DirectGpuTensorEngine
             DifferentiableOps.AccumulateGrad(grads, teacher, dTeacher, engine);
         }
 
-        if (needTargets && denseTargets is not null)
+        if (hasLabels && denseTargets is not null && DifferentiableOps.IsGradientRequired(denseTargets))
         {
             var negHardScale = engine.TensorMultiplyScalar(
                 engine.Reshape(gradOutput, new[] { 1 }),
                 numOps.FromDouble(-node.Alpha / rows));
             var ones = Enumerable.Repeat(1, student.Rank).ToArray();
+            var stuHardLog = TemperatureScaledLogSoftmaxSafe(engine, student, 1.0, classAxis);
             var dTargets = engine.TensorMultiply(
-                engine.TensorLogSoftmax(student, classAxis),
+                stuHardLog,
                 engine.TensorBroadcastTo(engine.Reshape(negHardScale, ones), (int[])denseTargets._shape.Clone()));
             DifferentiableOps.AccumulateGrad(grads, denseTargets, dTargets, engine);
         }
@@ -459,79 +578,53 @@ public partial class DirectGpuTensorEngine
         var sContig = student.IsContiguous ? student : student.Contiguous();
         var tContig = teacher.IsContiguous ? teacher : teacher.Contiguous();
         var gContig = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
+        var dContig = hasLabels && denseTargets is not null
+            ? (denseTargets.IsContiguous ? denseTargets : denseTargets.Contiguous())
+            : null;
+        var iContig = hasLabels && denseTargets is null && node.TargetIndices is { } rawTgt
+            ? (rawTgt.IsContiguous ? rawTgt : rawTgt.Contiguous())
+            : null;
 
         using var sBuf = gpu.GetOrAllocateBuffer(backend, sContig);
         using var tBuf = gpu.GetOrAllocateBuffer(backend, tContig);
         using var gBuf = gpu.GetOrAllocateBuffer(backend, gContig);
+        using var denseOwned = dContig is not null ? gpu.GetOrAllocateBuffer(backend, dContig) : default;
+        using var idxOwned = iContig is not null
+            ? gpu.GetOrAllocateInt32IndexBuffer(backend, iContig, originalIndices: node.TargetIndices)
+            : default;
+        IGpuBuffer? denseBuf = dContig is not null ? denseOwned.Buffer : null;
+        IGpuBuffer? idxBuf = iContig is not null ? idxOwned.Buffer : null;
 
-        OwnedBuffer denseOwned = default;
-        OwnedBuffer idxOwned = default;
-        IGpuBuffer? denseBuf = null;
-        IGpuBuffer? idxBuf = null;
-
-        try
+        var into = DifferentiableOps.PeekDirectDeviceGradTarget(grads, student, engine, out bool add);
+        var target = gpu.ResolveDirectGradTarget(backend, into, student.Length, sBuf.Buffer, tBuf.Buffer, gBuf.Buffer);
+        if (into is not null
+            && target is not null
+            && target.Handle != stats.Handle
+            && (denseBuf is null || target.Handle != denseBuf.Handle)
+            && (idxBuf is null || target.Handle != idxBuf.Handle))
         {
-            if (hasLabels)
+            if (!kd.TryDistillationLossBackward(
+                    sBuf.Buffer, tBuf.Buffer, denseBuf, idxBuf, stats, gBuf.Buffer, target,
+                    rows, cols, (float)node.Temperature, hasLabels ? (float)node.Alpha : 0f, add))
             {
-                if (denseTargets is not null)
-                {
-                    var dContig = denseTargets.IsContiguous ? denseTargets : denseTargets.Contiguous();
-                    denseOwned = gpu.GetOrAllocateBuffer(backend, dContig);
-                    denseBuf = denseOwned.Buffer;
-                }
-                else if (node.TargetIndices is { } tgtIdx)
-                {
-                    var iContig = (tgtIdx.IsContiguous ? tgtIdx : tgtIdx.Contiguous());
-                    idxOwned = gpu.GetOrAllocateInt32IndexBuffer(backend, iContig, originalIndices: tgtIdx);
-                    idxBuf = idxOwned.Buffer;
-                }
+                throw new NotSupportedException("The GPU backend declined fused full-vocabulary distillation backward.");
             }
-
-            var into = DifferentiableOps.PeekDirectDeviceGradTarget(grads, student, engine, out bool add);
-            var target = gpu.ResolveDirectGradTarget(backend, into, student.Length, sBuf.Buffer, tBuf.Buffer, gBuf.Buffer);
-            if (into is not null
-                && target is not null
-                && target.Handle != stats.Handle
-                && (denseBuf is null || target.Handle != denseBuf.Handle)
-                && (idxBuf is null || target.Handle != idxBuf.Handle))
-            {
-                if (!kd.TryDistillationLossBackward(
-                        sBuf.Buffer, tBuf.Buffer, denseBuf, idxBuf, stats, gBuf.Buffer, target,
-                        rows, cols, (float)node.Temperature, hasLabels ? (float)node.Alpha : 0f, add))
-                {
-                    throw new NotSupportedException("The GPU backend declined fused full-vocabulary distillation backward.");
-                }
-                into.IncrementVersion();
-                gpu.BindResidentBuffer(into, target, backend);
-                DifferentiableOps.CommitDirectGradWrite(grads, student, into);
-                return;
-            }
-
-            var dz = AllocateFullyWrittenOutputBuffer(backend, student.Length);
-            bool ownsDz = true;
-            try
-            {
-                if (!kd.TryDistillationLossBackward(
-                        sBuf.Buffer, tBuf.Buffer, denseBuf, idxBuf, stats, gBuf.Buffer, dz.Buffer,
-                        rows, cols, (float)node.Temperature, hasLabels ? (float)node.Alpha : 0f, add: false))
-                {
-                    throw new NotSupportedException("The GPU backend declined fused full-vocabulary distillation backward.");
-                }
-                var grad = gpu.DeferTensorResult<T>(backend, dz.Buffer, student.Length, (int[])student._shape.Clone());
-                dz.RelinquishOwnership();
-                ownsDz = false;
-                DifferentiableOps.AccumulateGrad(grads, student, grad, engine);
-            }
-            finally
-            {
-                if (ownsDz) dz.Dispose();
-            }
+            into.IncrementVersion();
+            gpu.BindResidentBuffer(into, target, backend);
+            DifferentiableOps.CommitDirectGradWrite(grads, student, into);
+            return;
         }
-        finally
+
+        using var dz = AllocateFullyWrittenOutputBuffer(backend, student.Length);
+        if (!kd.TryDistillationLossBackward(
+                sBuf.Buffer, tBuf.Buffer, denseBuf, idxBuf, stats, gBuf.Buffer, dz.Buffer,
+                rows, cols, (float)node.Temperature, hasLabels ? (float)node.Alpha : 0f, add: false))
         {
-            denseOwned.Dispose();
-            idxOwned.Dispose();
+            throw new NotSupportedException("The GPU backend declined fused full-vocabulary distillation backward.");
         }
+        var grad = gpu.DeferTensorResult<T>(backend, dz.Buffer, student.Length, (int[])student._shape.Clone());
+        dz.RelinquishOwnership();
+        DifferentiableOps.AccumulateGrad(grads, student, grad, engine);
     }
 
     // =====================================================================
@@ -556,11 +649,6 @@ public partial class DirectGpuTensorEngine
             || Gpu.AutocastScope.IsEnabled
             || GraphMode.Current is not { } scope
             || PlacementBackend is not IKnowledgeDistillationBackend
-            || !studentLogits.IsContiguous
-            || !teacherTopProbs.IsContiguous
-            || !teacherTopIndices.IsContiguous
-            || (trueTargets is not null && !trueTargets.IsContiguous)
-            || (trueTargetIndices is not null && !trueTargetIndices.IsContiguous)
             || !scope.BindEngine(this))
         {
             return null;
@@ -574,10 +662,21 @@ public partial class DirectGpuTensorEngine
                 PrepareResidentIndexForCompiledStep(prepBackend, trueTargetIndices);
         }
 
-        var node = new SparseDistillationRecordedNode(rows, cols, k, temperature, alpha, teacherTopIndices, trueTargetIndices);
-        var recordedInputs = trueTargets is not null
-            ? new[] { studentLogits, teacherTopProbs, trueTargets }
-            : new[] { studentLogits, teacherTopProbs };
+        var refreshTopIdx = CaptureIndexProducers(teacherTopIndices, "SparseTopKTailDistillationLoss");
+        var refreshTgtIdx = trueTargetIndices is null
+            ? null
+            : CaptureIndexProducers(trueTargetIndices, "SparseTopKTailDistillationLoss");
+        bool hasDenseTargets = trueTargets is not null;
+        var node = new GraphSparseDistillationNode(
+            rows, cols, k, temperature, alpha, hasDenseTargets, teacherTopIndices, trueTargetIndices);
+
+        var operands = hasDenseTargets && trueTargets is not null
+            ? new List<Tensor<T>> { studentLogits, teacherTopProbs, trueTargets }
+            : new List<Tensor<T>> { studentLogits, teacherTopProbs };
+        int diffCount = operands.Count;
+        DependOnIndexTensor(scope, teacherTopIndices, operands);
+        DependOnIndexTensor(scope, trueTargetIndices, operands);
+        var recordedInputs = operands.ToArray();
 
         return scope.RecordVariadic(
             LazyNodeType.Custom,
@@ -586,75 +685,72 @@ public partial class DirectGpuTensorEngine
             Array.Empty<int>(),
             (eng, output) =>
             {
+                refreshTopIdx?.Invoke(eng);
+                refreshTgtIdx?.Invoke(eng);
                 var gpu = eng.Cast<DirectGpuTensorEngine>();
                 using var __op = gpu.EnterGpuOp();
                 var backend = gpu.GetBackend() ?? throw new InvalidOperationException("No GPU backend.");
                 var kd = (IKnowledgeDistillationBackend)backend;
-                node.RowStats ??= Tensor<float>.FromGpuBuffer(
-                    backend,
-                    backend.AllocateBuffer(KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows),
-                    new[] { KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows },
-                    Gpu.GpuTensorRole.Intermediate,
-                    ownsBuffer: true);
+
+                int liveCols = recordedInputs[0]._shape[recordedInputs[0].Rank - 1];
+                int liveRows = recordedInputs[0].Length / liveCols;
+                int liveK = recordedInputs[1]._shape[recordedInputs[1].Rank - 1];
+                node.UpdateShape(liveRows, liveCols, liveK);
+
+                if (IsEagerHostReadable(node.TopIndices))
+                    ValidateHostSparseTopIndices(node.TopIndices, liveRows, liveCols, liveK);
+                if (node.TargetIndices is { } hostCheckTgt && IsEagerHostReadable(hostCheckTgt))
+                    ValidateHostTargetIndices(hostCheckTgt, liveRows, liveCols);
+
+                int requiredStatsLen = checked(KnowledgeDistillationKernelLimits.SparseRowStatsStride * liveRows);
+                if (node.RowStats is null || node.RowStats.Length < requiredStatsLen || node.RowStats._gpuBuffer is null)
+                {
+                    node.RowStats?.Dispose();
+                    node.RowStats = Tensor<float>.FromGpuBuffer(
+                        backend,
+                        backend.AllocateBuffer(requiredStatsLen),
+                        new[] { requiredStatsLen },
+                        Gpu.GpuTensorRole.Intermediate,
+                        ownsBuffer: true);
+                }
                 var stats = node.RowStats._gpuBuffer ?? throw new InvalidOperationException("The sparse distillation loss node lost its row statistics.");
 
-                using var sBuf = gpu.GetOrAllocateBuffer(backend, recordedInputs[0]);
-                using var qBuf = gpu.GetOrAllocateBuffer(backend, recordedInputs[1]);
-                using var topIdxBuf = gpu.GetOrAllocateInt32IndexBuffer(backend, node.TopIndices, originalIndices: node.TopIndices, upperBound: cols);
-                OwnedBuffer denseOwned = default;
-                OwnedBuffer tgtIdxOwned = default;
-                IGpuBuffer? denseBuf = null;
-                IGpuBuffer? tgtIdxBuf = null;
-                bool hasLabels = alpha > 0.0 && (recordedInputs.Length > 2 || node.TargetIndices is not null);
+                var sContig = recordedInputs[0].IsContiguous ? recordedInputs[0] : recordedInputs[0].Contiguous();
+                var qContig = recordedInputs[1].IsContiguous ? recordedInputs[1] : recordedInputs[1].Contiguous();
+                var topIdxContig = node.TopIndices.IsContiguous ? node.TopIndices : node.TopIndices.Contiguous();
+                var dInput = node.HasDenseTargets ? recordedInputs[2] : null;
+                var dContig = dInput is null ? null : (dInput.IsContiguous ? dInput : dInput.Contiguous());
+                var tgtIdxContig = node.TargetIndices is null
+                    ? null
+                    : (node.TargetIndices.IsContiguous ? node.TargetIndices : node.TargetIndices.Contiguous());
 
-                try
+                bool hasLabels = alpha > 0.0 && (dContig is not null || tgtIdxContig is not null);
+                using var sBuf = gpu.GetOrAllocateBuffer(backend, sContig);
+                using var qBuf = gpu.GetOrAllocateBuffer(backend, qContig);
+                using var topIdxBuf = gpu.GetOrAllocateInt32IndexBuffer(
+                    backend, topIdxContig, originalIndices: node.TopIndices, upperBound: liveCols);
+                using var denseOwned = hasLabels && dContig is not null ? gpu.GetOrAllocateBuffer(backend, dContig) : default;
+                using var tgtIdxOwned = hasLabels && dContig is null && tgtIdxContig is not null
+                    ? gpu.GetOrAllocateInt32IndexBuffer(backend, tgtIdxContig, originalIndices: node.TargetIndices)
+                    : default;
+                IGpuBuffer? denseBuf = hasLabels && dContig is not null ? denseOwned.Buffer : null;
+                IGpuBuffer? tgtIdxBuf = hasLabels && dContig is null && tgtIdxContig is not null ? tgtIdxOwned.Buffer : null;
+
+                using var loss = AllocateFullyWrittenOutputBuffer(backend, 1);
+                if (!kd.TrySparseTopKDistillationLossForward(
+                        sBuf.Buffer, qBuf.Buffer, topIdxBuf.Buffer, denseBuf, tgtIdxBuf, stats, loss.Buffer,
+                        liveRows, liveCols, liveK, (float)temperature, hasLabels ? (float)alpha : 0f))
                 {
-                    if (hasLabels)
-                    {
-                        if (recordedInputs.Length > 2)
-                        {
-                            denseOwned = gpu.GetOrAllocateBuffer(backend, recordedInputs[2]);
-                            denseBuf = denseOwned.Buffer;
-                        }
-                        else if (node.TargetIndices is { } tgtIdx)
-                        {
-                            tgtIdxOwned = gpu.GetOrAllocateInt32IndexBuffer(backend, tgtIdx, originalIndices: tgtIdx);
-                            tgtIdxBuf = tgtIdxOwned.Buffer;
-                        }
-                    }
-
-                    var loss = AllocateFullyWrittenOutputBuffer(backend, 1);
-                    bool ownsLoss = true;
-                    try
-                    {
-                        if (!kd.TrySparseTopKDistillationLossForward(
-                                sBuf.Buffer, qBuf.Buffer, topIdxBuf.Buffer, denseBuf, tgtIdxBuf, stats, loss.Buffer,
-                                rows, cols, k, (float)temperature, hasLabels ? (float)alpha : 0f))
-                        {
-                            throw new NotSupportedException("The GPU backend declined fused sparse Top-K distillation forward.");
-                        }
-
-                        var tensor = gpu.DeferTensorResult<T>(backend, loss.Buffer, 1, Array.Empty<int>());
-                        loss.RelinquishOwnership();
-                        ownsLoss = false;
-                        CopyResultInto(eng, tensor, output);
-                    }
-                    finally
-                    {
-                        if (ownsLoss) loss.Dispose();
-                    }
+                    throw new NotSupportedException("The GPU backend declined fused sparse Top-K distillation forward.");
                 }
-                finally
-                {
-                    denseOwned.Dispose();
-                    tgtIdxOwned.Dispose();
-                }
+
+                var tensor = gpu.DeferTensorResult<T>(backend, loss.Buffer, 1, Array.Empty<int>());
+                loss.RelinquishOwnership();
+                CopyResultInto(eng, tensor, output);
             },
-            (gradOutput, inputs, _, _, engine, grads) =>
-            {
-                ExecuteSparseDistillationGpuBackward(gradOutput, inputs, engine, grads, node);
-            },
-            new object[] { node });
+            ExecuteSparseDistillationGpuBackwardEntry<T>,
+            new object[] { node },
+            differentiableInputIndices: BuildKdDifferentiableInputIndices(diffCount, recordedInputs.Length));
     }
 
     private Tensor<T>? TryExecuteSparseDistillationEagerGpu<T>(
@@ -682,42 +778,29 @@ public partial class DirectGpuTensorEngine
 
         var sContig = studentLogits.IsContiguous ? studentLogits : studentLogits.Contiguous();
         var qContig = teacherTopProbs.IsContiguous ? teacherTopProbs : teacherTopProbs.Contiguous();
-        var topIdxContig = (teacherTopIndices.IsContiguous ? teacherTopIndices : teacherTopIndices.Contiguous());
+        var topIdxContig = teacherTopIndices.IsContiguous ? teacherTopIndices : teacherTopIndices.Contiguous();
         var dContig = trueTargets is null ? null : (trueTargets.IsContiguous ? trueTargets : trueTargets.Contiguous());
         var tgtIdxContig = trueTargetIndices is null ? null : (trueTargetIndices.IsContiguous ? trueTargetIndices : trueTargetIndices.Contiguous());
         bool hasLabels = alpha > 0.0 && (dContig is not null || tgtIdxContig is not null);
         bool recording = DifferentiableOps.IsRecording<T>();
 
-        OwnedBuffer denseOwned = default;
-        OwnedBuffer tgtIdxOwned = default;
-        OwnedBuffer scratchStats = default;
         Tensor<float>? savedStatsTensor = null;
-        var lossBuf = default(OwnedBuffer);
-        bool ownsLoss = false;
+        bool publishedSavedStats = false;
 
         try
         {
             using var sBuf = GetOrAllocateBuffer(backend, sContig);
             using var qBuf = GetOrAllocateBuffer(backend, qContig);
             using var topIdxBuf = GetOrAllocateInt32IndexBuffer(backend, topIdxContig, originalIndices: teacherTopIndices, upperBound: cols);
-            IGpuBuffer? denseBuf = null;
-            IGpuBuffer? tgtIdxBuf = null;
+            using var denseOwned = hasLabels && dContig is not null ? GetOrAllocateBuffer(backend, dContig) : default;
+            using var tgtIdxOwned = hasLabels && dContig is null && tgtIdxContig is not null
+                ? GetOrAllocateInt32IndexBuffer(backend, tgtIdxContig, originalIndices: trueTargetIndices)
+                : default;
+            IGpuBuffer? denseBuf = hasLabels && dContig is not null ? denseOwned.Buffer : null;
+            IGpuBuffer? tgtIdxBuf = hasLabels && dContig is null && tgtIdxContig is not null ? tgtIdxOwned.Buffer : null;
 
-            if (hasLabels)
-            {
-                if (dContig is not null)
-                {
-                    denseOwned = GetOrAllocateBuffer(backend, dContig);
-                    denseBuf = denseOwned.Buffer;
-                }
-                else if (tgtIdxContig is not null)
-                {
-                    tgtIdxOwned = GetOrAllocateInt32IndexBuffer(backend, tgtIdxContig, originalIndices: trueTargetIndices);
-                    tgtIdxBuf = tgtIdxOwned.Buffer;
-                }
-            }
-
-            int statsLen = KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows;
+            int statsLen = checked(KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows);
+            using var scratchStats = recording ? default : AllocateFullyWrittenOutputBuffer(backend, statsLen);
             IGpuBuffer statsBuffer;
             if (recording)
             {
@@ -731,32 +814,26 @@ public partial class DirectGpuTensorEngine
             }
             else
             {
-                scratchStats = AllocateFullyWrittenOutputBuffer(backend, statsLen);
                 statsBuffer = scratchStats.Buffer;
             }
 
-            lossBuf = AllocateFullyWrittenOutputBuffer(backend, 1);
-            ownsLoss = true;
-
+            using var lossBuf = AllocateFullyWrittenOutputBuffer(backend, 1);
             if (!kd.TrySparseTopKDistillationLossForward(
                     sBuf.Buffer, qBuf.Buffer, topIdxBuf.Buffer, denseBuf, tgtIdxBuf, statsBuffer, lossBuf.Buffer,
                     rows, cols, k, (float)temperature, hasLabels ? (float)alpha : 0f))
             {
-                lossBuf.Dispose();
-                ownsLoss = false;
-                savedStatsTensor?.Dispose();
                 return null;
             }
 
             var result = DeferTensorResult<T>(backend, lossBuf.Buffer, 1, Array.Empty<int>());
             lossBuf.RelinquishOwnership();
-            ownsLoss = false;
 
             if (recording)
             {
                 var snapTopIdx = SnapshotIndices(backend, topIdxContig);
                 var snapTgtIdx = tgtIdxContig is not null && hasLabels ? SnapshotIndices(backend, tgtIdxContig) : null;
-                var eagerNode = new SparseDistillationRecordedNode(rows, cols, k, temperature, alpha, snapTopIdx, snapTgtIdx)
+                var eagerNode = new EagerSparseDistillationNode(
+                    rows, cols, k, temperature, alpha, trueTargets is not null, snapTopIdx, snapTgtIdx)
                 {
                     RowStats = savedStatsTensor
                 };
@@ -767,25 +844,35 @@ public partial class DirectGpuTensorEngine
                     "SparseTopKTailDistillationLoss",
                     result,
                     tapeInputs,
-                    (gradOut, ins, _, _, eng, grads) => ExecuteSparseDistillationGpuBackward(gradOut, ins, eng, grads, eagerNode),
+                    ExecuteSparseDistillationGpuBackwardEntry<T>,
                     new object[] { eagerNode });
+                publishedSavedStats = true;
             }
 
             return result;
         }
-        catch
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            if (ownsLoss) lossBuf.Dispose();
-            savedStatsTensor?.Dispose();
             if (ThrowOnGpuKernelFallback) throw;
+            GpuLaunchProbe.OnFallback("TensorSparseTopKTailDistillationLoss", ex);
             return null;
         }
         finally
         {
-            scratchStats.Dispose();
-            denseOwned.Dispose();
-            tgtIdxOwned.Dispose();
+            if (!publishedSavedStats)
+                savedStatsTensor?.Dispose();
         }
+    }
+
+    private static void ExecuteSparseDistillationGpuBackwardEntry<T>(
+        Tensor<T> gradOutput,
+        Tensor<T>[] inputs,
+        Tensor<T> output,
+        object[] savedState,
+        IEngine engine,
+        Dictionary<Tensor<T>, Tensor<T>> grads)
+    {
+        ExecuteSparseDistillationGpuBackward(gradOutput, inputs, engine, grads, (SparseDistillationNodeBase)savedState[0]);
     }
 
     private static void ExecuteSparseDistillationGpuBackward<T>(
@@ -793,18 +880,21 @@ public partial class DirectGpuTensorEngine
         Tensor<T>[] inputs,
         IEngine engine,
         Dictionary<Tensor<T>, Tensor<T>> grads,
-        SparseDistillationRecordedNode node)
+        SparseDistillationNodeBase node)
     {
         var student = inputs[0];
         var topProbs = inputs[1];
-        var denseTargets = inputs.Length > 2 ? inputs[2] : null;
+        var denseTargets = node.HasDenseTargets && inputs.Length > 2 ? inputs[2] : null;
+        var diffInputs = denseTargets is not null
+            ? new[] { student, topProbs, denseTargets }
+            : new[] { student, topProbs };
 
         if (BackwardFunctions<T>.TryCompositeBackward(
                 gradOutput,
-                inputs,
+                diffInputs,
                 engine,
                 grads,
-                e => CpuEngine.SparseTopKTailDistillationLossDecomposed(
+                e => SparseTopKTailDistillationLossDecomposed(
                     e, student, topProbs, node.TopIndices, denseTargets, node.TargetIndices, node.Temperature, node.Alpha)))
         {
             return;
@@ -817,12 +907,16 @@ public partial class DirectGpuTensorEngine
         if (!needStudent && !needTopProbs && !needTargets)
             return;
 
+        int cols = student._shape[student.Rank - 1];
+        int rows = student.Length / cols;
+        int k = topProbs._shape[topProbs.Rank - 1];
+
         // If teacherTopProbs itself requires gradient, compute its exact analytical gradient via a lightweight nested tape
         // over the decomposed graph while still executing the student gradient via the fused GPU kernel below.
         if (needTopProbs)
         {
             using var nested = new GradientTape<T>();
-            var comp = CpuEngine.SparseTopKTailDistillationLossDecomposed(
+            var comp = SparseTopKTailDistillationLossDecomposed(
                 engine, engine.StopGradient(student), topProbs, node.TopIndices,
                 denseTargets is null ? null : engine.StopGradient(denseTargets),
                 node.TargetIndices, node.Temperature, node.Alpha);
@@ -830,21 +924,22 @@ public partial class DirectGpuTensorEngine
                 comp,
                 new[] { topProbs },
                 createGraph: false,
-                seedOverride: new[] { new System.Collections.Generic.KeyValuePair<Tensor<T>, Tensor<T>>(comp, gradOutput) });
+                seedOverride: new[] { new KeyValuePair<Tensor<T>, Tensor<T>>(comp, gradOutput) });
             if (subGrads.TryGetValue(topProbs, out var dq) && dq is not null)
                 DifferentiableOps.AccumulateGrad(grads, topProbs, dq, engine);
         }
 
-        if (needTargets && denseTargets is not null)
+        if (hasLabels && denseTargets is not null && DifferentiableOps.IsGradientRequired(denseTargets))
         {
             int classAxis = student.Rank - 1;
             var numOps = Helpers.MathHelper.GetNumericOperations<T>();
             var negHardScale = engine.TensorMultiplyScalar(
                 engine.Reshape(gradOutput, new[] { 1 }),
-                numOps.FromDouble(-node.Alpha / node.Rows));
+                numOps.FromDouble(-node.Alpha / rows));
             var ones = Enumerable.Repeat(1, student.Rank).ToArray();
+            var stuHardLog = TemperatureScaledLogSoftmaxSafe(engine, student, 1.0, classAxis);
             var dTargets = engine.TensorMultiply(
-                engine.TensorLogSoftmax(student, classAxis),
+                stuHardLog,
                 engine.TensorBroadcastTo(engine.Reshape(negHardScale, ones), (int[])denseTargets._shape.Clone()));
             DifferentiableOps.AccumulateGrad(grads, denseTargets, dTargets, engine);
         }
@@ -860,114 +955,82 @@ public partial class DirectGpuTensorEngine
 
         var sContig = student.IsContiguous ? student : student.Contiguous();
         var qContig = topProbs.IsContiguous ? topProbs : topProbs.Contiguous();
-        var topIdxContig = (node.TopIndices.IsContiguous ? node.TopIndices : node.TopIndices.Contiguous());
+        var topIdxContig = node.TopIndices.IsContiguous ? node.TopIndices : node.TopIndices.Contiguous();
         var gContig = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
+        var dContig = hasLabels && denseTargets is not null
+            ? (denseTargets.IsContiguous ? denseTargets : denseTargets.Contiguous())
+            : null;
+        var iContig = hasLabels && denseTargets is null && node.TargetIndices is { } rawTgt
+            ? (rawTgt.IsContiguous ? rawTgt : rawTgt.Contiguous())
+            : null;
 
         using var sBuf = gpu.GetOrAllocateBuffer(backend, sContig);
         using var qBuf = gpu.GetOrAllocateBuffer(backend, qContig);
-        using var topIdxBuf = gpu.GetOrAllocateInt32IndexBuffer(backend, topIdxContig, originalIndices: node.TopIndices, upperBound: node.Cols);
+        using var topIdxBuf = gpu.GetOrAllocateInt32IndexBuffer(backend, topIdxContig, originalIndices: node.TopIndices, upperBound: cols);
         using var gBuf = gpu.GetOrAllocateBuffer(backend, gContig);
+        using var denseOwned = dContig is not null ? gpu.GetOrAllocateBuffer(backend, dContig) : default;
+        using var tgtIdxOwned = iContig is not null
+            ? gpu.GetOrAllocateInt32IndexBuffer(backend, iContig, originalIndices: node.TargetIndices)
+            : default;
+        IGpuBuffer? denseBuf = dContig is not null ? denseOwned.Buffer : null;
+        IGpuBuffer? tgtIdxBuf = iContig is not null ? tgtIdxOwned.Buffer : null;
 
-        OwnedBuffer denseOwned = default;
-        OwnedBuffer tgtIdxOwned = default;
-        IGpuBuffer? denseBuf = null;
-        IGpuBuffer? tgtIdxBuf = null;
-
-        try
+        var into = DifferentiableOps.PeekDirectDeviceGradTarget(grads, student, engine, out bool add);
+        var target = gpu.ResolveDirectGradTarget(backend, into, student.Length, sBuf.Buffer, qBuf.Buffer, gBuf.Buffer);
+        if (into is not null
+            && target is not null
+            && target.Handle != stats.Handle
+            && target.Handle != topIdxBuf.Buffer.Handle
+            && (denseBuf is null || target.Handle != denseBuf.Handle)
+            && (tgtIdxBuf is null || target.Handle != tgtIdxBuf.Handle))
         {
-            if (hasLabels)
+            if (!kd.TrySparseTopKDistillationLossBackward(
+                    sBuf.Buffer, qBuf.Buffer, topIdxBuf.Buffer, denseBuf, tgtIdxBuf, stats, gBuf.Buffer, target,
+                    rows, cols, k, (float)node.Temperature, hasLabels ? (float)node.Alpha : 0f, add))
             {
-                if (denseTargets is not null)
-                {
-                    var dContig = denseTargets.IsContiguous ? denseTargets : denseTargets.Contiguous();
-                    denseOwned = gpu.GetOrAllocateBuffer(backend, dContig);
-                    denseBuf = denseOwned.Buffer;
-                }
-                else if (node.TargetIndices is { } tgtIdx)
-                {
-                    var iContig = (tgtIdx.IsContiguous ? tgtIdx : tgtIdx.Contiguous());
-                    tgtIdxOwned = gpu.GetOrAllocateInt32IndexBuffer(backend, iContig, originalIndices: tgtIdx);
-                    tgtIdxBuf = tgtIdxOwned.Buffer;
-                }
+                throw new NotSupportedException("The GPU backend declined fused sparse Top-K distillation backward.");
             }
-
-            var into = DifferentiableOps.PeekDirectDeviceGradTarget(grads, student, engine, out bool add);
-            var target = gpu.ResolveDirectGradTarget(backend, into, student.Length, sBuf.Buffer, qBuf.Buffer, gBuf.Buffer);
-            if (into is not null
-                && target is not null
-                && target.Handle != stats.Handle
-                && target.Handle != topIdxBuf.Buffer.Handle
-                && (denseBuf is null || target.Handle != denseBuf.Handle)
-                && (tgtIdxBuf is null || target.Handle != tgtIdxBuf.Handle))
-            {
-                if (!kd.TrySparseTopKDistillationLossBackward(
-                        sBuf.Buffer, qBuf.Buffer, topIdxBuf.Buffer, denseBuf, tgtIdxBuf, stats, gBuf.Buffer, target,
-                        node.Rows, node.Cols, node.K, (float)node.Temperature, hasLabels ? (float)node.Alpha : 0f, add))
-                {
-                    throw new NotSupportedException("The GPU backend declined fused sparse Top-K distillation backward.");
-                }
-                into.IncrementVersion();
-                gpu.BindResidentBuffer(into, target, backend);
-                DifferentiableOps.CommitDirectGradWrite(grads, student, into);
-                return;
-            }
-
-            var dz = AllocateFullyWrittenOutputBuffer(backend, student.Length);
-            bool ownsDz = true;
-            try
-            {
-                if (!kd.TrySparseTopKDistillationLossBackward(
-                        sBuf.Buffer, qBuf.Buffer, topIdxBuf.Buffer, denseBuf, tgtIdxBuf, stats, gBuf.Buffer, dz.Buffer,
-                        node.Rows, node.Cols, node.K, (float)node.Temperature, hasLabels ? (float)node.Alpha : 0f, add: false))
-                {
-                    throw new NotSupportedException("The GPU backend declined fused sparse Top-K distillation backward.");
-                }
-                var grad = gpu.DeferTensorResult<T>(backend, dz.Buffer, student.Length, (int[])student._shape.Clone());
-                dz.RelinquishOwnership();
-                ownsDz = false;
-                DifferentiableOps.AccumulateGrad(grads, student, grad, engine);
-            }
-            finally
-            {
-                if (ownsDz) dz.Dispose();
-            }
+            into.IncrementVersion();
+            gpu.BindResidentBuffer(into, target, backend);
+            DifferentiableOps.CommitDirectGradWrite(grads, student, into);
+            return;
         }
-        finally
+
+        using var dz = AllocateFullyWrittenOutputBuffer(backend, student.Length);
+        if (!kd.TrySparseTopKDistillationLossBackward(
+                sBuf.Buffer, qBuf.Buffer, topIdxBuf.Buffer, denseBuf, tgtIdxBuf, stats, gBuf.Buffer, dz.Buffer,
+                rows, cols, k, (float)node.Temperature, hasLabels ? (float)node.Alpha : 0f, add: false))
         {
-            denseOwned.Dispose();
-            tgtIdxOwned.Dispose();
+            throw new NotSupportedException("The GPU backend declined fused sparse Top-K distillation backward.");
         }
+        var grad = gpu.DeferTensorResult<T>(backend, dz.Buffer, student.Length, (int[])student._shape.Clone());
+        dz.RelinquishOwnership();
+        DifferentiableOps.AccumulateGrad(grads, student, grad, engine);
     }
 
     // =====================================================================
     // Fused TemperatureSoftmaxTopK (GraphMode + Eager GPU)
     // =====================================================================
 
-    private bool TryRecordTemperatureSoftmaxTopKGpu<T>(
+    private (Tensor<T> TopProbs, Tensor<int> TopIndices)? TryRecordTemperatureSoftmaxTopKGpu<T>(
         Tensor<T> logits,
         int rows,
         int cols,
         int k,
         double temperature,
-        int[] outShape,
-        out Tensor<T>? topProbs,
-        out Tensor<int>? topIndices)
+        int[] outShape)
     {
-        topProbs = null;
-        topIndices = null;
         using var __gpuOp = EnterGpuOp();
         if (typeof(T) != typeof(float)
             || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
             || Gpu.AutocastScope.IsEnabled
             || GraphMode.Current is not { } scope
             || PlacementBackend is not IKnowledgeDistillationBackend
-            || !logits.IsContiguous
             || !scope.BindEngine(this))
         {
-            return false;
+            return null;
         }
 
-        int outLen = checked(rows * k);
         var indicesHolder = new Tensor<int>((int[])outShape.Clone());
         var probs = scope.RecordVariadic(
             LazyNodeType.Custom,
@@ -981,67 +1044,131 @@ public partial class DirectGpuTensorEngine
                 var backend = gpu.GetBackend() ?? throw new InvalidOperationException("No GPU backend.");
                 var kd = (IKnowledgeDistillationBackend)backend;
 
-                using var inBuf = gpu.GetOrAllocateBuffer(backend, logits);
-                var pBuf = AllocateFullyWrittenOutputBuffer(backend, outLen);
-                bool ownsP = true;
-                try
+                int liveCols = logits._shape[logits.Rank - 1];
+                int liveRows = logits.Length / liveCols;
+                int liveOutLen = checked(liveRows * k);
+                var zContig = logits.IsContiguous ? logits : logits.Contiguous();
+
+                using var inBuf = gpu.GetOrAllocateBuffer(backend, zContig);
+                using var pBuf = AllocateFullyWrittenOutputBuffer(backend, liveOutLen);
+
+                IGpuBuffer idxDest;
+                if (indicesHolder._gpuBuffer is { } existingIdx
+                    && ReferenceEquals(indicesHolder._gpuBackend, backend)
+                    && indicesHolder._gpuBufferContainsRawInt32
+                    && existingIdx.Size > 0
+                    && existingIdx.SizeInBytes >= (long)liveOutLen * sizeof(int)
+                    && existingIdx.Handle != inBuf.Buffer.Handle
+                    && existingIdx.Handle != pBuf.Buffer.Handle)
                 {
-                    IGpuBuffer idxDest;
-                    if (indicesHolder._gpuBuffer is { } existingIdx
-                        && indicesHolder._gpuBufferContainsRawInt32
-                        && existingIdx.SizeInBytes >= (long)outLen * sizeof(int)
-                        && existingIdx.Handle != inBuf.Buffer.Handle
-                        && existingIdx.Handle != pBuf.Buffer.Handle)
-                    {
-                        idxDest = existingIdx;
-                    }
+                    idxDest = existingIdx;
+                }
+                else
+                {
+                    using var freshIdx = AllocateFullyWrittenOutputBuffer(backend, liveOutLen);
+                    var newIdxBuf = freshIdx.Buffer;
+                    var priorOwner = indicesHolder._storage.ReplaceGpuBufferOwner(newIdxBuf);
+                    freshIdx.RelinquishOwnership();
+                    if (priorOwner is IGpuBuffer oldGpuBuf)
+                        gpu.ReleaseAfterQueuedWork(oldGpuBuf);
                     else
-                    {
-                        var freshIdx = backend.AllocateBuffer(outLen);
-                        gpu.BindResidentRawInt32Buffer(indicesHolder, freshIdx, backend);
-                        idxDest = freshIdx;
-                    }
-
-                    if (!kd.TryTemperatureSoftmaxTopK(inBuf.Buffer, pBuf.Buffer, idxDest, rows, cols, k, (float)temperature))
-                        throw new NotSupportedException("The GPU backend declined fused TemperatureSoftmaxTopK.");
-
-                    indicesHolder.IncrementVersion();
-                    var pTensor = gpu.DeferTensorResult<T>(backend, pBuf.Buffer, outLen, (int[])outShape.Clone());
-                    pBuf.RelinquishOwnership();
-                    ownsP = false;
-                    CopyResultInto(eng, pTensor, output);
+                        priorOwner?.Dispose();
+                    idxDest = newIdxBuf;
                 }
-                finally
-                {
-                    if (ownsP) pBuf.Dispose();
-                }
+
+                if (!kd.TryTemperatureSoftmaxTopK(inBuf.Buffer, pBuf.Buffer, idxDest, liveRows, liveCols, k, (float)temperature))
+                    throw new NotSupportedException("The GPU backend declined fused TemperatureSoftmaxTopK.");
+
+                indicesHolder.IncrementVersion();
+                gpu.BindResidentRawInt32Buffer(indicesHolder, idxDest, backend, liveOutLen);
+                var pTensor = gpu.DeferTensorResult<T>(backend, pBuf.Buffer, liveOutLen, (int[])output._shape.Clone());
+                pBuf.RelinquishOwnership();
+                CopyResultInto(eng, pTensor, output);
             },
             null,
             new object[] { temperature, k });
 
-        topProbs = probs;
-        topIndices = indicesHolder;
-        return true;
+        scope.RegisterAuxiliaryOutput(indicesHolder, probs);
+        if (probs.LazySource is LazyNode<T> probsNode)
+        {
+            probsNode.AuxiliaryOutput = indicesHolder;
+            indicesHolder.LazySource = probsNode;
+        }
+
+        return (probs, indicesHolder);
     }
 
-    private void BindResidentRawInt32Buffer(Tensor<int> tensor, IGpuBuffer buffer, IDirectGpuBackend backend)
+    internal void BindResidentRawInt32Buffer(Tensor<int> tensor, IGpuBuffer buffer, IDirectGpuBackend backend, int elementCount)
     {
-        BindResidentBuffer(tensor, buffer, backend);
+        int hostVersion = tensor.GpuCacheVersion;
+        if (_residentInputBindings.TryGetValue(tensor, out var inputBinding)
+            && ReferenceEquals(inputBinding.Buffer, buffer))
+        {
+            inputBinding.DeviceWrittenVersion = hostVersion;
+        }
+
+        tensor._gpuBuffer = buffer;
+        tensor._gpuBackend = backend;
+        tensor._gpuBufferVersion = hostVersion;
         tensor._gpuBufferContainsRawInt32 = true;
+
+        var arr = tensor.GetBackingArrayForCacheLookupUnsafe();
+        var capBuf = buffer;
+        var capBackend = backend;
+        var capCount = elementCount;
+        if (arr is not null)
+        {
+            ReleaseSupersededActivation(arr, buffer);
+            ReleaseSupersededActivation(tensor.DataVector, buffer);
+            Helpers.HostSync.Remove(tensor.DataVector);
+            Helpers.HostSync.Remove(arr);
+            Helpers.HostSync.Register(arr, target =>
+            {
+                var dst = (int[])target;
+                float[] raw = capBackend.DownloadBuffer(capBuf);
+                int n = Math.Min(Math.Min(capCount, raw.Length), dst.Length);
+                for (int i = 0; i < n; i++)
+                {
+#if NET5_0_OR_GREATER
+                    dst[i] = BitConverter.SingleToInt32Bits(raw[i]);
+#else
+                    float v = raw[i];
+                    dst[i] = System.Runtime.CompilerServices.Unsafe.As<float, int>(ref v);
+#endif
+                }
+            });
+        }
+        else
+        {
+            var capturedVector = tensor.DataVector;
+            Helpers.HostSync.Remove(capturedVector);
+            Helpers.HostSync.Register(capturedVector, _ =>
+            {
+                float[] raw = capBackend.DownloadBuffer(capBuf);
+                int n = Math.Min(capCount, raw.Length);
+                var typedArr = new int[n];
+                for (int i = 0; i < n; i++)
+                {
+#if NET5_0_OR_GREATER
+                    typedArr[i] = BitConverter.SingleToInt32Bits(raw[i]);
+#else
+                    float v = raw[i];
+                    typedArr[i] = System.Runtime.CompilerServices.Unsafe.As<float, int>(ref v);
+#endif
+                }
+                capturedVector.MaterializeBacking(typedArr);
+            });
+        }
     }
 
-    private bool TryExecuteTemperatureSoftmaxTopKEagerGpu<T>(
+    private (Tensor<T> TopProbs, Tensor<int> TopIndices)? TryExecuteTemperatureSoftmaxTopKEagerGpu<T>(
         Tensor<T> logits,
         int rows,
         int cols,
         int k,
         double temperature,
-        int[] outShape,
-        out Tensor<T>? topProbs,
-        out Tensor<int>? topIndices)
+        int[] outShape)
     {
-        topProbs = null;
-        topIndices = null;
         using var __gpuOp = EnterGpuOp();
         if (typeof(T) != typeof(float)
             || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
@@ -1050,37 +1177,25 @@ public partial class DirectGpuTensorEngine
             || !TryGetBackend(out var backend)
             || backend is not IKnowledgeDistillationBackend kd)
         {
-            return false;
+            return null;
         }
 
         int outLen = checked(rows * k);
         var zContig = logits.IsContiguous ? logits : logits.Contiguous();
-        var pBuf = default(OwnedBuffer);
-        var iBuf = default(OwnedBuffer);
-        bool ownsP = false;
-        bool ownsI = false;
 
         try
         {
             using var inBuf = GetOrAllocateBuffer(backend, zContig);
-            pBuf = AllocateFullyWrittenOutputBuffer(backend, outLen);
-            ownsP = true;
-            iBuf = AllocateFullyWrittenOutputBuffer(backend, outLen);
-            ownsI = true;
+            using var pBuf = AllocateFullyWrittenOutputBuffer(backend, outLen);
+            using var iBuf = AllocateFullyWrittenOutputBuffer(backend, outLen);
 
             if (!kd.TryTemperatureSoftmaxTopK(inBuf.Buffer, pBuf.Buffer, iBuf.Buffer, rows, cols, k, (float)temperature))
-            {
-                pBuf.Dispose();
-                ownsP = false;
-                iBuf.Dispose();
-                return false;
-            }
+                return null;
 
-            topProbs = DeferTensorResult<T>(backend, pBuf.Buffer, outLen, outShape);
+            var topProbs = DeferTensorResult<T>(backend, pBuf.Buffer, outLen, outShape);
             pBuf.RelinquishOwnership();
-            ownsP = false;
 
-            topIndices = Tensor<int>.FromGpuBuffer(
+            var topIndices = Tensor<int>.FromGpuBuffer(
                 backend,
                 iBuf.Buffer,
                 (int[])outShape.Clone(),
@@ -1088,14 +1203,13 @@ public partial class DirectGpuTensorEngine
                 ownsBuffer: true,
                 bufferContainsRawInt32: true);
             iBuf.RelinquishOwnership();
-            return true;
+            return (topProbs, topIndices);
         }
-        catch
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            if (ownsP) pBuf.Dispose();
-            if (ownsI) iBuf.Dispose();
             if (ThrowOnGpuKernelFallback) throw;
-            return false;
+            GpuLaunchProbe.OnFallback("TensorTemperatureSoftmaxTopK", ex);
+            return null;
         }
     }
 }

@@ -15,7 +15,17 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL.Kernels
 // TOP-K SELECTION KERNEL
 // ===========================================================================
 
-// TopK selection - each work group handles one row
+// TopK selection: one work group per row, k rounds of a group-wide arg-best (see the CUDA kernel): exact for any
+// k <= reduceSize and any input, best-first output (value descending, NaN first, ties to the lower index).
+// The work-group size must be a power of two; bestValue/bestIndex hold one entry per work item.
+inline int topk_before(float a, int ia, float b, int ib)
+{
+    int na = isnan(a), nb = isnan(b);
+    if (na != nb) return na;
+    if (!na && a != b) return a > b;
+    return ia < ib;
+}
+
 __kernel void topk(
     __global const float* input,
     __global float* values,
@@ -24,87 +34,45 @@ __kernel void topk(
     const int reduceSize,
     const int k,
     const int sorted,
-    __local float* localTop,
-    __local int* localIdx)
+    __local float* bestValue,
+    __local int* bestIndex)
 {
     int row = get_group_id(0);
     if (row >= outerSize) return;
-
     int lid = get_local_id(0);
     int localSize = get_local_size(0);
-
-    __global const float* rowData = input + row * reduceSize;
-
-    // Initialize local top-k (only first k threads)
-    if (lid < k) {
-        localTop[lid] = -INFINITY;
-        localIdx[lid] = -1;
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    // Each thread scans its portion and maintains local top-k
-    float myTop[8];
-    int myIdx[8];
-    for (int i = 0; i < k && i < 8; i++) {
-        myTop[i] = -INFINITY;
-        myIdx[i] = -1;
-    }
-
-    // Scan through the row
-    for (int i = lid; i < reduceSize; i += localSize) {
-        float val = rowData[i];
-
-        // Insert into thread-local top-k
-        for (int j = 0; j < k && j < 8; j++) {
-            if (val > myTop[j]) {
-                // Shift down
-                for (int m = min(k, 8) - 1; m > j; m--) {
-                    myTop[m] = myTop[m - 1];
-                    myIdx[m] = myIdx[m - 1];
-                }
-                myTop[j] = val;
-                myIdx[j] = i;
-                break;
-            }
+    __global const float* rowData = input + (long)row * reduceSize;
+    __global float* outValues = values + (long)row * k;
+    __global int* outIndices = indices + (long)row * k;
+    float lastValue = 0.0f;
+    int lastIndex = -1;
+    for (int r = 0; r < k; r++) {
+        float v = 0.0f;
+        int vi = -1;
+        for (int i = lid; i < reduceSize; i += localSize) {
+            float x = rowData[i];
+            if (lastIndex >= 0 && !topk_before(lastValue, lastIndex, x, i)) continue;
+            if (vi < 0 || topk_before(x, i, v, vi)) { v = x; vi = i; }
         }
-    }
-
-    // Write thread-local results to local memory for reduction
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    // Thread 0 merges all results
-    if (lid == 0) {
-        float finalTop[8];
-        int finalIdx[8];
-        for (int i = 0; i < k && i < 8; i++) {
-            finalTop[i] = -INFINITY;
-            finalIdx[i] = -1;
-        }
-
-        // Simple merge - collect all candidates from all threads
-        // (In practice, would need shared memory staging)
-        for (int i = 0; i < reduceSize; i++) {
-            float val = rowData[i];
-            for (int j = 0; j < k && j < 8; j++) {
-                if (val > finalTop[j]) {
-                    for (int m = min(k, 8) - 1; m > j; m--) {
-                        finalTop[m] = finalTop[m - 1];
-                        finalIdx[m] = finalIdx[m - 1];
-                    }
-                    finalTop[j] = val;
-                    finalIdx[j] = i;
-                    break;
+        bestValue[lid] = v;
+        bestIndex[lid] = vi;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int s = localSize >> 1; s > 0; s >>= 1) {
+            if (lid < s) {
+                int oi = bestIndex[lid + s];
+                float ov = bestValue[lid + s];
+                int ci = bestIndex[lid];
+                if (oi >= 0 && (ci < 0 || topk_before(ov, oi, bestValue[lid], ci))) {
+                    bestValue[lid] = ov;
+                    bestIndex[lid] = oi;
                 }
             }
+            barrier(CLK_LOCAL_MEM_FENCE);
         }
-
-        // Write output
-        __global float* outValues = values + row * k;
-        __global int* outIndices = indices + row * k;
-        for (int i = 0; i < k && i < 8; i++) {
-            outValues[i] = finalTop[i];
-            outIndices[i] = finalIdx[i];
-        }
+        lastValue = bestValue[0];
+        lastIndex = bestIndex[0];
+        if (lid == 0) { outValues[r] = lastValue; outIndices[r] = lastIndex; }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
 
