@@ -55,7 +55,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL.Kernels
 float conv_epilogue(float v, __global const float* bias, int channel, int epi)
 {
     if (epi & 1) v += bias[channel];
-    if (epi & 2) v = isnan(v) ? v : fmax(0.0f, v);
+    if (epi & 2) v = (as_int(v) & 0x7fffffff) > 0x7f800000 ? v : fmax(0.0f, v);
     return v;
 }
 __kernel __attribute__((reqd_work_group_size(256, 1, 1)))

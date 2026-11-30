@@ -248,6 +248,13 @@ public sealed partial class HipBackend : IGpuHalfFusedKernels, IFp16ConvBatchedG
         int n,
         int k)
     {
+        // Without hipBLAS: the FP16 matrix-core GEMM (tuned MFMA on CDNA, WMMA on RDNA3/4; #1747) reads the half
+        // operands directly. It declines when switched off, unsupported or not verified on this device.
+        if (HipMfmaTunedKernel.Supports(_architecture, MatrixCoreGemmInput.Float16)
+                ? TryTunedMfmaGemm(MatrixCoreGemmInput.Float16, aFp16, bFp16, cFp32, m, n, k, 1f, 0f, _stream, synchronize: true)
+                : TryWmmaGemm(MatrixCoreGemmInput.Float16, aFp16, bFp16, cFp32, m, n, k, 1f, 0f))
+            return;
+
         using var aFp32 = AllocateBuffer(checked(m * k));
         using var bFp32 = AllocateBuffer(checked(k * n));
         ConvertToFp32(aFp16, aFp32, checked(m * k));
