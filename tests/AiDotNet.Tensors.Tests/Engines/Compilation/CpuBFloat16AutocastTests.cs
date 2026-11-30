@@ -13,6 +13,120 @@ public class CpuBFloat16AutocastTests
     private static float Bf16(float x) => BFloat16.ToFloat(BFloat16.FromFloat(x));
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SameShapeCacheSelectsPrecisionOfTheTracedEngine(bool bf16First)
+    {
+        var cpu = new CpuEngine();
+        var other = new CpuEngine();
+        using var current = AiDotNetEngine.UseInCurrentContext(other);
+        using var cache = new CompiledModelCache<float>();
+        int[] shape = { 1, 1 };
+        var x = new Tensor<float>(shape, new Vector<float>(new[] { 1.00390625f }));
+        var w = new Tensor<float>(shape, new Vector<float>(new[] { 1f }));
+        Tensor<float> Product() => cpu.TensorMatMul(x, w);
+        Tensor<float> Loss() => cpu.ReduceSum(Product(), null);
+        var parameters = new[] { w };
+
+        (ICompiledPlan<float> Inference, ICompiledTrainingPlan<float> Training) Get(bool bf16)
+        {
+            using var cast = cpu.EnterCpuMatMulAutocast(bf16 ? PrecisionMode.BFloat16 : PrecisionMode.Float32);
+            var inference = cache.GetOrCompileInference(x, Product);
+            var training = cache.GetOrCompileTraining(shape, Loss, parameters);
+            float expected = bf16 ? 1f : x.GetFlat(0);
+            Assert.Equal(expected, inference.Execute().GetFlat(0));
+            Assert.Equal(expected, training.Step().GetFlat(0));
+            return (inference, training);
+        }
+
+        var first = Get(bf16First);
+        var second = Get(!bf16First);
+        Assert.NotSame(first.Inference, second.Inference);
+        Assert.NotSame(first.Training, second.Training);
+        using (other.EnterCpuMatMulAutocast(PrecisionMode.BFloat16))
+        {
+            var replay = Get(bf16First);
+            Assert.Same(first.Inference, replay.Inference);
+            Assert.Same(first.Training, replay.Training);
+        }
+        Assert.Equal(2, cache.InferencePlanCount);
+        Assert.Equal(2, cache.TrainingPlanCount);
+        cache.Invalidate();
+        Assert.Equal(0, cache.InferencePlanCount);
+        Assert.Equal(0, cache.TrainingPlanCount);
+        Assert.NotSame(first.Inference, Get(bf16First).Inference);
+    }
+
+    [Fact]
+    public void SymbolicCacheRetracesTheFirstBFloat16ShapeAfterAnFp32Family()
+    {
+        var cpu = new CpuEngine();
+        using var current = AiDotNetEngine.UseInCurrentContext(cpu);
+        using var cache = new CompiledModelCache<float>();
+        var family = SymbolicShape.BatchDynamic(new[] { 2, 1 });
+        var weight = new Tensor<float>(new[] { 1, 1 }, new Vector<float>(new[] { 1f }));
+        int traces = 0;
+        Tensor<float> Forward(Tensor<float> input)
+        {
+            traces++;
+            return cpu.TensorMatMul(input, weight);
+        }
+        float Evaluate(int batch)
+        {
+            var input = new Tensor<float>(new[] { batch, 1 },
+                new Vector<float>(Enumerable.Repeat(1.00390625f, batch).ToArray()));
+            var plan = cache.GetOrCompileInference(input, Forward, family);
+            plan.SetInputs(new[] { input });
+            return plan.Execute().GetFlat(0);
+        }
+
+        Assert.Equal(1.00390625f, Evaluate(2));
+        Assert.Equal(1.00390625f, Evaluate(3));
+        Assert.Equal(1.00390625f, Evaluate(4));
+        Assert.Equal(2, traces);
+        using (cpu.EnterCpuMatMulAutocast(PrecisionMode.BFloat16))
+        {
+            Assert.Equal(1f, Evaluate(5));
+            Assert.Equal(3, traces);
+        }
+        Assert.Equal(1.00390625f, Evaluate(5));
+        Assert.Equal(3, traces);
+    }
+
+    [Fact]
+    public void ConfiguredSgdRetainsFp32MasterWeightsAcrossBFloat16Steps()
+    {
+        var cpu = new CpuEngine();
+        using var current = AiDotNetEngine.UseInCurrentContext(cpu);
+        var x = new Tensor<float>(new[] { 1, 2 }, new Vector<float>(new[] { 1.013f, -0.51f }));
+        var w = new Tensor<float>(new[] { 2, 2 }, new Vector<float>(new[] { 1f, -1f, 1f, -1f }));
+        var eagerW = (Tensor<float>)w.CloneDeepCopy();
+        Tensor<float> Loss(Tensor<float> weights) => cpu.ReduceSum(cpu.TensorMatMul(x, weights), null);
+        const float rate = 1f / 4096;
+        using var cache = new CompiledModelCache<float>();
+        using var cast = cpu.EnterCpuMatMulAutocast(PrecisionMode.BFloat16);
+        var plan = cache.GetOrCompileTraining(new[] { 1, 2 }, () => Loss(w), new[] { w });
+        plan.ConfigureOptimizer(OptimizerType.SGD, rate);
+
+        for (int step = 0; step < 24; step++)
+        {
+            using var tape = new GradientTape<float>();
+            var eagerLoss = Loss(eagerW);
+            var grad = tape.ComputeGradients(eagerLoss, sources: new[] { eagerW })[eagerW];
+            Assert.Equal(eagerLoss.GetFlat(0), plan.Step().GetFlat(0));
+            for (int i = 0; i < eagerW.Length; i++)
+                eagerW.SetFlat(i, eagerW.GetFlat(i) - rate * grad.GetFlat(i));
+            Assert.Equal(eagerW.ToArray(), w.ToArray());
+            if (step == 0)
+            {
+                Assert.NotEqual(1f, w.GetFlat(0));
+                Assert.Equal(1f, Bf16(w.GetFlat(0)));
+            }
+        }
+        Assert.NotEqual(1f, Bf16(w.GetFlat(0)));
+    }
+
+    [Theory]
     [InlineData(FusedActivationType.ReLU)]
     [InlineData(FusedActivationType.Sigmoid)]
     [InlineData(FusedActivationType.Tanh)]

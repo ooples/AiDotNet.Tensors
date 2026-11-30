@@ -67,7 +67,7 @@ public partial class CpuEngine
         }
     }
 
-    private bool CpuBFloat16Products<T>() =>
+    internal bool CpuBFloat16Products<T>() =>
         typeof(T) == typeof(float) && _cpuProductScopes.Value is { Length: > 0 } scopes
         && scopes[scopes.Length - 1].Precision == PrecisionMode.BFloat16
         && !GemmAutocastExemption.Active;
