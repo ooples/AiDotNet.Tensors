@@ -278,7 +278,7 @@ public partial class DirectGpuTensorEngine
         var sContig = studentLogits.IsContiguous ? studentLogits : studentLogits.Contiguous();
         var tContig = teacherLogits.IsContiguous ? teacherLogits : teacherLogits.Contiguous();
         var dContig = trueTargets is null ? null : (trueTargets.IsContiguous ? trueTargets : trueTargets.Contiguous());
-        var iContig = trueTargetIndices is null ? null : (Tensor<int>)(trueTargetIndices.IsContiguous ? trueTargetIndices : trueTargetIndices.Contiguous());
+        var iContig = trueTargetIndices is null ? null : (trueTargetIndices.IsContiguous ? trueTargetIndices : trueTargetIndices.Contiguous());
         bool hasLabels = alpha > 0.0 && (dContig is not null || iContig is not null);
         bool recording = DifferentiableOps.IsRecording<T>();
 
@@ -481,7 +481,7 @@ public partial class DirectGpuTensorEngine
                 }
                 else if (node.TargetIndices is { } tgtIdx)
                 {
-                    var iContig = (Tensor<int>)(tgtIdx.IsContiguous ? tgtIdx : tgtIdx.Contiguous());
+                    var iContig = (tgtIdx.IsContiguous ? tgtIdx : tgtIdx.Contiguous());
                     idxOwned = gpu.GetOrAllocateInt32IndexBuffer(backend, iContig, originalIndices: tgtIdx);
                     idxBuf = idxOwned.Buffer;
                 }
@@ -682,9 +682,9 @@ public partial class DirectGpuTensorEngine
 
         var sContig = studentLogits.IsContiguous ? studentLogits : studentLogits.Contiguous();
         var qContig = teacherTopProbs.IsContiguous ? teacherTopProbs : teacherTopProbs.Contiguous();
-        var topIdxContig = (Tensor<int>)(teacherTopIndices.IsContiguous ? teacherTopIndices : teacherTopIndices.Contiguous());
+        var topIdxContig = (teacherTopIndices.IsContiguous ? teacherTopIndices : teacherTopIndices.Contiguous());
         var dContig = trueTargets is null ? null : (trueTargets.IsContiguous ? trueTargets : trueTargets.Contiguous());
-        var tgtIdxContig = trueTargetIndices is null ? null : (Tensor<int>)(trueTargetIndices.IsContiguous ? trueTargetIndices : trueTargetIndices.Contiguous());
+        var tgtIdxContig = trueTargetIndices is null ? null : (trueTargetIndices.IsContiguous ? trueTargetIndices : trueTargetIndices.Contiguous());
         bool hasLabels = alpha > 0.0 && (dContig is not null || tgtIdxContig is not null);
         bool recording = DifferentiableOps.IsRecording<T>();
 
@@ -860,7 +860,7 @@ public partial class DirectGpuTensorEngine
 
         var sContig = student.IsContiguous ? student : student.Contiguous();
         var qContig = topProbs.IsContiguous ? topProbs : topProbs.Contiguous();
-        var topIdxContig = (Tensor<int>)(node.TopIndices.IsContiguous ? node.TopIndices : node.TopIndices.Contiguous());
+        var topIdxContig = (node.TopIndices.IsContiguous ? node.TopIndices : node.TopIndices.Contiguous());
         var gContig = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
 
         using var sBuf = gpu.GetOrAllocateBuffer(backend, sContig);
@@ -885,7 +885,7 @@ public partial class DirectGpuTensorEngine
                 }
                 else if (node.TargetIndices is { } tgtIdx)
                 {
-                    var iContig = (Tensor<int>)(tgtIdx.IsContiguous ? tgtIdx : tgtIdx.Contiguous());
+                    var iContig = (tgtIdx.IsContiguous ? tgtIdx : tgtIdx.Contiguous());
                     tgtIdxOwned = gpu.GetOrAllocateInt32IndexBuffer(backend, iContig, originalIndices: tgtIdx);
                     tgtIdxBuf = tgtIdxOwned.Buffer;
                 }
@@ -1073,7 +1073,6 @@ public partial class DirectGpuTensorEngine
                 pBuf.Dispose();
                 ownsP = false;
                 iBuf.Dispose();
-                ownsI = false;
                 return false;
             }
 
@@ -1089,7 +1088,6 @@ public partial class DirectGpuTensorEngine
                 ownsBuffer: true,
                 bufferContainsRawInt32: true);
             iBuf.RelinquishOwnership();
-            ownsI = false;
             return true;
         }
         catch
