@@ -1,4 +1,5 @@
 using AiDotNet.Tensors.Engines;
+using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -7,19 +8,21 @@ namespace AiDotNet.Tensors.Tests.Engines;
 public class CpuFlashAttentionTileTests
 {
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public void RectangularTilesMatchDenseReferenceIncludingMaskedRows(bool doublePrecision, bool causal)
+    [InlineData(false, false, 2, 69)]
+    [InlineData(false, true, 2, 69)]
+    [InlineData(true, false, 2, 69)]
+    [InlineData(true, true, 2, 69)]
+    [InlineData(false, true, 1, 81)]
+    [InlineData(true, true, 1, 81)]
+    public void RectangularTilesMatchDenseReferenceIncludingMaskedRows(bool doublePrecision, bool causal, int heads, int nk)
     {
-        if (doublePrecision) Check<double>(x => x, x => x, 2e-12, causal);
-        else Check<float>(x => (float)x, x => x, 3e-6, causal);
+        if (doublePrecision) Check<double>(x => x, x => x, 2e-12, causal, heads, nk);
+        else Check<float>(x => (float)x, x => x, 3e-6, causal, heads, nk);
     }
 
-    private static void Check<T>(Func<double, T> cast, Func<T, double> read, double tolerance, bool causal)
+    private static void Check<T>(Func<double, T> cast, Func<T, double> read, double tolerance, bool causal, int heads, int nk) where T : unmanaged
     {
-        const int batch = 2, heads = 2, nq = 75, nk = 69, dim = 5;
+        const int batch = 2, nq = 75, dim = 5;
         const double scale = 0.37;
         var cpu = new CpuEngine();
         Tensor<T> Make(int[] shape, Func<int, double> value) => new(shape,
@@ -31,6 +34,22 @@ public class CpuFlashAttentionTileTests
         var bias = Make(causal ? new[] { heads, nq, nk } : new[] { batch, heads, nq, nk }, i =>
             (i / nk) % nq == 7 || ((i / nk) % nq == 70 && i % nk < 64)
                 ? double.NegativeInfinity : Math.Sin(i * 0.07) * 0.1);
+        if (heads == 1)
+        {
+            var padded = Make(new[] { heads + 1, nq, nk }, i => i < nq * nk ? 50.0 : read(bias.GetFlat(i - nq * nk)));
+            bias = padded.Slice(0, 1, heads + 1);
+            Assert.True(bias.IsContiguous);
+            Assert.True(bias._storageOffset > 0);
+        }
+        else if (causal)
+            bias = (Tensor<T>)bias.CloneShared();
+        else
+            bias = bias.Transpose(new[] { 0, 1, 3, 2 }).Contiguous().Transpose(new[] { 0, 1, 3, 2 });
+
+        var dO = Make(new[] { batch, heads, nq, dim }, i => (i / dim) % nq == 7 ? double.NaN : Math.Sin(0.27 * i));
+        var expectedQ = new double[q.Length];
+        var expectedK = new double[k.Length];
+        var expectedV = new double[v.Length];
         var result = cpu.FlashAttention(q, k, v, scale, causal, out var lse, bias);
         for (int h = 0; h < batch * heads; h++)
         for (int i = 0; i < nq; i++)
@@ -53,6 +72,23 @@ public class CpuFlashAttentionTileTests
             }
             double sum = scores.Sum(score => Math.Exp(score - max));
             Assert.InRange(Math.Abs(read(lse.GetFlat(h * nq + i)) - (max + Math.Log(sum))), 0, tolerance);
+            var probabilities = scores.Select(score => Math.Exp(score - max) / sum).ToArray();
+            var dP = new double[nk];
+            for (int j = 0; j < nk; j++)
+            for (int d = 0; d < dim; d++)
+                dP[j] += read(dO.GetFlat((h * nq + i) * dim + d)) * read(v.GetFlat((h * nk + j) * dim + d));
+            double projection = 0;
+            for (int j = 0; j < nk; j++) projection += probabilities[j] * dP[j];
+            for (int j = 0; j < nk; j++)
+            for (int d = 0; d < dim; d++)
+            {
+                int qi = (h * nq + i) * dim + d;
+                int ki = (h * nk + j) * dim + d;
+                double dScore = probabilities[j] * (dP[j] - projection) * scale;
+                expectedQ[qi] += dScore * read(k.GetFlat(ki));
+                expectedK[ki] += dScore * read(q.GetFlat(qi));
+                expectedV[ki] += probabilities[j] * read(dO.GetFlat(qi));
+            }
             for (int d = 0; d < dim; d++)
             {
                 double expected = 0;
@@ -61,5 +97,49 @@ public class CpuFlashAttentionTileTests
                 Assert.InRange(Math.Abs(read(result.GetFlat((h * nq + i) * dim + d)) - expected), 0, tolerance);
             }
         }
+
+        void CheckGrad(Tensor<T> actual, double[] expected)
+        {
+            for (int i = 0; i < expected.Length; i++)
+                Assert.InRange(Math.Abs(read(actual.GetFlat(i)) - expected[i]), 0, tolerance);
+        }
+        cpu.FlashAttentionBackward(dO, q, k, v, result, lse, scale, causal, out var dQ, out var dK, out var dV, bias);
+        CheckGrad(dQ, expectedQ);
+        CheckGrad(dK, expectedK);
+        CheckGrad(dV, expectedV);
+        // The generic causal API requires the query window to lie within the key sequence.
+        if (!causal || nq <= nk)
+        {
+            var gradients = FlashAttention<T>.Backward(dO, q, k, v, result, lse,
+                scale: scale, isCausal: causal, attentionBias: bias);
+            CheckGrad(gradients.GradQuery, expectedQ);
+            CheckGrad(gradients.GradKey, expectedK);
+            CheckGrad(gradients.GradValue, expectedV);
+        }
     }
+
+#if NET5_0_OR_GREATER
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BackwardDoesNotCopyACompleteBias(bool strided)
+    {
+        const int length = 256;
+        var cpu = new CpuEngine();
+        var q = new Tensor<float>(new[] { 1, 1, length, 4 });
+        var denseBias = new Tensor<float>(new[] { 1, 1, length, length });
+        var output = cpu.FlashAttention(q, q, q, 0.5, false, out var stats, denseBias);
+        long BytesFor(Tensor<float> bias)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            cpu.FlashAttentionBackward(q, q, q, q, output, stats, 0.5, false, out _, out _, out _, bias);
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+        BytesFor(denseBias);
+        long baseline = BytesFor(denseBias);
+        var view = strided ? denseBias.Transpose(new[] { 0, 1, 3, 2 }) : (Tensor<float>)denseBias.CloneShared();
+        long extra = BytesFor(view) - baseline;
+        Assert.True(extra < (long)length * length * sizeof(float) / 2, $"Additional bias allocation: {extra} bytes.");
+    }
+#endif
 }

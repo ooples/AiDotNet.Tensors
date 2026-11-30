@@ -33578,7 +33578,6 @@ public partial class CpuEngine : ITensorLevelEngine
         var gradVData = new T[batch * heads * seqK * headDim];
 
         // Extract and validate bias data if provided (same validation as forward pass)
-        T[]? biasData = null;
         bool hasBias = false;
         bool biasBroadcastBatch = false;
         if (attentionBias is not null)
@@ -33607,7 +33606,6 @@ public partial class CpuEngine : ITensorLevelEngine
                     $"Attention bias must be rank 3 [heads, seqQ, seqK] or rank 4 [batch, heads, seqQ, seqK], got rank {biasRank}.",
                     nameof(attentionBias));
             }
-            biasData = attentionBias.GetDataArray();
             hasBias = true;
         }
 
@@ -33635,7 +33633,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 (float[])(object)gradOutData, (float[])(object)statsData,
                 (float[])(object)gradQData, (float[])(object)gradKData,
                 (float[])(object)gradVData,
-                biasData is null ? null : (float[])(object)biasData,
+                AttentionBiasReader<float>.From(attentionBias),
                 biasBroadcastBatch, (float)scale, isCausal,
                 batch, heads, seqQ, headDim, seqK, BLOCK_Q, BLOCK_KV);
         }
@@ -33647,12 +33645,13 @@ public partial class CpuEngine : ITensorLevelEngine
                 (double[])(object)gradOutData, (double[])(object)statsData,
                 (double[])(object)gradQData, (double[])(object)gradKData,
                 (double[])(object)gradVData,
-                biasData is null ? null : (double[])(object)biasData,
+                AttentionBiasReader<double>.From(attentionBias),
                 biasBroadcastBatch, scale, isCausal,
                 batch, heads, seqQ, headDim, seqK, BLOCK_Q, BLOCK_KV);
         }
         else
         {
+            var biasData = AttentionBiasReader<T>.From(attentionBias);
             AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batch * heads, (long)batch * heads * seqQ * seqK * headDim, bh =>
             {
                 int b = bh / heads;
@@ -33830,7 +33829,7 @@ public partial class CpuEngine : ITensorLevelEngine
         float[] queryData, float[] keyData, float[] valueData, float[] outputData,
         float[] gradOutData, float[] statsData,
         float[] gradQData, float[] gradKData, float[] gradVData,
-        float[]? biasData, bool biasBroadcastBatch, float scaleFactor, bool isCausal,
+        AttentionBiasReader<float>? biasData, bool biasBroadcastBatch, float scaleFactor, bool isCausal,
         int batch, int heads, int seqQ, int headDim, int seqK,
         int BLOCK_Q, int BLOCK_KV)
     {
@@ -33855,6 +33854,7 @@ public partial class CpuEngine : ITensorLevelEngine
                         if (isCausal && kvBlockStart > qi) continue;
 
                         float logsumexp = statsData[sOffset + qi];
+                        if (float.IsNegativeInfinity(logsumexp)) continue; // Fully masked rows contribute no gradients.
                         int qRowOff = qOffset + qi * headDim;
                         int oRowOff = oOffset + qi * headDim;
 
@@ -33903,7 +33903,7 @@ public partial class CpuEngine : ITensorLevelEngine
         double[] queryData, double[] keyData, double[] valueData, double[] outputData,
         double[] gradOutData, double[] statsData,
         double[] gradQData, double[] gradKData, double[] gradVData,
-        double[]? biasData, bool biasBroadcastBatch, double scaleFactor, bool isCausal,
+        AttentionBiasReader<double>? biasData, bool biasBroadcastBatch, double scaleFactor, bool isCausal,
         int batch, int heads, int seqQ, int headDim, int seqK,
         int BLOCK_Q, int BLOCK_KV)
     {
@@ -33928,6 +33928,7 @@ public partial class CpuEngine : ITensorLevelEngine
                         if (isCausal && kvBlockStart > qi) continue;
 
                         double logsumexp = statsData[sOffset + qi];
+                        if (double.IsNegativeInfinity(logsumexp)) continue; // Fully masked rows contribute no gradients.
                         int qRowOff = qOffset + qi * headDim;
                         int oRowOff = oOffset + qi * headDim;
 

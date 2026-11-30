@@ -127,7 +127,6 @@ public static class FlashAttention<T> where T : unmanaged
         var kArr = kArrLease.Array;
         using var vArrLease = value.LeaseArray();
         var vArr = vArrLease.Array;
-        var biasArr = attentionBias?.GetDataArray();
         using var outArrLease = output.LeaseArray();
         var outArr = outArrLease.Array;
         using var lseArrLease = logsumexp.LeaseArray();
@@ -141,7 +140,7 @@ public static class FlashAttention<T> where T : unmanaged
         {
             ForwardFloat(
                 (float[])(object)qArr!, (float[])(object)kArr!, (float[])(object)vArr!,
-                biasArr is null ? null : (float[])(object)biasArr,
+                AttentionBiasReader<float>.From(attentionBias),
                 (float[])(object)outArr!, (float[])(object)lseArr!,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, (float)scaleVal, isCausal, queryOffset,
@@ -151,7 +150,7 @@ public static class FlashAttention<T> where T : unmanaged
         {
             ForwardDouble(
                 (double[])(object)qArr!, (double[])(object)kArr!, (double[])(object)vArr!,
-                biasArr is null ? null : (double[])(object)biasArr,
+                AttentionBiasReader<double>.From(attentionBias),
                 (double[])(object)outArr!, (double[])(object)lseArr!,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
@@ -160,7 +159,7 @@ public static class FlashAttention<T> where T : unmanaged
         else
         {
             ForwardGeneric(
-                qArr, kArr, vArr, biasArr, outArr, lseArr,
+                qArr, kArr, vArr, attentionBias?.GetDataArray(), outArr, lseArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
                 prefixShape, biasPrefixStrides);
@@ -227,7 +226,6 @@ public static class FlashAttention<T> where T : unmanaged
         var dOArr = dOArrLease.Array;
         using var lseArrLease = logsumexp.LeaseArray();
         var lseArr = lseArrLease.Array;
-        var biasArr = attentionBias?.GetDataArray();
         using var dQArrLease = dQ.LeaseArray();
         var dQArr = dQArrLease.Array;
         using var dKArrLease = dK.LeaseArray();
@@ -240,7 +238,7 @@ public static class FlashAttention<T> where T : unmanaged
             BackwardFloat(
                 (float[])(object)dOArr!, (float[])(object)qArr!, (float[])(object)kArr!,
                 (float[])(object)vArr!, (float[])(object)oArr!, (float[])(object)lseArr!,
-                biasArr is null ? null : (float[])(object)biasArr,
+                AttentionBiasReader<float>.From(attentionBias),
                 (float[])(object)dQArr!, (float[])(object)dKArr!, (float[])(object)dVArr!,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, (float)scaleVal, isCausal, queryOffset,
@@ -251,7 +249,7 @@ public static class FlashAttention<T> where T : unmanaged
             BackwardDouble(
                 (double[])(object)dOArr!, (double[])(object)qArr!, (double[])(object)kArr!,
                 (double[])(object)vArr!, (double[])(object)oArr!, (double[])(object)lseArr!,
-                biasArr is null ? null : (double[])(object)biasArr,
+                AttentionBiasReader<double>.From(attentionBias),
                 (double[])(object)dQArr!, (double[])(object)dKArr!, (double[])(object)dVArr!,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
@@ -260,7 +258,7 @@ public static class FlashAttention<T> where T : unmanaged
         else
         {
             BackwardGeneric(
-                dOArr, qArr, kArr, vArr, oArr, lseArr, biasArr,
+                dOArr, qArr, kArr, vArr, oArr, lseArr, attentionBias?.GetDataArray(),
                 dQArr, dKArr, dVArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
@@ -554,7 +552,7 @@ public static class FlashAttention<T> where T : unmanaged
     // + FastExp + alpha rescale.
 
     private static unsafe void ForwardFloat(
-        float[] q, float[] k, float[] v, float[]? bias,
+        float[] q, float[] k, float[] v, AttentionBiasReader<float>? bias,
         float[] o, float[] lse,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, float scale, bool isCausal, int queryOffset,
@@ -563,6 +561,8 @@ public static class FlashAttention<T> where T : unmanaged
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
         var scoreScratch = new float[checked(Br * Bc)];
+        // A strided bias is gathered one tile at a time so the SIMD path retains the same arithmetic.
+        var biasTile = bias is { IsContiguous: false } ? new float[scoreScratch.Length] : null;
         var mRow = new float[Br];
         var lRow = new float[Br];
         // oBlock and sBlockPacked are sized Br × Dv and Br × Bc respectively.
@@ -577,7 +577,7 @@ public static class FlashAttention<T> where T : unmanaged
         fixed (float* pV = v)
         fixed (float* pO = o)
         fixed (float* pLse = lse)
-        fixed (float* pBias = bias)
+        fixed (float* pBias = biasTile is not null ? biasTile.AsSpan() : bias is null ? default(ReadOnlySpan<float>) : bias.ContiguousData.Span)
         fixed (float* pOBlock = oBlock)
         {
             for (int b = 0; b < batchProduct; b++)
@@ -629,10 +629,24 @@ public static class FlashAttention<T> where T : unmanaged
                         // bias; scalar mask for causal positions (rare branch).
                         fixed (float* pSTile = sTile)
                         {
+                            float* tileBias = null;
+                            int biasRowStride = Sk;
+                            if (biasTile is not null)
+                            {
+                                for (int i = 0; i < qLen; i++)
+                                    for (int j = 0; j < kLen; j++)
+                                        biasTile[i * kLen + j] = bias![biasBase + (qStart + i) * Sk + kStart + j];
+                                tileBias = pBias;
+                                biasRowStride = kLen;
+                            }
+                            else if (bias is not null)
+                            {
+                                tileBias = pBias + biasBase + qStart * Sk + kStart;
+                            }
                             ApplyScaleBiasMaskFloat(
                                 pSTile, qLen, kLen, scale,
-                                bias is null ? null : pBias + biasBase + qStart * Sk,
-                                Sk, kStart,
+                                tileBias,
+                                biasRowStride, kStart,
                                 isCausal, queryOffset, qStart);
 
                             // ── Per-row online softmax. Sets sTile[ii, :] in
@@ -715,7 +729,7 @@ public static class FlashAttention<T> where T : unmanaged
                 int bulkEnd = kLen - (kLen & 7);
                 if (biasRowBase is not null)
                 {
-                    float* biasRow = biasRowBase + ii * biasRowStride + kStart;
+                    float* biasRow = biasRowBase + ii * biasRowStride;
                     for (; jj < bulkEnd; jj += 8)
                     {
                         var s = System.Runtime.Intrinsics.X86.Avx.LoadVector256(sRow + jj);
@@ -740,7 +754,7 @@ public static class FlashAttention<T> where T : unmanaged
 #endif
             if (biasRowBase is not null)
             {
-                float* biasRow = biasRowBase + ii * biasRowStride + kStart;
+                float* biasRow = biasRowBase + ii * biasRowStride;
                 for (; jj < kLen; jj++) sRow[jj] = sRow[jj] * scale + biasRow[jj];
             }
             else
@@ -769,7 +783,7 @@ public static class FlashAttention<T> where T : unmanaged
 
     private static unsafe void BackwardFloat(
         float[] dO, float[] q, float[] k, float[] v, float[] o, float[] lse,
-        float[]? bias,
+        AttentionBiasReader<float>? bias,
         float[] dQ, float[] dK, float[] dV,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, float scale, bool isCausal, int queryOffset,
@@ -806,7 +820,6 @@ public static class FlashAttention<T> where T : unmanaged
         fixed (float* pO = o)
         fixed (float* pdO = dO)
         fixed (float* pLse = lse)
-        fixed (float* pBias = bias)
         fixed (float* pdQ = dQ)
         fixed (float* pdK = dK)
         fixed (float* pdV = dV)
@@ -844,7 +857,7 @@ public static class FlashAttention<T> where T : unmanaged
                                 float dot = FlashAttentionFloatSimd.DotProduct(qRowPtr, kRowPtr, headDim);
                                 float score = dot * scale;
                                 if (bias is not null)
-                                    score += pBias[biasBase + (qStart + ii) * Sk + (kStart + jj)];
+                                    score += bias[biasBase + (qStart + ii) * Sk + (kStart + jj)];
                                 if (isCausal && (kStart + jj) > queryOffset + qStart + ii)
                                     score = float.NegativeInfinity;
                                 sRowPtr[jj] = score;
@@ -859,6 +872,11 @@ public static class FlashAttention<T> where T : unmanaged
                             float lseV = pLse[lseBase + qStart + ii];
                             float* sRowPtr = pSBlock + ii * Bc;
                             float* pRowPtr = pPBlock + ii * Bc;
+                            if (float.IsNegativeInfinity(lseV))
+                            {
+                                new Span<float>(pRowPtr, kLen).Clear();
+                                continue;
+                            }
                             int jj = 0;
 #if NET5_0_OR_GREATER
                             // FastExp256 needs Avx2 and Fma (not just Avx): see FlashAttentionFloatSimd.RowMaxAndExp.
@@ -904,6 +922,7 @@ public static class FlashAttention<T> where T : unmanaged
                         for (int ii = 0; ii < qLen; ii++)
                         {
                             float* dORowPtr = pdO + oBase + (qStart + ii) * Dv;
+                            if (float.IsNegativeInfinity(pLse[lseBase + qStart + ii])) continue;
                             float dI = pD[lseBase + qStart + ii];
                             float* dqRowPtr = pdQ + qBase + (qStart + ii) * headDim;
                             float* qRowPtr = pQ + qBase + (qStart + ii) * headDim;
@@ -929,7 +948,7 @@ public static class FlashAttention<T> where T : unmanaged
     // ── Double kernel (research / scientific) ──────────────────────────
 
     private static void ForwardDouble(
-        double[] q, double[] k, double[] v, double[]? bias,
+        double[] q, double[] k, double[] v, AttentionBiasReader<double>? bias,
         double[] o, double[] lse,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, double scale, bool isCausal, int queryOffset,
@@ -1029,7 +1048,7 @@ public static class FlashAttention<T> where T : unmanaged
 
     private static void BackwardDouble(
         double[] dO, double[] q, double[] k, double[] v, double[] o, double[] lse,
-        double[]? bias,
+        AttentionBiasReader<double>? bias,
         double[] dQ, double[] dK, double[] dV,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, double scale, bool isCausal, int queryOffset,
@@ -1094,7 +1113,7 @@ public static class FlashAttention<T> where T : unmanaged
                     {
                         double lseV = lse[lseBase + qStart + ii];
                         for (int jj = 0; jj < kLen; jj++)
-                            pBlock[ii * Bc + jj] = Math.Exp(sBlock[ii * Bc + jj] - lseV);
+                            pBlock[ii * Bc + jj] = double.IsNegativeInfinity(lseV) ? 0.0 : Math.Exp(sBlock[ii * Bc + jj] - lseV);
                     }
 
                     for (int jj = 0; jj < kLen; jj++)
@@ -1104,7 +1123,11 @@ public static class FlashAttention<T> where T : unmanaged
                         {
                             double acc = 0.0;
                             for (int ii = 0; ii < qLen; ii++)
-                                acc += pBlock[ii * Bc + jj] * dO[oBase + (qStart + ii) * Dv + d];
+                            {
+                                double probability = pBlock[ii * Bc + jj];
+                                if (probability != 0.0)
+                                    acc += probability * dO[oBase + (qStart + ii) * Dv + d];
+                            }
                             dV[vRow + d] += acc;
                         }
                     }
@@ -1112,6 +1135,7 @@ public static class FlashAttention<T> where T : unmanaged
                     for (int ii = 0; ii < qLen; ii++)
                     {
                         int dORow = oBase + (qStart + ii) * Dv;
+                        if (double.IsNegativeInfinity(lse[lseBase + qStart + ii])) continue;
                         double dI = D[lseBase + qStart + ii];
                         for (int jj = 0; jj < kLen; jj++)
                         {
@@ -1314,7 +1338,7 @@ public static class FlashAttention<T> where T : unmanaged
                     {
                         double lseV = ops.ToDouble(lse[lseBase + qStart + ii]);
                         for (int jj = 0; jj < kLen; jj++)
-                            pBlock[ii * Bc + jj] = Math.Exp(sBlock[ii * Bc + jj] - lseV);
+                            pBlock[ii * Bc + jj] = double.IsNegativeInfinity(lseV) ? 0.0 : Math.Exp(sBlock[ii * Bc + jj] - lseV);
                     }
 
                     for (int jj = 0; jj < kLen; jj++)
@@ -1353,4 +1377,23 @@ public static class FlashAttention<T> where T : unmanaged
             }
         }
     }
+}
+
+/// <summary>A logical, read-only bias. Contiguous tensors keep their shared storage and views use their own strides.</summary>
+internal sealed class AttentionBiasReader<T>
+{
+    private readonly Tensor<T> _tensor;
+
+    private AttentionBiasReader(Tensor<T> tensor)
+    {
+        _tensor = tensor;
+        if (tensor.IsContiguous)
+            ContiguousData = tensor.ReadOnlyData;
+    }
+
+    internal static AttentionBiasReader<T>? From(object? tensor) => tensor is null ? null : new AttentionBiasReader<T>((Tensor<T>)tensor);
+
+    internal bool IsContiguous => _tensor.IsContiguous;
+    internal ReadOnlyMemory<T> ContiguousData { get; }
+    internal T this[int index] => IsContiguous ? ContiguousData.Span[index] : _tensor.GetFlat(index);
 }
