@@ -3635,6 +3635,20 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     internal bool IsReadOnlyOptimizerStorage => _storage.IsReadOnlyMapped;
 
     /// <summary>
+    /// Does now everything <see cref="CopyFromArray"/> can fail on (materializing, the sparse and read-only-mapped
+    /// checks, detaching from a copy-on-write peer), so a caller writing several tensors can check all of them before
+    /// the first write. A source of the tensor's length then cannot make the copy throw.
+    /// </summary>
+    internal void PrepareForCopyWrite()
+    {
+        EnsureMaterialized();
+        ThrowIfSparse(nameof(CopyFromArray));
+        if (_storage.IsReadOnlyMapped)
+            throw new InvalidOperationException("The tensor aliases a read-only memory-mapped weight.");
+        EnsureOwnedForWrite();
+    }
+
+    /// <summary>
     /// Returns the raw CPU backing array together with this view's storage offset,
     /// so a stride-aware reader can index logical elements directly through
     /// <see cref="Strides"/> WITHOUT first materializing a contiguous copy. The

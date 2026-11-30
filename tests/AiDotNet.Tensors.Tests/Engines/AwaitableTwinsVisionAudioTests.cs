@@ -208,6 +208,21 @@ public sealed class AwaitableTwinsVisionAudioTests
         Assert.Equal(0, backend.LiveBuffers);
     }
 
+    // Size-only device allocations are not zeroed. The accumulating kernels (grid-sample backward-input, and any other)
+    // must get a zeroed output from the engine, so the answers still match with dirty allocations.
+    [Fact]
+    public async Task Every_twin_matches_the_cpu_when_new_device_buffers_hold_garbage()
+    {
+        var backend = new HostAwaitableBackend { SizeOnlyFill = 12345f };
+        using var engine = new AwaitableGpuTensorEngine(backend);
+        foreach (var (name, run, expected, _) in VisionAudioInputs.Cases(1e-4f, 1e-4f, 1e-4f, ragged: false))
+        {
+            var actual = await run(engine);
+            Assert.Equal(expected.Length, actual.Length);
+            for (int i = 0; i < expected.Length; i++) VisionAudioInputs.AssertClose(expected[i], actual[i], 1e-4f, name);
+        }
+    }
+
     [Fact]
     public async Task Shapes_types_and_options_the_kernels_do_not_cover_go_to_the_cpu()
     {
@@ -342,6 +357,27 @@ public sealed class AwaitableTwinsVisionAudioGpuTests
             Assert.True(counter.Kernels == before + 1, $"{name} ran {counter.Kernels - before} device kernels");
             for (int i = 0; i < expected.Length; i++) VisionAudioInputs.AssertClose(expected[i], actual[i], tolerance, name);
         }
+
+        // Sizes whose shader arithmetic passed i32: an Area window bound of in * out + out - 1 (46340 * 46341 fits, the
+        // ceiling's addend did not, and the last column averaged nothing), and a delta denominator term 2 i^2 at
+        // i = 32768 (a window of 65537).
+        var ones = new Tensor<float>(Enumerable.Repeat(1f, 46340).ToArray(), new[] { 1, 1, 1, 46340 });
+        int launched = counter.Kernels;
+        var area = (await engine.InterpolateAsync(ones, new[] { 1, 46341 }, InterpolateMode.Area)).ToArray();
+        Assert.Equal(launched + 1, counter.Kernels);
+        Assert.Equal(46341, area.Length);
+        for (int i = 0; i < area.Length; i++) Assert.True(MathF.Abs(area[i] - 1f) <= 1e-5f, $"Area column {i}: {area[i]:R}");
+        var ramp = VisionAudioInputs.Signed(22, 1f, 2, 40);
+        launched = counter.Kernels;
+        var deltas = await engine.ComputeDeltasAsync(ramp, 65537);
+        Assert.Equal(launched + 1, counter.Kernels);
+        // The deltas are ~1e-5 here, so the check is relative to each value: the wrapped term moved them by 1.8e-4.
+        var expectedDeltas = new CpuEngine().ComputeDeltas(ramp, 65537).ToArray();
+        var actualDeltas = deltas.ToArray();
+        double worst = 0;
+        for (int i = 0; i < expectedDeltas.Length; i++)
+            if (expectedDeltas[i] != 0) worst = Math.Max(worst, Math.Abs((actualDeltas[i] - expectedDeltas[i]) / (double)expectedDeltas[i]));
+        Assert.True(worst <= 5e-5, $"ComputeDeltas win=65537: relative error {worst:R}");
 
         // μ-law codes are integers: the device's float32 companding agrees with the CPU's double one except where the
         // scaled value lands within float rounding of a .5 tie, which moves the code by one.

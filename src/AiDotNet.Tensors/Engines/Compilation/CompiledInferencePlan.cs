@@ -464,11 +464,12 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// with, which in a browser is the CPU engine. The result is the same tensor <see cref="Execute"/> returns.
     /// </para>
     /// <para>
-    /// A plan compiled for a GPU engine keeps its device-resident buffers and graph replay, and a CPU
-    /// <paramref name="asyncEngine"/> gains nothing from routing: both run exactly as
-    /// <see cref="ExecuteAsync(CancellationToken)"/> does, so the result is <see cref="Execute"/>'s bit for bit. A device
-    /// engine's kernels round as the device does (WebGPU float transcendentals and GEMM accumulation differ from the
-    /// CPU's in the last bits). Calls to one plan must not overlap.
+    /// A plan compiled for a GPU engine keeps its device-resident buffers and runs as
+    /// <see cref="ExecuteAsync(CancellationToken)"/> does: each step is submitted to the stream in turn, not replayed from
+    /// a captured graph. A CPU <paramref name="asyncEngine"/> gains nothing from routing and runs the plan's own steps,
+    /// so the result is <see cref="Execute"/>'s bit for bit. A device engine's kernels round as the device does (WebGPU
+    /// float transcendentals and GEMM accumulation differ from the CPU's in the last bits). Calls to one plan must not
+    /// overlap.
     /// </para>
     /// </remarks>
     /// <param name="asyncEngine">The engine that runs the routed steps.</param>

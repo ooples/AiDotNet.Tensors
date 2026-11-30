@@ -453,10 +453,20 @@ internal sealed partial class HostAwaitableBackend : IAwaitableGpuBackend
         return Track(copy);
     }
 
+    /// <summary>
+    /// When set, a size-only allocation holds this value instead of zeros, as uninitialized device memory may: a kernel
+    /// that accumulates into its output then gives a wrong answer unless the engine asked for a zeroed buffer (an
+    /// upload of zeros). Uploads are unchanged.
+    /// </summary>
+    public float? SizeOnlyFill { get; set; }
+
     public IGpuBuffer AllocateBuffer(int size)
     {
         RequireUnderCap(size);
-        return Track(new float[size]);
+        var data = new float[size];
+        if (SizeOnlyFill is { } fill)
+            for (int i = 0; i < data.Length; i++) data[i] = fill;
+        return Track(data);
     }
 
     private void RequireUnderCap(int elements)
@@ -653,8 +663,12 @@ internal sealed partial class HostAwaitableBackend : IAwaitableGpuBackend
     }
 
     public Task<double> SumFloat64Async(IGpuBuffer a, int size) => Reduce(a, size, (x, n) => x.Take(n).Sum());
-    public Task<double> MaxFloat64Async(IGpuBuffer a, int size) => Reduce(a, size, (x, n) => x.Take(n).Max());
-    public Task<double> MinFloat64Async(IGpuBuffer a, int size) => Reduce(a, size, (x, n) => x.Take(n).Min());
+    // A NaN anywhere makes the maximum and minimum NaN, as the device kernels and the CPU engine do (Enumerable.Max
+    // skips a NaN after the first element, and Min returns it).
+    public Task<double> MaxFloat64Async(IGpuBuffer a, int size)
+        => Reduce(a, size, (x, n) => x.Take(n).Any(double.IsNaN) ? double.NaN : x.Take(n).Max());
+    public Task<double> MinFloat64Async(IGpuBuffer a, int size)
+        => Reduce(a, size, (x, n) => x.Take(n).Any(double.IsNaN) ? double.NaN : x.Take(n).Min());
     public Task<double> DotFloat64Async(IGpuBuffer a, IGpuBuffer b, int size)
         => Reduce(a, size, (x, n) => Enumerable.Range(0, n).Sum(i => x[i] * Doubles(b)[i]));
 

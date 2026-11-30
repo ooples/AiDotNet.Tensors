@@ -130,8 +130,9 @@ struct P {
         // not correctly rounded here and could open the window a pixel wide with a spurious sliver of weight.
         let yLo = y * p.Hin; let yHi = (y + 1) * p.Hin;
         let xLo = x * p.Win; let xHi = (x + 1) * p.Win;
-        let yL = yLo / p.Hout; let yH = min((yHi + p.Hout - 1) / p.Hout, p.Hin);
-        let xL = xLo / p.Wout; let xH = min((xHi + p.Wout - 1) / p.Wout, p.Win);
+        // ceil(a / b) as (a - 1) / b + 1 (a >= 1): a + b - 1 can pass i32 even when a = in * out fits.
+        let yL = yLo / p.Hout; let yH = min((yHi - 1) / p.Hout + 1, p.Hin);
+        let xL = xLo / p.Wout; let xH = min((xHi - 1) / p.Wout + 1, p.Win);
         var acc : f32 = 0.0;
         for (var yy : i32 = yL; yy < yH; yy = yy + 1) {
             let oy = min(yHi, (yy + 1) * p.Hout) - max(yLo, yy * p.Hout);

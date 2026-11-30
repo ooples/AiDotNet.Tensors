@@ -212,22 +212,32 @@ public sealed class AwaitableGpuTensorEngineTests
 internal sealed partial class CountingAwaitableBackend : AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend
 {
     private readonly AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend _inner;
-    private int _kernels;
+    private int _kernels, _attempts;
 
     public CountingAwaitableBackend(AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend inner) => _inner = inner;
 
+    /// <summary>
+    /// Kernels that completed on the device. A kernel whose task faults (NotSupportedException, after which the engine
+    /// computes on the CPU) is not counted, so a device-result check cannot pass on the CPU fallback.
+    /// </summary>
     public int Kernels => Volatile.Read(ref _kernels);
 
-    private Task Count(Task kernel)
+    /// <summary>Kernels dispatched, whether or not they completed.</summary>
+    public int Attempts => Volatile.Read(ref _attempts);
+
+    private async Task Count(Task kernel)
     {
+        Interlocked.Increment(ref _attempts);
+        await kernel.ConfigureAwait(false);
         Interlocked.Increment(ref _kernels);
-        return kernel;
     }
 
-    private Task<TResult> Count<TResult>(Task<TResult> kernel)
+    private async Task<TResult> Count<TResult>(Task<TResult> kernel)
     {
+        Interlocked.Increment(ref _attempts);
+        var result = await kernel.ConfigureAwait(false);
         Interlocked.Increment(ref _kernels);
-        return kernel;
+        return result;
     }
 
     public bool IsAvailable => _inner.IsAvailable;

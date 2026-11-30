@@ -87,7 +87,30 @@ public static class AsyncTrainingSteps
     /// <summary>Plain SGD: <c>parameter -= learningRate * gradient</c>, in place.</summary>
     public static async ValueTask SgdStepAsync<T>(this IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient, T learningRate,
         CancellationToken cancellationToken = default)
-        => (await ComputeSgdStepAsync(engine, parameter, gradient, learningRate, cancellationToken).ConfigureAwait(false))();
+        => Commit(await ComputeSgdStepAsync(engine, parameter, gradient, learningRate, cancellationToken).ConfigureAwait(false),
+            cancellationToken);
+
+    // A cancellation that arrives while the last operation completes still stops the step: it is checked here, before
+    // the first write, and not between the writes, which would leave a partial update.
+    private static void Commit(Action commit, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        commit();
+    }
+
+    // Everything a write through Tensor.CopyFromArray can fail on, checked before the step writes anything, so its
+    // commit cannot stop after an earlier write.
+    private static void EnsureWritable<T>(Tensor<T> destination, string name)
+    {
+        try
+        {
+            destination.PrepareForCopyWrite();
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new ArgumentException($"{name} cannot be written: {ex.Message}", name, ex);
+        }
+    }
 
     // Computes the update without writing it: the returned action writes it. Nothing is written if the computation
     // is cancelled or fails, so an optimizer can commit every parameter of a step together.
@@ -96,6 +119,7 @@ public static class AsyncTrainingSteps
     {
         ValidateOperands(engine, parameter, gradient);
         ValidateLearningRate(learningRate);
+        EnsureWritable(parameter, nameof(parameter));
         var step = await engine.TensorMultiplyScalarAsync(gradient, learningRate, cancellationToken).ConfigureAwait(false);
         var updated = await engine.TensorSubtractAsync(parameter, step, cancellationToken).ConfigureAwait(false);
         return () => parameter.CopyFromArray(updated.ToArray());
@@ -107,8 +131,8 @@ public static class AsyncTrainingSteps
     /// </summary>
     public static async ValueTask SgdMomentumStepAsync<T>(this IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient,
         Tensor<T> velocity, T learningRate, T momentum, CancellationToken cancellationToken = default)
-        => (await ComputeSgdMomentumStepAsync(engine, parameter, gradient, velocity, learningRate, momentum, cancellationToken)
-            .ConfigureAwait(false))();
+        => Commit(await ComputeSgdMomentumStepAsync(engine, parameter, gradient, velocity, learningRate, momentum,
+            cancellationToken).ConfigureAwait(false), cancellationToken);
 
     internal static async ValueTask<Action> ComputeSgdMomentumStepAsync<T>(IAsyncEngine engine, Tensor<T> parameter,
         Tensor<T> gradient, Tensor<T> velocity, T learningRate, T momentum, CancellationToken cancellationToken)
@@ -117,6 +141,8 @@ public static class AsyncTrainingSteps
         ValidateState(parameter, velocity, nameof(velocity));
         ValidateLearningRate(learningRate);
         ValidateSgdMomentum(MathHelper.GetNumericOperations<T>().ToDouble(momentum), nameof(momentum));
+        EnsureWritable(parameter, nameof(parameter));
+        EnsureWritable(velocity, nameof(velocity));
         var decayed = await engine.TensorMultiplyScalarAsync(velocity, momentum, cancellationToken).ConfigureAwait(false);
         var nextVelocity = await engine.TensorAddAsync(decayed, gradient, cancellationToken).ConfigureAwait(false);
         var step = await engine.TensorMultiplyScalarAsync(nextVelocity, learningRate, cancellationToken).ConfigureAwait(false);
@@ -136,8 +162,8 @@ public static class AsyncTrainingSteps
     public static async ValueTask AdamStepAsync<T>(this IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient,
         Tensor<T> firstMoment, Tensor<T> secondMoment, int step, T learningRate, T beta1, T beta2, T epsilon,
         CancellationToken cancellationToken = default)
-        => (await ComputeAdamStepAsync(engine, parameter, gradient, firstMoment, secondMoment, step, learningRate, beta1, beta2,
-            epsilon, cancellationToken).ConfigureAwait(false))();
+        => Commit(await ComputeAdamStepAsync(engine, parameter, gradient, firstMoment, secondMoment, step, learningRate, beta1,
+            beta2, epsilon, cancellationToken).ConfigureAwait(false), cancellationToken);
 
     internal static async ValueTask<Action> ComputeAdamStepAsync<T>(IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient,
         Tensor<T> firstMoment, Tensor<T> secondMoment, int step, T learningRate, T beta1, T beta2, T epsilon,
@@ -146,12 +172,18 @@ public static class AsyncTrainingSteps
         ValidateOperands(engine, parameter, gradient);
         ValidateState(parameter, firstMoment, nameof(firstMoment));
         ValidateState(parameter, secondMoment, nameof(secondMoment));
+        // One tensor for both moments would hold the second moment after the commit, and Adam would read it as both.
+        if (ReferenceEquals(firstMoment, secondMoment))
+            throw new ArgumentException("The first and second moments must be different tensors.", nameof(secondMoment));
         if (step < 1) throw new ArgumentOutOfRangeException(nameof(step), step, "The first Adam step is step 1.");
         var ops = MathHelper.GetNumericOperations<T>();
         double b1 = ops.ToDouble(beta1);
         double b2 = ops.ToDouble(beta2);
         ValidateLearningRate(learningRate);
         ValidateAdamHyperparameters(b1, b2, ops.ToDouble(epsilon));
+        EnsureWritable(parameter, nameof(parameter));
+        EnsureWritable(firstMoment, nameof(firstMoment));
+        EnsureWritable(secondMoment, nameof(secondMoment));
         T oneMinusB1 = ops.FromDouble(1.0 - b1);
         T oneMinusB2 = ops.FromDouble(1.0 - b2);
         T correction1 = ops.FromDouble(1.0 / (1.0 - Math.Pow(b1, step)));
@@ -221,6 +253,9 @@ public static class AsyncTrainingSteps
     private static void ValidateState<T>(Tensor<T> parameter, Tensor<T> state, string name)
     {
         if (state is null) throw new ArgumentNullException(name);
+        // The commit writes the state, then the parameter: one tensor for both would end up holding only the parameter.
+        if (ReferenceEquals(parameter, state))
+            throw new ArgumentException("Optimizer state must be a tensor other than the parameter.", name);
         if (!parameter._shape.AsSpan().SequenceEqual(state._shape))
             throw new ArgumentException("Optimizer state must have the parameter's shape.", name);
     }
