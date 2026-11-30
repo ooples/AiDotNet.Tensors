@@ -1,3 +1,4 @@
+using System.Linq;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -375,6 +376,88 @@ public class CompiledEagerFirstWriteGradientTests
                 if (step >= 2)
                     Assert.Equal(0L, concrete.LastClearedGradElements);
             }
+        }
+    }
+
+    /// <summary>
+    /// #1096: after the verification step the first-write candidates are no longer zeroed. A step whose backward writes
+    /// no contribution to one (a data-dependent backward, which one verification run cannot rule out) must still see
+    /// zeros there: where a later backward reads it (the permute's backward reads the LayerNorm input's gradient) and where
+    /// the optimizer reads it (gamma and beta, written only by the LayerNorm backward). The LayerNorm backward is swapped
+    /// for a no-op on one step; the result must match a plan that skipped it from its first, fully zeroed step, and the
+    /// step after must match step 0 again.
+    /// </summary>
+    [Fact]
+    public void CandidateNotWrittenOnALaterStep_ReadsAsZero()
+    {
+        var engine = new CpuEngine();
+        var x = Filled(new[] { Batch, Features }, 1, 2f);
+
+        (CompiledTrainingPlan<float> Plan, Tensor<float>[] Params, int LayerNormAction) Build()
+        {
+            var ps = new[]
+            {
+                Filled(new[] { Features, Features }, 2, 1f), Filled(new[] { Features }, 3, 1f), Filled(new[] { Features }, 4, 1f),
+            };
+            ICompiledTrainingPlan<float> compiled;
+            using (var scope = GraphMode.Enable())
+            {
+                Forward(engine, x, ps[0], ps[1], ps[2]);
+                compiled = scope.CompileTraining(ps);
+            }
+            var concrete = Assert.IsType<CompiledTrainingPlan<float>>(compiled);
+            var kinds = concrete.BackwardStepKinds;
+            // Every action is named here, so kinds and actions line up.
+            Assert.Equal(concrete.BackwardActions.Length, kinds.Count);
+            int layerNorm = -1;
+            for (int i = 0; i < kinds.Count; i++)
+                if (kinds[i] == "generic:LayerNorm") { Assert.Equal(-1, layerNorm); layerNorm = i; }
+            Assert.True(layerNorm >= 0, "no generic LayerNorm backward: " + string.Join(", ", kinds));
+            compiled.ConfigureOptimizer(OptimizerType.SGD, learningRate: 0.0f);
+            return (concrete, ps, layerNorm);
+        }
+        string[] names = { "W", "gamma", "beta" };
+        // A gradient nothing wrote may be left unpublished (null): it is zero.
+        float[][] Grads(Tensor<float>[] ps) => ps.Select(p => p.Grad?.ToArray() ?? new float[p.Length]).ToArray();
+        void AssertGradsBitEqual(float[][] expected, Tensor<float>[] ps, string when)
+        {
+            var actual = Grads(ps);
+            for (int i = 0; i < names.Length; i++)
+                for (int j = 0; j < expected[i].Length; j++)
+                    if (System.BitConverter.ToInt32(System.BitConverter.GetBytes(expected[i][j]), 0)
+                        != System.BitConverter.ToInt32(System.BitConverter.GetBytes(actual[i][j]), 0))
+                        Assert.Fail($"{names[i]} {when}: element {j} expected={expected[i][j]:R} actual={actual[i][j]:R}");
+        }
+
+        // Reference: the LayerNorm backward skipped from the first step, which zeroes every gradient buffer.
+        float[][] skipped;
+        var reference = Build();
+        using (reference.Plan)
+        {
+            reference.Plan.BackwardActions[reference.LayerNormAction] = _ => { };
+            reference.Plan.Step();
+            skipped = Grads(reference.Params);
+        }
+        Assert.All(skipped[1], value => Assert.Equal(0f, value));
+        Assert.All(skipped[2], value => Assert.Equal(0f, value));
+
+        var run = Build();
+        using (run.Plan)
+        {
+            Assert.True(run.Plan.EagerFirstWriteCandidateCount > 0, "no first-write candidate; the path is not exercised");
+            run.Plan.Step();   // verification run
+            run.Plan.Step();   // candidates no longer zeroed
+            var open = Grads(run.Params);
+            Assert.Contains(open[1], value => value != 0f);
+
+            var layerNormBackward = run.Plan.BackwardActions[run.LayerNormAction];
+            run.Plan.BackwardActions[run.LayerNormAction] = _ => { };
+            run.Plan.Step();
+            AssertGradsBitEqual(skipped, run.Params, "with the LayerNorm backward skipped");
+
+            run.Plan.BackwardActions[run.LayerNormAction] = layerNormBackward;
+            run.Plan.Step();
+            AssertGradsBitEqual(open, run.Params, "after restoring it");
         }
     }
 
