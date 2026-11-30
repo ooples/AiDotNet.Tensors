@@ -467,8 +467,14 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         Task? pending;
         lock (_routedLock) pending = _crossEngineTail;
         if (pending is null || pending.IsCompleted) return;
+        // In a browser the earlier execution's device suffix completes on the page's event loop, the thread this call
+        // would block, so waiting here never returns: refuse instead of hanging the page.
+        if (DirectGpu.BrowserPlatform.IsBrowser)
+            throw new InvalidOperationException(
+                "An earlier cancelled execution of this stitched plan is still draining its device work. " +
+                "In a browser a synchronous Execute cannot wait for it; use ExecuteAsync.");
         // The tail never faults: it completes when the earlier execution has released the shared buffers.
-        pending.GetAwaiter().GetResult();
+        ((IAsyncResult)pending).AsyncWaitHandle.WaitOne();
     }
 
     private Tensor<T> ExecuteCpuSteps()

@@ -682,6 +682,58 @@ public sealed class AwaitableReviewRegressionTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_synchronous_execute_after_a_cancelled_mixed_execution_waits_or_refuses_in_a_browser(bool browser)
+    {
+        var suffixEngine = new StreamEngine();
+        using var prefix = AsyncEngineParityTests.CompileChain(new CpuEngine(), Values(1, 3, 2), Values(2, 2, 4), Values(3, 3, 4));
+        using var suffix = AsyncEngineParityTests.CompileChain(suffixEngine, Values(4, 3, 4), Values(5, 4, 2), Values(6, 3, 2));
+        using var stitched = prefix.Stitch(suffix);
+        var last = new DelayedStream();
+        CachedStreamField().SetValue(suffix, last);
+        var boundary = prefix.FinalOutputBuffer;
+
+        using var cts = new CancellationTokenSource();
+        try
+        {
+            var cancelled = await Bounded(() => stitched.ExecuteAsync(cts.Token).AsTask());
+            await last.WaitingForDrain.Task.WaitAsync(Bound);
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(Bound));
+            var firstBoundary = boundary.ToArray();
+            stitched.SetInputs(new[] { Values(7, 3, 2) });
+
+            if (browser)
+            {
+                // Waiting would block the event loop the drain completes on; the call must refuse, not hang.
+                var refused = Task.Run(() =>
+                {
+                    using (AiDotNet.Tensors.Engines.DirectGpu.BrowserPlatform.OverrideForTests(true))
+                        return Assert.Throws<InvalidOperationException>(() => stitched.Execute());
+                });
+                await refused.WaitAsync(Bound);
+                Assert.Equal(firstBoundary, boundary.ToArray());
+                last.Drain.SetResult(true);
+                return;
+            }
+
+            // Off the browser the call blocks until the drain releases the shared boundary, then runs.
+            var sync = Task.Run(() => stitched.Execute());
+            await Task.Delay(100);
+            Assert.False(sync.IsCompleted);
+            Assert.Equal(firstBoundary, boundary.ToArray());
+            last.Drain.SetResult(true);
+            await sync.WaitAsync(Bound);
+            Assert.NotEqual(firstBoundary, boundary.ToArray());
+        }
+        finally
+        {
+            last.Drain.TrySetResult(true);
+        }
+    }
+
 
     [Theory]
     [InlineData(false)]
