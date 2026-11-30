@@ -24,6 +24,14 @@ namespace AiDotNet.Tensors.Engines;
 /// the least recently used copies are released to admit a new one, and an evicted weight is uploaded again from the
 /// host store on its next use. Values are unchanged; only the upload traffic grows.
 /// </para>
+/// <para>
+/// A forward reads its weights in the same order every pass, and least-recently-used eviction then keeps none of them
+/// (each copy is evicted before its next use). <see cref="Bf16WeightResidencyPolicy"/> =
+/// <see cref="Bf16WeightResidency.KeepAdmitted"/> keeps the copies admitted while the budget had room and streams the
+/// rest on each use, so a budget of a fraction f of the weights saves f of the traffic. On a backend that streams
+/// (<see cref="IBf16WeightStreamBackend"/>), a streamed weight is copied on a copy stream into a reused device slot while
+/// the device computes, instead of a synchronous upload that waited for every queued kernel.
+/// </para>
 /// </summary>
 public partial class DirectGpuTensorEngine
 {
@@ -48,6 +56,8 @@ public partial class DirectGpuTensorEngine
     private readonly LinkedList<Bf16DeviceWeight> _bf16Lru = new();
     private readonly object _bf16WeightsLock = new();
     private long _bf16WeightBytesUploaded, _bf16WeightDeviceBytes, _bf16WeightEvictions, _bf16WeightDeviceBudget;
+    private long _bf16WeightBytesStreamed;
+    private int _bf16WeightResidency;
 
     /// <summary>The bf16 device copy this engine holds for <paramref name="weight"/>, or null (diagnostics, tests).</summary>
     internal IGpuBuffer? Bf16DeviceCopyOf(object weight)
@@ -70,6 +80,26 @@ public partial class DirectGpuTensorEngine
             Interlocked.Exchange(ref _bf16WeightDeviceBudget, value);
         }
     }
+
+    /// <summary>
+    /// Which bf16 copies stay on the device under <see cref="Bf16WeightDeviceBudgetBytes"/>: the least recently used are
+    /// evicted (the default), or the copies admitted while the budget had room are kept and the other weights are
+    /// streamed on each use (<see cref="Bf16WeightResidency.KeepAdmitted"/>). Takes effect at the next upload.
+    /// </summary>
+    public Bf16WeightResidency Bf16WeightResidencyPolicy
+    {
+        get => (Bf16WeightResidency)Volatile.Read(ref _bf16WeightResidency);
+        set
+        {
+            if (value != Bf16WeightResidency.LeastRecentlyUsed && value != Bf16WeightResidency.KeepAdmitted)
+                throw new ArgumentOutOfRangeException(nameof(value), value, "Unknown bf16 weight residency policy.");
+            Volatile.Write(ref _bf16WeightResidency, (int)value);
+        }
+    }
+
+    /// <summary>Bytes of bf16 weight data streamed (uploaded for one use, not kept) under
+    /// <see cref="Bf16WeightResidency.KeepAdmitted"/>.</summary>
+    public long Bf16WeightBytesStreamed => Interlocked.Read(ref _bf16WeightBytesStreamed);
 
     /// <summary>Device bytes currently held by bf16 copies of streamed weights.</summary>
     public long Bf16WeightDeviceBytes => Interlocked.Read(ref _bf16WeightDeviceBytes);
@@ -150,6 +180,44 @@ public partial class DirectGpuTensorEngine
         }
     }
 
+    // Caller holds _bf16WeightsLock. A weight the budget has no room for under KeepAdmitted: widened for this use from
+    // a streamed copy that is not kept. Through the backend's copy-stream slots when it has them; otherwise an upload into
+    // a temporary released once the widen has read it.
+    private bool TryStreamBf16Weight<T>(IDirectGpuBackend backend, IBf16WidenBackend widen, Tensor<T> t, int words,
+        out OwnedBuffer buffer)
+    {
+        buffer = default;
+        var fp32 = backend is IUninitializedGpuAllocation raw ? raw.AllocateBufferUninitialized(t.Length) : backend.AllocateBuffer(t.Length);
+        try
+        {
+            bool done = false;
+            if (backend is IBf16WeightStreamBackend streamer && streamer.CanStreamBf16Weights)
+            {
+                if (!WeightRegistry.TryReadBf16Store(t, bytes => done = streamer.TryStreamBf16Widen(bytes, fp32, t.Length)))
+                {
+                    fp32.Dispose();
+                    return false;
+                }
+            }
+            if (!done)
+            {
+                var bits = UploadBf16Store(backend, t, words);
+                if (bits is null) { fp32.Dispose(); return false; }
+                widen.WidenBf16ToFp32(bits, fp32, t.Length);
+                DisposeBufferAfterQueuedUse(backend, bits);
+            }
+            Interlocked.Add(ref _bf16WeightBytesStreamed, 2L * t.Length);
+            Interlocked.Add(ref _bf16WeightBytesUploaded, 2L * t.Length);
+            buffer = new OwnedBuffer(fp32, ownsBuffer: true);
+            return true;
+        }
+        catch
+        {
+            fp32.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Whether this engine keeps bf16 device copies of bf16-stored weights, so their ops need no fp32 host copy.
     /// A lease-free capability query: MaterializeForForward reads it before any operation lease is held.</summary>
     internal bool ServesBf16WeightCopies
@@ -176,67 +244,189 @@ public partial class DirectGpuTensorEngine
     private bool TryBf16StreamingWeight<T>(IDirectGpuBackend backend, Tensor<T> t, out OwnedBuffer buffer)
     {
         buffer = default;
+        if (Bf16DeviceCandidate(backend, t) is not { } widen) return false;
+        lock (_bf16WeightsLock)
+        {
+            var copy = ResolveBf16Copy(backend, t, out var entry, out int words);
+            if (copy == Bf16Copy.Stream) return TryStreamBf16Weight(backend, widen, t, words, out buffer);
+            if (entry is null) return false;
+            var fp32 = backend.AllocateBuffer(t.Length);
+            widen.WidenBf16ToFp32(entry.Bits, fp32, t.Length);
+            buffer = new OwnedBuffer(fp32, ownsBuffer: true);
+        }
+        return true;
+    }
+
+    // A contiguous float weight whose streaming store is bf16, on a backend that widens bf16, outside a stream capture.
+    // The widening backend for such a weight; null for any other tensor.
+    private IBf16WidenBackend? Bf16DeviceCandidate<T>(IDirectGpuBackend backend, Tensor<T> t)
+    {
         if (typeof(T) != typeof(float) || t.Lifetime != WeightLifetime.Streaming || t.StreamingPoolHandle < 0)
-            return false;
+            return null;
         if (t.StreamingStoreEncoding != StreamingEncoding.Bf16)
         {
             // The store left bf16 (promoted to a writable encoding for training): a copy made before is dead, and
             // nothing would read it again, so its device memory goes now rather than when the weight is collected.
             lock (_bf16WeightsLock)
                 if (_bf16Weights.TryGetValue(t, out var stale)) ReleaseBf16Copy(stale, queued: true);
-            return false;
+            return null;
         }
-        if (!t.IsContiguous || t._storageOffset != 0) return false;
-        if (backend is not IBf16WidenBackend widen || !widen.CanWidenBf16) return false;
+        if (!t.IsContiguous || t._storageOffset != 0) return null;
+        if (backend is not IBf16WidenBackend widen || !widen.CanWidenBf16) return null;
         // The first use uploads (a synchronous copy), which a stream capture cannot record.
-        if (backend is IGpuGraphCapture capture && capture.IsStreamCapturing()) return false;
-        Bf16DeviceWeight? entry;
-        lock (_bf16WeightsLock)
+        if (backend is IGpuGraphCapture capture && capture.IsStreamCapturing()) return null;
+        return widen;
+    }
+
+    private enum Bf16Copy { None, Kept, Stream }
+
+    // Caller holds _bf16WeightsLock. The weight's kept device copy (uploaded and admitted now if it has none and the
+    // policy admits it; entry is then set), Stream when KeepAdmitted has no room for it, or None when its store is gone.
+    private Bf16Copy ResolveBf16Copy<T>(IDirectGpuBackend backend, Tensor<T> t, out Bf16DeviceWeight? entry, out int words)
+    {
+        words = checked((int)((2L * t.Length + 3) / 4));
+        if (_bf16Weights.TryGetValue(t, out var found) && found.PoolHandle == t.StreamingPoolHandle
+            && ReferenceEquals(found.Backend, backend) && found.Bits.Handle != IntPtr.Zero)
         {
-            if (!_bf16Weights.TryGetValue(t, out entry) || entry.PoolHandle != t.StreamingPoolHandle
-                || !ReferenceEquals(entry.Backend, backend) || entry.Bits.Handle == IntPtr.Zero)
+            if (found.Node is not null && !ReferenceEquals(_bf16Lru.First, found.Node))
             {
-                if (!WeightRegistry.HasBf16Store(t)) return false;
-                // The weight was re-registered (a new pool handle) or the backend changed: the old copy is dead.
-                if (entry is not null) ReleaseBf16Copy(entry, queued: true);
-                // Copies of weights that have been collected go first: neither the budget nor an unbounded engine should
-                // keep a dropped model's weights on the device while it uploads another's.
-                ReleaseCollectedBf16Copies();
-                long byteLength = 2L * t.Length;
-                int words = checked((int)((byteLength + 3) / 4));
-                long size = 4L * words;
-                long budget = Bf16WeightDeviceBudgetBytes;
-                if (budget > 0)
-                    while (_bf16Lru.Last is { } oldest && Bf16WeightDeviceBytes + size > budget)
-                    {
-                        ReleaseBf16Copy(oldest.Value, queued: true);
-                        Interlocked.Increment(ref _bf16WeightEvictions);
-                    }
-                var bits = UploadBf16Store(backend, t, words);
-                if (bits is null) return false;
-                entry = new Bf16DeviceWeight
-                {
-                    Bits = bits,
-                    Backend = backend,
-                    PoolHandle = t.StreamingPoolHandle,
-                    Length = t.Length,
-                    Bytes = size,
-                    Key = new WeakReference<object>(t),
-                };
-                entry.Node = _bf16Lru.AddFirst(entry);
-                _bf16Weights.Add(t, entry);
-                Interlocked.Add(ref _bf16WeightDeviceBytes, size);
-                Interlocked.Add(ref _bf16WeightBytesUploaded, 2L * t.Length);
+                _bf16Lru.Remove(found.Node);
+                _bf16Lru.AddFirst(found.Node);
             }
-            else if (entry.Node is not null && !ReferenceEquals(_bf16Lru.First, entry.Node))
-            {
-                _bf16Lru.Remove(entry.Node);
-                _bf16Lru.AddFirst(entry.Node);
-            }
-            var fp32 = backend.AllocateBuffer(t.Length);
-            widen.WidenBf16ToFp32(entry.Bits, fp32, t.Length);
-            buffer = new OwnedBuffer(fp32, ownsBuffer: true);
+            entry = found;
+            return Bf16Copy.Kept;
         }
-        return true;
+        entry = null;
+        if (!WeightRegistry.HasBf16Store(t)) return Bf16Copy.None;
+        // The weight was re-registered (a new pool handle) or the backend changed: the old copy is dead.
+        if (found is not null) ReleaseBf16Copy(found, queued: true);
+        // Copies of weights that have been collected go first: neither the budget nor an unbounded engine should
+        // keep a dropped model's weights on the device while it uploads another's.
+        ReleaseCollectedBf16Copies();
+        long size = 4L * words;
+        long budget = Bf16WeightDeviceBudgetBytes;
+        if (budget > 0 && Bf16WeightDeviceBytes + size > budget
+            && Bf16WeightResidencyPolicy == Bf16WeightResidency.KeepAdmitted)
+            return Bf16Copy.Stream;
+        if (budget > 0)
+            while (_bf16Lru.Last is { } oldest && Bf16WeightDeviceBytes + size > budget)
+            {
+                ReleaseBf16Copy(oldest.Value, queued: true);
+                Interlocked.Increment(ref _bf16WeightEvictions);
+            }
+        var bits = UploadBf16Store(backend, t, words);
+        if (bits is null) return Bf16Copy.None;
+        var admitted = new Bf16DeviceWeight
+        {
+            Bits = bits,
+            Backend = backend,
+            PoolHandle = t.StreamingPoolHandle,
+            Length = t.Length,
+            Bytes = size,
+            Key = new WeakReference<object>(t),
+        };
+        admitted.Node = _bf16Lru.AddFirst(admitted);
+        _bf16Weights.Add(t, admitted);
+        Interlocked.Add(ref _bf16WeightDeviceBytes, size);
+        Interlocked.Add(ref _bf16WeightBytesUploaded, 2L * t.Length);
+        entry = admitted;
+        return Bf16Copy.Kept;
+    }
+
+    /// <summary>
+    /// The bf16 bits of streamed weights for one op that reads bf16 directly (two values per 32-bit word), with no
+    /// fp32 temporary: each weight's kept device copy, or a copy streamed for this use. Dispose after the op is queued:
+    /// it releases the streamed copies (in queue order) and the lock that keeps the kept copies from being released
+    /// while the op is launched.
+    /// </summary>
+    private sealed class Bf16WeightBits : IDisposable
+    {
+        private readonly DirectGpuTensorEngine _engine;
+        private readonly IDirectGpuBackend _backend;
+        private readonly System.Collections.Generic.List<IGpuBuffer> _slots = new();
+        private readonly System.Collections.Generic.List<IGpuBuffer> _temps = new();
+        private bool _locked;
+
+        internal Bf16WeightBits(DirectGpuTensorEngine engine, IDirectGpuBackend backend)
+        {
+            _engine = engine;
+            _backend = backend;
+            Monitor.Enter(engine._bf16WeightsLock, ref _locked);
+        }
+
+        internal IGpuBuffer[] Buffers { get; set; } = Array.Empty<IGpuBuffer>();
+
+        internal void AddSlot(IGpuBuffer slot) => _slots.Add(slot);
+
+        internal void AddTemp(IGpuBuffer temp) => _temps.Add(temp);
+
+        public void Dispose()
+        {
+            try
+            {
+                if (_backend is IBf16WeightStreamBackend streamer)
+                    foreach (var slot in _slots) streamer.ReleaseStreamedBf16(slot);
+                foreach (var temp in _temps) DisposeBufferAfterQueuedUse(_backend, temp);
+            }
+            finally
+            {
+                if (_locked) { _locked = false; Monitor.Exit(_engine._bf16WeightsLock); }
+            }
+        }
+    }
+
+    /// <summary>
+    /// The bf16 bits of every one of <paramref name="weights"/> (see <see cref="Bf16WeightBits"/>), or null when any of
+    /// them is not a bf16-streamed weight this engine can serve so. The caller launches its op, then disposes.
+    /// </summary>
+    private Bf16WeightBits? TryBf16WeightBits<T>(IDirectGpuBackend backend, params Tensor<T>[] weights)
+    {
+        foreach (var w in weights)
+            if (Bf16DeviceCandidate(backend, w) is null) return null;
+        var lease = new Bf16WeightBits(this, backend);
+        try
+        {
+            var buffers = new IGpuBuffer[weights.Length];
+            for (int i = 0; i < weights.Length; i++)
+            {
+                var t = weights[i];
+                var copy = ResolveBf16Copy(backend, t, out var entry, out int words);
+                switch (copy)
+                {
+                    case Bf16Copy.Kept when entry is not null:
+                        buffers[i] = entry.Bits;
+                        break;
+                    case Bf16Copy.Stream:
+                        IGpuBuffer? slot = null;
+                        if (backend is IBf16WeightStreamBackend streamer && streamer.CanStreamBf16Weights)
+                            WeightRegistry.TryReadBf16Store(t, bytes => slot = streamer.TryStreamBf16Bits(bytes, words));
+                        if (slot is not null)
+                        {
+                            lease.AddSlot(slot);
+                            buffers[i] = slot;
+                        }
+                        else
+                        {
+                            var temp = UploadBf16Store(backend, t, words);
+                            if (temp is null) { lease.Dispose(); return null; }
+                            lease.AddTemp(temp);
+                            buffers[i] = temp;
+                        }
+                        Interlocked.Add(ref _bf16WeightBytesStreamed, 2L * t.Length);
+                        Interlocked.Add(ref _bf16WeightBytesUploaded, 2L * t.Length);
+                        break;
+                    default:
+                        lease.Dispose();
+                        return null;
+                }
+            }
+            lease.Buffers = buffers;
+            return lease;
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
     }
 }

@@ -592,7 +592,7 @@ internal static class WinogradF23KernelTemplate
                         + "    int lid = (int)get_local_id(0), grp = (int)get_group_id(0);\n",
                     WinogradKernelDialect.Metal => $"    threadgroup float sm[{spec.SharedFloats}];\n"
                         + "    int lid = (int)lidU, grp = (int)grpU;\n",
-                    _ => $"    __shared__ float sm[{spec.SharedFloats}];\n"
+                    _ => $"    __shared__ __align__(16) float sm[{spec.SharedFloats}];\n"
                         + "    int lid = (int)threadIdx.x, grp = (int)blockIdx.x;\n",
                 });
             sb.Append(Spell(spec.Body, dialect)).Append("}\n");

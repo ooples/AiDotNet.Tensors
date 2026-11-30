@@ -102,6 +102,38 @@ public class TopKRank3GpuTests
     }
 
     /// <summary>
+    /// IEngine.TopK (values and indices as a tuple) on the GPU engine runs the device selection for a float
+    /// largest-first top-k over logits-sized rows, instead of reading the whole input back to the host.
+    /// </summary>
+    [SkippableFact]
+    public void Tuple_topk_runs_on_the_device_and_matches_the_reference()
+    {
+        using var gpu = new DirectGpuTensorEngine();
+        Skip.IfNot(gpu.IsGpuAvailable, "No DirectGpu backend available");
+        const int rows = 6, columns = 50304, k = 64;
+        var rng = RandomHelper.CreateSeededRandom(4242);
+        var data = new float[rows * columns];
+        for (int r = 0; r < rows; r++)
+        {
+            var perm = Enumerable.Range(0, columns).OrderBy(_ => rng.Next()).ToArray();
+            for (int c = 0; c < columns; c++) data[r * columns + c] = perm[c] * 0.25f - 11f;
+        }
+        int[] shape = { rows, columns };
+        int tournamentsBefore = gpu.TopKTournamentsCompleted;
+        var (values, indices) = ((IEngine)gpu).TopK(new Tensor<float>(data, shape), k, -1);
+        Assert.Equal(tournamentsBefore + 1, gpu.TopKTournamentsCompleted);
+        var (ev, ei) = TopKAnyAxisTests.Reference(data, shape, 1, k, largest: true);
+        Assert.Equal(ev, values.ToArray());
+        Assert.Equal(ei, indices.ToArray());
+
+        // Smallest-first stays on the host selection and agrees with the reference too.
+        var (sv, si) = ((IEngine)gpu).TopK(new Tensor<float>(data, shape), 5, 1, largest: false);
+        var (rv, ri) = TopKAnyAxisTests.Reference(data, shape, 1, 5, largest: false);
+        Assert.Equal(rv, sv.ToArray());
+        Assert.Equal(ri, si.ToArray());
+    }
+
+    /// <summary>
     /// The tournament pads each row to a whole chunk with -inf at index -1. A row whose real entries are -inf ties with
     /// those pads, and a pad must never be returned for it: every selected index has to be a real, distinct column.
     /// The sort's comparator (bitonic_sorts_before) orders a pad after every real entry whatever the values; this pins it.
