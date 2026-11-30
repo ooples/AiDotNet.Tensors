@@ -182,7 +182,10 @@ internal static unsafe class SmallOutConv
         set => CpuEngineOptions.SmallOutputConvolutionAvx512Option.SetOrClear(value);
     }
 
-    private static bool UseAvx512 => s_useAvx512 && (Vector512.IsHardwareAccelerated || s_forceAvx512ForTest);
+    /// <summary>Whether the AVX-512 run is taken: this switch, <see cref="CpuConvolutionOptions.UseAvx512Convolution"/>, and
+    /// Vector512 accelerated (or the test hook). Internal so tests can prove which form ran.</summary>
+    internal static bool UseAvx512 => s_useAvx512 && CpuConvolutionOptions.TypedUseAvx512Convolution
+        && (Vector512.IsHardwareAccelerated || s_forceAvx512ForTest);
 
     // RunThree sixteen positions per vector: six accumulators, per tap and channel two loads and three broadcasts. Each
     // output's FMA chain is RunThree's (taps in the same order, one rounding per FMA): bit-identical results.

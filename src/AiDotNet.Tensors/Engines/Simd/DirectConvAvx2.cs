@@ -280,6 +280,8 @@ internal static partial class DirectConvAvx2
         int strideH, int strideW, int padH, int padW, int outputHeight, int outputWidth, int targetTasks)
     {
         int taskTarget = targetTasks > 0 ? targetTasks : TargetForwardTasks;
+        // Read once: the unit follows a public option, and two tasks sharing a boundary must compute it alike.
+        int shareUnit = StridedShareUnit;
         // Every phase origin lies within a kernel extent of the gradient plane, so a kernel-sized border covers all reads.
         int borderH = kernelHeight, borderW = kernelWidth;
         int paddedH = outputHeight + 2 * borderH, paddedW = outputWidth + 2 * borderW;
@@ -310,7 +312,7 @@ internal static partial class DirectConvAvx2
                 var geometry = new ForwardGeometry(batch, gradBlocks, paddedH * paddedW * Block, paddedW, inChannels,
                     tapsH, tapsW, 1, 1, 1, 1, gridH, gridW, (originRow * paddedW + originCol) * Block,
                     height, width, strideH, strideW, ry, rx);
-                int chunks = (geometry.TotalPositions + StridedShareUnit - 1) / StridedShareUnit;
+                int chunks = (geometry.TotalPositions + shareUnit - 1) / shareUnit;
                 phases.Add((geometry, packedOffset, firstH, tapsH, firstW, tapsW, chunks));
                 packedOffset += outChannels * inChannels * tapsH * tapsW;
             }
@@ -358,7 +360,7 @@ internal static partial class DirectConvAvx2
             // At least four position triples per phase in a share: shorter runs cost more in setup than they save. Where
             // the 512-bit row kernel runs a share holds whole twelves, so no share ends on six-position stubs (a 256 -> 512
             // 8x8 stride-2 phase has 128 positions; triples cut it into shares the row kernel mostly skipped).
-            int sharesPerTile = StridedShareUnit == PositionUnroll
+            int sharesPerTile = shareUnit == PositionUnroll
                 ? Math.Max(1, Math.Min(minChunks / 4, (taskTarget + tiles - 1) / tiles))
                 : Math.Max(1, Math.Min(minChunks, (taskTarget + tiles - 1) / tiles));
             CpuParallelSettings.ParallelForOrSerial(0, tiles * sharesPerTile,
@@ -369,7 +371,8 @@ internal static partial class DirectConvAvx2
                     foreach (var phase in phases)
                     {
                         int total = phase.Geometry.TotalPositions;
-                        int first = ShareBound(total, share, sharesPerTile), last = ShareBound(total, share + 1, sharesPerTile);
+                        int first = ShareBound(total, share, sharesPerTile, shareUnit);
+                        int last = ShareBound(total, share + 1, sharesPerTile, shareUnit);
                         if (first >= last) continue;
                         if (s_stagedStore)
                             ForwardTileRuns(packedGrad, packedKernel, phase.KernelOffset, dest, destOffset, accumulate, phase.Geometry, tile, first, last, interleaved: interleave);
@@ -385,9 +388,9 @@ internal static partial class DirectConvAvx2
             pool.Return(packedKernel);
         }
     }
-    // Start of share `share` of `shares` over `total` positions, on a StridedShareUnit boundary (the last ends at total).
-    private static int ShareBound(int total, int share, int shares)
-        => share >= shares ? total : Math.Min(total, (int)((long)total * share / shares) / StridedShareUnit * StridedShareUnit);
+    // Start of share `share` of `shares` over `total` positions, on a `unit` boundary (the last ends at total).
+    private static int ShareBound(int total, int share, int shares, int unit)
+        => share >= shares ? total : Math.Min(total, (int)((long)total * share / shares) / unit * unit);
 
     // Positions a strided input-gradient share is a multiple of: the 512-bit row kernel's twelve where it runs.
     private static int StridedShareUnit => UseAvx512Forward && s_useRowKernel512 ? RowPositions512 : PositionUnroll;
@@ -970,6 +973,10 @@ internal static partial class DirectConvAvx2
         int* origin = stackalloc int[MaxForwardRunPositions + RowPositions512];
         // An interleaved kernel (packed for the 512-bit tile) is only ever read by it.
         bool wide = interleaved || UseAvx512Forward;
+        // The 512-bit tile's schedule for a run (see BuildSchedule512): where each group of four in-row positions starts,
+        // and the positions left to the six-position kernel. The AVX2 tile needs neither (nor their zeroing).
+        int* quadStart = stackalloc int[wide ? MaxForwardRunPositions / 4 + 1 : 1];
+        int* loose = stackalloc int[wide ? MaxForwardRunPositions + Avx512Positions : 1];
         bool rowKernel = wide && s_useRowKernel512 && (g.StrideW == 1 || g.StrideW == 2);
         int gridWidth = g.GridWidth, columnStep = g.StrideW * Block;
         bool plain = g.PlainContiguous;
@@ -994,51 +1001,50 @@ internal static partial class DirectConvAvx2
                     column++;
                 }
                 for (int i = run; i < run + Avx512Positions; i++) origin[i] = origin[run - 1];
+                int rowCalls = 0, looseCount = 0;
+                if (wide) BuildSchedule512(origin, run, rowKernel, columnStep, quadStart, loose, out rowCalls, out looseCount);
                 for (int cb0 = 0; cb0 < inBlocks; cb0 += pass)
                 {
                     int cbEnd = Math.Min(inBlocks, cb0 + pass);
                     float* passKernel = tileKernel + (long)cb0 * taps * Block * Block * (interleaved ? OutputBlocksPerTile : 1);
                     if (wide)
                     {
-                        for (int q = runStart; q < runEnd;)
+                        bool seededPass = cb0 > 0;
+                        int cbs = cbEnd - cb0, firstOff = cb0 * planeIn;
+                        // Three groups of four consecutive positions along a grid row (a pointer per group, 24
+                        // accumulators, each weight load feeding twelve positions instead of the sextet's six). The groups
+                        // need not be adjacent: on a plane whose width is not a multiple of four (14x14, 7x7) the groups of
+                        // several rows fill one call, and only each row's last one to three positions go to the sextet.
+                        for (int call = 0; call < rowCalls; call++)
                         {
-                            int i = q - runStart;
-                            // Twelve positions of a stride-1 conv as three groups of four consecutive along a grid row
-                            // (a row of twelve, or 8 + 4 on an 8-wide plane, or three rows of a 4-wide one): a pointer per
-                            // group, 24 accumulators, each weight load feeding twelve positions instead of the sextet's six.
-                            if (rowKernel && runEnd - q >= RowPositions512
-                                && QuadGroup(origin + i, columnStep) && QuadGroup(origin + i + 4, columnStep) && QuadGroup(origin + i + 8, columnStep))
+                            int i0 = quadStart[3 * call], i1 = quadStart[3 * call + 1], i2 = quadStart[3 * call + 2];
+                            float* g0 = px + origin[i0], g1 = px + origin[i1], g2 = px + origin[i2];
+                            float* st0 = stage + i0 * 32, st1 = stage + i1 * 32, st2 = stage + i2 * 32;
+                            if (columnStep == Block)
                             {
-                                float* g0 = px + origin[i], g1 = px + origin[i + 4], g2 = px + origin[i + 8];
-                                int cbs = cbEnd - cb0, firstOff = cb0 * planeIn;
-                                float* st = stage + i * 32;
-                                bool seededPass = cb0 > 0;
-                                if (columnStep == Block)
-                                {
-                                    if (interleaved)
-                                        ForwardRowRun512<Interleaved512, Step1Pos>(g0, g1, g2, passKernel, blockStride, cbs, firstOff, planeIn,
-                                            kernelHeight, kernelWidth, rowStep, colStep, st, seededPass);
-                                    else
-                                        ForwardRowRun512<Blocked512, Step1Pos>(g0, g1, g2, passKernel, blockStride, cbs, firstOff, planeIn,
-                                            kernelHeight, kernelWidth, rowStep, colStep, st, seededPass);
-                                }
-                                else if (interleaved)
-                                    ForwardRowRun512<Interleaved512, Step2Pos>(g0, g1, g2, passKernel, blockStride, cbs, firstOff, planeIn,
-                                        kernelHeight, kernelWidth, rowStep, colStep, st, seededPass);
+                                if (interleaved)
+                                    ForwardRowRun512<Interleaved512, Step1Pos>(g0, g1, g2, passKernel, blockStride, cbs, firstOff, planeIn,
+                                        kernelHeight, kernelWidth, rowStep, colStep, st0, st1, st2, seededPass);
                                 else
-                                    ForwardRowRun512<Blocked512, Step2Pos>(g0, g1, g2, passKernel, blockStride, cbs, firstOff, planeIn,
-                                        kernelHeight, kernelWidth, rowStep, colStep, st, seededPass);
-                                q += RowPositions512;
-                                continue;
+                                    ForwardRowRun512<Blocked512, Step1Pos>(g0, g1, g2, passKernel, blockStride, cbs, firstOff, planeIn,
+                                        kernelHeight, kernelWidth, rowStep, colStep, st0, st1, st2, seededPass);
                             }
-                            int count = Math.Min(Avx512Positions, runEnd - q);
-                            if (interleaved)
-                                ForwardSextetRun512<Interleaved512>(px, origin + i, passKernel, blockStride, cbEnd - cb0, cb0 * planeIn, planeIn,
-                                    kernelHeight, kernelWidth, rowStep, colStep, stage + i * 32, cb0 > 0, count);
+                            else if (interleaved)
+                                ForwardRowRun512<Interleaved512, Step2Pos>(g0, g1, g2, passKernel, blockStride, cbs, firstOff, planeIn,
+                                    kernelHeight, kernelWidth, rowStep, colStep, st0, st1, st2, seededPass);
                             else
-                                ForwardSextetRun512<Blocked512>(px, origin + i, passKernel, blockStride, cbEnd - cb0, cb0 * planeIn, planeIn,
-                                    kernelHeight, kernelWidth, rowStep, colStep, stage + i * 32, cb0 > 0, count);
-                            q += Avx512Positions;
+                                ForwardRowRun512<Blocked512, Step2Pos>(g0, g1, g2, passKernel, blockStride, cbs, firstOff, planeIn,
+                                    kernelHeight, kernelWidth, rowStep, colStep, st0, st1, st2, seededPass);
+                        }
+                        for (int k = 0; k < looseCount; k += Avx512Positions)
+                        {
+                            int count = Math.Min(Avx512Positions, looseCount - k);
+                            if (interleaved)
+                                ForwardSextetRun512<Interleaved512>(px, origin, loose + k, passKernel, blockStride, cbs, firstOff, planeIn,
+                                    kernelHeight, kernelWidth, rowStep, colStep, stage, seededPass, count);
+                            else
+                                ForwardSextetRun512<Blocked512>(px, origin, loose + k, passKernel, blockStride, cbs, firstOff, planeIn,
+                                    kernelHeight, kernelWidth, rowStep, colStep, stage, seededPass, count);
                         }
                         continue;
                     }
@@ -1157,25 +1163,23 @@ internal static partial class DirectConvAvx2
     /// registers (each joined from two of the packed 8-lane output blocks), twelve accumulators. Each output's FMA chain
     /// is the AVX2 kernel's (same order, one rounding per FMA), so the results are bit-identical; the hosted CI runners
     /// that lost to PyTorch were AVX-512 machines, where PyTorch's oneDNN kernels run 16-wide.
+    /// <paramref name="index"/> names the six run positions (any six: each reads its <paramref name="origin"/> entry and
+    /// keeps its sums at <paramref name="stage"/> + 32 index); entries past <paramref name="count"/> repeat the last real
+    /// one, so their sums are discarded.
     /// </summary>
 #if NET9_0_OR_GREATER
     [MethodImpl(Hot)]
-    private static unsafe void ForwardSextetRun512<TLayout>(float* px, int* origin, float* w, long blockStride, int blocks,
+    private static unsafe void ForwardSextetRun512<TLayout>(float* px, int* origin, int* index, float* w, long blockStride, int blocks,
         int firstBlockOffset, int planeIn, int kernelHeight, int kernelWidth, int rowStep, int colStep,
-        float* slot, bool seeded, int count) where TLayout : struct, IWeightLayout512
+        float* stage, bool seeded, int count) where TLayout : struct, IWeightLayout512
     {
-        float* x0 = px + origin[0], x1 = px + origin[1], x2 = px + origin[2];
-        float* x3 = px + origin[3], x4 = px + origin[4], x5 = px + origin[5];
+        float* x0 = px + origin[index[0]], x1 = px + origin[index[1]], x2 = px + origin[index[2]];
+        float* x3 = px + origin[index[3]], x4 = px + origin[index[4]], x5 = px + origin[index[5]];
         Vector512<float> a0l, a0h, a1l, a1h, a2l, a2h, a3l, a3h, a4l, a4h, a5l, a5h;
         if (seeded)
         {
-            // Slots past the real positions repeat the last real one (their origins do too), so their sums are discarded.
-            float* s0 = slot;
-            float* s1 = slot + 32 * Math.Min(1, count - 1);
-            float* s2 = slot + 32 * Math.Min(2, count - 1);
-            float* s3 = slot + 32 * Math.Min(3, count - 1);
-            float* s4 = slot + 32 * Math.Min(4, count - 1);
-            float* s5 = slot + 32 * Math.Min(5, count - 1);
+            float* s0 = stage + index[0] * 32, s1 = stage + index[1] * 32, s2 = stage + index[2] * 32;
+            float* s3 = stage + index[3] * 32, s4 = stage + index[4] * 32, s5 = stage + index[5] * 32;
             a0l = Vector512.Load(s0); a0h = Vector512.Load(s0 + 16);
             a1l = Vector512.Load(s1); a1h = Vector512.Load(s1 + 16);
             a2l = Vector512.Load(s2); a2h = Vector512.Load(s2 + 16);
@@ -1222,18 +1226,47 @@ internal static partial class DirectConvAvx2
                 }
             }
         }
-        a0l.Store(slot); a0h.Store(slot + 16);
-        if (count > 1) { a1l.Store(slot + 32); a1h.Store(slot + 48); }
-        if (count > 2) { a2l.Store(slot + 64); a2h.Store(slot + 80); }
-        if (count > 3) { a3l.Store(slot + 96); a3h.Store(slot + 112); }
-        if (count > 4) { a4l.Store(slot + 128); a4h.Store(slot + 144); }
-        if (count > 5) { a5l.Store(slot + 160); a5h.Store(slot + 176); }
+        // Each slot is found again here rather than held across the loop, which needs every general register.
+        float* t = stage + index[0] * 32;
+        a0l.Store(t); a0h.Store(t + 16);
+        if (count > 1) { t = stage + index[1] * 32; a1l.Store(t); a1h.Store(t + 16); }
+        if (count > 2) { t = stage + index[2] * 32; a2l.Store(t); a2h.Store(t + 16); }
+        if (count > 3) { t = stage + index[3] * 32; a3l.Store(t); a3h.Store(t + 16); }
+        if (count > 4) { t = stage + index[4] * 32; a4l.Store(t); a4h.Store(t + 16); }
+        if (count > 5) { t = stage + index[5] * 32; a5l.Store(t); a5h.Store(t + 16); }
     }
 #else
-    private static unsafe void ForwardSextetRun512<TLayout>(float* px, int* origin, float* w, long blockStride, int blocks,
+    private static unsafe void ForwardSextetRun512<TLayout>(float* px, int* origin, int* index, float* w, long blockStride, int blocks,
         int firstBlockOffset, int planeIn, int kernelHeight, int kernelWidth, int rowStep, int colStep,
-        float* slot, bool seeded, int count) where TLayout : struct, IWeightLayout512 => throw new PlatformNotSupportedException();
+        float* stage, bool seeded, int count) where TLayout : struct, IWeightLayout512 => throw new PlatformNotSupportedException();
 #endif
+
+    /// <summary>
+    /// The 512-bit forward's schedule for one run of <paramref name="run"/> positions: every group of four positions
+    /// consecutive along a grid row (<see cref="QuadGroup"/>), scanned from the run's start, taken three at a time by one
+    /// <see cref="ForwardRowRun512"/> call each (<paramref name="rowCalls"/>, group starts in <paramref name="quadStart"/>);
+    /// every other position (a row's last one to three, and groups that do not make up a three) is left to
+    /// <see cref="ForwardSextetRun512"/> in <paramref name="loose"/>, padded to a multiple of six with its last entry. On a
+    /// plane whose width is a multiple of four this is the run cut into aligned twelves, as before. A 14-wide plane sent
+    /// every twelve that crossed a row to the sextet (43% of the CNN's 14x14 forward positions); here 26% go, a row's last
+    /// two and the groups left over at a run's end.
+    /// Which kernel computes a position never changes its value: both run each output's FMA chain in the same order.
+    /// </summary>
+    private static unsafe void BuildSchedule512(int* origin, int run, bool rowKernel, int columnStep, int* quadStart, int* loose,
+        out int rowCalls, out int looseCount)
+    {
+        int quads = 0, count = 0;
+        for (int i = 0; i < run;)
+        {
+            if (rowKernel && i + 4 <= run && QuadGroup(origin + i, columnStep)) { quadStart[quads++] = i; i += 4; }
+            else loose[count++] = i++;
+        }
+        rowCalls = quads / 3;
+        for (int k = rowCalls * 3; k < quads; k++)
+            for (int j = 0; j < 4; j++) loose[count++] = quadStart[k] + j;
+        for (int pad = count; count > 0 && pad % Avx512Positions != 0; pad++) loose[pad] = loose[count - 1];
+        looseCount = count;
+    }
 
 #if NET9_0_OR_GREATER
     /// <summary>Positions per <see cref="ForwardRowRun512"/> call.</summary>
@@ -1252,7 +1285,7 @@ internal static partial class DirectConvAvx2
     [MethodImpl(Hot)]
     private static unsafe void ForwardRowRun512<TLayout, TPos>(float* x, float* x4, float* x8, float* w, long blockStride, int blocks,
         int firstBlockOffset, int planeIn, int kernelHeight, int kernelWidth, int rowStep, int colStep,
-        float* slot, bool seeded) where TLayout : struct, IWeightLayout512 where TPos : struct, IPositionStep512
+        float* slot, float* slot4, float* slot8, bool seeded) where TLayout : struct, IWeightLayout512 where TPos : struct, IPositionStep512
     {
         // Floats between consecutive positions of a group: a constant once the struct argument is known.
         int S = default(TPos).Step;
@@ -1263,14 +1296,14 @@ internal static partial class DirectConvAvx2
             a1l = Vector512.Load(slot + 32); a1h = Vector512.Load(slot + 48);
             a2l = Vector512.Load(slot + 64); a2h = Vector512.Load(slot + 80);
             a3l = Vector512.Load(slot + 96); a3h = Vector512.Load(slot + 112);
-            a4l = Vector512.Load(slot + 128); a4h = Vector512.Load(slot + 144);
-            a5l = Vector512.Load(slot + 160); a5h = Vector512.Load(slot + 176);
-            a6l = Vector512.Load(slot + 192); a6h = Vector512.Load(slot + 208);
-            a7l = Vector512.Load(slot + 224); a7h = Vector512.Load(slot + 240);
-            a8l = Vector512.Load(slot + 256); a8h = Vector512.Load(slot + 272);
-            a9l = Vector512.Load(slot + 288); a9h = Vector512.Load(slot + 304);
-            a10l = Vector512.Load(slot + 320); a10h = Vector512.Load(slot + 336);
-            a11l = Vector512.Load(slot + 352); a11h = Vector512.Load(slot + 368);
+            a4l = Vector512.Load(slot4 + 0); a4h = Vector512.Load(slot4 + 16);
+            a5l = Vector512.Load(slot4 + 32); a5h = Vector512.Load(slot4 + 48);
+            a6l = Vector512.Load(slot4 + 64); a6h = Vector512.Load(slot4 + 80);
+            a7l = Vector512.Load(slot4 + 96); a7h = Vector512.Load(slot4 + 112);
+            a8l = Vector512.Load(slot8 + 0); a8h = Vector512.Load(slot8 + 16);
+            a9l = Vector512.Load(slot8 + 32); a9h = Vector512.Load(slot8 + 48);
+            a10l = Vector512.Load(slot8 + 64); a10h = Vector512.Load(slot8 + 80);
+            a11l = Vector512.Load(slot8 + 96); a11h = Vector512.Load(slot8 + 112);
         }
         else
         {
@@ -1315,21 +1348,21 @@ internal static partial class DirectConvAvx2
         a1l.Store(slot + 32); a1h.Store(slot + 48);
         a2l.Store(slot + 64); a2h.Store(slot + 80);
         a3l.Store(slot + 96); a3h.Store(slot + 112);
-        a4l.Store(slot + 128); a4h.Store(slot + 144);
-        a5l.Store(slot + 160); a5h.Store(slot + 176);
-        a6l.Store(slot + 192); a6h.Store(slot + 208);
-        a7l.Store(slot + 224); a7h.Store(slot + 240);
-        a8l.Store(slot + 256); a8h.Store(slot + 272);
-        a9l.Store(slot + 288); a9h.Store(slot + 304);
-        a10l.Store(slot + 320); a10h.Store(slot + 336);
-        a11l.Store(slot + 352); a11h.Store(slot + 368);
+        a4l.Store(slot4 + 0); a4h.Store(slot4 + 16);
+        a5l.Store(slot4 + 32); a5h.Store(slot4 + 48);
+        a6l.Store(slot4 + 64); a6h.Store(slot4 + 80);
+        a7l.Store(slot4 + 96); a7h.Store(slot4 + 112);
+        a8l.Store(slot8 + 0); a8h.Store(slot8 + 16);
+        a9l.Store(slot8 + 32); a9h.Store(slot8 + 48);
+        a10l.Store(slot8 + 64); a10h.Store(slot8 + 80);
+        a11l.Store(slot8 + 96); a11h.Store(slot8 + 112);
     }
 #else
     private const int RowPositions512 = 12;
     internal static readonly bool s_useRowKernel512;
     private static unsafe void ForwardRowRun512<TLayout, TPos>(float* x, float* x4, float* x8, float* w, long blockStride, int blocks,
         int firstBlockOffset, int planeIn, int kernelHeight, int kernelWidth, int rowStep, int colStep,
-        float* slot, bool seeded) where TLayout : struct, IWeightLayout512 where TPos : struct, IPositionStep512 => throw new PlatformNotSupportedException();
+        float* slot, float* slot4, float* slot8, bool seeded) where TLayout : struct, IWeightLayout512 where TPos : struct, IPositionStep512 => throw new PlatformNotSupportedException();
 #endif
 
     /// <summary>
@@ -1423,7 +1456,7 @@ internal static partial class DirectConvAvx2
 #endif
 
     /// <summary>Whether the direct kernels run their 512-bit tiles: .NET 9+, Vector512 accelerated (or the test hook),
-    /// and AIDOTNET_DIRECT_CONV_AVX512 not 0.</summary>
+    /// and <see cref="CpuConvolutionOptions.UseAvx512Convolution"/> on.</summary>
     internal static bool UsesAvx512Kernel => UseAvx512Forward;
 
     /// <summary>Test hook: run the AVX-512 kernel on hosts without AVX-512 (software Vector512, slow but exact).</summary>

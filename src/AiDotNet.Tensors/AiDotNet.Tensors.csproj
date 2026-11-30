@@ -129,6 +129,8 @@
     <!-- tools/ConvParallelProbe (the gemm-bench CI job builds it): it reads tensors' backing arrays, which are
          internal since undisposed result buffers are recycled (#1118). -->
     <InternalsVisibleTo Include="ConvParallelProbe" />
+    <!-- tools/HipSourceDump (the hip-offline-compile gate runs it): dumps the internal HIP kernel-source catalog. -->
+    <InternalsVisibleTo Include="HipSourceDump" />
     <InternalsVisibleTo Include="AiDotNet.Tensors.Onnx" />
     <InternalsVisibleTo Include="AiDotNet.Tensors.Onnx.Tests" />
     <InternalsVisibleTo Include="Ooples.Internal" />

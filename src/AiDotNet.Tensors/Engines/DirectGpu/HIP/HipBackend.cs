@@ -177,6 +177,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         {
             AmdGpuArchitecture.MI100 or AmdGpuArchitecture.MI200 or AmdGpuArchitecture.MI300
                 or AmdGpuArchitecture.MI350 => "MFMA",
+            AmdGpuArchitecture.RDNA4 => "RDNA4",
             AmdGpuArchitecture.RDNA3 => "RDNA3",
             AmdGpuArchitecture.RDNA2 => "RDNA2",
             AmdGpuArchitecture.RDNA => "RDNA",
@@ -471,7 +472,8 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             "gfx940" or "gfx941" or "gfx942" => AmdGpuArchitecture.MI300,
             "gfx90a" => AmdGpuArchitecture.MI200,
             "gfx908" => AmdGpuArchitecture.MI100,
-            "gfx1100" or "gfx1101" or "gfx1102" => AmdGpuArchitecture.RDNA3,
+            "gfx1200" or "gfx1201" => AmdGpuArchitecture.RDNA4,
+            "gfx1100" or "gfx1101" or "gfx1102" or "gfx1103" or "gfx1150" or "gfx1151" => AmdGpuArchitecture.RDNA3,
             "gfx1030" or "gfx1031" or "gfx1032" => AmdGpuArchitecture.RDNA2,
             "gfx1010" or "gfx1011" or "gfx1012" => AmdGpuArchitecture.RDNA,
             _ => AmdGpuArchitecture.GCN
@@ -656,9 +658,8 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
                 BatchExecutionCudaKernels.GetKernelNames(), useFastMath: false);
 
             // The PyTorch-parity kernels (#1124) compute in double and test NaN/infinity bits: never fast-math.
-            // hipRTC does not predefine NAN / INFINITY (NVRTC's math headers do).
-            const string hipMathMacros = "#ifndef NAN\n#define NAN __builtin_nanf(\"\")\n#endif\n#ifndef INFINITY\n#define INFINITY __builtin_inff()\n#endif\n";
-            CompileKernelModule(hipMathMacros + CUDA.Kernels.CudaTorchParityElementwiseKernels.GetSource(), "torch_parity", ref _torchParityModule,
+            // hipRTC does not predefine NAN / INFINITY (HipMathMacros, HipBackend.KernelSourceCatalog).
+            CompileKernelModule(HipMathMacros + CUDA.Kernels.CudaTorchParityElementwiseKernels.GetSource(), "torch_parity", ref _torchParityModule,
                 CUDA.Kernels.CudaTorchParityElementwiseKernels.GetKernelNames(), useFastMath: false);
 
             // Model-level ops (CpuEngine.TorchModelOps): the shared dialect source, precise math.
@@ -1894,6 +1895,10 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         var bufferA = (HipGpuBuffer)A;
         var bufferB = (HipGpuBuffer)B;
         var bufferC = (HipGpuBuffer)C;
+
+        // CDNA: the tuned MFMA GEMM (shape tiers, fixed-order split-K, XCD swizzle; #1747 step D).
+        if (TryTunedMfmaGemm(MatrixCoreGemmInput.Float32, A, B, C, M, N, K, alpha, beta, _stream, synchronize: true))
+            return;
 
         // Select kernel based on architecture and matrix size
         IntPtr kernel = SelectGemmKernel(M, N, K);
@@ -10617,6 +10622,10 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         var bufferB = (HipGpuBuffer)B;
         var bufferC = (HipGpuBuffer)C;
 
+        // CDNA: the tuned MFMA GEMM (shape tiers, fixed-order split-K, XCD swizzle; #1747 step D).
+        if (TryTunedMfmaGemm(MatrixCoreGemmInput.Float32, A, B, C, M, N, K, alpha, beta, stream, synchronize))
+            return;
+
         IntPtr kernel = SelectGemmKernel(M, N, K);
         if (kernel == IntPtr.Zero)
         {
@@ -11934,6 +11943,8 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
         DisposeCompiledCodegenKernels();
         DisposeGeneratedFusedKernels();
+        DisposeMatrixCoreModules();
+        DisposeMatrixCoreMoeAttentionModule();
         DisposeMultiTensorTable();
 
         if (_normModule != IntPtr.Zero)

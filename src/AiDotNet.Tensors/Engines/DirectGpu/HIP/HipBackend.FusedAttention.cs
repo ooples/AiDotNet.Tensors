@@ -14,7 +14,11 @@ public sealed partial class HipBackend : IFusedAttentionBackend, IFusedAttention
 
     void IFusedAttentionBackend.FusedAttentionForward(IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer o, IGpuBuffer lse,
         IGpuBuffer? mask, in FusedAttentionParams p, int headDim)
-        => P.Forward(this, LaunchBatch, q, k, v, o, lse, mask, p, headDim);
+    {
+        // CDNA: the MFMA forward (#1747 step F); the backward reads its o and lse through the portable kernels.
+        if (!TryMatrixCoreAttentionForward(q, k, v, o, lse, mask, p, headDim))
+            P.Forward(this, LaunchBatch, q, k, v, o, lse, mask, p, headDim);
+    }
 
     void IFusedAttentionBackend.FusedAttentionBackward(IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer o, IGpuBuffer dO,
         IGpuBuffer lse, IGpuBuffer? mask, IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, in FusedAttentionParams p, int headDim,

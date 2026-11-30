@@ -259,9 +259,25 @@ internal sealed class DirectPtxRuntime : IDisposable
         return new ContextScope(_context);
     }
 
+    // Per thread, like CudaBackend's capture depth: both captures are CU_STREAM_CAPTURE_MODE_THREAD_LOCAL.
+    [ThreadStatic] private static int t_captureDepth;
+
+    /// <summary>True while this thread has a Direct-PTX runtime stream capture open.</summary>
+    internal static bool IsCapturingOnThisThread => t_captureDepth > 0;
+
+    private long _hostTransfersDuringCapture;
+
+    /// <summary>Host transfers and synchronous allocations this runtime was asked for while the thread was capturing
+    /// (see <see cref="CudaBackend.HostTransfersDuringCapture"/>, which includes a backend's own runtime; for tests).</summary>
+    internal long HostTransfersDuringCapture => System.Threading.Interlocked.Read(ref _hostTransfersDuringCapture);
+
+    internal void CountHostTransferIfCapturing()
+        => CudaBackend.CountHostTransferIfCapturing(ref _hostTransfersDuringCapture, ownCaptureActive: false);
+
     internal DirectPtxBuffer AllocateBytes(nuint bytes)
     {
         if (bytes == 0) throw new ArgumentOutOfRangeException(nameof(bytes));
+        CountHostTransferIfCapturing();   // a synchronous cuMemAlloc
         using var _ = Enter();
         Check(CudaAccountedMemory.Alloc(out IntPtr pointer, checked((ulong)bytes)), "cuMemAlloc");
         return new DirectPtxBuffer(this, pointer, bytes);
@@ -449,7 +465,9 @@ internal sealed class DirectPtxRuntime : IDisposable
         }
         try
         {
-            launch();
+            t_captureDepth++;
+            try { launch(); }
+            finally { t_captureDepth--; }
             // EndCapture terminates the capture even when it reports an error. Mark
             // the attempt first so no failure below can issue a second EndCapture.
             endCaptureCalled = true;
@@ -611,7 +629,9 @@ internal sealed class DirectPtxRuntime : IDisposable
             Check(CudaNativeBindings.cuEventRecordWithFlags(
                 start, _stream, CudaNativeBindings.CU_EVENT_RECORD_EXTERNAL),
                 "cuEventRecordWithFlags(tuner start)");
-            for (int i = 0; i < launchesPerSample; i++) launch();
+            t_captureDepth++;
+            try { for (int i = 0; i < launchesPerSample; i++) launch(); }
+            finally { t_captureDepth--; }
             Check(CudaNativeBindings.cuEventRecordWithFlags(
                 stop, _stream, CudaNativeBindings.CU_EVENT_RECORD_EXTERNAL),
                 "cuEventRecordWithFlags(tuner stop)");
@@ -800,6 +820,7 @@ internal sealed class DirectPtxBuffer : IDisposable
     {
         nuint bytes = checked((nuint)source.Length * (nuint)sizeof(T));
         if (bytes > ByteLength) throw new ArgumentException("Source is larger than the device buffer.", nameof(source));
+        _runtime.CountHostTransferIfCapturing();
         using var _ = _runtime.Enter();
         // Do not let a host write race earlier work on this runtime's stream.
         // A stream-local barrier preserves ordering without stalling unrelated
@@ -839,6 +860,7 @@ internal sealed class DirectPtxBuffer : IDisposable
     {
         nuint bytes = checked((nuint)destination.Length * (nuint)sizeof(T));
         if (bytes > ByteLength) throw new ArgumentException("Destination is larger than the device buffer.", nameof(destination));
+        _runtime.CountHostTransferIfCapturing();
         using var _ = _runtime.Enter();
         // The null-stream DtoH copy does not wait for work in the runtime's
         // non-blocking stream. Make Download independently correct even when a

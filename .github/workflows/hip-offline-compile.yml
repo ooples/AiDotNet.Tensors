@@ -6,8 +6,9 @@ name: HIP Offline Compile Gate
 # that does not compile for a target ships unnoticed: the MFMA GEMM module once used an intrinsic that does not exist
 # (__builtin_amdgcn_mfma_f32_32x32x8f32), which failed the module on every CDNA GPU and left the HIP backend
 # unavailable there. clang compiles HIP device code for any AMD target on an ordinary ubuntu runner, so this gate
-# compiles every self-contained HIP source for CDNA (gfx908, gfx90a, gfx942, gfx950) and RDNA (gfx1030, gfx1100), and
-# requires the MFMA GEMM module to emit v_mfma instructions on the CDNA targets.
+# compiles every module the HIP backend builds (dumped through the backend's own source assembly, tools/HipSourceDump) for
+# CDNA (gfx908, gfx90a, gfx942, gfx950) and RDNA (gfx1030, gfx1100, gfx1151, gfx1200, gfx1201), requires the matrix-core modules to emit
+# their MFMA / WMMA instructions, and runs the matrix-core kernels through a lane-level layout emulation.
 
 on:
   # Pull requests and pushes run this workflow through ci.yml, so each push is one CI run with one cancel
@@ -26,7 +27,7 @@ permissions:
 jobs:
   hip-offline-compile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,5 +40,23 @@ jobs:
           sudo apt-get install -y -q clang-20 libamdhip64-dev
           clang-20 --version | head -1
 
-      - name: Compile every HIP kernel source for CDNA and RDNA targets
-        run: python3 scripts/ci/check-hip-kernels-offline.py --clang clang-20 --rocm-path /usr
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+          dotnet-quality: 'preview'
+
+      # Every module exactly as HipBackend hands it to hiprtc (HipBackend.EnumerateKernelSources), per target: this is
+      # what covers the sources the backend assembles at runtime.
+      - name: Dump the HIP kernel modules
+        run: |
+          dotnet build tools/HipSourceDump/HipSourceDump.csproj --configuration Release
+          dotnet tools/HipSourceDump/bin/Release/net10.0/HipSourceDump.dll "$RUNNER_TEMP/hip-src" gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100,gfx1151,gfx1200,gfx1201
+
+      - name: Compile every HIP kernel module for CDNA and RDNA targets
+        run: python3 scripts/ci/check-hip-kernels-offline.py --clang clang-20 --rocm-path /usr --dump-dir "$RUNNER_TEMP/hip-src"
+
+      # The matrix-core kernels' exact source run on the CPU through a lane-level emulation of AMD's documented MFMA /
+      # WMMA register layouts, against the HipMatrixCoreNumerics contract (no AMD GPU in CI).
+      - name: Emulate the matrix-core kernels
+        run: python3 scripts/ci/hip-emu/run-emulation.py --clang clang-20 --dump-dir "$RUNNER_TEMP/hip-src"

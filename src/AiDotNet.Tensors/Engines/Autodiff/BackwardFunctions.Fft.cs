@@ -87,7 +87,7 @@ internal static partial class BackwardFunctions<T>
         }
 
         var factor = MathHelper.GetNumericOperations<T>().FromDouble(scale);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], engine.TensorMultiplyScalar(real, factor), engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], engine.TensorMultiplyScalar(imag, factor), engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], engine.TensorMultiplyScalar(real, factor), engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], engine.TensorMultiplyScalar(imag, factor), engine);
     }
 }

@@ -83,7 +83,7 @@ internal static unsafe partial class WinogradF43
 
     /// <summary>Whether the direct forward and input gradient run their 512-bit tile on a full-rate unit: the host is
     /// <see cref="CpuMicroarchitecture.FullRateVector512"/> and <see cref="DirectConvAvx2.UsesAvx512Kernel"/> (.NET 9+,
-    /// AIDOTNET_DIRECT_CONV_AVX512 not 0). Otherwise the direct kernel runs 256-bit or half-rate and F(4x4) takes
+    /// CpuConvolutionOptions.UseAvx512Convolution on). Otherwise the direct kernel runs 256-bit or half-rate and F(4x4) takes
     /// fewer patches.</summary>
     internal static bool DirectKernelIsFullRate512 => CpuMicroarchitecture.FullRateVector512 && DirectConvAvx2.UsesAvx512Kernel;
 

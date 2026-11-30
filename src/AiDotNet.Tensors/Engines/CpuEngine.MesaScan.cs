@@ -243,10 +243,10 @@ public partial class CpuEngine
                 dw0.GetDataArray()!, regularization, batch, time, model, heads, dim);
         }
 
-        DifferentiableOps.AccumulateGrad(grads, q, dq, engine);
-        DifferentiableOps.AccumulateGrad(grads, k, dk, engine);
-        DifferentiableOps.AccumulateGrad(grads, v, dv, engine);
-        DifferentiableOps.AccumulateGrad(grads, w0, dw0, engine);
+        if (DifferentiableOps.IsGradientRequired(q)) DifferentiableOps.AccumulateGrad(grads, q, dq, engine);
+        if (DifferentiableOps.IsGradientRequired(k)) DifferentiableOps.AccumulateGrad(grads, k, dk, engine);
+        if (DifferentiableOps.IsGradientRequired(v)) DifferentiableOps.AccumulateGrad(grads, v, dv, engine);
+        if (DifferentiableOps.IsGradientRequired(w0)) DifferentiableOps.AccumulateGrad(grads, w0, dw0, engine);
     }
 
     // The create-graph path of MesaScanBackward, kept out of it so its first-order path allocates no closure.

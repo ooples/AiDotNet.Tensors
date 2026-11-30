@@ -257,6 +257,12 @@ internal static class DifferentiableOps
         internal static HashSet<Tensor<T>>? Current;
     }
 
+    /// <summary>The requested-source reachability set in force, null when none is.</summary>
+    internal static HashSet<Tensor<T>>? CurrentGradientRelevance<T>() => GradientRelevance<T>.Current;
+
+    /// <summary>The walk-free leaf filter in force, null when none is.</summary>
+    internal static HashSet<Tensor<T>>? CurrentGradientLeafSources<T>() => GradientLeafSources<T>.Current;
+
     /// <summary>Installs a requested-source gradient filter for one nested backward scope.</summary>
     internal static GradientRelevanceScope<T> PushGradientRelevance<T>(
         HashSet<Tensor<T>>? relevantTensors)

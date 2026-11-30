@@ -2389,10 +2389,12 @@ public sealed partial class CuDnnConvolution : IDisposable
         ulong size = exactSize || oldIsFreeable ? requiredSize : Math.Max(requiredSize, _workspaceSize * 2);
         // Past this process's GpuMemoryBudget a request is refused as the driver refuses one: out of memory.
         IntPtr grown = IntPtr.Zero;
+        AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();
         result = WithinBudget(size) ? CuBlasNative.cuMemAlloc(out grown, size) : CudaResult.OutOfMemory;
         if (result == CudaResult.OutOfMemory && size > requiredSize)
         {
             size = requiredSize;
+            AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();
             result = WithinBudget(size) ? CuBlasNative.cuMemAlloc(out grown, size) : CudaResult.OutOfMemory;
         }
         if (result != CudaResult.Success)

@@ -76,9 +76,13 @@ public sealed partial class CuDnnConvolution
         internal readonly CuDnnConvolutionDescriptor Convolution = new();
         internal int Algorithm = UnsupportedFormats;
         internal ulong Workspace;
+        // The backend API's timed plan for a 16-bit pass, run instead of the algorithm where the buffers suit it.
+        internal ChannelsLastEnginePlan? Engine;
 
         public void Dispose()
         {
+            Engine?.Dispose();
+            Engine = null;
             Convolution.Dispose();
             Filter.Dispose();
             Output.Dispose();
@@ -134,11 +138,12 @@ public sealed partial class CuDnnConvolution
                     padW, strideH, strideW, dilationH, dilationW, inputNhwc, outputNhwc, filterNhwc, mathType, dataType);
                 transient = plan;   // released by the finally until it is cached: a search that throws leaks nothing
                 // Inside a capture no search can run: the pass takes the heuristic's choice, for this call only.
+                float legacyMilliseconds = float.MaxValue;
                 int algorithm = capturing
                     ? HeuristicChannelsLast(pass, plan.Input.Handle, plan.Output.Handle, plan.Filter.Handle,
                         plan.Convolution.Handle, mathType, deterministic)
                     : FindChannelsLast(pass, a, b, c, plan.Input.Handle, plan.Output.Handle,
-                        plan.Filter.Handle, plan.Convolution.Handle, mathType, deterministic);
+                        plan.Filter.Handle, plan.Convolution.Handle, mathType, deterministic, out legacyMilliseconds);
                 if (algorithm < 0 && !capturing)
                 {
                     // The search measured every algorithm and none runs these formats: remembered, so the caller's
@@ -153,6 +158,23 @@ public sealed partial class CuDnnConvolution
                     : pass == 0 ? (int)CuDnnNative.CudnnConvolutionFwdAlgo.ImplicitPrecompGemm
                     : (int)CuDnnNative.CudnnConvolutionBwdDataAlgo.Algo1;   // Algo1 for both backward passes
                 if (!TryQueryChannelsLastWorkspace(pass, plan)) return false;   // the finally releases it
+                // A 16-bit pass also times the engines cuDNN's backend API ranks: the legacy queries above reach only
+                // the engines behind its algorithm enums, and for the parity ResNet-18 FP16 step those ran its
+                // convolutions in 1.8 ms against the 1.2 ms of the CUTLASS/xmma kernels PyTorch's cudnn_frontend
+                // times (one backward filter pass took cuDNN's wgrad_alg0 engine, 0.15 ms per call) (#1751).
+                // It runs the pass where its fastest plan beats the algorithm's measured time.
+                if (!capturing && ChannelsLastEnginePlans && dataType != CuDnnNative.CudnnDataType.Float)
+                {
+                    CountEnginePlanTried();
+                    plan.Engine = BuildChannelsLastEnginePlan(pass, a, b, c, n, channels, h, w, k, filterH, filterW,
+                        outputHeight, outputWidth, padH, padW, strideH, strideW, dilationH, dilationW, inputNhwc,
+                        outputNhwc, filterNhwc, mathType, deterministic, dataType);
+                    if (plan.Engine is { } engine && engine.Milliseconds > legacyMilliseconds)
+                    {
+                        engine.Dispose();
+                        plan.Engine = null;
+                    }
+                }
                 if (!capturing)
                 {
                     transient = null;   // cached: the backend's Dispose releases it
@@ -212,6 +234,9 @@ public sealed partial class CuDnnConvolution
 
     private bool LaunchChannelsLastPlan(int pass, ChannelsLastPlan plan, IntPtr a, IntPtr b, IntPtr c, bool capturing)
     {
+        if (plan.Engine is { } engine && Aligned(a) && Aligned(b) && Aligned(c) && LaunchEnginePlan(pass, engine, a, b, c,
+                capturing))
+            return true;
         IntPtr x = plan.Input.Handle, y = plan.Output.Handle, wd = plan.Filter.Handle, cd = plan.Convolution.Handle;
         int algorithm = plan.Algorithm;
         ulong workspaceSize = plan.Workspace;
@@ -237,6 +262,25 @@ public sealed partial class CuDnnConvolution
                     (CuDnnNative.CudnnConvolutionBwdFilterAlgo)algorithm, workspace, workspaceSize, ref beta, wd, c),
             };
             CuDnnContext.CheckStatus(status, "ConvolutionChannelsLast pass " + pass);
+            DirectGpu.GpuLaunchProbe.OnLaunch();
+        }
+        return true;
+    }
+
+    // The pass on its engine plan; false when a capture cannot grow the workspace it asks or cuDNN refuses the launch.
+    private bool LaunchEnginePlan(int pass, ChannelsLastEnginePlan engine, IntPtr a, IntPtr b, IntPtr c, bool capturing)
+    {
+        lock (_context.StreamBindingLock)
+        lock (_workspaceLock)
+        {
+            if (engine.Workspace > 0)
+            {
+                if (_workspaceSize < engine.Workspace && capturing) return false;
+                EnsureWorkspaceUnlocked(engine.Workspace);
+            }
+            if (!ExecuteEnginePlan(pass, engine, a, b, c, engine.Workspace > 0 ? _workspace : IntPtr.Zero,
+                    _context.Handle))
+                return false;   // the legacy algorithm runs the pass
             DirectGpu.GpuLaunchProbe.OnLaunch();
         }
         return true;
@@ -300,8 +344,9 @@ public sealed partial class CuDnnConvolution
     }
 
     private int FindChannelsLast(int pass, IntPtr a, IntPtr b, IntPtr c, IntPtr x, IntPtr y, IntPtr wd, IntPtr cd,
-        CuDnnNative.CudnnMathType mathType, bool deterministic)
+        CuDnnNative.CudnnMathType mathType, bool deterministic, out float bestMilliseconds)
     {
+        bestMilliseconds = float.MaxValue;
         const int requested = 16;
         int size = Marshal.SizeOf<CuDnnNative.CudnnConvolutionAlgoPerf>();
         IntPtr results = Marshal.AllocHGlobal(size * requested);
@@ -309,6 +354,7 @@ public sealed partial class CuDnnConvolution
         try
         {
             ulong scratchSize = ChannelsLastMaxWorkspace;
+            AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();
             if (CuBlasNative.cuMemAlloc(out scratch, scratchSize) != CudaResult.Success)
             {
                 scratch = IntPtr.Zero;
@@ -365,7 +411,12 @@ public sealed partial class CuDnnConvolution
             foreach (var perf in candidates)
             {
                 if (perf.Time > bestTime * 1.03f) continue;
-                if (best < 0 || (ulong)perf.Memory < bestMemory) { best = perf.Algo; bestMemory = (ulong)perf.Memory; }
+                if (best < 0 || (ulong)perf.Memory < bestMemory)
+                {
+                    best = perf.Algo;
+                    bestMemory = (ulong)perf.Memory;
+                    bestMilliseconds = perf.Time;
+                }
             }
             return best;
         }

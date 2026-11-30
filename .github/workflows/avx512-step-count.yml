@@ -1,0 +1,139 @@
+name: AVX-512 step-count ratchet
+
+# #1706: StepCountRatchetTests keys each CPU case by vector ISA (cpu:avx2, cpu:avx512, cpu:avx512-halfrate). The build job
+# lands on an AVX-512 runner only some of the time, so the AVX-512 code paths' per-step allocations (the 512-bit conv tiles,
+# #1445) went unratcheted on most runs. This workflow runs the CPU cases with AVX-512:
+#   - natively whenever the runner has it (every event);
+#   - under Intel SDE (Sapphire Rapids, about 15-30 min) otherwise, but only where it matters: the nightly schedule, a
+#     manual run, or a pull request / push that changes CPU-side library code (anything under src/AiDotNet.Tensors except
+#     the GPU backends), the parity harness or the baseline;
+#   - otherwise it stops after the decision step.
+# Allocations are counted, not timed, so emulation does not change them. Called from ci.yml as a job of its own: no
+# required check waits on it.
+
+on:
+  workflow_call:
+  schedule:
+    - cron: '30 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Pinned: Intel SDE 9.58.0 (2025-06-16) for Linux and its SHA-256. A mismatch or a failed download fails the job when
+  # SDE is required; there is no fallback to another version.
+  SDE_URL: https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz
+  SDE_SHA256: f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0
+
+jobs:
+  avx512-step-count:
+    if: "${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(main): release')) && !startsWith(github.head_ref, 'release-please--') }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Decide (native AVX-512, SDE, or skip)
+      id: mode
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT: ${{ github.event_name }}
+        REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PUSH_BEFORE: ${{ github.event.before }}
+        PUSH_AFTER: ${{ github.event.after }}
+      run: |
+        set -euo pipefail
+        if lscpu | grep -qiw avx512f; then echo "mode=native" >> "$GITHUB_OUTPUT"; echo "AVX-512 runner: native run."; exit 0; fi
+        mode=skip
+        case "$EVENT" in
+          schedule|workflow_dispatch) mode=sde ;;
+          pull_request|push)
+            if [ "$EVENT" = pull_request ]; then
+              files="$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')"
+            elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]; then
+              files="$(gh api "repos/$REPO/compare/$PUSH_BEFORE...$PUSH_AFTER" --jq '.files[].filename')"
+              # The compare endpoint lists at most 300 files: a list that long may omit a CPU-side change, so run.
+              if [ "$(printf '%s\n' "$files" | grep -c .)" -ge 300 ]; then files="src/AiDotNet.Tensors/"; fi
+            else
+              files="src/AiDotNet.Tensors/"   # a new branch: no base to compare, so run
+            fi
+            # Anything that can change a CPU training step's allocations: the library outside the GPU backends (GEMM,
+            # CpuEngine, the compiled plan, autodiff, the conv kernels), the parity harness and the baseline.
+            if printf '%s\n' "$files" | grep -v '^src/AiDotNet\.Tensors/Engines/DirectGpu/' \
+                 | grep -qE '^(src/AiDotNet\.Tensors/|tests/AiDotNet\.Tensors\.Tests/Parity/|parity/step-count-baseline\.json|\.github/workflows/avx512-step-count\.yml)'; then
+              mode=sde
+            fi ;;
+        esac
+        echo "mode=$mode" >> "$GITHUB_OUTPUT"
+        if [ "$mode" = skip ]; then
+          echo "No AVX-512 on this runner and no CPU-side change: skipped (SDE runs nightly, on manual runs and on CPU-side changes)."
+        fi
+
+    - name: Fetch Intel SDE (pinned, SHA-256 verified)
+      if: steps.mode.outputs.mode == 'sde'
+      run: |
+        set -euo pipefail
+        curl -fsSL --retry 3 --retry-delay 5 "$SDE_URL" -o "$RUNNER_TEMP/sde.tar.xz" \
+          || { echo "::error::Intel SDE download failed ($SDE_URL); the cpu:avx512 ratchet cannot run on this non-AVX-512 runner."; exit 1; }
+        echo "$SDE_SHA256  $RUNNER_TEMP/sde.tar.xz" | sha256sum -c - \
+          || { echo "::error::Intel SDE checksum mismatch for $SDE_URL."; exit 1; }
+        mkdir -p "$RUNNER_TEMP/sde"
+        tar -xf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP/sde" --strip-components=1
+        test -x "$RUNNER_TEMP/sde/sde64"
+
+    - name: Setup .NET
+      if: steps.mode.outputs.mode != 'skip'
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      with:
+        dotnet-version: '10.0.x'
+        dotnet-quality: 'preview'
+
+    - name: Build tests (net10.0)
+      if: steps.mode.outputs.mode != 'skip'
+      run: dotnet build tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --framework net10.0
+
+    # Both keys of an AVX-512 host: its own (cpu:avx512 on a full-rate unit or SDE, cpu:avx512-halfrate on Zen 4) and, on a
+    # full-rate host, the half-rate routes through CompiledStep_Cpu_HalfRate512_CountsDoNotRise.
+    - name: CPU step-count ratchet with AVX-512
+      if: steps.mode.outputs.mode != 'skip'
+      env:
+        MODE: ${{ steps.mode.outputs.mode }}
+      run: |
+        set -uo pipefail
+        log="$RUNNER_TEMP/step-count-avx512.log"
+        runner=()
+        if [ "$MODE" = sde ]; then
+          export DOTNET_EnableWriteXorExecute=0
+          runner=("$RUNNER_TEMP/sde/sde64" -spr --)
+        fi
+        "${runner[@]}" dotnet test tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --no-build --framework net10.0 \
+          --filter "FullyQualifiedName~StepCountRatchetTests.CompiledStep_Cpu_" \
+          --logger "console;verbosity=detailed" | tee "$log"
+        status=${PIPESTATUS[0]}
+        # The cases key themselves by what the runtime reports; a run that did not see AVX-512 measured nothing here.
+        if ! grep -qE ':cpu:avx512(-halfrate)?: ' "$log"; then
+          echo "::error::The step-count ratchet did not run under AVX-512 (Vector512 not hardware-accelerated in the test host)."
+          status=1
+        fi
+        # A deferral (no baseline for a key) is a skip, which dotnet test does not fail on; here it must be recorded first.
+        if grep -q 'DEFERRED: no baseline for [a-z0-9]*:cpu:avx512' "$log"; then
+          echo "::error::An AVX-512 step-count key has no baseline; add the DEFERRED line's measured entry to parity/step-count-baseline.json."
+          status=1
+        fi
+        {
+          echo "## CPU step-count ratchet, AVX-512 (#1706, $MODE)"
+          echo '```'
+          grep -E ':cpu:avx512|IMPROVED|allocates' "$log" | sed 's/^\s*\[xUnit[^]]*\]\s*//' | cut -c1-400 | sort -u || true
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit "$status"
+
+    - name: Upload the AVX-512 step-count log
+      if: always() && steps.mode.outputs.mode != 'skip'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: step-count-avx512-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/step-count-avx512.log
+        if-no-files-found: ignore

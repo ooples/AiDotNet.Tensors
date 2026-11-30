@@ -118,7 +118,7 @@ jobs:
           {
             echo '## PyTorch parity ratchet'
             echo '```'
-            grep -E 'PyTorch [0-9]|mapped |step ratio|DEFERRED|regressed|Gaps (rose|fell)|phase|forward|backward|optimizer|^\s+step ' "$RUNNER_TEMP/ratchet.log" | sed 's/^\s*\[xUnit[^]]*\]\s*//' | head -60 || true
+            grep -E 'PyTorch [0-9]|mapped |step ratio|cpu kernels|DEFERRED|regressed|Gaps (rose|fell)|phase|forward|backward|optimizer|^\s+step ' "$RUNNER_TEMP/ratchet.log" | sed 's/^\s*\[xUnit[^]]*\]\s*//' | head -60 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -191,7 +191,7 @@ jobs:
         # Which losses come from this library's AVX-512 dispatch: the same networks and operations with the runtime's
         # AVX-512 support hidden (DOTNET_EnableAVX512=0, the .NET 10 switch for the whole AVX-512 group; .NET 10 no longer reads
         # the per-ISA DOTNET_EnableAVX512F), then with one AVX-512 route at a time switched to its AVX2
-        # counterpart (the direct convolution kernel, the 6x32 direct GEMM tile, the packed GEMM's 16x16 tile), against
+        # counterpart (every 512-bit convolution tile via the test host's AIDOTNET_TEST_CPU_CONV_AVX512, which sets CpuConvolutionOptions; the 6x32 direct GEMM tile, the packed GEMM's 16x16 tile), against
         # the same PyTorch. An AVX2 runner runs the default mode only.
         if: ${{ inputs.isa_ab }}
         continue-on-error: true
@@ -202,7 +202,7 @@ jobs:
           python tools/parity/cpu_op_breakdown_torch.py > "$RUNNER_TEMP/ops-torch.log"
           modes="on="
           if grep -q avx512f /proc/cpuinfo; then
-            modes="$modes off=DOTNET_EnableAVX512=0 conv-avx2=AIDOTNET_DIRECT_CONV_AVX512=0 direct-gemm-avx2=AIDOTNET_V512_DIRECT=0 packed-gemm-avx2=AIDOTNET_AVX512_GEMM_TILE=0 streaming-avx512=AIDOTNET_AVX512_STREAMING=1"
+            modes="$modes off=DOTNET_EnableAVX512=0 conv-avx2=AIDOTNET_TEST_CPU_CONV_AVX512=0 direct-gemm-avx2=AIDOTNET_V512_DIRECT=0 packed-gemm-avx2=AIDOTNET_AVX512_GEMM_TILE=0 streaming-avx512=AIDOTNET_AVX512_STREAMING=1"
           fi
           for spec in $modes; do
             mode="${spec%%=*}"; setting="${spec#*=}"
@@ -217,7 +217,7 @@ jobs:
             {
               echo "## AVX-512 $mode ${setting}"
               echo '```'
-              grep -E 'PyTorch [0-9]|takes [0-9.]+x|step ratio|Slowest phase' "$RUNNER_TEMP/isa-$mode.log" | sed 's/^\s*\[xUnit[^]]*\]\s*//' | cut -c1-400 | head -40 || true
+              grep -E 'PyTorch [0-9]|takes [0-9.]+x|step ratio|cpu kernels|Slowest phase' "$RUNNER_TEMP/isa-$mode.log" | sed 's/^\s*\[xUnit[^]]*\]\s*//' | cut -c1-400 | head -40 || true
               cat "$RUNNER_TEMP/ops-$mode.txt"
               echo '```'
             } | tee -a "$RUNNER_TEMP/isa.md"
@@ -231,7 +231,14 @@ jobs:
             if [ -f "$RUNNER_TEMP/isa.md" ]; then cat "$RUNNER_TEMP/cpu.txt" "$RUNNER_TEMP/isa.md"; fi
             echo '## Distance to PyTorch parity'
             echo '```'
-            grep -E 'Tensors is missing|^\s+[a-zA-Z.]+ \([0-9]+\):|PyTorch [0-9]|mapped |takes [0-9.]+x|step ratio|Slowest phase' "$RUNNER_TEMP/parity.log" | sed 's/^\s*\[xUnit[^]]*\]\s*//' | cut -c1-400 | head -80 || true
+            grep -E 'Tensors is missing|^\s+[a-zA-Z.]+ \([0-9]+\):|PyTorch [0-9]|mapped |takes [0-9.]+x|step ratio|cpu kernels|Slowest phase' "$RUNNER_TEMP/parity.log" | sed 's/^\s*\[xUnit[^]]*\]\s*//' | cut -c1-400 | head -100 || true
+            echo '```'
+            # #1445's gate: the CNN and ResNet-18 CPU step ratios (ours over PyTorch's best, at most 1.0), with the CPU and
+            # whether our 512-bit direct-convolution tiles ran. Hosted runners of one model differ in exposing AVX-512.
+            echo '## CPU convolution networks (#1445)'
+            echo '```'
+            cat "$RUNNER_TEMP/cpu.txt" 2>/dev/null || true
+            grep -E '(cnn|resnet18) on cpu \[|cpu kernels|step ratio' "$RUNNER_TEMP/parity.log" | grep -A2 -E '(cnn|resnet18) on cpu \[' | sed 's/^\s*\[xUnit[^]]*\]\s*//' | cut -c1-200 || true
             echo '```'
             if [ -f "$RUNNER_TEMP/ops.txt" ]; then
               echo '## Per-operation breakdown'

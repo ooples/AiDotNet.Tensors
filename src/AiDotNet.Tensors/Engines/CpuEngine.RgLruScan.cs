@@ -402,10 +402,10 @@ public partial class CpuEngine
                 batch, seqLen, recDim);
         }
 
-        DifferentiableOps.AccumulateGrad(grads, value, dV, engine);
-        DifferentiableOps.AccumulateGrad(grads, recGate, dR, engine);
-        DifferentiableOps.AccumulateGrad(grads, inpGate, dI, engine);
-        DifferentiableOps.AccumulateGrad(grads, decay, dDecay, engine);
+        if (DifferentiableOps.IsGradientRequired(value)) DifferentiableOps.AccumulateGrad(grads, value, dV, engine);
+        if (DifferentiableOps.IsGradientRequired(recGate)) DifferentiableOps.AccumulateGrad(grads, recGate, dR, engine);
+        if (DifferentiableOps.IsGradientRequired(inpGate)) DifferentiableOps.AccumulateGrad(grads, inpGate, dI, engine);
+        if (DifferentiableOps.IsGradientRequired(decay)) DifferentiableOps.AccumulateGrad(grads, decay, dDecay, engine);
     }
 
     // The create-graph path of RgLruScanBackward, kept out of it so its first-order path allocates no closure.
