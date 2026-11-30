@@ -16,15 +16,25 @@ internal static class KnowledgeDistillationKernelLimits
 
     /// <summary>
     /// Number of <see cref="float"/> elements stored per row in <c>rowStats</c> for full-vocabulary distillation:
-    /// <c>[lseStudentTemp, lseTeacherTemp, lseStudentHard, rowTotalLoss]</c>.
+    /// <c>[maxStudent, logSumExpStudentShifted, maxTeacher, logSumExpTeacherShifted, logSumExpStudentHardShifted, rowTotalLoss]</c>.
     /// </summary>
-    internal const int FullRowStatsStride = 4;
+    internal const int FullRowStatsStride = 6;
 
     /// <summary>
-    /// Number of <see cref="float"/> elements stored per row in <c>rowStats</c> for sparse Top-K + tail-bucket distillation:
-    /// <c>[lseStudentTemp, lseStudentHard, teacherTopMass, teacherTailMass, logStudentTailProb, rowTotalLoss]</c>.
+    /// Zero-based slot index within each row of <c>rowStats</c> holding <c>rowTotalLoss</c> for full-vocabulary distillation.
     /// </summary>
-    internal const int SparseRowStatsStride = 6;
+    internal const int FullRowLossSlot = 5;
+
+    /// <summary>
+    /// Number of <see cref="float"/> elements stored per row in <c>rowStats</c> for sparse Top-K + tail-bucket distillation
+    /// (8-float aligned): <c>[maxStudent, logSumExpStudentShifted, logSumExpStudentHardShifted, teacherTopMass, teacherTailMass, logStudentTailProb, rowTotalLoss, pad]</c>.
+    /// </summary>
+    internal const int SparseRowStatsStride = 8;
+
+    /// <summary>
+    /// Zero-based slot index within each row of <c>rowStats</c> holding <c>rowTotalLoss</c> for sparse Top-K distillation.
+    /// </summary>
+    internal const int SparseRowLossSlot = 6;
 }
 
 /// <summary>
@@ -32,11 +42,20 @@ internal static class KnowledgeDistillationKernelLimits
 /// across all six DirectGpu backends (CUDA, HIP, OpenCL, Vulkan, Metal, and WebGPU) with zero <c>[rows, cols]</c>
 /// intermediate allocations and zero host synchronizations.
 /// </summary>
+/// <remarks>
+/// <para><b>Index Validation Contract:</b></para>
+/// <list type="bullet">
+/// <item><description>Host-backed <c>trueTargetIndices</c> (<c>&gt;= cols</c>) and <c>teacherTopIndices</c> (out-of-range or duplicate within a row)
+/// are validated eagerly by the engine to match <see cref="CpuEngine"/> exception semantics (<see cref="System.ArgumentOutOfRangeException"/> / <see cref="System.ArgumentException"/>).</description></item>
+/// <item><description>Negative entries in <c>trueTargetIndices</c> (<c>&lt; 0</c>, such as <c>-1</c> or <c>-100</c>) act as padding ignore-indices contributing zero hard loss and zero hard gradient.</description></item>
+/// <item><description>For device-produced index buffers in compiled graphs, all six backends enforce defensive in-kernel bounds guards (<c>0 &lt;= idx &lt; cols</c>) so out-of-range indices never read or write out-of-bounds device memory.</description></item>
+/// </list>
+/// </remarks>
 internal interface IKnowledgeDistillationBackend
 {
     /// <summary>
     /// Computes the forward pass of full-vocabulary temperature-scaled KL + optional hard cross-entropy distillation loss,
-    /// writing per-row statistics to <paramref name="rowStats"/> (<c>4 * rows</c> floats) and the batch-mean scalar loss
+    /// writing per-row statistics to <paramref name="rowStats"/> (<c>6 * rows</c> floats) and the batch-mean scalar loss
     /// to <paramref name="lossOut"/>[0].
     /// </summary>
     bool TryDistillationLossForward(
@@ -71,7 +90,7 @@ internal interface IKnowledgeDistillationBackend
 
     /// <summary>
     /// Computes the forward pass of <c>(K + 1)</c>-outcome sparse Top-K + remainder tail-bucket distillation loss in
-    /// <c>O(cols + k)</c> time per row, writing per-row statistics to <paramref name="rowStats"/> (<c>6 * rows</c> floats)
+    /// <c>O(cols + k)</c> time per row, writing per-row statistics to <paramref name="rowStats"/> (<c>8 * rows</c> floats)
     /// and the batch-mean scalar loss to <paramref name="lossOut"/>[0].
     /// </summary>
     bool TrySparseTopKDistillationLossForward(

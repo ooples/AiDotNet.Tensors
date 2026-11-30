@@ -415,12 +415,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         var vec = tensor.DataVector;
         if (_persistentBufferCache.ContainsKey(vec) || _pendingPersistentRoles.TryGetValue(vec, out _))
             return true;
-        if (vec.TryGetBackingArraySegmentForReadOnlyAccess(out var arr, out _) && arr is not null)
-        {
-            if (_persistentBufferCache.ContainsKey(arr) || _pendingPersistentRoles.TryGetValue(arr, out _))
-                return true;
-        }
-        return false;
+        return vec.TryGetBackingArraySegmentForReadOnlyAccess(out var arr, out _)
+            && arr is not null
+            && (_persistentBufferCache.ContainsKey(arr) || _pendingPersistentRoles.TryGetValue(arr, out _));
     }
 
     private bool TryGetPendingPersistentRole<T>(Tensor<T> tensor, T[]? backingArray, out PersistentTensorRole role)
@@ -514,7 +511,23 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         object primaryKey = (object?)backingArray ?? tensor.DataVector;
         object? secondaryKey = backingArray is not null ? tensor.DataVector : null;
         int minElements = backingArray is not null ? backingArray.Length : tensor.Length;
-        _ = TryPromoteKeyFromActivationToPersistent(backend, primaryKey, secondaryKey, role, hostVersion, minElements, out _);
+        if (!TryPromoteKeyFromActivationToPersistent(backend, primaryKey, secondaryKey, role, hostVersion, minElements, out _))
+        {
+            InvalidateActivationCacheEntry(primaryKey);
+            if (secondaryKey is not null && !ReferenceEquals(secondaryKey, primaryKey))
+                InvalidateActivationCacheEntry(secondaryKey);
+            if (tensor._gpuBuffer is not null
+                && tensor._gpuBufferVersion != hostVersion
+                && !Helpers.HostSync.IsPending(primaryKey))
+            {
+                tensor._gpuBuffer = null;
+                tensor._gpuBackend = null;
+                tensor._gpuBufferVersion = -1;
+                tensor._gpuBufferIsSplitComplex = false;
+                tensor._gpuBufferContainsRawInt32 = false;
+                tensor._gpuBufferContainsRawInt64 = false;
+            }
+        }
     }
 
     // Version tracking for invalidation
@@ -1554,11 +1567,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (array is Array sliceKeyArray && _persistentSliceCache.TryGetValue(sliceKeyArray, out var sliceMap))
         {
             _persistentSliceCache.Remove(sliceKeyArray);
-            foreach (var kv in sliceMap)
+            foreach (var sliceEntry in sliceMap.Values)
             {
-                if (sliceMap.TryRemove(kv.Key, out var sliceEntry))
-                    ReleaseAfterQueuedWork(sliceEntry.Buffer);
+                ReleaseAfterQueuedWork(sliceEntry.Buffer);
             }
+            sliceMap.Clear();
         }
         // The persistent weight cache and its version maps are keyed by the array too. A new owner's version can equal
         // the one recorded for the old owner, so a surviving entry would serve the old owner's device data; and an array
@@ -4137,7 +4150,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     }
                     else
                     {
-                        pEntry.Dispose();
+                        Helpers.HostSync.Remove(pKey);
+                        ReleaseAfterQueuedWork(pEntry.Buffer);
                     }
                 }
             }
@@ -5489,8 +5503,6 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             var sliceData = new float[length];
             ft.AsSpan().CopyTo(sliceData);
             IGpuBuffer sliceBuffer = backend.AllocateBuffer(sliceData);
-            if (!capturing)
-                backend.Synchronize();
 
             sliceMap[(offset, length)] = new VersionedSliceEntry(sliceBuffer, backend, hostVersion);
             view = sliceBuffer;
@@ -17591,45 +17603,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // If _activationCache already holds a live buffer for this whole-vector tensor (e.g. uploaded by UploadTensorRaw
         // or computed on GPU prior to RegisterPersistentTensor), promote it into _persistentBufferCache immediately so
         // DropActivationCache() can never evict or dispose it before the next forward pass.
-        if (tensor.CoversWholeVector)
+        if (tensor.CoversWholeVector && TryGetBackend(out var backend))
         {
-            object primaryKey = (object?)registeredKey ?? dataVector;
-            object? secondaryKey = registeredKey is not null ? dataVector : null;
-            int minElements = registeredKey is not null ? registeredKey.Length : tensor.Length;
-            int hostVer = tensor.GpuCacheVersion;
-            lock (_persistentBufferLock)
-            {
-                if (!_persistentBufferCache.ContainsKey(primaryKey))
-                {
-                    ActivationCacheEntry? promoted = null;
-                    lock (_activationCacheLock)
-                    {
-                        if (_activationCache.TryGetValue(primaryKey, out var act)
-                            && !act.IsFp16 && IsLiveDeviceBuffer(act.Buffer) && act.Buffer.Size >= minElements)
-                        {
-                            _activationCache.TryRemove(primaryKey, out promoted);
-                            if (secondaryKey is not null && !ReferenceEquals(secondaryKey, primaryKey))
-                                _activationCache.TryRemove(secondaryKey, out _);
-                        }
-                        else if (secondaryKey is not null
-                            && !ReferenceEquals(secondaryKey, primaryKey)
-                            && _activationCache.TryGetValue(secondaryKey, out var secAct)
-                            && !secAct.IsFp16 && IsLiveDeviceBuffer(secAct.Buffer) && secAct.Buffer.Size >= minElements)
-                        {
-                            _activationCache.TryRemove(secondaryKey, out promoted);
-                        }
-                    }
-                    if (promoted is not null)
-                    {
-                        _persistentBufferCache[primaryKey] = new GpuBufferCacheEntry(promoted.Buffer, role)
-                        {
-                            Version = hostVer
-                        };
-                        _tensorVersions.TryAdd(primaryKey, 0);
-                        _persistentWeightHostVersion[primaryKey] = hostVer;
-                    }
-                }
-            }
+            TryPromoteActivationToPersistent(backend, tensor, tensor.GpuCacheVersion);
         }
 
         // NO EAGER UPLOAD. Registration used to convert the whole tensor to float and allocate a
@@ -17681,14 +17657,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         if (dataVector.TryGetBackingArraySegmentForReadOnlyAccess(out var backingSegmentArr, out _)
             && backingSegmentArr is not null
-            && !tensor.CoversWholeVector)
+            && !tensor.CoversWholeVector
+            && _persistentSliceCache.TryGetValue(backingSegmentArr, out var sliceMap)
+            && TryGetFlatParameterView(tensor) is { } sliceView
+            && sliceMap.TryRemove((sliceView.Offset, tensor.Length), out var removedSlice))
         {
-            if (_persistentSliceCache.TryGetValue(backingSegmentArr, out var sliceMap)
-                && TryGetFlatParameterView(tensor) is { } sliceView
-                && sliceMap.TryRemove((sliceView.Offset, tensor.Length), out var removedSlice))
-            {
-                removedSlice.Dispose();
-            }
+            ReleaseAfterQueuedWork(removedSlice.Buffer);
         }
 
         // Cache identity is a read-only concern. GetDataArray() advertises writable access and

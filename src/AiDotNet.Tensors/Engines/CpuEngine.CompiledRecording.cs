@@ -349,11 +349,33 @@ public partial class CpuEngine
         }
     }
 
-    private static bool DependOnProducer<T>(LazyTensorScope scope, object value, List<Tensor<T>> operands)
+    private protected static bool DependOnProducer<T>(LazyTensorScope scope, object? value, List<Tensor<T>> operands)
     {
-        if (!scope.TryGetAuxiliaryProducer(value, out var producer)) return false;
+        if (value is null || !scope.TryGetAuxiliaryProducer(value, out var producer)) return false;
         if (producer is Tensor<T> output && !operands.Contains(output)) operands.Add(output);
         return true;
+    }
+
+    private protected static void DependOnIndexTensor<T>(LazyTensorScope scope, Tensor<int>? indices, List<Tensor<T>> operands)
+    {
+        if (indices is null) return;
+        DependOnProducer(scope, indices, operands);
+        if (indices.LazySource is not LazyNode<int> root) return;
+
+        var visited = new HashSet<ILazyNode>();
+        var pending = new Stack<LazyNode<int>>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            var node = pending.Pop();
+            if (!visited.Add(node)) continue;
+            foreach (var intInput in node.GetInputsArray())
+            {
+                DependOnProducer(scope, intInput, operands);
+                if (intInput.LazySource is LazyNode<int> upstream)
+                    pending.Push(upstream);
+            }
+        }
     }
 
     // Copies a replay's fresh index tensor into the one the caller holds.
