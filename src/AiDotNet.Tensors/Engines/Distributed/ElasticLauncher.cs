@@ -417,7 +417,8 @@ public sealed class ElasticLauncher
         };
     }
 
-    private RendezvousAssignment TcpClient(string host, int port, string workerNonce)
+    /// <summary>The TCP rendezvous of a worker that lost the bind (internal for tests).</summary>
+    internal RendezvousAssignment TcpClient(string host, int port, string workerNonce)
     {
         var deadline = DateTime.UtcNow.AddSeconds(_options.RendezvousTimeoutSeconds);
         Exception? lastError = null;
@@ -476,6 +477,14 @@ public sealed class ElasticLauncher
             }
             catch (SocketException ex) { lastError = ex; Thread.Sleep(50); }
             catch (IOException ex) { lastError = ex; Thread.Sleep(50); }
+            // connectTask.Wait wraps the connect's own failure. A refused connect is routine here: a worker that lost
+            // the bind race connects between the winner's bind() and listen() (TcpListener.Start does both), and the
+            // coordinator may not have started yet at all. Retry it like any other socket failure.
+            catch (AggregateException ex) when (ex.InnerException is SocketException or IOException)
+            {
+                lastError = ex.InnerException;
+                Thread.Sleep(50);
+            }
             finally
             {
                 // Always release the per-iteration socket — runs on the

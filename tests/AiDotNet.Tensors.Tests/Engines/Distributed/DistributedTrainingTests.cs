@@ -637,6 +637,40 @@ public class DistributedTrainingTests
         Assert.Equal(2, assigned[2]);
     }
 
+    [Fact]
+    public void ElasticLauncher_TcpBackend_RetriesARefusedConnect()
+    {
+        // A worker that loses the bind race can connect before the winner listens and be refused (on Linux the kernel
+        // marks a socket listening before it can accept, and a refused connect fails at once). Reproduce that window
+        // deterministically: worker 0 takes the client path while nothing listens on the port, so its first connects
+        // are refused; worker 1 starts half a second later and becomes the coordinator. Worker 0 must keep retrying.
+        int port = FreeLoopbackPort();
+        var nonces = new[] { "alpha", "bravo" };
+        var assigned = new int?[2];
+        RunWorkers(2, idx =>
+        {
+            var launcher = new ElasticLauncher(new ElasticLauncherOptions
+            {
+                WorldSize = 2,
+                Backend = RendezvousBackend.Tcp,
+                Endpoint = $"127.0.0.1:{port}",
+                RendezvousTimeoutSeconds = 60,
+            });
+            if (idx == 0)
+            {
+                assigned[0] = launcher.TcpClient("127.0.0.1", port, nonces[0]).Rank;
+            }
+            else
+            {
+                System.Threading.Thread.Sleep(500);
+                assigned[1] = launcher.Rendezvous(nonces[1]).Rank;
+            }
+        }, timeout: TimeSpan.FromSeconds(75), opName: "ElasticLauncher_TcpBackend_RefusedConnect");
+
+        Assert.Equal(0, assigned[0]);
+        Assert.Equal(1, assigned[1]);
+    }
+
     private static int FreeLoopbackPort()
     {
         var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
