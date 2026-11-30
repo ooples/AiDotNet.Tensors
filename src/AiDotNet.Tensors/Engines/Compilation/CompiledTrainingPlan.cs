@@ -673,8 +673,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// </summary>
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        // A routed StepAsync still running reads the plan's buffers: the teardown then runs when it ends.
+        if (BeginDispose()) DisposeCore();
+    }
+
+    private void DisposeCore()
+    {
         List<Exception>? failures = null;
         if (RecordTeardownStagesForTests) TeardownStagesForTests = new List<string>();
         void Stage(string name, Action release)

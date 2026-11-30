@@ -39,11 +39,25 @@ public static class AsyncTrainingSteps
     }
 
     /// <summary>
-    /// One training step of a compiled training plan with its parameter update awaited on <paramref name="engine"/>:
-    /// the plan's forward and backward run as <see cref="ICompiledTrainingPlan{T}.Step"/> (on the CPU, which is where
-    /// a browser runs every synchronous engine call), then <paramref name="optimizer"/> updates the plan's parameters
-    /// from its gradients through <paramref name="engine"/>. Returns the step's loss.
+    /// One training step of a compiled training plan, awaited on <paramref name="engine"/>: the forward, the backward
+    /// and <paramref name="optimizer"/>'s parameter update. Returns the step's loss; the plan's
+    /// <see cref="ICompiledTrainingPlan{T}.Gradients"/> hold the step's gradients.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// On a device engine (WebGPU in a browser) each of the plan's steps that is one plain engine operation (elementwise
+    /// arithmetic, the activations, a 2-D matrix product, a transpose) runs as its async twin, and so does its
+    /// gradient. A step the async engine has no twin for (a fused, broadcasting or parameterized step, the loss) and its
+    /// backward run on the plan's CPU engine, which never waits on the device. The device's kernels round as the device
+    /// does, so the result agrees with <see cref="ICompiledTrainingPlan{T}.Step"/> to within float rounding.
+    /// </para>
+    /// <para>
+    /// A CPU async engine gains nothing from routing, and runs <see cref="ICompiledTrainingPlan{T}.Step"/> itself (the
+    /// result is Step()'s bit for bit), as does a plan whose step does more than its structural steps describe:
+    /// checkpointed or loss-scaled plans, a weight transform before the forward, gradient exchange, or buffers shared
+    /// between steps. Calls to one plan must not overlap.
+    /// </para>
+    /// </remarks>
     /// <exception cref="InvalidOperationException">
     /// The plan is not one this library compiled for the CPU engine, or it has its own optimizer configured (it would
     /// update the parameters synchronously inside <c>Step()</c>, and then again here).
@@ -60,6 +74,11 @@ public static class AsyncTrainingSteps
             throw new InvalidOperationException(
                 "The plan has its own optimizer configured; StepAsync applies the given AsyncOptimizer instead.");
         cancellationToken.ThrowIfCancellationRequested();
+        // A device engine runs the plan's forward and backward through its async operations where the plan's steps
+        // allow it. A CPU async engine computes on the calling thread anyway, and runs the plan's own Step() so the
+        // result is Step()'s bit for bit; so does a plan the routed step cannot reproduce (RoutedStepBlocker).
+        if (!(engine is IEngine syncTwin && CompiledInferencePlan<T>.IsCpuEngine(syncTwin)) && builtIn.RoutedStepBlocker is null)
+            return await builtIn.StepRoutedAsync(engine, optimizer, cancellationToken).ConfigureAwait(false);
         var loss = plan.Step();
         await optimizer.UpdateAsync(engine, builtIn.OptimizedParameters, plan.Gradients, cancellationToken).ConfigureAwait(false);
         return loss;

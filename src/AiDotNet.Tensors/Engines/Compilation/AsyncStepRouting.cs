@@ -20,6 +20,8 @@ internal static class AsyncStepRouting
     /// </summary>
     internal static ValueTask<Tensor<T>>? TryStart<T>(IAsyncEngine engine, CompiledStep<T> step, CancellationToken cancellationToken)
     {
+        if (FusedAddActivationKind(step) is { } activation)
+            return AddActivationAsync(engine, step.Inputs[0], step.Inputs[1], activation, cancellationToken);
         // Saved state carries what the bare operation does not (an axis, a scalar, an activation kind): such a step is
         // not the plain operation its name says.
         if (step.SavedState is { Length: > 0 }) return null;
@@ -60,11 +62,47 @@ internal static class AsyncStepRouting
         return null;
     }
 
+    /// <summary>
+    /// The activation of a same-shape "FusedAddActivation" step (activation(a + b), its saved state the activation
+    /// kind) whose activation the async engine has a twin for, or null. The broadcasting bias form
+    /// ("FusedBiasActivation") and GELU are not routed.
+    /// </summary>
+    internal static string? FusedAddActivationKind<T>(CompiledStep<T> step)
+    {
+        if (step.OpName != "FusedAddActivation" || step.Inputs.Length != 2) return null;
+        if (step.SavedState is not { Length: 1 } saved || saved[0] is not FusedActivationType kind) return null;
+        var output = step.OutputBuffer;
+        if (!step.Inputs[0]._shape.AsSpan().SequenceEqual(output._shape) || !step.Inputs[1]._shape.AsSpan().SequenceEqual(output._shape))
+            return null;
+        return kind switch
+        {
+            FusedActivationType.ReLU => "ReLU",
+            FusedActivationType.Sigmoid => "Sigmoid",
+            FusedActivationType.Tanh => "Tanh",
+            FusedActivationType.Swish => "Swish",
+            _ => null,
+        };
+    }
+
+    private static async ValueTask<Tensor<T>> AddActivationAsync<T>(IAsyncEngine engine, Tensor<T> a, Tensor<T> b,
+        string activation, CancellationToken cancellationToken)
+    {
+        var pre = await engine.TensorAddAsync(a, b, cancellationToken).ConfigureAwait(false);
+        return activation switch
+        {
+            "ReLU" => await engine.ReLUAsync(pre, cancellationToken).ConfigureAwait(false),
+            "Sigmoid" => await engine.SigmoidAsync(pre, cancellationToken).ConfigureAwait(false),
+            "Tanh" => await engine.TanhAsync(pre, cancellationToken).ConfigureAwait(false),
+            _ => await engine.SwishAsync(pre, cancellationToken).ConfigureAwait(false),
+        };
+    }
+
     /// <summary>The names <see cref="TryStart{T}"/> routes, for tests and diagnostics.</summary>
     internal static readonly string[] RoutedOperations =
     {
         "TensorExp", "TensorLog", "TensorSqrt", "TensorAbs", "TensorNegate", "TensorSquare", "ReLU", "Sigmoid", "Tanh",
         "Swish", "TensorTranspose", "TensorAdd", "TensorSubtract", "TensorMultiply", "TensorDivide", "TensorMatMul",
+        "FusedAddActivation",
     };
 
     /// <summary>
