@@ -11946,6 +11946,8 @@ KERNEL VARIANTS (A/B testing):
 
         public void TopK(IGpuBuffer A, IGpuBuffer values, IGpuBuffer indices, int outerSize, int reduceSize, int k, bool sorted = true)
         {
+            if (outerSize <= 0 || reduceSize <= 0 || k <= 0) return;
+            if (k > reduceSize) throw new ArgumentOutOfRangeException(nameof(k), "k cannot exceed reduceSize.");
             var kernel = _kernelCache["topk"];
             uint arg = 0;
             kernel.SetArg(arg++, ((DirectOpenClGpuBuffer)A).Buffer.Handle);
@@ -11955,13 +11957,13 @@ KERNEL VARIANTS (A/B testing):
             kernel.SetArg(arg++, reduceSize);
             kernel.SetArg(arg++, k);
             kernel.SetArg(arg++, sorted ? 1 : 0);
-            // Local memory for top-k values and indices
-            int localMemSize = k * (sizeof(float) + sizeof(int));
-            kernel.SetLocalArg(arg++, localMemSize);
-            kernel.SetLocalArg(arg++, localMemSize);
+            // Local memory: one best value and index per work item (64, a power of two, for the group reduction)
+            const int TopKGroupSize = 64;
+            kernel.SetLocalArg(arg++, TopKGroupSize * sizeof(float));
+            kernel.SetLocalArg(arg++, TopKGroupSize * sizeof(int));
 
             // One work group per row
-            kernel.Execute1D(outerSize * 64, 64);
+            kernel.Execute1D(outerSize * TopKGroupSize, TopKGroupSize);
         }
 
         public void BroadcastMultiplyLastAxis(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int outerSize, int innerSize)

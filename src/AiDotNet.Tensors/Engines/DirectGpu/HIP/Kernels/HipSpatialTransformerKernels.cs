@@ -56,101 +56,68 @@ __device__ inline float atomicAddFloat(float* addr, float val) {
 // TOP-K SELECTION KERNEL
 // ===========================================================================
 
-// TopK selection - each work group handles one row
-// Uses heap-based selection for efficient O(n log k) complexity
-extern ""C"" __global__ __launch_bounds__(256) void topk(
-    const float* input,
-    float* values,
-    int* indices,
-    int outerSize,
-    int reduceSize,
-    int k,
-    int sorted)
+// TopK selection: one block per row, k rounds of a block-wide arg-best. Round r keeps, per thread, the best element
+// strictly after the (r-1)-th selection in the output order, then reduces those across the block; the order is
+// value descending, NaN above every number, ties to the lower index (the host engine's TopK order). Exact for any
+// k <= reduceSize and any input (all negative, ties, +-inf, NaN); output is best-first whether or not sorted is set.
+// The block size must be a power of two no larger than 256.
+__device__ __forceinline__ int topk_before(float a, int ia, float b, int ib)
 {
+    int na = a != a, nb = b != b;
+    if (na != nb) return na;
+    if (!na && a != b) return a > b;
+    return ia < ib;
+}
+
+__device__ void topk_rows_select(
+    const float* input, float* values, int* indices, int outerSize, int reduceSize, int k)
+{
+    __shared__ float bestValue[256];
+    __shared__ int bestIndex[256];
     int row = blockIdx.x;
     if (row >= outerSize) return;
-
-    int tid = threadIdx.x;
-    int blockSize = blockDim.x;
-
-    const float* rowData = input + row * reduceSize;
-    float* outValues = values + row * k;
-    int* outIndices = indices + row * k;
-
-    // Shared memory for parallel reduction
-    extern __shared__ char sharedMem[];
-    float* sharedValues = (float*)sharedMem;
-    int* sharedIndices = (int*)(sharedMem + k * sizeof(float));
-
-    // Initialize shared top-k with -INFINITY
-    if (tid < k) {
-        sharedValues[tid] = -INFINITY;
-        sharedIndices[tid] = -1;
-    }
-    __syncthreads();
-
-    // Thread-local top-k (up to 8 elements to avoid register pressure)
-    float localTop[8];
-    int localIdx[8];
-    int localK = (k < 8) ? k : 8;
-    for (int i = 0; i < localK; i++) {
-        localTop[i] = -INFINITY;
-        localIdx[i] = -1;
-    }
-
-    // Scan through the row - each thread handles strided elements
-    for (int i = tid; i < reduceSize; i += blockSize) {
-        float val = rowData[i];
-
-        // Check if val should be in thread-local top-k
-        if (val > localTop[localK - 1]) {
-            // Insert val into sorted local array
-            int insertPos = localK - 1;
-            while (insertPos > 0 && val > localTop[insertPos - 1]) {
-                localTop[insertPos] = localTop[insertPos - 1];
-                localIdx[insertPos] = localIdx[insertPos - 1];
-                insertPos--;
-            }
-            localTop[insertPos] = val;
-            localIdx[insertPos] = i;
+    const float* rowData = input + (long long)row * reduceSize;
+    float* outValues = values + (long long)row * k;
+    int* outIndices = indices + (long long)row * k;
+    float lastValue = 0.0f;
+    int lastIndex = -1;   // -1 before the first selection
+    for (int r = 0; r < k; r++) {
+        float v = 0.0f;
+        int vi = -1;
+        for (int i = threadIdx.x; i < reduceSize; i += blockDim.x) {
+            float x = rowData[i];
+            if (lastIndex >= 0 && !topk_before(lastValue, lastIndex, x, i)) continue;
+            if (vi < 0 || topk_before(x, i, v, vi)) { v = x; vi = i; }
         }
-    }
-    __syncthreads();
-
-    // Thread 0 performs final merge of all thread-local results
-    // For simplicity, we re-scan the data - this is still efficient for moderate k
-    if (tid == 0) {
-        float finalTop[32];  // Support k up to 32 (can be extended)
-        int finalIdx[32];
-        int actualK = (k < 32) ? k : 32;
-
-        for (int i = 0; i < actualK; i++) {
-            finalTop[i] = -INFINITY;
-            finalIdx[i] = -1;
-        }
-
-        // Scan entire row for final results
-        for (int i = 0; i < reduceSize; i++) {
-            float val = rowData[i];
-            if (val > finalTop[actualK - 1]) {
-                int insertPos = actualK - 1;
-                while (insertPos > 0 && val > finalTop[insertPos - 1]) {
-                    finalTop[insertPos] = finalTop[insertPos - 1];
-                    finalIdx[insertPos] = finalIdx[insertPos - 1];
-                    insertPos--;
+        bestValue[threadIdx.x] = v;
+        bestIndex[threadIdx.x] = vi;
+        __syncthreads();
+        for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+            if (threadIdx.x < s) {
+                int oi = bestIndex[threadIdx.x + s];
+                float ov = bestValue[threadIdx.x + s];
+                int ci = bestIndex[threadIdx.x];
+                if (oi >= 0 && (ci < 0 || topk_before(ov, oi, bestValue[threadIdx.x], ci))) {
+                    bestValue[threadIdx.x] = ov;
+                    bestIndex[threadIdx.x] = oi;
                 }
-                finalTop[insertPos] = val;
-                finalIdx[insertPos] = i;
             }
+            __syncthreads();
         }
-
-        // Write output (already sorted by construction)
-        for (int i = 0; i < k && i < 32; i++) {
-            outValues[i] = finalTop[i];
-            outIndices[i] = finalIdx[i];
-        }
+        lastValue = bestValue[0];
+        lastIndex = bestIndex[0];
+        if (threadIdx.x == 0) { outValues[r] = lastValue; outIndices[r] = lastIndex; }
+        __syncthreads();
     }
 }
+
+extern ""C"" __global__ __launch_bounds__(256) void topk(
+    const float* input, float* values, int* indices,
+    int outerSize, int reduceSize, int k, int sorted)
+{
+    topk_rows_select(input, values, indices, outerSize, reduceSize, k);
+}
+
 
 // ===========================================================================
 // AFFINE GRID GENERATION KERNEL
