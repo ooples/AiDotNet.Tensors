@@ -158,6 +158,26 @@ public class KnowledgeDistillationGpuCpuTests
     {
         using var gpu = new DirectGpuTensorEngine();
         Skip.If(!gpu.IsGpuAvailable, "Needs a DirectGpu backend.");
+        CheckIgnoredRows(gpu, sparse);
+    }
+
+#if NET6_0_OR_GREATER
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Metal_IgnoredNonfiniteRowsPreserveHardLossAndExactLabelCount(bool sparse)
+    {
+        Skip.IfNot(OperatingSystem.IsMacOS(), "Requires macOS and a Metal device.");
+        using var backend = new AiDotNet.Tensors.Engines.DirectGpu.Metal.MetalBackend();
+        Assert.True(backend.IsAvailable);
+        using var device = new AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngine(backend, borrowsBackend: true);
+        using var gpu = new DirectGpuTensorEngine(device);
+        CheckIgnoredRows(gpu, sparse);
+    }
+#endif
+
+    private static void CheckIgnoredRows(DirectGpuTensorEngine gpu, bool sparse)
+    {
         var student = new Tensor<float>(new[] { 0f, 0f, float.NegativeInfinity, float.NegativeInfinity }, new[] { 2, 2 });
         var targets = new Tensor<int>(new[] { 0, -100 }, new[] { 2 });
         float cap = DistillationLossComponents.MaxExactFloatCount;
@@ -167,11 +187,20 @@ public class KnowledgeDistillationGpuCpuTests
             var probabilities = new Tensor<float>(new[] { 1f, 1f }, new[] { 2, 1 });
             var indices = new Tensor<int>(new[] { 2, 1 });
             gpu.TensorSparseTopKTailDistillationLoss(student, probabilities, indices, null, targets, 1.0, 0.5, acc);
+            gpu.TensorSparseTopKTailDistillationLoss(student, probabilities, indices, null, null, 1.0, 0.0, acc);
+
+            var fresh = new Tensor<float>(new[] { DistillationLossComponents.Count });
+            gpu.TensorSparseTopKTailDistillationLoss(new Tensor<float>(new[] { 1, 2 }),
+                new Tensor<float>(new[] { float.NaN }, new[] { 1, 1 }), new Tensor<int>(new[] { 1, 1 }),
+                null, null, 1.0, 0.0, fresh);
+            Assert.True(fresh.HasPendingGpuData);
+            Assert.True(float.IsNaN(fresh.ToArray()[DistillationLossComponents.TeacherEntropy]));
         }
         else
         {
             var teacher = new Tensor<float>(new[] { 2, 2 });
             gpu.TensorDistillationKlCrossEntropy(student, teacher, null, targets, 1.0, 0.5, acc);
+            gpu.TensorDistillationKlCrossEntropy(student, teacher, null, null, 1.0, 0.0, acc);
         }
         Assert.True(acc.HasPendingGpuData);
         float[] totals = acc.ToArray();
