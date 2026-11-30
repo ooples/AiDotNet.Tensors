@@ -223,9 +223,9 @@ public partial class DirectGpuTensorEngine
         if (accBuf is not null)
             return accBuf;
         var hostValues = accumulator.ToArray();
-        using var fresh = AllocateFullyWrittenOutputBuffer(backend, DistillationLossComponents.Count);
+        // The accumulator survives its compiled action, so its storage must own a persistent allocation.
+        using var fresh = new OwnedBuffer(AllocateReclaiming(backend, b => b.AllocateBuffer(hostValues)), ownsBuffer: true);
         accBuf = fresh.Buffer;
-        backend.UploadBufferInPlace(hostValues, accBuf);
         var priorOwner = accumulator._storage.ReplaceGpuBufferOwner(accBuf);
         fresh.RelinquishOwnership();
         if (priorOwner is IGpuBuffer previous)

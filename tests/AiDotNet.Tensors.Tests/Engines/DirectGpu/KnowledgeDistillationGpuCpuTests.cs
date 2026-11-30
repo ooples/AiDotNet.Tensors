@@ -201,6 +201,49 @@ public class KnowledgeDistillationGpuCpuTests
         CheckIgnoredRows(gpu, sparse);
     }
 
+    [SkippableFact]
+    public void Gpu_DisposePreservesUnreadDistillationAccumulator()
+    {
+        using var gpu = new DirectGpuTensorEngine();
+        Skip.If(!gpu.IsGpuAvailable, "Needs a DirectGpu backend.");
+        using var logits = new Tensor<float>(new[] { 0f, 0f }, new[] { 1, 2 });
+        using var acc = new Tensor<float>(new[] { DistillationLossComponents.Count });
+        using var loss = gpu.TensorDistillationKlCrossEntropy(logits, logits, componentAccumulator: acc);
+        Assert.True(acc.HasPendingGpuData);
+        gpu.Dispose();
+        Assert.Null(acc._gpuBuffer);
+        Assert.Equal(1f, acc.ToArray()[DistillationLossComponents.Rows]);
+    }
+
+    [Fact]
+    public void DistillationAccumulatorOutlivesCompiledActionScratch()
+    {
+        var backend = MockDirectGpuBackend.Create(new MockBackendState());
+        using var device = new AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngine(backend);
+        using var gpu = new DirectGpuTensorEngine(device);
+        using var acc = new Tensor<float>(new[] { DistillationLossComponents.Count });
+        var previous = DirectGpuTensorEngine.EnterScratchPool(gpu.CreateScratchPool());
+        gpu.SuspendActivationEviction();
+        try
+        {
+            using (gpu.EnterCompiledCapturePath())
+            {
+                gpu.SetCurrentScratchAction(0);
+                var owned = Assert.IsType<MockGpuBuffer>(gpu.EnsureDistillationAccumulatorResident(acc));
+                gpu.SetCurrentScratchAction(0);
+                Assert.NotSame(owned, gpu.RentActionScratchOrAllocate(backend, acc.Length));
+                gpu.ClearActionScratchPool();
+                Assert.Equal(0, owned.DisposeCount);
+            }
+        }
+        finally
+        {
+            gpu.ClearActionScratchPool();
+            DirectGpuTensorEngine.RestoreScratchPool(previous);
+            gpu.ResumeActivationEviction();
+        }
+    }
+
 #if NET6_0_OR_GREATER
     [SkippableTheory]
     [InlineData(false)]
