@@ -49,6 +49,10 @@ namespace AiDotNet.Tensors.Engines;
 /// </remarks>
 public partial class CpuEngine : ITensorLevelEngine
 {
+    // The caller has selected the element type. Keep the original tensor, including its storage and tape identity.
+    [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(tensor))]
+    private static Tensor<TElement>? CastTensorReference<TElement>(object? tensor) => (Tensor<TElement>?)tensor;
+
     // Conv3D's im2col expansion can be tens of times larger than the input. Keep the combined
     // columns + GEMM-output scratch below a fixed process-friendly ceiling and stream larger
     // volumes through row tiles instead of risking multi-gigabyte allocations.
@@ -33296,10 +33300,10 @@ public partial class CpuEngine : ITensorLevelEngine
             (Tensor<T> Output, Tensor<T> LogSumExp) RunTiled<TFloat>() where TFloat : unmanaged
             {
                 var result = Autodiff.FlashAttention<TFloat>.ForwardCore(
-                    (Tensor<TFloat>)(object)query, (Tensor<TFloat>)(object)key, (Tensor<TFloat>)(object)value,
+                    CastTensorReference<TFloat>(query), CastTensorReference<TFloat>(key), CastTensorReference<TFloat>(value),
                     blockSizeQ: 0, blockSizeKV: 0, factor, isCausal, queryOffset: 0,
-                    (Tensor<TFloat>?)(object?)attentionBias, requireCausalWindowWithinKeys: false);
-                return ((Tensor<T>)(object)result.Output, (Tensor<T>)(object)result.LogSumExp);
+                    CastTensorReference<TFloat>(attentionBias), requireCausalWindowWithinKeys: false);
+                return (CastTensorReference<T>(result.Output), CastTensorReference<T>(result.LogSumExp));
             }
             var tiled = typeof(T) == typeof(float) ? RunTiled<float>() : RunTiled<double>();
             softmaxStats = tiled.LogSumExp;

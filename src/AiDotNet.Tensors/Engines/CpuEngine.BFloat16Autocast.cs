@@ -95,7 +95,7 @@ public partial class CpuEngine
     // their direct backward kernels. The product's output stays FP32; only dY entering its backward rounds.
     private Tensor<T> BFloat16Boundary<T>(Tensor<T> tensor, bool roundForward)
     {
-        var source = (Tensor<float>)(object)tensor;
+        var source = CastTensorReference<float>(tensor);
         string name = roundForward ? "CpuBFloat16Operand" : "CpuBFloat16ProductGradient";
         BackwardFunction<float> backward = roundForward ? PassGradient : RoundGradient;
         Tensor<float> result;
@@ -111,7 +111,7 @@ public partial class CpuEngine
             CopyBFloat16Boundary(this, source, result, roundForward);
             DifferentiableOps.RecordUnary(name, result, source, backward);
         }
-        return (Tensor<T>)(object)result;
+        return CastTensorReference<T>(result);
     }
 
     private static void CopyBFloat16Boundary(IEngine engine, Tensor<float> input, Tensor<float> output, bool round)
