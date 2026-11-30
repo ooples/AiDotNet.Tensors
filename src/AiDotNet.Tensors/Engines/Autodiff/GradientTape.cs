@@ -225,9 +225,8 @@ public sealed class GradientTape<T> : IDisposable
         var leaves = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
         for (int i = 0; i < limit; i++)
         {
-            foreach (var input in _entries[i].GetInputsArray())
+            foreach (var input in _entries[i].GetInputsArray().Where(input => input is not null && !outputs.Contains(input)))
             {
-                if (input is null || outputs.Contains(input)) continue;
                 leaves.Add(input.StorageIdentity);
                 leaves.Add(input.DataVector);
             }
