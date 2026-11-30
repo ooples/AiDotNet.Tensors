@@ -124,9 +124,7 @@ public sealed class AutocastScope : IDisposable
     /// selects a supported precision, otherwise null.</returns>
     public static AutocastScope? EnableFromEnvironment()
     {
-        var raw = Environment.GetEnvironmentVariable("AIDOTNET_AUTOCAST");
-        if (string.IsNullOrWhiteSpace(raw)) return null;
-        return TryParsePrecision(raw, out var precision) && precision != PrecisionMode.Float32
+        return AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.AutocastPrecision is PrecisionMode precision && precision != PrecisionMode.Float32
             ? new AutocastScope(precision)
             : null;
     }
@@ -140,12 +138,10 @@ public sealed class AutocastScope : IDisposable
     /// </summary>
     public static PrecisionMode EnvironmentRequestedPrecision()
     {
-        var raw = Environment.GetEnvironmentVariable("AIDOTNET_AUTOCAST");
-        if (string.IsNullOrWhiteSpace(raw)) return PrecisionMode.Float32;
-        return TryParsePrecision(raw, out var precision) ? precision : PrecisionMode.Float32;
+        return AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.AutocastPrecision ?? PrecisionMode.Float32;
     }
 
-    private static bool TryParsePrecision(string value, out PrecisionMode precision)
+    internal static bool TryParsePrecision(string value, out PrecisionMode precision)
     {
         var normalized = value.Trim().Replace("-", string.Empty).Replace("_", string.Empty);
         if (normalized.Equals("fp16", StringComparison.OrdinalIgnoreCase)

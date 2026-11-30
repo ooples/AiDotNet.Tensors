@@ -19,8 +19,8 @@ internal static class PortableConvDgradS2
     internal delegate void Launcher(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints);
 
     // Operator opt-outs, shared with CUDA's candidates of the same kernels.
-    internal static readonly bool K3Enabled = Environment.GetEnvironmentVariable("AIDOTNET_CONV_S2K3_DGRAD") != "0";
-    internal static readonly bool K1Enabled = Environment.GetEnvironmentVariable("AIDOTNET_CONV_S2K1_DGRAD") != "0";
+    internal static bool K3Enabled => AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvStride2K3Dgrad;
+    internal static bool K1Enabled => AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvStride2K1Dgrad;
 
     // Every API's guaranteed 1-D grid; past it the backend's other input-gradient routes serve the shape.
     private const int MaxGroups = 65535;

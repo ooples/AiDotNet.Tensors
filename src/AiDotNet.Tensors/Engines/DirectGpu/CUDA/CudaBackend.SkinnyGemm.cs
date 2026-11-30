@@ -8,8 +8,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 public sealed partial class CudaBackend : IGemmBiasActivationBackend, IWeightBiasGradientBackend
 {
     // AIDOTNET_SKINNY_GEMM=0: every GEMM goes to cuBLAS as before.
-    private static readonly bool SkinnyGemmEnabled =
-        Environment.GetEnvironmentVariable("AIDOTNET_SKINNY_GEMM") != "0";
+    private static bool SkinnyGemmEnabled =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.SkinnyGemm;
 
     /// <summary>
     /// Whether this backend serves skinny and small GEMM shapes with its generated kernels (default: AIDOTNET_SKINNY_GEMM).

@@ -6,8 +6,11 @@ namespace AiDotNet.Tensors.Engines.Compilation;
 
 internal sealed partial class CompiledTrainingPlan<T>
 {
-    internal static bool CpuWeightNormWorkspaceEnabled { get; set; } =
-        Environment.GetEnvironmentVariable("AIDOTNET_CPU_WEIGHTNORM_WORKSPACE") == "1";
+    internal static bool CpuWeightNormWorkspaceEnabled
+    {
+        get => CompiledTrainingOptions.CpuWeightNormWorkspace;
+        set => CompiledTrainingOptions.CpuWeightNormWorkspaceOption.SetOrClear(value);
+    }
 
     private WeightNormWorkspaceLayout? _weightNormWorkspace;
 
@@ -160,7 +163,7 @@ internal sealed partial class CompiledTrainingPlan<T>
                     && (!gpu || output._gpuBuffer is null))
                 && group.Normalization.Inputs.All(input => !lastWrite.TryGetValue(input.StorageIdentity, out int writer)
                     || writer < group.FirstStep)).ToArray();
-        if (gpu && Environment.GetEnvironmentVariable("AIDOTNET_GRAD_POOL_DIAG") == "1")
+        if (gpu && CompiledTrainingDiagnostics.TraceGradientPool)
         {
             AiDotNetEngine.LogDiagnostic($"[WN-WORKSPACE-ELIGIBILITY] groups={groups.Count} safe={groups.Values.Count(group => group.Safe)} protected={groups.Count(pair => protectedStorage.Contains(pair.Key))} deferred={groups.Values.Count(group => group.Outputs.All(output => output.HasDeferredHostStorage))} bound={groups.Values.Count(group => group.Outputs.Any(output => output._gpuBuffer is not null))} eligible={eligible.Length}");
             var rejected = new Dictionary<string, int>();
@@ -224,7 +227,7 @@ internal sealed partial class CompiledTrainingPlan<T>
         }
         layout.WrapForward(forward, actionSteps);
         layout.WrapBackward(backward, coverage);
-        if (Environment.GetEnvironmentVariable("AIDOTNET_GRAD_POOL_DIAG") == "1")
+        if (CompiledTrainingDiagnostics.TraceGradientPool)
             AiDotNetEngine.LogDiagnostic($"[WN-WORKSPACE] device={(gpu ? "gpu" : "cpu")} groups={eligible.Length} banks={capacities.Count} original_bytes={originalBytes} workspace_bytes={workspaceBytes}");
         return layout;
     }

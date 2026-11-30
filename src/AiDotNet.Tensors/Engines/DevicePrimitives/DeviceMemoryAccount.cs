@@ -83,6 +83,92 @@ internal sealed class DeviceMemoryAccount
         set => Interlocked.Exchange(ref _deviceTotalBytes, value);
     }
 
+    // Device memory held by everything but this process's reserve (other processes, the desktop compositor, driver
+    // contexts), as last measured where the driver's free figure is reliable (0 until a backend measures it).
+    private long _otherUsageBytes;
+    private int _oversubscriptionWarned;
+    // Re-measures the device's used memory (total minus the driver's free figure), or null when the figure is not
+    // reliable now (the call failed, or free reads 0 under WDDM's sysmem fallback). Null until a backend installs one.
+    private Func<long?>? _measureDeviceUsed;
+    private long _lastUsageMeasureTimestamp;
+    // 1 when the driver can back an over-reserve with system memory instead of failing it (Windows WDDM), so an
+    // oversubscription is silent and worth a warning; 0 where the driver fails the allocation instead (Linux, TCC).
+    // Unknown (no backend has said) counts as possible.
+    private int _sysmemFallbackPossible = 1;
+
+    /// <summary>
+    /// Installs the backend's probe of the device's used memory and says whether this driver can silently back an
+    /// over-reserve with system memory (#1803). Other usage is then re-measured, at most once a second, whenever the
+    /// reserve is checked, so processes that start or exit after the backend was created are counted correctly.
+    /// </summary>
+    internal void SetUsageProbe(Func<long?>? measureDeviceUsed, bool sysmemFallbackPossible)
+    {
+        Volatile.Write(ref _measureDeviceUsed, measureDeviceUsed);
+        Volatile.Write(ref _sysmemFallbackPossible, sysmemFallbackPossible ? 1 : 0);
+        Interlocked.Exchange(ref _lastUsageMeasureTimestamp, 0);
+    }
+
+    /// <summary>Whether the driver can silently back an over-reserve with system memory (then oversubscription warns).</summary>
+    internal bool SysmemFallbackPossible => Volatile.Read(ref _sysmemFallbackPossible) != 0;
+
+    // Rate-limited re-measure of other usage: one driver query a second at most, from whichever thread wins.
+    private void RefreshOtherUsage()
+    {
+        var probe = Volatile.Read(ref _measureDeviceUsed);
+        if (probe is null) return;
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        long last = Interlocked.Read(ref _lastUsageMeasureTimestamp);
+        if (last != 0 && now - last < System.Diagnostics.Stopwatch.Frequency) return;
+        if (Interlocked.CompareExchange(ref _lastUsageMeasureTimestamp, now, last) != last) return;
+        long? used;
+        try { used = probe(); }
+        catch { return; }   // best-effort: a failed query keeps the last measurement
+        if (used is long u) NoteDeviceUsedBytes(u);
+    }
+
+    /// <summary>Device memory other than this process's reserve in use when last measured, or 0 when not measured.</summary>
+    internal long OtherUsageBytes => Interlocked.Read(ref _otherUsageBytes);
+
+    /// <summary>
+    /// Records the device's used memory (total minus the driver's free figure) at a moment the figure is reliable, such
+    /// as a backend's creation: what is not this process's reserve is other usage. Under WDDM's sysmem fallback the
+    /// in-process free figure reads 0, so it cannot be measured later, when it matters.
+    /// </summary>
+    internal void NoteDeviceUsedBytes(long usedBytes)
+        => Interlocked.Exchange(ref _otherUsageBytes, Math.Max(0, usedBytes - ReservedBytes));
+
+    /// <summary>
+    /// Checks, after this process's reserve may have grown, whether it plus <see cref="OtherUsageBytes"/> exceeds the
+    /// device's physical memory, and warns once per device when it does (#1803). On Windows (WDDM) the driver backs the
+    /// excess with shared system memory instead of failing an allocation, so nothing else reports it: kernels stall on
+    /// paged-out memory and steps slow down many times over. <paramref name="driverReserved"/> is the driver pool's
+    /// reserve as just read, or null to use the last reading.
+    /// </summary>
+    internal void CheckOversubscription(long? driverReserved = null)
+    {
+        if (_isTotal || Volatile.Read(ref _oversubscriptionWarned) != 0) return;
+        if (Volatile.Read(ref _sysmemFallbackPossible) == 0) return;   // the driver fails the allocation instead
+        long total = DeviceTotalBytes;
+        if (total <= 0) return;
+        RefreshOtherUsage();
+        long reserved = Interlocked.Read(ref _reserved) + (driverReserved ?? Interlocked.Read(ref _lastDriverCurrent));
+        long other = OtherUsageBytes;
+        if (reserved + other <= total) return;
+        if (Interlocked.Exchange(ref _oversubscriptionWarned, 1) != 0) return;
+        GpuMemoryStats.ReportOversubscription(this, reserved, other, total);
+    }
+
+    /// <summary>Tests: sets the other-usage figure and forgets the oversubscription warning.</summary>
+    internal void ResetOversubscriptionForTests(long otherUsageBytes = 0)
+    {
+        Interlocked.Exchange(ref _otherUsageBytes, otherUsageBytes);
+        Volatile.Write(ref _oversubscriptionWarned, 0);
+        Interlocked.Exchange(ref _lastUsageMeasureTimestamp, 0);
+    }
+
+    /// <summary>Tests: an account of its own, registered under nothing, so a test can drive its counters.</summary>
+    internal static DeviceMemoryAccount CreateDetachedForTests(string device) => new(device, isTotal: false);
+
     /// <summary>
     /// The most this process may hold reserved on the device (<see cref="GpuMemoryBudget"/>), or 0 for no limit: an
     /// explicit byte limit, else a fraction of <see cref="DeviceTotalBytes"/>.
@@ -212,7 +298,11 @@ internal sealed class DeviceMemoryAccount
         }
 
         Interlocked.Increment(ref _allocations);
-        if (!_isTotal) Total.Reserve(bytes);
+        if (!_isTotal)
+        {
+            Total.Reserve(bytes);
+            CheckOversubscription();
+        }
     }
 
     /// <summary>The driver free of an allocation <see cref="Reserve"/> counted.</summary>
@@ -272,6 +362,21 @@ internal sealed class DeviceMemoryAccount
             driverPeak = d.Peak;
         }
 
+        long deviceTotal = 0, other = 0;
+        if (_isTotal)
+        {
+            foreach (var device in s_devices.Values)
+            {
+                deviceTotal += device.DeviceTotalBytes;
+                other += device.OtherUsageBytes;
+            }
+        }
+        else
+        {
+            deviceTotal = DeviceTotalBytes;
+            other = OtherUsageBytes;
+        }
+
         return new GpuMemorySnapshot(
             Device,
             Interlocked.Read(ref _allocated),
@@ -281,7 +386,9 @@ internal sealed class DeviceMemoryAccount
             Interlocked.Read(ref _allocations),
             Interlocked.Read(ref _frees),
             HostShadowMemory.CurrentBytes,
-            HostShadowMemory.PeakBytes);
+            HostShadowMemory.PeakBytes,
+            deviceTotal,
+            other);
     }
 
     private (long Current, long Peak)? ReadDriver()

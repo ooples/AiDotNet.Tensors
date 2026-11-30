@@ -18,15 +18,15 @@ public sealed partial class CudaBackend
 {
     private TunedKernelSlot<TunedConv2DBackwardArgs>? _conv2DBackwardFilterSlot, _conv2DBackwardDataSlot;
 
-    private static readonly bool s_convImplicitWgradEnv =
-        Environment.GetEnvironmentVariable("AIDOTNET_CONV_IMPLICIT_WGRAD") != "0";
-    private static readonly bool s_convImplicitDgradEnv =
-        Environment.GetEnvironmentVariable("AIDOTNET_CONV_IMPLICIT_DGRAD") != "0";
-    private static readonly bool s_convEngineBackwardEnv =
-        Environment.GetEnvironmentVariable("AIDOTNET_CONV_ENGINE_BACKWARD") != "0";
+    private static bool s_convImplicitWgradEnv =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ImplicitConvWgrad;
+    private static bool s_convImplicitDgradEnv =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ImplicitConvDgrad;
+    private static bool s_convEngineBackwardEnv =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvEngineBackward;
     // Operator opt-out for the r8 weight-gradient candidates alone, leaving the other GEMM backward routes registered.
-    private static readonly bool s_convR8WgradEnv =
-        Environment.GetEnvironmentVariable("AIDOTNET_CONV_R8_WGRAD") != "0";
+    private static bool s_convR8WgradEnv =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvR8Wgrad;
 
     internal TunedKernelSlot<TunedConv2DBackwardArgs> Conv2DBackwardFilterSlot
     {

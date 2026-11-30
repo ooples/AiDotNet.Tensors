@@ -507,12 +507,10 @@ internal static class AutoTrainingCompiler
     /// Minimum total forward-activation element count for a training step to be worth compiling.
     /// Below this, eager execution is used: compilation overhead exceeds any GPU benefit at this
     /// size and the GPU buffer-cache deferred-materializer path (#226) is avoided. Override with the
-    /// AIDOTNET_COMPILE_MIN_ELEMENTS environment variable (read once at type load).
+    /// <see cref="CompiledTrainingOptions.MinCompiledForwardElements"/> (the deprecated AIDOTNET_COMPILE_MIN_ELEMENTS before
+    /// it is set).
     /// </summary>
-    private static readonly long CompiledTrainingMinForwardElementsDefault =
-        long.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_COMPILE_MIN_ELEMENTS"), out var configured) && configured > 0
-            ? configured
-            : 1_000_000L;
+    private static long CompiledTrainingMinForwardElementsDefault => CompiledTrainingOptions.MinCompiledForwardElements;
 
     /// <summary>
     /// Test-only override of the compile size gate. The env-backed default is a

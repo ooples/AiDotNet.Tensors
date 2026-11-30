@@ -104,8 +104,7 @@ public sealed class GemmProfiler
             peakGflops = arch.CalculatePeakGflops(backend.ComputeUnits);
 
             // Check environment variable override
-            var envPeak = Environment.GetEnvironmentVariable("AIDOTNET_GPU_PEAK_GFLOPS");
-            if (int.TryParse(envPeak, out int envPeakInt) && envPeakInt > 0)
+            if (AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.PeakGflops is int envPeakInt)
                 peakGflops = envPeakInt;
         }
 
@@ -115,8 +114,7 @@ public sealed class GemmProfiler
             peakBandwidth = 224.0;
 
             // Check environment variable override
-            var envBw = Environment.GetEnvironmentVariable("AIDOTNET_GPU_BANDWIDTH_GBS");
-            if (int.TryParse(envBw, out int envBwInt) && envBwInt > 0)
+            if (AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.BandwidthGbs is int envBwInt)
                 peakBandwidth = envBwInt;
         }
 

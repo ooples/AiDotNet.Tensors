@@ -176,7 +176,7 @@ internal sealed class GpuOpGate
     /// racing a release. Settable so a test can turn it on around the ops it drives.
     /// </summary>
     internal static bool Strict { get; set; } =
-        Environment.GetEnvironmentVariable("AIDOTNET_GPU_LEASE_STRICT") == "1";
+        AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.StrictGpuLeases;
 
     /// <summary>Strict mode for this gate only (a test's own engine), alongside the process-wide <see cref="Strict"/>.</summary>
     internal bool StrictLeases { get; set; }

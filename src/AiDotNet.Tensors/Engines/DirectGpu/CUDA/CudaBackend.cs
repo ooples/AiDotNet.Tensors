@@ -289,8 +289,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     private CuBlasLtMatmul? _cublasLt;
     private bool _cublasLtUnavailable;
     private readonly object _cublasLtInitLock = new(); // guards TryGetCuBlasLt lazy init against races
-    private static readonly bool CuBlasLtFusedEnabled =
-        Environment.GetEnvironmentVariable("AIDOTNET_CUBLASLT_FUSED") == "1";
+    private static bool CuBlasLtFusedEnabled =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasLtFusedEpilogue;
     // #742: under SetDeterministicMode(true) we switch each per-thread handle to PEDANTIC (true fp32, no
     // tensor-core rounding) so backward GEMMs are reproducible on ANY GPU/driver, and restore the init
     // default (_initGemmMathMode) when determinism is off. The current mode is tracked per-thread in
@@ -976,9 +976,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             // rather than hide it: an explicit opt-in throws (the caller asked for a guarantee we can't honour),
             // and the default-on case emits a one-time warning before falling back (so older drivers still run,
             // but the operator is told why churn-heavy training may fault).
-            string? asyncAllocSetting = Environment.GetEnvironmentVariable("AIDOTNET_CUDA_ASYNC_ALLOC");
-            bool asyncExplicitlyRequested = asyncAllocSetting is not null && asyncAllocSetting != "0";
-            _asyncAlloc = asyncAllocSetting != "0";
+            bool? asyncAllocSetting = AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.StreamOrderedAllocation;
+            bool asyncExplicitlyRequested = asyncAllocSetting == true;
+            _asyncAlloc = asyncAllocSetting != false;
             if (_asyncAlloc)
             {
                 if (CuBlasNative.cuDeviceGetDefaultMemPool(out var memPool, device) == CudaResult.Success)
@@ -1014,9 +1014,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                         _bufferPool.MaxPooledElements = ComputeDefaultWddmHostPoolMaxElements(
                             _bufferPool.MaxPooledElements, initFreeBytes);
                     }
-                    ulong threshold = ComputeDefaultMemPoolReleaseThreshold(
-                        totalMem, initFreeBytes, isWddm,
-                        Environment.GetEnvironmentVariable("AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB")); // CU_MEMPOOL_ATTR_RELEASE_THRESHOLD = 4
+                    _defaultPoolReleaseThreshold = ComputeDefaultMemPoolReleaseThreshold(
+                        totalMem, initFreeBytes, isWddm, envOverrideMb: null);
+                    // GpuMemoryBudget.PoolReleaseThresholdBytes (or its deprecated variables, including
+                    // AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB), when set, replaces the default (#1803).
+                    ulong threshold = EffectivePoolReleaseThreshold(_defaultPoolReleaseThreshold); // CU_MEMPOOL_ATTR_RELEASE_THRESHOLD = 4
                     var poolAttrStatus = CuBlasNative.cuMemPoolSetAttribute(memPool, 4, ref threshold);
                     if (poolAttrStatus != CudaResult.Success)
                     {
@@ -1051,6 +1053,25 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                         "or set AIDOTNET_CUDA_ASYNC_ALLOC=0 to silence this warning.");
                 }
             }
+
+            // What else uses the device (other processes, the desktop compositor, contexts), measured now while the
+            // driver's free figure is reliable: under WDDM's sysmem fallback it later reads 0 (#1803).
+            if (CudaNativeBindings.cuMemGetInfo(out ulong freeAtStart, out ulong totalAtStart) == CudaResult.Success // lgtm[cs/call-to-unmanaged-code] CUDA device queries have no managed API.
+                && totalAtStart > 0 && freeAtStart <= totalAtStart)
+                _memoryAccount.NoteDeviceUsedBytes((long)(totalAtStart - freeAtStart));
+            // Re-measured (rate-limited) as the reserve grows, so processes that start or exit later are counted;
+            // the free figure is trusted only while it is nonzero. Only WDDM backs an over-reserve with system memory
+            // silently; elsewhere the allocation fails, so there is nothing to warn about.
+            bool sysmemFallbackPossible = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                && (CuBlasNative.cuDeviceGetAttribute(out int tccDriver, 35 /* CU_DEVICE_ATTRIBUTE_TCC_DRIVER */, device) != CudaResult.Success // lgtm[cs/call-to-unmanaged-code] CUDA device queries have no managed API.
+                    || tccDriver == 0);
+            _memoryAccount.SetUsageProbe(() =>
+            {
+                if (CudaNativeBindings.cuMemGetInfo(out ulong free, out ulong total) != CudaResult.Success // lgtm[cs/call-to-unmanaged-code] CUDA device queries have no managed API.
+                    || total == 0 || free == 0 || free > total)
+                    return null;
+                return (long)(total - free);
+            }, sysmemFallbackPossible);
 
             // #226: the cuBLAS handle is now PER-THREAD (see the _cublasHandle property). We no longer
             // create a single shared handle here — each thread creates its own on first GEMM, bound to
@@ -1122,7 +1143,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             // sequence into a cudaGraph and compare graph-replay vs individual-launch latency. Quantifies
             // whether capture works on this stream and how much per-launch overhead replay removes — the
             // evidence basis for the CUDA-graph training-step work. Trace-only; no effect on normal runs.
-            if (Environment.GetEnvironmentVariable("AIDOTNET_CUDA_GRAPH_PROBE") == "1")
+            if (AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CudaGraphProbe)
                 RunCudaGraphProbe();
         }
         catch (Exception ex)
@@ -1204,7 +1225,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         // Lets a driver-only box enable the FP16/hardware-half kernels via just the pip CUDA-runtime headers
         // (nvidia-cuda-runtime-cuXX) WITHOUT a full toolkit install or hijacking the global CUDA_PATH (which
         // other tools expect to be a complete toolkit with bin/nvcc). Checked first; falls through if unset.
-        var directInclude = Environment.GetEnvironmentVariable("AIDOTNET_CUDA_INCLUDE");
+        var directInclude = AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CudaIncludeDirectory;
         if (!string.IsNullOrWhiteSpace(directInclude)
             && Directory.Exists(directInclude)
             && File.Exists(Path.Combine(directInclude, "cuda_fp16.h"))) // validate it actually holds the headers
@@ -1291,7 +1312,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     {
         try
         {
-            string? root = Environment.GetEnvironmentVariable("AIDOTNET_KERNEL_CACHE_DIR");
+            string? root = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.KernelCacheDirectory;
             string cacheDir = string.IsNullOrWhiteSpace(root)
                 ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "AiDotNet", "Tensors", "kernel_cache")
@@ -1839,7 +1860,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             // which is invisible otherwise (#558). Surfaced via Fp16ModuleCompileError for diagnostics.
             Fp16ModuleCompileError = fp16Ex.Message;
         }
-        if (System.Environment.GetEnvironmentVariable("AIDOTNET_FP16_SETUP_DIAG") == "1")
+        if (AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.TraceFp16Setup)
         {
             try { System.IO.File.WriteAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "aidotnet_fp16_setup.txt"),
                 $"cudaInclude={GetCudaIncludePath() ?? "(null)"}\n" +
@@ -2042,16 +2063,16 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // (the exact ops that would abort CUDA-graph capture). Run the forward once under ResidentStepActive AFTER a
     // warmup (so one-time cache-fills don't show) → the full set of NOT-YET-RESIDENT ops in ONE pass, instead of
     // capture-aborting on the first. The dedup'd op frames are the residency-grind work-list.
-    private static readonly bool s_residentAudit =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_RESIDENT_AUDIT") == "1";
+    private static bool s_residentAudit =>
+        AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.AuditResidency;
 
     // Bounded sink for the opt-in resident-audit diagnostics. The path is process-unique (no cross-process
     // append collision) and overridable via AIDOTNET_RESIDENT_AUDIT_PATH; the cumulative size is capped so a
     // long capture session can't grow it without bound; write/cap failures surface via Trace instead of being
     // silently swallowed. Only ever exercised when AIDOTNET_RESIDENT_AUDIT=1 (developer diagnostics).
     private const long ResidentAuditMaxBytes = 16L * 1024 * 1024; // 16 MB
-    private static readonly string s_residentAuditPath =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_RESIDENT_AUDIT_PATH")
+    private static string s_residentAuditPath =>
+        AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.ResidentAuditFile
         ?? System.IO.Path.Combine(System.IO.Path.GetTempPath(),
             $"aidotnet_resident_audit_{System.Diagnostics.Process.GetCurrentProcess().Id}.txt");
     private static long s_residentAuditBytes;
@@ -2079,8 +2100,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // Unlike AIDOTNET_RESIDENT_AUDIT (which also logs the eager passes that run AFTER capture is disabled,
     // polluting the work-list), this fires ONLY inside CaptureGraph's recorded forward, so it pinpoints the
     // exact op that aborts capture with no pollution. One-shot per process (capture is attempted once).
-    private static readonly bool s_captureDebug =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1";
+    private static bool s_captureDebug =>
+        AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
     private static int s_captureBlockerLogged;
     internal static void AuditSyncIO(string kind, long bytes)
     {
@@ -2761,8 +2782,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// a NaN in every float, so an op that allocates uninitialized but does not write every element surfaces as NaN in
     /// GPU-vs-CPU tests instead of passing on whatever the reused memory happened to hold.
     /// </summary>
-    internal static readonly bool PoisonUninitializedBuffers =
-        Environment.GetEnvironmentVariable("AIDOTNET_GPU_POISON_UNINITIALIZED") == "1";
+    internal static bool PoisonUninitializedBuffers =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.PoisonUninitializedBuffers;
 
     public IGpuBuffer AllocateByteBuffer(int size)
     {
@@ -2878,8 +2899,45 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     private void NotePoolUse()
     {
         if (_asyncMemPool == IntPtr.Zero) return;
-        try { SamplePool(_asyncMemPool); }
+        try
+        {
+            var pool = SamplePool(_asyncMemPool);
+            // The pool may have grown: is the device now oversubscribed (#1803)?
+            _memoryAccount.CheckOversubscription(pool.Reserved + pool.Unreported);
+        }
         catch (InvalidOperationException) { /* unreadable counters: nothing to learn from this allocation */ }
+    }
+
+    // The release threshold the backend chose for its pool, used while GpuMemoryBudget.PoolReleaseThresholdBytes is null.
+    private ulong _defaultPoolReleaseThreshold = ulong.MaxValue;
+
+    private static ulong EffectivePoolReleaseThreshold(ulong defaultThreshold)
+        => GpuMemoryBudget.PoolReleaseThresholdBytes is { } bytes ? (ulong)bytes : defaultThreshold;
+
+    /// <summary>
+    /// Sets the release threshold of every live backend's stream-ordered pool from
+    /// <see cref="GpuMemoryBudget.PoolReleaseThresholdBytes"/> (its default where that is null).
+    /// </summary>
+    internal static void ApplyPoolReleaseThresholdToLiveBackends()
+    {
+        var backends = new List<CudaBackend>();
+        lock (s_devicePeersLock)
+            foreach (var peer in s_devicePeers)
+                if (peer.TryGetTarget(out var backend)) backends.Add(backend);
+        foreach (var backend in backends) backend.ApplyPoolReleaseThreshold();
+    }
+
+    private void ApplyPoolReleaseThreshold()
+    {
+        if (_asyncMemPool == IntPtr.Zero || !IsAvailable) return;
+        ulong threshold = EffectivePoolReleaseThreshold(_defaultPoolReleaseThreshold);
+        using (PushContext())
+        {
+            var status = CuBlasNative.cuMemPoolSetAttribute(_asyncMemPool, 4, ref threshold); // CU_MEMPOOL_ATTR_RELEASE_THRESHOLD
+            if (status != CudaResult.Success)
+                System.Diagnostics.Trace.TraceWarning(
+                    $"[CudaBackend] cuMemPoolSetAttribute(RELEASE_THRESHOLD = {threshold}) failed: {status}.");
+        }
     }
 
     // The most a stream-ordered request can add to the pool's reservation: what its free blocks do not cover (a lower
@@ -2982,8 +3040,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     // AIDOTNET_GRAPH_CAPTURE_DEBUG=1: every device-to-host read made while an engine is on the compiled capture path
     // (the pre-pass or the capture itself) is a whole-step-capture blocker; log each distinct call site once.
-    private static readonly bool s_captureHostReadDebug =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1";
+    private static bool s_captureHostReadDebug =>
+        AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> s_captureHostReadSites = new();
 
     private static void TraceCapturePathHostRead()
@@ -6924,7 +6982,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // operand is 16-byte aligned; otherwise fall through to the scalar kernel (always correct, any alignment).
     // Diagnostic kill-switch: AIDOTNET_NO_VEC4=1 forces the scalar kernels (disables every vec4 fast path) to
     // test whether the vec4 float4 kernels are the CUDA-700 source vs the buffer lifecycle.
-    private static readonly bool s_noVec4 = System.Environment.GetEnvironmentVariable("AIDOTNET_NO_VEC4") == "1";
+    private static bool s_noVec4 => AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.DisableVec4Kernels;
     private static bool Vec4Aligned(IGpuBuffer a, IGpuBuffer b)
         => !s_noVec4 && ((long)a.Handle & 15) == 0 && ((long)b.Handle & 15) == 0;
     private static bool Vec4Aligned(IGpuBuffer a, IGpuBuffer b, IGpuBuffer c)
@@ -7340,7 +7398,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         try
         {
             // AIDOTNET_CUBLAS_WORKSPACE=0: kill switch back to cuBLAS's internal allocator (and per-slice capture GEMMs).
-            if (System.Environment.GetEnvironmentVariable("AIDOTNET_CUBLAS_WORKSPACE") == "0") throw new InvalidOperationException("cuBLAS workspace disabled");
+            if (!AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasWorkspace) throw new InvalidOperationException("cuBLAS workspace disabled");
             // A handle first created inside a stream capture gets no workspace: allocating there would pin the
             // buffer to the capture. It keeps cuBLAS's internal allocator, and its capture GEMMs take the
             // per-slice path, as with an older cuBLAS.
@@ -7401,7 +7459,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         {
             if (_cublasWarmClosing || _disposed) return;
             if (Interlocked.Exchange(ref _cublasWarmStarted, 1) != 0) return;
-            if (System.Environment.GetEnvironmentVariable("AIDOTNET_CUBLAS_PREWARM") == "0") return;
+            if (!AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasPrewarm) return;
             _cublasWarmup = System.Threading.Tasks.Task.Run(() =>
             {
                 try
@@ -7565,8 +7623,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // AIDOTNET_KERNEL_LAUNCH_CHECK=1 synchronize + check the device error RIGHT AFTER each kernel launch: the
     // FIRST kernel whose sync returns non-Success is the faulting one, tagged with the current op name. This
     // catches a deterministic out-of-bounds (a race would serialize away — still informative either way).
-    internal static readonly bool s_launchCheck =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_KERNEL_LAUNCH_CHECK") == "1";
+    internal static bool s_launchCheck =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.KernelLaunchCheck;
 
     /// <summary>A 1D launch on <paramref name="stream"/> (the stream a GEMM fan-out slice runs on, or the backend's).</summary>
     private unsafe void LaunchKernelOnStream(IntPtr kernel, uint gridX, uint blockX, void** args, IntPtr stream)

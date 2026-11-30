@@ -979,7 +979,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         /// scan finds nothing, so real-GPU machines are unaffected whether or not the flag is set.
         /// </summary>
         internal static bool AllowCpuOpenClDevice =>
-            string.Equals(Environment.GetEnvironmentVariable("AIDOTNET_OPENCL_ALLOW_CPU"), "1", StringComparison.Ordinal);
+            AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClAllowCpuDevice;
 
         /// <summary>
         /// Checks if a real GPU device is exposed by any OpenCL platform on this system.
@@ -996,7 +996,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         {
             get
             {
-                if (string.Equals(Environment.GetEnvironmentVariable("AIDOTNET_DISABLE_OPENCL"), "1", StringComparison.Ordinal))
+                if (AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.DisableOpenCl)
                 {
                     Trace.WriteLine("[OpenCL Diagnostics] AIDOTNET_DISABLE_OPENCL=1 — skipping GPU probe.");
                     return false;
