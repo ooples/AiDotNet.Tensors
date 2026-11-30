@@ -104,7 +104,8 @@ public class MultiGpuManager : IDisposable
         else
         {
             // Check for simulated GPU count
-            if (AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.SimulatedGpuCount is int simCount)
+            var simCountEnv = Environment.GetEnvironmentVariable("AIDOTNET_GPU_COUNT");
+            if (int.TryParse(simCountEnv, out var simCount))
             {
                 gpuCount = simCount;
             }

@@ -75,17 +75,23 @@ internal sealed class DynamicGemmKernel : IDisposable
 
     private static int GetMinSwizzleSize()
     {
-        return AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClGemmMinSwizzleSize ?? DefaultMinSwizzleSize;
+        string? envVar = Environment.GetEnvironmentVariable("AIDOTNET_GEMM_MIN_SWIZZLE_SIZE");
+        if (int.TryParse(envVar, out int size) && size >= 64 && size <= 4096)
+            return size;
+        return DefaultMinSwizzleSize;
     }
 
     private static int GetMinDynamicSize()
     {
-        return AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClGemmMinDynamicSize ?? 256; // Default: matrices < 256 use simple kernel
+        string? envVar = Environment.GetEnvironmentVariable("AIDOTNET_GEMM_MIN_DYNAMIC_SIZE");
+        if (int.TryParse(envVar, out int size) && size >= 32 && size <= 1024)
+            return size;
+        return 256; // Default: matrices < 256 use simple kernel
     }
 
     private static DynamicGemmKernelVariant GetKernelVariant()
     {
-        string? envVar = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClGemmVariant;
+        string? envVar = Environment.GetEnvironmentVariable("AIDOTNET_GEMM_VARIANT");
         if (Enum.TryParse(envVar, ignoreCase: true, out DynamicGemmKernelVariant variant) &&
             Enum.IsDefined(typeof(DynamicGemmKernelVariant), variant))
         {

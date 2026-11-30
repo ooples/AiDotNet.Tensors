@@ -9,8 +9,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 public sealed partial class CudaBackend
 {
     /// <summary>AIDOTNET_CONV_ENGINE_FPROP=0 keeps the engine's forward out of the tuned-kernel slot.</summary>
-    private static bool s_convEngineFprop =>
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvEngineForward;
+    private static readonly bool s_convEngineFprop =
+        Environment.GetEnvironmentVariable("AIDOTNET_CONV_ENGINE_FPROP") != "0";
 
     // Engine K tile (CE_BK in CudaConvolutionKernels).
     private const int ConvEngineTileK = 8;
@@ -19,7 +19,8 @@ public sealed partial class CudaBackend
     // against a K of batch*H*W, so two blocks per SM left the SMs latency-bound: DenseNet-121's 128->32 3x3 at 16x16,
     // batch 64, on an RTX 1000 Ada went 696 -> 142 us at four (eight, sixteen and thirty-two gained nothing more).
     // AIDOTNET_CE_WGRAD_BLOCKS_PER_SM overrides it.
-    private static int s_wgradBlocksPerSm => AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvEngineWgradBlocksPerSm;
+    private static readonly int s_wgradBlocksPerSm =
+        int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_CE_WGRAD_BLOCKS_PER_SM"), out var b) && b > 0 ? b : 4;
 
     private IGpuBuffer? _convFpropPartials;
 
@@ -40,8 +41,8 @@ public sealed partial class CudaBackend
     /// </summary>
     internal bool ConvTensorCoresAvailable => _ccMajor >= 8 && s_convTensorCores;
 
-    private static bool s_convTensorCores =>
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvTensorCores;
+    private static readonly bool s_convTensorCores =
+        Environment.GetEnvironmentVariable("AIDOTNET_CONV_TENSOR_CORES") != "0";
 
     private int? _convEngineMainloopOverride;
 
@@ -174,7 +175,7 @@ public sealed partial class CudaBackend
     /// AIDOTNET_CONV_ENGINE_BACKWARD=0 starts it off. Settable so tests and the benchmark can interleave both.
     /// </summary>
     internal bool UseConvEngineBackward { get; set; } =
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvEngineBackward;
+        Environment.GetEnvironmentVariable("AIDOTNET_CONV_ENGINE_BACKWARD") != "0";
 
     private IGpuBuffer? _convEngineWgradPartials, _convEngineDgradPartials, _convEngineDgradWeights;
 

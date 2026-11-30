@@ -29,7 +29,7 @@ public sealed partial class CudaBackend
     private TunedKernelSlot<TunedConv2DBackwardArgs>? _conv2DBackwardDataVendorSlot, _conv2DBackwardFilterVendorSlot;
 
     internal bool CudnnExecutionDiagnosticsEnabled { get; set; } =
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CudnnExecutionDiagnostics;
+        Environment.GetEnvironmentVariable("AIDOTNET_CUDNN_EXECUTION_DIAGNOSTICS") == "1";
     private long _cudnnForwardExecutions, _cudnnBackwardDataExecutions, _cudnnBackwardFilterExecutions;
     internal long CudnnForwardExecutions => System.Threading.Volatile.Read(ref _cudnnForwardExecutions);
     internal long CudnnBackwardDataExecutions => System.Threading.Volatile.Read(ref _cudnnBackwardDataExecutions);
@@ -89,7 +89,7 @@ public sealed partial class CudaBackend
 
     // AIDOTNET_CUDNN_NHWC_EPILOGUE=0 keeps the NCHW output and the epilogue passes (A/B, tests).
     internal static bool s_cudnnChannelsLastEpilogue =
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CudnnChannelsLastEpilogue;
+        Environment.GetEnvironmentVariable("AIDOTNET_CUDNN_NHWC_EPILOGUE") != "0";
 
     // The channels-last twin of a cuDNN forward candidate: its epilogue route where it applies, else the NCHW forward
     // and passes. A separate candidate rather than the plain one's behavior because it is not always faster: where cuDNN

@@ -3,7 +3,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading;
 using AiDotNet.Tensors.Engines.DirectGpu;
 
 namespace AiDotNet.Tensors.Engines.DevicePrimitives;
@@ -298,46 +297,7 @@ public static class GpuMemoryStats
         stats["num_device_free"] = device.DeviceFrees;
         stats["host_shadow_bytes.current"] = device.HostShadowBytes;
         stats["host_shadow_bytes.peak"] = device.PeakHostShadowBytes;
-        stats["device_total_bytes"] = device.DeviceTotalBytes;
-        stats["device_other_bytes"] = device.DeviceOtherBytes;
-        stats["device_oversubscribed"] = device.IsOversubscribed ? 1 : 0;
         return stats;
-    }
-
-    private static long s_oversubscriptionWarnings;
-
-    /// <summary>
-    /// Devices found oversubscribed so far: this process's reserved memory plus what else used the device exceeded its
-    /// physical memory (<see cref="GpuMemorySnapshot.IsOversubscribed"/>). Each device is reported once per process,
-    /// with a <see cref="System.Diagnostics.Trace"/> warning and <see cref="DeviceOversubscribed"/>.
-    /// </summary>
-    public static long OversubscriptionWarnings => Interlocked.Read(ref s_oversubscriptionWarnings);
-
-    /// <summary>
-    /// Raised, once per device per process, when a device is found oversubscribed after this process's reserve grew,
-    /// with the device's snapshot. On Windows (WDDM) the driver backs the excess with shared system memory rather than
-    /// failing an allocation, so GPU utilization drops and steps slow down with no error. Handlers run on the
-    /// allocating thread and must not allocate device memory.
-    /// </summary>
-    public static event Action<GpuMemorySnapshot>? DeviceOversubscribed;
-
-    internal static void ReportOversubscription(DeviceMemoryAccount account, long reserved, long other, long total)
-    {
-        Interlocked.Increment(ref s_oversubscriptionWarnings);
-        System.Diagnostics.Trace.TraceWarning(
-            $"[AiDotNet.Tensors] {account.Device} is oversubscribed: this process reserves {reserved:N0} bytes and other "
-            + $"usage holds {other:N0} bytes of {total:N0} bytes of device memory. On Windows (WDDM) the driver backs the "
-            + "excess with shared system memory, so kernels stall and steps slow down without an error. Release cached "
-            + "memory (DirectGpuTensorEngine.ReleaseUnusedDeviceMemory) after a phase that allocates heavily, or set "
-            + $"{nameof(GpuMemoryBudget)}.{nameof(GpuMemoryBudget.PoolReleaseThresholdBytes)} so the CUDA pool trims "
-            + "back at stream syncs.");
-        var handler = DeviceOversubscribed;
-        if (handler is null) return;
-        try { handler(account.Snapshot()); }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            System.Diagnostics.Trace.TraceWarning($"[AiDotNet.Tensors] A {nameof(DeviceOversubscribed)} handler threw: {ex.Message}");
-        }
     }
 }
 

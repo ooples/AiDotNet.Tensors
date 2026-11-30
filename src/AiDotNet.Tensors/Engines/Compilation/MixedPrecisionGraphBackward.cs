@@ -26,7 +26,8 @@ namespace AiDotNet.Tensors.Engines.Compilation;
 /// </summary>
 internal static class MixedPrecisionGraphBackward
 {
-    private static bool s_fusedDiag => CompiledTrainingDiagnostics.TraceFp16FusedBackward;
+    private static readonly bool s_fusedDiag =
+        Environment.GetEnvironmentVariable("AIDOTNET_FP16_FUSED_DIAG") == "1";
 
     public sealed class Result
     {

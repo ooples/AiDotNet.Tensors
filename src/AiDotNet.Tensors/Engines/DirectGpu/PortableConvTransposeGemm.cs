@@ -22,7 +22,7 @@ internal static class PortableConvTransposeGemm
     internal delegate void Launcher(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints);
 
     /// <summary>AIDOTNET_CONV_TRANSPOSE_GEMM=0 turns the single-GEMM transposed forward off (on CUDA too).</summary>
-    internal static bool Enabled => AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvTransposeGemm;
+    internal static readonly bool Enabled = Environment.GetEnvironmentVariable("AIDOTNET_CONV_TRANSPOSE_GEMM") != "0";
 
     /// <summary>The column buffer's bound in floats (32 MiB), as CUDA's.</summary>
     internal const long ColCap = 8L << 20;

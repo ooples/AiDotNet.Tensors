@@ -169,7 +169,7 @@ internal sealed class DirectPtxAutotunerOptions
     /// so execution relies 100% on self-contained Direct-PTX / NVRTC kernels.
     /// </summary>
     public bool AllowExternalVendorLibraries { get; init; } =
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.AllowVendorLibraries;
+        Environment.GetEnvironmentVariable("AIDOTNET_ALLOW_VENDOR_LIBRARIES") != "0";
 
     /// <summary>Warmup launches executed per candidate prior to raw <see cref="Stopwatch"/> timing.</summary>
     public int WarmupRuns { get; init; } = 3;

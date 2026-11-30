@@ -34,17 +34,19 @@ public sealed class DirectGpuEngine : IDisposable
     private readonly KernelFusionManager _fusionManager;
     private readonly bool _isAvailable;
     private bool _disposed;
-    private static bool GemmValidateEnabled => GpuBackendOptions.ValidateGemm;
+    private const string BackendOrderEnvVar = "AIDOTNET_DIRECTGPU_BACKENDS";
+    private static readonly string[] DefaultBackendOrder = new[] { "cuda", "opencl", "hip" };
+    private static readonly bool GemmValidateEnabled =
+        Environment.GetEnvironmentVariable("AIDOTNET_GEMM_VALIDATE") == "1";
 
     /// <summary>
     /// Compatibility switch for callers that previously opted into strict FP64 CPU fallback.
     /// Speed-first generic GPU conversion is the package default; new code should use
     /// <see cref="Gpu.GpuExecutionPolicyScope"/> to request preservation explicitly.
-    /// Its value when the engine type was first used; use <see cref="GpuBackendOptions.StrictFp64Fallback"/>, which
-    /// can also be set.
+    /// Set <c>AIDOTNET_DIRECTGPU_STRICT_FP64=1</c> to retain the legacy process-wide behavior.
     /// </summary>
-    [Obsolete("Use GpuBackendOptions.StrictFp64Fallback, which can also be set.")]
-    public static readonly bool StrictFp64Fallback = GpuBackendOptions.StrictFp64Fallback;
+    public static readonly bool StrictFp64Fallback =
+        Environment.GetEnvironmentVariable("AIDOTNET_DIRECTGPU_STRICT_FP64") == "1";
 
     /// <summary>
     /// Stage 8 (#415): returns true when the requested element type would
@@ -57,7 +59,7 @@ public sealed class DirectGpuEngine : IDisposable
         if (Gpu.GpuExecutionPolicyScope.EffectivePolicyFor(typeof(T)).AccuracyMode == Gpu.GpuAccuracyMode.PreserveInputType)
             return typeof(T) != typeof(float);
 
-        return GpuBackendOptions.StrictFp64Fallback && typeof(T) == typeof(double);
+        return StrictFp64Fallback && typeof(T) == typeof(double);
     }
 
     /// <summary>
@@ -196,20 +198,19 @@ public sealed class DirectGpuEngine : IDisposable
         Trace.WriteLine("[DirectGpuEngine] Initializing GPU backends...");
 
         var required = GpuBackendOptions.RequiredBackend;
-        var backendOrder = GetBackendOrder();
+        var backendOrder = GetBackendOrderFromEnv();
         if (required != GpuBackendType.None)
         {
             // The required backend is the only one tried: running on another would be the error it exists to prevent.
-            if (GpuBackendOptions.IsBackendOrderConfigured)
+            if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(BackendOrderEnvVar)))
                 Trace.TraceWarning(
-                    $"{nameof(GpuBackendOptions)}.{nameof(GpuBackendOptions.BackendOrder)} is ignored: "
-                    + $"{nameof(GpuBackendOptions)}.{nameof(GpuBackendOptions.RequiredBackend)} "
+                    $"{BackendOrderEnvVar} is ignored: {nameof(GpuBackendOptions)}.{nameof(GpuBackendOptions.RequiredBackend)} "
                     + $"is {required}, so only the {GpuBackendOptions.NameOf(required)} backend is tried.");
             backendOrder = new[] { GpuBackendOptions.NameOf(required) };
         }
         if (backendOrder.Count == 0)
         {
-            GpuBackendOptions.WarnDirectGpuDisabled();
+            Trace.WriteLine($"[DirectGpuEngine] Direct GPU backends disabled via {BackendOrderEnvVar}.");
             _isAvailable = false;
             return;
         }
@@ -269,14 +270,66 @@ public sealed class DirectGpuEngine : IDisposable
         _isAvailable = backend.IsAvailable;
     }
 
-    // The configured order (GpuBackendOptions.BackendOrder, or the deprecated AIDOTNET_DIRECTGPU_BACKENDS before it
-    // is set), as the backend names TryCreateBackend dispatches on.
-    private static IReadOnlyList<string> GetBackendOrder()
+    private static IReadOnlyList<string> GetBackendOrderFromEnv()
     {
-        var order = GpuBackendOptions.BackendOrder;
-        var names = new List<string>(order.Count);
-        foreach (var backend in order) names.Add(GpuBackendOptions.NameOf(backend));
-        return names;
+        string? env = Environment.GetEnvironmentVariable(BackendOrderEnvVar);
+        if (string.IsNullOrWhiteSpace(env))
+            return DefaultBackendOrder;
+
+        var tokens = env.Split(new[] { ',', ';', ' ', '|' }, StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0)
+            return DefaultBackendOrder;
+
+        foreach (var token in tokens)
+        {
+            var normalized = token.Trim().ToLowerInvariant();
+            if (normalized is "none" or "disable" or "disabled")
+                return Array.Empty<string>();
+        }
+
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var token in tokens)
+        {
+            var normalized = token.Trim().ToLowerInvariant();
+            switch (normalized)
+            {
+                case "auto":
+                case "default":
+                    continue;
+                case "cuda":
+                case "nvidia":
+                case "nv":
+                    AddBackend(result, seen, "cuda");
+                    break;
+                case "opencl":
+                case "ocl":
+                    AddBackend(result, seen, "opencl");
+                    break;
+                case "hip":
+                case "rocm":
+                    AddBackend(result, seen, "hip");
+                    break;
+                case "vulkan":
+                case "vk":
+                    // Opt-in only: not part of DefaultBackendOrder.
+                    AddBackend(result, seen, "vulkan");
+                    break;
+                case "":
+                    break;
+                default:
+                    Trace.WriteLine($"[DirectGpuEngine] Unknown backend token '{token}' in {BackendOrderEnvVar}. Expected: cuda, opencl, hip, vulkan, auto, none.");
+                    break;
+            }
+        }
+
+        return result.Count > 0 ? result : DefaultBackendOrder;
+    }
+
+    private static void AddBackend(List<string> backends, HashSet<string> seen, string name)
+    {
+        if (seen.Add(name))
+            backends.Add(name);
     }
 
     private static IDirectGpuBackend? TryCreateBackend(string backendName, out string? failure)

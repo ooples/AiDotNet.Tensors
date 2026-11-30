@@ -142,19 +142,13 @@ internal sealed class LazyTensorScope : IDisposable
     /// 5.1 GB peak RSS. A host access still allocates the array, and a pending device result downloads into it.
     /// AIDOTNET_GPU_DEFER_TRACE_OUTPUTS=0 turns it off.
     /// </summary>
-    internal static bool DeferGpuTrainingOutputs
-    {
-        get => CompiledTrainingOptions.DeferGpuTraceOutputs;
-        set => CompiledTrainingOptions.DeferGpuTraceOutputsOption.SetOrClear(value);
-    }
+    internal static bool DeferGpuTrainingOutputs { get; set; } =
+        Environment.GetEnvironmentVariable("AIDOTNET_GPU_DEFER_TRACE_OUTPUTS") != "0";
 
     // CPU tracing can postpone primal allocation until a value is actually used.
     // Kept opt-in while the complete training and lifetime controls are evaluated.
-    internal static bool DeferCpuTrainingOutputs
-    {
-        get => CompiledTrainingOptions.DeferCpuTraceOutputs;
-        set => CompiledTrainingOptions.DeferCpuTraceOutputsOption.SetOrClear(value);
-    }
+    internal static bool DeferCpuTrainingOutputs { get; set; } =
+        Environment.GetEnvironmentVariable("AIDOTNET_CPU_DEFER_TRACE_OUTPUTS") == "1";
 
     /// <summary>Number of lazy operations recorded.</summary>
     internal int NodeCount => _nodes.Count;

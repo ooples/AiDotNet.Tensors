@@ -116,12 +116,13 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     // runs as a fully GPU-resident clip (TryClipGradientsGlobalL2Gpu) after the captured backward, so the
     // _maxGradNorm<=0 gate was removed. Measured: with constant-shape batching the captured d768/L6 model
     // reaches ~71% GPU util at the default batch (vs ~12% launch-bound without capture).
-    private static bool s_graphStepEnabled => CompiledTrainingOptions.CudaGraphStep;
+    private static readonly bool s_graphStepEnabled =
+        System.Environment.GetEnvironmentVariable("AIDOTNET_CUDA_GRAPH_STEP") != "0";
     // Device-resident uncaptured step (StepResident): the capture body run as ordinary launches whenever the
     // captured graph is not in use (warmup, capture disabled, or capture failed). AIDOTNET_COMPILED_RESIDENT_STEP=0
     // restores the host-centric StepEager for those steps.
-    private static bool s_residentStepEnabled =>
-        CompiledTrainingOptions.ResidentStep;
+    private static readonly bool s_residentStepEnabled =
+        System.Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_RESIDENT_STEP") != "0";
     // Graph capture is default-on (s_graphStepEnabled), but the hardcoded-path
     // %TEMP%/aidotnet_graphstep_diag.txt writes must NOT run for ordinary
     // production compiles. Gate those behind a separate explicit opt-in so a
@@ -909,7 +910,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     // AIDOTNET_GRAPH_CAPTURE_DEBUG=1: whether the ping-pong update engaged, and why not, in the capture diagnostics file.
     private static void PingPongDiagnostic(string message)
     {
-        if (!CompiledTrainingDiagnostics.TraceGraphCapture) return;
+        if (System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") != "1") return;
         try { System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "aidotnet_graphcapture_diag.txt"),
             "[PING-PONG] " + message + System.Environment.NewLine); } catch { }
     }
@@ -920,7 +921,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// never reads it and the first layer's input gradient is a whole extra convolution or GEMM. Read at compile time.
     /// </summary>
     internal static bool CompiledInputGradientsRequested
-        => CompiledInputGradientsForTests ?? CompiledTrainingOptions.InputGradients;
+        => CompiledInputGradientsForTests ?? Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_INPUT_GRADS") == "1";
 
     /// <summary>Tests: overrides <c>AIDOTNET_COMPILED_INPUT_GRADS</c> for plans compiled on this thread (null: the variable).
     /// Thread-local, so a test that turns it on cannot leak input gradients into another test's plan.</summary>
@@ -2142,7 +2143,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         System.Collections.Generic.List<CompiledStep<T>> forwardSteps,
         Tensor<T>[] parameters)
     {
-        if (!CompiledTrainingDiagnostics.MeasureGradientPool)
+        if (Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_GRAD_POOL_MEASURE") != "1")
             return;
 
         try
@@ -2246,7 +2247,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     // Diagnostic metadata only: never obtains readable spans, realizes deferred tensors or downloads device values.
     private void TraceRetainedStorageOnce()
     {
-        bool storage = CompiledTrainingDiagnostics.TraceGradientPool;
+        bool storage = Environment.GetEnvironmentVariable("AIDOTNET_GRAD_POOL_DIAG") == "1";
         if (!storage && !s_graphStepDiagnosticsEnabled) return;
         // Match the execution lock order so diagnostics cannot observe another step halfway through rebinding.
         if (_engine.As<Engines.DirectGpuTensorEngine>() is { } gpu)
@@ -2420,7 +2421,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // their existing ownership path; raw-array specializations still materialize and exclude their targets.
         bool poolHostAliasTargets = !device && remainingGradient is not null
             && engine.Unwrap().GetType() == typeof(CpuEngine)
-            && CompiledTrainingOptions.CpuPoolAliasGradients;
+            && Environment.GetEnvironmentVariable("AIDOTNET_CPU_POOL_ALIAS_GRADS") != "0";
         HashSet<CompiledStep<T>>? aliased = null;
         var parameterSet = new HashSet<Tensor<T>>(parameters, ReferenceEqualityComparer<Tensor<T>>.Instance);
         // With AIDOTNET_COMPILED_INPUT_GRADS the external leaves publish .Grad from the backward that writes them. An
@@ -4218,20 +4219,23 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     private const int TrainingParallelMinM = 64;
 
     // read at static init, then a single bool check per Step.
-    private static bool s_stepProf => CompiledTrainingDiagnostics.DumpStepProfile;
+    private static readonly bool s_stepProf =
+        System.Environment.GetEnvironmentVariable("AIDOTNET_STEP_PROF") == "1";
     // Step-profiler dump cadence (every N steps) and destination — configurable, with a temp-file fallback so no
     // developer-local path is baked in.
     private const int StepProfDumpInterval = 5;
-    private static string StepProfDumpPath =>
-        CompiledTrainingDiagnostics.StepProfileFile
+    private static readonly string StepProfDumpPath =
+        System.Environment.GetEnvironmentVariable("AIDOTNET_STEP_PROF_PATH")
         ?? System.IO.Path.Combine(System.IO.Path.GetTempPath(), "aidotnet_stepprof.txt");
-    private static bool _profileStepEnabled => CompiledTrainingDiagnostics.ProfileSteps || s_stepProf;
+    private static readonly bool _profileStepEnabled =
+        System.Environment.GetEnvironmentVariable("AIDOTNET_PROFILE_STEP") == "1" || s_stepProf;
     // AIDOTNET_STEP_PROF_SYNC=1 (with AIDOTNET_STEP_PROF or AIDOTNET_PROFILE_STEP, and an uncaptured step:
     // AIDOTNET_CUDA_GRAPH_STEP=0 AIDOTNET_COMPILED_RESIDENT_STEP=0) drains the GPU stream before and after each
     // timed forward action and backward delegate, so each per-op time is that op's device time instead of its
     // asynchronous enqueue time. Serializing the stream changes the step's overall time; read the per-op split,
     // not the total.
-    private static bool s_stepProfSync => CompiledTrainingDiagnostics.SynchronizeProfiledSteps;
+    private static readonly bool s_stepProfSync =
+        System.Environment.GetEnvironmentVariable("AIDOTNET_STEP_PROF_SYNC") == "1";
     private static int s_residentProfSteps;
     private static long ProfElapsedUs(long start) =>
         (long)((System.Diagnostics.Stopwatch.GetTimestamp() - start) * (1_000_000.0 / System.Diagnostics.Stopwatch.Frequency));
@@ -4282,7 +4286,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
     // Kill switch for clearing only accumulated-into buffers on the first-write path (A/B and rollback):
     // AIDOTNET_COMPILED_ZERO_ACCUMULATING_ONLY=0 restores clearing every non-candidate buffer.
-    private static bool s_zeroAccumulatingOnly => CompiledTrainingOptions.ZeroAccumulatingGradientsOnly;
+    private static readonly bool s_zeroAccumulatingOnly =
+        Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_ZERO_ACCUMULATING_ONLY") != "0";
 
     // Gradient buffers this step's zeroing pass clears, gathered so the clear runs across the worker pool.
     private readonly List<(T[] Array, int Length)> _pendingGradClears = new();
@@ -4567,7 +4572,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     private void MaybeDumpOpHistogram()
     {
         if (_forwardSteps is null) return;
-        if (!CompiledTrainingDiagnostics.DumpOpHistogram) return;
+        if (System.Environment.GetEnvironmentVariable("AIDOTNET_PLAN_HISTOGRAM") != "1") return;
         if (System.Threading.Interlocked.Exchange(ref CompiledPlanDiagnostics.HistogramDumped, 1) != 0) return;
         var hist = new System.Collections.Generic.Dictionary<string, int>();
         foreach (var s in _forwardSteps)
@@ -4587,7 +4592,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         System.Console.Error.Write(text);
         try
         {
-            var path = CompiledTrainingDiagnostics.OpHistogramFile;
+            var path = System.Environment.GetEnvironmentVariable("AIDOTNET_PLAN_HISTOGRAM_FILE");
             if (string.IsNullOrEmpty(path))
                 path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "aidotnet_plan_histogram.txt");
             System.IO.File.WriteAllText(path, text);
@@ -5554,11 +5559,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// Whether a GPU plan leases its backward outputs' scratch for their action (StepScratchPool.Lease) instead of keeping
     /// a slot per output for its life. AIDOTNET_GPU_SCRATCH_LEASES=0 turns it off; tests compare both.
     /// </summary>
-    internal static bool LeaseBackwardScratch
-    {
-        get => CompiledTrainingOptions.GpuScratchLeases;
-        set => CompiledTrainingOptions.GpuScratchLeasesOption.SetOrClear(value);
-    }
+    internal static bool LeaseBackwardScratch { get; set; } = Environment.GetEnvironmentVariable("AIDOTNET_GPU_SCRATCH_LEASES") != "0";
 
     /// <summary>
     /// <summary>
@@ -5574,11 +5575,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// Lends a forward output's slot to the backward's leases once the last backward action that reads it has run.
     /// On by default; <c>AIDOTNET_GPU_LEND_FORWARD_SLOTS=0</c> keeps every forward slot to itself all step.
     /// </summary>
-    internal static bool LendForwardSlots
-    {
-        get => CompiledTrainingOptions.GpuLendForwardSlots;
-        set => CompiledTrainingOptions.GpuLendForwardSlotsOption.SetOrClear(value);
-    }
+    internal static bool LendForwardSlots { get; set; } =
+        Environment.GetEnvironmentVariable("AIDOTNET_GPU_LEND_FORWARD_SLOTS") != "0";
 
     /// <summary>
     /// For every tensor a backward action reads (a covered step's inputs, output and saved tensors), the last action
@@ -5687,11 +5685,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// reader (StepScratchPool.SpanLease), as PyTorch frees such an intermediate once it is consumed, instead of keeping a
     /// slot per output for the plan's life. AIDOTNET_GPU_FORWARD_LEASES=0 turns it off; tests compare both.
     /// </summary>
-    internal static bool LeaseForwardOutputs
-    {
-        get => CompiledTrainingOptions.GpuForwardLeases;
-        set => CompiledTrainingOptions.GpuForwardLeasesOption.SetOrClear(value);
-    }
+    internal static bool LeaseForwardOutputs { get; set; } = Environment.GetEnvironmentVariable("AIDOTNET_GPU_FORWARD_LEASES") != "0";
 
     // Forward span leases (ForwardSpanLeasePlan): the forward step each forward action runs (-1: a fused or fixed action),
     // and per forward step the last forward action that reads its output (-1: kept for the plan's life). Null when no
@@ -5791,11 +5785,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
     private bool _releasedUnusedMemory;
 
-    internal static bool ReleaseUnusedMemoryBeforeCapture
-    {
-        get => CompiledTrainingOptions.GpuReleaseBeforeCapture;
-        set => CompiledTrainingOptions.GpuReleaseBeforeCaptureOption.SetOrClear(value);
-    }
+    internal static bool ReleaseUnusedMemoryBeforeCapture { get; set; } =
+        Environment.GetEnvironmentVariable("AIDOTNET_GPU_RELEASE_BEFORE_CAPTURE") != "0";
 
     private int[]? _spanStepOfAction;
     private int[]? _spanReleaseAfter;
@@ -5811,11 +5802,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// output gradient) with the other liveness-pooled gradients. On by default; AIDOTNET_GPU_POOL_ALIAS_GRADS=0 turns it
     /// off; tests compare both.
     /// </summary>
-    internal static bool PoolAliasTargetGradients
-    {
-        get => CompiledTrainingOptions.GpuPoolAliasGradients;
-        set => CompiledTrainingOptions.GpuPoolAliasGradientsOption.SetOrClear(value);
-    }
+    internal static bool PoolAliasTargetGradients { get; set; } =
+        Environment.GetEnvironmentVariable("AIDOTNET_GPU_POOL_ALIAS_GRADS") != "0";
 
     /// <summary>Test hook: the device buffers this plan's step scratch holds now (kept slots, transient arena, free leases).</summary>
     internal int ScratchBufferCount => _scratchPool?.BufferCount ?? 0;
@@ -6200,7 +6188,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var fwd = _forwardActions;
         // The whole forward (INCLUDING the embedding, which gathers on-device from the externally-refreshed stable
         // index buffer) is captured. _graphEagerFwd is 0 in capture mode (no eager prefix).
-        bool capDiag = CompiledTrainingDiagnostics.TraceGraphCapture && IsCapturing();
+        bool capDiag = System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1" && IsCapturing();
         // AIDOTNET_STEP_PROF=1 with AIDOTNET_CUDA_GRAPH_STEP=0: time each forward action and backward delegate of the
         // uncaptured resident body (add AIDOTNET_STEP_PROF_SYNC=1 for device time), dumped to <AIDOTNET_STEP_PROF_PATH>.ops.txt.
         bool residentProf = s_stepProf && !IsCapturing();
@@ -6349,7 +6337,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // capture-resident, so capture is still live entering here; the FIRST backward action that issues a
         // host transfer (a non-resident gradient intermediate) flips StreamCaptureStatusRaw to 2 (invalidated).
         // Logging its index + name + producing op turns "the THREW op moved" into a concrete backward work-item.
-        bool bwdDiag = CompiledTrainingDiagnostics.TraceGraphCapture && IsCapturing();
+        bool bwdDiag = System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1" && IsCapturing();
         var bwdNames = ProfBackwardStepNames;
         Autodiff.DifferentiableOps.GradWriteGeneration = gradWriteGeneration;
         // Forward slots lent to the backward's leases as they die (BuildLendSchedule): same order every run, so a capture
@@ -6485,7 +6473,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // race-free by the stream-sync-before-free in EvictOldestActivationsUnsafe — lower
         // GPU memory at the cost of a sync under VRAM pressure. Default = suspend (keep the
         // whole step resident; safest, what shipped in the #226 fix).
-        var evictGuard = CompiledTrainingOptions.GpuActivationOffload
+        var evictGuard = System.Environment.GetEnvironmentVariable("AIDOTNET_GPU_OFFLOAD") == "1"
             ? null
             : engine.As<AiDotNet.Tensors.Engines.DirectGpuTensorEngine>();
         evictGuard?.SuspendActivationEviction();
@@ -8592,7 +8580,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 var parameterBc2 = parameterStep == _optimizerStep ? stepBc2 : ParameterBiasCorrection(b2, parameterStep);
                 int len = lengths[p];
 
-                if (parameterStep <= 10 && CompiledTrainingDiagnostics.TraceOptimizer)
+                if (parameterStep <= 10 && System.Environment.GetEnvironmentVariable("AIDOTNET_OPT_DIAG") == "1")
                 {
                     try
                     {
@@ -8649,7 +8637,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                         gradBuf = gpuBe.AllocateBuffer(uploadGrad);
                         gradTransient = true;
                     }
-                    bool diagAU = p == 0 && parameterStep == 6 && CompiledTrainingDiagnostics.TraceOptimizer;
+                    bool diagAU = p == 0 && parameterStep == 6 && System.Environment.GetEnvironmentVariable("AIDOTNET_OPT_DIAG") == "1";
                     double auBefore = -1, auGrad = -1;
                     if (diagAU) { try { gpuBe.Synchronize(); var w = gpuBe.DownloadBuffer(gpuP); double s = 0; for (int i = 0; i < w.Length; i++) s += System.Math.Abs((double)w[i]); auBefore = s; var gg = gpuBe.DownloadBuffer(gradBuf); double s2 = 0; for (int i = 0; i < gg.Length; i++) s2 += System.Math.Abs((double)gg[i]); auGrad = s2; } catch { } }
                     try
@@ -9160,7 +9148,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     }
 
     // AIDOTNET_SGD_PINGPONG=0 keeps the captured SGD update in place (one step graph).
-    private static bool s_sgdPingPongEnabled => CompiledTrainingOptions.SgdPingPong;
+    private static readonly bool s_sgdPingPongEnabled =
+        System.Environment.GetEnvironmentVariable("AIDOTNET_SGD_PINGPONG") != "0";
 
     /// <summary>
     /// The second weight buffer of every parameter for a ping-pong captured SGD update, or null to update in place:
@@ -11261,7 +11250,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // by backward action index, validated against the real stream by the drift
         // guard before use.
         bool useGradPool = (Optimization.TensorCodecOptions.Current.EnableBackwardGradientPooling
-                || CompiledTrainingOptions.PoolBackwardGradients)
+                || Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_GRAD_POOL") == "1")
             && !engine.SupportsGpu;
         int[][]? gradPoolReZeroByPosition = null;
         // Reshape steps whose input gradient is a view of their output gradient; their backward is the identity.
@@ -11283,7 +11272,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // AIDOTNET_COMPILED_GRAD_VIEWS=0 turns it off.
         bool useGradViews = !useGradPool
             && (engine.SupportsGpu ? typeof(T) == typeof(float) : typeof(T) == typeof(float) || typeof(T) == typeof(double))
-            && CompiledTrainingOptions.GradientViews;
+            && Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_GRAD_VIEWS") != "0";
         HashSet<Tensor<T>>? gradPlaceholders = null;
         if (useGradPool)
         {
@@ -11311,7 +11300,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             // The multi-consumer merge relies on the backward running in exact reverse forward order, which holds on
             // the GPU generic path (no dataflow fusion, no host specializations appended out of order).
             bool staticReverseBackward = engine.SupportsGpu
-                && CompiledTrainingOptions.GpuPreferGeneric;
+                && Environment.GetEnvironmentVariable("AIDOTNET_GPU_PREFER_GENERIC") != "0";
             // Detached statistic readers constrain forward liveness but never write gradients.
             aliasedReshapeSteps = AliasReshapeViewGradients(forwardSteps, allTensors, parameters, gradWriterCount, engine, gradMap, allGrads,
                 staticReverseBackward, out aliasedGradViews, placeholderGradient);
@@ -11340,7 +11329,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // graph purity and starve the device. Computed here (before fusion) so fusion can be skipped on GPU.
         // CPU engines are unaffected (preferGenericForGpu == false → fusion + specialization unchanged).
         bool preferGenericForGpu = engine.SupportsGpu
-            && CompiledTrainingOptions.GpuPreferGeneric;
+            && Environment.GetEnvironmentVariable("AIDOTNET_GPU_PREFER_GENERIC") != "0";
 
         // Diagnostic companion to GRAPHSTEP-DIAG (gated on AIDOTNET_CUDA_GRAPH_STEP=1): record the engine
         // type + SupportsGpu + the resulting preferGenericForGpu at compile time. When a GPU plan is
@@ -11437,7 +11426,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // workloads where the per-call MKL setup is small relative to
         // the saved MAC work (very large M, or N_full >> N_used).
         if (dataReplay is null && typeof(T) == typeof(float) && !useGradPool
-            && CompiledTrainingOptions.SlicePrefixFusion)
+            && Environment.GetEnvironmentVariable("AIDOTNET_SLICE_PREFIX_FUSION") == "1")
         {
             DetectMatMulSlicePrefixFusion(forwardSteps, fusionConsumerCount, gradMap,
                 slicePrefixForwardSpecs, slicePrefixBackwardSpecs, consumedBySlicePrefix);
@@ -11472,7 +11461,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var convEpilogueDeadInternals = new List<Tensor<T>>();
         if (dataReplay is null && typeof(T) == typeof(float) && !useGradPool && !preferGenericForGpu
             && engine.Is<CpuEngine>() && !engine.SupportsGpu
-            && CompiledTrainingOptions.ConvEpilogueFusion)
+            && Environment.GetEnvironmentVariable("AIDOTNET_CONV_EPILOGUE_FUSION") != "0")
         {
             var claimedElsewhere = new HashSet<int>(fusedStepIndices);
             claimedElsewhere.UnionWith(consumedBySlicePrefix);
@@ -11516,7 +11505,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             fusedAway.UnionWith(consumedBySlicePrefix);
             fusedAway.UnionWith(analyticForwardSpecs.Keys);
             fusedAway.UnionWith(slicePrefixForwardSpecs.Keys);
-            if (CompiledTrainingOptions.PoolForwardOutputs)
+            if (Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_FORWARD_POOL") != "0")
                 pooledForwardOutputs = PoolForwardOnlyOutputs(forwardSteps, parameters, explicitLoss, fusedAway,
                     consumedByConvEpilogue, convEpilogueChains, retainedOutputs, pooledForwardTenants);
             if (t_hostScratch is { } shared)
@@ -11672,7 +11661,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var consumedByShortcutPair = new HashSet<int>();
         if (typeof(T) == typeof(float) && preferGenericForGpu && !useGradPool
             && engine.TryGet<IConvShortcutPairEngine>(out var shortcutEngine)
-            && CompiledTrainingOptions.ConvShortcutFusion)
+            && Environment.GetEnvironmentVariable("AIDOTNET_CONV_SHORTCUT_FUSION") != "0")
         {
             var excluded = new HashSet<int>(fusedStepIndices);
             excluded.UnionWith(consumedByConvEpilogue);
@@ -12089,7 +12078,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     // Unknown delegates and heterogeneous/custom engines keep the conservative plan.
                     typeof(T) == typeof(float) && preferGenericForGpu
                         && engine.Unwrap().GetType() == typeof(DirectGpuTensorEngine)
-                        && CompiledTrainingOptions.ExactGradientWrites
+                        && Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_EXACT_GRAD_WRITES") == "1"
                         ? gradRequired : null);
                 if (aliasedGradViews is not null && t_gradAliasTargets is not null)
                     aliasedGradViews.RemoveAll(alias => !t_gradAliasTargets.ContainsKey(alias.View));
@@ -12614,7 +12603,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             }
             tenants.Sort((x, y) => firstWrite[x] != firstWrite[y] ? firstWrite[x].CompareTo(firstWrite[y]) : lastUse[x].CompareTo(lastUse[y]));
             var arrayOf = AssignPooledArrays(tenants, firstWrite, lastUse, allGrads, out var capacity);
-            if (CompiledTrainingDiagnostics.TraceGradientPool)
+            if (Environment.GetEnvironmentVariable("AIDOTNET_GRAD_POOL_DIAG") == "1")
                 TraceGradientPooling(tenants, capacity, allGrads, placeholders, excluded, firstWrite, readBeforeWrite, unused);
 
             var arrays = new T[capacity.Count][];
@@ -16396,7 +16385,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (claimsFirstWrite is not null) claimsFirstWrite.Value = true;
             // Match the base-CPU alias pool switch: flag0 and custom engines retain their previous binding policy.
             bool deferAddBacking = engine.Unwrap().GetType() == typeof(CpuEngine)
-                && CompiledTrainingOptions.CpuPoolAliasGradients;
+                && Environment.GetEnvironmentVariable("AIDOTNET_CPU_POOL_ALIAS_GRADS") != "0";
             if (typeof(T) == typeof(float) && !engine.SupportsGpu
                 && gradA.Length == gradOut.Length && gradB.Length == gradOut.Length
                 && (deferAddBacking
@@ -17596,7 +17585,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // ship the infrastructure but make engagement explicit until
         // we have a shape-based heuristic.
         if (typeof(T) == typeof(float)
-            && CompiledTrainingOptions.CrossLayerFusion)
+            && Environment.GetEnvironmentVariable("AIDOTNET_CROSS_LAYER_FUSION") == "1")
         {
             TryFuseMatMulMatMul(steps, gradMap, consumerCount, fusedForward, fusedBackward, consumedIndices);
         }
@@ -17925,7 +17914,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (!gradMap.ContainsKey(reduce.OutputBuffer)) continue;
             var lossGradTensor = gradMap[reduce.OutputBuffer];
 
-            bool enableAnalyticForward = CompiledTrainingOptions.AnalyticForward;
+            bool enableAnalyticForward = Environment.GetEnvironmentVariable("AIDOTNET_ANALYTIC_FORWARD") == "1";
             var inputAArray = TryGetLiveFloatBacking(inputA);
             var inputWArray = TryGetLiveFloatBacking(inputW);
             var gradAArray = TryGetLiveFloatBacking(gradA);
@@ -18145,7 +18134,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // the fused forward and silently drop the chain's backward (#1096 follow-up).
         bool Taken(int i) => consumed.Contains(i) || (excluded is not null && excluded.Contains(i));
         // AIDOTNET_CONV_POOL_BACKWARD_FUSION=0 keeps a following max pool's backward separate (A/B and tests).
-        bool poolBackwardFusion = CompiledTrainingOptions.ConvPoolBackwardFusion;
+        bool poolBackwardFusion = Environment.GetEnvironmentVariable("AIDOTNET_CONV_POOL_BACKWARD_FUSION") != "0";
 
         // The unique consumer step of each tensor read by exactly one step.
         var soleConsumer = new Dictionary<Tensor<T>, int>();

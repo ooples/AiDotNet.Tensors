@@ -353,8 +353,8 @@ public sealed partial class CudaBackend : IConvBiasActivationBackend, IConvPreAc
 
     // AIDOTNET_CONV_PREACTIVATION=0: pre-activated convolutions take the engine's base path (a batch norm pass, then
     // the convolution).
-    private static bool s_convPreActivation =>
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvPreActivation;
+    private static readonly bool s_convPreActivation =
+        Environment.GetEnvironmentVariable("AIDOTNET_CONV_PREACTIVATION") != "0";
 
     /// <inheritdoc/>
     bool IConvPreActivationBackend.TryConv2DPreActivatedBiasActivation(IGpuBuffer input, IGpuBuffer scale, IGpuBuffer shift, IGpuBuffer kernel,

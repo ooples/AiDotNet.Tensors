@@ -46,10 +46,20 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         /// Controlled via AIDOTNET_GPU_VERBOSE environment variable (accepts true/false/1/0/yes/no/on/off).
         /// Defaults to true (verbose) when the env var is unset.
         /// </summary>
-        public static bool DiagnosticOutput
+        public static bool DiagnosticOutput { get; set; } = InitDiagnosticOutput();
+
+        private static bool InitDiagnosticOutput()
         {
-            get => AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClDiagnosticOutputOption.Value;
-            set => AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClDiagnosticOutputOption.Set(value);
+            var val = Environment.GetEnvironmentVariable("AIDOTNET_GPU_VERBOSE");
+            if (string.IsNullOrWhiteSpace(val)) return true; // default: verbose
+            // Explicitly disabled
+            if (val.Equals("0", StringComparison.OrdinalIgnoreCase) ||
+                val.Equals("false", StringComparison.OrdinalIgnoreCase) ||
+                val.Equals("no", StringComparison.OrdinalIgnoreCase) ||
+                val.Equals("off", StringComparison.OrdinalIgnoreCase))
+                return false;
+            // Unknown value — default to verbose to avoid silent suppression
+            return true;
         }
 
         private static void WriteDiag(string message)
@@ -266,9 +276,10 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
                 // Get CU count from OpenCL, with environment variable override
                 int detectedCUs = (int)_context.MaxComputeUnits;
-                if (AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClComputeUnits is int overrideCUs)
+                string? envCUs = Environment.GetEnvironmentVariable("AIDOTNET_GPU_COMPUTE_UNITS");
+                if (int.TryParse(envCUs, out int overrideCUs) && overrideCUs > 0 && overrideCUs <= 256)
                 {
-                    WriteDiag($"[OpenClBackend] CU override: {detectedCUs} -> {overrideCUs} (via GpuBackendOptions.OpenClComputeUnits)");
+                    WriteDiag($"[OpenClBackend] CU override: {detectedCUs} -> {overrideCUs} (via AIDOTNET_GPU_COMPUTE_UNITS)");
                     ComputeUnits = overrideCUs;
                 }
                 else
@@ -2428,8 +2439,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             // XgemmDirect is faster for small matrices (no packing overhead).
             // Xgemm (indirect) is faster for large matrices (better cache utilization despite packing).
             // For gfx1012 (RX 5500 XT), threshold is 448 - use indirect for M >= 448 or N >= 448.
-            bool traceEnabled = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClTraceGemm;
-            bool forceDirect = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClForceDirectGemm;
+            bool traceEnabled = Environment.GetEnvironmentVariable("AIDOTNET_GEMM_TRACE") == "1";
+            bool forceDirect = Environment.GetEnvironmentVariable("AIDOTNET_FORCE_DIRECT") == "1";
 
             // Keep GEMV/vector-like calls on XgemmDirect. The packed indirect
             // row-major swap path is tuned for matrix-shaped GEMM and corrupts
@@ -2491,7 +2502,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             bool useRowMajorSwap = !kernel1;
 
             // Timing diagnostics (enable with AIDOTNET_GEMM_TIMING=1)
-            var timingEnabled = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClTimeGemm;
+            var timingEnabled = Environment.GetEnvironmentVariable("AIDOTNET_GEMM_TIMING") == "1";
             var sw = timingEnabled ? System.Diagnostics.Stopwatch.StartNew() : null;
             long allocTime = 0, packATime = 0, packBTime = 0, packCTime = 0, gemmTime = 0, unpackCTime = 0;
 
@@ -3036,7 +3047,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             }
 
             // DIAGNOSTIC TRACING (always prints for debugging)
-            bool traceEnabled = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClTraceGemm;
+            bool traceEnabled = Environment.GetEnvironmentVariable("AIDOTNET_GEMM_TRACE") == "1";
 
             if (ClBlastNative.IsAvailable && ShouldUseVendorGemm(M, N, K, offlineEnabled))
             {
@@ -7030,11 +7041,13 @@ KERNEL VARIANTS (A/B testing):
             // Detect architecture and estimate peak using architecture-specific clock speed
             var arch = Profiling.GpuArchitectureSpec.DetectFromDeviceName(DeviceName);
             double estimatedPeakGflops = arch.CalculatePeakGflops(ComputeUnits);
-            if (AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.PeakGflops is int peakVal)
+            var envPeak = Environment.GetEnvironmentVariable("AIDOTNET_GPU_PEAK_GFLOPS");
+            if (int.TryParse(envPeak, out int peakVal) && peakVal > 0)
                 estimatedPeakGflops = peakVal;
 
             double estimatedBandwidth = 224.0; // Default for GDDR6
-            if (AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.BandwidthGbs is int bwVal)
+            var envBw = Environment.GetEnvironmentVariable("AIDOTNET_GPU_BANDWIDTH_GBS");
+            if (int.TryParse(envBw, out int bwVal) && bwVal > 0)
                 estimatedBandwidth = bwVal;
 
             var roofline = new Profiling.RooflineAnalyzer(estimatedPeakGflops, estimatedBandwidth);

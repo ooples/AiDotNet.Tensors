@@ -24,7 +24,7 @@ public class Fp64GpuPrecisionFallbackTests
     {
         // StrictFp64Fallback default is ON unless env var
         // AIDOTNET_DIRECTGPU_STRICT_FP64=0 was set at process start.
-        if (!GpuBackendOptions.StrictFp64Fallback)
+        if (!DirectGpuEngine.StrictFp64Fallback)
         {
             // Env override active — skip rather than fail the assert.
             return;
@@ -32,7 +32,7 @@ public class Fp64GpuPrecisionFallbackTests
         Assert.True(typeof(double) == typeof(double));
         // Call through reflection because the helper is internal — verifies
         // the API contract via the public-facing flag instead.
-        Assert.True(GpuBackendOptions.StrictFp64Fallback);
+        Assert.True(DirectGpuEngine.StrictFp64Fallback);
     }
 
     [Fact]
@@ -53,7 +53,7 @@ public class Fp64GpuPrecisionFallbackTests
         // On a no-GPU box, both are null. On a GPU box, double IS null and
         // float MAY be non-null. The strong assertion is: when GPU IS
         // available, the double path returns null while float returns data.
-        if (engine.IsAvailable && GpuBackendOptions.StrictFp64Fallback)
+        if (engine.IsAvailable && DirectGpuEngine.StrictFp64Fallback)
         {
             Assert.Null(resultD);
             // float may succeed or fail depending on backend — only

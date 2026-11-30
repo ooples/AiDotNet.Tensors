@@ -220,8 +220,8 @@ public sealed class GpuExecutionPolicyScope : IDisposable
     /// <c>int</c>, <c>long</c>, <c>decimal</c>) through FP32 on the GPU when no scope is active. Set
     /// <c>AIDOTNET_DIRECTGPU_EXACT_TYPES_SPEED_FIRST=1</c>.
     /// </summary>
-    internal static bool ExactTypesSpeedFirstByDefault =>
-        AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.ExactTypesSpeedFirst;
+    internal static readonly bool ExactTypesSpeedFirstByDefault =
+        Environment.GetEnvironmentVariable("AIDOTNET_DIRECTGPU_EXACT_TYPES_SPEED_FIRST") == "1";
 
     /// <summary>
     /// Whether <paramref name="elementType"/> is preserved by default: a type FP32 cannot represent

@@ -16,8 +16,8 @@ public sealed partial class CudaBackend
     private int _convOnesLength;
 
     /// <summary>AIDOTNET_CONV_GEMM_BACKWARD=0 restores the direct kernels.</summary>
-    private static bool s_convGemmBackward =>
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvGemmBackward;
+    private static readonly bool s_convGemmBackward =
+        System.Environment.GetEnvironmentVariable("AIDOTNET_CONV_GEMM_BACKWARD") != "0";
 
     private IGpuBuffer? TryConvScratch(ref IGpuBuffer? slot, long floats)
     {
@@ -171,7 +171,7 @@ public sealed partial class CudaBackend
     /// Settable so the A/B benchmark can interleave both paths in one process.
     /// </summary>
     internal bool UseImplicitConvWgrad { get; set; } =
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ImplicitConvWgrad;
+        System.Environment.GetEnvironmentVariable("AIDOTNET_CONV_IMPLICIT_WGRAD") != "0";
 
     private IGpuBuffer? _convWgradPartials;
 
@@ -247,7 +247,7 @@ public sealed partial class CudaBackend
     /// Settable like <see cref="UseImplicitConvWgrad"/>.
     /// </summary>
     internal bool UseImplicitConvDgrad { get; set; } =
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ImplicitConvDgrad;
+        System.Environment.GetEnvironmentVariable("AIDOTNET_CONV_IMPLICIT_DGRAD") != "0";
 
     private IGpuBuffer? _convDgradPartials;
 

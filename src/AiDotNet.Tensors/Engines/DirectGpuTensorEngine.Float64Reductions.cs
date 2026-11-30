@@ -30,7 +30,7 @@ public partial class DirectGpuTensorEngine
     private bool TryGetFloat64Reductions(int length, out IDirectGpuBackend backend, out IGpuFloat64Reductions reductions)
     {
         reductions = null!;
-        if (length < Float64ReductionMinLength || GpuBackendOptions.StrictFp64Fallback || !TryGetBackend(out backend))
+        if (length < Float64ReductionMinLength || DirectGpuEngine.StrictFp64Fallback || !TryGetBackend(out backend))
         {
             backend = null!;
             return false;

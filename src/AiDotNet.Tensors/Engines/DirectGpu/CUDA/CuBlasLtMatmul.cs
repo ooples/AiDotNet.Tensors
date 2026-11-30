@@ -225,7 +225,7 @@ public sealed class CuBlasLtMatmul : IDisposable
     /// </summary>
     internal string? DeviceIdentity { get; set; }
 
-    private static bool s_autotune => AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasLtAutotune;
+    private static readonly bool s_autotune = Environment.GetEnvironmentVariable("AIDOTNET_CUBLASLT_AUTOTUNE") != "0";
 
     private static bool IsCapturing(IntPtr stream)
         => CudaNativeBindings.cuStreamIsCapturing(stream, out int capturing) != CudaResult.Success || capturing != 0;

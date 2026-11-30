@@ -41,7 +41,7 @@ public sealed class VulkanGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBuffer
         new GpuBufferPool<VulkanGpuBuffer>(MaxPooledBuffersPerBucket, int.MaxValue, exactSizes: true);
 
     internal static bool PoolingEnabled { get; set; } =
-        AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.VulkanBufferPooling;
+        Environment.GetEnvironmentVariable("AIDOTNET_VULKAN_BUFFER_POOL") != "0";
 
     private static int s_poolBudgetSet;
     private static long s_driverAllocations;

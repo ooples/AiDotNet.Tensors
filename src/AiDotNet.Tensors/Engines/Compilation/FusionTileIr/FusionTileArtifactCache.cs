@@ -165,7 +165,7 @@ internal static class FusionTileArtifactCache
         if (!string.IsNullOrWhiteSpace(s_overrideCacheRoot))
             return s_overrideCacheRoot;
 
-        string? envDir = AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.FusionTileCacheDirectory;
+        string? envDir = Environment.GetEnvironmentVariable("AIDOTNET_FUSION_TILE_CACHE_DIR");
         if (!string.IsNullOrWhiteSpace(envDir))
             return envDir;
 

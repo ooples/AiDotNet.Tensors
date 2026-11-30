@@ -66,22 +66,10 @@ internal static class DirectPtxArchitecture
         return released.Count == 0 || released.Contains(major * 10 + minor);
     }
 
-    // Null when CudaBackendOptions.DeclaredKernelArchitectures is unset (the documented lanes); empty for "all";
-    // otherwise the capabilities it lists. Parsed once per configured value, so a later set takes effect.
-    private static System.Tuple<string?, HashSet<int>?>? s_releasedCodegenCache;
-
-    private static HashSet<int>? s_releasedCodegenArchitectures
-    {
-        get
-        {
-            string? configured = AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.DeclaredKernelArchitectures;
-            var cached = System.Threading.Volatile.Read(ref s_releasedCodegenCache);
-            if (cached is not null && string.Equals(cached.Item1, configured, StringComparison.Ordinal)) return cached.Item2;
-            var parsed = ParseReleasedArchitectures(configured);
-            System.Threading.Volatile.Write(ref s_releasedCodegenCache, System.Tuple.Create(configured, parsed));
-            return parsed;
-        }
-    }
+    // Null when AIDOTNET_DECLARED_KERNELS_ARCH is unset (the documented lanes); empty for "all"; otherwise the
+    // capabilities it lists. Read once: the variable is a deployment decision, not a per-call one.
+    private static readonly HashSet<int>? s_releasedCodegenArchitectures = ParseReleasedArchitectures(
+        Environment.GetEnvironmentVariable("AIDOTNET_DECLARED_KERNELS_ARCH"));
 
     private static HashSet<int>? ParseReleasedArchitectures(string? configured)
     {

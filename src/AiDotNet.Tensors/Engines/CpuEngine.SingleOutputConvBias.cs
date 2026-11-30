@@ -80,7 +80,7 @@ public partial class CpuEngine
         }
         output.IncrementVersion();
         SingleOutputConvBiasRuns++;
-        if (SingleOutputConvBiasRuns == 1 && AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGradientPool)
+        if (SingleOutputConvBiasRuns == 1 && Environment.GetEnvironmentVariable("AIDOTNET_GRAD_POOL_DIAG") == "1")
             AiDotNetEngine.LogDiagnostic("[FUSED-OUTPUT-BIAS] executed width=" + width + " channels=" + channels);
         return true;
 #else

@@ -42,7 +42,7 @@ public sealed class MixedPrecisionCompiledPlan : IDisposable
     // activations — norm/GELU/residual outputs — are what these page). Opt-in (test override or env).
     internal static bool? PagingTestOverride;
     private static bool PagingEnabledDefault =>
-        PagingTestOverride ?? CompiledTrainingOptions.Fp16Paging;
+        PagingTestOverride ?? (Environment.GetEnvironmentVariable("AIDOTNET_FP16_PAGING") == "1");
 
     private readonly bool _paging;
     private readonly DirectGpuTensorEngine? _gpuFp16;                      // non-null ⇒ page via on-device FP16 compression
@@ -105,16 +105,16 @@ public sealed class MixedPrecisionCompiledPlan : IDisposable
         }
 
         _gpuFp16 = (paging && engine.TryGet<DirectGpuTensorEngine>(out var dg)
-                    && CompiledTrainingOptions.Fp16GpuPagingCache) ? dg : null;
+                    && Environment.GetEnvironmentVariable("AIDOTNET_FP16_GPU_CACHE") == "1") ? dg : null;
         if (_paging) BuildPagingSchedule();
         else if (engine.TryGet<DirectGpuTensorEngine>(out var fdg)
-                 && CompiledTrainingOptions.Fp16FreeActivations)
+                 && Environment.GetEnvironmentVariable("AIDOTNET_FP16_NO_FREE") != "1")
         {
             _freeEng = fdg;
             BuildFreeSchedule();
             // Backward sub-op scratch release: default-on alongside the activation free, separately opt-out-able
             // (AIDOTNET_FP16_NO_SCRATCH_FREE) so it can be disabled without losing the activation free schedule.
-            _scratchFree = CompiledTrainingOptions.Fp16FreeScratch;
+            _scratchFree = Environment.GetEnvironmentVariable("AIDOTNET_FP16_NO_SCRATCH_FREE") != "1";
         }
     }
 

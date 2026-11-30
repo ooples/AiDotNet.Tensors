@@ -11,7 +11,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 public sealed partial class CudaBackend
 {
     // AIDOTNET_SORTED_SCATTER=0: the deterministic scatters take the scanning kernels again.
-    private static bool s_sortedScatter => AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.SortedScatter;
+    private static readonly bool s_sortedScatter = Environment.GetEnvironmentVariable("AIDOTNET_SORTED_SCATTER") != "0";
 
     /// <summary>Overrides AIDOTNET_SORTED_SCATTER for this backend (tooling and tests); null follows it.</summary>
     internal bool? SortedScatterSwitch { get; set; }
@@ -249,8 +249,8 @@ public sealed partial class CudaBackend
 
     // AIDOTNET_DECLARED_STRIDED=1 opts the strided gather/scatter into the declared route; it is off by default until
     // the programs are verified on an NVIDIA GPU (see StridedDeclaredPromoted).
-    private static bool s_declaredStridedOptIn =>
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.DeclaredStrided;
+    private static readonly bool s_declaredStridedOptIn =
+        Environment.GetEnvironmentVariable("AIDOTNET_DECLARED_STRIDED") == "1";
 
     /// <summary>
     /// Whether the declared strided gather and scatter (#1441) have been verified on an NVIDIA GPU. While false they

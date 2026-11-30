@@ -54,11 +54,12 @@ internal static class FusedOptimizer
     /// several times the pool dispatch). The previous 2^18 floor left any tensor under 512K elements serial.</remarks>
     private const int DefaultParallelThreshold = 1 << 15; // 32768 elements
 
-    // CompiledTrainingOptions.FusedOptimizerParallelMinElements (default DefaultParallelThreshold) and
-    // FusedOptimizerParallel; the deprecated AIDOTNET_FUSED_OPT_PARALLEL_MIN / AIDOTNET_FUSED_OPT_PARALLEL before they are set.
-    internal static int ParallelThreshold => CompiledTrainingOptions.FusedOptimizerParallelMinElements;
-    internal static int ParallelMaxDop =>
-        CompiledTrainingOptions.FusedOptimizerParallel ? System.Environment.ProcessorCount : 1;
+    internal static int ParallelThreshold =
+        int.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_FUSED_OPT_PARALLEL_MIN"), out var _mn) && _mn > 0
+            ? _mn : DefaultParallelThreshold;
+    internal static readonly int ParallelMaxDop =
+        System.Environment.GetEnvironmentVariable("AIDOTNET_FUSED_OPT_PARALLEL") == "0"
+            ? 1 : System.Environment.ProcessorCount;
 
     /// <summary>
     /// Number of disjoint SIMD-width-aligned chunks to split [0,length) into, or 1

@@ -125,8 +125,8 @@ public sealed partial class CudaBackend
     private readonly ConcurrentDictionary<GemmRouteKey, byte> _gemmRouteLookups = new();
 
     // AIDOTNET_GEMM_ROUTES=0 keeps every GEMM on cuBLAS: no persisted verdict is activated.
-    private static bool GemmRouteActivationEnabled =>
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.GemmRoutes;
+    private static readonly bool GemmRouteActivationEnabled =
+        Environment.GetEnvironmentVariable("AIDOTNET_GEMM_ROUTES") != "0";
     private int _gemmRouteCount;
     private int _lastGemmDispatchPath;
     private long _gemmRouteDispatchCount;

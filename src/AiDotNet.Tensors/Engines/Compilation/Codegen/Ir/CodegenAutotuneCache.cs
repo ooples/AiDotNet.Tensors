@@ -145,9 +145,9 @@ public static class CodegenAutotuneCache
     internal static string ResolveDefaultCachePath()
     {
         string? configured =
-            AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CodegenAutotuneCacheFile;
+            Environment.GetEnvironmentVariable("AIDOTNET_CODEGEN_AUTOTUNE_CACHE");
         return string.IsNullOrWhiteSpace(configured)
             ? Path.Combine("artifacts", "autotune.tsv")
-            : configured!;
+            : configured;
     }
 }

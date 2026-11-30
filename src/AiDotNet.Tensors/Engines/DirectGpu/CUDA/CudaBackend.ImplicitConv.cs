@@ -7,8 +7,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 public sealed partial class CudaBackend
 {
     // AIDOTNET_IMPLICIT_CONV=0: every convolution takes the tuned / generic kernels as before.
-    private static bool ImplicitConvEnabled =>
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ImplicitConvolution;
+    private static readonly bool ImplicitConvEnabled =
+        Environment.GetEnvironmentVariable("AIDOTNET_IMPLICIT_CONV") != "0";
 
     private const int ImplicitConvTilePixels = 64, ImplicitConvTileChannels = 32, ImplicitConvThreads = 64;
 

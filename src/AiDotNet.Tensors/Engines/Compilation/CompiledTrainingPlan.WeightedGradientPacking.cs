@@ -9,7 +9,7 @@ internal sealed partial class CompiledTrainingPlan<T>
     private static void ImproveGradientPacking(List<int> tenants, int[] firstWrite, int[] lastUse,
         List<Tensor<T>> gradients, ref int[] assignment, ref List<int> capacities)
     {
-        if (!CompiledTrainingOptions.WeightedGradientPacking) return;
+        if (Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_WEIGHTED_GRADIENT_PACKING") != "1") return;
         var intervals = new List<GradientBufferPacking.Interval>(tenants.Count);
         foreach (int g in tenants)
             intervals.Add(new GradientBufferPacking.Interval(g, gradients[g].Length, firstWrite[g], lastUse[g]));

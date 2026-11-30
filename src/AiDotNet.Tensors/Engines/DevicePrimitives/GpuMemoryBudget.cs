@@ -89,62 +89,6 @@ public static class GpuMemoryBudget
     // The limit for a device: an explicit byte limit, else a fraction (this class's, else the environment's) of the
     // device's total memory. Null: none, or a fraction with no total to resolve it against. Zero is a limit (a
     // fraction of less than a byte), not the absence of one.
-    internal static readonly LegacyEnvironmentOption<long?> PoolReleaseThresholdOption = new(
-        "AIDOTNET_GPU_POOL_RELEASE_THRESHOLD_BYTES", nameof(GpuMemoryBudget) + "." + nameof(PoolReleaseThresholdBytes),
-        null, ParseLegacyThreshold, readEveryTime: false);
-
-    /// <summary>
-    /// A soft cap on the memory CUDA's stream-ordered pool keeps cached: its release threshold
-    /// (<c>CU_MEMPOOL_ATTR_RELEASE_THRESHOLD</c>). At each stream, event or context synchronization the driver returns
-    /// cached memory past this many bytes to the device, so the pool trims back toward what is in use instead of
-    /// holding the high-water mark of a phase that allocated heavily. Allocations are never refused for it (that is
-    /// <see cref="SetMemoryLimit"/>). Null (the default) keeps the backend's own threshold: unlimited, or on Windows
-    /// (WDDM) half the device's free memory at startup. Applies to existing CUDA backends at once and to new ones as
-    /// they are created. PyTorch's equivalent is <c>PYTORCH_CUDA_ALLOC_CONF</c>.
-    /// </summary>
-    /// <remarks>Replaces the <c>AIDOTNET_GPU_POOL_RELEASE_THRESHOLD_BYTES</c> and older
-    /// <c>AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB</c> environment variables, deprecated: they are read (bytes first) only
-    /// while this has never been set, each with a warning, and a set threshold (null included) always wins.</remarks>
-    public static long? PoolReleaseThresholdBytes
-    {
-        // Unset: the deprecated byte variable, else the older megabyte one (AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB).
-        get => PoolReleaseThresholdOption.Value
-            ?? (PoolReleaseThresholdOption.IsSet ? null : PoolReleaseThresholdMegabytesOption.Value);
-        set
-        {
-            if (value < 0) throw new ArgumentOutOfRangeException(nameof(value), value, "A number of bytes, at least 0.");
-            PoolReleaseThresholdOption.Set(value);
-            DirectGpu.CUDA.CudaBackend.ApplyPoolReleaseThresholdToLiveBackends();
-        }
-    }
-
-    internal static readonly LegacyEnvironmentOption<long?> PoolReleaseThresholdMegabytesOption = new(
-        "AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB", nameof(GpuMemoryBudget) + "." + nameof(PoolReleaseThresholdBytes),
-        null, ParseLegacyThresholdMegabytes, readEveryTime: false);
-
-    // Megabytes; a negative value was "unlimited".
-    private static long? ParseLegacyThresholdMegabytes(string value)
-    {
-        if (!long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long mb)) return null;
-        return mb < 0 || mb > long.MaxValue / (1L << 20) ? long.MaxValue : mb << 20;
-    }
-
-    /// <summary>Tests: back to never set, forgetting both deprecated variables' readings and warnings.</summary>
-    internal static void ResetPoolReleaseThresholdForTests()
-    {
-        PoolReleaseThresholdOption.ResetForTests();
-        PoolReleaseThresholdMegabytesOption.ResetForTests();
-    }
-
-    private static long? ParseLegacyThreshold(string value)
-    {
-        if (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bytes) && bytes >= 0)
-            return bytes;
-        System.Diagnostics.Trace.TraceWarning(
-            $"AIDOTNET_GPU_POOL_RELEASE_THRESHOLD_BYTES is '{value}', not a number of bytes; the default threshold applies.");
-        return null;
-    }
-
     internal static long? LimitFor(string device, long deviceTotalBytes)
     {
         if (s_limits.TryGetValue(device, out long bytes)) return bytes;

@@ -43,7 +43,7 @@ internal sealed partial class CompiledTrainingPlan<T>
         LazyTensorScope? traceScope = null)
     {
         var unwrapped = engine.Unwrap();
-        if (!CompiledTrainingOptions.WeightNormForwardSharing
+        if (Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_WEIGHTNORM_FORWARD_SHARE") == "0"
             || !ReferenceEquals(engine, unwrapped)
             || (engine.Unwrap().GetType() != typeof(CpuEngine) && engine.Unwrap().GetType() != typeof(DirectGpuTensorEngine))
             || traceScope?.HostReadOp is not null || ForwardStepObserver is not null || SanitizeForwardBuffers)

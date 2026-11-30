@@ -37,7 +37,7 @@ internal sealed partial class CompiledTrainingPlan<T> : IInferencePrivateGradien
     internal void RegisterPrivateGradientDemandOwner(DirectGpuTensorEngine engine, IDirectGpuBackend backend)
     {
         if (!CanReturnPrivateGradientWorkspace(engine)
-            || !CompiledTrainingOptions.InferencePrivateGradientReturn) return;
+            || Environment.GetEnvironmentVariable("AIDOTNET_INFERENCE_PRIVATE_GRADIENT_RETURN") == "0") return;
         _privateGradientBackend = backend;
         _privateGradientThread = Environment.CurrentManagedThreadId;
         _privateGradientCompletedStep = true;
@@ -64,7 +64,7 @@ internal sealed partial class CompiledTrainingPlan<T> : IInferencePrivateGradien
     internal void ReturnPrivateGradientWorkspaceForInference(DirectGpuTensorEngine engine, IDirectGpuBackend backend)
     {
         if (!_privateGradientCompletedStep || !CanReturnPrivateGradientWorkspace(engine)
-            || !CompiledTrainingOptions.InferencePrivateGradientReturn
+            || Environment.GetEnvironmentVariable("AIDOTNET_INFERENCE_PRIVATE_GRADIENT_RETURN") == "0"
             || !ReferenceEquals(_privateGradientBackend, backend)
             || _privateGradientThread != Environment.CurrentManagedThreadId
             || engine.ResidentStepActive || TrainingStep.InStep || engine.InferenceCaptureActive

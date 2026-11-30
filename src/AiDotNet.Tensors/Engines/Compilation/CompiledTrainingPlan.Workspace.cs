@@ -67,7 +67,7 @@ internal sealed partial class CompiledTrainingPlan<T>
         var offer = new List<IGpuBuffer>();
         foreach (var buffer in pool.AllBuffers()) if (IsStepTransient(buffer)) offer.Add(buffer);
         engine.SharedStepScratch.Publish(pool, backend, offer);
-        if (CompiledTrainingDiagnostics.TraceGradientPool)
+        if (Environment.GetEnvironmentVariable("AIDOTNET_GRAD_POOL_DIAG") == "1")
         {
             long offered = 0;
             foreach (var buffer in offer) offered += buffer.SizeInBytes;
@@ -116,7 +116,7 @@ internal sealed partial class CompiledTrainingPlan<T>
             out int transferred);
         SharedWorkspaceSlotsLastStep = transferred;
         if (transferred > 0) _lendSchedule = null; // Cached schedules contain physical buffers, not logical slots.
-        if (CompiledTrainingDiagnostics.TraceGradientPool)
+        if (Environment.GetEnvironmentVariable("AIDOTNET_GRAD_POOL_DIAG") == "1")
         {
             var buckets = new SortedDictionary<int, int>();
             foreach (var buffer in _workspaceCandidates)

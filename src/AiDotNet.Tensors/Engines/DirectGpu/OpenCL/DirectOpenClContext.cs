@@ -43,7 +43,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         // %TEMP%/aidotnet-opencl-live-contexts-<pid>.txt, so a leak is found even in a run where it caused no failure.
         private static ConcurrentDictionary<IntPtr, string>? CreateCreationSiteTrace()
         {
-            if (!AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClTraceContexts) return null;
+            if (Environment.GetEnvironmentVariable("AIDOTNET_OPENCL_TRACE_CONTEXTS") != "1") return null;
             var sites = new ConcurrentDictionary<IntPtr, string>();
             AppDomain.CurrentDomain.ProcessExit += (_, _) =>
             {

@@ -36,7 +36,7 @@ public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
 
     /// <summary>AIDOTNET_METAL_BUFFER_POOL=0 disables Metal buffer pooling.</summary>
     internal static bool PoolingEnabled { get; set; } =
-        AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.MetalBufferPooling;
+        Environment.GetEnvironmentVariable("AIDOTNET_METAL_BUFFER_POOL") != "0";
 
     private static long s_driverAllocations;
 

@@ -11,12 +11,12 @@ public sealed partial class CudaBackend : IConvShortcutPairBackend
     private IGpuBuffer? _dgradS2Partials;
 
     // Operator opt-out for the four-phase stride-2 input-gradient candidate alone.
-    private static bool s_convS2K3DgradEnv =>
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvStride2K3Dgrad;
+    private static readonly bool s_convS2K3DgradEnv =
+        Environment.GetEnvironmentVariable("AIDOTNET_CONV_S2K3_DGRAD") != "0";
 
     // Operator opt-out for the 1x1 stride-2 input-gradient candidate alone.
-    private static bool s_convS2K1DgradEnv =>
-        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvStride2K1Dgrad;
+    private static readonly bool s_convS2K1DgradEnv =
+        Environment.GetEnvironmentVariable("AIDOTNET_CONV_S2K1_DGRAD") != "0";
 
     /// <summary>Compiles the four-phase stride-2 input-gradient kernel (<see cref="Kernels.CudaConvDgradS2Kernels"/>) once.</summary>
     internal bool EnsureDgradS2Module()

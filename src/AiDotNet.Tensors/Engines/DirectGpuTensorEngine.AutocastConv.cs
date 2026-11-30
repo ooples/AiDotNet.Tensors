@@ -35,7 +35,8 @@ namespace AiDotNet.Tensors.Engines;
 /// </remarks>
 public partial class DirectGpuTensorEngine
 {
-    private static bool s_autocastConvEnabled => AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.AutocastConvolution;
+    private static readonly bool s_autocastConvEnabled =
+        Environment.GetEnvironmentVariable("AIDOTNET_AUTOCAST_CONV") != "0";
 
     /// <summary>Tests: forces the autocast conv route off (false) or follows the default (null).</summary>
     internal static bool? AutocastConvOverride { get; set; }
