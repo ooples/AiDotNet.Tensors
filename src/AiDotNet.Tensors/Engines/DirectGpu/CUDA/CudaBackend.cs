@@ -15512,46 +15512,28 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public unsafe void TopK(IGpuBuffer A, IGpuBuffer values, IGpuBuffer indices, int outerSize, int reduceSize, int k, bool sorted = true)
     {
-        // Use optimized small-k kernel for k <= 8
+        if (outerSize <= 0 || reduceSize <= 0 || k <= 0) return;
+        if (k > reduceSize) throw new ArgumentOutOfRangeException(nameof(k), "k cannot exceed reduceSize.");
+        // Both kernels run the exact row selection (topk_rows_select); its block reduction needs a power-of-two block.
         string kernelName = k <= 8 ? "topk_small" : "topk";
         if (!_kernelCache.TryGetValue(kernelName, out var kernel))
             throw new GpuCapabilityUnavailableException($"CUDA kernel not found: {kernelName}");
 
         using var _ = PushContext();
-        // One block per row
         uint gridX = (uint)outerSize;
         IntPtr aPtr = A.Handle;
         IntPtr valPtr = values.Handle;
         IntPtr idxPtr = indices.Handle;
-
-        if (k <= 8)
-        {
-            // topk_small kernel: input, values, indices, outerSize, reduceSize, k
-            int paramK = k;
-            void** args = stackalloc void*[6];
-            args[0] = &aPtr;
-            args[1] = &valPtr;
-            args[2] = &idxPtr;
-            args[3] = &outerSize;
-            args[4] = &reduceSize;
-            args[5] = &paramK;
-            LaunchKernel(kernel, gridX, (uint)Math.Min(256, reduceSize), args);
-        }
-        else
-        {
-            // topk kernel needs shared memory for top-k values and indices
-            int sortedInt = sorted ? 1 : 0;
-            void** args = stackalloc void*[7];
-            args[0] = &aPtr;
-            args[1] = &valPtr;
-            args[2] = &idxPtr;
-            args[3] = &outerSize;
-            args[4] = &reduceSize;
-            args[5] = &k;
-            args[6] = &sortedInt;
-            uint sharedMem = (uint)(k * (sizeof(float) + sizeof(int)));
-            LaunchKernelWithSharedMem(kernel, gridX, (uint)Math.Min(256, reduceSize), sharedMem, args);
-        }
+        int sortedInt = sorted ? 1 : 0;
+        void** args = stackalloc void*[7];
+        args[0] = &aPtr;
+        args[1] = &valPtr;
+        args[2] = &idxPtr;
+        args[3] = &outerSize;
+        args[4] = &reduceSize;
+        args[5] = &k;
+        args[6] = &sortedInt;   // topk_small takes the first six
+        LaunchKernel(kernel, gridX, 256, args);
     }
 
     public unsafe void BroadcastMultiplyLastAxis(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int outerSize, int innerSize)
