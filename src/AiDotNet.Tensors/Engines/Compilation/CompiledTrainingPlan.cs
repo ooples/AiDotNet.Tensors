@@ -303,17 +303,16 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (candidates[g]) index[grads[g]] = g;
         if (index.Count == 0) return null;
         int[] all = index.Values.OrderBy(g => g).ToArray();
+        // The candidate gradient a forward step's output reads into, or -1 when it has none.
+        int CandidateOf(int step) =>
+            gradMap.TryGetValue(forwardSteps[step].OutputBuffer, out var grad) && index.TryGetValue(grad, out int g) ? g : -1;
         var result = new int[actions][];
         for (int a = 0; a < actions; a++)
         {
             int[]? steps = readOverrides.TryGetValue(a, out var known) ? known : coverage[a];
             if (steps is null) { result[a] = all; continue; }
-            var reads = new List<int>(steps.Length);
-            foreach (int s in steps)
-                if (gradMap.TryGetValue(forwardSteps[s].OutputBuffer, out var grad) && index.TryGetValue(grad, out int g)
-                    && !reads.Contains(g))
-                    reads.Add(g);
-            result[a] = reads.Count == 0 ? Array.Empty<int>() : reads.ToArray();
+            var reads = steps.Select(CandidateOf).Where(g => g >= 0).Distinct().ToArray();
+            result[a] = reads.Length == 0 ? Array.Empty<int>() : reads;
         }
         return result;
     }
