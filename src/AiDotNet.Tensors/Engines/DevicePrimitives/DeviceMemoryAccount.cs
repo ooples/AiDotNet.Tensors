@@ -491,11 +491,20 @@ internal static class HostShadowMemory
         s_arrays.GetValue(array, static key => new Charge((long)key.Length * ElementBytes(key)));
     }
 
-    // Managed element size: Buffer.ByteLength covers primitive arrays; anything else counts as a reference slot.
-    private static long ElementBytes(Array array)
+    private static readonly ConcurrentDictionary<Type, long> s_elementBytes = new();
+
+    // Managed element size, measured once per element type on a one-element array: Buffer.ByteLength covers primitive
+    // arrays (and returns an int, so measuring the tracked array itself overflows past 2 GB); anything else counts as a
+    // reference slot.
+    internal static long ElementBytes(Array array)
     {
-        try { return Buffer.ByteLength(array) / array.Length; }
-        catch (ArgumentException) { return IntPtr.Size; }
+        var elementType = array.GetType().GetElementType();
+        if (elementType is null) return IntPtr.Size;
+        return s_elementBytes.GetOrAdd(elementType, static t =>
+        {
+            try { return Buffer.ByteLength(Array.CreateInstance(t, 1)); }
+            catch (ArgumentException) { return IntPtr.Size; }
+        });
     }
 
     internal static long CurrentBytes => Interlocked.Read(ref s_current);
