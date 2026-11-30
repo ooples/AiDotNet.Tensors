@@ -654,6 +654,10 @@ public sealed class GpuCpuAutoDifferentialTests : IClassFixture<GpuCpuAutoDiffer
         // KnowledgeDistillationGpuCpuTests.Gpu_MatchesCpu_ForwardAndBackward, GPU vs CPU forward and backward.
         "TensorDistillationKlCrossEntropy(Tensor<T>,Tensor<T>,Tensor<T>,Tensor<Int32>,Double,Double)",
         "TensorSparseTopKTailDistillationLoss(Tensor<T>,Tensor<T>,Tensor<Int32>,Tensor<T>,Tensor<Int32>,Double,Double)",
+        // Their loss-component overloads (a [DistillationLossComponents.Count] accumulator added to on the device):
+        // KnowledgeDistillationGpuCpuTests.Gpu_LossComponents_MatchCpu, GPU vs CPU over two accumulated steps.
+        "TensorDistillationKlCrossEntropy(Tensor<T>,Tensor<T>,Tensor<T>,Tensor<Int32>,Double,Double,Tensor<T>)",
+        "TensorSparseTopKTailDistillationLoss(Tensor<T>,Tensor<T>,Tensor<Int32>,Tensor<T>,Tensor<Int32>,Double,Double,Tensor<T>)",
         // Sparse CSR graph attention (a CsrGraph operand and a stochastic dropout generator):
         // GraphAttentionCsrTests.Gpu_MatchesCpu_ForwardAndBackward, GPU vs CPU forward and backward.
         "GraphAttentionCsr(Tensor<T>,Tensor<T>,CsrGraph,Double,Double,Random)",
