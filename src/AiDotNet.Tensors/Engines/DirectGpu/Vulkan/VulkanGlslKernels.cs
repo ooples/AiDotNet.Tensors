@@ -102,7 +102,15 @@ void main() {
         case 19u: y = cosh(x); break;
         case 20u: y = asinh(x); break;
         case 21u: y = acosh(x); break;
-        case 22u: y = atanh(x); break;
+        case 22u: {
+            // GLSL atanh is undefined for |x| >= 1, and drivers return finite garbage there (0.82 for an input above 1 on
+            // an AMD Radeon). IEEE atanh: NaN outside [-1, 1], +-Inf at +-1, NaN passed through.
+            float ax = abs(x);
+            if (ax < 1.0) y = atanh(x);
+            else if (ax == 1.0) y = x > 0.0 ? uintBitsToFloat(F32_POS_INF_BITS) : uintBitsToFloat(0xff800000u);
+            else y = uintBitsToFloat(0x7fc00000u);
+            break;
+        }
         case 23u: y = 1.0 / x; break;
         case 24u: y = sign(x) * pow(abs(x), 0.3333333333333333); break;
         case 27u: y = floor(x); break;

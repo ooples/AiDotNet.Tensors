@@ -1986,7 +1986,15 @@ fn acosh_op(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn atanh_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
-        B[idx] = atanh(A[idx]);
+        // WGSL atanh is indeterminate for |x| >= 1. IEEE atanh: NaN outside [-1, 1], +-Inf at +-1, NaN passed through
+        // (a NaN fails both comparisons and lands in the last branch).
+        let x = A[idx];
+        let ax = abs(x);
+        var y : f32;
+        if (ax < 1.0) { y = atanh(x); }
+        else if (ax == 1.0) { y = select(wgsl_f32_bits(0xff800000u), wgsl_f32_bits(0x7f800000u), x > 0.0); }
+        else { y = wgsl_f32_bits(0x7fc00000u); }
+        B[idx] = y;
     }
 }
 ";
