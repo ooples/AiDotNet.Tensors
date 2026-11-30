@@ -168,9 +168,12 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
+        bool needA = DifferentiableOps.IsGradientRequired(inputs[0]);
+        bool needB = DifferentiableOps.IsGradientRequired(inputs[1]);
+        if (!needA && !needB) return;
         var masked = engine.ReluBackward(gradOutput, output);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], masked, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], masked, engine);
+        if (needA) DifferentiableOps.AccumulateGrad(grads, inputs[0], masked, engine);
+        if (needB) DifferentiableOps.AccumulateGrad(grads, inputs[1], masked, engine);
     }
 
     /// <summary>d(a-b)/da = 1, d(a-b)/db = -1</summary>
@@ -356,6 +359,32 @@ internal static partial class BackwardFunctions<T>
         // The forward divide requires a and b to share a shape, so aligning against inputs[0] is
         // enough to make every product/quotient below shape-consistent.
         gradOutput = AlignGradRank(engine, gradOutput, inputs[0]);
+        bool needA = DifferentiableOps.IsGradientRequired(inputs[0]);
+        bool needB = DifferentiableOps.IsGradientRequired(inputs[1]);
+        if (!needA || !needB)
+        {
+            // Only one side is required (issue #1855): form just that gradient.
+            if (needA)
+            {
+                var onlyA = engine.TensorDivide(gradOutput, inputs[1]);
+                if (DifferentiableOps.AccumulateGradPoolable(grads, inputs[0], onlyA, engine))
+                    TensorPool<T>.Return(onlyA);
+            }
+            else if (needB)
+            {
+                var posOnlyB = engine.TensorMultiply(gradOutput, inputs[0]);
+                var negOnlyB = engine.TensorNegate(posOnlyB);
+                var bSquaredOnlyB = engine.TensorMultiply(inputs[1], inputs[1]);
+                var onlyB = engine.TensorDivide(negOnlyB, bSquaredOnlyB);
+                // Local intermediates, consumed by the divide: pooled as in the two-gradient path below.
+                TensorPool<T>.Return(bSquaredOnlyB);
+                TensorPool<T>.Return(posOnlyB);
+                TensorPool<T>.Return(negOnlyB);
+                if (DifferentiableOps.AccumulateGradPoolable(grads, inputs[1], onlyB, engine))
+                    TensorPool<T>.Return(onlyB);
+            }
+            return;
+        }
 
         var gradA = engine.TensorDivide(gradOutput, inputs[1]);
         var bSquared = engine.TensorMultiply(inputs[1], inputs[1]);
@@ -443,18 +472,24 @@ internal static partial class BackwardFunctions<T>
         var bases = inputs[0];
         var exponents = inputs[1];
 
-        // d/d(base) = grad * exp * base^(exp - 1)
-        var expMinus1 = engine.TensorAddScalar(exponents, numOps.FromDouble(-1.0));
-        var basePow = engine.TensorPower(bases, expMinus1);
-        var scaled = engine.TensorMultiply(exponents, basePow);
-        var gradBase = engine.TensorMultiply(gradOutput, scaled);
-        DifferentiableOps.AccumulateGrad(grads, bases, gradBase, engine);
+        if (DifferentiableOps.IsGradientRequired(bases))
+        {
+            // d/d(base) = grad * exp * base^(exp - 1)
+            var expMinus1 = engine.TensorAddScalar(exponents, numOps.FromDouble(-1.0));
+            var basePow = engine.TensorPower(bases, expMinus1);
+            var scaled = engine.TensorMultiply(exponents, basePow);
+            var gradBase = engine.TensorMultiply(gradOutput, scaled);
+            DifferentiableOps.AccumulateGrad(grads, bases, gradBase, engine);
+        }
 
-        // d/d(exp) = grad * base^exp * ln(base)
-        var logBase = engine.TensorLog(bases);
-        var dExp = engine.TensorMultiply(output, logBase);
-        var gradExp = engine.TensorMultiply(gradOutput, dExp);
-        DifferentiableOps.AccumulateGrad(grads, exponents, gradExp, engine);
+        if (DifferentiableOps.IsGradientRequired(exponents))
+        {
+            // d/d(exp) = grad * base^exp * ln(base)
+            var logBase = engine.TensorLog(bases);
+            var dExp = engine.TensorMultiply(output, logBase);
+            var gradExp = engine.TensorMultiply(gradOutput, dExp);
+            DifferentiableOps.AccumulateGrad(grads, exponents, gradExp, engine);
+        }
     }
 
     /// <summary>d(sin(x))/dx = grad * cos(x)</summary>
@@ -649,13 +684,22 @@ internal static partial class BackwardFunctions<T>
         var y = inputs[0];
         var x = inputs[1];
 
+        bool needY = DifferentiableOps.IsGradientRequired(y);
+        bool needX = DifferentiableOps.IsGradientRequired(x);
+        if (!needY && !needX) return;
         var denominator = engine.TensorAdd(engine.TensorMultiply(x, x), engine.TensorMultiply(y, y));
 
-        var gradY = engine.TensorDivide(engine.TensorMultiply(gradOutput, x), denominator);
-        DifferentiableOps.AccumulateGrad(grads, y, gradY, engine);
+        if (needY)
+        {
+            var gradY = engine.TensorDivide(engine.TensorMultiply(gradOutput, x), denominator);
+            DifferentiableOps.AccumulateGrad(grads, y, gradY, engine);
+        }
 
-        var gradX = engine.TensorNegate(engine.TensorDivide(engine.TensorMultiply(gradOutput, y), denominator));
-        DifferentiableOps.AccumulateGrad(grads, x, gradX, engine);
+        if (needX)
+        {
+            var gradX = engine.TensorNegate(engine.TensorDivide(engine.TensorMultiply(gradOutput, y), denominator));
+            DifferentiableOps.AccumulateGrad(grads, x, gradX, engine);
+        }
     }
 
     /// <summary>
@@ -1374,16 +1418,11 @@ internal static partial class BackwardFunctions<T>
         // Generic fallback for rank mismatch or non-contiguous: transpose
         // last two dims (works for all ranks). Slower because it allocates
         // the full ND transpose AND dispatches rank-3+ matmul per-batch.
-        var bT = TransposeLastTwoDims(inputs[1], engine);
-        var gradAFallback = engine.TensorMatMul(gradOutput, bT);
-
-        var aT = TransposeLastTwoDims(inputs[0], engine);
-        var gradBFallback = engine.TensorMatMul(aT, gradOutput);
 
         // Reduce each gradient back to its operand's shape before accumulating.
         //
         // When one operand is rank-3 and the other rank-2 — e.g. a non-contiguous
-        // [1, S, K] narrow times a [K, N] weight — the batched matmul above emits a
+        // [1, S, K] narrow times a [K, N] weight — the batched matmul below emits a
         // PER-BATCH [1, K, N] gradient for a [K, N] leaf. Non-contiguity is precisely what
         // lands a caller here: TrySelectiveLinearBackward, the rank-3 fast path and the
         // collapsed-2D path all require IsContiguous, so a Tensor.Slice narrow skips every
@@ -1397,11 +1436,19 @@ internal static partial class BackwardFunctions<T>
         // VALUES were already correct ([1, K, N] flattens to the same elements as [K, N]),
         // so this is a pure rank reduction, not a numerical change. SumToShape early-returns
         // when the shapes already match, so the common case costs one shape comparison.
-        gradAFallback = SumToShape(gradAFallback, inputs[0]._shape, engine);
-        gradBFallback = SumToShape(gradBFallback, inputs[1]._shape, engine);
-
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradAFallback, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradBFallback, engine);
+        // Only the required gradients (a frozen operand's GEMM is skipped, under create-graph too: issue #1855).
+        if (needsInputGradient)
+        {
+            var bT = TransposeLastTwoDims(inputs[1], engine);
+            DifferentiableOps.AccumulateGrad(grads, inputs[0],
+                SumToShape(engine.TensorMatMul(gradOutput, bT), inputs[0]._shape, engine), engine);
+        }
+        if (needsWeightGradient)
+        {
+            var aT = TransposeLastTwoDims(inputs[0], engine);
+            DifferentiableOps.AccumulateGrad(grads, inputs[1],
+                SumToShape(engine.TensorMatMul(aT, gradOutput), inputs[1]._shape, engine), engine);
+        }
     }
 
     /// <summary>
@@ -1630,10 +1677,10 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
-        var gradA = ReduceGradToShape(gradOutput, inputs[0]._shape, engine);
-        var gradB = ReduceGradToShape(gradOutput, inputs[1]._shape, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[0], ReduceGradToShape(gradOutput, inputs[0]._shape, engine), engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[1], ReduceGradToShape(gradOutput, inputs[1]._shape, engine), engine);
     }
 
     /// <summary>
@@ -1667,11 +1714,11 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
-        var gradA = ReduceGradToShape(gradOutput, inputs[0]._shape, engine);
-        var negGrad = engine.TensorNegate(gradOutput);
-        var gradB = ReduceGradToShape(negGrad, inputs[1]._shape, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[0], ReduceGradToShape(gradOutput, inputs[0]._shape, engine), engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[1],
+                ReduceGradToShape(engine.TensorNegate(gradOutput), inputs[1]._shape, engine), engine);
     }
 
     /// <summary>d(broadcast_mul(a,b))/da = reduce(grad*b), d/db = reduce(grad*a)</summary>
@@ -1679,12 +1726,12 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
-        var fullGradA = engine.TensorMultiply(gradOutput, inputs[1]);
-        var fullGradB = engine.TensorMultiply(gradOutput, inputs[0]);
-        var gradA = ReduceGradToShape(fullGradA, inputs[0]._shape, engine);
-        var gradB = ReduceGradToShape(fullGradB, inputs[1]._shape, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[0],
+                ReduceGradToShape(engine.TensorMultiply(gradOutput, inputs[1]), inputs[0]._shape, engine), engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[1],
+                ReduceGradToShape(engine.TensorMultiply(gradOutput, inputs[0]), inputs[1]._shape, engine), engine);
     }
 
     /// <summary>d(broadcast_div(a,b))/da = reduce(grad/b), d/db = reduce(-grad*a/b^2)</summary>
@@ -1692,16 +1739,17 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
-        var fullGradA = engine.TensorDivide(gradOutput, inputs[1]);
-        var gradA = ReduceGradToShape(fullGradA, inputs[0]._shape, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[0],
+                ReduceGradToShape(engine.TensorDivide(gradOutput, inputs[1]), inputs[0]._shape, engine), engine);
 
-        var bSquared = engine.TensorMultiply(inputs[1], inputs[1]);
-        var negGradA = engine.TensorNegate(engine.TensorMultiply(gradOutput, inputs[0]));
-        var fullGradB = engine.TensorDivide(negGradA, bSquared);
-        var gradB = ReduceGradToShape(fullGradB, inputs[1]._shape, engine);
-
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1]))
+        {
+            var bSquared = engine.TensorMultiply(inputs[1], inputs[1]);
+            var negGradA = engine.TensorNegate(engine.TensorMultiply(gradOutput, inputs[0]));
+            var fullGradB = engine.TensorDivide(negGradA, bSquared);
+            DifferentiableOps.AccumulateGrad(grads, inputs[1], ReduceGradToShape(fullGradB, inputs[1]._shape, engine), engine);
+        }
     }
 
     // ──────────────────────────────────────────────────────────────
@@ -1877,6 +1925,19 @@ internal static partial class BackwardFunctions<T>
             if (DifferentiableOps.IsGradientRequired(inputs[2]))
                 DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBias, engine);
         }
+        else if (engine.TryGet<DirectGpuTensorEngine>(out var gpu)
+                 && gpu.TryConvBackwardPrologue(gradOutput, output, relu, DifferentiableOps.IsGradientRequired(inputs[2]),
+                     savedState, out var fusedPre, out var fusedBias, out var prologueScope))
+        {
+            // One pass for the activation's backward, the bias gradient and dY's 16-bit copy, which the convolution's
+            // backward passes read while the scope holds it (#1751).
+            using (prologueScope)
+            {
+                if (fusedBias is not null) DifferentiableOps.AccumulateGrad(grads, inputs[2], fusedBias, engine);
+                Conv2DBackward(fusedPre!, new[] { inputs[0], inputs[1] }, output, savedState, engine, grads);
+            }
+            return;
+        }
         else
         {
             gradPreActivation = relu ? engine.ReluBackward(gradOutput, output) : gradOutput;
@@ -1928,8 +1989,8 @@ internal static partial class BackwardFunctions<T>
         var gradKernel = engine.Conv1DBackwardKernel(
             gradOutput, inputs[0], inputs[1]._shape, stride, padding, dilation);
 
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradKernel, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradKernel, engine);
     }
 
     // The create-graph path of Conv1DBackward, kept out of it so its first-order path allocates no closure.
@@ -1962,8 +2023,8 @@ internal static partial class BackwardFunctions<T>
         var gradKernel = engine.DepthwiseConv1DBackwardKernel(
             gradOutput, inputs[0], inputs[1]._shape, stride, padding);
 
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradKernel, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradKernel, engine);
     }
 
     // The create-graph path of DepthwiseConv1DBackward, kept out of it so its first-order path allocates no closure.
@@ -2031,8 +2092,8 @@ internal static partial class BackwardFunctions<T>
         var gradInput = engine.GridSampleBackwardInput(gradOutput, inputs[1], inputs[0]._shape);
         var gradGrid = engine.GridSampleBackwardGrid(gradOutput, inputs[0], inputs[1]);
 
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradGrid, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradGrid, engine);
     }
 
     // The create-graph path of GridSampleBackward, kept out of it so its first-order path allocates no closure.
@@ -2085,8 +2146,8 @@ internal static partial class BackwardFunctions<T>
         var gradGrid = engine.GridSampleBackwardGrid(
             gradOutput, inputs[0], inputs[1], mode, padding, alignCorners);
 
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradGrid, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradGrid, engine);
     }
 
     // The create-graph path of GridSampleModeBackward, kept out of it so its first-order path allocates no closure.
@@ -2655,9 +2716,9 @@ internal static partial class BackwardFunctions<T>
             gradOutput, inputs[0], inputs[1], mean, variance, epsilon,
             out var gradGamma, out var gradBeta);
 
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradGamma, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBeta, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradGamma, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBeta, engine);
     }
 
     /// <summary>GroupNorm backward: uses engine.GroupNormBackward</summary>
@@ -2676,9 +2737,9 @@ internal static partial class BackwardFunctions<T>
             gradOutput, inputs[0], numGroups, inputs[1], mean, variance, epsilon,
             out var gradGamma, out var gradBeta);
 
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradGamma, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBeta, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradGamma, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBeta, engine);
     }
 
     /// <summary>RMSNorm backward: uses engine.RMSNormBackward</summary>
@@ -2765,9 +2826,9 @@ internal static partial class BackwardFunctions<T>
             gradOutput, inputs[0], inputs[1], mean, variance, epsilon,
             out var gradGamma, out var gradBeta);
 
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradGamma, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBeta, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradGamma, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBeta, engine);
     }
 
     /// <summary>Dropout backward: uses engine.DropoutBackward with saved mask</summary>
@@ -3159,9 +3220,9 @@ internal static partial class BackwardFunctions<T>
         engine.ScaledDotProductAttentionBackward(
             gradOutput, inputs[0], inputs[1], inputs[2], attentionWeights, scale,
             out var gradQ, out var gradK, out var gradV);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradQ, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradK, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradV, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradQ, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradK, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradV, engine);
     }
 
     /// <summary>
@@ -3177,19 +3238,25 @@ internal static partial class BackwardFunctions<T>
     {
         var ops = MathHelper.GetNumericOperations<T>();
         Tensor<T> query = inputs[0], key = inputs[1], value = inputs[2];
+        bool needQuery = DifferentiableOps.IsGradientRequired(query), needKey = DifferentiableOps.IsGradientRequired(key);
+        if (DifferentiableOps.IsGradientRequired(value))
+        {
+            var gradValue = engine.TensorMatMul(engine.TensorPermute(weights, new[] { 0, 1, 3, 2 }), gradOutput);
+            DifferentiableOps.AccumulateGrad(grads, value, gradValue, engine);
+        }
+        // The score derivative serves only the query and key gradients.
+        if (!needQuery && !needKey) return;
         var keyT = engine.TensorPermute(key, new[] { 0, 1, 3, 2 });
-        var gradValue = engine.TensorMatMul(engine.TensorPermute(weights, new[] { 0, 1, 3, 2 }), gradOutput);
         var dP = engine.TensorMatMul(gradOutput, engine.TensorPermute(value, new[] { 0, 1, 3, 2 }));
         var rowDot = engine.ReduceSum(engine.TensorMultiply(dP, weights), new[] { 3 }, keepDims: true);
         var dCapped = engine.TensorMultiply(weights, engine.TensorSubtract(dP, engine.TensorBroadcastTo(rowDot, dP._shape)));
         var t = engine.Tanh(engine.TensorMultiplyScalar(engine.TensorMatMul(query, keyT), ops.FromDouble(scale / softcap)));
         var slope = engine.TensorSubtract(engine.TensorOnesLike(t), engine.TensorMultiply(t, t));
         var dRaw = engine.TensorMultiplyScalar(engine.TensorMultiply(dCapped, slope), ops.FromDouble(scale));
-        var gradQuery = engine.TensorMatMul(dRaw, key);
-        var gradKey = engine.TensorMatMul(engine.TensorPermute(dRaw, new[] { 0, 1, 3, 2 }), query);
-        DifferentiableOps.AccumulateGrad(grads, query, gradQuery, engine);
-        DifferentiableOps.AccumulateGrad(grads, key, gradKey, engine);
-        DifferentiableOps.AccumulateGrad(grads, value, gradValue, engine);
+        if (needQuery) DifferentiableOps.AccumulateGrad(grads, query, engine.TensorMatMul(dRaw, key), engine);
+        if (needKey)
+            DifferentiableOps.AccumulateGrad(grads, key,
+                engine.TensorMatMul(engine.TensorPermute(dRaw, new[] { 0, 1, 3, 2 }), query), engine);
     }
 
     /// <summary>Backward for the bounded local correlation volume.</summary>
@@ -3297,8 +3364,8 @@ internal static partial class BackwardFunctions<T>
             gradFlow = engine.ForwardSplatBackwardFlow(
                 gradOutput, inputs[0], inputs[1], output, normalize);
         }
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradFlow, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradFlow, engine);
     }
 
     // The create-graph path of ForwardSplatBackward, kept out of it so its first-order path allocates no closure.
@@ -3336,9 +3403,9 @@ internal static partial class BackwardFunctions<T>
             gradOutput, inputs[0], inputs[2], null, inputs[1]._shape, stride, padding, dilation);
         var gradOffset = engine.DeformableConv2DBackwardOffset(
             gradOutput, inputs[0], inputs[1], inputs[2], null, stride, padding, dilation);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradKernel, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradOffset, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradKernel, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradOffset, engine);
     }
 
     // The create-graph path of DeformableConv2DBackward, kept out of it so its first-order path allocates no closure.
@@ -3378,10 +3445,10 @@ internal static partial class BackwardFunctions<T>
             gradOutput, inputs[0], inputs[1], inputs[2], mask, stride, padding, dilation);
         var gradMask = engine.DeformableConv2DBackwardMask(
             gradOutput, inputs[0], inputs[1], inputs[2], mask, stride, padding, dilation);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradKernel, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradOffset, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[3], gradMask, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradKernel, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradOffset, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[3])) DifferentiableOps.AccumulateGrad(grads, inputs[3], gradMask, engine);
     }
 
     // The create-graph path of DeformableConv2DBackwardWithMask, kept out of it so its first-order path allocates no closure.
@@ -3422,9 +3489,9 @@ internal static partial class BackwardFunctions<T>
             gradOutput, inputs[0], inputs[2], null, inputs[1]._shape, stride, padding, dilation, groups, deformGroups);
         var gradOffset = engine.DeformableConv2DGroupedBackwardOffset(
             gradOutput, inputs[0], inputs[1], inputs[2], null, stride, padding, dilation, groups, deformGroups);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradKernel, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradOffset, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradKernel, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradOffset, engine);
     }
 
     // The create-graph path of DeformableConv2DGroupedBackward, kept out of it so its first-order path allocates no closure.
@@ -3466,10 +3533,10 @@ internal static partial class BackwardFunctions<T>
             gradOutput, inputs[0], inputs[1], inputs[2], mask, stride, padding, dilation, groups, deformGroups);
         var gradMask = engine.DeformableConv2DGroupedBackwardMask(
             gradOutput, inputs[0], inputs[1], inputs[2], mask, stride, padding, dilation, groups, deformGroups);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradKernel, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradOffset, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[3], gradMask, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradKernel, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradOffset, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[3])) DifferentiableOps.AccumulateGrad(grads, inputs[3], gradMask, engine);
     }
 
     // The create-graph path of DeformableConv2DGroupedBackwardWithMask, kept out of it so its first-order path allocates no closure.
@@ -3511,9 +3578,9 @@ internal static partial class BackwardFunctions<T>
         engine.GraphAttentionBackward(
             gradOutput, inputs[0], edgeSrc, edgeTgt, inputs[1], inputs[2], attentionCoeffs, leakyReluAlpha,
             out var gradNode, out var gradAttnSrc, out var gradAttnTgt);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradNode, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradAttnSrc, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradAttnTgt, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradNode, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradAttnSrc, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradAttnTgt, engine);
     }
 
     // The create-graph path of GraphAttentionBackward, kept out of it so its first-order path allocates no closure.
@@ -3547,9 +3614,9 @@ internal static partial class BackwardFunctions<T>
         engine.GroupedQueryAttentionBackward(
             gradOutput, inputs[0], inputs[1], inputs[2], attentionWeights, numQueriesPerKV, scale,
             out var gradQ, out var gradK, out var gradV);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradQ, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradK, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradV, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradQ, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradK, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradV, engine);
     }
 
     // The create-graph path of GroupedQueryAttentionBackward, kept out of it so its first-order path allocates no closure.
@@ -3590,9 +3657,9 @@ internal static partial class BackwardFunctions<T>
         engine.FlashAttentionBackward(
             gradOutput, inputs[0], inputs[1], inputs[2], output, softmaxStats, scale, isCausal,
             out var gradQ, out var gradK, out var gradV, attentionBias);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradQ, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradK, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradV, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradQ, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradK, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradV, engine);
     }
 
     // The create-graph path of FlashAttentionBackward, kept out of it so its first-order path allocates no closure.
@@ -3994,12 +4061,12 @@ internal static partial class BackwardFunctions<T>
 
         if (inputs.Length > 1)
         {
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], gradOutput, engine);
-            DifferentiableOps.AccumulateGrad(grads, inputs[1], gradGathered, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradOutput, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradGathered, engine);
         }
         else
         {
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], gradGathered, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradGathered, engine);
         }
     }
 
@@ -4016,7 +4083,7 @@ internal static partial class BackwardFunctions<T>
         var indices = (Tensor<int>)savedState[0];
         var axis = (int)savedState[1];
         var gradDestination = engine.TensorScatter(gradOutput, indices, new Tensor<T>(indices._shape), axis);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradDestination, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradDestination, engine);
         var gradSource = engine.TensorTakeAlongDim(gradOutput, indices, axis);
         // A GPU engine finds the overwritten writes on the device; the host scan is for host engines.
         var lastWrites = engine.TryGet<DirectGpuTensorEngine>(out var gpu)
@@ -4024,7 +4091,7 @@ internal static partial class BackwardFunctions<T>
             : ScatterLastWriteMask(indices, axis);
         if (lastWrites is not null)
             gradSource = engine.TensorWhere(lastWrites, gradSource, new Tensor<T>((int[])gradSource._shape.Clone()));
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradSource, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradSource, engine);
     }
 
     /// <summary>
@@ -4361,8 +4428,8 @@ internal static partial class BackwardFunctions<T>
         var kernelGrad = engine.ConvTranspose2DBackwardKernel(gradOutput, inputs[0],
             inputs[1]._shape, stride, padding);
 
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], kernelGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], kernelGrad, engine);
     }
 
     // The create-graph path of ConvTranspose2DBackward, kept out of it so its first-order path allocates no closure.
@@ -4447,22 +4514,22 @@ internal static partial class BackwardFunctions<T>
             perm[rank - 2] = rank - 1;
             perm[rank - 1] = rank - 2;
 
-            var bT = engine.TensorPermute(inputs[1], perm);
-            var gradA = engine.BatchMatMul(gradOutput, bT);
-            var aT = engine.TensorPermute(inputs[0], perm);
-            var gradB = engine.BatchMatMul(aT, gradOutput);
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
-            DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0]))
+                DifferentiableOps.AccumulateGrad(grads, inputs[0],
+                    engine.BatchMatMul(gradOutput, engine.TensorPermute(inputs[1], perm)), engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[1]))
+                DifferentiableOps.AccumulateGrad(grads, inputs[1],
+                    engine.BatchMatMul(engine.TensorPermute(inputs[0], perm), gradOutput), engine);
         }
         else
         {
             // 2D case
-            var bT = TransposeLastTwoDims(inputs[1], engine);
-            var gradA = engine.TensorMatMul(gradOutput, bT);
-            var aT = TransposeLastTwoDims(inputs[0], engine);
-            var gradB = engine.TensorMatMul(aT, gradOutput);
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
-            DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0]))
+                DifferentiableOps.AccumulateGrad(grads, inputs[0],
+                    engine.TensorMatMul(gradOutput, TransposeLastTwoDims(inputs[1], engine)), engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[1]))
+                DifferentiableOps.AccumulateGrad(grads, inputs[1],
+                    engine.TensorMatMul(TransposeLastTwoDims(inputs[0], engine), gradOutput), engine);
         }
     }
 
@@ -4691,8 +4758,8 @@ internal static partial class BackwardFunctions<T>
         if (CreatesGraph && PReLUBackwardCreateGraph(gradOutput, inputs, engine, grads, x, slope))
             return;
         var (inputGrad, alphaGrad) = engine.PReLUBackward(gradOutput, inputs[0], inputs[1]);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], alphaGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], alphaGrad, engine);
     }
 
     // The create-graph path of PReLUBackward, kept out of it so its first-order path allocates no closure.
@@ -5495,12 +5562,12 @@ internal static partial class BackwardFunctions<T>
         var sourceShape = inputs[1]._shape;
 
         var gradSource = engine.TensorSlice(gradOutput, start, sourceShape);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradSource, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradSource, engine);
 
         var zeroSlice = TensorPool<T>.RentZeroed(sourceShape);
         var gradDestination = engine.TensorSetSlice(gradOutput, zeroSlice, start);
         TensorPool<T>.Return(zeroSlice);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradDestination, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradDestination, engine);
     }
 
     /// <summary>AvgPool1D backward</summary>
@@ -5772,17 +5839,19 @@ internal static partial class BackwardFunctions<T>
                     tensorGrad = engine.TensorDivide(tensorGrad, tensor);
                     sourceGrad = engine.TensorDivide(sourceGrad, source);
                 }
-                DifferentiableOps.AccumulateGrad(grads, tensor, tensorGrad, engine);
-                DifferentiableOps.AccumulateGrad(grads, source, sourceGrad, engine);
+                if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, tensorGrad, engine);
+                if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, sourceGrad, engine);
                 return;
             }
         }
 
-        var gradTensor = TensorPool<T>.RentZeroed(shape);
-        var gradSource = TensorPool<T>.RentZeroed(source._shape);
+        bool needTensor = DifferentiableOps.IsGradientRequired(tensor);
+        bool needSource = DifferentiableOps.IsGradientRequired(source);
+        var gradTensor = needTensor ? TensorPool<T>.RentZeroed(shape) : null;
+        var gradSource = needSource ? TensorPool<T>.RentZeroed(source._shape) : null;
 
         // Destination contribution.
-        for (int i = 0; i < dstLen; i++)
+        for (int i = 0; gradTensor is not null && i < dstLen; i++)
         {
             if (!selfParticipates[i]) continue;
             double g = numOps.ToDouble(gradOutput[i]);
@@ -5797,7 +5866,7 @@ internal static partial class BackwardFunctions<T>
         }
 
         // Source contributions.
-        for (int outer = 0; outer < outerSize; outer++)
+        for (int outer = 0; gradSource is not null && outer < outerSize; outer++)
         {
             int outerBase = outer * dstAxis * innerSize;
             for (int i = 0; i < srcAxis; i++)
@@ -5824,8 +5893,8 @@ internal static partial class BackwardFunctions<T>
             }
         }
 
-        DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
-        DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
+        if (gradTensor is not null) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
+        if (gradSource is not null) DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
     }
 
     // The create-graph path of ScatterReduceBackward, kept out of it so its first-order path allocates no closure.
@@ -5897,8 +5966,8 @@ internal static partial class BackwardFunctions<T>
                 gradTensor[dstPos] = numOps.Zero;
             }
 
-        DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
-        DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
+        if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
+        if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
     }
 
     // The create-graph path of SelectScatterBackward, kept out of it so its first-order path allocates no closure.
@@ -5953,8 +6022,8 @@ internal static partial class BackwardFunctions<T>
                     gradTensor[dstPos] = numOps.Zero;
                 }
 
-        DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
-        DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
+        if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
+        if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
     }
 
     // The create-graph path of SliceScatterBackward, kept out of it so its first-order path allocates no closure.
@@ -6009,8 +6078,8 @@ internal static partial class BackwardFunctions<T>
             for (int i = 0; i < positions.Length; i++)
                 if (accumulate || lastWriter[positions[i]] == i) { srcTo.Add(i); srcFrom.Add(positions[i]); }
             var kept = keep.ToArray();
-            DifferentiableOps.AccumulateGrad(grads, tensor, SparseMap(gradOutput, (int[])tensor._shape.Clone(), kept, kept, null), engine);
-            DifferentiableOps.AccumulateGrad(grads, source,
+            if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, SparseMap(gradOutput, (int[])tensor._shape.Clone(), kept, kept, null), engine);
+            if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source,
                 SparseMap(gradOutput, (int[])source._shape.Clone(), srcTo.ToArray(), srcFrom.ToArray(), null), engine);
             return;
         }
@@ -6038,8 +6107,8 @@ internal static partial class BackwardFunctions<T>
             }
         }
 
-        DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
-        DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
+        if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
+        if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
     }
 
     /// <summary>
@@ -6081,8 +6150,8 @@ internal static partial class BackwardFunctions<T>
             gradSource[i] = winner[pos] == i ? gradOutput[pos] : numOps.Zero;
         }
 
-        DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
-        DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
+        if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
+        if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
     }
 
     // The create-graph path of PutBackward, kept out of it so its first-order path allocates no closure.
@@ -6197,8 +6266,10 @@ internal static partial class BackwardFunctions<T>
     {
         var a = inputs[0];
         var b = inputs[1];
-        DifferentiableOps.AccumulateGrad(grads, a, gradOutput, engine);
-        DifferentiableOps.AccumulateGrad(grads, b, TensorPool<T>.RentZeroed(b._shape), engine);
+        if (DifferentiableOps.IsGradientRequired(a))
+            DifferentiableOps.AccumulateGrad(grads, a, gradOutput, engine);
+        if (DifferentiableOps.IsGradientRequired(b))
+            DifferentiableOps.AccumulateGrad(grads, b, TensorPool<T>.RentZeroed(b._shape), engine);
     }
 
     /// <summary>
@@ -6327,8 +6398,8 @@ internal static partial class BackwardFunctions<T>
             }
         }
 
-        DifferentiableOps.AccumulateGrad(grads, x1, gradX1, engine);
-        DifferentiableOps.AccumulateGrad(grads, x2, gradX2, engine);
+        if (DifferentiableOps.IsGradientRequired(x1)) DifferentiableOps.AccumulateGrad(grads, x1, gradX1, engine);
+        if (DifferentiableOps.IsGradientRequired(x2)) DifferentiableOps.AccumulateGrad(grads, x2, gradX2, engine);
     }
 
     /// <summary>
@@ -6423,8 +6494,8 @@ internal static partial class BackwardFunctions<T>
             }
         }
 
-        DifferentiableOps.AccumulateGrad(grads, a, gradA, engine);
-        DifferentiableOps.AccumulateGrad(grads, b, gradB, engine);
+        if (DifferentiableOps.IsGradientRequired(a)) DifferentiableOps.AccumulateGrad(grads, a, gradA, engine);
+        if (DifferentiableOps.IsGradientRequired(b)) DifferentiableOps.AccumulateGrad(grads, b, gradB, engine);
     }
 
     internal static void CosineSimilarityBackward(
@@ -6456,8 +6527,8 @@ internal static partial class BackwardFunctions<T>
         var aScaled2 = engine.TensorMultiplyScalar(a, numOps.FromDouble(g / normProd));
         var bScaled2 = engine.TensorMultiplyScalar(b, numOps.FromDouble(g * cosim / (bNormSq + eps)));
         var gradB = engine.TensorSubtract(aScaled2, bScaled2);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
     }
 
     /// <summary>Reciprocal backward: d(1/x)/dx = -1/x^2</summary>
@@ -6731,7 +6802,7 @@ internal static partial class BackwardFunctions<T>
             }
         }
 
-        DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
+        if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
         if (min is not null) DifferentiableOps.AccumulateGrad(grads, min, gradMin!, engine);
         if (max is not null) DifferentiableOps.AccumulateGrad(grads, max, gradMax!, engine);
     }
@@ -6750,7 +6821,7 @@ internal static partial class BackwardFunctions<T>
         var fullShape = (int[])tensor._shape.Clone();
         void Route(Tensor<T>? input, int slot, int target)
         {
-            if (input is null || kernelGrads[slot] is not { } value) return;
+            if (input is null || kernelGrads[slot] is not { } value || !DifferentiableOps.IsGradientRequired(input)) return;
             var mask = RoIAlignPlan.FromDoubles<T>(selection[target], (int[])fullShape.Clone());
             var inputShape = (int[])input._shape.Clone();
             var routed = LinearGrad("ClampTensorBackward", gradOutput, () => value,
@@ -6785,6 +6856,9 @@ internal static partial class BackwardFunctions<T>
                 $"TensorWhere backward expected 2 or 3 inputs, but received {inputs.Length}.")
         };
 
+        if (!DifferentiableOps.IsGradientRequired(inputs[branchInputOffset])
+            && !DifferentiableOps.IsGradientRequired(inputs[branchInputOffset + 1]))
+            return;
         var numOps = MathHelper.GetNumericOperations<T>();
         if (savedState[0] is Tensor<T> condTensor)
         {
@@ -6799,12 +6873,14 @@ internal static partial class BackwardFunctions<T>
             for (int i = 0; i < condTensor.Length; i++)
                 mask[i] = numOps.Equals(condTensor[i], numOps.Zero) ? numOps.Zero : numOps.One;
 
-            var gradX = engine.TensorMultiply(gradOutput, mask);
-            var ones = engine.TensorAddScalar(engine.TensorMultiplyScalar(mask, numOps.Zero), numOps.One);
-            var invCond = engine.TensorSubtract(ones, mask);
-            var gradY = engine.TensorMultiply(gradOutput, invCond);
-            DifferentiableOps.AccumulateGrad(grads, inputs[branchInputOffset], gradX, engine);
-            DifferentiableOps.AccumulateGrad(grads, inputs[branchInputOffset + 1], gradY, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[branchInputOffset]))
+                DifferentiableOps.AccumulateGrad(grads, inputs[branchInputOffset], engine.TensorMultiply(gradOutput, mask), engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[branchInputOffset + 1]))
+            {
+                var ones = engine.TensorAddScalar(engine.TensorMultiplyScalar(mask, numOps.Zero), numOps.One);
+                var invCond = engine.TensorSubtract(ones, mask);
+                DifferentiableOps.AccumulateGrad(grads, inputs[branchInputOffset + 1], engine.TensorMultiply(gradOutput, invCond), engine);
+            }
             return;
         }
 
@@ -6825,12 +6901,14 @@ internal static partial class BackwardFunctions<T>
                 condData[i] = condition[i] ? numOps.One : numOps.Zero;
         }
         var condT = new Tensor<T>(condData, inputs[0]._shape);
-        var gradX2 = engine.TensorMultiply(gradOutput, condT);
-        var invCond2 = engine.TensorSubtract(
-            engine.TensorAddScalar(engine.TensorMultiplyScalar(condT, numOps.Zero), numOps.One), condT);
-        var gradY2 = engine.TensorMultiply(gradOutput, invCond2);
-        DifferentiableOps.AccumulateGrad(grads, inputs[branchInputOffset], gradX2, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[branchInputOffset + 1], gradY2, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[branchInputOffset]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[branchInputOffset], engine.TensorMultiply(gradOutput, condT), engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[branchInputOffset + 1]))
+        {
+            var invCond2 = engine.TensorSubtract(
+                engine.TensorAddScalar(engine.TensorMultiplyScalar(condT, numOps.Zero), numOps.One), condT);
+            DifferentiableOps.AccumulateGrad(grads, inputs[branchInputOffset + 1], engine.TensorMultiply(gradOutput, invCond2), engine);
+        }
     }
 
     /// <summary>MaskedFill backward: zero gradient where mask is true</summary>
@@ -6886,6 +6964,9 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
+        bool needMaxMinA = DifferentiableOps.IsGradientRequired(inputs[0]);
+        bool needMaxMinB = DifferentiableOps.IsGradientRequired(inputs[1]);
+        if (!needMaxMinA && !needMaxMinB) return;
         // Use saved input clones if available (safe against in-place mutation)
         var a = savedState is { Length: >= 1 } && savedState[0] is Tensor<T> sa ? sa : inputs[0];
         var numOps = MathHelper.GetNumericOperations<T>();
@@ -6895,11 +6976,11 @@ internal static partial class BackwardFunctions<T>
         var maskSign = engine.TensorSign(absDiff);
         var aOnes = engine.TensorAddScalar(zeros, numOps.One);
         var aMask = engine.TensorSubtract(aOnes, maskSign);
-        var gradA = engine.TensorMultiply(gradOutput, aMask);
-        var bMask = engine.TensorSubtract(aOnes, aMask);
-        var gradB = engine.TensorMultiply(gradOutput, bMask);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[0], engine.TensorMultiply(gradOutput, aMask), engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[1],
+                engine.TensorMultiply(gradOutput, engine.TensorSubtract(aOnes, aMask)), engine);
     }
 
     /// <summary>Element-wise min backward: gradient flows to whichever input was smaller.
@@ -6908,6 +6989,9 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
+        bool needMaxMinA = DifferentiableOps.IsGradientRequired(inputs[0]);
+        bool needMaxMinB = DifferentiableOps.IsGradientRequired(inputs[1]);
+        if (!needMaxMinA && !needMaxMinB) return;
         var a = savedState is { Length: >= 1 } && savedState[0] is Tensor<T> sa ? sa : inputs[0];
         var numOps = MathHelper.GetNumericOperations<T>();
         var zeros = engine.TensorMultiplyScalar(gradOutput, numOps.Zero);
@@ -6916,11 +7000,11 @@ internal static partial class BackwardFunctions<T>
         var maskSign = engine.TensorSign(absDiff);
         var aOnes = engine.TensorAddScalar(zeros, numOps.One);
         var aMask = engine.TensorSubtract(aOnes, maskSign);
-        var gradA = engine.TensorMultiply(gradOutput, aMask);
-        var bMask = engine.TensorSubtract(aOnes, aMask);
-        var gradB = engine.TensorMultiply(gradOutput, bMask);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[0], engine.TensorMultiply(gradOutput, aMask), engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[1],
+                engine.TensorMultiply(gradOutput, engine.TensorSubtract(aOnes, aMask)), engine);
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -7018,9 +7102,9 @@ internal static partial class BackwardFunctions<T>
             // dict by the AccumulateGrad calls below; do NOT return them.
             AutoTensorCache.Return(maskedTensor);
 
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-            DifferentiableOps.AccumulateGrad(grads, inputs[1], gradWeight, engine);
-            DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBias, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradWeight, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBias, engine);
             return;
         }
 
@@ -7033,9 +7117,9 @@ internal static partial class BackwardFunctions<T>
         var reduceAxes = Enumerable.Range(0, maskedGrad.Shape.Length - 1).ToArray();
         var gradBiasFallback = engine.ReduceSum(maskedGrad, reduceAxes, keepDims: false);
 
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBiasFallback, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBiasFallback, engine);
     }
 
     /// <summary>
@@ -7078,9 +7162,9 @@ internal static partial class BackwardFunctions<T>
             }
         }
 
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradWeight, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBias, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradWeight, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBias, engine);
     }
 
     /// <summary>Fallback fused backward using engine calls (non-float or non-2D).</summary>
@@ -7095,9 +7179,9 @@ internal static partial class BackwardFunctions<T>
         var reduceAxes = Enumerable.Range(0, maskedGrad.Shape.Length - 1).ToArray();
         var gradBias = engine.ReduceSum(maskedGrad, reduceAxes, keepDims: false);
 
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBias, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradBias, engine);
     }
 
     // FusedLinear-with-activation fast-path gate. See the rationale on
@@ -7368,7 +7452,7 @@ internal static partial class BackwardFunctions<T>
             gradTarget[o + 3] = go * dvdTh * thOn;
         }
 
-        DifferentiableOps.AccumulateGrad(grads, predicted, new Tensor<T>(gradPred, new[] { n, 4 }), engine);
+        if (DifferentiableOps.IsGradientRequired(predicted)) DifferentiableOps.AccumulateGrad(grads, predicted, new Tensor<T>(gradPred, new[] { n, 4 }), engine);
         if (targetIsInput)
             DifferentiableOps.AccumulateGrad(grads, target, RoIAlignPlan.FromDoubles<T>(gradTarget, new[] { n, 4 }), engine);
     }
@@ -7698,7 +7782,7 @@ internal static partial class BackwardFunctions<T>
                 gradA.SetFlat(idx, ops.Add(ops.Multiply(gRe, bRe), ops.Multiply(gIm, bIm)));
                 gradA.SetFlat(idx + 1, ops.Subtract(ops.Multiply(gIm, bRe), ops.Multiply(gRe, bIm)));
             }
-            DifferentiableOps.AccumulateGrad(grads, a, gradA, engine);
+            if (DifferentiableOps.IsGradientRequired(a)) DifferentiableOps.AccumulateGrad(grads, a, gradA, engine);
         }
 
         {
@@ -7712,7 +7796,7 @@ internal static partial class BackwardFunctions<T>
                 gradB.SetFlat(idx, ops.Add(ops.Multiply(aRe, gRe), ops.Multiply(aIm, gIm)));
                 gradB.SetFlat(idx + 1, ops.Subtract(ops.Multiply(aRe, gIm), ops.Multiply(aIm, gRe)));
             }
-            DifferentiableOps.AccumulateGrad(grads, b, gradB, engine);
+            if (DifferentiableOps.IsGradientRequired(b)) DifferentiableOps.AccumulateGrad(grads, b, gradB, engine);
         }
     }
 
@@ -7743,7 +7827,7 @@ internal static partial class BackwardFunctions<T>
             var scale = engine.TensorDivide(engine.Reshape(gradOutput, columnShape),
                 engine.TensorAddScalar(engine.Reshape(output, columnShape), ops.FromDouble(1e-8)));
             var recorded = engine.TensorMultiply(engine.Reshape(z, pairShape), engine.TensorBroadcastTo(scale, pairShape));
-            DifferentiableOps.AccumulateGrad(grads, z, engine.Reshape(recorded, z._shape), engine);
+            if (DifferentiableOps.IsGradientRequired(z)) DifferentiableOps.AccumulateGrad(grads, z, engine.Reshape(recorded, z._shape), engine);
             return;
         }
 
@@ -7759,7 +7843,7 @@ internal static partial class BackwardFunctions<T>
             gradA.SetFlat(idx, ops.Multiply(gOut, ops.Divide(re, safeMag)));
             gradA.SetFlat(idx + 1, ops.Multiply(gOut, ops.Divide(im, safeMag)));
         }
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
     }
 
     // =====================================================================
@@ -8014,9 +8098,9 @@ internal static partial class BackwardFunctions<T>
         if (CreatesGraph && DepthwiseConv2DBackwardCreateGraph(gradOutput, inputs, output, savedState, engine, grads, stride, padding))
             return;
         var inputGrad = engine.DepthwiseConv2DBackwardInput(gradOutput, inputs[1], inputs[0]._shape, stride, padding);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
         var kernelGrad = engine.DepthwiseConv2DBackwardKernel(gradOutput, inputs[0], inputs[1]._shape, stride, padding);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], kernelGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], kernelGrad, engine);
     }
 
     // The create-graph path of DepthwiseConv2DBackward, kept out of it so its first-order path allocates no closure.
@@ -8056,9 +8140,9 @@ internal static partial class BackwardFunctions<T>
         if (CreatesGraph && ConvTranspose3DBackwardCreateGraph(gradOutput, inputs, output, savedState, engine, grads, stride, padding, outputPadding3D))
             return;
         var inputGrad = engine.ConvTranspose3DBackwardInput(gradOutput, inputs[1], inputs[0]._shape, stride, padding);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
         var kernelGrad = engine.ConvTranspose3DBackwardKernel(gradOutput, inputs[0], inputs[1]._shape, stride, padding);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], kernelGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], kernelGrad, engine);
     }
 
     // The create-graph path of ConvTranspose3DBackward, kept out of it so its first-order path allocates no closure.
@@ -8203,9 +8287,9 @@ internal static partial class BackwardFunctions<T>
         if (CreatesGraph && LocallyConnectedConv2DBackwardCreateGraph(gradOutput, inputs, output, savedState, engine, grads, stride))
             return;
         var inputGrad = engine.LocallyConnectedConv2DBackwardInput(gradOutput, inputs[1], inputs[0]._shape, stride);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
         var weightsGrad = engine.LocallyConnectedConv2DBackwardWeights(gradOutput, inputs[0], inputs[1]._shape, stride);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], weightsGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], weightsGrad, engine);
     }
 
     // The create-graph path of LocallyConnectedConv2DBackward, kept out of it so its first-order path allocates no closure.
@@ -8229,9 +8313,9 @@ internal static partial class BackwardFunctions<T>
         // RBFKernelBackward signature: (gradOutput, input, centers, epsilons, output)
         if (TrySecondOrderRBFKernel(gradOutput, inputs, engine, grads)) return;
         var (gradX, gradCenters, gradEpsilons) = engine.RBFKernelBackward(gradOutput, inputs[0], inputs[1], inputs[2], output);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradX, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradCenters, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[2], gradEpsilons, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradX, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradCenters, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradEpsilons, engine);
     }
 
     /// <summary>
@@ -8301,8 +8385,8 @@ internal static partial class BackwardFunctions<T>
             }
         }
 
-        DifferentiableOps.AccumulateGrad(grads, input, gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, weight, gradWeight, engine);
+        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(weight)) DifferentiableOps.AccumulateGrad(grads, weight, gradWeight, engine);
     }
 
     /// <summary>Jacobian of r = a * b w.r.t. a (left factor). 8x8 row-major.</summary>
@@ -8674,8 +8758,8 @@ internal static partial class BackwardFunctions<T>
                 OverwrittenIndexPositions(indices)) is { } deviceValuesGrad
             && deviceValuesGrad.Length == inputs[1].Length)
         {
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], deviceInputGrad, engine);
-            DifferentiableOps.AccumulateGrad(grads, inputs[1], deviceValuesGrad.Reshape(inputs[1]._shape), engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], deviceInputGrad, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], deviceValuesGrad.Reshape(inputs[1]._shape), engine);
             return;
         }
 
@@ -8713,7 +8797,7 @@ internal static partial class BackwardFunctions<T>
                     gradInputData[dstBase + inner] = numOps.Zero;
             }
         }
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
 
         // dL/dvalues = gather from gradOutput at indices
         var gradValues = engine.Gather(gradOutput, new Tensor<int>(new[] { indices.Length }, new Vector<int>(indices)), axis);
@@ -8732,7 +8816,7 @@ internal static partial class BackwardFunctions<T>
                     for (int inner = 0; inner < rowsAfter; inner++)
                         gv[(outer * k + j) * rowsAfter + inner] = zero;
         }
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradValues, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradValues, engine);
     }
 
     // The create-graph path of ScatterBackward, kept out of it so its first-order path allocates no closure.
@@ -8814,10 +8898,12 @@ internal static partial class BackwardFunctions<T>
         // See AlignGradRank: same rank-0-operand / rank-1-seed hazard as the other elementwise
         // backwards. Found by sweeping all 245 backward functions for this pattern.
         gradOutput = AlignGradRank(engine, gradOutput, inputs[0]);
-        var gradReal = engine.TensorMultiplyScalar(engine.TensorMultiply(gradOutput, inputs[0]), two);
-        var gradImag = engine.TensorMultiplyScalar(engine.TensorMultiply(gradOutput, inputs[1]), two);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradReal, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradImag, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[0],
+                engine.TensorMultiplyScalar(engine.TensorMultiply(gradOutput, inputs[0]), two), engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[1],
+                engine.TensorMultiplyScalar(engine.TensorMultiply(gradOutput, inputs[1]), two), engine);
     }
 
     /// <summary>d(scaleA*a + scaleB*b)/da = scaleA*grad, d/db = scaleB*grad</summary>
@@ -8827,10 +8913,10 @@ internal static partial class BackwardFunctions<T>
     {
         var scaleA = (T)savedState[0];
         var scaleB = (T)savedState[1];
-        var gradA = engine.TensorMultiplyScalar(gradOutput, scaleA);
-        var gradB = engine.TensorMultiplyScalar(gradOutput, scaleB);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[0], engine.TensorMultiplyScalar(gradOutput, scaleA), engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[1], engine.TensorMultiplyScalar(gradOutput, scaleB), engine);
     }
 
     /// <summary>d(outer(a,b))/da = grad @ b, d/db = a^T @ grad</summary>
@@ -8852,25 +8938,35 @@ internal static partial class BackwardFunctions<T>
             int m = inputs[0]._shape[1];
             int n = inputs[1]._shape[1];
 
-            var bBroadcast = inputs[1].Reshape(new[] { batch, 1, n });
-            var dA = engine.ReduceSum(engine.TensorMultiply(gradOutput, bBroadcast), new[] { 2 });
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], dA.Reshape(inputs[0]._shape), engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0]))
+            {
+                var bBroadcast = inputs[1].Reshape(new[] { batch, 1, n });
+                var dA = engine.ReduceSum(engine.TensorMultiply(gradOutput, bBroadcast), new[] { 2 });
+                DifferentiableOps.AccumulateGrad(grads, inputs[0], dA.Reshape(inputs[0]._shape), engine);
+            }
 
-            var aBroadcast = inputs[0].Reshape(new[] { batch, m, 1 });
-            var dB = engine.ReduceSum(engine.TensorMultiply(gradOutput, aBroadcast), new[] { 1 });
-            DifferentiableOps.AccumulateGrad(grads, inputs[1], dB.Reshape(inputs[1]._shape), engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[1]))
+            {
+                var aBroadcast = inputs[0].Reshape(new[] { batch, m, 1 });
+                var dB = engine.ReduceSum(engine.TensorMultiply(gradOutput, aBroadcast), new[] { 1 });
+                DifferentiableOps.AccumulateGrad(grads, inputs[1], dB.Reshape(inputs[1]._shape), engine);
+            }
             return;
         }
 
         // grad is [M, N], a is [M], b is [N]
         // da = sum(grad * b_broadcast, axis=1) = grad @ b
-        var gradA = engine.TensorMatMul(gradOutput, inputs[1].Reshape(new[] { inputs[1].Length, 1 }));
-        gradA = gradA.Reshape(inputs[0]._shape);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0]))
+        {
+            var gradA = engine.TensorMatMul(gradOutput, inputs[1].Reshape(new[] { inputs[1].Length, 1 }));
+            DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA.Reshape(inputs[0]._shape), engine);
+        }
         // db = sum(grad * a_broadcast, axis=0) = a^T @ grad
-        var gradB = engine.TensorMatMul(inputs[0].Reshape(new[] { 1, inputs[0].Length }), gradOutput);
-        gradB = gradB.Reshape(inputs[1]._shape);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1]))
+        {
+            var gradB = engine.TensorMatMul(inputs[0].Reshape(new[] { 1, inputs[0].Length }), gradOutput);
+            DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB.Reshape(inputs[1]._shape), engine);
+        }
     }
 
     /// <summary>d(lerp(a, b, t))/da = (1-t)*grad, d/db = t*grad</summary>
@@ -8881,10 +8977,10 @@ internal static partial class BackwardFunctions<T>
         var numOps = MathHelper.GetNumericOperations<T>();
         var t = (T)savedState[0];
         var oneMinusT = numOps.Subtract(numOps.One, t);
-        var gradA = engine.TensorMultiplyScalar(gradOutput, oneMinusT);
-        var gradB = engine.TensorMultiplyScalar(gradOutput, t);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gradB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[0], engine.TensorMultiplyScalar(gradOutput, oneMinusT), engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1]))
+            DifferentiableOps.AccumulateGrad(grads, inputs[1], engine.TensorMultiplyScalar(gradOutput, t), engine);
     }
 
     /// <summary>TensorAddMany: gradient is grad for each input (cloned to avoid shared mutation)</summary>
@@ -9564,6 +9660,9 @@ internal static partial class BackwardFunctions<T>
         IEngine engine,
         Dictionary<Tensor<T>, Tensor<T>> grads)
     {
+        // Host kernels record nothing: under create-graph the gradient must come from the recorded engine path, or the
+        // next order sees a constant (create-graph passes filter by requested source too, issue #1855).
+        if (CreatesGraph) return false;
         if (engine.SupportsGpu || inputs.Length < 2 || inputs[0].Rank < 2 || inputs[1].Rank != 2
             || !inputs[0].IsContiguous || !inputs[1].IsContiguous || !gradOutput.IsContiguous)
             return false;
@@ -9857,7 +9956,7 @@ internal static partial class BackwardFunctions<T>
             // dx_k = Σ_{i≥k} g_i·y_i / x_k as recorded ops (the kernel below's formula), differentiable in g and x.
             int cumAxis = axis < 0 ? axis + inputs[0].Rank : axis;
             var recorded = engine.TensorDivide(ReverseCumSum(engine, engine.TensorMultiply(gradOutput, output), cumAxis), inputs[0]);
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], recorded, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], recorded, engine);
             return;
         }
         var ops = MathHelper.GetNumericOperations<T>();
@@ -9892,7 +9991,7 @@ internal static partial class BackwardFunctions<T>
                     dX[xPos] = acc;
                 }
 
-        DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
+        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
     }
 
     /// <summary>
@@ -9983,7 +10082,7 @@ internal static partial class BackwardFunctions<T>
             int cumAxis = axis < 0 ? axis + inputs[0].Rank : axis;
             var weighted = engine.TensorMultiply(gradOutput, engine.TensorExp(engine.TensorNegate(output)));
             var recorded = engine.TensorMultiply(engine.TensorExp(inputs[0]), ReverseCumSum(engine, weighted, cumAxis));
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], recorded, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], recorded, engine);
             return;
         }
         var ops = MathHelper.GetNumericOperations<T>();
@@ -10018,7 +10117,7 @@ internal static partial class BackwardFunctions<T>
                     dX[xPos] = acc;
                 }
 
-        DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
+        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
     }
 
     /// <summary>ClampMin backward: gradient passes only where x &gt;= min.</summary>
@@ -10030,7 +10129,7 @@ internal static partial class BackwardFunctions<T>
         if (min is float minBound && engine.TryGet<DirectGpuTensorEngine>(out var gpu)
             && gpu.TryOneSidedClampBackwardOnDevice(gradOutput, inputs[0], minBound, lowerBound: true) is { } deviceGrad)
         {
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], deviceGrad, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], deviceGrad, engine);
             return;
         }
         var input = inputs[0];
@@ -10038,7 +10137,7 @@ internal static partial class BackwardFunctions<T>
         // loop (including at x == min), but it stays on the device on the GPU engine instead of reading both
         // tensors back to the host every backward.
         var clamped = engine.TensorMultiply(gradOutput, engine.TensorLessThan(input, min));
-        DifferentiableOps.AccumulateGrad(grads, input, engine.TensorSubtract(gradOutput, clamped), engine);
+        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, engine.TensorSubtract(gradOutput, clamped), engine);
     }
 
     /// <summary>ClampMax backward: gradient passes only where x &lt;= max.</summary>
@@ -10050,13 +10149,13 @@ internal static partial class BackwardFunctions<T>
         if (max is float maxBound && engine.TryGet<DirectGpuTensorEngine>(out var gpu)
             && gpu.TryOneSidedClampBackwardOnDevice(gradOutput, inputs[0], maxBound, lowerBound: false) is { } deviceGrad)
         {
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], deviceGrad, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], deviceGrad, engine);
             return;
         }
         var input = inputs[0];
         // grad * (x <= max) = grad - grad * (x > max), on the device (see ClampMinBackward).
         var clamped = engine.TensorMultiply(gradOutput, engine.TensorGreaterThan(input, max));
-        DifferentiableOps.AccumulateGrad(grads, input, engine.TensorSubtract(gradOutput, clamped), engine);
+        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, engine.TensorSubtract(gradOutput, clamped), engine);
     }
 
     // =====================================================================
@@ -10076,8 +10175,8 @@ internal static partial class BackwardFunctions<T>
             var yZero = HostMask(output, v => v == 0);
             var ys = SafeArgument(engine, output, yZero, 1);
             var zeros = ConstantLike(output, 0);
-            AccumulateScaled(grads, a, gradOutput, Select(engine, yZero, zeros, engine.TensorDivide(a, ys)), engine);
-            AccumulateScaled(grads, b, gradOutput, Select(engine, yZero, zeros, engine.TensorDivide(b, ys)), engine);
+            if (DifferentiableOps.IsGradientRequired(a)) AccumulateScaled(grads, a, gradOutput, Select(engine, yZero, zeros, engine.TensorDivide(a, ys)), engine);
+            if (DifferentiableOps.IsGradientRequired(b)) AccumulateScaled(grads, b, gradOutput, Select(engine, yZero, zeros, engine.TensorDivide(b, ys)), engine);
             return;
         }
         using var yLease = output.Lease();
@@ -10094,8 +10193,8 @@ internal static partial class BackwardFunctions<T>
             dA[i] = ops.Multiply(dY[i], ops.Divide(aSrc[i], y[i]));
             dB[i] = ops.Multiply(dY[i], ops.Divide(bSrc[i], y[i]));
         }
-        DifferentiableOps.AccumulateGrad(grads, a, gA, engine);
-        DifferentiableOps.AccumulateGrad(grads, b, gB, engine);
+        if (DifferentiableOps.IsGradientRequired(a)) DifferentiableOps.AccumulateGrad(grads, a, gA, engine);
+        if (DifferentiableOps.IsGradientRequired(b)) DifferentiableOps.AccumulateGrad(grads, b, gB, engine);
     }
 
     /// <summary>Copysign backward: d/da = sign(b) · sign(a) ≈ 1 (identity-ish); d/db = 0.</summary>
@@ -10140,8 +10239,8 @@ internal static partial class BackwardFunctions<T>
         if (CreatesGraph)
         {
             // The quotient is piecewise constant: a constant factor (0 where b = 0, as below).
-            DifferentiableOps.AccumulateGrad(grads, a, gradOutput, engine);
-            AccumulateScaled(grads, b, gradOutput, HostMap(a, b, (x, y) => y == 0 ? 0.0 : -Math.Truncate(x / y)), engine);
+            if (DifferentiableOps.IsGradientRequired(a)) DifferentiableOps.AccumulateGrad(grads, a, gradOutput, engine);
+            if (DifferentiableOps.IsGradientRequired(b)) AccumulateScaled(grads, b, gradOutput, HostMap(a, b, (x, y) => y == 0 ? 0.0 : -Math.Truncate(x / y)), engine);
             return;
         }
         var aSrc = a.AsSpan(); var bSrc = b.AsSpan();
@@ -10159,8 +10258,8 @@ internal static partial class BackwardFunctions<T>
             var qTrunc = ops.LessThan(q, zero) ? ops.Ceiling(q) : ops.Floor(q);
             dB[i] = ops.Negate(ops.Multiply(dY[i], qTrunc));
         }
-        DifferentiableOps.AccumulateGrad(grads, a, gA, engine);
-        DifferentiableOps.AccumulateGrad(grads, b, gB, engine);
+        if (DifferentiableOps.IsGradientRequired(a)) DifferentiableOps.AccumulateGrad(grads, a, gA, engine);
+        if (DifferentiableOps.IsGradientRequired(b)) DifferentiableOps.AccumulateGrad(grads, b, gB, engine);
     }
 
     /// <summary>Remainder backward: d/da = 1, d/db = -floor(a/b).</summary>
@@ -10172,8 +10271,8 @@ internal static partial class BackwardFunctions<T>
         var a = inputs[0]; var b = inputs[1];
         if (CreatesGraph)
         {
-            DifferentiableOps.AccumulateGrad(grads, a, gradOutput, engine);
-            AccumulateScaled(grads, b, gradOutput, HostMap(a, b, (x, y) => y == 0 ? 0.0 : -Math.Floor(x / y)), engine);
+            if (DifferentiableOps.IsGradientRequired(a)) DifferentiableOps.AccumulateGrad(grads, a, gradOutput, engine);
+            if (DifferentiableOps.IsGradientRequired(b)) AccumulateScaled(grads, b, gradOutput, HostMap(a, b, (x, y) => y == 0 ? 0.0 : -Math.Floor(x / y)), engine);
             return;
         }
         var aSrc = a.AsSpan(); var bSrc = b.AsSpan();
@@ -10190,8 +10289,8 @@ internal static partial class BackwardFunctions<T>
             var q = ops.Floor(ops.Divide(aSrc[i], bSrc[i]));
             dB[i] = ops.Negate(ops.Multiply(dY[i], q));
         }
-        DifferentiableOps.AccumulateGrad(grads, a, gA, engine);
-        DifferentiableOps.AccumulateGrad(grads, b, gB, engine);
+        if (DifferentiableOps.IsGradientRequired(a)) DifferentiableOps.AccumulateGrad(grads, a, gA, engine);
+        if (DifferentiableOps.IsGradientRequired(b)) DifferentiableOps.AccumulateGrad(grads, b, gB, engine);
     }
 
     /// <summary>FloatPower backward: y = a^b; d/da = b·a^(b-1); d/db = y·ln(a).</summary>
@@ -10204,13 +10303,20 @@ internal static partial class BackwardFunctions<T>
         if (CreatesGraph)
         {
             // d/da = b·a^(b-1) = b·y/a (0 at a = 0); d/db = y·ln(a) (0 for a ≤ 0), as recorded ops.
-            var aZero = HostMask(a, v => v == 0);
-            var aNonPositive = HostMask(a, v => v <= 0);
+            // Each partial is built (and recorded) only for an input that needs it.
             var zeros = ConstantLike(a, 0);
-            var partialA = engine.TensorDivide(engine.TensorMultiply(b, output), SafeArgument(engine, a, aZero, 1));
-            var partialB = engine.TensorMultiply(output, engine.TensorLog(SafeArgument(engine, a, aNonPositive, 1)));
-            AccumulateScaled(grads, a, gradOutput, Select(engine, aZero, zeros, partialA), engine);
-            AccumulateScaled(grads, b, gradOutput, Select(engine, aNonPositive, zeros, partialB), engine);
+            if (DifferentiableOps.IsGradientRequired(a))
+            {
+                var aZero = HostMask(a, v => v == 0);
+                var partialA = engine.TensorDivide(engine.TensorMultiply(b, output), SafeArgument(engine, a, aZero, 1));
+                AccumulateScaled(grads, a, gradOutput, Select(engine, aZero, zeros, partialA), engine);
+            }
+            if (DifferentiableOps.IsGradientRequired(b))
+            {
+                var aNonPositive = HostMask(a, v => v <= 0);
+                var partialB = engine.TensorMultiply(output, engine.TensorLog(SafeArgument(engine, a, aNonPositive, 1)));
+                AccumulateScaled(grads, b, gradOutput, Select(engine, aNonPositive, zeros, partialB), engine);
+            }
             return;
         }
         var aSrc = a.AsSpan(); var bSrc = b.AsSpan();
@@ -10232,8 +10338,8 @@ internal static partial class BackwardFunctions<T>
                 ? zero
                 : ops.Multiply(dY[i], ops.Multiply(ySrc[i], ops.Log(aSrc[i])));
         }
-        DifferentiableOps.AccumulateGrad(grads, a, gA, engine);
-        DifferentiableOps.AccumulateGrad(grads, b, gB, engine);
+        if (DifferentiableOps.IsGradientRequired(a)) DifferentiableOps.AccumulateGrad(grads, a, gA, engine);
+        if (DifferentiableOps.IsGradientRequired(b)) DifferentiableOps.AccumulateGrad(grads, b, gB, engine);
     }
 
     /// <summary>Ldexp backward: d/dx = 2^exp; d/dexp is non-diff (int).</summary>
@@ -10286,8 +10392,8 @@ internal static partial class BackwardFunctions<T>
         var dA = gA.AsWritableSpan(); var dB = gB.AsWritableSpan();
         if (CreatesGraph)
         {
-            AccumulateScaled(grads, a, gradOutput, engine.TensorExp(engine.TensorSubtract(a, output)), engine);
-            AccumulateScaled(grads, b, gradOutput, engine.TensorExp(engine.TensorSubtract(b, output)), engine);
+            if (DifferentiableOps.IsGradientRequired(a)) AccumulateScaled(grads, a, gradOutput, engine.TensorExp(engine.TensorSubtract(a, output)), engine);
+            if (DifferentiableOps.IsGradientRequired(b)) AccumulateScaled(grads, b, gradOutput, engine.TensorExp(engine.TensorSubtract(b, output)), engine);
             return;
         }
         for (int i = 0; i < dA.Length; i++)
@@ -10298,8 +10404,8 @@ internal static partial class BackwardFunctions<T>
             dA[i] = ops.Multiply(dY[i], wA);
             dB[i] = ops.Multiply(dY[i], wB);
         }
-        DifferentiableOps.AccumulateGrad(grads, a, gA, engine);
-        DifferentiableOps.AccumulateGrad(grads, b, gB, engine);
+        if (DifferentiableOps.IsGradientRequired(a)) DifferentiableOps.AccumulateGrad(grads, a, gA, engine);
+        if (DifferentiableOps.IsGradientRequired(b)) DifferentiableOps.AccumulateGrad(grads, b, gB, engine);
     }
 
     /// <summary>LogAddExp2 backward: like LogAddExp but with base-2 softmax weights.</summary>
@@ -10320,8 +10426,8 @@ internal static partial class BackwardFunctions<T>
         var ln2 = ops.FromDouble(System.Math.Log(2.0));
         if (CreatesGraph)
         {
-            AccumulateScaled(grads, a, gradOutput, engine.TensorExp(Scale(engine, engine.TensorSubtract(a, output), System.Math.Log(2.0))), engine);
-            AccumulateScaled(grads, b, gradOutput, engine.TensorExp(Scale(engine, engine.TensorSubtract(b, output), System.Math.Log(2.0))), engine);
+            if (DifferentiableOps.IsGradientRequired(a)) AccumulateScaled(grads, a, gradOutput, engine.TensorExp(Scale(engine, engine.TensorSubtract(a, output), System.Math.Log(2.0))), engine);
+            if (DifferentiableOps.IsGradientRequired(b)) AccumulateScaled(grads, b, gradOutput, engine.TensorExp(Scale(engine, engine.TensorSubtract(b, output), System.Math.Log(2.0))), engine);
             return;
         }
         for (int i = 0; i < dA.Length; i++)
@@ -10333,8 +10439,8 @@ internal static partial class BackwardFunctions<T>
             dA[i] = ops.Multiply(dY[i], wA);
             dB[i] = ops.Multiply(dY[i], wB);
         }
-        DifferentiableOps.AccumulateGrad(grads, a, gA, engine);
-        DifferentiableOps.AccumulateGrad(grads, b, gB, engine);
+        if (DifferentiableOps.IsGradientRequired(a)) DifferentiableOps.AccumulateGrad(grads, a, gA, engine);
+        if (DifferentiableOps.IsGradientRequired(b)) DifferentiableOps.AccumulateGrad(grads, b, gB, engine);
     }
 
     // =====================================================================
@@ -10451,8 +10557,8 @@ internal static partial class BackwardFunctions<T>
             // (x ≠ 0)·log(y) and (x ≠ 0)·x/y, as torch's xlogy backward.
             var xZero = HostMask(x, v => v == 0);
             var zeros = ConstantLike(x, 0);
-            AccumulateScaled(grads, x, gradOutput, Select(engine, xZero, zeros, engine.TensorLog(y)), engine);
-            AccumulateScaled(grads, y, gradOutput, Select(engine, xZero, zeros, engine.TensorDivide(x, y)), engine);
+            if (DifferentiableOps.IsGradientRequired(x)) AccumulateScaled(grads, x, gradOutput, Select(engine, xZero, zeros, engine.TensorLog(y)), engine);
+            if (DifferentiableOps.IsGradientRequired(y)) AccumulateScaled(grads, y, gradOutput, Select(engine, xZero, zeros, engine.TensorDivide(x, y)), engine);
             return;
         }
         var xSrc = x.AsSpan(); var ySrc = y.AsSpan();
@@ -10467,8 +10573,8 @@ internal static partial class BackwardFunctions<T>
             dX[i] = ops.Equals(xSrc[i], zero) ? zero : ops.Multiply(dY[i], ops.Log(ySrc[i]));
             dYg[i] = ops.Equals(xSrc[i], zero) ? zero : ops.Multiply(dY[i], ops.Divide(xSrc[i], ySrc[i]));
         }
-        DifferentiableOps.AccumulateGrad(grads, x, gX, engine);
-        DifferentiableOps.AccumulateGrad(grads, y, gY, engine);
+        if (DifferentiableOps.IsGradientRequired(x)) DifferentiableOps.AccumulateGrad(grads, x, gX, engine);
+        if (DifferentiableOps.IsGradientRequired(y)) DifferentiableOps.AccumulateGrad(grads, y, gY, engine);
     }
 
     /// <summary>Xlog1py backward: d/dx = log(1+y); d/dy = x/(1+y).</summary>
@@ -10482,8 +10588,8 @@ internal static partial class BackwardFunctions<T>
         {
             var xZero = HostMask(x, v => v == 0);
             var zeros = ConstantLike(x, 0);
-            AccumulateScaled(grads, x, gradOutput, Select(engine, xZero, zeros, engine.TensorLog1p(y)), engine);
-            AccumulateScaled(grads, y, gradOutput, Select(engine, xZero, zeros, engine.TensorDivide(x, Shift(engine, y, 1))), engine);
+            if (DifferentiableOps.IsGradientRequired(x)) AccumulateScaled(grads, x, gradOutput, Select(engine, xZero, zeros, engine.TensorLog1p(y)), engine);
+            if (DifferentiableOps.IsGradientRequired(y)) AccumulateScaled(grads, y, gradOutput, Select(engine, xZero, zeros, engine.TensorDivide(x, Shift(engine, y, 1))), engine);
             return;
         }
         var xSrc = x.AsSpan(); var ySrc = y.AsSpan();
@@ -10499,8 +10605,8 @@ internal static partial class BackwardFunctions<T>
             dX[i] = ops.Equals(xSrc[i], zero) ? zero : ops.Multiply(dY[i], ops.Log(onePlusY));
             dYg[i] = ops.Equals(xSrc[i], zero) ? zero : ops.Multiply(dY[i], ops.Divide(xSrc[i], onePlusY));
         }
-        DifferentiableOps.AccumulateGrad(grads, x, gX, engine);
-        DifferentiableOps.AccumulateGrad(grads, y, gY, engine);
+        if (DifferentiableOps.IsGradientRequired(x)) DifferentiableOps.AccumulateGrad(grads, x, gX, engine);
+        if (DifferentiableOps.IsGradientRequired(y)) DifferentiableOps.AccumulateGrad(grads, y, gY, engine);
     }
 
     /// <summary>Lgamma backward: d/dx lgamma(x) = digamma(x).</summary>
@@ -10737,8 +10843,8 @@ internal static partial class BackwardFunctions<T>
             dBd[bFlat] = ops.Add(dBd[bFlat], ops.Multiply(dy, aSrc[aFlat]));
         }
 
-        DifferentiableOps.AccumulateGrad(grads, a, dA, engine);
-        DifferentiableOps.AccumulateGrad(grads, b, dB, engine);
+        if (DifferentiableOps.IsGradientRequired(a)) DifferentiableOps.AccumulateGrad(grads, a, dA, engine);
+        if (DifferentiableOps.IsGradientRequired(b)) DifferentiableOps.AccumulateGrad(grads, b, dB, engine);
     }
 
     /// <summary>
@@ -10762,7 +10868,7 @@ internal static partial class BackwardFunctions<T>
                 return;
         }
         // dL/d(input) = dL/d(output) — `input` is the zeroth input.
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradOutput, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradOutput, engine);
 
         // dL/d(source) is only propagated when the forward recorded both
         // inputs (RecordBinary path). When only the input was recorded
@@ -10799,7 +10905,7 @@ internal static partial class BackwardFunctions<T>
                     sd[sdPos] = go[goPos];
                 }
             }
-        DifferentiableOps.AccumulateGrad(grads, source, srcGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, srcGrad, engine);
     }
 
     // The create-graph path of IndexAddBackward, kept out of it so its first-order path allocates no closure.
@@ -10840,15 +10946,15 @@ internal static partial class BackwardFunctions<T>
         {
             if (inputs.Length < 2)
             {
-                DifferentiableOps.AccumulateGrad(grads, input, deviceInputGrad, engine);
+                if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, deviceInputGrad, engine);
                 return;
             }
             // Source gradient on the device too, or fall through so the host computes both consistently.
             if (gpu.TryIndexCopySourceGradOnDevice(gradOutput, axis, indices,
                     OverwrittenIndexPositions(indices.GetFlattenedData())) is { } deviceSourceGrad)
             {
-                DifferentiableOps.AccumulateGrad(grads, input, deviceInputGrad, engine);
-                DifferentiableOps.AccumulateGrad(grads, inputs[1], deviceSourceGrad, engine);
+                if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, deviceInputGrad, engine);
+                if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], deviceSourceGrad, engine);
                 return;
             }
         }
@@ -10888,7 +10994,7 @@ internal static partial class BackwardFunctions<T>
                 for (int inner = 0; inner < innerSize; inner++)
                     dst[outer * axisSize * innerSize + target * innerSize + inner] = zero;
             }
-        DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
+        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
 
         // dL/d(source): present only when the forward recorded RecordBinary.
         if (inputs.Length < 2) return;
@@ -10913,7 +11019,7 @@ internal static partial class BackwardFunctions<T>
                     sd[sdPos] = go[goPos];
                 }
             }
-        DifferentiableOps.AccumulateGrad(grads, source, srcGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, srcGrad, engine);
     }
 
     // The create-graph path of IndexCopyBackward, kept out of it so its first-order path allocates no closure.
@@ -11064,8 +11170,8 @@ internal static partial class BackwardFunctions<T>
         if (inputs.Length >= 2 && engine.TryGet<DirectGpuTensorEngine>(out var gpu)
             && gpu.TryMaskedScatterBackwardOnDevice(gradOutput, mask, inputs[1]._shape) is { } device)
         {
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], device.InputGrad, engine);
-            DifferentiableOps.AccumulateGrad(grads, inputs[1], device.SourceGrad, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], device.InputGrad, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], device.SourceGrad, engine);
             return;
         }
         var ops = MathHelper.GetNumericOperations<T>();
@@ -11099,7 +11205,7 @@ internal static partial class BackwardFunctions<T>
         {
             if ((bool)maskSpan[i]) { inputDst[i] = zero; maskedCount++; }
         }
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
 
         // dL/d(source): flat gather at masked positions. Only propagate when
         // the forward recorded the source as a second input.
@@ -11115,7 +11221,7 @@ internal static partial class BackwardFunctions<T>
         {
             if ((bool)maskSpan[i]) sd[cursor++] = go[i];
         }
-        DifferentiableOps.AccumulateGrad(grads, source, srcGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, srcGrad, engine);
     }
 
     // The create-graph path of MaskedScatterBackward, kept out of it so its first-order path allocates no closure.
@@ -11420,10 +11526,10 @@ internal static partial class BackwardFunctions<T>
         {
             using var gradOutputKeep2 = new KeepAliveScope(gradOutput);
             T s = gradOutput.AsSpanUnmarked()[0];
-            var dA = engine.TensorMultiplyScalar(b, s);
-            var dB = engine.TensorMultiplyScalar(a, s);
-            DifferentiableOps.AccumulateGrad(grads, a, dA, engine);
-            DifferentiableOps.AccumulateGrad(grads, b, dB, engine);
+            if (DifferentiableOps.IsGradientRequired(a))
+                DifferentiableOps.AccumulateGrad(grads, a, engine.TensorMultiplyScalar(b, s), engine);
+            if (DifferentiableOps.IsGradientRequired(b))
+                DifferentiableOps.AccumulateGrad(grads, b, engine.TensorMultiplyScalar(a, s), engine);
             return;
         }
 
@@ -11445,15 +11551,12 @@ internal static partial class BackwardFunctions<T>
         string outLbl = aFree + bFree;
 
         // dL/da = einsum( "A..B..,B..k -> A..k", gradOutput, b )
-        var dAEq = $"{outLbl},{bAll}->{aAll}";
-        var dAGrad = engine.TensorEinsum(dAEq, gradOutput, b);
+        if (DifferentiableOps.IsGradientRequired(a))
+            DifferentiableOps.AccumulateGrad(grads, a, engine.TensorEinsum($"{outLbl},{bAll}->{aAll}", gradOutput, b), engine);
 
         // dL/db = einsum( "A..B..,A..k -> B..k", gradOutput, a )
-        var dBEq = $"{outLbl},{aAll}->{bAll}";
-        var dBGrad = engine.TensorEinsum(dBEq, gradOutput, a);
-
-        DifferentiableOps.AccumulateGrad(grads, a, dAGrad, engine);
-        DifferentiableOps.AccumulateGrad(grads, b, dBGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(b))
+            DifferentiableOps.AccumulateGrad(grads, b, engine.TensorEinsum($"{outLbl},{aAll}->{bAll}", gradOutput, a), engine);
     }
 
     private static string GetLabels(int n, char start)
@@ -11600,15 +11703,15 @@ internal static partial class BackwardFunctions<T>
         var a = inputs[1];
         var b = inputs[2];
         // dL/dinput = β · gradOutput (broadcast-reduced to input's shape).
-        var betaGrad = engine.TensorMultiplyScalar(gradOutput, beta);
-        DifferentiableOps.AccumulateGrad(grads, input, betaGrad, engine);
+        if (DifferentiableOps.IsGradientRequired(input))
+            DifferentiableOps.AccumulateGrad(grads, input, engine.TensorMultiplyScalar(gradOutput, beta), engine);
         // dL/dA = α · gradOutput · Bᵀ; dL/dB = α · Aᵀ · gradOutput.
-        var bT = engine.TensorTranspose(b);
-        var aT = engine.TensorTranspose(a);
-        var dA = engine.TensorMultiplyScalar(engine.TensorMatMul(gradOutput, bT), alpha);
-        var dB = engine.TensorMultiplyScalar(engine.TensorMatMul(aT, gradOutput), alpha);
-        DifferentiableOps.AccumulateGrad(grads, a, dA, engine);
-        DifferentiableOps.AccumulateGrad(grads, b, dB, engine);
+        if (DifferentiableOps.IsGradientRequired(a))
+            DifferentiableOps.AccumulateGrad(grads, a,
+                engine.TensorMultiplyScalar(engine.TensorMatMul(gradOutput, engine.TensorTranspose(b)), alpha), engine);
+        if (DifferentiableOps.IsGradientRequired(b))
+            DifferentiableOps.AccumulateGrad(grads, b,
+                engine.TensorMultiplyScalar(engine.TensorMatMul(engine.TensorTranspose(a), gradOutput), alpha), engine);
     }
 
     /// <summary>
@@ -11633,10 +11736,10 @@ internal static partial class BackwardFunctions<T>
         // TensorCross(a, gradOutput), i.e. exactly the negatives of both — which is why a
         // finite-difference check saw analytical values that were the precise negation of the
         // numerical ones rather than merely close to them.
-        var dA = engine.TensorCross(b, gradOutput, dim);
-        var dB = engine.TensorCross(gradOutput, a, dim);
-        DifferentiableOps.AccumulateGrad(grads, a, dA, engine);
-        DifferentiableOps.AccumulateGrad(grads, b, dB, engine);
+        if (DifferentiableOps.IsGradientRequired(a))
+            DifferentiableOps.AccumulateGrad(grads, a, engine.TensorCross(b, gradOutput, dim), engine);
+        if (DifferentiableOps.IsGradientRequired(b))
+            DifferentiableOps.AccumulateGrad(grads, b, engine.TensorCross(gradOutput, a, dim), engine);
     }
 
     /// <summary>
@@ -11693,8 +11796,8 @@ internal static partial class BackwardFunctions<T>
     {
         if (TrySecondOrderBoxIou(gradOutput, inputs, engine, grads, IouKind.Iou)) return;
         var (gA, gB) = engine.BoxIouBackward(gradOutput, inputs[0], inputs[1]);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gA, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gB, engine);
     }
 
     /// <summary>GeneralizedBoxIou backward (Rezatofighi 2019).</summary>
@@ -11704,8 +11807,8 @@ internal static partial class BackwardFunctions<T>
     {
         if (TrySecondOrderBoxIou(gradOutput, inputs, engine, grads, IouKind.Generalized)) return;
         var (gA, gB) = engine.GeneralizedBoxIouBackward(gradOutput, inputs[0], inputs[1]);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gA, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gB, engine);
     }
 
     /// <summary>DistanceBoxIou backward (Zheng 2020).</summary>
@@ -11715,8 +11818,8 @@ internal static partial class BackwardFunctions<T>
     {
         if (TrySecondOrderBoxIou(gradOutput, inputs, engine, grads, IouKind.Distance)) return;
         var (gA, gB) = engine.DistanceBoxIouBackward(gradOutput, inputs[0], inputs[1]);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gA, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gB, engine);
     }
 
     /// <summary>CompleteBoxIou backward (Zheng 2020; α treated as stop-gradient).</summary>
@@ -11726,8 +11829,8 @@ internal static partial class BackwardFunctions<T>
     {
         if (TrySecondOrderBoxIou(gradOutput, inputs, engine, grads, IouKind.Complete)) return;
         var (gA, gB) = engine.CompleteBoxIouBackward(gradOutput, inputs[0], inputs[1]);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gA, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gB, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gA, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gB, engine);
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -12161,11 +12264,11 @@ internal static partial class BackwardFunctions<T>
         var gradInput = RoIAlignBackwardImpl(gradOutput, input, boxes,
             outH, outW, spatialScale, samplingRatio, aligned);
         var numOps = MathHelper.GetNumericOperations<T>();
-        DifferentiableOps.AccumulateGrad(grads, input, gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, gradInput, engine);
         // boxes gradient is 0 almost everywhere (RoIAlign is piecewise
         // constant in box coords modulo the bilinear sub-pixel term) — we
         // set zero to keep the tape shape consistent.
-        DifferentiableOps.AccumulateGrad(grads, boxes, new Tensor<T>(boxes._shape), engine);
+        if (DifferentiableOps.IsGradientRequired(boxes)) DifferentiableOps.AccumulateGrad(grads, boxes, new Tensor<T>(boxes._shape), engine);
     }
 
     // The create-graph path of RoIAlignBackward, kept out of it so its first-order path allocates no closure.
@@ -12228,7 +12331,7 @@ internal static partial class BackwardFunctions<T>
             // adjoint; the boxes' gradient stays the constant zero.
             TrySelectionBackward("RoIPoolBackward", gradOutput, input, RoIPoolGlobalIndices(input, boxes, outH, outW, spatialScale),
                 engine, grads);
-            DifferentiableOps.AccumulateGrad(grads, boxes, new Tensor<T>(boxes._shape), engine);
+            if (DifferentiableOps.IsGradientRequired(boxes)) DifferentiableOps.AccumulateGrad(grads, boxes, new Tensor<T>(boxes._shape), engine);
             return;
         }
         var numOps = MathHelper.GetNumericOperations<T>();
@@ -12273,8 +12376,8 @@ internal static partial class BackwardFunctions<T>
                 }
             }
         }
-        DifferentiableOps.AccumulateGrad(grads, input, gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, boxes, new Tensor<T>(boxes._shape), engine);
+        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(boxes)) DifferentiableOps.AccumulateGrad(grads, boxes, new Tensor<T>(boxes._shape), engine);
     }
 
     /// <summary>AmplitudeToDB backward: d(20·log10(max(x,min)))/dx = 20 / (x·ln 10) where x above floor.</summary>
@@ -12564,8 +12667,8 @@ internal static partial class BackwardFunctions<T>
                 }
             }
         }
-        DifferentiableOps.AccumulateGrad(grads, input, gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, boxes, new Tensor<T>(boxes._shape), engine);
+        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(boxes)) DifferentiableOps.AccumulateGrad(grads, boxes, new Tensor<T>(boxes._shape), engine);
     }
 
     // The create-graph path of PsRoIAlignBackward, kept out of it so its first-order path allocates no closure.
@@ -12644,8 +12747,8 @@ internal static partial class BackwardFunctions<T>
                     gi[planeBase + yy * W + xx] = numOps.Add(gi[planeBase + yy * W + xx], numOps.FromDouble(g));
             }
         }
-        DifferentiableOps.AccumulateGrad(grads, input, gradInput, engine);
-        DifferentiableOps.AccumulateGrad(grads, boxes, new Tensor<T>(boxes._shape), engine);
+        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, gradInput, engine);
+        if (DifferentiableOps.IsGradientRequired(boxes)) DifferentiableOps.AccumulateGrad(grads, boxes, new Tensor<T>(boxes._shape), engine);
     }
 
     // The create-graph path of PsRoIPoolBackward, kept out of it so its first-order path allocates no closure.
@@ -13183,6 +13286,7 @@ internal static partial class BackwardFunctions<T>
         {
             if (IsConstantSynthesisPhase(phase))
             {
+                if (!DifferentiableOps.IsGradientRequired(magnitude)) return;
                 // A call IstftComposite made with a constant phase: linear in the magnitude, so its gradient is the
                 // kernel's magnitude gradient recorded with the synthesis itself as the adjoint; the phase has none.
                 var connected = CreatesGraph ? IstftBackwardCreateGraph(gradOutput, inputs, output, savedState, engine, phase, nFft, hopLength, window, center, outputLength) : KernelGrads(IstftBackward, gradOutput, inputs, output, savedState, engine)[0]

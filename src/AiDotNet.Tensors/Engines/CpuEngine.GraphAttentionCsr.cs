@@ -88,8 +88,8 @@ public partial class CpuEngine
             return;
         var cpu = engine.As<CpuEngine>() ?? new CpuEngine();
         var (gWh, gAttn) = cpu.GraphAttentionCsrBackward(gradOutput, inputs[0], inputs[1], graph, slope, rate, state.Seed);
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], gWh, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], gAttn, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gWh, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gAttn, engine);
     }
 
     // The fused kernels are first order: a create-graph backward differentiates the recorded composite instead.

@@ -50,8 +50,8 @@ internal static partial class BackwardFunctions<T>
         var result = StftAnalysisAdjoint(
             gradOutput, magnitude: null, phase, StftAdjointTarget.Magnitude,
             nFft, hopLength, window, origLength, waveform._shape, center, waveform, windowGradient);
-        DifferentiableOps.AccumulateGrad(grads, waveform, result, engine);
-        DifferentiableOps.AccumulateGrad(grads, window, DoublesAsTensor(windowGradient, window._shape), engine);
+        if (DifferentiableOps.IsGradientRequired(waveform)) DifferentiableOps.AccumulateGrad(grads, waveform, result, engine);
+        if (DifferentiableOps.IsGradientRequired(window)) DifferentiableOps.AccumulateGrad(grads, window, DoublesAsTensor(windowGradient, window._shape), engine);
     }
 
     private static bool StftMagnitudeBackwardCreateGraph(
@@ -102,8 +102,8 @@ internal static partial class BackwardFunctions<T>
         var result = StftAnalysisAdjoint(
             gradOutput, magnitude, savedPhase, StftAdjointTarget.Phase,
             nFft, hopLength, window, origLength, waveform._shape, center, waveform, windowGradient);
-        DifferentiableOps.AccumulateGrad(grads, waveform, result, engine);
-        DifferentiableOps.AccumulateGrad(grads, window, DoublesAsTensor(windowGradient, window._shape), engine);
+        if (DifferentiableOps.IsGradientRequired(waveform)) DifferentiableOps.AccumulateGrad(grads, waveform, result, engine);
+        if (DifferentiableOps.IsGradientRequired(window)) DifferentiableOps.AccumulateGrad(grads, window, DoublesAsTensor(windowGradient, window._shape), engine);
     }
 
     private static bool StftPhaseOutputBackwardCreateGraph(
@@ -157,9 +157,9 @@ internal static partial class BackwardFunctions<T>
                 var v = eng.TensorMultiply(i, scale);
                 var squared = eng.TensorAdd(eng.TensorAdd(eng.TensorMultiply(u, u), eng.TensorMultiply(v, v)), fill);
                 var reciprocal = eng.TensorDivide(mask, eng.TensorSqrt(squared));
-                DifferentiableOps.AccumulateGrad(grads, r,
+                if (DifferentiableOps.IsGradientRequired(r)) DifferentiableOps.AccumulateGrad(grads, r,
                     eng.TensorMultiply(g, eng.TensorAdd(eng.TensorMultiply(u, reciprocal), emptyCos)), eng);
-                DifferentiableOps.AccumulateGrad(grads, i,
+                if (DifferentiableOps.IsGradientRequired(i)) DifferentiableOps.AccumulateGrad(grads, i,
                     eng.TensorMultiply(g, eng.TensorAdd(eng.TensorMultiply(v, reciprocal), emptySin)), eng);
             });
         return magnitude;
@@ -191,9 +191,9 @@ internal static partial class BackwardFunctions<T>
                 var v = eng.TensorMultiply(i, scale);
                 var squared = eng.TensorAdd(eng.TensorAdd(eng.TensorMultiply(u, u), eng.TensorMultiply(v, v)), fill);
                 var scaledG = eng.TensorMultiply(g, scale);
-                DifferentiableOps.AccumulateGrad(grads, r,
+                if (DifferentiableOps.IsGradientRequired(r)) DifferentiableOps.AccumulateGrad(grads, r,
                     eng.TensorMultiply(scaledG, eng.TensorDivide(eng.TensorMultiply(v, negativeMask), squared)), eng);
-                DifferentiableOps.AccumulateGrad(grads, i,
+                if (DifferentiableOps.IsGradientRequired(i)) DifferentiableOps.AccumulateGrad(grads, i,
                     eng.TensorMultiply(scaledG, eng.TensorDivide(eng.TensorMultiply(u, mask), squared)), eng);
             });
         return phase;

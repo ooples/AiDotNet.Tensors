@@ -215,23 +215,23 @@ internal static class WinogradFusedForwardTemplate
                 float bk = ((epi & 1) != 0) ? bias[o] : 0.0f;
                 bool relu = (epi & 2) != 0;
                 float v00 = t0[0] + t0[1] + t0[2] + bk;
-                if (relu && v00 < 0.0f) v00 = 0.0f;
+                if (relu) v00 = (FBITS(v00) & 0x7fffffff) > 0x7f800000 ? v00 : (v00 > 0.0f ? v00 : 0.0f);
                 y[dst] = v00;
                 if (w + 1 < OW)
                 {
                     float v01 = t0[1] - t0[2] - t0[3] + bk;
-                    if (relu && v01 < 0.0f) v01 = 0.0f;
+                    if (relu) v01 = (FBITS(v01) & 0x7fffffff) > 0x7f800000 ? v01 : (v01 > 0.0f ? v01 : 0.0f);
                     y[dst + 1] = v01;
                 }
                 if (h + 1 < OH)
                 {
                     float v10 = t1[0] + t1[1] + t1[2] + bk;
-                    if (relu && v10 < 0.0f) v10 = 0.0f;
+                    if (relu) v10 = (FBITS(v10) & 0x7fffffff) > 0x7f800000 ? v10 : (v10 > 0.0f ? v10 : 0.0f);
                     y[dst + OW] = v10;
                     if (w + 1 < OW)
                     {
                         float v11 = t1[1] - t1[2] - t1[3] + bk;
-                        if (relu && v11 < 0.0f) v11 = 0.0f;
+                        if (relu) v11 = (FBITS(v11) & 0x7fffffff) > 0x7f800000 ? v11 : (v11 > 0.0f ? v11 : 0.0f);
                         y[dst + OW + 1] = v11;
                     }
                 }

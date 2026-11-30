@@ -418,8 +418,8 @@ internal static class GpuLaunchProbe
     // AIDOTNET_GPU_FALLBACK_LOG=<file>: append "operation <TAB> exception type <TAB> first message line" for every
     // recorded fallback, so a whole test suite or workload yields the list of capability gaps it hit (#1165).
     // Diagnostic only and best effort: a failed write never affects the operation.
-    private static readonly string? s_fallbackLogPath =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GPU_FALLBACK_LOG") is { Length: > 0 } logPath ? logPath : null;
+    private static string? s_fallbackLogPath =>
+        AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.FallbackLogFile is { Length: > 0 } logPath ? logPath : null;
     private static readonly object s_fallbackLogLock = new();
 
     private static void AppendFallbackLog(string operation, System.Exception reason)

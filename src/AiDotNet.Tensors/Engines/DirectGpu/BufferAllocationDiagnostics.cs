@@ -11,7 +11,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu;
 /// </summary>
 internal static class BufferAllocationDiagnostics
 {
-    internal static readonly bool Enabled = Environment.GetEnvironmentVariable("AIDOTNET_BUFFER_ALLOC_DIAG") == "1";
+    internal static bool Enabled => AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.TraceBufferAllocations;
     private static readonly RequestRecorder Recorder = new();
     private static readonly Totals CudaNativeApiRequests = new();
     private static readonly Totals CompiledWorkspaceLoans = new();

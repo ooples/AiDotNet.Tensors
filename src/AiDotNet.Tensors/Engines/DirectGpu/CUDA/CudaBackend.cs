@@ -289,8 +289,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     private CuBlasLtMatmul? _cublasLt;
     private bool _cublasLtUnavailable;
     private readonly object _cublasLtInitLock = new(); // guards TryGetCuBlasLt lazy init against races
-    private static readonly bool CuBlasLtFusedEnabled =
-        Environment.GetEnvironmentVariable("AIDOTNET_CUBLASLT_FUSED") == "1";
+    private static bool CuBlasLtFusedEnabled =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasLtFusedEpilogue;
     // #742: under SetDeterministicMode(true) we switch each per-thread handle to PEDANTIC (true fp32, no
     // tensor-core rounding) so backward GEMMs are reproducible on ANY GPU/driver, and restore the init
     // default (_initGemmMathMode) when determinism is off. The current mode is tracked per-thread in
@@ -976,9 +976,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             // rather than hide it: an explicit opt-in throws (the caller asked for a guarantee we can't honour),
             // and the default-on case emits a one-time warning before falling back (so older drivers still run,
             // but the operator is told why churn-heavy training may fault).
-            string? asyncAllocSetting = Environment.GetEnvironmentVariable("AIDOTNET_CUDA_ASYNC_ALLOC");
-            bool asyncExplicitlyRequested = asyncAllocSetting is not null && asyncAllocSetting != "0";
-            _asyncAlloc = asyncAllocSetting != "0";
+            bool? asyncAllocSetting = AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.StreamOrderedAllocation;
+            bool asyncExplicitlyRequested = asyncAllocSetting == true;
+            _asyncAlloc = asyncAllocSetting != false;
             if (_asyncAlloc)
             {
                 if (CuBlasNative.cuDeviceGetDefaultMemPool(out var memPool, device) == CudaResult.Success)
@@ -1014,9 +1014,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                         _bufferPool.MaxPooledElements = ComputeDefaultWddmHostPoolMaxElements(
                             _bufferPool.MaxPooledElements, initFreeBytes);
                     }
-                    ulong threshold = ComputeDefaultMemPoolReleaseThreshold(
-                        totalMem, initFreeBytes, isWddm,
-                        Environment.GetEnvironmentVariable("AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB")); // CU_MEMPOOL_ATTR_RELEASE_THRESHOLD = 4
+                    _defaultPoolReleaseThreshold = ComputeDefaultMemPoolReleaseThreshold(
+                        totalMem, initFreeBytes, isWddm, envOverrideMb: null);
+                    // GpuMemoryBudget.PoolReleaseThresholdBytes (or its deprecated variables, including
+                    // AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB), when set, replaces the default (#1803).
+                    ulong threshold = EffectivePoolReleaseThreshold(_defaultPoolReleaseThreshold); // CU_MEMPOOL_ATTR_RELEASE_THRESHOLD = 4
                     var poolAttrStatus = CuBlasNative.cuMemPoolSetAttribute(memPool, 4, ref threshold);
                     if (poolAttrStatus != CudaResult.Success)
                     {
@@ -1051,6 +1053,25 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                         "or set AIDOTNET_CUDA_ASYNC_ALLOC=0 to silence this warning.");
                 }
             }
+
+            // What else uses the device (other processes, the desktop compositor, contexts), measured now while the
+            // driver's free figure is reliable: under WDDM's sysmem fallback it later reads 0 (#1803).
+            if (CudaNativeBindings.cuMemGetInfo(out ulong freeAtStart, out ulong totalAtStart) == CudaResult.Success // lgtm[cs/call-to-unmanaged-code] CUDA device queries have no managed API.
+                && totalAtStart > 0 && freeAtStart <= totalAtStart)
+                _memoryAccount.NoteDeviceUsedBytes((long)(totalAtStart - freeAtStart));
+            // Re-measured (rate-limited) as the reserve grows, so processes that start or exit later are counted;
+            // the free figure is trusted only while it is nonzero. Only WDDM backs an over-reserve with system memory
+            // silently; elsewhere the allocation fails, so there is nothing to warn about.
+            bool sysmemFallbackPossible = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                && (CuBlasNative.cuDeviceGetAttribute(out int tccDriver, 35 /* CU_DEVICE_ATTRIBUTE_TCC_DRIVER */, device) != CudaResult.Success // lgtm[cs/call-to-unmanaged-code] CUDA device queries have no managed API.
+                    || tccDriver == 0);
+            _memoryAccount.SetUsageProbe(() =>
+            {
+                if (CudaNativeBindings.cuMemGetInfo(out ulong free, out ulong total) != CudaResult.Success // lgtm[cs/call-to-unmanaged-code] CUDA device queries have no managed API.
+                    || total == 0 || free == 0 || free > total)
+                    return null;
+                return (long)(total - free);
+            }, sysmemFallbackPossible);
 
             // #226: the cuBLAS handle is now PER-THREAD (see the _cublasHandle property). We no longer
             // create a single shared handle here — each thread creates its own on first GEMM, bound to
@@ -1122,7 +1143,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             // sequence into a cudaGraph and compare graph-replay vs individual-launch latency. Quantifies
             // whether capture works on this stream and how much per-launch overhead replay removes — the
             // evidence basis for the CUDA-graph training-step work. Trace-only; no effect on normal runs.
-            if (Environment.GetEnvironmentVariable("AIDOTNET_CUDA_GRAPH_PROBE") == "1")
+            if (AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CudaGraphProbe)
                 RunCudaGraphProbe();
         }
         catch (Exception ex)
@@ -1204,7 +1225,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         // Lets a driver-only box enable the FP16/hardware-half kernels via just the pip CUDA-runtime headers
         // (nvidia-cuda-runtime-cuXX) WITHOUT a full toolkit install or hijacking the global CUDA_PATH (which
         // other tools expect to be a complete toolkit with bin/nvcc). Checked first; falls through if unset.
-        var directInclude = Environment.GetEnvironmentVariable("AIDOTNET_CUDA_INCLUDE");
+        var directInclude = AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CudaIncludeDirectory;
         if (!string.IsNullOrWhiteSpace(directInclude)
             && Directory.Exists(directInclude)
             && File.Exists(Path.Combine(directInclude, "cuda_fp16.h"))) // validate it actually holds the headers
@@ -1291,7 +1312,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     {
         try
         {
-            string? root = Environment.GetEnvironmentVariable("AIDOTNET_KERNEL_CACHE_DIR");
+            string? root = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.KernelCacheDirectory;
             string cacheDir = string.IsNullOrWhiteSpace(root)
                 ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "AiDotNet", "Tensors", "kernel_cache")
@@ -1839,7 +1860,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             // which is invisible otherwise (#558). Surfaced via Fp16ModuleCompileError for diagnostics.
             Fp16ModuleCompileError = fp16Ex.Message;
         }
-        if (System.Environment.GetEnvironmentVariable("AIDOTNET_FP16_SETUP_DIAG") == "1")
+        if (AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.TraceFp16Setup)
         {
             try { System.IO.File.WriteAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "aidotnet_fp16_setup.txt"),
                 $"cudaInclude={GetCudaIncludePath() ?? "(null)"}\n" +
@@ -2042,16 +2063,16 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // (the exact ops that would abort CUDA-graph capture). Run the forward once under ResidentStepActive AFTER a
     // warmup (so one-time cache-fills don't show) → the full set of NOT-YET-RESIDENT ops in ONE pass, instead of
     // capture-aborting on the first. The dedup'd op frames are the residency-grind work-list.
-    private static readonly bool s_residentAudit =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_RESIDENT_AUDIT") == "1";
+    private static bool s_residentAudit =>
+        AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.AuditResidency;
 
     // Bounded sink for the opt-in resident-audit diagnostics. The path is process-unique (no cross-process
     // append collision) and overridable via AIDOTNET_RESIDENT_AUDIT_PATH; the cumulative size is capped so a
     // long capture session can't grow it without bound; write/cap failures surface via Trace instead of being
     // silently swallowed. Only ever exercised when AIDOTNET_RESIDENT_AUDIT=1 (developer diagnostics).
     private const long ResidentAuditMaxBytes = 16L * 1024 * 1024; // 16 MB
-    private static readonly string s_residentAuditPath =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_RESIDENT_AUDIT_PATH")
+    private static string s_residentAuditPath =>
+        AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.ResidentAuditFile
         ?? System.IO.Path.Combine(System.IO.Path.GetTempPath(),
             $"aidotnet_resident_audit_{System.Diagnostics.Process.GetCurrentProcess().Id}.txt");
     private static long s_residentAuditBytes;
@@ -2079,8 +2100,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // Unlike AIDOTNET_RESIDENT_AUDIT (which also logs the eager passes that run AFTER capture is disabled,
     // polluting the work-list), this fires ONLY inside CaptureGraph's recorded forward, so it pinpoints the
     // exact op that aborts capture with no pollution. One-shot per process (capture is attempted once).
-    private static readonly bool s_captureDebug =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1";
+    private static bool s_captureDebug =>
+        AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
     private static int s_captureBlockerLogged;
     internal static void AuditSyncIO(string kind, long bytes)
     {
@@ -2105,6 +2126,60 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
         catch { }
     }
+
+    private long _hostTransfersDuringCapture;
+
+    /// <summary>
+    /// Host transfers and synchronous allocations requested on this backend while the calling thread was capturing
+    /// (this backend's stream capture, or any capture scope tracked on the thread): every upload or download entry
+    /// point, pinned staging and readback copies included, and every synchronous cuMemAlloc. A synchronous one aborts
+    /// the capture; an asynchronous one would replay the capture-time host data. A step that captured cleanly made
+    /// none (for tests). Stream-ordered allocations (cuMemAllocAsync) are capturable memory nodes and are not counted.
+    /// The backend's Direct-PTX runtime (same context and stream) counts its own transfers, included here; the runtime
+    /// is replaced only when the backend is disposed.
+    /// </summary>
+    internal long HostTransfersDuringCapture => System.Threading.Interlocked.Read(ref _hostTransfersDuringCapture)
+        + (_directPtxRuntime?.HostTransfersDuringCapture ?? 0);
+
+    /// <summary>Whether a host transfer issued now on this thread would land in a capture: <paramref name="ownCaptureActive"/>
+    /// (the caller's own stream capture), any CUDA backend capture scope, or a Direct-PTX runtime capture on this
+    /// thread. Managed state only.</summary>
+    internal static bool HostTransferWouldBeCaptured(bool ownCaptureActive)
+        => ownCaptureActive || IsCapturingOnThisThread || DirectPtxRuntime.IsCapturingOnThisThread;
+
+    /// <summary>The one counting rule for every host transfer entry point (CudaBackend, CudaSparseBackend,
+    /// DirectPtxRuntime): bumps <paramref name="counter"/> when the transfer would land in a capture.</summary>
+    internal static void CountHostTransferIfCapturing(ref long counter, bool ownCaptureActive)
+    {
+        if (HostTransferWouldBeCaptured(ownCaptureActive))
+            System.Threading.Interlocked.Increment(ref counter);
+    }
+
+    private static long s_rawHostTransfersDuringCapture;
+
+    /// <summary>Process-wide count of raw driver host transfers and synchronous allocations issued while the calling
+    /// thread was capturing, from any caller (the binding wrappers, cuRAND, NCCL, cuDNN workspaces, cuBLAS device
+    /// memory, the semi-structured sparse dispatch). Backend entry points that reach the same wrappers count here too,
+    /// so this is a superset of every backend's <see cref="HostTransfersDuringCapture"/> (for tests).</summary>
+    internal static long RawHostTransfersDuringCapture => System.Threading.Interlocked.Read(ref s_rawHostTransfersDuringCapture);
+
+    /// <summary>Counts one raw driver transfer or synchronous allocation (see <see cref="RawHostTransfersDuringCapture"/>).</summary>
+    internal static void CountRawHostTransferIfCapturing()
+    {
+        if (!HostTransferWouldBeCaptured(ownCaptureActive: false)) return;
+        System.Threading.Interlocked.Increment(ref s_rawHostTransfersDuringCapture);
+        t_rawHostTransfersDuringCapture++;
+    }
+
+    [ThreadStatic] private static long t_rawHostTransfersDuringCapture;
+
+    /// <summary>The calling thread's share of <see cref="RawHostTransfersDuringCapture"/>: a test that captures on its own
+    /// thread reads this, so a capture another test runs concurrently on another thread does not count.</summary>
+    internal static long RawHostTransfersDuringCaptureOnThisThread => t_rawHostTransfersDuringCapture;
+
+    /// <summary>Counts a host transfer entry point (see <see cref="HostTransfersDuringCapture"/>).</summary>
+    internal void CountHostTransferIfCapturing()
+        => CountHostTransferIfCapturing(ref _hostTransfersDuringCapture, _backendStreamCaptureActive);
 
     internal void LogCaptureBlockerIfCapturing(string kind, long bytes)
     {
@@ -2139,6 +2214,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public IGpuBuffer AllocateBuffer(float[] data)
     {
+        CountHostTransferIfCapturing();
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("CUDA", BufferAllocationDiagnostics.Primitive32Bytes(data), (this, data),
                 static state => state.Item1.AllocateBuffer(state.Item2));
@@ -2537,6 +2613,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     private IntPtr AllocAdmittedDeviceMemoryWithRetry(ulong byteSize)
     {
+        CountHostTransferIfCapturing();
+        CountRawHostTransferIfCapturing();
         var result = CuBlasNative.cuMemAlloc(out IntPtr devicePtr, byteSize);
         if (result == CudaResult.OutOfMemory)
         {
@@ -2561,6 +2639,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                     System.Diagnostics.Trace.TraceWarning(
                         $"[CudaBackend] cuMemPoolTrimTo failed during sync-path OOM reclamation: {trimStatus}; the cuMemAlloc retry may still OOM.");
             }
+            CountRawHostTransferIfCapturing();
             result = CuBlasNative.cuMemAlloc(out devicePtr, byteSize);
             if (result != CudaResult.Success)
             {
@@ -2761,8 +2840,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// a NaN in every float, so an op that allocates uninitialized but does not write every element surfaces as NaN in
     /// GPU-vs-CPU tests instead of passing on whatever the reused memory happened to hold.
     /// </summary>
-    internal static readonly bool PoisonUninitializedBuffers =
-        Environment.GetEnvironmentVariable("AIDOTNET_GPU_POISON_UNINITIALIZED") == "1";
+    internal static bool PoisonUninitializedBuffers =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.PoisonUninitializedBuffers;
 
     public IGpuBuffer AllocateByteBuffer(int size)
     {
@@ -2878,8 +2957,45 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     private void NotePoolUse()
     {
         if (_asyncMemPool == IntPtr.Zero) return;
-        try { SamplePool(_asyncMemPool); }
+        try
+        {
+            var pool = SamplePool(_asyncMemPool);
+            // The pool may have grown: is the device now oversubscribed (#1803)?
+            _memoryAccount.CheckOversubscription(pool.Reserved + pool.Unreported);
+        }
         catch (InvalidOperationException) { /* unreadable counters: nothing to learn from this allocation */ }
+    }
+
+    // The release threshold the backend chose for its pool, used while GpuMemoryBudget.PoolReleaseThresholdBytes is null.
+    private ulong _defaultPoolReleaseThreshold = ulong.MaxValue;
+
+    private static ulong EffectivePoolReleaseThreshold(ulong defaultThreshold)
+        => GpuMemoryBudget.PoolReleaseThresholdBytes is { } bytes ? (ulong)bytes : defaultThreshold;
+
+    /// <summary>
+    /// Sets the release threshold of every live backend's stream-ordered pool from
+    /// <see cref="GpuMemoryBudget.PoolReleaseThresholdBytes"/> (its default where that is null).
+    /// </summary>
+    internal static void ApplyPoolReleaseThresholdToLiveBackends()
+    {
+        var backends = new List<CudaBackend>();
+        lock (s_devicePeersLock)
+            foreach (var peer in s_devicePeers)
+                if (peer.TryGetTarget(out var backend)) backends.Add(backend);
+        foreach (var backend in backends) backend.ApplyPoolReleaseThreshold();
+    }
+
+    private void ApplyPoolReleaseThreshold()
+    {
+        if (_asyncMemPool == IntPtr.Zero || !IsAvailable) return;
+        ulong threshold = EffectivePoolReleaseThreshold(_defaultPoolReleaseThreshold);
+        using (PushContext())
+        {
+            var status = CuBlasNative.cuMemPoolSetAttribute(_asyncMemPool, 4, ref threshold); // CU_MEMPOOL_ATTR_RELEASE_THRESHOLD
+            if (status != CudaResult.Success)
+                System.Diagnostics.Trace.TraceWarning(
+                    $"[CudaBackend] cuMemPoolSetAttribute(RELEASE_THRESHOLD = {threshold}) failed: {status}.");
+        }
     }
 
     // The most a stream-ordered request can add to the pool's reservation: what its free blocks do not cover (a lower
@@ -2951,6 +3067,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// </remarks>
     public void DownloadIntBuffer(IGpuBuffer buffer, int[] destination)
     {
+        CountHostTransferIfCapturing();
         if (buffer is null) throw new ArgumentNullException(nameof(buffer));
         if (destination is null) throw new ArgumentNullException(nameof(destination));
         if (buffer.Handle == IntPtr.Zero)
@@ -2982,8 +3099,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     // AIDOTNET_GRAPH_CAPTURE_DEBUG=1: every device-to-host read made while an engine is on the compiled capture path
     // (the pre-pass or the capture itself) is a whole-step-capture blocker; log each distinct call site once.
-    private static readonly bool s_captureHostReadDebug =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1";
+    private static bool s_captureHostReadDebug =>
+        AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> s_captureHostReadSites = new();
 
     private static void TraceCapturePathHostRead()
@@ -3007,6 +3124,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public void DownloadBuffer(IGpuBuffer buffer, float[] destination)
     {
+        CountHostTransferIfCapturing();
         if (buffer is null) throw new ArgumentNullException(nameof(buffer));
         if (destination is null) throw new ArgumentNullException(nameof(destination));
         if (_disposed) throw new ObjectDisposedException(nameof(CudaBackend));
@@ -3065,6 +3183,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public byte[] DownloadByteBuffer(IGpuBuffer buffer, int byteCount)
     {
+        // Counted once, by DownloadBytes / UploadBytes, which direct callers reach as well.
         if (byteCount < 0)
             throw new ArgumentOutOfRangeException(nameof(byteCount), "Byte count must be non-negative.");
         if (byteCount > buffer.SizeInBytes)
@@ -3076,6 +3195,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public void UploadByteBuffer(IGpuBuffer buffer, byte[] data)
     {
+        // Counted once, by DownloadBytes / UploadBytes, which direct callers reach as well.
         if (data is null)
             throw new ArgumentNullException(nameof(data));
         if (data.LongLength > buffer.SizeInBytes)
@@ -6267,6 +6387,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         try
         {
             const ulong N = 4096;
+            // Runs only from the constructor, before the backend is published, so this backend's own capture cannot be
+            // open; another backend's or runtime's capture on this thread can, and these synchronous allocations count.
+            System.Diagnostics.Debug.Assert(!_backendStreamCaptureActive, "the graph probe runs before any capture of this backend");
+            CountHostTransferIfCapturing();
+            CountHostTransferIfCapturing();
             Log($"alloc src={CudaNativeBindings.cuMemAlloc(out src, N)} dst={CudaNativeBindings.cuMemAlloc(out dst, N)}");
             const int OPS = 16;
             var rb = CudaNativeBindings.cuStreamBeginCapture(_stream, CudaNativeBindings.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
@@ -6448,6 +6573,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// <inheritdoc/>
     public unsafe void UploadBufferAsync(float[] data, IGpuBuffer buffer, IGpuStream stream)
     {
+        CountHostTransferIfCapturing();
         OrderAfterStagedUploads(stream);
         if (data == null) throw new ArgumentNullException(nameof(data));
         if (buffer == null) throw new ArgumentNullException(nameof(buffer));
@@ -6501,6 +6627,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// STREAM_CAPTURE_UNSUPPORTED). Keeping the pointer stable preserves the captured graph's validity.</summary>
     public unsafe void UploadBufferInPlace(float[] data, IGpuBuffer buffer)
     {
+        CountHostTransferIfCapturing();
         if (data == null) throw new ArgumentNullException(nameof(data));
         if (buffer == null) throw new ArgumentNullException(nameof(buffer));
         if (_disposed) throw new ObjectDisposedException(nameof(CudaBackend));
@@ -6531,6 +6658,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// step so the per-step path has no <c>cuMemAlloc</c> (which is synchronous and serializes the step).</summary>
     public unsafe void UploadIntBufferInPlace(int[] data, IGpuBuffer buffer)
     {
+        CountHostTransferIfCapturing();
         if (data == null) throw new ArgumentNullException(nameof(data));
         if (buffer == null) throw new ArgumentNullException(nameof(buffer));
         if (!IsAvailable)
@@ -6553,6 +6681,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// <inheritdoc/>
     public unsafe void UploadBufferAsync(ReadOnlySpan<float> data, IGpuBuffer buffer, IGpuStream stream)
     {
+        CountHostTransferIfCapturing();
         OrderAfterStagedUploads(stream);
         if (buffer == null) throw new ArgumentNullException(nameof(buffer));
         if (stream == null) throw new ArgumentNullException(nameof(stream));
@@ -6596,6 +6725,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// <inheritdoc/>
     public unsafe void DownloadBufferAsync(IGpuBuffer buffer, float[] destination, IGpuStream stream)
     {
+        CountHostTransferIfCapturing();
         OrderAfterStagedUploads(stream);
         if (buffer == null) throw new ArgumentNullException(nameof(buffer));
         if (destination == null) throw new ArgumentNullException(nameof(destination));
@@ -6924,7 +7054,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // operand is 16-byte aligned; otherwise fall through to the scalar kernel (always correct, any alignment).
     // Diagnostic kill-switch: AIDOTNET_NO_VEC4=1 forces the scalar kernels (disables every vec4 fast path) to
     // test whether the vec4 float4 kernels are the CUDA-700 source vs the buffer lifecycle.
-    private static readonly bool s_noVec4 = System.Environment.GetEnvironmentVariable("AIDOTNET_NO_VEC4") == "1";
+    private static bool s_noVec4 => AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.DisableVec4Kernels;
     private static bool Vec4Aligned(IGpuBuffer a, IGpuBuffer b)
         => !s_noVec4 && ((long)a.Handle & 15) == 0 && ((long)b.Handle & 15) == 0;
     private static bool Vec4Aligned(IGpuBuffer a, IGpuBuffer b, IGpuBuffer c)
@@ -7340,7 +7470,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         try
         {
             // AIDOTNET_CUBLAS_WORKSPACE=0: kill switch back to cuBLAS's internal allocator (and per-slice capture GEMMs).
-            if (System.Environment.GetEnvironmentVariable("AIDOTNET_CUBLAS_WORKSPACE") == "0") throw new InvalidOperationException("cuBLAS workspace disabled");
+            if (!AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasWorkspace) throw new InvalidOperationException("cuBLAS workspace disabled");
             // A handle first created inside a stream capture gets no workspace: allocating there would pin the
             // buffer to the capture. It keeps cuBLAS's internal allocator, and its capture GEMMs take the
             // per-slice path, as with an older cuBLAS.
@@ -7401,7 +7531,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         {
             if (_cublasWarmClosing || _disposed) return;
             if (Interlocked.Exchange(ref _cublasWarmStarted, 1) != 0) return;
-            if (System.Environment.GetEnvironmentVariable("AIDOTNET_CUBLAS_PREWARM") == "0") return;
+            if (!AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasPrewarm) return;
             _cublasWarmup = System.Threading.Tasks.Task.Run(() =>
             {
                 try
@@ -7565,8 +7695,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // AIDOTNET_KERNEL_LAUNCH_CHECK=1 synchronize + check the device error RIGHT AFTER each kernel launch: the
     // FIRST kernel whose sync returns non-Success is the faulting one, tagged with the current op name. This
     // catches a deterministic out-of-bounds (a race would serialize away — still informative either way).
-    internal static readonly bool s_launchCheck =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_KERNEL_LAUNCH_CHECK") == "1";
+    internal static bool s_launchCheck =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.KernelLaunchCheck;
 
     /// <summary>A 1D launch on <paramref name="stream"/> (the stream a GEMM fan-out slice runs on, or the backend's).</summary>
     private unsafe void LaunchKernelOnStream(IntPtr kernel, uint gridX, uint blockX, void** args, IntPtr stream)
@@ -10806,6 +10936,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     private IGpuBuffer AllocateIntBufferCore(int[] data)
     {
+        CountHostTransferIfCapturing();
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
             return BufferAllocationDiagnostics.Observe("CUDA", (long)data.Length * sizeof(float), (this, data),
                 static state => state.Item1.AllocateIntBufferCore(state.Item2));
@@ -19695,15 +19826,167 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (headDim > Kernels.CudaGlaKernels.MaxHeadDim)
             throw new InvalidOperationException(
                 $"GLA headDim ({headDim}) exceeds max ({Kernels.CudaGlaKernels.MaxHeadDim}).");
+        // Every path writes these extents: a direct caller's undersized or null buffer is rejected before any launch.
+        long tokenElements = (long)batch * seqLen * modelDim, gateElements = (long)batch * seqLen * numHeads;
+        if (tokenElements > int.MaxValue || gateElements > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(batch), "GLA extents exceed int.MaxValue elements.");
+        RequireGlaBuffer(dOut, tokenElements, nameof(dOut));
+        RequireGlaBuffer(q, tokenElements, nameof(q));
+        RequireGlaBuffer(k, tokenElements, nameof(k));
+        RequireGlaBuffer(v, tokenElements, nameof(v));
+        RequireGlaBuffer(gate, gateElements, nameof(gate));
+        RequireGlaBuffer(dQ, tokenElements, nameof(dQ));
+        RequireGlaBuffer(dK, tokenElements, nameof(dK));
+        RequireGlaBuffer(dV, tokenElements, nameof(dV));
+        RequireGlaBuffer(dG, gateElements, nameof(dG));
+
+        using var _ = PushContext();
+        // The kernel is chosen from the shape alone (never from free memory), so a shape always reduces in the same
+        // fixed order: every path is deterministic (no atomics) and stores every output element.
+        var path = GlaBackwardPathOverride ?? SelectGlaBackwardPath(seqLen, numHeads, headDim);
+        LastGlaBackwardPath = path;
+        switch (path)
+        {
+            case GlaBackwardPath.Sram:
+                GlaScanBackwardSram(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim);
+                break;
+            case GlaBackwardPath.ChunkParallel:
+                GlaScanBackwardChunkParallel(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim);
+                break;
+            case GlaBackwardPath.Atomic:
+                GlaScanBackwardAtomic(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim);
+                break;
+            default:
+                GlaScanBackwardSlices(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim);
+                break;
+        }
+    }
+
+    private static void RequireGlaBuffer(IGpuBuffer buffer, long elements, string name)
+    {
+        if (buffer is null) throw new ArgumentNullException(name);
+        if (buffer.Handle == IntPtr.Zero) throw new ArgumentException("The GLA buffer has no device allocation.", name);
+        if (buffer.Size < elements)
+            throw new ArgumentException($"The GLA buffer holds {buffer.Size} elements; the shape needs {elements}.", name);
+    }
+
+    /// <summary>The CUDA GLA backward kernels.</summary>
+    internal enum GlaBackwardPath
+    {
+        /// <summary>gla_scan_bwd_sram_r1: one block per (batch, head) with the trajectory in shared memory (heads of up
+        /// to 32, sequences under 16).</summary>
+        Sram,
+        /// <summary>gla_scan_bwd_ckpt_rN + gla_scan_bwd_chunk_rN: state and state-gradient checkpoints every 2-8 steps,
+        /// then one block per (batch, head, chunk).</summary>
+        ChunkParallel,
+        /// <summary>gla_scan_backward_slices_wNeM + gla_scan_backward_reduce_slices: one block per (batch, head,
+        /// 32-column slice), states replayed in registers from sparse checkpoints.</summary>
+        Slices,
+        /// <summary>gla_scan_backward_warp_rN: atomic accumulation (benchmark reference only; not deterministic).</summary>
+        Atomic,
+    }
+
+    /// <summary>Forces a GLA backward kernel on this thread (tests and benchmarks).</summary>
+    [ThreadStatic] internal static GlaBackwardPath? GlaBackwardPathOverride;
+
+    /// <summary>The kernel the last GlaScanBackward on this thread ran (tests).</summary>
+    [ThreadStatic] internal static GlaBackwardPath LastGlaBackwardPath;
+
+    /// <summary>The GLA backward kernel for a shape; depends on nothing else.</summary>
+    internal static GlaBackwardPath SelectGlaBackwardPath(int seqLen, int numHeads, int headDim)
+    {
+        if (headDim <= 32 && seqLen < 16) return GlaBackwardPath.Sram;
+        if (seqLen >= 16 && headDim <= 128 && GlaChunkParallelRowElements(seqLen, numHeads, headDim) <= int.MaxValue)
+            return GlaBackwardPath.ChunkParallel;
+        return GlaBackwardPath.Slices;
+    }
+
+    /// <summary>Steps per checkpoint of gla_scan_backward_slices: the whole sequence up to 32 steps (the only
+    /// checkpoint is the zero state), else about half of sqrt(seqLen) and at least 8. Each position's S_{t-1} is replayed
+    /// from its chunk's checkpoint, so the chunk trades replay work (chunk/2 steps per position) against checkpoint
+    /// traffic (seqLen/chunk states).</summary>
+    internal static int GlaSliceChunkLength(int seqLen)
+        => seqLen <= 32 ? seqLen : Math.Max(8, (int)Math.Ceiling(Math.Sqrt(seqLen)) / 2);
+
+    private unsafe void GlaScanBackwardSram(
+        IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
+        IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
+        int batch, int seqLen, int modelDim, int numHeads, int headDim)
+    {
+        if (!_kernelCache.TryGetValue("gla_scan_bwd_sram_r1", out var sramKernel))
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: gla_scan_bwd_sram_r1");
+        if ((long)batch * numHeads > uint.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions exceed CUDA launch limits.");
+        IntPtr sdo = dOut.Handle, sq = q.Handle, sk = k.Handle, sv = v.Handle, sg = gate.Handle;
+        IntPtr sdq = dQ.Handle, sdk = dK.Handle, sdv = dV.Handle, sdg = dG.Handle;
+        void** sa = stackalloc void*[14];
+        sa[0] = &sdo; sa[1] = &sq; sa[2] = &sk; sa[3] = &sv; sa[4] = &sg;
+        sa[5] = &sdq; sa[6] = &sdk; sa[7] = &sdv; sa[8] = &sdg;
+        sa[9] = &batch; sa[10] = &seqLen; sa[11] = &modelDim; sa[12] = &numHeads; sa[13] = &headDim;
+        LaunchKernel(sramKernel, (uint)(batch * numHeads), (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, sa);
+    }
+
+    private unsafe void GlaScanBackwardSlices(
+        IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
+        IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
+        int batch, int seqLen, int modelDim, int numHeads, int headDim)
+    {
+        // Heads of up to 64 / 128 use 16-warp blocks (4 / 8 rows per thread), wider heads 32-warp blocks (8 rows).
+        string name = headDim <= 64 ? "gla_scan_backward_slices_w16e4" : headDim <= 128 ? "gla_scan_backward_slices_w16e8"
+            : "gla_scan_backward_slices_w32e8";
+        int warps = headDim <= 128 ? 16 : 32;
+        if (!_kernelCache.TryGetValue(name, out var sliceBackward)
+            || !_kernelCache.TryGetValue("gla_scan_backward_reduce_slices", out var reduceSlices))
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: " + name);
+
+        int chunk = GlaSliceChunkLength(seqLen);
+        int nChunks = (seqLen + chunk - 1) / chunk;
+        int nSlices = Kernels.CudaGlaKernels.SliceCount(headDim);
+        long ckptLong = nChunks > 1 ? (long)batch * numHeads * headDim * headDim * nChunks : 1;
+        long nVLong = (long)batch * seqLen * modelDim, nGLong = (long)batch * seqLen * numHeads;
+        long partsLong = nSlices > 1 ? (nVLong + nGLong) * nSlices : 0;
+        long blocks = (long)batch * numHeads * nSlices;
+        if (ckptLong > int.MaxValue || partsLong > int.MaxValue || nVLong > int.MaxValue || blocks > uint.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions exceed CUDA launch/buffer limits.");
+        int nV = (int)nVLong, nG = (int)nGLong;
+
+        // One block per (batch, head, key-column slice). With several slices dV/dG come out as per-slice partials (one
+        // scratch buffer, dV's then dG's) that gla_scan_backward_reduce_slices adds in slice order.
+        // The partials are written by one launch and read by the next: storage of this call's own, released in stream
+        // order after the reduction, so no other producer on the stream can write them in between. The checkpoints are
+        // written and read inside the one slice launch.
+        var ckptBuf = EnsureRecurrenceBackwardScratchA((int)ckptLong);
+        using IGpuBuffer? parts = nSlices > 1 ? AllocateStreamOrderedScratchBufferUninitialized((int)partsLong) : null;
+
+        IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
+        IntPtr pck = ckptBuf.Handle;
+        IntPtr pdq = dQ.Handle, pdk = dK.Handle;
+        IntPtr pdv = parts is null ? dV.Handle : parts.Handle;
+        IntPtr pdg = parts is null ? dG.Handle : new IntPtr(parts.Handle.ToInt64() + (long)nSlices * nV * sizeof(float));
+        void** ba = stackalloc void*[17];
+        ba[0] = &pdo; ba[1] = &pq; ba[2] = &pk; ba[3] = &pv; ba[4] = &pg; ba[5] = &pck;
+        ba[6] = &pdq; ba[7] = &pdk; ba[8] = &pdv; ba[9] = &pdg;
+        ba[10] = &batch; ba[11] = &seqLen; ba[12] = &modelDim; ba[13] = &numHeads; ba[14] = &headDim;
+        ba[15] = &chunk; ba[16] = &nSlices;
+        LaunchKernel(sliceBackward, (uint)blocks, (uint)(warps * 32), ba);
+        if (parts is null) return;
+
+        IntPtr outV = dV.Handle, outG = dG.Handle;
+        void** ra = stackalloc void*[7];
+        ra[0] = &pdv; ra[1] = &pdg; ra[2] = &outV; ra[3] = &outG; ra[4] = &nV; ra[5] = &nG; ra[6] = &nSlices;
+        LaunchKernel(reduceSlices, (uint)((nV + (long)nG + DefaultBlockSize - 1) / DefaultBlockSize), (uint)DefaultBlockSize, ra);
+    }
+
+    // gla_scan_backward_warp: one warp per state row; dQ/dK/dG are accumulated with atomicAdd (run-to-run order varies).
+    // Benchmark reference only.
+    private unsafe void GlaScanBackwardAtomic(
+        IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
+        IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
+        int batch, int seqLen, int modelDim, int numHeads, int headDim)
+    {
         string variant = Kernels.CudaGlaKernels.Variant(headDim);
         if (!_kernelCache.TryGetValue("gla_scan_backward_warp" + variant, out var warpBackward))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: gla_scan_backward_warp" + variant);
-
-        using var _ = PushContext();
-        if (TryGlaScanBackwardChunkParallel(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim))
-            return;
-        if (TryGlaScanBackwardTiled(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim))
-            return;
         Fill(dQ, 0f, batch * seqLen * modelDim);
         Fill(dK, 0f, batch * seqLen * modelDim);
         Fill(dV, 0f, batch * seqLen * modelDim);
@@ -19711,8 +19994,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
         var ckptBuf = EnsureRecurrenceBackwardScratchA(ckptLen);
         var scratchBuf = EnsureRecurrenceBackwardScratchB(scratchLen);
-        Fill(ckptBuf, 0f, ckptLen);
-        Fill(scratchBuf, 0f, scratchLen);
         uint grid = GatedDeltaNetWarpGrid((long)batch * numHeads * headDim);
 
         IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
@@ -19724,36 +20005,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         ba[11] = &batch; ba[12] = &seqLen; ba[13] = &modelDim; ba[14] = &numHeads; ba[15] = &headDim;
         ba[16] = &chunk;
         LaunchKernel(warpBackward, grid, (uint)DefaultBlockSize, ba);
-    }
-
-    // gla_scan_backward_tiled: one 1024-thread block per (batch, head), up to 12 state elements per thread (headDim*headDim <= 12,288),
-    // reductions through a shared [headDim][headDim|1] tile (deterministic, no atomics). Used while the tile fits the
-    // default 48 KB per block (headDim <= 108); wider heads keep gla_scan_backward_ckpt.
-    internal static int GlaTiledSharedBytes(int headDim) => (headDim * (headDim | 1) + 4 * headDim + Kernels.CudaGlaKernels.TileWarpPartials) * sizeof(float);
-
-    private unsafe bool TryGlaScanBackwardTiled(
-        IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
-        IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
-        int batch, int seqLen, int modelDim, int numHeads, int headDim)
-    {
-        int shared = GlaTiledSharedBytes(headDim);
-        if (headDim * headDim > Kernels.CudaGlaKernels.TileElementsPerThread * Kernels.CudaGlaKernels.TileThreads
-            || shared > Kernels.CudaGlaKernels.TileSharedMemoryLimitBytes
-            || !_kernelCache.TryGetValue("gla_scan_backward_tiled", out var kernel))
-            return false;
-        var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
-        var ckptBuf = EnsureRecurrenceBackwardScratchA(ckptLen);
-        var scratchBuf = EnsureRecurrenceBackwardScratchB(scratchLen);
-        IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
-        IntPtr pck = ckptBuf.Handle, psc = scratchBuf.Handle;
-        IntPtr pdq = dQ.Handle, pdk = dK.Handle, pdv = dV.Handle, pdg = dG.Handle;
-        void** ba = stackalloc void*[17];
-        ba[0] = &pdo; ba[1] = &pq; ba[2] = &pk; ba[3] = &pv; ba[4] = &pg; ba[5] = &pck; ba[6] = &psc;
-        ba[7] = &pdq; ba[8] = &pdk; ba[9] = &pdv; ba[10] = &pdg;
-        ba[11] = &batch; ba[12] = &seqLen; ba[13] = &modelDim; ba[14] = &numHeads; ba[15] = &headDim;
-        ba[16] = &chunk;
-        LaunchKernelWithSharedMem(kernel, (uint)(batch * numHeads), (uint)Kernels.CudaGlaKernels.TileThreads, (uint)shared, ba);
-        return true;
     }
 
     // ── Fused xLSTM (mLSTM) scan forward (#1464) ───────────────────────────────────────────
@@ -19906,6 +20157,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     private readonly object _recurrenceBwdScratchSync = new();
     private IGpuBuffer? _recurrenceBwdScratchA;
     private IGpuBuffer? _recurrenceBwdScratchB;
+    private IGpuBuffer? _recurrenceBwdScratchC;
     private readonly List<IGpuBuffer> _retiredRecurrenceScratch = new();
 
     private IGpuBuffer EnsureRecurrenceBackwardScratchA(int minElements)
@@ -19913,6 +20165,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     private IGpuBuffer EnsureRecurrenceBackwardScratchB(int minElements)
         => EnsureRecurrenceBackwardScratch(ref _recurrenceBwdScratchB, minElements);
+
+    private IGpuBuffer EnsureRecurrenceBackwardScratchC(int minElements)
+        => EnsureRecurrenceBackwardScratch(ref _recurrenceBwdScratchC, minElements);
 
     private IGpuBuffer EnsureRecurrenceBackwardScratch(ref IGpuBuffer? slot, int minElements)
     {
@@ -19943,64 +20198,110 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
     }
 
-    private unsafe bool TryGlaScanBackwardChunkParallel(
+    /// <summary>Floats per batch row of the chunk-parallel checkpoint pair (state and state gradient every chunk steps).</summary>
+    internal static long GlaChunkParallelRowElements(int seqLen, int numHeads, int headDim)
+    {
+        int chunk = GlaChunkParallelChunk(headDim);
+        return 2L * numHeads * (((long)seqLen + chunk - 1) / chunk) * headDim * headDim;
+    }
+
+    private static int GlaChunkParallelChunk(int headDim)
+        => headDim <= 32 ? Kernels.CudaGlaKernels.ChunkR1 : headDim <= 64 ? Kernels.CudaGlaKernels.ChunkR2
+            : headDim <= 96 ? Kernels.CudaGlaKernels.ChunkR3
+            : headDim <= 128 ? Kernels.CudaGlaKernels.ChunkR4 : Kernels.CudaGlaKernels.ChunkR8;
+
+    /// <summary>Caps the batch rows per chunk-parallel pass (tests: grouping must not change any bit).</summary>
+    [ThreadStatic] internal static int GlaChunkParallelMaxRowsOverride;
+
+    // The batch rows per chunk-parallel pass last sized for a shape, published as one value.
+    private sealed record GlaChunkParallelRowGroup(long RowPair, int Batch, int Rows);
+    private GlaChunkParallelRowGroup? _glaCpRowGroup;
+
+    private unsafe void GlaScanBackwardChunkParallel(
         IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
         IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
         int batch, int seqLen, int modelDim, int numHeads, int headDim)
     {
-        if (headDim <= 32 && seqLen < 16 && (long)batch * numHeads <= uint.MaxValue
-            && _kernelCache.TryGetValue("gla_scan_bwd_sram_r1", out var sramKernel))
-        {
-            IntPtr sdo = dOut.Handle, sq = q.Handle, sk = k.Handle, sv = v.Handle, sg = gate.Handle;
-            IntPtr sdq = dQ.Handle, sdk = dK.Handle, sdv = dV.Handle, sdg = dG.Handle;
-            void** sa = stackalloc void*[14];
-            sa[0] = &sdo; sa[1] = &sq; sa[2] = &sk; sa[3] = &sv; sa[4] = &sg;
-            sa[5] = &sdq; sa[6] = &sdk; sa[7] = &sdv; sa[8] = &sdg;
-            sa[9] = &batch; sa[10] = &seqLen; sa[11] = &modelDim; sa[12] = &numHeads; sa[13] = &headDim;
-            LaunchKernel(sramKernel, (uint)(batch * numHeads), (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, sa);
-            return true;
-        }
-        if (headDim > 64 || seqLen < 16) return false;
-        int chunk = headDim <= 32 ? 8 : 6;
+        int chunk = GlaChunkParallelChunk(headDim);
         int nChunks = (seqLen + chunk - 1) / chunk;
-        long ckptElemsL = (long)batch * numHeads * nChunks * headDim * headDim;
-        long totalBlocksL = (long)batch * numHeads * nChunks;
-        if (ckptElemsL <= 0 || ckptElemsL * 2 > int.MaxValue || totalBlocksL > uint.MaxValue) return false;
-        string ckptName = headDim <= 32 ? "gla_scan_bwd_ckpt_r1" : "gla_scan_bwd_ckpt_r2";
-        string chunkName = headDim <= 32 ? "gla_scan_bwd_chunk_r1" : "gla_scan_bwd_chunk_r2";
+        long rowPair = GlaChunkParallelRowElements(seqLen, numHeads, headDim);
+        if (rowPair > int.MaxValue || (long)batch * numHeads * nChunks > uint.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions exceed CUDA launch/buffer limits.");
+        string ckptName = headDim <= 32 ? "gla_scan_bwd_ckpt_r1" : headDim <= 64 ? "gla_scan_bwd_ckpt_r2"
+            : headDim <= 96 ? "gla_scan_bwd_ckpt_r3" : headDim <= 128 ? "gla_scan_bwd_ckpt_r4" : "gla_scan_bwd_ckpt_r8";
+        string chunkName = headDim <= 32 ? "gla_scan_bwd_chunk_r1" : headDim <= 64 ? "gla_scan_bwd_chunk_r2"
+            : headDim <= 96 ? "gla_scan_bwd_chunk_r3" : headDim <= 128 ? "gla_scan_bwd_chunk_r4" : "gla_scan_bwd_chunk_r8";
         if (!_kernelCache.TryGetValue(ckptName, out var ckptKernel)
             || !_kernelCache.TryGetValue(chunkName, out var chunkKernel))
-            return false;
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: " + ckptName + " / " + chunkName);
 
+        // The checkpoint pair is up to the whole trajectory for 2-4 step chunks, so it is sized for as many batch rows
+        // as fit and the rows run in groups of that size. Rows are independent and each block's reductions are local,
+        // so the grouping changes no bit of the result; it depends on memory only for speed. A group fits half of the
+        // free device memory and what remains of the memory budget; a budget refusal halves it and tries again. The
+        // size is kept per shape (no device-memory query per call). Each pass's checkpoint kernel writes the pair and
+        // its chunk kernel reads it: storage of this call's own, released in stream order after the last pass, so no
+        // other producer on the stream can write it in between.
+        int rowsPerPass = (int)Math.Min(batch, int.MaxValue / rowPair);
+        if (GlaChunkParallelMaxRowsOverride > 0) rowsPerPass = Math.Min(rowsPerPass, GlaChunkParallelMaxRowsOverride);
+        if (Volatile.Read(ref _glaCpRowGroup) is { } sized && sized.RowPair == rowPair && sized.Batch == batch)
+        {
+            rowsPerPass = Math.Min(rowsPerPass, sized.Rows);
+        }
+        else
+        {
+            long bytes = long.MaxValue;
+            if (TryGetDeviceMemory(out ulong free, out _)) bytes = (long)Math.Min(free / 2, (ulong)long.MaxValue);
+            if (_memoryAccount?.LimitBytes is long limit) bytes = Math.Min(bytes, Math.Max(0, limit - _memoryAccount.ReservedBytes));
+            rowsPerPass = (int)Math.Max(1, Math.Min(rowsPerPass, bytes / sizeof(float) / rowPair));
+        }
         IGpuBuffer ckptPair;
-        try
+        while (true)
         {
-            ckptPair = EnsureRecurrenceBackwardScratchA((int)(ckptElemsL * 2));
+            int groups = (batch + rowsPerPass - 1) / rowsPerPass;
+            rowsPerPass = (batch + groups - 1) / groups;
+            try
+            {
+                ckptPair = AllocateStreamOrderedScratchBufferUninitialized((int)(rowPair * rowsPerPass));
+                break;
+            }
+            catch (GpuOutOfMemoryException) when (rowsPerPass > 1)
+            {
+                rowsPerPass = (rowsPerPass + 1) / 2;
+            }
         }
-        catch (GpuOutOfMemoryException)
-        {
-            return false;
-        }
+        if (GlaChunkParallelMaxRowsOverride <= 0)
+            Volatile.Write(ref _glaCpRowGroup, new GlaChunkParallelRowGroup(rowPair, batch, rowsPerPass));
+        using var ownedCkpt = ckptPair;
+        long ckptElemsL = rowPair / 2 * rowsPerPass;
 
-        IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
         IntPtr phCkpt = ckptPair.Handle;
         IntPtr pdhCkpt = new IntPtr(ckptPair.Handle.ToInt64() + ckptElemsL * sizeof(float));
-        IntPtr pdq = dQ.Handle, pdk = dK.Handle, pdv = dV.Handle, pdg = dG.Handle;
-
-        uint ckptGrid = GatedDeltaNetWarpGrid(2L * batch * numHeads * headDim);
+        long rowFloats = (long)seqLen * modelDim * sizeof(float), rowGates = (long)seqLen * numHeads * sizeof(float);
         void** ca = stackalloc void*[13];
-        ca[0] = &pdo; ca[1] = &pq; ca[2] = &pk; ca[3] = &pv; ca[4] = &pg;
-        ca[5] = &phCkpt; ca[6] = &pdhCkpt; ca[7] = &pdv;
-        ca[8] = &batch; ca[9] = &seqLen; ca[10] = &modelDim; ca[11] = &numHeads; ca[12] = &headDim;
-        LaunchKernel(ckptKernel, ckptGrid, (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, ca);
-
         void** ba = stackalloc void*[15];
-        ba[0] = &pdo; ba[1] = &pq; ba[2] = &pk; ba[3] = &pv; ba[4] = &pg;
-        ba[5] = &phCkpt; ba[6] = &pdhCkpt;
-        ba[7] = &pdq; ba[8] = &pdk; ba[9] = &pdg;
-        ba[10] = &batch; ba[11] = &seqLen; ba[12] = &modelDim; ba[13] = &numHeads; ba[14] = &headDim;
-        LaunchKernel(chunkKernel, (uint)totalBlocksL, (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, ba);
-        return true;
+        for (int b0 = 0; b0 < batch; b0 += rowsPerPass)
+        {
+            int rows = Math.Min(rowsPerPass, batch - b0);
+            long fo = b0 * rowFloats, go = b0 * rowGates;
+            IntPtr pdo = new IntPtr(dOut.Handle.ToInt64() + fo), pq = new IntPtr(q.Handle.ToInt64() + fo);
+            IntPtr pk = new IntPtr(k.Handle.ToInt64() + fo), pv = new IntPtr(v.Handle.ToInt64() + fo);
+            IntPtr pg = new IntPtr(gate.Handle.ToInt64() + go);
+            IntPtr pdq = new IntPtr(dQ.Handle.ToInt64() + fo), pdk = new IntPtr(dK.Handle.ToInt64() + fo);
+            IntPtr pdv = new IntPtr(dV.Handle.ToInt64() + fo), pdg = new IntPtr(dG.Handle.ToInt64() + go);
+
+            uint ckptGrid = GatedDeltaNetWarpGrid(2L * rows * numHeads * headDim);
+            ca[0] = &pdo; ca[1] = &pq; ca[2] = &pk; ca[3] = &pv; ca[4] = &pg;
+            ca[5] = &phCkpt; ca[6] = &pdhCkpt; ca[7] = &pdv;
+            ca[8] = &rows; ca[9] = &seqLen; ca[10] = &modelDim; ca[11] = &numHeads; ca[12] = &headDim;
+            LaunchKernel(ckptKernel, ckptGrid, (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, ca);
+
+            ba[0] = &pdo; ba[1] = &pq; ba[2] = &pk; ba[3] = &pv; ba[4] = &pg;
+            ba[5] = &phCkpt; ba[6] = &pdhCkpt;
+            ba[7] = &pdq; ba[8] = &pdk; ba[9] = &pdg;
+            ba[10] = &rows; ba[11] = &seqLen; ba[12] = &modelDim; ba[13] = &numHeads; ba[14] = &headDim;
+            LaunchKernel(chunkKernel, (uint)((long)rows * numHeads * nChunks), (uint)Kernels.CudaGlaKernels.ChunkBlockThreads, ba);
+        }
     }
 
     private unsafe bool TryGatedDeltaNetScanBackwardChunkParallel(
@@ -20816,6 +21117,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                 _recurrenceBwdScratchA = null;
                 _recurrenceBwdScratchB?.Dispose();
                 _recurrenceBwdScratchB = null;
+                _recurrenceBwdScratchC?.Dispose();
+                _recurrenceBwdScratchC = null;
                 foreach (var retired in _retiredRecurrenceScratch) retired.Dispose();
                 _retiredRecurrenceScratch.Clear();
             }

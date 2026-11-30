@@ -179,9 +179,11 @@ public sealed class GpuEngine : DirectGpuTensorEngine
         sb.AppendLine("=== AiDotNet GPU Diagnostic Report ===");
         sb.AppendLine();
 
-        // Check environment variable
-        string? envVar = Environment.GetEnvironmentVariable("AIDOTNET_DIRECTGPU_BACKENDS");
-        sb.AppendLine($"Environment Variable (AIDOTNET_DIRECTGPU_BACKENDS): {envVar ?? "(not set, using defaults: cuda, opencl, hip)"}");
+        // The configured backend order (the deprecated AIDOTNET_DIRECTGPU_BACKENDS until the typed option is set).
+        var order = GpuBackendOptions.BackendOrder;
+        sb.AppendLine($"Backend order ({nameof(GpuBackendOptions)}.{nameof(GpuBackendOptions.BackendOrder)}): "
+            + (order.Count == 0 ? "none (direct GPU backends disabled)"
+                : string.Join(", ", System.Linq.Enumerable.Select(order, GpuBackendOptions.NameOf))));
         sb.AppendLine();
 
         // Get backend status

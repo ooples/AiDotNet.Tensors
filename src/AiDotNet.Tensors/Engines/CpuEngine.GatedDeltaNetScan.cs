@@ -670,9 +670,10 @@ public partial class CpuEngine
     /// <c>dS</c> back through <c>o_t = S_t q_t</c>. Every op records on the tape the create-graph backward writes to,
     /// so the returned gradients differentiate again. One small op chain per time step: for create-graph only.
     /// </summary>
-    /// <returns>dQ, dK, dV [batch, seqLen, modelDim] and dAlpha, dBeta [batch, seqLen, numHeads].</returns>
-    private static Tensor<T>[] GatedDeltaNetScanGradRecorded<T>(
-        Tensor<T> gradOutput, Tensor<T>[] inputs, int numHeads, GatedDeltaRule rule, IEngine engine)
+    /// <returns>dQ, dK, dV [batch, seqLen, modelDim] and dAlpha, dBeta [batch, seqLen, numHeads]; an entry whose
+    /// <paramref name="required"/> flag is false is null and records nothing.</returns>
+    private static Tensor<T>?[] GatedDeltaNetScanGradRecorded<T>(
+        Tensor<T> gradOutput, Tensor<T>[] inputs, int numHeads, GatedDeltaRule rule, IEngine engine, bool[] required)
     {
         int batch = inputs[0].Shape[0], seqLen = inputs[0].Shape[1], modelDim = inputs[0].Shape[2];
         int headDim = modelDim / numHeads, bh = batch * numHeads;
@@ -714,6 +715,9 @@ public partial class CpuEngine
                 engine.TensorMultiply(Gate(b, t), engine.BatchMatMul(deltas[t], Transposed(keys[t]))));
         }
 
+        // dQ reads only the forward states; dK, dV, dAlpha and dBeta all come out of the state adjoint dS, which is
+        // swept only when one of them is requested.
+        bool needState = required[1] || required[2] || required[3] || required[4];
         var dQ = new Tensor<T>[seqLen];
         var dK = new Tensor<T>[seqLen];
         var dV = new Tensor<T>[seqLen];
@@ -724,27 +728,34 @@ public partial class CpuEngine
         for (int t = seqLen - 1; t >= 0; t--)
         {
             var gt = Column(g, t);
+            // o_t = S_t q_t
+            if (required[0]) dQ[t] = engine.BatchMatMul(Transposed(states[t + 1]), gt);
+            if (!needState) continue;
             var qt = Column(q, t);
             var previous = states[t];
             var betaT = Gate(b, t);
-            // o_t = S_t q_t
             dS = engine.TensorAdd(dS, engine.BatchMatMul(gt, Transposed(qt)));
-            dQ[t] = engine.BatchMatMul(Transposed(states[t + 1]), gt);
             // S_t = a S_{t-1} + b delta kᵀ with delta = v - S_{t-1} k
             var dSk = engine.BatchMatMul(dS, keys[t]);
             var dDelta = engine.TensorMultiply(betaT, dSk);
             dV[t] = dDelta;
-            dB[t] = engine.ReduceSum(engine.TensorMultiply(deltas[t], dSk), sumAxes, keepDims: false);
-            dA[t] = engine.ReduceSum(engine.TensorMultiply(dS, previous), sumAxes, keepDims: false);
+            if (required[4]) dB[t] = engine.ReduceSum(engine.TensorMultiply(deltas[t], dSk), sumAxes, keepDims: false);
+            if (required[3])
+            {
+                dA[t] = engine.ReduceSum(engine.TensorMultiply(dS, previous), sumAxes, keepDims: false);
+                if (decayFirst)
+                    dA[t] = engine.TensorSubtract(dA[t],
+                        engine.ReduceSum(engine.TensorMultiply(dDelta, reads[t]), sumAxes, keepDims: false));
+            }
             // Under the Standard rule the prediction is a S_{t-1} k, so its adjoint -dDelta carries the decay too.
             var dPrediction = decayFirst ? engine.TensorMultiply(Gate(a, t), dDelta) : dDelta;
-            if (decayFirst)
-                dA[t] = engine.TensorSubtract(dA[t],
-                    engine.ReduceSum(engine.TensorMultiply(dDelta, reads[t]), sumAxes, keepDims: false));
-            var dKey = engine.TensorSubtract(
-                engine.TensorMultiply(betaT, engine.BatchMatMul(Transposed(dS), deltas[t])),
-                engine.BatchMatMul(Transposed(previous), dPrediction));
-            dK[t] = engine.TensorMultiplyScalar(dKey, kappa);
+            if (required[1])
+            {
+                var dKey = engine.TensorSubtract(
+                    engine.TensorMultiply(betaT, engine.BatchMatMul(Transposed(dS), deltas[t])),
+                    engine.BatchMatMul(Transposed(previous), dPrediction));
+                dK[t] = engine.TensorMultiplyScalar(dKey, kappa);
+            }
             dS = engine.TensorSubtract(
                 engine.TensorMultiply(Gate(a, t), dS),
                 engine.BatchMatMul(dPrediction, Transposed(keys[t])));
@@ -764,7 +775,14 @@ public partial class CpuEngine
             return engine.Reshape(engine.TensorPermute(stacked, new[] { 0, 2, 1 }), new[] { batch, seqLen, numHeads });
         }
 
-        return new[] { FromHeads(dQ), FromHeads(dK), FromHeads(dV), FromGates(dA), FromGates(dB) };
+        return new[]
+        {
+            required[0] ? FromHeads(dQ) : null,
+            required[1] ? FromHeads(dK) : null,
+            required[2] ? FromHeads(dV) : null,
+            required[3] ? FromGates(dA) : null,
+            required[4] ? FromGates(dB) : null,
+        };
     }
 
     internal static void GatedDeltaNetScanBackward<T>(
@@ -775,17 +793,21 @@ public partial class CpuEngine
         var rule = SavedGatedDeltaRule(savedState);
         // Under create-graph the gradients are themselves differentiated (a second-order meta-learner, a gradient
         // penalty), so they have to come from recorded ops: the fused kernels below record nothing.
+        var required = new bool[5];
+        for (int i = 0; i < 5; i++) required[i] = DifferentiableOps.IsGradientRequired(inputs[i]);
         if (DifferentiableOps._isBackwardCreateGraph)
         {
-            var recorded = GatedDeltaNetScanGradRecorded(gradOutput, inputs, numHeads, rule, engine);
+            // Only the requested chains are recorded: an unrequested gradient would add ops to the create-graph tape
+            // that every higher-order pass then walks.
+            var recorded = GatedDeltaNetScanGradRecorded(gradOutput, inputs, numHeads, rule, engine, required);
             for (int i = 0; i < 5; i++)
-                DifferentiableOps.AccumulateGrad(grads, inputs[i], recorded[i], engine);
+                if (recorded[i] is { } gradient) DifferentiableOps.AccumulateGrad(grads, inputs[i], gradient, engine);
             return;
         }
         if (engine.TryGet<DirectGpuTensorEngine>(out var gpu) && gpu.GatedDeltaNetScanBackwardGpu(gradOutput, inputs, numHeads, rule) is { } gpuGrads)
         {
             for (int i = 0; i < 5; i++)
-                DifferentiableOps.AccumulateGrad(grads, inputs[i], gpuGrads[i], engine);
+                if (required[i]) DifferentiableOps.AccumulateGrad(grads, inputs[i], gpuGrads[i], engine);
             return;
         }
         var qProj = inputs[0];
@@ -841,10 +863,10 @@ public partial class CpuEngine
                 batch, seqLen, modelDim, numHeads, headDim, keyScale, decayFirst);
         }
 
-        DifferentiableOps.AccumulateGrad(grads, qProj, dQ, engine);
-        DifferentiableOps.AccumulateGrad(grads, kProj, dK, engine);
-        DifferentiableOps.AccumulateGrad(grads, vProj, dV, engine);
-        DifferentiableOps.AccumulateGrad(grads, alpha, dA, engine);
-        DifferentiableOps.AccumulateGrad(grads, beta, dB, engine);
+        if (required[0]) DifferentiableOps.AccumulateGrad(grads, qProj, dQ, engine);
+        if (required[1]) DifferentiableOps.AccumulateGrad(grads, kProj, dK, engine);
+        if (required[2]) DifferentiableOps.AccumulateGrad(grads, vProj, dV, engine);
+        if (required[3]) DifferentiableOps.AccumulateGrad(grads, alpha, dA, engine);
+        if (required[4]) DifferentiableOps.AccumulateGrad(grads, beta, dB, engine);
     }
 }

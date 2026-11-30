@@ -103,6 +103,8 @@ public sealed class MetalShaderCompilationTests
         yield return ("DataTransform", () => DataTransformKernelTemplate.GetModuleSource(WinogradKernelDialect.Metal), true);
         // Strict: false, as MetalBackend.GroupedGemm compiles it (the two-argument overload).
         yield return ("GroupedGemm", () => GroupedGemmKernelTemplate.GetModuleSource(WinogradKernelDialect.Metal), false);
+        // Strict: false, as MetalBackend.PreActivatedConv compiles it (the two-argument overload).
+        yield return ("PreActivatedConv", () => PreActivatedConvKernelTemplate.GetModuleSource(WinogradKernelDialect.Metal), false);
         // Strict: false, as MetalBackend.Moe compiles it (the two-argument overload).
         yield return ("Moe", () => MoeKernelTemplate.GetModuleSource(WinogradKernelDialect.Metal), false);
         // Strict: false, as MetalBackend.ConvWinogradF43 compiles it (the two-argument overload).

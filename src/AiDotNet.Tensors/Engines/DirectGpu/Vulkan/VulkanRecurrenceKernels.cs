@@ -291,12 +291,27 @@ void main() {
     rowLoss[r]=-rl;
 }";
 
-    // GLA BPTT backward, checkpointed: pass 1 re-runs the forward scan saving the state entering each chunk of
-    // `chunk` steps (Ckpt, B*H*nChunks*d^2); pass 2 walks chunks in reverse, recomputes the chunk's states into
-    // Scratch (B*H*chunk*d^2) and reverse-sweeps it: O(sqrt(S)) state memory instead of the O(S) trajectory
-    // (GlaScanCheckpoint). dQ/dK/dG are bound as uint SSBOs and accumulated via a CAS float-atomic add (GLSL has no
-    // portable float atomicAdd); dV is a plain per-thread store. dQ/dK/dG must be pre-zeroed.
-    public static string GlaBackwardCheckpointed => Header + @"
+    // GLA BPTT backward over key-column slices (the CUDA/HIP/OpenCL gla_scan_backward_slices): one 256-invocation
+    // workgroup per (batch, head, slice of <= SL_CW columns); lane c = lid % SL_CW owns column slice*sw + c, row group
+    // w = lid / SL_CW owns rows di = w + j*SL_W, in registers. Pass 1 re-runs the forward scan saving the state entering
+    // each chunk of `chunk` steps (Ckpt, B*H*nChunks*d^2); pass 2 walks chunks in reverse, recomputes the chunk's
+    // states into Scratch (B*H*chunk*d^2) and reverse-sweeps it: O(sqrt(S)) state memory (GlaScanCheckpoint). Every
+    // reduction runs in a fixed order through shared memory: dQ/dK sum a column over the row groups (stored directly),
+    // dV sums a row over the slice's columns and dG everything (one partial per slice in dVp/dGp, slice-major, added in
+    // slice order by GlaBackwardReduceSlices; with one slice they are dV and dG). No atomics (the CAS float-add kernel
+    // it replaces serialized every row of a head on the same dQ[ki]/dK[ki]): deterministic, and every output element
+    // is stored, so nothing needs zero-filling. 8 columns keep shared memory at 12.3 KB, under Vulkan's 16 KB minimum.
+    internal const int GlaSliceColumns = 8;
+
+    /// <summary>The largest head GlaBackwardSlices takes: its dV tile holds this many rows.</summary>
+    internal const int GlaSliceMaxHeadDim = 256;
+
+    public static string GlaBackwardSlices => Header
+        + "#define SL_CW " + GlaSliceColumns + "\n"
+        + "#define SL_MAX_HEADDIM " + GlaSliceMaxHeadDim + "\n" + @"
+#define SL_THREADS 256
+#define SL_W 32
+#define SL_EPT 8
 layout(set=0,binding=0) readonly buffer DOb { float dOut[]; };
 layout(set=0,binding=1) readonly buffer Qb { float Q[]; };
 layout(set=0,binding=2) readonly buffer Kb { float K[]; };
@@ -304,53 +319,110 @@ layout(set=0,binding=3) readonly buffer Vb { float Vd[]; };
 layout(set=0,binding=4) readonly buffer Gb { float G[]; };
 layout(set=0,binding=5) buffer Cb { float Ckpt[]; };
 layout(set=0,binding=6) buffer Sb { float Scratch[]; };
-layout(set=0,binding=7) buffer DQb { uint dQ[]; };
-layout(set=0,binding=8) buffer DKb { uint dK[]; };
-layout(set=0,binding=9) buffer DVb { float dV[]; };
-layout(set=0,binding=10) buffer DGb { uint dG[]; };
-layout(push_constant) uniform PC { uint batch; uint seqLen; uint modelDim; uint numHeads; uint headDim; uint chunk; };
-void addDQ(int idx, float val){ uint old=dQ[idx]; uint assumed; do { assumed=old; old=atomicCompSwap(dQ[idx], assumed, floatBitsToUint(uintBitsToFloat(assumed)+val)); } while(old!=assumed); }
-void addDK(int idx, float val){ uint old=dK[idx]; uint assumed; do { assumed=old; old=atomicCompSwap(dK[idx], assumed, floatBitsToUint(uintBitsToFloat(assumed)+val)); } while(old!=assumed); }
-void addDG(int idx, float val){ uint old=dG[idx]; uint assumed; do { assumed=old; old=atomicCompSwap(dG[idx], assumed, floatBitsToUint(uintBitsToFloat(assumed)+val)); } while(old!=assumed); }
+layout(set=0,binding=7) writeonly buffer DQb { float dQ[]; };
+layout(set=0,binding=8) writeonly buffer DKb { float dK[]; };
+layout(set=0,binding=9) writeonly buffer DVb { float dVp[]; };
+layout(set=0,binding=10) writeonly buffer DGb { float dGp[]; };
+layout(push_constant) uniform PC { uint batch; uint seqLen; uint modelDim; uint numHeads; uint headDim; uint chunk; uint nSlices; };
+shared float red[3 * SL_THREADS];
+shared float gsum[SL_CW];
+shared float tile[SL_MAX_HEADDIM * (SL_CW + 1)];
 void main() {
-    int gid = int(gl_GlobalInvocationID.x);
-    int B=int(batch), SL=int(seqLen), MD=int(modelDim), NH=int(numHeads), HD=int(headDim), CH=int(chunk);
-    if (gid >= B*NH*HD) return;
-    int di = gid % HD; int h = (gid/HD) % NH; int b = gid/(HD*NH); int hOff = h*HD; int hh = HD*HD;
-    int bh = b*NH + h; int rowOff = di*HD; int nChunks = (SL + CH - 1) / CH;
-    float Srow[256];
-    float dSrow[256];
-    for (int ki=0; ki<HD; ki++) Srow[ki]=0.0;
-    for (int t=0; t<SL; t++) {
-        if (t % CH == 0) { int ck = (bh*nChunks + t/CH)*hh + rowOff; for (int ki=0; ki<HD; ki++) Ckpt[ck+ki]=Srow[ki]; }
-        int baseOff = (b*SL+t)*MD + hOff;
-        float g = G[(b*SL+t)*NH + h]; float vd = Vd[baseOff+di];
-        for (int ki=0; ki<HD; ki++) Srow[ki]=g*Srow[ki]+vd*K[baseOff+ki];
-    }
-    for (int ki=0; ki<HD; ki++) dSrow[ki]=0.0;
-    for (int c=nChunks-1; c>=0; c--) {
-        int t0 = c*CH; int t1 = min(SL, t0+CH);
-        int ck = (bh*nChunks + c)*hh + rowOff;
-        for (int ki=0; ki<HD; ki++) Srow[ki]=Ckpt[ck+ki];
-        for (int t=t0; t<t1; t++) {
+    int B=int(batch), SL=int(seqLen), MD=int(modelDim), NH=int(numHeads), HD=int(headDim), CH=int(chunk), NS=int(nSlices);
+    int grp = int(gl_WorkGroupID.x);
+    int bh = grp / NS; int slice = grp % NS;
+    if (bh >= B*NH) return;
+    int b = bh / NH; int h = bh % NH;
+    int tid = int(gl_LocalInvocationID.x);
+    int c = tid % SL_CW; int w = tid / SL_CW;
+    int sw = (HD + NS - 1) / NS;
+    int k0 = slice * sw;
+    int cols = min(sw, HD - k0);
+    int ki = k0 + c;
+    bool own = c < cols;
+    int hOff = h*HD; int hh = HD*HD; int nChunks = (SL + CH - 1) / CH;
+    int nV = B*SL*MD; int nG = B*SL*NH;
+    float S[SL_EPT]; float dS[SL_EPT];
+    for (int j=0; j<SL_EPT; j++) { S[j]=0.0; dS[j]=0.0; }
+    if (own) {
+        for (int t=0; t<SL; t++) {
             int baseOff = (b*SL+t)*MD + hOff;
-            float g = G[(b*SL+t)*NH + h]; float vd = Vd[baseOff+di];
-            int sc = (bh*CH + (t-t0))*hh + rowOff;
-            for (int ki=0; ki<HD; ki++) { float s=g*Srow[ki]+vd*K[baseOff+ki]; Srow[ki]=s; Scratch[sc+ki]=s; }
+            float g = G[(b*SL+t)*NH + h]; float kk = K[baseOff+ki];
+            bool save = (t % CH) == 0;
+            int ck = (bh*nChunks + t/CH)*hh + ki;
+            for (int j=0; j<SL_EPT; j++) {
+                int di = w + j*SL_W; if (di >= HD) break;
+                if (save) Ckpt[ck + di*HD] = S[j];
+                S[j] = g*S[j] + Vd[baseOff+di]*kk;
+            }
+        }
+    }
+    for (int cn=nChunks-1; cn>=0; cn--) {
+        int t0 = cn*CH; int t1 = min(SL, t0+CH);
+        int ck = (bh*nChunks + cn)*hh + ki;
+        if (own) {
+            for (int j=0; j<SL_EPT; j++) { int di = w + j*SL_W; if (di >= HD) break; S[j] = Ckpt[ck + di*HD]; }
+            for (int t=t0; t<t1; t++) {
+                int baseOff = (b*SL+t)*MD + hOff;
+                float g = G[(b*SL+t)*NH + h]; float kk = K[baseOff+ki];
+                bool keep = t + 1 < t1;
+                int sc = (bh*CH + (t-t0))*hh + ki;
+                for (int j=0; j<SL_EPT; j++) {
+                    int di = w + j*SL_W; if (di >= HD) break;
+                    S[j] = g*S[j] + Vd[baseOff+di]*kk;
+                    if (keep) Scratch[sc + di*HD] = S[j];
+                }
+            }
         }
         for (int t=t1-1; t>=t0; t--) {
-            int baseOff = (b*SL+t)*MD + hOff; int gOff = (b*SL+t)*NH + h; float g = G[gOff];
-            int sc = (bh*CH + (t-t0))*hh + rowOff;
-            int sp = (t>t0) ? (bh*CH + (t-1-t0))*hh + rowOff : -1;
-            float dOutVal = dOut[baseOff+di];
-            for (int ki=0; ki<HD; ki++) { addDQ(baseOff+ki, dOutVal*Scratch[sc+ki]); dSrow[ki]+=dOutVal*Q[baseOff+ki]; }
-            float vd = Vd[baseOff+di]; float dg=0.0; float dVacc=0.0;
-            for (int ki=0; ki<HD; ki++) { float dStv=dSrow[ki]; float sprev = (sp>=0) ? Scratch[sp+ki] : Ckpt[ck+ki]; dg+=dStv*sprev; addDK(baseOff+ki, dStv*vd); dVacc+=dStv*K[baseOff+ki]; }
-            dV[baseOff+di] = dVacc;
-            addDG(gOff, dg);
-            for (int ki=0; ki<HD; ki++) dSrow[ki]*=g;
+            int baseOff = (b*SL+t)*MD + hOff; int gOff = (b*SL+t)*NH + h;
+            float dq=0.0; float dk=0.0; float pg=0.0;
+            if (own) {
+                float g = G[gOff]; float qk = Q[baseOff+ki]; float kk = K[baseOff+ki];
+                bool inChunk = t > t0;
+                int sp0 = inChunk ? (bh*CH + (t-1-t0))*hh + ki : ck;
+                for (int j=0; j<SL_EPT; j++) {
+                    int di = w + j*SL_W; if (di >= HD) break;
+                    float dO = dOut[baseOff+di]; float vd = Vd[baseOff+di];
+                    dq += dO*S[j];
+                    float d = dS[j] + dO*qk;
+                    float sp = inChunk ? Scratch[sp0 + di*HD] : Ckpt[sp0 + di*HD];
+                    pg += d*sp; dk += d*vd;
+                    tile[di*(SL_CW+1) + c] = d*kk;
+                    S[j] = sp; dS[j] = d*g;
+                }
+            }
+            red[tid] = dq; red[SL_THREADS + tid] = dk; red[2*SL_THREADS + tid] = pg;
+            memoryBarrierShared(); barrier();
+            if (tid < SL_CW) {
+                float aq=0.0; float ak=0.0; float ag=0.0;
+                for (int r=0; r<SL_W; r++) { aq += red[r*SL_CW + tid]; ak += red[SL_THREADS + r*SL_CW + tid]; ag += red[2*SL_THREADS + r*SL_CW + tid]; }
+                if (tid < cols) { dQ[baseOff + k0 + tid] = aq; dK[baseOff + k0 + tid] = ak; }
+                gsum[tid] = ag;
+            }
+            for (int r=tid; r<HD; r+=SL_THREADS) {
+                float acc=0.0;
+                for (int cc=0; cc<cols; cc++) acc += tile[r*(SL_CW+1) + cc];
+                dVp[slice*nV + baseOff + r] = acc;
+            }
+            memoryBarrierShared(); barrier();
+            if (tid == 0) { float acc=0.0; for (int cc=0; cc<SL_CW; cc++) acc += gsum[cc]; dGp[slice*nG + gOff] = acc; }
         }
     }
+}";
+
+    // Adds GlaBackwardSlices' per-slice dV / dG partials in slice order (deterministic).
+    public static string GlaBackwardReduceSlices => Header + @"
+layout(set=0,binding=0) readonly buffer DVPb { float dVp[]; };
+layout(set=0,binding=1) readonly buffer DGPb { float dGp[]; };
+layout(set=0,binding=2) writeonly buffer DVb { float dV[]; };
+layout(set=0,binding=3) writeonly buffer DGb { float dG[]; };
+layout(push_constant) uniform PC { uint nV; uint nG; uint nSlices; };
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    int NV=int(nV), NG=int(nG), NS=int(nSlices);
+    if (i < NV) { float acc=0.0; for (int s=0; s<NS; s++) acc += dVp[s*NV + i]; dV[i] = acc; }
+    else if (i < NV + NG) { int j = i - NV; float acc=0.0; for (int s=0; s<NS; s++) acc += dGp[s*NG + j]; dG[j] = acc; }
 }";
 
     // Channels-last causal depthwise conv (ICausalDepthwiseConvBackend): x, y, dy, dx are [rows, seqLen, C]; w, dw

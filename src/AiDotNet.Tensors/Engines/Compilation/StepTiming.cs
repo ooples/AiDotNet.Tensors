@@ -18,8 +18,8 @@ namespace AiDotNet.Tensors.Engines.Compilation;
 /// </summary>
 internal static class StepTiming
 {
-    private static readonly bool _enabled =
-        Environment.GetEnvironmentVariable("AIDOTNET_STEP_TIMING") == "1";
+    // CompiledTrainingDiagnostics.TimeSteps (the deprecated AIDOTNET_STEP_TIMING=1 before it is set).
+    private static bool _enabled => CompiledTrainingDiagnostics.TimeSteps;
 
     [ThreadStatic]
     private static long _forwardTicks;

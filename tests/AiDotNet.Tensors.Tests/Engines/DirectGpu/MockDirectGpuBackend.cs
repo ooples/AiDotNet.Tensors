@@ -88,6 +88,11 @@ internal sealed class MockBackendState
     public long NextGraph { get; set; }
     public int GraphLaunches { get; set; }
     public List<string> OptimizerCalls { get; } = new();
+    /// <summary>
+    /// An object the proxy forwards to for every member of an interface it implements (a capability interface the
+    /// proxied interface adds to IDirectGpuBackend, created with <see cref="MockDirectGpuBackend.CreateAs{TInterface}"/>).
+    /// </summary>
+    public object Extension { get; set; }
 }
 
 /// <summary>
@@ -144,9 +149,24 @@ public class MockDirectGpuBackend : DispatchProxy
         return (ICompressedMomentGpuOptimizerBackend)(object)proxy;
     }
 
+    /// <summary>A mock backend proxying <typeparamref name="TInterface"/> (an IDirectGpuBackend that adds capability
+    /// interfaces); members of the added interfaces go to <see cref="MockBackendState.Extension"/>.</summary>
+    internal static IDirectGpuBackend CreateAs<TInterface>(MockBackendState state) where TInterface : class, IDirectGpuBackend
+    {
+        var proxy = (MockDirectGpuBackend)(object)Create<TInterface, MockDirectGpuBackend>();
+        proxy._state = state;
+        return (IDirectGpuBackend)(object)proxy;
+    }
+
     protected override object Invoke(MethodInfo targetMethod, object[] args)
     {
         if (_state.ThrowOnCall.TryGetValue(targetMethod.Name, out var injected)) throw injected;
+        if (_state.Extension is { } extension && targetMethod.DeclaringType is { } declaring
+            && declaring != typeof(IDirectGpuBackend) && declaring.IsInstanceOfType(extension))
+        {
+            try { return targetMethod.Invoke(extension, args); }
+            catch (TargetInvocationException ex) when (ex.InnerException is not null) { throw ex.InnerException; }
+        }
         if (targetMethod.Name == "TryCreateView" && args.Length == 3 && args[2] is int viewCount)
             return new MockGpuBuffer(new float[viewCount]);   // a view: no allocation is recorded
         if (targetMethod.Name == "get_ViewsAreFreeAtAnyOffset") return true;

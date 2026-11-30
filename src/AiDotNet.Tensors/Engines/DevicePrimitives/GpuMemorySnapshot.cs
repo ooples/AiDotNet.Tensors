@@ -22,8 +22,11 @@ namespace AiDotNet.Tensors.Engines.DevicePrimitives;
 public readonly struct GpuMemorySnapshot
 {
     internal GpuMemorySnapshot(string device, long allocated, long peakAllocated, long reserved, long peakReserved,
-        long deviceAllocations, long deviceFrees, long hostShadow, long peakHostShadow)
+        long deviceAllocations, long deviceFrees, long hostShadow, long peakHostShadow, long deviceTotal = 0,
+        long deviceOther = 0)
     {
+        DeviceTotalBytes = deviceTotal;
+        DeviceOtherBytes = deviceOther;
         Device = device;
         AllocatedBytes = allocated;
         PeakAllocatedBytes = peakAllocated;
@@ -62,6 +65,26 @@ public readonly struct GpuMemorySnapshot
 
     /// <summary>The most <see cref="HostShadowBytes"/> since the last peak reset.</summary>
     public long PeakHostShadowBytes { get; }
+
+    /// <summary>The device's physical memory (<c>cuDeviceTotalMem</c> on CUDA), or 0 when its backend reports none.
+    /// For the process total, the sum over devices.</summary>
+    public long DeviceTotalBytes { get; }
+
+    /// <summary>
+    /// Device memory held by everything other than this process's reserve (other processes, the desktop compositor,
+    /// driver contexts) when last measured: at backend creation, where the driver's free figure is reliable. 0 when not
+    /// measured.
+    /// </summary>
+    public long DeviceOtherBytes { get; }
+
+    /// <summary>
+    /// Whether <see cref="ReservedBytes"/> plus <see cref="DeviceOtherBytes"/> exceeds <see cref="DeviceTotalBytes"/>:
+    /// the device is oversubscribed. On Windows (WDDM) the driver then backs the excess with shared system memory
+    /// instead of failing an allocation, and kernels that touch it stall. Release cached memory
+    /// (<c>DirectGpuTensorEngine.ReleaseUnusedDeviceMemory</c>) or set
+    /// <see cref="GpuMemoryBudget.PoolReleaseThresholdBytes"/>.
+    /// </summary>
+    public bool IsOversubscribed => DeviceTotalBytes > 0 && ReservedBytes + DeviceOtherBytes > DeviceTotalBytes;
 
     /// <inheritdoc/>
     public override string ToString() =>

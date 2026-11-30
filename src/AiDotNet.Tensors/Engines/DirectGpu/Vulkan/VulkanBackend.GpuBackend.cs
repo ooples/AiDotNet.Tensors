@@ -907,8 +907,37 @@ public sealed unsafe partial class VulkanBackend
     public void Divide(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int size)
         => GpuBinaryOp(A, B, C, size, VulkanKernelType.VectorDivide);
 
+    // ReLU with a NaN passing through (tested on its bits), as the CPU's and every other backend's relu: the precompiled
+    // SPIR-V computes max(a, 0), whose NaN result GLSL leaves undefined (0 on NVIDIA), so a NaN became 0 here and an
+    // unfused batch norm, ReLU disagreed with the fused one. The element offset runs a tensor past one dispatch's
+    // 65535 workgroups in chunks.
+    private const string ReluNanPassingGlsl = @"#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer A { float a[]; };
+layout(set = 0, binding = 1) buffer B { float b[]; };
+layout(push_constant) uniform P { int count; int offset; } pc;
+void main()
+{
+    int gid = int(gl_GlobalInvocationID.x);
+    if (gid >= pc.count) return;
+    int i = pc.offset + gid;
+    float v = a[i];
+    b[i] = (floatBitsToInt(v) & 0x7fffffff) > 0x7f800000 ? v : (v > 0.0 ? v : 0.0);
+}";
+
     public void Relu(IGpuBuffer A, IGpuBuffer B, int size)
-        => GpuUnaryOp(A, B, size, VulkanKernelType.ReLU);
+    {
+        // The SPIR-V kernel where no GLSL compiler is present (NaN then follows the driver's max).
+        if (size <= 0 || !IsGlslCompilerAvailable)
+        {
+            GpuUnaryOp(A, B, size, VulkanKernelType.ReLU);
+            return;
+        }
+        const int chunk = 65535 * VulkanKernels.WorkgroupSize;
+        for (int offset = 0; offset < size; offset += chunk)
+            TryDispatchConvPoolGlsl(ReluNanPassingGlsl, new[] { (uint)Math.Min(chunk, size - offset), (uint)offset },
+                Math.Min(chunk, size - offset), A, B);
+    }
 
     public void Sigmoid(IGpuBuffer A, IGpuBuffer B, int size)
         => GpuUnaryOp(A, B, size, VulkanKernelType.Sigmoid);

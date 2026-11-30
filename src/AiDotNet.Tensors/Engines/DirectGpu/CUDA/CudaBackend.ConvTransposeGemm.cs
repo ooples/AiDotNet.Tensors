@@ -17,8 +17,8 @@ public sealed partial class CudaBackend : IConvTranspose2DBiasBackend
     private IGpuBuffer? _convTransposeCol;
 
     /// <summary>AIDOTNET_CONV_TRANSPOSE_GEMM=0 turns the single-GEMM transposed forward off.</summary>
-    private static readonly bool s_convTransposeGemm =
-        Environment.GetEnvironmentVariable("AIDOTNET_CONV_TRANSPOSE_GEMM") != "0";
+    private static bool s_convTransposeGemm =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvTransposeGemm;
 
     // The column buffer is bounded (the batch is processed in chunks beyond it): 8M floats, 32 MiB.
     private const long ConvTransposeColCap = 8L << 20;

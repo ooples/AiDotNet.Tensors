@@ -15,8 +15,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 public sealed partial class CudaBackend : IGemmAutocastBackend
 {
     // AIDOTNET_DISABLE_CUBLAS=1 runs every GEMM on the generated kernels, as on a machine without cuBLAS.
-    private static readonly bool CublasDisabledByEnvironment =
-        Environment.GetEnvironmentVariable("AIDOTNET_DISABLE_CUBLAS") == "1";
+    private static bool CublasDisabledByEnvironment =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.DisableCublas;
 
     private int _cublasState;  // 0 not yet probed, 1 loadable, 2 not loadable
     private readonly ConcurrentDictionary<FallbackGemmKey, PtxSgemmKernel> _fallbackGemmKernels = new();

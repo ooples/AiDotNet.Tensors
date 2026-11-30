@@ -35,6 +35,12 @@ internal static class CudaSparseBackend
     /// cuSPARSE library, which is the whole point of the supply-chain removal.</summary>
     public static bool IsAvailable => CudaBackend.IsCudaAvailable;
 
+    /// <summary>The shared backend's <see cref="CudaBackend.HostTransfersDuringCapture"/> (0 before first use; for tests).</summary>
+    internal static long HostTransfersDuringCapture
+    {
+        get { lock (BackendGate) return _sharedBackend?.HostTransfersDuringCapture ?? 0; }
+    }
+
     // One backend for every call. These entry points used to build a new CudaBackend per call and never dispose
     // it: each call paid backend construction plus NVRTC for kernels the previous call had already compiled, and
     // left the backend behind, so a host-array SpMM took 65-140 ms and got slower with every call. Calls are
@@ -98,8 +104,8 @@ internal static class CudaSparseBackend
             // int[] payloads ride a byte buffer.
             rowPtrBuf = backend.AllocateByteBuffer(rowPtr.Length * sizeof(int));
             colIdxBuf = backend.AllocateByteBuffer(colIdx.Length * sizeof(int));
-            UploadInts(rowPtrBuf.Handle, rowPtr);
-            UploadInts(colIdxBuf.Handle, colIdx);
+            UploadInts(backend, rowPtrBuf.Handle, rowPtr);
+            UploadInts(backend, colIdxBuf.Handle, colIdx);
 
             // Kernel pick (first-cut; to be tuned by the #515 perf bar):
             //   N % 4 == 0      -> vec4 (128-bit aligned float4 dense loads)
@@ -157,8 +163,8 @@ internal static class CudaSparseBackend
             outBuf = backend.AllocateBuffer(output);
             rowBuf = backend.AllocateByteBuffer(rowIndices.Length * sizeof(int));
             colBuf = backend.AllocateByteBuffer(colIndices.Length * sizeof(int));
-            UploadInts(rowBuf.Handle, rowIndices);
-            UploadInts(colBuf.Handle, colIndices);
+            UploadInts(backend, rowBuf.Handle, rowIndices);
+            UploadInts(backend, colBuf.Handle, colIndices);
 
             backend.CsrSddmm(rowBuf, colBuf, xBuf, yBuf, outBuf, nnz, innerK);
 
@@ -202,18 +208,18 @@ internal static class CudaSparseBackend
             valuesBuf = backend.AllocateByteBuffer(values.Length * sizeof(double));
             bBuf = backend.AllocateByteBuffer(b.Length * sizeof(double));
             outBuf = backend.AllocateByteBuffer(output.Length * sizeof(double));
-            UploadDoubles(valuesBuf.Handle, values);
-            UploadDoubles(bBuf.Handle, b);
+            UploadDoubles(backend, valuesBuf.Handle, values);
+            UploadDoubles(backend, bBuf.Handle, b);
 
             rowPtrBuf = backend.AllocateByteBuffer(rowPtr.Length * sizeof(int));
             colIdxBuf = backend.AllocateByteBuffer(colIdx.Length * sizeof(int));
-            UploadInts(rowPtrBuf.Handle, rowPtr);
-            UploadInts(colIdxBuf.Handle, colIdx);
+            UploadInts(backend, rowPtrBuf.Handle, rowPtr);
+            UploadInts(backend, colIdxBuf.Handle, colIdx);
 
             backend.CsrSpMMDouble(valuesBuf, colIdxBuf, rowPtrBuf, bBuf, outBuf,
                 rows, cols, n, values.Length);
 
-            DownloadDoubles(outBuf.Handle, output);
+            DownloadDoubles(backend, outBuf.Handle, output);
             return output;
         }
         finally
@@ -228,8 +234,9 @@ internal static class CudaSparseBackend
 
     /// <summary>Synchronous host→device copy for an <c>int[]</c> payload via the
     /// driver's <c>cuMemcpyHtoD</c>.</summary>
-    private static unsafe void UploadInts(IntPtr device, int[] host)
+    private static unsafe void UploadInts(CudaBackend backend, IntPtr device, int[] host)
     {
+        backend.CountHostTransferIfCapturing();
         ulong byteCount = (ulong)host.Length * sizeof(int);
         fixed (int* src = host)
         {
@@ -239,8 +246,9 @@ internal static class CudaSparseBackend
     }
 
     /// <summary>Synchronous host→device copy for a <c>double[]</c> payload.</summary>
-    private static unsafe void UploadDoubles(IntPtr device, double[] host)
+    private static unsafe void UploadDoubles(CudaBackend backend, IntPtr device, double[] host)
     {
+        backend.CountHostTransferIfCapturing();
         ulong byteCount = (ulong)host.Length * sizeof(double);
         fixed (double* src = host)
         {
@@ -250,8 +258,9 @@ internal static class CudaSparseBackend
     }
 
     /// <summary>Synchronous device→host copy into a <c>double[]</c> via <c>cuMemcpyDtoH</c>.</summary>
-    private static unsafe void DownloadDoubles(IntPtr device, double[] host)
+    private static unsafe void DownloadDoubles(CudaBackend backend, IntPtr device, double[] host)
     {
+        backend.CountHostTransferIfCapturing();
         ulong byteCount = (ulong)host.Length * sizeof(double);
         fixed (double* dst = host)
         {

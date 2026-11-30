@@ -20,8 +20,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu;
 /// surface, but in-process and on any driver (no toolkit install required).
 /// </para>
 /// <para>
-/// <b>Opt-in and zero-cost when off.</b> All hooks early-out on <see cref="Enabled"/> (env
-/// <c>AIDOTNET_GPU_MEMTRACK=1</c>) before doing any work, so a production build with tracking disabled pays
+/// <b>Opt-in and zero-cost when off.</b> All hooks early-out on <see cref="TrackAllocations"/> (the deprecated
+/// <c>AIDOTNET_GPU_MEMTRACK=1</c> before it is set) before doing any work, so a production build with tracking disabled pays
 /// only a single boolean check per allocation. When enabled, each allocation additionally captures a short
 /// managed stack trace (a few frames) — cheap relative to a device allocation but not free, hence opt-in.
 /// </para>
@@ -33,9 +33,103 @@ namespace AiDotNet.Tensors.Engines.DirectGpu;
 /// </remarks>
 public static class GpuMemoryTracker
 {
-    /// <summary>True when tracking is enabled (env <c>AIDOTNET_GPU_MEMTRACK=1</c>). Checked first on every hook.</summary>
-    public static readonly bool Enabled =
-        Environment.GetEnvironmentVariable("AIDOTNET_GPU_MEMTRACK") == "1";
+    private const string Owner = nameof(GpuMemoryTracker) + ".";
+
+    internal static readonly LegacyEnvironmentOption<bool> TrackAllocationsOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_GPU_MEMTRACK", Owner + nameof(TrackAllocations), readEveryTime: false);
+    internal static readonly LegacyEnvironmentOption<bool> TraceCaptureAllocationsOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_GPU_CAPTURE_TRACE", Owner + nameof(TraceCaptureAllocations), readEveryTime: false);
+    internal static readonly LegacyEnvironmentOption<bool> TraceDownloadsOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_GPU_DOWNLOAD_TRACE", Owner + nameof(TraceDownloads), readEveryTime: false);
+    internal static readonly LegacyEnvironmentOption<bool> DumpAtPeakOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_GPU_MEMTRACK_PEAKDUMP", Owner + nameof(DumpAtPeak), readEveryTime: false);
+    internal static readonly LegacyEnvironmentOption<string?> ReportFileOption = LegacyEnvironmentParse.Path(
+        "AIDOTNET_GPU_MEMTRACK_FILE", Owner + nameof(ReportFile), readEveryTime: true);
+    internal static readonly LegacyEnvironmentOption<string?> DownloadTraceFileOption = LegacyEnvironmentParse.Path(
+        "AIDOTNET_GPU_DOWNLOAD_TRACE_FILE", Owner + nameof(DownloadTraceFile), readEveryTime: true);
+    internal static readonly LegacyEnvironmentOption<int> StackDepthOption = new(
+        "AIDOTNET_GPU_MEMTRACK_DEPTH", Owner + nameof(StackDepth), DefaultStackDepth,
+        static value => int.TryParse(value, out int d) && d > 0 ? d : DefaultStackDepth, readEveryTime: false);
+    private const int DefaultStackDepth = 7;
+
+    /// <summary>The on/off switches with a deprecated variable, for tests that cover each one.</summary>
+    internal static IReadOnlyList<LegacyEnvironmentOption<bool>> Switches { get; } = new[]
+    {
+        TrackAllocationsOption, TraceCaptureAllocationsOption, TraceDownloadsOption, DumpAtPeakOption,
+    };
+
+    /// <summary>The file settings with a deprecated variable, for tests that cover each one.</summary>
+    internal static IReadOnlyList<LegacyEnvironmentOption<string?>> Files { get; } = new[]
+    {
+        ReportFileOption, DownloadTraceFileOption,
+    };
+
+    /// <summary>
+    /// Records every device allocation with its call site (see the class remarks). Checked first on every hook; turn
+    /// it on before the allocations to attribute are made. Replaces <c>AIDOTNET_GPU_MEMTRACK=1</c>.
+    /// </summary>
+    public static bool TrackAllocations { get => TrackAllocationsOption.Value; set => TrackAllocationsOption.Set(value); }
+
+    /// <summary>
+    /// Records every device allocation made inside a CUDA-graph capture window (<see cref="BeginCapture"/>) and appends
+    /// them to <see cref="ReportFile"/> when the window closes. Replaces <c>AIDOTNET_GPU_CAPTURE_TRACE=1</c>.
+    /// </summary>
+    public static bool TraceCaptureAllocations
+    {
+        get => TraceCaptureAllocationsOption.Value;
+        set => TraceCaptureAllocationsOption.Set(value);
+    }
+
+    /// <summary>
+    /// Attributes every device-to-host copy inside a <see cref="BeginDownloadTrace"/> window to its call site, written
+    /// to <see cref="DownloadTraceFile"/>. Replaces <c>AIDOTNET_GPU_DOWNLOAD_TRACE=1</c>.
+    /// </summary>
+    public static bool TraceDownloads { get => TraceDownloadsOption.Value; set => TraceDownloadsOption.Set(value); }
+
+    /// <summary>
+    /// With <see cref="TrackAllocations"/>: each time the live high-water mark grows by 64 MB, appends the live set's
+    /// <see cref="Report"/> to <see cref="ReportFile"/>. Replaces <c>AIDOTNET_GPU_MEMTRACK_PEAKDUMP=1</c>.
+    /// </summary>
+    public static bool DumpAtPeak { get => DumpAtPeakOption.Value; set => DumpAtPeakOption.Set(value); }
+
+    /// <summary>
+    /// Where <see cref="Dump"/> and the capture trace write, or null for <c>aidotnet_gpumem.txt</c> (and
+    /// <c>aidotnet_capture_allocs.txt</c>) under the temp directory. Replaces <c>AIDOTNET_GPU_MEMTRACK_FILE</c>.
+    /// </summary>
+    public static string? ReportFile { get => ReportFileOption.Value; set => ReportFileOption.Set(value); }
+
+    /// <summary>
+    /// Where <see cref="DumpDownloadTrace"/> writes, or null for <c>aidotnet_download_trace.txt</c> under the temp
+    /// directory. Replaces <c>AIDOTNET_GPU_DOWNLOAD_TRACE_FILE</c>.
+    /// </summary>
+    public static string? DownloadTraceFile { get => DownloadTraceFileOption.Value; set => DownloadTraceFileOption.Set(value); }
+
+    /// <summary>
+    /// Call-stack frames recorded per allocation site. Default: 7; engine-internal frames can use all of them and hide
+    /// the owning layer, so raise it to see the model frame. Replaces <c>AIDOTNET_GPU_MEMTRACK_DEPTH</c>.
+    /// </summary>
+    public static int StackDepth
+    {
+        get => StackDepthOption.Value;
+        set
+        {
+            if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), value, "At least one frame.");
+            StackDepthOption.Set(value);
+        }
+    }
+
+    /// <summary>Tests: every setting back to never set, forgetting the deprecated variables' readings and warnings.</summary>
+    internal static void ResetOptionsForTests()
+    {
+        foreach (var option in Switches) option.ResetForTests();
+        foreach (var option in Files) option.ResetForTests();
+        StackDepthOption.ResetForTests();
+    }
+
+    /// <summary>Whether tracking was on when the tracker was first used. Use <see cref="TrackAllocations"/>, which can
+    /// also be set.</summary>
+    [Obsolete("Use GpuMemoryTracker.TrackAllocations, which can also be set.")]
+    public static readonly bool Enabled = TrackAllocations;
 
     private sealed class Rec
     {
@@ -57,8 +151,8 @@ public static class GpuMemoryTracker
     // what's needed to make a training step graph-capturable. Opt-in via AIDOTNET_GPU_CAPTURE_TRACE=1 and
     // independent of the full tracker (Enabled): the capture window is one step, so the per-alloc stack capture
     // here is bounded even with the heavyweight tracker off.
-    public static readonly bool CaptureTrace =
-        Environment.GetEnvironmentVariable("AIDOTNET_GPU_CAPTURE_TRACE") == "1";
+    [Obsolete("Use GpuMemoryTracker.TraceCaptureAllocations, which can also be set.")]
+    public static readonly bool CaptureTrace = TraceCaptureAllocations;
     private static int s_capturing;
     private static readonly System.Collections.Generic.List<string> s_captureAllocs = new();
     private static readonly object s_captureLock = new();
@@ -69,8 +163,8 @@ public static class GpuMemoryTracker
     // EAGER (AIDOTNET_CUDA_GRAPH_STEP=0) so the copies are legal and ALL of them are observed in one pass (a
     // captured run would abort on the first). Opt-in via AIDOTNET_GPU_DOWNLOAD_TRACE=1; armed only inside a
     // BeginDownloadTrace window so the forward's legitimate scalar-loss download isn't attributed to backward.
-    public static readonly bool DownloadTrace =
-        Environment.GetEnvironmentVariable("AIDOTNET_GPU_DOWNLOAD_TRACE") == "1";
+    [Obsolete("Use GpuMemoryTracker.TraceDownloads, which can also be set.")]
+    public static readonly bool DownloadTrace = TraceDownloads;
     private static int s_dlTracing;
     private static readonly Dictionary<string, (long count, long bytes)> s_dlSites = new();
     private static readonly object s_dlLock = new();
@@ -89,7 +183,7 @@ public static class GpuMemoryTracker
     /// </summary>
     public static void ResetPeak()
     {
-        if (!Enabled) return;
+        if (!TrackAllocations) return;
         Interlocked.Exchange(ref s_peakBytes, Interlocked.Read(ref s_liveBytes));
     }
 
@@ -99,11 +193,11 @@ public static class GpuMemoryTracker
     /// <summary>
     /// Begins a CUDA-graph capture window: every <see cref="OnAlloc"/> until the returned scope is disposed is
     /// recorded as a capture-time allocation (a graph-purity violation). On dispose the collected list is
-    /// appended to the capture-trace file. No-op unless <see cref="CaptureTrace"/>. Re-entrant-safe.
+    /// appended to the capture-trace file. No-op unless <see cref="TraceCaptureAllocations"/>. Re-entrant-safe.
     /// </summary>
     public static IDisposable BeginCapture(string label)
     {
-        if (!CaptureTrace) return NoopScope.Instance;
+        if (!TraceCaptureAllocations) return NoopScope.Instance;
         Interlocked.Increment(ref s_capturing);
         return new CaptureScope(label);
     }
@@ -121,7 +215,7 @@ public static class GpuMemoryTracker
             lock (s_captureLock) { snapshot = s_captureAllocs.ToArray(); s_captureAllocs.Clear(); }
             try
             {
-                string path = Environment.GetEnvironmentVariable("AIDOTNET_GPU_MEMTRACK_FILE")
+                string path = ReportFile
                               ?? System.IO.Path.Combine(System.IO.Path.GetTempPath(), "aidotnet_capture_allocs.txt");
                 var sb = new StringBuilder();
                 sb.AppendLine($"==== capture window [{_label}] — {snapshot.Length} device alloc(s) DURING capture (graph-purity violations) ====");
@@ -136,11 +230,11 @@ public static class GpuMemoryTracker
     /// Begins a download-trace window (PR #638 A0): every <see cref="OnDownload"/> until the returned scope is
     /// disposed is attributed (by managed call site) to the op that issued the DtoH copy. Use it to wrap the
     /// backward pass of one eager step so the ranked list names exactly the backward ops still downloading
-    /// gradient intermediates. No-op unless <see cref="DownloadTrace"/>. Re-entrant-safe.
+    /// gradient intermediates. No-op unless <see cref="TraceDownloads"/>. Re-entrant-safe.
     /// </summary>
     public static IDisposable BeginDownloadTrace()
     {
-        if (!DownloadTrace) return NoopScope.Instance;
+        if (!TraceDownloads) return NoopScope.Instance;
         Interlocked.Increment(ref s_dlTracing);
         return new DownloadScope();
     }
@@ -154,7 +248,7 @@ public static class GpuMemoryTracker
     /// off or no <see cref="BeginDownloadTrace"/> window is active.</summary>
     public static void OnDownload(long bytes)
     {
-        if (!DownloadTrace || Volatile.Read(ref s_dlTracing) <= 0) return;
+        if (!TraceDownloads || Volatile.Read(ref s_dlTracing) <= 0) return;
         string site = CaptureSite();
         lock (s_dlLock)
         {
@@ -168,7 +262,7 @@ public static class GpuMemoryTracker
     /// eager backward. No-op when the trace is off or already dumped.</summary>
     public static void DumpDownloadTrace(string label)
     {
-        if (!DownloadTrace) return;
+        if (!TraceDownloads) return;
         if (Interlocked.Exchange(ref s_dlDumped, 1) != 0) return;
         List<KeyValuePair<string, (long count, long bytes)>> sorted;
         lock (s_dlLock)
@@ -181,7 +275,7 @@ public static class GpuMemoryTracker
             : b.Value.bytes.CompareTo(a.Value.bytes));
         try
         {
-            string path = Environment.GetEnvironmentVariable("AIDOTNET_GPU_DOWNLOAD_TRACE_FILE")
+            string path = DownloadTraceFile
                           ?? System.IO.Path.Combine(System.IO.Path.GetTempPath(), "aidotnet_download_trace.txt");
             var sb = new StringBuilder();
             long totalCount = 0, totalBytes = 0;
@@ -200,12 +294,12 @@ public static class GpuMemoryTracker
     {
         if (ptr == IntPtr.Zero || bytes <= 0) return;
         BufferAllocationDiagnostics.RecordCudaNativeApiRequest(bytes);
-        if (CaptureTrace && Volatile.Read(ref s_capturing) > 0)
+        if (TraceCaptureAllocations && Volatile.Read(ref s_capturing) > 0)
         {
             string site = CaptureSite();
             lock (s_captureLock) s_captureAllocs.Add($"{bytes / 1024.0,10:F1} KB  {site}");
         }
-        if (!Enabled) return;
+        if (!TrackAllocations) return;
         var rec = new Rec { Bytes = bytes, Site = CaptureSite(), Seq = Interlocked.Increment(ref s_seq) };
         long key = (long)ptr;
         long delta;
@@ -243,14 +337,13 @@ public static class GpuMemoryTracker
     // much, so the throttled dump doesn't spam on every small allocation.
     private const long PeakDumpStepBytes = 64L * BytesPerMiB;
 
-    private static readonly bool s_peakDump =
-        Environment.GetEnvironmentVariable("AIDOTNET_GPU_MEMTRACK_PEAKDUMP") == "1";
+    private static bool s_peakDump => DumpAtPeak;
     private static long s_lastPeakDump;
 
     /// <summary>Clears a device allocation. Call right before the matching <c>cuMemFree</c>/<c>cuMemFreeAsync</c>.</summary>
     public static void OnFree(IntPtr ptr)
     {
-        if (!Enabled || ptr == IntPtr.Zero) return;
+        if (!TrackAllocations || ptr == IntPtr.Zero) return;
         if (s_live.TryRemove((long)ptr, out var rec))
         {
             Interlocked.Add(ref s_liveBytes, -rec.Bytes);
@@ -260,8 +353,7 @@ public static class GpuMemoryTracker
 
     // Frames recorded per allocation site (AIDOTNET_GPU_MEMTRACK_DEPTH, default 7). Engine-internal frames
     // (dispatch, reclaim, deferred ops) can use all 7, hiding the owning layer; raise it to see the model frame.
-    private static readonly int SiteDepth =
-        int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_GPU_MEMTRACK_DEPTH"), out int d) && d > 0 ? d : 7;
+    private static int SiteDepth => StackDepth;
 
     private static string CaptureSite()
     {
@@ -286,11 +378,11 @@ public static class GpuMemoryTracker
     /// <summary>
     /// A human-readable snapshot of the LIVE device allocations, grouped by call site and sorted by bytes
     /// (largest first). The header line carries totals (live bytes/count, peak, lifetime alloc/free counts).
-    /// Returns a short "disabled" note when <see cref="Enabled"/> is false.
+    /// Returns a short "disabled" note when <see cref="TrackAllocations"/> is off.
     /// </summary>
     public static string Report(int topN = 40)
     {
-        if (!Enabled) return "[GpuMemoryTracker] disabled (set AIDOTNET_GPU_MEMTRACK=1)";
+        if (!TrackAllocations) return "[GpuMemoryTracker] disabled (set GpuMemoryTracker.TrackAllocations = true)";
         var groups = new Dictionary<string, (long bytes, int count)>();
         foreach (var kv in s_live)
         {
@@ -316,10 +408,10 @@ public static class GpuMemoryTracker
     /// </summary>
     public static void Dump(string label)
     {
-        if (!Enabled) return;
+        if (!TrackAllocations) return;
         try
         {
-            string path = Environment.GetEnvironmentVariable("AIDOTNET_GPU_MEMTRACK_FILE")
+            string path = ReportFile
                           ?? System.IO.Path.Combine(System.IO.Path.GetTempPath(), "aidotnet_gpumem.txt");
             System.IO.File.AppendAllText(path, $"==== {label} ====" + Environment.NewLine + Report() + Environment.NewLine);
         }

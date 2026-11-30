@@ -8,7 +8,7 @@ public sealed partial class CudaBackend : IBatchNormVarianceBackend, IBatchNormL
     private const int BatchNormRegisterThreads = 256;
 
     // AIDOTNET_BN_MASK_FROM_INPUT=0 keeps reading the ReLU output in the fused BatchNorm+ReLU backward (A/B, tests).
-    internal static bool s_batchNormMaskFromInput = Environment.GetEnvironmentVariable("AIDOTNET_BN_MASK_FROM_INPUT") != "0";
+    internal static bool s_batchNormMaskFromInput = AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.BatchNormMaskFromInput;
 
     /// <summary>Fused BatchNorm+ReLU backward launches that rebuilt the mask from the input (tests).</summary>
     internal static long BatchNormMaskFromInputLaunches;
@@ -33,7 +33,7 @@ public sealed partial class CudaBackend : IBatchNormVarianceBackend, IBatchNormL
 
     // ---- Split variant: channel slices over the register variant's 8192 elements ----
     // AIDOTNET_BN_SPLIT=0 sends those slices back to the generic BatchNorm / BatchNormBackward kernels (A/B, tests).
-    internal static bool s_batchNormSplit = Environment.GetEnvironmentVariable("AIDOTNET_BN_SPLIT") != "0";
+    internal static bool s_batchNormSplit = AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.BatchNormSplit;
     /// <summary>Split-variant launches, forward and backward (tests).</summary>
     internal static long BatchNormSplitLaunches;
     private const int BatchNormSplitFloat4PerBlock = 1024;   // 4 float4s per thread at 256 threads

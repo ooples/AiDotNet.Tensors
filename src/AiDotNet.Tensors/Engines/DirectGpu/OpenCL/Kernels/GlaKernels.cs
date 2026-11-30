@@ -14,19 +14,22 @@ internal static class GlaKernels
 {
     public const int MaxHeadDim = 256;
 
+    /// <summary>gla_scan_backward_slices: work-group size and the most key columns one work group (slice) owns. 16
+    /// columns keep the __local tile ([256][17] floats) plus the partials near 20 KB, under OpenCL's 32 KB minimum.</summary>
+    internal const int SliceThreads = 256;
+    internal const int SliceColumns = 16;
+
+    /// <summary>The column-slice count gla_scan_backward_slices splits a head's state into.</summary>
+    internal static int SliceCount(int headDim) => (headDim + SliceColumns - 1) / SliceColumns;
+
     public static string GetSource()
     {
-        return @"
+        return "#define GLA_SL_THREADS " + SliceThreads + "\n"
+            + "#define GLA_SL_CW " + SliceColumns + "\n"
+            + "#define GLA_SL_W " + (SliceThreads / SliceColumns) + "\n"
+            + "#define GLA_SL_EPT " + (MaxHeadDim * SliceColumns / SliceThreads) + "\n"
+            + @"
 #define GLA_MAX_HEADDIM 256
-
-// CAS-based float atomic add (OpenCL 1.2 has no native float atomics).
-inline void atomic_add_float(__global volatile float* addr, float val) {
-    union { unsigned int u; float f; } oldval, newval;
-    do {
-        oldval.f = *addr;
-        newval.f = oldval.f + val;
-    } while (atomic_cmpxchg((__global volatile unsigned int*)addr, oldval.u, newval.u) != oldval.u);
-}
 
 __kernel void gla_scan_forward(
     __global const float* Q, __global const float* K, __global const float* V, __global const float* G,
@@ -59,91 +62,159 @@ __kernel void gla_scan_forward(
     }
 }
 
-// Checkpointed backward (#gla-ckpt): pass 1 re-runs the forward scan saving the state entering each chunk of
-// `chunk` steps (Ckpt, B*H*nChunks*d^2 floats); pass 2 walks chunks in reverse, recomputes the chunk's states into
-// Scratch (B*H*chunk*d^2 floats) and runs BPTT over it. chunk = ceil(sqrt(S)) makes both O(sqrt(S)) instead of the
-// O(S) state trajectory, at the cost of one extra forward scan.
-__kernel void gla_scan_backward_ckpt(
+// Checkpointed BPTT backward over column slices (the CUDA/HIP gla_scan_backward_slices with __local reductions).
+// Each (batch, head) state is split by key column into nSlices slices of at most GLA_SL_CW columns; one
+// GLA_SL_THREADS work group per (batch, head, slice): lane c = lid % GLA_SL_CW owns column slice*sw + c and row group
+// w = lid / GLA_SL_CW owns rows di = w + j*GLA_SL_W, in private registers. The recurrence is elementwise in the state,
+// so a slice's forward pass, checkpoints (Ckpt, the state entering each chunk of `chunk` steps) and chunk recompute
+// (Scratch) need nothing from other slices. Per position the reductions run in a fixed order through local memory:
+// dQ/dK sum a column over the row groups, dV sums a row over the slice's columns, dG sums everything. dQ/dK are
+// complete within a slice and stored directly; dV and dG get one partial per slice (dVpart/dGpart, slice-major),
+// which gla_scan_backward_reduce_slices adds in slice order; with one slice the partials are dV and dG themselves.
+// No atomics (the CAS float-add kernel it replaces serialized every row of a head on the same dQ[ki]/dK[ki]): the
+// result is deterministic, and every output element is stored, so nothing needs zero-filling.
+__kernel __attribute__((reqd_work_group_size(GLA_SL_THREADS, 1, 1))) void gla_scan_backward_slices(
     __global const float* dOut, __global const float* Q, __global const float* K,
     __global const float* V, __global const float* G,
     __global float* Ckpt, __global float* Scratch,
-    __global volatile float* dQ, __global volatile float* dK,
-    __global volatile float* dV, __global volatile float* dG,
-    int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk)
+    __global float* dQ, __global float* dK, __global float* dVpart, __global float* dGpart,
+    int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk, int nSlices)
 {
-    int gid = get_global_id(0);
-    int total = batch * numHeads * headDim;
-    if (gid >= total) return;
+    __local float red[3 * GLA_SL_THREADS];
+    __local float gsum[GLA_SL_CW];
+    __local float tile[GLA_MAX_HEADDIM * (GLA_SL_CW + 1)];
 
-    int di = gid % headDim;
-    int h  = (gid / headDim) % numHeads;
-    int b  = gid / (headDim * numHeads);
+    long bh = (long)get_group_id(0) / nSlices;
+    int slice = (int)(get_group_id(0) % nSlices);
+    if (bh >= (long)batch * numHeads) return;
+    int b = (int)(bh / numHeads), h = (int)(bh % numHeads);
+    int tid = (int)get_local_id(0);
+    int c = tid % GLA_SL_CW, w = tid / GLA_SL_CW;
+    int sw = (headDim + nSlices - 1) / nSlices;
+    int k0 = slice * sw;
+    int cols = min(sw, headDim - k0);
+    int ki = k0 + c;
+    bool own = c < cols;
     int hOff = h * headDim;
     long hh = (long)headDim * headDim;
-    long bh = (long)b * numHeads + h;
-    long rowOff = (long)di * headDim;
     int nChunks = (seqLen + chunk - 1) / chunk;
+    long nV = (long)batch * seqLen * modelDim;
+    long nG = (long)batch * seqLen * numHeads;
 
-    float Srow[GLA_MAX_HEADDIM];
-    float dSrow[GLA_MAX_HEADDIM];
-    for (int ki = 0; ki < headDim; ki++) Srow[ki] = 0.0f;
+    float S[GLA_SL_EPT], dS[GLA_SL_EPT];
+    for (int j = 0; j < GLA_SL_EPT; j++) { S[j] = 0.0f; dS[j] = 0.0f; }
 
-    for (int t = 0; t < seqLen; t++) {
-        if (t % chunk == 0) {
-            long ck = (bh * nChunks + t / chunk) * hh + rowOff;
-            for (int ki = 0; ki < headDim; ki++) Ckpt[ck + ki] = Srow[ki];
+    // Pass 1: forward scan of this slice, saving S_{t0-1} at every chunk start.
+    if (own) {
+        for (int t = 0; t < seqLen; t++) {
+            int baseOff = (b * seqLen + t) * modelDim + hOff;
+            float g = G[(b * seqLen + t) * numHeads + h];
+            float kk = K[baseOff + ki];
+            bool save = (t % chunk) == 0;
+            long ck = (bh * nChunks + t / chunk) * hh + ki;
+            for (int j = 0; j < GLA_SL_EPT; j++) {
+                int di = w + j * GLA_SL_W;
+                if (di >= headDim) break;
+                if (save) Ckpt[ck + (long)di * headDim] = S[j];
+                S[j] = g * S[j] + V[baseOff + di] * kk;
+            }
         }
-        int baseOff = (b * seqLen + t) * modelDim + hOff;
-        float g  = G[(b * seqLen + t) * numHeads + h];
-        float vd = V[baseOff + di];
-        for (int ki = 0; ki < headDim; ki++) Srow[ki] = g * Srow[ki] + vd * K[baseOff + ki];
     }
 
-    for (int ki = 0; ki < headDim; ki++) dSrow[ki] = 0.0f;
-    for (int c = nChunks - 1; c >= 0; c--) {
-        int t0 = c * chunk;
+    // Pass 2: chunks in reverse; recompute the chunk's states into Scratch, then BPTT over it.
+    for (int cn = nChunks - 1; cn >= 0; cn--) {
+        int t0 = cn * chunk;
         int t1 = min(seqLen, t0 + chunk);
-        long ck = (bh * nChunks + c) * hh + rowOff;
-        for (int ki = 0; ki < headDim; ki++) Srow[ki] = Ckpt[ck + ki];
-        for (int t = t0; t < t1; t++) {
-            int baseOff = (b * seqLen + t) * modelDim + hOff;
-            float g  = G[(b * seqLen + t) * numHeads + h];
-            float vd = V[baseOff + di];
-            long sc = (bh * chunk + (t - t0)) * hh + rowOff;
-            for (int ki = 0; ki < headDim; ki++) {
-                float s = g * Srow[ki] + vd * K[baseOff + ki];
-                Srow[ki] = s;
-                Scratch[sc + ki] = s;
+        long ck = (bh * nChunks + cn) * hh + ki;
+        if (own) {
+            for (int j = 0; j < GLA_SL_EPT; j++) {
+                int di = w + j * GLA_SL_W;
+                if (di >= headDim) break;
+                S[j] = Ckpt[ck + (long)di * headDim];
+            }
+            // Scratch row t - t0 holds S_t for t < t1 - 1; S_{t1-1} stays in registers.
+            for (int t = t0; t < t1; t++) {
+                int baseOff = (b * seqLen + t) * modelDim + hOff;
+                float g = G[(b * seqLen + t) * numHeads + h];
+                float kk = K[baseOff + ki];
+                bool keep = t + 1 < t1;
+                long sc = (bh * chunk + (t - t0)) * hh + ki;
+                for (int j = 0; j < GLA_SL_EPT; j++) {
+                    int di = w + j * GLA_SL_W;
+                    if (di >= headDim) break;
+                    S[j] = g * S[j] + V[baseOff + di] * kk;
+                    if (keep) Scratch[sc + (long)di * headDim] = S[j];
+                }
             }
         }
         for (int t = t1 - 1; t >= t0; t--) {
             int baseOff = (b * seqLen + t) * modelDim + hOff;
             int gOff = (b * seqLen + t) * numHeads + h;
-            float g = G[gOff];
-            long sc = (bh * chunk + (t - t0)) * hh + rowOff;
-            long sp = (t > t0) ? (bh * chunk + (t - 1 - t0)) * hh + rowOff : -1;
-
-            float dOutVal = dOut[baseOff + di];
-            for (int ki = 0; ki < headDim; ki++) {
-                atomic_add_float(&dQ[baseOff + ki], dOutVal * Scratch[sc + ki]);
-                dSrow[ki] += dOutVal * Q[baseOff + ki];
+            float dq = 0.0f, dk = 0.0f, pg = 0.0f;
+            if (own) {
+                float g = G[gOff];
+                float qk = Q[baseOff + ki], kk = K[baseOff + ki];
+                // S_{t-1}: the previous scratch row inside the chunk, else the chunk's checkpoint; it is S_t for t-1.
+                __global const float* prev = (t > t0) ? Scratch + (bh * chunk + (t - 1 - t0)) * hh + ki : Ckpt + ck;
+                for (int j = 0; j < GLA_SL_EPT; j++) {
+                    int di = w + j * GLA_SL_W;
+                    if (di >= headDim) break;
+                    float dO = dOut[baseOff + di];
+                    float vd = V[baseOff + di];
+                    dq += dO * S[j];                          // dQ[ki] = sum_di dOut[di] S_t[di][ki]
+                    float d = dS[j] + dO * qk;                // dS_t = g_{t+1} dS_{t+1} + dOut_t q_t^T
+                    float sp = prev[(long)di * headDim];
+                    pg += d * sp;                             // dG = sum dS_t . S_{t-1}
+                    dk += d * vd;                             // dK[ki] = sum_di dS_t[di][ki] v[di]
+                    tile[di * (GLA_SL_CW + 1) + c] = d * kk;  // dV[di] = sum_ki dS_t[di][ki] k[ki]
+                    S[j] = sp;
+                    dS[j] = d * g;
+                }
             }
-
-            float vd = V[baseOff + di];
-            float dg = 0.0f;
-            float dVacc = 0.0f;
-            for (int ki = 0; ki < headDim; ki++) {
-                float dStv = dSrow[ki];
-                float sprev = (sp >= 0) ? Scratch[sp + ki] : Ckpt[ck + ki];
-                dg += dStv * sprev;
-                atomic_add_float(&dK[baseOff + ki], dStv * vd);
-                dVacc += dStv * K[baseOff + ki];
+            red[tid] = dq;
+            red[GLA_SL_THREADS + tid] = dk;
+            red[2 * GLA_SL_THREADS + tid] = pg;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (tid < GLA_SL_CW) {
+                float aq = 0.0f, ak = 0.0f, ag = 0.0f;
+                for (int r = 0; r < GLA_SL_W; r++) {
+                    aq += red[r * GLA_SL_CW + tid];
+                    ak += red[GLA_SL_THREADS + r * GLA_SL_CW + tid];
+                    ag += red[2 * GLA_SL_THREADS + r * GLA_SL_CW + tid];
+                }
+                if (tid < cols) { dQ[baseOff + k0 + tid] = aq; dK[baseOff + k0 + tid] = ak; }
+                gsum[tid] = ag;
             }
-            atomic_add_float(&dV[baseOff + di], dVacc);
-            atomic_add_float(&dG[gOff], dg);
-
-            for (int ki = 0; ki < headDim; ki++) dSrow[ki] *= g;
+            for (int r = tid; r < headDim; r += GLA_SL_THREADS) {
+                float acc = 0.0f;
+                for (int cc = 0; cc < cols; cc++) acc += tile[r * (GLA_SL_CW + 1) + cc];
+                dVpart[slice * nV + baseOff + r] = acc;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (tid == 0) {
+                float acc = 0.0f;
+                for (int cc = 0; cc < GLA_SL_CW; cc++) acc += gsum[cc];
+                dGpart[slice * nG + gOff] = acc;
+            }
         }
+    }
+}
+
+// Adds the per-slice dV / dG partials of gla_scan_backward_slices in slice order (deterministic).
+__kernel void gla_scan_backward_reduce_slices(
+    __global const float* dVpart, __global const float* dGpart, __global float* dV, __global float* dG,
+    int nV, int nG, int nSlices)
+{
+    long i = (long)get_global_id(0);
+    if (i < nV) {
+        float acc = 0.0f;
+        for (int s = 0; s < nSlices; s++) acc += dVpart[(long)s * nV + i];
+        dV[i] = acc;
+    } else if (i < (long)nV + nG) {
+        long j = i - nV;
+        float acc = 0.0f;
+        for (int s = 0; s < nSlices; s++) acc += dGpart[(long)s * nG + j];
+        dG[j] = acc;
     }
 }
 
@@ -477,7 +548,8 @@ __kernel void minmax_reduce_int32(
         return new[]
         {
             "gla_scan_forward",
-            "gla_scan_backward_ckpt",
+            "gla_scan_backward_slices",
+            "gla_scan_backward_reduce_slices",
             "causal_dwconv1d_forward",
             "causal_dwconv1d_backward_input",
             "causal_dwconv1d_backward_kernel",

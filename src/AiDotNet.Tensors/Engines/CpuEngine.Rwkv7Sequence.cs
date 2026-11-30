@@ -730,12 +730,12 @@ public partial class CpuEngine
                 batch, seqLen, modelDim, numHeads, headDim);
         }
 
-        DifferentiableOps.AccumulateGrad(grads, rProj, dR, engine);
-        DifferentiableOps.AccumulateGrad(grads, kappa, dKAP, engine);
-        DifferentiableOps.AccumulateGrad(grads, kTilde, dKT, engine);
-        DifferentiableOps.AccumulateGrad(grads, vProj, dV, engine);
-        DifferentiableOps.AccumulateGrad(grads, decayLogit, dD, engine);
-        DifferentiableOps.AccumulateGrad(grads, iclRate, dA, engine);
+        if (DifferentiableOps.IsGradientRequired(rProj)) DifferentiableOps.AccumulateGrad(grads, rProj, dR, engine);
+        if (DifferentiableOps.IsGradientRequired(kappa)) DifferentiableOps.AccumulateGrad(grads, kappa, dKAP, engine);
+        if (DifferentiableOps.IsGradientRequired(kTilde)) DifferentiableOps.AccumulateGrad(grads, kTilde, dKT, engine);
+        if (DifferentiableOps.IsGradientRequired(vProj)) DifferentiableOps.AccumulateGrad(grads, vProj, dV, engine);
+        if (DifferentiableOps.IsGradientRequired(decayLogit)) DifferentiableOps.AccumulateGrad(grads, decayLogit, dD, engine);
+        if (DifferentiableOps.IsGradientRequired(iclRate)) DifferentiableOps.AccumulateGrad(grads, iclRate, dA, engine);
     }
 
     // The create-graph path of Rwkv7SequenceBackward, kept out of it so its first-order path allocates no closure.

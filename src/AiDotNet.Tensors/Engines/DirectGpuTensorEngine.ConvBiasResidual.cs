@@ -11,7 +11,7 @@ public partial class DirectGpuTensorEngine
         T alpha, bool writeActivation, [NotNullWhen(true)] out Tensor<T>? output, out Tensor<T>? activated)
     {
         output = null; activated = null;
-        if (Environment.GetEnvironmentVariable("AIDOTNET_GPU_INFERENCE_CONV_BIAS_RESIDUAL") != "1"
+        if (!AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.InferenceConvBiasResidualFusion
             || this.Unwrap().GetType() != typeof(DirectGpuTensorEngine) || typeof(T) != typeof(float)
             || Autodiff.GradientTape<T>.Current is not null || Compilation.GraphMode.IsActive
             || ResidentStepActive || InferenceCaptureActive || Gpu.GpuBufferReleaseDeferral.IsActive || Gpu.AutocastScope.IsEnabled

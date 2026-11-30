@@ -10,8 +10,8 @@ public sealed partial class CudaBackend
 {
     // AIDOTNET_DECLARED_SCATTER_ROWS=1 opts the row-wise scatter mean and softmax into the declared route while they are
     // unpromoted; they are on by default since their verification on an NVIDIA GPU (see ScatterRowsDeclaredPromoted).
-    private static readonly bool s_declaredScatterRowsOptIn =
-        Environment.GetEnvironmentVariable("AIDOTNET_DECLARED_SCATTER_ROWS") == "1";
+    private static bool s_declaredScatterRowsOptIn =>
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.DeclaredScatterRows;
 
     /// <summary>
     /// Whether the declared row-wise scatter mean and softmax (#1441) have been verified on an NVIDIA GPU. While false

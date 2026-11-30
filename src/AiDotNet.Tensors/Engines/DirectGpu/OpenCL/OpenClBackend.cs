@@ -46,20 +46,10 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         /// Controlled via AIDOTNET_GPU_VERBOSE environment variable (accepts true/false/1/0/yes/no/on/off).
         /// Defaults to true (verbose) when the env var is unset.
         /// </summary>
-        public static bool DiagnosticOutput { get; set; } = InitDiagnosticOutput();
-
-        private static bool InitDiagnosticOutput()
+        public static bool DiagnosticOutput
         {
-            var val = Environment.GetEnvironmentVariable("AIDOTNET_GPU_VERBOSE");
-            if (string.IsNullOrWhiteSpace(val)) return true; // default: verbose
-            // Explicitly disabled
-            if (val.Equals("0", StringComparison.OrdinalIgnoreCase) ||
-                val.Equals("false", StringComparison.OrdinalIgnoreCase) ||
-                val.Equals("no", StringComparison.OrdinalIgnoreCase) ||
-                val.Equals("off", StringComparison.OrdinalIgnoreCase))
-                return false;
-            // Unknown value — default to verbose to avoid silent suppression
-            return true;
+            get => AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClDiagnosticOutputOption.Value;
+            set => AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClDiagnosticOutputOption.Set(value);
         }
 
         private static void WriteDiag(string message)
@@ -276,10 +266,9 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
                 // Get CU count from OpenCL, with environment variable override
                 int detectedCUs = (int)_context.MaxComputeUnits;
-                string? envCUs = Environment.GetEnvironmentVariable("AIDOTNET_GPU_COMPUTE_UNITS");
-                if (int.TryParse(envCUs, out int overrideCUs) && overrideCUs > 0 && overrideCUs <= 256)
+                if (AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClComputeUnits is int overrideCUs)
                 {
-                    WriteDiag($"[OpenClBackend] CU override: {detectedCUs} -> {overrideCUs} (via AIDOTNET_GPU_COMPUTE_UNITS)");
+                    WriteDiag($"[OpenClBackend] CU override: {detectedCUs} -> {overrideCUs} (via GpuBackendOptions.OpenClComputeUnits)");
                     ComputeUnits = overrideCUs;
                 }
                 else
@@ -2439,8 +2428,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             // XgemmDirect is faster for small matrices (no packing overhead).
             // Xgemm (indirect) is faster for large matrices (better cache utilization despite packing).
             // For gfx1012 (RX 5500 XT), threshold is 448 - use indirect for M >= 448 or N >= 448.
-            bool traceEnabled = Environment.GetEnvironmentVariable("AIDOTNET_GEMM_TRACE") == "1";
-            bool forceDirect = Environment.GetEnvironmentVariable("AIDOTNET_FORCE_DIRECT") == "1";
+            bool traceEnabled = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClTraceGemm;
+            bool forceDirect = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClForceDirectGemm;
 
             // Keep GEMV/vector-like calls on XgemmDirect. The packed indirect
             // row-major swap path is tuned for matrix-shaped GEMM and corrupts
@@ -2502,7 +2491,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             bool useRowMajorSwap = !kernel1;
 
             // Timing diagnostics (enable with AIDOTNET_GEMM_TIMING=1)
-            var timingEnabled = Environment.GetEnvironmentVariable("AIDOTNET_GEMM_TIMING") == "1";
+            var timingEnabled = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClTimeGemm;
             var sw = timingEnabled ? System.Diagnostics.Stopwatch.StartNew() : null;
             long allocTime = 0, packATime = 0, packBTime = 0, packCTime = 0, gemmTime = 0, unpackCTime = 0;
 
@@ -3047,7 +3036,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             }
 
             // DIAGNOSTIC TRACING (always prints for debugging)
-            bool traceEnabled = Environment.GetEnvironmentVariable("AIDOTNET_GEMM_TRACE") == "1";
+            bool traceEnabled = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClTraceGemm;
 
             if (ClBlastNative.IsAvailable && ShouldUseVendorGemm(M, N, K, offlineEnabled))
             {
@@ -7041,13 +7030,11 @@ KERNEL VARIANTS (A/B testing):
             // Detect architecture and estimate peak using architecture-specific clock speed
             var arch = Profiling.GpuArchitectureSpec.DetectFromDeviceName(DeviceName);
             double estimatedPeakGflops = arch.CalculatePeakGflops(ComputeUnits);
-            var envPeak = Environment.GetEnvironmentVariable("AIDOTNET_GPU_PEAK_GFLOPS");
-            if (int.TryParse(envPeak, out int peakVal) && peakVal > 0)
+            if (AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.PeakGflops is int peakVal)
                 estimatedPeakGflops = peakVal;
 
             double estimatedBandwidth = 224.0; // Default for GDDR6
-            var envBw = Environment.GetEnvironmentVariable("AIDOTNET_GPU_BANDWIDTH_GBS");
-            if (int.TryParse(envBw, out int bwVal) && bwVal > 0)
+            if (AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.BandwidthGbs is int bwVal)
                 estimatedBandwidth = bwVal;
 
             var roofline = new Profiling.RooflineAnalyzer(estimatedPeakGflops, estimatedBandwidth);
@@ -14102,23 +14089,32 @@ KERNEL VARIANTS (A/B testing):
                 throw new ArgumentException($"modelDim ({modelDim}) must equal numHeads * headDim ({numHeads * headDim}).");
             if (headDim > Kernels.GlaKernels.MaxHeadDim)
                 throw new InvalidOperationException($"GLA headDim ({headDim}) exceeds max ({Kernels.GlaKernels.MaxHeadDim}).");
-            if (!_kernelCache.TryGetValue("gla_scan_backward_ckpt", out var backward))
-                throw new GpuCapabilityUnavailableException("OpenCL kernel not found: gla_scan_backward_ckpt");
+            if (!_kernelCache.TryGetValue("gla_scan_backward_slices", out var backward)
+                || !_kernelCache.TryGetValue("gla_scan_backward_reduce_slices", out var reduceSlices))
+                throw new GpuCapabilityUnavailableException("OpenCL kernel not found: gla_scan_backward_slices");
+            // The kernel's reductions assume full SliceThreads-item groups; a device or compiled kernel that cannot hold
+            // that many leaves the op to another engine.
+            if (backward.MaxWorkGroupSize < (ulong)Kernels.GlaKernels.SliceThreads)
+                throw new GpuCapabilityUnavailableException(
+                    $"gla_scan_backward_slices needs {Kernels.GlaKernels.SliceThreads} work items per group; this device allows {backward.MaxWorkGroupSize}.");
 
-            long totalLong = checked((long)batch * numHeads * headDim);
-            if (totalLong > int.MaxValue)
+            // gla_scan_backward_slices: one work group per (batch, head, key-column slice), every reduction in a fixed
+            // order and every output element stored (deterministic, no atomics, no zero-fill). State checkpoints every
+            // `chunk` steps plus one chunk of recomputed states instead of the full trajectory (GlaScanCheckpoint). With
+            // several slices dV/dG come out as per-slice partials that gla_scan_backward_reduce_slices adds in order.
+            int nSlices = Kernels.GlaKernels.SliceCount(headDim);
+            long groupsLong = checked((long)batch * numHeads * nSlices);
+            long nVLong = checked((long)batch * seqLen * modelDim), nGLong = checked((long)batch * seqLen * numHeads);
+            if (groupsLong * Kernels.GlaKernels.SliceThreads > int.MaxValue || (nVLong + nGLong) * nSlices > int.MaxValue)
                 throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions exceed OpenCL launch/buffer limits.");
-            // State checkpoints every `chunk` steps plus one chunk of recomputed states instead of the full
-            // batch*heads*seqLen*headDim^2 trajectory (GlaScanCheckpoint).
+            int nV = (int)nVLong, nG = (int)nGLong;
             var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
             using var ckptBuf = AllocateBuffer(ckptLen);
             using var scratchBuf = AllocateBuffer(scratchLen);
-            Fill(dQ, 0f, batch * seqLen * modelDim);
-            Fill(dK, 0f, batch * seqLen * modelDim);
-            Fill(dG, 0f, batch * seqLen * numHeads);
-            int total = (int)totalLong;
-            int localSize = CalculateOptimalWorkGroupSize1D(total);
-            int globalSize = ((total + localSize - 1) / localSize) * localSize;
+            using var vParts = nSlices > 1 ? AllocateBuffer(nSlices * nV) : null;
+            using var gParts = nSlices > 1 ? AllocateBuffer(nSlices * nG) : null;
+            var dvTarget = vParts ?? dV;
+            var dgTarget = gParts ?? dG;
             uint arg = 0;
             backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dOut).Buffer.Handle);
             backward.SetArg(arg++, ((DirectOpenClGpuBuffer)q).Buffer.Handle);
@@ -14129,15 +14125,29 @@ KERNEL VARIANTS (A/B testing):
             backward.SetArg(arg++, ((DirectOpenClGpuBuffer)scratchBuf).Buffer.Handle);
             backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dQ).Buffer.Handle);
             backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dK).Buffer.Handle);
-            backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dV).Buffer.Handle);
-            backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dG).Buffer.Handle);
+            backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dvTarget).Buffer.Handle);
+            backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dgTarget).Buffer.Handle);
             backward.SetArg(arg++, batch);
             backward.SetArg(arg++, seqLen);
             backward.SetArg(arg++, modelDim);
             backward.SetArg(arg++, numHeads);
             backward.SetArg(arg++, headDim);
-            backward.SetArg(arg, chunk);
-            backward.Execute1D(globalSize, localSize);
+            backward.SetArg(arg++, chunk);
+            backward.SetArg(arg, nSlices);
+            backward.Execute1D((int)groupsLong * Kernels.GlaKernels.SliceThreads, Kernels.GlaKernels.SliceThreads);
+            if (vParts is null) return;
+
+            int total = nV + nG;
+            int localSize = CalculateOptimalWorkGroupSize1D(total);
+            arg = 0;
+            reduceSlices.SetArg(arg++, ((DirectOpenClGpuBuffer)vParts).Buffer.Handle);
+            reduceSlices.SetArg(arg++, ((DirectOpenClGpuBuffer)gParts!).Buffer.Handle);
+            reduceSlices.SetArg(arg++, ((DirectOpenClGpuBuffer)dV).Buffer.Handle);
+            reduceSlices.SetArg(arg++, ((DirectOpenClGpuBuffer)dG).Buffer.Handle);
+            reduceSlices.SetArg(arg++, nV);
+            reduceSlices.SetArg(arg++, nG);
+            reduceSlices.SetArg(arg, nSlices);
+            reduceSlices.Execute1D(((total + localSize - 1) / localSize) * localSize, localSize);
         }
 
         // ── Fused xLSTM (mLSTM) scan forward (#1464) ────────────────────────────────────────

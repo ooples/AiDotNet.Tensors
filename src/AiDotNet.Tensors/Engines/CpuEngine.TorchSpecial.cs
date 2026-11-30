@@ -507,7 +507,7 @@ public partial class CpuEngine
             var dst = dstLease.Span;
             for (int i = 0; i < dst.Length; i++)
                 dst[i] = ops.FromDouble(ops.ToDouble(gs[i]) * derivative(ops.ToDouble(xs[i]), ops.ToDouble(ys[i])));
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], gx, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gx, engine);
         }
 
         public static void Binary(Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,

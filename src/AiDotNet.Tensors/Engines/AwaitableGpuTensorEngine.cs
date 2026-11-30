@@ -404,7 +404,7 @@ public sealed partial class AwaitableGpuTensorEngine : IAsyncEngine, IDisposable
     {
         if (RecordsOnThisThread<T>()) return null;
         if (typeof(T) == typeof(float)) return GpuElementType.Float32;
-        if (typeof(T) == typeof(double) && _backend.SupportsFloat64 && !DirectGpuEngine.StrictFp64Fallback)
+        if (typeof(T) == typeof(double) && _backend.SupportsFloat64 && !GpuBackendOptions.StrictFp64Fallback)
             return GpuElementType.Float64;
         return null;
     }
