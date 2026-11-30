@@ -134,6 +134,41 @@ public class CpuFlashAttentionTileTests
     }
 
     [Fact]
+    public void A_subnormal_rescale_keeps_the_represented_numerator()
+    {
+        // The first tile's numerator is MaxValue / 2; the second tile's max rescales it by exp(-740), a subnormal.
+        var q = new Tensor<double>(new[] { 1.0 }, new[] { 1, 1 });
+        var k = new Tensor<double>(new[] { 0.0, 0.0, 740.0 }, new[] { 3, 1 });
+        var v = new Tensor<double>(new[] { double.MaxValue, -double.MaxValue / 2, 0.0 }, new[] { 3, 1 });
+        double alpha = Math.Exp(-740.0);
+        double expected = double.MaxValue / 2 * alpha / (1 + 2 * alpha);
+        Assert.True(expected > 1e-14);
+        double actual = FlashAttention<double>.Forward(q, k, v, blockSizeKV: 2, scale: 1).Output.GetFlat(0);
+        Assert.InRange(Math.Abs(actual - expected), 0, 1e-12 * expected);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void An_underflowing_quotient_keeps_a_representable_weighted_value(int tile)
+    {
+        // The first key's weight is exp(-740), a subnormal: its contribution MaxValue * exp(-740) / 2 is a normal double.
+        var q = new Tensor<double>(new[] { 1, 1 });
+        var k = new Tensor<double>(new[] { 3, 1 });
+        var v = new Tensor<double>(new[] { double.MaxValue, 0.0, 0.0 }, new[] { 3, 1 });
+        var bias = new Tensor<double>(new[] { -740.0, 0.0, 0.0 }, new[] { 1, 3 });
+        double weight = Math.Exp(-740.0);
+        double expected = double.MaxValue * weight / (2 + weight);
+        Assert.True(expected > 1e-14);
+        double actual = FlashAttention<double>.Forward(q, k, v, blockSizeKV: tile, attentionBias: bias).Output.GetFlat(0);
+        Assert.InRange(Math.Abs(actual - expected), 0, 1e-12 * expected);
+
+        // Equal weights of MaxValue still give MaxValue, not an overflow.
+        v = new Tensor<double>(new[] { double.MaxValue, double.MaxValue, double.MaxValue }, new[] { 3, 1 });
+        Assert.Equal(double.MaxValue, FlashAttention<double>.Forward(q, k, v, blockSizeKV: tile).Output.GetFlat(0));
+    }
+
+    [Fact]
     public void Masked_infinity_does_not_contribute_to_any_gradient()
     {
         void Check<TValue>(TValue one, TValue two, TValue four, TValue infinity, TValue mask) where TValue : unmanaged

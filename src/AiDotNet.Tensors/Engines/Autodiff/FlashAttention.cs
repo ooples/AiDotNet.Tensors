@@ -1095,42 +1095,132 @@ public static class FlashAttention<T> where T : unmanaged
         });
     }
 
-    // Accumulate sum(weight * V / magnitude) in units of this column's largest contributing magnitude.
-    // Masked keys never choose the scale. One set of accumulators persists across the key tiles of a query block.
+    // Accumulate sum(weight * V) as a binary mantissa and an unbounded exponent, so neither a tiny rescale
+    // factor nor a tiny quotient underflows a contribution whose final mean is still representable.
+    // _magnitude is the largest |V| with positive weight and bounds the mean, because rounding must not
+    // push a weighted mean of finite values past them (for example to infinity for equal MaxValue inputs).
+    // Masked keys never contribute. One set of accumulators persists across the key tiles of a query block.
     private struct ScaledNumerator
     {
-        private double _magnitude, _sum;
+        // Below 2^-2200 a numerator divided by a mass of at least one cannot round to a nonzero double,
+        // and adding it to any representable contribution cannot change that sum's rounding.
+        private const int NegligibleExponent = -2200;
+        private double _magnitude, _mantissa;
+        private int _exponent;
 
         public void Rescale(double alpha)
         {
-            if (alpha == 0) this = default;
-            else _sum *= alpha;
+            if (alpha == 0)
+            {
+                this = default;
+                return;
+            }
+            if (_mantissa == 0 || double.IsInfinity(_mantissa) || double.IsNaN(_mantissa)) return;
+            _mantissa *= SplitExponent(alpha, out int exponent);
+            _exponent += exponent;
+            Normalize();
         }
 
         public void Add(double value, double weight)
         {
             if (double.IsInfinity(value) || double.IsNaN(value))
             {
-                _sum += value;
+                _mantissa += value;
                 return;
             }
-            if (value == 0 || double.IsInfinity(_sum) || double.IsNaN(_sum)) return;
-            double magnitude = Math.Abs(value);
-            if (_sum == 0) _magnitude = magnitude;
-            else if (magnitude > _magnitude)
+            if (value == 0 || double.IsInfinity(_mantissa) || double.IsNaN(_mantissa)) return;
+            _magnitude = Math.Max(_magnitude, Math.Abs(value));
+            double term = SplitExponent(weight, out int weightExponent) * SplitExponent(value, out int valueExponent);
+            int termExponent = weightExponent + valueExponent;
+            if (_mantissa == 0)
             {
-                _sum *= _magnitude / magnitude;
-                _magnitude = magnitude;
+                _mantissa = term;
+                _exponent = termExponent;
             }
-            _sum += weight * (value / _magnitude);
+            else if (_exponent >= termExponent)
+            {
+                _mantissa += ScaleByPowerOfTwo(term, termExponent - _exponent);
+            }
+            else
+            {
+                _mantissa = term + ScaleByPowerOfTwo(_mantissa, _exponent - termExponent);
+                _exponent = termExponent;
+            }
+            Normalize();
         }
 
         public double Mean(double mass)
         {
-            if (mass == 0 || _sum == 0) return 0;
-            if (double.IsInfinity(_sum) || double.IsNaN(_sum)) return _sum;
+            if (mass == 0 || _mantissa == 0) return 0;
+            if (double.IsInfinity(_mantissa) || double.IsNaN(_mantissa)) return _mantissa;
+            double quotient = _mantissa / SplitExponent(mass, out int massExponent);
+            double mean = ScaleByPowerOfTwo(quotient, _exponent - massExponent);
             // A finite weighted mean cannot exceed the largest contributing magnitude.
-            return _magnitude * Math.Max(-1.0, Math.Min(1.0, _sum / mass));
+            return Math.Max(-_magnitude, Math.Min(_magnitude, mean));
+        }
+
+        private void Normalize()
+        {
+            if (_mantissa == 0 || double.IsInfinity(_mantissa) || double.IsNaN(_mantissa))
+            {
+                if (_mantissa == 0) _exponent = 0;
+                return;
+            }
+            _mantissa = SplitExponent(_mantissa, out int exponent);
+            _exponent += exponent;
+            if (_exponent < NegligibleExponent)
+            {
+                _mantissa = 0;
+                _exponent = 0;
+            }
+        }
+
+        // Returns m with 1 <= |m| < 2 and x == m * 2^exponent, for finite nonzero x including subnormals.
+        private static double SplitExponent(double x, out int exponent)
+        {
+            long bits = BitConverter.DoubleToInt64Bits(x);
+            int biased = (int)((bits >> 52) & 0x7FF);
+            if (biased == 0)
+            {
+                bits = BitConverter.DoubleToInt64Bits(x * 18014398509481984.0); // 2^54
+                biased = (int)((bits >> 52) & 0x7FF);
+                exponent = biased - 1023 - 54;
+            }
+            else
+            {
+                exponent = biased - 1023;
+            }
+            return BitConverter.Int64BitsToDouble((bits & ~(0x7FFL << 52)) | (1023L << 52));
+        }
+
+        // x * 2^n with a single rounding, including into the subnormal range (as in C scalbn).
+        private static double ScaleByPowerOfTwo(double x, int n)
+        {
+            double twoTo1023 = BitConverter.Int64BitsToDouble(0x7FEL << 52);
+            double twoToMinus969 = BitConverter.Int64BitsToDouble(54L << 52); // 2^-1022 * 2^53
+            if (n > 1023)
+            {
+                x *= twoTo1023;
+                n -= 1023;
+                if (n > 1023)
+                {
+                    x *= twoTo1023;
+                    n -= 1023;
+                    if (n > 1023) n = 1023;
+                }
+            }
+            else if (n < -1022)
+            {
+                x *= twoToMinus969;
+                n += 1022 - 53;
+                if (n < -1022)
+                {
+                    x *= twoToMinus969;
+                    n += 1022 - 53;
+                    if (n < -1022) n = -1022;
+                }
+            }
+            return x * BitConverter.Int64BitsToDouble((long)(1023 + n) << 52);
         }
     }
 
