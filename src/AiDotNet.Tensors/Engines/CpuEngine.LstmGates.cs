@@ -79,8 +79,8 @@ public partial class CpuEngine
         {
             var (dgFloat, dcFloat) = LstmGateBackwardFloat((Tensor<float>)(object)gradient,
                 (Tensor<float>)(object)inputs[0], (Tensor<float>)(object)inputs[1], (Tensor<float>)(object)output);
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], (Tensor<T>)(object)dgFloat, engine);
-            DifferentiableOps.AccumulateGrad(grads, inputs[1], (Tensor<T>)(object)dcFloat, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], (Tensor<T>)(object)dgFloat, engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], (Tensor<T>)(object)dcFloat, engine);
             return;
         }
         var ops = MathHelper.GetNumericOperations<T>();
@@ -105,8 +105,8 @@ public partial class CpuEngine
             gw.Span[g + 3 * hidden] = ops.FromDouble(dh * tc * o * (1 - o));
             cw.Span[k] = ops.FromDouble(d * f);
         }
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], dg, engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], dc, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], dg, engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], dc, engine);
     }
 
     // The create-graph path of LstmGateBackward, kept out of it so its first-order path allocates no closure.

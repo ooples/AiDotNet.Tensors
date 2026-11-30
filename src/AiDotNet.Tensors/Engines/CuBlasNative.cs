@@ -483,6 +483,7 @@ public static class CuBlasNative
     public static CudaResult cuMemcpyHtoD(IntPtr dstDevice, IntPtr srcHost, ulong byteCount)
     {
         AiDotNet.Tensors.Engines.DirectGpu.GpuLaunchProbe.OnUpload((long)byteCount);
+        AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();
         var stream = DirectGpu.CUDA.CudaCurrentStream.ForCurrentContext();
         return stream != IntPtr.Zero
             ? DirectGpu.CUDA.CudaNativeBindings.cuMemcpyHtoDAsyncNative(dstDevice, srcHost, byteCount, stream)
@@ -1123,6 +1124,7 @@ public sealed class CudaBlasContext : IDisposable
 
         ulong byteSize = (ulong)(count * Marshal.SizeOf<T>());
         IntPtr devicePtr;
+        AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();
         CuBlasNative.CheckCudaResult(CuBlasNative.cuMemAlloc(out devicePtr, byteSize), "cuMemAlloc");
 
         return new CudaDeviceMemory<T>(devicePtr, count);

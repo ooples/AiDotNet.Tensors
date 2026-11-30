@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -61,10 +62,20 @@ internal static partial class BackwardFunctions<T>
     /// the gradient it gives each input, null where it gives none. Used to reuse a backward's fast kernel unchanged as
     /// the value of a <see cref="LinearGrad"/> node.
     /// </summary>
+    /// <remarks>
+    /// The running pass's requested-source filter applies (issue #1855): an input no requested source reaches gets
+    /// null and its kernel does not run, so a caller using slot i as input i's gradient skips frozen inputs. A caller
+    /// using a slot as a plain linear map's value whatever that slot's input is (an adjoint applying the backward to a
+    /// cotangent) passes <paramref name="unfiltered"/>.
+    /// </remarks>
     internal static Tensor<T>?[] KernelGrads(BackwardFunction<T> backward, Tensor<T> gradOutput, Tensor<T>[] inputs,
-        Tensor<T> output, object[] savedState, IEngine engine)
+        Tensor<T> output, object[] savedState, IEngine engine, bool unfiltered = false)
     {
         var scratch = new Dictionary<Tensor<T>, Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+        using var relevance = DifferentiableOps.PushGradientRelevance(
+            unfiltered ? null : DifferentiableOps.CurrentGradientRelevance<T>());
+        using var leaves = DifferentiableOps.PushGradientLeafSources(
+            unfiltered ? null : DifferentiableOps.CurrentGradientLeafSources<T>());
         var savedIndexed = DifferentiableOps._indexedGrads;
         DifferentiableOps._indexedGrads = null;
         try
@@ -92,6 +103,8 @@ internal static partial class BackwardFunctions<T>
         Func<IEngine, Tensor<T>, Tensor<T>> adjoint)
     {
         if (!CreatesGraph) return false;
+        // A frozen input gets no gradient (issue #1855): neither the kernel nor the recorded node.
+        if (!DifferentiableOps.IsGradientRequired(inputs[0])) return true;
         var grad = LinearGrad(opName, gradOutput,
             () => KernelGrads(backward, gradOutput, inputs, output, savedState, engine)[0]
                   ?? throw new InvalidOperationException($"{opName}: the backward gave its input no gradient."),
@@ -157,6 +170,18 @@ internal static partial class BackwardFunctions<T>
     /// composite's entries itself.
     /// </para>
     /// </remarks>
+    // Whether one of the entry's inputs is in the set.
+    private static bool EntryReaches(ref TapeEntry<T> entry, HashSet<Tensor<T>> relevant)
+    {
+        if (entry.InputsOverflow is not null)
+            return entry.InputsOverflow.Where(input => input is not null).Any(relevant.Contains);
+        if (IsIn(entry.Input0, relevant)) return true;
+        if (entry.InputCount >= 2 && IsIn(entry.Input1, relevant)) return true;
+        return entry.InputCount >= 3 && IsIn(entry.Input2, relevant);
+    }
+
+    private static bool IsIn(Tensor<T>? input, HashSet<Tensor<T>> relevant) => input is not null && relevant.Contains(input);
+
     internal static bool TryCompositeBackward(Tensor<T> gradOutput, Tensor<T>[] inputs, IEngine engine,
         Dictionary<Tensor<T>, Tensor<T>> grads, Func<IEngine, Tensor<T>> composite)
     {
@@ -164,9 +189,12 @@ internal static partial class BackwardFunctions<T>
         var tape = GradientTape<T>.Current;
         // A bounded tape with no room left would drop the composite's ops, so walking it could reach no input at all.
         if (tape is null || tape.IsAtCapacity) return false;
+        // Only the inputs the running pass needs (issue #1855): an input no requested source reaches (a frozen weight,
+        // a constant) gets no gradient, so neither its accumulation nor the part of the walk leading only to it runs.
         var sources = new List<Tensor<T>>(inputs.Length);
-        foreach (var input in inputs)
-            if (input is not null && !sources.Exists(s => ReferenceEquals(s, input))) sources.Add(input);
+        foreach (var input in inputs.Where(i => i is not null && DifferentiableOps.IsGradientRequired(i)))
+            if (!sources.Exists(s => ReferenceEquals(s, input))) sources.Add(input);
+        if (sources.Count == 0) return true;
 
         var entries = tape.Entries;
         int start = entries.Count;
@@ -183,18 +211,34 @@ internal static partial class BackwardFunctions<T>
         }
         int end = entries.Count;
 
+        // The running pass's relevance filter describes its own graph: the composite's intermediates were recorded after
+        // it was built, so under it every one of them would look unreachable and the walk would drop the gradients the
+        // composite needs. Scope the filter to this walk instead: the composite's entries reachable from the needed
+        // inputs, in recording (forward topological) order. Only the walk's gradient work is pruned; the composite's
+        // ops, and the backward ops of every reachable entry, are recorded as before.
+        var relevant = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+        foreach (var source in sources) relevant.Add(source);
+        for (int i = start; i < end; i++)
+        {
+            ref var entry = ref entries[i];
+            if (entry.Output is null) continue;
+            if (EntryReaches(ref entry, relevant)) relevant.Add(entry.Output);
+        }
+
         var local = new Dictionary<Tensor<T>, Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance) { [result] = gradOutput };
         var savedIndexed = DifferentiableOps._indexedGrads;
         var savedSparse = DifferentiableOps._indexedSparseGrads;
         DifferentiableOps._indexedGrads = null;
         DifferentiableOps._indexedSparseGrads = null;
+        using var localRelevance = DifferentiableOps.PushGradientRelevance(relevant);
         try
         {
             for (int i = end - 1; i >= start; i--)
             {
                 // Copy what the backward needs: the walk's own backward ops append to (and may grow) the arena.
                 var entry = entries[i];
-                if (entry.Output is null || !local.TryGetValue(entry.Output, out var upstream)) continue;
+                if (entry.Output is null || !relevant.Contains(entry.Output)
+                    || !local.TryGetValue(entry.Output, out var upstream)) continue;
                 var entryInputs = entry.GetInputsArray();
                 var previousOwners = DifferentiableOps.BeginBackwardStep<T>();
                 try

@@ -14089,23 +14089,32 @@ KERNEL VARIANTS (A/B testing):
                 throw new ArgumentException($"modelDim ({modelDim}) must equal numHeads * headDim ({numHeads * headDim}).");
             if (headDim > Kernels.GlaKernels.MaxHeadDim)
                 throw new InvalidOperationException($"GLA headDim ({headDim}) exceeds max ({Kernels.GlaKernels.MaxHeadDim}).");
-            if (!_kernelCache.TryGetValue("gla_scan_backward_ckpt", out var backward))
-                throw new GpuCapabilityUnavailableException("OpenCL kernel not found: gla_scan_backward_ckpt");
+            if (!_kernelCache.TryGetValue("gla_scan_backward_slices", out var backward)
+                || !_kernelCache.TryGetValue("gla_scan_backward_reduce_slices", out var reduceSlices))
+                throw new GpuCapabilityUnavailableException("OpenCL kernel not found: gla_scan_backward_slices");
+            // The kernel's reductions assume full SliceThreads-item groups; a device or compiled kernel that cannot hold
+            // that many leaves the op to another engine.
+            if (backward.MaxWorkGroupSize < (ulong)Kernels.GlaKernels.SliceThreads)
+                throw new GpuCapabilityUnavailableException(
+                    $"gla_scan_backward_slices needs {Kernels.GlaKernels.SliceThreads} work items per group; this device allows {backward.MaxWorkGroupSize}.");
 
-            long totalLong = checked((long)batch * numHeads * headDim);
-            if (totalLong > int.MaxValue)
+            // gla_scan_backward_slices: one work group per (batch, head, key-column slice), every reduction in a fixed
+            // order and every output element stored (deterministic, no atomics, no zero-fill). State checkpoints every
+            // `chunk` steps plus one chunk of recomputed states instead of the full trajectory (GlaScanCheckpoint). With
+            // several slices dV/dG come out as per-slice partials that gla_scan_backward_reduce_slices adds in order.
+            int nSlices = Kernels.GlaKernels.SliceCount(headDim);
+            long groupsLong = checked((long)batch * numHeads * nSlices);
+            long nVLong = checked((long)batch * seqLen * modelDim), nGLong = checked((long)batch * seqLen * numHeads);
+            if (groupsLong * Kernels.GlaKernels.SliceThreads > int.MaxValue || (nVLong + nGLong) * nSlices > int.MaxValue)
                 throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions exceed OpenCL launch/buffer limits.");
-            // State checkpoints every `chunk` steps plus one chunk of recomputed states instead of the full
-            // batch*heads*seqLen*headDim^2 trajectory (GlaScanCheckpoint).
+            int nV = (int)nVLong, nG = (int)nGLong;
             var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
             using var ckptBuf = AllocateBuffer(ckptLen);
             using var scratchBuf = AllocateBuffer(scratchLen);
-            Fill(dQ, 0f, batch * seqLen * modelDim);
-            Fill(dK, 0f, batch * seqLen * modelDim);
-            Fill(dG, 0f, batch * seqLen * numHeads);
-            int total = (int)totalLong;
-            int localSize = CalculateOptimalWorkGroupSize1D(total);
-            int globalSize = ((total + localSize - 1) / localSize) * localSize;
+            using var vParts = nSlices > 1 ? AllocateBuffer(nSlices * nV) : null;
+            using var gParts = nSlices > 1 ? AllocateBuffer(nSlices * nG) : null;
+            var dvTarget = vParts ?? dV;
+            var dgTarget = gParts ?? dG;
             uint arg = 0;
             backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dOut).Buffer.Handle);
             backward.SetArg(arg++, ((DirectOpenClGpuBuffer)q).Buffer.Handle);
@@ -14116,15 +14125,29 @@ KERNEL VARIANTS (A/B testing):
             backward.SetArg(arg++, ((DirectOpenClGpuBuffer)scratchBuf).Buffer.Handle);
             backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dQ).Buffer.Handle);
             backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dK).Buffer.Handle);
-            backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dV).Buffer.Handle);
-            backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dG).Buffer.Handle);
+            backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dvTarget).Buffer.Handle);
+            backward.SetArg(arg++, ((DirectOpenClGpuBuffer)dgTarget).Buffer.Handle);
             backward.SetArg(arg++, batch);
             backward.SetArg(arg++, seqLen);
             backward.SetArg(arg++, modelDim);
             backward.SetArg(arg++, numHeads);
             backward.SetArg(arg++, headDim);
-            backward.SetArg(arg, chunk);
-            backward.Execute1D(globalSize, localSize);
+            backward.SetArg(arg++, chunk);
+            backward.SetArg(arg, nSlices);
+            backward.Execute1D((int)groupsLong * Kernels.GlaKernels.SliceThreads, Kernels.GlaKernels.SliceThreads);
+            if (vParts is null) return;
+
+            int total = nV + nG;
+            int localSize = CalculateOptimalWorkGroupSize1D(total);
+            arg = 0;
+            reduceSlices.SetArg(arg++, ((DirectOpenClGpuBuffer)vParts).Buffer.Handle);
+            reduceSlices.SetArg(arg++, ((DirectOpenClGpuBuffer)gParts!).Buffer.Handle);
+            reduceSlices.SetArg(arg++, ((DirectOpenClGpuBuffer)dV).Buffer.Handle);
+            reduceSlices.SetArg(arg++, ((DirectOpenClGpuBuffer)dG).Buffer.Handle);
+            reduceSlices.SetArg(arg++, nV);
+            reduceSlices.SetArg(arg++, nG);
+            reduceSlices.SetArg(arg, nSlices);
+            reduceSlices.Execute1D(((total + localSize - 1) / localSize) * localSize, localSize);
         }
 
         // ── Fused xLSTM (mLSTM) scan forward (#1464) ────────────────────────────────────────

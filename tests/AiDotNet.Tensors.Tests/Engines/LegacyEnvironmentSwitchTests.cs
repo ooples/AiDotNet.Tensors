@@ -95,6 +95,8 @@ public sealed class LegacyEnvironmentSwitchTests
         "AIDOTNET_INFGRAPH_WARMUP", "AIDOTNET_AUTOCAST", "AIDOTNET_VERBOSE_INIT", "AIDOTNET_GPU_COUNT",
         // #1803 (and the older megabyte form of the same threshold).
         "AIDOTNET_GPU_POOL_RELEASE_THRESHOLD_BYTES", "AIDOTNET_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB",
+        // CPU convolution 512-bit tiles (CpuConvolutionOptions).
+        "AIDOTNET_DIRECT_CONV_AVX512",
     }.Select(v => new object[] { v });
 
     // A switch under test: its option, a value the variable sets (not the default) as text and as the option's value,
@@ -277,7 +279,7 @@ public sealed class LegacyEnvironmentSwitchTests
         ["src/AiDotNet.Tensors/Engines/Simd/AdamMomentKernels.cs"] = 1,
         ["src/AiDotNet.Tensors/Engines/Simd/Conv1x1Gemm.cs"] = 1,
         ["src/AiDotNet.Tensors/Engines/Simd/DepthwiseConv3x3.Avx512.cs"] = 1,
-        ["src/AiDotNet.Tensors/Engines/Simd/DirectConvAvx2.cs"] = 4,
+        ["src/AiDotNet.Tensors/Engines/Simd/DirectConvAvx2.cs"] = 3,
         ["src/AiDotNet.Tensors/Engines/Simd/JitGemmAvx2.cs"] = 2,
         ["src/AiDotNet.Tensors/Engines/Simd/SimdGemm.NarrowN512.cs"] = 1,
         ["src/AiDotNet.Tensors/Engines/Simd/SimdGemm.Vector512Direct.cs"] = 3,

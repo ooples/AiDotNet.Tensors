@@ -52,6 +52,13 @@ public abstract class HeadToHeadTestBase
     private void Report(HeadToHeadNetworkHarness.CaseResult r)
     {
         _output.WriteLine($"{r.Network} on {r.Device} [{r.MachineKey}]  torch {r.Torch.Version} vs {r.Tensors.Framework} {r.Tensors.Version}");
+        // Which CPU tiles our side ran: a hosted runner of one CPU model may or may not expose AVX-512 (#1445), and the
+        // 512-bit direct-convolution tiles can be switched off, so a ratio is only attributable with these.
+        if (r.Device == "cpu")
+            _output.WriteLine($"  cpu kernels: vector512={System.Runtime.Intrinsics.Vector512.IsHardwareAccelerated} " +
+                $"avx512f={System.Runtime.Intrinsics.X86.Avx512F.IsSupported} " +
+                $"direct-conv-512={AiDotNet.Tensors.Engines.Simd.DirectConvAvx2.UsesAvx512Kernel} " +
+                $"half-rate-512={AiDotNet.Tensors.Engines.Simd.CpuMicroarchitecture.HalfRateVector512}");
         _output.WriteLine($"  {"phase",-10} {"torch ms",10} {"ours ms",10} {"ratio",7}");
         foreach (var phase in new[] { "forward", "backward", "optimizer", "step" })
         {

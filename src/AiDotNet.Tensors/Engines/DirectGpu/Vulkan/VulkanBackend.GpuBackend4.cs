@@ -791,23 +791,67 @@ public sealed unsafe partial class VulkanBackend : IGatedDeltaNetBackwardBackend
     {
         if (batch <= 0 || seqLen <= 0 || modelDim <= 0 || numHeads <= 0 || headDim <= 0)
             throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions must be positive.");
-        long totalLong = checked((long)batch * numHeads * headDim);
-        if (totalLong > int.MaxValue)
+        if (modelDim != numHeads * headDim)
+            throw new ArgumentException($"modelDim ({modelDim}) must equal numHeads * headDim ({numHeads * headDim}).");
+        if (headDim > VulkanRecurrenceKernels.GlaSliceMaxHeadDim)
+            throw new InvalidOperationException(
+                $"GLA headDim ({headDim}) exceeds max ({VulkanRecurrenceKernels.GlaSliceMaxHeadDim}).");
+        // GlaBackwardSlices: one workgroup per (batch, head, key-column slice), every reduction in a fixed order and
+        // every output element stored (deterministic, no atomics, no zero-fill). State checkpoints every `chunk` steps
+        // plus one chunk of recomputed states instead of the full trajectory (GlaScanCheckpoint). With several slices
+        // dV/dG come out as per-slice partials that GlaBackwardReduceSlices adds in slice order.
+        int nSlices = (headDim + VulkanRecurrenceKernels.GlaSliceColumns - 1) / VulkanRecurrenceKernels.GlaSliceColumns;
+        long groupsLong = checked((long)batch * numHeads * nSlices);
+        long nVLong = checked((long)batch * seqLen * modelDim), nGLong = checked((long)batch * seqLen * numHeads);
+        if (groupsLong * VulkanKernels.WorkgroupSize > int.MaxValue || (nVLong + nGLong) * nSlices > int.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions exceed Vulkan launch/buffer limits.");
-        int total = (int)totalLong;
-        // dQ/dK/dG are atomic accumulators in the backward kernel; zero them here so the
-        // method is self-contained and correct even if the caller reuses dirty buffers.
-        Fill(dQ, 0f, batch * seqLen * modelDim);
-        Fill(dK, 0f, batch * seqLen * modelDim);
-        Fill(dG, 0f, batch * seqLen * numHeads);
-        // State checkpoints every `chunk` steps plus one chunk of recomputed states instead of the full
-        // batch*heads*seqLen*headDim^2 trajectory (GlaScanCheckpoint).
+        // One X dimension of workgroups for the slice pass and for the reduction (one invocation per dV and dG
+        // element): past the device's limit the op is unavailable here (the engine then runs it elsewhere), not an
+        // error. Both are checked before anything is dispatched, so no output is left half written.
+        long maxGroups = _device.Limits.maxComputeWorkGroupCountX;
+        if (groupsLong > maxGroups)
+            throw new GpuCapabilityUnavailableException(
+                $"GLA backward needs {groupsLong} workgroups; this Vulkan device dispatches at most {maxGroups}.");
+        long reduceGroups = nSlices > 1
+            ? (nVLong + nGLong + VulkanKernels.WorkgroupSize - 1) / VulkanKernels.WorkgroupSize : 0;
+        if (reduceGroups > maxGroups)
+            throw new GpuCapabilityUnavailableException(
+                $"GLA backward's slice reduction needs {reduceGroups} workgroups; this Vulkan device dispatches at most {maxGroups}.");
+        int nV = (int)nVLong, nG = (int)nGLong;
         var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
-        using var ckpt = AllocateBuffer(ckptLen);
-        using var scratch = AllocateBuffer(scratchLen);
-        var pc = new[] { (uint)batch, (uint)seqLen, (uint)modelDim, (uint)numHeads, (uint)headDim, (uint)chunk };
-        GlslNaryOp(VulkanRecurrenceKernels.GlaBackwardCheckpointed,
-            new[] { dOut, q, k, v, gate, ckpt, scratch, dQ, dK, dV, dG }, total, pc);
+        // Inside a batch the dispatches below are only recorded; disposing the workspaces here would return them to the
+        // pool for another allocation to take before they run. The queued release holds them until the batch has
+        // completed (as GatedDeltaNetScanBackward does).
+        var release = (IQueuedBufferRelease)this;
+        IGpuBuffer? ckpt = null, scratch = null, vParts = null, gParts = null;
+        try
+        {
+            // Released below (queued past the batch): not charged toward the reclaim collections.
+            using (DeviceMemoryReclaim.EnterScopedScratch())
+            {
+                ckpt = AllocateBuffer(ckptLen);
+                scratch = AllocateBuffer(scratchLen);
+                if (nSlices > 1)
+                {
+                    vParts = AllocateBuffer(nSlices * nV);
+                    gParts = AllocateBuffer(nSlices * nG);
+                }
+            }
+            var pc = new[] { (uint)batch, (uint)seqLen, (uint)modelDim, (uint)numHeads, (uint)headDim, (uint)chunk, (uint)nSlices };
+            GlslNaryOp(VulkanRecurrenceKernels.GlaBackwardSlices,
+                new[] { dOut, q, k, v, gate, ckpt, scratch, dQ, dK, vParts ?? dV, gParts ?? dG },
+                (int)groupsLong * VulkanKernels.WorkgroupSize, pc);
+            if (vParts is not null)
+                GlslNaryOp(VulkanRecurrenceKernels.GlaBackwardReduceSlices, new[] { vParts, gParts!, dV, dG }, nV + nG,
+                    new[] { (uint)nV, (uint)nG, (uint)nSlices });
+        }
+        finally
+        {
+            if (ckpt is not null) release.ReleaseAfterQueuedWork(ckpt);
+            if (scratch is not null) release.ReleaseAfterQueuedWork(scratch);
+            if (vParts is not null) release.ReleaseAfterQueuedWork(vParts);
+            if (gParts is not null) release.ReleaseAfterQueuedWork(gParts);
+        }
     }
 
     public void XLstmScanForward(

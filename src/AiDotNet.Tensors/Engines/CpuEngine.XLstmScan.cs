@@ -578,12 +578,12 @@ public partial class CpuEngine
                 batch, seqLen, modelDim, numHeads, headDim);
         }
 
-        DifferentiableOps.AccumulateGrad(grads, qProj, dQ, engine);
-        DifferentiableOps.AccumulateGrad(grads, kProj, dK, engine);
-        DifferentiableOps.AccumulateGrad(grads, vProj, dV, engine);
-        DifferentiableOps.AccumulateGrad(grads, iGate, dI, engine);
-        DifferentiableOps.AccumulateGrad(grads, fGate, dF, engine);
-        DifferentiableOps.AccumulateGrad(grads, oGate, dO, engine);
+        if (DifferentiableOps.IsGradientRequired(qProj)) DifferentiableOps.AccumulateGrad(grads, qProj, dQ, engine);
+        if (DifferentiableOps.IsGradientRequired(kProj)) DifferentiableOps.AccumulateGrad(grads, kProj, dK, engine);
+        if (DifferentiableOps.IsGradientRequired(vProj)) DifferentiableOps.AccumulateGrad(grads, vProj, dV, engine);
+        if (DifferentiableOps.IsGradientRequired(iGate)) DifferentiableOps.AccumulateGrad(grads, iGate, dI, engine);
+        if (DifferentiableOps.IsGradientRequired(fGate)) DifferentiableOps.AccumulateGrad(grads, fGate, dF, engine);
+        if (DifferentiableOps.IsGradientRequired(oGate)) DifferentiableOps.AccumulateGrad(grads, oGate, dO, engine);
     }
 
     // The create-graph path of XLstmScanBackward, kept out of it so its first-order path allocates no closure.

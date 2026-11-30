@@ -537,14 +537,48 @@ public class GpuCpuConsistencyTests : IClassFixture<DirectGpuTensorEngineTestFix
     [InlineData(16, 256, 4, 65)]  // a downstream training step (batch 16, seq 256, 4 heads of 64 + normaliser)
     [InlineData(3, 37, 2, 65)]    // a linear-attention scan width (64 + normaliser), seqLen not a multiple of the chunk
     [InlineData(2, 20, 3, 8)]
-    [InlineData(2, 33, 2, 64)]    // even head dim: the odd tile stride keeps banks distinct
-    [InlineData(1, 17, 2, 100)]   // 10,000 state elements: 10 per thread
-    [InlineData(1, 17, 1, 108)]   // the widest head the tiled kernel takes (shared 47.8 KB)
-    [InlineData(1, 17, 1, 109)]   // one wider: the atomic checkpoint kernel
+    [InlineData(2, 33, 2, 64)]
+    [InlineData(2, 14, 2, 64)]    // the tile kernel with an even head dim: the odd tile stride keeps banks distinct
+    [InlineData(1, 17, 2, 100)]
+    [InlineData(1, 15, 2, 100)]   // under 16 steps, the 1024-thread tile: 10,000 state elements, 10 per thread
+    [InlineData(1, 17, 1, 108)]   // chunk-parallel, 128-column variant (chunk 3)
+    [InlineData(1, 17, 1, 109)]
     [InlineData(1, 17, 1, 128)]
+    [InlineData(2, 300, 1, 65)]   // a long sequence: 75 chunk-parallel chunks of 4 (96-column variant)
+    [InlineData(1, 1, 2, 65)]     // one step: the 1024-thread tile (under 16 steps)
+    [InlineData(1, 15, 1, 108)]   // the widest head the tiled kernel takes (shared 47.8 KB)
+    [InlineData(1, 15, 1, 109)]   // one wider, still under 16 steps: the column-slice kernel
+    [InlineData(2, 13, 2, 256)]   // the widest head: 8 column slices, 32 rows per thread
+    [InlineData(1, 40, 1, 200)]   // chunk-parallel, 256-column variant (chunk 2)
     public void GlaScanBackward_MatchesHostBptt(int batch, int seqLen, int numHeads, int headDim)
     {
         SkipIfNoDirectGpu();
+        GlaScanBackwardMatchesHostBptt(batch, seqLen, numHeads, headDim);
+    }
+
+    // Outside deterministic mode heads past the tile kernel without a chunk-parallel plan (here: under 16 steps) take the
+    // atomic warp-per-row kernel instead of the column slices.
+    [SkippableTheory]
+    [InlineData(1, 15, 1, 109)]
+    [InlineData(2, 13, 2, 256)]
+    [InlineData(2, 20, 2, 65)]
+    public void GlaScanBackward_NonDeterministicMode_MatchesHostBptt(int batch, int seqLen, int numHeads, int headDim)
+    {
+        SkipIfNoDirectGpu();
+        bool? saved = AiDotNet.Tensors.Helpers.BlasProvider.GetThreadLocalDeterministicMode();
+        try
+        {
+            AiDotNet.Tensors.Helpers.BlasProvider.SetThreadLocalDeterministicMode(false);
+            GlaScanBackwardMatchesHostBptt(batch, seqLen, numHeads, headDim);
+        }
+        finally
+        {
+            AiDotNet.Tensors.Helpers.BlasProvider.SetThreadLocalDeterministicMode(saved);
+        }
+    }
+
+    private void GlaScanBackwardMatchesHostBptt(int batch, int seqLen, int numHeads, int headDim)
+    {
         int modelDim = numHeads * headDim;
         var shape = new[] { batch, seqLen, modelDim };
         float[] Wave(int n, double phase, double scale) =>
@@ -2229,6 +2263,10 @@ public class GpuCpuConsistencyTests : IClassFixture<DirectGpuTensorEngineTestFix
     [InlineData(5, 4097)]
     [InlineData(3, 512)]     // the row-kernel threshold
     [InlineData(4, 511)]     // just below it: the one-thread-per-row kernel
+    [InlineData(5, 513)]     // ragged: one past the threshold, two past a thread slice of 256
+    [InlineData(10, 1000)]   // every row pattern twice
+    [InlineData(4096, 16)]   // many narrow rows: one thread per row
+    [InlineData(1500, 600)]  // many wide rows: one block per row
     public void ArgMaxArgMin_WideRows_MatchCpuScanExactly(int rows, int width)
     {
         SkipIfNoDirectGpu();

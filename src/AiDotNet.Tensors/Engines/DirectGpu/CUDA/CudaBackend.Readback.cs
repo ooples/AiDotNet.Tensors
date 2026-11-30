@@ -34,6 +34,7 @@ public sealed partial class CudaBackend : IDeviceReadbackFactory
 
         public void Enqueue(IGpuBuffer source, int byteCount)
         {
+            _backend.CountHostTransferIfCapturing();
             if (source is null) throw new ArgumentNullException(nameof(source));
             if (byteCount <= 0 || byteCount > _capacity) throw new ArgumentOutOfRangeException(nameof(byteCount));
             if (_pinned == IntPtr.Zero) throw new ObjectDisposedException(nameof(CudaDeviceReadback));

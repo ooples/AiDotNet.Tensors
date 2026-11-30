@@ -1445,6 +1445,9 @@ AiDotNet.Tensors.Engines.Compilation.Codegen.CudaGraph.SegmentedBlockCudaGraphRu
 *REMOVED*AiDotNet.Tensors.Engines.CpuEngine.TensorCopy<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! source, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! destination) -> void
 virtual AiDotNet.Tensors.Engines.CpuEngine.TensorCopy<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! source, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! destination) -> void
 override AiDotNet.Tensors.Engines.DirectGpuTensorEngine.TensorCopy<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! source, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! destination) -> void
+AiDotNet.Tensors.Engines.CpuConvolutionOptions
+static AiDotNet.Tensors.Engines.CpuConvolutionOptions.UseAvx512Convolution.get -> bool
+static AiDotNet.Tensors.Engines.CpuConvolutionOptions.UseAvx512Convolution.set -> void
 AiDotNet.Tensors.Engines.Compilation.CompiledTrainingOptions
 AiDotNet.Tensors.Engines.DevicePrimitives.GpuMemorySnapshot.DeviceOtherBytes.get -> long
 AiDotNet.Tensors.Engines.DevicePrimitives.GpuMemorySnapshot.DeviceTotalBytes.get -> long

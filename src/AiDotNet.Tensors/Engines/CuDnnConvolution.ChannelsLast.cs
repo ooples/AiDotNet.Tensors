@@ -354,6 +354,7 @@ public sealed partial class CuDnnConvolution
         try
         {
             ulong scratchSize = ChannelsLastMaxWorkspace;
+            AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();
             if (CuBlasNative.cuMemAlloc(out scratch, scratchSize) != CudaResult.Success)
             {
                 scratch = IntPtr.Zero;

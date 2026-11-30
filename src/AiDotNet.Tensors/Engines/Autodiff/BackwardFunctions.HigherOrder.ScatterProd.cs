@@ -37,9 +37,14 @@ internal static partial class BackwardFunctions<T>
                 groups[factors.Count] = group = new List<int>();
             group.Add(dst);
         }
+        // Only the parts a requested gradient reads are built (#1855): the source's needs every prefix and
+        // contribution, the tensor's (with includeSelf) only the product of each group's factors.
+        bool needSelf = DifferentiableOps.IsGradientRequired(tensor);
+        bool needSource = DifferentiableOps.IsGradientRequired(source);
+        if (!needSelf && !needSource) return;
         var selfParts = new List<Tensor<T>>();
-        var selfPositions = new List<int>(untouched);
-        if (untouched.Count > 0)
+        var selfPositions = needSelf ? new List<int>(untouched) : new List<int>();
+        if (needSelf && untouched.Count > 0)
         {
             var to = new int[untouched.Count];
             for (int i = 0; i < to.Length; i++) to[i] = i;
@@ -48,8 +53,10 @@ internal static partial class BackwardFunctions<T>
         var sourceParts = new List<Tensor<T>>();
         var sourceTargets = new List<int>();
         var ops = MathHelper.GetNumericOperations<T>();
+        bool needGroupSelf = needSelf && includeSelf;
         foreach (var entry in groups)
         {
+            if (!needSource && !needGroupSelf) break;   // groups add to the source's gradient, or the tensor's with includeSelf
             int depth = entry.Key, count = entry.Value.Count;
             var destinations = entry.Value.ToArray();
             var positions = new int[count];
@@ -61,25 +68,28 @@ internal static partial class BackwardFunctions<T>
             var factors = new Tensor<T>[depth];
             var sourcePositions = new int[depth][];
             var prefix = new Tensor<T>[depth + 1];
-            prefix[0] = includeSelf ? SparseMap(tensor, shape, positions, destinations, null) : ones;
+            if (needSource) prefix[0] = includeSelf ? SparseMap(tensor, shape, positions, destinations, null) : ones;
             for (int i = 0; i < depth; i++)
             {
                 var from = new int[count];
                 for (int j = 0; j < count; j++) from[j] = slots[destinations[j]]![i];
                 sourcePositions[i] = from;
                 factors[i] = SparseMap(source, shape, positions, from, null);
-                prefix[i + 1] = engine.TensorMultiply(prefix[i], factors[i]);
+                if (needSource) prefix[i + 1] = engine.TensorMultiply(prefix[i], factors[i]);
             }
 
             var suffix = ones;
             for (int i = depth - 1; i >= 0; i--)
             {
-                var contribution = engine.TensorMultiply(upstream, engine.TensorMultiply(prefix[i], suffix));
-                sourceParts.Add(contribution);
-                sourceTargets.AddRange(sourcePositions[i]);
-                suffix = engine.TensorMultiply(factors[i], suffix);
+                if (needSource)
+                {
+                    var contribution = engine.TensorMultiply(upstream, engine.TensorMultiply(prefix[i], suffix));
+                    sourceParts.Add(contribution);
+                    sourceTargets.AddRange(sourcePositions[i]);
+                }
+                if (needGroupSelf || i > 0) suffix = engine.TensorMultiply(factors[i], suffix);
             }
-            if (includeSelf)
+            if (needGroupSelf)
             {
                 selfParts.Add(engine.TensorMultiply(upstream, suffix));
                 selfPositions.AddRange(destinations);
@@ -94,7 +104,7 @@ internal static partial class BackwardFunctions<T>
             for (int i = 0; i < from.Length; i++) from[i] = i;
             return SparseMap(packed, (int[])shape.Clone(), targets.ToArray(), from, null);
         }
-        DifferentiableOps.AccumulateGrad(grads, tensor, Assemble(selfParts, selfPositions, tensor._shape), engine);
-        DifferentiableOps.AccumulateGrad(grads, source, Assemble(sourceParts, sourceTargets, source._shape), engine);
+        if (needSelf) DifferentiableOps.AccumulateGrad(grads, tensor, Assemble(selfParts, selfPositions, tensor._shape), engine);
+        if (needSource) DifferentiableOps.AccumulateGrad(grads, source, Assemble(sourceParts, sourceTargets, source._shape), engine);
     }
 }

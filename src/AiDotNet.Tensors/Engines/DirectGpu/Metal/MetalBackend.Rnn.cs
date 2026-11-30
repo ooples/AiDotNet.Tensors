@@ -39,8 +39,11 @@ public partial class MetalBackend : IGatedDeltaNetBackwardBackend, IGatedDeltaRu
             new[] { M(q), M(k), M(v), M(gate), M(output) },
             new[] { batch, seqLen, modelDim, numHeads, headDim });
 
-    // GLA BPTT backward — real MSL kernel (checkpointed recompute + reverse sweep with CAS float
-    // atomics for the cross-row dQ/dK/dG). dQ/dK/dG must be pre-zeroed (the atomic accumulators).
+    // GLA BPTT backward — real MSL kernels: gla_scan_backward_slices, one 256-thread threadgroup per (batch, head,
+    // key-column slice), every reduction in a fixed order and every output element stored (deterministic, no atomics,
+    // no zero-fill); with several slices dV/dG come out as per-slice partials that gla_scan_backward_reduce_slices adds
+    // in slice order.
+
     public void GlaScanBackward(
         IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
         IGpuBuffer dQ, IGpuBuffer dK, IGpuBuffer dV, IGpuBuffer dG,
@@ -48,23 +51,43 @@ public partial class MetalBackend : IGatedDeltaNetBackwardBackend, IGatedDeltaRu
     {
         if (batch <= 0 || seqLen <= 0 || modelDim <= 0 || numHeads <= 0 || headDim <= 0)
             throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions must be positive.");
-        long totalLong = checked((long)batch * numHeads * headDim);
-        if (totalLong > int.MaxValue)
+        if (modelDim != numHeads * headDim)
+            throw new ArgumentException($"modelDim ({modelDim}) must equal numHeads * headDim ({numHeads * headDim}).");
+        if (headDim > MetalRecurrenceKernels.MaxHeadDim)
+            throw new InvalidOperationException($"GLA headDim ({headDim}) exceeds max ({MetalRecurrenceKernels.MaxHeadDim}).");
+        const int GlaSliceThreads = MetalRecurrenceKernels.GlaSliceThreads;
+        int nSlices = (headDim + MetalRecurrenceKernels.GlaSliceColumns - 1) / MetalRecurrenceKernels.GlaSliceColumns;
+        long groupsLong = checked((long)batch * numHeads * nSlices);
+        long nVLong = checked((long)batch * seqLen * modelDim), nGLong = checked((long)batch * seqLen * numHeads);
+        if (groupsLong * GlaSliceThreads > int.MaxValue || (nVLong + nGLong) * nSlices > int.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions exceed Metal launch/buffer limits.");
-        int total = (int)totalLong;
-        // dQ/dK/dG are atomic accumulators in the backward kernel; zero them here so the
-        // method is self-contained and correct even if the caller reuses dirty buffers.
-        Fill(dQ, 0f, batch * seqLen * modelDim);
-        Fill(dK, 0f, batch * seqLen * modelDim);
-        Fill(dG, 0f, batch * seqLen * numHeads);
+        int nV = (int)nVLong, nG = (int)nGLong;
+        ThrowIfDisposed();
+        var pipeline = GetPipeline("Recurrence", _recurrenceLibrary, "gla_scan_backward_slices");
+        if (pipeline.MaxTotalThreadsPerThreadgroup < GlaSliceThreads)
+            throw new GpuCapabilityUnavailableException(
+                $"gla_scan_backward_slices needs {GlaSliceThreads} threads per threadgroup; the pipeline allows {pipeline.MaxTotalThreadsPerThreadgroup}.");
         // State checkpoints every `chunk` steps plus one chunk of recomputed states instead of the full
         // batch*heads*seqLen*headDim^2 trajectory (GlaScanCheckpoint).
         var (chunk, ckptLen, scratchLen) = GlaScanCheckpoint.Plan(batch, seqLen, numHeads, headDim);
         using var ckpt = AllocateBuffer(ckptLen);
         using var scratch = AllocateBuffer(scratchLen);
-        DispatchRecurrence("gla_scan_backward_ckpt", total,
-            new[] { M(dOut), M(q), M(k), M(v), M(gate), M(ckpt), M(scratch), M(dQ), M(dK), M(dV), M(dG) },
-            new[] { batch, seqLen, modelDim, numHeads, headDim, chunk });
+        using var vParts = nSlices > 1 ? AllocateBuffer(nSlices * nV) : null;
+        using var gParts = nSlices > 1 ? AllocateBuffer(nSlices * nG) : null;
+        using (var encoder = _commandQueue.CreateScopedComputeEncoder())
+        {
+            encoder.SetPipelineState(pipeline.Handle);
+            int idx = 0;
+            foreach (var buf in new[] { M(dOut), M(q), M(k), M(v), M(gate), M(ckpt), M(scratch), M(dQ), M(dK), M(vParts ?? dV), M(gParts ?? dG) })
+                encoder.SetBuffer(buf, idx++);
+            foreach (var sc in new[] { batch, seqLen, modelDim, numHeads, headDim, chunk, nSlices })
+                encoder.SetBytes(sc, (ulong)idx++);
+            encoder.DispatchThreadgroups(
+                new MetalNativeBindings.MTLSize((ulong)groupsLong, 1, 1), new MetalNativeBindings.MTLSize(GlaSliceThreads, 1, 1));
+        }
+        if (vParts is null) return;
+        DispatchRecurrence("gla_scan_backward_reduce_slices", nV + nG,
+            new[] { M(vParts), M(gParts!), M(dV), M(dG) }, new[] { nV, nG, nSlices });
     }
 
     public void XLstmScanForward(

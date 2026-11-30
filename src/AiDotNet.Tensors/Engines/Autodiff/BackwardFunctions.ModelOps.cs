@@ -78,12 +78,12 @@ internal static partial class BackwardFunctions<T>
             }
         }
 
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], RoIAlignPlan.FromDoubles<T>(emitGrad, (int[])inputs[0]._shape.Clone()), engine);
-        DifferentiableOps.AccumulateGrad(grads, inputs[1], RoIAlignPlan.FromDoubles<T>(transGrad, (int[])inputs[1]._shape.Clone()), engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], RoIAlignPlan.FromDoubles<T>(emitGrad, (int[])inputs[0]._shape.Clone()), engine);
+        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], RoIAlignPlan.FromDoubles<T>(transGrad, (int[])inputs[1]._shape.Clone()), engine);
         int next = 2;
         if (s.HasStart)
         {
-            DifferentiableOps.AccumulateGrad(grads, inputs[next], RoIAlignPlan.FromDoubles<T>(startGrad, (int[])inputs[next]._shape.Clone()), engine);
+            if (DifferentiableOps.IsGradientRequired(inputs[next])) DifferentiableOps.AccumulateGrad(grads, inputs[next], RoIAlignPlan.FromDoubles<T>(startGrad, (int[])inputs[next]._shape.Clone()), engine);
             next++;
         }
         if (s.HasEnd)

@@ -56,7 +56,8 @@ internal static partial class BackwardFunctions<T>
         using (new NoGradScope<T>()) values = KernelGrads(backward, gradOutput, inputs, output, savedState, engine);
         for (int i = 0; i < inputs.Length; i++)
         {
-            if (values[i] is not { } value) continue;
+            // Frozen inputs (issue #1855) have no value from the filtered kernel and get no node.
+            if (values[i] is not { } value || !DifferentiableOps.IsGradientRequired(inputs[i])) continue;
             int slot = i;
             var grad = LinearGrad(opName, gradOutput, () => value, (e, w) =>
             {
@@ -86,7 +87,8 @@ internal static partial class BackwardFunctions<T>
         int n = inputs.Length;
         for (int i = 0; i < n; i++)
         {
-            if (values[i] is not { } value) continue;
+            // Frozen inputs (issue #1855) have no value from the filtered kernel and get no node.
+            if (values[i] is not { } value || !DifferentiableOps.IsGradientRequired(inputs[i])) continue;
             int slot = i;
             var nodeInputs = new Tensor<T>[n + 1];
             nodeInputs[0] = gradOutput;
@@ -97,7 +99,8 @@ internal static partial class BackwardFunctions<T>
                 var replaced = new Tensor<T>[n];
                 Array.Copy(ins, 1, replaced, 0, n);
                 replaced[slot] = w;
-                DifferentiableOps.AccumulateGrad(g, upstream, forward(e, replaced), e);
+                if (DifferentiableOps.IsGradientRequired(upstream))
+                    DifferentiableOps.AccumulateGrad(g, upstream, forward(e, replaced), e);
                 var others = KernelGrads(backward, upstream, replaced, output, savedState, e);
                 for (int j = 0; j < n; j++)
                 {
@@ -119,8 +122,10 @@ internal static partial class BackwardFunctions<T>
         Tensor<T>[] inputs, Tensor<T> output, object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
         if (!CreatesGraph) return false;
+        if (!DifferentiableOps.IsGradientRequired(inputs[0])) return true;
+        // The adjoint maps a cotangent whatever a later pass's filter says of inputs[0]: run the kernel unfiltered.
         var grad = DiagonalLinearGrad(opName, gradOutput, engine, (e, w) =>
-            KernelGrads(backward, w, inputs, output, savedState, e)[0]
+            KernelGrads(backward, w, inputs, output, savedState, e, unfiltered: true)[0]
             ?? throw new InvalidOperationException($"{opName}: the backward gave its input no gradient."));
         DifferentiableOps.AccumulateGrad(grads, inputs[0], grad, engine);
         return true;
