@@ -51,6 +51,8 @@ public sealed class FusedRowAndCodegenSixBackendParityTests
                 $"{backendType.Name} must implement IBiasActivationBackend.");
             Assert.True(typeof(INativeGpuCodegenExecutor).IsAssignableFrom(backendType),
                 $"{backendType.Name} must implement INativeGpuCodegenExecutor.");
+            Assert.True(typeof(IKnowledgeDistillationBackend).IsAssignableFrom(backendType),
+                $"{backendType.Name} must implement IKnowledgeDistillationBackend.");
         }
     }
 

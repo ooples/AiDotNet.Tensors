@@ -61,7 +61,7 @@ internal static class StreamingStrategy
         // -1 from caller = force single-thread (deterministic regression-test path).
         if (options.NumThreads < 0) procs = 1;
         // Determinism comes from either the global BlasProvider switch or the per-call
-        // BlasOptions.Mode. Any source asking for Deterministic wins (OR semantics).
+        // BlasGemmOptions.Mode. Any source asking for Deterministic wins (OR semantics).
         bool isDeterministic = BlasProvider.IsDeterministicMode || options.Mode == BlasMode.Deterministic;
 
         var axis = AxisSelector.Select(
@@ -361,7 +361,7 @@ internal static class StreamingStrategy
     /// A/B switch (AIDOTNET_AVX512_STREAMING=1): AVX-512 hosts run the <see cref="Avx512Streaming"/> kernels ahead of
     /// <see cref="Avx2Streaming"/>. Off by default, since the AVX2 kernels are the faster ones (see RunSerial).
     /// </summary>
-    internal static readonly bool s_avx512Streaming = System.Environment.GetEnvironmentVariable("AIDOTNET_AVX512_STREAMING") == "1";
+    internal static bool s_avx512Streaming => BlasGemmOptions.Avx512Streaming;
 
     /// <summary>
     /// Returns the active streaming kernel's smallest SIMD column tile. A transposed B

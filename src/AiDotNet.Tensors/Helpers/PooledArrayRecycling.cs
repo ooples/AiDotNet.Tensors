@@ -55,6 +55,8 @@ internal static class PooledArrayRecycling
         }
     }
 
+    internal static bool HasListeners => Volatile.Read(ref s_listeners).Length > 0;
+
     /// <summary>Reports <paramref name="array"/> as recycled. One volatile read when no device cache exists.</summary>
     internal static void Notify(object array)
     {

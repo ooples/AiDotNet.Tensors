@@ -1,0 +1,1499 @@
+// Copyright (c) CrowdTrainer LLC. All rights reserved.
+
+using System;
+using static AiDotNet.Tensors.Engines.DirectGpu.Metal.MetalNativeBindings;
+
+namespace AiDotNet.Tensors.Engines.DirectGpu.Metal;
+
+public sealed partial class MetalBackend : IKnowledgeDistillationBackend
+{
+    private const string KnowledgeDistillationLibraryName = "KnowledgeDistillationKernels";
+
+    internal static readonly string[] KnowledgeDistillationMetalKernelNames =
+    {
+        "kd_reduce_loss_strided_f32",
+        "kd_full_fwd_dense_f32",
+        "kd_full_fwd_index_f32",
+        "kd_full_bwd_dense_f32",
+        "kd_full_bwd_index_f32",
+        "kd_sparse_fwd_dense_f32",
+        "kd_sparse_fwd_index_f32",
+        "kd_sparse_bwd_dense_f32",
+        "kd_sparse_bwd_index_f32",
+        "kd_temp_softmax_topk_f32",
+    };
+
+    internal const string MslKnowledgeDistillationSource = @"#include <metal_stdlib>
+using namespace metal;
+
+inline bool aidn_kd_isnan(float v)
+{
+    uint bits = as_type<uint>(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+
+inline bool aidn_kd_isneginf(float v)
+{
+    return as_type<uint>(v) == 0xff800000u;
+}
+
+inline float aidn_kd_max(float a, float b)
+{
+    if (aidn_kd_isnan(a)) return a;
+    if (aidn_kd_isnan(b)) return b;
+    return (b > a) ? b : a;
+}
+
+inline float aidn_kd_tg_reduce_sum(float val, threadgroup float* sdata, uint tid, uint blockSize)
+{
+    sdata[tid] = val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = blockSize >> 1u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] += sdata[tid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float total = sdata[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
+inline float aidn_kd_tg_reduce_max(float val, threadgroup float* sdata, uint tid, uint blockSize)
+{
+    sdata[tid] = val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = blockSize >> 1u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] = aidn_kd_max(sdata[tid], sdata[tid + st]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float res = sdata[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+
+inline bool aidn_kd_topk_before(float va, int ia, float vb, int ib)
+{
+    if (ia < 0) return false;
+    if (ib < 0) return true;
+    bool na = aidn_kd_isnan(va);
+    bool nb = aidn_kd_isnan(vb);
+    if (na != nb) return na;
+    if (!na && va != vb) return va > vb;
+    return ia < ib;
+}
+
+kernel void kd_reduce_loss_strided_f32(
+    device const float* row_stats [[buffer(0)]],
+    device float* loss_out [[buffer(1)]],
+    constant uint& rows [[buffer(2)]],
+    constant uint& stride [[buffer(3)]],
+    constant uint& slot [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint blockSize [[threads_per_threadgroup]])
+{
+    threadgroup float sdata[256];
+    if (rows == 0u) return;
+    float localSum = 0.0f;
+    for (uint r = tid; r < rows; r += blockSize)
+    {
+        localSum += row_stats[r * stride + slot];
+    }
+    float total = aidn_kd_tg_reduce_sum(localSum, sdata, tid, blockSize);
+    if (tid == 0u)
+    {
+        loss_out[0] = total / float(rows);
+    }
+}
+
+kernel void kd_full_fwd_dense_f32(
+    device const float* student_logits [[buffer(0)]],
+    device const float* teacher_logits [[buffer(1)]],
+    device const float* dense_targets [[buffer(2)]],
+    device float* row_stats [[buffer(3)]],
+    constant uint& rows [[buffer(4)]],
+    constant uint& cols [[buffer(5)]],
+    constant float& inv_temp [[buffer(6)]],
+    constant float& temp_sq [[buffer(7)]],
+    constant float& alpha [[buffer(8)]],
+    constant float& soft_weight [[buffer(9)]],
+    constant uint& has_labels [[buffer(10)]],
+    uint groupIdx [[threadgroup_position_in_grid]],
+    uint numGroups [[threadgroups_per_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint blockSize [[threads_per_threadgroup]])
+{
+    threadgroup float sdata[256];
+    if (rows == 0u || cols == 0u) return;
+    float negInf = as_type<float>(0xff800000u);
+
+    for (uint row = groupIdx; row < rows; row += numGroups)
+    {
+        uint baseIdx = row * cols;
+        float lmaxS = negInf;
+        float lmaxT = negInf;
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            lmaxS = aidn_kd_max(lmaxS, student_logits[baseIdx + c]);
+            lmaxT = aidn_kd_max(lmaxT, teacher_logits[baseIdx + c]);
+        }
+        float maxS = aidn_kd_tg_reduce_max(lmaxS, sdata, tid, blockSize);
+        float maxT = aidn_kd_tg_reduce_max(lmaxT, sdata, tid, blockSize);
+        float maxST = maxS * inv_temp;
+        float maxTT = maxT * inv_temp;
+
+        float lsumST = 0.0f;
+        float lsumTT = 0.0f;
+        float lsumS1 = 0.0f;
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            float zs = student_logits[baseIdx + c];
+            lsumST += exp(zs * inv_temp - maxST);
+            lsumTT += exp(teacher_logits[baseIdx + c] * inv_temp - maxTT);
+            if (has_labels != 0u) lsumS1 += exp(zs - maxS);
+        }
+        float lseST = maxST + log(aidn_kd_tg_reduce_sum(lsumST, sdata, tid, blockSize));
+        float lseTT = maxTT + log(aidn_kd_tg_reduce_sum(lsumTT, sdata, tid, blockSize));
+        float lseS1 = (has_labels != 0u) ? (maxS + log(aidn_kd_tg_reduce_sum(lsumS1, sdata, tid, blockSize))) : 0.0f;
+
+        float lkl = 0.0f;
+        float lhard = 0.0f;
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            float zs = student_logits[baseIdx + c];
+            float u = teacher_logits[baseIdx + c] * inv_temp - lseTT;
+            float pT = exp(u);
+            if (pT > 0.0f)
+            {
+                float v = zs * inv_temp - lseST;
+                lkl += pT * (u - v);
+            }
+            if (has_labels != 0u)
+            {
+                float tv = dense_targets[baseIdx + c];
+                if (tv != 0.0f) lhard -= tv * (zs - lseS1);
+            }
+        }
+        float klRow = aidn_kd_tg_reduce_sum(lkl, sdata, tid, blockSize);
+        float hardRow = (has_labels != 0u) ? aidn_kd_tg_reduce_sum(lhard, sdata, tid, blockSize) : 0.0f;
+        if (tid == 0u)
+        {
+            uint st = row * 4u;
+            row_stats[st] = lseST;
+            row_stats[st + 1u] = lseTT;
+            row_stats[st + 2u] = lseS1;
+            row_stats[st + 3u] = soft_weight * (klRow * temp_sq) + alpha * hardRow;
+        }
+    }
+}
+
+kernel void kd_full_fwd_index_f32(
+    device const float* student_logits [[buffer(0)]],
+    device const float* teacher_logits [[buffer(1)]],
+    device const int* target_indices [[buffer(2)]],
+    device float* row_stats [[buffer(3)]],
+    constant uint& rows [[buffer(4)]],
+    constant uint& cols [[buffer(5)]],
+    constant float& inv_temp [[buffer(6)]],
+    constant float& temp_sq [[buffer(7)]],
+    constant float& alpha [[buffer(8)]],
+    constant float& soft_weight [[buffer(9)]],
+    uint groupIdx [[threadgroup_position_in_grid]],
+    uint numGroups [[threadgroups_per_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint blockSize [[threads_per_threadgroup]])
+{
+    threadgroup float sdata[256];
+    if (rows == 0u || cols == 0u) return;
+    float negInf = as_type<float>(0xff800000u);
+
+    for (uint row = groupIdx; row < rows; row += numGroups)
+    {
+        uint baseIdx = row * cols;
+        float lmaxS = negInf;
+        float lmaxT = negInf;
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            lmaxS = aidn_kd_max(lmaxS, student_logits[baseIdx + c]);
+            lmaxT = aidn_kd_max(lmaxT, teacher_logits[baseIdx + c]);
+        }
+        float maxS = aidn_kd_tg_reduce_max(lmaxS, sdata, tid, blockSize);
+        float maxT = aidn_kd_tg_reduce_max(lmaxT, sdata, tid, blockSize);
+        float maxST = maxS * inv_temp;
+        float maxTT = maxT * inv_temp;
+
+        float lsumST = 0.0f;
+        float lsumTT = 0.0f;
+        float lsumS1 = 0.0f;
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            float zs = student_logits[baseIdx + c];
+            lsumST += exp(zs * inv_temp - maxST);
+            lsumTT += exp(teacher_logits[baseIdx + c] * inv_temp - maxTT);
+            lsumS1 += exp(zs - maxS);
+        }
+        float lseST = maxST + log(aidn_kd_tg_reduce_sum(lsumST, sdata, tid, blockSize));
+        float lseTT = maxTT + log(aidn_kd_tg_reduce_sum(lsumTT, sdata, tid, blockSize));
+        float lseS1 = maxS + log(aidn_kd_tg_reduce_sum(lsumS1, sdata, tid, blockSize));
+
+        float lkl = 0.0f;
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            float u = teacher_logits[baseIdx + c] * inv_temp - lseTT;
+            float pT = exp(u);
+            if (pT > 0.0f)
+            {
+                float v = student_logits[baseIdx + c] * inv_temp - lseST;
+                lkl += pT * (u - v);
+            }
+        }
+        float klRow = aidn_kd_tg_reduce_sum(lkl, sdata, tid, blockSize);
+        if (tid == 0u)
+        {
+            int y = target_indices[row];
+            float hardRow = (y >= 0 && uint(y) < cols) ? -(student_logits[baseIdx + uint(y)] - lseS1) : 0.0f;
+            uint st = row * 4u;
+            row_stats[st] = lseST;
+            row_stats[st + 1u] = lseTT;
+            row_stats[st + 2u] = lseS1;
+            row_stats[st + 3u] = soft_weight * (klRow * temp_sq) + alpha * hardRow;
+        }
+    }
+}
+
+kernel void kd_full_bwd_dense_f32(
+    device const float* student_logits [[buffer(0)]],
+    device const float* teacher_logits [[buffer(1)]],
+    device const float* dense_targets [[buffer(2)]],
+    device const float* row_stats [[buffer(3)]],
+    device const float* grad_out [[buffer(4)]],
+    device float* grad_student [[buffer(5)]],
+    constant uint& rows [[buffer(6)]],
+    constant uint& cols [[buffer(7)]],
+    constant float& temp [[buffer(8)]],
+    constant float& inv_temp [[buffer(9)]],
+    constant float& alpha [[buffer(10)]],
+    constant float& soft_weight [[buffer(11)]],
+    constant uint& has_labels [[buffer(12)]],
+    constant uint& add_flag [[buffer(13)]],
+    uint groupIdx [[threadgroup_position_in_grid]],
+    uint numGroups [[threadgroups_per_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint blockSize [[threads_per_threadgroup]])
+{
+    threadgroup float sdata[256];
+    if (rows == 0u || cols == 0u) return;
+    float upstream = grad_out[0] / float(rows);
+    float softScale = upstream * soft_weight * temp;
+    float hardScale = upstream * alpha;
+
+    for (uint row = groupIdx; row < rows; row += numGroups)
+    {
+        uint baseIdx = row * cols;
+        uint st = row * 4u;
+        float lseST = row_stats[st];
+        float lseTT = row_stats[st + 1u];
+        float lseS1 = row_stats[st + 2u];
+
+        float rowTargetSum = 0.0f;
+        if (has_labels != 0u)
+        {
+            float lts = 0.0f;
+            for (uint c = tid; c < cols; c += blockSize) lts += dense_targets[baseIdx + c];
+            rowTargetSum = aidn_kd_tg_reduce_sum(lts, sdata, tid, blockSize);
+        }
+
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            float zs = student_logits[baseIdx + c];
+            float pST = exp(zs * inv_temp - lseST);
+            float pTT = exp(teacher_logits[baseIdx + c] * inv_temp - lseTT);
+            float g = softScale * (pST - pTT);
+            if (has_labels != 0u)
+            {
+                float pS1 = exp(zs - lseS1);
+                g += hardScale * (rowTargetSum * pS1 - dense_targets[baseIdx + c]);
+            }
+            if (add_flag != 0u) grad_student[baseIdx + c] += g;
+            else grad_student[baseIdx + c] = g;
+        }
+    }
+}
+
+kernel void kd_full_bwd_index_f32(
+    device const float* student_logits [[buffer(0)]],
+    device const float* teacher_logits [[buffer(1)]],
+    device const int* target_indices [[buffer(2)]],
+    device const float* row_stats [[buffer(3)]],
+    device const float* grad_out [[buffer(4)]],
+    device float* grad_student [[buffer(5)]],
+    constant uint& rows [[buffer(6)]],
+    constant uint& cols [[buffer(7)]],
+    constant float& temp [[buffer(8)]],
+    constant float& inv_temp [[buffer(9)]],
+    constant float& alpha [[buffer(10)]],
+    constant float& soft_weight [[buffer(11)]],
+    constant uint& add_flag [[buffer(12)]],
+    uint groupIdx [[threadgroup_position_in_grid]],
+    uint numGroups [[threadgroups_per_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint blockSize [[threads_per_threadgroup]])
+{
+    if (rows == 0u || cols == 0u) return;
+    float upstream = grad_out[0] / float(rows);
+    float softScale = upstream * soft_weight * temp;
+    float hardScale = upstream * alpha;
+
+    for (uint row = groupIdx; row < rows; row += numGroups)
+    {
+        uint baseIdx = row * cols;
+        uint st = row * 4u;
+        float lseST = row_stats[st];
+        float lseTT = row_stats[st + 1u];
+        float lseS1 = row_stats[st + 2u];
+        int y = target_indices[row];
+        bool valid = (y >= 0) && (uint(y) < cols);
+        uint uy = valid ? uint(y) : 0u;
+
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            float zs = student_logits[baseIdx + c];
+            float pST = exp(zs * inv_temp - lseST);
+            float pTT = exp(teacher_logits[baseIdx + c] * inv_temp - lseTT);
+            float g = softScale * (pST - pTT);
+            if (valid)
+            {
+                float pS1 = exp(zs - lseS1);
+                g += hardScale * (pS1 - ((c == uy) ? 1.0f : 0.0f));
+            }
+            if (add_flag != 0u) grad_student[baseIdx + c] += g;
+            else grad_student[baseIdx + c] = g;
+        }
+    }
+}
+
+kernel void kd_sparse_fwd_dense_f32(
+    device const float* student_logits [[buffer(0)]],
+    device const float* top_probs [[buffer(1)]],
+    device const int* top_indices [[buffer(2)]],
+    device const float* dense_targets [[buffer(3)]],
+    device float* row_stats [[buffer(4)]],
+    constant uint& rows [[buffer(5)]],
+    constant uint& cols [[buffer(6)]],
+    constant uint& k [[buffer(7)]],
+    constant float& inv_temp [[buffer(8)]],
+    constant float& temp_sq [[buffer(9)]],
+    constant float& alpha [[buffer(10)]],
+    constant float& soft_weight [[buffer(11)]],
+    constant uint& has_labels [[buffer(12)]],
+    uint groupIdx [[threadgroup_position_in_grid]],
+    uint numGroups [[threadgroups_per_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint blockSize [[threads_per_threadgroup]])
+{
+    threadgroup float sdata[256];
+    threadgroup int s_topIdx[256];
+    threadgroup float s_topProb[256];
+    threadgroup uint s_bloom[64];
+
+    if (rows == 0u || cols == 0u || k == 0u) return;
+    float negInf = as_type<float>(0xff800000u);
+
+    for (uint row = groupIdx; row < rows; row += numGroups)
+    {
+        uint baseIdx = row * cols;
+        uint kBase = row * k;
+        for (uint j = tid; j < k; j += blockSize)
+        {
+            s_topIdx[j] = top_indices[kBase + j];
+            s_topProb[j] = top_probs[kBase + j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float lmaxS = negInf;
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            lmaxS = aidn_kd_max(lmaxS, student_logits[baseIdx + c]);
+        }
+        float maxS = aidn_kd_tg_reduce_max(lmaxS, sdata, tid, blockSize);
+        float maxST = maxS * inv_temp;
+
+        float lsumST = 0.0f;
+        float lsumS1 = 0.0f;
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            float zs = student_logits[baseIdx + c];
+            lsumST += exp(zs * inv_temp - maxST);
+            if (has_labels != 0u) lsumS1 += exp(zs - maxS);
+        }
+        float lseST = maxST + log(aidn_kd_tg_reduce_sum(lsumST, sdata, tid, blockSize));
+        float lseS1 = (has_labels != 0u) ? (maxS + log(aidn_kd_tg_reduce_sum(lsumS1, sdata, tid, blockSize))) : 0.0f;
+
+        float lmT = 0.0f;
+        float lsTop = 0.0f;
+        float ltopKl = 0.0f;
+        for (uint j = tid; j < k; j += blockSize)
+        {
+            uint idx = uint(s_topIdx[j]);
+            float q = s_topProb[j];
+            float stuLog = student_logits[baseIdx + idx] * inv_temp - lseST;
+            lmT += q;
+            lsTop += exp(stuLog);
+            if (q > 0.0f) ltopKl += q * (log(q) - stuLog);
+        }
+        float mTeacher = aidn_kd_tg_reduce_sum(lmT, sdata, tid, blockSize);
+        float sTop = aidn_kd_tg_reduce_sum(lsTop, sdata, tid, blockSize);
+        float rowKl = aidn_kd_tg_reduce_sum(ltopKl, sdata, tid, blockSize);
+
+        float qTail = 0.0f;
+        float logSTail = negInf;
+        if (k < cols)
+        {
+            qTail = fmax(0.0f, 1.0f - mTeacher);
+            float fastTail = 1.0f - sTop;
+            if (fastTail > 1e-2f)
+            {
+                logSTail = log(fastTail);
+            }
+            else
+            {
+                for (uint b = tid; b < 64u; b += blockSize) s_bloom[b] = 0u;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u)
+                {
+                    for (uint j = 0u; j < k; ++j)
+                    {
+                        uint h = (uint(s_topIdx[j]) * 2654435761u) >> 21u;
+                        s_bloom[h >> 5u] |= (1u << (h & 31u));
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                float lmaxTail = negInf;
+                for (uint c = tid; c < cols; c += blockSize)
+                {
+                    uint h = (c * 2654435761u) >> 21u;
+                    bool isTop = false;
+                    if ((s_bloom[h >> 5u] & (1u << (h & 31u))) != 0u)
+                    {
+                        for (uint j = 0u; j < k; ++j)
+                        {
+                            if (uint(s_topIdx[j]) == c) { isTop = true; break; }
+                        }
+                    }
+                    if (!isTop)
+                    {
+                        lmaxTail = aidn_kd_max(lmaxTail, student_logits[baseIdx + c] * inv_temp - lseST);
+                    }
+                }
+                float maxTailLog = aidn_kd_tg_reduce_max(lmaxTail, sdata, tid, blockSize);
+                if (!aidn_kd_isneginf(maxTailLog))
+                {
+                    float ltailSum = 0.0f;
+                    for (uint c = tid; c < cols; c += blockSize)
+                    {
+                        uint h = (c * 2654435761u) >> 21u;
+                        bool isTop = false;
+                        if ((s_bloom[h >> 5u] & (1u << (h & 31u))) != 0u)
+                        {
+                            for (uint j = 0u; j < k; ++j)
+                            {
+                                if (uint(s_topIdx[j]) == c) { isTop = true; break; }
+                            }
+                        }
+                        if (!isTop)
+                        {
+                            float l = student_logits[baseIdx + c] * inv_temp - lseST;
+                            ltailSum += exp(l - maxTailLog);
+                        }
+                    }
+                    logSTail = maxTailLog + log(aidn_kd_tg_reduce_sum(ltailSum, sdata, tid, blockSize));
+                }
+            }
+            if (qTail > 0.0f) rowKl += qTail * (log(qTail) - logSTail);
+        }
+
+        float hardRow = 0.0f;
+        if (has_labels != 0u)
+        {
+            float lhard = 0.0f;
+            for (uint c = tid; c < cols; c += blockSize)
+            {
+                float tv = dense_targets[baseIdx + c];
+                if (tv != 0.0f) lhard -= tv * (student_logits[baseIdx + c] - lseS1);
+            }
+            hardRow = aidn_kd_tg_reduce_sum(lhard, sdata, tid, blockSize);
+        }
+
+        if (tid == 0u)
+        {
+            uint st = row * 6u;
+            row_stats[st] = lseST;
+            row_stats[st + 1u] = lseS1;
+            row_stats[st + 2u] = mTeacher;
+            row_stats[st + 3u] = qTail;
+            row_stats[st + 4u] = logSTail;
+            row_stats[st + 5u] = soft_weight * (rowKl * temp_sq) + alpha * hardRow;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void kd_sparse_fwd_index_f32(
+    device const float* student_logits [[buffer(0)]],
+    device const float* top_probs [[buffer(1)]],
+    device const int* top_indices [[buffer(2)]],
+    device const int* target_indices [[buffer(3)]],
+    device float* row_stats [[buffer(4)]],
+    constant uint& rows [[buffer(5)]],
+    constant uint& cols [[buffer(6)]],
+    constant uint& k [[buffer(7)]],
+    constant float& inv_temp [[buffer(8)]],
+    constant float& temp_sq [[buffer(9)]],
+    constant float& alpha [[buffer(10)]],
+    constant float& soft_weight [[buffer(11)]],
+    uint groupIdx [[threadgroup_position_in_grid]],
+    uint numGroups [[threadgroups_per_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint blockSize [[threads_per_threadgroup]])
+{
+    threadgroup float sdata[256];
+    threadgroup int s_topIdx[256];
+    threadgroup float s_topProb[256];
+    threadgroup uint s_bloom[64];
+
+    if (rows == 0u || cols == 0u || k == 0u) return;
+    float negInf = as_type<float>(0xff800000u);
+
+    for (uint row = groupIdx; row < rows; row += numGroups)
+    {
+        uint baseIdx = row * cols;
+        uint kBase = row * k;
+        for (uint j = tid; j < k; j += blockSize)
+        {
+            s_topIdx[j] = top_indices[kBase + j];
+            s_topProb[j] = top_probs[kBase + j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float lmaxS = negInf;
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            lmaxS = aidn_kd_max(lmaxS, student_logits[baseIdx + c]);
+        }
+        float maxS = aidn_kd_tg_reduce_max(lmaxS, sdata, tid, blockSize);
+        float maxST = maxS * inv_temp;
+
+        float lsumST = 0.0f;
+        float lsumS1 = 0.0f;
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            float zs = student_logits[baseIdx + c];
+            lsumST += exp(zs * inv_temp - maxST);
+            lsumS1 += exp(zs - maxS);
+        }
+        float lseST = maxST + log(aidn_kd_tg_reduce_sum(lsumST, sdata, tid, blockSize));
+        float lseS1 = maxS + log(aidn_kd_tg_reduce_sum(lsumS1, sdata, tid, blockSize));
+
+        float lmT = 0.0f;
+        float lsTop = 0.0f;
+        float ltopKl = 0.0f;
+        for (uint j = tid; j < k; j += blockSize)
+        {
+            uint idx = uint(s_topIdx[j]);
+            float q = s_topProb[j];
+            float stuLog = student_logits[baseIdx + idx] * inv_temp - lseST;
+            lmT += q;
+            lsTop += exp(stuLog);
+            if (q > 0.0f) ltopKl += q * (log(q) - stuLog);
+        }
+        float mTeacher = aidn_kd_tg_reduce_sum(lmT, sdata, tid, blockSize);
+        float sTop = aidn_kd_tg_reduce_sum(lsTop, sdata, tid, blockSize);
+        float rowKl = aidn_kd_tg_reduce_sum(ltopKl, sdata, tid, blockSize);
+
+        float qTail = 0.0f;
+        float logSTail = negInf;
+        if (k < cols)
+        {
+            qTail = fmax(0.0f, 1.0f - mTeacher);
+            float fastTail = 1.0f - sTop;
+            if (fastTail > 1e-2f)
+            {
+                logSTail = log(fastTail);
+            }
+            else
+            {
+                for (uint b = tid; b < 64u; b += blockSize) s_bloom[b] = 0u;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u)
+                {
+                    for (uint j = 0u; j < k; ++j)
+                    {
+                        uint h = (uint(s_topIdx[j]) * 2654435761u) >> 21u;
+                        s_bloom[h >> 5u] |= (1u << (h & 31u));
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                float lmaxTail = negInf;
+                for (uint c = tid; c < cols; c += blockSize)
+                {
+                    uint h = (c * 2654435761u) >> 21u;
+                    bool isTop = false;
+                    if ((s_bloom[h >> 5u] & (1u << (h & 31u))) != 0u)
+                    {
+                        for (uint j = 0u; j < k; ++j)
+                        {
+                            if (uint(s_topIdx[j]) == c) { isTop = true; break; }
+                        }
+                    }
+                    if (!isTop)
+                    {
+                        lmaxTail = aidn_kd_max(lmaxTail, student_logits[baseIdx + c] * inv_temp - lseST);
+                    }
+                }
+                float maxTailLog = aidn_kd_tg_reduce_max(lmaxTail, sdata, tid, blockSize);
+                if (!aidn_kd_isneginf(maxTailLog))
+                {
+                    float ltailSum = 0.0f;
+                    for (uint c = tid; c < cols; c += blockSize)
+                    {
+                        uint h = (c * 2654435761u) >> 21u;
+                        bool isTop = false;
+                        if ((s_bloom[h >> 5u] & (1u << (h & 31u))) != 0u)
+                        {
+                            for (uint j = 0u; j < k; ++j)
+                            {
+                                if (uint(s_topIdx[j]) == c) { isTop = true; break; }
+                            }
+                        }
+                        if (!isTop)
+                        {
+                            float l = student_logits[baseIdx + c] * inv_temp - lseST;
+                            ltailSum += exp(l - maxTailLog);
+                        }
+                    }
+                    logSTail = maxTailLog + log(aidn_kd_tg_reduce_sum(ltailSum, sdata, tid, blockSize));
+                }
+            }
+            if (qTail > 0.0f) rowKl += qTail * (log(qTail) - logSTail);
+        }
+
+        if (tid == 0u)
+        {
+            int y = target_indices[row];
+            float hardRow = (y >= 0 && uint(y) < cols) ? -(student_logits[baseIdx + uint(y)] - lseS1) : 0.0f;
+            uint st = row * 6u;
+            row_stats[st] = lseST;
+            row_stats[st + 1u] = lseS1;
+            row_stats[st + 2u] = mTeacher;
+            row_stats[st + 3u] = qTail;
+            row_stats[st + 4u] = logSTail;
+            row_stats[st + 5u] = soft_weight * (rowKl * temp_sq) + alpha * hardRow;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void kd_sparse_bwd_dense_f32(
+    device const float* student_logits [[buffer(0)]],
+    device const float* top_probs [[buffer(1)]],
+    device const int* top_indices [[buffer(2)]],
+    device const float* dense_targets [[buffer(3)]],
+    device const float* row_stats [[buffer(4)]],
+    device const float* grad_out [[buffer(5)]],
+    device float* grad_student [[buffer(6)]],
+    constant uint& rows [[buffer(7)]],
+    constant uint& cols [[buffer(8)]],
+    constant uint& k [[buffer(9)]],
+    constant float& temp [[buffer(10)]],
+    constant float& inv_temp [[buffer(11)]],
+    constant float& alpha [[buffer(12)]],
+    constant float& soft_weight [[buffer(13)]],
+    constant uint& has_labels [[buffer(14)]],
+    constant uint& add_flag [[buffer(15)]],
+    uint groupIdx [[threadgroup_position_in_grid]],
+    uint numGroups [[threadgroups_per_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint blockSize [[threads_per_threadgroup]])
+{
+    threadgroup float sdata[256];
+    threadgroup int s_topIdx[256];
+    threadgroup float s_topProb[256];
+    threadgroup float s_prevDst[256];
+
+    if (rows == 0u || cols == 0u || k == 0u) return;
+    float upstream = grad_out[0] / float(rows);
+    float softScale = upstream * soft_weight * temp;
+    float hardScale = upstream * alpha;
+
+    for (uint row = groupIdx; row < rows; row += numGroups)
+    {
+        uint baseIdx = row * cols;
+        uint kBase = row * k;
+        for (uint j = tid; j < k; j += blockSize)
+        {
+            int idx = top_indices[kBase + j];
+            s_topIdx[j] = idx;
+            s_topProb[j] = top_probs[kBase + j];
+            s_prevDst[j] = (add_flag != 0u) ? grad_student[baseIdx + uint(idx)] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+        uint st = row * 6u;
+        float lseST = row_stats[st];
+        float lseS1 = row_stats[st + 1u];
+        float mTeacher = row_stats[st + 2u];
+        float qTail = row_stats[st + 3u];
+        float logSTail = row_stats[st + 4u];
+        float totalMass = (k == cols) ? mTeacher : (mTeacher + qTail);
+        bool activeTail = (k < cols) && (qTail > 0.0f) && !aidn_kd_isneginf(logSTail);
+
+        float rowTargetSum = 0.0f;
+        if (has_labels != 0u)
+        {
+            float lts = 0.0f;
+            for (uint c = tid; c < cols; c += blockSize) lts += dense_targets[baseIdx + c];
+            rowTargetSum = aidn_kd_tg_reduce_sum(lts, sdata, tid, blockSize);
+        }
+
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            float zs = student_logits[baseIdx + c];
+            float l = zs * inv_temp - lseST;
+            float pST = exp(l);
+            float tailTarget = activeTail ? (qTail * exp(fmin(l - logSTail, 2.0f))) : 0.0f;
+            float g = softScale * (totalMass * pST - tailTarget);
+            if (has_labels != 0u)
+            {
+                float pS1 = exp(zs - lseS1);
+                g += hardScale * (rowTargetSum * pS1 - dense_targets[baseIdx + c]);
+            }
+            if (add_flag != 0u) grad_student[baseIdx + c] += g;
+            else grad_student[baseIdx + c] = g;
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < k; j += blockSize)
+        {
+            uint c = uint(s_topIdx[j]);
+            float zs = student_logits[baseIdx + c];
+            float pST = exp(zs * inv_temp - lseST);
+            float g = softScale * (totalMass * pST - s_topProb[j]);
+            if (has_labels != 0u)
+            {
+                float pS1 = exp(zs - lseS1);
+                g += hardScale * (rowTargetSum * pS1 - dense_targets[baseIdx + c]);
+            }
+            grad_student[baseIdx + c] = s_prevDst[j] + g;
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void kd_sparse_bwd_index_f32(
+    device const float* student_logits [[buffer(0)]],
+    device const float* top_probs [[buffer(1)]],
+    device const int* top_indices [[buffer(2)]],
+    device const int* target_indices [[buffer(3)]],
+    device const float* row_stats [[buffer(4)]],
+    device const float* grad_out [[buffer(5)]],
+    device float* grad_student [[buffer(6)]],
+    constant uint& rows [[buffer(7)]],
+    constant uint& cols [[buffer(8)]],
+    constant uint& k [[buffer(9)]],
+    constant float& temp [[buffer(10)]],
+    constant float& inv_temp [[buffer(11)]],
+    constant float& alpha [[buffer(12)]],
+    constant float& soft_weight [[buffer(13)]],
+    constant uint& add_flag [[buffer(14)]],
+    uint groupIdx [[threadgroup_position_in_grid]],
+    uint numGroups [[threadgroups_per_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint blockSize [[threads_per_threadgroup]])
+{
+    threadgroup int s_topIdx[256];
+    threadgroup float s_topProb[256];
+    threadgroup float s_prevDst[256];
+
+    if (rows == 0u || cols == 0u || k == 0u) return;
+    float upstream = grad_out[0] / float(rows);
+    float softScale = upstream * soft_weight * temp;
+    float hardScale = upstream * alpha;
+
+    for (uint row = groupIdx; row < rows; row += numGroups)
+    {
+        uint baseIdx = row * cols;
+        uint kBase = row * k;
+        for (uint j = tid; j < k; j += blockSize)
+        {
+            int idx = top_indices[kBase + j];
+            s_topIdx[j] = idx;
+            s_topProb[j] = top_probs[kBase + j];
+            s_prevDst[j] = (add_flag != 0u) ? grad_student[baseIdx + uint(idx)] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+        uint st = row * 6u;
+        float lseST = row_stats[st];
+        float lseS1 = row_stats[st + 1u];
+        float mTeacher = row_stats[st + 2u];
+        float qTail = row_stats[st + 3u];
+        float logSTail = row_stats[st + 4u];
+        float totalMass = (k == cols) ? mTeacher : (mTeacher + qTail);
+        bool activeTail = (k < cols) && (qTail > 0.0f) && !aidn_kd_isneginf(logSTail);
+        int y = target_indices[row];
+        bool valid = (y >= 0) && (uint(y) < cols);
+        uint uy = valid ? uint(y) : 0u;
+
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            float zs = student_logits[baseIdx + c];
+            float l = zs * inv_temp - lseST;
+            float pST = exp(l);
+            float tailTarget = activeTail ? (qTail * exp(fmin(l - logSTail, 2.0f))) : 0.0f;
+            float g = softScale * (totalMass * pST - tailTarget);
+            if (valid)
+            {
+                float pS1 = exp(zs - lseS1);
+                g += hardScale * (pS1 - ((c == uy) ? 1.0f : 0.0f));
+            }
+            if (add_flag != 0u) grad_student[baseIdx + c] += g;
+            else grad_student[baseIdx + c] = g;
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < k; j += blockSize)
+        {
+            uint c = uint(s_topIdx[j]);
+            float zs = student_logits[baseIdx + c];
+            float pST = exp(zs * inv_temp - lseST);
+            float g = softScale * (totalMass * pST - s_topProb[j]);
+            if (valid)
+            {
+                float pS1 = exp(zs - lseS1);
+                g += hardScale * (pS1 - ((c == uy) ? 1.0f : 0.0f));
+            }
+            grad_student[baseIdx + c] = s_prevDst[j] + g;
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void kd_temp_softmax_topk_f32(
+    device const float* logits [[buffer(0)]],
+    device float* top_probs [[buffer(1)]],
+    device int* top_indices [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& cols [[buffer(4)]],
+    constant uint& k [[buffer(5)]],
+    constant float& inv_temp [[buffer(6)]],
+    uint groupIdx [[threadgroup_position_in_grid]],
+    uint numGroups [[threadgroups_per_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint blockSize [[threads_per_threadgroup]])
+{
+    threadgroup float sdata[256];
+    threadgroup float s_val[256];
+    threadgroup int s_idx[256];
+
+    if (rows == 0u || cols == 0u || k == 0u) return;
+    float negInf = as_type<float>(0xff800000u);
+
+    for (uint row = groupIdx; row < rows; row += numGroups)
+    {
+        uint baseIdx = row * cols;
+        float myVal[8];
+        int myIdx[8];
+        int myCount = 0;
+        int myTotal = 0;
+        float lmax = negInf;
+
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            float v = logits[baseIdx + c];
+            int ci = int(c);
+            lmax = aidn_kd_max(lmax, v);
+            myTotal++;
+            if (myCount < 8 || aidn_kd_topk_before(v, ci, myVal[7], myIdx[7]))
+            {
+                int pos = myCount;
+                for (int j = 0; j < myCount; ++j)
+                {
+                    if (aidn_kd_topk_before(v, ci, myVal[j], myIdx[j])) { pos = j; break; }
+                }
+                if (pos < 8)
+                {
+                    int last = (myCount < 8) ? myCount : 7;
+                    for (int m = last; m > pos; --m) { myVal[m] = myVal[m - 1]; myIdx[m] = myIdx[m - 1]; }
+                    myVal[pos] = v;
+                    myIdx[pos] = ci;
+                    if (myCount < 8) myCount++;
+                }
+            }
+        }
+
+        float maxZ = aidn_kd_tg_reduce_max(lmax, sdata, tid, blockSize);
+        float maxZT = maxZ * inv_temp;
+        float lsum = 0.0f;
+        for (uint c = tid; c < cols; c += blockSize)
+        {
+            lsum += exp(logits[baseIdx + c] * inv_temp - maxZT);
+        }
+        float lse = maxZT + log(aidn_kd_tg_reduce_sum(lsum, sdata, tid, blockSize));
+
+        int head = 0;
+        int popped = 0;
+        uint outBase = row * k;
+
+        for (uint step = 0u; step < k; ++step)
+        {
+            if (head < myCount)
+            {
+                s_val[tid] = myVal[head];
+                s_idx[tid] = myIdx[head];
+            }
+            else
+            {
+                s_val[tid] = negInf;
+                s_idx[tid] = -1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint st = blockSize >> 1u; st > 0u; st >>= 1u)
+            {
+                if (tid < st)
+                {
+                    float bv = s_val[tid + st];
+                    int bi = s_idx[tid + st];
+                    if (aidn_kd_topk_before(bv, bi, s_val[tid], s_idx[tid]))
+                    {
+                        s_val[tid] = bv;
+                        s_idx[tid] = bi;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            float winVal = s_val[0];
+            int winIdx = s_idx[0];
+            if (tid == 0u)
+            {
+                top_indices[outBase + step] = winIdx;
+                top_probs[outBase + step] = aidn_kd_isnan(winVal) ? winVal : exp(winVal * inv_temp - lse);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (head < myCount && myIdx[head] == winIdx)
+            {
+                head++;
+                popped++;
+                if (head == myCount && popped < myTotal)
+                {
+                    head = 0;
+                    myCount = 0;
+                    for (uint c = tid; c < cols; c += blockSize)
+                    {
+                        float v = logits[baseIdx + c];
+                        int ci = int(c);
+                        if (!aidn_kd_topk_before(winVal, winIdx, v, ci)) continue;
+                        if (myCount < 8 || aidn_kd_topk_before(v, ci, myVal[7], myIdx[7]))
+                        {
+                            int pos = myCount;
+                            for (int j = 0; j < myCount; ++j)
+                            {
+                                if (aidn_kd_topk_before(v, ci, myVal[j], myIdx[j])) { pos = j; break; }
+                            }
+                            if (pos < 8)
+                            {
+                                int last = (myCount < 8) ? myCount : 7;
+                                for (int m = last; m > pos; --m) { myVal[m] = myVal[m - 1]; myIdx[m] = myIdx[m - 1]; }
+                                myVal[pos] = v;
+                                myIdx[pos] = ci;
+                                if (myCount < 8) myCount++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+";
+
+    private MetalPipelineState GetKnowledgeDistillationPipeline(string kernelName)
+    {
+        MetalPipelineState pipeline = _shaderLibrary.GetOrCreatePipelineState(
+            KnowledgeDistillationLibraryName, MslKnowledgeDistillationSource, kernelName);
+        GpuKernelDiagnostics.RegisterKernelName(pipeline.Handle, kernelName);
+        return pipeline;
+    }
+
+    private static ulong ComputeMetalKdThreadgroups(int rows)
+        => (ulong)Math.Min(4096, Math.Max(1, rows));
+
+    bool IKnowledgeDistillationBackend.TryDistillationLossForward(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherLogits,
+        IGpuBuffer? trueTargets,
+        IGpuBuffer? trueTargetIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer lossOut,
+        int rows,
+        int cols,
+        float temperature,
+        float alpha)
+    {
+        if (!IsAvailable || rows <= 0 || cols <= 0 || !(temperature > 0f) || trueTargets is not null && trueTargetIndices is not null)
+            return false;
+
+        long total = (long)rows * cols;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherLogits, total, nameof(teacherLogits));
+        GpuBufferCapacity.Require(rowStats, 4L * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(lossOut, 1, nameof(lossOut));
+
+        var mbS = AsMetalGeneratedBuffer(studentLogits, nameof(studentLogits));
+        var mbT = AsMetalGeneratedBuffer(teacherLogits, nameof(teacherLogits));
+        var mbStats = AsMetalGeneratedBuffer(rowStats, nameof(rowStats));
+        var mbLoss = AsMetalGeneratedBuffer(lossOut, nameof(lossOut));
+
+        bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
+        bool useIndex = hasLabels && trueTargetIndices is not null;
+        float invTemp = 1f / temperature;
+        float tempSq = temperature * temperature;
+        float effAlpha = hasLabels ? alpha : 0f;
+        float softWeight = hasLabels ? (1f - alpha) : 1f;
+
+        var reducePipe = GetKnowledgeDistillationPipeline("kd_reduce_loss_strided_f32");
+        if (!TrySelectRowReductionGroupSize(reducePipe, out int reduceGroupSize))
+            return false;
+
+        ulong groups = ComputeMetalKdThreadgroups(rows);
+        if (useIndex && trueTargetIndices is not null)
+        {
+            GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
+            var mbIdx = AsMetalGeneratedBuffer(trueTargetIndices, nameof(trueTargetIndices));
+            var fwdPipe = GetKnowledgeDistillationPipeline("kd_full_fwd_index_f32");
+            if (!TrySelectRowReductionGroupSize(fwdPipe, out int groupSize))
+                return false;
+
+            using var encoder = _commandQueue.CreateScopedComputeEncoder();
+            encoder.SetPipelineState(fwdPipe.Handle);
+            encoder.SetBuffer(mbS, 0);
+            encoder.SetBuffer(mbT, 1);
+            encoder.SetBuffer(mbIdx, 2);
+            encoder.SetBuffer(mbStats, 3);
+            encoder.SetBytes((uint)rows, 4);
+            encoder.SetBytes((uint)cols, 5);
+            encoder.SetBytes(invTemp, 6);
+            encoder.SetBytes(tempSq, 7);
+            encoder.SetBytes(effAlpha, 8);
+            encoder.SetBytes(softWeight, 9);
+            encoder.DispatchThreadgroups(new MTLSize(groups, 1, 1), new MTLSize((ulong)groupSize, 1, 1));
+
+            encoder.SetPipelineState(reducePipe.Handle);
+            encoder.SetBuffer(mbStats, 0);
+            encoder.SetBuffer(mbLoss, 1);
+            encoder.SetBytes((uint)rows, 2);
+            encoder.SetBytes(4u, 3);
+            encoder.SetBytes(3u, 4);
+            encoder.DispatchThreadgroups(new MTLSize(1, 1, 1), new MTLSize((ulong)reduceGroupSize, 1, 1));
+            return true;
+        }
+
+        if (hasLabels && trueTargets is not null)
+            GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
+        var mbDense = hasLabels && trueTargets is not null
+            ? AsMetalGeneratedBuffer(trueTargets, nameof(trueTargets))
+            : mbS;
+        var densePipe = GetKnowledgeDistillationPipeline("kd_full_fwd_dense_f32");
+        if (!TrySelectRowReductionGroupSize(densePipe, out int denseGroupSize))
+            return false;
+
+        using (var encoder = _commandQueue.CreateScopedComputeEncoder())
+        {
+            encoder.SetPipelineState(densePipe.Handle);
+            encoder.SetBuffer(mbS, 0);
+            encoder.SetBuffer(mbT, 1);
+            encoder.SetBuffer(mbDense, 2);
+            encoder.SetBuffer(mbStats, 3);
+            encoder.SetBytes((uint)rows, 4);
+            encoder.SetBytes((uint)cols, 5);
+            encoder.SetBytes(invTemp, 6);
+            encoder.SetBytes(tempSq, 7);
+            encoder.SetBytes(effAlpha, 8);
+            encoder.SetBytes(softWeight, 9);
+            encoder.SetBytes(hasLabels ? 1u : 0u, 10);
+            encoder.DispatchThreadgroups(new MTLSize(groups, 1, 1), new MTLSize((ulong)denseGroupSize, 1, 1));
+
+            encoder.SetPipelineState(reducePipe.Handle);
+            encoder.SetBuffer(mbStats, 0);
+            encoder.SetBuffer(mbLoss, 1);
+            encoder.SetBytes((uint)rows, 2);
+            encoder.SetBytes(4u, 3);
+            encoder.SetBytes(3u, 4);
+            encoder.DispatchThreadgroups(new MTLSize(1, 1, 1), new MTLSize((ulong)reduceGroupSize, 1, 1));
+        }
+        return true;
+    }
+
+    bool IKnowledgeDistillationBackend.TryDistillationLossBackward(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherLogits,
+        IGpuBuffer? trueTargets,
+        IGpuBuffer? trueTargetIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer gradOutput,
+        IGpuBuffer gradStudentLogits,
+        int rows,
+        int cols,
+        float temperature,
+        float alpha,
+        bool add)
+    {
+        if (!IsAvailable || rows <= 0 || cols <= 0 || !(temperature > 0f) || trueTargets is not null && trueTargetIndices is not null)
+            return false;
+
+        long total = (long)rows * cols;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherLogits, total, nameof(teacherLogits));
+        GpuBufferCapacity.Require(rowStats, 4L * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(gradOutput, 1, nameof(gradOutput));
+        GpuBufferCapacity.Require(gradStudentLogits, total, nameof(gradStudentLogits));
+
+        var mbS = AsMetalGeneratedBuffer(studentLogits, nameof(studentLogits));
+        var mbT = AsMetalGeneratedBuffer(teacherLogits, nameof(teacherLogits));
+        var mbStats = AsMetalGeneratedBuffer(rowStats, nameof(rowStats));
+        var mbGradOut = AsMetalGeneratedBuffer(gradOutput, nameof(gradOutput));
+        var mbGradStudent = AsMetalGeneratedBuffer(gradStudentLogits, nameof(gradStudentLogits));
+
+        bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
+        bool useIndex = hasLabels && trueTargetIndices is not null;
+        float invTemp = 1f / temperature;
+        float effAlpha = hasLabels ? alpha : 0f;
+        float softWeight = hasLabels ? (1f - alpha) : 1f;
+        uint addFlag = add ? 1u : 0u;
+        ulong groups = ComputeMetalKdThreadgroups(rows);
+
+        if (useIndex && trueTargetIndices is not null)
+        {
+            GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
+            var mbIdx = AsMetalGeneratedBuffer(trueTargetIndices, nameof(trueTargetIndices));
+            var bwdPipe = GetKnowledgeDistillationPipeline("kd_full_bwd_index_f32");
+            if (!TrySelectRowReductionGroupSize(bwdPipe, out int groupSize))
+                return false;
+
+            using var encoder = _commandQueue.CreateScopedComputeEncoder();
+            encoder.SetPipelineState(bwdPipe.Handle);
+            encoder.SetBuffer(mbS, 0);
+            encoder.SetBuffer(mbT, 1);
+            encoder.SetBuffer(mbIdx, 2);
+            encoder.SetBuffer(mbStats, 3);
+            encoder.SetBuffer(mbGradOut, 4);
+            encoder.SetBuffer(mbGradStudent, 5);
+            encoder.SetBytes((uint)rows, 6);
+            encoder.SetBytes((uint)cols, 7);
+            encoder.SetBytes(temperature, 8);
+            encoder.SetBytes(invTemp, 9);
+            encoder.SetBytes(effAlpha, 10);
+            encoder.SetBytes(softWeight, 11);
+            encoder.SetBytes(addFlag, 12);
+            encoder.DispatchThreadgroups(new MTLSize(groups, 1, 1), new MTLSize((ulong)groupSize, 1, 1));
+            return true;
+        }
+
+        if (hasLabels && trueTargets is not null)
+            GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
+        var mbDense = hasLabels && trueTargets is not null
+            ? AsMetalGeneratedBuffer(trueTargets, nameof(trueTargets))
+            : mbS;
+        var densePipe = GetKnowledgeDistillationPipeline("kd_full_bwd_dense_f32");
+        if (!TrySelectRowReductionGroupSize(densePipe, out int denseGroupSize))
+            return false;
+
+        using (var encoder = _commandQueue.CreateScopedComputeEncoder())
+        {
+            encoder.SetPipelineState(densePipe.Handle);
+            encoder.SetBuffer(mbS, 0);
+            encoder.SetBuffer(mbT, 1);
+            encoder.SetBuffer(mbDense, 2);
+            encoder.SetBuffer(mbStats, 3);
+            encoder.SetBuffer(mbGradOut, 4);
+            encoder.SetBuffer(mbGradStudent, 5);
+            encoder.SetBytes((uint)rows, 6);
+            encoder.SetBytes((uint)cols, 7);
+            encoder.SetBytes(temperature, 8);
+            encoder.SetBytes(invTemp, 9);
+            encoder.SetBytes(effAlpha, 10);
+            encoder.SetBytes(softWeight, 11);
+            encoder.SetBytes(hasLabels ? 1u : 0u, 12);
+            encoder.SetBytes(addFlag, 13);
+            encoder.DispatchThreadgroups(new MTLSize(groups, 1, 1), new MTLSize((ulong)denseGroupSize, 1, 1));
+        }
+        return true;
+    }
+
+    bool IKnowledgeDistillationBackend.TrySparseTopKDistillationLossForward(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs,
+        IGpuBuffer teacherTopIndices,
+        IGpuBuffer? trueTargets,
+        IGpuBuffer? trueTargetIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer lossOut,
+        int rows,
+        int cols,
+        int k,
+        float temperature,
+        float alpha)
+    {
+        if (!IsAvailable || rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
+            || !(temperature > 0f) || trueTargets is not null && trueTargetIndices is not null)
+        {
+            return false;
+        }
+
+        long total = (long)rows * cols;
+        long topTotal = (long)rows * k;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
+        GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
+        GpuBufferCapacity.Require(rowStats, 6L * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(lossOut, 1, nameof(lossOut));
+
+        var mbS = AsMetalGeneratedBuffer(studentLogits, nameof(studentLogits));
+        var mbQ = AsMetalGeneratedBuffer(teacherTopProbs, nameof(teacherTopProbs));
+        var mbTopIdx = AsMetalGeneratedBuffer(teacherTopIndices, nameof(teacherTopIndices));
+        var mbStats = AsMetalGeneratedBuffer(rowStats, nameof(rowStats));
+        var mbLoss = AsMetalGeneratedBuffer(lossOut, nameof(lossOut));
+
+        bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
+        bool useIndex = hasLabels && trueTargetIndices is not null;
+        float invTemp = 1f / temperature;
+        float tempSq = temperature * temperature;
+        float effAlpha = hasLabels ? alpha : 0f;
+        float softWeight = hasLabels ? (1f - alpha) : 1f;
+
+        var reducePipe = GetKnowledgeDistillationPipeline("kd_reduce_loss_strided_f32");
+        if (!TrySelectRowReductionGroupSize(reducePipe, out int reduceGroupSize))
+            return false;
+
+        ulong groups = ComputeMetalKdThreadgroups(rows);
+        if (useIndex && trueTargetIndices is not null)
+        {
+            GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
+            var mbTgtIdx = AsMetalGeneratedBuffer(trueTargetIndices, nameof(trueTargetIndices));
+            var fwdPipe = GetKnowledgeDistillationPipeline("kd_sparse_fwd_index_f32");
+            if (!TrySelectRowReductionGroupSize(fwdPipe, out int groupSize))
+                return false;
+
+            using var encoder = _commandQueue.CreateScopedComputeEncoder();
+            encoder.SetPipelineState(fwdPipe.Handle);
+            encoder.SetBuffer(mbS, 0);
+            encoder.SetBuffer(mbQ, 1);
+            encoder.SetBuffer(mbTopIdx, 2);
+            encoder.SetBuffer(mbTgtIdx, 3);
+            encoder.SetBuffer(mbStats, 4);
+            encoder.SetBytes((uint)rows, 5);
+            encoder.SetBytes((uint)cols, 6);
+            encoder.SetBytes((uint)k, 7);
+            encoder.SetBytes(invTemp, 8);
+            encoder.SetBytes(tempSq, 9);
+            encoder.SetBytes(effAlpha, 10);
+            encoder.SetBytes(softWeight, 11);
+            encoder.DispatchThreadgroups(new MTLSize(groups, 1, 1), new MTLSize((ulong)groupSize, 1, 1));
+
+            encoder.SetPipelineState(reducePipe.Handle);
+            encoder.SetBuffer(mbStats, 0);
+            encoder.SetBuffer(mbLoss, 1);
+            encoder.SetBytes((uint)rows, 2);
+            encoder.SetBytes(6u, 3);
+            encoder.SetBytes(5u, 4);
+            encoder.DispatchThreadgroups(new MTLSize(1, 1, 1), new MTLSize((ulong)reduceGroupSize, 1, 1));
+            return true;
+        }
+
+        if (hasLabels && trueTargets is not null)
+            GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
+        var mbDense = hasLabels && trueTargets is not null
+            ? AsMetalGeneratedBuffer(trueTargets, nameof(trueTargets))
+            : mbS;
+        var densePipe = GetKnowledgeDistillationPipeline("kd_sparse_fwd_dense_f32");
+        if (!TrySelectRowReductionGroupSize(densePipe, out int denseGroupSize))
+            return false;
+
+        using (var encoder = _commandQueue.CreateScopedComputeEncoder())
+        {
+            encoder.SetPipelineState(densePipe.Handle);
+            encoder.SetBuffer(mbS, 0);
+            encoder.SetBuffer(mbQ, 1);
+            encoder.SetBuffer(mbTopIdx, 2);
+            encoder.SetBuffer(mbDense, 3);
+            encoder.SetBuffer(mbStats, 4);
+            encoder.SetBytes((uint)rows, 5);
+            encoder.SetBytes((uint)cols, 6);
+            encoder.SetBytes((uint)k, 7);
+            encoder.SetBytes(invTemp, 8);
+            encoder.SetBytes(tempSq, 9);
+            encoder.SetBytes(effAlpha, 10);
+            encoder.SetBytes(softWeight, 11);
+            encoder.SetBytes(hasLabels ? 1u : 0u, 12);
+            encoder.DispatchThreadgroups(new MTLSize(groups, 1, 1), new MTLSize((ulong)denseGroupSize, 1, 1));
+
+            encoder.SetPipelineState(reducePipe.Handle);
+            encoder.SetBuffer(mbStats, 0);
+            encoder.SetBuffer(mbLoss, 1);
+            encoder.SetBytes((uint)rows, 2);
+            encoder.SetBytes(6u, 3);
+            encoder.SetBytes(5u, 4);
+            encoder.DispatchThreadgroups(new MTLSize(1, 1, 1), new MTLSize((ulong)reduceGroupSize, 1, 1));
+        }
+        return true;
+    }
+
+    bool IKnowledgeDistillationBackend.TrySparseTopKDistillationLossBackward(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs,
+        IGpuBuffer teacherTopIndices,
+        IGpuBuffer? trueTargets,
+        IGpuBuffer? trueTargetIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer gradOutput,
+        IGpuBuffer gradStudentLogits,
+        int rows,
+        int cols,
+        int k,
+        float temperature,
+        float alpha,
+        bool add)
+    {
+        if (!IsAvailable || rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
+            || !(temperature > 0f) || trueTargets is not null && trueTargetIndices is not null)
+        {
+            return false;
+        }
+
+        long total = (long)rows * cols;
+        long topTotal = (long)rows * k;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
+        GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
+        GpuBufferCapacity.Require(rowStats, 6L * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(gradOutput, 1, nameof(gradOutput));
+        GpuBufferCapacity.Require(gradStudentLogits, total, nameof(gradStudentLogits));
+
+        var mbS = AsMetalGeneratedBuffer(studentLogits, nameof(studentLogits));
+        var mbQ = AsMetalGeneratedBuffer(teacherTopProbs, nameof(teacherTopProbs));
+        var mbTopIdx = AsMetalGeneratedBuffer(teacherTopIndices, nameof(teacherTopIndices));
+        var mbStats = AsMetalGeneratedBuffer(rowStats, nameof(rowStats));
+        var mbGradOut = AsMetalGeneratedBuffer(gradOutput, nameof(gradOutput));
+        var mbGradStudent = AsMetalGeneratedBuffer(gradStudentLogits, nameof(gradStudentLogits));
+
+        bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
+        bool useIndex = hasLabels && trueTargetIndices is not null;
+        float invTemp = 1f / temperature;
+        float effAlpha = hasLabels ? alpha : 0f;
+        float softWeight = hasLabels ? (1f - alpha) : 1f;
+        uint addFlag = add ? 1u : 0u;
+        ulong groups = ComputeMetalKdThreadgroups(rows);
+
+        if (useIndex && trueTargetIndices is not null)
+        {
+            GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
+            var mbTgtIdx = AsMetalGeneratedBuffer(trueTargetIndices, nameof(trueTargetIndices));
+            var bwdPipe = GetKnowledgeDistillationPipeline("kd_sparse_bwd_index_f32");
+            if (!TrySelectRowReductionGroupSize(bwdPipe, out int groupSize))
+                return false;
+
+            using var encoder = _commandQueue.CreateScopedComputeEncoder();
+            encoder.SetPipelineState(bwdPipe.Handle);
+            encoder.SetBuffer(mbS, 0);
+            encoder.SetBuffer(mbQ, 1);
+            encoder.SetBuffer(mbTopIdx, 2);
+            encoder.SetBuffer(mbTgtIdx, 3);
+            encoder.SetBuffer(mbStats, 4);
+            encoder.SetBuffer(mbGradOut, 5);
+            encoder.SetBuffer(mbGradStudent, 6);
+            encoder.SetBytes((uint)rows, 7);
+            encoder.SetBytes((uint)cols, 8);
+            encoder.SetBytes((uint)k, 9);
+            encoder.SetBytes(temperature, 10);
+            encoder.SetBytes(invTemp, 11);
+            encoder.SetBytes(effAlpha, 12);
+            encoder.SetBytes(softWeight, 13);
+            encoder.SetBytes(addFlag, 14);
+            encoder.DispatchThreadgroups(new MTLSize(groups, 1, 1), new MTLSize((ulong)groupSize, 1, 1));
+            return true;
+        }
+
+        if (hasLabels && trueTargets is not null)
+            GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
+        var mbDense = hasLabels && trueTargets is not null
+            ? AsMetalGeneratedBuffer(trueTargets, nameof(trueTargets))
+            : mbS;
+        var densePipe = GetKnowledgeDistillationPipeline("kd_sparse_bwd_dense_f32");
+        if (!TrySelectRowReductionGroupSize(densePipe, out int denseGroupSize))
+            return false;
+
+        using (var encoder = _commandQueue.CreateScopedComputeEncoder())
+        {
+            encoder.SetPipelineState(densePipe.Handle);
+            encoder.SetBuffer(mbS, 0);
+            encoder.SetBuffer(mbQ, 1);
+            encoder.SetBuffer(mbTopIdx, 2);
+            encoder.SetBuffer(mbDense, 3);
+            encoder.SetBuffer(mbStats, 4);
+            encoder.SetBuffer(mbGradOut, 5);
+            encoder.SetBuffer(mbGradStudent, 6);
+            encoder.SetBytes((uint)rows, 7);
+            encoder.SetBytes((uint)cols, 8);
+            encoder.SetBytes((uint)k, 9);
+            encoder.SetBytes(temperature, 10);
+            encoder.SetBytes(invTemp, 11);
+            encoder.SetBytes(effAlpha, 12);
+            encoder.SetBytes(softWeight, 13);
+            encoder.SetBytes(hasLabels ? 1u : 0u, 14);
+            encoder.SetBytes(addFlag, 15);
+            encoder.DispatchThreadgroups(new MTLSize(groups, 1, 1), new MTLSize((ulong)denseGroupSize, 1, 1));
+        }
+        return true;
+    }
+
+    bool IKnowledgeDistillationBackend.TryTemperatureSoftmaxTopK(
+        IGpuBuffer logits,
+        IGpuBuffer topProbs,
+        IGpuBuffer topIndices,
+        int rows,
+        int cols,
+        int k,
+        float temperature)
+    {
+        if (!IsAvailable || rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK || !(temperature > 0f))
+            return false;
+
+        GpuBufferCapacity.Require(logits, (long)rows * cols, nameof(logits));
+        GpuBufferCapacity.Require(topProbs, (long)rows * k, nameof(topProbs));
+        GpuBufferCapacity.Require(topIndices, (long)rows * k, nameof(topIndices));
+
+        var mbLogits = AsMetalGeneratedBuffer(logits, nameof(logits));
+        var mbProbs = AsMetalGeneratedBuffer(topProbs, nameof(topProbs));
+        var mbIndices = AsMetalGeneratedBuffer(topIndices, nameof(topIndices));
+        var pipe = GetKnowledgeDistillationPipeline("kd_temp_softmax_topk_f32");
+        if (!TrySelectRowReductionGroupSize(pipe, out int groupSize))
+            return false;
+
+        ulong groups = ComputeMetalKdThreadgroups(rows);
+        using var encoder = _commandQueue.CreateScopedComputeEncoder();
+        encoder.SetPipelineState(pipe.Handle);
+        encoder.SetBuffer(mbLogits, 0);
+        encoder.SetBuffer(mbProbs, 1);
+        encoder.SetBuffer(mbIndices, 2);
+        encoder.SetBytes((uint)rows, 3);
+        encoder.SetBytes((uint)cols, 4);
+        encoder.SetBytes((uint)k, 5);
+        encoder.SetBytes(1f / temperature, 6);
+        encoder.DispatchThreadgroups(new MTLSize(groups, 1, 1), new MTLSize((ulong)groupSize, 1, 1));
+        return true;
+    }
+}

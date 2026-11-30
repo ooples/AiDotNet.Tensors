@@ -95,7 +95,9 @@ internal sealed class OptimizedBackwardPlan<T>
 
         // Seed
         Tensor<T> seedGrad;
-        if (_loss.Length == 1)
+        if (DeviceLossSeed.TryCreate(_engine, _loss, out var deviceSeed))
+            seedGrad = deviceSeed;
+        else if (_loss.Length == 1)
             seedGrad = new Tensor<T>(new[] { numOps.One }, (int[])_loss._shape.Clone());
         else
         {
@@ -118,10 +120,11 @@ internal sealed class OptimizedBackwardPlan<T>
         _inputsBuf2 = inputsBuf2;
         _inputsBuf3 = inputsBuf3;
 
-        // Reclaim graph-owned activation storages progressively after their final declared backward use.
-        // Storage identity, not Tensor object identity, is the lifetime unit because metadata views alias their
-        // source. Loss/source/retain-grad storages remain protected for the caller.
-        var gpuRelease = GpuBackwardRelease<T>.Begin(_engine, _storageReleasePlan, _loss, _sources, _retainGrad);
+        // Reclaim graph-owned activation storages and intermediate/dead dw gradients progressively
+        // after their final declared backward use. Loss/source/retain-grad storages remain protected.
+        var gpuRelease = GpuBackwardRelease<T>.BeginEntries(
+            _engine, _storageReleasePlan, _entries, _reachableIndices, _loss, _sources, _retainGrad, persistentTape: true);
+        var stepWrites = gpuRelease is not null ? new List<Tensor<T>>() : null;
 
         try
         {
@@ -143,6 +146,11 @@ internal sealed class OptimizedBackwardPlan<T>
 
                 entry.ValidateInputVersions();
 
+                bool opaque = entry.Backward.Method.DeclaringType != typeof(BackwardFunctions<T>);
+                var stepScope = gpuRelease?.BeginStepScope();
+                var outerWrites = stepWrites is not null
+                    ? DifferentiableOps.BackwardStepGradientWrites<T>.Swap(stepWrites)
+                    : null;
                 var previousAccumulatorOwners = DifferentiableOps.BeginBackwardStep<T>();
                 try
                 {
@@ -168,9 +176,11 @@ internal sealed class OptimizedBackwardPlan<T>
                 finally
                 {
                     DifferentiableOps.EndBackwardStep(previousAccumulatorOwners);
+                    if (stepScope is not null && stepWrites is not null)
+                        GpuBackwardRelease<T>.FinishStepScope(stepScope, grads, ref entry, opaque, outerWrites, stepWrites);
                 }
 
-                gpuRelease?.ReleaseAfterStep(executionStep);
+                gpuRelease?.AfterCompletedEntry(grads, ref entry, executionStep, opaque);
             }
         }
         finally
@@ -288,6 +298,8 @@ internal sealed class OptimizedBackwardPlan<T>
                 if (grads.TryGetValue(source, out var grad))
                     filtered[source] = grad;
             }
+            GpuBackwardRelease<T>.ReleaseDroppedGradientsFromEntries(
+                _engine, _entries, _entryCount, grads, filtered, _loss, _retainGrad);
             return filtered;
         }
 

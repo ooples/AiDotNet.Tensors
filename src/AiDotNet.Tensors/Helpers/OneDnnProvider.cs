@@ -22,7 +22,7 @@ internal static class OneDnnProvider
     private static bool _available;
     private static IntPtr _engine;
     private static IntPtr _stream;
-    private static readonly bool TraceEnabled = ReadEnvBool("AIDOTNET_ONEDNN_TRACE");
+    private static bool TraceEnabled => AiDotNet.Tensors.Engines.CpuEngineOptions.TraceOneDnn;
     private static bool _resolverRegistered;
 
     // Primitive cache for avoiding recreation overhead
@@ -1849,10 +1849,10 @@ internal static class OneDnnProvider
             if (_initialized)
                 return _available;
 
-            // Explicit opt-out: AIDOTNET_DISABLE_ONEDNN=1 forces the managed
-            // fallback even when dnnl.dll is present (supply-chain-independence
-            // escape hatch / A-B benchmarking). Honored before any native load.
-            if (ReadEnvBool("AIDOTNET_DISABLE_ONEDNN"))
+            // Explicit opt-out: CpuEngineOptions.OneDnn = false (or the deprecated AIDOTNET_DISABLE_ONEDNN=1) forces the
+            // managed fallback even when dnnl.dll is present (supply-chain-independence escape hatch / A-B
+            // benchmarking). Honored before any native load.
+            if (!AiDotNet.Tensors.Engines.CpuEngineOptions.OneDnn)
             {
                 _initialized = true;
                 _available = false;
@@ -1957,18 +1957,6 @@ internal static class OneDnnProvider
         {
             Console.WriteLine(message);
         }
-    }
-
-    private static bool ReadEnvBool(string name)
-    {
-        var raw = Environment.GetEnvironmentVariable(name);
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return false;
-        }
-
-        return string.Equals(raw, "1", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

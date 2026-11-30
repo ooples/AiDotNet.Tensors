@@ -52,12 +52,51 @@ public static class DirectGpuEngineOptions
         "AIDOTNET_TAPE_BAIL_STATS", Owner + nameof(CountTapeBails), readEveryTime: false);
 
     /// <summary>The on/off switches, for tests that cover each one.</summary>
+    internal static readonly LegacyEnvironmentOption<bool> ResidentParametersOption = LegacyEnvironmentParse.DefaultOn(
+        "AIDOTNET_GPU_RESIDENT_PARAMS", Owner + nameof(ResidentParameters), readEveryTime: true);
+
+    /// <summary>The fused GPU training steps (DP-SGD, multi-slot, WGAN-GP) keep parameters resident on the device between
+    /// steps. Default: on. Replaces <c>AIDOTNET_GPU_RESIDENT_PARAMS=0</c> (off).</summary>
+    public static bool ResidentParameters { get => ResidentParametersOption.Value; set => ResidentParametersOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> ShareStepScratchOption = LegacyEnvironmentParse.DefaultOn(
+        "AIDOTNET_GPU_SHARE_STEP_SCRATCH", Owner + nameof(ShareStepScratch), readEveryTime: false);
+
+    /// <summary>Compiled plans on one engine co-own their step scratch, so two plans whose steps never overlap (a GAN's
+    /// discriminator and generator) hold the larger working set, not the sum. Default: on. Replaces
+    /// <c>AIDOTNET_GPU_SHARE_STEP_SCRATCH=0</c> (off).</summary>
+    public static bool ShareStepScratch { get => ShareStepScratchOption.Value; set => ShareStepScratchOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> InferenceBestFitIdleBuffersOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_INFERENCE_BEST_FIT_IDLE_BUFFERS", Owner + nameof(InferenceBestFitIdleBuffers), readEveryTime: false);
+
+    /// <summary>A prediction may rent a larger idle device buffer from the pool when none of the exact size is free.
+    /// Default: off. Replaces <c>AIDOTNET_INFERENCE_BEST_FIT_IDLE_BUFFERS=1</c>.</summary>
+    public static bool InferenceBestFitIdleBuffers
+    {
+        get => InferenceBestFitIdleBuffersOption.Value;
+        set => InferenceBestFitIdleBuffersOption.Set(value);
+    }
+
+    internal static readonly LegacyEnvironmentOption<bool> InferenceWorkspaceHandoffOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_INFERENCE_WORKSPACE_HANDOFF", Owner + nameof(InferenceWorkspaceHandoff), readEveryTime: false);
+
+    /// <summary>Each prediction first returns the engine's idle compiled-plan workspace to the allocator cache, so the
+    /// prediction can reuse that memory. Default: off.
+    /// Replaces <c>AIDOTNET_INFERENCE_WORKSPACE_HANDOFF=1</c>.</summary>
+    public static bool InferenceWorkspaceHandoff
+    {
+        get => InferenceWorkspaceHandoffOption.Value;
+        set => InferenceWorkspaceHandoffOption.Set(value);
+    }
+
     internal static IReadOnlyList<LegacyEnvironmentOption<bool>> Switches { get; } = new[]
     {
         AutocastConvolutionOption, InferenceChannelBiasLeakyFusionOption, InferenceChannelBiasResidualFusionOption,
         InferenceConvBiasResidualFusionOption, DecomposeScaledDotProductAttentionOption, Fp16ConvolutionOption,
         Fp16ActivationsOption, Fp16ForwardStoreOption, ResidentInPlaceOption, TraceAttentionTapeOption,
-        TraceStaleDropsOption, TraceResidentSyncsOption, CountTapeBailsOption,
+        TraceStaleDropsOption, TraceResidentSyncsOption, CountTapeBailsOption, ResidentParametersOption,
+        ShareStepScratchOption, InferenceBestFitIdleBuffersOption, InferenceWorkspaceHandoffOption,
     };
 
     /// <summary>Convolutions inside an autocast scope run in reduced precision. Default: on. Replaces
@@ -89,7 +128,7 @@ public static class DirectGpuEngineOptions
     }
 
     /// <summary>Scaled dot-product attention runs as its separate matmul, softmax and matmul instead of the fused
-    /// kernel. Default: off. Replaces <c>AIDOTNET_SDPA_DECOMPOSE=1</c>.</summary>
+    /// kernel, on the GPU engine and the CPU engine. Default: off. Replaces <c>AIDOTNET_SDPA_DECOMPOSE=1</c>.</summary>
     public static bool DecomposeScaledDotProductAttention
     {
         get => DecomposeScaledDotProductAttentionOption.Value;

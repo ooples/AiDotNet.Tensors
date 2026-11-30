@@ -129,7 +129,7 @@ public sealed class DpSgdFusedStep<T> : IDisposable
 
                 // GPU-residency for the parameters
                 if (typeof(T) == typeof(float)
-                    && Environment.GetEnvironmentVariable("AIDOTNET_GPU_RESIDENT_PARAMS") != "0")
+                    && AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.ResidentParameters)
                 {
                     foreach (var p in _cachedParameters) p.Gpu();
                 }

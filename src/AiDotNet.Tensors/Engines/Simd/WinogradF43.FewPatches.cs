@@ -41,7 +41,11 @@ internal static unsafe partial class WinogradF43
 
     /// <summary>Whether the few-patch form runs 512-bit tiles where Vector512 is accelerated (AIDOTNET_WINOGRAD_FEW512=0
     /// keeps 256-bit).</summary>
-    internal static bool s_fewPatches512 = Environment.GetEnvironmentVariable("AIDOTNET_WINOGRAD_FEW512") != "0";
+    internal static bool s_fewPatches512
+    {
+        get => CpuEngineOptions.WinogradFewPatches512Option.Value;
+        set => CpuEngineOptions.WinogradFewPatches512Option.SetOrClear(value);
+    }
 
 #if NET9_0_OR_GREATER
     private static bool UseFewPatches512 => s_fewPatches512 && (Vector512.IsHardwareAccelerated || s_forceFewPatches512ForTest);
@@ -62,8 +66,11 @@ internal static unsafe partial class WinogradF43
     /// 1.84 / 1.85 (1.77 / 1.90), 9V74 1.23-1.25 / 1.25 vs 2.08-2.14 / 2.05-2.09 (2.35 / 2.37), 7763 1.91 / 1.92 vs
     /// 2.44-2.51 / 2.54-2.55 (3.38 / 3.16).
     /// </summary>
-    internal static int s_fewMaxPatches =
-        int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_WINOGRAD_FEW_MAX_PATCHES"), out int fewMax) && fewMax >= 0 ? fewMax : 32;
+    internal static int s_fewMaxPatches
+    {
+        get => CpuEngineOptions.WinogradFewMaxPatches;
+        set => CpuEngineOptions.WinogradFewMaxPatchesOption.SetOrClear(value);
+    }
 
     /// <summary>Fewest channels on either side the few-patch form takes: narrower, the weight transform is not repaid.</summary>
     internal const int FewMinChannels = 128;

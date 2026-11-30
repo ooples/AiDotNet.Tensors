@@ -22,9 +22,9 @@ public partial class DirectGpuTensorEngine
             || !AiDotNet.Tensors.Engines.DirectGpu.ChannelEpilogueActivation.Accepts(activation, slope))
             return null;
         using var bufZ = GetOrAllocateBuffer(backend, z);
-        using var bufBias = bias is null ? default : GetOrAllocateBuffer(backend, bias);
-        using var bufScale = scale is null ? default : GetOrAllocateBuffer(backend, scale);
-        using var bufShift = shift is null ? default : GetOrAllocateBuffer(backend, shift);
+        using var bufBias = bias is null ? default : GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
+        using var bufScale = scale is null ? default : GetWeightBufferPreferResident(backend, scale, PersistentTensorRole.NormalizationParams);
+        using var bufShift = shift is null ? default : GetWeightBufferPreferResident(backend, shift, PersistentTensorRole.NormalizationParams);
         var bufOut = AllocateFullyWrittenOutputBuffer(backend, z.Length);
         bool ran;
         try
@@ -61,7 +61,7 @@ public partial class DirectGpuTensorEngine
             return null;
         using var bufDy = GetOrAllocateBuffer(backend, gradOutput);
         using var bufY = GetOrAllocateBuffer(backend, output);
-        using var bufScale = scale is null ? default : GetOrAllocateBuffer(backend, scale);
+        using var bufScale = scale is null ? default : GetWeightBufferPreferResident(backend, scale, PersistentTensorRole.NormalizationParams);
         var bufDz = AllocateFullyWrittenOutputBuffer(backend, output.Length);
         bool ran;
         try

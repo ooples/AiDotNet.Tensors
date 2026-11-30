@@ -387,6 +387,136 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         public PersistentTensorRole Role { get; }
     }
 
+    private sealed class VersionedSliceEntry : IDisposable
+    {
+        public VersionedSliceEntry(IGpuBuffer buffer, IDirectGpuBackend backend, int hostVersion)
+        {
+            Buffer = buffer;
+            Backend = backend;
+            HostVersion = hostVersion;
+        }
+
+        public IGpuBuffer Buffer { get; }
+        public IDirectGpuBackend Backend { get; }
+        public int HostVersion { get; set; }
+
+        public void Dispose() => Buffer.Dispose();
+    }
+
+    // Versioned slice cache for backends whose sub-buffer views require offset alignment or allocate staging buffers
+    // (OpenCL, Vulkan, Metal, WebGPU; ViewsAreFreeAtAnyOffset == false). Keyed weakly by the underlying host Array so
+    // entries vanish when the array is collected or recycled (OnArrayRecycled), and stamped with GpuCacheVersion so
+    // any in-place host or device mutation refreshes the slice automatically without ToArray()/Contiguous() churn.
+    private readonly ConditionalWeakTable<Array, ConcurrentDictionary<(int Offset, int Length), VersionedSliceEntry>> _persistentSliceCache = new();
+
+    internal bool IsRegisteredPersistentOrParameter<T>(Tensor<T> tensor)
+    {
+        if (tensor._storage.IsParameterBuffer) return true;
+        var vec = tensor.DataVector;
+        if (_persistentBufferCache.ContainsKey(vec) || _pendingPersistentRoles.TryGetValue(vec, out _))
+            return true;
+        if (vec.TryGetBackingArraySegmentForReadOnlyAccess(out var arr, out _) && arr is not null)
+        {
+            if (_persistentBufferCache.ContainsKey(arr) || _pendingPersistentRoles.TryGetValue(arr, out _))
+                return true;
+        }
+        return false;
+    }
+
+    private bool TryGetPendingPersistentRole<T>(Tensor<T> tensor, T[]? backingArray, out PersistentTensorRole role)
+    {
+        if (backingArray is not null && _pendingPersistentRoles.TryGetValue(backingArray, out var arrRole))
+        {
+            role = arrRole.Role;
+            return true;
+        }
+        var vec = tensor.DataVector;
+        if (_pendingPersistentRoles.TryGetValue(vec, out var vecRole))
+        {
+            role = vecRole.Role;
+            if (backingArray is not null)
+            {
+                _pendingPersistentRoles.Remove(backingArray);
+                _pendingPersistentRoles.Add(backingArray, vecRole);
+            }
+            return true;
+        }
+        role = PersistentTensorRole.Weights;
+        return false;
+    }
+
+    private bool TryPromoteKeyFromActivationToPersistent(
+        IDirectGpuBackend backend,
+        object cacheKey,
+        object? secondaryActivationKey,
+        PersistentTensorRole role,
+        int hostVersion,
+        int minElements,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out IGpuBuffer? promotedBuffer)
+    {
+        promotedBuffer = null;
+        lock (_persistentBufferLock)
+        {
+            if (_persistentBufferCache.TryGetValue(cacheKey, out var existing)
+                && IsLiveDeviceBuffer(existing.Buffer)
+                && existing.Buffer.Size >= minElements
+                && ((_persistentWeightHostVersion.TryGetValue(cacheKey, out int stamped) && stamped == hostVersion)
+                    || Helpers.HostSync.IsPending(cacheKey)))
+            {
+                promotedBuffer = existing.Buffer;
+                return true;
+            }
+
+            ActivationCacheEntry? removed = null;
+            lock (_activationCacheLock)
+            {
+                if (_activationCache.TryGetValue(cacheKey, out var actEntry)
+                    && ReferenceEquals(actEntry.Backend, backend)
+                    && !actEntry.IsFp16
+                    && (actEntry.HostVersion == hostVersion || Helpers.HostSync.IsPending(cacheKey))
+                    && IsLiveDeviceBuffer(actEntry.Buffer)
+                    && actEntry.Buffer.Size >= minElements)
+                {
+                    _activationCache.TryRemove(cacheKey, out removed);
+                    if (secondaryActivationKey is not null && !ReferenceEquals(secondaryActivationKey, cacheKey))
+                        _activationCache.TryRemove(secondaryActivationKey, out _);
+                }
+                else if (secondaryActivationKey is not null
+                    && !ReferenceEquals(secondaryActivationKey, cacheKey)
+                    && _activationCache.TryGetValue(secondaryActivationKey, out var secEntry)
+                    && ReferenceEquals(secEntry.Backend, backend)
+                    && !secEntry.IsFp16
+                    && (secEntry.HostVersion == hostVersion || Helpers.HostSync.IsPending(secondaryActivationKey))
+                    && IsLiveDeviceBuffer(secEntry.Buffer)
+                    && secEntry.Buffer.Size >= minElements)
+                {
+                    _activationCache.TryRemove(secondaryActivationKey, out removed);
+                }
+            }
+
+            if (removed is null) return false;
+            _persistentBufferCache[cacheKey] = new GpuBufferCacheEntry(removed.Buffer, role)
+            {
+                Version = hostVersion
+            };
+            _tensorVersions.TryAdd(cacheKey, 0);
+            _persistentWeightHostVersion[cacheKey] = hostVersion;
+            promotedBuffer = removed.Buffer;
+            return true;
+        }
+    }
+
+    private void TryPromoteActivationToPersistent<T>(IDirectGpuBackend backend, Tensor<T> tensor, int hostVersion)
+    {
+        if (!tensor.CoversWholeVector) return;
+        var backingArray = tensor.GetBackingArrayForCacheLookupUnsafe();
+        if (!TryGetPendingPersistentRole(tensor, backingArray, out var role)) return;
+        object primaryKey = (object?)backingArray ?? tensor.DataVector;
+        object? secondaryKey = backingArray is not null ? tensor.DataVector : null;
+        int minElements = backingArray is not null ? backingArray.Length : tensor.Length;
+        _ = TryPromoteKeyFromActivationToPersistent(backend, primaryKey, secondaryKey, role, hostVersion, minElements, out _);
+    }
+
     // Version tracking for invalidation
     private readonly ConcurrentDictionary<object, int> _tensorVersions = new();
 
@@ -1421,6 +1551,15 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (IsDisposed) return;
         // The new owner of a recycled array is not the registered tensor that recorded a persistent role for it.
         _pendingPersistentRoles.Remove(array);
+        if (array is Array sliceKeyArray && _persistentSliceCache.TryGetValue(sliceKeyArray, out var sliceMap))
+        {
+            _persistentSliceCache.Remove(sliceKeyArray);
+            foreach (var kv in sliceMap)
+            {
+                if (sliceMap.TryRemove(kv.Key, out var sliceEntry))
+                    ReleaseAfterQueuedWork(sliceEntry.Buffer);
+            }
+        }
         // The persistent weight cache and its version maps are keyed by the array too. A new owner's version can equal
         // the one recorded for the old owner, so a surviving entry would serve the old owner's device data; and an array
         // nobody owns any more (a streamed weight's dropped storage) would hold its device copy for the engine's life.
@@ -2236,9 +2375,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 return pe.Buffer;
             }
         }
-        if (_pendingPersistentRoles.TryGetValue(backingArray, out var pendingRole))
+        if (TryGetPendingPersistentRole(view, backingArray, out var pendingRole))
         {
-            var uploaded = GetOrCacheWeightBuffer(backend, backingArray, pendingRole.Role, hostVersion);
+            var uploaded = GetOrCacheWeightBuffer(backend, backingArray, pendingRole, hostVersion);
             if (uploaded.Buffer.Handle != IntPtr.Zero && uploaded.Buffer.Size == backingArray.Length)
             {
                 return uploaded.Buffer;
@@ -2348,6 +2487,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
         if (view._storageOffset == 0 && !view.IsPrefixView) return false;   // the whole storage: not a slice
         if (baseBuffer is null || baseBuffer.Size < (long)view._storageOffset + view.Length) return false;
+        if (backend is IGpuBufferViews { ViewsAreFreeAtAnyOffset: true } views
+            && views.TryCreateView(baseBuffer, view._storageOffset, view.Length) is { } subView)
+        {
+            result = new OwnedBuffer(subView, ownsBuffer: false);
+            return true;
+        }
         var output = AllocateFullyWrittenOutputBuffer(backend, view.Length);
         try
         {
@@ -2533,7 +2678,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // a later host read fires it on a recycled buffer = #226 "buffer released before materialization".
             if (IsLiveDeviceBuffer(tensor._gpuBuffer)
                 && (ResidentStepActive || (tensor._gpuBufferVersion == hostVersion && IsCachedGpuBufferLive(tensor, backend))))
+            {
+                TryPromoteActivationToPersistent(backend, tensor, hostVersion);
                 return new OwnedBuffer(tensor._gpuBuffer, ownsBuffer: false);
+            }
             if (TryKeepResidentInputBinding(backend, tensor) is { } residentInput)
                 return residentInput;
 
@@ -2575,8 +2723,16 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // retain the array identity while advancing the storage's GPU-cache epoch.
             if (_persistentBufferCache.TryGetValue(backingArray, out var persistentEntry))
                 return GetOrCacheWeightBuffer(backend, backingArray, persistentEntry.Role, hostVersion);
-            if (_pendingPersistentRoles.TryGetValue(backingArray, out var pendingRole))
-                return GetOrCacheWeightBuffer(backend, backingArray, pendingRole.Role, hostVersion);
+            if (TryGetPendingPersistentRole(tensor, backingArray, out var pendingRole))
+            {
+                if (TryPromoteKeyFromActivationToPersistent(backend, backingArray, tensor.DataVector, pendingRole,
+                        hostVersion, backingArray.Length, out var promotedArr))
+                    return new OwnedBuffer(promotedArr, ownsBuffer: false);
+                return GetOrCacheWeightBuffer(backend, backingArray, pendingRole, hostVersion);
+            }
+            if (TryGetVersionedPersistentBuffer(tensor.DataVector, hostVersion, out var vecPromoted)
+                && vecPromoted.Size >= tensor.Length)
+                return new OwnedBuffer(vecPromoted, ownsBuffer: false);
 
             bool staleActivation = false;
             lock (_activationCacheLock)
@@ -2603,8 +2759,23 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
         else
         {
-            // GPU-resident tensor with no backing array — check activation cache by vector key
+            // GPU-resident tensor with no backing array — check persistent and activation caches by vector key
             var vector = tensor.DataVector;
+            if (TryGetVersionedPersistentBuffer(vector, hostVersion, out var vecCached) && vecCached.Size >= tensor.Length)
+                return new OwnedBuffer(vecCached, ownsBuffer: false);
+            if (_pendingPersistentRoles.TryGetValue(vector, out var vecPendingRole))
+            {
+                if (TryPromoteKeyFromActivationToPersistent(backend, vector, null, vecPendingRole.Role,
+                        hostVersion, tensor.Length, out var promotedVec))
+                    return new OwnedBuffer(promotedVec, ownsBuffer: false);
+                var hostArr = tensor.GetReadOnlyDataArray();
+                if (tensor.CoversWholeVector && ReferenceEquals(hostArr, tensor.GetBackingArrayForCacheLookupUnsafe()))
+                {
+                    _pendingPersistentRoles.Remove(hostArr);
+                    _pendingPersistentRoles.Add(hostArr, vecPendingRole);
+                }
+                return GetOrCacheWeightBuffer(backend, hostArr, vecPendingRole.Role, hostVersion);
+            }
             bool staleActivation = false;
             lock (_activationCacheLock)
             {
@@ -2629,16 +2800,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     /// <summary>
     /// True when a CPU tensor's cached <c>_gpuBuffer</c> field can still be trusted by the
-    /// upload fast paths. The field is set when an input is uploaded and cached as an
-    /// activation, but the activation cache can EVICT + dispose (and the backend then
-    /// recycle) that buffer for an unrelated tensor without ever clearing this field —
-    /// leaving a stale pointer that, with a matching Version, would serve another tensor's
-    /// data (e.g. a persistent input uploaded during a tape, then reaped by
-    /// <see cref="EvictActivationsCreatedAfter"/> on tape dispose, then handed to the next
-    /// forward call's upload). For a CPU tensor we therefore confirm the activation cache
-    /// STILL maps this tensor's key to the very same buffer; if not, the field is stale and
-    /// the caller must re-upload. A zero native handle is always dead, including for a
-    /// GPU-resident tensor whose activation-cache owner has already released its buffer.
+    /// upload fast paths.
     /// </summary>
     private bool IsCachedGpuBufferLive<T>(Tensor<T> tensor, IDirectGpuBackend backend)
     {
@@ -2650,6 +2812,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // not a cache entry: its storage has a pending download FROM the device, so the device copy is the current
         // one. A recycled buffer cannot pass for it -- a pooled buffer's old wrapper reads Handle 0 (DetachForPool).
         if (Helpers.HostSync.IsPending(key)) return true;
+        if (_persistentBufferCache.TryGetValue(key, out var pEntry)
+            && ReferenceEquals(pEntry.Buffer, tensor._gpuBuffer)
+            && _persistentWeightHostVersion.TryGetValue(key, out int stamped)
+            && stamped == tensor.GpuCacheVersion)
+            return true;
         return _activationCache.TryGetValue(key, out var entry)
             && ReferenceEquals(entry.Buffer, tensor._gpuBuffer)
             && ReferenceEquals(entry.Backend, backend);
@@ -2898,6 +3065,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         var cached = TryGetCachedBuffer(data);
         if (cached != null)
             return new OwnedBuffer(cached, ownsBuffer: false);
+        if (_pendingPersistentRoles.TryGetValue(data, out var pendingRole))
+        {
+            if (TryPromoteKeyFromActivationToPersistent(backend, data, null, pendingRole.Role, 0, data.Length, out var promoted))
+                return new OwnedBuffer(promoted, ownsBuffer: false);
+            return GetOrCacheWeightBuffer(backend, data, pendingRole.Role, hostVersion: 0);
+        }
 
         // Check activation cache (for intermediate layer outputs)
         bool upcastNeeded = false;
@@ -2979,7 +3152,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // gave a wrong result (an innermost-axis IEngine.ReduceSum of a permuted resident tensor was off by
         // 3.7, #1090). GetOrAllocateBuffer resolves views: it permutes or slices on the device, else
         // materializes the view's logical layout.
-        if (!tensor.IsContiguous || tensor._storageOffset != 0 || tensor.IsPrefixView)
+        if (!tensor.IsContiguous || tensor._storageOffset != 0 || tensor.IsPrefixView
+            || (tensor.GetBackingArrayForCacheLookupUnsafe() is null && !tensor.HasDeferredHostStorage))
             return GetOrAllocateBuffer(backend, tensor);
         // As GetOrAllocateBuffer: a released intermediate fails loudly instead of handing out a buffer the pool may have
         // re-rented, and a device read of a quarantined one is reported to the probe. The resident and activation-cache
@@ -3007,7 +3181,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         {
             if (IsLiveDeviceBuffer(tensor._gpuBuffer)
                 && (ResidentStepActive || (tensor._gpuBufferVersion == hostVersion && IsCachedGpuBufferLive(tensor, backend))))
+            {
+                TryPromoteActivationToPersistent(backend, tensor, hostVersion);
                 return new OwnedBuffer(tensor._gpuBuffer, ownsBuffer: false);   // compiled step: buffers pinned, don't orphan aliases
+            }
             if (TryKeepResidentInputBinding(backend, tensor) is { } residentInput)
                 return residentInput;
 
@@ -3034,8 +3211,13 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         {
             if (_persistentBufferCache.TryGetValue(backingArray, out var persistentEntry))
                 return GetOrCacheWeightBuffer(backend, backingArray, persistentEntry.Role, hostVersion);
-            if (_pendingPersistentRoles.TryGetValue(backingArray, out var pendingRole))
-                return GetOrCacheWeightBuffer(backend, backingArray, pendingRole.Role, hostVersion);
+            if (TryGetPendingPersistentRole(tensor, backingArray, out var pendingRole))
+            {
+                if (TryPromoteKeyFromActivationToPersistent(backend, backingArray, tensor.DataVector, pendingRole,
+                        hostVersion, backingArray.Length, out var promotedArr))
+                    return new OwnedBuffer(promotedArr, ownsBuffer: false);
+                return GetOrCacheWeightBuffer(backend, backingArray, pendingRole, hostVersion);
+            }
 
             bool upcastNeeded2 = false;
             bool staleActivation = false;
@@ -3064,6 +3246,25 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                         ReferenceEquals(e2.Backend, backend) && !e2.IsFp16 && e2.HostVersion == hostVersion)
                         return new OwnedBuffer(e2.Buffer, ownsBuffer: false);
                 }
+            }
+        }
+        else
+        {
+            var vector = tensor.DataVector;
+            if (TryGetVersionedPersistentBuffer(vector, hostVersion, out var vecCached) && vecCached.Size >= tensor.Length)
+                return new OwnedBuffer(vecCached, ownsBuffer: false);
+            if (_pendingPersistentRoles.TryGetValue(vector, out var vecPendingRole))
+            {
+                if (TryPromoteKeyFromActivationToPersistent(backend, vector, null, vecPendingRole.Role,
+                        hostVersion, tensor.Length, out var promotedVec))
+                    return new OwnedBuffer(promotedVec, ownsBuffer: false);
+                var hostArr = tensor.GetReadOnlyDataArray();
+                if (tensor.CoversWholeVector && ReferenceEquals(hostArr, tensor.GetBackingArrayForCacheLookupUnsafe()))
+                {
+                    _pendingPersistentRoles.Remove(hostArr);
+                    _pendingPersistentRoles.Add(hostArr, vecPendingRole);
+                }
+                return GetOrCacheWeightBuffer(backend, hostArr, vecPendingRole.Role, hostVersion);
             }
         }
 
@@ -3898,11 +4099,48 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     private void DropActivationCacheCore()
     {
-        List<KeyValuePair<object, ActivationCacheEntry>> toDispose;
+        var toDispose = new List<KeyValuePair<object, ActivationCacheEntry>>();
+        List<(object Key, ActivationCacheEntry Entry, PersistentTensorRole Role)>? toPromote = null;
         lock (_activationCacheLock)
         {
-            toDispose = new List<KeyValuePair<object, ActivationCacheEntry>>(_activationCache.ToArray());
+            foreach (var kv in _activationCache.ToArray())
+            {
+                if (!kv.Value.IsFp16
+                    && IsLiveDeviceBuffer(kv.Value.Buffer)
+                    && _pendingPersistentRoles.TryGetValue(kv.Key, out var pendingBox)
+                    && (kv.Key is not Array arr || kv.Value.Buffer.Size >= arr.Length))
+                {
+                    (toPromote ??= new List<(object, ActivationCacheEntry, PersistentTensorRole)>())
+                        .Add((kv.Key, kv.Value, pendingBox.Role));
+                }
+                else
+                {
+                    toDispose.Add(kv);
+                }
+            }
             _activationCache.Clear();
+        }
+        if (toPromote is not null)
+        {
+            lock (_persistentBufferLock)
+            {
+                foreach (var (pKey, pEntry, pRole) in toPromote)
+                {
+                    if (!_persistentBufferCache.ContainsKey(pKey))
+                    {
+                        _persistentBufferCache[pKey] = new GpuBufferCacheEntry(pEntry.Buffer, pRole)
+                        {
+                            Version = pEntry.HostVersion
+                        };
+                        _tensorVersions.TryAdd(pKey, 0);
+                        _persistentWeightHostVersion[pKey] = pEntry.HostVersion;
+                    }
+                    else
+                    {
+                        pEntry.Dispose();
+                    }
+                }
+            }
         }
         foreach (var kv in toDispose)
             Helpers.HostSync.Remove(kv.Key); // drop the pending download — the data is dead
@@ -3984,41 +4222,56 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // device-to-host download, so a weight whose current value lives on the device (a parameter the optimizer
         // updated in place, or a GPU-computed table such as RoPE's cos/sin) was downloaded on EVERY forward only to
         // find its buffer already cached (measured: every step of a downstream LM re-read the RoPE tables).
-        if (TryResolveDeviceParameterView(backend, weights, out var parameterView, out bool parameterViewOwned))
+        if (TryResolveDeviceParameterView(backend, weights, out var parameterView, out bool parameterViewOwned, allowAcquireFlat: true))
             return new OwnedBuffer(parameterView, ownsBuffer: parameterViewOwned);
         var key = weights.GetBackingArrayForCacheLookupUnsafe();
         if (key is not null && (!weights.IsContiguous || weights._storageOffset != 0 || key.Length != weights.Length))
         {
-            // A view of part of (or a strided walk over) its backing array: every entry keyed on that array holds the
-            // WHOLE array's contiguous layout, so serving it here hands the kernel the wrong elements. Upload the
-            // view's own values for this call (ParameterBuffer views were resolved at their offset above).
+            // A non-contiguous (strided) view of its backing array: every entry keyed on that array holds the
+            // WHOLE array's contiguous layout, so serving it here hands the kernel the wrong elements. Contiguous
+            // offset/prefix slices were resolved without ToArray() by TryResolveDeviceParameterView above.
             var viewData = DirectGpuEngine.ToFloatArray(weights.ToArray());
             return new OwnedBuffer(backend.AllocateBuffer(viewData), ownsBuffer: true);
         }
-        if (key is not null && TryGetVersionedPersistentBuffer(key, weights.GpuCacheVersion, out var cached))
+        int hostVersion = weights.GpuCacheVersion;
+        if (key is not null && TryGetVersionedPersistentBuffer(key, hostVersion, out var cached))
             return new OwnedBuffer(cached, ownsBuffer: false);
-        object pendingKey = (object?)key ?? weights.DataVector;
-        if (Helpers.HostSync.IsPending(pendingKey)
-            && _activationCache.TryGetValue(pendingKey, out var activation) && ReferenceEquals(activation.Backend, backend)
-            && !activation.IsFp16 && activation.Buffer.Handle != IntPtr.Zero && activation.Buffer.Size >= weights.Length)
-            return new OwnedBuffer(activation.Buffer, ownsBuffer: false);
-        return GetOrCacheWeightBuffer(backend, weights.GetReadOnlyDataArray(), role, weights.GpuCacheVersion);
+        var dataVec = weights.DataVector;
+        if (TryGetVersionedPersistentBuffer(dataVec, hostVersion, out var cachedVec) && cachedVec.Size >= weights.Length)
+            return new OwnedBuffer(cachedVec, ownsBuffer: false);
+        object pendingKey = (object?)key ?? dataVec;
+        object? secondaryKey = key is not null ? dataVec : null;
+        int minElems = key is not null ? key.Length : weights.Length;
+        if (TryPromoteKeyFromActivationToPersistent(backend, pendingKey, secondaryKey, role, hostVersion, minElems, out var promotedWeight))
+            return new OwnedBuffer(promotedWeight, ownsBuffer: false);
+        var readOnlyArray = weights.GetReadOnlyDataArray();
+        if (key is null && weights.CoversWholeVector && _pendingPersistentRoles.TryGetValue(dataVec, out var vecRoleBox)
+            && ReferenceEquals(readOnlyArray, weights.GetBackingArrayForCacheLookupUnsafe()))
+        {
+            _pendingPersistentRoles.Remove(readOnlyArray);
+            _pendingPersistentRoles.Add(readOnlyArray, vecRoleBox);
+        }
+        return GetOrCacheWeightBuffer(backend, readOnlyArray, role, hostVersion);
     }
 
     /// <summary>The persistent-cache buffer for <paramref name="key"/> if it was uploaded at <paramref name="hostVersion"/>.</summary>
-    private bool TryGetVersionedPersistentBuffer(object key, int hostVersion, out IGpuBuffer buffer)
+    private bool TryGetVersionedPersistentBuffer(
+        object key,
+        int hostVersion,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out IGpuBuffer? buffer)
     {
         lock (_persistentBufferLock)
         {
             if (_persistentBufferCache.TryGetValue(key, out var existing)
-                && _persistentWeightHostVersion.TryGetValue(key, out int stamped) && stamped == hostVersion
-                && existing.Buffer.Handle != IntPtr.Zero)
+                && ((_persistentWeightHostVersion.TryGetValue(key, out int stamped) && stamped == hostVersion)
+                    || Helpers.HostSync.IsPending(key))
+                && IsLiveDeviceBuffer(existing.Buffer))
             {
                 buffer = existing.Buffer;
                 return true;
             }
         }
-        buffer = null!;
+        buffer = null;
         return false;
     }
 
@@ -4679,7 +4932,20 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 : TryGetCurrentFlatDeviceBuffer(flatView.Flat, param.GpuCacheVersion);
             return flatBuffer is null ? null : views.TryCreateView(flatBuffer, flatView.Offset, param.Length);
         }
-        if (param._storageOffset != 0) return null;
+        if (param._storageOffset != 0)
+        {
+            if (param._gpuBuffer is { } boundBuf
+                && IsLiveDeviceBuffer(boundBuf)
+                && ReferenceEquals(param._gpuBackend, be)
+                && param._gpuBufferVersion == param.GpuCacheVersion)
+            {
+                if (boundBuf.Size == param.Length && (boundBuf is IGpuBufferViewSource || param._ownsGpuBuffer))
+                    return boundBuf;
+                if (be is IGpuBufferViews parentViews && boundBuf.Size >= (long)param._storageOffset + param.Length)
+                    return parentViews.TryCreateView(boundBuf, param._storageOffset, param.Length);
+            }
+            return null;
+        }
         var paramArray = param.GetBackingArrayForCacheLookupUnsafe();
         if (param._gpuBuffer is { } existingBuf && existingBuf.Handle != IntPtr.Zero && ReferenceEquals(param._gpuBackend, be)
             && existingBuf.Size >= param.Length)
@@ -5081,73 +5347,141 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // Keyed on the backing array, not this Tensor object: the optimizer and the layer can hold different
         // wrappers over the same storage, and only the one the optimizer updated has its device buffer bound.
         object? arr = tensor.GetBackingArrayForCacheLookupUnsafe();
-        if (arr is null && tensor is Tensor<float> floatTensor && TryGetFlatParameterView(floatTensor) is { } flatView)
-            arr = flatView.Flat;   // a view into the flat ParameterBuffer: authority belongs to the flat array
+        if (arr is null && TryGetFlatParameterView(tensor) is { } flatView)
+            arr = flatView.Flat;   // a view into a flat parameter array: authority belongs to the flat array
         return arr is not null && Helpers.HostSync.IsPending(arr) && _persistentBufferCache.ContainsKey(arr);
     }
 
-    /// <summary>True when <paramref name="t"/> is a view into a larger flat array (a ParameterBuffer parameter).</summary>
+    /// <summary>True when <paramref name="t"/> is a contiguous view into a larger flat array.</summary>
     internal static bool IsFlatParameterView(Tensor<float> t) => TryGetFlatParameterView(t) is not null;
 
     /// <summary>
     /// Returns the flat array and element offset when <paramref name="t"/> is a contiguous view into a larger flat
-    /// array (the shape of a ParameterBuffer parameter), or <c>null</c> otherwise.
+    /// array (either via nonzero storage/segment offset or a shorter prefix slice), or <c>null</c> otherwise.
     /// </summary>
-    private static (float[] Flat, int Offset)? TryGetFlatParameterView(Tensor<float> t)
+    private static (T[] Flat, int Offset)? TryGetFlatParameterView<T>(Tensor<T> t)
     {
         if (!t.IsContiguous) return null;
         _ = t.DataVector.TryGetBackingArraySegmentForReadOnlyAccess(out var arr, out int segment);
         if (arr is null) return null;
         int offset = segment + t._storageOffset;
-        if (offset == 0 && arr.Length == t.Length) return null;   // the tensor owns the whole array: not a view
+        if (offset < 0 || (offset == 0 && arr.Length == t.Length)) return null;   // the tensor owns the whole array: not a view
         if ((long)offset + t.Length > arr.Length) return null;
         return (arr, offset);
     }
 
     /// <summary>
-    /// A device view for a ParameterBuffer parameter whose flat array is device-authoritative (an on-device optimizer
-    /// updated it), so reads never download the flat array to slice it on the host.
+    /// Resolves a contiguous offset/prefix parameter view without host <c>Contiguous()</c> or <c>ToArray()</c>
+    /// allocation churn across all six backends:
+    /// <list type="bullet">
+    /// <item>On <c>CUDA</c> and <c>HIP</c> (<see cref="IGpuBufferViews.ViewsAreFreeAtAnyOffset"/> == <c>true</c>),
+    /// uploads the flat backing array once per <see cref="TensorBase{T}.GpuCacheVersion"/> into
+    /// <see cref="_persistentBufferCache"/> and returns a zero-copy pointer view (<c>owned = false</c>).</item>
+    /// <item>On <c>OpenCL</c>, <c>Vulkan</c>, <c>Metal</c>, and <c>WebGPU</c>
+    /// (<see cref="IGpuBufferViews.ViewsAreFreeAtAnyOffset"/> == <c>false</c>, where 256-byte offset alignment is
+    /// required or sub-buffer creation allocates staging buffers), caches a versioned per-slice device buffer in
+    /// <see cref="_persistentSliceCache"/> stamped with <see cref="TensorBase{T}.GpuCacheVersion"/>, refreshing from
+    /// <c>AsSpan()</c> or the device-authoritative flat buffer only when the storage epoch advances.</item>
+    /// </list>
     /// </summary>
-    /// <remarks>
-    /// A view whose flat array is host-current resolves the same way, from the flat array's device buffer uploaded
-    /// once per storage version (<see cref="AcquireFlatDeviceBuffer"/>). Every view shares the flat array as its cache
-    /// key, so a lookup keyed on it returned the buffer cached for the whole array -- the FIRST parameter's data -- for
-    /// every other parameter (a weight read through the persistent cache saw the embedding table in place of a norm
-    /// gain, and the backward through it was wrong).
-    /// </remarks>
-    private bool TryResolveDeviceParameterView<T>(IDirectGpuBackend backend, Tensor<T> t, out IGpuBuffer view, out bool owned)
+    private bool TryResolveDeviceParameterView<T>(
+        IDirectGpuBackend backend,
+        Tensor<T> t,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out IGpuBuffer? view,
+        out bool owned,
+        bool allowAcquireFlat = false)
     {
-        view = null!;
+        view = null;
         owned = false;
         if (typeof(T) != typeof(float)) return false;
         var ft = (Tensor<float>)(object)t;
         if (TryGetFlatParameterView(ft) is not { } flatView) return false;
         var flat = flatView.Flat;
         int offset = flatView.Offset;
-        IGpuBuffer? flatBuffer = null;
-        if (Helpers.HostSync.IsPending(flat))
+        int length = ft.Length;
+        if (length <= 0) return false;
+        int hostVersion = ft.GpuCacheVersion;
+        bool devicePending = Helpers.HostSync.IsPending(flat);
+        bool shouldResolve = devicePending
+            || allowAcquireFlat
+            || ft._storage.IsParameterBuffer
+            || _persistentBufferCache.ContainsKey(flat)
+            || _pendingPersistentRoles.TryGetValue(flat, out _)
+            || _pendingPersistentRoles.TryGetValue(ft.DataVector, out _);
+        if (!shouldResolve) return false;
+
+        if (backend is IGpuBufferViews { ViewsAreFreeAtAnyOffset: true } freeViews)
         {
-            lock (_persistentBufferLock)
-                if (_persistentBufferCache.TryGetValue(flat, out var entry)) flatBuffer = entry.Buffer;
+            IGpuBuffer? flatBuffer = null;
+            if (devicePending)
+            {
+                lock (_persistentBufferLock)
+                    if (_persistentBufferCache.TryGetValue(flat, out var entry) && IsLiveDeviceBuffer(entry.Buffer))
+                        flatBuffer = entry.Buffer;
+            }
+            flatBuffer ??= AcquireFlatDeviceBuffer(flat, backend, hostVersion);
+            if (freeViews.TryCreateView(flatBuffer, offset, length) is { } v)
+            {
+                view = v;
+                return true;
+            }
         }
-        else if (ft._storage.IsParameterBuffer)
+
+        // ViewsAreFreeAtAnyOffset == false (OpenCL, Vulkan, Metal, WebGPU) or non-IGpuBufferViews backend:
+        // serve from the versioned persistent slice cache so repeated reads pay 0 host allocations, 0 PCIe uploads,
+        // and 0 D2D copies regardless of byte-offset alignment.
+        bool capturing = backend is IGpuGraphCapture cudaCap && cudaCap.IsStreamCapturing();
+        var sliceMap = _persistentSliceCache.GetValue(
+            flat,
+            static _ => new ConcurrentDictionary<(int Offset, int Length), VersionedSliceEntry>());
+        lock (_persistentBufferLock)
         {
-            flatBuffer = AcquireFlatDeviceBuffer(flat, backend, ft.GpuCacheVersion);
-        }
-        if (flatBuffer is null) return false;
-        if (backend is IGpuBufferViews views && views.TryCreateView(flatBuffer, offset, t.Length) is { } v)
-        {
-            view = v;
+            if (!capturing && _retiredWeightBuffers.Count > 0 && !CacheMayFreeReleasedBuffers)
+                _retiredWeightBuffers.Clear();
+            if (!capturing && _retiredWeightBuffers.Count > 0)
+            {
+                backend.Synchronize();
+                foreach (var retired in _retiredWeightBuffers) retired.Dispose();
+                _retiredWeightBuffers.Clear();
+            }
+
+            if (sliceMap.TryGetValue((offset, length), out var existingSlice))
+            {
+                if (ReferenceEquals(existingSlice.Backend, backend)
+                    && IsLiveDeviceBuffer(existingSlice.Buffer)
+                    && existingSlice.Buffer.Size == length
+                    && existingSlice.HostVersion == hostVersion)
+                {
+                    view = existingSlice.Buffer;
+                    return true;
+                }
+
+                sliceMap.TryRemove((offset, length), out _);
+                _retiredWeightBuffers.Add(existingSlice.Buffer);
+            }
+
+            IGpuBuffer sliceBuffer;
+            if (devicePending
+                && _persistentBufferCache.TryGetValue(flat, out var pendingFlatEntry)
+                && IsLiveDeviceBuffer(pendingFlatEntry.Buffer)
+                && pendingFlatEntry.Buffer.Size >= (long)offset + length)
+            {
+                sliceBuffer = backend.AllocateBuffer(length);
+                backend.Copy(pendingFlatEntry.Buffer, offset, sliceBuffer, 0, length);
+            }
+            else
+            {
+                var sliceData = new float[length];
+                ft.AsSpan().CopyTo(sliceData);
+                sliceBuffer = backend.AllocateBuffer(sliceData);
+            }
+            if (!capturing)
+                backend.Synchronize();
+
+            sliceMap[(offset, length)] = new VersionedSliceEntry(sliceBuffer, backend, hostVersion);
+            view = sliceBuffer;
             return true;
         }
-        // No sub-buffer view (none on this backend, or the offset is not aligned as OpenCL sub-buffers require): copy
-        // the view's elements out of the flat buffer on the device, rather than downloading the whole flat array to
-        // slice it on the host.
-        var copy = backend.AllocateBuffer(t.Length);
-        backend.Copy(flatBuffer, offset, copy, 0, t.Length);
-        view = copy;
-        owned = true;
-        return true;
     }
 
     /// <summary>
@@ -8321,7 +8655,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // slice 1 read slice 0 (a GRU sequence's input gradient was off by ~1). GetOrAllocateBuffer materializes the
         // view's own elements.
         if (IsPartialView(t))
-            return GetOrAllocateBuffer(backend, t);
+            return IsRegisteredPersistentOrParameter(t)
+                ? GetWeightBufferPreferResident(backend, t, PersistentTensorRole.Weights)
+                : GetOrAllocateBuffer(backend, t);
         // #3 FP16-act CONVERT-AT-GAP: if t holds FP16 activation data, transparently up-convert to a STABLE FP32
         // buffer so any non-FP16-aware resident op (attention matmul/softmax, resample, concat) reads correct FP32.
         // FP16-aware ops (conv/groupnorm/add) BYPASS this by reading the raw FP16 via TryFp16ResidentInput.
@@ -8368,8 +8704,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // host-only operand is usually an activation computed on the host. Keeping it in the persistent weight
             // cache held a copy for the rest of the process: ViT's six MLP hidden activations, 73 MB of training VRAM.
             // Registered parameters still reach the persistent cache through GetOrAllocateBuffer.
-            if (t.IsContiguous && ResidentStepActive)
+            if (t.IsContiguous && (ResidentStepActive || IsRegisteredPersistentOrParameter(t)))
                 return GetWeightBufferPreferResident(backend, t, PersistentTensorRole.Weights);
+        }
+        else if (t.IsContiguous && IsRegisteredPersistentOrParameter(t))
+        {
+            return GetWeightBufferPreferResident(backend, t, PersistentTensorRole.Weights);
         }
         return GetOrAllocateContiguousInputBuffer(backend, t);
     }
@@ -15964,8 +16304,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                             $"Target ID {ids[i]} at position {i} is out of bounds for vocabulary size {vocab}.");
             }
             using var hB = GetOrAllocateBuffer(backend, hidden);
-            using var wB = GetOrAllocateBuffer(backend, weight);
-            using var bB = GetOrAllocateBuffer(backend, bias);
+            using var wB = GetWeightBufferPreferResident(backend, weight, PersistentTensorRole.Weights);
+            using var bB = GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
             using var loss = AllocateOutputBuffer(backend, 1);
             // An eager call builds the chunked forward's gather positions on the host (it has already read the ids for
             // validation above). On a resident (compiled) step, captured or not, the positions come from device ids:
@@ -16063,8 +16403,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         try
         {
             using var hB = GetOrAllocateBuffer(backend, hidden);
-            using var wB = GetOrAllocateBuffer(backend, weight);
-            using var bB = GetOrAllocateBuffer(backend, bias);
+            using var wB = GetWeightBufferPreferResident(backend, weight, PersistentTensorRole.Weights);
+            using var bB = GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
             using var tB = GetOrAllocateBuffer(backend, target);
             using var loss = AllocateOutputBuffer(backend, 1);
             backend.FusedLinearCrossEntropyDense(
@@ -17207,12 +17547,73 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         base.RegisterPersistentTensor(tensor, role);
 
-        // Record the role so the first GPU read of this tensor, through any fetch path, uploads it into the persistent
-        // cache once instead of treating it as an activation.
-        if (tensor.GetBackingArrayForCacheLookupUnsafe() is { } registeredKey)
+        // Record the role on DataVector AND on any underlying backing array (including sliced Memory<T> segments
+        // whose offset != 0, and GPU-initialized lazy tensors whose backing array is not yet allocated) so the first
+        // GPU read through any fetch path promotes/caches the weight in _persistentBufferCache instead of treating it
+        // as an evictable activation.
+        var roleBox = new PersistentRoleBox(role);
+        var dataVector = tensor.DataVector;
+        _pendingPersistentRoles.Remove(dataVector);
+        _pendingPersistentRoles.Add(dataVector, roleBox);
+        if (TensorScope.Current is not null)
+            TensorScope.Detach(tensor);
+
+        T[]? registeredKey = tensor.GetBackingArrayForCacheLookupUnsafe();
+        if (registeredKey is not null)
         {
             _pendingPersistentRoles.Remove(registeredKey);
-            _pendingPersistentRoles.Add(registeredKey, new PersistentRoleBox(role));
+            _pendingPersistentRoles.Add(registeredKey, roleBox);
+        }
+        if (dataVector.TryGetBackingArraySegmentForReadOnlyAccess(out var backingArr, out _)
+            && backingArr is not null
+            && !ReferenceEquals(backingArr, registeredKey))
+        {
+            _pendingPersistentRoles.Remove(backingArr);
+            _pendingPersistentRoles.Add(backingArr, roleBox);
+        }
+
+        // If _activationCache already holds a live buffer for this whole-vector tensor (e.g. uploaded by UploadTensorRaw
+        // or computed on GPU prior to RegisterPersistentTensor), promote it into _persistentBufferCache immediately so
+        // DropActivationCache() can never evict or dispose it before the next forward pass.
+        if (tensor.CoversWholeVector)
+        {
+            object primaryKey = (object?)registeredKey ?? dataVector;
+            object? secondaryKey = registeredKey is not null ? dataVector : null;
+            int minElements = registeredKey is not null ? registeredKey.Length : tensor.Length;
+            int hostVer = tensor.GpuCacheVersion;
+            lock (_persistentBufferLock)
+            {
+                if (!_persistentBufferCache.ContainsKey(primaryKey))
+                {
+                    ActivationCacheEntry? promoted = null;
+                    lock (_activationCacheLock)
+                    {
+                        if (_activationCache.TryGetValue(primaryKey, out var act)
+                            && !act.IsFp16 && IsLiveDeviceBuffer(act.Buffer) && act.Buffer.Size >= minElements)
+                        {
+                            _activationCache.TryRemove(primaryKey, out promoted);
+                            if (secondaryKey is not null && !ReferenceEquals(secondaryKey, primaryKey))
+                                _activationCache.TryRemove(secondaryKey, out _);
+                        }
+                        else if (secondaryKey is not null
+                            && !ReferenceEquals(secondaryKey, primaryKey)
+                            && _activationCache.TryGetValue(secondaryKey, out var secAct)
+                            && !secAct.IsFp16 && IsLiveDeviceBuffer(secAct.Buffer) && secAct.Buffer.Size >= minElements)
+                        {
+                            _activationCache.TryRemove(secondaryKey, out promoted);
+                        }
+                    }
+                    if (promoted is not null)
+                    {
+                        _persistentBufferCache[primaryKey] = new GpuBufferCacheEntry(promoted.Buffer, role)
+                        {
+                            Version = hostVer
+                        };
+                        _tensorVersions.TryAdd(primaryKey, 0);
+                        _persistentWeightHostVersion[primaryKey] = hostVer;
+                    }
+                }
+            }
         }
 
         // NO EAGER UPLOAD. Registration used to convert the whole tensor to float and allocate a
@@ -17250,12 +17651,42 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (tensor is Tensor<double> unregisteredDoubles) DropResident(unregisteredDoubles);
         DropIntegerResident(tensor);
 
+        var dataVector = tensor.DataVector;
+        _pendingPersistentRoles.Remove(dataVector);
+        if (Helpers.HostSync.IsPending(dataVector))
+            Helpers.HostSync.TryMaterialize(dataVector);
+        lock (_persistentBufferLock)
+        {
+            if (!IsDeviceOptimizerWeightLocked(dataVector) && _persistentBufferCache.TryRemove(dataVector, out var vecEntry))
+                vecEntry.Dispose();
+            _tensorVersions.TryRemove(dataVector, out _);
+            _persistentWeightHostVersion.TryRemove(dataVector, out _);
+        }
+
+        if (dataVector.TryGetBackingArraySegmentForReadOnlyAccess(out var backingSegmentArr, out _)
+            && backingSegmentArr is not null
+            && !tensor.CoversWholeVector)
+        {
+            if (_persistentSliceCache.TryGetValue(backingSegmentArr, out var sliceMap)
+                && TryGetFlatParameterView(tensor) is { } sliceView
+                && sliceMap.TryRemove((sliceView.Offset, tensor.Length), out var removedSlice))
+            {
+                removedSlice.Dispose();
+            }
+        }
+
         // Cache identity is a read-only concern. GetDataArray() advertises writable access and
         // therefore detaches copy-on-write aliases, turning cleanup into an O(tensor size)
         // allocation. The cache itself is keyed by the same backing-array identity accessor.
         object? key = tensor.GetBackingArrayForCacheLookupUnsafe();
         if (key is null)
+        {
+            tensor._gpuBuffer = null;
+            tensor._gpuBackend = null;
+            tensor._gpuBufferVersion = -1;
+            tensor.Device = TensorDevice.CPU;
             return;
+        }
 
         // The device copy may be the only current one (an optimizer stepped it on the device): bring it to the host
         // before any cleanup. A failed download propagates with the pending record, binding and buffer intact, so the
@@ -19375,7 +19806,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
             using var gradOutBuffer = GetOrAllocateBuffer(backend, gradOutput);
             using var inputBuffer = GetOrAllocateBuffer(backend, input);
-            using var gammaBuffer = GetOrAllocateBuffer(backend, gamma);
+            using var gammaBuffer = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams);
             using var saveMeanBuffer = GetOrAllocateBuffer(backend, mean);
             // The layernorm_backward + layernorm_grad_params kernels use their "saveInvVar" input DIRECTLY as
             // inverse-std 1/sqrt(var+eps). But during training the FORWARD runs the managed base path
@@ -19725,7 +20156,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
             using var gradOutBuffer = GetOrAllocateBuffer(backend, gradOutput);
             using var inputBuffer = GetOrAllocateBuffer(backend, input);
-            using var gammaBuffer = GetOrAllocateBuffer(backend, gamma);
+            using var gammaBuffer = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams);
             using var saveMeanBuffer = GetOrAllocateBuffer(backend, mean);
             using var trueVarianceBuffer = GetOrAllocateBuffer(backend, variance);
             if (backend is DirectGpu.IBatchNormVarianceBackend varianceBackend)
@@ -19894,11 +20325,13 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var bufDy = GetOrAllocateBuffer(backend, gradOutput);
         using var bufOut = GetOrAllocateBuffer(backend, reluOutput);
         using var bufIn = GetOrAllocateBuffer(backend, input);
-        using var bufGamma = GetOrAllocateBuffer(backend, gamma);
+        using var bufGamma = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams);
         using var bufMean = GetOrAllocateBuffer(backend, mean);
         using var bufVar = GetOrAllocateBuffer(backend, variance);
         // beta lets the backend rebuild the ReLU mask from the input rather than read the ReLU output (no residual only).
-        using var bufBeta = beta is not null && !withResidual ? GetOrAllocateBuffer(backend, beta) : default;
+        using var bufBeta = beta is not null && !withResidual
+            ? GetWeightBufferPreferResident(backend, beta, PersistentTensorRole.NormalizationParams)
+            : default;
         if (gradOutput2 is not null && (gradOutput2.Length != input.Length || !gradOutput2.IsContiguous)) return null;
         using var bufDy2 = gradOutput2 is not null ? GetOrAllocateBuffer(backend, gradOutput2) : default;
         // In a resident step the input gradient goes straight into its accumulator, added in the same pass when
@@ -19972,7 +20405,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
             using var gradOutBuffer = GetOrAllocateBuffer(backend, gradOutput);
             using var inputBuffer = GetOrAllocateBuffer(backend, input);
-            using var gammaBuffer = GetOrAllocateBuffer(backend, gamma);
+            using var gammaBuffer = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams);
             using var saveMeanBuffer = GetOrAllocateBuffer(backend, mean);
             using var trueVarianceBuffer = GetOrAllocateBuffer(backend, variance);
             using var saveInvVarBuffer = AllocateOutputBuffer(backend, batch * channels);
@@ -21130,7 +21563,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 outputShape[i] = indices.Shape._dims[i];
             outputShape[^1] = embeddingDim;
             using var indicesBuffer = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices);
-            using var tableBuffer = GetOrAllocateBuffer(backend, embeddingTable);
+            using var tableBuffer = GetWeightBufferPreferResident(backend, embeddingTable, PersistentTensorRole.Embeddings);
             var outputBuffer = AllocateOutputBuffer(backend, numIndices * embeddingDim);
             bool outputHandedOff = false;
 
@@ -21236,7 +21669,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             ? indices
             : (Tensor<int>)indices.Contiguous();
         using var indicesBuffer = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices);
-        using var tableBuffer = GetOrAllocateBuffer(backend, embeddingTable);
+        using var tableBuffer = GetWeightBufferPreferResident(backend, embeddingTable, PersistentTensorRole.Embeddings);
 
         // Allocate output buffer (stays on GPU)
         var outputBuffer = backend.AllocateBuffer(numIndices * embeddingDim);
@@ -27172,8 +27605,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] outputShape,
         Gpu.GpuComputePlan plan)
     {
-        using var bufferA = GetOrAllocateBuffer(backend, a);
-        using var bufferB = GetOrAllocateBuffer(backend, b);
+        using var bufferA = IsRegisteredPersistentOrParameter(a)
+            ? GetWeightBufferPreferResident(backend, a, PersistentTensorRole.Weights)
+            : GetOrAllocateBuffer(backend, a);
+        using var bufferB = IsRegisteredPersistentOrParameter(b)
+            ? GetWeightBufferPreferResident(backend, b, PersistentTensorRole.Weights)
+            : GetOrAllocateBuffer(backend, b);
         var bufferOut = AllocateFullyWrittenOutputBuffer(backend, checked(m * n));
         try
         {
@@ -27223,8 +27660,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (plan.InputStorage != Gpu.GpuScalarType.Float32)
             throw new NotSupportedException($"No batched GEMM dispatch exists for {plan.InputStorage} storage.");
 
-        using var bufferA = GetOrAllocateBuffer(backend, a);
-        using var bufferB = GetOrAllocateBuffer(backend, b);
+        using var bufferA = IsRegisteredPersistentOrParameter(a)
+            ? GetWeightBufferPreferResident(backend, a, PersistentTensorRole.Weights)
+            : GetOrAllocateBuffer(backend, a);
+        using var bufferB = IsRegisteredPersistentOrParameter(b)
+            ? GetWeightBufferPreferResident(backend, b, PersistentTensorRole.Weights)
+            : GetOrAllocateBuffer(backend, b);
         var outputLength = checked(batchCount * m * n);
         var bufferOut = AllocateFullyWrittenOutputBuffer(backend, outputLength);
         try
@@ -28004,8 +28445,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         try
         {
             using var bufIn = GetOrAllocateBuffer(backend, input);
-            using var bufGamma = GetOrAllocateBuffer(backend, gamma);
-            using var bufBeta = GetOrAllocateBuffer(backend, beta);
+            using var bufGamma = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams);
+            using var bufBeta = GetWeightBufferPreferResident(backend, beta, PersistentTensorRole.NormalizationParams);
             // The training kernel stores every output element and both saved statistics on every backend.
             bufOut = AllocateFullyWrittenOutputBuffer(backend, input.Length);
             if (backend is DirectGpu.IBatchNormVarianceBackend varianceBackend)
@@ -28150,8 +28591,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             }
 
             using var bufIn = GetOrAllocateBuffer(backend, input);
-            using var bufGamma = GetOrAllocateBuffer(backend, gamma);
-            using var bufBeta = GetOrAllocateBuffer(backend, beta);
+            using var bufGamma = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams);
+            using var bufBeta = GetWeightBufferPreferResident(backend, beta, PersistentTensorRole.NormalizationParams);
             bufOut = AllocateFullyWrittenOutputBuffer(backend, input.Length);
             bufMean = AllocateFullyWrittenOutputBuffer(backend, outerSize);
             bufVar = AllocateFullyWrittenOutputBuffer(backend, outerSize);
@@ -28206,8 +28647,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             int channels = input.Shape._dims[1];
             int spatial = input.Length / (batch * channels);
             using var bufIn = GetOrAllocateBuffer(backend, input);
-            using var bufGamma = GetOrAllocateBuffer(backend, gamma);
-            using var bufBeta = GetOrAllocateBuffer(backend, beta);
+            using var bufGamma = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams);
+            using var bufBeta = GetWeightBufferPreferResident(backend, beta, PersistentTensorRole.NormalizationParams);
             bufOut = AllocateOutputBuffer(backend, input.Length);
             bufMean = AllocateOutputBuffer(backend, batch * numGroups);
             bufVar = AllocateOutputBuffer(backend, batch * numGroups);
@@ -28261,8 +28702,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             int channels = input.Shape._dims[1];
             int spatial = input.Length / (batch * channels);
             using var bufIn = GetOrAllocateBuffer(backend, input);
-            using var bufGamma = GetOrAllocateBuffer(backend, gamma);
-            using var bufBeta = GetOrAllocateBuffer(backend, beta);
+            using var bufGamma = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams);
+            using var bufBeta = GetWeightBufferPreferResident(backend, beta, PersistentTensorRole.NormalizationParams);
             bufOut = AllocateOutputBuffer(backend, input.Length);
             bufMean = AllocateOutputBuffer(backend, batch * channels);
             bufVar = AllocateOutputBuffer(backend, batch * channels);
@@ -28317,7 +28758,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             int normSize = gamma.Length;
             int outerSize = input.Length / normSize;
             using var bufIn = GetOrAllocateBuffer(backend, input);
-            using var bufGamma = GetOrAllocateBuffer(backend, gamma);
+            using var bufGamma = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams);
             bufOut = AllocateFullyWrittenOutputBuffer(backend, input.Length);
             bufRms = AllocateFullyWrittenOutputBuffer(backend, outerSize);
             backend.RmsNorm(bufIn.Buffer, bufOut.Buffer, bufGamma.Buffer, bufRms.Buffer,
@@ -28370,7 +28811,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             int kernelW = kernel.Shape._dims[2];
             int outWidth = (inWidth + 2 * padding - dilation * (kernelW - 1) - 1) / stride + 1;
             using var bufIn = GetOrAllocateBuffer(backend, input);
-            using var bufK = GetOrAllocateBuffer(backend, kernel);
+            using var bufK = GetWeightBufferPreferResident(backend, kernel, PersistentTensorRole.Weights);
             var bufOut = AllocateOutputBuffer(backend, batch * outChannels * outWidth);
             backend.Conv1D(bufIn.Buffer, bufK.Buffer, bufOut.Buffer,
                 batch, inChannels, inWidth, outChannels, outWidth, kernelW, stride, padding, dilation);
@@ -28410,7 +28851,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             int outH = (inH + 2 * padding - dilation * (kH - 1) - 1) / stride + 1;
             int outW = (inW + 2 * padding - dilation * (kW - 1) - 1) / stride + 1;
             using var bufIn = GetOrAllocateBuffer(backend, input);
-            using var bufK = GetOrAllocateBuffer(backend, kernel);
+            using var bufK = GetWeightBufferPreferResident(backend, kernel, PersistentTensorRole.Weights);
             var bufOut = AllocateOutputBuffer(backend, batch * outChannels * outD * outH * outW);
             backend.Conv3D(bufIn.Buffer, bufK.Buffer, bufOut.Buffer,
                 batch, inChannels, inD, inH, inW,
@@ -28490,7 +28931,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             int outH = (inH - 1) * stride[0] - 2 * padding[0] + kH + outputPadding[0];
             int outW = (inW - 1) * stride[1] - 2 * padding[1] + kW + outputPadding[1];
             using var bufIn = GetOrAllocateBuffer(backend, input);
-            using var bufK = GetOrAllocateBuffer(backend, kernel);
+            using var bufK = GetWeightBufferPreferResident(backend, kernel, PersistentTensorRole.Weights);
             var bufOut = AllocateOutputBuffer(backend, batch * outChannels * outH * outW);
             // Under FP16/BF16 autocast the transposed convolution runs in that precision (its whole output written);
             // the tape replays that precision in its backward.
@@ -28730,7 +29171,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             outShape[^1] = embeddingDim;
             bool isDeferredRecording = Gpu.DeferredScope.Current?.IsRecording == true;
 
-            using var bufTable = GetOrAllocateBuffer(backend, embeddingTable);
+            using var bufTable = GetWeightBufferPreferResident(backend, embeddingTable, PersistentTensorRole.Embeddings);
             using var bufIdx = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices);
             var bufOut = AllocateOutputBuffer(backend, numIndices * embeddingDim);
             bool outputHandedOff = false;
@@ -34263,12 +34704,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             {
                 int batchSize = input.Shape[0], inFeatures = input.Shape[1], outFeatures = weight.Shape[1];
                 var gi = UploadTensorRaw(backend, input);
-                var gw = UploadTensorRaw(backend, weight);
-                var gb = UploadTensorRaw(backend, bias);
+                using var gw = GetWeightBufferPreferResident(backend, weight, PersistentTensorRole.Weights);
+                using var gb = GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
                 // Compute matmul+bias (pre-activation) for backward, then apply ReLU
-                var preActBuf = backend.AllocateBuffer(batchSize * outFeatures);
-                backend.Gemm(gi, gw, preActBuf, batchSize, outFeatures, inFeatures);
-                backend.BiasAdd(preActBuf, gb, preActBuf, batchSize, outFeatures);
+                using var preActBuf = backend.AllocateBuffer(batchSize * outFeatures);
+                backend.Gemm(gi, gw.Buffer, preActBuf, batchSize, outFeatures, inFeatures);
+                backend.BiasAdd(preActBuf, gb.Buffer, preActBuf, batchSize, outFeatures);
 
                 var go = backend.AllocateBuffer(batchSize * outFeatures);
                 backend.Relu(preActBuf, go, batchSize * outFeatures);
@@ -34297,10 +34738,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             {
                 int batchSize = input.Shape[0], inFeatures = input.Shape[1], outFeatures = weight.Shape[1];
                 var gi = UploadTensorRaw(backend, input);
-                var gw = UploadTensorRaw(backend, weight);
-                var gb = UploadTensorRaw(backend, bias);
+                using var gw = GetWeightBufferPreferResident(backend, weight, PersistentTensorRole.Weights);
+                using var gb = GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
                 var go = backend.AllocateBuffer(batchSize * outFeatures);
-                backend.FusedLinearSigmoid(gi, gw, gb, go, batchSize, inFeatures, outFeatures);
+                backend.FusedLinearSigmoid(gi, gw.Buffer, gb.Buffer, go, batchSize, inFeatures, outFeatures);
                 return DeferTensorResult<T>(backend, go, batchSize * outFeatures, new[] { batchSize, outFeatures });
             }
         }
@@ -34326,10 +34767,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             {
                 int batchSize = input.Shape[0], inFeatures = input.Shape[1], outFeatures = weight.Shape[1];
                 var gi = UploadTensorRaw(backend, input);
-                var gw = UploadTensorRaw(backend, weight);
-                var gb = UploadTensorRaw(backend, bias);
+                using var gw = GetWeightBufferPreferResident(backend, weight, PersistentTensorRole.Weights);
+                using var gb = GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
                 var go = backend.AllocateBuffer(batchSize * outFeatures);
-                backend.FusedLinearTanh(gi, gw, gb, go, batchSize, inFeatures, outFeatures);
+                backend.FusedLinearTanh(gi, gw.Buffer, gb.Buffer, go, batchSize, inFeatures, outFeatures);
                 return DeferTensorResult<T>(backend, go, batchSize * outFeatures, new[] { batchSize, outFeatures });
             }
         }
@@ -34355,10 +34796,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             {
                 int batchSize = input.Shape[0], inFeatures = input.Shape[1], outFeatures = weight.Shape[1];
                 var gi = UploadTensorRaw(backend, input);
-                var gw = UploadTensorRaw(backend, weight);
-                var gb = UploadTensorRaw(backend, bias);
+                using var gw = GetWeightBufferPreferResident(backend, weight, PersistentTensorRole.Weights);
+                using var gb = GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
                 var go = backend.AllocateBuffer(batchSize * outFeatures);
-                backend.FusedLinearGELU(gi, gw, gb, go, batchSize, inFeatures, outFeatures);
+                backend.FusedLinearGELU(gi, gw.Buffer, gb.Buffer, go, batchSize, inFeatures, outFeatures);
                 return DeferTensorResult<T>(backend, go, batchSize * outFeatures, new[] { batchSize, outFeatures });
             }
         }
@@ -34384,10 +34825,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             {
                 int batchSize = input.Shape[0], inFeatures = input.Shape[1], outFeatures = weight.Shape[1];
                 var gi = UploadTensorRaw(backend, input);
-                var gw = UploadTensorRaw(backend, weight);
-                var gb = UploadTensorRaw(backend, bias);
+                using var gw = GetWeightBufferPreferResident(backend, weight, PersistentTensorRole.Weights);
+                using var gb = GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
                 var go = backend.AllocateBuffer(batchSize * outFeatures);
-                backend.FusedLinearSwish(gi, gw, gb, go, batchSize, inFeatures, outFeatures);
+                backend.FusedLinearSwish(gi, gw.Buffer, gb.Buffer, go, batchSize, inFeatures, outFeatures);
                 return DeferTensorResult<T>(backend, go, batchSize * outFeatures, new[] { batchSize, outFeatures });
             }
         }

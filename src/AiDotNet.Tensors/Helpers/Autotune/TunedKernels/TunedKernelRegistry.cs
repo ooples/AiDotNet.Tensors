@@ -390,20 +390,35 @@ public static class TunedKernelPolicy
     /// <summary>Environment variable that disables reading and writing persisted decisions when set to 0.</summary>
     public const string PersistEnvironmentVariable = "AIDOTNET_KERNEL_REGISTRY_PERSIST";
 
-    private static readonly TunedKernelMode s_envMode =
-        ParseMode(Environment.GetEnvironmentVariable(ModeEnvironmentVariable));
+    private const string Owner = nameof(TunedKernelPolicy) + ".";
+
+    internal static readonly AiDotNet.Tensors.Engines.LegacyEnvironmentOption<TunedKernelMode> EnvironmentModeOption = new(
+        ModeEnvironmentVariable, Owner + nameof(Mode), TunedKernelMode.Tune, static v => ParseMode(v), readEveryTime: false);
+
+    private static TunedKernelMode s_envMode => EnvironmentModeOption.Value;
     private static readonly ConcurrentDictionary<TunedKernelOp, string?> s_overrides = new();
     private static long s_spentTicks;
 
     /// <summary>Mode override for tests and hosts; null uses the environment.</summary>
     public static TunedKernelMode? ModeOverride { get; set; }
 
-    /// <summary>The effective mode.</summary>
-    public static TunedKernelMode Mode => ModeOverride ?? s_envMode;
+    /// <summary>The effective mode: <see cref="ModeOverride"/> when set, else this setting (default
+    /// <see cref="TunedKernelMode.Tune"/>). Replaces the deprecated <c>AIDOTNET_KERNEL_REGISTRY</c>.</summary>
+    public static TunedKernelMode Mode
+    {
+        get => ModeOverride ?? s_envMode;
+        set => EnvironmentModeOption.Set(value);
+    }
 
     /// <summary>Whether persisted decisions are read and written.</summary>
-    public static bool PersistDecisions { get; set; } =
-        Environment.GetEnvironmentVariable(PersistEnvironmentVariable) != "0";
+    public static bool PersistDecisions
+    {
+        get => PersistDecisionsOption.Value;
+        set => PersistDecisionsOption.Set(value);
+    }
+
+    internal static readonly AiDotNet.Tensors.Engines.LegacyEnvironmentOption<bool> PersistDecisionsOption =
+        AiDotNet.Tensors.Engines.LegacyEnvironmentParse.DefaultOn(PersistEnvironmentVariable, Owner + nameof(PersistDecisions), readEveryTime: false);
 
     /// <summary>
     /// When true, slots skip every profile (runtime, shipped and persisted) and decide by measuring or by the mode's
@@ -413,8 +428,17 @@ public static class TunedKernelPolicy
     internal static bool IgnoreProfiles { get; set; }
 
     /// <summary>The per-process online tuning budget in milliseconds.</summary>
-    public static double BudgetMilliseconds { get; set; } =
-        ParseBudget(Environment.GetEnvironmentVariable(BudgetEnvironmentVariable));
+    public static double BudgetMilliseconds
+    {
+        get => BudgetMillisecondsOption.Value;
+        set => BudgetMillisecondsOption.Set(value);
+    }
+
+    internal static readonly AiDotNet.Tensors.Engines.LegacyEnvironmentOption<double> BudgetMillisecondsOption = new(
+        BudgetEnvironmentVariable, Owner + nameof(BudgetMilliseconds), DefaultBudgetMilliseconds, static v => ParseBudget(v),
+        readEveryTime: false);
+
+    private static readonly ConcurrentDictionary<TunedKernelOp, AiDotNet.Tensors.Engines.LegacyEnvironmentOption<string?>> s_legacyOverrides = new();
 
     /// <summary>Milliseconds of online tuning spent so far in this process.</summary>
     public static double SpentMilliseconds =>
@@ -424,7 +448,8 @@ public static class TunedKernelPolicy
     public static string? OverrideFor(TunedKernelOp op) =>
         s_overrides.GetOrAdd(op, o =>
         {
-            string? v = Environment.GetEnvironmentVariable(OverridePrefix + o.ToString().ToUpperInvariant());
+            string? v = s_legacyOverrides.GetOrAdd(o, static op => AiDotNet.Tensors.Engines.LegacyEnvironmentParse.Path(
+                OverridePrefix + op.ToString().ToUpperInvariant(), Owner + nameof(SetOverride), readEveryTime: false)).Value;
             return v is null || string.IsNullOrWhiteSpace(v) ? null : v.Trim();
         });
 
@@ -467,7 +492,14 @@ public static class TunedKernelRegistry
     /// <summary>Environment variable that writes every decision to the trace listeners when set to 1.</summary>
     public const string LogEnvironmentVariable = "AIDOTNET_KERNEL_REGISTRY_LOG";
 
-    private static readonly bool s_logDecisions = Environment.GetEnvironmentVariable(LogEnvironmentVariable) == "1";
+    internal static readonly AiDotNet.Tensors.Engines.LegacyEnvironmentOption<bool> LogDecisionsOption =
+        AiDotNet.Tensors.Engines.LegacyEnvironmentParse.DefaultOff(LogEnvironmentVariable, nameof(TunedKernelRegistry) + "." + nameof(LogDecisions), readEveryTime: false);
+
+    /// <summary>Writes every decision to the trace listeners. Default: off. Replaces the deprecated
+    /// <c>AIDOTNET_KERNEL_REGISTRY_LOG=1</c>.</summary>
+    public static bool LogDecisions { get => LogDecisionsOption.Value; set => LogDecisionsOption.Set(value); }
+
+    private static bool s_logDecisions => LogDecisionsOption.Value;
 
     /// <summary>Every decision made in this process, oldest first (bounded to the most recent 4096).</summary>
     public static IReadOnlyList<TunedKernelDecision> Decisions => s_log.ToArray();

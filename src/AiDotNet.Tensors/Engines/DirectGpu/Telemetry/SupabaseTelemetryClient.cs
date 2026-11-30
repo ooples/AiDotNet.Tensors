@@ -111,17 +111,14 @@ public sealed class SupabaseTelemetryClient : ITelemetryClient
         string? supabaseUrl = null,
         string? supabaseKey = null)
     {
-        _supabaseUrl = ResolveCredential(supabaseUrl, SupabaseUrlEnvVar, "TelemetryUrl");
-        _supabaseKey = ResolveCredential(supabaseKey, SupabaseKeyEnvVar, "TelemetryKey");
+        _supabaseUrl = ResolveCredential(supabaseUrl, TelemetryOptions.Endpoint, "TelemetryUrl");
+        _supabaseKey = ResolveCredential(supabaseKey, TelemetryOptions.Key, "TelemetryKey");
 
-        // Explicit env-var opt-in is REQUIRED even if a caller passes enabled=true.
+        // The process-wide opt-in is REQUIRED even if a caller passes enabled=true.
         // This prevents accidental enablement (default-true constructors elsewhere)
-        // and gives procurement reviewers a single grep-able switch
-        // (`AIDOTNET_TELEMETRY=true`) to confirm whether telemetry is active.
-        bool envOptIn = string.Equals(
-            Environment.GetEnvironmentVariable(TelemetryOptInEnvVar),
-            "true",
-            StringComparison.OrdinalIgnoreCase);
+        // and gives procurement reviewers a single grep-able switch (TelemetryOptions.Enabled,
+        // or the deprecated `AIDOTNET_TELEMETRY=true`) to confirm whether telemetry is active.
+        bool envOptIn = TelemetryOptions.Enabled;
 
         // Disable telemetry if credentials are missing or URL is not a valid HTTPS URI
         _isEnabled = enabled
@@ -182,9 +179,7 @@ public sealed class SupabaseTelemetryClient : ITelemetryClient
         }
 
         // User asked us not to show the notice.
-        var suppress = Environment.GetEnvironmentVariable(TelemetryNoticeSuppressEnvVar);
-        if (string.Equals(suppress, "true", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(suppress, "1", StringComparison.Ordinal))
+        if (TelemetryOptions.SuppressNotice)
         {
             return;
         }
@@ -194,8 +189,8 @@ public sealed class SupabaseTelemetryClient : ITelemetryClient
             Console.Error.WriteLine(
                 "AiDotNet: optional anonymous hardware-tuning telemetry is available " +
                 "and currently DISABLED. To help us tune kernels for your GPU/CPU, set " +
-                "AIDOTNET_TELEMETRY=true. Details: https://aidotnet.dev/privacy. " +
-                "Suppress this notice: AIDOTNET_TELEMETRY_NOTICE_SUPPRESS=true.");
+                "TelemetryOptions.Enabled = true. Details: https://aidotnet.dev/privacy. " +
+                "Suppress this notice: TelemetryOptions.SuppressNotice = true.");
         }
         catch
         {
@@ -207,17 +202,16 @@ public sealed class SupabaseTelemetryClient : ITelemetryClient
     /// <summary>
     /// Resolves a credential value: constructor param > env var > assembly metadata.
     /// </summary>
-    private static string ResolveCredential(string? explicitValue, string envVarName, string metadataKey)
+    private static string ResolveCredential(string? explicitValue, string? configured, string metadataKey)
     {
         if (explicitValue is not null && !string.IsNullOrWhiteSpace(explicitValue))
         {
             return explicitValue.Trim();
         }
 
-        var envValue = Environment.GetEnvironmentVariable(envVarName);
-        if (envValue is not null && !string.IsNullOrWhiteSpace(envValue))
+        if (configured is not null && !string.IsNullOrWhiteSpace(configured))
         {
-            return envValue.Trim();
+            return configured.Trim();
         }
 
         return GetAssemblyMetadata(metadataKey).Trim();

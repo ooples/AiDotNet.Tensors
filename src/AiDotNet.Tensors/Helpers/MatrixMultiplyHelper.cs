@@ -18,11 +18,11 @@ internal static class MatrixMultiplyHelper
     private const long DefaultBlasWorkThreshold = 4096;
     private const long DefaultBlockedWorkThreshold = 64L * 64L * 64L;
     private const long DefaultParallelThreshold = 16384;
-    private static readonly int? BlockSizeOverride = ReadEnvInt("AIDOTNET_MATMUL_BLOCK_SIZE");
-    private static readonly long? BlasWorkThresholdOverride = ReadEnvLong("AIDOTNET_MATMUL_BLAS_THRESHOLD");
-    private static readonly long? BlockedWorkThresholdOverride = ReadEnvLong("AIDOTNET_MATMUL_BLOCKED_THRESHOLD");
-    private static readonly long? ParallelThresholdOverride = ReadEnvLong("AIDOTNET_MATMUL_PARALLEL_THRESHOLD");
-    private static readonly bool TraceEnabled = ReadEnvBool("AIDOTNET_MATMUL_TRACE");
+    private static int? BlockSizeOverride => AiDotNet.Tensors.Engines.CpuEngineOptions.MatMulBlockSize;
+    private static long? BlasWorkThresholdOverride => AiDotNet.Tensors.Engines.CpuEngineOptions.MatMulBlasThreshold;
+    private static long? BlockedWorkThresholdOverride => AiDotNet.Tensors.Engines.CpuEngineOptions.MatMulBlockedThreshold;
+    private static long? ParallelThresholdOverride => AiDotNet.Tensors.Engines.CpuEngineOptions.MatMulParallelThreshold;
+    private static bool TraceEnabled => AiDotNet.Tensors.Engines.CpuEngineOptions.TraceMatMul;
 
     internal static bool TryGemm<T>(ReadOnlyMemory<T> a, int aOffset, ReadOnlyMemory<T> b, int bOffset, Memory<T> c, int cOffset, int m, int k, int n)
     {
@@ -458,40 +458,5 @@ internal static class MatrixMultiplyHelper
         }
 
         return value > max ? max : value;
-    }
-
-    private static bool ReadEnvBool(string name)
-    {
-        var raw = Environment.GetEnvironmentVariable(name);
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return false;
-        }
-
-        return string.Equals(raw, "1", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(raw, "yes", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static int? ReadEnvInt(string name)
-    {
-        var raw = Environment.GetEnvironmentVariable(name);
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return null;
-        }
-
-        return int.TryParse(raw, out var value) && value > 0 ? value : null;
-    }
-
-    private static long? ReadEnvLong(string name)
-    {
-        var raw = Environment.GetEnvironmentVariable(name);
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return null;
-        }
-
-        return long.TryParse(raw, out var value) && value > 0 ? value : null;
     }
 }

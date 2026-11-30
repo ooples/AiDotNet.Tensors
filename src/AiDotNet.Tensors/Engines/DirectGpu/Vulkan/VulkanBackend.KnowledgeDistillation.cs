@@ -1,0 +1,1618 @@
+// Copyright (c) CrowdTrainer LLC. All rights reserved.
+
+using System;
+using AiDotNet.Tensors.Engines.Compilation.GeneratedKernels;
+
+namespace AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
+
+public sealed unsafe partial class VulkanBackend : IKnowledgeDistillationBackend
+{
+    private static string? s_glslKdReduceLossStrided;
+    private static string? s_glslKdFullFwdDense;
+    private static string? s_glslKdFullFwdIndex;
+    private static string? s_glslKdFullBwdDense;
+    private static string? s_glslKdFullBwdIndex;
+    private static string? s_glslKdSparseFwdDense;
+    private static string? s_glslKdSparseFwdIndex;
+    private static string? s_glslKdSparseBwdDense;
+    private static string? s_glslKdSparseBwdIndex;
+    private static string? s_glslKdTempSoftmaxTopK;
+
+    internal static string GlslKdReduceLossStrided => s_glslKdReduceLossStrided ??= GeneratedKernelUtf8.Decode(@"#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer B0 { float row_stats_buf[]; };
+layout(std430, set = 0, binding = 1) buffer B1 { float loss_out_buf[]; };
+layout(push_constant) uniform Params { uint rows; uint stride; uint slot; } p;
+shared float sdata[256];
+void main()
+{
+    if (p.rows == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    float localSum = 0.0;
+    for (uint r = tid; r < p.rows; r += 256u)
+    {
+        localSum += row_stats_buf[r * p.stride + p.slot];
+    }
+    sdata[tid] = localSum;
+    memoryBarrierShared();
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] += sdata[tid + st];
+        memoryBarrierShared();
+        barrier();
+    }
+    if (tid == 0u)
+    {
+        loss_out_buf[0] = sdata[0] / float(p.rows);
+    }
+}
+"u8);
+
+    internal static string GlslKdFullFwdDense => s_glslKdFullFwdDense ??= GeneratedKernelUtf8.Decode(@"#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer B0 { float student_buf[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B1 { float teacher_buf[]; };
+layout(std430, set = 0, binding = 2) readonly buffer B2 { float dense_targets_buf[]; };
+layout(std430, set = 0, binding = 3) buffer B3 { float row_stats_buf[]; };
+layout(push_constant) uniform Params
+{
+    uint rows;
+    uint cols;
+    uint invTempBits;
+    uint tempSqBits;
+    uint alphaBits;
+    uint softWeightBits;
+    uint hasLabels;
+} p;
+shared float sdata[256];
+bool aidn_kd_isnan(float v)
+{
+    uint bits = floatBitsToUint(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+float aidn_kd_max(float a, float b)
+{
+    if (aidn_kd_isnan(a)) return a;
+    if (aidn_kd_isnan(b)) return b;
+    return (b > a) ? b : a;
+}
+float aidn_kd_reduce_sum(float val, uint tid)
+{
+    sdata[tid] = val;
+    memoryBarrierShared();
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] += sdata[tid + st];
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = sdata[0];
+    memoryBarrierShared();
+    barrier();
+    return res;
+}
+float aidn_kd_reduce_max(float val, uint tid)
+{
+    sdata[tid] = val;
+    memoryBarrierShared();
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] = aidn_kd_max(sdata[tid], sdata[tid + st]);
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = sdata[0];
+    memoryBarrierShared();
+    barrier();
+    return res;
+}
+void main()
+{
+    if (p.rows == 0u || p.cols == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    float negInf = uintBitsToFloat(0xff800000u);
+    float invTemp = uintBitsToFloat(p.invTempBits);
+    float tempSq = uintBitsToFloat(p.tempSqBits);
+    float alphaVal = uintBitsToFloat(p.alphaBits);
+    float softWeight = uintBitsToFloat(p.softWeightBits);
+
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x)
+    {
+        uint baseIdx = row * p.cols;
+        float lmaxS = negInf;
+        float lmaxT = negInf;
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            lmaxS = aidn_kd_max(lmaxS, student_buf[baseIdx + c]);
+            lmaxT = aidn_kd_max(lmaxT, teacher_buf[baseIdx + c]);
+        }
+        float maxS = aidn_kd_reduce_max(lmaxS, tid);
+        float maxT = aidn_kd_reduce_max(lmaxT, tid);
+        float maxST = maxS * invTemp;
+        float maxTT = maxT * invTemp;
+
+        float lsumST = 0.0;
+        float lsumTT = 0.0;
+        float lsumS1 = 0.0;
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            float zs = student_buf[baseIdx + c];
+            lsumST += exp(zs * invTemp - maxST);
+            lsumTT += exp(teacher_buf[baseIdx + c] * invTemp - maxTT);
+            if (p.hasLabels != 0u) lsumS1 += exp(zs - maxS);
+        }
+        float lseST = maxST + log(aidn_kd_reduce_sum(lsumST, tid));
+        float lseTT = maxTT + log(aidn_kd_reduce_sum(lsumTT, tid));
+        float lseS1 = (p.hasLabels != 0u) ? (maxS + log(aidn_kd_reduce_sum(lsumS1, tid))) : 0.0;
+
+        float lkl = 0.0;
+        float lhard = 0.0;
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            float zs = student_buf[baseIdx + c];
+            float u = teacher_buf[baseIdx + c] * invTemp - lseTT;
+            float pT = exp(u);
+            if (pT > 0.0)
+            {
+                float v = zs * invTemp - lseST;
+                lkl += pT * (u - v);
+            }
+            if (p.hasLabels != 0u)
+            {
+                float tv = dense_targets_buf[baseIdx + c];
+                if (tv != 0.0) lhard -= tv * (zs - lseS1);
+            }
+        }
+        float klRow = aidn_kd_reduce_sum(lkl, tid);
+        float hardRow = (p.hasLabels != 0u) ? aidn_kd_reduce_sum(lhard, tid) : 0.0;
+        if (tid == 0u)
+        {
+            uint st = row * 4u;
+            row_stats_buf[st] = lseST;
+            row_stats_buf[st + 1u] = lseTT;
+            row_stats_buf[st + 2u] = lseS1;
+            row_stats_buf[st + 3u] = softWeight * (klRow * tempSq) + alphaVal * hardRow;
+        }
+    }
+}
+"u8);
+
+    internal static string GlslKdFullFwdIndex => s_glslKdFullFwdIndex ??= GeneratedKernelUtf8.Decode(@"#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer B0 { float student_buf[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B1 { float teacher_buf[]; };
+layout(std430, set = 0, binding = 2) readonly buffer B2 { int target_idx_buf[]; };
+layout(std430, set = 0, binding = 3) buffer B3 { float row_stats_buf[]; };
+layout(push_constant) uniform Params
+{
+    uint rows;
+    uint cols;
+    uint invTempBits;
+    uint tempSqBits;
+    uint alphaBits;
+    uint softWeightBits;
+} p;
+shared float sdata[256];
+bool aidn_kd_isnan(float v)
+{
+    uint bits = floatBitsToUint(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+float aidn_kd_max(float a, float b)
+{
+    if (aidn_kd_isnan(a)) return a;
+    if (aidn_kd_isnan(b)) return b;
+    return (b > a) ? b : a;
+}
+float aidn_kd_reduce_sum(float val, uint tid)
+{
+    sdata[tid] = val;
+    memoryBarrierShared();
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] += sdata[tid + st];
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = sdata[0];
+    memoryBarrierShared();
+    barrier();
+    return res;
+}
+float aidn_kd_reduce_max(float val, uint tid)
+{
+    sdata[tid] = val;
+    memoryBarrierShared();
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] = aidn_kd_max(sdata[tid], sdata[tid + st]);
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = sdata[0];
+    memoryBarrierShared();
+    barrier();
+    return res;
+}
+void main()
+{
+    if (p.rows == 0u || p.cols == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    float negInf = uintBitsToFloat(0xff800000u);
+    float invTemp = uintBitsToFloat(p.invTempBits);
+    float tempSq = uintBitsToFloat(p.tempSqBits);
+    float alphaVal = uintBitsToFloat(p.alphaBits);
+    float softWeight = uintBitsToFloat(p.softWeightBits);
+
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x)
+    {
+        uint baseIdx = row * p.cols;
+        float lmaxS = negInf;
+        float lmaxT = negInf;
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            lmaxS = aidn_kd_max(lmaxS, student_buf[baseIdx + c]);
+            lmaxT = aidn_kd_max(lmaxT, teacher_buf[baseIdx + c]);
+        }
+        float maxS = aidn_kd_reduce_max(lmaxS, tid);
+        float maxT = aidn_kd_reduce_max(lmaxT, tid);
+        float maxST = maxS * invTemp;
+        float maxTT = maxT * invTemp;
+
+        float lsumST = 0.0;
+        float lsumTT = 0.0;
+        float lsumS1 = 0.0;
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            float zs = student_buf[baseIdx + c];
+            lsumST += exp(zs * invTemp - maxST);
+            lsumTT += exp(teacher_buf[baseIdx + c] * invTemp - maxTT);
+            lsumS1 += exp(zs - maxS);
+        }
+        float lseST = maxST + log(aidn_kd_reduce_sum(lsumST, tid));
+        float lseTT = maxTT + log(aidn_kd_reduce_sum(lsumTT, tid));
+        float lseS1 = maxS + log(aidn_kd_reduce_sum(lsumS1, tid));
+
+        float lkl = 0.0;
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            float u = teacher_buf[baseIdx + c] * invTemp - lseTT;
+            float pT = exp(u);
+            if (pT > 0.0)
+            {
+                float v = student_buf[baseIdx + c] * invTemp - lseST;
+                lkl += pT * (u - v);
+            }
+        }
+        float klRow = aidn_kd_reduce_sum(lkl, tid);
+        if (tid == 0u)
+        {
+            int y = target_idx_buf[row];
+            float hardRow = (y >= 0 && uint(y) < p.cols) ? -(student_buf[baseIdx + uint(y)] - lseS1) : 0.0;
+            uint st = row * 4u;
+            row_stats_buf[st] = lseST;
+            row_stats_buf[st + 1u] = lseTT;
+            row_stats_buf[st + 2u] = lseS1;
+            row_stats_buf[st + 3u] = softWeight * (klRow * tempSq) + alphaVal * hardRow;
+        }
+    }
+}
+"u8);
+
+    internal static string GlslKdFullBwdDense => s_glslKdFullBwdDense ??= GeneratedKernelUtf8.Decode(@"#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer B0 { float student_buf[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B1 { float teacher_buf[]; };
+layout(std430, set = 0, binding = 2) readonly buffer B2 { float dense_targets_buf[]; };
+layout(std430, set = 0, binding = 3) readonly buffer B3 { float row_stats_buf[]; };
+layout(std430, set = 0, binding = 4) readonly buffer B4 { float grad_out_buf[]; };
+layout(std430, set = 0, binding = 5) buffer B5 { float grad_student_buf[]; };
+layout(push_constant) uniform Params
+{
+    uint rows;
+    uint cols;
+    uint tempBits;
+    uint invTempBits;
+    uint alphaBits;
+    uint softWeightBits;
+    uint hasLabels;
+    uint addFlag;
+} p;
+shared float sdata[256];
+float aidn_kd_reduce_sum(float val, uint tid)
+{
+    sdata[tid] = val;
+    memoryBarrierShared();
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] += sdata[tid + st];
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = sdata[0];
+    memoryBarrierShared();
+    barrier();
+    return res;
+}
+void main()
+{
+    if (p.rows == 0u || p.cols == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    float tempVal = uintBitsToFloat(p.tempBits);
+    float invTemp = uintBitsToFloat(p.invTempBits);
+    float alphaVal = uintBitsToFloat(p.alphaBits);
+    float softWeight = uintBitsToFloat(p.softWeightBits);
+    float upstream = grad_out_buf[0] / float(p.rows);
+    float softScale = upstream * softWeight * tempVal;
+    float hardScale = upstream * alphaVal;
+
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x)
+    {
+        uint baseIdx = row * p.cols;
+        uint st = row * 4u;
+        float lseST = row_stats_buf[st];
+        float lseTT = row_stats_buf[st + 1u];
+        float lseS1 = row_stats_buf[st + 2u];
+
+        float rowTargetSum = 0.0;
+        if (p.hasLabels != 0u)
+        {
+            float lts = 0.0;
+            for (uint c = tid; c < p.cols; c += 256u) lts += dense_targets_buf[baseIdx + c];
+            rowTargetSum = aidn_kd_reduce_sum(lts, tid);
+        }
+
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            float zs = student_buf[baseIdx + c];
+            float pST = exp(zs * invTemp - lseST);
+            float pTT = exp(teacher_buf[baseIdx + c] * invTemp - lseTT);
+            float g = softScale * (pST - pTT);
+            if (p.hasLabels != 0u)
+            {
+                float pS1 = exp(zs - lseS1);
+                g += hardScale * (rowTargetSum * pS1 - dense_targets_buf[baseIdx + c]);
+            }
+            if (p.addFlag != 0u) grad_student_buf[baseIdx + c] += g;
+            else grad_student_buf[baseIdx + c] = g;
+        }
+    }
+}
+"u8);
+
+    internal static string GlslKdFullBwdIndex => s_glslKdFullBwdIndex ??= GeneratedKernelUtf8.Decode(@"#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer B0 { float student_buf[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B1 { float teacher_buf[]; };
+layout(std430, set = 0, binding = 2) readonly buffer B2 { int target_idx_buf[]; };
+layout(std430, set = 0, binding = 3) readonly buffer B3 { float row_stats_buf[]; };
+layout(std430, set = 0, binding = 4) readonly buffer B4 { float grad_out_buf[]; };
+layout(std430, set = 0, binding = 5) buffer B5 { float grad_student_buf[]; };
+layout(push_constant) uniform Params
+{
+    uint rows;
+    uint cols;
+    uint tempBits;
+    uint invTempBits;
+    uint alphaBits;
+    uint softWeightBits;
+    uint addFlag;
+} p;
+void main()
+{
+    if (p.rows == 0u || p.cols == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    float tempVal = uintBitsToFloat(p.tempBits);
+    float invTemp = uintBitsToFloat(p.invTempBits);
+    float alphaVal = uintBitsToFloat(p.alphaBits);
+    float softWeight = uintBitsToFloat(p.softWeightBits);
+    float upstream = grad_out_buf[0] / float(p.rows);
+    float softScale = upstream * softWeight * tempVal;
+    float hardScale = upstream * alphaVal;
+
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x)
+    {
+        uint baseIdx = row * p.cols;
+        uint st = row * 4u;
+        float lseST = row_stats_buf[st];
+        float lseTT = row_stats_buf[st + 1u];
+        float lseS1 = row_stats_buf[st + 2u];
+        int y = target_idx_buf[row];
+        bool valid = (y >= 0) && (uint(y) < p.cols);
+        uint uy = valid ? uint(y) : 0u;
+
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            float zs = student_buf[baseIdx + c];
+            float pST = exp(zs * invTemp - lseST);
+            float pTT = exp(teacher_buf[baseIdx + c] * invTemp - lseTT);
+            float g = softScale * (pST - pTT);
+            if (valid)
+            {
+                float pS1 = exp(zs - lseS1);
+                g += hardScale * (pS1 - ((c == uy) ? 1.0 : 0.0));
+            }
+            if (p.addFlag != 0u) grad_student_buf[baseIdx + c] += g;
+            else grad_student_buf[baseIdx + c] = g;
+        }
+    }
+}
+"u8);
+
+    internal static string GlslKdSparseFwdDense => s_glslKdSparseFwdDense ??= GeneratedKernelUtf8.Decode(@"#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer B0 { float student_buf[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B1 { float top_probs_buf[]; };
+layout(std430, set = 0, binding = 2) readonly buffer B2 { int top_idx_buf[]; };
+layout(std430, set = 0, binding = 3) readonly buffer B3 { float dense_targets_buf[]; };
+layout(std430, set = 0, binding = 4) buffer B4 { float row_stats_buf[]; };
+layout(push_constant) uniform Params
+{
+    uint rows;
+    uint cols;
+    uint kVal;
+    uint invTempBits;
+    uint tempSqBits;
+    uint alphaBits;
+    uint softWeightBits;
+    uint hasLabels;
+} p;
+shared float sdata[256];
+shared int s_topIdx[256];
+shared float s_topProb[256];
+shared uint s_bloom[64];
+bool aidn_kd_isnan(float v)
+{
+    uint bits = floatBitsToUint(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+bool aidn_kd_isneginf(float v)
+{
+    return floatBitsToUint(v) == 0xff800000u;
+}
+float aidn_kd_max(float a, float b)
+{
+    if (aidn_kd_isnan(a)) return a;
+    if (aidn_kd_isnan(b)) return b;
+    return (b > a) ? b : a;
+}
+float aidn_kd_reduce_sum(float val, uint tid)
+{
+    sdata[tid] = val;
+    memoryBarrierShared();
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] += sdata[tid + st];
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = sdata[0];
+    memoryBarrierShared();
+    barrier();
+    return res;
+}
+float aidn_kd_reduce_max(float val, uint tid)
+{
+    sdata[tid] = val;
+    memoryBarrierShared();
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] = aidn_kd_max(sdata[tid], sdata[tid + st]);
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = sdata[0];
+    memoryBarrierShared();
+    barrier();
+    return res;
+}
+void main()
+{
+    if (p.rows == 0u || p.cols == 0u || p.kVal == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    float negInf = uintBitsToFloat(0xff800000u);
+    float invTemp = uintBitsToFloat(p.invTempBits);
+    float tempSq = uintBitsToFloat(p.tempSqBits);
+    float alphaVal = uintBitsToFloat(p.alphaBits);
+    float softWeight = uintBitsToFloat(p.softWeightBits);
+
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x)
+    {
+        uint baseIdx = row * p.cols;
+        uint kBase = row * p.kVal;
+        for (uint j = tid; j < p.kVal; j += 256u)
+        {
+            s_topIdx[j] = top_idx_buf[kBase + j];
+            s_topProb[j] = top_probs_buf[kBase + j];
+        }
+        memoryBarrierShared();
+        barrier();
+
+        float lmaxS = negInf;
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            lmaxS = aidn_kd_max(lmaxS, student_buf[baseIdx + c]);
+        }
+        float maxS = aidn_kd_reduce_max(lmaxS, tid);
+        float maxST = maxS * invTemp;
+
+        float lsumST = 0.0;
+        float lsumS1 = 0.0;
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            float zs = student_buf[baseIdx + c];
+            lsumST += exp(zs * invTemp - maxST);
+            if (p.hasLabels != 0u) lsumS1 += exp(zs - maxS);
+        }
+        float lseST = maxST + log(aidn_kd_reduce_sum(lsumST, tid));
+        float lseS1 = (p.hasLabels != 0u) ? (maxS + log(aidn_kd_reduce_sum(lsumS1, tid))) : 0.0;
+
+        float lmT = 0.0;
+        float lsTop = 0.0;
+        float ltopKl = 0.0;
+        for (uint j = tid; j < p.kVal; j += 256u)
+        {
+            uint idx = uint(s_topIdx[j]);
+            float q = s_topProb[j];
+            float stuLog = student_buf[baseIdx + idx] * invTemp - lseST;
+            lmT += q;
+            lsTop += exp(stuLog);
+            if (q > 0.0) ltopKl += q * (log(q) - stuLog);
+        }
+        float mTeacher = aidn_kd_reduce_sum(lmT, tid);
+        float sTop = aidn_kd_reduce_sum(lsTop, tid);
+        float rowKl = aidn_kd_reduce_sum(ltopKl, tid);
+
+        float qTail = 0.0;
+        float logSTail = negInf;
+        if (p.kVal < p.cols)
+        {
+            qTail = max(0.0, 1.0 - mTeacher);
+            float fastTail = 1.0 - sTop;
+            if (fastTail > 0.01)
+            {
+                logSTail = log(fastTail);
+            }
+            else
+            {
+                if (tid < 64u) s_bloom[tid] = 0u;
+                memoryBarrierShared();
+                barrier();
+                if (tid == 0u)
+                {
+                    for (uint j = 0u; j < p.kVal; ++j)
+                    {
+                        uint h = (uint(s_topIdx[j]) * 2654435761u) >> 21u;
+                        s_bloom[h >> 5u] |= (1u << (h & 31u));
+                    }
+                }
+                memoryBarrierShared();
+                barrier();
+
+                float lmaxTail = negInf;
+                for (uint c = tid; c < p.cols; c += 256u)
+                {
+                    uint h = (c * 2654435761u) >> 21u;
+                    bool isTop = false;
+                    if ((s_bloom[h >> 5u] & (1u << (h & 31u))) != 0u)
+                    {
+                        for (uint j = 0u; j < p.kVal; ++j)
+                        {
+                            if (uint(s_topIdx[j]) == c) { isTop = true; break; }
+                        }
+                    }
+                    if (!isTop)
+                    {
+                        lmaxTail = aidn_kd_max(lmaxTail, student_buf[baseIdx + c] * invTemp - lseST);
+                    }
+                }
+                float maxTailLog = aidn_kd_reduce_max(lmaxTail, tid);
+                if (!aidn_kd_isneginf(maxTailLog))
+                {
+                    float ltailSum = 0.0;
+                    for (uint c = tid; c < p.cols; c += 256u)
+                    {
+                        uint h = (c * 2654435761u) >> 21u;
+                        bool isTop = false;
+                        if ((s_bloom[h >> 5u] & (1u << (h & 31u))) != 0u)
+                        {
+                            for (uint j = 0u; j < p.kVal; ++j)
+                            {
+                                if (uint(s_topIdx[j]) == c) { isTop = true; break; }
+                            }
+                        }
+                        if (!isTop)
+                        {
+                            float l = student_buf[baseIdx + c] * invTemp - lseST;
+                            ltailSum += exp(l - maxTailLog);
+                        }
+                    }
+                    logSTail = maxTailLog + log(aidn_kd_reduce_sum(ltailSum, tid));
+                }
+            }
+            if (qTail > 0.0) rowKl += qTail * (log(qTail) - logSTail);
+        }
+
+        float hardRow = 0.0;
+        if (p.hasLabels != 0u)
+        {
+            float lhard = 0.0;
+            for (uint c = tid; c < p.cols; c += 256u)
+            {
+                float tv = dense_targets_buf[baseIdx + c];
+                if (tv != 0.0) lhard -= tv * (student_buf[baseIdx + c] - lseS1);
+            }
+            hardRow = aidn_kd_reduce_sum(lhard, tid);
+        }
+
+        if (tid == 0u)
+        {
+            uint st = row * 6u;
+            row_stats_buf[st] = lseST;
+            row_stats_buf[st + 1u] = lseS1;
+            row_stats_buf[st + 2u] = mTeacher;
+            row_stats_buf[st + 3u] = qTail;
+            row_stats_buf[st + 4u] = logSTail;
+            row_stats_buf[st + 5u] = softWeight * (rowKl * tempSq) + alphaVal * hardRow;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+}
+"u8);
+
+    internal static string GlslKdSparseFwdIndex => s_glslKdSparseFwdIndex ??= GeneratedKernelUtf8.Decode(@"#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer B0 { float student_buf[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B1 { float top_probs_buf[]; };
+layout(std430, set = 0, binding = 2) readonly buffer B2 { int top_idx_buf[]; };
+layout(std430, set = 0, binding = 3) readonly buffer B3 { int target_idx_buf[]; };
+layout(std430, set = 0, binding = 4) buffer B4 { float row_stats_buf[]; };
+layout(push_constant) uniform Params
+{
+    uint rows;
+    uint cols;
+    uint kVal;
+    uint invTempBits;
+    uint tempSqBits;
+    uint alphaBits;
+    uint softWeightBits;
+} p;
+shared float sdata[256];
+shared int s_topIdx[256];
+shared float s_topProb[256];
+shared uint s_bloom[64];
+bool aidn_kd_isnan(float v)
+{
+    uint bits = floatBitsToUint(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+bool aidn_kd_isneginf(float v)
+{
+    return floatBitsToUint(v) == 0xff800000u;
+}
+float aidn_kd_max(float a, float b)
+{
+    if (aidn_kd_isnan(a)) return a;
+    if (aidn_kd_isnan(b)) return b;
+    return (b > a) ? b : a;
+}
+float aidn_kd_reduce_sum(float val, uint tid)
+{
+    sdata[tid] = val;
+    memoryBarrierShared();
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] += sdata[tid + st];
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = sdata[0];
+    memoryBarrierShared();
+    barrier();
+    return res;
+}
+float aidn_kd_reduce_max(float val, uint tid)
+{
+    sdata[tid] = val;
+    memoryBarrierShared();
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] = aidn_kd_max(sdata[tid], sdata[tid + st]);
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = sdata[0];
+    memoryBarrierShared();
+    barrier();
+    return res;
+}
+void main()
+{
+    if (p.rows == 0u || p.cols == 0u || p.kVal == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    float negInf = uintBitsToFloat(0xff800000u);
+    float invTemp = uintBitsToFloat(p.invTempBits);
+    float tempSq = uintBitsToFloat(p.tempSqBits);
+    float alphaVal = uintBitsToFloat(p.alphaBits);
+    float softWeight = uintBitsToFloat(p.softWeightBits);
+
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x)
+    {
+        uint baseIdx = row * p.cols;
+        uint kBase = row * p.kVal;
+        for (uint j = tid; j < p.kVal; j += 256u)
+        {
+            s_topIdx[j] = top_idx_buf[kBase + j];
+            s_topProb[j] = top_probs_buf[kBase + j];
+        }
+        memoryBarrierShared();
+        barrier();
+
+        float lmaxS = negInf;
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            lmaxS = aidn_kd_max(lmaxS, student_buf[baseIdx + c]);
+        }
+        float maxS = aidn_kd_reduce_max(lmaxS, tid);
+        float maxST = maxS * invTemp;
+
+        float lsumST = 0.0;
+        float lsumS1 = 0.0;
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            float zs = student_buf[baseIdx + c];
+            lsumST += exp(zs * invTemp - maxST);
+            lsumS1 += exp(zs - maxS);
+        }
+        float lseST = maxST + log(aidn_kd_reduce_sum(lsumST, tid));
+        float lseS1 = maxS + log(aidn_kd_reduce_sum(lsumS1, tid));
+
+        float lmT = 0.0;
+        float lsTop = 0.0;
+        float ltopKl = 0.0;
+        for (uint j = tid; j < p.kVal; j += 256u)
+        {
+            uint idx = uint(s_topIdx[j]);
+            float q = s_topProb[j];
+            float stuLog = student_buf[baseIdx + idx] * invTemp - lseST;
+            lmT += q;
+            lsTop += exp(stuLog);
+            if (q > 0.0) ltopKl += q * (log(q) - stuLog);
+        }
+        float mTeacher = aidn_kd_reduce_sum(lmT, tid);
+        float sTop = aidn_kd_reduce_sum(lsTop, tid);
+        float rowKl = aidn_kd_reduce_sum(ltopKl, tid);
+
+        float qTail = 0.0;
+        float logSTail = negInf;
+        if (p.kVal < p.cols)
+        {
+            qTail = max(0.0, 1.0 - mTeacher);
+            float fastTail = 1.0 - sTop;
+            if (fastTail > 0.01)
+            {
+                logSTail = log(fastTail);
+            }
+            else
+            {
+                if (tid < 64u) s_bloom[tid] = 0u;
+                memoryBarrierShared();
+                barrier();
+                if (tid == 0u)
+                {
+                    for (uint j = 0u; j < p.kVal; ++j)
+                    {
+                        uint h = (uint(s_topIdx[j]) * 2654435761u) >> 21u;
+                        s_bloom[h >> 5u] |= (1u << (h & 31u));
+                    }
+                }
+                memoryBarrierShared();
+                barrier();
+
+                float lmaxTail = negInf;
+                for (uint c = tid; c < p.cols; c += 256u)
+                {
+                    uint h = (c * 2654435761u) >> 21u;
+                    bool isTop = false;
+                    if ((s_bloom[h >> 5u] & (1u << (h & 31u))) != 0u)
+                    {
+                        for (uint j = 0u; j < p.kVal; ++j)
+                        {
+                            if (uint(s_topIdx[j]) == c) { isTop = true; break; }
+                        }
+                    }
+                    if (!isTop)
+                    {
+                        lmaxTail = aidn_kd_max(lmaxTail, student_buf[baseIdx + c] * invTemp - lseST);
+                    }
+                }
+                float maxTailLog = aidn_kd_reduce_max(lmaxTail, tid);
+                if (!aidn_kd_isneginf(maxTailLog))
+                {
+                    float ltailSum = 0.0;
+                    for (uint c = tid; c < p.cols; c += 256u)
+                    {
+                        uint h = (c * 2654435761u) >> 21u;
+                        bool isTop = false;
+                        if ((s_bloom[h >> 5u] & (1u << (h & 31u))) != 0u)
+                        {
+                            for (uint j = 0u; j < p.kVal; ++j)
+                            {
+                                if (uint(s_topIdx[j]) == c) { isTop = true; break; }
+                            }
+                        }
+                        if (!isTop)
+                        {
+                            float l = student_buf[baseIdx + c] * invTemp - lseST;
+                            ltailSum += exp(l - maxTailLog);
+                        }
+                    }
+                    logSTail = maxTailLog + log(aidn_kd_reduce_sum(ltailSum, tid));
+                }
+            }
+            if (qTail > 0.0) rowKl += qTail * (log(qTail) - logSTail);
+        }
+
+        if (tid == 0u)
+        {
+            int y = target_idx_buf[row];
+            float hardRow = (y >= 0 && uint(y) < p.cols) ? -(student_buf[baseIdx + uint(y)] - lseS1) : 0.0;
+            uint st = row * 6u;
+            row_stats_buf[st] = lseST;
+            row_stats_buf[st + 1u] = lseS1;
+            row_stats_buf[st + 2u] = mTeacher;
+            row_stats_buf[st + 3u] = qTail;
+            row_stats_buf[st + 4u] = logSTail;
+            row_stats_buf[st + 5u] = softWeight * (rowKl * tempSq) + alphaVal * hardRow;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+}
+"u8);
+
+    internal static string GlslKdSparseBwdDense => s_glslKdSparseBwdDense ??= GeneratedKernelUtf8.Decode(@"#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer B0 { float student_buf[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B1 { float top_probs_buf[]; };
+layout(std430, set = 0, binding = 2) readonly buffer B2 { int top_idx_buf[]; };
+layout(std430, set = 0, binding = 3) readonly buffer B3 { float dense_targets_buf[]; };
+layout(std430, set = 0, binding = 4) readonly buffer B4 { float row_stats_buf[]; };
+layout(std430, set = 0, binding = 5) readonly buffer B5 { float grad_out_buf[]; };
+layout(std430, set = 0, binding = 6) buffer B6 { float grad_student_buf[]; };
+layout(push_constant) uniform Params
+{
+    uint rows;
+    uint cols;
+    uint kVal;
+    uint tempBits;
+    uint invTempBits;
+    uint alphaBits;
+    uint softWeightBits;
+    uint hasLabels;
+    uint addFlag;
+} p;
+shared float sdata[256];
+shared int s_topIdx[256];
+shared float s_topProb[256];
+shared float s_prevDst[256];
+bool aidn_kd_isneginf(float v)
+{
+    return floatBitsToUint(v) == 0xff800000u;
+}
+float aidn_kd_reduce_sum(float val, uint tid)
+{
+    sdata[tid] = val;
+    memoryBarrierShared();
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] += sdata[tid + st];
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = sdata[0];
+    memoryBarrierShared();
+    barrier();
+    return res;
+}
+void main()
+{
+    if (p.rows == 0u || p.cols == 0u || p.kVal == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    float tempVal = uintBitsToFloat(p.tempBits);
+    float invTemp = uintBitsToFloat(p.invTempBits);
+    float alphaVal = uintBitsToFloat(p.alphaBits);
+    float softWeight = uintBitsToFloat(p.softWeightBits);
+    float upstream = grad_out_buf[0] / float(p.rows);
+    float softScale = upstream * softWeight * tempVal;
+    float hardScale = upstream * alphaVal;
+
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x)
+    {
+        uint baseIdx = row * p.cols;
+        uint kBase = row * p.kVal;
+        for (uint j = tid; j < p.kVal; j += 256u)
+        {
+            int idx = top_idx_buf[kBase + j];
+            s_topIdx[j] = idx;
+            s_topProb[j] = top_probs_buf[kBase + j];
+            s_prevDst[j] = (p.addFlag != 0u) ? grad_student_buf[baseIdx + uint(idx)] : 0.0;
+        }
+        memoryBarrierBuffer();
+        memoryBarrierShared();
+        barrier();
+
+        uint st = row * 6u;
+        float lseST = row_stats_buf[st];
+        float lseS1 = row_stats_buf[st + 1u];
+        float mTeacher = row_stats_buf[st + 2u];
+        float qTail = row_stats_buf[st + 3u];
+        float logSTail = row_stats_buf[st + 4u];
+        float totalMass = (p.kVal == p.cols) ? mTeacher : (mTeacher + qTail);
+        bool hasActiveTail = (p.kVal < p.cols) && (qTail > 0.0) && !aidn_kd_isneginf(logSTail);
+
+        float rowTargetSum = 0.0;
+        if (p.hasLabels != 0u)
+        {
+            float lts = 0.0;
+            for (uint c = tid; c < p.cols; c += 256u) lts += dense_targets_buf[baseIdx + c];
+            rowTargetSum = aidn_kd_reduce_sum(lts, tid);
+        }
+
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            float zs = student_buf[baseIdx + c];
+            float l = zs * invTemp - lseST;
+            float pST = exp(l);
+            float tailTarget = hasActiveTail ? (qTail * exp(min(l - logSTail, 2.0))) : 0.0;
+            float g = softScale * (totalMass * pST - tailTarget);
+            if (p.hasLabels != 0u)
+            {
+                float pS1 = exp(zs - lseS1);
+                g += hardScale * (rowTargetSum * pS1 - dense_targets_buf[baseIdx + c]);
+            }
+            if (p.addFlag != 0u) grad_student_buf[baseIdx + c] += g;
+            else grad_student_buf[baseIdx + c] = g;
+        }
+        memoryBarrierBuffer();
+        memoryBarrierShared();
+        barrier();
+
+        for (uint j = tid; j < p.kVal; j += 256u)
+        {
+            uint c = uint(s_topIdx[j]);
+            float zs = student_buf[baseIdx + c];
+            float pST = exp(zs * invTemp - lseST);
+            float g = softScale * (totalMass * pST - s_topProb[j]);
+            if (p.hasLabels != 0u)
+            {
+                float pS1 = exp(zs - lseS1);
+                g += hardScale * (rowTargetSum * pS1 - dense_targets_buf[baseIdx + c]);
+            }
+            grad_student_buf[baseIdx + c] = s_prevDst[j] + g;
+        }
+        memoryBarrierBuffer();
+        memoryBarrierShared();
+        barrier();
+    }
+}
+"u8);
+
+    internal static string GlslKdSparseBwdIndex => s_glslKdSparseBwdIndex ??= GeneratedKernelUtf8.Decode(@"#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer B0 { float student_buf[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B1 { float top_probs_buf[]; };
+layout(std430, set = 0, binding = 2) readonly buffer B2 { int top_idx_buf[]; };
+layout(std430, set = 0, binding = 3) readonly buffer B3 { int target_idx_buf[]; };
+layout(std430, set = 0, binding = 4) readonly buffer B4 { float row_stats_buf[]; };
+layout(std430, set = 0, binding = 5) readonly buffer B5 { float grad_out_buf[]; };
+layout(std430, set = 0, binding = 6) buffer B6 { float grad_student_buf[]; };
+layout(push_constant) uniform Params
+{
+    uint rows;
+    uint cols;
+    uint kVal;
+    uint tempBits;
+    uint invTempBits;
+    uint alphaBits;
+    uint softWeightBits;
+    uint addFlag;
+} p;
+shared int s_topIdx[256];
+shared float s_topProb[256];
+shared float s_prevDst[256];
+bool aidn_kd_isneginf(float v)
+{
+    return floatBitsToUint(v) == 0xff800000u;
+}
+void main()
+{
+    if (p.rows == 0u || p.cols == 0u || p.kVal == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    float tempVal = uintBitsToFloat(p.tempBits);
+    float invTemp = uintBitsToFloat(p.invTempBits);
+    float alphaVal = uintBitsToFloat(p.alphaBits);
+    float softWeight = uintBitsToFloat(p.softWeightBits);
+    float upstream = grad_out_buf[0] / float(p.rows);
+    float softScale = upstream * softWeight * tempVal;
+    float hardScale = upstream * alphaVal;
+
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x)
+    {
+        uint baseIdx = row * p.cols;
+        uint kBase = row * p.kVal;
+        for (uint j = tid; j < p.kVal; j += 256u)
+        {
+            int idx = top_idx_buf[kBase + j];
+            s_topIdx[j] = idx;
+            s_topProb[j] = top_probs_buf[kBase + j];
+            s_prevDst[j] = (p.addFlag != 0u) ? grad_student_buf[baseIdx + uint(idx)] : 0.0;
+        }
+        memoryBarrierBuffer();
+        memoryBarrierShared();
+        barrier();
+
+        uint st = row * 6u;
+        float lseST = row_stats_buf[st];
+        float lseS1 = row_stats_buf[st + 1u];
+        float mTeacher = row_stats_buf[st + 2u];
+        float qTail = row_stats_buf[st + 3u];
+        float logSTail = row_stats_buf[st + 4u];
+        float totalMass = (p.kVal == p.cols) ? mTeacher : (mTeacher + qTail);
+        bool hasActiveTail = (p.kVal < p.cols) && (qTail > 0.0) && !aidn_kd_isneginf(logSTail);
+        int y = target_idx_buf[row];
+        bool valid = (y >= 0) && (uint(y) < p.cols);
+        uint uy = valid ? uint(y) : 0u;
+
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            float zs = student_buf[baseIdx + c];
+            float l = zs * invTemp - lseST;
+            float pST = exp(l);
+            float tailTarget = hasActiveTail ? (qTail * exp(min(l - logSTail, 2.0))) : 0.0;
+            float g = softScale * (totalMass * pST - tailTarget);
+            if (valid)
+            {
+                float pS1 = exp(zs - lseS1);
+                g += hardScale * (pS1 - ((c == uy) ? 1.0 : 0.0));
+            }
+            if (p.addFlag != 0u) grad_student_buf[baseIdx + c] += g;
+            else grad_student_buf[baseIdx + c] = g;
+        }
+        memoryBarrierBuffer();
+        memoryBarrierShared();
+        barrier();
+
+        for (uint j = tid; j < p.kVal; j += 256u)
+        {
+            uint c = uint(s_topIdx[j]);
+            float zs = student_buf[baseIdx + c];
+            float pST = exp(zs * invTemp - lseST);
+            float g = softScale * (totalMass * pST - s_topProb[j]);
+            if (valid)
+            {
+                float pS1 = exp(zs - lseS1);
+                g += hardScale * (pS1 - ((c == uy) ? 1.0 : 0.0));
+            }
+            grad_student_buf[baseIdx + c] = s_prevDst[j] + g;
+        }
+        memoryBarrierBuffer();
+        memoryBarrierShared();
+        barrier();
+    }
+}
+"u8);
+
+    internal static string GlslKdTempSoftmaxTopK => s_glslKdTempSoftmaxTopK ??= GeneratedKernelUtf8.Decode(@"#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer B0 { float logits_buf[]; };
+layout(std430, set = 0, binding = 1) buffer B1 { float top_probs_buf[]; };
+layout(std430, set = 0, binding = 2) buffer B2 { int top_idx_buf[]; };
+layout(push_constant) uniform Params
+{
+    uint rows;
+    uint cols;
+    uint kVal;
+    uint invTempBits;
+} p;
+shared float sdata[256];
+shared float s_val[256];
+shared int s_idx[256];
+bool aidn_kd_isnan(float v)
+{
+    uint bits = floatBitsToUint(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+float aidn_kd_max(float a, float b)
+{
+    if (aidn_kd_isnan(a)) return a;
+    if (aidn_kd_isnan(b)) return b;
+    return (b > a) ? b : a;
+}
+float aidn_kd_reduce_sum(float val, uint tid)
+{
+    sdata[tid] = val;
+    memoryBarrierShared();
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] += sdata[tid + st];
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = sdata[0];
+    memoryBarrierShared();
+    barrier();
+    return res;
+}
+float aidn_kd_reduce_max(float val, uint tid)
+{
+    sdata[tid] = val;
+    memoryBarrierShared();
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u)
+    {
+        if (tid < st) sdata[tid] = aidn_kd_max(sdata[tid], sdata[tid + st]);
+        memoryBarrierShared();
+        barrier();
+    }
+    float res = sdata[0];
+    memoryBarrierShared();
+    barrier();
+    return res;
+}
+bool aidn_kd_topk_before(float va, int ia, float vb, int ib)
+{
+    if (ia < 0) return false;
+    if (ib < 0) return true;
+    bool na = aidn_kd_isnan(va);
+    bool nb = aidn_kd_isnan(vb);
+    if (na != nb) return na;
+    if (!na && va != vb) return va > vb;
+    return ia < ib;
+}
+void main()
+{
+    if (p.rows == 0u || p.cols == 0u || p.kVal == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    float negInf = uintBitsToFloat(0xff800000u);
+    float invTemp = uintBitsToFloat(p.invTempBits);
+
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x)
+    {
+        uint baseIdx = row * p.cols;
+        float myVal[8];
+        int myIdx[8];
+        int myCount = 0;
+        int myTotal = 0;
+        float lmax = negInf;
+
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            float v = logits_buf[baseIdx + c];
+            int ci = int(c);
+            lmax = aidn_kd_max(lmax, v);
+            myTotal++;
+            if (myCount < 8 || aidn_kd_topk_before(v, ci, myVal[7], myIdx[7]))
+            {
+                int pos = myCount;
+                for (int j = 0; j < myCount; ++j)
+                {
+                    if (aidn_kd_topk_before(v, ci, myVal[j], myIdx[j])) { pos = j; break; }
+                }
+                if (pos < 8)
+                {
+                    int last = (myCount < 8) ? myCount : 7;
+                    for (int m = last; m > pos; --m) { myVal[m] = myVal[m - 1]; myIdx[m] = myIdx[m - 1]; }
+                    myVal[pos] = v;
+                    myIdx[pos] = ci;
+                    if (myCount < 8) myCount++;
+                }
+            }
+        }
+
+        float maxZ = aidn_kd_reduce_max(lmax, tid);
+        float maxZT = maxZ * invTemp;
+        float lsum = 0.0;
+        for (uint c = tid; c < p.cols; c += 256u)
+        {
+            lsum += exp(logits_buf[baseIdx + c] * invTemp - maxZT);
+        }
+        float lse = maxZT + log(aidn_kd_reduce_sum(lsum, tid));
+
+        int head = 0;
+        int popped = 0;
+        uint outBase = row * p.kVal;
+
+        for (uint step = 0u; step < p.kVal; ++step)
+        {
+            if (head < myCount)
+            {
+                s_val[tid] = myVal[head];
+                s_idx[tid] = myIdx[head];
+            }
+            else
+            {
+                s_val[tid] = negInf;
+                s_idx[tid] = -1;
+            }
+            memoryBarrierShared();
+            barrier();
+
+            for (uint st = 128u; st > 0u; st >>= 1u)
+            {
+                if (tid < st)
+                {
+                    float bv = s_val[tid + st];
+                    int bi = s_idx[tid + st];
+                    if (aidn_kd_topk_before(bv, bi, s_val[tid], s_idx[tid]))
+                    {
+                        s_val[tid] = bv;
+                        s_idx[tid] = bi;
+                    }
+                }
+                memoryBarrierShared();
+                barrier();
+            }
+
+            float winVal = s_val[0];
+            int winIdx = s_idx[0];
+            if (tid == 0u)
+            {
+                top_idx_buf[outBase + step] = winIdx;
+                top_probs_buf[outBase + step] = aidn_kd_isnan(winVal) ? winVal : exp(winVal * invTemp - lse);
+            }
+            memoryBarrierShared();
+            barrier();
+
+            if (head < myCount && myIdx[head] == winIdx)
+            {
+                head++;
+                popped++;
+                if (head == myCount && popped < myTotal)
+                {
+                    head = 0;
+                    myCount = 0;
+                    for (uint c = tid; c < p.cols; c += 256u)
+                    {
+                        float v = logits_buf[baseIdx + c];
+                        int ci = int(c);
+                        if (!aidn_kd_topk_before(winVal, winIdx, v, ci)) continue;
+                        if (myCount < 8 || aidn_kd_topk_before(v, ci, myVal[7], myIdx[7]))
+                        {
+                            int pos = myCount;
+                            for (int j = 0; j < myCount; ++j)
+                            {
+                                if (aidn_kd_topk_before(v, ci, myVal[j], myIdx[j])) { pos = j; break; }
+                            }
+                            if (pos < 8)
+                            {
+                                int last = (myCount < 8) ? myCount : 7;
+                                for (int m = last; m > pos; --m) { myVal[m] = myVal[m - 1]; myIdx[m] = myIdx[m - 1]; }
+                                myVal[pos] = v;
+                                myIdx[pos] = ci;
+                                if (myCount < 8) myCount++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"u8);
+
+    private static int ComputeVulkanKdWorkgroups(int rows)
+        => Math.Min(4096, Math.Max(1, rows));
+
+    bool IKnowledgeDistillationBackend.TryDistillationLossForward(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherLogits,
+        IGpuBuffer? trueTargets,
+        IGpuBuffer? trueTargetIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer lossOut,
+        int rows,
+        int cols,
+        float temperature,
+        float alpha)
+    {
+        if (rows <= 0 || cols <= 0 || !(temperature > 0f) || trueTargets is not null && trueTargetIndices is not null)
+            return false;
+
+        int workgroups = ComputeVulkanKdWorkgroups(rows);
+        bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
+        bool useIndex = hasLabels && trueTargetIndices is not null;
+        uint pushBytes = useIndex ? 6u * sizeof(uint) : 7u * sizeof(uint);
+        if (!CanLaunchGeneratedFused(4, pushBytes, workgroups)
+            || !CanLaunchGeneratedFused(2, 3u * sizeof(uint), 1))
+        {
+            return false;
+        }
+
+        long total = (long)rows * cols;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherLogits, total, nameof(teacherLogits));
+        GpuBufferCapacity.Require(rowStats, 4L * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(lossOut, 1, nameof(lossOut));
+
+        float invTemp = 1f / temperature;
+        float tempSq = temperature * temperature;
+        float effAlpha = hasLabels ? alpha : 0f;
+        float softWeight = hasLabels ? (1f - alpha) : 1f;
+
+        if (useIndex && trueTargetIndices is not null)
+        {
+            GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
+            GlslNaryOp(
+                GlslKdFullFwdIndex,
+                new[] { studentLogits, teacherLogits, trueTargetIndices, rowStats },
+                workgroups * GeneratedFusedWorkgroupSize,
+                new[] { (uint)rows, (uint)cols, FloatBits(invTemp), FloatBits(tempSq), FloatBits(effAlpha), FloatBits(softWeight) },
+                GeneratedFusedWorkgroupSize);
+        }
+        else
+        {
+            if (hasLabels && trueTargets is not null)
+                GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
+            IGpuBuffer denseBuf = hasLabels && trueTargets is not null ? trueTargets : studentLogits;
+            GlslNaryOp(
+                GlslKdFullFwdDense,
+                new[] { studentLogits, teacherLogits, denseBuf, rowStats },
+                workgroups * GeneratedFusedWorkgroupSize,
+                new[] { (uint)rows, (uint)cols, FloatBits(invTemp), FloatBits(tempSq), FloatBits(effAlpha), FloatBits(softWeight), hasLabels ? 1u : 0u },
+                GeneratedFusedWorkgroupSize);
+        }
+
+        GlslNaryOp(
+            GlslKdReduceLossStrided,
+            new[] { rowStats, lossOut },
+            GeneratedFusedWorkgroupSize,
+            new[] { (uint)rows, 4u, 3u },
+            GeneratedFusedWorkgroupSize);
+        return true;
+    }
+
+    bool IKnowledgeDistillationBackend.TryDistillationLossBackward(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherLogits,
+        IGpuBuffer? trueTargets,
+        IGpuBuffer? trueTargetIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer gradOutput,
+        IGpuBuffer gradStudentLogits,
+        int rows,
+        int cols,
+        float temperature,
+        float alpha,
+        bool add)
+    {
+        if (rows <= 0 || cols <= 0 || !(temperature > 0f) || trueTargets is not null && trueTargetIndices is not null)
+            return false;
+
+        int workgroups = ComputeVulkanKdWorkgroups(rows);
+        bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
+        bool useIndex = hasLabels && trueTargetIndices is not null;
+        uint pushBytes = useIndex ? 7u * sizeof(uint) : 8u * sizeof(uint);
+        if (!CanLaunchGeneratedFused(6, pushBytes, workgroups))
+            return false;
+
+        long total = (long)rows * cols;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherLogits, total, nameof(teacherLogits));
+        GpuBufferCapacity.Require(rowStats, 4L * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(gradOutput, 1, nameof(gradOutput));
+        GpuBufferCapacity.Require(gradStudentLogits, total, nameof(gradStudentLogits));
+
+        float invTemp = 1f / temperature;
+        float effAlpha = hasLabels ? alpha : 0f;
+        float softWeight = hasLabels ? (1f - alpha) : 1f;
+        uint addFlag = add ? 1u : 0u;
+
+        if (useIndex && trueTargetIndices is not null)
+        {
+            GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
+            GlslNaryOp(
+                GlslKdFullBwdIndex,
+                new[] { studentLogits, teacherLogits, trueTargetIndices, rowStats, gradOutput, gradStudentLogits },
+                workgroups * GeneratedFusedWorkgroupSize,
+                new[] { (uint)rows, (uint)cols, FloatBits(temperature), FloatBits(invTemp), FloatBits(effAlpha), FloatBits(softWeight), addFlag },
+                GeneratedFusedWorkgroupSize);
+            return true;
+        }
+
+        if (hasLabels && trueTargets is not null)
+            GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
+        IGpuBuffer denseBuf = hasLabels && trueTargets is not null ? trueTargets : studentLogits;
+        GlslNaryOp(
+            GlslKdFullBwdDense,
+            new[] { studentLogits, teacherLogits, denseBuf, rowStats, gradOutput, gradStudentLogits },
+            workgroups * GeneratedFusedWorkgroupSize,
+            new[] { (uint)rows, (uint)cols, FloatBits(temperature), FloatBits(invTemp), FloatBits(effAlpha), FloatBits(softWeight), hasLabels ? 1u : 0u, addFlag },
+            GeneratedFusedWorkgroupSize);
+        return true;
+    }
+
+    bool IKnowledgeDistillationBackend.TrySparseTopKDistillationLossForward(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs,
+        IGpuBuffer teacherTopIndices,
+        IGpuBuffer? trueTargets,
+        IGpuBuffer? trueTargetIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer lossOut,
+        int rows,
+        int cols,
+        int k,
+        float temperature,
+        float alpha)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
+            || !(temperature > 0f) || trueTargets is not null && trueTargetIndices is not null)
+        {
+            return false;
+        }
+
+        int workgroups = ComputeVulkanKdWorkgroups(rows);
+        bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
+        bool useIndex = hasLabels && trueTargetIndices is not null;
+        uint pushBytes = useIndex ? 7u * sizeof(uint) : 8u * sizeof(uint);
+        if (!CanLaunchGeneratedFused(5, pushBytes, workgroups)
+            || !CanLaunchGeneratedFused(2, 3u * sizeof(uint), 1))
+        {
+            return false;
+        }
+
+        long total = (long)rows * cols;
+        long topTotal = (long)rows * k;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
+        GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
+        GpuBufferCapacity.Require(rowStats, 6L * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(lossOut, 1, nameof(lossOut));
+
+        float invTemp = 1f / temperature;
+        float tempSq = temperature * temperature;
+        float effAlpha = hasLabels ? alpha : 0f;
+        float softWeight = hasLabels ? (1f - alpha) : 1f;
+
+        if (useIndex && trueTargetIndices is not null)
+        {
+            GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
+            GlslNaryOp(
+                GlslKdSparseFwdIndex,
+                new[] { studentLogits, teacherTopProbs, teacherTopIndices, trueTargetIndices, rowStats },
+                workgroups * GeneratedFusedWorkgroupSize,
+                new[] { (uint)rows, (uint)cols, (uint)k, FloatBits(invTemp), FloatBits(tempSq), FloatBits(effAlpha), FloatBits(softWeight) },
+                GeneratedFusedWorkgroupSize);
+        }
+        else
+        {
+            if (hasLabels && trueTargets is not null)
+                GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
+            IGpuBuffer denseBuf = hasLabels && trueTargets is not null ? trueTargets : studentLogits;
+            GlslNaryOp(
+                GlslKdSparseFwdDense,
+                new[] { studentLogits, teacherTopProbs, teacherTopIndices, denseBuf, rowStats },
+                workgroups * GeneratedFusedWorkgroupSize,
+                new[] { (uint)rows, (uint)cols, (uint)k, FloatBits(invTemp), FloatBits(tempSq), FloatBits(effAlpha), FloatBits(softWeight), hasLabels ? 1u : 0u },
+                GeneratedFusedWorkgroupSize);
+        }
+
+        GlslNaryOp(
+            GlslKdReduceLossStrided,
+            new[] { rowStats, lossOut },
+            GeneratedFusedWorkgroupSize,
+            new[] { (uint)rows, 6u, 5u },
+            GeneratedFusedWorkgroupSize);
+        return true;
+    }
+
+    bool IKnowledgeDistillationBackend.TrySparseTopKDistillationLossBackward(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs,
+        IGpuBuffer teacherTopIndices,
+        IGpuBuffer? trueTargets,
+        IGpuBuffer? trueTargetIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer gradOutput,
+        IGpuBuffer gradStudentLogits,
+        int rows,
+        int cols,
+        int k,
+        float temperature,
+        float alpha,
+        bool add)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
+            || !(temperature > 0f) || trueTargets is not null && trueTargetIndices is not null)
+        {
+            return false;
+        }
+
+        int workgroups = ComputeVulkanKdWorkgroups(rows);
+        bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
+        bool useIndex = hasLabels && trueTargetIndices is not null;
+        uint pushBytes = useIndex ? 8u * sizeof(uint) : 9u * sizeof(uint);
+        if (!CanLaunchGeneratedFused(7, pushBytes, workgroups))
+            return false;
+
+        long total = (long)rows * cols;
+        long topTotal = (long)rows * k;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
+        GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
+        GpuBufferCapacity.Require(rowStats, 6L * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(gradOutput, 1, nameof(gradOutput));
+        GpuBufferCapacity.Require(gradStudentLogits, total, nameof(gradStudentLogits));
+
+        float invTemp = 1f / temperature;
+        float effAlpha = hasLabels ? alpha : 0f;
+        float softWeight = hasLabels ? (1f - alpha) : 1f;
+        uint addFlag = add ? 1u : 0u;
+
+        if (useIndex && trueTargetIndices is not null)
+        {
+            GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
+            GlslNaryOp(
+                GlslKdSparseBwdIndex,
+                new[] { studentLogits, teacherTopProbs, teacherTopIndices, trueTargetIndices, rowStats, gradOutput, gradStudentLogits },
+                workgroups * GeneratedFusedWorkgroupSize,
+                new[] { (uint)rows, (uint)cols, (uint)k, FloatBits(temperature), FloatBits(invTemp), FloatBits(effAlpha), FloatBits(softWeight), addFlag },
+                GeneratedFusedWorkgroupSize);
+            return true;
+        }
+
+        if (hasLabels && trueTargets is not null)
+            GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
+        IGpuBuffer denseBuf = hasLabels && trueTargets is not null ? trueTargets : studentLogits;
+        GlslNaryOp(
+            GlslKdSparseBwdDense,
+            new[] { studentLogits, teacherTopProbs, teacherTopIndices, denseBuf, rowStats, gradOutput, gradStudentLogits },
+            workgroups * GeneratedFusedWorkgroupSize,
+            new[] { (uint)rows, (uint)cols, (uint)k, FloatBits(temperature), FloatBits(invTemp), FloatBits(effAlpha), FloatBits(softWeight), hasLabels ? 1u : 0u, addFlag },
+            GeneratedFusedWorkgroupSize);
+        return true;
+    }
+
+    bool IKnowledgeDistillationBackend.TryTemperatureSoftmaxTopK(
+        IGpuBuffer logits,
+        IGpuBuffer topProbs,
+        IGpuBuffer topIndices,
+        int rows,
+        int cols,
+        int k,
+        float temperature)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK || !(temperature > 0f))
+            return false;
+
+        int workgroups = ComputeVulkanKdWorkgroups(rows);
+        if (!CanLaunchGeneratedFused(3, 4u * sizeof(uint), workgroups))
+            return false;
+
+        GpuBufferCapacity.Require(logits, (long)rows * cols, nameof(logits));
+        GpuBufferCapacity.Require(topProbs, (long)rows * k, nameof(topProbs));
+        GpuBufferCapacity.Require(topIndices, (long)rows * k, nameof(topIndices));
+
+        GlslNaryOp(
+            GlslKdTempSoftmaxTopK,
+            new[] { logits, topProbs, topIndices },
+            workgroups * GeneratedFusedWorkgroupSize,
+            new[] { (uint)rows, (uint)cols, (uint)k, FloatBits(1f / temperature) },
+            GeneratedFusedWorkgroupSize);
+        return true;
+    }
+}

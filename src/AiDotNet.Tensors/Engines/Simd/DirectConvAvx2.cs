@@ -42,10 +42,8 @@ internal static partial class DirectConvAvx2
     // Enough tasks to keep the pool busy without splitting a tile's weight stream into slivers.
     private const int DefaultForwardTasks = 128;
 
-    // Forward tasks when the caller names none (AIDOTNET_DIRECT_CONV_FWD_TASKS overrides, for A/B).
-    private static readonly int TargetForwardTasks =
-        int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_DIRECT_CONV_FWD_TASKS"), out int fwdTasks) && fwdTasks > 0
-            ? fwdTasks : DefaultForwardTasks;
+    // Forward tasks when the caller names none (CpuEngineOptions.DirectConvForwardTasks overrides, for A/B).
+    private static int TargetForwardTasks => CpuEngineOptions.DirectConvForwardTasks ?? DefaultForwardTasks;
 
     // Backward weights needs one (output block, input block) pair per task; fewer pairs than this starve the pool.
     private const int MinBackwardKernelTasks = 16;
@@ -1276,7 +1274,7 @@ internal static partial class DirectConvAvx2
 
     /// <summary>Whether the AVX-512 forward takes <see cref="ForwardRowRun512"/> for row-contiguous positions (A/B switch,
     /// AIDOTNET_DIRECT_CONV_ROW512=0 turns it off; tests).</summary>
-    internal static readonly bool s_useRowKernel512 = Environment.GetEnvironmentVariable("AIDOTNET_DIRECT_CONV_ROW512") != "0";
+    internal static bool s_useRowKernel512 => CpuEngineOptions.DirectConvRowKernel512;
 
     /// <summary>
     /// <see cref="ForwardSextetRun512"/> for twelve positions consecutive along a grid row of a stride-1 conv: position k
@@ -1404,7 +1402,11 @@ internal static partial class DirectConvAvx2
     }
 
     /// <summary>A/B switch: AIDOTNET_DIRECT_CONV_IL512=0 packs the 512-bit forward's weights in the AVX2 layout.</summary>
-    internal static bool s_interleave512 = Environment.GetEnvironmentVariable("AIDOTNET_DIRECT_CONV_IL512") != "0";
+    internal static bool s_interleave512
+    {
+        get => CpuEngineOptions.DirectConvInterleave512Option.Value;
+        set => CpuEngineOptions.DirectConvInterleave512Option.SetOrClear(value);
+    }
 
     /// <summary>
     /// Whether a forward (or stride-1 input-gradient) conv with <paramref name="packedOut"/> output channels packs its
@@ -1438,9 +1440,11 @@ internal static partial class DirectConvAvx2
     /// the 512-bit weight-gradient loop at 0.081 cycles per multiply-add against the AVX2 tile's 0.103 (with the joins it
     /// was 0.099, break-even, which is what #1430 measured as a loss once the tile's other overheads were added).
     /// </summary>
-    /// <remarks>Set through <see cref="CpuConvolutionOptions.UseAvx512Convolution"/> (the deprecated
-    /// AIDOTNET_DIRECT_CONV_AVX512=0 still turns it off while the typed option is unset).</remarks>
-    private static bool s_useAvx512 => CpuConvolutionOptions.EffectiveUseAvx512DirectConvolution;
+    internal static bool s_useAvx512
+    {
+        get => CpuConvolutionOptions.EffectiveUseAvx512DirectConvolution;
+        set => CpuConvolutionOptions.UseAvx512ConvolutionOption.SetOrClear(value);
+    }
 
     // Vector512.FusedMultiplyAdd (one rounding, like Fma.MultiplyAdd) is .NET 9+. Written with the cross-platform
     // Vector512 API, the kernel is AVX-512 where the hardware accelerates it and a correct software fallback elsewhere,
