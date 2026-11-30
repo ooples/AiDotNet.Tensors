@@ -11,6 +11,7 @@ internal static class OpenClKnowledgeDistillationKernels
     public static string[] GetKernelNames() => new[]
     {
         "kd_reduce_loss_strided_f32",
+        "kd_accumulate_components_f32",
         "kd_full_fwd_dense_f32",
         "kd_full_fwd_index_f32",
         "kd_full_bwd_dense_f32",
@@ -104,6 +105,26 @@ __kernel void kd_reduce_loss_strided_f32(
     }
 }
 
+__kernel void kd_accumulate_components_f32(
+    __global const float* row_stats,
+    __global float* accumulator,
+    const int rows,
+    const int comp_offset)
+{
+    __local float sdata[256];
+    int tid = (int)get_local_id(0);
+    int blockSize = (int)get_local_size(0);
+    for (int slot = 0; slot < 6; slot++) {
+        float localSum = 0.0f;
+        for (int r = tid; r < rows; r += blockSize) {
+            localSum += row_stats[(ulong)comp_offset + (ulong)r * 6ul + (ulong)slot];
+        }
+        float total = aidn_kd_wg_reduce_sum(localSum, sdata, tid, blockSize);
+        if (tid == 0) accumulator[slot] += total;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
 __kernel void kd_full_fwd_dense_f32(
     __global const float* student_logits,
     __global const float* teacher_logits,
@@ -115,7 +136,8 @@ __kernel void kd_full_fwd_dense_f32(
     const float temp_sq,
     const float alpha,
     const float soft_weight,
-    const int has_labels)
+    const int has_labels,
+    const int comp_offset)
 {
     __local float sdata[256];
     int tid = (int)get_local_id(0);
@@ -140,6 +162,12 @@ __kernel void kd_full_fwd_dense_f32(
         if (aidn_kd_nonfinite(maxS) || aidn_kd_nonfinite(maxT)) {
             if (tid == 0) {
                 for (int sIdx = 0; sIdx < 6; sIdx++) row_stats[st + (ulong)sIdx] = qnan;
+                if (comp_offset > 0) {
+                    ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
+                    for (int cIdx = 0; cIdx < 4; cIdx++) row_stats[cb + (ulong)cIdx] = qnan;
+                    row_stats[cb + 4ul] = 1.0f;
+                    row_stats[cb + 5ul] = (has_labels != 0) ? 1.0f : 0.0f;
+                }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
             continue;
@@ -160,12 +188,18 @@ __kernel void kd_full_fwd_dense_f32(
         float logSumS1 = (has_labels != 0) ? log(aidn_kd_wg_reduce_sum(lsumS1, sdata, tid, blockSize)) : 0.0f;
 
         float lkl = 0.0f;
+        float lent = 0.0f;
+        float lagree = 0.0f;
         float lhard = 0.0f;
         for (int c = tid; c < cols; c += blockSize) {
             ulong off = baseIdx + (ulong)c;
             float zs = student_logits[off];
             float u = (teacher_logits[off] - maxT) * inv_temp - logSumTT;
             float pT = exp(u);
+            if (comp_offset > 0) {
+                if (pT > 0.0f) lent -= pT * u;
+                if (student_logits[off] == maxS && teacher_logits[off] == maxT) lagree = 1.0f;
+            }
             if (pT > 0.0f) {
                 float v = (zs - maxS) * inv_temp - logSumST;
                 lkl += pT * (u - v);
@@ -178,6 +212,12 @@ __kernel void kd_full_fwd_dense_f32(
             }
         }
         float klRow = aidn_kd_wg_reduce_sum(lkl, sdata, tid, blockSize);
+        float entRow = 0.0f;
+        float agreeRow = 0.0f;
+        if (comp_offset > 0) {
+            entRow = aidn_kd_wg_reduce_sum(lent, sdata, tid, blockSize);
+            agreeRow = aidn_kd_wg_reduce_max(lagree, sdata, tid, blockSize);
+        }
         float hardRow = (has_labels != 0) ? aidn_kd_wg_reduce_sum(lhard, sdata, tid, blockSize) : 0.0f;
         if (tid == 0) {
             row_stats[st] = maxS;
@@ -186,6 +226,15 @@ __kernel void kd_full_fwd_dense_f32(
             row_stats[st + 3ul] = logSumTT;
             row_stats[st + 4ul] = logSumS1;
             row_stats[st + 5ul] = soft_weight * (klRow * temp_sq) + alpha * hardRow;
+            if (comp_offset > 0) {
+                ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
+                row_stats[cb] = klRow * temp_sq;
+                row_stats[cb + 1ul] = (has_labels != 0) ? hardRow : 0.0f;
+                row_stats[cb + 2ul] = entRow;
+                row_stats[cb + 3ul] = agreeRow;
+                row_stats[cb + 4ul] = 1.0f;
+                row_stats[cb + 5ul] = (has_labels != 0) ? 1.0f : 0.0f;
+            }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
@@ -201,7 +250,8 @@ __kernel void kd_full_fwd_index_f32(
     const float inv_temp,
     const float temp_sq,
     const float alpha,
-    const float soft_weight)
+    const float soft_weight,
+    const int comp_offset)
 {
     __local float sdata[256];
     int tid = (int)get_local_id(0);
@@ -226,6 +276,12 @@ __kernel void kd_full_fwd_index_f32(
         if (aidn_kd_nonfinite(maxS) || aidn_kd_nonfinite(maxT)) {
             if (tid == 0) {
                 for (int sIdx = 0; sIdx < 6; sIdx++) row_stats[st + (ulong)sIdx] = qnan;
+                if (comp_offset > 0) {
+                    ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
+                    for (int cIdx = 0; cIdx < 4; cIdx++) row_stats[cb + (ulong)cIdx] = qnan;
+                    row_stats[cb + 4ul] = 1.0f;
+                    row_stats[cb + 5ul] = 1.0f;
+                }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
             continue;
@@ -246,16 +302,28 @@ __kernel void kd_full_fwd_index_f32(
         float logSumS1 = log(aidn_kd_wg_reduce_sum(lsumS1, sdata, tid, blockSize));
 
         float lkl = 0.0f;
+        float lent = 0.0f;
+        float lagree = 0.0f;
         for (int c = tid; c < cols; c += blockSize) {
             ulong off = baseIdx + (ulong)c;
             float u = (teacher_logits[off] - maxT) * inv_temp - logSumTT;
             float pT = exp(u);
+            if (comp_offset > 0) {
+                if (pT > 0.0f) lent -= pT * u;
+                if (student_logits[off] == maxS && teacher_logits[off] == maxT) lagree = 1.0f;
+            }
             if (pT > 0.0f) {
                 float v = (student_logits[off] - maxS) * inv_temp - logSumST;
                 lkl += pT * (u - v);
             }
         }
         float klRow = aidn_kd_wg_reduce_sum(lkl, sdata, tid, blockSize);
+        float entRow = 0.0f;
+        float agreeRow = 0.0f;
+        if (comp_offset > 0) {
+            entRow = aidn_kd_wg_reduce_sum(lent, sdata, tid, blockSize);
+            agreeRow = aidn_kd_wg_reduce_max(lagree, sdata, tid, blockSize);
+        }
         if (tid == 0) {
             int y = target_indices[row];
             float hardRow = (y >= 0 && y < cols)
@@ -267,6 +335,15 @@ __kernel void kd_full_fwd_index_f32(
             row_stats[st + 3ul] = logSumTT;
             row_stats[st + 4ul] = logSumS1;
             row_stats[st + 5ul] = soft_weight * (klRow * temp_sq) + alpha * hardRow;
+            if (comp_offset > 0) {
+                ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
+                row_stats[cb] = klRow * temp_sq;
+                row_stats[cb + 1ul] = hardRow;
+                row_stats[cb + 2ul] = entRow;
+                row_stats[cb + 3ul] = agreeRow;
+                row_stats[cb + 4ul] = 1.0f;
+                row_stats[cb + 5ul] = 1.0f;
+            }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
@@ -408,7 +485,8 @@ __kernel void kd_sparse_fwd_dense_f32(
     const float temp_sq,
     const float alpha,
     const float soft_weight,
-    const int has_labels)
+    const int has_labels,
+    const int comp_offset)
 {
     __local float sdata[256];
     __local int s_topIdx[256];
@@ -441,6 +519,12 @@ __kernel void kd_sparse_fwd_dense_f32(
         if (aidn_kd_nonfinite(maxS)) {
             if (tid == 0) {
                 for (int sIdx = 0; sIdx < 8; sIdx++) row_stats[st + (ulong)sIdx] = qnan;
+                if (comp_offset > 0) {
+                    ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
+                    for (int cIdx = 0; cIdx < 4; cIdx++) row_stats[cb + (ulong)cIdx] = qnan;
+                    row_stats[cb + 4ul] = 1.0f;
+                    row_stats[cb + 5ul] = (has_labels != 0) ? 1.0f : 0.0f;
+                }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
             continue;
@@ -459,6 +543,7 @@ __kernel void kd_sparse_fwd_dense_f32(
         float lmT = 0.0f;
         float lsTop = 0.0f;
         float ltopKl = 0.0f;
+        float lent = 0.0f;
         for (int j = tid; j < k; j += blockSize) {
             int idx = s_topIdx[j];
             float q = s_topProb[j];
@@ -472,11 +557,13 @@ __kernel void kd_sparse_fwd_dense_f32(
                 if (isFirst != 0) lsTop += exp(stuLog);
                 if (aidn_kd_isnan(q)) ltopKl = qnan;
                 else if (q > 0.0f) ltopKl += q * (log(q) - stuLog);
+                if (comp_offset > 0 && q > 0.0f) lent -= q * log(q);
             }
         }
         float mTeacher = aidn_kd_wg_reduce_sum(lmT, sdata, tid, blockSize);
         float sTop = aidn_kd_wg_reduce_sum(lsTop, sdata, tid, blockSize);
         float rowKl = aidn_kd_wg_reduce_sum(ltopKl, sdata, tid, blockSize);
+        float entRow = (comp_offset > 0) ? aidn_kd_wg_reduce_sum(lent, sdata, tid, blockSize) : 0.0f;
 
         float qTail = 0.0f;
         float logSTail = negInf;
@@ -536,6 +623,7 @@ __kernel void kd_sparse_fwd_dense_f32(
             }
             if (aidn_kd_isnan(qTail)) rowKl = qnan;
             else if (qTail > 0.0f) rowKl += qTail * (log(qTail) - logSTail);
+            if (qTail > 0.0f) entRow -= qTail * log(qTail);
         }
 
         float hardRow = 0.0f;
@@ -560,6 +648,25 @@ __kernel void kd_sparse_fwd_dense_f32(
             row_stats[st + 5ul] = logSTail;
             row_stats[st + 6ul] = soft_weight * (rowKl * temp_sq) + alpha * hardRow;
             row_stats[st + 7ul] = 0.0f;
+            if (comp_offset > 0) {
+                int topIdx = -1;
+                float topQ = 0.0f;
+                for (int j = 0; j < k; j++) {
+                    int idx = s_topIdx[j];
+                    float q = s_topProb[j];
+                    if (idx >= 0 && idx < cols && (topIdx < 0 || q > topQ)) { topIdx = idx; topQ = q; }
+                }
+                float agreeRow = (topIdx >= 0 && student_logits[baseIdx + (ulong)topIdx] == maxS) ? 1.0f : 0.0f;
+                if (comp_offset > 0) {
+                    ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
+                    row_stats[cb] = rowKl * temp_sq;
+                    row_stats[cb + 1ul] = (has_labels != 0) ? hardRow : 0.0f;
+                    row_stats[cb + 2ul] = entRow;
+                    row_stats[cb + 3ul] = agreeRow;
+                    row_stats[cb + 4ul] = 1.0f;
+                    row_stats[cb + 5ul] = (has_labels != 0) ? 1.0f : 0.0f;
+                }
+            }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
@@ -577,7 +684,8 @@ __kernel void kd_sparse_fwd_index_f32(
     const float inv_temp,
     const float temp_sq,
     const float alpha,
-    const float soft_weight)
+    const float soft_weight,
+    const int comp_offset)
 {
     __local float sdata[256];
     __local int s_topIdx[256];
@@ -610,6 +718,12 @@ __kernel void kd_sparse_fwd_index_f32(
         if (aidn_kd_nonfinite(maxS)) {
             if (tid == 0) {
                 for (int sIdx = 0; sIdx < 8; sIdx++) row_stats[st + (ulong)sIdx] = qnan;
+                if (comp_offset > 0) {
+                    ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
+                    for (int cIdx = 0; cIdx < 4; cIdx++) row_stats[cb + (ulong)cIdx] = qnan;
+                    row_stats[cb + 4ul] = 1.0f;
+                    row_stats[cb + 5ul] = 1.0f;
+                }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
             continue;
@@ -628,6 +742,7 @@ __kernel void kd_sparse_fwd_index_f32(
         float lmT = 0.0f;
         float lsTop = 0.0f;
         float ltopKl = 0.0f;
+        float lent = 0.0f;
         for (int j = tid; j < k; j += blockSize) {
             int idx = s_topIdx[j];
             float q = s_topProb[j];
@@ -641,11 +756,13 @@ __kernel void kd_sparse_fwd_index_f32(
                 if (isFirst != 0) lsTop += exp(stuLog);
                 if (aidn_kd_isnan(q)) ltopKl = qnan;
                 else if (q > 0.0f) ltopKl += q * (log(q) - stuLog);
+                if (comp_offset > 0 && q > 0.0f) lent -= q * log(q);
             }
         }
         float mTeacher = aidn_kd_wg_reduce_sum(lmT, sdata, tid, blockSize);
         float sTop = aidn_kd_wg_reduce_sum(lsTop, sdata, tid, blockSize);
         float rowKl = aidn_kd_wg_reduce_sum(ltopKl, sdata, tid, blockSize);
+        float entRow = (comp_offset > 0) ? aidn_kd_wg_reduce_sum(lent, sdata, tid, blockSize) : 0.0f;
 
         float qTail = 0.0f;
         float logSTail = negInf;
@@ -705,6 +822,7 @@ __kernel void kd_sparse_fwd_index_f32(
             }
             if (aidn_kd_isnan(qTail)) rowKl = qnan;
             else if (qTail > 0.0f) rowKl += qTail * (log(qTail) - logSTail);
+            if (qTail > 0.0f) entRow -= qTail * log(qTail);
         }
 
         if (tid == 0) {
@@ -720,6 +838,25 @@ __kernel void kd_sparse_fwd_index_f32(
             row_stats[st + 5ul] = logSTail;
             row_stats[st + 6ul] = soft_weight * (rowKl * temp_sq) + alpha * hardRow;
             row_stats[st + 7ul] = 0.0f;
+            if (comp_offset > 0) {
+                int topIdx = -1;
+                float topQ = 0.0f;
+                for (int j = 0; j < k; j++) {
+                    int idx = s_topIdx[j];
+                    float q = s_topProb[j];
+                    if (idx >= 0 && idx < cols && (topIdx < 0 || q > topQ)) { topIdx = idx; topQ = q; }
+                }
+                float agreeRow = (topIdx >= 0 && student_logits[baseIdx + (ulong)topIdx] == maxS) ? 1.0f : 0.0f;
+                if (comp_offset > 0) {
+                    ulong cb = (ulong)comp_offset + (ulong)row * 6ul;
+                    row_stats[cb] = rowKl * temp_sq;
+                    row_stats[cb + 1ul] = hardRow;
+                    row_stats[cb + 2ul] = entRow;
+                    row_stats[cb + 3ul] = agreeRow;
+                    row_stats[cb + 4ul] = 1.0f;
+                    row_stats[cb + 5ul] = 1.0f;
+                }
+            }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }

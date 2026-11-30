@@ -9200,6 +9200,25 @@ public partial interface IEngine
     Tensor<T> TensorSoftmaxCrossEntropy<T>(Tensor<T> logits, Tensor<T> target);
 
     /// <summary>
+    /// The fused full-vocabulary distillation loss without a component accumulator; the same as
+    /// <see cref="TensorDistillationKlCrossEntropy{T}(Tensor{T}, Tensor{T}, Tensor{T}?, Tensor{int}?, double, double, Tensor{T}?)"/> with <c>componentAccumulator</c> <see langword="null"/>.
+    /// </summary>
+    /// <param name="studentLogits">See the overload with a component accumulator.</param>
+    /// <param name="teacherLogits">See the overload with a component accumulator.</param>
+    /// <param name="trueTargets">See the overload with a component accumulator.</param>
+    /// <param name="trueTargetIndices">See the overload with a component accumulator.</param>
+    /// <param name="temperature">See the overload with a component accumulator.</param>
+    /// <param name="alpha">See the overload with a component accumulator.</param>
+    /// <returns>Scalar batch-averaged distillation loss tensor.</returns>
+    Tensor<T> TensorDistillationKlCrossEntropy<T>(
+        Tensor<T> studentLogits,
+        Tensor<T> teacherLogits,
+        Tensor<T>? trueTargets,
+        Tensor<int>? trueTargetIndices,
+        double temperature,
+        double alpha);
+
+    /// <summary>
     /// Fused full-vocabulary knowledge distillation loss (Hinton et al., 2015) over the trailing class axis:
     /// <c>(1 - alpha) * T^2 * KL(softmax(teacherLogits / T) || softmax(studentLogits / T)) + alpha * CrossEntropy(studentLogits, targets)</c>,
     /// averaged across rows. When neither <paramref name="trueTargets"/> nor <paramref name="trueTargetIndices"/> is supplied
@@ -9211,6 +9230,12 @@ public partial interface IEngine
     /// <param name="trueTargetIndices">Optional class indices per row (negative indices are ignored with zero hard loss/gradient).</param>
     /// <param name="temperature">Positive softmax temperature <c>T &gt; 0</c>.</param>
     /// <param name="alpha">Blend weight in <c>[0, 1]</c> on hard-label cross-entropy when labels are supplied.</param>
+    /// <param name="componentAccumulator">Optional rank-1 tensor of length <see cref="DistillationLossComponents.Count"/>.
+    /// When supplied, this batch's per-row loss components are summed and ADDED to it, indexed by
+    /// <see cref="DistillationLossComponents"/>: the temperature-scaled soft KL <c>T^2 * KL</c>, the hard cross-entropy, the
+    /// teacher entropy at <paramref name="temperature"/>, the top-1 agreement count, the row count and the labeled-row count.
+    /// Device engines compute the components inside the fused forward kernel and accumulate them on the device, so reading
+    /// the accumulator once per logging interval is the only host synchronization. Divide a sum by its row count for a mean.</param>
     /// <returns>Scalar batch-averaged distillation loss tensor.</returns>
     Tensor<T> TensorDistillationKlCrossEntropy<T>(
         Tensor<T> studentLogits,
@@ -9218,7 +9243,29 @@ public partial interface IEngine
         Tensor<T>? trueTargets = null,
         Tensor<int>? trueTargetIndices = null,
         double temperature = 1.0,
-        double alpha = 0.0);
+        double alpha = 0.0,
+        Tensor<T>? componentAccumulator = null);
+
+    /// <summary>
+    /// The fused sparse Top-K + tail-bucket distillation loss without a component accumulator; the same as
+    /// <see cref="TensorSparseTopKTailDistillationLoss{T}(Tensor{T}, Tensor{T}, Tensor{int}, Tensor{T}?, Tensor{int}?, double, double, Tensor{T}?)"/> with <c>componentAccumulator</c> <see langword="null"/>.
+    /// </summary>
+    /// <param name="studentLogits">See the overload with a component accumulator.</param>
+    /// <param name="teacherTopProbs">See the overload with a component accumulator.</param>
+    /// <param name="teacherTopIndices">See the overload with a component accumulator.</param>
+    /// <param name="trueTargets">See the overload with a component accumulator.</param>
+    /// <param name="trueTargetIndices">See the overload with a component accumulator.</param>
+    /// <param name="temperature">See the overload with a component accumulator.</param>
+    /// <param name="alpha">See the overload with a component accumulator.</param>
+    /// <returns>Scalar batch-averaged distillation loss tensor.</returns>
+    Tensor<T> TensorSparseTopKTailDistillationLoss<T>(
+        Tensor<T> studentLogits,
+        Tensor<T> teacherTopProbs,
+        Tensor<int> teacherTopIndices,
+        Tensor<T>? trueTargets,
+        Tensor<int>? trueTargetIndices,
+        double temperature,
+        double alpha);
 
     /// <summary>
     /// Fused sparse <c>(K + 1)</c>-outcome Top-K + remainder tail-bucket knowledge distillation loss over the trailing
@@ -9231,6 +9278,12 @@ public partial interface IEngine
     /// <param name="trueTargetIndices">Optional class indices per row (negative indices are ignored with zero hard loss/gradient).</param>
     /// <param name="temperature">Positive softmax temperature <c>T &gt; 0</c>.</param>
     /// <param name="alpha">Blend weight in <c>[0, 1]</c> on hard-label cross-entropy when labels are supplied.</param>
+    /// <param name="componentAccumulator">Optional rank-1 tensor of length <see cref="DistillationLossComponents.Count"/>.
+    /// When supplied, this batch's per-row loss components are summed and ADDED to it, indexed by
+    /// <see cref="DistillationLossComponents"/>: the temperature-scaled soft KL <c>T^2 * KL</c>, the hard cross-entropy, the
+    /// teacher entropy at <paramref name="temperature"/>, the top-1 agreement count, the row count and the labeled-row count.
+    /// Device engines compute the components inside the fused forward kernel and accumulate them on the device, so reading
+    /// the accumulator once per logging interval is the only host synchronization. Divide a sum by its row count for a mean.</param>
     /// <returns>Scalar batch-averaged sparse distillation loss tensor.</returns>
     Tensor<T> TensorSparseTopKTailDistillationLoss<T>(
         Tensor<T> studentLogits,
@@ -9239,7 +9292,8 @@ public partial interface IEngine
         Tensor<T>? trueTargets = null,
         Tensor<int>? trueTargetIndices = null,
         double temperature = 1.0,
-        double alpha = 0.0);
+        double alpha = 0.0,
+        Tensor<T>? componentAccumulator = null);
 
     /// <summary>
     /// Extracts each row's exact top-<paramref name="k"/> un-renormalized temperature-scaled softmax probabilities

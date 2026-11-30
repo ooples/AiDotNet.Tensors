@@ -173,6 +173,55 @@ public partial class DirectGpuTensorEngine
         }
     }
 
+    // Adds the per-row components the forward kernel wrote at rowStats[componentOffset..] into the caller's accumulator.
+    // The accumulator becomes (or stays) device-resident and is summed by a device kernel, so a training loop that reads
+    // it once per log interval pays one 24-byte download per interval rather than a synchronization per step.
+    private void AccumulateDistillationComponentsGpu<T>(
+        IDirectGpuBackend backend,
+        IKnowledgeDistillationBackend kd,
+        IGpuBuffer rowStats,
+        int componentOffset,
+        int rows,
+        Tensor<T> accumulator)
+    {
+        if (accumulator is Tensor<float> accF && EnsureDistillationAccumulatorResident(backend, accF) is { } accBuf)
+        {
+            if (kd.TryAccumulateDistillationComponents(rowStats, componentOffset, rows, accBuf))
+            {
+                accF.IncrementVersion();
+                BindResidentBuffer(accF, accBuf, backend);
+                if (!ResidentStepActive)
+                    StampInPlaceGpuBuffer(accF, backend, accBuf);
+                return;
+            }
+        }
+
+        // The backend has no accumulate kernel: read the per-row components the forward kernel already wrote.
+        var all = backend.DownloadBuffer(rowStats);
+        var comps = new float[checked(rows * DistillationLossComponents.Count)];
+        Array.Copy(all, componentOffset, comps, 0, comps.Length);
+        AddDistillationComponentRows(this, comps, rows, accumulator);
+    }
+
+    // The component accumulator lives on the device from its first use: its current host values move to a buffer it
+    // owns, after which every step adds into that buffer and only a host read downloads it.
+    internal IGpuBuffer? EnsureDistillationAccumulatorResident(Tensor<float> accumulator)
+        => TryGetBackend(out var backend) ? EnsureDistillationAccumulatorResident(backend, accumulator) : null;
+
+    private IGpuBuffer? EnsureDistillationAccumulatorResident(IDirectGpuBackend backend, Tensor<float> accumulator)
+    {
+        if (!accumulator.IsContiguous || IsPartialView(accumulator))
+            return null;
+        var accBuf = ResolveResidentBufferNoUpload(backend, accumulator, DistillationLossComponents.Count, includePersistentWeightCache: false);
+        if (accBuf is not null)
+            return accBuf;
+        var hostValues = accumulator.ToArray();
+        accBuf = backend.AllocateBuffer(DistillationLossComponents.Count);
+        backend.UploadBufferInPlace(hostValues, accBuf);
+        BindResidentBuffer(accumulator, accBuf, backend);
+        return accBuf;
+    }
+
     private static int[]? BuildKdDifferentiableInputIndices(int diffCount, int totalCount)
     {
         if (totalCount <= diffCount)
@@ -187,26 +236,52 @@ public partial class DirectGpuTensorEngine
     public override Tensor<T> TensorDistillationKlCrossEntropy<T>(
         Tensor<T> studentLogits,
         Tensor<T> teacherLogits,
+        Tensor<T>? trueTargets,
+        Tensor<int>? trueTargetIndices,
+        double temperature,
+        double alpha)
+        => TensorDistillationKlCrossEntropy(
+            studentLogits, teacherLogits, trueTargets, trueTargetIndices, temperature, alpha, componentAccumulator: null);
+
+    /// <inheritdoc/>
+    public override Tensor<T> TensorDistillationKlCrossEntropy<T>(
+        Tensor<T> studentLogits,
+        Tensor<T> teacherLogits,
         Tensor<T>? trueTargets = null,
         Tensor<int>? trueTargetIndices = null,
         double temperature = 1.0,
-        double alpha = 0.0)
+        double alpha = 0.0,
+        Tensor<T>? componentAccumulator = null)
     {
         ValidateFullDistillation(
             studentLogits, teacherLogits, trueTargets, trueTargetIndices, temperature, alpha,
             out int rows, out int cols);
+        ValidateDistillationComponentAccumulator(componentAccumulator);
 
         if (trueTargetIndices is not null && IsEagerHostReadable(trueTargetIndices))
             ValidateHostTargetIndices(trueTargetIndices, rows, cols);
 
-        if (TryRecordFullDistillationGpu(studentLogits, teacherLogits, trueTargets, trueTargetIndices, rows, cols, temperature, alpha) is { } recorded)
+        if (TryRecordFullDistillationGpu(studentLogits, teacherLogits, trueTargets, trueTargetIndices, rows, cols, temperature, alpha, componentAccumulator) is { } recorded)
             return recorded;
 
-        if (TryExecuteFullDistillationEagerGpu(studentLogits, teacherLogits, trueTargets, trueTargetIndices, rows, cols, temperature, alpha) is { } eager)
+        if (TryExecuteFullDistillationEagerGpu(studentLogits, teacherLogits, trueTargets, trueTargetIndices, rows, cols, temperature, alpha, componentAccumulator) is { } eager)
             return eager;
 
-        return base.TensorDistillationKlCrossEntropy(studentLogits, teacherLogits, trueTargets, trueTargetIndices, temperature, alpha);
+        return base.TensorDistillationKlCrossEntropy(studentLogits, teacherLogits, trueTargets, trueTargetIndices, temperature, alpha, componentAccumulator);
     }
+
+    /// <inheritdoc/>
+    public override Tensor<T> TensorSparseTopKTailDistillationLoss<T>(
+        Tensor<T> studentLogits,
+        Tensor<T> teacherTopProbs,
+        Tensor<int> teacherTopIndices,
+        Tensor<T>? trueTargets,
+        Tensor<int>? trueTargetIndices,
+        double temperature,
+        double alpha)
+        => TensorSparseTopKTailDistillationLoss(
+            studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, temperature, alpha,
+            componentAccumulator: null);
 
     /// <inheritdoc/>
     public override Tensor<T> TensorSparseTopKTailDistillationLoss<T>(
@@ -216,32 +291,36 @@ public partial class DirectGpuTensorEngine
         Tensor<T>? trueTargets = null,
         Tensor<int>? trueTargetIndices = null,
         double temperature = 1.0,
-        double alpha = 0.0)
+        double alpha = 0.0,
+        Tensor<T>? componentAccumulator = null)
     {
         ValidateSparseDistillation(
             studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices,
             temperature, alpha, out int rows, out int cols, out int k);
+        ValidateDistillationComponentAccumulator(componentAccumulator);
 
         if (IsEagerHostReadable(teacherTopIndices))
             ValidateHostSparseTopIndices(teacherTopIndices, rows, cols, k);
         if (trueTargetIndices is not null && IsEagerHostReadable(trueTargetIndices))
             ValidateHostTargetIndices(trueTargetIndices, rows, cols);
 
-        if (TryRecordSparseDistillationGpu(studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, rows, cols, k, temperature, alpha) is { } recorded)
+        if (TryRecordSparseDistillationGpu(studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, rows, cols, k, temperature, alpha, componentAccumulator) is { } recorded)
             return recorded;
 
-        if (TryExecuteSparseDistillationEagerGpu(studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, rows, cols, k, temperature, alpha) is { } eager)
+        if (TryExecuteSparseDistillationEagerGpu(studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, rows, cols, k, temperature, alpha, componentAccumulator) is { } eager)
             return eager;
 
         if (typeof(T) == typeof(float) && TryGetBackend(out _))
         {
             // Keep large-K (k > 256) sparse distillation executing on the GPU via composed device ops.
             return SparseTopKTailDistillationLossDecomposed(
-                this, studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, temperature, alpha);
+                this, studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, temperature, alpha,
+                componentAccumulator);
         }
 
         return base.TensorSparseTopKTailDistillationLoss(
-            studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, temperature, alpha);
+            studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices, temperature, alpha,
+            componentAccumulator);
     }
 
     /// <inheritdoc/>
@@ -279,7 +358,8 @@ public partial class DirectGpuTensorEngine
         int rows,
         int cols,
         double temperature,
-        double alpha)
+        double alpha,
+        Tensor<T>? componentAccumulator)
     {
         using var __gpuOp = EnterGpuOp();
         if (typeof(T) != typeof(float)
@@ -326,7 +406,10 @@ public partial class DirectGpuTensorEngine
                 if (node.TargetIndices is { } hostCheckIdx && IsEagerHostReadable(hostCheckIdx))
                     ValidateHostTargetIndices(hostCheckIdx, liveRows, liveCols);
 
-                int requiredStatsLen = checked(KnowledgeDistillationKernelLimits.FullRowStatsStride * liveRows);
+                int componentOffset = componentAccumulator is null ? 0 : checked(KnowledgeDistillationKernelLimits.FullRowStatsStride * liveRows);
+                int requiredStatsLen = componentAccumulator is null
+                    ? checked(KnowledgeDistillationKernelLimits.FullRowStatsStride * liveRows)
+                    : checked(componentOffset + KnowledgeDistillationKernelLimits.ComponentStride * liveRows);
                 if (node.RowStats is null || node.RowStats.Length < requiredStatsLen || node.RowStats._gpuBuffer is null)
                 {
                     node.RowStats?.Dispose();
@@ -360,10 +443,12 @@ public partial class DirectGpuTensorEngine
                 using var loss = AllocateFullyWrittenOutputBuffer(backend, 1);
                 if (!kd.TryDistillationLossForward(
                         sBuf.Buffer, tBuf.Buffer, denseBuf, idxBuf, stats, loss.Buffer,
-                        liveRows, liveCols, (float)temperature, hasLabels ? (float)alpha : 0f))
+                        liveRows, liveCols, (float)temperature, hasLabels ? (float)alpha : 0f, componentOffset))
                 {
                     throw new NotSupportedException("The GPU backend declined fused full-vocabulary distillation forward.");
                 }
+                if (componentAccumulator is not null)
+                    gpu.AccumulateDistillationComponentsGpu(backend, kd, stats, componentOffset, liveRows, componentAccumulator);
 
                 var tensor = gpu.DeferTensorResult<T>(backend, loss.Buffer, 1, Array.Empty<int>());
                 loss.RelinquishOwnership();
@@ -382,7 +467,8 @@ public partial class DirectGpuTensorEngine
         int rows,
         int cols,
         double temperature,
-        double alpha)
+        double alpha,
+        Tensor<T>? componentAccumulator)
     {
         using var __gpuOp = EnterGpuOp();
         if (typeof(T) != typeof(float)
@@ -415,7 +501,10 @@ public partial class DirectGpuTensorEngine
             IGpuBuffer? denseBuf = hasLabels && dContig is not null ? denseOwned.Buffer : null;
             IGpuBuffer? idxBuf = hasLabels && dContig is null && iContig is not null ? idxOwned.Buffer : null;
 
-            int statsLen = checked(KnowledgeDistillationKernelLimits.FullRowStatsStride * rows);
+            int componentOffset = componentAccumulator is null ? 0 : checked(KnowledgeDistillationKernelLimits.FullRowStatsStride * rows);
+            int statsLen = componentAccumulator is null
+                ? checked(KnowledgeDistillationKernelLimits.FullRowStatsStride * rows)
+                : checked(componentOffset + KnowledgeDistillationKernelLimits.ComponentStride * rows);
             using var scratchStats = recording ? default : AllocateFullyWrittenOutputBuffer(backend, statsLen);
             IGpuBuffer statsBuffer;
             if (recording)
@@ -436,10 +525,12 @@ public partial class DirectGpuTensorEngine
             using var lossBuf = AllocateFullyWrittenOutputBuffer(backend, 1);
             if (!kd.TryDistillationLossForward(
                     sBuf.Buffer, tBuf.Buffer, denseBuf, idxBuf, statsBuffer, lossBuf.Buffer,
-                    rows, cols, (float)temperature, hasLabels ? (float)alpha : 0f))
+                    rows, cols, (float)temperature, hasLabels ? (float)alpha : 0f, componentOffset))
             {
                 return null;
             }
+            if (componentAccumulator is not null)
+                AccumulateDistillationComponentsGpu(backend, kd, statsBuffer, componentOffset, rows, componentAccumulator);
 
             var result = DeferTensorResult<T>(backend, lossBuf.Buffer, 1, Array.Empty<int>());
             lossBuf.RelinquishOwnership();
@@ -641,7 +732,8 @@ public partial class DirectGpuTensorEngine
         int cols,
         int k,
         double temperature,
-        double alpha)
+        double alpha,
+        Tensor<T>? componentAccumulator)
     {
         using var __gpuOp = EnterGpuOp();
         if (typeof(T) != typeof(float)
@@ -702,7 +794,10 @@ public partial class DirectGpuTensorEngine
                 if (node.TargetIndices is { } hostCheckTgt && IsEagerHostReadable(hostCheckTgt))
                     ValidateHostTargetIndices(hostCheckTgt, liveRows, liveCols);
 
-                int requiredStatsLen = checked(KnowledgeDistillationKernelLimits.SparseRowStatsStride * liveRows);
+                int componentOffset = componentAccumulator is null ? 0 : checked(KnowledgeDistillationKernelLimits.SparseRowStatsStride * liveRows);
+                int requiredStatsLen = componentAccumulator is null
+                    ? checked(KnowledgeDistillationKernelLimits.SparseRowStatsStride * liveRows)
+                    : checked(componentOffset + KnowledgeDistillationKernelLimits.ComponentStride * liveRows);
                 if (node.RowStats is null || node.RowStats.Length < requiredStatsLen || node.RowStats._gpuBuffer is null)
                 {
                     node.RowStats?.Dispose();
@@ -739,10 +834,12 @@ public partial class DirectGpuTensorEngine
                 using var loss = AllocateFullyWrittenOutputBuffer(backend, 1);
                 if (!kd.TrySparseTopKDistillationLossForward(
                         sBuf.Buffer, qBuf.Buffer, topIdxBuf.Buffer, denseBuf, tgtIdxBuf, stats, loss.Buffer,
-                        liveRows, liveCols, liveK, (float)temperature, hasLabels ? (float)alpha : 0f))
+                        liveRows, liveCols, liveK, (float)temperature, hasLabels ? (float)alpha : 0f, componentOffset))
                 {
                     throw new NotSupportedException("The GPU backend declined fused sparse Top-K distillation forward.");
                 }
+                if (componentAccumulator is not null)
+                    gpu.AccumulateDistillationComponentsGpu(backend, kd, stats, componentOffset, liveRows, componentAccumulator);
 
                 var tensor = gpu.DeferTensorResult<T>(backend, loss.Buffer, 1, Array.Empty<int>());
                 loss.RelinquishOwnership();
@@ -763,7 +860,8 @@ public partial class DirectGpuTensorEngine
         int cols,
         int k,
         double temperature,
-        double alpha)
+        double alpha,
+        Tensor<T>? componentAccumulator)
     {
         using var __gpuOp = EnterGpuOp();
         if (typeof(T) != typeof(float)
@@ -799,7 +897,10 @@ public partial class DirectGpuTensorEngine
             IGpuBuffer? denseBuf = hasLabels && dContig is not null ? denseOwned.Buffer : null;
             IGpuBuffer? tgtIdxBuf = hasLabels && dContig is null && tgtIdxContig is not null ? tgtIdxOwned.Buffer : null;
 
-            int statsLen = checked(KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows);
+            int componentOffset = componentAccumulator is null ? 0 : checked(KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows);
+            int statsLen = componentAccumulator is null
+                ? checked(KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows)
+                : checked(componentOffset + KnowledgeDistillationKernelLimits.ComponentStride * rows);
             using var scratchStats = recording ? default : AllocateFullyWrittenOutputBuffer(backend, statsLen);
             IGpuBuffer statsBuffer;
             if (recording)
@@ -820,10 +921,12 @@ public partial class DirectGpuTensorEngine
             using var lossBuf = AllocateFullyWrittenOutputBuffer(backend, 1);
             if (!kd.TrySparseTopKDistillationLossForward(
                     sBuf.Buffer, qBuf.Buffer, topIdxBuf.Buffer, denseBuf, tgtIdxBuf, statsBuffer, lossBuf.Buffer,
-                    rows, cols, k, (float)temperature, hasLabels ? (float)alpha : 0f))
+                    rows, cols, k, (float)temperature, hasLabels ? (float)alpha : 0f, componentOffset))
             {
                 return null;
             }
+            if (componentAccumulator is not null)
+                AccumulateDistillationComponentsGpu(backend, kd, statsBuffer, componentOffset, rows, componentAccumulator);
 
             var result = DeferTensorResult<T>(backend, lossBuf.Buffer, 1, Array.Empty<int>());
             lossBuf.RelinquishOwnership();

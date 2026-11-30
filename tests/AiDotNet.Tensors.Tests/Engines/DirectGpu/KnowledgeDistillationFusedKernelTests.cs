@@ -22,7 +22,7 @@ using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 
-public sealed class KnowledgeDistillationFusedKernelTests
+public sealed partial class KnowledgeDistillationFusedKernelTests
 {
     private static readonly string[] ExpectedKernelEntryPoints =
     {
@@ -36,6 +36,7 @@ public sealed class KnowledgeDistillationFusedKernelTests
         "kd_sparse_bwd_dense_f32",
         "kd_sparse_bwd_index_f32",
         "kd_temp_softmax_topk_f32",
+        "kd_accumulate_components_f32",
     };
 
     // =========================================================================
@@ -905,7 +906,7 @@ public sealed class KnowledgeDistillationFusedKernelTests
     // =========================================================================
 
     [Fact]
-    public void AllSixBackends_ContainAllTenKnowledgeDistillationKernelsAndSatisfyShaderInvariants()
+    public void AllSixBackends_ContainEveryKnowledgeDistillationKernelAndSatisfyShaderInvariants()
     {
         foreach (string entry in ExpectedKernelEntryPoints)
         {
@@ -927,8 +928,9 @@ public sealed class KnowledgeDistillationFusedKernelTests
             VulkanBackend.GlslKdSparseBwdDense,
             VulkanBackend.GlslKdSparseBwdIndex,
             VulkanBackend.GlslKdTempSoftmaxTopK,
+            VulkanBackend.GlslKdAccumulateComponents,
         };
-        Assert.Equal(10, glslShaders.Length);
+        Assert.Equal(11, glslShaders.Length);
         foreach (string glsl in glslShaders)
         {
             Assert.StartsWith("#version 450", glsl);
@@ -949,8 +951,9 @@ public sealed class KnowledgeDistillationFusedKernelTests
             WebGpuBackend.WgslKdSparseBwdDense,
             WebGpuBackend.WgslKdSparseBwdIndex,
             WebGpuBackend.WgslKdTempSoftmaxTopK,
+            WebGpuBackend.WgslKdAccumulateComponents,
         };
-        Assert.Equal(10, wgslShaders.Length);
+        Assert.Equal(11, wgslShaders.Length);
         foreach (string wgsl in wgslShaders)
         {
             Assert.Contains("@compute @workgroup_size(256)", wgsl);
@@ -996,6 +999,7 @@ public sealed class KnowledgeDistillationFusedKernelTests
                 (nameof(VulkanBackend.GlslKdSparseBwdDense), VulkanBackend.GlslKdSparseBwdDense),
                 (nameof(VulkanBackend.GlslKdSparseBwdIndex), VulkanBackend.GlslKdSparseBwdIndex),
                 (nameof(VulkanBackend.GlslKdTempSoftmaxTopK), VulkanBackend.GlslKdTempSoftmaxTopK),
+                (nameof(VulkanBackend.GlslKdAccumulateComponents), VulkanBackend.GlslKdAccumulateComponents),
             };
 
             foreach (var (name, source) in shaders)
@@ -1480,6 +1484,7 @@ public sealed class KnowledgeDistillationFusedKernelTests
         public int SparseFwdCalls;
         public int SparseBwdCalls;
         public int TempSoftmaxTopKCalls;
+        public int AccumulateComponentCalls;
         public int LogSoftmaxCeFwdCalls;
         public int LogSoftmaxCeBwdCalls;
         public bool ObservedBackwardAddTrue;
@@ -1774,6 +1779,8 @@ public sealed class KnowledgeDistillationFusedKernelTests
                     return ExecuteSparseBwd(callArgs);
                 case nameof(IKnowledgeDistillationBackend.TryTemperatureSoftmaxTopK):
                     return ExecuteTempTopK(callArgs);
+                case nameof(IKnowledgeDistillationBackend.TryAccumulateDistillationComponents):
+                    return ExecuteAccumulateComponents(callArgs);
                 case nameof(IFusedRowKernelBackend.TryFusedLogSoftmaxCrossEntropyForward):
                     return ExecuteLogSoftmaxCeFwd(callArgs);
                 case nameof(IFusedRowKernelBackend.TryFusedLogSoftmaxCrossEntropyBackward):
@@ -1833,6 +1840,29 @@ public sealed class KnowledgeDistillationFusedKernelTests
                 stats.Data[st + 5] = (float)loss;
             }
             lossOut[0] = (float)loss;
+            int componentOffset = Convert.ToInt32(args[10]);
+            if (componentOffset > 0)
+            {
+                var comps = ReferenceFullComponents(
+                    s.Take(rows * cols).Select(v => (double)v).ToArray(),
+                    t.Take(rows * cols).Select(v => (double)v).ToArray(),
+                    dense?.Take(rows * cols).ToArray(), idx, rows, cols, temp, alpha);
+                for (int i = 0; i < comps.Length; i++) stats.Data[componentOffset + i] = (float)comps[i];
+            }
+            return true;
+        }
+
+        private bool ExecuteAccumulateComponents(object?[] args)
+        {
+            if (_telemetry is null) return false;
+            _telemetry.AccumulateComponentCalls++;
+            var stats = Buf(args[0]).Data;
+            int componentOffset = Convert.ToInt32(args[1]);
+            int rows = Convert.ToInt32(args[2]);
+            var acc = Buf(args[3]).Data;
+            for (int r = 0; r < rows; r++)
+                for (int i = 0; i < KnowledgeDistillationKernelLimits.ComponentStride; i++)
+                    acc[i] += stats[componentOffset + r * KnowledgeDistillationKernelLimits.ComponentStride + i];
             return true;
         }
 
@@ -1888,6 +1918,16 @@ public sealed class KnowledgeDistillationFusedKernelTests
                 q.Take(rows * k).Select(v => (double)v).ToArray(),
                 topIdx, dense, tgtIdx, rows, cols, k, temp, alpha);
             lossOut[0] = (float)loss;
+            int componentOffset = Convert.ToInt32(args[12]);
+            if (componentOffset > 0)
+            {
+                var stats = Buf(args[5]).Data;
+                var comps = ReferenceSparseComponents(
+                    s.Take(rows * cols).Select(v => (double)v).ToArray(),
+                    q.Take(rows * k).Select(v => (double)v).ToArray(),
+                    topIdx, dense, tgtIdx, rows, cols, k, temp, alpha);
+                for (int i = 0; i < comps.Length; i++) stats[componentOffset + i] = (float)comps[i];
+            }
             return true;
         }
 
