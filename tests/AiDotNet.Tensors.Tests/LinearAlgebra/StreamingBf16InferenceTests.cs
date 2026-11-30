@@ -209,6 +209,49 @@ public class StreamingBf16InferenceTests
     }
 
     /// <summary>
+    /// The cp.async-staged bf16-weight tensor-core forward GEMMs (the default on eligible shapes) give bit-identical outputs
+    /// to the register-staged ones: same expert passes, same mma order, same TF32 operands. The shapes cover partial row
+    /// and column tiles, row tiles that straddle experts, and more k steps than pipeline stages.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(150, 48, 6, 2, 64)]
+    [InlineData(97, 80, 8, 3, 128)]
+    [InlineData(300, 256, 16, 4, 192)]
+    public void Gpu_moe_async_staged_forward_is_bit_identical(int n, int d, int g, int k, int f)
+    {
+        DirectGpuTensorEngine gpu;
+        try { gpu = new DirectGpuTensorEngine(); }
+        catch { Skip.If(true, "No GPU backend"); return; }
+        if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
+        if (gpu.GetBackend() is not IMoeKernelBackend { MoeKernelsReady: true, MoeBf16WeightGemm: true, MoeTensorCoreGemm: true })
+        { gpu.Dispose(); Skip.If(true, "The backend has no tensor-core bf16-weight MoE GEMMs"); return; }
+        var x = Filled(new[] { n, d }, 21, v => v);
+        var scores = Filled(new[] { n, g }, 22, v => 0.5f + 0.4f * v);
+        var dir = Configure();
+        bool before = MoeKernelTemplate.AsyncStagingEnabled;
+        try
+        {
+            var w1 = Stream(Filled(new[] { g, d, f }, 23, v => 0.5f * v));
+            var w3 = Stream(Filled(new[] { g, d, f }, 24, v => 0.5f * v));
+            var w2 = Stream(Filled(new[] { g, f, d }, 25, v => 0.5f * v));
+            MoeKernelTemplate.AsyncStagingEnabled = false;
+            var reference = MixtureOfExperts.SwiGluExperts(gpu, x, scores, null, w1, w3, w2, k, 1, out _).ToArray();
+            MoeKernelTemplate.AsyncStagingEnabled = true;
+            Assert.True(MoeKernelTemplate.AsyncStagingApplies(true, 2 * f, d, f) && MoeKernelTemplate.AsyncStagingApplies(false, d, f, f));
+            var staged = MixtureOfExperts.SwiGluExperts(gpu, x, scores, null, w1, w3, w2, k, 1, out _).ToArray();
+            Assert.Equal(reference.Length, staged.Length);
+            for (int i = 0; i < reference.Length; i++)
+                Assert.True(BitConverter.SingleToInt32Bits(reference[i]) == BitConverter.SingleToInt32Bits(staged[i]),
+                    $"[{i}] {staged[i]:R} vs {reference[i]:R}");
+        }
+        finally
+        {
+            MoeKernelTemplate.AsyncStagingEnabled = before;
+            gpu.Dispose(); Cleanup(dir);
+        }
+    }
+
+    /// <summary>
     /// KeepAdmitted under a budget for two of three layers, over passes in layer order: the first two layers' copies stay
     /// (no eviction, no re-upload), the third is streamed on every use, and every output equals the unbounded result.
     /// Least-recently-used eviction re-uploads every layer on every pass of the same loop.
