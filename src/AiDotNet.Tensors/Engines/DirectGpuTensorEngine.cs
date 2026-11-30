@@ -20801,7 +20801,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // Create output shape [batch, k]
         int[] outputShape = input.Shape._dims.Length > 1 ? [outerSize, k] : [k];
 
-        indices = Tensor<int>.FromGpuBuffer(backend, indicesBuffer, outputShape, GpuTensorRole.Activation, ownsBuffer: true);
+        // The kernel writes int32 indices: read them as raw int32 words, not as float values cast to int.
+        indices = Tensor<int>.FromGpuBuffer(backend, indicesBuffer, outputShape, GpuTensorRole.Activation, ownsBuffer: true,
+            bufferContainsRawInt32: true);
         return Tensor<T>.FromGpuBuffer(backend, valuesBuffer, outputShape, GpuTensorRole.Activation, true);
     }
 
