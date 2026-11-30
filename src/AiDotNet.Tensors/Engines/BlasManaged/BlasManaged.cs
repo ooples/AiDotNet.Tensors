@@ -517,7 +517,7 @@ public static partial class BlasManaged
         int m, int n, int k,
         in BlasOptions<T> options = default) where T : unmanaged
     {
-        if (!GemmShapeHistogram.Enabled || s_gemmTiming)
+        if (!GemmShapeHistogram.IsRecording || s_gemmTiming)
         {
             GemmCore(a, lda, transA, b, ldb, transB, c, ldc, m, n, k, in options);
             return;

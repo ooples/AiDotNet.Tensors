@@ -270,6 +270,9 @@ public sealed class LegacyEnvironmentSwitchTests
         Assert.True(row is not null, $"{variable} has no typed option.");
         var property = PublicProperty(row!.Replacement);
         string? previous = Environment.GetEnvironmentVariable(variable);
+        // Load the option's owner first, as an earlier test or a training run would: a value captured when the type
+        // initializes would then miss the variable set below.
+        _ = property.GetValue(null);
         using var warnings = new WarningRecorder(variable);
         row.Reset();
         try

@@ -161,7 +161,7 @@ public static class BlasGemmOptions
     /// <summary>Diagnostic: records every GEMM's shape and time (<see cref="AiDotNet.Tensors.Engines.BlasManaged.GemmShapeHistogram"/>). Default: off. Replaces <c>AIDOTNET_GEMM_HISTOGRAM</c>.</summary>
     public static bool GemmShapeHistogram
     {
-        get => AiDotNet.Tensors.Engines.BlasManaged.GemmShapeHistogram.Enabled;
+        get => AiDotNet.Tensors.Engines.BlasManaged.GemmShapeHistogram.IsRecording;
         set
         {
             GemmShapeHistogramOption.Set(value);
