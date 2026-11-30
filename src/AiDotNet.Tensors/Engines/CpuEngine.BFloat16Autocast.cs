@@ -103,19 +103,21 @@ public partial class CpuEngine
         {
             graph.BindEngineIfUnset(this);
             result = graph.RecordUnary(LazyNodeType.Custom, name, source, source._shape,
-                (_, output) => CopyBFloat16Boundary(source, output, roundForward), backward);
+                (engine, output) => CopyBFloat16Boundary(engine, source, output, roundForward), backward);
         }
         else
         {
             result = AutoTensorCache.RentOrAllocate<float>(source._shape);
-            CopyBFloat16Boundary(source, result, roundForward);
+            CopyBFloat16Boundary(this, source, result, roundForward);
             DifferentiableOps.RecordUnary(name, result, source, backward);
         }
         return (Tensor<T>)(object)result;
     }
 
-    private static void CopyBFloat16Boundary(Tensor<float> input, Tensor<float> output, bool round)
+    private static void CopyBFloat16Boundary(IEngine engine, Tensor<float> input, Tensor<float> output, bool round)
     {
+        // The destination is ordinary NCHW, including when a compiled convolution consumes it.
+        if (input.Layout != LinearAlgebra.TensorLayout.Nchw) input = engine.ReorderToNchw(input);
         var destination = output.AsWritableSpan();
         if (!input.IsContiguous)
         {
@@ -161,7 +163,11 @@ public partial class CpuEngine
 
     private static void PassGradient(Tensor<float> grad, Tensor<float>[] inputs, Tensor<float> output,
         object[] saved, IEngine engine, Dictionary<Tensor<float>, Tensor<float>> grads)
-        => DifferentiableOps.AccumulateGrad(grads, inputs[0], grad, engine);
+    {
+        if (!DifferentiableOps.IsGradientRequired(inputs[0])) return;
+        if (inputs[0].Layout != LinearAlgebra.TensorLayout.Nchw) grad = engine.ReorderToNchwc(grad, inputs[0].Layout);
+        DifferentiableOps.AccumulateGrad(grads, inputs[0], grad, engine);
+    }
 
     private static void RoundGradient(Tensor<float> grad, Tensor<float>[] inputs, Tensor<float> output,
         object[] saved, IEngine engine, Dictionary<Tensor<float>, Tensor<float>> grads)

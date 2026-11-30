@@ -52948,7 +52948,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public virtual Tensor<T> FusedLinearReLU<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
-        if (GraphMode.IsActive)
+        if (GraphMode.IsActive || CpuBFloat16Products<T>())
             return FusedLinear(input, weight, bias, FusedActivationType.ReLU);
 
         var linear = TensorMatMul(input, weight);
@@ -52967,7 +52967,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public virtual Tensor<T> FusedLinearSigmoid<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
-        if (GraphMode.IsActive)
+        if (GraphMode.IsActive || CpuBFloat16Products<T>())
             return FusedLinear(input, weight, bias, FusedActivationType.Sigmoid);
 
         var linear = TensorMatMul(input, weight);
@@ -52984,7 +52984,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public virtual Tensor<T> FusedLinearTanh<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
-        if (GraphMode.IsActive)
+        if (GraphMode.IsActive || CpuBFloat16Products<T>())
             return FusedLinear(input, weight, bias, FusedActivationType.Tanh);
 
         var linear = TensorMatMul(input, weight);
@@ -53001,7 +53001,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public virtual Tensor<T> FusedLinearGELU<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
-        if (GraphMode.IsActive)
+        if (GraphMode.IsActive || CpuBFloat16Products<T>())
             return FusedLinear(input, weight, bias, FusedActivationType.GELU);
 
         var linear = TensorMatMul(input, weight);
@@ -53020,7 +53020,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public virtual Tensor<T> FusedLinearSwish<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
-        if (GraphMode.IsActive)
+        if (GraphMode.IsActive || CpuBFloat16Products<T>())
             return FusedLinear(input, weight, bias, FusedActivationType.Swish);
 
         var linear = TensorMatMul(input, weight);

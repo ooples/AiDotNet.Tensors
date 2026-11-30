@@ -13,6 +13,67 @@ public class CpuBFloat16AutocastTests
     private static float Bf16(float x) => BFloat16.ToFloat(BFloat16.FromFloat(x));
 
     [Theory]
+    [InlineData(FusedActivationType.ReLU)]
+    [InlineData(FusedActivationType.Sigmoid)]
+    [InlineData(FusedActivationType.Tanh)]
+    [InlineData(FusedActivationType.GELU)]
+    [InlineData(FusedActivationType.Swish)]
+    public void EagerFusedLinearConvenienceRecordsTheBFloat16Gradients(FusedActivationType activation)
+    {
+        var cpu = new CpuEngine();
+        using var current = AiDotNetEngine.UseInCurrentContext(cpu);
+        var x = new Tensor<float>(new[] { 1, 1 }, new Vector<float>(new[] { 1f }));
+        var w = new Tensor<float>(new[] { 1, 1 }, new Vector<float>(new[] { 1.00390625f }));
+        var b = new Tensor<float>(new[] { 1 }, new Vector<float>(new[] { 0f }));
+        var sources = new[] { x, w, b };
+        float[] Run(bool convenience)
+        {
+            using var tape = new GradientTape<float>();
+            Tensor<float> value;
+            using (cpu.EnterCpuMatMulAutocast(PrecisionMode.BFloat16))
+                value = convenience ? activation switch
+            {
+                FusedActivationType.ReLU => cpu.FusedLinearReLU(x, w, b),
+                FusedActivationType.Sigmoid => cpu.FusedLinearSigmoid(x, w, b),
+                FusedActivationType.Tanh => cpu.FusedLinearTanh(x, w, b),
+                FusedActivationType.GELU => cpu.FusedLinearGELU(x, w, b),
+                _ => cpu.FusedLinearSwish(x, w, b),
+            } : cpu.FusedLinear(x, w, b, activation);
+            var grads = tape.ComputeGradients(cpu.ReduceSum(value, null), sources: sources);
+            return new[] { value.GetFlat(0), grads[x].GetFlat(0), grads[w].GetFlat(0), grads[b].GetFlat(0) };
+        }
+        var reference = Run(false);
+        if (activation == FusedActivationType.ReLU) Assert.Equal(1f, reference[1]);
+        Assert.Equal(reference, Run(true));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PackedConvolutionUsesTheLogicalChannels(bool arrayOverload)
+    {
+        var cpu = new CpuEngine();
+        using var current = AiDotNetEngine.UseInCurrentContext(cpu);
+        var plain = new Tensor<float>(new[] { 1, 8, 1, 2 },
+            new Vector<float>(Enumerable.Range(0, 16).Select(i => (float)(1 + i / 2)).ToArray()));
+        var packed = cpu.ReorderToNchwc(plain, TensorLayout.Nchwc8);
+        var kernel = new Tensor<float>(new[] { 8, 8, 1, 1 },
+            new Vector<float>(Enumerable.Range(0, 64).Select(i => i / 8 == i % 8 ? 1f : 0f).ToArray()));
+        using var cast = cpu.EnterCpuMatMulAutocast(PrecisionMode.BFloat16);
+        Tensor<float> Produce() => arrayOverload
+            ? cpu.Conv2D(packed, kernel, new[] { 1, 1 }, new[] { 0, 0 }, new[] { 1, 1 })
+            : cpu.Conv2D(packed, kernel);
+        Assert.Equal(plain.ToArray(), cpu.ReorderToNchw(Produce()).ToArray());
+        using var cache = new CompiledModelCache<float>();
+        var plan = cache.GetOrCompileInference(new[] { 1, 8, 1, 2 }, Produce);
+        Assert.Equal(plain.ToArray(), cpu.ReorderToNchw(plan.Execute()).ToArray());
+        using var tape = new GradientTape<float>();
+        var loss = cpu.ReduceSum(cpu.TensorMultiply(Produce(), plain), null);
+        var gradients = tape.ComputeGradients(loss, sources: new[] { packed, kernel });
+        Assert.Equal(plain.ToArray(), cpu.ReorderToNchw(gradients[packed]).ToArray());
+    }
+
+    [Theory]
     [InlineData("matmul")]
     [InlineData("transposed")]
     [InlineData("linear")]
