@@ -142,9 +142,6 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
     private const int DefaultBlockSize = 256;
     private const int MaxRnnBlockSize = 1024;
-    private const string GemmVendorImplEnvVar = "AIDOTNET_GPU_GEMM_IMPL";
-    private const string GemmVendorThresholdEnvVar = "AIDOTNET_GPU_GEMM_VENDOR_THRESHOLD";
-    private const long DefaultVendorGemmThreshold = 128L * 128L * 128L;
 
     private bool _isAvailable;
 
@@ -576,21 +573,15 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         }
     }
 
-    private static long GetEnvLong(string name, long defaultValue)
-    {
-        var value = Environment.GetEnvironmentVariable(name);
-        return long.TryParse(value, out var parsed) && parsed > 0 ? parsed : defaultValue;
-    }
-
     private static bool ShouldUseVendorGemm(int m, int n, int k)
     {
-        string? mode = Environment.GetEnvironmentVariable(GemmVendorImplEnvVar);
-        if (IsVendorGemmDisabled(mode))
+        GpuGemmImplementation mode = GpuGemmOptions.Implementation;
+        if (mode == GpuGemmImplementation.BuiltIn)
         {
             return false;
         }
 
-        if (IsVendorGemmForced(mode))
+        if (mode == GpuGemmImplementation.Vendor)
         {
             return true;
         }
@@ -601,22 +592,8 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         }
 
         ulong work = (ulong)m * (ulong)n * (ulong)k;
-        ulong threshold = (ulong)GetEnvLong(GemmVendorThresholdEnvVar, DefaultVendorGemmThreshold);
+        ulong threshold = (ulong)GpuGemmOptions.VendorGemmThreshold;
         return work >= threshold;
-    }
-
-    private static bool IsVendorGemmForced(string? mode)
-    {
-        return string.Equals(mode, "vendor", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(mode, "hipblas", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsVendorGemmDisabled(string? mode)
-    {
-        return string.Equals(mode, "builtin", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(mode, "internal", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(mode, "kernel", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(mode, "custom", StringComparison.OrdinalIgnoreCase);
     }
 
     private void CompileKernels()
@@ -11966,6 +11943,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
         DisposeCompiledCodegenKernels();
         DisposeGeneratedFusedKernels();
+        DisposeKnowledgeDistillationKernels();
         DisposeMatrixCoreModules();
         DisposeMatrixCoreMoeAttentionModule();
         DisposeMultiTensorTable();

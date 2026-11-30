@@ -533,4 +533,179 @@ public partial class DirectGpuTensorEngine
         destBuffer = null;
         return false;
     }
+
+    internal sealed class FusedLogSoftmaxCeDeviceState
+    {
+        public Tensor<float>? RowMax;
+        public Tensor<float>? RowShiftedLse;
+        public Tensor<float>? RowLosses;
+        public Tensor<float>? RowActive;
+        public Tensor<float>? RowSum;
+    }
+
+    private static IGpuBuffer EnsureNodeOwnedDeviceBuffer(
+        IDirectGpuBackend backend,
+        ref Tensor<float>? holder,
+        int length)
+    {
+        if (holder is not null
+            && ReferenceEquals(holder._gpuBackend, backend)
+            && holder._gpuBuffer is { } existing
+            && existing.Handle != IntPtr.Zero
+            && existing.Size >= length)
+        {
+            return existing;
+        }
+
+        holder?.Dispose();
+        var buf = backend.AllocateBuffer(length);
+        holder = Tensor<float>.FromGpuBuffer(backend, buf, new[] { length }, Gpu.GpuTensorRole.Intermediate, ownsBuffer: true);
+        return buf;
+    }
+
+    internal bool TryExecuteFusedLogSoftmaxCrossEntropyForwardInto(
+        Tensor<float> logits,
+        Tensor<float> target,
+        Tensor<float> output,
+        FusedLogSoftmaxCeDeviceState state,
+        int rows,
+        int cols,
+        float overallScale)
+    {
+        using var __gpuOp = EnterGpuOp();
+        if (!TryGetBackend(out var backend) || backend is not IFusedRowKernelBackend fusedBackend)
+            return false;
+
+        var bufOut = default(OwnedBuffer);
+        bool transferredOut = false;
+        try
+        {
+            using var bufZ = GetOrAllocateBuffer(backend, logits);
+            using var bufT = GetOrAllocateBuffer(backend, target);
+
+            var bMax = EnsureNodeOwnedDeviceBuffer(backend, ref state.RowMax, rows);
+            var bLse = EnsureNodeOwnedDeviceBuffer(backend, ref state.RowShiftedLse, rows);
+            var bLosses = EnsureNodeOwnedDeviceBuffer(backend, ref state.RowLosses, rows);
+            var bActive = EnsureNodeOwnedDeviceBuffer(backend, ref state.RowActive, rows);
+            var bSum = EnsureNodeOwnedDeviceBuffer(backend, ref state.RowSum, 1);
+
+            if (!fusedBackend.TryFusedLogSoftmaxCrossEntropyForward(
+                    bufZ.Buffer, bufT.Buffer, bMax, bLse, bLosses, bActive, rows, cols))
+            {
+                return false;
+            }
+
+            backend.SumAxis(bLosses, bSum, 1, rows);
+
+            var forbidden = new[] { bufZ.Buffer, bufT.Buffer, bMax, bLse, bLosses, bActive, bSum };
+            IGpuBuffer? directOut = null;
+            if (!TryGetNonAliasingResidentDestBuffer(backend, output, forbidden, out directOut) && ResidentStepActive)
+                directOut = ResolveNonAliasingAuxBuffer(backend, output, 1, forbidden);
+
+            if (directOut is not null)
+            {
+                backend.Scale(bSum, directOut, overallScale, 1);
+                RearmStateAfterReplay(output, directOut);
+                return true;
+            }
+
+            bufOut = AllocateFullyWrittenOutputBuffer(backend, 1);
+            backend.Scale(bSum, bufOut.Buffer, overallScale, 1);
+            var outTensor = DeferTensorResult<float>(backend, bufOut.Buffer, 1, (int[])output._shape.Clone());
+            transferredOut = true;
+            CopyResultInto(this, outTensor, output);
+            return true;
+        }
+        catch
+        {
+            if (!transferredOut) bufOut.Dispose();
+            if (ThrowOnGpuKernelFallback) throw;
+            return false;
+        }
+    }
+
+    internal bool TryExecuteFusedLogSoftmaxCrossEntropyBackward(
+        Tensor<float> gradOutput,
+        Tensor<float> logits,
+        Tensor<float> target,
+        FusedLogSoftmaxCeDeviceState state,
+        Dictionary<Tensor<float>, Tensor<float>> grads,
+        int rows,
+        int cols,
+        float overallScale)
+    {
+        using var __gpuOp = EnterGpuOp();
+        if (!TryGetBackend(out var backend) || backend is not IFusedRowKernelBackend fusedBackend)
+            return false;
+
+        var maxBuf = state.RowMax?._gpuBuffer;
+        var lseBuf = state.RowShiftedLse?._gpuBuffer;
+        if (maxBuf is null || lseBuf is null
+            || !ReferenceEquals(state.RowMax?._gpuBackend, backend)
+            || !ReferenceEquals(state.RowShiftedLse?._gpuBackend, backend))
+        {
+            return false;
+        }
+
+        var dz = default(OwnedBuffer);
+        bool transferredDz = false;
+        try
+        {
+            using var gBuf = GetOrAllocateBuffer(backend, gradOutput);
+            using var zBuf = GetOrAllocateBuffer(backend, logits);
+            using var tBuf = GetOrAllocateBuffer(backend, target);
+
+            var into = Autodiff.DifferentiableOps.PeekDirectDeviceGradTarget(grads, logits, this, out bool add);
+            var directTarget = ResolveDirectGradTarget(backend, into, logits.Length, gBuf.Buffer, zBuf.Buffer, tBuf.Buffer);
+            bool directValid = into is not null
+                && directTarget is not null
+                && directTarget.Handle != maxBuf.Handle
+                && directTarget.Handle != lseBuf.Handle;
+
+            if (directValid && !add && into is not null && directTarget is not null)
+            {
+                if (!fusedBackend.TryFusedLogSoftmaxCrossEntropyBackward(
+                        gBuf.Buffer, zBuf.Buffer, tBuf.Buffer, maxBuf, lseBuf,
+                        directTarget, rows, cols, overallScale))
+                {
+                    return false;
+                }
+
+                into.IncrementVersion();
+                BindResidentBuffer(into, directTarget, backend);
+                Autodiff.DifferentiableOps.CommitDirectGradWrite(grads, logits, into);
+                return true;
+            }
+
+            dz = AllocateFullyWrittenOutputBuffer(backend, logits.Length);
+            if (!fusedBackend.TryFusedLogSoftmaxCrossEntropyBackward(
+                    gBuf.Buffer, zBuf.Buffer, tBuf.Buffer, maxBuf, lseBuf,
+                    dz.Buffer, rows, cols, overallScale))
+            {
+                dz.Dispose();
+                return false;
+            }
+
+            if (directValid && add && into is not null && directTarget is not null)
+            {
+                backend.Add(directTarget, dz.Buffer, directTarget, logits.Length);
+                dz.Dispose();
+                into.IncrementVersion();
+                BindResidentBuffer(into, directTarget, backend);
+                Autodiff.DifferentiableOps.CommitDirectGradWrite(grads, logits, into);
+                return true;
+            }
+
+            var gradTensor = DeferTensorResult<float>(backend, dz.Buffer, logits.Length, (int[])logits._shape.Clone());
+            transferredDz = true;
+            Autodiff.DifferentiableOps.AccumulateGrad(grads, logits, gradTensor, this);
+            return true;
+        }
+        catch
+        {
+            if (!transferredDz) dz.Dispose();
+            if (ThrowOnGpuKernelFallback) throw;
+            return false;
+        }
+    }
 }

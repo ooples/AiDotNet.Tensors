@@ -4127,18 +4127,15 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     /// corrupt the peer); no such path is known. Per-call eager copies are always available via
     /// <see cref="CloneDeepCopy"/>.
     /// </summary>
-    public static bool UseCopyOnWriteClone { get; set; } = ReadCowCloneDefault();
-
-    private static bool ReadCowCloneDefault()
+    public static bool UseCopyOnWriteClone
     {
-        // Escape hatch: AIDOTNET_COW_CLONE=0 (or false/off) forces eager deep-copy clones globally.
-        var env = Environment.GetEnvironmentVariable("AIDOTNET_COW_CLONE");
-        if (env is not null && (env == "0" ||
-            string.Equals(env, "false", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(env, "off", StringComparison.OrdinalIgnoreCase)))
-            return false;
-        return true;
+        // Set here, it applies to this element type only, as it always did; unset, the process-wide
+        // TensorMemoryOptions.CopyOnWriteClone decides (the deprecated AIDOTNET_COW_CLONE=0 turns it off).
+        get => s_useCopyOnWriteClone ?? AiDotNet.Tensors.Helpers.TensorMemoryOptions.CopyOnWriteClone;
+        set => s_useCopyOnWriteClone = value;
     }
+
+    private static bool? s_useCopyOnWriteClone;
 
     /// <summary>
     /// Creates a copy of this tensor (always contiguous, never a view). Routes through the

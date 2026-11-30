@@ -47,8 +47,7 @@ internal static class AdamMomentKernels
     //
     // Read ONCE into a static readonly bool so the JIT hoists the branch out of the
     // hot loop (effectively a compile-time constant per process).
-    private static readonly bool FastMath =
-        Environment.GetEnvironmentVariable("AIDOTNET_FAST_MATH") == "1";
+    private static bool FastMath => CpuEngineOptions.FastMath;
 
     // Separate multiply-then-add (NOT fused). The consumer AdamOptimizer's eager
     // fp32/fp64 fast path computes the two moment updates as `beta*m + (1-beta)*g`

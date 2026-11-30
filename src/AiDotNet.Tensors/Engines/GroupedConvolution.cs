@@ -13,7 +13,7 @@ internal static class GroupedConvolution
 {
     private static CpuEngine? Canonical(IEngine engine)
     {
-        if (Environment.GetEnvironmentVariable("AIDOTNET_GROUPED_CONV2D") == "0") return null;
+        if (!CpuEngineOptions.GroupedConvolution2D) return null;
         var unwrapped = engine.Unwrap();
         if (!ReferenceEquals(engine, unwrapped)) return null;
         if (engine.Unwrap().GetType() == typeof(DirectGpuTensorEngine) && Gpu.AutocastScope.IsEnabled) return null;

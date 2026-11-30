@@ -225,8 +225,10 @@ internal sealed class LogSoftmaxCrossEntropyFusionPattern : IFusionPattern
 
         var rowMaxState = new float[rows];
         var rowLseState = new float[rows];
+        var gpuState = new DirectGpuTensorEngine.FusedLogSoftmaxCeDeviceState();
         // Set by the fused forward: the backward's fused path reads its row statistics, so it runs only after it.
         bool statsFromFusedForward = false;
+        bool gpuStatsFromFusedForward = false;
 
         var node = new LazyNode<float>(
             LazyNodeType.Custom,
@@ -235,6 +237,19 @@ internal sealed class LogSoftmaxCrossEntropyFusionPattern : IFusionPattern
             terminalNode.Output,
             (eng, output) =>
             {
+                if (eng.TryGet<DirectGpuTensorEngine>(out var gpu)
+                    && logits.IsContiguous
+                    && target.IsContiguous
+                    && output.IsContiguous
+                    && gpu.TryExecuteFusedLogSoftmaxCrossEntropyForwardInto(
+                        logits, target, output, gpuState, rows, cols, overallScale))
+                {
+                    gpuStatsFromFusedForward = true;
+                    statsFromFusedForward = false;
+                    return;
+                }
+
+                gpuStatsFromFusedForward = false;
                 if (!eng.Is<DirectGpuTensorEngine>()
                     && logits.IsContiguous
                     && target.IsContiguous
@@ -278,6 +293,30 @@ internal sealed class LogSoftmaxCrossEntropyFusionPattern : IFusionPattern
                 bool needT = DifferentiableOps.IsGradientRequired(t);
                 if (!needZ && !needT)
                     return;
+
+                if (gpuStatsFromFusedForward
+                    && engine.TryGet<DirectGpuTensorEngine>(out var gpuBwd)
+                    && z.IsContiguous
+                    && t.IsContiguous
+                    && gradOutput.IsContiguous)
+                {
+                    bool handledZ = !needZ || gpuBwd.TryExecuteFusedLogSoftmaxCrossEntropyBackward(
+                        gradOutput, z, t, gpuState, grads, rows, cols, overallScale);
+                    if (handledZ)
+                    {
+                        if (needT)
+                        {
+                            var ones = new int[t.Rank];
+                            for (int a = 0; a < ones.Length; a++) ones[a] = 1;
+                            var negScale = engine.TensorMultiplyScalar(engine.Reshape(gradOutput, new[] { 1 }), -overallScale);
+                            var dT = engine.TensorMultiply(
+                                engine.TensorLogSoftmax(z, classAxis),
+                                engine.TensorBroadcastTo(engine.Reshape(negScale, ones), (int[])t._shape.Clone()));
+                            DifferentiableOps.AccumulateGrad(grads, t, dT, engine);
+                        }
+                        return;
+                    }
+                }
 
                 if (statsFromFusedForward
                     && !engine.Is<DirectGpuTensorEngine>()
@@ -327,14 +366,18 @@ internal sealed class LogSoftmaxCrossEntropyFusionPattern : IFusionPattern
                 }
 
                 var lp = engine.TensorLogSoftmax(z, classAxis);
-                var gScalar = gradOutput.AsSpan()[0] * (-overallScale);
+                var onesFallback = new int[z.Rank];
+                for (int a = 0; a < onesFallback.Length; a++) onesFallback[a] = 1;
+                var gScalarTensor = engine.TensorBroadcastTo(
+                    engine.Reshape(engine.TensorMultiplyScalar(engine.Reshape(gradOutput, new[] { 1 }), -overallScale), onesFallback),
+                    (int[])z._shape.Clone());
                 if (needT)
                 {
-                    DifferentiableOps.AccumulateGrad(grads, t, engine.TensorMultiplyScalar(lp, gScalar), engine);
+                    DifferentiableOps.AccumulateGrad(grads, t, engine.TensorMultiply(lp, gScalarTensor), engine);
                 }
                 if (needZ)
                 {
-                    var dLp = engine.TensorMultiplyScalar(t, gScalar);
+                    var dLp = engine.TensorMultiply(t, gScalarTensor);
                     var sm = engine.TensorExp(lp);
                     var rowSumGrad = engine.ReduceSum(dLp, new[] { classAxis }, keepDims: true);
                     var scaledSm = new Tensor<float>(sm._shape);

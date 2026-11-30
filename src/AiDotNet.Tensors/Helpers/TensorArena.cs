@@ -242,6 +242,7 @@ public sealed class TensorArena : IDisposable
 
     private static void ReturnPersistent(Type type, int elementCount, Array arr)
     {
+        PooledArrayRecycling.Notify(arr);
         if (!Persists(type, elementCount)) return; // let small (gen-0) buffers GC
         var pool = _persistent ??= new Dictionary<(Type, int), Bucket>();
         var key = (type, elementCount);
@@ -320,6 +321,7 @@ public sealed class TensorArena : IDisposable
 
     private static void ReturnCarry(Type type, int elementCount, Array arr)
     {
+        PooledArrayRecycling.Notify(arr);
         var pool = _carryPool ??= new Dictionary<(Type, int), Bucket>();
         var key = (type, elementCount);
         if (!pool.TryGetValue(key, out var bucket))
@@ -1065,7 +1067,8 @@ public sealed class TensorArena : IDisposable
         // A buffer pinned since it was issued belongs to the model now (PinExistingTensor), however dead the step's
         // last use of it looked.
         if (IsPinned(buffer.Array) || (_callerOwnedArrays?.TryGetValue(buffer.Array, out _) ?? false)) return;
-        var key = (buffer.Array.GetType().GetElementType()!, buffer.Array.Length);
+        PooledArrayRecycling.Notify(buffer.Array);
+        var key = (buffer.Array.GetType().GetElementType() ?? typeof(float), buffer.Array.Length);
         _poolFree ??= new Dictionary<(Type, int), Stack<Array>>();
         if (!_poolFree.TryGetValue(key, out var arrays))
             _poolFree[key] = arrays = new Stack<Array>();
@@ -1475,8 +1478,7 @@ public sealed class TensorArena : IDisposable
     /// </summary>
     private const long InducedCollectMinBytes = 1L << 20;
 
-    private static readonly bool InducedCollectEnabled =
-        Environment.GetEnvironmentVariable("AIDOTNET_TAPE_ARENA_COLLECT") != "0";
+    private static bool InducedCollectEnabled => TensorMemoryOptions.ArenaInducedCollection;
 
     [ThreadStatic] private static int t_lastSweepCollectionCount;
 
@@ -1578,12 +1580,36 @@ public sealed class TensorArena : IDisposable
             if (_resetKeyScratch is null || _resetKeyScratch.Length < n)
                 _resetKeyScratch = new (Type, int)[n];
             _cursor.Keys.CopyTo(_resetKeyScratch, 0);
+            bool notifyListeners = PooledArrayRecycling.HasListeners;
             for (int i = 0; i < n; i++)
-                _cursor[_resetKeyScratch[i]] = 0;
+            {
+                var key = _resetKeyScratch[i];
+                if (notifyListeners && _cursor.TryGetValue(key, out int usedCount) && usedCount > 0
+                    && _pool.TryGetValue(key, out var bucket))
+                {
+                    int limit = Math.Min(usedCount, bucket.Count);
+                    for (int j = 0; j < limit; j++)
+                    {
+                        var recycledArr = bucket[j];
+                        if (!IsPinned(recycledArr))
+                            PooledArrayRecycling.Notify(recycledArr);
+                    }
+                }
+                _cursor[key] = 0;
+            }
         }
         // Reset flat tensor ring cursors
         if (_tensorRingCursors != null)
         {
+            if (PooledArrayRecycling.HasListeners)
+            {
+                for (int i = 0; i < _ringBackingArrays.Count; i++)
+                {
+                    var ringArr = _ringBackingArrays[i].Arr;
+                    if (!IsPinned(ringArr))
+                        PooledArrayRecycling.Notify(ringArr);
+                }
+            }
             for (int i = 0; i < _tensorRingCount; i++)
                 _tensorRingCursors[i] = 0;
         }
@@ -1656,7 +1682,7 @@ public sealed class TensorArena : IDisposable
             if (_pendingCarryReturn is { } carry)
                 ReturnCarry(carry.type, carry.size, carry.arr);
         }
-        if (System.Environment.GetEnvironmentVariable("AIDOTNET_ARENA_DIAG") == "1")
+        if (TensorMemoryOptions.ArenaDiagnostics)
             System.Console.Error.WriteLine($"[ARENA-DISPOSE] pooled={( _previous is null || _poolWhenNested)} poolWhenNested={_poolWhenNested} prevNull={_previous is null} ringBackings={_ringBackingArrays.Count} poolBuckets={_pool.Count} peakMB={_peakBackingBytes / BytesPerMiB:F1} reuseHitsTotal={_persistentReuseHits}");
         _pendingCarryReturn = null;
         RecycleUnvisitedWatches();

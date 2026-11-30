@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Engines;
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -53,7 +54,7 @@ internal static class SimdConvHelper
         // OpenClBackend.InitDiagnosticOutput) are case-insensitive; matching
         // that convention avoids surprising failures when users copy-paste
         // a variant name with a different casing into their CI / shell config.
-        var v = Environment.GetEnvironmentVariable("AIDOTNET_CONV3X3_VARIANT")?.ToLowerInvariant();
+        var v = CpuEngineOptions.Conv3x3Variant?.ToLowerInvariant();
         return v switch
         {
             "per-channel" or "perchannel" or "per_channel" => Conv3x3Variant.PerChannel,

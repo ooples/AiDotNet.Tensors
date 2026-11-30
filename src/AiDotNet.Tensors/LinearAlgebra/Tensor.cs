@@ -609,8 +609,7 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
     // train wall-clock in a PerfView profile (#728/#1804). The flag is a
     // debug-only diagnostic and env vars don't change mid-process, so reading
     // it once at startup is both correct and free on the hot path.
-    private static readonly bool _debugContig =
-        Environment.GetEnvironmentVariable("AIDOTNET_DEBUG_CONTIG") == "1";
+    private static bool _debugContig => TensorMemoryOptions.DebugContiguous;
 
     [MethodImpl(Hot)]
     public Tensor<T> Contiguous()

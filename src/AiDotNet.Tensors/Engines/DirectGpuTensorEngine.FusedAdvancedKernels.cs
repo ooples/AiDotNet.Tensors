@@ -87,10 +87,10 @@ public partial class DirectGpuTensorEngine
             {
                 var gi = UploadTensorRaw(backend, input);
                 var gb = UploadTensorRaw(backend, baseOutput);
-                var ga = UploadTensorRaw(backend, loraA);
-                var glb = UploadTensorRaw(backend, loraB);
+                using var ga = GetWeightBufferPreferResident(backend, loraA, PersistentTensorRole.Weights);
+                using var glb = GetWeightBufferPreferResident(backend, loraB, PersistentTensorRole.Weights);
                 var go = GetOrCreateResidentBuffer(backend, output, batch * outFeat);
-                fusedBackend.FusedLoRAForward(gi, gb, ga, glb, go, batch, inFeat, rank, outFeat, scaling);
+                fusedBackend.FusedLoRAForward(gi, gb, ga.Buffer, glb.Buffer, go, batch, inFeat, rank, outFeat, scaling);
                 BindResidentBuffer(output, go, backend);
                 return;
             }

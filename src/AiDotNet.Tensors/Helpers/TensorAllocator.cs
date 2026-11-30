@@ -19,8 +19,7 @@ public static class TensorAllocator
     // Deliberately `static readonly` rather than a settable property: the JIT folds a readonly
     // static bool into a constant and eliminates the branch entirely, so the counters cost nothing
     // when they are off. A mutable switch would put a real branch on every Rent.
-    internal static readonly bool AllocDiag =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_ALLOC_DIAG") == "1";
+    internal static bool AllocDiag => TensorMemoryOptions.AllocationDiagnostics;
     internal static readonly ArenaAllocationCounters Counters = new ArenaAllocationCounters();
 
     /// <summary>

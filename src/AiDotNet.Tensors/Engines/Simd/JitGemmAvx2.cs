@@ -83,8 +83,7 @@ internal static unsafe class JitGemmAvx2
     // Opt-in master gate (AIDOTNET_JIT_GEMM=1). Centralized here so every GEMM
     // entry point (Sgemm, SgemmWithCachedB, TensorMatMul2D, FusedLinear, MlpForward,
     // CompiledMlp) can route through TryMultiply without each re-reading the env.
-    private static readonly bool _enabled =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_JIT_GEMM") == "1";
+    private static bool _enabled => CpuEngineOptions.JitGemm;
 
 
     /// <summary>
@@ -148,9 +147,7 @@ internal static unsafe class JitGemmAvx2
 
     /// <summary>Multiply-adds per parallel chunk of <see cref="RunJit(ReadOnlySpan{float}, ReadOnlySpan{float}, Span{float}, int, int, int, bool?)"/>
     /// (env AIDOTNET_JIT_GEMM_GRAIN). About 15-20 µs of panel-kernel work, so each woken worker amortizes its dispatch.</summary>
-    internal static readonly long ParallelGrainFma =
-        long.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_JIT_GEMM_GRAIN"), out var grain) && grain > 0
-            ? grain : 512 * 1024;
+    internal static long ParallelGrainFma => CpuEngineOptions.JitGemmParallelGrain;
 
     /// <summary>
     /// <paramref name="forceParallel"/>: null = the built-in work heuristic;

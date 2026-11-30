@@ -12,7 +12,7 @@ namespace AiDotNet.Tensors.Engines.BlasManaged;
 /// Diagnostic-only GEMM shape histogram. Records (m, n, k, transA, transB, dtype)
 /// call counts + cumulative wall time so a profiling harness can see exactly which
 /// shapes a workload issues and their achieved GFLOP/s. Off unless the env var
-/// <c>AIDOTNET_GEMM_HISTOGRAM=1</c> is set (read once at startup) or
+/// <see cref="BlasGemmOptions.GemmShapeHistogram"/> (or the deprecated <c>AIDOTNET_GEMM_HISTOGRAM=1</c>) is on or
 /// <see cref="Enabled"/> is toggled directly. The record path is intentionally cheap
 /// (a dictionary upsert under a striped lock) but is NOT meant for production builds —
 /// it exists to drive kernel-routing decisions, not to ship.
@@ -44,8 +44,14 @@ public static class GemmShapeHistogram
 
     public sealed class Stat { public long Count; public long TicksTotal; public long TicksMin = long.MaxValue; }
 
-    /// <summary>Toggle recording. Initialized from AIDOTNET_GEMM_HISTOGRAM=1.</summary>
-    public static bool Enabled = Environment.GetEnvironmentVariable("AIDOTNET_GEMM_HISTOGRAM") == "1";
+    /// <summary>Turns recording on directly (kept for existing callers). Recording also runs while
+    /// <see cref="BlasGemmOptions.GemmShapeHistogram"/> is on, or, while that is unset, AIDOTNET_GEMM_HISTOGRAM=1;
+    /// setting the typed option to false clears this too.</summary>
+    public static bool Enabled;
+
+    /// <summary>Whether GEMMs are recorded: <see cref="Enabled"/> or the typed option (which follows the deprecated
+    /// variable while unset). Read per call, so a late set or variable takes effect.</summary>
+    internal static bool IsRecording => Enabled || BlasGemmOptions.GemmShapeHistogramOption.Value;
 
     private static readonly ConcurrentDictionary<Key, Stat> Stats = new();
 

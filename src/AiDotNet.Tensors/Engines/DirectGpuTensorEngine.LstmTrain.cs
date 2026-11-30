@@ -221,10 +221,10 @@ public partial class DirectGpuTensorEngine
         var backend = GetBackend() ?? throw new InvalidOperationException("No GPU backend.");
         var inputC = input.IsContiguous ? input : input.Contiguous();
         using var bufInput = GetOrAllocateBuffer(backend, inputC);
-        using var bufWih = GetOrAllocateBuffer(backend, wIh);
-        using var bufWhh = GetOrAllocateBuffer(backend, wHh);
-        using var bufBias = GetOrAllocateBuffer(backend, bias);
-        using var bufBias2 = secondBias is null ? default : GetOrAllocateBuffer(backend, secondBias);
+        using var bufWih = GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
+        using var bufWhh = GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
+        using var bufBias = GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
+        using var bufBias2 = secondBias is null ? default : GetWeightBufferPreferResident(backend, secondBias, PersistentTensorRole.Biases);
         int n = lastStepOnly ? c.B * c.H : c.B * c.T * c.H;
         if (lastStepOnly) c.SequenceScratch ??= backend.AllocateBuffer(c.B * c.T * c.H);
         // The forward writes every output element.
@@ -265,8 +265,8 @@ public partial class DirectGpuTensorEngine
         using var bufGradOut = gpu.GetOrAllocateBuffer(backend, gradOutC);
         var inputC = input.IsContiguous ? input : input.Contiguous();
         using var bufInput = gpu.GetOrAllocateBuffer(backend, inputC);
-        using var bufWih = gpu.GetOrAllocateBuffer(backend, wIh);
-        using var bufWhh = gpu.GetOrAllocateBuffer(backend, wHh);
+        using var bufWih = gpu.GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
+        using var bufWhh = gpu.GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
 
         int nIn = c.B * c.T * c.In, nWih = 4 * c.H * c.In, nWhh = 4 * c.H * c.H, nBias = 4 * c.H;
         // A backward that writes its gradients needs neither zero-filled buffers nor ZeroLstmGradient's memsets.

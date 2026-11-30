@@ -9199,6 +9199,62 @@ public partial interface IEngine
     /// <returns>The scalar loss.</returns>
     Tensor<T> TensorSoftmaxCrossEntropy<T>(Tensor<T> logits, Tensor<T> target);
 
+    /// <summary>
+    /// Fused full-vocabulary knowledge distillation loss (Hinton et al., 2015) over the trailing class axis:
+    /// <c>(1 - alpha) * T^2 * KL(softmax(teacherLogits / T) || softmax(studentLogits / T)) + alpha * CrossEntropy(studentLogits, targets)</c>,
+    /// averaged across rows. When neither <paramref name="trueTargets"/> nor <paramref name="trueTargetIndices"/> is supplied
+    /// (or <paramref name="alpha"/> is <c>0</c>), evaluates the pure soft distillation objective <c>T^2 * KL</c>.
+    /// </summary>
+    /// <param name="studentLogits">Student logits of rank 2 or higher with vocabulary/classes on the last axis.</param>
+    /// <param name="teacherLogits">Teacher logits with the same shape as <paramref name="studentLogits"/>.</param>
+    /// <param name="trueTargets">Optional dense target probabilities or one-hot labels matching <paramref name="studentLogits"/> shape.</param>
+    /// <param name="trueTargetIndices">Optional class indices per row (negative indices are ignored with zero hard loss/gradient).</param>
+    /// <param name="temperature">Positive softmax temperature <c>T &gt; 0</c>.</param>
+    /// <param name="alpha">Blend weight in <c>[0, 1]</c> on hard-label cross-entropy when labels are supplied.</param>
+    /// <returns>Scalar batch-averaged distillation loss tensor.</returns>
+    Tensor<T> TensorDistillationKlCrossEntropy<T>(
+        Tensor<T> studentLogits,
+        Tensor<T> teacherLogits,
+        Tensor<T>? trueTargets = null,
+        Tensor<int>? trueTargetIndices = null,
+        double temperature = 1.0,
+        double alpha = 0.0);
+
+    /// <summary>
+    /// Fused sparse <c>(K + 1)</c>-outcome Top-K + remainder tail-bucket knowledge distillation loss over the trailing
+    /// vocabulary axis in <c>O(V + K)</c> time per row without materializing dense <c>[rows, V]</c> probability tensors.
+    /// </summary>
+    /// <param name="studentLogits">Student logits of rank 2 or higher with vocabulary/classes on the last axis.</param>
+    /// <param name="teacherTopProbs">Un-renormalized teacher probabilities at <paramref name="temperature"/> over the top-<c>K</c> classes per row.</param>
+    /// <param name="teacherTopIndices">Distinct class indices in <c>[0, V)</c> corresponding to <paramref name="teacherTopProbs"/>.</param>
+    /// <param name="trueTargets">Optional dense target probabilities or one-hot labels matching <paramref name="studentLogits"/> shape.</param>
+    /// <param name="trueTargetIndices">Optional class indices per row (negative indices are ignored with zero hard loss/gradient).</param>
+    /// <param name="temperature">Positive softmax temperature <c>T &gt; 0</c>.</param>
+    /// <param name="alpha">Blend weight in <c>[0, 1]</c> on hard-label cross-entropy when labels are supplied.</param>
+    /// <returns>Scalar batch-averaged sparse distillation loss tensor.</returns>
+    Tensor<T> TensorSparseTopKTailDistillationLoss<T>(
+        Tensor<T> studentLogits,
+        Tensor<T> teacherTopProbs,
+        Tensor<int> teacherTopIndices,
+        Tensor<T>? trueTargets = null,
+        Tensor<int>? trueTargetIndices = null,
+        double temperature = 1.0,
+        double alpha = 0.0);
+
+    /// <summary>
+    /// Extracts each row's exact top-<paramref name="k"/> un-renormalized temperature-scaled softmax probabilities
+    /// <c>softmax(logits / temperature)</c> and their class indices along the trailing axis without allocating a full
+    /// <c>[rows, V]</c> probability tensor when <paramref name="k"/> fits the fused selection budget.
+    /// </summary>
+    /// <param name="logits">Input logits of rank 2 or higher with vocabulary/classes on the last axis.</param>
+    /// <param name="temperature">Positive softmax temperature <c>T &gt; 0</c>.</param>
+    /// <param name="k">Number of top classes per row to extract (<c>1 &lt;= k &lt;= V</c>).</param>
+    /// <returns>Tuple of <c>(TopProbs, TopIndices)</c> sorted in descending probability order (ties broken by lower index).</returns>
+    (Tensor<T> TopProbs, Tensor<int> TopIndices) TensorTemperatureSoftmaxTopK<T>(
+        Tensor<T> logits,
+        double temperature,
+        int k);
+
     /// <summary>NLL loss on log-probabilities. Returns scalar tensor.</summary>
     Tensor<T> TensorNLLLoss<T>(Tensor<T> logProbs, Tensor<T> targets);
 

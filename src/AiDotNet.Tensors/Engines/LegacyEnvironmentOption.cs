@@ -170,6 +170,14 @@ internal sealed class LegacyEnvironmentOption<T>
     /// </summary>
     internal string? RawLegacyText => Environment.GetEnvironmentVariable(_variable);
 
+    /// <summary>Tests: forget the variable's cached reading and its warning, keeping a set value.</summary>
+    internal void ForgetLegacyReadingForTests()
+    {
+        if (Volatile.Read(ref _set) is null) Volatile.Write(ref _resolved, null);
+        Volatile.Write(ref _warned, 0);
+        Volatile.Write(ref _warnings, 0);
+    }
+
     /// <summary>Tests: unset, and forget the variable's cached reading, its warning and any consumption.</summary>
     internal void ResetForTests()
     {
@@ -217,4 +225,11 @@ internal static class LegacyEnvironmentParse
 
     internal static LegacyEnvironmentOption<string?> Path(string variable, string replacement, bool readEveryTime)
         => new(variable, replacement, null, Text, readEveryTime);
+}
+
+/// <summary>Variables that were removed: read only to warn that they no longer have an effect.</summary>
+internal static class RemovedEnvironmentVariables
+{
+    /// <summary>Whether the removed variable is set (to anything).</summary>
+    internal static bool IsSet(string variable) => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(variable));
 }

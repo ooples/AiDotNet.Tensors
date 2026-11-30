@@ -639,7 +639,11 @@ public partial class CpuEngine
     /// projection in its own scratch, and writes final rows. Enabled by default; AIDOTNET_MHA_BATCH_FUSED=0 restores
     /// the three-phase path (QKV GEMM, SDPA over (batch, head) slices, output GEMM).
     /// </summary>
-    internal static bool MhaBatchFusedEnabled = Environment.GetEnvironmentVariable("AIDOTNET_MHA_BATCH_FUSED") != "0";
+    internal static bool MhaBatchFusedEnabled
+    {
+        get => CpuEngineOptions.MultiHeadAttentionBatchFusedOption.Value;
+        set => CpuEngineOptions.MultiHeadAttentionBatchFusedOption.SetOrClear(value);
+    }
 
     // [dModel, 3*dModel] fused projection weight at most 3*256*256 floats (768 KB): a worker's per-element GEMMs read it
     // from L2/L3 once per element. Wider models keep the three-phase path, whose large GEMMs parallelize internally.

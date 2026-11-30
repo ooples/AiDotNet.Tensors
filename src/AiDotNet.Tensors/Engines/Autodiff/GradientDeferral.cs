@@ -23,8 +23,12 @@ internal sealed class GradientDeferral
         _deferrable = new HashSet<object>(deferrable, ReferenceEqualityComparer.Instance);
     }
 
-    /// <summary>Kill switch: AIDOTNET_GRAD_DEFER=0 adds every contribution as it arrives.</summary>
-    internal static bool Enabled { get; set; } = Environment.GetEnvironmentVariable("AIDOTNET_GRAD_DEFER") != "0";
+    /// <summary>Kill switch (<see cref="AutodiffOptions.GradientDeferral"/>): off adds every contribution as it arrives.</summary>
+    internal static bool Enabled
+    {
+        get => AutodiffOptions.GradientDeferral;
+        set => AutodiffOptions.GradientDeferralOption.SetOrClear(value);
+    }
 
     /// <summary>Contributions parked so far in this process (tests).</summary>
     internal static long ParkedCount;

@@ -102,9 +102,8 @@ internal static class DirectPtxFeatureGate
     private static readonly bool EnvironmentConvolutionEnabled = ReadEnabled(ConvolutionEnvironmentVariable);
     private static readonly bool EnvironmentSwiGluEnabled = ReadEnabled(SwiGluEnvironmentVariable);
     private static readonly bool EnvironmentGeGluEnabled = ReadEnabled(GeGluEnvironmentVariable);
-    private static readonly bool EnvironmentAutotuneEnabled =
-        !string.Equals(Environment.GetEnvironmentVariable(AutotuneEnvironmentVariable), "0", StringComparison.Ordinal);
-    private static readonly int EnvironmentCacheCapacity = ReadCacheCapacity();
+    private static bool EnvironmentAutotuneEnabled => DirectPtxOptions.Autotune;
+    private static readonly int EnvironmentCacheCapacity = DirectPtxOptions.CacheCapacityOption.Consume("the direct-PTX module cache");
 
     private static readonly AsyncLocal<bool?> s_testOverride = new();
 
@@ -427,8 +426,11 @@ internal static class DirectPtxFeatureGate
 
     internal static int CacheCapacity => EnvironmentCacheCapacity;
 
-    private static bool ReadEnabled(string variable) =>
-        string.Equals(Environment.GetEnvironmentVariable(variable), "1", StringComparison.Ordinal);
+    // The master switch through its option; every feature gate through DirectPtxOptions.EnabledFeatures (or, while that
+    // is unset, its deprecated variable).
+    private static bool ReadEnabled(string variable) => variable == MasterEnvironmentVariable
+        ? DirectPtxOptions.EnabledOption.Consume("the direct-PTX feature gates (snapshotted on first use)")
+        : DirectPtxOptions.IsFeatureEnabled(variable);
 
     private static bool[] ReadVisionOperationGates()
     {
@@ -473,11 +475,6 @@ internal static class DirectPtxFeatureGate
         _ => throw new ArgumentOutOfRangeException(nameof(operation))
     };
 
-    private static int ReadCacheCapacity()
-    {
-        string? text = Environment.GetEnvironmentVariable(CacheCapacityEnvironmentVariable);
-        return int.TryParse(text, out int value) && value is >= 4 and <= 256 ? value : 32;
-    }
 }
 
 internal enum DirectPtxPhysicalType

@@ -204,6 +204,7 @@ internal static class OpRegistry
         "TensorMSELoss", "TensorBCEWithLogitsLoss", "TensorCrossEntropyLoss",
         "TensorBinaryCrossEntropy", "TensorL1Loss", "TensorHuberLoss",
         "TensorKLDivLoss", "TensorNLLLoss", "TensorCTCLoss", "TensorSoftmaxCrossEntropy",
+        "TensorDistillationKlCrossEntropy", "TensorSparseTopKTailDistillationLoss", "TensorTemperatureSoftmaxTopK",
 
         // Fused
         "FusedLinearReLU", "FusedLinearSigmoid", "FusedLinearTanh",
