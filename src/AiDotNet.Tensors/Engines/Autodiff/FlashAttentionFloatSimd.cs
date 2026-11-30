@@ -102,6 +102,14 @@ internal static class FlashAttentionFloatSimd
         for (; j < kLen; j++)
             if (sRow[j] > scalarMax) scalarMax = sRow[j];
 
+        if (float.IsNegativeInfinity(scalarMax))
+        {
+            new Span<float>(sRow, kLen).Clear();
+            mNew = mPrev;
+            alpha = 1f;
+            lUpdate = 0f;
+            return;
+        }
         mNew = mPrev > scalarMax ? mPrev : scalarMax;
         alpha = float.IsNegativeInfinity(mPrev) ? 0f : MathF.Exp(mPrev - mNew);
 

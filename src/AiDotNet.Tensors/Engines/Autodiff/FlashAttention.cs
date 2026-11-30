@@ -77,10 +77,19 @@ public static class FlashAttention<T> where T : unmanaged
         int blockSizeQ = 0, int blockSizeKV = 0,
         double? scale = null, bool isCausal = false, int queryOffset = 0,
         Tensor<T>? attentionBias = null)
+        => ForwardCore(query, key, value, blockSizeQ, blockSizeKV, scale, isCausal, queryOffset, attentionBias,
+            requireCausalWindowWithinKeys: true);
+
+    // The engine's rank-four API accepts rectangular causal attention with more queries than keys.
+    // Its mask is j <= i, so rows beyond the last key see all keys. The offset-based public API
+    // additionally requires a query window that fits inside its KV history.
+    internal static (Tensor<T> Output, Tensor<T> LogSumExp) ForwardCore(
+        Tensor<T> query, Tensor<T> key, Tensor<T> value, int blockSizeQ, int blockSizeKV,
+        double? scale, bool isCausal, int queryOffset, Tensor<T>? attentionBias, bool requireCausalWindowWithinKeys)
     {
         ValidateInputs(query, key, value, attentionBias, queryOffset, isCausal,
             out int batchProduct, out int Sq, out int Sk, out int headDim, out int Dv,
-            out int[] prefixShape, out int[] biasPrefixShape, out int[] biasPrefixStrides);
+            out int[] prefixShape, out int[] biasPrefixStrides, requireCausalWindowWithinKeys);
 
         // #294 Phase 4 wiring: 0 means "use CacheOptimizer-derived
         // L1-aware tile size for T". Previously the defaults were
@@ -136,7 +145,7 @@ public static class FlashAttention<T> where T : unmanaged
                 (float[])(object)outArr!, (float[])(object)lseArr!,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, (float)scaleVal, isCausal, queryOffset,
-                biasPrefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -146,7 +155,7 @@ public static class FlashAttention<T> where T : unmanaged
                 (double[])(object)outArr!, (double[])(object)lseArr!,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
-                biasPrefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides);
         }
         else
         {
@@ -154,7 +163,7 @@ public static class FlashAttention<T> where T : unmanaged
                 qArr, kArr, vArr, biasArr, outArr, lseArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
-                biasPrefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides);
         }
 
         return (output, logsumexp);
@@ -179,7 +188,7 @@ public static class FlashAttention<T> where T : unmanaged
 
         ValidateInputs(query, key, value, attentionBias, queryOffset, isCausal,
             out int batchProduct, out int Sq, out int Sk, out int headDim, out int Dv,
-            out int[] prefixShape, out int[] biasPrefixShape, out int[] biasPrefixStrides);
+            out int[] prefixShape, out int[] biasPrefixStrides);
 
         // Validate gradOutput / output / logsumexp shapes match what
         // the forward produced for this (query, key, value) triple.
@@ -235,7 +244,7 @@ public static class FlashAttention<T> where T : unmanaged
                 (float[])(object)dQArr!, (float[])(object)dKArr!, (float[])(object)dVArr!,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, (float)scaleVal, isCausal, queryOffset,
-                biasPrefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -246,7 +255,7 @@ public static class FlashAttention<T> where T : unmanaged
                 (double[])(object)dQArr!, (double[])(object)dKArr!, (double[])(object)dVArr!,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
-                biasPrefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides);
         }
         else
         {
@@ -255,7 +264,7 @@ public static class FlashAttention<T> where T : unmanaged
                 dQArr, dKArr, dVArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
-                biasPrefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides);
         }
 
         return (dQ, dK, dV);
@@ -383,7 +392,7 @@ public static class FlashAttention<T> where T : unmanaged
         Tensor<T> query, Tensor<T> key, Tensor<T> value, Tensor<T>? attentionBias,
         int queryOffset, bool isCausal,
         out int batchProduct, out int Sq, out int Sk, out int headDim, out int Dv,
-        out int[] prefixShape, out int[] biasPrefixShape, out int[] biasPrefixStrides)
+        out int[] prefixShape, out int[] biasPrefixStrides, bool requireCausalWindowWithinKeys = true)
     {
         if (query is null) throw new ArgumentNullException(nameof(query));
         if (key is null) throw new ArgumentNullException(nameof(key));
@@ -418,7 +427,7 @@ public static class FlashAttention<T> where T : unmanaged
         if (!isCausal && queryOffset != 0)
             throw new ArgumentException($"queryOffset={queryOffset} is only meaningful for causal attention, which is off here; noncausal attention ignores the offset, so pass isCausal: true or queryOffset: 0.", nameof(queryOffset));
         // Subtraction rather than queryOffset + Sq, which overflows for a large offset.
-        if (isCausal && queryOffset > Sk - Sq)
+        if (requireCausalWindowWithinKeys && isCausal && queryOffset > Sk - Sq)
             throw new ArgumentException($"queryOffset={queryOffset} + Sq={Sq} must be <= Sk={Sk} for causal attention.", nameof(queryOffset));
 
         // Build the shared prefix shape and verify q/k/v share it.
@@ -437,7 +446,6 @@ public static class FlashAttention<T> where T : unmanaged
 
         // Bias broadcast: last two dims are [Sq, Sk]; leading dims
         // broadcast NumPy-style against prefixShape.
-        biasPrefixShape = Array.Empty<int>();
         biasPrefixStrides = Array.Empty<int>();
         if (attentionBias is not null)
         {
@@ -466,8 +474,6 @@ public static class FlashAttention<T> where T : unmanaged
                     $"Bias prefix rank must be <= query prefix rank for NumPy-style broadcasting.",
                     nameof(attentionBias));
 
-            biasPrefixShape = new int[biasPrefixRank];
-            for (int i = 0; i < biasPrefixRank; i++) biasPrefixShape[i] = attentionBias._shape[i];
 
             // NumPy-broadcast check: align trailing-prefix-axis-by-axis;
             // bias prefix shape can have fewer dims (left-padded with
@@ -481,7 +487,7 @@ public static class FlashAttention<T> where T : unmanaged
             for (int i = biasPrefixRank - 1; i >= 0; i--)
             {
                 int outAxis = leftPad + i;
-                int bDim = biasPrefixShape[i];
+                int bDim = attentionBias._shape[i];
                 int oDim = prefixShape[outAxis];
                 if (bDim == oDim)
                 {
@@ -556,6 +562,7 @@ public static class FlashAttention<T> where T : unmanaged
     {
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
+        var scoreScratch = new float[checked(Br * Bc)];
         var mRow = new float[Br];
         var lRow = new float[Br];
         // oBlock and sBlockPacked are sized Br × Dv and Br × Bc respectively.
@@ -600,11 +607,8 @@ public static class FlashAttention<T> where T : unmanaged
                         int kLen = kEnd - kStart;
                         if (isCausal && kStart > queryOffset + qEnd - 1) break;
 
-                        // Per-tile score buffer: contiguous [qLen, kLen].
-                        // Allocated freshly per K-block iteration so SimdGemm.Sgemm
-                        // can write with row stride = kLen (the API has no ldc
-                        // parameter; ldc is implicitly n).
-                        var sTile = new float[qLen * kLen];
+                        // SGEMM overwrites its output. Pack the tail tile with the actual kLen stride.
+                        var sTile = scoreScratch.AsSpan(0, qLen * kLen);
 
                         // ── Score tile: S = Q_block @ K_block^T * scale
                         // Sgemm overwrite-version with stride+transpose: A=Q has
@@ -933,13 +937,14 @@ public static class FlashAttention<T> where T : unmanaged
     {
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
-        var mRow = new double[Br];
-        var lRow = new double[Br];
-        var oBlock = new double[Br * Dv];
-        var sBlock = new double[Br * Bc];
-
-        for (int b = 0; b < batchProduct; b++)
+        // Each batch/head owns disjoint output rows. Give each worker its tile workspace,
+        // as the original CPU double kernel parallelized over these heads too.
+        CpuParallelSettings.ParallelForOrSerial(0, batchProduct, (long)batchProduct * Sq * Sk * headDim, b =>
         {
+            var mRow = new double[Br];
+            var lRow = new double[Br];
+            var oBlock = new double[Br * Dv];
+            var sBlock = new double[Br * Bc];
             int qBase = b * Sq * headDim;
             int kBase = b * Sk * headDim;
             int vBase = b * Sk * Dv;
@@ -984,6 +989,8 @@ public static class FlashAttention<T> where T : unmanaged
                         for (int jj = 0; jj < kLen; jj++)
                             if (sBlock[sRowBase + jj] > rowMax) rowMax = sBlock[sRowBase + jj];
                         double mPrev = mRow[ii];
+                        // A completely masked tile contributes zero, including when it is the first tile.
+                        if (double.IsNegativeInfinity(rowMax)) continue;
                         double mNew = Math.Max(mPrev, rowMax);
                         double alpha = double.IsNegativeInfinity(mPrev) ? 0.0 : Math.Exp(mPrev - mNew);
                         int oRowBase = ii * Dv;
@@ -1017,7 +1024,7 @@ public static class FlashAttention<T> where T : unmanaged
                     lse[lseBase + qStart + ii] = mRow[ii] + Math.Log(lRow[ii] == 0.0 ? 1e-300 : lRow[ii]);
                 }
             }
-        }
+        });
     }
 
     private static void BackwardDouble(
