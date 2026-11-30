@@ -27451,216 +27451,143 @@ public partial class CpuEngine : ITensorLevelEngine
         int batch, int channels, int spatialSize, float invCount, int c,
         float[] meanOut, float[] varOut, float[] output)
     {
+        // Batch statistics in one read, exactly: sums of (x - k) and (x - k)^2 in double, shifted by the channel's
+        // first value k. Each difference of two FP32 values and its square are exact in double, so the only rounding
+        // is the double accumulation, and the shift keeps (sum d)^2 / n from cancelling against sum d^2. A single FP32
+        // pass of E[X^2] - E[X]^2 (the previous kernel) cancelled catastrophically whenever a channel's offset
+        // exceeded its spread, the usual state of post-convolution activations: its variance was about 100x less
+        // accurate than PyTorch's, which accumulates FP32 batch statistics in double, and the error reached every
+        // gradient below the layer.
+        double count = (double)batch * spatialSize;
+        double shiftValue = input[c * spatialSize];
+        ShiftedSumsAsDouble(input, c * spatialSize, channels * spatialSize, batch, spatialSize, shiftValue,
+            out double sum, out double squares);
+        double offsetMean = sum / count;
+        double mean = shiftValue + offsetMean;
+        double variance = Math.Max(0.0, squares / count - offsetMean * offsetMean);
+        meanOut[c] = (float)mean;
+        varOut[c] = (float)variance;
+
+        // Centre on the FP32 mean (exact for nearby values) and fold the residual of its rounding into the shift.
+        float channelMean = (float)mean;
+        double scaleD = gamma[c] / Math.Sqrt(variance + eps);
+        float scale = (float)scaleD;
+        float shift = (float)(beta[c] + (channelMean - mean) * scaleD);
+        fixed (float* inp = input, outp = output)
+        {
+            for (int n = 0; n < batch; n++)
+            {
+                int offset = (n * channels + c) * spatialSize;
+                float* pi = inp + offset;
+                float* po = outp + offset;
+                int s = 0;
+#if NET5_0_OR_GREATER
+                if (System.Runtime.Intrinsics.X86.Fma.IsSupported)
+                {
+                    var vMean = System.Runtime.Intrinsics.Vector256.Create(channelMean);
+                    var vScale = System.Runtime.Intrinsics.Vector256.Create(scale);
+                    var vShift = System.Runtime.Intrinsics.Vector256.Create(shift);
+                    for (; s + 32 <= spatialSize; s += 32)
+                    {
+                        var d0 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pi + s), vMean);
+                        var d1 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pi + s + 8), vMean);
+                        var d2 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pi + s + 16), vMean);
+                        var d3 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pi + s + 24), vMean);
+                        System.Runtime.Intrinsics.X86.Avx.Store(po + s, System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d0, vScale, vShift));
+                        System.Runtime.Intrinsics.X86.Avx.Store(po + s + 8, System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d1, vScale, vShift));
+                        System.Runtime.Intrinsics.X86.Avx.Store(po + s + 16, System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d2, vScale, vShift));
+                        System.Runtime.Intrinsics.X86.Avx.Store(po + s + 24, System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d3, vScale, vShift));
+                    }
+                    for (; s + 8 <= spatialSize; s += 8)
+                    {
+                        var d = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pi + s), vMean);
+                        System.Runtime.Intrinsics.X86.Avx.Store(po + s, System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d, vScale, vShift));
+                    }
+                }
+#endif
+                for (; s < spatialSize; s++)
+                    po[s] = (pi[s] - channelMean) * scale + shift;
+            }
+        }
+    }
+
+    /// <summary>
+    /// sum(x - k) and sum((x - k)^2) in double over <paramref name="rows"/> rows of <paramref name="length"/> FP32
+    /// values, <paramref name="rowStride"/> apart; every term is exact.
+    /// </summary>
+    [MethodImpl(Hot)]
+    private static unsafe void ShiftedSumsAsDouble(float[] data, int offset, int rowStride, int rows, int length,
+        double shiftValue, out double sum, out double squares)
+    {
+        sum = 0;
+        squares = 0;
+        fixed (float* p = data)
         {
 #if NET5_0_OR_GREATER
-            if (System.Runtime.Intrinsics.X86.Fma.IsSupported && spatialSize >= 32)
+            if (System.Runtime.Intrinsics.X86.Fma.IsSupported && length >= 8)
             {
-                // Pin once for all passes — avoids per-pass pinning overhead.
-                fixed (float* inp = input, outp = output)
+                var k = System.Runtime.Intrinsics.Vector256.Create(shiftValue);
+                var s0 = System.Runtime.Intrinsics.Vector256<double>.Zero;
+                var s1 = System.Runtime.Intrinsics.Vector256<double>.Zero;
+                var s2 = System.Runtime.Intrinsics.Vector256<double>.Zero;
+                var s3 = System.Runtime.Intrinsics.Vector256<double>.Zero;
+                var q0 = System.Runtime.Intrinsics.Vector256<double>.Zero;
+                var q1 = System.Runtime.Intrinsics.Vector256<double>.Zero;
+                var q2 = System.Runtime.Intrinsics.Vector256<double>.Zero;
+                var q3 = System.Runtime.Intrinsics.Vector256<double>.Zero;
+                for (int r = 0; r < rows; r++)
                 {
-                    // FUSED Pass 1+2: simultaneous sum AND sum-of-squares via
-                    //   Var[X] = E[X²] - E[X]²
-                    // Cuts input reads from 3× to 2× — saves one full sweep
-                    // over the per-channel data (matches the LayerNorm fix).
-                    // 4-way unrolled to saturate both FMA ports on Zen 2.
-                    float sum = 0f;
-                    float sumSq = 0f;
-                    var vsum0 = System.Runtime.Intrinsics.Vector256<float>.Zero;
-                    var vsum1 = System.Runtime.Intrinsics.Vector256<float>.Zero;
-                    var vsum2 = System.Runtime.Intrinsics.Vector256<float>.Zero;
-                    var vsum3 = System.Runtime.Intrinsics.Vector256<float>.Zero;
-                    var vsq0 = System.Runtime.Intrinsics.Vector256<float>.Zero;
-                    var vsq1 = System.Runtime.Intrinsics.Vector256<float>.Zero;
-                    var vsq2 = System.Runtime.Intrinsics.Vector256<float>.Zero;
-                    var vsq3 = System.Runtime.Intrinsics.Vector256<float>.Zero;
-                    for (int n = 0; n < batch; n++)
+                    float* x = p + offset + r * rowStride;
+                    int i = 0;
+                    for (; i + 16 <= length; i += 16)
                     {
-                        int offset = n * channels * spatialSize + c * spatialSize;
-                        float* ptr = inp + offset;
-                        int s = 0;
-                        int simdLen = spatialSize & ~31;
-                        for (; s < simdLen; s += 32)
-                        {
-                            var v0 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(ptr + s);
-                            var v1 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(ptr + s + 8);
-                            var v2v = System.Runtime.Intrinsics.X86.Avx.LoadVector256(ptr + s + 16);
-                            var v3 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(ptr + s + 24);
-                            vsum0 = System.Runtime.Intrinsics.X86.Avx.Add(vsum0, v0);
-                            vsum1 = System.Runtime.Intrinsics.X86.Avx.Add(vsum1, v1);
-                            vsum2 = System.Runtime.Intrinsics.X86.Avx.Add(vsum2, v2v);
-                            vsum3 = System.Runtime.Intrinsics.X86.Avx.Add(vsum3, v3);
-                            vsq0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(v0, v0, vsq0);
-                            vsq1 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(v1, v1, vsq1);
-                            vsq2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(v2v, v2v, vsq2);
-                            vsq3 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(v3, v3, vsq3);
-                        }
-                        for (; s < spatialSize; s++)
-                        {
-                            float x = ptr[s];
-                            sum += x;
-                            sumSq += x * x;
-                        }
+                        var v0 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(x + i);
+                        var v1 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(x + i + 8);
+                        var d0 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(v0.GetLower()), k);
+                        var d1 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(v0.GetUpper()), k);
+                        var d2 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(v1.GetLower()), k);
+                        var d3 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(v1.GetUpper()), k);
+                        s0 = System.Runtime.Intrinsics.X86.Avx.Add(s0, d0);
+                        s1 = System.Runtime.Intrinsics.X86.Avx.Add(s1, d1);
+                        s2 = System.Runtime.Intrinsics.X86.Avx.Add(s2, d2);
+                        s3 = System.Runtime.Intrinsics.X86.Avx.Add(s3, d3);
+                        q0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d0, d0, q0);
+                        q1 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d1, d1, q1);
+                        q2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d2, d2, q2);
+                        q3 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d3, d3, q3);
                     }
-                    vsum0 = System.Runtime.Intrinsics.X86.Avx.Add(System.Runtime.Intrinsics.X86.Avx.Add(vsum0, vsum1), System.Runtime.Intrinsics.X86.Avx.Add(vsum2, vsum3));
-                    sum += SimdKernels.HorizontalSum(vsum0);
-                    vsq0 = System.Runtime.Intrinsics.X86.Avx.Add(System.Runtime.Intrinsics.X86.Avx.Add(vsq0, vsq1), System.Runtime.Intrinsics.X86.Avx.Add(vsq2, vsq3));
-                    sumSq += SimdKernels.HorizontalSum(vsq0);
-
-                    float channelMean = sum * invCount;
-                    meanOut[c] = channelMean;
-                    var vmean = System.Runtime.Intrinsics.Vector256.Create(channelMean);
-                    // Variance via E[X²] - E[X]². Numerical-safety clamp:
-                    // catastrophic cancellation can drive this slightly
-                    // negative for near-uniform channels — clamp to 0
-                    // (matches the LayerNorm clamp; gives invStd → ∞ which
-                    // produces zero output for zero-variance channels, the
-                    // correct degenerate normalization result).
-                    float channelVar = sumSq * invCount - channelMean * channelMean;
-                    if (channelVar < 0f) channelVar = 0f;
-                    varOut[c] = channelVar;
-                    float invStd = 1f / MathF.Sqrt(channelVar + eps);
-                    float g = gamma[c];
-                    float b = beta[c];
-
-                    // Pass 3: Normalize with 4x unrolled FMA: output = gamma * (x - mean) * invStd + beta
-                    var vscale = System.Runtime.Intrinsics.Vector256.Create(g * invStd);
-                    var vbias = System.Runtime.Intrinsics.Vector256.Create(b);
-                    for (int n = 0; n < batch; n++)
+                    for (; i + 8 <= length; i += 8)
                     {
-                        int offset = n * channels * spatialSize + c * spatialSize;
-                        float* pi = inp + offset;
-                        float* po = outp + offset;
-                        int s = 0;
-                        int simdLen = spatialSize & ~31;
-                        for (; s < simdLen; s += 32)
-                        {
-                            var d0 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pi + s), vmean);
-                            var d1 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pi + s + 8), vmean);
-                            var d2 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pi + s + 16), vmean);
-                            var d3 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pi + s + 24), vmean);
-                            System.Runtime.Intrinsics.X86.Avx.Store(po + s, System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d0, vscale, vbias));
-                            System.Runtime.Intrinsics.X86.Avx.Store(po + s + 8, System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d1, vscale, vbias));
-                            System.Runtime.Intrinsics.X86.Avx.Store(po + s + 16, System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d2, vscale, vbias));
-                            System.Runtime.Intrinsics.X86.Avx.Store(po + s + 24, System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d3, vscale, vbias));
-                        }
-                        for (; s < spatialSize; s++)
-                            outp[offset + s] = g * (inp[offset + s] - channelMean) * invStd + b;
+                        var v = System.Runtime.Intrinsics.X86.Avx.LoadVector256(x + i);
+                        var d0 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(v.GetLower()), k);
+                        var d1 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(v.GetUpper()), k);
+                        s0 = System.Runtime.Intrinsics.X86.Avx.Add(s0, d0);
+                        s1 = System.Runtime.Intrinsics.X86.Avx.Add(s1, d1);
+                        q0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d0, d0, q0);
+                        q1 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d1, d1, q1);
+                    }
+                    for (; i < length; i++)
+                    {
+                        double d = x[i] - shiftValue;
+                        sum += d;
+                        squares += d * d;
                     }
                 }
-                return;
-            }
-            else if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && spatialSize >= 8)
-            {
-                fixed (float* inp = input, outp = output)
-                {
-                    // Pass 1: Mean
-                    float sum = 0f;
-                    for (int n = 0; n < batch; n++)
-                    {
-                        int offset = n * channels * spatialSize + c * spatialSize;
-                        float* ptr = inp + offset;
-                        var vsum = System.Runtime.Intrinsics.Vector256<float>.Zero;
-                        int s = 0;
-                        int simdLen = spatialSize & ~7;
-                        for (; s < simdLen; s += 8)
-                            vsum = System.Runtime.Intrinsics.X86.Avx.Add(vsum, System.Runtime.Intrinsics.X86.Avx.LoadVector256(ptr + s));
-                        sum += SimdKernels.HorizontalSum(vsum);
-                        for (; s < spatialSize; s++)
-                            sum += ptr[s];
-                    }
-                    float channelMean = sum * invCount;
-                    meanOut[c] = channelMean;
-
-                    // Pass 2: Variance
-                    float sumSq = 0f;
-                    var vmean = System.Runtime.Intrinsics.Vector256.Create(channelMean);
-                    for (int n = 0; n < batch; n++)
-                    {
-                        int offset = n * channels * spatialSize + c * spatialSize;
-                        float* ptr = inp + offset;
-                        var vsumSq = System.Runtime.Intrinsics.Vector256<float>.Zero;
-                        int s = 0;
-                        int simdLen = spatialSize & ~7;
-                        for (; s < simdLen; s += 8)
-                        {
-                            var diff = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(ptr + s), vmean);
-                            vsumSq = System.Runtime.Intrinsics.X86.Avx.Add(vsumSq, System.Runtime.Intrinsics.X86.Avx.Multiply(diff, diff));
-                        }
-                        sumSq += SimdKernels.HorizontalSum(vsumSq);
-                        for (; s < spatialSize; s++)
-                        {
-                            float diff = ptr[s] - channelMean;
-                            sumSq += diff * diff;
-                        }
-                    }
-                    float channelVar = sumSq * invCount;
-                    varOut[c] = channelVar;
-                    float invStd = 1f / MathF.Sqrt(channelVar + eps);
-                    float g = gamma[c];
-                    float b = beta[c];
-
-                    // Pass 3: Normalize
-                    var vscale = System.Runtime.Intrinsics.Vector256.Create(g * invStd);
-                    var vbias = System.Runtime.Intrinsics.Vector256.Create(b);
-                    for (int n = 0; n < batch; n++)
-                    {
-                        int offset = n * channels * spatialSize + c * spatialSize;
-                        float* pi = inp + offset;
-                        float* po = outp + offset;
-                        int s = 0;
-                        int simdLen = spatialSize & ~7;
-                        for (; s < simdLen; s += 8)
-                        {
-                            var diff = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pi + s), vmean);
-                            System.Runtime.Intrinsics.X86.Avx.Store(po + s, System.Runtime.Intrinsics.X86.Avx.Add(System.Runtime.Intrinsics.X86.Avx.Multiply(diff, vscale), vbias));
-                        }
-                        for (; s < spatialSize; s++)
-                            outp[offset + s] = g * (inp[offset + s] - channelMean) * invStd + b;
-                    }
-                }
+                var st = System.Runtime.Intrinsics.X86.Avx.Add(System.Runtime.Intrinsics.X86.Avx.Add(s0, s1), System.Runtime.Intrinsics.X86.Avx.Add(s2, s3));
+                var qt = System.Runtime.Intrinsics.X86.Avx.Add(System.Runtime.Intrinsics.X86.Avx.Add(q0, q1), System.Runtime.Intrinsics.X86.Avx.Add(q2, q3));
+                sum += (st.GetElement(0) + st.GetElement(1)) + (st.GetElement(2) + st.GetElement(3));
+                squares += (qt.GetElement(0) + qt.GetElement(1)) + (qt.GetElement(2) + qt.GetElement(3));
                 return;
             }
 #endif
-            // Scalar fallback
+            for (int r = 0; r < rows; r++)
             {
-                // Pass 1: Mean
-                float sum = 0f;
-                for (int n = 0; n < batch; n++)
+                float* x = p + offset + r * rowStride;
+                for (int i = 0; i < length; i++)
                 {
-                    int offset = n * channels * spatialSize + c * spatialSize;
-                    for (int s = 0; s < spatialSize; s++)
-                        sum += input[offset + s];
-                }
-                float channelMean = sum * invCount;
-                meanOut[c] = channelMean;
-
-                // Pass 2: Variance
-                float sumSq = 0f;
-                for (int n = 0; n < batch; n++)
-                {
-                    int offset = n * channels * spatialSize + c * spatialSize;
-                    for (int s = 0; s < spatialSize; s++)
-                    {
-                        float diff = input[offset + s] - channelMean;
-                        sumSq += diff * diff;
-                    }
-                }
-                float channelVar = sumSq * invCount;
-                varOut[c] = channelVar;
-#if NET5_0_OR_GREATER
-                float invStd = 1f / MathF.Sqrt(channelVar + eps);
-#else
-                float invStd = 1f / (float)Math.Sqrt(channelVar + eps);
-#endif
-                float g = gamma[c];
-                float b = beta[c];
-
-                // Pass 3: Normalize
-                for (int n = 0; n < batch; n++)
-                {
-                    int offset = n * channels * spatialSize + c * spatialSize;
-                    for (int s = 0; s < spatialSize; s++)
-                        output[offset + s] = g * (input[offset + s] - channelMean) * invStd + b;
+                    double d = x[i] - shiftValue;
+                    sum += d;
+                    squares += d * d;
                 }
             }
         }
@@ -28197,17 +28124,27 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         // With reluOutput (a fused BatchNorm+ReLU), the incoming gradient is the ReLU's: lanes whose ReLU output is not
         // positive contribute +0, exactly as the separate ReLU backward (ReluBackwardUnsafe) wrote them.
-        float elemF = (float)batch * spatialSize;   // one rounding, as converting the exact product would round
+        // Both channel sums and the derived coefficients are formed in double, as PyTorch's CPU kernel does for FP32.
+        double elements = (double)batch * spatialSize;
         CpuParallelSettings.ParallelForOrSerial(0, channels, (long)channels * batch * spatialSize, [MethodImpl(Hot)] (c) =>
         {
-            float invStd = 1f / MathF.Sqrt(vaF[c] + epsF);
+            double invStd = 1.0 / Math.Sqrt((double)vaF[c] + epsF);
             float meanC = meF[c];
             int width = System.Numerics.Vector<float>.Count;
             var vMean = new System.Numerics.Vector<float>(meanC);
-            var accGrad = System.Numerics.Vector<float>.Zero;
-            var accGradX = System.Numerics.Vector<float>.Zero;
-            float sumGrad = 0f, sumGradX = 0f;
-            for (int n = 0; n < batch; n++)
+            var accGrad = System.Numerics.Vector<double>.Zero;
+            var accGradX = System.Numerics.Vector<double>.Zero;
+            double sumGrad = 0, sumGradX = 0;
+            bool summed = false;
+#if NET5_0_OR_GREATER
+            if (reluOutput is null && System.Runtime.Intrinsics.X86.Fma.IsSupported)
+            {
+                BatchNormBackwardSumsFma(goF, inF, c * spatialSize, channels * spatialSize, batch, spatialSize, meanC,
+                    out sumGrad, out sumGradX);
+                summed = true;
+            }
+#endif
+            for (int n = 0; n < batch && !summed; n++)
             {
                 int baseIdx = (n * channels + c) * spatialSize;
                 int s = 0;
@@ -28220,8 +28157,12 @@ public partial class CpuEngine : ITensorLevelEngine
                             go = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(
                                 new System.Numerics.Vector<float>(reluOutput, baseIdx + s), System.Numerics.Vector<float>.Zero),
                                 go, System.Numerics.Vector<float>.Zero);
-                        accGrad += go;
-                        accGradX += go * (new System.Numerics.Vector<float>(inF, baseIdx + s) - vMean);
+                        System.Numerics.Vector.Widen(go, out var goLow, out var goHigh);
+                        accGrad += goLow + goHigh;
+                        // x - mean is exact for values near the mean; widening first keeps the product exact too.
+                        System.Numerics.Vector.Widen(new System.Numerics.Vector<float>(inF, baseIdx + s) - vMean,
+                            out var xLow, out var xHigh);
+                        accGradX += goLow * xLow + goHigh * xHigh;
                     }
                 }
                 for (; s < spatialSize; s++)
@@ -28229,19 +28170,20 @@ public partial class CpuEngine : ITensorLevelEngine
                     float go = goF[baseIdx + s];
                     if (reluOutput is not null && !(reluOutput[baseIdx + s] > 0f)) go = 0f;
                     sumGrad += go;
-                    sumGradX += go * (inF[baseIdx + s] - meanC);
+                    sumGradX += (double)go * (inF[baseIdx + s] - meanC);
                 }
             }
-            sumGrad += System.Numerics.Vector.Dot(accGrad, System.Numerics.Vector<float>.One);
-            sumGradX += System.Numerics.Vector.Dot(accGradX, System.Numerics.Vector<float>.One);
+            sumGrad += System.Numerics.Vector.Dot(accGrad, System.Numerics.Vector<double>.One);
+            sumGradX += System.Numerics.Vector.Dot(accGradX, System.Numerics.Vector<double>.One);
 
-            float gradGamma = sumGradX * invStd;
+            float gradGamma = (float)(sumGradX * invStd);
+            float gradBeta = (float)sumGrad;
             ggF[ggOff + c] = accumulateGamma ? ggF[ggOff + c] + gradGamma : gradGamma;
-            gbF[gbOff + c] = accumulateBeta ? gbF[gbOff + c] + sumGrad : sumGrad;
-            float gammaC = gaF[c];
-            float k1 = gammaC * invStd;
-            float k2 = -gammaC * invStd * invStd * invStd * sumGradX / elemF;
-            float k3 = -gammaC * invStd * sumGrad / elemF;
+            gbF[gbOff + c] = accumulateBeta ? gbF[gbOff + c] + gradBeta : gradBeta;
+            double gammaC = gaF[c];
+            float k1 = (float)(gammaC * invStd);
+            float k2 = (float)(-gammaC * invStd * invStd * invStd * sumGradX / elements);
+            float k3 = (float)(-gammaC * invStd * sumGrad / elements);
             var vK1 = new System.Numerics.Vector<float>(k1);
             var vK2 = new System.Numerics.Vector<float>(k2);
             var vK3 = new System.Numerics.Vector<float>(k3);
@@ -28273,6 +28215,56 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }, deterministicSafe: true);
     }
+#if NET5_0_OR_GREATER
+    /// <summary>
+    /// sum(dy) and sum(dy * (x - mean)) in double over one channel's <paramref name="rows"/> planes of
+    /// <paramref name="length"/> values, <paramref name="rowStride"/> apart. Each product of two FP32 values is exact
+    /// in double.
+    /// </summary>
+    [MethodImpl(Hot)]
+    private static unsafe void BatchNormBackwardSumsFma(float[] goF, float[] inF, int offset, int rowStride, int rows,
+        int length, float mean, out double sumGrad, out double sumGradX)
+    {
+        sumGrad = 0;
+        sumGradX = 0;
+        fixed (float* pg = goF, px = inF)
+        {
+            var m = System.Runtime.Intrinsics.Vector256.Create((double)mean);
+            var a0 = System.Runtime.Intrinsics.Vector256<double>.Zero;
+            var a1 = System.Runtime.Intrinsics.Vector256<double>.Zero;
+            var b0 = System.Runtime.Intrinsics.Vector256<double>.Zero;
+            var b1 = System.Runtime.Intrinsics.Vector256<double>.Zero;
+            for (int r = 0; r < rows; r++)
+            {
+                float* g = pg + offset + r * rowStride, x = px + offset + r * rowStride;
+                int i = 0;
+                for (; i + 8 <= length; i += 8)
+                {
+                    var gv = System.Runtime.Intrinsics.X86.Avx.LoadVector256(g + i);
+                    var xv = System.Runtime.Intrinsics.X86.Avx.LoadVector256(x + i);
+                    var g0 = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(gv.GetLower());
+                    var g1 = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(gv.GetUpper());
+                    var d0 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(xv.GetLower()), m);
+                    var d1 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(xv.GetUpper()), m);
+                    a0 = System.Runtime.Intrinsics.X86.Avx.Add(a0, g0);
+                    a1 = System.Runtime.Intrinsics.X86.Avx.Add(a1, g1);
+                    b0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(g0, d0, b0);
+                    b1 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(g1, d1, b1);
+                }
+                for (; i < length; i++)
+                {
+                    sumGrad += g[i];
+                    sumGradX += (double)g[i] * ((double)x[i] - mean);
+                }
+            }
+            var a = System.Runtime.Intrinsics.X86.Avx.Add(a0, a1);
+            var b = System.Runtime.Intrinsics.X86.Avx.Add(b0, b1);
+            sumGrad += (a.GetElement(0) + a.GetElement(1)) + (a.GetElement(2) + a.GetElement(3));
+            sumGradX += (b.GetElement(0) + b.GetElement(1)) + (b.GetElement(2) + b.GetElement(3));
+        }
+    }
+#endif
+
     /// <summary>
     /// Backward pass for 4D batch normalization [batch, channels, height, width].
     /// </summary>
