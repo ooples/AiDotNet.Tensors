@@ -104,7 +104,7 @@ internal static unsafe partial class WinogradF43
 
     // Rows rowLo..rowHi of eight output planes (planes, hw floats apart) from a band tp of [rows][outW][8 channels]
     // (row 0 = rowLo), written or added (accumulate); tmp holds TransposeScratchFloats floats.
-    private static void StoreOutputRows(float* tp, int outW, float* planes, int rowLo, int rowHi, int width, int hw,
+    internal static void StoreOutputRows(float* tp, int outW, float* planes, int rowLo, int rowHi, int width, int hw,
         bool accumulate, float* tmp)
     {
         for (int h = rowLo; h < rowHi; h++)

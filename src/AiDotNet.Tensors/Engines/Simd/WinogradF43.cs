@@ -689,7 +689,7 @@ internal static unsafe partial class WinogradF43
 
     // d[j * dStride + c] = s[c * sStride + j] for an 8x8 block.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Transpose8x8(float* s, long sStride, float* d, long dStride)
+    internal static void Transpose8x8(float* s, long sStride, float* d, long dStride)
     {
         var r0 = Avx.LoadVector256(s); var r1 = Avx.LoadVector256(s + sStride);
         var r2 = Avx.LoadVector256(s + 2 * sStride); var r3 = Avx.LoadVector256(s + 3 * sStride);
