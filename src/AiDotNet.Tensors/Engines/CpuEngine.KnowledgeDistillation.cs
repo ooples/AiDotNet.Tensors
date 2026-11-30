@@ -838,6 +838,21 @@ public partial class CpuEngine
         return (float)(total / rows);
     }
 
+    // The create-graph composites live in their own methods, entered only under CreatesGraph, so a first-order backward
+    // allocates no closure for them.
+    private static bool FullDistillationBackwardCreateGraph<T>(
+        Tensor<T> gradOutput, Tensor<T>[] inputs, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads,
+        Tensor<T> student, Tensor<T> teacher, Tensor<T>? denseTargets, Tensor<int>? targetIndices, double temperature, double alpha)
+        => BackwardFunctions<T>.TryCompositeBackward(gradOutput, inputs, engine, grads,
+            e => DistillationKlCrossEntropyDecomposed(e, student, teacher, denseTargets, targetIndices, temperature, alpha));
+
+    private static bool SparseDistillationBackwardCreateGraph<T>(
+        Tensor<T> gradOutput, Tensor<T>[] inputs, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads,
+        Tensor<T> student, Tensor<T> topProbs, Tensor<int> topIndices, Tensor<T>? denseTargets, Tensor<int>? targetIndices,
+        double temperature, double alpha)
+        => BackwardFunctions<T>.TryCompositeBackward(gradOutput, inputs, engine, grads,
+            e => SparseTopKTailDistillationLossDecomposed(e, student, topProbs, topIndices, denseTargets, targetIndices, temperature, alpha));
+
     private static void FullDistillationBackwardFloat(
         Tensor<float> gradOutput,
         Tensor<float>[] inputs,
@@ -851,12 +866,9 @@ public partial class CpuEngine
         var teacher = inputs[1];
         var denseTargets = inputs.Length > 2 ? inputs[2] : null;
 
-        if (BackwardFunctions<float>.TryCompositeBackward(
-                gradOutput,
-                inputs,
-                engine,
-                grads,
-                e => DistillationKlCrossEntropyDecomposed(e, student, teacher, denseTargets, state.TargetIndices, state.Temperature, state.Alpha)))
+        if (BackwardFunctions<float>.CreatesGraph
+            && FullDistillationBackwardCreateGraph(gradOutput, inputs, engine, grads, student, teacher, denseTargets,
+                state.TargetIndices, state.Temperature, state.Alpha))
         {
             return;
         }
@@ -1340,13 +1352,9 @@ public partial class CpuEngine
         var topProbs = inputs[1];
         var denseTargets = inputs.Length > 2 ? inputs[2] : null;
 
-        if (BackwardFunctions<float>.TryCompositeBackward(
-                gradOutput,
-                inputs,
-                engine,
-                grads,
-                e => SparseTopKTailDistillationLossDecomposed(
-                    e, student, topProbs, state.TopIndices, denseTargets, state.TargetIndices, state.Temperature, state.Alpha)))
+        if (BackwardFunctions<float>.CreatesGraph
+            && SparseDistillationBackwardCreateGraph(gradOutput, inputs, engine, grads, student, topProbs, state.TopIndices,
+                denseTargets, state.TargetIndices, state.Temperature, state.Alpha))
         {
             return;
         }
@@ -1971,12 +1979,9 @@ public partial class CpuEngine
         var teacher = inputs[1];
         var denseTargets = inputs.Length > 2 ? inputs[2] : null;
 
-        if (BackwardFunctions<double>.TryCompositeBackward(
-                gradOutput,
-                inputs,
-                engine,
-                grads,
-                e => DistillationKlCrossEntropyDecomposed(e, student, teacher, denseTargets, state.TargetIndices, state.Temperature, state.Alpha)))
+        if (BackwardFunctions<double>.CreatesGraph
+            && FullDistillationBackwardCreateGraph(gradOutput, inputs, engine, grads, student, teacher, denseTargets,
+                state.TargetIndices, state.Temperature, state.Alpha))
         {
             return;
         }
@@ -2386,13 +2391,9 @@ public partial class CpuEngine
         var topProbs = inputs[1];
         var denseTargets = inputs.Length > 2 ? inputs[2] : null;
 
-        if (BackwardFunctions<double>.TryCompositeBackward(
-                gradOutput,
-                inputs,
-                engine,
-                grads,
-                e => SparseTopKTailDistillationLossDecomposed(
-                    e, student, topProbs, state.TopIndices, denseTargets, state.TargetIndices, state.Temperature, state.Alpha)))
+        if (BackwardFunctions<double>.CreatesGraph
+            && SparseDistillationBackwardCreateGraph(gradOutput, inputs, engine, grads, student, topProbs, state.TopIndices,
+                denseTargets, state.TargetIndices, state.Temperature, state.Alpha))
         {
             return;
         }

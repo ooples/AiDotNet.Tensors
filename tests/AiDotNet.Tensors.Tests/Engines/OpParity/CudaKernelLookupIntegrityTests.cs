@@ -164,6 +164,10 @@ public sealed class CudaKernelLookupIntegrityTests
             runtimeSources.Add(AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.CompiledFusedKernels.UniversalRowFusedCudaSource);
         if (Regex.IsMatch(backend, @"CompileKernelModule\(\s*\w+\s*,\s*DevicePredicatedMaskKernels\.CudaSource\b", RegexOptions.None, RegexTimeout))
             runtimeSources.Add(AiDotNet.Tensors.Engines.Compilation.Codegen.CudaGraph.DevicePredicatedMaskKernels.CudaSource);
+        // The knowledge-distillation kernels live in a CudaBackend partial (CudaBackend.KnowledgeDistillation.cs), not
+        // under CUDA/Kernels.
+        if (Regex.IsMatch(backend, @"CompileKernelModule\(\s*\w+\s*,\s*KnowledgeDistillationCudaSource\b", RegexOptions.None, RegexTimeout))
+            runtimeSources.Add(AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.KnowledgeDistillationCudaSource);
         foreach (Match tileCall in Regex.Matches(backend,
             @"(\w+)\s*=\s*FusionTileLinker\.CreateCrossLayerNormResidualRopeTile\(\s*useLayerNorm:\s*(true|false)\s*\)[\s\S]{0,400}?CompileKernelModule\(\s*\w+\s*,\s*\1\.CudaDeviceFragment\b", RegexOptions.None, RegexTimeout))
             runtimeSources.Add(AiDotNet.Tensors.Engines.Compilation.FusionTileIr.FusionTileLinker
