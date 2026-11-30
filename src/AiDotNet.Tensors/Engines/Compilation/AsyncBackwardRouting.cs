@@ -176,38 +176,73 @@ internal static class AsyncBackwardRouting
     }
 
     // Keep ordinary lanes on the async engine. Recompute only quotients that exhausted their exponent range.
+    // Specialized per element type so the per-lane loop never goes through INumericOperations.
     private static void CorrectDivisorGradientRange<T>(Tensor<T> a, Tensor<T> b, Tensor<T> g,
         Tensor<T> y, Tensor<T> gOverB, Tensor<T> gradient)
     {
-        if (typeof(T) != typeof(float) && typeof(T) != typeof(double)) return;
-        var ops = MathHelper.GetNumericOperations<T>();
-        double minNormal = typeof(T) == typeof(float) ? 1.1754943508222875e-38 : 2.2250738585072014e-308;
+        if (typeof(T) == typeof(float))
+        {
+            CorrectDivisorGradientRangeSingle((Tensor<float>)(object)a, (Tensor<float>)(object)b,
+                (Tensor<float>)(object)g, (Tensor<float>)(object)y, (Tensor<float>)(object)gOverB,
+                (Tensor<float>)(object)gradient);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            CorrectDivisorGradientRangeDouble((Tensor<double>)(object)a, (Tensor<double>)(object)b,
+                (Tensor<double>)(object)g, (Tensor<double>)(object)y, (Tensor<double>)(object)gOverB,
+                (Tensor<double>)(object)gradient);
+        }
+    }
+
+    private static void CorrectDivisorGradientRangeSingle(Tensor<float> a, Tensor<float> b, Tensor<float> g,
+        Tensor<float> y, Tensor<float> gOverB, Tensor<float> gradient)
+    {
+        const double minNormal = 1.1754943508222875e-38;
         for (int i = 0; i < gradient.Length; i++)
         {
-            double q = ops.ToDouble(y.GetFlat(i));
-            double r = ops.ToDouble(gOverB.GetFlat(i));
-            if (Math.Abs(q) >= minNormal && Math.Abs(r) >= minNormal &&
-                !double.IsInfinity(q) && !double.IsInfinity(r)) continue;
-
-            double x = ops.ToDouble(a.GetFlat(i)), d = ops.ToDouble(b.GetFlat(i)), u = ops.ToDouble(g.GetFlat(i));
-            if (d == 0 || double.IsInfinity(d) || double.IsNaN(d) ||
-                double.IsInfinity(x) || double.IsNaN(x) || double.IsInfinity(u) || double.IsNaN(u)) continue;
-            if (x == 0 || u == 0)
-            {
-                gradient.SetFlat(i, ops.FromDouble(-(x * u)));
-                continue;
-            }
-            if (typeof(T) == typeof(double))
-            {
-                // Move powers of two between the factors until their exponents are comparable.
-                // Split the shift so even the full subnormal-to-MaxValue distance needs only finite scales.
-                int shift = (int)((Math.Log(Math.Abs(x), 2) - Math.Log(Math.Abs(u), 2)) / 2);
-                double first = Math.Pow(2, shift / 2), second = Math.Pow(2, shift - shift / 2);
-                x = (x / first) / second;
-                u = (u * first) * second;
-            }
-            gradient.SetFlat(i, ops.FromDouble(-(x / d) * (u / d)));
+            if (!NeedsDivisorRangeCorrection(y.GetFlat(i), gOverB.GetFlat(i), minNormal)) continue;
+            if (TryCorrectedDivisorGradient(a.GetFlat(i), b.GetFlat(i), g.GetFlat(i), rebalance: false, out double value))
+                gradient.SetFlat(i, (float)value);
         }
+    }
+
+    private static void CorrectDivisorGradientRangeDouble(Tensor<double> a, Tensor<double> b, Tensor<double> g,
+        Tensor<double> y, Tensor<double> gOverB, Tensor<double> gradient)
+    {
+        const double minNormal = 2.2250738585072014e-308;
+        for (int i = 0; i < gradient.Length; i++)
+        {
+            if (!NeedsDivisorRangeCorrection(y.GetFlat(i), gOverB.GetFlat(i), minNormal)) continue;
+            if (TryCorrectedDivisorGradient(a.GetFlat(i), b.GetFlat(i), g.GetFlat(i), rebalance: true, out double value))
+                gradient.SetFlat(i, value);
+        }
+    }
+
+    private static bool NeedsDivisorRangeCorrection(double q, double r, double minNormal) =>
+        !(Math.Abs(q) >= minNormal && Math.Abs(r) >= minNormal && !double.IsInfinity(q) && !double.IsInfinity(r));
+
+    // -(x/d)(u/d) for one lane; false leaves the engine's value in place (non-finite or zero divisor inputs).
+    private static bool TryCorrectedDivisorGradient(double x, double d, double u, bool rebalance, out double value)
+    {
+        value = 0;
+        if (d == 0 || double.IsInfinity(d) || double.IsNaN(d) ||
+            double.IsInfinity(x) || double.IsNaN(x) || double.IsInfinity(u) || double.IsNaN(u)) return false;
+        if (x == 0 || u == 0)
+        {
+            value = -(x * u);
+            return true;
+        }
+        if (rebalance)
+        {
+            // Move powers of two between the factors until their exponents are comparable.
+            // Split the shift so even the full subnormal-to-MaxValue distance needs only finite scales.
+            int shift = (int)((Math.Log(Math.Abs(x), 2) - Math.Log(Math.Abs(u), 2)) / 2);
+            double first = Math.Pow(2, shift / 2), second = Math.Pow(2, shift - shift / 2);
+            x = (x / first) / second;
+            u = (u * first) * second;
+        }
+        value = -(x / d) * (u / d);
+        return true;
     }
 
     // C = A B: dA = dC B^T, dB = A^T dC.
