@@ -637,6 +637,172 @@ public class DistributedTrainingTests
         Assert.Equal(2, assigned[2]);
     }
 
+    [Fact]
+    public void ElasticLauncher_TcpBackend_RetriesARefusedConnect()
+    {
+        // A worker that loses the bind race can connect before the winner listens and be refused (on Linux the kernel
+        // marks a socket listening before it can accept, and a refused connect fails at once). Reproduce that window
+        // deterministically: worker 0 takes the client path while nothing listens on the port, so its connects fail;
+        // worker 1 becomes the coordinator only after worker 0 has reported a failed attempt. Worker 0 must keep
+        // retrying. (Windows retries a refused loopback connect itself for about two seconds, so its attempt may end
+        // as a timeout; Linux refuses at once, which is the path the fix covers.)
+        int port = FreeLoopbackPort();
+        var nonces = new[] { "alpha", "bravo" };
+        var assigned = new int?[2];
+        var failedAttempts = new System.Collections.Concurrent.ConcurrentQueue<Exception?>();
+        using var firstFailure = new System.Threading.ManualResetEventSlim(false);
+        RunWorkers(2, idx =>
+        {
+            var launcher = new ElasticLauncher(new ElasticLauncherOptions
+            {
+                WorldSize = 2,
+                Backend = RendezvousBackend.Tcp,
+                Endpoint = $"127.0.0.1:{port}",
+                RendezvousTimeoutSeconds = 60,
+            });
+            if (idx == 0)
+            {
+                launcher.TcpConnectAttemptFailed = error => { failedAttempts.Enqueue(error); firstFailure.Set(); };
+                assigned[0] = launcher.TcpClient("127.0.0.1", port, nonces[0]).Rank;
+            }
+            else
+            {
+                Assert.True(firstFailure.Wait(TimeSpan.FromSeconds(30)), "worker 0 never reported a failed connect");
+                assigned[1] = launcher.Rendezvous(nonces[1]).Rank;
+            }
+        }, timeout: TimeSpan.FromSeconds(75), opName: "ElasticLauncher_TcpBackend_RefusedConnect");
+
+        Assert.Equal(0, assigned[0]);
+        Assert.Equal(1, assigned[1]);
+        Assert.True(failedAttempts.TryPeek(out var first));
+        if (!System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
+        {
+            var refused = Assert.IsType<System.Net.Sockets.SocketException>(first);
+            Assert.Equal(System.Net.Sockets.SocketError.ConnectionRefused, refused.SocketErrorCode);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]   // the retry does not depend on anyone observing it
+    public void ElasticLauncher_TcpBackend_RetriesAConnectionClosedBeforeTheReply(bool observeAttempts)
+    {
+        // The coordinator may drop a connection before replying (it restarted, or treated it as an orphan). The worker's
+        // read then ends early; it must retry and take the reply on its next connection.
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+            string? nonceSeen = null;
+            var coordinator = System.Threading.Tasks.Task.Run(() =>
+            {
+                using (var dropped = listener.AcceptTcpClient()) { }   // closed before any reply
+                using var served = listener.AcceptTcpClient();
+                using var stream = served.GetStream();
+                var line = new System.Text.StringBuilder();
+                for (int b = stream.ReadByte(); b >= 0 && b != '\n'; b = stream.ReadByte()) line.Append((char)b);
+                nonceSeen = line.ToString();
+                var reply = System.Text.Encoding.ASCII.GetBytes("OK 1 2\n");
+                stream.Write(reply, 0, reply.Length);
+            });
+            var failures = new System.Collections.Concurrent.ConcurrentQueue<Exception?>();
+            var launcher = new ElasticLauncher(new ElasticLauncherOptions
+            {
+                WorldSize = 2,
+                Backend = RendezvousBackend.Tcp,
+                Endpoint = $"127.0.0.1:{port}",
+                RendezvousTimeoutSeconds = 30,
+            });
+            if (observeAttempts) launcher.TcpConnectAttemptFailed = failures.Enqueue;
+
+            var assignment = launcher.TcpClient("127.0.0.1", port, "charlie");
+
+            Assert.True(coordinator.Wait(TimeSpan.FromSeconds(30)), "the coordinator never served the retry");
+            Assert.Equal(1, assignment.Rank);
+            Assert.Equal(2, assignment.WorldSize);
+            Assert.Equal("charlie", nonceSeen);
+            if (observeAttempts)
+            {
+                Assert.True(failures.TryDequeue(out var first));
+                Assert.IsAssignableFrom<System.IO.IOException>(first);
+            }
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ElasticLauncher_TcpBackend_AConnectThatNeverCompletes_TimesOutAndReportsEachAttempt(bool observeAttempts)
+    {
+        // A coordinator whose accept queue is full never completes the handshake (Linux drops the SYN), so each connect
+        // attempt times out on the worker's side; the worker must close it, retry, and give up at its deadline with a
+        // TimeoutException rather than hang. Windows refuses a connect to a full queue instead, which is the retried
+        // refused path; either way every attempt is reported and the deadline holds.
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start(1);
+        var fillers = new List<System.Net.Sockets.TcpClient>();
+        try
+        {
+            int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+            for (int i = 0; i < 8; i++)
+            {
+                var filler = new System.Net.Sockets.TcpClient();
+                fillers.Add(filler);
+                try { filler.ConnectAsync("127.0.0.1", port).Wait(300); } catch (AggregateException) { }
+            }
+            var failures = new System.Collections.Concurrent.ConcurrentQueue<Exception?>();
+            var launcher = new ElasticLauncher(new ElasticLauncherOptions
+            {
+                WorldSize = 2,
+                Backend = RendezvousBackend.Tcp,
+                Endpoint = $"127.0.0.1:{port}",
+                RendezvousTimeoutSeconds = 3,
+            });
+            if (observeAttempts) launcher.TcpConnectAttemptFailed = failures.Enqueue;
+
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            var timeout = Assert.Throws<TimeoutException>(() => launcher.TcpClient("127.0.0.1", port, "delta"));
+
+            Assert.True(started.Elapsed < TimeSpan.FromSeconds(15), $"gave up after {started.Elapsed}, past its 3 s deadline");
+            Assert.Contains($"127.0.0.1:{port}", timeout.Message);
+            if (observeAttempts)
+            {
+                Assert.False(failures.IsEmpty);
+                if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Linux))
+                    Assert.Contains(null, failures);   // a connect that timed out, not one that failed
+            }
+        }
+        finally
+        {
+            foreach (var filler in fillers) filler.Dispose();
+            listener.Stop();
+        }
+    }
+
+    [Fact]
+    public void ElasticLauncher_TcpBackend_ACoordinatorThatNeverListens_TimesOutAtTheDeadline()
+    {
+        // Nothing ever listens: every attempt is refused (or, on Windows, times out), the worker keeps retrying, and it
+        // gives up at its deadline with a TimeoutException naming the endpoint and the last error.
+        int port = FreeLoopbackPort();
+        var launcher = new ElasticLauncher(new ElasticLauncherOptions
+        {
+            WorldSize = 2,
+            Backend = RendezvousBackend.Tcp,
+            Endpoint = $"127.0.0.1:{port}",
+            RendezvousTimeoutSeconds = 1,
+        });
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var timeout = Assert.Throws<TimeoutException>(() => launcher.TcpClient("127.0.0.1", port, "echo"));
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(10), $"gave up after {started.Elapsed}, past its 1 s deadline");
+        Assert.Contains($"127.0.0.1:{port}", timeout.Message);
+    }
+
     private static int FreeLoopbackPort()
     {
         var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
