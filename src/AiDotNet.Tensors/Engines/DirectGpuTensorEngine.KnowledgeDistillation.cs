@@ -233,6 +233,9 @@ public partial class DirectGpuTensorEngine
         else
             priorOwner?.Dispose();
         BindResidentBuffer(accumulator, accBuf, backend);
+        // The storage owns the buffer, so releasing this engine must download the sums and drop that ownership first,
+        // as for every other device result it hands out.
+        if (_ownsDirectGpu) _ownedResults.Add(accumulator._storage, backend);
         return accBuf;
     }
 

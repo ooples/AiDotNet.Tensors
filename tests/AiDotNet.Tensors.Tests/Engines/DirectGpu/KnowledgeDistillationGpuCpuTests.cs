@@ -91,6 +91,10 @@ public class KnowledgeDistillationGpuCpuTests
 
     private static float[] RunComponents(IEngine engine, float[] student, float[] teacher, float[]? dense,
         int[] targets, int rows, int vocab, bool sparse, int k, double temperature, double alpha)
+        => AccumulateComponents(engine, student, teacher, dense, targets, rows, vocab, sparse, k, temperature, alpha).ToArray();
+
+    private static Tensor<float> AccumulateComponents(IEngine engine, float[] student, float[] teacher, float[]? dense,
+        int[] targets, int rows, int vocab, bool sparse, int k, double temperature, double alpha)
     {
         var s = new Tensor<float>((float[])student.Clone(), new[] { rows, vocab });
         var t = new Tensor<float>((float[])teacher.Clone(), new[] { rows, vocab });
@@ -111,7 +115,43 @@ public class KnowledgeDistillationGpuCpuTests
         }
         if (engine is DirectGpuTensorEngine)
             Assert.True(acc.HasPendingGpuData, "the components were not accumulated on the GPU");
-        return acc.ToArray();
+        return acc;
+    }
+
+    /// <summary>
+    /// The accumulator's sums live only in a device buffer the engine adopted into the accumulator's storage. Disposing
+    /// an engine that owns its backend frees that buffer, so the engine must download the sums first: a later host read
+    /// returned the stale host values (zeros) instead.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Gpu_LossComponents_SurviveDisposingTheEngine(bool sparse)
+    {
+        const int rows = 5, vocab = 33, k = 6;
+        var student = Floats(41, rows * vocab, 3f);
+        var teacher = Floats(43, rows * vocab, 3f);
+        var targets = Enumerable.Range(0, rows).Select(r => (r * 7 + 3) % vocab).ToArray();
+        var expected = RunComponents(new CpuEngine(), student, teacher, null, targets, rows, vocab, sparse, k, 2.0, 0.3);
+
+        Tensor<float> acc;
+        var gpu = new DirectGpuTensorEngine();
+        try
+        {
+            Skip.If(!gpu.IsGpuAvailable, "needs a DirectGpu backend (CUDA/OpenCL/...).");
+            acc = AccumulateComponents(gpu, student, teacher, null, targets, rows, vocab, sparse, k, 2.0, 0.3);
+        }
+        finally
+        {
+            gpu.Dispose();
+        }
+
+        float[] actual = acc.ToArray();
+        Assert.Equal(2f * rows, expected[DistillationLossComponents.Rows]);
+        for (int i = 0; i < DistillationLossComponents.Count; i++)
+            Assert.True(Math.Abs(expected[i] - actual[i]) <= 2e-4f * Math.Max(1f, Math.Abs(expected[i])),
+                $"component {i}: cpu {expected[i]} gpu after disposal {actual[i]}");
+        Assert.False(acc._storage.HasGpuBufferOwner, "the storage still owns the buffer the disposal freed");
     }
 
     [SkippableTheory]

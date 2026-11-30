@@ -16,7 +16,7 @@ namespace AiDotNet.Tensors.LinearAlgebra;
 /// reaches zero the storage is eligible for GC (future: pool return).</para>
 /// </remarks>
 /// <typeparam name="T">The numeric type of the stored elements.</typeparam>
-internal sealed class TensorStorage<T>
+internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage
 {
     private readonly Vector<T> _data;
 
@@ -219,6 +219,19 @@ internal sealed class TensorStorage<T>
     {
         if (owner is null) throw new ArgumentNullException(nameof(owner));
         return Interlocked.Exchange(ref _gpuBufferOwner, owner);
+    }
+
+    /// <summary>
+    /// Moves the vector's device copy to the host (see <see cref="Engines.DirectGpu.IDeviceResultStorage"/>). When this
+    /// storage owns the buffer the vector was bound to, the vector's evacuation has just freed it, so the ownership is
+    /// dropped too: a later release or rebind then finds no owner and frees nothing twice.
+    /// </summary>
+    void Engines.DirectGpu.IDeviceResultStorage.EvacuateToHost(Engines.DirectGpu.IDirectGpuBackend backend)
+    {
+        var bound = _data._deviceState?.Buffer;
+        ((Engines.DirectGpu.IDeviceResultStorage)_data).EvacuateToHost(backend);
+        if (bound is not null && !ReferenceEquals(_data._deviceState?.Buffer, bound))
+            Interlocked.CompareExchange(ref _gpuBufferOwner, null, bound);
     }
 
     /// <summary>
