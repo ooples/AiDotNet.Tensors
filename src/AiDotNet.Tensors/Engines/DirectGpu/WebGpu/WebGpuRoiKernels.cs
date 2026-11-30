@@ -89,6 +89,12 @@ fn round_away(v: f32) -> i32 {
     return i32(select(t, t + sign(v), abs(v - t) >= 0.5));
 }
 
+// A reciprocal approximation for an integral quotient can move floor/ceil across a pixel boundary.
+fn bin_size(extent: i32, count: i32) -> f32 {
+    if (extent % count == 0) { return f32(extent / count); }
+    return f32(extent) / f32(count);
+}
+
 @compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id : vec3<u32>) {
     let gid = i32(id.x);
     let total = p.K * p.C * p.outH * p.outW;
@@ -104,8 +110,8 @@ fn round_away(v: f32) -> i32 {
     let y2 = round_away(boxes[k * 5 + 4] * p.spatialScale);
     var roiW = x2 - x1 + 1; if (roiW < 1) { roiW = 1; }
     var roiH = y2 - y1 + 1; if (roiH < 1) { roiH = 1; }
-    let binH = f32(roiH) / f32(p.outH);
-    let binW = f32(roiW) / f32(p.outW);
+    let binH = bin_size(roiH, p.outH);
+    let binW = bin_size(roiW, p.outW);
     var hstart = i32(floor(f32(ph) * binH)) + y1;
     var hend = i32(ceil(f32(ph + 1) * binH)) + y1;
     var wstart = i32(floor(f32(pw) * binW)) + x1;
