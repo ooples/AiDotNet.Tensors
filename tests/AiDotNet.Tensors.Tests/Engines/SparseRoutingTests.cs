@@ -452,4 +452,172 @@ public sealed class SparseRoutingTests
             AiDotNetEngine.Current = prior;
         }
     }
+
+    [Fact]
+    public void GraphMode_EnableInference_SparseRoutingWithLeafAndAuxiliaryTopKIndices_MatchesEagerAcrossReplays()
+    {
+        var engine = new CpuEngine();
+        var prior = AiDotNetEngine.Current;
+        AiDotNetEngine.Current = engine;
+        try
+        {
+            const int rows = 4, numEntries = 8, k = 3, channels = 5;
+            var scores = RandFloat([rows, numEntries], 81);
+            var values = RandFloat([rows, numEntries], 82);
+            var table = RandFloat([numEntries, channels], 83);
+            var leafIndices = RandIndices([rows, k], numEntries, 84);
+
+            // Case 1: EnableInference with leaf Tensor<int> indices.
+            AiDotNet.Tensors.Engines.Compilation.ICompiledPlan<float> leafPlan;
+            using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.EnableInference())
+            {
+                var gathered = engine.TensorGatherRowValues(values, leafIndices);
+                var weights = engine.Softmax(gathered, -1);
+                var mixed = engine.TopKWeightedRowMix(table, leafIndices, weights);
+                var counts = engine.TensorCountIndices<float>(leafIndices, numEntries);
+                var sumOut = engine.TensorAdd(
+                    engine.ReduceSum(mixed, [0, 1], keepDims: false),
+                    engine.TensorMultiplyScalar(engine.ReduceSum(counts, [0], keepDims: false), 0.1f));
+                leafPlan = scope.CompileInference<float>();
+                _ = sumOut;
+            }
+
+            using (leafPlan)
+            {
+                for (int step = 0; step < 3; step++)
+                {
+                    if (step > 0)
+                    {
+                        var freshValues = RandFloat([rows, numEntries], 90 + step);
+                        freshValues.AsSpan().CopyTo(values.AsWritableSpan());
+                        values.IncrementVersion();
+                    }
+
+                    var eagerGathered = engine.TensorGatherRowValues(values, leafIndices);
+                    var eagerWeights = engine.Softmax(eagerGathered, -1);
+                    var eagerMixed = engine.TopKWeightedRowMix(table, leafIndices, eagerWeights);
+                    var eagerCounts = engine.TensorCountIndices<float>(leafIndices, numEntries);
+                    var eagerSum = engine.TensorAdd(
+                        engine.ReduceSum(eagerMixed, [0, 1], keepDims: false),
+                        engine.TensorMultiplyScalar(engine.ReduceSum(eagerCounts, [0], keepDims: false), 0.1f));
+
+                    var actual = leafPlan.Execute();
+                    AssertClose(eagerSum.ToArray(), actual.ToArray(), $"leaf_inference_step_{step}");
+                }
+            }
+
+            // Case 2: EnableInference where TensorTopK's float output is unused (exercises DCE protection via DependOnProducer).
+            AiDotNet.Tensors.Engines.Compilation.ICompiledPlan<float> topKPlan;
+            using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.EnableInference())
+            {
+                _ = engine.TensorTopK(scores, k, -1, out var topIdx);
+                var gathered = engine.TensorGatherRowValues(values, topIdx);
+                var weights = engine.Softmax(gathered, -1);
+                var mixed = engine.TopKWeightedRowMix(table, topIdx, weights);
+                var counts = engine.TensorCountIndices<float>(topIdx, numEntries);
+                var outTensor = engine.TensorAdd(
+                    engine.ReduceSum(mixed, [0, 1], keepDims: false),
+                    engine.TensorMultiplyScalar(engine.ReduceSum(counts, [0], keepDims: false), 0.05f));
+                topKPlan = scope.CompileInference<float>();
+                _ = outTensor;
+            }
+
+            using (topKPlan)
+            {
+                for (int step = 0; step < 3; step++)
+                {
+                    var stepScores = RandFloat([rows, numEntries], 110 + step);
+                    _ = engine.TensorTopK(stepScores, k, -1, out var refIdx);
+                    var refGathered = engine.TensorGatherRowValues(values, refIdx);
+                    var refWeights = engine.Softmax(refGathered, -1);
+                    var refMixed = engine.TopKWeightedRowMix(table, refIdx, refWeights);
+                    var refCounts = engine.TensorCountIndices<float>(refIdx, numEntries);
+                    var expected = engine.TensorAdd(
+                        engine.ReduceSum(refMixed, [0, 1], keepDims: false),
+                        engine.TensorMultiplyScalar(engine.ReduceSum(refCounts, [0], keepDims: false), 0.05f));
+
+                    topKPlan.SetInputs(new[] { stepScores });
+                    var actual = topKPlan.Execute();
+                    AssertClose(expected.ToArray(), actual.ToArray(), $"topk_inference_step_{step}");
+                }
+            }
+        }
+        finally
+        {
+            AiDotNetEngine.Current = prior;
+        }
+    }
+
+    [Fact]
+    public void GraphMode_EnableTrainingAndProbe_AuxiliaryTopKSparseRouting_MatchesEagerTapeAcrossReplays()
+    {
+        var engine = new CpuEngine();
+        var prior = AiDotNetEngine.Current;
+        AiDotNetEngine.Current = engine;
+        try
+        {
+            const int rows = 5, numEntries = 10, k = 3, channels = 6;
+            var scores = RandFloat([rows, numEntries], 121);
+            var values = RandFloat([rows, numEntries], 122);
+            var table = RandFloat([numEntries, channels], 123);
+            var upstream = RandFloat([rows, channels], 124);
+
+            // Compile training plan with unused float TensorTopK return value, capture CompiledOpShapeCache,
+            // and verify storage-free EnableProbe(shapes.Snapshot()) + forward/gradients across mutated steps.
+            var shapes = new AiDotNet.Tensors.Engines.Compilation.CompiledOpShapeCache();
+            AiDotNet.Tensors.Engines.Compilation.ICompiledTrainingPlan<float> trainPlan;
+            using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.EnableTraining(new[] { values, table }))
+            {
+                scope.CompiledOpShapes = shapes;
+                _ = engine.TensorTopK(scores, k, -1, out var topIdx);
+                var gathered = engine.TensorGatherRowValues(values, topIdx);
+                var weights = engine.Softmax(gathered, -1);
+                var mixed = engine.TopKWeightedRowMix(table, topIdx, weights);
+                var loss = engine.ReduceSum(engine.TensorMultiply(mixed, upstream), [0, 1], keepDims: false);
+                trainPlan = scope.CompileTraining(new[] { values, table });
+                _ = loss;
+            }
+
+            using (var probe = AiDotNet.Tensors.Engines.Compilation.GraphMode.EnableProbe(shapes.Snapshot()))
+            {
+                _ = engine.TensorTopK(scores, k, -1, out var probeIdx);
+                var probeGathered = engine.TensorGatherRowValues(values, probeIdx);
+                var probeWeights = engine.Softmax(probeGathered, -1);
+                var probeMixed = engine.TopKWeightedRowMix(table, probeIdx, probeWeights);
+                var probeCounts = engine.TensorCountIndices<float>(probeIdx, numEntries);
+                Assert.Equal([rows, channels], probeMixed._shape);
+                Assert.Equal([numEntries], probeCounts._shape);
+            }
+
+            using (trainPlan)
+            {
+                for (int step = 0; step < 3; step++)
+                {
+                    var nextScores = RandFloat([rows, numEntries], 140 + step);
+                    nextScores.AsSpan().CopyTo(scores.AsWritableSpan());
+                    scores.IncrementVersion();
+
+                    var lossActual = trainPlan.Step();
+                    var dValuesActual = trainPlan.Gradients[0].ToArray();
+                    var dTableActual = trainPlan.Gradients[1].ToArray();
+
+                    using var tape = new GradientTape<float>();
+                    _ = engine.TensorTopK(scores, k, -1, out var refIdx);
+                    var refGathered = engine.TensorGatherRowValues(values, refIdx);
+                    var refWeights = engine.Softmax(refGathered, -1);
+                    var refMixed = engine.TopKWeightedRowMix(table, refIdx, refWeights);
+                    var refLoss = engine.ReduceSum(engine.TensorMultiply(refMixed, upstream), [0, 1], keepDims: false);
+                    var refGrads = tape.ComputeGradients(refLoss, [values, table]);
+
+                    AssertClose(refLoss.ToArray(), lossActual.ToArray(), $"train_loss_step_{step}");
+                    AssertClose(refGrads[values].ToArray(), dValuesActual, $"train_dValues_step_{step}");
+                    AssertClose(refGrads[table].ToArray(), dTableActual, $"train_dTable_step_{step}");
+                }
+            }
+        }
+        finally
+        {
+            AiDotNetEngine.Current = prior;
+        }
+    }
 }
