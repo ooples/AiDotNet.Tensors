@@ -114,8 +114,10 @@ void test_baseline()
 enum class In { F32, F16, BF16, FP8 };
 
 template <class E>
-void fill(In type, int count, std::vector<E>& raw, std::vector<double>& dec)
+// mfma: the values decode as an FP16 / BF16 MFMA reads them (aidn_emu::mfma16_input; only gfx90a flushes).
+void fill(In type, int count, std::vector<E>& raw, std::vector<double>& dec, bool mfma = false)
 {
+    const auto read = [mfma](float v, float minNormal) { return mfma ? aidn_emu::mfma16_input(v, minNormal) : v; };
     for (int i = 0; i < count; i++) {
         switch (type) {
         case In::F32: {
@@ -127,13 +129,15 @@ void fill(In type, int count, std::vector<E>& raw, std::vector<double>& dec)
         case In::F16: {
             _Float16 h = (_Float16)uniform(-2, 2);
             if constexpr (sizeof(E) == 2) raw.push_back(__builtin_bit_cast(unsigned short, h));
-            dec.push_back((double)(float)h);
+            // The contract decodes what the MFMA reads: gfx90a flushes a subnormal input (uniform(-2, 2) rounds to
+            // one now and then), as HipMatrixCoreNumerics.ReferenceGemm does with its flushInput.
+            dec.push_back((double)read((float)h, 0x1p-14f));
             break;
         }
         case In::BF16: {
             unsigned short v = (unsigned short)(__builtin_bit_cast(unsigned, (float)uniform(-2, 2)) >> 16);
             if constexpr (sizeof(E) == 2) raw.push_back(v);
-            dec.push_back(aidn_emu::bf16(v));
+            dec.push_back((double)read(aidn_emu::bf16(v), 0x1p-126f));
             break;
         }
         case In::FP8: {
@@ -157,8 +161,8 @@ void run_tuned(const char* name, In type, int bk, int tile,
             const float* ab = kAlphaBeta[(s[0] + cfg[0]) % 2];
             Gemm g{s[0], s[1], s[2], ab[0], ab[1], {}, {}, {}};
             std::vector<E> a, b;
-            fill(type, g.M * g.K, a, g.a);
-            fill(type, g.K * g.N, b, g.b);
+            fill(type, g.M * g.K, a, g.a, true);
+            fill(type, g.K * g.N, b, g.b, true);
             g.c0 = initial_c(g);
             auto c = g.c0;
             const int tilesM = (g.M + tile - 1) / tile, tilesN = (g.N + tile - 1) / tile;
