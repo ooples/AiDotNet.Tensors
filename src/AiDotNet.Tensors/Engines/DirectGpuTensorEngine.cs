@@ -5443,7 +5443,15 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // The device-authoritative values change without the host version moving, so a cached slice could be
             // stale: copy the view out of the flat buffer on the device for this read.
             var deviceCopy = backend.AllocateBuffer(length);
-            backend.Copy(pendingFlatBuffer, offset, deviceCopy, 0, length);
+            try
+            {
+                backend.Copy(pendingFlatBuffer, offset, deviceCopy, 0, length);
+            }
+            catch
+            {
+                deviceCopy.Dispose();
+                throw;
+            }
             view = deviceCopy;
             owned = true;
             return true;

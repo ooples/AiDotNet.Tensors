@@ -15,15 +15,18 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// </summary>
 public class PendingActivationViewTests
 {
+    private const int Rows = 4, Cols = 8;
+
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void ViewsOfAnArrayWithAPendingDownload_ReadTheDownloadedValues(bool viewsAreFreeAtAnyOffset)
+    [InlineData(true, 0, 2)]    // rows 0-1: offset 0, shorter than the array
+    [InlineData(false, 0, 2)]
+    [InlineData(true, 1, 3)]    // rows 1-2: nonzero offset
+    [InlineData(false, 1, 3)]
+    public void AViewOfAnArrayWithAPendingDownload_ReadsTheDownloadedValues(bool viewsAreFreeAtAnyOffset, int startRow, int endRow)
     {
         var (engine, _, _) = TestBufferViewsMockBackend.CreateEngine(viewsAreFreeAtAnyOffset);
         using (engine)
         {
-            const int Rows = 4, Cols = 8;
             var current = new float[Rows * Cols];
             for (int i = 0; i < current.Length; i++) current[i] = (i % 7) - 3f + 0.5f;
             // The host copy is stale (zeros, as for a freshly rented array); the pending download brings the
@@ -31,17 +34,14 @@ public class PendingActivationViewTests
             var y = new Tensor<float>(new[] { Rows, Cols });
             var host = Assert.IsType<float[]>(y.GetBackingArrayForCacheLookupUnsafe());
             AiDotNet.Tensors.Helpers.HostSync.Register(host, array => current.CopyTo((float[])array, 0));
+
+            var view = y.Slice(0, startRow, endRow);
             Assert.True(AiDotNet.Tensors.Helpers.HostSync.IsPending(host));
+            var twice = engine.TensorAdd(view, view).ToArray();
 
-            var prefix = y.Slice(0, 0, 2);    // rows 0-1: offset 0, shorter than the array
-            var offset = y.Slice(0, 1, 3);    // rows 1-2: nonzero offset
-            var prefixTwice = engine.TensorAdd(prefix, prefix).ToArray();
-            var offsetTwice = engine.TensorAdd(offset, offset).ToArray();
-
-            for (int i = 0; i < prefixTwice.Length; i++)
-                Assert.Equal(2f * current[i], prefixTwice[i]);
-            for (int i = 0; i < offsetTwice.Length; i++)
-                Assert.Equal(2f * current[Cols + i], offsetTwice[i]);
+            Assert.Equal((endRow - startRow) * Cols, twice.Length);
+            for (int i = 0; i < twice.Length; i++)
+                Assert.Equal(2f * current[startRow * Cols + i], twice[i]);
         }
     }
 }

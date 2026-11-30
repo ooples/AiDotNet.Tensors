@@ -42,6 +42,13 @@ public class KnowledgeDistillationGpuCpuTests
             loss = engine.TensorDistillationKlCrossEntropy(s, t, d, d is null ? idx : null, temperature, alpha);
         }
         var grad = tape.ComputeGradients(loss, new[] { s })[s];
+        if (engine is DirectGpuTensorEngine)
+        {
+            // Inputs are host tensors, so a CPU fallback returns host results; the GPU kernels return device
+            // results with a pending download. Checked before any read, so the comparison is never CPU against CPU.
+            Assert.True(loss.HasPendingGpuData, "the loss did not run on the GPU");
+            Assert.True(grad.HasPendingGpuData, "the gradient did not run on the GPU");
+        }
         return (loss.ToArray()[0], grad.ToArray());
     }
 
