@@ -16,6 +16,24 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels
         public static string GetSource() => @"
 #include <math.h>
 #include <float.h>
+// a / b rounded as IEEE division, as the CpuEngine divides: these kernels may compile with approximate division
+// (fast-math, or a language that allows ulps of error), and a floor or ceil of a bin edge then crosses an
+// integer (3/3 came back 0.99999994 and moved an RoIPool window a row). The quotient moves to whichever
+// neighbour leaves the smallest residual a - q * b, which fma computes with one rounding. A quotient of floats
+// is never a midpoint, so the nearest is unique. Non-positive or non-finite operands keep the plain quotient.
+__device__ __forceinline__ float div_rn(float a, float b) {
+    float q = a / b;
+    if (!(a > 0.0f) || !(b > 0.0f) || !(q > 0.0f) || q > 1e30f) return q;
+    for (int i = 0; i < 4; i++) {
+        float r = fabsf(fmaf(-q, b, a));
+        float up = __uint_as_float(__float_as_uint(q) + 1u);
+        float down = __uint_as_float(__float_as_uint(q) - 1u);
+        if (fabsf(fmaf(-up, b, a)) < r) q = up;
+        else if (fabsf(fmaf(-down, b, a)) < r) q = down;
+        else break;
+    }
+    return q;
+}
 
 __device__ __forceinline__ float bilinear_sample(
     const float* __restrict__ src, int planeBase,
@@ -63,11 +81,11 @@ extern ""C"" __global__ __launch_bounds__(256) void roi_align(
     float y2 = boxes[k * 5 + 4] * spatialScale - offset;
     float roiW = aligned ? (x2 - x1) : fmaxf(x2 - x1, 1.0f);
     float roiH = aligned ? (y2 - y1) : fmaxf(y2 - y1, 1.0f);
-    float binH = roiH / outH;
-    float binW = roiW / outW;
+    float binH = div_rn(roiH, (float)outH);
+    float binW = div_rn(roiW, (float)outW);
 
-    int ry = samplingRatio > 0 ? samplingRatio : (int)ceilf(roiH / outH);
-    int rx = samplingRatio > 0 ? samplingRatio : (int)ceilf(roiW / outW);
+    int ry = samplingRatio > 0 ? samplingRatio : (int)ceilf(div_rn(roiH, (float)outH));
+    int rx = samplingRatio > 0 ? samplingRatio : (int)ceilf(div_rn(roiW, (float)outW));
     // torchvision: an aligned RoI of zero or negative size has an empty sampling grid and averages to 0.
 
     int planeBase = (n * C + c) * H * W;
@@ -103,8 +121,8 @@ extern ""C"" __global__ __launch_bounds__(256) void roi_pool(
     int y2 = (int)roundf(boxes[k * 5 + 4] * spatialScale);
     int roiW = x2 - x1 + 1; if (roiW < 1) roiW = 1;
     int roiH = y2 - y1 + 1; if (roiH < 1) roiH = 1;
-    float binH = (float)roiH / outH;
-    float binW = (float)roiW / outW;
+    float binH = div_rn((float)roiH, (float)outH);
+    float binW = div_rn((float)roiW, (float)outW);
 
     int hstart = (int)floorf(ph * binH) + y1;
     int hend = (int)ceilf((ph + 1) * binH) + y1;
@@ -155,10 +173,10 @@ extern ""C"" __global__ __launch_bounds__(256) void ps_roi_align(
     float y2 = boxes[k * 5 + 4] * spatialScale;
     float roiW = fmaxf(x2 - x1, 0.1f);
     float roiH = fmaxf(y2 - y1, 0.1f);
-    float binH = roiH / outH;
-    float binW = roiW / outW;
-    int ry = samplingRatio > 0 ? samplingRatio : (int)ceilf(roiH / outH);
-    int rx = samplingRatio > 0 ? samplingRatio : (int)ceilf(roiW / outW);
+    float binH = div_rn(roiH, (float)outH);
+    float binW = div_rn(roiW, (float)outW);
+    int ry = samplingRatio > 0 ? samplingRatio : (int)ceilf(div_rn(roiH, (float)outH));
+    int rx = samplingRatio > 0 ? samplingRatio : (int)ceilf(div_rn(roiW, (float)outW));
     if (ry < 1) ry = 1;
     if (rx < 1) rx = 1;
 
@@ -196,8 +214,8 @@ extern ""C"" __global__ __launch_bounds__(256) void ps_roi_pool(
     float y1 = boxes[k * 5 + 2] * spatialScale;
     float x2 = boxes[k * 5 + 3] * spatialScale;
     float y2 = boxes[k * 5 + 4] * spatialScale;
-    float binH = fmaxf(y2 - y1, 0.1f) / outH;
-    float binW = fmaxf(x2 - x1, 0.1f) / outW;
+    float binH = div_rn(fmaxf(y2 - y1, 0.1f), (float)outH);
+    float binW = div_rn(fmaxf(x2 - x1, 0.1f), (float)outW);
 
     int c = (co * outH + ph) * outW + pw;
     // Guard against malformed PS-RoI: if C doesn't match outputChannels·outH·outW, bail out cleanly.
