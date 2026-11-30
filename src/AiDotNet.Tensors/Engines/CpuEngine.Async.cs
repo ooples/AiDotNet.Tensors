@@ -7,7 +7,9 @@ using AiDotNet.Tensors.LinearAlgebra;
 namespace AiDotNet.Tensors.Engines;
 
 // The CPU computes on the calling thread, so each task is already complete when it is returned. The synchronous
-// members are virtual: an engine derived from this one answers through its own overrides.
+// members are virtual: an engine derived from this one answers through its own overrides. The few that are not
+// (TensorSquare and the scalar reductions) are called through IEngine, so a derived engine's explicit
+// implementation (DirectGpuTensorEngine's device path) answers rather than the CPU's.
 public partial class CpuEngine : IAsyncEngine
 {
     /// <inheritdoc/>
@@ -119,7 +121,7 @@ public partial class CpuEngine : IAsyncEngine
     public ValueTask<Tensor<T>> TensorSquareAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return new ValueTask<Tensor<T>>(TensorSquare(tensor));
+        return new ValueTask<Tensor<T>>(((IEngine)this).TensorSquare(tensor));
     }
 
     /// <inheritdoc/>
@@ -168,20 +170,20 @@ public partial class CpuEngine : IAsyncEngine
     public ValueTask<T> TensorSumAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return new ValueTask<T>(TensorSum(tensor));
+        return new ValueTask<T>(((IEngine)this).TensorSum(tensor));
     }
 
     /// <inheritdoc/>
     public ValueTask<T> TensorMaxValueAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return new ValueTask<T>(TensorMaxValue(tensor));
+        return new ValueTask<T>(((IEngine)this).TensorMaxValue(tensor));
     }
 
     /// <inheritdoc/>
     public ValueTask<T> TensorMinValueAsync<T>(Tensor<T> tensor, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return new ValueTask<T>(TensorMinValue(tensor));
+        return new ValueTask<T>(((IEngine)this).TensorMinValue(tensor));
     }
 }

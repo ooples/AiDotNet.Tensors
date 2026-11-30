@@ -497,10 +497,14 @@ internal sealed partial class HostAwaitableBackend : IAwaitableGpuBackend
     }
 
     // Completes asynchronously, so the engine's continuations run as they do after a device operation.
+    /// <summary>When set, every kernel waits for this task before computing: holds an operation in flight.</summary>
+    public Task? Gate { get; set; }
+
     private async Task Run(Action compute)
     {
         Interlocked.Increment(ref _kernels);
         await Task.Yield();
+        if (Gate is { } gate) await gate.ConfigureAwait(false);
         if (Failure is { } failure) throw failure;
         if (Unsupported) throw new NotSupportedException("The host backend was told not to support this.");
         compute();

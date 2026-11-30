@@ -161,6 +161,13 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     private IExecutionStream<T>? _cachedStream;
     private readonly object _streamLock = new();
 
+    // Routed ExecuteAsync(IAsyncEngine) calls still running, and whether Dispose deferred releasing the pinned buffers
+    // and storage leases to the last of them: Dispose cannot wait for one (in a browser that wait would block the
+    // event loop the execution needs), so the execution that finishes last releases them. Guarded by _routedLock.
+    private readonly object _routedLock = new();
+    private int _routedInFlight;
+    private bool _releaseDeferred;
+
     /// <summary>
     /// Upstream final-output tensor that this plan was last stitched onto,
     /// or <c>null</c> if this plan has never been a stitch target.
@@ -475,7 +482,6 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // Framework). Likewise a plan compiled for a GPU engine keeps its device-resident buffers and graph replay.
         if (!IsCpuEngine(_engine) || (asyncEngine is IEngine syncTwin && IsCpuEngine(syncTwin)))
             return ExecuteAsync(cancellationToken);
-        if (_disposed) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
         for (int i = 0; i < _sourcePlans.Length; i++)
         {
             if (_sourcePlans[i]._disposed)
@@ -484,15 +490,40 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                     $"Stitched plan's source at index {i} has been disposed.");
         }
         cancellationToken.ThrowIfCancellationRequested();
+        lock (_routedLock)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
+            _routedInFlight++;
+        }
         return ExecuteStepsAsync(asyncEngine, cancellationToken);
     }
 
     private async ValueTask<Tensor<T>> ExecuteStepsAsync(IAsyncEngine asyncEngine, CancellationToken cancellationToken)
     {
+        try
+        {
+            return await ExecuteRoutedStepsAsync(asyncEngine, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            bool release;
+            lock (_routedLock)
+            {
+                release = --_routedInFlight == 0 && _releaseDeferred;
+                if (release) _releaseDeferred = false;
+            }
+            if (release) ReleasePinnedStorage();
+        }
+    }
+
+    private async ValueTask<Tensor<T>> ExecuteRoutedStepsAsync(IAsyncEngine asyncEngine, CancellationToken cancellationToken)
+    {
         var steps = _steps;
         for (int i = 0; i < steps.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            // No step starts once Dispose has begun; the buffers stay valid until this execution ends.
+            if (Volatile.Read(ref _disposed)) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
             var step = steps[i];
             // Recording is suspended around each synchronous part only: the suspension is thread-local, and the
             // continuation after an await may run on another thread.
@@ -1859,8 +1890,11 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     }
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        lock (_routedLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
         GC.SuppressFinalize(this);
 
         // Free the captured CUDA graph (if any) before the buffers it references are torn down,
@@ -1896,6 +1930,20 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         }
         streamToDispose?.Dispose();
 
+        // A routed ExecuteAsync still running reads the pinned buffers: the last one to finish releases them.
+        lock (_routedLock)
+        {
+            if (_routedInFlight > 0)
+            {
+                _releaseDeferred = true;
+                return;
+            }
+        }
+        ReleasePinnedStorage();
+    }
+
+    private void ReleasePinnedStorage()
+    {
         foreach (var handle in _pinnedHandles)
         {
             if (handle.IsAllocated)

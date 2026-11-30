@@ -242,6 +242,16 @@ public sealed class AwaitableTwinsVisionAudioTests
             var watched = VisionAudioInputs.Values(6, 1, 2, 4, 5);
             var result = await engine.InterpolateAsync(watched, new[] { 6, 3 }, InterpolateMode.Bilinear);
             VisionAudioInputs.AssertClose(cpu.Interpolate(watched, new[] { 6, 3 }, InterpolateMode.Bilinear), result, 0f, "taped");
+            // The edge is on the tape: the gradient of the sum reaches the input, as through the synchronous call.
+            var gradient = tape.ComputeGradients(cpu.ReduceSum(result, null), new[] { watched })[watched];
+            Tensor<float> expectedGradient;
+            using (var reference = new GradientTape<float>())
+            {
+                var direct = cpu.Interpolate(watched, new[] { 6, 3 }, InterpolateMode.Bilinear);
+                expectedGradient = reference.ComputeGradients(cpu.ReduceSum(direct, null), new[] { watched })[watched];
+            }
+            Assert.Contains(expectedGradient.ToArray(), g => g != 0f);
+            VisionAudioInputs.AssertClose(expectedGradient, gradient, 0f, "taped gradient");
         }
         Assert.Equal(0, backend.Kernels);
 
@@ -343,10 +353,21 @@ public sealed class AwaitableTwinsVisionAudioGpuTests
             var actual = (await engine.MuLawEncodingAsync(wave, channels)).ToArray();
             Assert.Equal(before + 1, counter.Kernels);
             var expected = cpu.MuLawEncoding(wave, channels).ToArray();
+            var samples = wave.ToArray();
             Assert.Equal(expected.Length, actual.Length);
+            double mu = channels - 1;
             for (int i = 0; i < expected.Length; i++)
-                Assert.True(Math.Abs(expected[i] - actual[i]) <= 1, $"qc={channels} element {i}: expected {expected[i]}, got {actual[i]}");
-            Assert.True(expected.Zip(actual, (e, a) => e == a).Count(x => x) >= expected.Length - 3, $"qc={channels}: too many ties");
+            {
+                Assert.True(actual[i] >= 0 && actual[i] <= channels - 1, $"qc={channels} element {i}: code {actual[i]} out of range");
+                if (actual[i] == expected[i]) continue;
+                // Off by one only at a tie: the CPU's unrounded code, (y + 1) mu / 2 + 0.5, within float rounding of an integer.
+                double x = Math.Max(-1, Math.Min(1, (double)samples[i]));
+                double y = Math.Sign(x) * Math.Log(1 + mu * Math.Abs(x)) / Math.Log(1 + mu);
+                double scaled = (y + 1) * 0.5 * mu + 0.5;
+                double fromTie = Math.Abs(scaled - Math.Round(scaled));
+                Assert.True(Math.Abs(expected[i] - actual[i]) == 1 && fromTie < 1e-3,
+                    $"qc={channels} element {i}: expected {expected[i]}, got {actual[i]} ({fromTie:R} of a code from a tie)");
+            }
         }
     }
 }

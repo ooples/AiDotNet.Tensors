@@ -282,15 +282,13 @@ public sealed class DirectGpuEngine : IDisposable
     private static IDirectGpuBackend? TryCreateBackend(string backendName, out string? failure)
     {
         failure = null;
-#if NET5_0_OR_GREATER
         // No native backend loads in WebAssembly, and a browser has no synchronous GPU backend (#1811): the engine runs
         // on the CPU there, and WebGPU is reached through the awaitable backend (AsyncEngine.CreateAsync).
-        if (OperatingSystem.IsBrowser())
+        if (BrowserPlatform.IsBrowser)
         {
             failure = "a browser has no synchronous GPU backend; use AsyncEngine for WebGPU";
             return null;
         }
-#endif
         var backend = backendName.ToLowerInvariant() switch
         {
             "cuda" => TryCreateCudaBackend(out failure),

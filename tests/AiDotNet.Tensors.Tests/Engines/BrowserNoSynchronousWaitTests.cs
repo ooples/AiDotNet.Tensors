@@ -194,22 +194,13 @@ public sealed class BrowserNoSynchronousWaitTests
     }
 
     // CUDA, HIP, OpenCL, Vulkan and Metal load native libraries, which WebAssembly cannot: none of them exists in a browser,
-    // and both places that create one for an engine refuse there first (checked below).
+    // and both places that create one for an engine refuse there before attempting one (BrowserBackendRefusalTests runs
+    // their browser branch and counts the attempts).
     private static readonly string[] NativeBackendNamespaces =
         new[] { "CUDA", "HIP", "OpenCL", "Vulkan", "Metal" }.Select(n => "AiDotNet.Tensors.Engines.DirectGpu." + n).ToArray();
 
     private static bool IsNativeBackend(Type? type)
         => type?.Namespace is { } ns && NativeBackendNamespaces.Any(n => ns == n || ns.StartsWith(n + ".", StringComparison.Ordinal));
-
-    [Fact]
-    public void Engine_backend_creation_refuses_in_a_browser_before_any_native_backend()
-    {
-        var isBrowser = typeof(OperatingSystem).GetMethod(nameof(OperatingSystem.IsBrowser))!;
-        var factory = typeof(DirectGpuBackendFactory).GetMethod("CreateInternal", BindingFlags.NonPublic | BindingFlags.Static)!;
-        var engine = typeof(DirectGpuEngine).GetMethod("TryCreateBackend", BindingFlags.NonPublic | BindingFlags.Static)!;
-        foreach (var method in new MethodBase[] { factory, engine })
-            Assert.Contains(Callees(method), c => c.MetadataToken == isBrowser.MetadataToken && c.Module == isBrowser.Module);
-    }
 
     private static bool IsWithin(Type? type, Type outer)
     {

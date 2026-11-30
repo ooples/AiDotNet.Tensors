@@ -327,6 +327,8 @@ public sealed partial class AwaitableGpuTensorEngine
         int k = boxes._shape[0];
         int channels = outputChannels ?? c;
         if (channels <= 0 || !FitsInt(out int size, k, channels, outputHeight, outputWidth)) return Completed(onCpu);
+        // Position-sensitive pooling needs one input channel per output channel and bin; the CPU reports any other count.
+        if (outputChannels is int oc && (long)oc * outputHeight * outputWidth != c) return Completed(onCpu);
         return OnDevice(new[] { input, boxes }, size, new[] { k, channels, outputHeight, outputWidth }, GpuElementType.Float32,
             (be, inputs, output) => kernel(be, inputs[0], inputs[1], output, n, c, h, w, k), onCpu);
     }
@@ -349,6 +351,9 @@ public sealed partial class AwaitableGpuTensorEngine
             (be, inputs, output) => be.AmplitudeToDBAsync(inputs[0], output, length, minAmplitude, 0f, clipTopDb: false), onCpu);
     }
 
+    // 2^16 channels keep float32's error under 1/256 of a code; 256 (8-bit audio) is the usual count.
+    private const int MaxDeviceMuLawChannels = 1 << 16;
+
     /// <inheritdoc/>
     public ValueTask<Tensor<int>> MuLawEncodingAsync<T>(Tensor<T> input, int quantizationChannels = 256,
         CancellationToken cancellationToken = default)
@@ -356,11 +361,14 @@ public sealed partial class AwaitableGpuTensorEngine
         cancellationToken.ThrowIfCancellationRequested();
         if (input is null) throw new ArgumentNullException(nameof(input));
         Func<Tensor<int>> onCpu = () => _cpu.MuLawEncoding(input, quantizationChannels);
-        if (DeviceKind<T>() != GpuElementType.Float32 || quantizationChannels < 2 || input.Length == 0)
+        // The kernel computes each code in float32 and writes it as a float. Its rounding error grows with the code
+        // range (about qc * 2^-24 of a code), so channel counts past MaxDeviceMuLawChannels go to the CPU, where the
+        // highest codes would otherwise round to a neighbour or, past 2^24, not be representable at all.
+        if (DeviceKind<T>() != GpuElementType.Float32 || quantizationChannels < 2 || quantizationChannels > MaxDeviceMuLawChannels
+            || input.Length == 0)
             return new ValueTask<Tensor<int>>(onCpu());
         int length = input.Length;
         var shape = input.Shape.ToArray();
-        // The kernel writes each code as a float holding an integer in [0, qc - 1]: exact in float for any int qc.
         return OnDeviceFloat(new[] { FloatOperand(input) }, new[] { length }, zeroOutputs: false,
             (be, inputs, outputs) => be.MuLawEncodingAsync(inputs[0], outputs[0], length, quantizationChannels),
             results =>
@@ -419,7 +427,7 @@ public sealed partial class AwaitableGpuTensorEngine
         int gcd = GreatestCommonDivisor(origRate, newRate);
         int up = newRate / gcd, down = origRate / gcd;
         // The synchronous engine's filter: the same taps as the CPU's windowed sinc.
-        int halfWidth = Math.Max(8, Math.Min(256, up * 8));
+        int halfWidth = (int)Math.Max(8L, Math.Min(256L, (long)up * 8));
         long outLength = (long)inLen * up / down;
         int leading = waveform.Length / inLen;
         // The kernel places each output with 32-bit integer math (ot = q * up + r), which needs up * down < 2^31.

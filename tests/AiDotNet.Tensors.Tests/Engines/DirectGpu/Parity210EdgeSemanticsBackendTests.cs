@@ -26,11 +26,14 @@ public sealed class Parity210EdgeSemanticsBackendTests
     private static readonly float[] Dividends =
     {
         7f, -7f, 5.5f, -0f, 0f, 3f, -2.5f, 1e-3f, 7f, -7f, 5.5f, -0f, 2.25f, -1.75f, 9f, -9f, 0.5f,
+        // A NaN dividend: 0 over either zero (the zero-divisor rule comes first), NaN over anything else.
+        float.NaN, float.NaN, NegativeNaN, float.NaN,
     };
 
     private static readonly float[] Divisors =
     {
         0f, 0f, -0f, 0f, -0f, float.NaN, 0f, -0f, 3f, 3f, -2f, 2f, 0.5f, -0.75f, float.PositiveInfinity, 4f, -0.3f,
+        0f, -0f, 0f, 2f,
     };
 
     private static readonly float[] Magnitudes =

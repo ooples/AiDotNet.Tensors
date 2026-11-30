@@ -339,7 +339,8 @@ public sealed class CpuAsyncShapeIndexTests
         Assert.Equal(new[] { 1f, 4f, 7f }, gather.Result.ToArray());
         var scatter = engine.StridedScatterAsync(source, new Vector<float>(new[] { -1f, -2f }), 0, 5);
         Assert.True(scatter.IsCompleted);
-        Assert.Equal(-2f, source[5]);
+        await scatter; // a faulted task is complete too
+        Assert.Equal(new[] { -1f, 1f, 2f, 3f, 4f, -2f, 6f, 7f, 8f, 9f }, source.ToArray());
 
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();

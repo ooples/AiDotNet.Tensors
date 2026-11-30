@@ -625,12 +625,13 @@ public partial class CpuEngine : ITensorLevelEngine
 
         if (count < 0)
         {
-            count = offset < source.Length ? (source.Length - offset + stride - 1) / stride : 0;
+            // 1 + (length - offset - 1) / stride: the rounded-up form overflows for a stride near int.MaxValue.
+            count = offset < source.Length ? 1 + (source.Length - offset - 1) / stride : 0;
         }
 
         if (count == 0) return new Vector<T>(0);
 
-        int lastIndex = offset + (count - 1) * stride;
+        long lastIndex = offset + (long)(count - 1) * stride;
         if (lastIndex >= source.Length)
             throw new ArgumentOutOfRangeException(nameof(count),
                 $"Strided gather would access index {lastIndex} but source length is {source.Length}.");
@@ -691,7 +692,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (stride <= 0) throw new ArgumentOutOfRangeException(nameof(stride), "Stride must be positive.");
 
         int count = source.Length;
-        int lastIndex = count > 0 ? offset + (count - 1) * stride : -1;
+        long lastIndex = count > 0 ? offset + (long)(count - 1) * stride : -1;
         if (lastIndex >= destination.Length)
             throw new ArgumentOutOfRangeException(nameof(source),
                 $"Strided scatter would access index {lastIndex} but destination length is {destination.Length}.");

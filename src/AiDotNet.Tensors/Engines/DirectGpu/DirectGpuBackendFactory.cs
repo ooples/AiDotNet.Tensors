@@ -161,18 +161,22 @@ public static class DirectGpuBackendFactory
         ILogger? logger)
     {
         var required = GpuBackendOptions.RequiredBackend;
-        if (required != GpuBackendType.None) return CreateRequired(required, preference, deviceIndex, logger);
 
-#if NET5_0_OR_GREATER
         // A browser has no synchronous GPU backend (#1811): WebGPU there completes on the page's event loop, which a
         // synchronous wait would block, and no native backend loads in WebAssembly. Synchronous engine calls run on the
-        // CPU; GPU work in a browser goes through the awaitable backend (AsyncEngine.CreateAsync).
-        if (OperatingSystem.IsBrowser())
+        // CPU; GPU work in a browser goes through the awaitable backend (AsyncEngine.CreateAsync). Decided before any
+        // backend is attempted, a required one included: that one cannot be met here, so it is reported, not tried.
+        if (BrowserPlatform.IsBrowser)
         {
+            if (required != GpuBackendType.None)
+                throw new InvalidOperationException(
+                    $"{nameof(GpuBackendOptions)}.{nameof(GpuBackendOptions.RequiredBackend)} is {required}, but a browser " +
+                    "has no synchronous GPU backend; use AsyncEngine for WebGPU.");
             logger?.LogInformation("Running in a browser: synchronous GPU backends are unavailable; use AsyncEngine for WebGPU.");
             return null;
         }
-#endif
+
+        if (required != GpuBackendType.None) return CreateRequired(required, preference, deviceIndex, logger);
 
         // Detect vendor first
         _detectedVendor = DetectVendor();

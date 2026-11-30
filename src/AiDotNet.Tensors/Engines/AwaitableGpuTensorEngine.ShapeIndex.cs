@@ -192,9 +192,10 @@ public sealed partial class AwaitableGpuTensorEngine
         int diagLen = shape[rank - 1];
         long matSize = diagLen + Math.Abs((long)offset);
         int batch = tensor.Length / diagLen;
-        long outLength = batch * matSize * matSize;
-        if (outLength > int.MaxValue)
+        // matSize is below 2^32, so its square fits a long; the batch is checked by division, not by multiplying.
+        if (matSize > int.MaxValue || matSize * matSize > int.MaxValue / batch)
             return Completed(() => _cpu.TensorDiagEmbed(tensor, offset));
+        long outLength = batch * matSize * matSize;
         var outShape = new int[rank + 1];
         Array.Copy(shape, outShape, rank - 1);
         outShape[rank - 1] = outShape[rank] = (int)matSize;
@@ -410,7 +411,9 @@ public sealed partial class AwaitableGpuTensorEngine
         float eps = (float)epsilon;
         return OnDeviceScope<(Tensor<T>, Tensor<T>, Tensor<T>)>(async (be, buffers) =>
         {
-            var x = Track(buffers, UploadFloat(input));
+            // One host copy for both uploads: the second happens after awaits, when the caller may have written input.
+            var inputData = (float[])(object)input.ToArray();
+            var x = Track(buffers, be.AllocateBuffer(inputData));
             var g = Track(buffers, UploadFloat(gamma));
             var b = Track(buffers, UploadFloat(beta));
             var y = Track(buffers, be.AllocateBuffer(input.Length));
@@ -423,7 +426,7 @@ public sealed partial class AwaitableGpuTensorEngine
             float inverse = 1f / features;
             await be.GemmAsync(x, column, mean, rows, 1, features, inverse).ConfigureAwait(false);
             // centred = x - mean · onesᵀ, then the mean of its squares.
-            var centred = Track(buffers, UploadFloat(input));
+            var centred = Track(buffers, be.AllocateBuffer(inputData));
             await be.GemmAsync(mean, column, centred, rows, features, 1, -1f, 1f).ConfigureAwait(false);
             var squares = Track(buffers, be.AllocateBuffer(input.Length));
             await be.SquareAsync(centred, squares, input.Length).ConfigureAwait(false);
@@ -455,8 +458,10 @@ public sealed partial class AwaitableGpuTensorEngine
         int planes = input.Length / (height * width);
         var outShape = (int[])shape.Clone();
         long outHeight = (long)height + padTop + padBottom, outWidth = (long)width + padLeft + padRight;
+        // Each extent is below 2^32, so their product fits a long only once both are checked.
+        if (outHeight > int.MaxValue || outWidth > int.MaxValue || outHeight * outWidth > int.MaxValue / planes)
+            return Completed(onCpu);
         long outLength = planes * outHeight * outWidth;
-        if (outLength > int.MaxValue) return Completed(onCpu);
         outShape[rank - 2] = (int)outHeight;
         outShape[rank - 1] = (int)outWidth;
         float fill = (float)(object)padValue!;
@@ -538,7 +543,7 @@ public sealed partial class AwaitableGpuTensorEngine
         Func<Vector<T>> onCpu = () => _cpu.StridedGather(source, offset, stride, count);
         if (DeviceKind<T>() != GpuElementType.Float32 || offset < 0 || stride <= 0 || source.Length == 0)
             return new ValueTask<Vector<T>>(onCpu());
-        int taken = count >= 0 ? count : offset < source.Length ? (source.Length - offset + stride - 1) / stride : 0;
+        int taken = count >= 0 ? count : offset < source.Length ? 1 + (source.Length - offset - 1) / stride : 0;
         if (taken == 0 || offset + (long)(taken - 1) * stride >= source.Length)
             return new ValueTask<Vector<T>>(onCpu());
         var data = (float[])(object)source.ToArray();
@@ -574,9 +579,7 @@ public sealed partial class AwaitableGpuTensorEngine
             var dst = Track(buffers, be.AllocateBuffer(target));
             await be.StridedScatterAsync(src, dst, offset, stride, count).ConfigureAwait(false);
             var written = await be.DownloadBufferAsync(dst).ConfigureAwait(false);
-            // Only the scattered elements change.
-            var output = ((Vector<float>)(object)destination).GetDataArray();
-            for (int i = 0, index = offset; i < count; i++, index += stride) output[index] = written[index];
+            WriteScattered((Vector<float>)(object)destination, written, offset, stride, count);
             return null;
         }, () =>
         {
@@ -708,15 +711,29 @@ public sealed partial class AwaitableGpuTensorEngine
         return true;
     }
 
-    // Indices already known to lie in [0, bound).
+    // Only the scattered elements change. Written through the destination's own span (a view's elements, not a copy),
+    // then its write observer runs, so a cached device copy of the old values is not reused.
+    private static void WriteScattered(Vector<float> destination, float[] written, int offset, int stride, int count)
+    {
+        try
+        {
+            using var lease = destination.LeaseWritable();
+            var span = lease.Span;
+            for (int i = 0, index = offset; i < count; i++, index += stride) span[index] = written[index];
+        }
+        finally
+        {
+            destination.NotifyWrittenThroughLease();
+        }
+    }
+
+    // Indices already known to lie in [0, bound). The set grows with the indices, not with the axis.
     private static bool Distinct(int[] indices, int bound)
     {
-        var seen = new bool[bound];
+        if (indices.Length < 2) return true;
+        var seen = new HashSet<int>();
         foreach (int index in indices)
-        {
-            if (seen[index]) return false;
-            seen[index] = true;
-        }
+            if (!seen.Add(index)) return false;
         return true;
     }
 }

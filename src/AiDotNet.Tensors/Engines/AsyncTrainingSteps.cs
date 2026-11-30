@@ -68,11 +68,18 @@ public static class AsyncTrainingSteps
     /// <summary>Plain SGD: <c>parameter -= learningRate * gradient</c>, in place.</summary>
     public static async ValueTask SgdStepAsync<T>(this IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient, T learningRate,
         CancellationToken cancellationToken = default)
+        => (await ComputeSgdStepAsync(engine, parameter, gradient, learningRate, cancellationToken).ConfigureAwait(false))();
+
+    // Computes the update without writing it: the returned action writes it. Nothing is written if the computation
+    // is cancelled or fails, so an optimizer can commit every parameter of a step together.
+    internal static async ValueTask<Action> ComputeSgdStepAsync<T>(IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient,
+        T learningRate, CancellationToken cancellationToken)
     {
         ValidateOperands(engine, parameter, gradient);
+        ValidateLearningRate(learningRate);
         var step = await engine.TensorMultiplyScalarAsync(gradient, learningRate, cancellationToken).ConfigureAwait(false);
         var updated = await engine.TensorSubtractAsync(parameter, step, cancellationToken).ConfigureAwait(false);
-        parameter.CopyFromArray(updated.ToArray());
+        return () => parameter.CopyFromArray(updated.ToArray());
     }
 
     /// <summary>
@@ -81,15 +88,25 @@ public static class AsyncTrainingSteps
     /// </summary>
     public static async ValueTask SgdMomentumStepAsync<T>(this IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient,
         Tensor<T> velocity, T learningRate, T momentum, CancellationToken cancellationToken = default)
+        => (await ComputeSgdMomentumStepAsync(engine, parameter, gradient, velocity, learningRate, momentum, cancellationToken)
+            .ConfigureAwait(false))();
+
+    internal static async ValueTask<Action> ComputeSgdMomentumStepAsync<T>(IAsyncEngine engine, Tensor<T> parameter,
+        Tensor<T> gradient, Tensor<T> velocity, T learningRate, T momentum, CancellationToken cancellationToken)
     {
         ValidateOperands(engine, parameter, gradient);
         ValidateState(parameter, velocity, nameof(velocity));
+        ValidateLearningRate(learningRate);
+        ValidateSgdMomentum(MathHelper.GetNumericOperations<T>().ToDouble(momentum), nameof(momentum));
         var decayed = await engine.TensorMultiplyScalarAsync(velocity, momentum, cancellationToken).ConfigureAwait(false);
         var nextVelocity = await engine.TensorAddAsync(decayed, gradient, cancellationToken).ConfigureAwait(false);
         var step = await engine.TensorMultiplyScalarAsync(nextVelocity, learningRate, cancellationToken).ConfigureAwait(false);
         var updated = await engine.TensorSubtractAsync(parameter, step, cancellationToken).ConfigureAwait(false);
-        velocity.CopyFromArray(nextVelocity.ToArray());
-        parameter.CopyFromArray(updated.ToArray());
+        return () =>
+        {
+            velocity.CopyFromArray(nextVelocity.ToArray());
+            parameter.CopyFromArray(updated.ToArray());
+        };
     }
 
     /// <summary>
@@ -100,6 +117,12 @@ public static class AsyncTrainingSteps
     public static async ValueTask AdamStepAsync<T>(this IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient,
         Tensor<T> firstMoment, Tensor<T> secondMoment, int step, T learningRate, T beta1, T beta2, T epsilon,
         CancellationToken cancellationToken = default)
+        => (await ComputeAdamStepAsync(engine, parameter, gradient, firstMoment, secondMoment, step, learningRate, beta1, beta2,
+            epsilon, cancellationToken).ConfigureAwait(false))();
+
+    internal static async ValueTask<Action> ComputeAdamStepAsync<T>(IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient,
+        Tensor<T> firstMoment, Tensor<T> secondMoment, int step, T learningRate, T beta1, T beta2, T epsilon,
+        CancellationToken cancellationToken)
     {
         ValidateOperands(engine, parameter, gradient);
         ValidateState(parameter, firstMoment, nameof(firstMoment));
@@ -108,6 +131,8 @@ public static class AsyncTrainingSteps
         var ops = MathHelper.GetNumericOperations<T>();
         double b1 = ops.ToDouble(beta1);
         double b2 = ops.ToDouble(beta2);
+        ValidateLearningRate(learningRate);
+        ValidateAdamHyperparameters(b1, b2, ops.ToDouble(epsilon));
         T oneMinusB1 = ops.FromDouble(1.0 - b1);
         T oneMinusB2 = ops.FromDouble(1.0 - b2);
         T correction1 = ops.FromDouble(1.0 / (1.0 - Math.Pow(b1, step)));
@@ -130,9 +155,39 @@ public static class AsyncTrainingSteps
         var delta = await engine.TensorMultiplyScalarAsync(direction, learningRate, cancellationToken).ConfigureAwait(false);
         var updated = await engine.TensorSubtractAsync(parameter, delta, cancellationToken).ConfigureAwait(false);
 
-        firstMoment.CopyFromArray(m.ToArray());
-        secondMoment.CopyFromArray(v.ToArray());
-        parameter.CopyFromArray(updated.ToArray());
+        return () =>
+        {
+            firstMoment.CopyFromArray(m.ToArray());
+            secondMoment.CopyFromArray(v.ToArray());
+            parameter.CopyFromArray(updated.ToArray());
+        };
+    }
+
+    private static void ValidateLearningRate<T>(T learningRate)
+        => ValidateLearningRate(MathHelper.GetNumericOperations<T>().ToDouble(learningRate), nameof(learningRate));
+
+    internal static void ValidateLearningRate(double learningRate, string name)
+    {
+        if (double.IsNaN(learningRate) || double.IsInfinity(learningRate) || learningRate < 0)
+            throw new ArgumentOutOfRangeException(name, learningRate, "The learning rate must be finite and not negative.");
+    }
+
+    internal static void ValidateSgdMomentum(double momentum, string name)
+    {
+        if (double.IsNaN(momentum) || double.IsInfinity(momentum) || momentum < 0)
+            throw new ArgumentOutOfRangeException(name, momentum, "The momentum must be finite and not negative.");
+    }
+
+    // Adam's bias corrections divide by 1 - beta^t, so each beta must lie in [0, 1); epsilon keeps the denominator
+    // above zero, so it must be finite and positive.
+    internal static void ValidateAdamHyperparameters(double beta1, double beta2, double epsilon)
+    {
+        if (!(beta1 >= 0 && beta1 < 1))
+            throw new ArgumentOutOfRangeException(nameof(beta1), beta1, "beta1 must lie in [0, 1).");
+        if (!(beta2 >= 0 && beta2 < 1))
+            throw new ArgumentOutOfRangeException(nameof(beta2), beta2, "beta2 must lie in [0, 1).");
+        if (!(epsilon > 0) || double.IsInfinity(epsilon))
+            throw new ArgumentOutOfRangeException(nameof(epsilon), epsilon, "epsilon must be finite and positive.");
     }
 
     private static void ValidateOperands<T>(IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient)

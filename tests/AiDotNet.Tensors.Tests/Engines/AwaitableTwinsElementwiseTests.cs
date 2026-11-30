@@ -82,6 +82,8 @@ internal static class ElementwiseTwinCases
     {
         float.NaN, float.PositiveInfinity, float.NegativeInfinity, 0f, -0f, float.MaxValue, -float.MaxValue,
         float.Epsilon, -float.Epsilon, 1f, -1f, 1e-30f, 3.5f,
+        // NaN with its sign bit set: copysign must still treat it as not negative.
+        BitConverter.ToSingle(BitConverter.GetBytes(unchecked((int)0xFFC00000u)), 0),
     };
 
     // Every third element a special value, the rest ordinary.
@@ -148,6 +150,10 @@ internal static class ElementwiseTwinCases
             new("hypot", e => e.TensorHypotAsync(a, b), c => c.TensorHypot(a, b), 0f, 1e-5f),
             // Sign sources include -0, +0, NaN and the infinities; magnitudes include them too.
             new("copysign", e => e.TensorCopysignAsync(special, signSource), c => c.TensorCopysign(special, signSource), 0f, 0f),
+            // Finite magnitudes against the special sign sources: a NaN source (either sign bit) gives +|a|, which the
+            // case above cannot show, since its magnitude is NaN wherever its sign source is.
+            new("copysign finite magnitude", e => e.TensorCopysignAsync(a, signSource), c => c.TensorCopysign(a, signSource),
+                0f, 0f),
             new("fmod", e => e.TensorFmodAsync(a, divisor), c => c.TensorFmod(a, divisor), 1e-6f, 1e-5f),
             new("remainder", e => e.TensorRemainderAsync(a, divisor), c => c.TensorRemainder(a, divisor), 1e-6f, 1e-5f),
             new("float power", e => e.TensorFloatPowerAsync(positive, exponent), c => c.TensorFloatPower(positive, exponent), 0f, 1e-5f),

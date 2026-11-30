@@ -410,9 +410,11 @@ __kernel void parity210_remainder(
     int gid = get_global_id(0);
     if (gid >= size) return;
     float av = a[gid], bv = b[gid];
-    // NaN on the bit pattern: -cl-finite-math-only lets the compiler drop the NaN a floor-based remainder would carry.
+    // A zero divisor gives 0 whatever the dividend, NaN included, as IEngine.TensorRemainder; tested on the bits, since
+    // -cl-finite-math-only lets the compiler assume no operand is NaN.
+    if ((as_uint(bv) & 0x7FFFFFFFu) == 0u) { out[gid] = 0.0f; return; }
+    // Otherwise NaN in either operand gives NaN, which the same flag would let a floor-based remainder drop.
     if (xf_isnan(as_uint(av)) || xf_isnan(as_uint(bv))) { out[gid] = as_float(0x7FC00000u); return; }
-    if (bv == 0.0f) { out[gid] = 0.0f; return; } // as IEngine.TensorRemainder
     float q = floor(av / bv);
     out[gid] = av - q * bv;
 }
