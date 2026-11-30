@@ -43,8 +43,6 @@ public partial class MetalBackend : IGatedDeltaNetBackwardBackend, IGatedDeltaRu
     // key-column slice), every reduction in a fixed order and every output element stored (deterministic, no atomics,
     // no zero-fill); with several slices dV/dG come out as per-slice partials that gla_scan_backward_reduce_slices adds
     // in slice order.
-    internal const int GlaSliceThreads = 256;
-    internal const int GlaSliceColumns = 16;
 
     public void GlaScanBackward(
         IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
@@ -55,9 +53,10 @@ public partial class MetalBackend : IGatedDeltaNetBackwardBackend, IGatedDeltaRu
             throw new ArgumentOutOfRangeException(nameof(batch), "GLA dimensions must be positive.");
         if (modelDim != numHeads * headDim)
             throw new ArgumentException($"modelDim ({modelDim}) must equal numHeads * headDim ({numHeads * headDim}).");
-        if (headDim > 256)
-            throw new InvalidOperationException($"GLA headDim ({headDim}) exceeds max (256).");
-        int nSlices = (headDim + GlaSliceColumns - 1) / GlaSliceColumns;
+        if (headDim > MetalRecurrenceKernels.MaxHeadDim)
+            throw new InvalidOperationException($"GLA headDim ({headDim}) exceeds max ({MetalRecurrenceKernels.MaxHeadDim}).");
+        const int GlaSliceThreads = MetalRecurrenceKernels.GlaSliceThreads;
+        int nSlices = (headDim + MetalRecurrenceKernels.GlaSliceColumns - 1) / MetalRecurrenceKernels.GlaSliceColumns;
         long groupsLong = checked((long)batch * numHeads * nSlices);
         long nVLong = checked((long)batch * seqLen * modelDim), nGLong = checked((long)batch * seqLen * numHeads);
         if (groupsLong * GlaSliceThreads > int.MaxValue || (nVLong + nGLong) * nSlices > int.MaxValue)

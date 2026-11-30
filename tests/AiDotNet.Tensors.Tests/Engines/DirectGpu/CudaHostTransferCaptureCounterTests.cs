@@ -142,6 +142,30 @@ public class CudaHostTransferCaptureCounterTests
         }
     }
 
+    /// <summary>A byte-buffer copy is one host transfer: the wrappers and the raw byte copies they call count it once.</summary>
+    [SkippableFact]
+    public void Each_byte_copy_counts_exactly_once_under_a_capture_depth()
+    {
+        using var backend = OpenBackendOrSkip();
+        using var bytes = backend.AllocateByteBuffer(N);
+        var calls = new (string Name, Action Call)[]
+        {
+            ("DownloadByteBuffer", () => backend.DownloadByteBuffer(bytes, N)),
+            ("UploadByteBuffer", () => backend.UploadByteBuffer(bytes, new byte[N])),
+            ("DownloadBytes", () => backend.DownloadBytes(bytes, N)),
+            ("UploadBytes", () => backend.UploadBytes(bytes, new byte[N])),
+        };
+        foreach (var (name, call) in calls)
+        {
+            backend.Synchronize();
+            long before = backend.HostTransfersDuringCapture;
+            UnderCaptureDepth(call);
+            backend.Synchronize();
+            Assert.True(backend.HostTransfersDuringCapture == before + 1,
+                $"{name} counted {backend.HostTransfersDuringCapture - before} transfers, expected 1");
+        }
+    }
+
     [SkippableFact]
     public void A_synchronous_allocation_counts_under_a_capture_depth()
     {

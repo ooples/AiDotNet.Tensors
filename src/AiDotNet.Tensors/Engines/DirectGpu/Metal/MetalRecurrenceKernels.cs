@@ -15,6 +15,12 @@ internal static class MetalRecurrenceKernels
     /// </summary>
     public const int MaxHeadDim = 256;
 
+    /// <summary>gla_scan_backward_slices' threads per threadgroup and the most key columns one threadgroup (slice) owns.
+    /// Must equal <c>GLA_SL_THREADS</c> and <c>GLA_SL_CW</c> in <see cref="Source"/>: the dispatcher's slice count and
+    /// threadgroup size come from these.</summary>
+    internal const int GlaSliceThreads = 256;
+    internal const int GlaSliceColumns = 16;
+
     public const string Source = @"
 #include <metal_stdlib>
 #include <metal_math>

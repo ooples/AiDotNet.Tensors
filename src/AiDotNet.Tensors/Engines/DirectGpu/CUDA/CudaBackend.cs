@@ -3125,7 +3125,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public byte[] DownloadByteBuffer(IGpuBuffer buffer, int byteCount)
     {
-        CountHostTransferIfCapturing();
+        // Counted once, by DownloadBytes / UploadBytes, which direct callers reach as well.
         if (byteCount < 0)
             throw new ArgumentOutOfRangeException(nameof(byteCount), "Byte count must be non-negative.");
         if (byteCount > buffer.SizeInBytes)
@@ -3137,7 +3137,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public void UploadByteBuffer(IGpuBuffer buffer, byte[] data)
     {
-        CountHostTransferIfCapturing();
+        // Counted once, by DownloadBytes / UploadBytes, which direct callers reach as well.
         if (data is null)
             throw new ArgumentNullException(nameof(data));
         if (data.LongLength > buffer.SizeInBytes)
@@ -19768,6 +19768,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (headDim > Kernels.CudaGlaKernels.MaxHeadDim)
             throw new InvalidOperationException(
                 $"GLA headDim ({headDim}) exceeds max ({Kernels.CudaGlaKernels.MaxHeadDim}).");
+        // Every path writes these extents: a direct caller's undersized or null buffer is rejected before any launch.
+        long tokenElements = (long)batch * seqLen * modelDim, gateElements = (long)batch * seqLen * numHeads;
+        if (tokenElements > int.MaxValue || gateElements > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(batch), "GLA extents exceed int.MaxValue elements.");
+        RequireGlaBuffer(dOut, tokenElements, nameof(dOut));
+        RequireGlaBuffer(q, tokenElements, nameof(q));
+        RequireGlaBuffer(k, tokenElements, nameof(k));
+        RequireGlaBuffer(v, tokenElements, nameof(v));
+        RequireGlaBuffer(gate, gateElements, nameof(gate));
+        RequireGlaBuffer(dQ, tokenElements, nameof(dQ));
+        RequireGlaBuffer(dK, tokenElements, nameof(dK));
+        RequireGlaBuffer(dV, tokenElements, nameof(dV));
+        RequireGlaBuffer(dG, gateElements, nameof(dG));
 
         using var _ = PushContext();
         // The kernel is chosen from the shape alone (never from free memory), so a shape always reduces in the same
@@ -19789,6 +19802,14 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                 GlaScanBackwardSlices(dOut, q, k, v, gate, dQ, dK, dV, dG, batch, seqLen, modelDim, numHeads, headDim);
                 break;
         }
+    }
+
+    private static void RequireGlaBuffer(IGpuBuffer buffer, long elements, string name)
+    {
+        if (buffer is null) throw new ArgumentNullException(name);
+        if (buffer.Handle == IntPtr.Zero) throw new ArgumentException("The GLA buffer has no device allocation.", name);
+        if (buffer.Size < elements)
+            throw new ArgumentException($"The GLA buffer holds {buffer.Size} elements; the shape needs {elements}.", name);
     }
 
     /// <summary>The CUDA GLA backward kernels.</summary>
@@ -19873,8 +19894,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
         // One block per (batch, head, key-column slice). With several slices dV/dG come out as per-slice partials (one
         // scratch buffer, dV's then dG's) that gla_scan_backward_reduce_slices adds in slice order.
+        // The partials are written by one launch and read by the next: storage of this call's own, released in stream
+        // order after the reduction, so no other producer on the stream can write them in between. The checkpoints are
+        // written and read inside the one slice launch.
         var ckptBuf = EnsureRecurrenceBackwardScratchA((int)ckptLong);
-        IGpuBuffer? parts = nSlices > 1 ? EnsureRecurrenceBackwardScratchC((int)partsLong) : null;
+        using IGpuBuffer? parts = nSlices > 1 ? AllocateStreamOrderedScratchBufferUninitialized((int)partsLong) : null;
 
         IntPtr pdo = dOut.Handle, pq = q.Handle, pk = k.Handle, pv = v.Handle, pg = gate.Handle;
         IntPtr pck = ckptBuf.Handle;
@@ -20120,18 +20144,20 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     internal static long GlaChunkParallelRowElements(int seqLen, int numHeads, int headDim)
     {
         int chunk = GlaChunkParallelChunk(headDim);
-        return 2L * numHeads * ((seqLen + chunk - 1) / chunk) * headDim * headDim;
+        return 2L * numHeads * (((long)seqLen + chunk - 1) / chunk) * headDim * headDim;
     }
 
     private static int GlaChunkParallelChunk(int headDim)
-        => headDim <= 32 ? 8 : headDim <= 64 ? 6 : headDim <= 96 ? Kernels.CudaGlaKernels.ChunkR3
+        => headDim <= 32 ? Kernels.CudaGlaKernels.ChunkR1 : headDim <= 64 ? Kernels.CudaGlaKernels.ChunkR2
+            : headDim <= 96 ? Kernels.CudaGlaKernels.ChunkR3
             : headDim <= 128 ? Kernels.CudaGlaKernels.ChunkR4 : Kernels.CudaGlaKernels.ChunkR8;
 
     /// <summary>Caps the batch rows per chunk-parallel pass (tests: grouping must not change any bit).</summary>
     [ThreadStatic] internal static int GlaChunkParallelMaxRowsOverride;
 
-    private long _glaCpRowsKey = -1;
-    private int _glaCpRows;
+    // The batch rows per chunk-parallel pass last sized for a shape, published as one value.
+    private sealed record GlaChunkParallelRowGroup(long RowPair, int Batch, int Rows);
+    private GlaChunkParallelRowGroup? _glaCpRowGroup;
 
     private unsafe void GlaScanBackwardChunkParallel(
         IGpuBuffer dOut, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer gate,
@@ -20153,31 +20179,43 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
         // The checkpoint pair is up to the whole trajectory for 2-4 step chunks, so it is sized for as many batch rows
         // as fit and the rows run in groups of that size. Rows are independent and each block's reductions are local,
-        // so the grouping changes no bit of the result; it depends on memory only for speed. Growing the buffer
-        // allocates the new one before freeing the old, so a group must fit in half of the free memory; the group size
-        // is kept per shape while the buffer still holds it (no device-memory query per call).
+        // so the grouping changes no bit of the result; it depends on memory only for speed. A group fits half of the
+        // free device memory and what remains of the memory budget; a budget refusal halves it and tries again. The
+        // size is kept per shape (no device-memory query per call). Each pass's checkpoint kernel writes the pair and
+        // its chunk kernel reads it: storage of this call's own, released in stream order after the last pass, so no
+        // other producer on the stream can write it in between.
         int rowsPerPass = (int)Math.Min(batch, int.MaxValue / rowPair);
         if (GlaChunkParallelMaxRowsOverride > 0) rowsPerPass = Math.Min(rowsPerPass, GlaChunkParallelMaxRowsOverride);
-        long have = _recurrenceBwdScratchA is { } current && current.Handle != IntPtr.Zero ? current.Size : 0;
-        if (rowPair * rowsPerPass > have)
+        if (Volatile.Read(ref _glaCpRowGroup) is { } sized && sized.RowPair == rowPair && sized.Batch == batch)
         {
-            long key = rowPair * 65536L + batch;
-            if (_glaCpRowsKey == key && rowPair * _glaCpRows <= have && _glaCpRows <= rowsPerPass)
-                rowsPerPass = _glaCpRows;
-            else
+            rowsPerPass = Math.Min(rowsPerPass, sized.Rows);
+        }
+        else
+        {
+            long bytes = long.MaxValue;
+            if (TryGetDeviceMemory(out ulong free, out _)) bytes = (long)Math.Min(free / 2, (ulong)long.MaxValue);
+            if (_memoryAccount?.LimitBytes is long limit) bytes = Math.Min(bytes, Math.Max(0, limit - _memoryAccount.ReservedBytes));
+            rowsPerPass = (int)Math.Max(1, Math.Min(rowsPerPass, bytes / sizeof(float) / rowPair));
+        }
+        IGpuBuffer ckptPair;
+        while (true)
+        {
+            int groups = (batch + rowsPerPass - 1) / rowsPerPass;
+            rowsPerPass = (batch + groups - 1) / groups;
+            try
             {
-                int fits = (int)Math.Min(rowsPerPass, have / rowPair);
-                if (TryGetDeviceMemory(out ulong free, out _))
-                    fits = (int)Math.Max(fits, Math.Min(rowsPerPass, (long)(free / 2 / sizeof(float)) / rowPair));
-                rowsPerPass = Math.Max(1, fits);
-                _glaCpRowsKey = key;
-                _glaCpRows = rowsPerPass;
+                ckptPair = AllocateStreamOrderedScratchBufferUninitialized((int)(rowPair * rowsPerPass));
+                break;
+            }
+            catch (GpuOutOfMemoryException) when (rowsPerPass > 1)
+            {
+                rowsPerPass = (rowsPerPass + 1) / 2;
             }
         }
-        int passes = (batch + rowsPerPass - 1) / rowsPerPass;
-        rowsPerPass = (batch + passes - 1) / passes;
+        if (GlaChunkParallelMaxRowsOverride <= 0)
+            Volatile.Write(ref _glaCpRowGroup, new GlaChunkParallelRowGroup(rowPair, batch, rowsPerPass));
+        using var ownedCkpt = ckptPair;
         long ckptElemsL = rowPair / 2 * rowsPerPass;
-        var ckptPair = EnsureRecurrenceBackwardScratchA((int)(ckptElemsL * 2));
 
         IntPtr phCkpt = ckptPair.Handle;
         IntPtr pdhCkpt = new IntPtr(ckptPair.Handle.ToInt64() + ckptElemsL * sizeof(float));

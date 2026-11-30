@@ -282,6 +282,8 @@ internal static partial class DirectConvAvx2
         int strideH, int strideW, int padH, int padW, int outputHeight, int outputWidth, int targetTasks)
     {
         int taskTarget = targetTasks > 0 ? targetTasks : TargetForwardTasks;
+        // Read once: the unit follows a public option, and two tasks sharing a boundary must compute it alike.
+        int shareUnit = StridedShareUnit;
         // Every phase origin lies within a kernel extent of the gradient plane, so a kernel-sized border covers all reads.
         int borderH = kernelHeight, borderW = kernelWidth;
         int paddedH = outputHeight + 2 * borderH, paddedW = outputWidth + 2 * borderW;
@@ -312,7 +314,7 @@ internal static partial class DirectConvAvx2
                 var geometry = new ForwardGeometry(batch, gradBlocks, paddedH * paddedW * Block, paddedW, inChannels,
                     tapsH, tapsW, 1, 1, 1, 1, gridH, gridW, (originRow * paddedW + originCol) * Block,
                     height, width, strideH, strideW, ry, rx);
-                int chunks = (geometry.TotalPositions + StridedShareUnit - 1) / StridedShareUnit;
+                int chunks = (geometry.TotalPositions + shareUnit - 1) / shareUnit;
                 phases.Add((geometry, packedOffset, firstH, tapsH, firstW, tapsW, chunks));
                 packedOffset += outChannels * inChannels * tapsH * tapsW;
             }
@@ -360,7 +362,7 @@ internal static partial class DirectConvAvx2
             // At least four position triples per phase in a share: shorter runs cost more in setup than they save. Where
             // the 512-bit row kernel runs a share holds whole twelves, so no share ends on six-position stubs (a 256 -> 512
             // 8x8 stride-2 phase has 128 positions; triples cut it into shares the row kernel mostly skipped).
-            int sharesPerTile = StridedShareUnit == PositionUnroll
+            int sharesPerTile = shareUnit == PositionUnroll
                 ? Math.Max(1, Math.Min(minChunks / 4, (taskTarget + tiles - 1) / tiles))
                 : Math.Max(1, Math.Min(minChunks, (taskTarget + tiles - 1) / tiles));
             CpuParallelSettings.ParallelForOrSerial(0, tiles * sharesPerTile,
@@ -371,7 +373,8 @@ internal static partial class DirectConvAvx2
                     foreach (var phase in phases)
                     {
                         int total = phase.Geometry.TotalPositions;
-                        int first = ShareBound(total, share, sharesPerTile), last = ShareBound(total, share + 1, sharesPerTile);
+                        int first = ShareBound(total, share, sharesPerTile, shareUnit);
+                        int last = ShareBound(total, share + 1, sharesPerTile, shareUnit);
                         if (first >= last) continue;
                         if (s_stagedStore)
                             ForwardTileRuns(packedGrad, packedKernel, phase.KernelOffset, dest, destOffset, accumulate, phase.Geometry, tile, first, last, interleaved: interleave);
@@ -387,9 +390,9 @@ internal static partial class DirectConvAvx2
             pool.Return(packedKernel);
         }
     }
-    // Start of share `share` of `shares` over `total` positions, on a StridedShareUnit boundary (the last ends at total).
-    private static int ShareBound(int total, int share, int shares)
-        => share >= shares ? total : Math.Min(total, (int)((long)total * share / shares) / StridedShareUnit * StridedShareUnit);
+    // Start of share `share` of `shares` over `total` positions, on a `unit` boundary (the last ends at total).
+    private static int ShareBound(int total, int share, int shares, int unit)
+        => share >= shares ? total : Math.Min(total, (int)((long)total * share / shares) / unit * unit);
 
     // Positions a strided input-gradient share is a multiple of: the 512-bit row kernel's twelve where it runs.
     private static int StridedShareUnit => UseAvx512Forward && s_useRowKernel512 ? RowPositions512 : PositionUnroll;

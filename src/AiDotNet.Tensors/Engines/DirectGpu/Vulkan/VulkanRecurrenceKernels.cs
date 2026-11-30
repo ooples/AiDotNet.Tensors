@@ -303,9 +303,13 @@ void main() {
     // is stored, so nothing needs zero-filling. 8 columns keep shared memory at 12.3 KB, under Vulkan's 16 KB minimum.
     internal const int GlaSliceColumns = 8;
 
-    public static string GlaBackwardSlices => Header + @"
+    /// <summary>The largest head GlaBackwardSlices takes: its dV tile holds this many rows.</summary>
+    internal const int GlaSliceMaxHeadDim = 256;
+
+    public static string GlaBackwardSlices => Header
+        + "#define SL_CW " + GlaSliceColumns + "\n"
+        + "#define SL_MAX_HEADDIM " + GlaSliceMaxHeadDim + "\n" + @"
 #define SL_THREADS 256
-#define SL_CW 8
 #define SL_W 32
 #define SL_EPT 8
 layout(set=0,binding=0) readonly buffer DOb { float dOut[]; };
@@ -322,7 +326,7 @@ layout(set=0,binding=10) writeonly buffer DGb { float dGp[]; };
 layout(push_constant) uniform PC { uint batch; uint seqLen; uint modelDim; uint numHeads; uint headDim; uint chunk; uint nSlices; };
 shared float red[3 * SL_THREADS];
 shared float gsum[SL_CW];
-shared float tile[256 * (SL_CW + 1)];
+shared float tile[SL_MAX_HEADDIM * (SL_CW + 1)];
 void main() {
     int B=int(batch), SL=int(seqLen), MD=int(modelDim), NH=int(numHeads), HD=int(headDim), CH=int(chunk), NS=int(nSlices);
     int grp = int(gl_WorkGroupID.x);

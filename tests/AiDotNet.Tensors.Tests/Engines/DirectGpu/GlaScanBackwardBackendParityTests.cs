@@ -265,6 +265,9 @@ public sealed class GlaScanBackwardBackendParityTests
                     CudaBackend.GlaBackwardPathOverride = path;
                     void Run() => backend.GlaScanBackward(dOutB, ins[0], ins[1], ins[2], ins[3], outs[0], outs[1], outs[2], outs[3], b, sl, md, h, d);
                     Run(); backend.Synchronize();
+                    // The warm-up ran the path being timed (outside the timed samples): a forced path the backend ignored
+                    // would otherwise be reported under the wrong name.
+                    Assert.Equal(path ?? CudaBackend.SelectGlaBackwardPath(sl, h, d), CudaBackend.LastGlaBackwardPath);
                     var samples = new double[9];
                     for (int r = 0; r < samples.Length; r++)
                     {

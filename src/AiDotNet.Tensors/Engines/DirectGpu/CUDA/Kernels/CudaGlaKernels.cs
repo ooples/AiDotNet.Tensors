@@ -25,6 +25,10 @@ internal static class CudaGlaKernels
     /// <summary>Chunk lengths of the chunk-parallel backward for heads of 65-96, 97-128 and 129-256: the longest whose
     /// (chunk - 1) * 32 * (32 * R) floats of shared S_{t-1} rows plus the reduction buffers fit 48 KB.</summary>
     internal const int ChunkR3 = 4;
+    /// <summary>Chunk lengths for heads of up to 32 and 33-64 (r1, r2): their S_{t-1} rows are narrower, so longer
+    /// chunks fit the same shared memory.</summary>
+    internal const int ChunkR1 = 8;
+    internal const int ChunkR2 = 6;
     internal const int ChunkR4 = 3;
     internal const int ChunkR8 = 2;
     /// <summary>The most key columns one gla_scan_backward_slices block (slice) owns: one per warp lane.</summary>
@@ -45,6 +49,8 @@ internal static class CudaGlaKernels
             + "#define GLA_CHUNK_WARPS " + ChunkWarpsPerBlock + "\n"
             + "#define GLA_CHUNK_ROWS_PER_WARP " + ChunkRowsPerWarp + "\n"
             + "#define GLA_CHUNK_TILE_ROWS " + ChunkTileRows + "\n"
+            + "#define GLA_CHUNK_R1 " + ChunkR1 + "\n"
+            + "#define GLA_CHUNK_R2 " + ChunkR2 + "\n"
             + "#define GLA_CHUNK_R3 " + ChunkR3 + "\n"
             + "#define GLA_CHUNK_R4 " + ChunkR4 + "\n"
             + "#define GLA_CHUNK_R8 " + ChunkR8 + "\n"
@@ -569,24 +575,24 @@ __device__ __forceinline__ void gla_bwd_chunk(
 extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_ckpt_r1(
     const float* dOut, const float* Q, const float* K, const float* V, const float* G,
     float* Hckpt, float* dHckpt, float* dV, int batch, int seqLen, int modelDim, int numHeads, int headDim)
-{ gla_bwd_ckpt<1, 8>(dOut, Q, K, V, G, Hckpt, dHckpt, dV, batch, seqLen, modelDim, numHeads, headDim); }
+{ gla_bwd_ckpt<1, GLA_CHUNK_R1>(dOut, Q, K, V, G, Hckpt, dHckpt, dV, batch, seqLen, modelDim, numHeads, headDim); }
 
 extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_chunk_r1(
     const float* dOut, const float* Q, const float* K, const float* V, const float* G,
     const float* Hckpt, const float* dHckpt, float* dQ, float* dK, float* dG,
     int batch, int seqLen, int modelDim, int numHeads, int headDim)
-{ gla_bwd_chunk<1, 8, 1>(dOut, Q, K, V, G, Hckpt, dHckpt, dQ, dK, dG, batch, seqLen, modelDim, numHeads, headDim); }
+{ gla_bwd_chunk<1, GLA_CHUNK_R1, 1>(dOut, Q, K, V, G, Hckpt, dHckpt, dQ, dK, dG, batch, seqLen, modelDim, numHeads, headDim); }
 
 extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_ckpt_r2(
     const float* dOut, const float* Q, const float* K, const float* V, const float* G,
     float* Hckpt, float* dHckpt, float* dV, int batch, int seqLen, int modelDim, int numHeads, int headDim)
-{ gla_bwd_ckpt<2, 6>(dOut, Q, K, V, G, Hckpt, dHckpt, dV, batch, seqLen, modelDim, numHeads, headDim); }
+{ gla_bwd_ckpt<2, GLA_CHUNK_R2>(dOut, Q, K, V, G, Hckpt, dHckpt, dV, batch, seqLen, modelDim, numHeads, headDim); }
 
 extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_chunk_r2(
     const float* dOut, const float* Q, const float* K, const float* V, const float* G,
     const float* Hckpt, const float* dHckpt, float* dQ, float* dK, float* dG,
     int batch, int seqLen, int modelDim, int numHeads, int headDim)
-{ gla_bwd_chunk<2, 6, 2>(dOut, Q, K, V, G, Hckpt, dHckpt, dQ, dK, dG, batch, seqLen, modelDim, numHeads, headDim); }
+{ gla_bwd_chunk<2, GLA_CHUNK_R2, 2>(dOut, Q, K, V, G, Hckpt, dHckpt, dQ, dK, dG, batch, seqLen, modelDim, numHeads, headDim); }
 
 extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_ckpt_r3(
     const float* dOut, const float* Q, const float* K, const float* V, const float* G,
@@ -811,8 +817,8 @@ extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan
 // at most 32 columns; one SLW-warp block per (batch, head, slice): lane c owns column slice*sw + c and warp w owns rows
 // di = w + j*SLW, all in registers. The recurrence is elementwise in the state, so a slice's forward pass and checkpoints
 // (Ckpt: the state entering each chunk) need nothing from other slices. Going backward, a chunk's states are rebuilt in
-// registers from its checkpoint (CH > 0: the CH states of a CH-step chunk are kept in registers; CH = 0: each position's
-// S_{t-1} is replayed from the checkpoint), so no per-position state is written to memory: the old scratch traffic,
+// registers from its checkpoint (each position's S_{t-1} is replayed from the checkpoint), so no per-position state is
+// written to memory: the old scratch traffic,
 // 2*batch*heads*seqLen*headDim^2 floats, was the bandwidth floor of every checkpointed kernel.
 // Per position all reductions run in a fixed order with one barrier: dQ/dK/dG column sums go through a double-buffered
 // [warp][column] buffer and are finished by a transposed warp-shuffle tree; dV row sums are pre-reduced over lane
@@ -897,7 +903,7 @@ __device__ __forceinline__ void gla_slices_step(
     par ^= 1;
 }
 
-template <int SLW, int SLE, int CH>
+template <int SLW, int SLE>
 __device__ __forceinline__ void gla_bwd_slices(
     const float* __restrict__ dOut, const float* __restrict__ Q, const float* __restrict__ K,
     const float* __restrict__ V, const float* __restrict__ G, float* __restrict__ Ckpt,
@@ -919,7 +925,6 @@ __device__ __forceinline__ void gla_bwd_slices(
     bool own = c < cols;
     int hOff = h * headDim;
     long hh = (long)headDim * headDim;
-    if (CH > 0) chunk = CH;
     int nChunks = (seqLen + chunk - 1) / chunk;
     long nV = (long)batch * seqLen * modelDim;
     long nG = (long)batch * seqLen * numHeads;
@@ -969,55 +974,25 @@ __device__ __forceinline__ void gla_bwd_slices(
             int di = w + j * SLW;
             C[j] = (own && nChunks > 1 && di < headDim) ? Ckpt[ck + (long)di * headDim] : 0.0f;
         }
-        if (CH > 0) {
-            // Sb[l] = S_{t0+l} for l < CH - 1 (S_{t1-1} is never needed as a previous state).
-            float Sb[CH > 1 ? CH - 1 : 1][SLE];
+        for (int t = t1 - 1; t >= t0; t--) {
+            // S_{t-1}, replayed from the chunk checkpoint.
+            float Sp[SLE];
 #pragma unroll
-            for (int l = 0; l + 1 < CH; l++) {
-                int u = t0 + l;
-                bool live = own && u + 1 < t1;
-                int uOff = (b * seqLen + (live ? u : t0)) * modelDim + hOff;
-                float gu = live ? G[(b * seqLen + u) * numHeads + h] : 0.0f;
-                float ku = live ? K[uOff + ki] : 0.0f;
+            for (int j = 0; j < SLE; j++) Sp[j] = C[j];
+            if (own) {
+                for (int u = t0; u < t; u++) {
+                    int uOff = (b * seqLen + u) * modelDim + hOff;
+                    float gu = G[(b * seqLen + u) * numHeads + h];
+                    float ku = K[uOff + ki];
 #pragma unroll
-                for (int j = 0; j < SLE; j++) {
-                    int di = w + j * SLW;
-                    float prev = l == 0 ? C[j] : Sb[l > 0 ? l - 1 : 0][j];
-                    Sb[l][j] = (live && di < headDim) ? gu * prev + V[uOff + di] * ku : prev;
-                }
-            }
-#pragma unroll
-            for (int l = CH - 1; l >= 0; l--) {
-                if (t0 + l >= t1) continue;
-                if (l == 0)
-                    gla_slices_step<SLW, SLE>(sh, C, dS, dOut, Q, K, V, G, dQ, dK, dVpart, dGpart, t0, b, h, seqLen,
-                        modelDim, numHeads, headDim, hOff, slice, k0, cols, ki, own, c, w, tid, rc, rg, nV, nG, par, pendingG);
-                else
-                    gla_slices_step<SLW, SLE>(sh, Sb[l > 0 ? l - 1 : 0], dS, dOut, Q, K, V, G, dQ, dK, dVpart, dGpart,
-                        t0 + l, b, h, seqLen, modelDim, numHeads, headDim, hOff, slice, k0, cols, ki, own, c, w, tid, rc,
-                        rg, nV, nG, par, pendingG);
-            }
-        } else {
-            for (int t = t1 - 1; t >= t0; t--) {
-                // S_{t-1}, replayed from the chunk checkpoint.
-                float Sp[SLE];
-#pragma unroll
-                for (int j = 0; j < SLE; j++) Sp[j] = C[j];
-                if (own) {
-                    for (int u = t0; u < t; u++) {
-                        int uOff = (b * seqLen + u) * modelDim + hOff;
-                        float gu = G[(b * seqLen + u) * numHeads + h];
-                        float ku = K[uOff + ki];
-#pragma unroll
-                        for (int j = 0; j < SLE; j++) {
-                            int di = w + j * SLW;
-                            if (di < headDim) Sp[j] = gu * Sp[j] + V[uOff + di] * ku;
-                        }
+                    for (int j = 0; j < SLE; j++) {
+                        int di = w + j * SLW;
+                        if (di < headDim) Sp[j] = gu * Sp[j] + V[uOff + di] * ku;
                     }
                 }
-                gla_slices_step<SLW, SLE>(sh, Sp, dS, dOut, Q, K, V, G, dQ, dK, dVpart, dGpart, t, b, h, seqLen,
-                    modelDim, numHeads, headDim, hOff, slice, k0, cols, ki, own, c, w, tid, rc, rg, nV, nG, par, pendingG);
             }
+            gla_slices_step<SLW, SLE>(sh, Sp, dS, dOut, Q, K, V, G, dQ, dK, dVpart, dGpart, t, b, h, seqLen,
+                modelDim, numHeads, headDim, hOff, slice, k0, cols, ki, own, c, w, tid, rc, rg, nV, nG, par, pendingG);
         }
     }
     __syncthreads();
@@ -1033,21 +1008,21 @@ extern ""C"" __global__ __launch_bounds__(512) void gla_scan_backward_slices_w16
     const float* dOut, const float* Q, const float* K, const float* V, const float* G, float* Ckpt,
     float* dQ, float* dK, float* dVpart, float* dGpart,
     int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk, int nSlices)
-{ gla_bwd_slices<16, 4, 0>(dOut, Q, K, V, G, Ckpt, dQ, dK, dVpart, dGpart,
+{ gla_bwd_slices<16, 4>(dOut, Q, K, V, G, Ckpt, dQ, dK, dVpart, dGpart,
     batch, seqLen, modelDim, numHeads, headDim, chunk, nSlices); }
 
 extern ""C"" __global__ __launch_bounds__(512) void gla_scan_backward_slices_w16e8(
     const float* dOut, const float* Q, const float* K, const float* V, const float* G, float* Ckpt,
     float* dQ, float* dK, float* dVpart, float* dGpart,
     int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk, int nSlices)
-{ gla_bwd_slices<16, 8, 0>(dOut, Q, K, V, G, Ckpt, dQ, dK, dVpart, dGpart,
+{ gla_bwd_slices<16, 8>(dOut, Q, K, V, G, Ckpt, dQ, dK, dVpart, dGpart,
     batch, seqLen, modelDim, numHeads, headDim, chunk, nSlices); }
 
 extern ""C"" __global__ __launch_bounds__(1024) void gla_scan_backward_slices_w32e8(
     const float* dOut, const float* Q, const float* K, const float* V, const float* G, float* Ckpt,
     float* dQ, float* dK, float* dVpart, float* dGpart,
     int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk, int nSlices)
-{ gla_bwd_slices<32, 8, 0>(dOut, Q, K, V, G, Ckpt, dQ, dK, dVpart, dGpart,
+{ gla_bwd_slices<32, 8>(dOut, Q, K, V, G, Ckpt, dQ, dK, dVpart, dGpart,
     batch, seqLen, modelDim, numHeads, headDim, chunk, nSlices); }
 
 // Adds the per-slice dV / dG partials of gla_scan_backward_slices in slice order (deterministic).

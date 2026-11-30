@@ -18,8 +18,10 @@ internal static class HipGlaKernels
     // path's expectation that headDim = modelDim / numHeads is modest.
     public const int MaxHeadDim = 256;
 
-    /// <summary>gla_scan_backward_slices (the CUDA kernel's source, unchanged): threads per block and the most key
-    /// columns one block (slice) owns. Plain shared-memory reductions, so the 64-lane CDNA wavefront needs nothing else.</summary>
+    /// <summary>gla_scan_backward_slices, the HIP implementation (256-thread blocks, shared-memory reductions and a
+    /// Scratch workspace; not the CUDA slice kernel, which uses 512 or 1,024 threads and warp shuffles): threads per
+    /// block and the most key columns one block (slice) owns. Plain shared-memory reductions, so the 64-lane CDNA
+    /// wavefront needs nothing else.</summary>
     internal const int SliceThreads = 256;
     internal const int SliceColumns = 32;
 
