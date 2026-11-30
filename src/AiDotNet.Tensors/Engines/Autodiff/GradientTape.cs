@@ -212,6 +212,29 @@ public sealed class GradientTape<T> : IDisposable
         }
     }
 
+    /// <summary>
+    /// The storages of the tape's leaves (inputs no recorded op produced). A recorded view op (a reshape, a slice) can
+    /// output a tensor that shares its leaf input's storage, so releasing that output at tape end would free the
+    /// caller's leaf.
+    /// </summary>
+    private HashSet<object> LeafStorages(int limit)
+    {
+        var outputs = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+        for (int i = 0; i < limit; i++)
+            if (_entries[i].Output is { } output) outputs.Add(output);
+        var leaves = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
+        for (int i = 0; i < limit; i++)
+        {
+            foreach (var input in _entries[i].GetInputsArray())
+            {
+                if (input is null || outputs.Contains(input)) continue;
+                leaves.Add(input.StorageIdentity);
+                leaves.Add(input.DataVector);
+            }
+        }
+        return leaves;
+    }
+
     private void ReleaseSavedStatePins(int entryCount, bool releaseOwnedDeviceState = false)
     {
         var gpuEngine = releaseOwnedDeviceState
@@ -221,6 +244,7 @@ public sealed class GradientTape<T> : IDisposable
             && _options.Persistent
             && _options.ReleaseDeviceActivationsAtLastUse;
         int limit = Math.Min(entryCount, _entries.Count);
+        var leafStorages = releasePersistentOutputs ? LeafStorages(limit) : null;
         for (int i = 0; i < limit; i++)
         {
             ref var entry = ref _entries[i];
@@ -234,6 +258,8 @@ public sealed class GradientTape<T> : IDisposable
                 if (releasePersistentOutputs
                     && entry.Output is { } outTensor
                     && !gpuEngine.IsRegisteredPersistentOrParameter(outTensor)
+                    && !leafStorages!.Contains(outTensor.StorageIdentity)
+                    && !leafStorages.Contains(outTensor.DataVector)
                     && (_retainGrad is null || !_retainGrad.Contains(outTensor))
                     && (_keptKeys is null || !_keptKeys.Contains(outTensor.DataVector))
                     && !Helpers.HostSync.IsRetained(outTensor.DataVector)
