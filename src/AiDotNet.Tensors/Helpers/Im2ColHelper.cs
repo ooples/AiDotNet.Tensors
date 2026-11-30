@@ -1,4 +1,5 @@
 ﻿using System;
+using AiDotNet.Tensors.Engines;
 using System.Buffers;
 using System.Runtime.CompilerServices;
 #if NET5_0_OR_GREATER
@@ -1763,15 +1764,11 @@ internal static class Im2ColHelper
     #region ConvTranspose2D GEMM-based fast path
 
     /// <summary>AIDOTNET_CONV_TRANSPOSE_BATCHED_GEMM=0 restores the per-sample GEMM + scatter.</summary>
-    private static readonly bool s_convTransposeBatchedGemm =
-        Environment.GetEnvironmentVariable("AIDOTNET_CONV_TRANSPOSE_BATCHED_GEMM") != "0";
+    private static bool s_convTransposeBatchedGemm => CpuEngineOptions.ConvTransposeBatchedGemm;
 
     // The batched path's column buffer is bounded: the batch is processed in chunks beyond this many floats.
-    // AIDOTNET_CONV_TRANSPOSE_COL_CAP overrides it (floats).
-    private static readonly long ConvTransposeColCap =
-        long.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_CONV_TRANSPOSE_COL_CAP"), out long cap) && cap > 0
-            ? cap
-            : 4L << 20;
+    // CpuEngineOptions.ConvTransposeColumnCap overrides it (floats).
+    private static long ConvTransposeColCap => CpuEngineOptions.ConvTransposeColumnCap;
 
     /// <summary>
     /// The transposed forward as one GEMM per batch chunk: x regrouped from [B, Cin, L] to [Cin, B*L], then

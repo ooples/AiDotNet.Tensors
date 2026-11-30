@@ -75,7 +75,7 @@ public static class CpuParallelSettings
     // 1.62 ms, a 1024-wide MLP 30.0 vs 31.5 ms, an LSTM step 16.6 vs 16.0 ms, 2048^3 GEMM 32.0 vs 32.5 ms.
     private static int DefaultDegreeOfParallelism()
     {
-        if (int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_CPU_THREADS"), out int requested) && requested > 0)
+        if (CpuParallelOptions.CpuThreadsOption.Consume("the CPU parallelism default") is { } requested)
             return requested;
         // A process confined to a core set (AIDOTNET_CPU_CORES) runs one thread per core of it.
 #if NET5_0_OR_GREATER
@@ -114,16 +114,12 @@ public static class CpuParallelSettings
     /// (<c>auto</c>, <c>always</c> or <c>never</c>) sets the starting value. Workers re-read it each time
     /// they wake, so a change takes effect on the next parallel op.
     /// </summary>
-    public static WorkerPinning WorkerPinning { get; set; } = ReadWorkerPinning();
-
-    private static WorkerPinning ReadWorkerPinning()
+    public static WorkerPinning WorkerPinning
     {
-        string? value = Environment.GetEnvironmentVariable("AIDOTNET_PIN_WORKERS");
-        return value is not null && Enum.TryParse(value, ignoreCase: true, out WorkerPinning parsed)
-               && Enum.IsDefined(typeof(WorkerPinning), parsed)
-            ? parsed
-            : WorkerPinning.Auto;
+        get => CpuParallelOptions.WorkerPinning;
+        set => CpuParallelOptions.WorkerPinning = value;
     }
+
 
     /// <summary>The thread count the GEMM strategies should fan out to: the requested count capped at
     /// physical cores when <see cref="CapGemmAtPhysicalCores"/> (FMA-bound work hates SMT).</summary>
@@ -225,14 +221,14 @@ public static class CpuParallelSettings
     /// Worker-thread count for the library's persistent custom thread pool (PersistentParallelExecutor).
     /// Honors <see cref="MaxDegreeOfParallelism"/> and clamps to a ceiling so a high-core box (e.g. 64
     /// logical processors) does NOT spawn ~63 mostly-parked worker threads of pure oversubscription tax.
-    /// The pool reads this once at construction. Override the ceiling with AIDOTNET_POOL_THREADS.
+    /// The pool reads this once at construction. Override the ceiling with <see cref="CpuParallelOptions.PoolThreads"/>.
     /// </summary>
     public static int WorkerPoolThreads
     {
         get
         {
             int ceiling = 32;
-            if (int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_POOL_THREADS"), out var c) && c > 0) ceiling = c;
+            if (CpuParallelOptions.PoolThreads is { } c) ceiling = c;
             return Math.Max(1, Math.Min(Math.Min(MaxDegreeOfParallelism, Environment.ProcessorCount) - 1, ceiling));
         }
     }
@@ -280,8 +276,7 @@ public static class CpuParallelSettings
     /// The grain in effect: <see cref="ElementwiseGrainSize"/> unless AIDOTNET_ELEMENTWISE_GRAIN sets a positive value.
     /// The one knob for every elementwise split (CpuEngine.ElementwiseChunks reads it too).
     /// </summary>
-    internal static readonly int ElementwiseGrain =
-        int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_ELEMENTWISE_GRAIN"), out var grain) && grain > 0 ? grain : ElementwiseGrainSize;
+    internal static int ElementwiseGrain => CpuParallelOptions.ElementwiseGrain ?? ElementwiseGrainSize;
 
     /// <summary>Number of chunks to split an elementwise kernel of <paramref name="length"/> elements into.</summary>
     internal static int ElementwiseChunkCount(int length)
@@ -814,11 +809,13 @@ public static class CpuParallelSettings
     /// (e.g. to avoid the pool's dedicated worker threads in a thread-count-sensitive host,
     /// or to A/B benchmark the pool against the .NET ThreadPool).</para>
     /// </summary>
-    private static readonly bool s_capChunksAtParticipants =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_PFOS_CHUNK_CAP") != "0";
+    private static bool s_capChunksAtParticipants => CpuParallelOptions.CapChunksAtParticipants;
 
-    public static bool UseCooperativePool { get; set; } =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_COOP_POOL") != "0"; // =0 forces raw Parallel.For for A/B
+    public static bool UseCooperativePool // the deprecated AIDOTNET_COOP_POOL=0 forces raw Parallel.For for A/B
+    {
+        get => CpuParallelOptions.CooperativePoolOption.Value;
+        set => CpuParallelOptions.CooperativePoolOption.Set(value);
+    }
 
     /// <summary>
     /// Grain-size-aware drop-in for the localInit/localFinally overload of

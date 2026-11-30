@@ -12,8 +12,7 @@ namespace AiDotNet.Tensors.Engines.Autodiff;
 /// </summary>
 internal static class BackwardTiming
 {
-    private static readonly bool _enabled =
-        Environment.GetEnvironmentVariable("AIDOTNET_BWD_TIMING") == "1";
+    private static bool _enabled => AutodiffOptions.TimeBackward;
     [ThreadStatic]
     private static Dictionary<string, (long ticks, int calls)>? _aggregator;
 
@@ -368,6 +367,45 @@ internal sealed class DeviceGradientReleaser<T>
         }
     }
 
+    internal DeviceGradientReleaser(
+        TapeEntryArena<T> entries,
+        int[] executionOrder,
+        HashSet<object> protectedStorages,
+        Tensor<T> loss,
+        IReadOnlyList<Tensor<T>> sources,
+        IReadOnlyCollection<Tensor<T>>? retained)
+    {
+        _kept = new HashSet<object>(protectedStorages, ReferenceEqualityComparer<object>.Instance);
+        _keepKeys.Add(loss);
+        foreach (var source in sources) if (source is not null) _keepKeys.Add(source);
+        if (retained is not null) foreach (var tensor in retained) _keepKeys.Add(tensor);
+        var seen = new HashSet<Tensor<T>>(ReferenceEqualityComparer<object>.Instance is { } ? ReferenceEqualityComparer<Tensor<T>>.Instance : null);
+        for (int i = 0; i < executionOrder.Length; i++)
+        {
+            int idx = executionOrder[i];
+            if ((uint)idx >= (uint)entries.Count) continue;
+            ref var entry = ref entries[idx];
+            if (entry.Output is { } output)
+            {
+                _kept.Add(output.StorageIdentity);
+                if (!seen.Add(output)) _repeated.Add(output);
+            }
+            if (entry.InputsOverflow is { } overflow)
+            {
+                foreach (var input in overflow)
+                    if (input is not null) _kept.Add(input.StorageIdentity);
+            }
+            else
+            {
+                if (entry.Input0 is not null) _kept.Add(entry.Input0.StorageIdentity);
+                if (entry.InputCount >= 2 && entry.Input1 is not null) _kept.Add(entry.Input1.StorageIdentity);
+                if (entry.InputCount >= 3 && entry.Input2 is not null) _kept.Add(entry.Input2.StorageIdentity);
+            }
+            var visitor = new SavedStorageVisitor(_kept);
+            SavedStateTensorTraversal.Visit(entry.SavedState, ref visitor);
+        }
+    }
+
     private struct SavedStorageVisitor : ISavedStateTensorVisitor
     {
         private readonly HashSet<object> _storages;
@@ -407,6 +445,31 @@ internal sealed class DeviceGradientReleaser<T>
         else
             foreach (var input in inputs)
                 if (input is not null) Update(input, grads.TryGetValue(input, out var value) ? value : null);
+    }
+
+    internal void ObserveEntry(Dictionary<Tensor<T>, Tensor<T>> grads, ref TapeEntry<T> entry, bool opaque)
+    {
+        if (!_initialized || opaque)
+        {
+            _entries.Clear();
+            _aliases.Clear();
+            foreach (var pair in grads) Update(pair.Key, pair.Value);
+            _initialized = true;
+        }
+        else if (entry.InputsOverflow is { } overflow)
+        {
+            foreach (var input in overflow)
+                if (input is not null) Update(input, grads.TryGetValue(input, out var value) ? value : null);
+        }
+        else
+        {
+            if (entry.Input0 is not null)
+                Update(entry.Input0, grads.TryGetValue(entry.Input0, out var v0) ? v0 : null);
+            if (entry.InputCount >= 2 && entry.Input1 is not null)
+                Update(entry.Input1, grads.TryGetValue(entry.Input1, out var v1) ? v1 : null);
+            if (entry.InputCount >= 3 && entry.Input2 is not null)
+                Update(entry.Input2, grads.TryGetValue(entry.Input2, out var v2) ? v2 : null);
+        }
     }
 
 

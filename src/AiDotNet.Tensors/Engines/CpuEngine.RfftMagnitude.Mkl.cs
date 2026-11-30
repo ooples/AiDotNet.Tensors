@@ -12,7 +12,7 @@ namespace AiDotNet.Tensors.Engines;
 
 public partial class CpuEngine
 {
-    internal static bool MklRfftMagnitudeEnabled = Environment.GetEnvironmentVariable("AIDOTNET_MKL_RFFT") == "1";
+    internal static bool MklRfftMagnitudeEnabled => CpuEngineOptions.MklRfftMagnitude;
     [ThreadStatic] internal static int MklRfftForwardRuns;
     [ThreadStatic] internal static int MklRfftBackwardRuns;
 
@@ -139,9 +139,9 @@ public partial class CpuEngine
         private readonly IntPtr _library;
         private MklRfftApi()
         {
-            string path = Environment.GetEnvironmentVariable("AIDOTNET_MKL_RFFT_LIBRARY") ?? "";
+            string path = CpuEngineOptions.MklRfftLibrary ?? "";
             if (!Path.IsPathRooted(path) || !File.Exists(path))
-                throw new InvalidOperationException("MKL RFFT opt-in requires an existing absolute AIDOTNET_MKL_RFFT_LIBRARY path.");
+                throw new InvalidOperationException("MKL RFFT opt-in requires CpuEngineOptions.MklRfftLibrary to be an existing absolute path.");
             _library = System.Runtime.InteropServices.NativeLibrary.Load(path);
             D Bind<D>(string name) where D : Delegate => Marshal.GetDelegateForFunctionPointer<D>(
                 System.Runtime.InteropServices.NativeLibrary.GetExport(_library, name));

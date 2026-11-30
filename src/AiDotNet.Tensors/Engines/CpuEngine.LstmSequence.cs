@@ -54,14 +54,11 @@ public partial class CpuEngine
     // (1.58x -> 1.17x) and b=128 saturate the cores (1.89x -> ~1.28x). Going
     // lower (2/4 rows) over-fragments: the per-chunk M=2/4 recurrent GEMM is too
     // thin to amortize, so b=32 degraded back to 1.3-1.4x.
-    private static readonly int _lstmParallelMinRowsPerChunk =
-        int.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_LSTM_PARALLEL_MINROWS"), out var lpr) && lpr > 0
-            ? lpr : 8;
+    private static int _lstmParallelMinRowsPerChunk => CpuEngineOptions.LstmParallelMinRowsPerChunk;
 
     // Master switch (default on). Set AIDOTNET_LSTM_PARALLEL=0 to force the
     // serial recurrence for drift-cancelled on/off A/B measurement.
-    private static readonly bool _lstmParallelEnabled =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_LSTM_PARALLEL") != "0";
+    private static bool _lstmParallelEnabled => CpuEngineOptions.LstmParallel;
 
     /// <summary>
     /// Fused LSTM sequence forward — processes a full <c>[B, seq, in]</c> sequence

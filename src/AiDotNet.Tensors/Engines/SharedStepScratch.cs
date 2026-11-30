@@ -26,8 +26,12 @@ namespace AiDotNet.Tensors.Engines;
 /// </remarks>
 internal sealed class SharedStepScratch
 {
-    /// <summary>Process switch (AIDOTNET_GPU_SHARE_STEP_SCRATCH=0 turns it off); tests compare both.</summary>
-    internal static bool Enabled { get; set; } = Environment.GetEnvironmentVariable("AIDOTNET_GPU_SHARE_STEP_SCRATCH") != "0";
+    /// <summary>Process switch (<see cref="DirectGpuEngineOptions.ShareStepScratch"/>); tests compare both.</summary>
+    internal static bool Enabled
+    {
+        get => DirectGpuEngineOptions.ShareStepScratch;
+        set => DirectGpuEngineOptions.ShareStepScratchOption.SetOrClear(value);
+    }
 
     private static readonly ConditionalWeakTable<IGpuBuffer, object> s_shared = new();
     private static readonly object s_marker = new();

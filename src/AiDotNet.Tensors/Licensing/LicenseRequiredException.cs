@@ -79,6 +79,6 @@ public sealed class LicenseRequiredException : Exception
 
     private const string DefaultMessage =
         "AiDotNet.Tensors persistence operations require a license. The free trial has expired or no license is configured. " +
-        "Set AIDOTNET_LICENSE_KEY, save your key to ~/.aidotnet/license.key, or call " +
+        "Set LicensingOptions.LicenseKey, save your key to ~/.aidotnet/license.key, or call " +
         "PersistenceGuard.SetActiveLicenseKey at startup. See https://aidotnet.dev/license for details.";
 }

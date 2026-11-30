@@ -66,10 +66,10 @@ public partial class DirectGpuTensorEngine
         int b = meta[0], t = meta[1], n = meta[2], h = meta[3], state = b * h;
         int outputLength = meta[4] != 0 ? b * t * h : state;
         using var x = GetOrAllocateBuffer(backend, inputs[0]);
-        using var wi = GetOrAllocateBuffer(backend, inputs[1]);
-        using var wh = GetOrAllocateBuffer(backend, inputs[2]);
-        using var bi = meta[5] < 0 ? DeviceZeros(backend, 4 * h) : GetOrAllocateBuffer(backend, inputs[meta[5]]);
-        using var bh = meta[6] < 0 ? DeviceZeros(backend, 4 * h) : GetOrAllocateBuffer(backend, inputs[meta[6]]);
+        using var wi = GetWeightBufferPreferResident(backend, inputs[1], PersistentTensorRole.Weights);
+        using var wh = GetWeightBufferPreferResident(backend, inputs[2], PersistentTensorRole.Weights);
+        using var bi = meta[5] < 0 ? DeviceZeros(backend, 4 * h) : GetWeightBufferPreferResident(backend, inputs[meta[5]], PersistentTensorRole.Biases);
+        using var bh = meta[6] < 0 ? DeviceZeros(backend, 4 * h) : GetWeightBufferPreferResident(backend, inputs[meta[6]], PersistentTensorRole.Biases);
         using var hi = meta[7] < 0 ? DeviceZeros(backend, state) : GetOrAllocateBuffer(backend, inputs[meta[7]]);
         using var ci = meta[8] < 0 ? DeviceZeros(backend, state) : GetOrAllocateBuffer(backend, inputs[meta[8]]);
         var owned = new List<IGpuBuffer>();

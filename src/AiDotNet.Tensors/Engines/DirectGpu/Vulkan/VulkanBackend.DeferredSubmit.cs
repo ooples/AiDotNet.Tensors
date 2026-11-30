@@ -28,8 +28,7 @@ public sealed unsafe partial class VulkanBackend
     /// executed, not at once.</item>
     /// </list>
     /// </remarks>
-    internal bool SubmitsWithoutWaiting { get; set; } =
-        Environment.GetEnvironmentVariable(SyncSubmitEnvironmentVariable) != "1";
+    internal bool SubmitsWithoutWaiting { get; set; } = !GpuBackendOptions.VulkanSynchronousSubmit;
 
     /// <summary>
     /// The command buffer a dispatch records into: the device's open one (already begun, shared with the dispatches

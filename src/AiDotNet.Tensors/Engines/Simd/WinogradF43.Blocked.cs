@@ -19,14 +19,14 @@ internal static unsafe partial class WinogradF43
     /// <summary>Patches per job of <see cref="RunBlocked"/> (whole tile rows, at least one).</summary>
     private const int BlockPatches = 32;
 
-    // AIDOTNET_WINOGRAD_BLOCKED: 1 runs every shape blocked, 0 none (narrow layers then keep the direct kernel).
-    private static readonly string? s_blockedEnv = Environment.GetEnvironmentVariable("AIDOTNET_WINOGRAD_BLOCKED");
+    // CpuEngineOptions.WinogradBlocked: true runs every shape blocked, false none (narrow layers then keep the direct kernel).
+    private static bool? s_blockedEnv => CpuEngineOptions.WinogradBlocked;
 
     /// <summary>Route every shape through <see cref="RunBlocked"/> (tests and A/B; AIDOTNET_WINOGRAD_BLOCKED=1).</summary>
-    internal static bool s_forceBlockedForTest = s_blockedEnv == "1";
+    internal static bool s_forceBlockedForTest = s_blockedEnv == true;
 
     /// <summary>Whether narrow layers run blocked (AIDOTNET_WINOGRAD_BLOCKED=0 turns it off).</summary>
-    internal static readonly bool s_blockedNarrow = s_blockedEnv != "0";
+    internal static bool s_blockedNarrow => s_blockedEnv != false;
 
     /// <summary>Channel bound of the batch-wide passes: with narrow blocking on, a layer with fewer than this many channels
     /// on either side, or no more than this many on both (64 -> 64), runs blocked; wider layers run batch-wide.</summary>

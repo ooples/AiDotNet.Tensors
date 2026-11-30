@@ -58,7 +58,7 @@ internal static class CudaContextScheduling
     {
         if (!GpuHostWaitOptions.IsPolicySet)
         {
-            string? value = Environment.GetEnvironmentVariable(EnvironmentVariable);
+            string? value = GpuHostWaitOptions.PolicyOption.RawLegacyText;
             if (!string.IsNullOrWhiteSpace(value)) _ = ParseLegacy(value!);   // throws on a misspelling
         }
         return EffectivePolicy;
@@ -93,48 +93,21 @@ internal static class CudaContextScheduling
         _ => Spin,
     };
 
-    // The deprecated environment variable's policy, read once: 0 unread, 1 none (unset or not a policy name), else
-    // 2 + the policy.
-    private static int s_environmentPolicy;
-    private static int s_warned;
+    /// <summary>The policy a deprecated environment value names, or null when it names none.</summary>
+    internal static GpuHostWaitPolicy? TryParseLegacy(string value)
+    {
+        try { return ParseLegacy(value); }
+        catch (InvalidOperationException) { return null; }
+    }
 
     /// <summary>
-    /// The policy in effect: <see cref="GpuHostWaitOptions.Policy"/> once it has been set; before that the deprecated
-    /// environment variable's when it names one (warned once), else the typed default.
+    /// The policy in effect: <see cref="GpuHostWaitOptions.Policy"/> (once set, else the deprecated environment
+    /// variable's when it names one, else the default).
     /// </summary>
-    internal static GpuHostWaitPolicy EffectivePolicy
-    {
-        get
-        {
-            if (GpuHostWaitOptions.IsPolicySet) return GpuHostWaitOptions.Policy;
-            int state = System.Threading.Volatile.Read(ref s_environmentPolicy);
-            if (state == 0)
-            {
-                string? value = Environment.GetEnvironmentVariable(EnvironmentVariable);
-                state = 1;
-                // A misspelled value fails the backend's construction (ResolveContextFlags); here it reads as unset.
-                if (!string.IsNullOrWhiteSpace(value))
-                {
-                    try { state = 2 + (int)ParseLegacy(value!); }
-                    catch (InvalidOperationException) { state = 1; }
-                }
-                System.Threading.Volatile.Write(ref s_environmentPolicy, state);
-            }
-            if (state < 2) return GpuHostWaitOptions.Policy;
-            if (System.Threading.Interlocked.Exchange(ref s_warned, 1) == 0)
-                System.Diagnostics.Trace.TraceWarning(
-                    $"{EnvironmentVariable} is deprecated and will be removed: set {nameof(GpuHostWaitOptions)}."
-                    + $"{nameof(GpuHostWaitOptions.Policy)} instead, which wins over it once set.");
-            return (GpuHostWaitPolicy)(state - 2);
-        }
-    }
+    internal static GpuHostWaitPolicy EffectivePolicy => GpuHostWaitOptions.Policy;
 
     /// <summary>Tests: forgets the environment variable's cached reading and the warning.</summary>
-    internal static void ResetEnvironmentCacheForTests()
-    {
-        System.Threading.Volatile.Write(ref s_environmentPolicy, 0);
-        System.Threading.Volatile.Write(ref s_warned, 0);
-    }
+    internal static void ResetEnvironmentCacheForTests() => GpuHostWaitOptions.PolicyOption.ForgetLegacyReadingForTests();
 
     internal static string Describe(uint flags) => flags switch
     {

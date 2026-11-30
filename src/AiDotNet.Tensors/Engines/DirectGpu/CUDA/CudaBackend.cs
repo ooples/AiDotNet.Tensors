@@ -620,9 +620,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // completes (polled without blocking, like _deferredFrees). The managed array is free the moment the host memcpy
     // returns. Bounded: once MaxStagedUploadBytes are in flight, the oldest slot is waited on before staging more.
     private readonly object _stagedUploadLock = new();
-    private readonly Queue<(IntPtr Pinned, int Bytes, CudaEvent Event)> _stagedUploads = new();
-    private long _stagedUploadBytesInFlight;
-    private CudaEvent? _lastStagedUploadEvent;
+    private const int MaxPooledNonTimingEvents = 128;
+    private CudaStagedUploadTracker<IntPtr, CudaEvent>? _stagedUploadTracker;
 
     /// <summary>
     /// Orders <paramref name="stream"/> after ALL work already queued on _stream. Staged uploads are not the only
@@ -659,25 +658,74 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     private const long MaxStagedUploadBytes = 64L * 1024 * 1024;
     private const long MaxStagedUploadSingleBytes = 16L * 1024 * 1024;
 
+    private CudaStagedUploadTracker<IntPtr, CudaEvent> GetOrCreateStagedUploadTracker()
+    {
+        var existing = _stagedUploadTracker;
+        if (existing is not null) return existing;
+
+        var created = new CudaStagedUploadTracker<IntPtr, CudaEvent>(
+            maxBytesInFlight: MaxStagedUploadBytes,
+            maxSingleUploadBytes: MaxStagedUploadSingleBytes,
+            maxPooledEvents: MaxPooledNonTimingEvents,
+            rentPinned: bytes => _pinnedPool.Rent(bytes),
+            returnPinned: (pinned, bytes) => _pinnedPool.Return(pinned, bytes),
+            createAndRecordEvent: () =>
+            {
+                var stream = _defaultStream ?? throw new InvalidOperationException("CUDA default stream is not initialized.");
+                return new CudaEvent(this, stream, enableTiming: false);
+            },
+            recordExistingEvent: evt =>
+            {
+                var stream = _defaultStream ?? throw new InvalidOperationException("CUDA default stream is not initialized.");
+                evt.Record(stream);
+            },
+            isEventComplete: evt => evt.IsComplete,
+            synchronizeEvent: evt => evt.Synchronize(),
+            trySynchronizeStream: TrySynchronizeMainStream,
+            reclaimOnOom: ReclaimNow);
+
+        var prior = Interlocked.CompareExchange(ref _stagedUploadTracker, created, null);
+        if (prior is not null)
+        {
+            created.Dispose();
+            return prior;
+        }
+        return created;
+    }
+
+    private CudaEvent RentRecordedNonTimingEvent()
+        => GetOrCreateStagedUploadTracker().RentRecordedEvent();
+
+    private void ReturnNonTimingEvent(CudaEvent evt)
+    {
+        var tracker = _stagedUploadTracker;
+        if (tracker is not null)
+        {
+            tracker.ReturnEvent(evt);
+        }
+        else
+        {
+            try { evt.Dispose(); } catch { }
+        }
+    }
+
+    private bool TrySynchronizeMainStream()
+    {
+        if (_stream == IntPtr.Zero) return true;
+        try
+        {
+            EnsureContextCurrent();
+            return CudaNativeBindings.cuStreamSynchronize(_stream) == CudaResult.Success;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private void DrainStagedUploads(bool blockAll)
     {
-        lock (_stagedUploadLock)
-        {
-            while (_stagedUploads.Count > 0)
-            {
-                var (pinned, bytes, evt) = _stagedUploads.Peek();
-                if (!evt.IsComplete)
-                {
-                    if (!blockAll) break;
-                    evt.Synchronize();
-                }
-                _stagedUploads.Dequeue();
-                _stagedUploadBytesInFlight -= bytes;
-                _pinnedPool.Return(pinned, bytes);
-                if (ReferenceEquals(_lastStagedUploadEvent, evt)) _lastStagedUploadEvent = null;
-                evt.Dispose();
-            }
-        }
+        _stagedUploadTracker?.Drain(blockAll);
     }
 
     private unsafe bool TryStageUpload(IntPtr destination, float[] data, ulong byteSize)
@@ -697,44 +745,15 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (byteSize == 0 || _backendStreamCaptureActive || _defaultStream is null || (long)byteSize > MaxStagedUploadSingleBytes)
             return false;
         int bytes = checked((int)byteSize);
-        DrainStagedUploads(blockAll: false);
-        lock (_stagedUploadLock)
+        IntPtr srcPtr = (IntPtr)src;
+        var tracker = GetOrCreateStagedUploadTracker();
+        return tracker.TryStage(bytes, pinned =>
         {
-            // Bound pinned memory: wait on the OLDEST in-flight slot(s) only when the cap would be exceeded.
-            while (_stagedUploads.Count > 0 && _stagedUploadBytesInFlight + bytes > MaxStagedUploadBytes)
-            {
-                var (pinnedOld, bytesOld, evtOld) = _stagedUploads.Dequeue();
-                evtOld.Synchronize();
-                _stagedUploadBytesInFlight -= bytesOld;
-                _pinnedPool.Return(pinnedOld, bytesOld);
-                if (ReferenceEquals(_lastStagedUploadEvent, evtOld)) _lastStagedUploadEvent = null;
-                evtOld.Dispose();
-            }
-        }
-
-        var pinned = _pinnedPool.Rent(bytes);
-        try
-        {
-            Buffer.MemoryCopy(src, (void*)pinned, bytes, bytes);
+            Buffer.MemoryCopy((void*)srcPtr, (void*)pinned, bytes, bytes);
             CuBlasNative.CheckCudaResult(
                 CudaNativeBindings.cuMemcpyHtoDAsync(destination, pinned, byteSize, _stream),
                 "cuMemcpyHtoDAsync(staged upload)");
-            var evt = new CudaEvent(this, _defaultStream, enableTiming: false);   // recorded after the copy on _stream
-            lock (_stagedUploadLock)
-            {
-                _stagedUploads.Enqueue((pinned, bytes, evt));
-                _stagedUploadBytesInFlight += bytes;
-                _lastStagedUploadEvent = evt;
-            }
-            return true;
-        }
-        catch
-        {
-            // The copy may already be queued; only a completed stream may hand the slot back.
-            try { CudaNativeBindings.cuStreamSynchronize(_stream); } catch { }
-            _pinnedPool.Return(pinned, bytes);
-            throw;
-        }
+        });
     }
     private IntPtr _wmmaModule;
     private int _ccMajor;
@@ -2365,8 +2384,23 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         // synchronously allocated buffers get here, and those cannot have been allocated inside a capture.)
         if (IsCapturingOnThisThread && TryDeferReleaseUntilCaptureEnds(allocatedDuringCapture: false, () => FreeBufferDeferred(buffer))) return;
         CudaEvent evt;
-        using (PushContext())
-            evt = new CudaEvent(this, _defaultStream, enableTiming: false); // creates + records on the compute stream
+        try
+        {
+            using (PushContext())
+                evt = RentRecordedNonTimingEvent();
+        }
+        catch (Exception ex) when (CudaStagedUploadTracker<IntPtr, CudaEvent>.IsRecoverableOutOfMemory(ex))
+        {
+            using (PushContext())
+            {
+                if (TrySynchronizeMainStream())
+                {
+                    buffer.Dispose();
+                    return;
+                }
+            }
+            throw;
+        }
         lock (_deferredFreeLock)
             _deferredFrees.Enqueue((buffer, evt));
         DrainDeferredFrees(blockOldest: false);
@@ -2386,14 +2420,32 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             while (_deferredFrees.Count > 0)
             {
                 var (buf, evt) = _deferredFrees.Peek();
-                if (!evt.IsComplete)
+                try
                 {
-                    if (!blockOldest) break;
-                    evt.Synchronize();
+                    if (!evt.IsComplete)
+                    {
+                        if (!blockOldest) break;
+                        evt.Synchronize();
+                    }
+                }
+                catch (Exception ex) when (CudaStagedUploadTracker<IntPtr, CudaEvent>.IsRecoverableOutOfMemory(ex))
+                {
+                    using (PushContext())
+                    {
+                        if (!TrySynchronizeMainStream())
+                            throw;
+                    }
+                    while (_deferredFrees.Count > 0)
+                    {
+                        var (pendingBuf, pendingEvt) = _deferredFrees.Dequeue();
+                        pendingBuf.Dispose();
+                        ReturnNonTimingEvent(pendingEvt);
+                    }
+                    return;
                 }
                 _deferredFrees.Dequeue();
                 buf.Dispose();   // returns to the pool — now provably safe
-                evt.Dispose();
+                ReturnNonTimingEvent(evt);
             }
         }
     }
@@ -2520,7 +2572,23 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (!IsAvailable) return;
         // A collected result's buffer finalizer only queues its free; run the queue so the memory actually returns.
         ReclaimUnreachableForRetry();
-        DrainDeferredFrees(blockOldest: false);
+        if (IsStreamCapturing())
+        {
+            DrainDeferredFrees(blockOldest: false);
+            return;
+        }
+        DrainStagedUploads(blockAll: false);
+        DrainDeferredFrees(blockOldest: true);
+        _stepArena?.FreeRetiredBlocks();
+        _bufferPool.DrainAll();
+        DrainPeerPools();
+        if (_asyncMemPool != IntPtr.Zero)
+        {
+            CuBlasNative.CheckCudaResult(SynchronizeContextOutsideCapture(_cudaContext), "cuCtxSynchronize (ReclaimNow)");
+            var trimStatus = TrimPool(_asyncMemPool);
+            if (trimStatus != CudaResult.Success)
+                System.Diagnostics.Trace.TraceWarning($"[CudaBackend] cuMemPoolTrimTo failed during ReclaimNow: {trimStatus}.");
+        }
     }
 
     /// <summary>
@@ -21187,6 +21255,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
         // In-flight staged uploads still own pinned slots; wait for them before the pool frees its memory.
         try { DrainStagedUploads(blockAll: true); } catch { }
+        try { _stagedUploadTracker?.Dispose(); } catch { }
         try { DisposeOverlappedUploads(); } catch { }
         if (_streamOrderEvent != IntPtr.Zero)
         {

@@ -43,9 +43,7 @@ internal sealed class PersistentParallelExecutor
     // ArgumentOutOfRangeException for spinCount > 2047 (the count is stored in an 11-bit
     // field, max (1 << 11) - 1). An unparseable OR out-of-range value falls back to the
     // default 32 so a bad env value can never fail executor init and take the whole pool down.
-    private static readonly int _mresSpinCount =
-        int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_PPE_SPINCOUNT"), out var sc)
-            && sc >= 0 && sc <= 2047 ? sc : 32;
+    private static readonly int _mresSpinCount = CpuParallelOptions.SpinCountOption.Consume("the CPU worker pool");
 
     private readonly int _numWorkers;
 
@@ -258,9 +256,7 @@ internal sealed class PersistentParallelExecutor
 
     private static long ComputeCompletionSpinTicks()
     {
-        long micros = 100;
-        if (int.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_PPE_COMPLETION_SPIN_US"), out var us) && us >= 0)
-            micros = us;
+        long micros = CpuParallelOptions.CompletionSpinMicrosecondsOption.Consume("the CPU worker pool");
         return (long)(micros * (System.Diagnostics.Stopwatch.Frequency / 1_000_000.0));
     }
 
@@ -422,9 +418,7 @@ internal sealed class PersistentParallelExecutor
 
     private static long ComputeWarmWindowTicks()
     {
-        long micros = DefaultWarmWindowMicros;
-        if (int.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_PPE_WARMWINDOW_US"), out var us) && us >= 0)
-            micros = us;
+        long micros = CpuParallelOptions.WarmWindowMicrosecondsOption.Consume("the CPU worker pool") ?? DefaultWarmWindowMicros;
         return ToStopwatchTicks(micros * (TimeSpan.TicksPerMillisecond / 1000));
     }
 
@@ -479,8 +473,7 @@ internal sealed class PersistentParallelExecutor
     // more in a VM) on every parallel region. On the 4-vCPU CI runner, where the default team is the whole machine, a
     // 1x1 convolution took 0.30-0.46 ms at 4 threads against 0.18 ms at 3 (whose team left a thread free and so stayed
     // warm). The spin keeps its periodic yield for other runnable threads. AIDOTNET_PPE_WARM_FULL_WIDTH=0 restores parking.
-    private static readonly bool s_warmAtFullWidth =
-        Environment.GetEnvironmentVariable("AIDOTNET_PPE_WARM_FULL_WIDTH") != "0";
+    private static bool s_warmAtFullWidth => CpuParallelOptions.WarmAtFullWidth;
 
     // How long a warm-spinning worker that the latest dispatches no longer wake keeps spinning before it parks (20 ms).
     private static readonly long s_leftOutTicks = System.Diagnostics.Stopwatch.Frequency / 50;
@@ -625,9 +618,7 @@ internal sealed class PersistentParallelExecutor
 
     private static long ComputeStealAfterTicks()
     {
-        long micros = 50;
-        if (int.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_PPE_STEAL_AFTER_US"), out var us) && us >= 0)
-            micros = us;
+        long micros = CpuParallelOptions.StealAfterMicrosecondsOption.Consume("the CPU worker pool");
         return (long)(micros * (System.Diagnostics.Stopwatch.Frequency / 1_000_000.0));
     }
 

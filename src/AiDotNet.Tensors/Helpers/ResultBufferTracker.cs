@@ -152,34 +152,58 @@ internal static class ResultBufferTracker
     /// <summary>Whether result recycling is active (off on .NET Framework, where large results are not pooled).</summary>
     internal static readonly bool Enabled =
 #if NET5_0_OR_GREATER
-        !EnvTrue("AIDOTNET_DISABLE_RESULT_RECYCLING");
+        TensorMemoryOptions.ResultRecyclingOption.Consume("result recycling, decided when it is first used");
 #else
         false;
 #endif
 
     /// <summary>Smallest array, in bytes, that is tracked. Default: the large-object-heap threshold.</summary>
-    internal static long MinBytes { get; set; } = EnvLong("AIDOTNET_RESULT_RECYCLE_MIN_BYTES", 85_000);
+    internal static long MinBytes
+    {
+        get => TensorMemoryOptions.ResultRecycleMinBytes;
+        set => TensorMemoryOptions.ResultRecycleMinBytesOption.SetOrClear(value);
+    }
 
     /// <summary>Tracked bytes at which a miss with nothing free induces a collection.</summary>
-    internal static long CollectBudgetBytes { get; set; } = EnvLong("AIDOTNET_RESULT_RECYCLE_COLLECT_BYTES", 32L << 20);
+    internal static long CollectBudgetBytes
+    {
+        get => TensorMemoryOptions.ResultRecycleCollectBudgetBytes;
+        set => TensorMemoryOptions.ResultRecycleCollectBudgetBytesOption.SetOrClear(value);
+    }
 
     /// <summary>Tracked bytes (live and free) past which new results are left untracked (plain GC arrays).</summary>
-    internal static long HardCapBytes { get; set; } = EnvLong("AIDOTNET_RESULT_RECYCLE_CAP_BYTES", 1L << 30);
+    internal static long HardCapBytes
+    {
+        get => TensorMemoryOptions.ResultRecycleHardCapBytes;
+        set => TensorMemoryOptions.ResultRecycleHardCapBytesOption.SetOrClear(value);
+    }
 
     /// <summary>Free (owner collected, not yet reused) bytes kept for reuse; beyond it the oldest free arrays go to the GC.</summary>
-    internal static long FreeCapBytes { get; set; } = EnvLong("AIDOTNET_RESULT_RECYCLE_FREE_BYTES", 64L << 20);
+    internal static long FreeCapBytes
+    {
+        get => TensorMemoryOptions.ResultRecycleFreeCapBytes;
+        set => TensorMemoryOptions.ResultRecycleFreeCapBytesOption.SetOrClear(value);
+    }
 
     /// <summary>
     /// Test mode: every large miss collects first, freed arrays are poisoned before reuse, and wrapping a tracked
     /// array whose owner is gone throws. Makes a lifetime bug fail loudly instead of corrupting data occasionally.
     /// </summary>
-    internal static bool Stress { get; set; } = EnvTrue("AIDOTNET_RECYCLE_STRESS");
+    internal static bool Stress
+    {
+        get => TensorMemoryOptions.ResultRecycleStress;
+        set => TensorMemoryOptions.ResultRecycleStressOption.SetOrClear(value);
+    }
 
     /// <summary>
     /// Diagnostic: records which member first escaped each tracked array (AIDOTNET_RECYCLE_TRACE_ESCAPES=1), to rank the
     /// call sites still keeping results from being recycled. Costs a stack walk per escape; off by default.
     /// </summary>
-    internal static bool TraceEscapes { get; set; } = EnvTrue("AIDOTNET_RECYCLE_TRACE_ESCAPES");
+    internal static bool TraceEscapes
+    {
+        get => TensorMemoryOptions.ResultRecycleTraceEscapes;
+        set => TensorMemoryOptions.ResultRecycleTraceEscapesOption.SetOrClear(value);
+    }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> s_escapeSites = new();
 
@@ -580,13 +604,4 @@ internal static class ResultBufferTracker
             default: Array.Clear(array, 0, array.Length); break;
         }
     }
-
-    private static bool EnvTrue(string name)
-    {
-        var value = Environment.GetEnvironmentVariable(name);
-        return value is not null && (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static long EnvLong(string name, long fallback)
-        => long.TryParse(Environment.GetEnvironmentVariable(name), out var value) && value >= 0 ? value : fallback;
 }

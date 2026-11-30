@@ -187,7 +187,7 @@ public static class AiDotNetEngine
             {
                 // Before the engine loads the OpenCL runtime, which reads these once; not in a process that disabled
                 // the GPU, which loads no runtime (and whose child processes would inherit them).
-                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AIDOTNET_DISABLE_GPU")))
+                if (!EngineOptions.DisableGpu)
                     DirectGpu.OpenCL.OpenClRuntimeDefaults.Apply();
                 AutoDetectAndConfigureGpu(_deferredVerbose);
             }
@@ -349,7 +349,7 @@ public static class AiDotNetEngine
         // AIDOTNET_QUIET forces silence regardless of caller's verbose flag.
         // Lets users globally silence engine chatter from a single env var
         // without threading the flag through every caller.
-        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AIDOTNET_QUIET")))
+        if (EngineOptions.Quiet)
             return;
 
         // Guard sink invocation — a user-supplied Logger callback that
@@ -419,7 +419,7 @@ public static class AiDotNetEngine
         // AiModelBuilder facade re-enter this method on every BuildAsync (its default, no-GPU-config
         // path auto-detects), so a process that disabled GPU must stay on CPU instead of repeatedly
         // re-adopting the GPU engine (the "GPU acceleration enabled" churn seen in CPU-only runs).
-        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AIDOTNET_DISABLE_GPU")))
+        if (EngineOptions.DisableGpu)
         {
             if (global::AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend is var requiredWhileDisabled && requiredWhileDisabled != GpuBackendType.None)
                 throw new InvalidOperationException(

@@ -59,11 +59,10 @@ public sealed class SupabaseGpuTuningExchange : IGpuTuningExchange, IDisposable
         string? clientHash = null,
         HttpClient? httpClient = null)
     {
-        _url = TrimTrailingSlash(Resolve(url, UrlEnvVar, "TelemetryUrl"));
-        _key = Resolve(key, KeyEnvVar, "TelemetryKey");
+        _url = TrimTrailingSlash(Resolve(url, TelemetryOptions.Endpoint, "TelemetryUrl"));
+        _key = Resolve(key, TelemetryOptions.Key, "TelemetryKey");
 
-        bool optedIn = string.Equals(
-            Environment.GetEnvironmentVariable(OptInEnvVar), "true", StringComparison.OrdinalIgnoreCase);
+        bool optedIn = TelemetryOptions.Enabled;
 
         IsEnabled = enabled
             && optedIn
@@ -144,11 +143,10 @@ public sealed class SupabaseGpuTuningExchange : IGpuTuningExchange, IDisposable
         return sb.ToString();
     }
 
-    private static string Resolve(string? explicitValue, string envVar, string metadataKey)
+    private static string Resolve(string? explicitValue, string? configured, string metadataKey)
     {
         if (!string.IsNullOrWhiteSpace(explicitValue)) return explicitValue!;
-        string? env = Environment.GetEnvironmentVariable(envVar);
-        if (!string.IsNullOrWhiteSpace(env)) return env!;
+        if (!string.IsNullOrWhiteSpace(configured)) return configured!;
         foreach (AssemblyMetadataAttribute attr in typeof(SupabaseGpuTuningExchange)
                      .Assembly.GetCustomAttributes<AssemblyMetadataAttribute>())
             if (string.Equals(attr.Key, metadataKey, StringComparison.Ordinal))
