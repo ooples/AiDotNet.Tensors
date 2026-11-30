@@ -245,6 +245,111 @@ public sealed class SparseRoutingTapeGpuTests : IClassFixture<DirectGpuTensorEng
         Assert.Equal(indices1.ToArray().Min(), mmInts[0]);
         Assert.Equal(indices1.ToArray().Max(), mmInts[1]);
     }
+
+    [SkippableFact]
+    public void GraphMode_InferenceCudaGraphAndTraining_SparseRouting_MatchesCpu_OnDevice()
+    {
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        if (_fixture.Engine is not { } gpu)
+        {
+            return;
+        }
+
+        var cpu = new CpuEngine();
+        var priorEngine = AiDotNetEngine.Current;
+        var priorCudaGraphOverride = AiDotNet.Tensors.Engines.Compilation.CompiledInferencePlan<float>.InferenceCudaGraphOverride;
+        AiDotNetEngine.Current = gpu;
+        AiDotNet.Tensors.Engines.Compilation.CompiledInferencePlan<float>.InferenceCudaGraphOverride = true;
+        try
+        {
+            const int rows = 6, numEntries = 16, k = 4, channels = 12;
+            var scores = Rand([rows, numEntries], 51);
+            var values = Rand([rows, numEntries], 52);
+            var table = Rand([numEntries, channels], 53);
+            var upstream = Rand([rows, channels], 54);
+
+            // 1. Compiled inference with InferenceCudaGraphOverride = true (2 warmup + captured graph replays).
+            AiDotNet.Tensors.Engines.Compilation.ICompiledPlan<float> infPlan;
+            using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.EnableInference())
+            {
+                _ = gpu.TensorTopK(scores, k, -1, out var topIdx);
+                var gathered = gpu.TensorGatherRowValues(values, topIdx);
+                var weights = gpu.Softmax(gathered, -1);
+                var mixed = gpu.TopKWeightedRowMix(table, topIdx, weights);
+                var counts = gpu.TensorCountIndices<float>(topIdx, numEntries);
+                var combined = gpu.TensorAdd(
+                    gpu.ReduceSum(mixed, [0, 1], keepDims: false),
+                    gpu.TensorMultiplyScalar(gpu.ReduceSum(counts, [0], keepDims: false), 0.1f));
+                infPlan = scope.CompileInference<float>();
+                _ = combined;
+            }
+
+            using (infPlan)
+            {
+                for (int step = 0; step < 5; step++)
+                {
+                    var stepScores = Rand([rows, numEntries], 60 + step);
+                    infPlan.SetInputs(new[] { stepScores });
+                    var gpuOut = infPlan.Execute().ToArray();
+
+                    _ = cpu.TensorTopK(stepScores, k, -1, out var cpuIdx);
+                    var cpuGathered = cpu.TensorGatherRowValues(values, cpuIdx);
+                    var cpuWeights = cpu.Softmax(cpuGathered, -1);
+                    var cpuMixed = cpu.TopKWeightedRowMix(table, cpuIdx, cpuWeights);
+                    var cpuCounts = cpu.TensorCountIndices<float>(cpuIdx, numEntries);
+                    var cpuOut = cpu.TensorAdd(
+                        cpu.ReduceSum(cpuMixed, [0, 1], keepDims: false),
+                        cpu.TensorMultiplyScalar(cpu.ReduceSum(cpuCounts, [0], keepDims: false), 0.1f)).ToArray();
+
+                    AssertClose(cpuOut, gpuOut, $"gpu_compiled_inf_step_{step}");
+                }
+            }
+
+            // 2. Compiled training on DirectGpuTensorEngine across mutated inputs.
+            AiDotNet.Tensors.Engines.Compilation.ICompiledTrainingPlan<float> trainPlan;
+            using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.EnableTraining(new[] { values, table }))
+            {
+                _ = gpu.TensorTopK(scores, k, -1, out var topIdx);
+                var gathered = gpu.TensorGatherRowValues(values, topIdx);
+                var weights = gpu.Softmax(gathered, -1);
+                var mixed = gpu.TopKWeightedRowMix(table, topIdx, weights);
+                var loss = gpu.ReduceSum(gpu.TensorMultiply(mixed, upstream), [0, 1], keepDims: false);
+                trainPlan = scope.CompileTraining(new[] { values, table });
+                _ = loss;
+            }
+
+            using (trainPlan)
+            {
+                for (int step = 0; step < 3; step++)
+                {
+                    var nextScores = Rand([rows, numEntries], 75 + step);
+                    nextScores.AsSpan().CopyTo(scores.AsWritableSpan());
+                    scores.IncrementVersion();
+
+                    var gpuLoss = trainPlan.Step().ToArray();
+                    var gpuDValues = trainPlan.Gradients[0].ToArray();
+                    var gpuDTable = trainPlan.Gradients[1].ToArray();
+
+                    using var tape = new GradientTape<float>();
+                    _ = cpu.TensorTopK(nextScores, k, -1, out var cpuIdx);
+                    var cpuGathered = cpu.TensorGatherRowValues(values, cpuIdx);
+                    var cpuWeights = cpu.Softmax(cpuGathered, -1);
+                    var cpuMixed = cpu.TopKWeightedRowMix(table, cpuIdx, cpuWeights);
+                    var cpuLoss = cpu.ReduceSum(cpu.TensorMultiply(cpuMixed, upstream), [0, 1], keepDims: false);
+                    var cpuGrads = tape.ComputeGradients(cpuLoss, [values, table]);
+
+                    AssertClose(cpuLoss.ToArray(), gpuLoss, $"gpu_compiled_train_loss_{step}");
+                    AssertClose(cpuGrads[values].ToArray(), gpuDValues, $"gpu_compiled_train_dValues_{step}");
+                    AssertClose(cpuGrads[table].ToArray(), gpuDTable, $"gpu_compiled_train_dTable_{step}");
+                }
+            }
+        }
+        finally
+        {
+            AiDotNet.Tensors.Engines.Compilation.CompiledInferencePlan<float>.InferenceCudaGraphOverride = priorCudaGraphOverride;
+            AiDotNetEngine.Current = priorEngine;
+        }
+    }
 }
 
 /// <summary>

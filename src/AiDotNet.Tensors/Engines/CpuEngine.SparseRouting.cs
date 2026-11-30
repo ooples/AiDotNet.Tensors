@@ -11,6 +11,23 @@ public partial class CpuEngine
 {
     private const int SparseRoutingChannelBlock = 256;
 
+    private protected virtual void PrepareSparseRoutingIndicesForGraph(Tensor<int> indices)
+    {
+    }
+
+    private protected virtual Tensor<int> SnapshotSparseRoutingIndices(Tensor<int> indices)
+        => CloneIndicesHost(indices);
+
+    private static bool IsUnsupportedCrossTypeLazyIndices<T>(Tensor<int> indices)
+        => typeof(T) != typeof(int)
+            && indices.LazySource is not null
+            && (GraphMode.Current is not { } activeScope || !activeScope.TryGetAuxiliaryProducer(indices, out _));
+
+    private static bool NeedsSparseRoutingBackward<T>(LazyTensorScope scope)
+        => scope.TraceKind != GraphTraceKind.Inference
+            && !NoGradScope<T>.IsSuppressed
+            && !(typeof(T) == typeof(Half) && NoGradScope<float>.IsSuppressed);
+
     /// <summary>
     /// Row-wise sparse gather along the last axis:
     /// <code>
@@ -23,33 +40,44 @@ public partial class CpuEngine
     public virtual Tensor<T> TensorGatherRowValues<T>(Tensor<T> values, Tensor<int> indices)
     {
         var (rows, cols, k, outShape) = GatherRowValuesDims(values, indices);
-        if (typeof(T) != typeof(int))
-        {
-            GraphMode.ThrowIfInferenceUnsupported(GraphCaptureLimitation.HeterogeneousInput);
-            if (indices.LazySource is not null)
-                GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.MixedElementTypes);
-        }
+        if (IsUnsupportedCrossTypeLazyIndices<T>(indices))
+            GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.MixedElementTypes);
+
         if (GraphMode.IsActive && GraphMode.Current is { } scope && scope.BindEngine(this))
         {
+            PrepareSparseRoutingIndicesForGraph(indices);
             var capturedValues = values;
             var capturedIndices = indices;
-            var compiledSavedState = new object[] { null!, cols, indices };
-            var graphInputs = typeof(T) == typeof(int)
-                ? new[] { values, (Tensor<T>)(object)indices }
-                : new[] { values };
+            var operands = new List<Tensor<T>>(2) { values };
+            if (typeof(T) == typeof(int))
+            {
+                var typedIndices = (Tensor<T>)(object)indices;
+                if (!operands.Contains(typedIndices))
+                    operands.Add(typedIndices);
+            }
+            else
+            {
+                DependOnProducer(scope, indices, operands);
+            }
+
+            bool needsBackward = NeedsSparseRoutingBackward<T>(scope);
+            var compiledSavedState = new object[] { indices, cols, indices };
             return scope.RecordVariadic(
                 LazyNodeType.Custom,
                 "TensorGatherRowValues",
-                graphInputs,
+                operands.ToArray(),
                 outShape,
                 (eng, result) =>
                 {
-                    compiledSavedState[0] = CloneIndicesHost(capturedIndices);
                     var sr = eng.As<CpuEngine>() ?? new CpuEngine();
-                    DirectGpuTensorEngine.CopyResultInto(eng, sr.TensorGatherRowValues(capturedValues, capturedIndices), result);
+                    var fresh = sr.TensorGatherRowValues(capturedValues, capturedIndices);
+                    if (needsBackward)
+                        compiledSavedState[0] = sr.SnapshotSparseRoutingIndices(capturedIndices);
+                    DirectGpuTensorEngine.CopyResultInto(eng, fresh, result);
                 },
-                TensorGatherRowValuesAutoBackward<T>,
-                compiledSavedState);
+                needsBackward ? TensorGatherRowValuesAutoBackward<T> : null,
+                compiledSavedState,
+                differentiableInputIndices: needsBackward && operands.Count > 1 ? new[] { 0 } : null);
         }
 
         var output = new Tensor<T>(outShape);
@@ -111,35 +139,45 @@ public partial class CpuEngine
     public virtual Tensor<T> TopKWeightedRowMix<T>(Tensor<T> table, Tensor<int> indices, Tensor<T> weights)
     {
         var (rows, numEntries, k, channels, outShape) = TopKMixDims(table, indices, weights);
-        if (typeof(T) != typeof(int))
-        {
-            GraphMode.ThrowIfInferenceUnsupported(GraphCaptureLimitation.HeterogeneousInput);
-            if (indices.LazySource is not null)
-                GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.MixedElementTypes);
-        }
+        if (IsUnsupportedCrossTypeLazyIndices<T>(indices))
+            GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.MixedElementTypes);
+
         if (GraphMode.IsActive && GraphMode.Current is { } scope && scope.BindEngine(this))
         {
+            PrepareSparseRoutingIndicesForGraph(indices);
             var capturedTable = table;
             var capturedIndices = indices;
             var capturedWeights = weights;
-            var compiledSavedState = new object[] { null!, indices };
-            var graphInputs = typeof(T) == typeof(int)
-                ? new[] { table, weights, (Tensor<T>)(object)indices }
-                : new[] { table, weights };
+            var operands = new List<Tensor<T>>(3) { table, weights };
+            if (typeof(T) == typeof(int))
+            {
+                var typedIndices = (Tensor<T>)(object)indices;
+                if (!operands.Contains(typedIndices))
+                    operands.Add(typedIndices);
+            }
+            else
+            {
+                DependOnProducer(scope, indices, operands);
+            }
+
+            bool needsBackward = NeedsSparseRoutingBackward<T>(scope);
+            var compiledSavedState = new object[] { indices, indices };
             return scope.RecordVariadic(
                 LazyNodeType.Custom,
                 "TopKWeightedRowMix",
-                graphInputs,
+                operands.ToArray(),
                 outShape,
                 (eng, result) =>
                 {
-                    compiledSavedState[0] = CloneIndicesHost(capturedIndices);
                     var sr = eng.As<CpuEngine>() ?? new CpuEngine();
-                    DirectGpuTensorEngine.CopyResultInto(
-                        eng, sr.TopKWeightedRowMix(capturedTable, capturedIndices, capturedWeights), result);
+                    var fresh = sr.TopKWeightedRowMix(capturedTable, capturedIndices, capturedWeights);
+                    if (needsBackward)
+                        compiledSavedState[0] = sr.SnapshotSparseRoutingIndices(capturedIndices);
+                    DirectGpuTensorEngine.CopyResultInto(eng, fresh, result);
                 },
-                TopKWeightedRowMixAutoBackward<T>,
-                compiledSavedState);
+                needsBackward ? TopKWeightedRowMixAutoBackward<T> : null,
+                compiledSavedState,
+                differentiableInputIndices: needsBackward && operands.Count > 2 ? new[] { 0, 1 } : null);
         }
 
         var output = new Tensor<T>(outShape);
@@ -245,30 +283,38 @@ public partial class CpuEngine
         if (indices is null) throw new ArgumentNullException(nameof(indices));
         if (numBins < 0) throw new ArgumentOutOfRangeException(nameof(numBins), "numBins must be non-negative.");
 
-        if (typeof(T) != typeof(int))
-        {
-            GraphMode.ThrowIfInferenceUnsupported(GraphCaptureLimitation.HeterogeneousInput);
-            if (indices.LazySource is not null)
-                GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.MixedElementTypes);
-        }
+        if (IsUnsupportedCrossTypeLazyIndices<T>(indices))
+            GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.MixedElementTypes);
+
         if (GraphMode.IsActive && GraphMode.Current is { } scope && scope.BindEngine(this))
         {
+            PrepareSparseRoutingIndicesForGraph(indices);
             var capturedIndices = indices;
-            // Piecewise-constant integer histogram: non-differentiable. When T == int, register indices directly;
-            // otherwise leaf indices are retained via savedState while graph-produced int indices were rejected above.
-            var graphInput = typeof(T) == typeof(int)
-                ? (Tensor<T>)(object)indices
-                : new Tensor<T>(new[] { 1 });
-            return scope.RecordUnary(
+            // Piecewise-constant integer histogram: non-differentiable. Link auxiliary producer when present so
+            // upstream TopK/ArgMax refreshes indices before counting; otherwise hold leaf indices via savedState.
+            var operands = new List<Tensor<T>>(1);
+            if (typeof(T) == typeof(int))
+            {
+                operands.Add((Tensor<T>)(object)indices);
+            }
+            else
+            {
+                DependOnProducer(scope, indices, operands);
+                if (operands.Count == 0)
+                    operands.Add(new Tensor<T>(new[] { 1 }));
+            }
+
+            return scope.RecordVariadic(
                 LazyNodeType.Custom,
                 "TensorCountIndices",
-                graphInput,
+                operands.ToArray(),
                 new[] { numBins },
                 (eng, result) =>
                 {
                     var sr = eng.As<CpuEngine>() ?? new CpuEngine();
                     DirectGpuTensorEngine.CopyResultInto(eng, sr.TensorCountIndices<T>(capturedIndices, numBins), result);
                 },
+                backwardFn: null,
                 savedState: new object[] { indices });
         }
 
