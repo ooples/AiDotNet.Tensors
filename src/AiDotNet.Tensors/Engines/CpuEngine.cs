@@ -10721,6 +10721,8 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         if (input == null) throw new ArgumentNullException(nameof(input));
         if (kernel == null) throw new ArgumentNullException(nameof(kernel));
+        if (CpuBFloat16Products<T>())
+            return BFloat16Conv2D(input, kernel, new[] { stride, stride }, new[] { padding, padding }, new[] { dilation, dilation });
         var inputOrig = input;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!input.IsContiguous) input = input.Contiguous();
         var kernelOrig = kernel;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
@@ -14503,6 +14505,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentException(
                 $"TensorMatMulTransposed K mismatch: a's trailing dim {K} != b's trailing dim {Kb}.");
 
+        if (CpuBFloat16Products<T>()) return BFloat16MatMul(a, b, transposed: true);
+
         // Output shape mirrors TensorMatMul(a, b^T): [..., M, N].
         var outShape = new int[a.Rank];
         for (int d = 0; d < a.Rank - 2; d++) outShape[d] = a._shape[d];
@@ -14619,6 +14623,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (b == null) throw new ArgumentNullException(nameof(b));
         if (a.Rank < 2) throw new ArgumentException($"TensorMatMul requires tensors of rank >= 2. Got rank {a.Rank} for first tensor.");
         if (b.Rank < 2) throw new ArgumentException($"TensorMatMul requires tensors of rank >= 2. Got rank {b.Rank} for second tensor.");
+        if (CpuBFloat16Products<T>()) return BFloat16MatMul(a, b, transposed: false);
 
         // Lazy graph mode: record and return placeholder
         if (GraphMode.IsActive)
@@ -15772,6 +15777,7 @@ public partial class CpuEngine : ITensorLevelEngine
     public virtual Tensor<T> Conv2D<T>(Tensor<T> input, Tensor<T> kernel, int[] stride, int[] padding, int[] dilation)
     {
         using var _opScope = AiDotNet.Tensors.Engines.Profiling.Profiler.OpScope("Conv2D");
+        if (CpuBFloat16Products<T>()) return BFloat16Conv2D(input, kernel, stride, padding, dilation);
         return Conv2DIntoImpl<T>(input, kernel, stride, padding, dilation, preAllocatedOutput: null);
     }
 
@@ -45621,6 +45627,14 @@ public partial class CpuEngine : ITensorLevelEngine
             return Reshape(promotedResult, new[] { promotedResult._shape[promotedResult.Rank - 1] });
         }
 
+        if (CpuBFloat16Products<T>())
+        {
+            var product = TensorMatMul(input, weights);
+            if (bias is not null) product = TensorBroadcastAdd(product, bias);
+            return activationParams is null ? ApplyActivationRecorded(product, activation)
+                : BackwardFunctions<T>.ApplyFusedActivationRecorded(this, product, activation, activationParams);
+        }
+
         // Lazy graph mode: record the fused operation for later compilation
         if (GraphMode.IsActive)
         {
@@ -46407,12 +46421,12 @@ public partial class CpuEngine : ITensorLevelEngine
         // hookup matches the actual values. The lazy-graph branch is
         // critical for CompiledTrainingPlan — without it the compiled
         // backward graph has no entry for this op (cf. AiDotNet#1328).
-        if (DifferentiableOps.IsTapeActiveForThread<T>() || GraphMode.IsActive)
+        if (DifferentiableOps.IsTapeActiveForThread<T>() || GraphMode.IsActive || CpuBFloat16Products<T>())
         {
             // Float, eager tape, channel bias, ReLU or no activation: one tape entry and one epilogue pass instead of
             // three entries and three full passes each way. Lazy graph mode keeps the three-op chain its compiled
             // training plan pattern-matches.
-            if (typeof(T) == typeof(float) && !GraphMode.IsActive && bias is not null
+            if (typeof(T) == typeof(float) && !GraphMode.IsActive && !CpuBFloat16Products<T>() && bias is not null
                 && TryConv2DBiasActivationRecorded((Tensor<float>)(object)input, (Tensor<float>)(object)kernel,
                     (Tensor<float>)(object)bias, strideH, strideW, padH, padW, dilationH, dilationW, activation) is { } fused)
                 return (Tensor<T>)(object)fused;
