@@ -2068,7 +2068,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                     && !ReferenceEquals(typed.Output, explicitOutput))
                 {
                     typed.IsRealized = true;
-                    typed.Output.LazySource = null;
+                    typed.ClearOutputLazySource();
                     continue;
                 }
 
@@ -2087,7 +2087,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 // RecordingEngine and silently truncating to float
                 // precision. The plan owns materialization from now on.
                 typed.IsRealized = true;
-                typed.Output.LazySource = null;
+                typed.ClearOutputLazySource();
             }
         }
 

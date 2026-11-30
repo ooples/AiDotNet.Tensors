@@ -9432,6 +9432,8 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
     public unsafe void TopK(IGpuBuffer A, IGpuBuffer values, IGpuBuffer indices, int outerSize, int reduceSize, int k, bool sorted = true)
     {
+        if (outerSize <= 0 || reduceSize <= 0 || k <= 0) return;
+        if (k > reduceSize) throw new ArgumentOutOfRangeException(nameof(k), "k cannot exceed reduceSize.");
         if (!_kernelCache.TryGetValue("topk", out var krnl))
             throw new GpuCapabilityUnavailableException("HIP kernel not found: topk");
 
@@ -9450,10 +9452,9 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             args[6] = &_p3;
 
 
-            // One block per row, 256 threads per block
+            // One block per row, 256 threads (the exact selection's block reduction needs a power of two)
             uint grid = (uint)outerSize;
-            uint sharedMem = (uint)(k * (sizeof(float) + sizeof(int)));
-            LaunchKernel(krnl, grid, DefaultBlockSize, args, sharedMem);
+            LaunchKernel(krnl, grid, DefaultBlockSize, args, 0);
             Synchronize();
             }
     }

@@ -87,19 +87,7 @@ public class LoopedSharedParameterTapeMemoryTests
                         // Verify exact gradient parity with CpuEngine on step 0 and step 4
                         if (step == 0 || step == 4)
                         {
-                            AiDotNetEngine.Current = cpuEngine;
                             Dictionary<Tensor<float>, Tensor<float>> cpuGrads;
-                            try
-                            {
-                                using var cpuTape = new GradientTape<float>();
-                                var cpuLoss = RunLoopedForward(cpuEngine, x.Clone(), sharedW.Clone(), ticks);
-                                // Re-evaluate with exact sharedW clone as source
-                            }
-                            finally
-                            {
-                                AiDotNetEngine.Current = gpuEngine;
-                            }
-
                             var wCpu = sharedW.Clone();
                             var xCpu = x.Clone();
                             AiDotNetEngine.Current = cpuEngine;
@@ -373,11 +361,24 @@ public class LoopedSharedParameterTapeMemoryTests
 
     private sealed class FakeStagedEvent : IDisposable
     {
+        private readonly Action _onDispose;
+
+        public FakeStagedEvent(Action onDispose)
+        {
+            _onDispose = onDispose;
+        }
+
         public bool Complete { get; set; } = true;
         public bool Disposed { get; private set; }
         public int RecordCount { get; set; } = 1;
         public Exception? ThrowOnQuery { get; set; }
-        public void Dispose() => Disposed = true;
+
+        public void Dispose()
+        {
+            if (Disposed) return;
+            Disposed = true;
+            _onDispose();
+        }
     }
 
     [Fact]
@@ -392,8 +393,10 @@ public class LoopedSharedParameterTapeMemoryTests
         Exception? nextRentFailure = null;
         Exception? nextQueryFailure = null;
         Exception? nextCopyFailure = null;
+        Action? onAfterCopyBeforeEnqueue = null;
 
-        var tracker = new CudaStagedUploadTracker<int, FakeStagedEvent>(
+        CudaStagedUploadTracker<int, FakeStagedEvent>? tracker = null;
+        tracker = new CudaStagedUploadTracker<int, FakeStagedEvent>(
             maxBytesInFlight: 1024 * 1024,
             maxSingleUploadBytes: 256 * 1024,
             maxPooledEvents: 8,
@@ -411,7 +414,7 @@ public class LoopedSharedParameterTapeMemoryTests
             createAndRecordEvent: () =>
             {
                 createdEvents++;
-                return new FakeStagedEvent();
+                return new FakeStagedEvent(() => disposedEvents++);
             },
             recordExistingEvent: evt => evt.RecordCount++,
             isEventComplete: evt =>
@@ -487,10 +490,24 @@ public class LoopedSharedParameterTapeMemoryTests
             tracker.TryStage(1024, _ => throw new InvalidOperationException("cuMemcpyHtoDAsync failed: Illegal memory access")));
         Assert.Equal(0, activePinnedSlots);
 
-        // 5. Disposing tracker disposes pooled events cleanly.
-        tracker.Dispose();
+        // 5. Concurrent Dispose() racing with an in-progress TryStage (after initial _disposed check, before _queueLock):
+        // post-lock _disposed guard must return the pinned slot, dispose the event, and return false without leaking!
+        onAfterCopyBeforeEnqueue = () => tracker.Dispose();
+        bool racedDisposeResult = tracker.TryStage(1024, _ =>
+        {
+            var hook = onAfterCopyBeforeEnqueue;
+            onAfterCopyBeforeEnqueue = null;
+            hook?.Invoke();
+        });
+        Assert.False(racedDisposeResult);
+        Assert.Equal(0, activePinnedSlots);
         Assert.Equal(0, tracker.PooledEventCount);
-        _ = disposedEvents;
+        Assert.Equal(createdEvents, disposedEvents);
+
+        // Subsequent TryStage after Dispose immediately returns false with zero side effects.
+        Assert.False(tracker.TryStage(1024, _ => { }));
+        Assert.Equal(0, activePinnedSlots);
+        Assert.Equal(createdEvents, disposedEvents);
         _ = oomQueryResult;
     }
 }

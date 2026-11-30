@@ -40746,14 +40746,17 @@ public partial class CpuEngine : ITensorLevelEngine
                 // Before anything reads the indices: a contiguous copy taken here would hold the zeros of indices
                 // the trace has not computed yet, and would not be the tensor their producers write.
                 var refreshIndices = CaptureIndexProducers(indices, "TensorGather");
+                bool isAuxIndices = scope.TryGetAuxiliaryProducer(indices, out _);
                 var captured = source;
-                var capIndices = refreshIndices is null && !indices.IsContiguous ? indices.Contiguous() : indices;
+                var capIndices = refreshIndices is null && !isAuxIndices && !indices.IsContiguous ? indices.Contiguous() : indices;
                 var capAxis = normalizedAxis;
-                // Compute output shape: replace source._shape[axis] with indices shape
                 var outShape = ComputeGatherOutputShape(source._shape, indices._shape, capAxis);
-                return scope.RecordUnary(LazyNodeType.Custom, "TensorGather", source, outShape,
+                var operands = new List<Tensor<T>> { source };
+                DependOnIndexTensor(scope, indices, operands);
+                return scope.RecordVariadic(LazyNodeType.Custom, "TensorGather", operands.ToArray(), outShape,
                     (eng, output) => { refreshIndices?.Invoke(eng); var r = eng.TensorGather(captured, capIndices, capAxis); DirectGpuTensorEngine.CopyResultInto(eng, r, output); },
-                    BackwardFunctions<T>.GatherBackward, new object[] { capIndices, capAxis });
+                    BackwardFunctions<T>.GatherBackward, new object[] { capIndices, capAxis },
+                    differentiableInputIndices: operands.Count > 1 ? new[] { 0 } : null);
             }
         }
 
@@ -43536,7 +43539,8 @@ public partial class CpuEngine : ITensorLevelEngine
     /// </summary>
     private static void RequireConcreteIndices(Tensor<int> indices, string opName)
     {
-        if (indices.LazySource is ILazyNode node && !node.IsRealized)
+        if (indices.LazySource is ILazyNode node && !node.IsRealized
+            && !(GraphMode.Current is { } activeScope && activeScope.TryGetAuxiliaryProducer(indices, out _)))
             throw new NotSupportedException(
                 $"{opName} cannot be captured with indices produced inside the same graph; compute the indices "
                 + "before entering graph mode.");

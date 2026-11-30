@@ -176,7 +176,7 @@ internal sealed class OptimizedBackwardPlan<T>
                 finally
                 {
                     DifferentiableOps.EndBackwardStep(previousAccumulatorOwners);
-                    if (stepScope is not null && stepWrites is not null)
+                    if (stepScope is not null)
                         GpuBackwardRelease<T>.FinishStepScope(stepScope, grads, ref entry, opaque, outerWrites, stepWrites);
                 }
 

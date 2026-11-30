@@ -294,9 +294,20 @@ public partial class DirectGpuTensorEngine
 
         if (source.Length == 0
             || Compilation.GraphMode.IsActive
-            || typeof(T) != typeof(float)
-            || DirectGpuEngine.ShouldFallbackForPrecision<T>()
             || IsPartialView(destination))
+        {
+            base.TensorCopy(source, destination);
+            return;
+        }
+
+        if (source is Tensor<int> intSource && destination is Tensor<int> intDestination)
+        {
+            CopyInt32TensorOnDeviceOrFallback(intSource, intDestination, source, destination);
+            return;
+        }
+
+        if (typeof(T) != typeof(float)
+            || DirectGpuEngine.ShouldFallbackForPrecision<T>())
         {
             base.TensorCopy(source, destination);
             return;
@@ -324,11 +335,19 @@ public partial class DirectGpuTensorEngine
 
         try
         {
+            bool pinnedDest = _residentInputBindings.TryGetValue(destination, out _);
+            if (destination.IsCowShared && !pinnedDest)
+            {
+                destination.EnsureOwnedForDeviceWrite();
+            }
+
             IGpuBuffer destBuf;
             if (destination._gpuBuffer is { } boundDest
                 && boundDest.Handle != IntPtr.Zero
                 && ReferenceEquals(destination._gpuBackend, backend)
-                && boundDest.Size >= destination.Length)
+                && boundDest.Size >= destination.Length
+                && (IsCachedGpuBufferLive(destination, backend)
+                    || (_residentInputBindings.TryGetValue(destination, out var rbFloat) && ReferenceEquals(rbFloat.Buffer, boundDest))))
             {
                 destBuf = boundDest;
             }
@@ -352,6 +371,201 @@ public partial class DirectGpuTensorEngine
         {
             if (ThrowOnGpuKernelFallback) throw;
             base.TensorCopy(source, destination);
+        }
+    }
+
+    private void CopyInt32TensorOnDeviceOrFallback<T>(
+        Tensor<int> source,
+        Tensor<int> destination,
+        Tensor<T> rawSource,
+        Tensor<T> rawDestination)
+    {
+        bool sourceOnDevice = HasResidentIndexStorage(source)
+            || (source._gpuBuffer is { } sb && sb.Handle != IntPtr.Zero && sb.Size >= source.Length && source._gpuBufferVersion == source.GpuCacheVersion);
+        bool destOnDevice = HasResidentIndexStorage(destination)
+            || (destination._gpuBuffer is { } db && db.Handle != IntPtr.Zero && db.Size >= destination.Length && destination._gpuBufferVersion == destination.GpuCacheVersion);
+        if (!sourceOnDevice && !destOnDevice)
+        {
+            base.TensorCopy(rawSource, rawDestination);
+            return;
+        }
+
+        using var lease = EnterGpuOp();
+        if (!TryGetBackend(out var backend))
+        {
+            base.TensorCopy(rawSource, rawDestination);
+            return;
+        }
+
+        var contigSource = source.IsContiguous ? source : source.Contiguous();
+        if (ReferenceEquals(contigSource, destination))
+            return;
+
+        try
+        {
+            bool capturedDest = IsCapturedWithBakedHandle(destination);
+            bool pinnedDest = capturedDest || _residentInputBindings.TryGetValue(destination, out _);
+            if (destination.IsCowShared && !pinnedDest)
+            {
+                destination.EnsureOwnedForDeviceWrite();
+            }
+
+            bool writeRawInt32 = capturedDest
+                ? destination._gpuBufferContainsRawInt32
+                : (contigSource._gpuBufferContainsRawInt32 || destination._gpuBufferContainsRawInt32);
+
+            IGpuBuffer destBuf;
+            if (destination._gpuBuffer is { } boundDest
+                && boundDest.Handle != IntPtr.Zero
+                && ReferenceEquals(destination._gpuBackend, backend)
+                && boundDest.Size >= destination.Length
+                && (!writeRawInt32 || destination._gpuBufferContainsRawInt32)
+                && (capturedDest
+                    || IsCachedGpuBufferLive(destination, backend)
+                    || (_residentInputBindings.TryGetValue(destination, out var rbInt) && ReferenceEquals(rbInt.Buffer, boundDest))))
+            {
+                destBuf = boundDest;
+            }
+            else if (writeRawInt32)
+            {
+                destination.EnsureOwnedForDeviceWrite();
+                using var freshRaw = AllocateFullyWrittenOutputBuffer(backend, destination.Length);
+                var rawBuf = freshRaw.Buffer;
+                var priorOwner = destination._storage.ReplaceGpuBufferOwner(rawBuf);
+                freshRaw.RelinquishOwnership();
+                if (priorOwner is IGpuBuffer oldGpuBuf)
+                    ReleaseAfterQueuedWork(oldGpuBuf);
+                else
+                    priorOwner?.Dispose();
+                destBuf = rawBuf;
+            }
+            else
+            {
+                destination.EnsureOwnedForDeviceWrite();
+                destBuf = PersistentBufferFor(backend, destination);
+            }
+
+            if (writeRawInt32)
+            {
+                if (sourceOnDevice)
+                {
+                    using var srcRaw = GetOrAllocateInt32IndexBuffer(backend, contigSource);
+                    if (srcRaw.Buffer.Handle != destBuf.Handle)
+                        backend.Copy(srcRaw.Buffer, destBuf, destination.Length);
+                }
+                else
+                {
+                    backend.UploadIntBufferInPlace(contigSource.ToArray(), destBuf);
+                }
+
+                NoteResidentInputBinding(destination, destBuf);
+                destination.IncrementVersion();
+                BindResidentRawInt32Buffer(destination, destBuf, backend, destination.Length);
+            }
+            else
+            {
+                if (sourceOnDevice)
+                {
+                    using var srcNum = GetOrAllocateNumericIndexBuffer(backend, contigSource);
+                    if (srcNum.Buffer.Handle != destBuf.Handle)
+                        backend.Copy(srcNum.Buffer, destBuf, destination.Length);
+                }
+                else
+                {
+                    backend.UploadBufferInPlace(global::AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngine.ToFloatArray(contigSource.ToArray()), destBuf);
+                }
+
+                destination._gpuBufferContainsRawInt32 = false;
+                NoteResidentInputBinding(destination, destBuf);
+                destination.IncrementVersion();
+                BindResidentBuffer(destination, destBuf, backend, isDeviceModified: true);
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (ThrowOnGpuKernelFallback) throw;
+            GpuLaunchProbe.OnFallback("TensorCopy<int>", ex);
+            base.TensorCopy(rawSource, rawDestination);
+        }
+    }
+
+    internal bool TryCopyFloatIndicesToInt32OnDevice<TSource>(Tensor<TSource> source, Tensor<int> destination)
+    {
+        if (source is not Tensor<float> floatSrc
+            || destination is null
+            || source.Length == 0
+            || source.Length != destination.Length
+            || !destination.IsContiguous
+            || IsPartialView(destination)
+            || Compilation.GraphMode.IsActive)
+        {
+            return false;
+        }
+
+        bool srcOnDevice = floatSrc.IsGpuResident
+            || floatSrc.HasPendingGpuData
+            || (floatSrc._gpuBuffer is { } fsb && fsb.Handle != IntPtr.Zero && fsb.Size >= floatSrc.Length && floatSrc._gpuBufferVersion == floatSrc.GpuCacheVersion);
+        if (!srcOnDevice)
+            return false;
+
+        using var lease = EnterGpuOp();
+        if (!TryGetBackend(out var backend) || backend is not DirectGpu.IResidentIndexBackend converter)
+            return false;
+
+        bool capturedDest = IsCapturedWithBakedHandle(destination);
+        if (capturedDest && !destination._gpuBufferContainsRawInt32)
+            return false;
+
+        try
+        {
+            var contigSrc = floatSrc.IsContiguous ? floatSrc : floatSrc.Contiguous();
+            bool pinnedDest = capturedDest || _residentInputBindings.TryGetValue(destination, out _);
+            if (destination.IsCowShared && !pinnedDest)
+            {
+                destination.EnsureOwnedForDeviceWrite();
+            }
+
+            IGpuBuffer destBuf;
+            if (destination._gpuBuffer is { } boundDest
+                && boundDest.Handle != IntPtr.Zero
+                && ReferenceEquals(destination._gpuBackend, backend)
+                && boundDest.Size >= destination.Length
+                && destination._gpuBufferContainsRawInt32
+                && (capturedDest
+                    || IsCachedGpuBufferLive(destination, backend)
+                    || (_residentInputBindings.TryGetValue(destination, out var rbConv) && ReferenceEquals(rbConv.Buffer, boundDest))))
+            {
+                destBuf = boundDest;
+            }
+            else
+            {
+                destination.EnsureOwnedForDeviceWrite();
+                using var freshRaw = AllocateFullyWrittenOutputBuffer(backend, destination.Length);
+                var rawBuf = freshRaw.Buffer;
+                var priorOwner = destination._storage.ReplaceGpuBufferOwner(rawBuf);
+                freshRaw.RelinquishOwnership();
+                if (priorOwner is IGpuBuffer oldGpuBuf)
+                    ReleaseAfterQueuedWork(oldGpuBuf);
+                else
+                    priorOwner?.Dispose();
+                destBuf = rawBuf;
+            }
+
+            using (var srcBuf = GetOrAllocateBuffer(backend, contigSrc))
+            {
+                converter.ConvertIndicesToInt32(srcBuf.Buffer, destBuf, destination.Length);
+            }
+
+            NoteResidentInputBinding(destination, destBuf);
+            destination.IncrementVersion();
+            BindResidentRawInt32Buffer(destination, destBuf, backend, destination.Length);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (ThrowOnGpuKernelFallback) throw;
+            GpuLaunchProbe.OnFallback("TryCopyFloatIndicesToInt32OnDevice", ex);
+            return false;
         }
     }
 }
