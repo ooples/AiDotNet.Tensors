@@ -521,10 +521,26 @@ public sealed class AwaitableReviewRegressionTests
             WaitingForDrain.TrySetResult(true);
             return new ValueTask(Drain.Task.WaitAsync(token));
         }
-        public void Sync() => Drain.Task.GetAwaiter().GetResult();
+        // A synchronous drain while the test still holds the gate closed fails instead of hanging the test.
+        public void Sync()
+        {
+            if (!Drain.Task.Wait(Bound)) throw new TimeoutException("Sync() waited on a drain gate the test holds closed.");
+        }
         public void Dispose() => Disposed.TrySetResult(true);
         public ValueTask DisposeAsync() { Dispose(); return default; }
     }
+
+    private static readonly TimeSpan Bound = TimeSpan.FromSeconds(5);
+
+    // Runs the synchronous part of a call (an execution's startup, or disposal) off the test's thread under a deadline,
+    // so a call that blocks on a gate the test opens only in its finally fails instead of hanging the run.
+    private static Task<TResult> Bounded<TResult>(Func<TResult> call) =>
+        Task.Factory.StartNew(call, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default)
+            .WaitAsync(Bound);
+
+    private static Task Bounded(Action call) =>
+        Task.Factory.StartNew(call, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default)
+            .WaitAsync(Bound);
 
     [Theory]
     [InlineData(true, false)]
@@ -542,27 +558,32 @@ public sealed class AwaitableReviewRegressionTests
         streamField.SetValue(stitched, work);
         streamField.SetValue(prefix, source);
         using var cts = new CancellationTokenSource();
-        var running = stitched.ExecuteAsync((IAsyncEngine)engine, cts.Token).AsTask();
+        Task<Tensor<float>> running;
         try
         {
+            running = await Bounded(() => stitched.ExecuteAsync((IAsyncEngine)engine, cts.Token).AsTask());
             Assert.True(work.Submitted >= 2);
             if (cancel)
             {
                 cts.Cancel();
-                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(5)));
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(Bound));
             }
             else Assert.False(running.IsCompleted);
-            prefix.Dispose();
-            stitched.Dispose();
+            await Bounded(() =>
+            {
+                prefix.Dispose();
+                stitched.Dispose();
+            });
             Assert.False(source.Disposed.Task.IsCompleted);
             Assert.False(work.Disposed.Task.IsCompleted);
         }
         finally
         {
             work.Drain.TrySetResult(true);
+            source.Drain.TrySetResult(true);
         }
-        if (failSubmission) await Assert.ThrowsAsync<InvalidOperationException>(() => running);
-        await Task.WhenAll(source.Disposed.Task, work.Disposed.Task).WaitAsync(TimeSpan.FromSeconds(5));
+        if (failSubmission) await Assert.ThrowsAsync<InvalidOperationException>(() => running.WaitAsync(Bound));
+        await Task.WhenAll(source.Disposed.Task, work.Disposed.Task).WaitAsync(Bound);
     }
 
     [Theory]
@@ -583,10 +604,10 @@ public sealed class AwaitableReviewRegressionTests
         streamField.SetValue(suffix, last);
 
         using var cts = new CancellationTokenSource();
-        var running = stitched.ExecuteAsync((IAsyncEngine)suffixEngine, cts.Token).AsTask();
-        var timeout = TimeSpan.FromSeconds(5);
+        var timeout = Bound;
         try
         {
+            var running = await Bounded(() => stitched.ExecuteAsync((IAsyncEngine)suffixEngine, cts.Token).AsTask());
             if (!cpuPrefix)
             {
                 await first.WaitingForDrain.Task.WaitAsync(timeout);
@@ -600,9 +621,12 @@ public sealed class AwaitableReviewRegressionTests
             cts.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(timeout));
 
-            stitched.Dispose();
-            suffix.Dispose();
-            prefix.Dispose();
+            await Bounded(() =>
+            {
+                stitched.Dispose();
+                suffix.Dispose();
+                prefix.Dispose();
+            });
             Assert.False(first.Disposed.Task.IsCompleted);
             Assert.False(last.Disposed.Task.IsCompleted);
         }
@@ -612,6 +636,48 @@ public sealed class AwaitableReviewRegressionTests
             last.Drain.TrySetResult(true);
         }
         await Task.WhenAll(first.Disposed.Task, last.Disposed.Task).WaitAsync(timeout);
+    }
+
+    [Fact]
+    public async Task A_retry_after_a_cancelled_mixed_execution_waits_for_the_suffix_drain()
+    {
+        var suffixEngine = new StreamEngine();
+        using var prefix = AsyncEngineParityTests.CompileChain(new CpuEngine(), Values(1, 3, 2), Values(2, 2, 4), Values(3, 3, 4));
+        using var suffix = AsyncEngineParityTests.CompileChain(suffixEngine, Values(4, 3, 4), Values(5, 4, 2), Values(6, 3, 2));
+        using var stitched = prefix.Stitch(suffix);
+        var streamField = typeof(CompiledInferencePlan<float>).GetField("_cachedStream",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        Assert.NotNull(streamField);
+        var last = new DelayedStream();
+        streamField.SetValue(suffix, last);
+        var boundary = prefix.FinalOutputBuffer;
+
+        using var cts = new CancellationTokenSource();
+        try
+        {
+            var cancelled = await Bounded(() => stitched.ExecuteAsync(cts.Token).AsTask());
+            await last.WaitingForDrain.Task.WaitAsync(Bound);
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(Bound));
+            var firstBoundary = boundary.ToArray();
+            int submitted = last.Submitted;
+
+            // The cancelled suffix still reads the boundary: the retry must not run the CPU prefix into it yet.
+            stitched.SetInputs(new[] { Values(7, 3, 2) });
+            var retry = await Bounded(() => stitched.ExecuteAsync().AsTask());
+            Assert.False(retry.IsCompleted);
+            Assert.Equal(firstBoundary, boundary.ToArray());
+            Assert.Equal(submitted, last.Submitted);
+
+            last.Drain.SetResult(true);
+            await retry.WaitAsync(Bound);
+            Assert.NotEqual(firstBoundary, boundary.ToArray());
+            Assert.True(last.Submitted > submitted);
+        }
+        finally
+        {
+            last.Drain.TrySetResult(true);
+        }
     }
 
 
@@ -637,14 +703,14 @@ public sealed class AwaitableReviewRegressionTests
         {
             await HostAwaitableBackend.WaitUntil(() => backend.Kernels > 0, running);
             launched = backend.Kernels;
-            (suffix ?? prefix).Dispose();
+            await Bounded(() => (suffix ?? prefix).Dispose());
             Assert.False(running.IsCompleted);
         }
         finally
         {
             gate.TrySetResult(true);
         }
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => running);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => running.WaitAsync(Bound));
         // The step in flight finished; none started after Dispose.
         Assert.Equal(launched, backend.Kernels);
         await Assert.ThrowsAsync<ObjectDisposedException>(() => ((ICompiledPlan<float>)plan).ExecuteAsync(engine).AsTask());

@@ -168,6 +168,11 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     private int _routedInFlight;
     private bool _releaseDeferred;
 
+    // The latest cross-engine execution of a stitched plan. A cancelled ExecuteAsync returns while its device suffix
+    // still drains and reads the shared boundary buffers, so the next execution starts only after it ends; otherwise
+    // a retry could rerun the CPU prefix into storage the earlier suffix is still reading. Guarded by _routedLock.
+    private Task? _crossEngineTail;
+
     /// <summary>
     /// Upstream final-output tensor that this plan was last stitched onto,
     /// or <c>null</c> if this plan has never been a stitch target.
@@ -419,10 +424,51 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         bool cpu = IsCpuEngine(_engine);
         if (cpu && _sourcePlans.Length == 0) return new ValueTask<Tensor<T>>(ExecuteCpuSteps());
 
-        AcquireRoutedLease();
-        var work = ExecuteStepsAsync(null, cpu, cancellationToken);
+        ValueTask<Tensor<T>> work;
+        if (_containsCrossEngineSteps)
+        {
+            Task? predecessor;
+            var finished = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_routedLock)
+            {
+                if (_disposed) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
+                _routedInFlight++;
+                predecessor = _crossEngineTail is { IsCompleted: false } pending ? pending : null;
+                _crossEngineTail = finished.Task;
+            }
+            work = ExecuteCrossEngineAsync(predecessor, cpu, cancellationToken, finished);
+        }
+        else
+        {
+            AcquireRoutedLease();
+            work = ExecuteStepsAsync(null, cpu, cancellationToken);
+        }
         if (work.IsCompleted || !cancellationToken.CanBeCanceled) return work;
         return new ValueTask<Tensor<T>>(ObserveStreamAsync(work.AsTask(), cancellationToken));
+    }
+
+    private async ValueTask<Tensor<T>> ExecuteCrossEngineAsync(Task? predecessor, bool cpu,
+        CancellationToken cancellationToken, TaskCompletionSource<bool> finished)
+    {
+        try
+        {
+            return await ExecuteStepsAsync(null, cpu, cancellationToken, predecessor).ConfigureAwait(false);
+        }
+        finally
+        {
+            finished.TrySetResult(true);
+        }
+    }
+
+    // A synchronous execution of a stitched cross-engine plan waits, as ExecuteAsync does, for an earlier execution
+    // whose caller stopped observing it on cancellation but whose device suffix still reads the shared buffers.
+    private void WaitForCrossEngineTail()
+    {
+        Task? pending;
+        lock (_routedLock) pending = _crossEngineTail;
+        if (pending is null || pending.IsCompleted) return;
+        // The tail never faults: it completes when the earlier execution has released the shared buffers.
+        pending.GetAwaiter().GetResult();
     }
 
     private Tensor<T> ExecuteCpuSteps()
@@ -489,11 +535,18 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         if (release) BestEffortTeardown(ReleaseResources, "release deferred inference resources");
     }
 
-    private async ValueTask<Tensor<T>> ExecuteStepsAsync(IAsyncEngine? asyncEngine, bool cpu, CancellationToken cancellationToken)
+    private async ValueTask<Tensor<T>> ExecuteStepsAsync(IAsyncEngine? asyncEngine, bool cpu, CancellationToken cancellationToken,
+        Task? predecessor = null)
     {
         int held = 0;
         try
         {
+            if (predecessor is not null)
+            {
+                // Completes (never faults) once the earlier execution has released the shared buffers.
+                await predecessor.ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
             for (; held < _sourcePlans.Length; held++) _sourcePlans[held].AcquireRoutedLease();
             if (asyncEngine != null)
                 return await ExecuteRoutedStepsAsync(asyncEngine, cancellationToken).ConfigureAwait(false);
@@ -1001,6 +1054,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Tensor<T> Execute()
     {
+        if (_containsCrossEngineSteps) WaitForCrossEngineTail();
         // The plan drives the engine's backend directly (graph capture and replay): lease it so a concurrent Dispose
         // waits.
         using var __gpuOp = (_engine.As<DirectGpuTensorEngine>())?.EnterGpuOp() ?? default;
