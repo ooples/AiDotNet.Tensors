@@ -186,6 +186,12 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
         }
     }
     /// <summary>
+    /// Runs the write notification after a write through a span from <see cref="LeaseWritable"/>, whose acquisition
+    /// notifies before the write: a reader between the two would cache the old elements under the new version.
+    /// </summary>
+    internal void NotifyWrittenThroughLease() => _onWrite?.Invoke();
+
+    /// <summary>
     /// Optional memory owner for pooled memory management.
     /// When set, the vector's memory comes from a pool and should be returned when disposed.
     /// </summary>

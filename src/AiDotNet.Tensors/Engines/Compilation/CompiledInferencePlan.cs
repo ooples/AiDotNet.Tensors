@@ -161,6 +161,13 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     private IExecutionStream<T>? _cachedStream;
     private readonly object _streamLock = new();
 
+    // Routed ExecuteAsync(IAsyncEngine) calls still running, and whether Dispose deferred releasing the pinned buffers
+    // and storage leases to the last of them: Dispose cannot wait for one (in a browser that wait would block the
+    // event loop the execution needs), so the execution that finishes last releases them. Guarded by _routedLock.
+    private readonly object _routedLock = new();
+    private int _routedInFlight;
+    private bool _releaseDeferred;
+
     /// <summary>
     /// Upstream final-output tensor that this plan was last stitched onto,
     /// or <c>null</c> if this plan has never been a stitch target.
@@ -445,6 +452,95 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         return ExecuteAsyncStreamed(cancellationToken);
     }
 
+    /// <summary>
+    /// Runs the plan with every step that is one plain engine operation awaited on <paramref name="asyncEngine"/>, so a
+    /// device that completes work through an event loop (WebGPU in a browser) is never waited on synchronously (#1811).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A step routed to <paramref name="asyncEngine"/> (elementwise arithmetic, the unary activations, transpose and
+    /// matrix product with their async twins on <see cref="IAsyncEngine"/>) is awaited and its result written into the
+    /// step's buffer. Every other step (fused, parameterized, in place) runs through the engine the plan was compiled
+    /// with, which in a browser is the CPU engine. The result is the same tensor <see cref="Execute"/> returns.
+    /// </para>
+    /// <para>
+    /// A plan compiled for a GPU engine keeps its device-resident buffers and graph replay, and a CPU
+    /// <paramref name="asyncEngine"/> gains nothing from routing: both run exactly as
+    /// <see cref="ExecuteAsync(CancellationToken)"/> does, so the result is <see cref="Execute"/>'s bit for bit. A device
+    /// engine's kernels round as the device does (WebGPU float transcendentals and GEMM accumulation differ from the
+    /// CPU's in the last bits). Calls to one plan must not overlap.
+    /// </para>
+    /// </remarks>
+    /// <param name="asyncEngine">The engine that runs the routed steps.</param>
+    /// <param name="cancellationToken">Checked before each step; a step already started runs to completion.</param>
+    public ValueTask<Tensor<T>> ExecuteAsync(IAsyncEngine asyncEngine, CancellationToken cancellationToken = default)
+    {
+        if (asyncEngine is null) throw new ArgumentNullException(nameof(asyncEngine));
+        // A CPU async engine computes on the calling thread, as the plan's own steps do: run those steps, so the result
+        // is Execute()'s bit for bit. Routing a step to the eager CPU operation instead could round differently (the
+        // plan's matrix-product step is TensorMatMulInto, whose kernel choice differs from TensorMatMul's on .NET
+        // Framework). Likewise a plan compiled for a GPU engine keeps its device-resident buffers and graph replay.
+        if (!IsCpuEngine(_engine) || (asyncEngine is IEngine syncTwin && IsCpuEngine(syncTwin)))
+            return ExecuteAsync(cancellationToken);
+        for (int i = 0; i < _sourcePlans.Length; i++)
+        {
+            if (_sourcePlans[i]._disposed)
+                throw new ObjectDisposedException(
+                    nameof(CompiledInferencePlan<T>),
+                    $"Stitched plan's source at index {i} has been disposed.");
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_routedLock)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
+            _routedInFlight++;
+        }
+        return ExecuteStepsAsync(asyncEngine, cancellationToken);
+    }
+
+    private async ValueTask<Tensor<T>> ExecuteStepsAsync(IAsyncEngine asyncEngine, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await ExecuteRoutedStepsAsync(asyncEngine, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            bool release;
+            lock (_routedLock)
+            {
+                release = --_routedInFlight == 0 && _releaseDeferred;
+                if (release) _releaseDeferred = false;
+            }
+            if (release) ReleasePinnedStorage();
+        }
+    }
+
+    private async ValueTask<Tensor<T>> ExecuteRoutedStepsAsync(IAsyncEngine asyncEngine, CancellationToken cancellationToken)
+    {
+        var steps = _steps;
+        for (int i = 0; i < steps.Length; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // No step starts once Dispose has begun; the buffers stay valid until this execution ends.
+            if (Volatile.Read(ref _disposed)) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
+            var step = steps[i];
+            // Recording is suspended around each synchronous part only: the suspension is thread-local, and the
+            // continuation after an await may run on another thread.
+            ValueTask<Tensor<T>>? routed;
+            using (GraphMode.SuspendRecording())
+                routed = AsyncStepRouting.TryStart(asyncEngine, step, cancellationToken);
+            if (routed is { } pending)
+            {
+                var result = await pending.ConfigureAwait(false);
+                if (AsyncStepRouting.TryWrite(result, step.OutputBuffer)) continue;
+            }
+            using (GraphMode.SuspendRecording())
+                step.Execute(_engine, step.OutputBuffer);
+        }
+        return _finalOutput;
+    }
+
     private async ValueTask<Tensor<T>> ExecuteAsyncStreamed(CancellationToken cancellationToken)
     {
         // GPU/streaming path. Reuse the plan's cached stream — every call
@@ -482,7 +578,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// </para>
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsCpuEngine(IEngine engine)
+    internal static bool IsCpuEngine(IEngine engine)
     {
         // Two-pronged check: SupportsGpu must be false (so DirectGpuEngine
         // and similar that claim GPU don't take this fast path) AND the
@@ -1794,8 +1890,11 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     }
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        lock (_routedLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
         GC.SuppressFinalize(this);
 
         // Free the captured CUDA graph (if any) before the buffers it references are torn down,
@@ -1831,6 +1930,20 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         }
         streamToDispose?.Dispose();
 
+        // A routed ExecuteAsync still running reads the pinned buffers: the last one to finish releases them.
+        lock (_routedLock)
+        {
+            if (_routedInFlight > 0)
+            {
+                _releaseDeferred = true;
+                return;
+            }
+        }
+        ReleasePinnedStorage();
+    }
+
+    private void ReleasePinnedStorage()
+    {
         foreach (var handle in _pinnedHandles)
         {
             if (handle.IsAllocated)

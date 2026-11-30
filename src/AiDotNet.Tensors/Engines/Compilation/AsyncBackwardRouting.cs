@@ -1,0 +1,183 @@
+// Copyright (c) CrowdTrainer LLC. All rights reserved.
+
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using AiDotNet.Tensors.Helpers;
+using AiDotNet.Tensors.LinearAlgebra;
+
+namespace AiDotNet.Tensors.Engines.Compilation;
+
+/// <summary>
+/// The backward half of <see cref="AsyncStepRouting"/> (#1811): the input gradients of a compiled step that is one plain
+/// engine operation, computed with the async engine's operations. A step whose operation broadcasts, carries saved
+/// state, or is not listed here is not routed; its <see cref="CompiledStep{T}.BackwardFn"/> runs on the plan's engine.
+/// </summary>
+internal static class AsyncBackwardRouting
+{
+    /// <summary>The operations whose backward <see cref="TryStart{T}"/> routes.</summary>
+    internal static readonly string[] RoutedOperations =
+    {
+        "TensorExp", "TensorLog", "TensorSqrt", "TensorAbs", "TensorNegate", "TensorSquare", "ReLU", "Sigmoid", "Tanh",
+        "Swish", "TensorTranspose", "TensorAdd", "TensorSubtract", "TensorMultiply", "TensorDivide", "TensorMatMul",
+        "FusedAddActivation",
+    };
+
+    /// <summary>
+    /// Starts the input gradients of <paramref name="step"/> for its output gradient <paramref name="gradOutput"/>, or
+    /// returns null when the step is not routed. Entry i of the result is input i's gradient, null where
+    /// <paramref name="wanted"/> is false.
+    /// </summary>
+    internal static ValueTask<Tensor<T>?[]>? TryStart<T>(IAsyncEngine engine, CompiledStep<T> step, Tensor<T> gradOutput,
+        bool[] wanted, CancellationToken cancellationToken)
+    {
+        var output = step.OutputBuffer;
+        if (!SameShape(gradOutput, output)) return null;
+        if (AsyncStepRouting.FusedAddActivationKind(step) is { } activation)
+            return AddActivationAsync(engine, activation, step.Inputs[0], step.Inputs[1], output, gradOutput, wanted, cancellationToken);
+        if (step.SavedState is { Length: > 0 }) return null;
+        var inputs = step.Inputs;
+        if (inputs.Length == 1)
+        {
+            if (step.OpName == "TensorTranspose")
+                return output.Rank == 2 ? Unary(engine.TensorTransposeAsync(gradOutput, cancellationToken)) : null;
+            if (!SameShape(inputs[0], output) || Array.IndexOf(RoutedOperations, step.OpName) < 0) return null;
+            return UnaryAsync(engine, step.OpName, inputs[0], output, gradOutput, cancellationToken);
+        }
+        if (inputs.Length == 2)
+        {
+            var a = inputs[0];
+            var b = inputs[1];
+            if (step.OpName == "TensorMatMul")
+                return a.Rank == 2 && b.Rank == 2 && output.Rank == 2
+                    ? MatMulAsync(engine, a, b, gradOutput, wanted, cancellationToken)
+                    : null;
+            // Broadcasting reduces the gradient over the broadcast axes, which the plain twins do not do.
+            if (!SameShape(a, output) || !SameShape(b, output)) return null;
+            return step.OpName switch
+            {
+                "TensorAdd" or "TensorSubtract" or "TensorMultiply" or "TensorDivide"
+                    => BinaryAsync(engine, step.OpName, a, b, output, gradOutput, wanted, cancellationToken),
+                _ => null,
+            };
+        }
+        return null;
+    }
+
+    private static bool SameShape<T>(Tensor<T> a, Tensor<T> b) => a._shape.AsSpan().SequenceEqual(b._shape);
+
+    private static async ValueTask<Tensor<T>?[]> Unary<T>(ValueTask<Tensor<T>> gradient)
+        => new Tensor<T>?[] { await gradient.ConfigureAwait(false) };
+
+    private static async ValueTask<Tensor<T>?[]> UnaryAsync<T>(IAsyncEngine e, string op, Tensor<T> x, Tensor<T> y,
+        Tensor<T> g, CancellationToken ct)
+    {
+        var ops = MathHelper.GetNumericOperations<T>();
+        T one = ops.One, two = ops.FromDouble(2.0);
+        // 1 - t, as the async engine composes it.
+        async ValueTask<Tensor<T>> OneMinus(Tensor<T> t)
+            => await e.TensorAddScalarAsync(await e.TensorNegateAsync(t, ct).ConfigureAwait(false), one, ct).ConfigureAwait(false);
+
+        Tensor<T> local; // dy/dx elementwise, or the gradient itself where noted
+        switch (op)
+        {
+            case "TensorNegate":
+                return new Tensor<T>?[] { await e.TensorNegateAsync(g, ct).ConfigureAwait(false) };
+            case "TensorExp":
+                local = y;
+                break;
+            case "TensorLog":
+                return new Tensor<T>?[] { await e.TensorDivideAsync(g, x, ct).ConfigureAwait(false) };
+            case "TensorSqrt":
+                return new Tensor<T>?[]
+                {
+                    await e.TensorDivideAsync(g, await e.TensorMultiplyScalarAsync(y, two, ct).ConfigureAwait(false), ct)
+                        .ConfigureAwait(false),
+                };
+            case "TensorSquare":
+                local = await e.TensorMultiplyScalarAsync(x, two, ct).ConfigureAwait(false);
+                break;
+            case "TensorAbs":
+                local = await e.TensorSignAsync(x, ct).ConfigureAwait(false);
+                break;
+            case "ReLU":
+                // 1 where the output is positive, 0 where it is 0 (x <= 0), as the CPU backward's x > 0 mask.
+                local = await e.TensorSignAsync(y, ct).ConfigureAwait(false);
+                break;
+            case "Sigmoid":
+                local = await e.TensorMultiplyAsync(y, await OneMinus(y).ConfigureAwait(false), ct).ConfigureAwait(false);
+                break;
+            case "Tanh":
+                local = await OneMinus(await e.TensorSquareAsync(y, ct).ConfigureAwait(false)).ConfigureAwait(false);
+                break;
+            case "Swish":
+            {
+                // d/dx x s(x) = s (1 + x (1 - s)).
+                var s = await e.SigmoidAsync(x, ct).ConfigureAwait(false);
+                var xOneMinus = await e.TensorMultiplyAsync(x, await OneMinus(s).ConfigureAwait(false), ct).ConfigureAwait(false);
+                local = await e.TensorMultiplyAsync(s, await e.TensorAddScalarAsync(xOneMinus, one, ct).ConfigureAwait(false), ct)
+                    .ConfigureAwait(false);
+                break;
+            }
+            default:
+                throw new InvalidOperationException($"No routed backward for {op}.");
+        }
+        return new Tensor<T>?[] { await e.TensorMultiplyAsync(g, local, ct).ConfigureAwait(false) };
+    }
+
+    // y = act(a + b): the activation's gradient, passed to both inputs. ReLU, sigmoid and tanh read it off y; swish
+    // needs the pre-activation a + b, recomputed.
+    private static async ValueTask<Tensor<T>?[]> AddActivationAsync<T>(IAsyncEngine e, string activation, Tensor<T> a,
+        Tensor<T> b, Tensor<T> y, Tensor<T> g, bool[] wanted, CancellationToken ct)
+    {
+        if (!wanted[0] && !wanted[1]) return new Tensor<T>?[2];
+        var pre = activation == "Swish" ? await e.TensorAddAsync(a, b, ct).ConfigureAwait(false) : y; // ReLU, sigmoid, tanh read y
+        var dPre = (await UnaryAsync(e, activation, pre, y, g, ct).ConfigureAwait(false))[0]!;
+        return new[] { wanted[0] ? dPre : null, wanted[1] ? (wanted[0] ? Copy(dPre) : dPre) : null };
+    }
+
+    // A second owner of a gradient: accumulation adds into a stored gradient in place.
+    private static Tensor<T> Copy<T>(Tensor<T> t) => new(t.ToArray(), (int[])t._shape.Clone());
+
+    private static async ValueTask<Tensor<T>?[]> BinaryAsync<T>(IAsyncEngine e, string op, Tensor<T> a, Tensor<T> b,
+        Tensor<T> y, Tensor<T> g, bool[] wanted, CancellationToken ct)
+    {
+        Tensor<T>? ga = null, gb = null;
+        switch (op)
+        {
+            case "TensorAdd":
+                if (wanted[0]) ga = g;
+                if (wanted[1]) gb = wanted[0] ? Copy(g) : g;
+                break;
+            case "TensorSubtract":
+                if (wanted[0]) ga = g;
+                if (wanted[1]) gb = await e.TensorNegateAsync(g, ct).ConfigureAwait(false);
+                break;
+            case "TensorMultiply":
+                if (wanted[0]) ga = await e.TensorMultiplyAsync(g, b, ct).ConfigureAwait(false);
+                if (wanted[1]) gb = await e.TensorMultiplyAsync(g, a, ct).ConfigureAwait(false);
+                break;
+            case "TensorDivide":
+                // d(a/b)/da = 1/b; d(a/b)/db = -a/b^2 = -y/b.
+                if (wanted[0]) ga = await e.TensorDivideAsync(g, b, ct).ConfigureAwait(false);
+                if (wanted[1])
+                    gb = await e.TensorNegateAsync(
+                        await e.TensorMultiplyAsync(g, await e.TensorDivideAsync(y, b, ct).ConfigureAwait(false), ct)
+                            .ConfigureAwait(false), ct).ConfigureAwait(false);
+                break;
+        }
+        return new[] { ga, gb };
+    }
+
+    // C = A B: dA = dC B^T, dB = A^T dC.
+    private static async ValueTask<Tensor<T>?[]> MatMulAsync<T>(IAsyncEngine e, Tensor<T> a, Tensor<T> b, Tensor<T> g,
+        bool[] wanted, CancellationToken ct)
+    {
+        Tensor<T>? ga = null, gb = null;
+        if (wanted[0])
+            ga = await e.TensorMatMulAsync(g, await e.TensorTransposeAsync(b, ct).ConfigureAwait(false), ct).ConfigureAwait(false);
+        if (wanted[1])
+            gb = await e.TensorMatMulAsync(await e.TensorTransposeAsync(a, ct).ConfigureAwait(false), g, ct).ConfigureAwait(false);
+        return new[] { ga, gb };
+    }
+}

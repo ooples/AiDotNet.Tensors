@@ -385,7 +385,11 @@ __kernel void parity210_copysign(
 {
     int gid = get_global_id(0);
     if (gid >= size) return;
-    out[gid] = copysign(a[gid], b[gid]);
+    // IEngine.TensorCopysign semantics: negative only for a sign source below zero (-0 and NaN give |a|). Decided
+    // on the bits, so a device that flushes subnormals in comparisons still sees -1e-45 as negative.
+    uint sb = as_uint(b[gid]), mag = as_uint(a[gid]) & 0x7FFFFFFFu;
+    uint sm = sb & 0x7FFFFFFFu;
+    out[gid] = as_float((sb >> 31) != 0u && sm != 0u && sm <= 0x7F800000u ? (mag | 0x80000000u) : mag);
 }
 
 __kernel void parity210_fmod(
@@ -394,8 +398,9 @@ __kernel void parity210_fmod(
 {
     int gid = get_global_id(0);
     if (gid >= size) return;
-    // torch.fmod(x, 0) = NaN for fp; IEEE-compliant fmod does this.
-    out[gid] = fmod(a[gid], b[gid]);
+    // IEngine.TensorFmod: a zero divisor gives 0, otherwise a - trunc(a / b) * b (so an infinite divisor gives NaN).
+    float av = a[gid], bv = b[gid];
+    out[gid] = bv == 0.0f ? 0.0f : av - trunc(av / bv) * bv;
 }
 
 __kernel void parity210_remainder(
@@ -405,7 +410,11 @@ __kernel void parity210_remainder(
     int gid = get_global_id(0);
     if (gid >= size) return;
     float av = a[gid], bv = b[gid];
-    if (bv == 0.0f) { out[gid] = NAN; return; }
+    // A zero divisor gives 0 whatever the dividend, NaN included, as IEngine.TensorRemainder; tested on the bits, since
+    // -cl-finite-math-only lets the compiler assume no operand is NaN.
+    if ((as_uint(bv) & 0x7FFFFFFFu) == 0u) { out[gid] = 0.0f; return; }
+    // Otherwise NaN in either operand gives NaN, which the same flag would let a floor-based remainder drop.
+    if (xf_isnan(as_uint(av)) || xf_isnan(as_uint(bv))) { out[gid] = as_float(0x7FC00000u); return; }
     float q = floor(av / bv);
     out[gid] = av - q * bv;
 }
@@ -695,7 +704,8 @@ __kernel void parity210_cosine_similarity_last(
         float av = a[base_ + k], bv = b[base_ + k];
         dot += av * bv; na += av * av; nb += bv * bv;
     }
-    float denom = fmax(sqrt(na * nb), eps);
+    // Each norm clamped on its own (max(|a|, eps) * max(|b|, eps)), as IEngine.TensorCosineSimilarity does.
+    float denom = fmax(sqrt(na), eps) * fmax(sqrt(nb), eps);
     out[row] = dot / denom;
 }
 
