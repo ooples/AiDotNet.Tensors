@@ -28,6 +28,51 @@ public sealed class AwaitableReviewRegressionTests
     // ---- Optimizer steps ---------------------------------------------------------------------------------------
 
     [Fact]
+    public async Task An_overlapping_update_is_rejected_before_it_changes_optimizer_state()
+    {
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var backend = new HostAwaitableBackend { Gate = gate.Task };
+        using var engine = new AwaitableGpuTensorEngine(backend);
+        var optimizer = new AsyncAdam<float>();
+        var parameters = new[] { Values(1, 4) };
+        var gradients = new[] { Values(2, 4) };
+        var first = optimizer.UpdateAsync(engine, parameters, gradients).AsTask();
+        try
+        {
+            Assert.False(first.IsCompleted);
+            var second = optimizer.UpdateAsync(engine, parameters, gradients).AsTask();
+            Assert.True(second.IsCompleted);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => second);
+            Assert.Equal(0, optimizer.StepCount);
+        }
+        finally
+        {
+            gate.SetResult(true);
+            await first;
+        }
+        Assert.Equal(1, optimizer.StepCount);
+    }
+
+    [Fact]
+    public async Task An_optimizer_rejects_aliased_state_before_writing_it()
+    {
+        IAsyncEngine engine = new CpuEngine();
+        var parameter = Values(1, 3);
+        var gradient = Values(2, 3);
+        var moment = Values(3, 3);
+        var before = parameter.ToArray();
+        var momentBefore = moment.ToArray();
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            engine.SgdMomentumStepAsync(parameter, gradient, parameter, 0.01f, 0.9f).AsTask());
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            engine.AdamStepAsync(parameter, gradient, moment, moment, 1, 0.01f, 0.9f, 0.999f, 1e-8f).AsTask());
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            engine.AdamStepAsync(parameter, gradient, moment, parameter, 1, 0.01f, 0.9f, 0.999f, 1e-8f).AsTask());
+        Assert.Equal(before, parameter.ToArray());
+        Assert.Equal(momentBefore, moment.ToArray());
+    }
+
+    [Fact]
     public async Task An_adam_step_cancelled_partway_changes_nothing_and_does_not_count()
     {
         var backend = new HostAwaitableBackend();
@@ -162,6 +207,18 @@ public sealed class AwaitableReviewRegressionTests
         Assert.Equal(-2f, view[7]);
         // The last notification saw the written value: a reader it triggers caches the new elements.
         Assert.Equal(-2f, seenAtNotice);
+    }
+
+    [Fact]
+    public async Task A_scatter_invalidates_a_peer_upload_of_the_same_external_array()
+    {
+        using var engine = new AwaitableGpuTensorEngine(new HostAwaitableBackend());
+        var backing = new float[5];
+        var peer = Tensor<float>.FromMemory(backing, new[] { 5 });
+        int cachedAt = peer.GpuCacheVersion;
+        await engine.StridedScatterAsync(Vector<float>.Wrap(backing), new Vector<float>(new[] { 2f, 3f }), 1, 2);
+        Assert.Equal(new[] { 0f, 2f, 0f, 3f, 0f }, backing);
+        Assert.True(peer.GpuCacheVersion > cachedAt);
     }
 
     // ---- Routes the CPU would refuse -------------------------------------------------------------------------

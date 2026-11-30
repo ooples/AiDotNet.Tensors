@@ -87,7 +87,11 @@ public static class AsyncTrainingSteps
     /// <summary>Plain SGD: <c>parameter -= learningRate * gradient</c>, in place.</summary>
     public static async ValueTask SgdStepAsync<T>(this IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient, T learningRate,
         CancellationToken cancellationToken = default)
-        => (await ComputeSgdStepAsync(engine, parameter, gradient, learningRate, cancellationToken).ConfigureAwait(false))();
+    {
+        var commit = await ComputeSgdStepAsync(engine, parameter, gradient, learningRate, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        commit();
+    }
 
     // Computes the update without writing it: the returned action writes it. Nothing is written if the computation
     // is cancelled or fails, so an optimizer can commit every parameter of a step together.
@@ -107,8 +111,12 @@ public static class AsyncTrainingSteps
     /// </summary>
     public static async ValueTask SgdMomentumStepAsync<T>(this IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient,
         Tensor<T> velocity, T learningRate, T momentum, CancellationToken cancellationToken = default)
-        => (await ComputeSgdMomentumStepAsync(engine, parameter, gradient, velocity, learningRate, momentum, cancellationToken)
-            .ConfigureAwait(false))();
+    {
+        var commit = await ComputeSgdMomentumStepAsync(engine, parameter, gradient, velocity, learningRate, momentum, cancellationToken)
+            .ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        commit();
+    }
 
     internal static async ValueTask<Action> ComputeSgdMomentumStepAsync<T>(IAsyncEngine engine, Tensor<T> parameter,
         Tensor<T> gradient, Tensor<T> velocity, T learningRate, T momentum, CancellationToken cancellationToken)
@@ -136,8 +144,12 @@ public static class AsyncTrainingSteps
     public static async ValueTask AdamStepAsync<T>(this IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient,
         Tensor<T> firstMoment, Tensor<T> secondMoment, int step, T learningRate, T beta1, T beta2, T epsilon,
         CancellationToken cancellationToken = default)
-        => (await ComputeAdamStepAsync(engine, parameter, gradient, firstMoment, secondMoment, step, learningRate, beta1, beta2,
-            epsilon, cancellationToken).ConfigureAwait(false))();
+    {
+        var commit = await ComputeAdamStepAsync(engine, parameter, gradient, firstMoment, secondMoment, step, learningRate, beta1, beta2,
+            epsilon, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        commit();
+    }
 
     internal static async ValueTask<Action> ComputeAdamStepAsync<T>(IAsyncEngine engine, Tensor<T> parameter, Tensor<T> gradient,
         Tensor<T> firstMoment, Tensor<T> secondMoment, int step, T learningRate, T beta1, T beta2, T epsilon,
@@ -146,6 +158,8 @@ public static class AsyncTrainingSteps
         ValidateOperands(engine, parameter, gradient);
         ValidateState(parameter, firstMoment, nameof(firstMoment));
         ValidateState(parameter, secondMoment, nameof(secondMoment));
+        if (ReferenceEquals(firstMoment, secondMoment))
+            throw new ArgumentException("Adam's moments must be distinct tensors.", nameof(secondMoment));
         if (step < 1) throw new ArgumentOutOfRangeException(nameof(step), step, "The first Adam step is step 1.");
         var ops = MathHelper.GetNumericOperations<T>();
         double b1 = ops.ToDouble(beta1);
@@ -221,6 +235,8 @@ public static class AsyncTrainingSteps
     private static void ValidateState<T>(Tensor<T> parameter, Tensor<T> state, string name)
     {
         if (state is null) throw new ArgumentNullException(name);
+        if (ReferenceEquals(parameter, state))
+            throw new ArgumentException("Optimizer state must be distinct from its parameter.", name);
         if (!parameter._shape.AsSpan().SequenceEqual(state._shape))
             throw new ArgumentException("Optimizer state must have the parameter's shape.", name);
     }

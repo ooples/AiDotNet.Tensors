@@ -464,9 +464,8 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// with, which in a browser is the CPU engine. The result is the same tensor <see cref="Execute"/> returns.
     /// </para>
     /// <para>
-    /// A plan compiled for a GPU engine keeps its device-resident buffers and graph replay, and a CPU
-    /// <paramref name="asyncEngine"/> gains nothing from routing: both run exactly as
-    /// <see cref="ExecuteAsync(CancellationToken)"/> does, so the result is <see cref="Execute"/>'s bit for bit. A device
+    /// A plan compiled for a GPU engine uses the streamed execution path of <see cref="ExecuteAsync(CancellationToken)"/>
+    /// with its device-resident buffers. A CPU <paramref name="asyncEngine"/> also uses the plan's own steps. A device
     /// engine's kernels round as the device does (WebGPU float transcendentals and GEMM accumulation differ from the
     /// CPU's in the last bits). Calls to one plan must not overlap.
     /// </para>
@@ -479,7 +478,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // A CPU async engine computes on the calling thread, as the plan's own steps do: run those steps, so the result
         // is Execute()'s bit for bit. Routing a step to the eager CPU operation instead could round differently (the
         // plan's matrix-product step is TensorMatMulInto, whose kernel choice differs from TensorMatMul's on .NET
-        // Framework). Likewise a plan compiled for a GPU engine keeps its device-resident buffers and graph replay.
+        // Framework). A GPU plan submits its existing steps to the stream.
         if (!IsCpuEngine(_engine) || (asyncEngine is IEngine syncTwin && IsCpuEngine(syncTwin)))
             return ExecuteAsync(cancellationToken);
         for (int i = 0; i < _sourcePlans.Length; i++)
