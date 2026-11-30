@@ -61,7 +61,7 @@ public sealed partial class CudaBackend
     /// </summary>
     private static void GcDiag(string s)
     {
-        if (System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") != "1") return;
+        if (!AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture) return;
         try { System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(),
             "aidotnet_graphcapture_diag.txt"), "[GRAPH-CAPTURE] " + s + System.Environment.NewLine); } catch { }
     }
@@ -506,7 +506,7 @@ public sealed partial class CudaBackend
         { ulong nodeCount = 0; var gn = CudaNativeBindings.cuGraphGetNodes(graph, IntPtr.Zero, ref nodeCount); GcDiag($"captured graph node count = {nodeCount} (rc={gn})");
           // Node-type breakdown (KERNEL/MEMCPY/MEMSET/MEM_ALLOC/MEM_FREE/…) — tells us how much of the chain is
           // fusable kernels vs memcpy/alloc overhead. Only when capture-debug is on.
-          if (System.Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1" && nodeCount > 0 && gn == CudaResult.Success)
+          if (AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture && nodeCount > 0 && gn == CudaResult.Success)
           {
               var nodes = new IntPtr[nodeCount]; ulong n2 = nodeCount;
               if (CudaNativeBindings.cuGraphGetNodesArray(graph, nodes, ref n2) == CudaResult.Success)
@@ -767,6 +767,7 @@ public sealed partial class CudaBackend
     /// </summary>
     public unsafe void UploadBytes(IGpuBuffer buffer, byte[] data)
     {
+        CountHostTransferIfCapturing();
         if (buffer is null) throw new ArgumentNullException(nameof(buffer));
         if (data is null) throw new ArgumentNullException(nameof(data));
         using var _ = PushContext();
@@ -780,6 +781,7 @@ public sealed partial class CudaBackend
     /// <summary>Device→host copy of raw bytes (synchronizes the compute stream first).</summary>
     public unsafe byte[] DownloadBytes(IGpuBuffer buffer, int byteCount)
     {
+        CountHostTransferIfCapturing();
         if (buffer is null) throw new ArgumentNullException(nameof(buffer));
         using var _ = PushContext();
         CuBlasNative.CheckCudaResult(CudaNativeBindings.cuStreamSynchronize(_stream), "cuStreamSynchronize(downloadBytes)");

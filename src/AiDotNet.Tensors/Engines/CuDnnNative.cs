@@ -1769,7 +1769,7 @@ public sealed partial class CuDnnConvolution : IDisposable
 
     // AIDOTNET_CUDNN_FWD_HEURISTIC=0 restores the fixed implicit-precomp GEMM default. Settable for tests.
     internal static bool HeuristicForwardEnabled { get; set; } =
-        Environment.GetEnvironmentVariable("AIDOTNET_CUDNN_FWD_HEURISTIC") != "0";
+        AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CudnnForwardHeuristic;
 
     /// <summary>
     /// The algorithm <see cref="Conv2DForwardGpu"/> runs for this shape when no algorithm is given (a host-side query;
@@ -2389,10 +2389,12 @@ public sealed partial class CuDnnConvolution : IDisposable
         ulong size = exactSize || oldIsFreeable ? requiredSize : Math.Max(requiredSize, _workspaceSize * 2);
         // Past this process's GpuMemoryBudget a request is refused as the driver refuses one: out of memory.
         IntPtr grown = IntPtr.Zero;
+        AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();
         result = WithinBudget(size) ? CuBlasNative.cuMemAlloc(out grown, size) : CudaResult.OutOfMemory;
         if (result == CudaResult.OutOfMemory && size > requiredSize)
         {
             size = requiredSize;
+            AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();
             result = WithinBudget(size) ? CuBlasNative.cuMemAlloc(out grown, size) : CudaResult.OutOfMemory;
         }
         if (result != CudaResult.Success)

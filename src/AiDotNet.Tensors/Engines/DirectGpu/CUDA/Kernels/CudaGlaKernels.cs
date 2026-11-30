@@ -22,6 +22,20 @@ internal static class CudaGlaKernels
     internal const int ChunkWarpsPerBlock = ChunkBlockThreads / TileWarpSize;
     internal const int ChunkRowsPerWarp = 4;
     internal const int ChunkTileRows = ChunkWarpsPerBlock * ChunkRowsPerWarp;
+    /// <summary>Chunk lengths of the chunk-parallel backward for heads of 65-96, 97-128 and 129-256: the longest whose
+    /// (chunk - 1) * 32 * (32 * R) floats of shared S_{t-1} rows plus the reduction buffers fit 48 KB.</summary>
+    internal const int ChunkR3 = 4;
+    /// <summary>Chunk lengths for heads of up to 32 and 33-64 (r1, r2): their S_{t-1} rows are narrower, so longer
+    /// chunks fit the same shared memory.</summary>
+    internal const int ChunkR1 = 8;
+    internal const int ChunkR2 = 6;
+    internal const int ChunkR4 = 3;
+    internal const int ChunkR8 = 2;
+    /// <summary>The most key columns one gla_scan_backward_slices block (slice) owns: one per warp lane.</summary>
+    internal const int SliceColumns = 32;
+
+    /// <summary>The column-slice count gla_scan_backward_slices splits a head's state into.</summary>
+    internal static int SliceCount(int headDim) => (headDim + SliceColumns - 1) / SliceColumns;
 
     /// <summary>The kernel-name suffix for a head size: register entries per warp lane (1, 2, 4 or 8).</summary>
     internal static string Variant(int headDim) => headDim <= 32 ? "_r1" : headDim <= 64 ? "_r2" : headDim <= 128 ? "_r4" : "_r8";
@@ -35,6 +49,11 @@ internal static class CudaGlaKernels
             + "#define GLA_CHUNK_WARPS " + ChunkWarpsPerBlock + "\n"
             + "#define GLA_CHUNK_ROWS_PER_WARP " + ChunkRowsPerWarp + "\n"
             + "#define GLA_CHUNK_TILE_ROWS " + ChunkTileRows + "\n"
+            + "#define GLA_CHUNK_R1 " + ChunkR1 + "\n"
+            + "#define GLA_CHUNK_R2 " + ChunkR2 + "\n"
+            + "#define GLA_CHUNK_R3 " + ChunkR3 + "\n"
+            + "#define GLA_CHUNK_R4 " + ChunkR4 + "\n"
+            + "#define GLA_CHUNK_R8 " + ChunkR8 + "\n"
             + AiDotNet.Tensors.Engines.Compilation.GeneratedKernels.GeneratedKernelUtf8.Decode(@"
 #include <math.h>
 
@@ -116,6 +135,8 @@ __device__ __forceinline__ void gla_forward_warp(
     }
 }
 
+// The non-deterministic backward (AiDotNetEngine.SetDeterministicMode(false) only): one warp per state row, dQ/dK/dG
+// accumulated with atomicAdd. Deterministic mode, the default, never runs it (see CudaBackend.GlaScanBackward).
 template <int R>
 __device__ __forceinline__ void gla_backward_warp(
     const float* __restrict__ dOut, const float* __restrict__ Q, const float* __restrict__ K,
@@ -554,24 +575,57 @@ __device__ __forceinline__ void gla_bwd_chunk(
 extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_ckpt_r1(
     const float* dOut, const float* Q, const float* K, const float* V, const float* G,
     float* Hckpt, float* dHckpt, float* dV, int batch, int seqLen, int modelDim, int numHeads, int headDim)
-{ gla_bwd_ckpt<1, 8>(dOut, Q, K, V, G, Hckpt, dHckpt, dV, batch, seqLen, modelDim, numHeads, headDim); }
+{ gla_bwd_ckpt<1, GLA_CHUNK_R1>(dOut, Q, K, V, G, Hckpt, dHckpt, dV, batch, seqLen, modelDim, numHeads, headDim); }
 
 extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_chunk_r1(
     const float* dOut, const float* Q, const float* K, const float* V, const float* G,
     const float* Hckpt, const float* dHckpt, float* dQ, float* dK, float* dG,
     int batch, int seqLen, int modelDim, int numHeads, int headDim)
-{ gla_bwd_chunk<1, 8, 1>(dOut, Q, K, V, G, Hckpt, dHckpt, dQ, dK, dG, batch, seqLen, modelDim, numHeads, headDim); }
+{ gla_bwd_chunk<1, GLA_CHUNK_R1, 1>(dOut, Q, K, V, G, Hckpt, dHckpt, dQ, dK, dG, batch, seqLen, modelDim, numHeads, headDim); }
 
 extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_ckpt_r2(
     const float* dOut, const float* Q, const float* K, const float* V, const float* G,
     float* Hckpt, float* dHckpt, float* dV, int batch, int seqLen, int modelDim, int numHeads, int headDim)
-{ gla_bwd_ckpt<2, 6>(dOut, Q, K, V, G, Hckpt, dHckpt, dV, batch, seqLen, modelDim, numHeads, headDim); }
+{ gla_bwd_ckpt<2, GLA_CHUNK_R2>(dOut, Q, K, V, G, Hckpt, dHckpt, dV, batch, seqLen, modelDim, numHeads, headDim); }
 
 extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_chunk_r2(
     const float* dOut, const float* Q, const float* K, const float* V, const float* G,
     const float* Hckpt, const float* dHckpt, float* dQ, float* dK, float* dG,
     int batch, int seqLen, int modelDim, int numHeads, int headDim)
-{ gla_bwd_chunk<2, 6, 2>(dOut, Q, K, V, G, Hckpt, dHckpt, dQ, dK, dG, batch, seqLen, modelDim, numHeads, headDim); }
+{ gla_bwd_chunk<2, GLA_CHUNK_R2, 2>(dOut, Q, K, V, G, Hckpt, dHckpt, dQ, dK, dG, batch, seqLen, modelDim, numHeads, headDim); }
+
+extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_ckpt_r3(
+    const float* dOut, const float* Q, const float* K, const float* V, const float* G,
+    float* Hckpt, float* dHckpt, float* dV, int batch, int seqLen, int modelDim, int numHeads, int headDim)
+{ gla_bwd_ckpt<3, GLA_CHUNK_R3>(dOut, Q, K, V, G, Hckpt, dHckpt, dV, batch, seqLen, modelDim, numHeads, headDim); }
+
+extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_chunk_r3(
+    const float* dOut, const float* Q, const float* K, const float* V, const float* G,
+    const float* Hckpt, const float* dHckpt, float* dQ, float* dK, float* dG,
+    int batch, int seqLen, int modelDim, int numHeads, int headDim)
+{ gla_bwd_chunk<3, GLA_CHUNK_R3, 3>(dOut, Q, K, V, G, Hckpt, dHckpt, dQ, dK, dG, batch, seqLen, modelDim, numHeads, headDim); }
+
+extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_ckpt_r4(
+    const float* dOut, const float* Q, const float* K, const float* V, const float* G,
+    float* Hckpt, float* dHckpt, float* dV, int batch, int seqLen, int modelDim, int numHeads, int headDim)
+{ gla_bwd_ckpt<4, GLA_CHUNK_R4>(dOut, Q, K, V, G, Hckpt, dHckpt, dV, batch, seqLen, modelDim, numHeads, headDim); }
+
+extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_chunk_r4(
+    const float* dOut, const float* Q, const float* K, const float* V, const float* G,
+    const float* Hckpt, const float* dHckpt, float* dQ, float* dK, float* dG,
+    int batch, int seqLen, int modelDim, int numHeads, int headDim)
+{ gla_bwd_chunk<4, GLA_CHUNK_R4, 4>(dOut, Q, K, V, G, Hckpt, dHckpt, dQ, dK, dG, batch, seqLen, modelDim, numHeads, headDim); }
+
+extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_ckpt_r8(
+    const float* dOut, const float* Q, const float* K, const float* V, const float* G,
+    float* Hckpt, float* dHckpt, float* dV, int batch, int seqLen, int modelDim, int numHeads, int headDim)
+{ gla_bwd_ckpt<8, GLA_CHUNK_R8>(dOut, Q, K, V, G, Hckpt, dHckpt, dV, batch, seqLen, modelDim, numHeads, headDim); }
+
+extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan_bwd_chunk_r8(
+    const float* dOut, const float* Q, const float* K, const float* V, const float* G,
+    const float* Hckpt, const float* dHckpt, float* dQ, float* dK, float* dG,
+    int batch, int seqLen, int modelDim, int numHeads, int headDim)
+{ gla_bwd_chunk<8, GLA_CHUNK_R8, 8>(dOut, Q, K, V, G, Hckpt, dHckpt, dQ, dK, dG, batch, seqLen, modelDim, numHeads, headDim); }
 
 // Single-launch shared-memory + register checkpointed GLA BPTT backward for headDim <= 32, seqLen <= 64 (chunk = 8, <= 8 chunks):
 // one 256-thread block per (batch, head), keeping chunk-boundary states in registers and intra-chunk states in 28 KB shared memory
@@ -759,101 +813,239 @@ extern ""C"" __global__ __launch_bounds__(GLA_CHUNK_BLOCK_THREADS) void gla_scan
     }
 }
 
-// Checkpointed BPTT backward. The previous recompute + backward pair kept the whole state
-// trajectory, batch*heads*seqLen*headDim^2 floats (2.1 GB at batch 16, seqLen 256, 8 heads of 128).
-// This kernel stores the state only at chunk boundaries (Ckpt, batch*heads*nChunks*headDim^2) and
-// recomputes one chunk at a time into Scratch (batch*heads*chunk*headDim^2), so memory is
-// O(seqLen/chunk + chunk) instead of O(seqLen); chunk = ceil(sqrt(seqLen)) gives O(sqrt(seqLen)).
-// Extra work: one forward pass, the same as the recompute kernel it replaces. Each thread reads and
-// writes only its own state row, so Ckpt/Scratch need no synchronization.
-extern ""C"" __global__ void gla_scan_backward_ckpt(
-    const float* dOut, const float* Q, const float* K, const float* V, const float* G,
-    float* Ckpt, float* Scratch,
-    float* dQ, float* dK, float* dV, float* dG,
-    int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk)
-{
-    int gid = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = batch * numHeads * headDim;
-    if (gid >= total) return;
+// Checkpointed BPTT backward over column slices. Each (batch, head) state is split by key column into nSlices slices of
+// at most 32 columns; one SLW-warp block per (batch, head, slice): lane c owns column slice*sw + c and warp w owns rows
+// di = w + j*SLW, all in registers. The recurrence is elementwise in the state, so a slice's forward pass and checkpoints
+// (Ckpt: the state entering each chunk) need nothing from other slices. Going backward, a chunk's states are rebuilt in
+// registers from its checkpoint (each position's S_{t-1} is replayed from the checkpoint), so no per-position state is
+// written to memory: the old scratch traffic,
+// 2*batch*heads*seqLen*headDim^2 floats, was the bandwidth floor of every checkpointed kernel.
+// Per position all reductions run in a fixed order with one barrier: dQ/dK/dG column sums go through a double-buffered
+// [warp][column] buffer and are finished by a transposed warp-shuffle tree; dV row sums are pre-reduced over lane
+// quarters by shuffles into a double-buffered [row][8] tile and finished by one thread per row; the dG column totals are
+// added by warp 0 one position later (after the next barrier). dQ/dK are complete within a slice and stored directly; dV
+// and dG get one partial per slice (dVpart/dGpart, slice-major) that gla_scan_backward_reduce_slices adds in slice order;
+// with one slice the partials are dV and dG themselves. No atomics: the result is deterministic and every output element
+// is stored, so nothing needs zero-filling.
+// (This replaces a kernel whose threads each walked a whole state row and atomically added into the same dQ[ki] and
+// dK[ki] in lockstep: 14.5 ms per call at batch 16, seqLen 256, 4 heads of 65 vs 0.9 ms for the forward.)
+template <int SLW, int ROWS>
+struct GlaSliceShared {
+    float red[2][3][SLW][33];
+    float vtile[2][ROWS][9];
+    float gcol[2][32];
+};
 
-    int di = gid % headDim;
-    int h  = (gid / headDim) % numHeads;
-    int b  = gid / (headDim * numHeads);
+// One backward position t of gla_bwd_slices: Sp is S_{t-1} of this thread's elements.
+template <int SLW, int SLE>
+__device__ __forceinline__ void gla_slices_step(
+    GlaSliceShared<SLW, SLW * SLE>& sh, const float (&Sp)[SLE], float (&dS)[SLE],
+    const float* __restrict__ dOut, const float* __restrict__ Q, const float* __restrict__ K,
+    const float* __restrict__ V, const float* __restrict__ G,
+    float* __restrict__ dQ, float* __restrict__ dK, float* __restrict__ dVpart, float* __restrict__ dGpart,
+    int t, int b, int h, int seqLen, int modelDim, int numHeads, int headDim, int hOff,
+    int slice, int k0, int cols, int ki, bool own, int c, int w, int tid, int rc, int rg,
+    long nV, long nG, int& par, long& pendingG)
+{
+    int baseOff = (b * seqLen + t) * modelDim + hOff;
+    int gOff = (b * seqLen + t) * numHeads + h;
+    float dq = 0.0f, dk = 0.0f, pg = 0.0f;
+    float g = G[gOff];
+    float qk = own ? Q[baseOff + ki] : 0.0f, kk = own ? K[baseOff + ki] : 0.0f;
+#pragma unroll
+    for (int j = 0; j < SLE; j++) {
+        int di = w + j * SLW;
+        if (di >= headDim) break;
+        float dO = dOut[baseOff + di];
+        float vd = V[baseOff + di];
+        float d = 0.0f;
+        if (own) {
+            dq += dO * (g * Sp[j] + vd * kk);         // dQ[ki] = sum_di dOut[di] S_t[di][ki]
+            d = dS[j] + dO * qk;                      // dS_t = g_{t+1} dS_{t+1} + dOut_t q_t^T
+            pg += d * Sp[j];                          // dG = sum dS_t . S_{t-1}
+            dk += d * vd;                             // dK[ki] = sum_di dS_t[di][ki] v[di]
+            dS[j] = d * g;
+        }
+        float vt = d * kk;                            // dV[di] = sum_ki dS_t[di][ki] k[ki]
+        vt += __shfl_xor_sync(0xffffffffu, vt, 16);
+        vt += __shfl_xor_sync(0xffffffffu, vt, 8);
+        if (c < 8) sh.vtile[par][di][c] = vt;
+    }
+    sh.red[par][0][w][c] = dq;
+    sh.red[par][1][w][c] = dk;
+    sh.red[par][2][w][c] = pg;
+    __syncthreads();
+    float aq = sh.red[par][0][rg][rc], ak = sh.red[par][1][rg][rc], ag = sh.red[par][2][rg][rc];
+#pragma unroll
+    for (int o = SLW / 2; o > 0; o >>= 1) {
+        aq += __shfl_xor_sync(0xffffffffu, aq, o);
+        ak += __shfl_xor_sync(0xffffffffu, ak, o);
+        ag += __shfl_xor_sync(0xffffffffu, ag, o);
+    }
+    if (rg == 0) {
+        if (rc < cols) { dQ[baseOff + k0 + rc] = aq; dK[baseOff + k0 + rc] = ak; }
+        sh.gcol[par][rc] = ag;
+    }
+    if (tid < headDim) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 8; q++) acc += sh.vtile[par][tid][q];
+        dVpart[slice * nV + baseOff + tid] = acc;
+    }
+    // dG of the previous position: its column totals were stored before this position's barrier.
+    if (w == 0 && pendingG >= 0) {
+        float gs = sh.gcol[par ^ 1][c];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) gs += __shfl_xor_sync(0xffffffffu, gs, o);
+        if (c == 0) dGpart[slice * nG + pendingG] = gs;
+    }
+    pendingG = gOff;
+    par ^= 1;
+}
+
+template <int SLW, int SLE>
+__device__ __forceinline__ void gla_bwd_slices(
+    const float* __restrict__ dOut, const float* __restrict__ Q, const float* __restrict__ K,
+    const float* __restrict__ V, const float* __restrict__ G, float* __restrict__ Ckpt,
+    float* __restrict__ dQ, float* __restrict__ dK, float* __restrict__ dVpart, float* __restrict__ dGpart,
+    int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk, int nSlices)
+{
+    __shared__ GlaSliceShared<SLW, SLW * SLE> sh;
+
+    long bh = blockIdx.x / nSlices;
+    int slice = (int)(blockIdx.x % nSlices);
+    if (bh >= (long)batch * numHeads) return;
+    int b = (int)(bh / numHeads), h = (int)(bh % numHeads);
+    int tid = threadIdx.x;
+    int c = tid & 31, w = tid >> 5;
+    int sw = (headDim + nSlices - 1) / nSlices;
+    int k0 = slice * sw;
+    int cols = min(sw, headDim - k0);
+    int ki = k0 + c;
+    bool own = c < cols;
     int hOff = h * headDim;
     long hh = (long)headDim * headDim;
-    long bh = (long)b * numHeads + h;
-    long rowOff = (long)di * headDim;
     int nChunks = (seqLen + chunk - 1) / chunk;
+    long nV = (long)batch * seqLen * modelDim;
+    long nG = (long)batch * seqLen * numHeads;
+    // Column reduction: lane c of warp w sums column rc over row group rg (SLW lanes per column).
+    int rc = w * (32 / SLW) + c / SLW, rg = c % SLW;
 
-    float Srow[GLA_MAX_HEADDIM];
-    float dSrow[GLA_MAX_HEADDIM];
-    for (int ki = 0; ki < headDim; ki++) Srow[ki] = 0.0f;
-
-    // Pass 1: forward scan, saving S_{t0-1} (the state entering each chunk) at every chunk start.
-    for (int t = 0; t < seqLen; t++) {
-        if (t % chunk == 0) {
-            long ck = (bh * nChunks + t / chunk) * hh + rowOff;
-            for (int ki = 0; ki < headDim; ki++) Ckpt[ck + ki] = Srow[ki];
+    // Pass 1: forward scan of this slice, saving S_{t0-1} at every chunk start (only up to the last chunk's start).
+    int tLast = (nChunks - 1) * chunk;
+    if (own && nChunks > 1) {
+        float S[SLE];
+#pragma unroll
+        for (int j = 0; j < SLE; j++) S[j] = 0.0f;
+        for (int t = 0; t <= tLast; t++) {
+            int baseOff = (b * seqLen + t) * modelDim + hOff;
+            if ((t % chunk) == 0) {
+                long ck = (bh * nChunks + t / chunk) * hh + ki;
+#pragma unroll
+                for (int j = 0; j < SLE; j++) {
+                    int di = w + j * SLW;
+                    if (di < headDim) Ckpt[ck + (long)di * headDim] = S[j];
+                }
+            }
+            if (t == tLast) break;
+            float g = G[(b * seqLen + t) * numHeads + h];
+            float kk = K[baseOff + ki];
+#pragma unroll
+            for (int j = 0; j < SLE; j++) {
+                int di = w + j * SLW;
+                if (di < headDim) S[j] = g * S[j] + V[baseOff + di] * kk;
+            }
         }
-        int baseOff = (b * seqLen + t) * modelDim + hOff;
-        float g  = G[(b * seqLen + t) * numHeads + h];
-        float vd = V[baseOff + di];
-        for (int ki = 0; ki < headDim; ki++) Srow[ki] = g * Srow[ki] + vd * K[baseOff + ki];
     }
 
-    // Pass 2: chunks in reverse; recompute the chunk's states, then run BPTT over it.
-    for (int ki = 0; ki < headDim; ki++) dSrow[ki] = 0.0f;
-    for (int c = nChunks - 1; c >= 0; c--) {
-        int t0 = c * chunk;
+    // Pass 2: chunks in reverse, positions in reverse.
+    float dS[SLE];
+#pragma unroll
+    for (int j = 0; j < SLE; j++) dS[j] = 0.0f;
+    int par = 0;
+    long pendingG = -1;
+    for (int cn = nChunks - 1; cn >= 0; cn--) {
+        int t0 = cn * chunk;
         int t1 = min(seqLen, t0 + chunk);
-        long ck = (bh * nChunks + c) * hh + rowOff;
-        for (int ki = 0; ki < headDim; ki++) Srow[ki] = Ckpt[ck + ki];
-        for (int t = t0; t < t1; t++) {
-            int baseOff = (b * seqLen + t) * modelDim + hOff;
-            float g  = G[(b * seqLen + t) * numHeads + h];
-            float vd = V[baseOff + di];
-            long sc = (bh * chunk + (t - t0)) * hh + rowOff;
-            for (int ki = 0; ki < headDim; ki++) {
-                float s = g * Srow[ki] + vd * K[baseOff + ki];
-                Srow[ki] = s;
-                Scratch[sc + ki] = s;
-            }
+        float C[SLE];
+        long ck = (bh * nChunks + cn) * hh + ki;
+#pragma unroll
+        for (int j = 0; j < SLE; j++) {
+            int di = w + j * SLW;
+            C[j] = (own && nChunks > 1 && di < headDim) ? Ckpt[ck + (long)di * headDim] : 0.0f;
         }
         for (int t = t1 - 1; t >= t0; t--) {
-            int baseOff = (b * seqLen + t) * modelDim + hOff;
-            int gOff = (b * seqLen + t) * numHeads + h;
-            float g = G[gOff];
-            long sc = (bh * chunk + (t - t0)) * hh + rowOff;
-            // S_{t-1}: the previous scratch row inside the chunk, else the chunk's checkpoint.
-            const float* sprevRow = (t > t0) ? (Scratch + (bh * chunk + (t - 1 - t0)) * hh + rowOff)
-                                             : (Ckpt + ck);
-
-            float dOutVal = dOut[baseOff + di];
-            for (int ki = 0; ki < headDim; ki++) {
-                atomicAdd(&dQ[baseOff + ki], dOutVal * Scratch[sc + ki]);
-                dSrow[ki] += dOutVal * Q[baseOff + ki];
+            // S_{t-1}, replayed from the chunk checkpoint.
+            float Sp[SLE];
+#pragma unroll
+            for (int j = 0; j < SLE; j++) Sp[j] = C[j];
+            if (own) {
+                for (int u = t0; u < t; u++) {
+                    int uOff = (b * seqLen + u) * modelDim + hOff;
+                    float gu = G[(b * seqLen + u) * numHeads + h];
+                    float ku = K[uOff + ki];
+#pragma unroll
+                    for (int j = 0; j < SLE; j++) {
+                        int di = w + j * SLW;
+                        if (di < headDim) Sp[j] = gu * Sp[j] + V[uOff + di] * ku;
+                    }
+                }
             }
-
-            float vd = V[baseOff + di];
-            float dg = 0.0f;
-            float dVacc = 0.0f;
-            for (int ki = 0; ki < headDim; ki++) {
-                float dStv = dSrow[ki];
-                dg += dStv * sprevRow[ki];
-                atomicAdd(&dK[baseOff + ki], dStv * vd);
-                dVacc += dStv * K[baseOff + ki];
-            }
-            atomicAdd(&dV[baseOff + di], dVacc);
-            atomicAdd(&dG[gOff], dg);
-
-            for (int ki = 0; ki < headDim; ki++) dSrow[ki] *= g;
+            gla_slices_step<SLW, SLE>(sh, Sp, dS, dOut, Q, K, V, G, dQ, dK, dVpart, dGpart, t, b, h, seqLen,
+                modelDim, numHeads, headDim, hOff, slice, k0, cols, ki, own, c, w, tid, rc, rg, nV, nG, par, pendingG);
         }
+    }
+    __syncthreads();
+    if (w == 0) {
+        float gs = sh.gcol[par ^ 1][c];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) gs += __shfl_xor_sync(0xffffffffu, gs, o);
+        if (c == 0) dGpart[slice * nG + pendingG] = gs;
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(512) void gla_scan_backward_slices_w16e4(
+    const float* dOut, const float* Q, const float* K, const float* V, const float* G, float* Ckpt,
+    float* dQ, float* dK, float* dVpart, float* dGpart,
+    int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk, int nSlices)
+{ gla_bwd_slices<16, 4>(dOut, Q, K, V, G, Ckpt, dQ, dK, dVpart, dGpart,
+    batch, seqLen, modelDim, numHeads, headDim, chunk, nSlices); }
+
+extern ""C"" __global__ __launch_bounds__(512) void gla_scan_backward_slices_w16e8(
+    const float* dOut, const float* Q, const float* K, const float* V, const float* G, float* Ckpt,
+    float* dQ, float* dK, float* dVpart, float* dGpart,
+    int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk, int nSlices)
+{ gla_bwd_slices<16, 8>(dOut, Q, K, V, G, Ckpt, dQ, dK, dVpart, dGpart,
+    batch, seqLen, modelDim, numHeads, headDim, chunk, nSlices); }
+
+extern ""C"" __global__ __launch_bounds__(1024) void gla_scan_backward_slices_w32e8(
+    const float* dOut, const float* Q, const float* K, const float* V, const float* G, float* Ckpt,
+    float* dQ, float* dK, float* dVpart, float* dGpart,
+    int batch, int seqLen, int modelDim, int numHeads, int headDim, int chunk, int nSlices)
+{ gla_bwd_slices<32, 8>(dOut, Q, K, V, G, Ckpt, dQ, dK, dVpart, dGpart,
+    batch, seqLen, modelDim, numHeads, headDim, chunk, nSlices); }
+
+// Adds the per-slice dV / dG partials of gla_scan_backward_slices in slice order (deterministic).
+extern ""C"" __global__ void gla_scan_backward_reduce_slices(
+    const float* __restrict__ dVpart, const float* __restrict__ dGpart, float* __restrict__ dV, float* __restrict__ dG,
+    int nV, int nG, int nSlices)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nV) {
+        float acc = 0.0f;
+        for (int s = 0; s < nSlices; s++) acc += dVpart[(long)s * nV + i];
+        dV[i] = acc;
+    } else if (i < (long)nV + nG) {
+        long j = i - nV;
+        float acc = 0.0f;
+        for (int s = 0; s < nSlices; s++) acc += dGpart[(long)s * nG + j];
+        dG[j] = acc;
     }
 }
 
 // Checkpointed BPTT backward, one 1024-thread block per (batch, head), each thread owning up to GLA_TILE_EPT elements of
 // the headDim x headDim state in registers (element e = di*headDim + ki, e = threadIdx.x + j*1024). Same recurrence,
-// checkpoints and chunk recompute as gla_scan_backward_ckpt, whose threads each walked a whole state row serially and
+// checkpoints and chunk recompute as the old per-row gla_scan_backward_ckpt, whose threads each walked a state row and
 // atomically added into the same dQ[ki] / dK[ki] in lockstep (14.5 ms per call at batch 16, seqLen 256, 4 heads of 65;
 // the forward is 0.9 ms). Here every state update is elementwise and parallel, and the per-position reductions run
 // through a padded shared [headDim][headDim|1] tile in a fixed order: dQ and dK are column sums, dV a row sum, dG a
@@ -1323,16 +1515,25 @@ extern ""C"" __global__ void minmax_reduce_int32(
             "gla_scan_forward_r2",
             "gla_scan_forward_r4",
             "gla_scan_forward_r8",
-            "gla_scan_backward_ckpt",
-            "gla_scan_backward_tiled",
             "gla_scan_backward_warp_r1",
             "gla_scan_backward_warp_r2",
             "gla_scan_backward_warp_r4",
             "gla_scan_backward_warp_r8",
+            "gla_scan_backward_slices_w16e4",
+            "gla_scan_backward_slices_w16e8",
+            "gla_scan_backward_slices_w32e8",
+            "gla_scan_backward_reduce_slices",
+            "gla_scan_backward_tiled",
             "gla_scan_bwd_ckpt_r1",
             "gla_scan_bwd_chunk_r1",
             "gla_scan_bwd_ckpt_r2",
             "gla_scan_bwd_chunk_r2",
+            "gla_scan_bwd_ckpt_r3",
+            "gla_scan_bwd_chunk_r3",
+            "gla_scan_bwd_ckpt_r4",
+            "gla_scan_bwd_chunk_r4",
+            "gla_scan_bwd_ckpt_r8",
+            "gla_scan_bwd_chunk_r8",
             "gla_scan_bwd_sram_r1",
             "causal_dwconv1d_forward",
             "causal_dwconv1d_backward_input",

@@ -33,6 +33,15 @@ internal interface IChannelsLastMixedConvBackend
         GpuMixedPrecisionDataType dataType);
 
     /// <summary>
+    /// <see cref="WidenFromChannelsLast"/> with the forward convolution's epilogue (#1751): <c>y += bias[c]</c> (when
+    /// <paramref name="bias"/> is not null), then the activation, bit-identical to widening and then running the bias add
+    /// and the activation as passes of their own. CUDA folds all three into the widening pass. False -- nothing written --
+    /// for an activation other than <see cref="FusedActivationType.None"/> and <see cref="FusedActivationType.ReLU"/>.
+    /// </summary>
+    bool TryWidenFromChannelsLastBiasActivation(IGpuBuffer source, IGpuBuffer destination, IGpuBuffer? bias, int batch,
+        int channels, int spatial, GpuMixedPrecisionDataType dataType, FusedActivationType activation);
+
+    /// <summary>
     /// One 16-bit convolution pass with every operand channels-last, FP32 accumulation, output overwritten.
     /// <paramref name="pass"/> 0: a = x, b = w, c = y. 1: a = w, b = dy, c = dx. 2: a = x, b = dy, c = dw. False when
     /// it did not run; the caller then takes the NCHW route. <paramref name="shapeUnsupported"/> tells a decline that
@@ -44,3 +53,4 @@ internal interface IChannelsLastMixedConvBackend
         int strideW, int padH, int padW, int dilationH, int dilationW, GpuMixedPrecisionDataType dataType,
         out bool shapeUnsupported);
 }
+

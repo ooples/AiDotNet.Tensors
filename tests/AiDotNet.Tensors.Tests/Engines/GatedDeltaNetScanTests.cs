@@ -317,6 +317,37 @@ public class GatedDeltaNetScanTests
         }
     }
 
+    [Theory]
+    [InlineData(GatedDeltaRule.Standard)]
+    [InlineData(GatedDeltaRule.ScaledKeys)]
+    public void Rule_CreateGraph_RecordsOnlyTheRequestedGradientChains(GatedDeltaRule rule)
+    {
+        // The queries' gradient reads only the forward states; the keys' comes out of the state adjoint swept back
+        // through every step. Requesting the queries alone must record neither, so adding the keys records at least
+        // one op per step more. A backward that records all five chains regardless records the same ops either way.
+        var engine = new CpuEngine();
+        int batch = 1, seqLen = 6, modelDim = 4, numHeads = 2;
+        var (q, k, v, a, b) = MakeInputs(batch, seqLen, modelDim, numHeads, 31);
+        var w = new Tensor<double>(Gen(batch * seqLen * modelDim, 43), new[] { batch, seqLen, modelDim });
+
+        int Recorded(Tensor<double>[] sources)
+        {
+            using var tape = new GradientTape<double>();
+            var outp = engine.GatedDeltaNetScanForward(q, k, v, a, b, numHeads, rule);
+            var loss = engine.ReduceSum(engine.TensorMultiply(outp, w), null);
+            int before = tape.EntryCount;
+            var grads = tape.ComputeGradients(loss, sources, createGraph: true);
+            foreach (var source in sources) Assert.True(grads.ContainsKey(source));
+            return tape.EntryCount - before;
+        }
+
+        int queriesOnly = Recorded(new[] { q });
+        int queriesAndKeys = Recorded(new[] { q, k });
+        Assert.True(queriesAndKeys - queriesOnly >= seqLen,
+            $"{rule}: the queries alone recorded {queriesOnly} ops, the queries and keys {queriesAndKeys}: the unrequested "
+            + "chains were recorded anyway");
+    }
+
     [Fact]
     public void ScaledKeys_Overload_IsTheOriginalRule()
     {

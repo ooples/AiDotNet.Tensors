@@ -44,7 +44,7 @@ public sealed class WebGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IDisposable, 
         new(MaxPooledBuffersPerBucket, int.MaxValue, exactSizes: true);
 
     internal static bool PoolingEnabled { get; set; } =
-        Environment.GetEnvironmentVariable("AIDOTNET_WEBGPU_BUFFER_POOL") != "0";
+        AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.WebGpuBufferPooling;
 
     private static long s_driverAllocations;
 

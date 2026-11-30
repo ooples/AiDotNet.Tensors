@@ -858,6 +858,13 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
             _output.WriteLine("gpu " + string.Join(" ", run.Losses.Select(l => l.ToString("G6"))));
             Assert.True(truth.Losses.Distinct().Count() == Steps, "the losses repeat; the comparison would be vacuous");
             if (capture) Assert.True(run.Replayed, "the captured plan is not replaying a graph after warm-up");
+            if (capture)
+            {
+                // Every step after the capture replays the graph, and the capture made no host transfer (a download or
+                // an upload inside it aborts the capture; the host path's read of a device input was such a download).
+                Assert.True(run.Replays >= Steps - 4, $"only {run.Replays} graph replays in {Steps} steps");
+                Assert.Equal(0, run.CaptureHostTransfers);
+            }
             for (int s = 0; s < Steps; s++)
                 Assert.True(Math.Abs(truth.Losses[s] - run.Losses[s]) <= 1e-4 * Math.Max(1, Math.Abs(truth.Losses[s])),
                     $"step {s}: GPU plan loss {run.Losses[s]:G6} != CPU plan {truth.Losses[s]:G6}");
@@ -1310,7 +1317,7 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
         }
     }
 
-    private static (double[] Losses, float[][] Weights, bool Replayed) TrainHostIdSelects(IEngine engine, bool capture,
+    private static (double[] Losses, float[][] Weights, bool Replayed, long Replays, long CaptureHostTransfers) TrainHostIdSelects(IEngine engine, bool capture,
         bool residentIds = false, bool viewIds = false)
     {
         const int rows = 40;
@@ -1354,6 +1361,7 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
             if (!capture && plan is CompiledTrainingPlan<float> concrete) concrete.DisableGraphStep();
             plan.ConfigureOptimizer(OptimizerType.Adam, learningRate: 1e-2f);
             var losses = new double[Steps];
+            long transfersBefore = CaptureHostTransfers(engine);
             int recordedAtStep3 = -1;
             for (int s = 0; s < Steps; s++)
             {
@@ -1372,7 +1380,9 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
                     ?? throw new InvalidOperationException("_stepGraphExec field not found.");
                 replayed = execField.GetValue(c) is IntPtr handle && handle != IntPtr.Zero;
             }
-            return (losses, parameters.Select(p => p.ToArray()).ToArray(), replayed);
+            long replays = plan is CompiledTrainingPlan<float> counted ? counted.PlanGraphReplayCountForTests : 0;
+            return (losses, parameters.Select(p => p.ToArray()).ToArray(), replayed, replays,
+                CaptureHostTransfers(engine) - transfersBefore);
         }
     }
 
@@ -1921,6 +1931,13 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
             _output.WriteLine("gpu " + string.Join(" ", run.Losses.Select(l => l.ToString("G6"))));
             Assert.True(truth.Losses.Distinct().Count() == Steps, "the losses repeat; the comparison would be vacuous");
             if (capture) Assert.True(run.Replayed, "the captured plan is not replaying a graph after warm-up");
+            if (capture)
+            {
+                // Every step after the capture replays the graph, and the capture made no host transfer (a download or
+                // an upload inside it aborts the capture; the host path's read of a device input was such a download).
+                Assert.True(run.Replays >= Steps - 4, $"only {run.Replays} graph replays in {Steps} steps");
+                Assert.Equal(0, run.CaptureHostTransfers);
+            }
             for (int s = 0; s < Steps; s++)
                 Assert.True(Math.Abs(truth.Losses[s] - run.Losses[s]) <= 1e-4 * Math.Max(1, Math.Abs(truth.Losses[s])),
                     $"step {s}: GPU plan loss {run.Losses[s]:G6} != CPU plan {truth.Losses[s]:G6}");
@@ -1931,7 +1948,7 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
         }
     }
 
-    private static (double[] Losses, float[][] Weights, bool Replayed) TrainSeveralGathers(IEngine engine, bool capture, int gathers)
+    private static (double[] Losses, float[][] Weights, bool Replayed, long Replays, long CaptureHostTransfers) TrainSeveralGathers(IEngine engine, bool capture, int gathers)
     {
         const int vocab = 40, slots = 7;
         var floatIds = new Tensor<float>([Batch]);
@@ -1978,6 +1995,7 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
             if (!capture && plan is CompiledTrainingPlan<float> concrete) concrete.DisableGraphStep();
             plan.ConfigureOptimizer(OptimizerType.Adam, learningRate: 1e-2f);
             var losses = new double[Steps];
+            long transfersBefore = CaptureHostTransfers(engine);
             for (int s = 0; s < Steps; s++)
             {
                 if (s > 0) Feed(s);
@@ -1991,9 +2009,21 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
                     ?? throw new InvalidOperationException("_stepGraphExec field not found.");
                 replayed = execField.GetValue(c) is IntPtr handle && handle != IntPtr.Zero;
             }
-            return (losses, parameters.Select(p => p.ToArray()).ToArray(), replayed);
+            long replays = plan is CompiledTrainingPlan<float> counted ? counted.PlanGraphReplayCountForTests : 0;
+            return (losses, parameters.Select(p => p.ToArray()).ToArray(), replayed, replays,
+                CaptureHostTransfers(engine) - transfersBefore);
         }
     }
+
+    /// <summary>
+    /// Host transfers made inside a stream capture so far: the engine's CUDA backend entry points, plus every raw driver
+    /// transfer or synchronous allocation this thread issued while capturing (cuDNN workspaces, cuBLAS memory, the binding
+    /// wrappers), which no backend counter sees.
+    /// </summary>
+    private static long CaptureHostTransfers(IEngine engine) =>
+        (engine is DirectGpuTensorEngine g && g.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend cuda
+            ? cuda.HostTransfersDuringCapture : 0)
+        + AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.RawHostTransfersDuringCaptureOnThisThread;
 
     /// <summary>
     /// A null <see cref="CompiledTrainingPlan{T}.GraphCaptureFailureReason"/> also means capture was never tried (an

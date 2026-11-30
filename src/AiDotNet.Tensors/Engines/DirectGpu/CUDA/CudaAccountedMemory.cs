@@ -103,6 +103,7 @@ internal static class CudaAccountedMemory
     /// </summary>
     internal static CudaResult Alloc(out IntPtr pointer, ulong bytes)
     {
+        CudaBackend.CountRawHostTransferIfCapturing();
         pointer = IntPtr.Zero;
         if (Current() is not { } owner || bytes > long.MaxValue)
             return CudaNativeBindings.cuMemAlloc(out pointer, bytes);

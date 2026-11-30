@@ -180,9 +180,9 @@ internal static class NvrtcNativeBindings
         string leaf = win ? "bin" : "lib";
         var dirs = new System.Collections.Generic.List<string>();
 
-        var explicitDirs = Environment.GetEnvironmentVariable("AIDOTNET_CUDA_DIR");
+        var explicitDirs = AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CudaRuntimeDirectories;
         if (!string.IsNullOrEmpty(explicitDirs))
-            dirs.AddRange(explicitDirs.Split(new[] { Path.PathSeparator }, StringSplitOptions.RemoveEmptyEntries));
+            dirs.AddRange(explicitDirs!.Split(new[] { Path.PathSeparator }, StringSplitOptions.RemoveEmptyEntries));
 
         foreach (var sp in EnumerateCandidateSitePackages())
         {

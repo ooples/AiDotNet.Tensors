@@ -598,10 +598,10 @@ public partial class CpuEngine
                 batch, seqLen, modelDim, numHeads, headDim);
         }
 
-        DifferentiableOps.AccumulateGrad(grads, qProj, dQ, engine);
-        DifferentiableOps.AccumulateGrad(grads, kProj, dK, engine);
-        DifferentiableOps.AccumulateGrad(grads, vProj, dV, engine);
-        DifferentiableOps.AccumulateGrad(grads, gate, dG, engine);
+        if (DifferentiableOps.IsGradientRequired(qProj)) DifferentiableOps.AccumulateGrad(grads, qProj, dQ, engine);
+        if (DifferentiableOps.IsGradientRequired(kProj)) DifferentiableOps.AccumulateGrad(grads, kProj, dK, engine);
+        if (DifferentiableOps.IsGradientRequired(vProj)) DifferentiableOps.AccumulateGrad(grads, vProj, dV, engine);
+        if (DifferentiableOps.IsGradientRequired(gate)) DifferentiableOps.AccumulateGrad(grads, gate, dG, engine);
     }
 
     // The create-graph path of GlaScanBackward, kept out of it so its first-order path allocates no closure.

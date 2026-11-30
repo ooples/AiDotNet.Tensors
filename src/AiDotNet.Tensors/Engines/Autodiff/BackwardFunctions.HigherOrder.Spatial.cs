@@ -459,8 +459,9 @@ internal static partial class BackwardFunctions<T>
         using (new NoGradScope<T>()) kernel = KernelGrads(backward, gradOutput, inputs, output, savedState, engine);
         for (int i = 0; i < inputs.Length; i++)
         {
+            // The filtered kernel gives a frozen input (no requested source reaches it) no value; it also gets no node.
             var gi = kernel[i];
-            if (gi is null) continue;
+            if (gi is null || !DifferentiableOps.IsGradientRequired(inputs[i])) continue;
             if (ReferenceEquals(gi, gradOutput))
             {
                 DifferentiableOps.AccumulateGrad(grads, inputs[i], gi, engine);

@@ -9,7 +9,7 @@ namespace AiDotNet.Tensors.Engines.Compilation;
 internal sealed partial class CompiledTrainingPlan<T>
 {
     private readonly bool _reuseOwnedLeafInputs =
-        Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_OWNED_LEAF_INPUT_REUSE") == "1";
+        CompiledTrainingOptions.OwnedLeafInputReuse;
     private Dictionary<Tensor<T>, IDirectGpuBackend>? _ownedLeafInputBackends;
 
     private void RememberOwnedLeafInputBackend(Tensor<T> leaf, IDirectGpuBackend backend)

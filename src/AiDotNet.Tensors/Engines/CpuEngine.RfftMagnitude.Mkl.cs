@@ -65,7 +65,7 @@ public partial class CpuEngine
                 for (int i = 0; i < rows * bins; i++)
                     output[i] = MklFloatMagnitude(spectrum[2 * i], spectrum[2 * i + 1], eps);
                 MklRfftForwardRuns++;
-                if (MklRfftForwardRuns == 1 && Environment.GetEnvironmentVariable("AIDOTNET_GRAD_POOL_DIAG") == "1")
+                if (MklRfftForwardRuns == 1 && AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGradientPool)
                     AiDotNetEngine.LogDiagnostic("[MKL-RFFT] forward rows=" + rows + " length=" + length + " threads=" + threads);
                 return true;
             }
@@ -95,7 +95,7 @@ public partial class CpuEngine
                     for (int i = 0; i < rows * length; i++)
                         output[i] = (accumulate ? output[i] : 0f) + inverse[2 * i];
                     MklRfftBackwardRuns++;
-                    if (MklRfftBackwardRuns == 1 && Environment.GetEnvironmentVariable("AIDOTNET_GRAD_POOL_DIAG") == "1")
+                    if (MklRfftBackwardRuns == 1 && AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGradientPool)
                         AiDotNetEngine.LogDiagnostic("[MKL-RFFT] backward rows=" + rows + " length=" + length + " threads=" + threads);
                     return true;
                 }
@@ -150,7 +150,7 @@ public partial class CpuEngine
             Commit = Bind<CommitDescriptor>("DftiCommitDescriptor");
             Forward = Bind<Compute>("DftiComputeForward"); Backward = Bind<Compute>("DftiComputeBackward");
             Free = Bind<FreeDescriptor>("DftiFreeDescriptor"); _error = Bind<ErrorMessage>("DftiErrorMessage");
-            if (Environment.GetEnvironmentVariable("AIDOTNET_GRAD_POOL_DIAG") == "1")
+            if (AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGradientPool)
             {
                 var version = Bind<GetVersion>("MKL_Get_Version_String");
                 byte* buffer = stackalloc byte[256];

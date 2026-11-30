@@ -257,6 +257,12 @@ internal static class DifferentiableOps
         internal static HashSet<Tensor<T>>? Current;
     }
 
+    /// <summary>The requested-source reachability set in force, null when none is.</summary>
+    internal static HashSet<Tensor<T>>? CurrentGradientRelevance<T>() => GradientRelevance<T>.Current;
+
+    /// <summary>The walk-free leaf filter in force, null when none is.</summary>
+    internal static HashSet<Tensor<T>>? CurrentGradientLeafSources<T>() => GradientLeafSources<T>.Current;
+
     /// <summary>Installs a requested-source gradient filter for one nested backward scope.</summary>
     internal static GradientRelevanceScope<T> PushGradientRelevance<T>(
         HashSet<Tensor<T>>? relevantTensors)
@@ -804,8 +810,8 @@ internal static class DifferentiableOps
     // short-circuited, so it fired on every CPU backward op too — part of the
     // ~5.8% GetEnvironmentVariable hot-path cost in the N-BEATS profile
     // (#728/#1804). Debug-only flag; env vars are process-stable.
-    private static readonly bool _graphCaptureDebug =
-        Environment.GetEnvironmentVariable("AIDOTNET_GRAPH_CAPTURE_DEBUG") == "1";
+    private static bool _graphCaptureDebug =>
+        AiDotNet.Tensors.Engines.Compilation.CompiledTrainingDiagnostics.TraceGraphCapture;
 
     /// <summary>
     /// Adds a slice's gradient into ONLY its region of <paramref name="tensor"/>'s existing accumulator, instead of

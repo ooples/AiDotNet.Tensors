@@ -135,6 +135,8 @@ public sealed partial class CudaBackend
         float bestMs = float.MaxValue;
         try
         {
+            CountHostTransferIfCapturing();   // a synchronous allocation
+            CountRawHostTransferIfCapturing();
             if (CudaNativeBindings.cuMemAlloc(out scratch, bytes) != CudaResult.Success
                 || CudaNativeBindings.cuEventCreate(out start, 0) != CudaResult.Success
                 || CudaNativeBindings.cuEventCreate(out stop, 0) != CudaResult.Success)
@@ -314,12 +316,19 @@ public sealed partial class CudaBackend
         IntPtr fanout = GemmLaunchStream;
         if (fanout == IntPtr.Zero)
         {
-            // Released in the main stream's order once the GEMM queued on it has read them.
-            using var a16 = AllocateStreamOrderedScratchBufferUninitialized(aWords);
-            using var b16 = AllocateStreamOrderedScratchBufferUninitialized(bWords);
-            LaunchCast(kernel, a, a16.Handle, aCount, _stream);
-            LaunchCast(kernel, b, b16.Handle, bCount, _stream);
-            RunCastGemm(transA, transB, m, n, k, alpha, a16.Handle, lda, strideA, b16.Handle, ldb, strideB, beta, c, ldc,
+            // A cast kept by the caller's GemmCastOperands (a compiled step's linear layer, #1751) when it has one:
+            // already filled, or filled here and kept. Otherwise scratch, released in the main stream's order once the
+            // GEMM queued on it has read it.
+            var reuse = GemmCastOperands.Current;
+            bool aFilled = false, bFilled = false;
+            var keptA = reuse?.Resolve(this, a, aCount, castType, aWords, out aFilled);
+            var keptB = reuse?.Resolve(this, b, bCount, castType, bWords, out bFilled);
+            using var a16 = keptA is null ? AllocateStreamOrderedScratchBufferUninitialized(aWords) : null;
+            using var b16 = keptB is null ? AllocateStreamOrderedScratchBufferUninitialized(bWords) : null;
+            IntPtr a16h = keptA?.Handle ?? a16!.Handle, b16h = keptB?.Handle ?? b16!.Handle;
+            if (keptA is null || !aFilled) LaunchCast(kernel, a, a16h, aCount, _stream);
+            if (keptB is null || !bFilled) LaunchCast(kernel, b, b16h, bCount, _stream);
+            RunCastGemm(transA, transB, m, n, k, alpha, a16h, lda, strideA, b16h, ldb, strideB, beta, c, ldc,
                 strideC, batch, castType, what, routed: true);
             return true;
         }

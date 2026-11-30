@@ -477,12 +477,12 @@ public partial class CpuEngine
                 batch, seqLen, innerDim, stateDim);
         }
 
-        DifferentiableOps.AccumulateGrad(grads, x, dX, engine);
-        DifferentiableOps.AccumulateGrad(grads, delta, dDelta, engine);
-        DifferentiableOps.AccumulateGrad(grads, aLog, dALog, engine);
-        DifferentiableOps.AccumulateGrad(grads, bParam, dB, engine);
-        DifferentiableOps.AccumulateGrad(grads, cParam, dC, engine);
-        DifferentiableOps.AccumulateGrad(grads, dParam, dD, engine);
+        if (DifferentiableOps.IsGradientRequired(x)) DifferentiableOps.AccumulateGrad(grads, x, dX, engine);
+        if (DifferentiableOps.IsGradientRequired(delta)) DifferentiableOps.AccumulateGrad(grads, delta, dDelta, engine);
+        if (DifferentiableOps.IsGradientRequired(aLog)) DifferentiableOps.AccumulateGrad(grads, aLog, dALog, engine);
+        if (DifferentiableOps.IsGradientRequired(bParam)) DifferentiableOps.AccumulateGrad(grads, bParam, dB, engine);
+        if (DifferentiableOps.IsGradientRequired(cParam)) DifferentiableOps.AccumulateGrad(grads, cParam, dC, engine);
+        if (DifferentiableOps.IsGradientRequired(dParam)) DifferentiableOps.AccumulateGrad(grads, dParam, dD, engine);
     }
 
     // The create-graph path of MambaSelectiveScanBackward, kept out of it so its first-order path allocates no closure.

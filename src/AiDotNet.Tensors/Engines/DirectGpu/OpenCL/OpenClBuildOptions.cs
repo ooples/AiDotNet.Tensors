@@ -41,10 +41,11 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         /// flag set (the build options are part of the cache key), so switching modes
         /// recompiles rather than reusing stale binaries.
         /// </summary>
-        public static bool PreciseMath { get; set; } =
-            string.Equals(
-                System.Environment.GetEnvironmentVariable("AIDOTNET_GPU_PRECISE_MATH"),
-                "1", System.StringComparison.Ordinal);
+        public static bool PreciseMath
+        {
+            get => AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClPreciseMath;
+            set => AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.OpenClPreciseMathOption.SetOrClear(value);
+        }
 
         // Aggressive optimization flags for maximum performance, or the precise IEEE-leaning
         // flags when PreciseMath is enabled.
