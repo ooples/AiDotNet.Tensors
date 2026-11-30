@@ -712,7 +712,6 @@ internal sealed partial class HostAwaitableBackend
     }
 }
 
-#if NET7_0_OR_GREATER
 internal sealed partial class CountingAwaitableBackend
 {
     private int _layerNormLaunches;
@@ -775,6 +774,7 @@ internal sealed partial class CountingAwaitableBackend
         => Count(_inner.LaunchFftAsync(buffer, batchCount, n, inverse));
 }
 
+#if NET7_0_OR_GREATER
 /// <summary>
 /// The shape, scan and index twins on the real WebGPU backend (Dawn): each runs its kernel on the device (the counter
 /// proves it) and matches the CPU, over sizes that leave ragged tails past the 256-wide workgroups.

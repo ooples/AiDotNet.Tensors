@@ -436,7 +436,6 @@ internal sealed partial class CountingAsyncEngine
         => Next().TensorNanToNumAsync(tensor, nan, posinf, neginf, ct);
 }
 
-#if NET7_0_OR_GREATER
 internal sealed partial class CountingAwaitableBackend
 {
     public Task GeLUAsync(IGpuBuffer input, IGpuBuffer output, int size) => Count(_inner.GeLUAsync(input, output, size));
@@ -469,6 +468,7 @@ internal sealed partial class CountingAwaitableBackend
         => Count(_inner.Parity210NanToNumAsync(input, output, size, nanValue, positiveInfinityValue, negativeInfinityValue));
 }
 
+#if NET7_0_OR_GREATER
 /// <summary>
 /// The twins on the real WebGPU device (Dawn): each runs its kernel there, and matches the CPU within the kernel's
 /// accuracy. Sizes straddle the 256-wide workgroup: one element, a full workgroup, one past it, and a ragged tail.

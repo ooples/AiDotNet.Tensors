@@ -657,7 +657,6 @@ internal sealed partial class CountingAsyncEngine
         => Next().ResampleAsync(waveform, origRate, newRate, ct);
 }
 
-#if NET7_0_OR_GREATER
 internal sealed partial class CountingAwaitableBackend
 {
 
@@ -696,4 +695,3 @@ internal sealed partial class CountingAwaitableBackend
     public Task ResampleAsync(IGpuBuffer input, IGpuBuffer output, int leading, int inLen, int outLen, int up, int down, int halfWidth)
         => Count(_inner.ResampleAsync(input, output, leading, inLen, outLen, up, down, halfWidth));
 }
-#endif

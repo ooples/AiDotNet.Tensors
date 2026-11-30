@@ -228,6 +228,8 @@ public sealed class AwaitableGpuTensorEngineTests
     }
 }
 
+#endif
+
 /// <summary>Counts the kernels an <see cref="AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend"/> is asked to run.</summary>
 internal sealed partial class CountingAwaitableBackend : AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend
 {
@@ -318,4 +320,3 @@ internal sealed partial class CountingAwaitableBackend : AiDotNet.Tensors.Engine
     public Task MatrixMultiplyFloat64Async(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer a, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer b, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer c, int m, int n, int k) => Count(_inner.MatrixMultiplyFloat64Async(a, b, c, m, n, k));
     public void Dispose() => _inner.Dispose();
 }
-#endif
