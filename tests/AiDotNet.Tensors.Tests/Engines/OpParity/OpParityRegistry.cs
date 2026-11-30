@@ -961,6 +961,21 @@ public static class OpParityRegistry
             graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousOutput,
             graphCaptureRecordsMixedSignature: true);
 
+        yield return HeterogeneousOutputCase("TensorTemperatureSoftmaxTopK[all-outputs]", "reduction", "TensorTemperatureSoftmaxTopK",
+            e =>
+            {
+                var (topProbs, topIndices) = e.TensorTemperatureSoftmaxTopK(values.F(), 1.5, 3);
+                return new(new[] { topProbs }, new[] { topIndices });
+            },
+            e =>
+            {
+                var (topProbs, topIndices) = e.TensorTemperatureSoftmaxTopK(values.D(), 1.5, 3);
+                return new(new[] { topProbs }, new[] { topIndices });
+            }, ParityTol.Accum(1e-5),
+            graphCaptureExpectation: GraphCaptureExpectation.Required,
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousOutput,
+            graphCaptureRecordsMixedSignature: true);
+
         yield return HeterogeneousOutputCase("TopK[all-outputs]", "reduction", "TopK",
             e =>
             {
@@ -4299,6 +4314,52 @@ public static class OpParityRegistry
         yield return new OpCase("TensorL1Loss[4,64]", "loss", e => e.TensorL1Loss(pred.F(), tgt01.F()), e => e.TensorL1Loss(pred.D(), tgt01.D()), ParityTol.Accum(1e-3), opMethod: "TensorL1Loss");
         yield return new OpCase("TensorHuberLoss[4,64]", "loss", e => e.TensorHuberLoss(pred.F(), tgt01.F(), 1.0), e => e.TensorHuberLoss(pred.D(), tgt01.D(), 1.0), ParityTol.Accum(1e-3), opMethod: "TensorHuberLoss");
         yield return new OpCase("TensorBCEWithLogitsLoss[4,64]", "loss", e => e.TensorBCEWithLogitsLoss(pred.F(), tgt01.F()), e => e.TensorBCEWithLogitsLoss(pred.D(), tgt01.D()), ParityTol.Accum(1e-3), opMethod: "TensorBCEWithLogitsLoss");
+
+        var kdStudent = OpInput.Rand(722, new[] { 4, 16 }, -2.5, 2.5);
+        var kdTeacher = OpInput.Rand(723, new[] { 4, 16 }, -2.5, 2.5);
+        var kdDenseTargets = OpInput.From(
+            Enumerable.Range(0, 4 * 16).Select(idx => ((idx % 16) == ((idx / 16) * 3 % 16)) ? 0.7 : 0.3 / 15.0).ToArray(),
+            new[] { 4, 16 });
+        Tensor<int> KdTargetIndices() => new(new[] { 2, -1, 7, 13 }, new[] { 4 });
+        yield return new OpCase("TensorDistillationKlCrossEntropy[4,16;dense]", "loss",
+            e => e.TensorDistillationKlCrossEntropy(kdStudent.F(), kdTeacher.F(), kdDenseTargets.F(), null, 2.0, 0.35),
+            e => e.TensorDistillationKlCrossEntropy(kdStudent.D(), kdTeacher.D(), kdDenseTargets.D(), null, 2.0, 0.35),
+            ParityTol.Accum(1e-4), opMethod: "TensorDistillationKlCrossEntropy",
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput)
+        { GraphCaptureRecordsMixedSignature = true };
+        yield return new OpCase("TensorDistillationKlCrossEntropy[4,16;index]", "loss",
+            e => e.TensorDistillationKlCrossEntropy(kdStudent.F(), kdTeacher.F(), null, KdTargetIndices(), 2.0, 0.35),
+            e => e.TensorDistillationKlCrossEntropy(kdStudent.D(), kdTeacher.D(), null, KdTargetIndices(), 2.0, 0.35),
+            ParityTol.Accum(1e-4), opMethod: "TensorDistillationKlCrossEntropy",
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput)
+        { GraphCaptureRecordsMixedSignature = true };
+
+        var kdTopProbs = OpInput.From(new[]
+        {
+            0.35, 0.20, 0.12, 0.08,
+            0.40, 0.18, 0.10, 0.07,
+            0.30, 0.22, 0.15, 0.05,
+            0.45, 0.15, 0.09, 0.06,
+        }, new[] { 4, 4 });
+        Tensor<int> KdTopIndices() => new(new[]
+        {
+            1, 5, 9, 14,
+            0, 3, 8, 12,
+            2, 6, 10, 15,
+            4, 7, 11, 13,
+        }, new[] { 4, 4 });
+        yield return new OpCase("TensorSparseTopKTailDistillationLoss[4,16;k4;dense]", "loss",
+            e => e.TensorSparseTopKTailDistillationLoss(kdStudent.F(), kdTopProbs.F(), KdTopIndices(), kdDenseTargets.F(), null, 2.0, 0.35),
+            e => e.TensorSparseTopKTailDistillationLoss(kdStudent.D(), kdTopProbs.D(), KdTopIndices(), kdDenseTargets.D(), null, 2.0, 0.35),
+            ParityTol.Accum(1e-4), opMethod: "TensorSparseTopKTailDistillationLoss",
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput)
+        { GraphCaptureRecordsMixedSignature = true };
+        yield return new OpCase("TensorSparseTopKTailDistillationLoss[4,16;k4;index]", "loss",
+            e => e.TensorSparseTopKTailDistillationLoss(kdStudent.F(), kdTopProbs.F(), KdTopIndices(), null, KdTargetIndices(), 2.0, 0.35),
+            e => e.TensorSparseTopKTailDistillationLoss(kdStudent.D(), kdTopProbs.D(), KdTopIndices(), null, KdTargetIndices(), 2.0, 0.35),
+            ParityTol.Accum(1e-4), opMethod: "TensorSparseTopKTailDistillationLoss",
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput)
+        { GraphCaptureRecordsMixedSignature = true };
 
         // Concat / stack — pure movement, bit-exact.
         var c1 = OpInput.Rand(730, new[] { 4, 8 }); var c2 = OpInput.Rand(731, new[] { 4, 8 });

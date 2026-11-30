@@ -23,8 +23,8 @@ public partial class DirectGpuTensorEngine
         // The history's own persistent buffer, holding its current value: the kernel shifts it in place.
         var historyBuffer = PinInputResident(history) ?? throw new InvalidOperationException("The history could not be made device-resident.");
         using var x = GetOrAllocateBuffer(backend, input);
-        using var w = GetOrAllocateBuffer(backend, weight);
-        using OwnedBuffer? b = bias is null ? null : GetOrAllocateBuffer(backend, bias);
+        using var w = GetWeightBufferPreferResident(backend, weight, PersistentTensorRole.Weights);
+        using OwnedBuffer? b = bias is null ? null : GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
         var output = AllocateFullyWrittenOutputBuffer(backend, batch * channels);   // every element written
         step.CausalConv1dStep(historyBuffer, x.Buffer, w.Buffer, b?.Buffer, output.Buffer, taps, batch, channels, silu);
         history.IncrementVersion();

@@ -57,6 +57,8 @@ internal sealed class TensorStorage<T>
         internal static volatile bool Any;
     }
 
+    internal static bool HasTrackedExternalArrayEpochs => ExternalArrayGpuCacheEpochs.Any;
+
     /// <summary>
     /// The external-array epoch, resolved on demand. <paramref name="create"/> = true when this call starts GPU-cache
     /// tracking (the epoch must exist so peers share it); false on mutation paths, which only need an epoch a

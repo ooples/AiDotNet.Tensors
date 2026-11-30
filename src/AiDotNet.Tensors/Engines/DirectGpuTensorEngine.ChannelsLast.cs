@@ -38,8 +38,12 @@ public partial class DirectGpuTensorEngine
         long length = 1;
         foreach (int d in outputShape) length *= d;
         if (length <= 0 || length > int.MaxValue) return null;
-        using var bufA = GetOrAllocateBuffer(backend, a);
-        using var bufB = GetOrAllocateBuffer(backend, b);
+        using var bufA = pass == 1
+            ? GetWeightBufferPreferResident(backend, a, PersistentTensorRole.Weights)
+            : GetOrAllocateBuffer(backend, a);
+        using var bufB = pass == 0
+            ? GetWeightBufferPreferResident(backend, b, PersistentTensorRole.Weights)
+            : GetOrAllocateBuffer(backend, b);
         var bufC = AllocateFullyWrittenOutputBuffer(backend, (int)length);
         // Under autocast the pass runs in 16 bits, its activations cast in their layout (no transpose for a
         // channels-last one); a pass the 16-bit route declines runs the FP32 channels-last pass below.
@@ -81,8 +85,8 @@ public partial class DirectGpuTensorEngine
             return null;
         int channels = input.Shape._dims[1], rows = input.Length / channels;
         using var bufX = GetOrAllocateBuffer(backend, input);
-        using var bufG = GetOrAllocateBuffer(backend, gamma);
-        using var bufB = GetOrAllocateBuffer(backend, beta);
+        using var bufG = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams);
+        using var bufB = GetWeightBufferPreferResident(backend, beta, PersistentTensorRole.NormalizationParams);
         var bufY = AllocateFullyWrittenOutputBuffer(backend, input.Length);
         var bufM = AllocateFullyWrittenOutputBuffer(backend, channels);
         var bufV = AllocateFullyWrittenOutputBuffer(backend, channels);
@@ -125,7 +129,7 @@ public partial class DirectGpuTensorEngine
         using var bufDy = GetOrAllocateBuffer(backend, gradOutput);
         using var bufY = act != 0 ? GetOrAllocateBuffer(backend, activationOutput!) : default;
         using var bufX = GetOrAllocateBuffer(backend, input);
-        using var bufG = GetOrAllocateBuffer(backend, gamma);
+        using var bufG = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams);
         using var bufM = GetOrAllocateBuffer(backend, mean);
         using var bufV = GetOrAllocateBuffer(backend, variance);
         var bufDx = AllocateFullyWrittenOutputBuffer(backend, input.Length);

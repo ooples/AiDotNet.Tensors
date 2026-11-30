@@ -41,6 +41,7 @@ internal sealed class BackwardCSEPass<T>
             return cached;
 
         var transposed = _engine.TensorTranspose(tensor);
+        TensorScope.Current?.Keep(transposed);
         _transposeCache[tensor] = transposed;
         return transposed;
     }
@@ -64,5 +65,17 @@ internal sealed class BackwardCSEPass<T>
     }
 
     /// <summary>Clears the transpose cache (call at end of backward pass).</summary>
-    internal void Clear() => _transposeCache.Clear();
+    internal void Clear()
+    {
+        if (!DifferentiableOps._isBackwardCreateGraph
+            && _engine.TryGet<DirectGpuTensorEngine>(out var gpuEngine))
+        {
+            foreach (var kvp in _transposeCache)
+            {
+                if (!ReferenceEquals(kvp.Value.StorageIdentity, kvp.Key.StorageIdentity))
+                    gpuEngine.ReleaseDeadDeviceStorage(kvp.Value, afterQueuedWork: true);
+            }
+        }
+        _transposeCache.Clear();
+    }
 }

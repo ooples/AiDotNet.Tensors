@@ -11966,6 +11966,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
         DisposeCompiledCodegenKernels();
         DisposeGeneratedFusedKernels();
+        DisposeKnowledgeDistillationKernels();
         DisposeMatrixCoreModules();
         DisposeMatrixCoreMoeAttentionModule();
         DisposeMultiTensorTable();

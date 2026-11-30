@@ -22,7 +22,7 @@ public partial class DirectGpuTensorEngine
         try
         {
             using var xB = GetOrAllocateBuffer(backend, input);
-            using var wB = GetOrAllocateBuffer(backend, kernel);
+            using var wB = GetWeightBufferPreferResident(backend, kernel, PersistentTensorRole.Weights);
             using var yB = AllocateFullyWrittenOutputBuffer(backend, input.Length);
             conv.CausalDepthwiseConv1DForward(xB.Buffer, wB.Buffer, yB.Buffer, rows, seqLen, channels, taps);
             var result = DeferTensorResult<T>(backend, yB.Buffer, input.Length, (int[])input._shape.Clone());
@@ -52,7 +52,7 @@ public partial class DirectGpuTensorEngine
         try
         {
             using var gB = GetOrAllocateBuffer(backend, gradOutput);
-            using var wB = GetOrAllocateBuffer(backend, kernel);
+            using var wB = GetWeightBufferPreferResident(backend, kernel, PersistentTensorRole.Weights);
             using var dxB = AllocateFullyWrittenOutputBuffer(backend, gradOutput.Length);
             conv.CausalDepthwiseConv1DBackwardInput(gB.Buffer, wB.Buffer, dxB.Buffer, rows, seqLen, channels, taps);
             var result = DeferTensorResult<T>(backend, dxB.Buffer, gradOutput.Length, (int[])gradOutput._shape.Clone());

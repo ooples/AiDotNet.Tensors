@@ -53,10 +53,10 @@ public partial class DirectGpuTensorEngine
         {
             using var x = GetOrAllocateBuffer(backend, input);
             using var hInit = h0 is null ? ZeroBuffer(backend, batch * hidden) : GetOrAllocateBuffer(backend, h0);
-            using var wi = GetOrAllocateBuffer(backend, wIh);
-            using var wh = GetOrAllocateBuffer(backend, wHh);
-            using var bi = bIh is null ? ZeroBuffer(backend, 3 * hidden) : GetOrAllocateBuffer(backend, bIh);
-            using var bh = bHh is null ? ZeroBuffer(backend, 3 * hidden) : GetOrAllocateBuffer(backend, bHh);
+            using var wi = GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
+            using var wh = GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
+            using var bi = bIh is null ? ZeroBuffer(backend, 3 * hidden) : GetWeightBufferPreferResident(backend, bIh, PersistentTensorRole.Biases);
+            using var bh = bHh is null ? ZeroBuffer(backend, 3 * hidden) : GetWeightBufferPreferResident(backend, bHh, PersistentTensorRole.Biases);
             y = AllocateFullyWrittenOutputBuffer(backend, batch * seqLen * hidden);
             allH = AllocateFullyWrittenOutputBuffer(backend, allHSize);
             gates = AllocateFullyWrittenOutputBuffer(backend, gatesSize);
@@ -140,8 +140,8 @@ public partial class DirectGpuTensorEngine
         using var cN = gpu.GetOrAllocateBuffer(backend, ghn);
         using var cR = rhTensor is null ? default : gpu.GetOrAllocateBuffer(backend, rhTensor);
         using var x = gpu.GetOrAllocateBuffer(backend, input);
-        using var wi = gpu.GetOrAllocateBuffer(backend, wIh);
-        using var wh = gpu.GetOrAllocateBuffer(backend, wHh);
+        using var wi = gpu.GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
+        using var wh = gpu.GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
         var dx = AllocateFullyWrittenOutputBuffer(backend, batch * seqLen * inFeatures);
         var dh0 = AllocateFullyWrittenOutputBuffer(backend, batch * hidden);
         var dwi = AllocateFullyWrittenOutputBuffer(backend, g3 * inFeatures);

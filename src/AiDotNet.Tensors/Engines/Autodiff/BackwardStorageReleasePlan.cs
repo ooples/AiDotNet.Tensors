@@ -187,13 +187,16 @@ internal sealed class BackwardStorageReleasePlan<T>
         internal readonly Tensor<T> Tensor;
         internal readonly LastUseReleaseNote? Note;
         internal readonly ProducerKey? Key;   // the producer's structural identity (AutoRetainProbe)
+        internal readonly bool OwnedByOp;
 
-        internal ReleaseCandidate(object storageIdentity, Tensor<T> tensor, LastUseReleaseNote? note, ProducerKey? key)
+        internal ReleaseCandidate(object storageIdentity, Tensor<T> tensor, LastUseReleaseNote? note, ProducerKey? key,
+            bool ownedByOp = false)
         {
             StorageIdentity = storageIdentity;
             Tensor = tensor;
             Note = note;
             Key = key;
+            OwnedByOp = ownedByOp;
         }
     }
 
@@ -203,6 +206,7 @@ internal sealed class BackwardStorageReleasePlan<T>
         internal Tensor<T>? ReleaseCandidate;
         internal int ProducerStep = -1;
         internal int LastUse;
+        internal bool OwnedByOp;
 
         internal StorageUsage(object identity, int lastUse)
         {
@@ -223,7 +227,7 @@ internal sealed class BackwardStorageReleasePlan<T>
         private readonly HashSet<Tensor<T>> _outputs = new(ReferenceEqualityComparer<Tensor<T>>.Instance);
         private readonly List<Tensor<T>> _reads = new();
 
-        internal void Observe(Tensor<T>? tensor, int step, bool canRelease, bool savedState = false)
+        internal void Observe(Tensor<T>? tensor, int step, bool canRelease, bool savedState = false, bool ownedByOp = false)
         {
             if (tensor is null) return;
             if (canRelease) _outputs.Add(tensor); else if (!savedState) _reads.Add(tensor);
@@ -238,12 +242,14 @@ internal sealed class BackwardStorageReleasePlan<T>
                 usage.LastUse = step;
             }
 
-            // Only graph-produced outputs are owned by progressive activation reclamation.
-            // Inputs that are leaves must never become releasable merely because they were read.
+            // Only graph-produced outputs (or private op-owned saved-state containers such as MoeSaved) are owned by
+            // progressive activation reclamation. Inputs that are leaves must never become releasable merely because
+            // they were read.
             if (canRelease && usage.ReleaseCandidate is null)
             {
                 usage.ReleaseCandidate = tensor;
                 usage.ProducerStep = step;
+                usage.OwnedByOp = ownedByOp;
             }
         }
 
@@ -277,7 +283,8 @@ internal sealed class BackwardStorageReleasePlan<T>
                     if (usage.ReleaseCandidate is null) continue;
                     int step = usage.LastUse;
                     if (releases[step] is { } slot)
-                        slot[counts[step]++] = new ReleaseCandidate(usage.Identity, usage.ReleaseCandidate, note: null, key: null);
+                        slot[counts[step]++] = new ReleaseCandidate(usage.Identity, usage.ReleaseCandidate,
+                            note: null, key: null, ownedByOp: usage.OwnedByOp);
                 }
                 return new BackwardStorageReleasePlan<T>(releases, s_emptySignature);
             }
@@ -298,14 +305,15 @@ internal sealed class BackwardStorageReleasePlan<T>
                 keys.Add(key);
                 if (releases[step] is { } slot)
                     slot[counts[step]++] = new ReleaseCandidate(usage.Identity, usage.ReleaseCandidate,
-                        new LastUseReleaseNote(usage.ReleaseCandidate._shape, producer, usage.ProducerStep, method(step), step, key), key);
+                        new LastUseReleaseNote(usage.ReleaseCandidate._shape, producer, usage.ProducerStep, method(step), step, key),
+                        key, ownedByOp: usage.OwnedByOp);
             }
 
             return new BackwardStorageReleasePlan<T>(releases, new GraphSignature(stepCount, keys.ToArray()));
         }
     }
 
-    private struct SavedUseVisitor : ISavedStateTensorVisitor
+    private struct SavedUseVisitor : ISavedStateOwnedTensorVisitor
     {
         private readonly Builder _builder;
         private readonly int _step;
@@ -320,6 +328,12 @@ internal sealed class BackwardStorageReleasePlan<T>
         {
             if (tensor is Tensor<T> typed)
                 _builder.Observe(typed, _step, canRelease: false, savedState: true);
+        }
+
+        public void VisitOwned(ITensorStorageLeaseSource tensor)
+        {
+            if (tensor is Tensor<T> typed)
+                _builder.Observe(typed, _step, canRelease: true, savedState: true, ownedByOp: true);
         }
     }
 
@@ -348,7 +362,7 @@ internal sealed class BackwardStorageReleasePlan<T>
             }
 
             var visitor = new SavedUseVisitor(builder, i);
-            SavedStateTensorTraversal.Visit(step.SavedState, ref visitor);
+            SavedStateTensorTraversal.VisitWithOwnership(step.SavedState, ref visitor);
         }
         return builder.Build(count, i => steps[i].Backward?.Method);
     }
@@ -377,7 +391,7 @@ internal sealed class BackwardStorageReleasePlan<T>
             }
 
             var visitor = new SavedUseVisitor(builder, step);
-            SavedStateTensorTraversal.Visit(entry.SavedState, ref visitor);
+            SavedStateTensorTraversal.VisitWithOwnership(entry.SavedState, ref visitor);
         }
         bool includeMetadata = ReleaseScope.FreeDeviceActivations;
         return builder.Build(
@@ -394,7 +408,8 @@ internal sealed class BackwardStorageReleasePlan<T>
     internal void ReleaseAfterStep(
         int step,
         DirectGpuTensorEngine engine,
-        HashSet<object> protectedStorages)
+        HashSet<object> protectedStorages,
+        bool persistentTape = false)
     {
         // Higher-order AD (createGraph: true) records new differentiable ops during backward whose own backward pass
         // may read forward activations saved by this first backward; keep them intact until the outer tape finishes.
@@ -404,14 +419,17 @@ internal sealed class BackwardStorageReleasePlan<T>
         {
             // The tape did not opt in (GradientTapeOptions.ReleaseDeviceActivationsAtLastUse): a device-only
             // intermediate stays readable while it is held, as PyTorch keeps a tensor Python still references, and goes
-            // back to the collector's reclaim; one with a host copy is only uncached.
+            // back to the collector's reclaim; one with a host copy is only uncached. Private op-owned saved tensors
+            // (e.g. MoeSaved's 8 internal device intermediates) are never held by any caller and are freed immediately
+            // on non-persistent tapes where no second backward can run.
             if (candidates is null) return;
             for (int i = 0; i < candidates.Length; i++)
             {
                 var candidate = candidates[i];
                 if (protectedStorages.Contains(candidate.StorageIdentity)) continue;
                 if (!ReferenceEquals(candidate.Tensor.StorageIdentity, candidate.StorageIdentity)) continue;
-                engine.ReleaseDeadActivation(candidate.Tensor, candidate.Note, freeDeviceStorage: false);
+                engine.ReleaseDeadActivation(candidate.Tensor, candidate.Note,
+                    freeDeviceStorage: candidate.OwnedByOp && !persistentTape);
             }
             return;
         }
@@ -428,10 +446,11 @@ internal sealed class BackwardStorageReleasePlan<T>
             var candidate = candidates[i];
             if (protectedStorages.Contains(candidate.StorageIdentity)) continue;
             if (!ReferenceEquals(candidate.Tensor.StorageIdentity, candidate.StorageIdentity)) continue;
-            if (candidate.Key is { } candidateKey && AutoRetainProbe.IsRetained(candidateKey)) continue;   // read after backward on a probe run: kept
+            if (!candidate.OwnedByOp && candidate.Key is { } candidateKey && AutoRetainProbe.IsRetained(candidateKey)) continue;   // read after backward on a probe run: kept
             // Dead after this step: never download it (materializing moved ~0.6 GB device-to-host per training step
-            // on a 26.8M-parameter LM).
-            if (_probing && candidate.Key is { } probeKey)
+            // on a 26.8M-parameter LM). Private op-owned saved tensors (OwnedByOp) cannot be read by external callers,
+            // so skip the probe quarantine window and reclaim immediately on the first run too.
+            if (!candidate.OwnedByOp && _probing && candidate.Key is { } probeKey)
             {
                 var tensor = candidate.Tensor;
                 var note = candidate.Note;
@@ -486,17 +505,20 @@ internal sealed class GpuBackwardRelease<T>
     private readonly HashSet<object> _protectedStorages;
     private readonly BackwardStorageReleasePlan<T>? _plan;
     private readonly DeviceGradientReleaser<T>? _gradientReleaser;
+    private readonly bool _persistentTape;
 
     private GpuBackwardRelease(
         DirectGpuTensorEngine engine,
         HashSet<object> protectedStorages,
         BackwardStorageReleasePlan<T>? plan,
-        DeviceGradientReleaser<T>? gradientReleaser)
+        DeviceGradientReleaser<T>? gradientReleaser,
+        bool persistentTape = false)
     {
         _engine = engine;
         _protectedStorages = protectedStorages;
         _plan = plan;
         _gradientReleaser = gradientReleaser;
+        _persistentTape = persistentTape;
     }
 
     internal static GpuBackwardRelease<T>? Begin(
@@ -504,12 +526,13 @@ internal sealed class GpuBackwardRelease<T>
         BackwardStorageReleasePlan<T>? plan,
         Tensor<T> loss,
         IReadOnlyList<Tensor<T>>? sources,
-        IReadOnlyCollection<Tensor<T>>? retainedTensors)
+        IReadOnlyCollection<Tensor<T>>? retainedTensors,
+        bool persistentTape = false)
     {
         var gpuEngine = engine.As<DirectGpuTensorEngine>();
         if (gpuEngine is null) return null;
         var protectedStorages = BuildProtectedStorages(loss, sources, retainedTensors);
-        return new GpuBackwardRelease<T>(gpuEngine, protectedStorages, plan, gradientReleaser: null);
+        return new GpuBackwardRelease<T>(gpuEngine, protectedStorages, plan, gradientReleaser: null, persistentTape);
     }
 
     internal static GpuBackwardRelease<T>? BeginChain(
@@ -519,7 +542,8 @@ internal sealed class GpuBackwardRelease<T>
         int stepCount,
         Tensor<T> loss,
         IReadOnlyList<Tensor<T>>? sources,
-        IReadOnlyCollection<Tensor<T>>? retainedTensors)
+        IReadOnlyCollection<Tensor<T>>? retainedTensors,
+        bool persistentTape = false)
     {
         var gpuEngine = engine.As<DirectGpuTensorEngine>();
         if (gpuEngine is null) return null;
@@ -527,7 +551,27 @@ internal sealed class GpuBackwardRelease<T>
         var gradientReleaser = sources is not null && !DifferentiableOps._isBackwardCreateGraph
             ? new DeviceGradientReleaser<T>(steps, stepCount, protectedStorages, loss, sources, retainedTensors)
             : null;
-        return new GpuBackwardRelease<T>(gpuEngine, protectedStorages, plan, gradientReleaser);
+        return new GpuBackwardRelease<T>(gpuEngine, protectedStorages, plan, gradientReleaser, persistentTape);
+    }
+
+    internal static GpuBackwardRelease<T>? BeginEntries(
+        IEngine engine,
+        BackwardStorageReleasePlan<T>? plan,
+        TapeEntryArena<T> entries,
+        int[] executionOrder,
+        Tensor<T> loss,
+        IReadOnlyList<Tensor<T>>? sources,
+        IReadOnlyCollection<Tensor<T>>? retainedTensors,
+        bool persistentTape = false)
+    {
+        var gpuEngine = engine.As<DirectGpuTensorEngine>();
+        if (gpuEngine is null) return null;
+        var effectivePlan = plan ?? BackwardStorageReleasePlan<T>.Create(entries, executionOrder);
+        var protectedStorages = BuildProtectedStorages(loss, sources, retainedTensors);
+        var gradientReleaser = sources is not null && !DifferentiableOps._isBackwardCreateGraph
+            ? new DeviceGradientReleaser<T>(entries, executionOrder, protectedStorages, loss, sources, retainedTensors)
+            : null;
+        return new GpuBackwardRelease<T>(gpuEngine, protectedStorages, effectivePlan, gradientReleaser, persistentTape);
     }
 
     internal static GpuBackwardRelease<T>? BeginRebound(
@@ -537,26 +581,133 @@ internal sealed class GpuBackwardRelease<T>
         Tensor<T> loss,
         IReadOnlyList<Tensor<T>>? sources,
         IReadOnlyCollection<Tensor<T>>? retainedTensors)
-    {
-        var gpuEngine = engine.As<DirectGpuTensorEngine>();
-        if (gpuEngine is null) return null;
-        var plan = BackwardStorageReleasePlan<T>.Create(currentEntries, indices);
-        var protectedStorages = BuildProtectedStorages(loss, sources, retainedTensors);
-        return new GpuBackwardRelease<T>(gpuEngine, protectedStorages, plan, gradientReleaser: null);
-    }
+        => BeginEntries(engine, plan: null, currentEntries, indices, loss, sources, retainedTensors, persistentTape: false);
 
     internal TensorScope? BeginStepScope()
         => DifferentiableOps._isBackwardCreateGraph ? null : TensorScope.Begin();
 
+    internal static void FinishStepScope(
+        TensorScope stepScope,
+        Dictionary<Tensor<T>, Tensor<T>> grads,
+        ref TapeEntry<T> entry,
+        bool opaque,
+        List<Tensor<T>>? outerWrites,
+        List<Tensor<T>> stepWrites)
+    {
+        if (opaque)
+        {
+            foreach (var published in grads.Values)
+                if (published is not null) stepScope.Keep(published);
+        }
+        if (entry.InputsOverflow is { } overflow)
+        {
+            foreach (var input in overflow)
+                if (input is not null && grads.TryGetValue(input, out var inputGrad) && inputGrad is not null)
+                    stepScope.Keep(inputGrad);
+        }
+        else
+        {
+            if (entry.Input0 is not null && grads.TryGetValue(entry.Input0, out var g0) && g0 is not null)
+                stepScope.Keep(g0);
+            if (entry.InputCount >= 2 && entry.Input1 is not null && grads.TryGetValue(entry.Input1, out var g1) && g1 is not null)
+                stepScope.Keep(g1);
+            if (entry.InputCount >= 3 && entry.Input2 is not null && grads.TryGetValue(entry.Input2, out var g2) && g2 is not null)
+                stepScope.Keep(g2);
+        }
+        var written = DifferentiableOps.BackwardStepGradientWrites<T>.Swap(outerWrites) ?? stepWrites;
+        foreach (var key in written)
+            if (grads.TryGetValue(key, out var writtenGrad) && writtenGrad is not null)
+                stepScope.Keep(writtenGrad);
+        stepWrites.Clear();
+        stepScope.Dispose();
+    }
+
     internal void ReleaseAfterStep(int step)
-        => _plan?.ReleaseAfterStep(step, _engine, _protectedStorages);
+        => _plan?.ReleaseAfterStep(step, _engine, _protectedStorages, _persistentTape);
 
     internal void AfterCompletedStep(Dictionary<Tensor<T>, Tensor<T>> grads, Tensor<T> stepOutput, int step,
         Tensor<T>[] inputs, bool opaque)
     {
         _gradientReleaser?.Observe(grads, inputs, opaque);
         _gradientReleaser?.AfterStep(grads, stepOutput, _engine);
-        _plan?.ReleaseAfterStep(step, _engine, _protectedStorages);
+        _plan?.ReleaseAfterStep(step, _engine, _protectedStorages, _persistentTape);
+    }
+
+    internal void AfterCompletedEntry(Dictionary<Tensor<T>, Tensor<T>> grads, ref TapeEntry<T> entry, int step, bool opaque)
+    {
+        _gradientReleaser?.ObserveEntry(grads, ref entry, opaque);
+        _gradientReleaser?.AfterStep(grads, entry.Output, _engine);
+        _plan?.ReleaseAfterStep(step, _engine, _protectedStorages, _persistentTape);
+    }
+
+    private struct ForwardDataVectorVisitor : ISavedStateTensorVisitor
+    {
+        private readonly HashSet<object> _kept;
+        internal ForwardDataVectorVisitor(HashSet<object> kept) => _kept = kept;
+        public void Visit(ITensorStorageLeaseSource tensor)
+        {
+            if (tensor is Tensor<T> typed) _kept.Add(typed.DataVector);
+        }
+    }
+
+    internal static void ReleaseDroppedGradientsFromEntries(
+        IEngine engine,
+        TapeEntryArena<T> entries,
+        int entryCount,
+        Dictionary<Tensor<T>, Tensor<T>> grads,
+        Dictionary<Tensor<T>, Tensor<T>> filtered,
+        Tensor<T> loss,
+        IReadOnlyCollection<Tensor<T>>? retainGrad)
+    {
+        if (DifferentiableOps._isBackwardCreateGraph || !engine.TryGet<DirectGpuTensorEngine>(out var gpu))
+            return;
+
+        List<Tensor<T>>? dropped = null;
+        foreach (var pair in grads)
+        {
+            if (!filtered.ContainsKey(pair.Key) && pair.Value is not null)
+                (dropped ??= new List<Tensor<T>>()).Add(pair.Value);
+        }
+        if (dropped is null || dropped.Count == 0) return;
+
+        var kept = new HashSet<object>(ReferenceEqualityComparer<object>.Instance)
+        {
+            loss.DataVector
+        };
+        int count = Math.Min(entryCount, entries.Count);
+        for (int i = 0; i < count; i++)
+        {
+            ref var entry = ref entries[i];
+            if (entry.Output is { } o) kept.Add(o.DataVector);
+            if (entry.InputsOverflow is { } overflow)
+            {
+                foreach (var inp in overflow)
+                    if (inp is not null) kept.Add(inp.DataVector);
+            }
+            else
+            {
+                if (entry.Input0 is { } a) kept.Add(a.DataVector);
+                if (entry.InputCount >= 2 && entry.Input1 is { } b) kept.Add(b.DataVector);
+                if (entry.InputCount >= 3 && entry.Input2 is { } c) kept.Add(c.DataVector);
+            }
+            var visitor = new ForwardDataVectorVisitor(kept);
+            SavedStateTensorTraversal.Visit(entry.SavedState, ref visitor);
+        }
+        foreach (var gradient in filtered.Values)
+            if (gradient is not null) kept.Add(gradient.DataVector);
+        if (retainGrad is not null)
+        {
+            foreach (var t in retainGrad)
+                if (t.Grad is { } g) kept.Add(g.DataVector);
+        }
+
+        var released = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
+        foreach (var gradient in dropped)
+        {
+            var storage = gradient.DataVector;
+            if (kept.Contains(storage) || !released.Add(storage)) continue;
+            gpu.ReleaseDeadDeviceStorage(gradient, afterQueuedWork: true);
+        }
     }
 
     private static HashSet<object> BuildProtectedStorages(

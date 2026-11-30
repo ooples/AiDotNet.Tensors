@@ -165,14 +165,26 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     /// </summary>
     private protected readonly struct WriteNotice : IDisposable
     {
-        private readonly System.Action? _onWrite;
-        internal WriteNotice(VectorBase<T> vector) => _onWrite = vector._onWrite;
-        public void Dispose() => _onWrite?.Invoke();
+        private readonly VectorBase<T>? _vector;
+        internal WriteNotice(VectorBase<T> vector) => _vector = vector;
+        public void Dispose() => _vector?.NotifyWritten();
     }
 
     /// <summary>Runs the write notification, if any, after a write that bypasses this class's write paths.</summary>
-    private protected void NotifyWritten() => _onWrite?.Invoke();
-
+    private protected void NotifyWritten()
+    {
+        if (_onWrite is not null)
+        {
+            _onWrite.Invoke();
+            return;
+        }
+        if (TensorStorage<T>.HasTrackedExternalArrayEpochs
+            && TryGetBackingArrayIdentity(out var array, out _)
+            && array is not null)
+        {
+            TensorStorage<T>.InvalidateExternalArrayEpoch(array);
+        }
+    }
     /// <summary>
     /// Optional memory owner for pooled memory management.
     /// When set, the vector's memory comes from a pool and should be returned when disposed.
@@ -445,7 +457,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
             _beforeWriteOwner?.EnsureDataVectorWriteAllowed();
             EnsureMaterialized();
             _memory.Span[index] = value;
-            _onWrite?.Invoke();
+            NotifyWritten();
         }
     }
 

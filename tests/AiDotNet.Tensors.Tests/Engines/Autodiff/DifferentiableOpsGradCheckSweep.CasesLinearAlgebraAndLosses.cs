@@ -38,6 +38,79 @@ public partial class DifferentiableOpsGradCheckSweep
             SafeTensor([4], r), SafeTensor([4], r), RnnCellType.RnnTanh];
         cases["TensorGruCell"] = r => [SafeTensor([2, 3], r), SafeTensor([2, 4], r), SafeTensor([12, 3], r), SafeTensor([12, 4], r),
             SafeTensor([12], r), SafeTensor([12], r)];
+
+        // Knowledge distillation fused ops: smooth probability targets and strictly interior Top-K mass
+        // (sum_j q_j in [0.45, 0.60] so q_tail = 1 - sum_j q_j > 0.4 stays away from the 0 hinge under finite-diff probes).
+        cases["TensorDistillationKlCrossEntropy"] = r => WrapNullableArgs(
+            SafeTensor([3, 5], r),
+            SafeTensor([3, 5], r),
+            NormalizedProbRows(3, 5, r),
+            null,
+            2.0,
+            0.35);
+        cases["TensorSparseTopKTailDistillationLoss"] = r => WrapNullableArgs(
+            SafeTensor([3, 6], r),
+            InteriorTopKProbRows(3, 3, r),
+            new Tensor<int>(new[] { 0, 2, 4, 1, 3, 5, 0, 4, 5 }, new[] { 3, 3 }),
+            NormalizedProbRows(3, 6, r),
+            null,
+            2.0,
+            0.35);
+        cases["TensorTemperatureSoftmaxTopK"] = r => [WellSeparatedRows(3, 6, r), 1.7, 3];
+    }
+
+    private static object[] WrapNullableArgs(params object?[] items)
+        => (object[])(object)items;
+
+    private static Tensor<double> NormalizedProbRows(int rows, int cols, Random r)
+    {
+        var data = new double[rows * cols];
+        for (int row = 0; row < rows; row++)
+        {
+            double sum = 0.0;
+            for (int c = 0; c < cols; c++)
+            {
+                double v = 0.15 + 0.7 * r.NextDouble();
+                data[row * cols + c] = v;
+                sum += v;
+            }
+            for (int c = 0; c < cols; c++)
+                data[row * cols + c] /= sum;
+        }
+        return new Tensor<double>(data, new[] { rows, cols });
+    }
+
+    private static Tensor<double> InteriorTopKProbRows(int rows, int k, Random r)
+    {
+        var data = new double[rows * k];
+        for (int row = 0; row < rows; row++)
+        {
+            double targetMass = 0.45 + 0.15 * r.NextDouble();
+            double sum = 0.0;
+            for (int j = 0; j < k; j++)
+            {
+                double v = 0.2 + 0.6 * r.NextDouble();
+                data[row * k + j] = v;
+                sum += v;
+            }
+            for (int j = 0; j < k; j++)
+                data[row * k + j] = data[row * k + j] / sum * targetMass;
+        }
+        return new Tensor<double>(data, new[] { rows, k });
+    }
+
+    private static Tensor<double> WellSeparatedRows(int rows, int cols, Random r)
+    {
+        var data = new double[rows * cols];
+        for (int row = 0; row < rows; row++)
+        {
+            for (int c = 0; c < cols; c++)
+            {
+                int slot = (c * 5 + row * 2) % cols;
+                data[row * cols + c] = -1.25 + 0.5 * slot + 0.04 * (r.NextDouble() - 0.5);
+            }
+        }
+        return new Tensor<double>(data, new[] { rows, cols });
     }
 
     private static Tensor<double> Scaled(Tensor<double> t, double factor)

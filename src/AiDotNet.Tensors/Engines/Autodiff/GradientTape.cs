@@ -197,12 +197,48 @@ public sealed class GradientTape<T> : IDisposable
     /// tape is replayed. Entries appended by createGraph backward remain pinned for their own
     /// later backward pass.
     /// </summary>
-    private void ReleaseSavedStatePins(int entryCount)
+    private struct OwnedSavedStateReleaser : LinearAlgebra.ISavedStateOwnedTensorVisitor
     {
+        private readonly Engines.DirectGpuTensorEngine _engine;
+        internal OwnedSavedStateReleaser(Engines.DirectGpuTensorEngine engine) => _engine = engine;
+        public void Visit(LinearAlgebra.ITensorStorageLeaseSource tensor) { }
+        public void VisitOwned(LinearAlgebra.ITensorStorageLeaseSource tensor)
+        {
+            if (tensor is Tensor<T> typed)
+                _engine.ReleaseDeadDeviceStorage(typed, afterQueuedWork: true);
+        }
+    }
+
+    private void ReleaseSavedStatePins(int entryCount, bool releaseOwnedDeviceState = false)
+    {
+        var gpuEngine = releaseOwnedDeviceState
+            ? (_engine.As<Engines.DirectGpuTensorEngine>() ?? _snapshotEngine)
+            : null;
+        bool releasePersistentOutputs = releaseOwnedDeviceState
+            && _options.Persistent
+            && _options.ReleaseDeviceActivationsAtLastUse;
         int limit = Math.Min(entryCount, _entries.Count);
         for (int i = 0; i < limit; i++)
         {
             ref var entry = ref _entries[i];
+            if (gpuEngine is not null)
+            {
+                if (entry.SavedState is { Length: > 0 } saved)
+                {
+                    var releaser = new OwnedSavedStateReleaser(gpuEngine);
+                    LinearAlgebra.SavedStateTensorTraversal.VisitWithOwnership(saved, ref releaser);
+                }
+                if (releasePersistentOutputs
+                    && entry.Output is { } outTensor
+                    && !gpuEngine.IsRegisteredPersistentOrParameter(outTensor)
+                    && (_retainGrad is null || !_retainGrad.Contains(outTensor))
+                    && (_keptKeys is null || !_keptKeys.Contains(outTensor.DataVector))
+                    && !Helpers.HostSync.IsRetained(outTensor.DataVector)
+                    && (outTensor.GetBackingArrayForCacheLookupUnsafe() is not { } outArr || !Helpers.HostSync.IsRetained(outArr)))
+                {
+                    gpuEngine.ReleaseDeadActivation(outTensor);
+                }
+            }
             DifferentiableOps.UnpinSavedStateTensors<T>(ref entry);
         }
     }
@@ -1062,7 +1098,7 @@ public sealed class GradientTape<T> : IDisposable
             // eventual release. Destructive streaming and non-persistent tapes still release now.
             if (_releaseStreamingActivations)
             {
-                ReleaseSavedStatePins(recordedEntryCount);
+                ReleaseSavedStatePins(recordedEntryCount, releaseOwnedDeviceState: true);
                 // The destructive mode owns the complete graph cleanup even when a backward or
                 // callback fails before the reverse walk reaches every node. Leaving unprocessed
                 // nodes populated makes the permanently-consumed tape retain the activation graph.
@@ -1762,7 +1798,7 @@ public sealed class GradientTape<T> : IDisposable
             // entries acquired saved-state pins at record time. Release the original
             // forward range exactly once; createGraph entries appended by backward
             // belong to the next higher-order pass and remain pinned.
-            ReleaseSavedStatePins(recordedEntryCount);
+            ReleaseSavedStatePins(recordedEntryCount, releaseOwnedDeviceState: !_options.Persistent);
         }
 
         // Tape-walk parity for the .Grad / .GradFn cleanup that ComputeGradientsViaGraph does.
@@ -2240,7 +2276,7 @@ public sealed class GradientTape<T> : IDisposable
             // Graph traversal reaches only loss-connected nodes. Pin acquisition is
             // per tape entry, so release the complete pre-backward entry range here;
             // this also covers dead entries and cached-replay early returns.
-            ReleaseSavedStatePins(recordedEntryCount);
+            ReleaseSavedStatePins(recordedEntryCount, releaseOwnedDeviceState: !_options.Persistent);
             if (suspendTape)
             {
                 SetCurrentTape(savedCurrent);
@@ -3031,8 +3067,26 @@ public sealed class GradientTape<T> : IDisposable
         {
             throw new ObjectDisposedException(nameof(GradientTape<T>));
         }
-
-        ReleaseSavedStatePins(_entries.Count);
+        if (_parent is null && _snapshotEngine is not null)
+        {
+            _snapshotEngine.ResumeActivationEviction();
+            try
+            {
+                _snapshotEngine.EvictActivationsCreatedAfter(_activationSnapshot, _keptKeys,
+                    Engines.ActivationReleaseMode.Release);
+                if (_keptKeys is not null)
+                {
+                    _snapshotEngine.DetachToTensorLifetime(_keptKeys);
+                    _keptKeys.Clear();
+                }
+                _snapshotEngine.ReclaimDetachedResultsOverBudget();
+            }
+            finally
+            {
+                _snapshotEngine.SuspendActivationEviction();
+            }
+        }
+        ReleaseSavedStatePins(_entries.Count, releaseOwnedDeviceState: true);
         _entries.Reset();
         _recordingEpoch++;
         RetainedOutputCapture<T>.DiscardEagerRecording(this);
@@ -3556,7 +3610,7 @@ public sealed class GradientTape<T> : IDisposable
         // A tape may be disposed before backward, or after a cleanup path that
         // visited only reachable nodes. Release any entry-owned saved-state pins
         // before the arena drops those references; already-cleaned entries no-op.
-        ReleaseSavedStatePins(_entries.Count);
+        ReleaseSavedStatePins(_entries.Count, releaseOwnedDeviceState: true);
 
         // Return arena to thread-local cache for reuse by next GradientTape
         _entries.Reset();

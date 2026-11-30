@@ -14788,6 +14788,7 @@ KERNEL VARIANTS (A/B testing):
 
             DisposeCompiledCodegenKernels();
             DisposeGeneratedFusedKernels();
+            DisposeKnowledgeDistillationKernels();
             _dynamicGemm?.Dispose();
             ReleaseWinogradFilterCache();
             lock (_normPartialsLock)
