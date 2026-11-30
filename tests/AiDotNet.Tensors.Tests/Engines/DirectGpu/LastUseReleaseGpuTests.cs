@@ -127,6 +127,32 @@ public sealed class LastUseReleaseGpuTests
         Assert.Equal(host.ToArray(), x.ToArray());
     }
 
+    [SkippableFact]
+    public void AnInPlaceWriteToTheCallersTensor_NeverFreesIt()
+    {
+        // A recorded in-place write makes the caller's tensor an entry's output (snapshot -> target). The tape's end
+        // releases recorded outputs; the caller's target must survive it.
+        using var gpu = new DirectGpuTensorEngine();
+        Skip.If(!gpu.IsGpuAvailable, "needs a DirectGpu backend (CUDA/OpenCL/...).");
+        AutoRetainProbe.ResetForTests();
+        var options = new GradientTapeOptions { ReleaseDeviceActivationsAtLastUse = true, RecordInPlace = true };
+        var x = gpu.UploadToGpu(Input(11), GpuTensorRole.General);
+        var w = gpu.UploadToGpu(Input(12), GpuTensorRole.General);
+        var expectedAdd = Sigmoid(Input(11).ToArray());
+        for (int run = 0; run < 3; run++)   // past the probe run, where releases are real
+        {
+            var start = Input(13 + run).ToArray();
+            var target = gpu.UploadToGpu(Input(13 + run), GpuTensorRole.General);
+            using (var tape = new GradientTape<float>(options))
+            {
+                gpu.TensorAddInPlace(target, gpu.Sigmoid(x));
+                var loss = gpu.ReduceSum(gpu.TensorMultiply(target, w), null);
+                tape.ComputeGradients(loss, new[] { x });
+            }
+            Assert.Equal(start.Select((v, i) => v + expectedAdd[i]).ToArray(), target.ToArray(), new FloatTolerance(1e-5f));
+        }
+    }
+
     // loss = sum(tanh(x) * w) on another shape: a different graph from Step's.
     private static void OtherGraphStep(IEngine engine, Tensor<float> x, Tensor<float> w, bool optIn)
     {
