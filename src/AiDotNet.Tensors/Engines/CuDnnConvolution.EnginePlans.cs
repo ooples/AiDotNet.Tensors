@@ -71,6 +71,13 @@ public sealed partial class CuDnnConvolution
 
     private static void CountEnginePlanBuilt() => System.Threading.Interlocked.Increment(ref s_channelsLastEnginePlansBuilt);
 
+    /// <summary>Channels-last passes offered to the backend API's engines (tests): each is either built into a timed plan
+    /// (<see cref="ChannelsLastEnginePlansBuilt"/>) or left to the legacy algorithm.</summary>
+    internal static long ChannelsLastEnginePlansTried => System.Threading.Interlocked.Read(ref s_channelsLastEnginePlansTried);
+    private static long s_channelsLastEnginePlansTried;
+
+    private static void CountEnginePlanTried() => System.Threading.Interlocked.Increment(ref s_channelsLastEnginePlansTried);
+
     // Heuristic and fallback engine configurations timed per pass: the instant heuristic's leaders cover the fastest
     // kernels (cuDNN's CUTLASS and xmma implicit GEMMs), the fallback list the engines it does not rank.
     private const int HeuristicCandidates = 64, FallbackCandidates = 16;
@@ -299,24 +306,36 @@ public sealed partial class CuDnnConvolution
             foreach (var config in configs)
             {
                 if (!Admissible(config, deterministic, tensorOpAllowed, shared)) continue;
+                // The candidate owns its descriptors until it joins `candidates`; a configuration the backend rejects
+                // at any step is disposed here and the next one tried.
                 var candidate = new ChannelsLastEnginePlan();
-                var plan = CreateDescriptor(CuDnnNative.BackendExecutionPlanDescriptor, candidate.Descriptors);
-                IntPtr cfg = config;
-                SetAttribute(plan, CuDnnNative.AttrPlanHandle, CuDnnNative.TypeHandle, 1, &handle);
-                SetAttribute(plan, CuDnnNative.AttrPlanEngineConfig, CuDnnNative.TypeBackendDescriptor, 1, &cfg);
-                long workspace = 0;
-                if (CuDnnNative.cudnnBackendFinalize(plan) != CuDnnNative.CudnnStatus.Success
-                    || CuDnnNative.cudnnBackendGetAttribute(plan, CuDnnNative.AttrPlanWorkspaceSize,
-                        CuDnnNative.TypeInt64, 1, out _, (IntPtr)(&workspace)) != CuDnnNative.CudnnStatus.Success
-                    || workspace < 0 || (ulong)workspace > ChannelsLastMaxWorkspace)
+                bool kept = false;
+                try
                 {
-                    candidate.Dispose();
-                    continue;
+                    var plan = CreateDescriptor(CuDnnNative.BackendExecutionPlanDescriptor, candidate.Descriptors);
+                    IntPtr cfg = config;
+                    SetAttribute(plan, CuDnnNative.AttrPlanHandle, CuDnnNative.TypeHandle, 1, &handle);
+                    SetAttribute(plan, CuDnnNative.AttrPlanEngineConfig, CuDnnNative.TypeBackendDescriptor, 1, &cfg);
+                    long workspace = 0;
+                    if (CuDnnNative.cudnnBackendFinalize(plan) != CuDnnNative.CudnnStatus.Success
+                        || CuDnnNative.cudnnBackendGetAttribute(plan, CuDnnNative.AttrPlanWorkspaceSize,
+                            CuDnnNative.TypeInt64, 1, out _, (IntPtr)(&workspace)) != CuDnnNative.CudnnStatus.Success
+                        || workspace < 0 || (ulong)workspace > ChannelsLastMaxWorkspace)
+                        continue;
+                    candidate.Descriptors.Remove(plan);
+                    candidate.Plan = plan;
+                    candidate.Workspace = (ulong)workspace;
+                    candidates.Add(candidate);
+                    kept = true;
                 }
-                candidate.Descriptors.Remove(plan);
-                candidate.Plan = plan;
-                candidate.Workspace = (ulong)workspace;
-                candidates.Add(candidate);
+                catch (InvalidOperationException)
+                {
+                    // Rejected configuration: try the next one.
+                }
+                finally
+                {
+                    if (!kept) candidate.Dispose();
+                }
             }
             if (candidates.Count == 0) return null;
 

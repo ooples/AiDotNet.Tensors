@@ -10661,7 +10661,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         using var __gpuOp = EnterGpuOp();
         result = null;
-        if (!ResidentStepActive || typeof(T) != typeof(float)) return false;
+        // Under a recording tape the result must reach the taped branch, which records the node (this path does not).
+        if (!ResidentStepActive || typeof(T) != typeof(float) || IsTapeActive<T>()) return false;
         if (activationParams is not null || bias is null || weights.Rank != 2 || !input.IsContiguous) return false;
         // Under autocast the GEMMs below cast their operands to the scope's 16-bit type (FP32 accumulation), as
         // torch.autocast runs a linear layer and its gradients; a scope the GEMMs cannot honour keeps the old path.

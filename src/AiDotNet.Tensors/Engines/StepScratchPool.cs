@@ -367,8 +367,10 @@ internal sealed partial class StepScratchPool
     /// </summary>
     internal List<IGpuBuffer>? HoldLeasesIn { get; set; }
 
-    /// <summary>The device buffers the pool holds: kept slots, the transient arena and free leased buffers.</summary>
-    internal int BufferCount => Slots.Count + Transient.Count + _retiredTransient.Count + _free.Count + _leases.Count + _spanning.Count;
+    /// <summary>The device buffers the pool holds: kept slots, the transient arena, free leased buffers and the narrowed
+    /// operand copies kept for the backward (each copy once; a mirrored twin is its own buffer).</summary>
+    internal int BufferCount => Slots.Count + Transient.Count + _retiredTransient.Count + _free.Count + _leases.Count
+        + _spanning.Count + _narrowedOperands.Count;
 
     /// <summary>The bytes of those buffers.</summary>
     internal long BufferBytes
@@ -382,6 +384,7 @@ internal sealed partial class StepScratchPool
             foreach (var b in _free) bytes += b.SizeInBytes;
             foreach (var (_, b) in _leases) bytes += b.SizeInBytes;
             foreach (var b in _spanning.Keys) bytes += b.SizeInBytes;
+            foreach (var b in _narrowedOperands.Values) bytes += b.SizeInBytes;
             return bytes;
         }
     }
@@ -400,6 +403,7 @@ internal sealed partial class StepScratchPool
             ["free"] = (0, 0),
             ["leases"] = (0, 0),
             ["spanning"] = (0, 0),
+            ["narrowed"] = (0, 0),
         };
         var handles = new HashSet<IntPtr>();
         var handleless = new HashSet<IGpuBuffer>();
@@ -419,6 +423,7 @@ internal sealed partial class StepScratchPool
         foreach (var buffer in _free) Add("free", buffer);
         foreach (var lease in _leases) Add("leases", lease.Buffer);
         foreach (var buffer in _spanning.Keys) Add("spanning", buffer);
+        foreach (var buffer in _narrowedOperands.Values) Add("narrowed", buffer);
         return result;
     }
 

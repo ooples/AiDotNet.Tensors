@@ -459,12 +459,13 @@ public sealed class AutocastConvStepFusionTests : IDisposable
         var x = Random([batch, inC, size, size], 91 + size);
         var w = Random([outC, inC, k, k], 92 + size, 0.3f);
         var b = Random([outC], 93 + size, 0.5f);
-        (float[] Y, float[] Dx, float[] Dw, float[] Db, long Built) Run(bool enginePlans)
+        (float[] Y, float[] Dx, float[] Dw, float[] Db, long Tried, long Built) Run(bool enginePlans)
         {
             CuDnnConvolution.ChannelsLastEnginePlans = enginePlans;
             using var engine = RequireChannelsLastCudnnEngine();
             AiDotNetEngine.Current = engine;
             long before = CuDnnConvolution.ChannelsLastEnginePlansBuilt;
+            long triedBefore = CuDnnConvolution.ChannelsLastEnginePlansTried;
             using (new AutocastScope(PrecisionMode.Float16))
             using (var tape = new GradientTape<float>())
             {
@@ -472,6 +473,7 @@ public sealed class AutocastConvStepFusionTests : IDisposable
                 var loss = engine.ReduceSum(engine.TensorMultiply(y, y), null);
                 var g = tape.ComputeGradients(loss, sources: new[] { x, w, b });
                 return (y.ToArray(), g[x].ToArray(), g[w].ToArray(), g[b].ToArray(),
+                    CuDnnConvolution.ChannelsLastEnginePlansTried - triedBefore,
                     CuDnnConvolution.ChannelsLastEnginePlansBuilt - before);
             }
         }
@@ -479,9 +481,15 @@ public sealed class AutocastConvStepFusionTests : IDisposable
         var legacy = Run(enginePlans: false);
         var plans = Run(enginePlans: true);
         string what = $"[{batch},{inC},{size},{size}] k{k} s{stride} p{pad} -> {outC}";
-        _output.WriteLine($"{what}: engine plans built {plans.Built} (off: {legacy.Built})");
+        _output.WriteLine($"{what}: engine plans tried {plans.Tried}, built {plans.Built} (off: {legacy.Tried}, {legacy.Built})");
+        Assert.Equal(0, legacy.Tried);
         Assert.Equal(0, legacy.Built);
-        Assert.True(plans.Built > 0, what + ": no pass ran an engine plan");
+        // Every shape's passes are offered to the backend API; one may still run the legacy algorithm (no engine
+        // survives setup for it, or none is faster), and its results must match all the same. The plain 3x3 shape with
+        // tensor-core channel counts is the case every tensor-core cuDNN builds a plan for.
+        Assert.True(plans.Tried > 0, what + ": no pass was offered to the engine plans");
+        if (inC % 8 == 0 && outC % 8 == 0 && k == 3 && stride == 1)
+            Assert.True(plans.Built > 0, what + ": no pass built an engine plan");
         AssertClose(legacy.Y, plans.Y, what + " y");
         AssertClose(legacy.Dx, plans.Dx, what + " dX");
         AssertClose(legacy.Dw, plans.Dw, what + " dW");

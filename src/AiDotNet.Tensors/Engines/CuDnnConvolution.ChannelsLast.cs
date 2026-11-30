@@ -165,6 +165,7 @@ public sealed partial class CuDnnConvolution
                 // It runs the pass where its fastest plan beats the algorithm's measured time.
                 if (!capturing && ChannelsLastEnginePlans && dataType != CuDnnNative.CudnnDataType.Float)
                 {
+                    CountEnginePlanTried();
                     plan.Engine = BuildChannelsLastEnginePlan(pass, a, b, c, n, channels, h, w, k, filterH, filterW,
                         outputHeight, outputWidth, padH, padW, strideH, strideW, dilationH, dilationW, inputNhwc,
                         outputNhwc, filterNhwc, mathType, deterministic, dataType);
