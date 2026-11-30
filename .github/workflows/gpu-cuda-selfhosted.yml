@@ -192,6 +192,7 @@ jobs:
         FullyQualifiedName~.TensorCowInferenceReadPathTests.|
         FullyQualifiedName~.TensorAddActivationTests.|
         FullyQualifiedName~.TensorGpuCachePhysicalTests.|
+        FullyQualifiedName~.LegacyEnvironmentSwitchTests.|
         FullyQualifiedName~.EngineWrapperExtensionsTests.)&Category!=Benchmark&Category!=Performance&Category!=RequiresOpenCL&
         FullyQualifiedName!~.HeadToHeadGpuNetworkTests.
     defaults:
