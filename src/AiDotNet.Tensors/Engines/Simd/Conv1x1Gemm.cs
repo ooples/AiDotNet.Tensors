@@ -37,7 +37,7 @@ internal static class Conv1x1Gemm
             && dilationH == 1 && dilationW == 1 && Avx2.IsSupported && Fma.IsSupported;
 
     /// <summary>Switch for A/B measurement and tests.</summary>
-    internal static readonly bool s_enabled = Environment.GetEnvironmentVariable("AIDOTNET_CONV1X1_GEMM") != "0";
+    internal static bool s_enabled => CpuEngineOptions.Conv1x1Gemm;
 
     /// <summary>Passes this thread has run here (forward, input gradient, weight gradient): tests check the route ran.</summary>
     [ThreadStatic]

@@ -91,18 +91,9 @@ namespace AiDotNet.Tensors.Engines.Autodiff;
 internal static class CompiledBackwardWalk<T>
 {
     /// <summary>
-    /// Feature flag: <c>AIDOTNET_COMPILED_BACKWARD</c> set to any non-empty
-    /// non-zero value enables the compiled-walk path. Read once at first
-    /// access — flipping the env var mid-process doesn't toggle the flag.
+    /// Feature flag: <see cref="AutodiffOptions.CompiledBackward"/> enables the compiled-walk path.
     /// </summary>
-    private static readonly Lazy<bool> s_enabled = new(() =>
-    {
-        var raw = Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_BACKWARD");
-        if (string.IsNullOrEmpty(raw)) return false;
-        if (raw == "0" || string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase))
-            return false;
-        return true;
-    });
+    private static bool s_enabled => AutodiffOptions.CompiledBackward;
 
     /// <summary>
     /// Test-only override for <see cref="Enabled"/>. When non-null,
@@ -114,7 +105,7 @@ internal static class CompiledBackwardWalk<T>
     internal static bool? _testEnabledOverride;
 
     /// <summary>True when the compiled-walk path is enabled for this process.</summary>
-    internal static bool Enabled => _testEnabledOverride ?? s_enabled.Value;
+    internal static bool Enabled => _testEnabledOverride ?? s_enabled;
 
     /// <summary>
     /// Walker delegate shape. Takes the same arguments as the inline

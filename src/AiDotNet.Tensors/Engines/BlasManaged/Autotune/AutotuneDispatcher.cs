@@ -189,8 +189,7 @@ internal static partial class AutotuneDispatcher
     /// Set via env var <c>AIDOTNET_BLAS_AUTOTUNE_MEASURE=1</c> at process start
     /// (recommended: enable in production warmup, leave off in CI/tests).
     /// </summary>
-    internal static bool MeasurementEnabled { get; } =
-        Environment.GetEnvironmentVariable("AIDOTNET_BLAS_AUTOTUNE_MEASURE") == "1";
+    internal static bool MeasurementEnabled => BlasGemmOptions.AutotuneMeasurement;
 
     /// <summary>
     /// Sub-Q (#407): per-thread force-measure flag set by

@@ -104,7 +104,7 @@ public static class SignedEntitlement
     {
         try
         {
-            string? env = Environment.GetEnvironmentVariable("AIDOTNET_LICENSE_TOKEN");
+            string? env = LicensingOptions.LicenseToken;
             if (!string.IsNullOrWhiteSpace(env))
             {
                 // Inline JSON if it looks like an object, else treat as a path.
@@ -267,7 +267,7 @@ public static class SignedEntitlement
     /// </summary>
     private static string ExpectedScope()
     {
-        try { return Environment.GetEnvironmentVariable("AIDOTNET_LICENSE_SCOPE")?.Trim() ?? string.Empty; }
+        try { return LicensingOptions.LicenseScope?.Trim() ?? string.Empty; }
         catch { return string.Empty; }
     }
 

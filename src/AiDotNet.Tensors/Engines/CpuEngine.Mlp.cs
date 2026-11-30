@@ -327,7 +327,11 @@ public partial class CpuEngine
     /// #436: <see cref="MlpForward{T}"/> as row stripes (see the call site). On by default; AIDOTNET_MLP_ROW_STRIPES=0
     /// keeps the per-layer path.
     /// </summary>
-    internal static bool MlpRowStripesEnabled = Environment.GetEnvironmentVariable("AIDOTNET_MLP_ROW_STRIPES") != "0";
+    internal static bool MlpRowStripesEnabled
+    {
+        get => CpuEngineOptions.MlpRowStripesOption.Value;
+        set => CpuEngineOptions.MlpRowStripesOption.SetOrClear(value);
+    }
 
     // Rows per stripe at least this (the kernel's register tile is 4 rows), and two stripes at least, or the per-layer
     // path keeps the call.

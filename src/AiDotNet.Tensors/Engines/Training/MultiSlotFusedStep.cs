@@ -160,7 +160,7 @@ public sealed class MultiSlotFusedStep<T> : IDisposable
             // plan's optimizer branch takes the GPU Adam path (params stay
             // on-device across steps).
             if (typeof(T) == typeof(float)
-                && Environment.GetEnvironmentVariable("AIDOTNET_GPU_RESIDENT_PARAMS") != "0"
+                && AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.ResidentParameters
                 && (optimizerType == OptimizerType.Adam
                     || optimizerType == OptimizerType.AdamW
                     || optimizerType == OptimizerType.SGD))

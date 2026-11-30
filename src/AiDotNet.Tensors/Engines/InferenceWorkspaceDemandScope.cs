@@ -11,10 +11,17 @@ namespace AiDotNet.Tensors.Engines;
 internal static class InferenceWorkspaceDemandScope
 {
     [ThreadStatic] private static DirectGpuTensorEngine? t_engine;
-    internal static bool BestFitIdleBuffersEnabled { get; set; } =
-        Environment.GetEnvironmentVariable("AIDOTNET_INFERENCE_BEST_FIT_IDLE_BUFFERS") == "1";
-    internal static bool HandoffIdleWorkspaceEnabled { get; set; } =
-        Environment.GetEnvironmentVariable("AIDOTNET_INFERENCE_WORKSPACE_HANDOFF") == "1";
+    internal static bool BestFitIdleBuffersEnabled
+    {
+        get => DirectGpuEngineOptions.InferenceBestFitIdleBuffers;
+        set => DirectGpuEngineOptions.InferenceBestFitIdleBuffersOption.SetOrClear(value);
+    }
+
+    internal static bool HandoffIdleWorkspaceEnabled
+    {
+        get => DirectGpuEngineOptions.InferenceWorkspaceHandoff;
+        set => DirectGpuEngineOptions.InferenceWorkspaceHandoffOption.SetOrClear(value);
+    }
 
     [ThreadStatic] private static long t_scope;
     [ThreadStatic] private static long t_nextScope;

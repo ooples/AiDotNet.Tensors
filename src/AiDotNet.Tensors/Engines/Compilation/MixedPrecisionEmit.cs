@@ -40,7 +40,7 @@ internal static class MixedPrecisionEmit
     {
         foreach (var name in new[] { "AIDOTNET_FP16_ACTIVATIONS", "AIDOTNET_FP16_CAPTURE" })
         {
-            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(name))) continue;
+            if (!RemovedEnvironmentVariables.IsSet(name)) continue;
             System.Diagnostics.Trace.TraceWarning(
                 $"{name} was removed and has no effect: compiled training plans record the FP32 graph. For FP16 "
                 + $"activation storage compile with {nameof(MixedPrecisionCompiledPlan)}; for FP16 compute use an "

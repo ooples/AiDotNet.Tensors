@@ -36,8 +36,7 @@ namespace AiDotNet.Tensors.Engines.BlasManaged;
 internal static partial class PackBothStrategy
 {
     // #653 diagnostic gate (env AIDOTNET_GEMM_TRACE=1): trace the chosen parallel path.
-    private static readonly bool s_trace =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GEMM_TRACE") == "1";
+    private static bool s_trace => BlasGemmOptions.GemmTrace;
 
     // A/B toggle for the FP32 6×16 machine-code panel fast path (one asm call per M-block
     // vs per-tile managed dispatch). Test-only; default off = panel ON.
@@ -60,8 +59,7 @@ internal static partial class PackBothStrategy
     // that regressed). Tests whether L2/L3 latency is the residual per-core gap at large N.
     // (Merge: independent of the machine-code panel path above — the 6×16 tile chooses prefetch
     // vs panel vs plain-intrinsic at dispatch; both knobs coexist.)
-    private static readonly bool s_prefetch =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GEMM_PREFETCH") == "1";
+    private static bool s_prefetch => BlasGemmOptions.GemmPrefetch;
 
     // #653 single-persistent-region path (DEFAULT ON, opt-out AIDOTNET_GEMM_SINGLE_REGION=0).
     // The M-axis RunParallelUnsafe re-dispatches the parallel region (and barriers) once per
@@ -74,8 +72,7 @@ internal static partial class PackBothStrategy
     // numNB==1 wide-nc case under the packed-B residency cap below); measured on top of
     // forward-packboth it lifts FFN-up busyCores ~12->15.7 (9.7->9.05ms) with no regression
     // across the 10-shape A/B, so flipped default-on alongside s_forwardPackBothBlocking.
-    private static readonly bool s_singleRegion =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_GEMM_SINGLE_REGION") != "0";
+    private static bool s_singleRegion => BlasGemmOptions.GemmSingleRegion;
 
     // Cap on the all-panels packed-B residency for the single-region path (bytes). Above this
     // the buffer blows the cache budget; fall back to the per-panel M-axis path.

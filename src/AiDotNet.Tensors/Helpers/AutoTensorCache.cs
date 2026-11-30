@@ -59,10 +59,11 @@ internal static class AutoTensorCache
     /// (inside one, arena buffers are refused and this cache stays nearly empty). Large results already recycle through ResultBufferTracker, whose free list has the
     /// same 64 MB cap.
     /// </remarks>
-    internal static long MaxPooledBytes { get; set; } =
-        long.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_AUTOTENSORCACHE_MAX_BYTES"),
-            System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var maxBytes)
-            && maxBytes >= 0 ? maxBytes : DefaultMaxPooledBytes;
+    internal static long MaxPooledBytes
+    {
+        get => TensorMemoryOptions.AutoTensorCacheMaxBytes ?? DefaultMaxPooledBytes;
+        set => TensorMemoryOptions.AutoTensorCacheMaxBytesOption.SetOrClear(value);
+    }
 
     /// <summary>Bytes all threads' pools hold now, against <see cref="MaxPooledBytes"/>. Diagnostic.</summary>
     internal static long PooledBytes => System.Threading.Interlocked.Read(ref s_pooledBytes);

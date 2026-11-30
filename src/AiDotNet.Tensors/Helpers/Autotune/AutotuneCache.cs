@@ -35,6 +35,15 @@ public static class AutotuneCache
 {
     private const string EnvVarCachePath = "AIDOTNET_AUTOTUNE_CACHE_PATH";
 
+    internal static readonly AiDotNet.Tensors.Engines.LegacyEnvironmentOption<string?> CachePathOption =
+        AiDotNet.Tensors.Engines.LegacyEnvironmentParse.Path(EnvVarCachePath, "AutotuneCache.CachePath", readEveryTime: true);
+
+    /// <summary>
+    /// The autotune cache root, or null for <c>~/.aidotnet/autotune/</c>. Replaces the deprecated
+    /// <c>AIDOTNET_AUTOTUNE_CACHE_PATH</c>.
+    /// </summary>
+    public static string? CachePath { get => CachePathOption.Value; set => CachePathOption.Set(value); }
+
     /// <summary>
     /// The schema version this binary can read. Must match
     /// <see cref="KernelChoice.SchemaVersion"/>'s default. Files with a higher
@@ -65,16 +74,15 @@ public static class AutotuneCache
         = new(System.StringComparer.Ordinal);
 
     /// <summary>
-    /// Default cache root. Resolves to <c>~/.aidotnet/autotune/</c> unless the
-    /// <c>AIDOTNET_AUTOTUNE_CACHE_PATH</c> environment variable is set (in which
-    /// case that value is used verbatim as the root).
+    /// Default cache root. Resolves to <c>~/.aidotnet/autotune/</c> unless <see cref="CachePath"/> (or the deprecated
+    /// <c>AIDOTNET_AUTOTUNE_CACHE_PATH</c>) is set, in which case that value is used verbatim as the root.
     /// </summary>
     public static string DefaultCachePath
     {
         get
         {
-            string? overridePath = Environment.GetEnvironmentVariable(EnvVarCachePath);
-            if (!string.IsNullOrWhiteSpace(overridePath)) return overridePath;
+            string? overridePath = CachePathOption.Value;
+            if (!string.IsNullOrWhiteSpace(overridePath)) return overridePath!;
 
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             if (string.IsNullOrWhiteSpace(home))

@@ -33,8 +33,13 @@ internal static partial class SimdGemm
 
     /// <summary>Test override of <see cref="UseVector512Direct"/>: true runs the 512-bit tiles in software on any CPU (same
     /// results, slowly), false keeps them off. Null follows the hardware.</summary>
-    internal static bool? s_forceVector512Direct =
-        System.Environment.GetEnvironmentVariable("AIDOTNET_V512_DIRECT") == "0" ? false : null;   // A/B switch on AVX-512 hosts
+    internal static bool? s_forceVector512Direct
+    {
+        get => s_forceVector512DirectForTest ?? (CpuEngineOptions.Vector512DirectGemm ? null : false);   // A/B switch on AVX-512 hosts
+        set => s_forceVector512DirectForTest = value;
+    }
+
+    private static bool? s_forceVector512DirectForTest;
 
     /// <summary><c>C[6,32] = A[6,k] · B[k,32]</c> (row-major, C overwritten): the 6x16 direct kernel at twice the width.</summary>
     [MethodImpl(HotInline)]
@@ -150,8 +155,7 @@ internal static partial class SimdGemm
     /// the chunk's row blocks, where the whole strip (784 x 32 at a dense layer's input) streamed from L2 for every row
     /// block, and the A panel's lines with it. AIDOTNET_GEMM_KC overrides (0 = no blocking).
     /// </summary>
-    internal static readonly int s_stripKc =
-        int.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_GEMM_KC"), out int kc) && kc >= 0 ? kc : DefaultPackedStripRows;
+    internal static int s_stripKc => AiDotNet.Tensors.Engines.BlasManaged.BlasGemmOptions.GemmKc ?? DefaultPackedStripRows;
 
     /// <summary>The 512-bit <see cref="TransAKernel6x16"/>: six rows x 32 columns of C = At*B, overwriting C; pA points at
     /// row i0 of At (A + i0), lda = m; C's rows are <paramref name="ldc"/> apart (B may be a packed strip, ldb = 32).</summary>
@@ -197,7 +201,11 @@ internal static partial class SimdGemm
     /// lands in the same few L1 sets, so the strip evicts itself and streams from L2 for each row block; the copy (k x 32
     /// floats) spreads over every set and is reused by all the row blocks of a chunk. Same FMA chains: bit-identical.
     /// </summary>
-    internal static bool s_packStrip512 = System.Environment.GetEnvironmentVariable("AIDOTNET_GEMM_PACK_STRIP") != "0";
+    internal static bool s_packStrip512
+    {
+        get => CpuEngineOptions.PackStrip512Option.Value;
+        set => CpuEngineOptions.PackStrip512Option.SetOrClear(value);
+    }
 
     /// <summary>Most rows (k) a packed strip takes: 1024 x 32 floats, 128 KB.</summary>
     internal const int MaxPackedStripK = 1024;

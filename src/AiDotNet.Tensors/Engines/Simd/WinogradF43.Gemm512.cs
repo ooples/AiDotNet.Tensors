@@ -13,7 +13,11 @@ namespace AiDotNet.Tensors.Engines.Simd;
 internal static unsafe partial class WinogradF43
 {
     /// <summary>A/B switch: AIDOTNET_WINOGRAD_GEMM512=0 keeps the blocked GEMM on the 256-bit tile.</summary>
-    internal static bool s_blockGemm512 = Environment.GetEnvironmentVariable("AIDOTNET_WINOGRAD_GEMM512") != "0";
+    internal static bool s_blockGemm512
+    {
+        get => CpuEngineOptions.WinogradGemm512Option.Value;
+        set => CpuEngineOptions.WinogradGemm512Option.SetOrClear(value);
+    }
 
     private static bool UseBlockGemm512 => s_blockGemm512 && SimdGemm.UseVector512Direct;
 

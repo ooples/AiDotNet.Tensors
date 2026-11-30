@@ -46,32 +46,38 @@ public enum GpuHostWaitPolicy
 /// </remarks>
 public static class GpuHostWaitOptions
 {
-    private static int _policy = (int)GpuHostWaitPolicy.PollThenBlock;
-    private static int _policySet;
+    // The deprecated AIDOTNET_CUDA_CONTEXT_SCHEDULING, read once while the policy is unset. A value that names no policy
+    // reads as the default here; the CUDA backend's construction fails on it instead (CudaContextScheduling).
+    internal static readonly LegacyEnvironmentOption<GpuHostWaitPolicy> PolicyOption = new(
+        CUDA.CudaContextScheduling.EnvironmentVariable, nameof(GpuHostWaitOptions) + "." + nameof(Policy),
+        GpuHostWaitPolicy.PollThenBlock,
+        static value => CUDA.CudaContextScheduling.TryParseLegacy(value) ?? GpuHostWaitPolicy.PollThenBlock,
+        readEveryTime: false);
+
     private static long _pollWindowTicks = TimeSpan.FromMilliseconds(2).Ticks;
 
-    /// <summary>The host-wait policy. Default: <see cref="GpuHostWaitPolicy.PollThenBlock"/>.</summary>
+    /// <summary>The host-wait policy. Default: <see cref="GpuHostWaitPolicy.PollThenBlock"/>; while it has never been set,
+    /// the deprecated <c>AIDOTNET_CUDA_CONTEXT_SCHEDULING</c> decides when it names a policy (warned once).</summary>
     public static GpuHostWaitPolicy Policy
     {
-        get => (GpuHostWaitPolicy)System.Threading.Volatile.Read(ref _policy);
+        get => PolicyOption.Value;
         set
         {
             if (value < GpuHostWaitPolicy.PollThenBlock || value > GpuHostWaitPolicy.Auto)
                 throw new ArgumentOutOfRangeException(nameof(value), value, "Unknown host-wait policy.");
-            System.Threading.Volatile.Write(ref _policy, (int)value);
-            System.Threading.Volatile.Write(ref _policySet, 1);
+            PolicyOption.Set(value);
             CUDA.CudaContextScheduling.NotePolicySet(value);
         }
     }
 
     /// <summary>Whether <see cref="Policy"/> has been set (then it wins over the deprecated environment variable).</summary>
-    internal static bool IsPolicySet => System.Threading.Volatile.Read(ref _policySet) != 0;
+    internal static bool IsPolicySet => PolicyOption.IsSet;
 
     /// <summary>Tests: puts the policy and whether it was set back as they were.</summary>
     internal static void RestoreForTests(GpuHostWaitPolicy policy, bool set)
     {
-        System.Threading.Volatile.Write(ref _policy, (int)policy);
-        System.Threading.Volatile.Write(ref _policySet, set ? 1 : 0);
+        if (set) PolicyOption.Set(policy);
+        else PolicyOption.Clear();
     }
 
     /// <summary>

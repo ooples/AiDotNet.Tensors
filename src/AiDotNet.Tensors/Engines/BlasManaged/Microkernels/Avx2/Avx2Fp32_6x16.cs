@@ -41,9 +41,7 @@ internal static class Avx2Fp32_6x16
     // [1, 1024]: pfd feeds (k + pfd) * Nr pointer math, so an unbounded env value could
     // overflow int and form a wild prefetch address — 1024 K-steps is already far past any
     // useful prefetch horizon.
-    private static readonly int s_pfDist =
-        int.TryParse(System.Environment.GetEnvironmentVariable("AIDOTNET_GEMM_PF_DIST"), out var d) && d > 0
-            ? System.Math.Min(d, 1024) : 8;
+    private static int s_pfDist => BlasGemmOptions.GemmPrefetchDistance;
 
 #if NET5_0_OR_GREATER
     /// <summary>Runtime support gate. True when AVX2 and FMA intrinsics are usable.</summary>

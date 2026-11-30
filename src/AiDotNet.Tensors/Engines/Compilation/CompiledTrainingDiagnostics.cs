@@ -17,9 +17,8 @@ namespace AiDotNet.Tensors.Engines.Compilation;
 public static class CompiledTrainingDiagnostics
 {
     private const string LegacyGraphStepVariable = "AIDOTNET_GRAPHSTEP_DIAG";
-    private static int _traceGraphSteps = -1;   // -1: never set, the deprecated variable decides
-    private static int _legacyGraphSteps = -1;  // -1: not read yet
-    private static int _legacyWarned;
+    internal static readonly LegacyEnvironmentOption<bool> TraceGraphStepsOption = LegacyEnvironmentParse.DefaultOff(
+        LegacyGraphStepVariable, nameof(CompiledTrainingDiagnostics) + "." + nameof(TraceGraphSteps), readEveryTime: false);
     private static int _traceIdleLoans;
     private static int _recordCaptureAllocationStacks;
     private const string Owner = nameof(CompiledTrainingDiagnostics) + ".";
@@ -144,7 +143,7 @@ public static class CompiledTrainingDiagnostics
     public static bool TraceGraphSteps
     {
         get => GraphStepTraceEnabled;
-        set => Volatile.Write(ref _traceGraphSteps, value ? 1 : 0);
+        set => TraceGraphStepsOption.Set(value);
     }
 
     /// <summary>Traces idle step-memory loans: what is lent between steps, and where a loan had to be moved.</summary>
@@ -164,33 +163,12 @@ public static class CompiledTrainingDiagnostics
         set => Volatile.Write(ref _recordCaptureAllocationStacks, value ? 1 : 0);
     }
 
-    internal static bool GraphStepTraceEnabled
-    {
-        get
-        {
-            int set = Volatile.Read(ref _traceGraphSteps);
-            if (set >= 0) return set != 0;
-            int legacy = Volatile.Read(ref _legacyGraphSteps);
-            if (legacy < 0)
-            {
-                legacy = Environment.GetEnvironmentVariable(LegacyGraphStepVariable) == "1" ? 1 : 0;
-                Volatile.Write(ref _legacyGraphSteps, legacy);
-            }
-            if (legacy == 0) return false;
-            if (Interlocked.Exchange(ref _legacyWarned, 1) == 0)
-                System.Diagnostics.Trace.TraceWarning(
-                    $"{LegacyGraphStepVariable} is deprecated and will be removed: set {nameof(CompiledTrainingDiagnostics)}."
-                    + $"{nameof(TraceGraphSteps)} instead, which wins over it once set.");
-            return true;
-        }
-    }
+    internal static bool GraphStepTraceEnabled => TraceGraphStepsOption.Value;
 
     /// <summary>Tests: back to never set, and forgets the deprecated variable's cached reading and the warning.</summary>
     internal static void ResetForTests()
     {
-        Volatile.Write(ref _traceGraphSteps, -1);
-        Volatile.Write(ref _legacyGraphSteps, -1);
-        Volatile.Write(ref _legacyWarned, 0);
+        TraceGraphStepsOption.ResetForTests();
         Volatile.Write(ref _traceIdleLoans, 0);
         Volatile.Write(ref _recordCaptureAllocationStacks, 0);
         foreach (var option in Switches) option.ResetForTests();

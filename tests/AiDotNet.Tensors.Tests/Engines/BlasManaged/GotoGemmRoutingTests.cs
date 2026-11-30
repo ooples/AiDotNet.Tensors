@@ -384,7 +384,7 @@ public sealed class GotoGemmRoutingTests
                     Assert.True(TestHelpers.MathCompat.SingleToInt32Bits(first[i]) == TestHelpers.MathCompat.SingleToInt32Bits(c[i]),
                         $"C[{i / n},{i % n}] at {threads} threads: {c[i]:G9}, at 1 thread {first[i]:G9}");
             }
-            // An explicit thread count (BlasOptions.NumThreads) takes the same route and gives the same bits.
+            // An explicit thread count (BlasGemmOptions.NumThreads) takes the same route and gives the same bits.
             CpuParallelSettings.MaxDegreeOfParallelism = 16;
             foreach (int explicitThreads in new[] { -1, 1, 3, 64 })
             {

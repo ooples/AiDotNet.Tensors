@@ -67,7 +67,6 @@ internal static class DirectPtxCubinArtifactCache
     internal const int PipelineVersion = 3;
     private const int PtxInputType = 1; // CU_JIT_INPUT_PTX
     private const int LogBytes = 16 * 1024;
-    private const string CacheEnvironmentVariable = "AIDOTNET_DIRECT_PTX_CACHE_PATH";
     private static readonly object Sync = new();
     [ThreadStatic]
     private static int _freshCompileScopeDepth;
@@ -601,7 +600,7 @@ internal static class DirectPtxCubinArtifactCache
     {
         try
         {
-            string? directory = Environment.GetEnvironmentVariable(CacheEnvironmentVariable);
+            string? directory = DirectPtxOptions.CubinCacheDirectory;
             if (string.IsNullOrWhiteSpace(directory))
             {
                 string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);

@@ -16,6 +16,33 @@ namespace AiDotNet.Tensors.Engines.DirectGpu;
 /// </remarks>
 public static class GpuBackendOptions
 {
+    internal static readonly LegacyEnvironmentOption<bool> OpenClKernelBinaryCacheOption = new(
+        "AIDOTNET_DISABLE_KERNEL_CACHE", nameof(GpuBackendOptions) + "." + nameof(OpenClKernelBinaryCache), true,
+        static v => !(string.Equals(v, "1", StringComparison.OrdinalIgnoreCase) || string.Equals(v, "true", StringComparison.OrdinalIgnoreCase)),
+        readEveryTime: false);
+
+    /// <summary>The OpenCL backend caches compiled program binaries on disk. Default: on. Replaces
+    /// <c>AIDOTNET_DISABLE_KERNEL_CACHE=1</c> (off).</summary>
+    public static bool OpenClKernelBinaryCache
+    {
+        get => OpenClKernelBinaryCacheOption.Value;
+        set => OpenClKernelBinaryCacheOption.Set(value);
+    }
+
+    internal static readonly LegacyEnvironmentOption<bool> VulkanSynchronousSubmitOption = LegacyEnvironmentParse.DefaultOff(
+        "AIDOTNET_VULKAN_SYNC_SUBMIT", nameof(GpuBackendOptions) + "." + nameof(VulkanSynchronousSubmit), readEveryTime: false);
+
+    /// <summary>
+    /// Diagnostic: the Vulkan backend waits for every submission instead of letting dispatches run ahead of the host,
+    /// so a device error surfaces at the op that caused it. Default: off. Read when a Vulkan backend is created.
+    /// Replaces <c>AIDOTNET_VULKAN_SYNC_SUBMIT=1</c>.
+    /// </summary>
+    public static bool VulkanSynchronousSubmit
+    {
+        get => VulkanSynchronousSubmitOption.Value;
+        set => VulkanSynchronousSubmitOption.Set(value);
+    }
+
     private static int _requiredBackend = (int)GpuBackendType.None;
 
     /// <summary>
@@ -94,7 +121,7 @@ public static class GpuBackendOptions
     /// <summary>Whether the backend order was configured (set, or the deprecated variable is set) rather than defaulted.</summary>
     internal static bool IsBackendOrderConfigured
         => BackendOrderOption.IsSet
-        || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(BackendOrderOption.Variable));
+        || !string.IsNullOrWhiteSpace(BackendOrderOption.RawLegacyText);
 
     /// <summary>Tests: back to never set, forgetting the deprecated variables' readings and warnings.</summary>
     internal static void ResetForTests()

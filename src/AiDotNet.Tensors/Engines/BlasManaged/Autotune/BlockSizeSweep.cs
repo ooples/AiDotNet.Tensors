@@ -51,8 +51,7 @@ internal static class BlockSizeSweep
     /// measurement overhead in production should pair this with a warmup call to
     /// <see cref="PrepopulateCommonShapes"/> (e.g. at app startup).
     /// </summary>
-    public static bool OfflineRequested { get; } =
-        Environment.GetEnvironmentVariable("AIDOTNET_AUTOTUNE_OFFLINE") == "1";
+    public static bool OfflineRequested => BlasGemmOptions.AutotuneOffline;
 
     /// <summary>
     /// Sub-Q (#407): warm the autotune cache for a curated set of common GEMM

@@ -192,7 +192,7 @@ internal static class CpuTopology
         if (RequestedCores is not null) return s_confinement.Value;
         var own = UsableCoresInCurrentGroup();
         // AIDOTNET_CPU_SPAN_GROUPS=0 keeps the pool in the process's own group (the pre-#653 placement).
-        if (own.Length == 0 || Environment.GetEnvironmentVariable("AIDOTNET_CPU_SPAN_GROUPS") == "0"
+        if (own.Length == 0 || !AiDotNet.Tensors.Helpers.CpuParallelOptions.SpanProcessorGroups
             || !AffinityAllowsOtherGroups)
             return own;
         ushort home = own[0].Group;
@@ -216,7 +216,7 @@ internal static class CpuTopology
 
     private static readonly Lazy<int[]?> s_requestedCores = new(() =>
     {
-        string? text = Environment.GetEnvironmentVariable(CoresEnvironmentVariable);
+        string? text = AiDotNet.Tensors.Helpers.CpuParallelOptions.CpuCoresOption.Consume("the CPU core confinement, on the first CPU work");
         return string.IsNullOrWhiteSpace(text) ? null : ParseCoreList(text!);
     });
 

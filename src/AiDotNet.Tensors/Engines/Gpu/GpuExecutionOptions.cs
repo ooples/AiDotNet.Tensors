@@ -141,15 +141,43 @@ public sealed class GpuExecutionOptions
     private static readonly Lazy<GpuExecutionOptions> _cachedEnvironmentOptions =
         new Lazy<GpuExecutionOptions>(() => BuildFromEnvironment(), System.Threading.LazyThreadSafetyMode.PublicationOnly);
 
+    private static GpuExecutionOptions? s_default;
+
     /// <summary>
-    /// Creates options initialized from environment variables.
-    /// Results are cached after the first call since environment variables rarely change at runtime.
+    /// The options a GPU engine, execution context or deferred scope uses when it is given none. Default: null, which
+    /// means the deprecated <c>AIDOTNET_GPU_*</c> environment variables (see <see cref="FromEnvironment"/>), else the
+    /// defaults of a new <see cref="GpuExecutionOptions"/>. Set it (validated, and copied) to configure them in code;
+    /// an engine or context already created keeps the options it took.
     /// </summary>
-    /// <returns>Options configured from environment variables.</returns>
+    public static GpuExecutionOptions? Default
+    {
+        get => System.Threading.Volatile.Read(ref s_default)?.Clone();
+        set
+        {
+            value?.Validate();
+            System.Threading.Volatile.Write(ref s_default, value?.Clone());
+        }
+    }
+
+    /// <summary>
+    /// The options in effect when none are given: <see cref="Default"/> once it has been set, else the deprecated
+    /// environment variables. Each call returns a copy.
+    /// </summary>
+    /// <remarks>
+    /// The <c>AIDOTNET_GPU_*</c> variables this reads are deprecated (a warning names each one that is set, never its
+    /// value): set <see cref="Default"/> instead, which wins over them. They are read once, on first use.
+    /// </remarks>
+    /// <returns>Options configured from <see cref="Default"/> or the environment variables.</returns>
     public static GpuExecutionOptions FromEnvironment()
     {
-        return _cachedEnvironmentOptions.Value.Clone();
+        return System.Threading.Volatile.Read(ref s_default)?.Clone() ?? _cachedEnvironmentOptions.Value.Clone();
     }
+
+    // The deprecated variables, one per setting; read once, through the option so each warns that it is deprecated.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, LegacyEnvironmentOption<string?>> s_legacy = new();
+
+    private static string? ReadLegacy(string name) => s_legacy.GetOrAdd(name, static n => LegacyEnvironmentParse.Path(
+        EnvPrefix + n, nameof(GpuExecutionOptions) + "." + nameof(Default), readEveryTime: true)).Value;
 
     private static GpuExecutionOptions BuildFromEnvironment()
     {
@@ -299,7 +327,7 @@ public sealed class GpuExecutionOptions
     // Invariant culture: an environment variable is machine configuration, not localized text (#1557).
     internal static bool TryGetEnvInt(string name, out int value)
     {
-        var envValue = Environment.GetEnvironmentVariable(EnvPrefix + name);
+        var envValue = ReadLegacy(name);
         if (!string.IsNullOrEmpty(envValue) && int.TryParse(envValue, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out value))
         {
             return true;
@@ -310,7 +338,7 @@ public sealed class GpuExecutionOptions
 
     internal static bool TryGetEnvDouble(string name, out double value)
     {
-        var envValue = Environment.GetEnvironmentVariable(EnvPrefix + name);
+        var envValue = ReadLegacy(name);
         if (!string.IsNullOrEmpty(envValue) && double.TryParse(envValue, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out value))
         {
             return true;
@@ -321,10 +349,10 @@ public sealed class GpuExecutionOptions
 
     private static bool TryGetEnvBool(string name, out bool value)
     {
-        var envValue = Environment.GetEnvironmentVariable(EnvPrefix + name);
+        var envValue = ReadLegacy(name);
         if (!string.IsNullOrEmpty(envValue))
         {
-            value = envValue.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+            value = envValue!.Equals("true", StringComparison.OrdinalIgnoreCase) ||
                     envValue.Equals("1", StringComparison.Ordinal) ||
                     envValue.Equals("yes", StringComparison.OrdinalIgnoreCase);
             return true;
@@ -335,7 +363,7 @@ public sealed class GpuExecutionOptions
 
     private static bool TryGetEnvEnum<TEnum>(string name, out TEnum value) where TEnum : struct, Enum
     {
-        var envValue = Environment.GetEnvironmentVariable(EnvPrefix + name);
+        var envValue = ReadLegacy(name);
         if (!string.IsNullOrEmpty(envValue) && Enum.TryParse<TEnum>(envValue, ignoreCase: true, out value))
         {
             return true;

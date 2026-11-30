@@ -121,9 +121,13 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
         /// <summary>
         /// Enable or disable binary caching. Defaults to true.
-        /// Can be disabled via AIDOTNET_DISABLE_KERNEL_CACHE=1 environment variable.
+        /// Set through GpuBackendOptions.OpenClKernelBinaryCache.
         /// </summary>
-        public static bool EnableBinaryCache { get; set; } = !IsEnvTrue("AIDOTNET_DISABLE_KERNEL_CACHE");
+        public static bool EnableBinaryCache
+        {
+            get => GpuBackendOptions.OpenClKernelBinaryCache;
+            set => GpuBackendOptions.OpenClKernelBinaryCacheOption.SetOrClear(value);
+        }
 
         public IntPtr Handle
         {
@@ -422,13 +426,6 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         {
             try { File.Delete(cachePath); }
             catch { /* another process may be replacing or reading it */ }
-        }
-
-        private static bool IsEnvTrue(string name)
-        {
-            string? val = Environment.GetEnvironmentVariable(name);
-            return string.Equals(val, "1", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(val, "true", StringComparison.OrdinalIgnoreCase);
         }
 
         public void Dispose()

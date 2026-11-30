@@ -1400,7 +1400,7 @@ public sealed class StreamingTensorPool : IDisposable
     {
         // TOKEN: an escape hatch for anyone debugging a stranded pool, who
         // needs the evidence to still be there when they look.
-        if (Environment.GetEnvironmentVariable("AIDOTNET_STREAMING_POOL_NO_SWEEP") is { Length: > 0 })
+        if (!AiDotNet.Tensors.Helpers.TensorMemoryOptions.StreamingPoolSweep)
             return;
 
         // Per base directory, not per process. The lock is held only for a set
