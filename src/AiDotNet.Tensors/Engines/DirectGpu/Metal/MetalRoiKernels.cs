@@ -12,6 +12,24 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.Metal
 #include <metal_stdlib>
 #include <metal_math>
 using namespace metal;
+// a / b rounded as IEEE division, as the CpuEngine divides: these kernels may compile with approximate division
+// (fast-math, or a language that allows ulps of error), and a floor or ceil of a bin edge then crosses an
+// integer (3/3 came back 0.99999994 and moved an RoIPool window a row). The quotient moves to whichever
+// neighbour leaves the smallest residual a - q * b, which fma computes with one rounding. A quotient of floats
+// is never a midpoint, so the nearest is unique. Non-positive or non-finite operands keep the plain quotient.
+inline float div_rn(float a, float b) {
+    float q = a / b;
+    if (!(a > 0.0f) || !(b > 0.0f) || !(q > 0.0f) || q > 1e30f) return q;
+    for (int i = 0; i < 4; i++) {
+        float r = fabs(fma(-q, b, a));
+        float up = as_type<float>(as_type<uint>(q) + 1u);
+        float down = as_type<float>(as_type<uint>(q) - 1u);
+        if (fabs(fma(-up, b, a)) < r) q = up;
+        else if (fabs(fma(-down, b, a)) < r) q = down;
+        else break;
+    }
+    return q;
+}
 
 inline float bilinear_sample_msl(device const float* src, int planeBase,
     float y, float x, int H, int W)
@@ -60,10 +78,10 @@ kernel void roi_align(
     float y2 = boxes[k * 5 + 4] * spatialScale - offset;
     float roiW = aligned ? (x2 - x1) : max(x2 - x1, 1.0f);
     float roiH = aligned ? (y2 - y1) : max(y2 - y1, 1.0f);
-    float binH = roiH / outH;
-    float binW = roiW / outW;
-    int ry = samplingRatio > 0 ? samplingRatio : int(ceil(roiH / outH));
-    int rx = samplingRatio > 0 ? samplingRatio : int(ceil(roiW / outW));
+    float binH = div_rn(roiH, float(outH));
+    float binW = div_rn(roiW, float(outW));
+    int ry = samplingRatio > 0 ? samplingRatio : int(ceil(div_rn(roiH, float(outH))));
+    int rx = samplingRatio > 0 ? samplingRatio : int(ceil(div_rn(roiW, float(outW))));
     // torchvision: an aligned RoI of zero or negative size has an empty sampling grid and averages to 0.
     int planeBase = (n * C + c) * H * W;
     float acc = 0;
@@ -101,8 +119,8 @@ kernel void roi_pool(
     int y2 = int(round(boxes[k * 5 + 4] * spatialScale));
     int roiW = x2 - x1 + 1; if (roiW < 1) roiW = 1;
     int roiH = y2 - y1 + 1; if (roiH < 1) roiH = 1;
-    float binH = float(roiH) / outH;
-    float binW = float(roiW) / outW;
+    float binH = div_rn(float(roiH), float(outH));
+    float binW = div_rn(float(roiW), float(outW));
     int hstart = int(floor(ph * binH)) + y1;
     int hend = int(ceil((ph + 1) * binH)) + y1;
     int wstart = int(floor(pw * binW)) + x1;
@@ -147,10 +165,10 @@ kernel void ps_roi_align(
     float y2 = boxes[k * 5 + 4] * spatialScale;
     float roiW = max(x2 - x1, 0.1f);
     float roiH = max(y2 - y1, 0.1f);
-    float binH = roiH / outH;
-    float binW = roiW / outW;
-    int ry = samplingRatio > 0 ? samplingRatio : int(ceil(roiH / outH));
-    int rx = samplingRatio > 0 ? samplingRatio : int(ceil(roiW / outW));
+    float binH = div_rn(roiH, float(outH));
+    float binW = div_rn(roiW, float(outW));
+    int ry = samplingRatio > 0 ? samplingRatio : int(ceil(div_rn(roiH, float(outH))));
+    int rx = samplingRatio > 0 ? samplingRatio : int(ceil(div_rn(roiW, float(outW))));
     if (ry < 1) ry = 1;
     if (rx < 1) rx = 1;
 
@@ -191,8 +209,8 @@ kernel void ps_roi_pool(
     float y1 = boxes[k * 5 + 2] * spatialScale;
     float x2 = boxes[k * 5 + 3] * spatialScale;
     float y2 = boxes[k * 5 + 4] * spatialScale;
-    float binH = max(y2 - y1, 0.1f) / outH;
-    float binW = max(x2 - x1, 0.1f) / outW;
+    float binH = div_rn(max(y2 - y1, 0.1f), float(outH));
+    float binW = div_rn(max(x2 - x1, 0.1f), float(outW));
 
     int c = (co * outH + ph) * outW + pw;
     if (c >= C) { output[gid] = 0.0; return; }

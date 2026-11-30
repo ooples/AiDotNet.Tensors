@@ -1130,7 +1130,9 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 // Compile RoI kernels (Issue #217 tail).
                 try
                 {
-                    var roiProgram = CompileOrLoadCached(OpenClRoiKernels.GetSource(), optimizationFlags, "RoI kernels");
+                    // Strict: the bins must match the CpuEngine's IEEE float edges, and fast-relaxed math may rewrite
+                    // the exact-division correction (div_rn) or the corner rounding.
+                    var roiProgram = CompileOrLoadCached(OpenClRoiKernels.GetSource(), OpenClBuildOptions.StrictMathFlags, "RoI kernels");
                     var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
                     foreach (var name in OpenClRoiKernels.GetKernelNames())
                         built.Add((name, new DirectOpenClKernel(_context, roiProgram, name)));
