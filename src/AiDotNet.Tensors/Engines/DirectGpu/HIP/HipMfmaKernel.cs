@@ -416,6 +416,12 @@ extern ""C"" __global__ void __launch_bounds__(MFMA_BLOCK) mfma_gemm_f16(
     /// <summary>
     /// Gets the HIP compilation flags for different AMD architectures.
     /// </summary>
+    /// <remarks>
+    /// One representative target per family (RDNA4 gfx1201, RDNA3 gfx1100): a code object for it does not load on the
+    /// family's other members (gfx1200; gfx1101-1103, gfx1150-1151). The backend compiles with
+    /// <see cref="GetCompileFlags(string)"/> over the device's reported target and uses this only when none was
+    /// reported.
+    /// </remarks>
     public static string GetCompileFlags(AmdGpuArchitecture arch)
     {
         return arch switch
@@ -425,6 +431,7 @@ extern ""C"" __global__ void __launch_bounds__(MFMA_BLOCK) mfma_gemm_f16(
             AmdGpuArchitecture.MI300 => "--offload-arch=gfx940 --offload-arch=gfx941 --offload-arch=gfx942",
             AmdGpuArchitecture.MI350 => "--offload-arch=gfx950",
             AmdGpuArchitecture.RDNA3 => "--offload-arch=gfx1100",
+            AmdGpuArchitecture.RDNA4 => "--offload-arch=gfx1201",
             AmdGpuArchitecture.RDNA2 => "--offload-arch=gfx1030",  // No MFMA, uses scalar kernel
             AmdGpuArchitecture.RDNA => "--offload-arch=gfx1012",   // RX 5500 XT, no MFMA, uses scalar kernel
             _ => "--offload-arch=gfx900"  // Generic GCN
@@ -460,11 +467,11 @@ extern ""C"" __global__ void __launch_bounds__(MFMA_BLOCK) mfma_gemm_f16(
     }
 
     /// <summary>
-    /// Returns true if the architecture supports WMMA instructions (RDNA3 only).
+    /// Returns true if the architecture supports WMMA instructions (RDNA3 and RDNA4).
     /// </summary>
     public static bool SupportsWmma(AmdGpuArchitecture arch)
     {
-        return arch == AmdGpuArchitecture.RDNA3;
+        return arch is AmdGpuArchitecture.RDNA3 or AmdGpuArchitecture.RDNA4;
     }
 
     /// <summary>
@@ -478,7 +485,8 @@ extern ""C"" __global__ void __launch_bounds__(MFMA_BLOCK) mfma_gemm_f16(
             AmdGpuArchitecture.MI200 => "mfma_gemm_f32",
             AmdGpuArchitecture.MI300 => "mfma_gemm_f32",
             AmdGpuArchitecture.MI350 => "mfma_gemm_f32",
-            AmdGpuArchitecture.RDNA3 => "rdna_gemm_wave32",  // RDNA3 can use optimized wave32 kernel
+            AmdGpuArchitecture.RDNA3 => "rdna_gemm_wave32",  // FP32 GEMM: WMMA takes 16-bit inputs only
+            AmdGpuArchitecture.RDNA4 => "rdna_gemm_wave32",
             AmdGpuArchitecture.RDNA2 => "scalar_gemm_f32",   // No MFMA/WMMA, use scalar
             AmdGpuArchitecture.RDNA => "scalar_gemm_f32",    // No MFMA/WMMA, use scalar
             _ => "scalar_gemm_f32"  // Fallback to scalar for unknown/GCN
@@ -495,9 +503,10 @@ public enum AmdGpuArchitecture
     GCN,      // Pre-CDNA (Vega, etc.)
     RDNA,     // RX 5000 series
     RDNA2,    // RX 6000 series (no MFMA)
-    RDNA3,    // RX 7000 series (WMMA)
+    RDNA3,    // RX 7000 series and RDNA3.5 APUs, gfx1100-1103 / gfx1150-1151 (WMMA)
     MI100,    // CDNA gfx908
     MI200,    // CDNA2 gfx90a
     MI300,    // CDNA3 gfx94x
-    MI350     // CDNA4 gfx950 (MI350X / MI355X)
+    MI350,    // CDNA4 gfx950 (MI350X / MI355X)
+    RDNA4     // RX 9000 series, gfx1200 / gfx1201 (WMMA)
 }

@@ -141,7 +141,7 @@ fn wino_f43_output(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var j = 0; j < 4; j = j + 1) {
             if (w4 + j >= pm.outW) { break; }
             var ov = o[j] + bk;
-            if (relu && ov < 0.0) { ov = 0.0; }
+            if (relu) { ov = select(select(0.0, ov, ov > 0.0), ov, (bitcast<u32>(ov) & 0x7fffffffu) > 0x7f800000u); }
             y[row + w4 + j] = ov;
         }
     }
