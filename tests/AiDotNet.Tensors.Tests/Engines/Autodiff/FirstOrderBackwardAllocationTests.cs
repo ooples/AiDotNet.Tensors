@@ -40,6 +40,10 @@ public sealed class FirstOrderBackwardAllocationTests
         "CpuEngine.MultiHeadAttentionBackwardFloat",     // parallel heads
         "CpuEngine.ReduceMeanBackwardCompiledFloat",     // parallel rows
         "CpuEngine.SoftmaxCrossEntropyBackwardFloat",    // parallel rows
+        "CpuEngine.FullDistillationBackwardFloat",       // parallel rows
+        "CpuEngine.FullDistillationBackwardDouble",      // parallel rows
+        "CpuEngine.SparseDistillationBackwardFloat",     // parallel rows
+        "CpuEngine.SparseDistillationBackwardDouble",    // parallel rows
         "CpuEngine.QuantileBackward",                    // FromDoubles(shape, i => dx[i])
         "CpuEngine.GridSample3DBackward",                // FromDoubles(shape, i => dx[i])
         "CpuEngine.RreluBackward",                       // FromDoubles(shape, i => ...)

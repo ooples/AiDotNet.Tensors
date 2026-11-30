@@ -650,6 +650,10 @@ public sealed class GpuCpuAutoDifferentialTests : IClassFixture<GpuCpuAutoDiffer
         "GatedDeltaNetStep(Tensor<T>,Tensor<T>,Tensor<T>,Tensor<T>,Tensor<T>,Tensor<T>,GatedDeltaRule)",
         "CausalConv1dStep(Tensor<T>,Tensor<T>,Tensor<T>,Tensor<T>,Boolean)",
         "KvCacheAppend(Tensor<T>,Tensor<T>,Tensor<T>)",
+        // Fused knowledge-distillation losses (integer target indices, a teacher top-K pair, optional dense targets):
+        // KnowledgeDistillationGpuCpuTests.Gpu_MatchesCpu_ForwardAndBackward, GPU vs CPU forward and backward.
+        "TensorDistillationKlCrossEntropy(Tensor<T>,Tensor<T>,Tensor<T>,Tensor<Int32>,Double,Double)",
+        "TensorSparseTopKTailDistillationLoss(Tensor<T>,Tensor<T>,Tensor<Int32>,Tensor<T>,Tensor<Int32>,Double,Double)",
         // Sparse CSR graph attention (a CsrGraph operand and a stochastic dropout generator):
         // GraphAttentionCsrTests.Gpu_MatchesCpu_ForwardAndBackward, GPU vs CPU forward and backward.
         "GraphAttentionCsr(Tensor<T>,Tensor<T>,CsrGraph,Double,Double,Random)",

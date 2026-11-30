@@ -212,6 +212,47 @@ public sealed class GradientTape<T> : IDisposable
         }
     }
 
+    /// <summary>
+    /// The storages of the tape's leaves (inputs no recorded op produced). A recorded view op (a reshape, a slice) can
+    /// output a tensor that shares its leaf input's storage, so releasing that output at tape end would free the
+    /// caller's leaf.
+    /// </summary>
+    private HashSet<object> LeafStorages(int limit)
+    {
+        var outputs = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+        for (int i = 0; i < limit; i++)
+            if (_entries[i].Output is { } output) outputs.Add(output);
+        var leaves = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
+        // The entry's input fields directly: GetInputsArray allocates for entries of up to three inputs.
+        for (int i = 0; i < limit; i++)
+        {
+            ref var entry = ref _entries[i];
+            if (entry.InputsOverflow is { } overflow)
+            {
+                for (int j = 0; j < overflow.Length; j++) AddLeaf(overflow[j]);
+                continue;
+            }
+            AddLeaf(entry.Input0);
+            if (entry.InputCount >= 2) AddLeaf(entry.Input1);
+            if (entry.InputCount >= 3) AddLeaf(entry.Input2);
+        }
+        return leaves;
+
+        void AddLeaf(Tensor<T>? input)
+        {
+            if (input is null || outputs.Contains(input)) return;
+            leaves.Add(input.StorageIdentity);
+            leaves.Add(input.DataVector);
+        }
+    }
+
+    // Tensors an in-place op wrote: the caller's own, recorded as an entry's output (snapshot -> target), so the leaf
+    // scan above cannot see them. Weak, so a persistent tape holds no target alive and needs no clearing at each reset.
+    private System.Runtime.CompilerServices.ConditionalWeakTable<Tensor<T>, object>? _inPlaceTargets;
+    private static readonly object InPlaceTargetMark = new();
+
+    private bool IsInPlaceTarget(Tensor<T> tensor) => _inPlaceTargets is { } targets && targets.TryGetValue(tensor, out _);
+
     private void ReleaseSavedStatePins(int entryCount, bool releaseOwnedDeviceState = false)
     {
         var gpuEngine = releaseOwnedDeviceState
@@ -221,6 +262,7 @@ public sealed class GradientTape<T> : IDisposable
             && _options.Persistent
             && _options.ReleaseDeviceActivationsAtLastUse;
         int limit = Math.Min(entryCount, _entries.Count);
+        var leafStorages = releasePersistentOutputs ? LeafStorages(limit) : null;
         for (int i = 0; i < limit; i++)
         {
             ref var entry = ref _entries[i];
@@ -234,6 +276,9 @@ public sealed class GradientTape<T> : IDisposable
                 if (releasePersistentOutputs
                     && entry.Output is { } outTensor
                     && !gpuEngine.IsRegisteredPersistentOrParameter(outTensor)
+                    && !leafStorages!.Contains(outTensor.StorageIdentity)
+                    && !leafStorages.Contains(outTensor.DataVector)
+                    && !IsInPlaceTarget(outTensor)
                     && (_retainGrad is null || !_retainGrad.Contains(outTensor))
                     && (_keptKeys is null || !_keptKeys.Contains(outTensor.DataVector))
                     && !Helpers.HostSync.IsRetained(outTensor.DataVector)
@@ -3195,6 +3240,9 @@ public sealed class GradientTape<T> : IDisposable
     {
         if (target is null) throw new ArgumentNullException(nameof(target));
         var old = (Tensor<T>)target.Clone();
+        // The target stays the caller's: a release of recorded outputs at tape end must not free it.
+        (_inPlaceTargets ??= new System.Runtime.CompilerServices.ConditionalWeakTable<Tensor<T>, object>())
+            .GetValue(target, _ => InPlaceTargetMark);
         var node = target.GradFn;
         old.GradFn = node;
         if (node is not null && ReferenceEquals(node.Output, target)) node.Output = old;
