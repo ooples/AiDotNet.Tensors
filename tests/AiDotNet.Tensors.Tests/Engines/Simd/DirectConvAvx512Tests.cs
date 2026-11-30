@@ -104,37 +104,6 @@ public class DirectConvAvx512Tests
         }
     }
 
-    // The Winograd patch floors follow the full-rate decision live: the typed option set after WinogradF43 loaded, and the
-    // half-rate override the step-count ratchet uses to reproduce a Zen 4 host's routes.
-    [SkippableFact]
-    public void WinogradPatchFloorsFollowTheOptionAndTheHalfRateOverride()
-    {
-        Skip.IfNot(WinogradF43.PatchFloorsAreDefault, "AIDOTNET_WINOGRAD_MIN_* overrides the floors.");
-        bool? previous = CpuConvolutionOptions.SetUseAvx512Convolution;
-        bool? previousHalfRate = CpuMicroarchitecture.s_halfRateOverrideForTest;
-        try
-        {
-            CpuConvolutionOptions.UseAvx512Convolution = true;
-            CpuMicroarchitecture.s_halfRateOverrideForTest = false;
-            bool fullRate = System.Runtime.Intrinsics.Vector512.IsHardwareAccelerated;
-            Assert.Equal(fullRate ? WinogradF43.FullRateMinPatches : 32, WinogradF43.s_minPatches);
-            Assert.Equal(fullRate ? WinogradF43.FullRateInputGradientMinPatches : 32, WinogradF43.s_minInputGradientPatches);
-            CpuMicroarchitecture.s_halfRateOverrideForTest = true;
-            Assert.True(CpuMicroarchitecture.HalfRateVector512);
-            Assert.Equal(32, WinogradF43.s_minPatches);
-            Assert.Equal(32, WinogradF43.s_minInputGradientPatches);
-            CpuMicroarchitecture.s_halfRateOverrideForTest = false;
-            CpuConvolutionOptions.UseAvx512Convolution = false;
-            Assert.Equal(32, WinogradF43.s_minPatches);
-            Assert.Equal(32, WinogradF43.s_minInputGradientPatches);
-        }
-        finally
-        {
-            CpuConvolutionOptions.SetUseAvx512Convolution = previous;
-            CpuMicroarchitecture.s_halfRateOverrideForTest = previousHalfRate;
-        }
-    }
-
     // The typed switch decides; the deprecated environment variable only while it is unset, and the 512-bit tiles run
     // only where Vector512 is accelerated (or the test hook forces the software fallback).
     [Fact]

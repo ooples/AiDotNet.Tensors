@@ -13,16 +13,23 @@ namespace AiDotNet.Tensors.Engines.Simd;
 /// 3x3, stride-1, padding-1 convolution (NCHW, float) as Winograd F(2x2, 3x3): each 2x2 output tile is
 /// A^T [ (G g G^T) . (B^T d B) ] A over its 4x4 input patch d, 16 multiplies per tile and channel pair against the direct
 /// form's 36. Its transforms hold only 0, +-1 and +-1/2, so they add little rounding, and each output sums 16 channel
-/// dot products in place of one over C x 9 taps: against an exact reference its FP32 error is below the direct kernel's
-/// and a quarter of F(4x4, 3x3)'s, whose transforms scale by up to 8 and 1/24.
+/// dot products in place of one over C x 9 taps. Against an exact reference its FP32 error is below a direct sum's and
+/// PyTorch's CPU kernel's (ResNet-18 layers, relative L2 error, this / PyTorch: forward 0.3-0.4, input gradient 0.8-0.9,
+/// weight gradient 0.1-0.15). F(4x4, 3x3), whose transforms scale by up to 8 and 1/24, ran about a fifth faster but 4-11
+/// times PyTorch's error, and was removed for it.
 /// <para>
-/// Patch-blocked like <see cref="WinogradF43"/>'s narrow form: one job takes a band of an image's tile rows (about
-/// <see cref="BlockPatches"/> patches), transforms it into V [16][patches][C] (eight channels a vector), multiplies by the
+/// Patch-blocked: one job takes a band of an image's tile rows, or whole images when an image has fewer than
+/// <see cref="BlockPatches"/> patches, transforms it into V [16][patches][C] (eight channels a vector), multiplies by the
 /// transformed weights U [16][C][K] into M [16][patches][K] and transforms M back into the output rows, with V and M in
 /// the core's cache throughout. The multiplies sum each dot product in runs of <see cref="DepthChunk"/> channels added
 /// in order, so its rounding grows with C / 16 + 16 terms rather than C. The input gradient is this forward of dY with the
 /// kernel turned 180 degrees and its channel axes swapped; the weight gradient is the forward's adjoint. Every output
 /// element is the same sequence of operations whatever the thread count.
+/// </para>
+/// <para>
+/// One thread on an i7-13850HX (AVX2), against PyTorch 2.x's oneDNN kernel, forward / input gradient / weight gradient in
+/// ms: 64 -> 64 on 32x32 planes at batch 32, 12.5 / 12.5 / 12.4 against 16.2 / 15.4 / 16.1; 128 -> 128 on 16x16,
+/// 12.2 / 12.1 / 11.3 against 17.0 / 16.1 / 15.2; 512 -> 512 on 4x4, 16.6 / 16.2 / 17.7 against 20.9 / 17.6 / 18.7.
 /// </para>
 /// </summary>
 internal static unsafe class WinogradF23
@@ -37,9 +44,21 @@ internal static unsafe class WinogradF23
     /// <summary>Channels each register accumulator sums before it is added to the stored partial.</summary>
     private const int DepthChunk = 16;
 
-    /// <summary>Partial weight gradients: a fixed count (not the thread count), so every host sums the same partials
-    /// in the same order.</summary>
+    /// <summary>Most partial weight gradients: the count depends on the shape alone (not the thread count), so every
+    /// host sums the same partials in the same order.</summary>
     private const int WeightGradientSplits = 8;
+
+    /// <summary>Most floats the partial weight gradients hold together (32 MiB): a 512 -> 512 layer's partial is 4.2M
+    /// floats, so it runs two splits rather than eight.</summary>
+    private const long MaxPartialFloats = 1L << 23;
+
+    /// <summary>The weight gradient's partials for a shape: at most <see cref="WeightGradientSplits"/>, one per job at
+    /// most, and within <see cref="MaxPartialFloats"/>.</summary>
+    private static int WeightGradientPartials(int jobs, int inChannels, int outChannels)
+    {
+        long partial = Points * PointStride(outChannels, inChannels);
+        return (int)Math.Max(1, Math.Min(Math.Min(jobs, WeightGradientSplits), MaxPartialFloats / partial));
+    }
 
     /// <summary>
     /// Floats between consecutive points of a V, M or D block past its patches x channels: a whole number of 4 KiB pages
@@ -62,9 +81,15 @@ internal static unsafe class WinogradF23
         return s;
     }
 
-    /// <summary>Whether U, a job's V and M blocks and the weight gradient's partials stay addressable with int offsets.</summary>
-    internal static bool Fits(int inChannels, int outChannels)
-        => (long)WeightGradientSplits * Points * inChannels * outChannels <= int.MaxValue;
+    /// <summary>Whether U, a job's V and M blocks and the weight gradient's partials stay addressable with int offsets
+    /// (a job holds up to max(<see cref="BlockPatches"/>, a row of tiles) patches).</summary>
+    internal static bool Fits(int inChannels, int outChannels, int width)
+    {
+        long channels = Math.Max(inChannels, outChannels);
+        long jobPatches = Math.Max(BlockPatches, (width + Tile - 1) / Tile);
+        return (long)Points * PointStride(inChannels, outChannels) <= int.MaxValue
+               && Points * (jobPatches * channels + PointPad) <= int.MaxValue;
+    }
 
     /// <summary>y [N, K, H, W] (=, or += when accumulate) = the 3x3 padding-1 convolution of x [N, C, H, W] with w [K, C, 3, 3].</summary>
     internal static void Forward(float[] x, int xOff, float[] w, int wOff, float[] y, int yOff, bool accumulate,
@@ -166,7 +191,7 @@ internal static unsafe class WinogradF23
                                     Avx.Store(dst + outW * 8, d[2]);
                                     Avx.Store(dst + outW * 8 + 8, d[3]);
                                 }
-                            WinogradF43.StoreOutputRows(tp, outW, yp + yOff + ((long)n * cOut + kb * 8) * hw, rowLo,
+                            StoreOutputRows(tp, outW, yp + yOff + ((long)n * cOut + kb * 8) * hw, rowLo,
                                 rowHi, width, hw, accumulate, tmp);
                         }
                     }
@@ -190,7 +215,7 @@ internal static unsafe class WinogradF23
     {
         var blocking = new Blocking(batch, height, width);
         int tilesW = blocking.TilesW, bandRows = blocking.BandRows;
-        int splits = Math.Min(blocking.Jobs, WeightGradientSplits);
+        int splits = WeightGradientPartials(blocking.Jobs, cIn, cOut);
         int padW = tilesW * Tile + 2;
         int tileFloats = Math.Max((bandRows * Tile + 2) * padW * 8, bandRows * Tile * tilesW * Tile * 8);
         long mStride = PointStride(cOut, cIn), partialFloats = Points * mStride;
@@ -522,9 +547,68 @@ internal static unsafe class WinogradF23
     private static void ToBlocked(float* src, int hw, int width, float* dst)
     {
         int q = 0;
-        for (; q + 8 <= width; q += 8) WinogradF43.Transpose8x8(src + q, hw, dst + q * 8, 8);
+        for (; q + 8 <= width; q += 8) Transpose8x8(src + q, hw, dst + q * 8, 8);
         for (; q < width; q++)
             for (int l = 0; l < 8; l++) dst[q * 8 + l] = src[(long)l * hw + q];
+    }
+
+    // Rows rowLo..rowHi of eight output planes (planes, hw floats apart) from a band tp of [rows][outW][8 channels]
+    // (row 0 = rowLo), written or added (accumulate); tmp holds 64 floats.
+    private static void StoreOutputRows(float* tp, int outW, float* planes, int rowLo, int rowHi, int width, int hw,
+        bool accumulate, float* tmp)
+    {
+        for (int h = rowLo; h < rowHi; h++)
+        {
+            float* src = tp + (h - rowLo) * outW * 8;
+            float* dstRow = planes + h * width;
+            int q = 0;
+            if (accumulate)
+            {
+                for (; q + 8 <= width; q += 8)
+                {
+                    Transpose8x8(src + q * 8, 8, tmp, 8);
+                    for (int l = 0; l < 8; l++)
+                    {
+                        float* row = dstRow + (long)l * hw + q;
+                        Avx.Store(row, Avx.Add(Avx.LoadVector256(row), Avx.LoadVector256(tmp + l * 8)));
+                    }
+                }
+                for (; q < width; q++)
+                    for (int l = 0; l < 8; l++) dstRow[(long)l * hw + q] += src[q * 8 + l];
+            }
+            else
+            {
+                for (; q + 8 <= width; q += 8) Transpose8x8(src + q * 8, 8, dstRow + q, hw);
+                for (; q < width; q++)
+                    for (int l = 0; l < 8; l++) dstRow[(long)l * hw + q] = src[q * 8 + l];
+            }
+        }
+    }
+
+    // d[j * dStride + c] = s[c * sStride + j] for an 8x8 block.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Transpose8x8(float* s, long sStride, float* d, long dStride)
+    {
+        var r0 = Avx.LoadVector256(s); var r1 = Avx.LoadVector256(s + sStride);
+        var r2 = Avx.LoadVector256(s + 2 * sStride); var r3 = Avx.LoadVector256(s + 3 * sStride);
+        var r4 = Avx.LoadVector256(s + 4 * sStride); var r5 = Avx.LoadVector256(s + 5 * sStride);
+        var r6 = Avx.LoadVector256(s + 6 * sStride); var r7 = Avx.LoadVector256(s + 7 * sStride);
+        var t0 = Avx.UnpackLow(r0, r1); var t1 = Avx.UnpackHigh(r0, r1);
+        var t2 = Avx.UnpackLow(r2, r3); var t3 = Avx.UnpackHigh(r2, r3);
+        var t4 = Avx.UnpackLow(r4, r5); var t5 = Avx.UnpackHigh(r4, r5);
+        var t6 = Avx.UnpackLow(r6, r7); var t7 = Avx.UnpackHigh(r6, r7);
+        var u0 = Avx.Shuffle(t0, t2, 0x44); var u1 = Avx.Shuffle(t0, t2, 0xEE);
+        var u2 = Avx.Shuffle(t1, t3, 0x44); var u3 = Avx.Shuffle(t1, t3, 0xEE);
+        var u4 = Avx.Shuffle(t4, t6, 0x44); var u5 = Avx.Shuffle(t4, t6, 0xEE);
+        var u6 = Avx.Shuffle(t5, t7, 0x44); var u7 = Avx.Shuffle(t5, t7, 0xEE);
+        Avx.Store(d, Avx.Permute2x128(u0, u4, 0x20));
+        Avx.Store(d + dStride, Avx.Permute2x128(u1, u5, 0x20));
+        Avx.Store(d + 2 * dStride, Avx.Permute2x128(u2, u6, 0x20));
+        Avx.Store(d + 3 * dStride, Avx.Permute2x128(u3, u7, 0x20));
+        Avx.Store(d + 4 * dStride, Avx.Permute2x128(u0, u4, 0x31));
+        Avx.Store(d + 5 * dStride, Avx.Permute2x128(u1, u5, 0x31));
+        Avx.Store(d + 6 * dStride, Avx.Permute2x128(u2, u6, 0x31));
+        Avx.Store(d + 7 * dStride, Avx.Permute2x128(u3, u7, 0x31));
     }
 }
 #endif

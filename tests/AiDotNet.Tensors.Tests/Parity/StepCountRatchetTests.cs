@@ -30,8 +30,9 @@ public abstract class StepCountRatchetBase
 
     /// <summary>
     /// The CPU half of a case's key: the vector ISA, and on AVX-512 whether the 512-bit unit is half-rate (Zen 4). The
-    /// half-rate flag changes the convolution routes (WinogradF43's patch floors), and with them the per-step allocations,
-    /// so a Zen 4 host and a full-rate host (or Intel SDE's Sapphire Rapids) keep separate baselines.
+    /// half-rate flag moved the Winograd F(4x4) routes, and with them the per-step allocations, so a Zen 4 host and a
+    /// full-rate host (or Intel SDE's Sapphire Rapids) kept separate baselines; F(4x4) is gone and the key stays so the
+    /// existing entries remain comparable.
     /// </summary>
     internal static string CpuIsaKey =>
         System.Runtime.Intrinsics.Vector512.IsHardwareAccelerated

@@ -17,8 +17,10 @@ internal static class Conv3x3Stride1
 
     internal enum Pass { Forward, InputGradient, WeightGradient }
 
-    /// <summary>Test switch: true leaves every shape to the general kernels.</summary>
-    internal static bool s_disable;
+    /// <summary>Test switch: true leaves every shape the calling thread routes to the general kernels. Per thread
+    /// (the route is chosen on the caller before any parallel split) so a test pinning another kernel cannot
+    /// reroute tests running beside it.</summary>
+    [ThreadStatic] internal static bool s_disable;
 
     /// <summary>Fewest input and output channels F(2x2) takes: narrower, its transforms cost more than the multiplies
     /// they save.</summary>
@@ -29,12 +31,19 @@ internal static class Conv3x3Stride1
     /// the forward ran 0.19 ms against the direct kernel's 0.23 and PyTorch's 0.21.</summary>
     internal const int WinogradMinPatches = 16;
 
+    /// <summary>
+    /// Fewest output pixels (batch x height x width) F(2x2) takes the weight gradient over. Each weight's gradient sums
+    /// that many products; F(2x2)'s transforms add a fixed rounding that a short plain sum does not have (relative L2
+    /// error against the exact sum, F(2x2) / plain FP32: 1.30 at 64 pixels, 1.00 at 128, 0.63-0.73 at 256, 0.47-0.54 at
+    /// 512), so shorter sums stay on the direct kernel.
+    /// </summary>
+    internal const int WinogradMinWeightGradientPixels = 256;
+
     /// <summary>The kernel for a convolution with <paramref name="inChannels"/> input and <paramref name="outChannels"/>
     /// output channels (the forward's, whichever pass).</summary>
     internal static Kernel Choose(Pass pass, int batch, int inChannels, int outChannels, int height, int width,
         int kernelH, int kernelW, int strideH, int strideW, int padH, int padW, int dilationH, int dilationW)
     {
-        _ = pass;
         if (s_disable || !Avx2.IsSupported || !Fma.IsSupported || DirectConvAvx2.SuppressedOnThisThread) return Kernel.None;
         if (kernelH != 3 || kernelW != 3 || strideH != 1 || strideW != 1 || padH != 1 || padW != 1
             || dilationH != 1 || dilationW != 1 || batch <= 0) return Kernel.None;
@@ -42,10 +51,12 @@ internal static class Conv3x3Stride1
                 padH, padW, dilationH, dilationW))
             return Kernel.SmallPlane;
         if (!CpuEngineOptions.Winograd || inChannels % 8 != 0 || outChannels % 8 != 0
-            || Math.Min(inChannels, outChannels) < WinogradMinChannels || !WinogradF23.Fits(inChannels, outChannels))
+            || Math.Min(inChannels, outChannels) < WinogradMinChannels || !WinogradF23.Fits(inChannels, outChannels, width))
             return Kernel.None;
         long patches = (long)batch * ((height + 1) / 2) * ((width + 1) / 2);
-        return patches >= WinogradMinPatches ? Kernel.WinogradF23 : Kernel.None;
+        if (patches < WinogradMinPatches) return Kernel.None;
+        if (pass == Pass.WeightGradient && (long)batch * height * width < WinogradMinWeightGradientPixels) return Kernel.None;
+        return Kernel.WinogradF23;
     }
 
     internal static bool Applies(Pass pass, int batch, int inChannels, int outChannels, int height, int width,
