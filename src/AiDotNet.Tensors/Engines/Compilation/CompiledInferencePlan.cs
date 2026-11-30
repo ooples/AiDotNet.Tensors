@@ -415,41 +415,21 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     {
         if (_disposed) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
 
-        // Same source-disposed guard as Execute() â€” see the long comment
-        // there. Run BEFORE acquiring the stream so a stale stitched plan
-        // raises ObjectDisposedException instead of half-running and
-        // leaving the stream stuck.
-        for (int i = 0; i < _sourcePlans.Length; i++)
-        {
-            if (_sourcePlans[i]._disposed)
-                throw new ObjectDisposedException(
-                    nameof(CompiledInferencePlan<T>),
-                    $"Stitched plan's source at index {i} has been disposed.");
-        }
-
         cancellationToken.ThrowIfCancellationRequested();
+        bool cpu = IsCpuEngine(_engine);
+        if (cpu && _sourcePlans.Length == 0) return new ValueTask<Tensor<T>>(ExecuteCpuSteps());
 
-        // CPU fast path: when the engine has no async device backend, the
-        // step kernels are pure CPU compute â€” there's no opportunity to
-        // overlap with the host thread, so going through a Channel-backed
-        // worker just adds queueing overhead. Inline the steps on the
-        // calling thread and return a completed ValueTask. Measured win
-        // is ~10 Âµs / call at BS=1 (the async state machine + channel
-        // write cost) which is the difference between hitting and missing
-        // criterion #1 in issue #296. GPU plans take the streaming path
-        // below where the kernels DO run concurrently with the host.
-        if (IsCpuEngine(_engine))
-        {
-            using var recordingSuspension = GraphMode.SuspendRecording();
-            var steps = _steps;
-            for (int i = 0; i < steps.Length; i++)
-            {
-                steps[i].Execute(_engine, steps[i].OutputBuffer);
-            }
-            return new ValueTask<Tensor<T>>(_finalOutput);
-        }
+        AcquireRoutedLease();
+        var work = ExecuteStepsAsync(null, cpu, cancellationToken);
+        if (work.IsCompleted || !cancellationToken.CanBeCanceled) return work;
+        return new ValueTask<Tensor<T>>(ObserveStreamAsync(work.AsTask(), cancellationToken));
+    }
 
-        return ExecuteAsyncStreamed(cancellationToken);
+    private Tensor<T> ExecuteCpuSteps()
+    {
+        using var recordingSuspension = GraphMode.SuspendRecording();
+        foreach (var step in _steps) step.Execute(_engine, step.OutputBuffer);
+        return _finalOutput;
     }
 
     /// <summary>
@@ -481,14 +461,12 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // is Execute()'s bit for bit. Routing a step to the eager CPU operation instead could round differently (the
         // plan's matrix-product step is TensorMatMulInto, whose kernel choice differs from TensorMatMul's on .NET
         // Framework). A GPU plan submits its existing steps to the stream.
-        bool useBoundEngine = !IsCpuEngine(_engine) || (asyncEngine is IEngine syncTwin && IsCpuEngine(syncTwin));
-        foreach (var source in _sourcePlans)
-            if (!ReferenceEquals(_engine, source._engine)) useBoundEngine = true;
-        if (useBoundEngine && _sourcePlans.Length == 0) return ExecuteAsync(cancellationToken);
+        if (_containsCrossEngineSteps || !IsCpuEngine(_engine) || (asyncEngine is IEngine syncTwin && IsCpuEngine(syncTwin)))
+            return ExecuteAsync(cancellationToken);
 
         cancellationToken.ThrowIfCancellationRequested();
         AcquireRoutedLease();
-        return ExecuteStepsAsync(asyncEngine, useBoundEngine, cancellationToken);
+        return ExecuteStepsAsync(asyncEngine, false, cancellationToken);
     }
 
     private void AcquireRoutedLease()
@@ -508,18 +486,33 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             release = --_routedInFlight == 0 && _releaseDeferred;
             if (release) _releaseDeferred = false;
         }
-        if (release) BestEffortTeardown(ReleasePinnedStorage, "release deferred inference plan storage");
+        if (release) BestEffortTeardown(ReleaseResources, "release deferred inference resources");
     }
 
-    private async ValueTask<Tensor<T>> ExecuteStepsAsync(IAsyncEngine asyncEngine, bool useBoundEngine, CancellationToken cancellationToken)
+    private async ValueTask<Tensor<T>> ExecuteStepsAsync(IAsyncEngine? asyncEngine, bool cpu, CancellationToken cancellationToken)
     {
         int held = 0;
         try
         {
             for (; held < _sourcePlans.Length; held++) _sourcePlans[held].AcquireRoutedLease();
-            return useBoundEngine
-                ? await ExecuteAsync(cancellationToken).ConfigureAwait(false)
-                : await ExecuteRoutedStepsAsync(asyncEngine, cancellationToken).ConfigureAwait(false);
+            if (asyncEngine != null)
+                return await ExecuteRoutedStepsAsync(asyncEngine, cancellationToken).ConfigureAwait(false);
+            if (_containsCrossEngineSteps)
+            {
+                // Each leaf owns the stream its steps actually submit to. Drain it before the
+                // next engine consumes its output, keeping every source lease through the last drain.
+                foreach (var source in _sourcePlans)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (Volatile.Read(ref _disposed) || Volatile.Read(ref source._disposed))
+                        throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
+                    if (IsCpuEngine(source._engine)) source.ExecuteCpuSteps();
+                    else await source.ExecuteAsyncStreamed().ConfigureAwait(false);
+                }
+                return _finalOutput;
+            }
+            if (cpu) return ExecuteCpuSteps();
+            return await ExecuteAsyncStreamed().ConfigureAwait(false);
         }
         finally
         {
@@ -556,20 +549,43 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         return _finalOutput;
     }
 
-    private async ValueTask<Tensor<T>> ExecuteAsyncStreamed(CancellationToken cancellationToken)
+    private async ValueTask<Tensor<T>> ExecuteAsyncStreamed()
     {
-        // GPU/streaming path. Reuse the plan's cached stream â€” every call
-        // after the first pays zero allocation for the submission
-        // infrastructure.
         var stream = GetOrCreateStream();
-        var steps = _steps;
-        using (GraphMode.SuspendRecording())
+        try
         {
-            for (int i = 0; i < steps.Length; i++)
-                stream.Submit(steps[i], _engine);
+            using var suspension = GraphMode.SuspendRecording();
+            foreach (var step in _steps) stream.Submit(step, _engine);
         }
-        await stream.SyncAsync(cancellationToken).ConfigureAwait(false);
+        catch (Exception submissionError)
+        {
+            // A failed submission can leave earlier steps in flight. Preserve both faults if the drain fails too.
+            try
+            {
+                await stream.SyncAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception drainError)
+            {
+                throw new AggregateException(submissionError, drainError);
+            }
+            throw;
+        }
+        await stream.SyncAsync(CancellationToken.None).ConfigureAwait(false);
         return _finalOutput;
+    }
+
+    private static async Task<Tensor<T>> ObserveStreamAsync(Task<Tensor<T>> work, CancellationToken token)
+    {
+        var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = token.Register(() => cancelled.TrySetResult(true));
+        if (await Task.WhenAny(work, cancelled.Task).ConfigureAwait(false) != work)
+        {
+            _ = work.ContinueWith(t => TraceGraphTeardownFailure("drain cancelled inference", t.Exception!),
+                CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            token.ThrowIfCancellationRequested();
+        }
+        return await work.ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1909,8 +1925,18 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         {
             if (_disposed) return;
             _disposed = true;
+            GC.SuppressFinalize(this);
+            if (_routedInFlight > 0)
+            {
+                _releaseDeferred = true;
+                return;
+            }
         }
-        GC.SuppressFinalize(this);
+        ReleaseResources();
+    }
+
+    private void ReleaseResources()
+    {
 
         // Free the captured CUDA graph (if any) before the buffers it references are torn down,
         // then resume the eviction we suspended for the graph's lifetime.
@@ -1945,15 +1971,6 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         }
         streamToDispose?.Dispose();
 
-        // A routed ExecuteAsync still running reads the pinned buffers: the last one to finish releases them.
-        lock (_routedLock)
-        {
-            if (_routedInFlight > 0)
-            {
-                _releaseDeferred = true;
-                return;
-            }
-        }
         ReleasePinnedStorage();
     }
 

@@ -50,9 +50,9 @@ public sealed class AsyncTrainingRoutingTests
     public async Task Routed_division_preserves_representable_divisor_gradients()
     {
         var cpu = new CpuEngine();
-        var numerator = new Tensor<float>(new[] { 1e-16f, 1e30f }, new[] { 2 });
-        var divisor = new Tensor<float>(new[] { 1e16f, 1e30f }, new[] { 2 });
-        var upstream = new Tensor<float>(new[] { 1e28f, 1e30f }, new[] { 2 });
+        var numerator = new Tensor<float>(new[] { 1e-16f, 1e30f, 1e-30f }, new[] { 3 });
+        var divisor = new Tensor<float>(new[] { 1e16f, 1e30f, 1e-20f }, new[] { 3 });
+        var upstream = new Tensor<float>(new[] { 1e28f, 1e30f, 1e20f }, new[] { 3 });
         var parameters = new[] { divisor };
         using var current = AiDotNetEngine.UseInCurrentContext(cpu);
         ICompiledTrainingPlan<float> plan;
@@ -70,6 +70,32 @@ public sealed class AsyncTrainingRoutingTests
             // (a / b) / b underflows in the first lane; b * b overflows in the second.
             Assert.InRange(gradient[0], -1.001e-20f, -0.999e-20f);
             Assert.InRange(gradient[1], -1.001f, -0.999f);
+            Assert.InRange(gradient[2], -1.001e30f, -0.999e30f);
+        }
+    }
+
+    [Fact]
+    public async Task Routed_double_division_balances_extreme_finite_factors()
+    {
+        var cpu = new CpuEngine();
+        var a = new Tensor<double>(new[] { 1e-280, 1e190 }, new[] { 2 });
+        var b = new Tensor<double>(new[] { -1e-140, 1e-140 }, new[] { 2 });
+        var g = new Tensor<double>(new[] { 1e190, -1e-280 }, new[] { 2 });
+        var parameters = new[] { b };
+        using var current = AiDotNetEngine.UseInCurrentContext(cpu);
+        ICompiledTrainingPlan<double> plan;
+        using (var scope = GraphMode.EnableTraining(parameters))
+        {
+            scope.BindEngineIfUnset(cpu);
+            cpu.ReduceSum(cpu.TensorMultiply(cpu.TensorDivide(a, b), g));
+            plan = scope.CompileTraining(parameters);
+        }
+        using (plan)
+        {
+            await plan.StepAsync(new CountingAsyncEngine(cpu), new AsyncSgd<double>(0.0));
+            var gradient = plan.Gradients[0].ToArray();
+            Assert.InRange(gradient[0] / 1e190, -1.000000000001, -0.999999999999);
+            Assert.InRange(gradient[1] / 1e190, 0.999999999999, 1.000000000001);
         }
     }
 

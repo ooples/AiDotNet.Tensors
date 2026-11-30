@@ -745,11 +745,12 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
         // 2. Compiled GraphMode Training Replay: verify node-owned RowStats buffer handle is reused across Steps.
         fixture.State.RowStatsHandles.Clear();
         var paramLogits = new Tensor<float>((float[])sArr.Clone(), new[] { rows, cols });
+        var compiledComponents = new Tensor<float>(new[] { DistillationLossComponents.Count });
         ICompiledTrainingPlan<float> plan;
         using (var scope = GraphMode.Enable())
         {
-            var cFull = gpu.TensorDistillationKlCrossEntropy(paramLogits, teacherGpu, null, targetIndices, 2.0, 0.3);
-            var cSparse = gpu.TensorSparseTopKTailDistillationLoss(paramLogits, topPGpu, topIGpu, null, targetIndices, 2.0, 0.3);
+            var cFull = gpu.TensorDistillationKlCrossEntropy(paramLogits, teacherGpu, null, targetIndices, 2.0, 0.3, compiledComponents);
+            var cSparse = gpu.TensorSparseTopKTailDistillationLoss(paramLogits, topPGpu, topIGpu, null, targetIndices, 2.0, 0.3, compiledComponents);
             _ = gpu.TensorAdd(cFull, cSparse);
             plan = scope.CompileTraining(new[] { paramLogits });
         }
@@ -765,6 +766,7 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
 
             var lossStep2 = plan.Step().ToArray()[0];
             Assert.NotEqual(lossStep1, lossStep2);
+            Assert.Equal(4f * rows, compiledComponents.ToArray()[DistillationLossComponents.Rows]);
             Assert.True(fixture.State.RowStatsHandles.Count >= 2);
             Assert.Single(fixture.State.RowStatsHandles.Distinct());
 

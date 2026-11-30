@@ -236,16 +236,6 @@ public partial class DirectGpuTensorEngine
         return accBuf;
     }
 
-    private static int[]? BuildKdDifferentiableInputIndices(int diffCount, int totalCount)
-    {
-        if (totalCount <= diffCount)
-            return null;
-        var indices = new int[diffCount];
-        for (int i = 0; i < diffCount; i++)
-            indices[i] = i;
-        return indices;
-    }
-
     /// <inheritdoc/>
     public override Tensor<T> TensorDistillationKlCrossEntropy<T>(
         Tensor<T> studentLogits,
@@ -282,7 +272,7 @@ public partial class DirectGpuTensorEngine
         ValidateFullDistillation(
             studentLogits, teacherLogits, trueTargets, trueTargetIndices, temperature, alpha,
             out int rows, out int cols);
-        ValidateDistillationComponentAccumulator(componentAccumulator);
+        ValidateDistillationComponentAccumulator(componentAccumulator, studentLogits, teacherLogits, trueTargets, trueTargetIndices);
 
         if (trueTargetIndices is not null && IsEagerHostReadable(trueTargetIndices))
             ValidateHostTargetIndices(trueTargetIndices, rows, cols);
@@ -338,7 +328,7 @@ public partial class DirectGpuTensorEngine
         ValidateSparseDistillation(
             studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices,
             temperature, alpha, out int rows, out int cols, out int k);
-        ValidateDistillationComponentAccumulator(componentAccumulator);
+        ValidateDistillationComponentAccumulator(componentAccumulator, studentLogits, teacherTopProbs, trueTargets, trueTargetIndices, teacherTopIndices);
 
         if (IsEagerHostReadable(teacherTopIndices))
             ValidateHostSparseTopIndices(teacherTopIndices, rows, cols, k);
@@ -429,11 +419,7 @@ public partial class DirectGpuTensorEngine
         DependOnIndexTensor(scope, trueTargetIndices, operands);
         var recordedInputs = operands.ToArray();
 
-        return scope.RecordVariadic(
-            LazyNodeType.Custom,
-            "DistillationKlCrossEntropy",
-            recordedInputs,
-            Array.Empty<int>(),
+        return RecordDistillationLoss(scope, "DistillationKlCrossEntropy", recordedInputs, componentAccumulator, diffCount,
             (eng, output) =>
             {
                 refreshTargetIdx?.Invoke(eng);
@@ -498,8 +484,7 @@ public partial class DirectGpuTensorEngine
                 CopyResultInto(eng, tensor, output);
             },
             ExecuteFullDistillationGpuBackwardEntry<T>,
-            new object[] { node },
-            differentiableInputIndices: BuildKdDifferentiableInputIndices(diffCount, recordedInputs.Length));
+            new object[] { node });
     }
 
     private Tensor<T>? TryExecuteFullDistillationEagerGpu<T>(
@@ -827,11 +812,7 @@ public partial class DirectGpuTensorEngine
         DependOnIndexTensor(scope, trueTargetIndices, operands);
         var recordedInputs = operands.ToArray();
 
-        return scope.RecordVariadic(
-            LazyNodeType.Custom,
-            "SparseTopKTailDistillationLoss",
-            recordedInputs,
-            Array.Empty<int>(),
+        return RecordDistillationLoss(scope, "SparseTopKTailDistillationLoss", recordedInputs, componentAccumulator, diffCount,
             (eng, output) =>
             {
                 refreshTopIdx?.Invoke(eng);
@@ -904,8 +885,7 @@ public partial class DirectGpuTensorEngine
                 CopyResultInto(eng, tensor, output);
             },
             ExecuteSparseDistillationGpuBackwardEntry<T>,
-            new object[] { node },
-            differentiableInputIndices: BuildKdDifferentiableInputIndices(diffCount, recordedInputs.Length));
+            new object[] { node });
     }
 
     private Tensor<T>? TryExecuteSparseDistillationEagerGpu<T>(

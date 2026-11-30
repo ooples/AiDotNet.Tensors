@@ -165,11 +165,49 @@ internal static class AsyncBackwardRouting
                 var gOverB = await e.TensorDivideAsync(g, b, ct).ConfigureAwait(false);
                 if (wanted[0]) ga = gOverB;
                 if (wanted[1])
+                {
                     gb = await e.TensorNegateAsync(
                         await e.TensorMultiplyAsync(gOverB, y, ct).ConfigureAwait(false), ct).ConfigureAwait(false);
+                    CorrectDivisorGradientRange(a, b, g, y, gOverB, gb);
+                }
                 break;
         }
         return new[] { ga, gb };
+    }
+
+    // Keep ordinary lanes on the async engine. Recompute only quotients that exhausted their exponent range.
+    private static void CorrectDivisorGradientRange<T>(Tensor<T> a, Tensor<T> b, Tensor<T> g,
+        Tensor<T> y, Tensor<T> gOverB, Tensor<T> gradient)
+    {
+        if (typeof(T) != typeof(float) && typeof(T) != typeof(double)) return;
+        var ops = MathHelper.GetNumericOperations<T>();
+        double minNormal = typeof(T) == typeof(float) ? 1.1754943508222875e-38 : 2.2250738585072014e-308;
+        for (int i = 0; i < gradient.Length; i++)
+        {
+            double q = ops.ToDouble(y.GetFlat(i));
+            double r = ops.ToDouble(gOverB.GetFlat(i));
+            if (Math.Abs(q) >= minNormal && Math.Abs(r) >= minNormal &&
+                !double.IsInfinity(q) && !double.IsInfinity(r)) continue;
+
+            double x = ops.ToDouble(a.GetFlat(i)), d = ops.ToDouble(b.GetFlat(i)), u = ops.ToDouble(g.GetFlat(i));
+            if (d == 0 || double.IsInfinity(d) || double.IsNaN(d) ||
+                double.IsInfinity(x) || double.IsNaN(x) || double.IsInfinity(u) || double.IsNaN(u)) continue;
+            if (x == 0 || u == 0)
+            {
+                gradient.SetFlat(i, ops.FromDouble(-(x * u)));
+                continue;
+            }
+            if (typeof(T) == typeof(double))
+            {
+                // Move powers of two between the factors until their exponents are comparable.
+                // Split the shift so even the full subnormal-to-MaxValue distance needs only finite scales.
+                int shift = (int)((Math.Log(Math.Abs(x), 2) - Math.Log(Math.Abs(u), 2)) / 2);
+                double first = Math.Pow(2, shift / 2), second = Math.Pow(2, shift - shift / 2);
+                x = (x / first) / second;
+                u = (u * first) * second;
+            }
+            gradient.SetFlat(i, ops.FromDouble(-(x / d) * (u / d)));
+        }
     }
 
     // C = A B: dA = dC B^T, dB = A^T dC.

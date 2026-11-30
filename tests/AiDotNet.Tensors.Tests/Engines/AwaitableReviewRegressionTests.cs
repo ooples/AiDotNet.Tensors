@@ -500,6 +500,121 @@ public sealed class AwaitableReviewRegressionTests
 
     // ---- Disposal under a routed execution -------------------------------------------------------------------
 
+    private sealed class StreamEngine : CpuEngine
+    {
+        public override bool SupportsGpu => true;
+    }
+
+    private sealed class DelayedStream : AiDotNet.Tensors.Engines.Execution.IExecutionStream<float>
+    {
+        internal readonly TaskCompletionSource<bool> Drain = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource<bool> Disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource<bool> WaitingForDrain = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool FailSubmission;
+        internal int Submitted;
+        public void Submit(CompiledStep<float> step, IEngine engine)
+        {
+            if (++Submitted == 2 && FailSubmission) throw new InvalidOperationException("submission failed");
+        }
+        public ValueTask SyncAsync(CancellationToken token = default)
+        {
+            WaitingForDrain.TrySetResult(true);
+            return new ValueTask(Drain.Task.WaitAsync(token));
+        }
+        public void Sync() => Drain.Task.GetAwaiter().GetResult();
+        public void Dispose() => Disposed.TrySetResult(true);
+        public ValueTask DisposeAsync() { Dispose(); return default; }
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Stitched_resources_survive_until_the_device_drains(bool cancel, bool failSubmission)
+    {
+        var engine = new StreamEngine();
+        using var prefix = AsyncEngineParityTests.CompileChain(engine, Values(1, 3, 2), Values(2, 2, 4), Values(3, 3, 4));
+        using var suffix = AsyncEngineParityTests.CompileChain(engine, Values(4, 3, 4), Values(5, 4, 2), Values(6, 3, 2));
+        using var stitched = prefix.Stitch(suffix);
+        var streamField = typeof(CompiledInferencePlan<float>).GetField("_cachedStream",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var work = new DelayedStream { FailSubmission = failSubmission };
+        var source = new DelayedStream();
+        streamField.SetValue(stitched, work);
+        streamField.SetValue(prefix, source);
+        using var cts = new CancellationTokenSource();
+        var running = stitched.ExecuteAsync((IAsyncEngine)engine, cts.Token).AsTask();
+        try
+        {
+            Assert.True(work.Submitted >= 2);
+            if (cancel)
+            {
+                cts.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            else Assert.False(running.IsCompleted);
+            prefix.Dispose();
+            stitched.Dispose();
+            Assert.False(source.Disposed.Task.IsCompleted);
+            Assert.False(work.Disposed.Task.IsCompleted);
+        }
+        finally
+        {
+            work.Drain.TrySetResult(true);
+        }
+        if (failSubmission) await Assert.ThrowsAsync<InvalidOperationException>(() => running);
+        await Task.WhenAll(source.Disposed.Task, work.Disposed.Task).WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Mixed_stitch_holds_its_leases_until_the_suffix_device_drains(bool cpuPrefix)
+    {
+        CpuEngine prefixEngine = cpuPrefix ? new CpuEngine() : new StreamEngine();
+        var suffixEngine = new StreamEngine();
+        using var prefix = AsyncEngineParityTests.CompileChain(prefixEngine, Values(1, 3, 2), Values(2, 2, 4), Values(3, 3, 4));
+        using var suffix = AsyncEngineParityTests.CompileChain(suffixEngine, Values(4, 3, 4), Values(5, 4, 2), Values(6, 3, 2));
+        using var stitched = prefix.Stitch(suffix);
+        var streamField = typeof(CompiledInferencePlan<float>).GetField("_cachedStream",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var first = new DelayedStream();
+        var last = new DelayedStream();
+        streamField.SetValue(prefix, first);
+        streamField.SetValue(suffix, last);
+
+        using var cts = new CancellationTokenSource();
+        var running = stitched.ExecuteAsync((IAsyncEngine)suffixEngine, cts.Token).AsTask();
+        var timeout = TimeSpan.FromSeconds(5);
+        try
+        {
+            if (!cpuPrefix)
+            {
+                await first.WaitingForDrain.Task.WaitAsync(timeout);
+                Assert.False(last.WaitingForDrain.Task.IsCompleted);
+                Assert.Equal(0, last.Submitted);
+                first.Drain.SetResult(true);
+            }
+            await last.WaitingForDrain.Task.WaitAsync(timeout);
+            Assert.True(last.Submitted > 0);
+            Assert.False(running.IsCompleted);
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(timeout));
+
+            stitched.Dispose();
+            suffix.Dispose();
+            prefix.Dispose();
+            Assert.False(first.Disposed.Task.IsCompleted);
+            Assert.False(last.Disposed.Task.IsCompleted);
+        }
+        finally
+        {
+            first.Drain.TrySetResult(true);
+            last.Drain.TrySetResult(true);
+        }
+        await Task.WhenAll(first.Disposed.Task, last.Disposed.Task).WaitAsync(timeout);
+    }
+
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

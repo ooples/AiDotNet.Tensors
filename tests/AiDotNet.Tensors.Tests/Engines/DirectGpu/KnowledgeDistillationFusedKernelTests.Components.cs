@@ -474,6 +474,57 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
         Assert.All(peer.ToArray(), value => Assert.Equal(0f, value));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ComponentAccumulator_RejectsAliasesBeforeWriting(bool sparse)
+    {
+        using var fixture = new MockKdGpuFixture();
+        foreach (IEngine engine in new IEngine[] { new CpuEngine(), fixture.Engine })
+        {
+            var student = new Tensor<float>(new[] { 1, C });
+            var teacher = new Tensor<float>(new[] { 1, C });
+            var indices = new Tensor<int>(Enumerable.Range(0, C).ToArray(), new[] { 1, C });
+            var targets = new Tensor<float>(new[] { 1, C });
+            foreach (var input in new[] { student, teacher, targets })
+            {
+                var alias = input.Reshape(new[] { C });
+                var error = Assert.Throws<ArgumentException>(() => sparse
+                    ? engine.TensorSparseTopKTailDistillationLoss(student, teacher, indices, targets, null, 1, 0.5, alias)
+                    : engine.TensorDistillationKlCrossEntropy(student, teacher, targets, null, 1, 0.5, alias));
+                Assert.Equal("componentAccumulator", error.ParamName);
+                Assert.All(alias.ToArray(), value => Assert.Equal(0f, value));
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ComponentAccumulator_GraphOrdersItsProducerAndReaders(bool sparse)
+    {
+        using var fixture = new MockKdGpuFixture();
+        foreach (IEngine engine in new IEngine[] { new CpuEngine(), fixture.Engine })
+        {
+            var logits = new Tensor<float>(new[] { 1, 2 });
+            var probability = new Tensor<float>(new[] { 1f }, new[] { 1, 1 });
+            var index = new Tensor<int>(new[] { 0 }, new[] { 1, 1 });
+            var seed = new Tensor<float>(new[] { C });
+            using var scope = GraphMode.Enable();
+            var two = Tensor<float>.CreateDefault(new[] { C }, 2f);
+            var acc = engine.TensorAdd(seed, two);
+            var before = engine.TensorMultiplyScalar(acc, 3f);
+            if (sparse)
+                _ = engine.TensorSparseTopKTailDistillationLoss(logits, probability, index, null, null, 1, 0, acc);
+            else
+                _ = engine.TensorDistillationKlCrossEntropy(logits, logits, null, null, 1, 0, acc);
+            // The only requested result is a metric, so the scalar loss has no consumer.
+            var combined = engine.TensorAdd(before, engine.TensorMultiplyScalar(acc, 2f));
+            using var plan = scope.CompileInference<float>(combined, new[] { seed });
+            Assert.Equal(12f, plan.Execute().ToArray()[DistillationLossComponents.Rows]);
+        }
+    }
+
     [Fact]
     public void ComponentAccumulator_WrongShape_IsRejected()
     {

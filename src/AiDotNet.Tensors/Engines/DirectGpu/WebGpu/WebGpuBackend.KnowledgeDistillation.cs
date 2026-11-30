@@ -111,7 +111,9 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>) {
             if (isCount) {
                 let n = counts[0];
                 let overflow = n > KD_MAX_EXACT_COUNT || acc_buf[slot] > f32(KD_MAX_EXACT_COUNT - n);
-                acc_buf[slot] = select(acc_buf[slot] + f32(n), bitcast<f32>(0x7fc00000u), overflow);
+                // A runtime bitcast preserves the overflow marker under WGSL constant evaluation.
+                var nanBits : u32 = 0x7fc00000u;
+                acc_buf[slot] = select(acc_buf[slot] + f32(n), bitcast<f32>(nanBits), overflow);
             } else { acc_buf[slot] += sdata[0]; }
         }
         workgroupBarrier();

@@ -93,6 +93,70 @@ public class CpuFlashAttentionTileTests
         Check(double.PositiveInfinity, double.NegativeInfinity, 1d);
     }
 
+    [Fact]
+    public void Masked_simd_lanes_have_exactly_zero_probability()
+    {
+        var q = new Tensor<float>(new[] { 1f }, new[] { 1, 1 });
+        var k = new Tensor<float>(new[] { 8, 1 });
+        var v = new Tensor<float>(new[] { 8, 1 });
+        v.SetFlat(1, 1e30f);
+        var (output, lse) = FlashAttention<float>.Forward(q, k, v, blockSizeKV: 8, isCausal: true);
+        Assert.Equal(0f, output.GetFlat(0));
+        var gradients = FlashAttention<float>.Backward(q, q, k, v, output, lse, blockSizeKV: 8, isCausal: true);
+        Assert.Equal(1f, gradients.GradValue.GetFlat(0));
+        for (int j = 1; j < 8; j++)
+        {
+            Assert.Equal(0f, gradients.GradValue.GetFlat(j));
+            Assert.Equal(0f, gradients.GradKey.GetFlat(j));
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void Subnormal_contributions_are_retained_across_keys_and_tiles(int tile)
+    {
+        void Check<TValue>(TValue tiny, TValue max, TValue mask) where TValue : unmanaged
+        {
+            var q = new Tensor<TValue>(new[] { 1, 1 });
+            var k = new Tensor<TValue>(new[] { 2, 1 });
+            var v = new Tensor<TValue>(new[] { tiny, tiny }, new[] { 2, 1 });
+            Assert.Equal(tiny, FlashAttention<TValue>.Forward(q, k, v, blockSizeKV: tile).Output.GetFlat(0));
+
+            k = new Tensor<TValue>(new[] { 5, 1 });
+            v = new Tensor<TValue>(new[] { default(TValue), tiny, tiny, tiny, max }, new[] { 5, 1 });
+            var bias = new Tensor<TValue>(new[] { 1, 5 });
+            bias.SetFlat(4, mask);
+            Assert.Equal(tiny, FlashAttention<TValue>.Forward(q, k, v, blockSizeKV: tile, attentionBias: bias).Output.GetFlat(0));
+        }
+        Check(float.Epsilon, float.MaxValue, float.NegativeInfinity);
+        Check(double.Epsilon, double.MaxValue, double.NegativeInfinity);
+    }
+
+    [Fact]
+    public void Masked_infinity_does_not_contribute_to_any_gradient()
+    {
+        void Check<TValue>(TValue one, TValue two, TValue four, TValue infinity, TValue mask) where TValue : unmanaged
+        {
+            var q = new Tensor<TValue>(new[] { one }, new[] { 1, 1 });
+            var k = new Tensor<TValue>(new[] { one, default(TValue), default(TValue) }, new[] { 3, 1 });
+            var v = new Tensor<TValue>(new[] { infinity, two, four }, new[] { 3, 1 });
+            var bias = new Tensor<TValue>(new[] { mask, default(TValue), default(TValue) }, new[] { 1, 3 });
+            var (output, lse) = FlashAttention<TValue>.Forward(q, k, v, attentionBias: bias);
+            var g = FlashAttention<TValue>.Backward(q, q, k, v, output, lse, attentionBias: bias);
+            Assert.Equal(3.0, Convert.ToDouble(output.GetFlat(0)), 6);
+            Assert.Equal(0.0, Convert.ToDouble(g.GradQuery.GetFlat(0)));
+            Assert.Equal(0.0, Convert.ToDouble(g.GradKey.GetFlat(0)));
+            Assert.Equal(0.0, Convert.ToDouble(g.GradValue.GetFlat(0)));
+            Assert.Equal(-0.5, Convert.ToDouble(g.GradKey.GetFlat(1)), 6);
+            Assert.Equal(0.5, Convert.ToDouble(g.GradKey.GetFlat(2)), 6);
+            Assert.Equal(0.5, Convert.ToDouble(g.GradValue.GetFlat(1)), 6);
+            Assert.Equal(0.5, Convert.ToDouble(g.GradValue.GetFlat(2)), 6);
+        }
+        Check(1f, 2f, 4f, float.PositiveInfinity, float.NegativeInfinity);
+        Check(1d, 2d, 4d, double.PositiveInfinity, double.NegativeInfinity);
+    }
+
     [Theory]
     [InlineData(7)]
     [InlineData(8)]
@@ -235,17 +299,22 @@ public class CpuFlashAttentionTileTests
         var q = new Tensor<float>(new[] { 1, 1, length, 4 });
         var denseBias = new Tensor<float>(new[] { 1, 1, length, length });
         var output = cpu.FlashAttention(q, q, q, 0.5, false, out var stats, denseBias);
-        long BytesFor(Tensor<float> bias)
+        long BytesFor(Tensor<float>? bias)
         {
             long before = GC.GetAllocatedBytesForCurrentThread();
             cpu.FlashAttentionBackward(q, q, q, q, output, stats, 0.5, false, out _, out _, out _, bias);
             return GC.GetAllocatedBytesForCurrentThread() - before;
         }
-        BytesFor(denseBias);
-        long baseline = BytesFor(denseBias);
         var view = strided ? denseBias.Transpose(new[] { 0, 1, 3, 2 }) : (Tensor<float>)denseBias.CloneShared();
-        long extra = BytesFor(view) - baseline;
-        Assert.True(extra < (long)length * length * sizeof(float) / 2, $"Additional bias allocation: {extra} bytes.");
+        BytesFor(null);
+        BytesFor(denseBias);
+        BytesFor(view);
+        long baseline = BytesFor(null);
+        long limit = (long)length * length * sizeof(float) / 2;
+        long denseExtra = BytesFor(denseBias) - baseline;
+        long viewExtra = BytesFor(view) - baseline;
+        Assert.True(denseExtra < limit, $"Additional dense bias allocation: {denseExtra} bytes.");
+        Assert.True(viewExtra < limit, $"Additional view bias allocation: {viewExtra} bytes.");
     }
 #endif
 }

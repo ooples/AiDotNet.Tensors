@@ -7,6 +7,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
+using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -56,7 +57,7 @@ public partial class CpuEngine
         ValidateFullDistillation(
             studentLogits, teacherLogits, trueTargets, trueTargetIndices, temperature, alpha,
             out int rows, out int cols);
-        ValidateDistillationComponentAccumulator(componentAccumulator);
+        ValidateDistillationComponentAccumulator(componentAccumulator, studentLogits, teacherLogits, trueTargets, trueTargetIndices);
 
         if (trueTargetIndices is not null && IsEagerHostReadable(trueTargetIndices))
             ValidateHostTargetIndices(trueTargetIndices, rows, cols);
@@ -132,7 +133,7 @@ public partial class CpuEngine
         ValidateSparseDistillation(
             studentLogits, teacherTopProbs, teacherTopIndices, trueTargets, trueTargetIndices,
             temperature, alpha, out int rows, out int cols, out int k);
-        ValidateDistillationComponentAccumulator(componentAccumulator);
+        ValidateDistillationComponentAccumulator(componentAccumulator, studentLogits, teacherTopProbs, trueTargets, trueTargetIndices, teacherTopIndices);
 
         if (IsEagerHostReadable(teacherTopIndices))
             ValidateHostSparseTopIndices(teacherTopIndices, rows, cols, k);
@@ -746,16 +747,67 @@ public partial class CpuEngine
         return indices;
     }
 
-    private protected static void ValidateDistillationComponentAccumulator<T>(Tensor<T>? componentAccumulator)
+    private protected static void ValidateDistillationComponentAccumulator<T>(
+        Tensor<T>? componentAccumulator, Tensor<T> student, Tensor<T> teacher, Tensor<T>? targets,
+        Tensor<int>? targetIndices, Tensor<int>? teacherIndices = null)
     {
-        if (componentAccumulator is not null
-            && (componentAccumulator.Rank != 1 || componentAccumulator.Length != DistillationLossComponents.Count))
+        if (componentAccumulator is null) return;
+        if (componentAccumulator.Rank != 1 || componentAccumulator.Length != DistillationLossComponents.Count)
         {
             throw new ArgumentException(
                 $"The distillation component accumulator must be a rank-1 tensor of length {DistillationLossComponents.Count} "
                 + "(indexed by DistillationLossComponents).",
                 nameof(componentAccumulator));
         }
+
+        if (SharesInputStorage(student) || SharesInputStorage(teacher) || SharesInputStorage(targets)
+            || SharesInputStorage(targetIndices) || SharesInputStorage(teacherIndices))
+            throw new ArgumentException("The distillation component accumulator must have storage independent of every loss input.",
+                nameof(componentAccumulator));
+
+        bool SharesInputStorage<U>(Tensor<U>? input)
+        {
+            if (input is null) return false;
+            if (ReferenceEquals(componentAccumulator.StorageIdentity, input.StorageIdentity)) return true;
+            if (componentAccumulator._storage.TryGetBackingArrayIdentity(out var left, out int leftOffset) && left is not null
+                && input._storage.TryGetBackingArrayIdentity(out var right, out int rightOffset) && ReferenceEquals(left, right))
+            {
+                if (!componentAccumulator.IsContiguous || !input.IsContiguous) return true;
+                long start = (long)leftOffset + componentAccumulator.StorageOffset;
+                long other = (long)rightOffset + input.StorageOffset;
+                if (start < other + input.Length && other < start + componentAccumulator.Length) return true;
+            }
+            return componentAccumulator._gpuBuffer is { } a && input._gpuBuffer is { } b
+                && ReferenceEquals(componentAccumulator._gpuBackend, input._gpuBackend)
+                && GpuBufferViewRoot.Same(GpuBufferViewRoot.Of(a), GpuBufferViewRoot.Of(b));
+        }
+    }
+
+    private protected static Tensor<T> RecordDistillationLoss<T>(LazyTensorScope scope, string name,
+        Tensor<T>[] inputs, Tensor<T>? accumulator, int differentiableCount,
+        Action<IEngine, Tensor<T>> execute, BackwardFunction<T> backward, object[] state)
+    {
+        if (accumulator is null)
+            return scope.RecordVariadic(LazyNodeType.Custom, name, inputs, Array.Empty<int>(), execute, backward, state,
+                BuildDifferentiablePrefixIndices(differentiableCount, inputs.Length));
+
+        // Record the forward's read/write of the accumulator. This captures its prior producer and readers,
+        // publishes the write to later consumers and restores trace-time state if recording realizes the forward.
+        var operands = new Tensor<T>[inputs.Length + 1];
+        Array.Copy(inputs, operands, inputs.Length);
+        operands[inputs.Length] = accumulator;
+        Tensor<T> value;
+        using (GradientTape<T>.NoGrad())
+            value = scope.RecordVariadicWritingInPlace(LazyNodeType.Custom, name + ".Forward", operands,
+                Array.Empty<int>(), accumulator, execute);
+
+        // Expose the scalar's ordinary loss backward independently of the non-differentiable accumulator update.
+        // The graph keeps the forward node's input array, so give the gradient node its own array.
+        var lossInputs = (Tensor<T>[])operands.Clone();
+        lossInputs[inputs.Length] = value;
+        return scope.RecordVariadic(LazyNodeType.Custom, name, lossInputs, Array.Empty<int>(),
+            (engine, output) => DirectGpuTensorEngine.CopyResultInto(engine, value, output), backward, state,
+            BuildDifferentiablePrefixIndices(differentiableCount, lossInputs.Length));
     }
 
     private static (Tensor<T> Accumulator, T[] Values)? CreateDistillationComponentRows<T>(Tensor<T>? accumulator, int rows)
@@ -1023,11 +1075,7 @@ public partial class CpuEngine
             DependOnIndexTensor(scope, trueTargetIndices, operands);
             var capturedOperands = operands.ToArray();
 
-            return scope.RecordVariadic(
-                LazyNodeType.Custom,
-                "DistillationKlCrossEntropy",
-                capturedOperands,
-                Array.Empty<int>(),
+            return RecordDistillationLoss(scope, "DistillationKlCrossEntropy", capturedOperands, componentAccumulator, diffCount,
                 (eng, output) =>
                 {
                     refreshTargetIdx?.Invoke(eng);
@@ -1046,8 +1094,7 @@ public partial class CpuEngine
                     WriteScalarFloatInto(eng, loss, output);
                 },
                 FullDistillationBackwardFloat,
-                new object[] { state },
-                differentiableInputIndices: BuildDifferentiablePrefixIndices(diffCount, capturedOperands.Length));
+                new object[] { state });
         }
 
         if (DifferentiableOps.IsRecording<float>() && trueTargetIndices is not null)
@@ -1657,11 +1704,7 @@ public partial class CpuEngine
             DependOnIndexTensor(scope, trueTargetIndices, operands);
             var capturedOperands = operands.ToArray();
 
-            return scope.RecordVariadic(
-                LazyNodeType.Custom,
-                "SparseTopKTailDistillationLoss",
-                capturedOperands,
-                Array.Empty<int>(),
+            return RecordDistillationLoss(scope, "SparseTopKTailDistillationLoss", capturedOperands, componentAccumulator, diffCount,
                 (eng, output) =>
                 {
                     refreshTopIdx?.Invoke(eng);
@@ -1683,8 +1726,7 @@ public partial class CpuEngine
                     WriteScalarFloatInto(eng, loss, output);
                 },
                 SparseDistillationBackwardFloat,
-                new object[] { state },
-                differentiableInputIndices: BuildDifferentiablePrefixIndices(diffCount, capturedOperands.Length));
+                new object[] { state });
         }
 
         if (DifferentiableOps.IsRecording<float>())
@@ -2610,11 +2652,7 @@ public partial class CpuEngine
             DependOnIndexTensor(scope, trueTargetIndices, operands);
             var capturedOperands = operands.ToArray();
 
-            return scope.RecordVariadic(
-                LazyNodeType.Custom,
-                "DistillationKlCrossEntropy",
-                capturedOperands,
-                Array.Empty<int>(),
+            return RecordDistillationLoss(scope, "DistillationKlCrossEntropy", capturedOperands, componentAccumulator, diffCount,
                 (eng, output) =>
                 {
                     refreshTargetIdx?.Invoke(eng);
@@ -2633,8 +2671,7 @@ public partial class CpuEngine
                     WriteScalarDoubleInto(eng, loss, output);
                 },
                 FullDistillationBackwardDouble,
-                new object[] { state },
-                differentiableInputIndices: BuildDifferentiablePrefixIndices(diffCount, capturedOperands.Length));
+                new object[] { state });
         }
 
         if (DifferentiableOps.IsRecording<double>() && trueTargetIndices is not null)
@@ -3123,11 +3160,7 @@ public partial class CpuEngine
             DependOnIndexTensor(scope, trueTargetIndices, operands);
             var capturedOperands = operands.ToArray();
 
-            return scope.RecordVariadic(
-                LazyNodeType.Custom,
-                "SparseTopKTailDistillationLoss",
-                capturedOperands,
-                Array.Empty<int>(),
+            return RecordDistillationLoss(scope, "SparseTopKTailDistillationLoss", capturedOperands, componentAccumulator, diffCount,
                 (eng, output) =>
                 {
                     refreshTopIdx?.Invoke(eng);
@@ -3149,8 +3182,7 @@ public partial class CpuEngine
                     WriteScalarDoubleInto(eng, loss, output);
                 },
                 SparseDistillationBackwardDouble,
-                new object[] { state },
-                differentiableInputIndices: BuildDifferentiablePrefixIndices(diffCount, capturedOperands.Length));
+                new object[] { state });
         }
 
         if (DifferentiableOps.IsRecording<double>())

@@ -586,8 +586,16 @@ public static class FlashAttention<T> where T : unmanaged
                 int qBase = b * Sq * headDim;
                 int kBase = b * Sk * headDim;
                 int vBase = b * Sk * Dv;
-                bool extremeValues = Array.FindIndex(v, vBase, Sk * Dv,
-                    static x => x > float.MaxValue / 2 || x < -float.MaxValue / 2) >= 0;
+                float safeMagnitude = float.MaxValue / (2.0f * Sk);
+                ScaledNumerator[]? wide = null;
+                for (int j = vBase; j < vBase + Sk * Dv; j++)
+                {
+                    float mag = Math.Abs(v[j]);
+                    if (mag <= safeMagnitude && (mag == 0 || mag >= 1.17549435e-38f)) continue;
+                    wide = new ScaledNumerator[Br * Dv];
+                    break;
+                }
+                double[]? wideMass = wide is null ? null : new double[Br];
                 int oBase = b * Sq * Dv;
                 int lseBase = b * Sq;
                 int biasBase = bias is not null ? BiasPrefixOffsetFor(b, prefixShape, biasPrefixStrides) : 0;
@@ -603,6 +611,11 @@ public static class FlashAttention<T> where T : unmanaged
                         lRow[i] = 0f;
                     }
                     Array.Clear(oBlock, 0, qLen * Dv);
+                    if (wide is not null)
+                    {
+                        Array.Clear(wide, 0, qLen * Dv);
+                        Array.Clear(wideMass!, 0, qLen);
+                    }
 
                     for (int kStart = 0; kStart < Sk; kStart += Bc)
                     {
@@ -652,13 +665,13 @@ public static class FlashAttention<T> where T : unmanaged
                                 biasRowStride, kStart,
                                 isCausal, queryOffset, qStart);
 
-                            // Keep the running output normalized before multiplying by V.
+                            // Accumulate unnormalized weights and divide the output only after the last tile.
                             for (int ii = 0; ii < qLen; ii++)
                             {
                                 float* sRowPtr = pSTile + ii * kLen;
                                 float* oRowPtr = pOBlock + ii * Dv;
 
-                                if (extremeValues)
+                                if (wide is not null)
                                 {
                                     // The SIMD exponential clamps its input. Preserve exact zero for masked weights
                                     // because even a tiny spurious probability times a near-limit V can be large.
@@ -666,17 +679,18 @@ public static class FlashAttention<T> where T : unmanaged
                                     float previousMax = mRow[ii], max = previousMax;
                                     for (int j = 0; j < kLen; j++) max = Math.Max(max, scores[j]);
                                     if (float.IsNegativeInfinity(max)) continue;
-                                    float priorMass = MathF.Exp(previousMax - max) * lRow[ii];
-                                    float mass = priorMass;
+                                    double rescale = Math.Exp((double)previousMax - max);
+                                    double mass = rescale * wideMass![ii];
                                     for (int j = 0; j < kLen; j++)
                                     {
                                         scores[j] = MathF.Exp(scores[j] - max);
                                         mass += scores[j];
                                     }
-                                    AccumulateBoundedMean<float>(scores, v.AsSpan(vBase + kStart * Dv, kLen * Dv),
-                                        oBlock.AsSpan(ii * Dv, Dv), priorMass);
+                                    AccumulateScaled<float>(scores, v.AsSpan(vBase + kStart * Dv, kLen * Dv),
+                                        wide.AsSpan(ii * Dv, Dv), rescale);
+                                    wideMass[ii] = mass;
                                     mRow[ii] = max;
-                                    lRow[ii] = mass;
+                                    lRow[ii] = (float)mass;
                                     continue;
                                 }
 
@@ -684,21 +698,13 @@ public static class FlashAttention<T> where T : unmanaged
                                     sRowPtr, kLen, mRow[ii],
                                     out float mNew, out float alpha, out float lUpdate);
 
-                                float oldMass = alpha * lRow[ii];
-                                float newMass = oldMass + lUpdate;
-                                if (newMass > 0f)
-                                {
-                                    float oldWeight = oldMass / newMass;
-                                    if (oldWeight != 1f)
-                                        FlashAttentionFloatSimd.NormalizeRow(oRowPtr, oldWeight, Dv);
-                                    FlashAttentionFloatSimd.NormalizeRow(sRowPtr, 1f / newMass, kLen);
-                                }
+                                if (alpha != 1f) FlashAttentionFloatSimd.NormalizeRow(oRowPtr, alpha, Dv);
                                 mRow[ii] = mNew;
-                                lRow[ii] = newMass;
+                                lRow[ii] = alpha * lRow[ii] + lUpdate;
                             }
                         }
 
-                        if (extremeValues) continue;
+                        if (wide is not null) continue;
 
                         // ── PV: oBlock += P @ V_block via SgemmAdd (β=1
                         // semantic). P is sTile with row stride kLen;
@@ -719,7 +725,10 @@ public static class FlashAttention<T> where T : unmanaged
                     {
                         float* oRowPtr = pO + oBase + (qStart + ii) * Dv;
                         float* oBlockRowPtr = pOBlock + ii * Dv;
-                        for (int d = 0; d < Dv; d++) oRowPtr[d] = oBlockRowPtr[d];
+                        for (int d = 0; d < Dv; d++)
+                            oRowPtr[d] = wide is null
+                                ? (lRow[ii] == 0f ? 0f : oBlockRowPtr[d] / lRow[ii])
+                                : (float)wide[ii * Dv + d].Mean(wideMass![ii]);
                         pLse[lseBase + qStart + ii] = mRow[ii] + MathF.Log(lRow[ii] == 0f ? 1e-30f : lRow[ii]);
                     }
                 }
@@ -909,7 +918,9 @@ public static class FlashAttention<T> where T : unmanaged
                                     var s = System.Runtime.Intrinsics.X86.Avx.LoadVector256(sRowPtr + jj);
                                     var p = AiDotNet.Tensors.Engines.Simd.SimdKernels.FastExp256(
                                         System.Runtime.Intrinsics.X86.Avx.Subtract(s, vLse));
-                                    System.Runtime.Intrinsics.X86.Avx.Store(pRowPtr + jj, p);
+                                    var masked = System.Runtime.Intrinsics.X86.Avx.CompareEqual(s,
+                                        System.Runtime.Intrinsics.Vector256.Create(float.NegativeInfinity));
+                                    System.Runtime.Intrinsics.X86.Avx.Store(pRowPtr + jj, System.Runtime.Intrinsics.X86.Avx.AndNot(masked, p));
                                 }
                             }
 #endif
@@ -947,9 +958,10 @@ public static class FlashAttention<T> where T : unmanaged
                             float* qRowPtr = pQ + qBase + (qStart + ii) * headDim;
                             for (int jj = 0; jj < kLen; jj++)
                             {
+                                float p = pPBlock[ii * Bc + jj];
+                                if (p == 0f) continue;
                                 float* vRowPtr = pV + vBase + (kStart + jj) * Dv;
                                 float dP = FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv);
-                                float p = pPBlock[ii * Bc + jj];
                                 float dS = p * (dP - dI) * scale;
                                 if (dS == 0f) continue;
                                 float* kRowPtr = pK + kBase + (kStart + jj) * headDim;
@@ -986,8 +998,15 @@ public static class FlashAttention<T> where T : unmanaged
             int qBase = b * Sq * headDim;
             int kBase = b * Sk * headDim;
             int vBase = b * Sk * Dv;
-            bool extremeValues = Array.FindIndex(v, vBase, Sk * Dv,
-                static x => x > double.MaxValue / 2 || x < -double.MaxValue / 2) >= 0;
+            double safeMagnitude = double.MaxValue / (2.0 * Sk);
+            ScaledNumerator[]? wide = null;
+            for (int j = vBase; j < vBase + Sk * Dv; j++)
+            {
+                double mag = Math.Abs(v[j]);
+                if (mag <= safeMagnitude && (mag == 0 || mag >= 2.2250738585072014e-308)) continue;
+                wide = new ScaledNumerator[Br * Dv];
+                break;
+            }
             int oBase = b * Sq * Dv;
             int lseBase = b * Sq;
             int biasBase = bias is not null ? BiasPrefixOffsetFor(b, prefixShape, biasPrefixStrides) : 0;
@@ -998,6 +1017,7 @@ public static class FlashAttention<T> where T : unmanaged
                 int qLen = qEnd - qStart;
                 for (int i = 0; i < qLen; i++) { mRow[i] = double.NegativeInfinity; lRow[i] = 0.0; }
                 Array.Clear(oBlock, 0, qLen * Dv);
+                if (wide is not null) Array.Clear(wide, 0, qLen * Dv);
 
                 for (int kStart = 0; kStart < Sk; kStart += Bc)
                 {
@@ -1044,18 +1064,17 @@ public static class FlashAttention<T> where T : unmanaged
                         }
                         mRow[ii] = mNew;
                         lRow[ii] = lNew;
-                        if (extremeValues)
+                        if (wide is not null)
                         {
-                            AccumulateBoundedMean<double>(sBlock.AsSpan(sRowBase, kLen),
-                                v.AsSpan(vBase + kStart * Dv, kLen * Dv), oBlock.AsSpan(oRowBase, Dv), oldMass);
+                            AccumulateScaled<double>(sBlock.AsSpan(sRowBase, kLen),
+                                v.AsSpan(vBase + kStart * Dv, kLen * Dv), wide.AsSpan(oRowBase, Dv), alpha);
                             continue;
                         }
-                        double oldWeight = oldMass / lNew;
-                        for (int d = 0; d < Dv; d++)
-                            oBlock[oRowBase + d] *= oldWeight;
+                        if (alpha != 1.0)
+                            for (int d = 0; d < Dv; d++) oBlock[oRowBase + d] *= alpha;
                         for (int jj = 0; jj < kLen; jj++)
                         {
-                            double weight = sBlock[sRowBase + jj] / lNew;
+                            double weight = sBlock[sRowBase + jj];
                             int vRow = vBase + (kStart + jj) * Dv;
                             for (int d = 0; d < Dv; d++)
                                 oBlock[oRowBase + d] += weight * v[vRow + d];
@@ -1066,58 +1085,67 @@ public static class FlashAttention<T> where T : unmanaged
                 for (int ii = 0; ii < qLen; ii++)
                 {
                     int oRow = oBase + (qStart + ii) * Dv;
-                    for (int d = 0; d < Dv; d++) o[oRow + d] = oBlock[ii * Dv + d];
+                    for (int d = 0; d < Dv; d++)
+                        o[oRow + d] = wide is null
+                            ? (lRow[ii] == 0 ? 0 : oBlock[ii * Dv + d] / lRow[ii])
+                            : wide[ii * Dv + d].Mean(lRow[ii]);
                     lse[lseBase + qStart + ii] = mRow[ii] + Math.Log(lRow[ii] == 0.0 ? 1e-300 : lRow[ii]);
                 }
             }
         });
     }
 
-    // Near the representable limit, rounded normalized weights can sum above one and overflow P @ V.
-    // Accumulate a convex combination per positive weight, keeping the mean between the two input values.
-    private static void AccumulateBoundedMean<TValue>(ReadOnlySpan<TValue> weights, ReadOnlySpan<TValue> values,
-        Span<TValue> mean, double mass) where TValue : unmanaged
+    // Accumulate sum(weight * V / magnitude) in units of this column's largest contributing magnitude.
+    // Masked keys never choose the scale. One set of accumulators persists across the key tiles of a query block.
+    private struct ScaledNumerator
     {
-        // Only the float and double kernels call this routine. The JIT specializes both conversions.
-        static double Read(TValue value) => typeof(TValue) == typeof(float)
-            ? Unsafe.As<TValue, float>(ref value) : Unsafe.As<TValue, double>(ref value);
+        private double _magnitude, _sum;
 
-        static TValue Store(double value)
+        public void Rescale(double alpha)
         {
-            if (typeof(TValue) == typeof(double)) return Unsafe.As<double, TValue>(ref value);
-            float single = (float)value;
-            return Unsafe.As<float, TValue>(ref single);
+            if (alpha == 0) this = default;
+            else _sum *= alpha;
         }
 
+        public void Add(double value, double weight)
+        {
+            if (double.IsInfinity(value) || double.IsNaN(value))
+            {
+                _sum += value;
+                return;
+            }
+            if (value == 0 || double.IsInfinity(_sum) || double.IsNaN(_sum)) return;
+            double magnitude = Math.Abs(value);
+            if (_sum == 0) _magnitude = magnitude;
+            else if (magnitude > _magnitude)
+            {
+                _sum *= _magnitude / magnitude;
+                _magnitude = magnitude;
+            }
+            _sum += weight * (value / _magnitude);
+        }
+
+        public double Mean(double mass)
+        {
+            if (mass == 0 || _sum == 0) return 0;
+            if (double.IsInfinity(_sum) || double.IsNaN(_sum)) return _sum;
+            // A finite weighted mean cannot exceed the largest contributing magnitude.
+            return _magnitude * Math.Max(-1.0, Math.Min(1.0, _sum / mass));
+        }
+    }
+
+    private static void AccumulateScaled<TValue>(ReadOnlySpan<TValue> weights, ReadOnlySpan<TValue> values,
+        Span<ScaledNumerator> sums, double alpha) where TValue : unmanaged
+    {
+        static double Read(TValue value) => typeof(TValue) == typeof(float)
+            ? Unsafe.As<TValue, float>(ref value) : Unsafe.As<TValue, double>(ref value);
+        if (alpha != 1)
+            for (int d = 0; d < sums.Length; d++) sums[d].Rescale(alpha);
         for (int j = 0; j < weights.Length; j++)
         {
             double weight = Read(weights[j]);
             if (weight == 0) continue;
-            var value = values.Slice(j * mean.Length, mean.Length);
-            if (mass == 0)
-            {
-                value.CopyTo(mean);
-                mass = weight;
-                continue;
-            }
-            double total = mass + weight;
-            double previousFraction = mass / total;
-            double nextFraction = weight / total;
-            for (int d = 0; d < mean.Length; d++)
-            {
-                double a = Read(mean[d]), b = Read(value[d]);
-                // Positive-weight infinities combine by IEEE addition, including opposite infinities yielding NaN.
-                // For finite values of opposite signs, the difference can overflow but their weighted sum cannot.
-                double merged;
-                if (double.IsInfinity(a) || double.IsInfinity(b))
-                    merged = a + b;
-                else if ((a < 0) != (b < 0))
-                    merged = previousFraction * a + nextFraction * b;
-                else
-                    merged = mass >= weight ? a + nextFraction * (b - a) : b + previousFraction * (a - b);
-                mean[d] = Store(merged);
-            }
-            mass = total;
+            for (int d = 0; d < sums.Length; d++) sums[d].Add(Read(values[j * sums.Length + d]), weight);
         }
     }
 
@@ -1215,9 +1243,10 @@ public static class FlashAttention<T> where T : unmanaged
                         for (int jj = 0; jj < kLen; jj++)
                         {
                             int vRow = vBase + (kStart + jj) * Dv;
+                            double p = pBlock[ii * Bc + jj];
+                            if (p == 0.0) continue;
                             double dP = 0.0;
                             for (int d = 0; d < Dv; d++) dP += dO[dORow + d] * v[vRow + d];
-                            double p = pBlock[ii * Bc + jj];
                             double dS = p * (dP - dI) * scale;
                             int qRow = qBase + (qStart + ii) * headDim;
                             int kRow = kBase + (kStart + jj) * headDim;
