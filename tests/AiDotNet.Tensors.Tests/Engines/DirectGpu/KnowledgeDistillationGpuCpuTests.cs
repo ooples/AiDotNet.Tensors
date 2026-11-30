@@ -88,4 +88,66 @@ public class KnowledgeDistillationGpuCpuTests
             Assert.True(Math.Abs(expected.Grad[i] - actual.Grad[i]) <= Tol * Math.Max(1f, Math.Abs(expected.Grad[i])),
                 $"grad[{i}]: cpu {expected.Grad[i]} gpu {actual.Grad[i]}");
     }
+
+    private static float[] RunComponents(IEngine engine, float[] student, float[] teacher, float[]? dense,
+        int[] targets, int rows, int vocab, bool sparse, int k, double temperature, double alpha)
+    {
+        var s = new Tensor<float>((float[])student.Clone(), new[] { rows, vocab });
+        var t = new Tensor<float>((float[])teacher.Clone(), new[] { rows, vocab });
+        var d = dense is null ? null : new Tensor<float>((float[])dense.Clone(), new[] { rows, vocab });
+        var idx = new Tensor<int>((int[])targets.Clone(), new[] { rows });
+        var acc = new Tensor<float>(new[] { DistillationLossComponents.Count });
+        for (int step = 0; step < 2; step++)
+        {
+            if (sparse)
+            {
+                var (topP, topI) = engine.TensorTemperatureSoftmaxTopK(t, temperature, k);
+                engine.TensorSparseTopKTailDistillationLoss(s, topP, topI, d, d is null ? idx : null, temperature, alpha, acc);
+            }
+            else
+            {
+                engine.TensorDistillationKlCrossEntropy(s, t, d, d is null ? idx : null, temperature, alpha, acc);
+            }
+        }
+        if (engine is DirectGpuTensorEngine)
+            Assert.True(acc.HasPendingGpuData, "the components were not accumulated on the GPU");
+        return acc.ToArray();
+    }
+
+    [SkippableTheory]
+    [InlineData(false, false, 7, 33, 0, 2.0, 0.3)]
+    [InlineData(false, true, 5, 130, 0, 1.0, 0.5)]
+    [InlineData(false, false, 3, 2051, 0, 4.0, 0.0)]
+    [InlineData(true, false, 7, 33, 6, 2.0, 0.3)]
+    [InlineData(true, true, 5, 130, 16, 1.0, 0.5)]
+    [InlineData(true, false, 3, 2051, 40, 4.0, 0.2)]
+    [InlineData(true, false, 3, 2051, 300, 2.0, 0.2)]
+    public void Gpu_LossComponents_MatchCpu(bool sparse, bool denseTargets, int rows, int vocab, int k,
+        double temperature, double alpha)
+    {
+        using var gpu = new DirectGpuTensorEngine();
+        Skip.If(!gpu.IsGpuAvailable, "needs a DirectGpu backend (CUDA/OpenCL/...).");
+        var cpu = new CpuEngine();
+
+        var student = Floats(11 + vocab, rows * vocab, 3f);
+        var teacher = Floats(23 + vocab, rows * vocab, 3f);
+        // Row 0 shares its arg-max between student and teacher, so the agreement count is non-trivial.
+        student[vocab / 2] = 9f;
+        teacher[vocab / 2] = 9f;
+        var targets = Enumerable.Range(0, rows).Select(r => r == 1 ? -1 : (r * 37 + 5) % vocab).ToArray();
+        float[]? dense = null;
+        if (denseTargets)
+        {
+            dense = new float[rows * vocab];
+            for (int r = 0; r < rows; r++) dense[r * vocab + (r * 37 + 5) % vocab] = 1f;
+        }
+
+        var expected = RunComponents(cpu, student, teacher, dense, targets, rows, vocab, sparse, k, temperature, alpha);
+        var actual = RunComponents(gpu, student, teacher, dense, targets, rows, vocab, sparse, k, temperature, alpha);
+        Assert.Equal(2f * rows, expected[DistillationLossComponents.Rows]);
+        Assert.True(expected[DistillationLossComponents.Top1Agreement] >= 2f, "row 0 must agree on both steps");
+        for (int i = 0; i < DistillationLossComponents.Count; i++)
+            Assert.True(Math.Abs(expected[i] - actual[i]) <= 2e-4f * Math.Max(1f, Math.Abs(expected[i])),
+                $"component {i}: cpu {expected[i]} gpu {actual[i]}");
+    }
 }

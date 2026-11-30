@@ -111,6 +111,7 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
             DirectOpenClKernel kSparseBwdDense = Create("kd_sparse_bwd_dense_f32");
             DirectOpenClKernel kSparseBwdIndex = Create("kd_sparse_bwd_index_f32");
             DirectOpenClKernel kTopK = Create("kd_temp_softmax_topk_f32");
+            DirectOpenClKernel kAccumulate = Create("kd_accumulate_components_f32");
             DirectOpenClKernel[] allKernels = createdKernels.ToArray();
             createdKernels.Clear();
 
@@ -126,6 +127,7 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
                 kSparseBwdDense,
                 kSparseBwdIndex,
                 kTopK,
+                kAccumulate,
                 allKernels);
         }
         catch
@@ -181,7 +183,8 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
         int rows,
         int cols,
         float temperature,
-        float alpha)
+        float alpha,
+        int componentOffset)
     {
         if (rows <= 0 || cols <= 0 || IsInvalidOpenClTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
             return false;
@@ -193,6 +196,10 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
         GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
         GpuBufferCapacity.Require(teacherLogits, total, nameof(teacherLogits));
         GpuBufferCapacity.Require(rowStats, (long)KnowledgeDistillationKernelLimits.FullRowStatsStride * rows, nameof(rowStats));
+        if (componentOffset < 0 || (componentOffset > 0 && componentOffset < (long)KnowledgeDistillationKernelLimits.FullRowStatsStride * rows))
+            return false;
+        if (componentOffset > 0)
+            GpuBufferCapacity.Require(rowStats, (long)componentOffset + (long)KnowledgeDistillationKernelLimits.ComponentStride * rows, nameof(rowStats));
         GpuBufferCapacity.Require(lossOut, 1, nameof(lossOut));
 
         bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
@@ -226,7 +233,8 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
             k.SetArg(arg++, invTemp);
             k.SetArg(arg++, tempSq);
             k.SetArg(arg++, effAlpha);
-            k.SetArg(arg, softWeight);
+            k.SetArg(arg++, softWeight);
+            k.SetArg(arg, componentOffset);
             k.Execute1D(globalSize, localSize);
 
             LaunchOpenClLossReduction(
@@ -260,13 +268,41 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
         kd.SetArg(darg++, tempSq);
         kd.SetArg(darg++, effAlpha);
         kd.SetArg(darg++, softWeight);
-        kd.SetArg(darg, hl);
+        kd.SetArg(darg++, hl);
+        kd.SetArg(darg, componentOffset);
         kd.Execute1D(globalSz, localSz);
 
         LaunchOpenClLossReduction(
             mod.ReduceLossStrided, hStats, hLoss, rows,
             KnowledgeDistillationKernelLimits.FullRowStatsStride,
             KnowledgeDistillationKernelLimits.FullRowLossSlot);
+        return true;
+    }
+
+    bool IKnowledgeDistillationBackend.TryAccumulateDistillationComponents(
+        IGpuBuffer rowStats,
+        int componentOffset,
+        int rows,
+        IGpuBuffer accumulator)
+    {
+        if (rows <= 0 || componentOffset <= 0)
+            return false;
+        CompiledOpenClKdModule? mod = EnsureKnowledgeDistillationKernelsLoaded(out DirectOpenClContext? context);
+        if (mod is null || context is null || !mod.AccumulateComponents.FitsDeviceLocalMemory)
+            return false;
+
+        GpuBufferCapacity.Require(rowStats, (long)componentOffset + (long)KnowledgeDistillationKernelLimits.ComponentStride * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(accumulator, KnowledgeDistillationKernelLimits.ComponentStride, nameof(accumulator));
+        IntPtr hStats = GetOpenClFusedBufferHandle(context, rowStats, nameof(rowStats));
+        IntPtr hAcc = GetOpenClFusedBufferHandle(context, accumulator, nameof(accumulator));
+        var k = mod.AccumulateComponents;
+        int localSize = SelectOpenClRowReductionLocalSize(k, rows);
+        uint arg = 0;
+        k.SetArg(arg++, hStats);
+        k.SetArg(arg++, hAcc);
+        k.SetArg(arg++, rows);
+        k.SetArg(arg, componentOffset);
+        k.Execute1D(localSize, localSize);
         return true;
     }
 
@@ -381,7 +417,8 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
         int cols,
         int k,
         float temperature,
-        float alpha)
+        float alpha,
+        int componentOffset)
     {
         if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
             || IsInvalidOpenClTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
@@ -398,6 +435,10 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
         GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
         GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
         GpuBufferCapacity.Require(rowStats, (long)KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows, nameof(rowStats));
+        if (componentOffset < 0 || (componentOffset > 0 && componentOffset < (long)KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows))
+            return false;
+        if (componentOffset > 0)
+            GpuBufferCapacity.Require(rowStats, (long)componentOffset + (long)KnowledgeDistillationKernelLimits.ComponentStride * rows, nameof(rowStats));
         GpuBufferCapacity.Require(lossOut, 1, nameof(lossOut));
 
         bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
@@ -434,7 +475,8 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
             kern.SetArg(arg++, invTemp);
             kern.SetArg(arg++, tempSq);
             kern.SetArg(arg++, effAlpha);
-            kern.SetArg(arg, softWeight);
+            kern.SetArg(arg++, softWeight);
+            kern.SetArg(arg, componentOffset);
             kern.Execute1D(globalSize, localSize);
 
             LaunchOpenClLossReduction(
@@ -470,7 +512,8 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
         kd.SetArg(darg++, tempSq);
         kd.SetArg(darg++, effAlpha);
         kd.SetArg(darg++, softWeight);
-        kd.SetArg(darg, hl);
+        kd.SetArg(darg++, hl);
+        kd.SetArg(darg, componentOffset);
         kd.Execute1D(globalSz, localSz);
 
         LaunchOpenClLossReduction(
@@ -647,6 +690,7 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
             DirectOpenClKernel sparseBwdDense,
             DirectOpenClKernel sparseBwdIndex,
             DirectOpenClKernel tempSoftmaxTopK,
+            DirectOpenClKernel accumulateComponents,
             DirectOpenClKernel[] kernels)
         {
             _program = program;
@@ -660,6 +704,7 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
             SparseBwdDense = sparseBwdDense;
             SparseBwdIndex = sparseBwdIndex;
             TempSoftmaxTopK = tempSoftmaxTopK;
+            AccumulateComponents = accumulateComponents;
             _kernels = kernels;
         }
 
@@ -673,6 +718,7 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
         internal DirectOpenClKernel SparseBwdDense { get; }
         internal DirectOpenClKernel SparseBwdIndex { get; }
         internal DirectOpenClKernel TempSoftmaxTopK { get; }
+        internal DirectOpenClKernel AccumulateComponents { get; }
 
         public void Dispose()
         {
