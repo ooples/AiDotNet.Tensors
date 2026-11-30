@@ -5525,6 +5525,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         try
         {
             using var _cap = gte.EnterCompiledCapturePath();
+            // The 16-bit filter copies the even graph's forward keeps for its backward, for the second weights too:
+            // none can be allocated inside the capture below (#1751).
+            if (cb is Engines.DirectGpu.IDirectGpuBackend mirrorBackend)
+                _scratchPool?.MirrorNarrowedOperands(mirrorBackend, first, second);
             bind(1);
             try
             {
@@ -6057,6 +6061,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             : null;
         // Nested inside another plan's step: memory co-owned with other plans could hold that step's live values.
         if (outerScratchPool is not null && _scratchPool is { } nestedPool && !nestedPool.NeverCoOwn) nestedPool.LeaveSharing();
+        // A new step body: the 16-bit copies an earlier step's autocast convolutions narrowed are stale (#1751).
+        _scratchPool?.BeginNarrowedOperandRun();
         // Backward outputs are leased for their action, with or without graph capture: a captured graph replays the
         // reuse its recording run made, in stream order (a pin seen after it re-captures; see _scratchPinsAtCapture).
         // Kept per output instead, a CUDA step held the sum of its backward outputs (DDPM: ~2.8 GB of 9.8 GB).
