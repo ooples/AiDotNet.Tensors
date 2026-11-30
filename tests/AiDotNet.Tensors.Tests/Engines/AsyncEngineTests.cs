@@ -101,6 +101,26 @@ public sealed class AwaitableGpuTensorEngineTests
                 $"element {i}: expected {e[i]:R}, got {a[i]:R}");
     }
 
+    [Fact]
+    public async Task Unsupported_kernels_count_as_attempts_even_when_the_engine_returns_a_cpu_result()
+    {
+        var host = new HostAwaitableBackend { Unsupported = true };
+        var counter = new CountingAwaitableBackend(host);
+        using var engine = new AwaitableGpuTensorEngine(counter);
+        var data = Values(1, 3);
+        var cpu = new CpuEngine();
+        Assert.Equal(cpu.TensorAdd(data, data).ToArray(), (await engine.TensorAddAsync(data, data)).ToArray());
+        Assert.Equal(cpu.TensorSum(data), await engine.TensorSumAsync(data));
+        Assert.Equal(2, counter.Kernels);
+        Assert.Equal(0, counter.CompletedKernels);
+
+        host.Unsupported = false;
+        await engine.TensorAddAsync(data, data);
+        await engine.TensorSumAsync(data);
+        Assert.Equal(4, counter.Kernels);
+        Assert.Equal(2, counter.CompletedKernels);
+    }
+
     [SkippableFact]
     public async Task Elementwise_operations_run_on_the_device_and_match_the_cpu()
     {
@@ -127,9 +147,9 @@ public sealed class AwaitableGpuTensorEngineTests
         };
         foreach (var (name, run, expected) in cases)
         {
-            int before = counter.Kernels;
+            int before = counter.CompletedKernels;
             var actual = await run();
-            Assert.True(counter.Kernels == before + 1, $"{name} did not run on the device");
+            Assert.True(counter.CompletedKernels == before + 1, $"{name} did not run on the device");
             AssertClose(expected, actual, 2e-6f);
         }
     }
@@ -142,7 +162,7 @@ public sealed class AwaitableGpuTensorEngineTests
         var a = Signed(4, 17, 33);
         var b = Signed(5, 33, 9);
         var actual = await engine.TensorMatMulAsync(a, b);
-        Assert.Equal(1, counter.Kernels);
+        Assert.Equal(1, counter.CompletedKernels);
         AssertClose(new CpuEngine().TensorMatMul(a, b), actual, 1e-5f);
     }
 
@@ -212,22 +232,26 @@ public sealed class AwaitableGpuTensorEngineTests
 internal sealed partial class CountingAwaitableBackend : AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend
 {
     private readonly AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend _inner;
-    private int _kernels;
+    private int _kernels, _completedKernels;
 
     public CountingAwaitableBackend(AiDotNet.Tensors.Engines.DirectGpu.IAwaitableGpuBackend inner) => _inner = inner;
 
     public int Kernels => Volatile.Read(ref _kernels);
+    public int CompletedKernels => Volatile.Read(ref _completedKernels);
 
-    private Task Count(Task kernel)
+    private async Task Count(Task kernel)
     {
         Interlocked.Increment(ref _kernels);
-        return kernel;
+        await kernel.ConfigureAwait(false);
+        Interlocked.Increment(ref _completedKernels);
     }
 
-    private Task<TResult> Count<TResult>(Task<TResult> kernel)
+    private async Task<TResult> Count<TResult>(Task<TResult> kernel)
     {
         Interlocked.Increment(ref _kernels);
-        return kernel;
+        var result = await kernel.ConfigureAwait(false);
+        Interlocked.Increment(ref _completedKernels);
+        return result;
     }
 
     public bool IsAvailable => _inner.IsAvailable;

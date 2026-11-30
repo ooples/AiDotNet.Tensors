@@ -209,6 +209,18 @@ public sealed class AwaitableTwinsVisionAudioTests
     }
 
     [Fact]
+    public async Task Grid_sample_backward_input_zeroes_the_accumulation_buffer()
+    {
+        var backend = new HostAwaitableBackend { DirtyFloatAllocations = true };
+        using var engine = new AwaitableGpuTensorEngine(backend);
+        var gradient = new Tensor<float>(new[] { 4f }, new[] { 1, 1, 1, 1 });
+        var grid = new Tensor<float>(new[] { 0f, 0f }, new[] { 1, 1, 1, 2 });
+        var result = await engine.GridSampleBackwardInputAsync(gradient, grid, new[] { 1, 1, 2, 2 });
+        Assert.Equal(new[] { 1f, 1f, 1f, 1f }, result.ToArray());
+        Assert.Equal(1, backend.Kernels);
+    }
+
+    [Fact]
     public async Task Shapes_types_and_options_the_kernels_do_not_cover_go_to_the_cpu()
     {
         var backend = new HostAwaitableBackend();
@@ -327,6 +339,38 @@ public sealed class AwaitableTwinsVisionAudioGpuTests
         return (new AwaitableGpuTensorEngine(counter, ownsBackend: true), counter);
     }
 
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Area_resize_preserves_the_last_pixel_near_the_integer_limit(bool vertical)
+    {
+        var (engine, counter) = await StartAsync();
+        using var _ = engine;
+        const int sourceSize = 46340;
+        const int targetSize = sourceSize + 1;
+        var shape = vertical ? new[] { 1, 1, sourceSize, 1 } : new[] { 1, 1, 1, sourceSize };
+        var sizes = vertical ? new[] { targetSize, 1 } : new[] { 1, targetSize };
+        var input = new Tensor<float>(Enumerable.Repeat(1f, sourceSize).ToArray(), shape);
+        var actual = await engine.InterpolateAsync(input, sizes, InterpolateMode.Area);
+        Assert.Equal(1, counter.CompletedKernels);
+        Assert.Equal(1f, actual.ToArray()[targetSize - 1]);
+    }
+
+    [SkippableFact]
+    public async Task Deltas_normalize_large_windows_without_integer_overflow()
+    {
+        var (engine, counter) = await StartAsync();
+        using var _ = engine;
+        const int window = 66001;
+        var input = new Tensor<float>(new[] { 0f, 1f }, new[] { 2 });
+        var actual = await engine.ComputeDeltasAsync(input, window);
+        Assert.Equal(1, counter.CompletedKernels);
+        // For two samples, edge replication makes each difference one at either position.
+        // The ratio of sum(k) to twice sum(k^2) is 3 / (2 * window).
+        double expected = 3.0 / (2 * window);
+        Assert.All(actual.ToArray(), value => Assert.InRange(Math.Abs(value / expected - 1), 0.0, 1e-4));
+    }
+
     [SkippableFact]
     public async Task Every_twin_runs_on_the_device_and_matches_the_cpu()
     {
@@ -337,9 +381,9 @@ public sealed class AwaitableTwinsVisionAudioGpuTests
         // sums of up to 2*256+1 taps against the CPU's double accumulation (2e-4 relative, dB values reach ~-60).
         foreach (var (name, run, expected, tolerance) in VisionAudioInputs.Cases(1e-4f, 2e-4f, 1e-4f, ragged: true))
         {
-            int before = counter.Kernels;
+            int before = counter.CompletedKernels;
             var actual = await run(engine);
-            Assert.True(counter.Kernels == before + 1, $"{name} ran {counter.Kernels - before} device kernels");
+            Assert.True(counter.CompletedKernels == before + 1, $"{name} ran {counter.CompletedKernels - before} device kernels");
             for (int i = 0; i < expected.Length; i++) VisionAudioInputs.AssertClose(expected[i], actual[i], tolerance, name);
         }
 
@@ -349,9 +393,9 @@ public sealed class AwaitableTwinsVisionAudioGpuTests
         var wave = VisionAudioInputs.Signed(21, 1.2f, 3, 517);
         foreach (int channels in new[] { 256, 16 })
         {
-            int before = counter.Kernels;
+            int before = counter.CompletedKernels;
             var actual = (await engine.MuLawEncodingAsync(wave, channels)).ToArray();
-            Assert.Equal(before + 1, counter.Kernels);
+            Assert.Equal(before + 1, counter.CompletedKernels);
             var expected = cpu.MuLawEncoding(wave, channels).ToArray();
             var samples = wave.ToArray();
             Assert.Equal(expected.Length, actual.Length);

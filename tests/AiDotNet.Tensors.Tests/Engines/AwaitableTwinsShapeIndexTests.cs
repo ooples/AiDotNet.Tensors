@@ -814,9 +814,9 @@ public sealed class AwaitableGpuShapeIndexParityTests
         // 3 x 37 x 7 = 777 elements and 300 take indices: ragged tails past 256; 9 x 37 matrices.
         foreach (var (name, run, expected) in AwaitableTwinsShapeIndexTests.SingleKernelCases(new[] { 3, 37, 7 }, new[] { 2, 9, 37 }, 300))
         {
-            int before = counter.Kernels;
+            int before = counter.CompletedKernels;
             var actual = await run(engine);
-            Assert.True(counter.Kernels == before + 1, $"{name} ran {counter.Kernels - before} kernels on the device");
+            Assert.True(counter.CompletedKernels == before + 1, $"{name} ran {counter.CompletedKernels - before} kernels on the device");
             if (name.StartsWith("fft", StringComparison.Ordinal) || name.StartsWith("ifft", StringComparison.Ordinal))
                 AwaitableTwinsShapeIndexTests.AssertFft(expected, actual, name);
             else
@@ -832,10 +832,10 @@ public sealed class AwaitableGpuShapeIndexParityTests
         var cpu = new CpuEngine();
         var x = AwaitableTwinsShapeIndexTests.Signed(1, 5, 17, 9);
         AwaitableTwinsShapeIndexTests.AssertClose(cpu.TensorFlip(x, new[] { 0, 1, 2 }), await engine.TensorFlipAsync(x, new[] { 0, 1, 2 }), 0f, "flip");
-        Assert.Equal(3, counter.Kernels);
+        Assert.Equal(3, counter.CompletedKernels);
         AwaitableTwinsShapeIndexTests.AssertClose(cpu.TensorRoll(x, new[] { 7, -3 }, new[] { 1, 2 }),
             await engine.TensorRollAsync(x, new[] { 7, -3 }, new[] { 1, 2 }), 0f, "roll");
-        Assert.Equal(5, counter.Kernels);
+        Assert.Equal(5, counter.CompletedKernels);
     }
 
     [SkippableFact]
@@ -851,7 +851,7 @@ public sealed class AwaitableGpuShapeIndexParityTests
         var expected = cpu.LayerNorm(x, gamma, beta, 1e-5, out var mean, out var variance);
         var actual = await engine.LayerNormAsync(x, gamma, beta, 1e-5);
         Assert.Equal(1, counter.LayerNormLaunches);
-        Assert.Equal(5, counter.Kernels);
+        Assert.Equal(5, counter.CompletedKernels);
         // Row sums of 300 terms in another association than the CPU's: a few ulps of Σ|x| / n for the mean.
         AwaitableTwinsShapeIndexTests.AssertClose(mean, actual.Mean, 2e-6f, "mean");
         AwaitableTwinsShapeIndexTests.AssertClose(variance, actual.Variance, 2e-6f, "variance");
@@ -867,14 +867,14 @@ public sealed class AwaitableGpuShapeIndexParityTests
         var cpu = new CpuEngine();
         var source = new Vector<float>(Enumerable.Range(0, 1000).Select(i => MathF.Sin(i)));
         Assert.Equal(cpu.StridedGather(source, 3, 3).ToArray(), (await engine.StridedGatherAsync(source, 3, 3)).ToArray());
-        Assert.Equal(1, counter.Kernels);
+        Assert.Equal(1, counter.CompletedKernels);
         var expected = new Vector<float>(Enumerable.Range(0, 1000).Select(i => MathF.Cos(i)));
         var actual = new Vector<float>(Enumerable.Range(0, 1000).Select(i => MathF.Cos(i)));
         var values = new Vector<float>(Enumerable.Range(0, 300).Select(i => -1f * i));
         cpu.StridedScatter(expected, values, 1, 3);
         await engine.StridedScatterAsync(actual, values, 1, 3);
         Assert.Equal(expected.ToArray(), actual.ToArray());
-        Assert.Equal(2, counter.Kernels);
+        Assert.Equal(2, counter.CompletedKernels);
     }
 }
 #endif

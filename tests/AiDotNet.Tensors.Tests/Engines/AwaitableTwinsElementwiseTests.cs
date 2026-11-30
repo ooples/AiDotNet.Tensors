@@ -503,9 +503,9 @@ public sealed class AwaitableTwinsElementwiseDawnTests
         var failures = new List<string>();
         foreach (var c in ElementwiseTwinCases.Floats(shape))
         {
-            int before = counter.Kernels;
+            int before = counter.CompletedKernels;
             var actual = await c.Run(engine);
-            if (counter.Kernels != before + 1) failures.Add($"{c.Name} did not run on the device");
+            if (counter.CompletedKernels != before + 1) failures.Add($"{c.Name} did not run on the device");
             var expected = c.Expected(cpu);
             Assert.Equal(expected.Shape.ToArray(), actual.Shape.ToArray());
             var e = expected.ToArray();
@@ -522,9 +522,9 @@ public sealed class AwaitableTwinsElementwiseDawnTests
         }
         foreach (var c in ElementwiseTwinCases.Masks(shape))
         {
-            int before = counter.Kernels;
+            int before = counter.CompletedKernels;
             var actual = await c.Run(engine);
-            if (counter.Kernels != before + 1) failures.Add($"{c.Name} did not run on the device");
+            if (counter.CompletedKernels != before + 1) failures.Add($"{c.Name} did not run on the device");
             Assert.Equal(shape, actual.Shape.ToArray());
             if (!c.Expected(cpu).ToArray().SequenceEqual(actual.ToArray())) failures.Add($"{c.Name} differs from the cpu");
         }

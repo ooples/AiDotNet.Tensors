@@ -374,20 +374,20 @@ public sealed class AwaitableGpuParityTests
         };
         foreach (var (name, run, expected, tolerance) in cases)
         {
-            int before = counter.Kernels;
+            int before = counter.CompletedKernels;
             var actual = await run();
-            Assert.True(counter.Kernels == before + 1, $"{name} did not run on the device");
+            Assert.True(counter.CompletedKernels == before + 1, $"{name} did not run on the device");
             Assert.Equal(expected.Shape.ToArray(), actual.Shape.ToArray());
             AssertClose(expected.ToArray(), actual.ToArray(), tolerance, name);
         }
 
         // Whole-tensor reductions over more than one workgroup: the sum adds in another order than the CPU.
         var many = AsyncEngineParityTests.Signed(4, 1000, 3);
-        int beforeReductions = counter.Kernels;
+        int beforeReductions = counter.CompletedKernels;
         Assert.True(MathF.Abs(cpu.TensorSum(many) - await engine.TensorSumAsync(many)) <= 1e-3f);
         Assert.Equal(cpu.TensorMaxValue(many), await engine.TensorMaxValueAsync(many));
         Assert.Equal(cpu.TensorMinValue(many), await engine.TensorMinValueAsync(many));
-        Assert.Equal(beforeReductions + 3, counter.Kernels);
+        Assert.Equal(beforeReductions + 3, counter.CompletedKernels);
     }
 
     [SkippableFact]
@@ -421,18 +421,18 @@ public sealed class AwaitableGpuParityTests
         };
         foreach (var (name, run, expected, tolerance) in cases)
         {
-            int before = counter.Kernels;
+            int before = counter.CompletedKernels;
             var actual = await run();
-            Assert.True(counter.Kernels == before + 1, $"{name} did not run on the device");
+            Assert.True(counter.CompletedKernels == before + 1, $"{name} did not run on the device");
             Assert.Equal(expected.Shape.ToArray(), actual.Shape.ToArray());
             AssertClose(expected.ToArray(), actual.ToArray(), tolerance, name);
         }
 
-        int beforeMatMul = counter.Kernels;
+        int beforeMatMul = counter.CompletedKernels;
         var left = Doubles(4, 9, 17);
         var right = Doubles(5, 17, 6);
         var product = await engine.TensorMatMulAsync(left, right);
-        Assert.Equal(beforeMatMul + 1, counter.Kernels);
+        Assert.Equal(beforeMatMul + 1, counter.CompletedKernels);
         AssertClose(cpu.TensorMatMul(left, right).ToArray(), product.ToArray(), 1e-13, "matmul");
 
         // Reductions across more than one 64-element block, so the multi-pass fold runs.
@@ -454,7 +454,7 @@ public sealed class AwaitableGpuParityTests
         using var plan = AsyncEngineParityTests.CompileChain(cpu, x, w, c);
         var expected = plan.Execute().ToArray();
         var actual = await ((ICompiledPlan<float>)plan).ExecuteAsync(engine);
-        Assert.True(counter.Kernels > 0, "no step of the plan ran on the device");
+        Assert.True(counter.CompletedKernels > 0, "no step of the plan ran on the device");
         AssertClose(expected, actual.ToArray(), 1e-5f, "plan");
     }
 
@@ -471,7 +471,7 @@ public sealed class AwaitableGpuParityTests
         var av = new Tensor<float>(parameter.Shape.ToArray());
         for (int step = 1; step <= 2; step++)
             await engine.AdamStepAsync(adam, gradient, am, av, step, 0.01f, 0.9f, 0.999f, 1e-8f);
-        Assert.True(counter.Kernels > 0);
+        Assert.True(counter.CompletedKernels > 0);
         AssertClose(m, am.ToArray(), 1e-6f, "m");
         AssertClose(v, av.ToArray(), 1e-6f, "v");
         AssertClose(p, adam.ToArray(), 1e-6f, "parameter");
@@ -486,7 +486,7 @@ public sealed class AwaitableGpuParityTests
         using var _ = engine;
         var expected = AsyncEngineParityTests.TrainSynchronously(3, adam);
         var actual = await AsyncEngineParityTests.TrainAsync(engine, 3, adam);
-        Assert.True(counter.Kernels > 0, "no update ran on the device");
+        Assert.True(counter.CompletedKernels > 0, "no update ran on the device");
         // The first loss comes before any update, so it is the CPU forward bit for bit; later ones follow updates
         // whose device elementwise arithmetic (WGSL f32: correctly rounded +, -, *; sqrt and / within an ulp or two)
         // may differ from the CPU's in the last place.

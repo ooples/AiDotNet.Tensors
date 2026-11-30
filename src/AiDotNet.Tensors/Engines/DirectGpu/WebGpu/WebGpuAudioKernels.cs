@@ -81,7 +81,10 @@ struct P { leading: i32, timeAxis: i32, winLength: i32 };
     let n = p.winLength / 2;
     if (n < 1) { output_[gid] = 0.0; return; }
     var denom : f32 = 0.0;
-    for (var i : i32 = 1; i <= n; i = i + 1) { denom = denom + f32(2 * i * i); }
+    for (var i : i32 = 1; i <= n; i = i + 1) {
+        let fi = f32(i);
+        denom = denom + 2.0 * fi * fi;
+    }
     var acc : f32 = 0.0;
     let base_ = row * p.timeAxis;
     for (var k : i32 = 1; k <= n; k = k + 1) {

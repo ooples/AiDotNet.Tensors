@@ -280,6 +280,16 @@ public sealed class AwaitableGpuTensorEngineHostBackendTests
     }
 
     [Fact]
+    public async Task Float64_max_propagates_nan_only_inside_the_reduced_prefix()
+    {
+        var backend = new HostAwaitableBackend { SupportsFloat64 = true };
+        using var buffer = backend.AllocateBuffer(4, GpuElementType.Float64);
+        backend.UploadFloat64(buffer, new[] { -3.0, -1.0, double.NaN, 5.0 });
+        Assert.Equal(-1.0, await backend.MaxFloat64Async(buffer, 2));
+        Assert.True(double.IsNaN(await backend.MaxFloat64Async(buffer, 4)));
+    }
+
+    [Fact]
     public async Task On_a_backend_with_float64_doubles_take_the_awaitable_double_kernels()
     {
         var backend = new HostAwaitableBackend { SupportsFloat64 = true };
@@ -426,6 +436,9 @@ internal sealed partial class HostAwaitableBackend : IAwaitableGpuBackend
     /// <summary>The most elements one buffer may hold, when set: a larger one is refused as past the device's cap.</summary>
     public int? MaxBufferElements { get; set; }
 
+    /// <summary>Fill size-only float allocations with a nonzero sentinel to simulate reused device memory.</summary>
+    public bool DirtyFloatAllocations { get; set; }
+
     /// <summary>Extra elements a download returns past the buffer's size, as a pooled buffer has.</summary>
     public int DownloadPadding { get; set; }
 
@@ -456,7 +469,12 @@ internal sealed partial class HostAwaitableBackend : IAwaitableGpuBackend
     public IGpuBuffer AllocateBuffer(int size)
     {
         RequireUnderCap(size);
-        return Track(new float[size]);
+        var data = new float[size];
+        if (DirtyFloatAllocations)
+        {
+            for (int i = 0; i < data.Length; i++) data[i] = 17f;
+        }
+        return Track(data);
     }
 
     private void RequireUnderCap(int elements)
@@ -653,7 +671,7 @@ internal sealed partial class HostAwaitableBackend : IAwaitableGpuBackend
     }
 
     public Task<double> SumFloat64Async(IGpuBuffer a, int size) => Reduce(a, size, (x, n) => x.Take(n).Sum());
-    public Task<double> MaxFloat64Async(IGpuBuffer a, int size) => Reduce(a, size, (x, n) => x.Take(n).Max());
+    public Task<double> MaxFloat64Async(IGpuBuffer a, int size) => Reduce(a, size, (x, n) => x.Take(n).Aggregate(Math.Max));
     public Task<double> MinFloat64Async(IGpuBuffer a, int size) => Reduce(a, size, (x, n) => x.Take(n).Min());
     public Task<double> DotFloat64Async(IGpuBuffer a, IGpuBuffer b, int size)
         => Reduce(a, size, (x, n) => Enumerable.Range(0, n).Sum(i => x[i] * Doubles(b)[i]));

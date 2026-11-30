@@ -181,11 +181,15 @@ public sealed class AwaitableReviewRegressionTests
         // A diagonal of side 2^31 and padded extents of 2^31 each: the products wrapped past the old guards.
         var diagonal = Record.Exception(() => cpu.TensorDiagEmbed(Values(1, 2, 1), int.MaxValue));
         var diagonalAsync = await Record.ExceptionAsync(() => engine.TensorDiagEmbedAsync(Values(1, 2, 1), int.MaxValue).AsTask());
-        Assert.Equal(diagonal?.GetType(), diagonalAsync?.GetType());
+        Assert.NotNull(diagonal);
+        Assert.NotNull(diagonalAsync);
+        Assert.Equal(diagonal.GetType(), diagonalAsync.GetType());
 
         var pad = Record.Exception(() => cpu.Pad(column, int.MaxValue, 0, int.MaxValue, 0, 0f));
         var padAsync = await Record.ExceptionAsync(() => engine.PadAsync(column, int.MaxValue, 0, int.MaxValue, 0, 0f).AsTask());
-        Assert.Equal(pad?.GetType(), padAsync?.GetType());
+        Assert.NotNull(pad);
+        Assert.NotNull(padAsync);
+        Assert.Equal(pad.GetType(), padAsync.GetType());
         Assert.Equal(0, backend.Kernels);
     }
 
