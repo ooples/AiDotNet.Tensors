@@ -22,6 +22,10 @@ float ieee_atan2(float y, float x) {
         uint ySign = floatBitsToUint(y) & 0x80000000u;
         return (xBits & 0x80000000u) != 0u ? uintBitsToFloat(ySign | 0x40490fdbu) : uintBitsToFloat(ySign);
     }
+    // x = +-0 with a nonzero, non-NaN y is +-pi/2 by y's sign (GLSL leaves atan(y, x) at x = 0 to the driver).
+    uint yBits = floatBitsToUint(y);
+    if (x == 0.0 && (yBits & 0x7fffffffu) <= 0x7f800000u)
+        return uintBitsToFloat((yBits & 0x80000000u) | 0x3fc90fdbu);
     return atan(y, x);
 }
 ";
@@ -1184,7 +1188,9 @@ void main() {
     // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
     // compute it. This applied f to the value and multiplied by the gate.
     float sig = 1.0 / (1.0 + exp(-gate));
-    b[idx] = value * gate * sig;
+    // swish(gate) first: value * gate can overflow (1e38 * -10) where value * swish(gate) is finite.
+    float swish = gate * sig;
+    b[idx] = value * swish;
 }";
 
     // Backward gated activation GLSL kernels.

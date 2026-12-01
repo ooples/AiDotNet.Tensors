@@ -3392,7 +3392,11 @@ public static class OpParityRegistry
         yield return new OpCase("NativeComplexPhase[4,6;zero-imaginary]", "complex",
             e => e.NativeComplexPhase(zeroRe.CF(zeroIm)), e => e.NativeComplexPhase(zeroRe.CD(zeroIm)),
             ParityTol.Accum(1e-3), opMethod: "NativeComplexPhase",
-            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput);
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput)
+        {
+            // atan2(-0, x >= +0) is -0: the tolerance alone would accept +0.
+            ChecksSignedZeros = true,
+        };
     }
 
     // Scalar-minus-tensor, add-scaled, at-least-Nd shape promotion, N-d pad.

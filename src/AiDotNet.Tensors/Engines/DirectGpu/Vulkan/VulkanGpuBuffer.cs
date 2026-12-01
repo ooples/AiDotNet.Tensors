@@ -95,7 +95,11 @@ public sealed class VulkanGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBuffer
     /// </summary>
     internal static void ReleaseAndDrain(params IGpuBuffer?[] lastBuffers)
     {
-        foreach (var buffer in lastBuffers) buffer?.Dispose();
+        // Released now even inside an open DeferredScope: queued, they would be parked after the drain below.
+        using (Gpu.GpuBufferReleaseDeferral.Suspend())
+        {
+            foreach (var buffer in lastBuffers) buffer?.Dispose();
+        }
         PendingFrees.Drain();
         Pool.DrainAll();
     }

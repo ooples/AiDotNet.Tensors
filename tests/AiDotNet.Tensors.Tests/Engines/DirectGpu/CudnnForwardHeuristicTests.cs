@@ -166,8 +166,10 @@ public class CudnnForwardHeuristicTests : IDisposable
             {
                 var chosen = query.DefaultForwardAlgorithm(n, c, h, h, k, r, r, pad, pad, stride, stride, 1, 1,
                     CuDnnNative.CudnnDataType.Float, CuDnnNative.CudnnMathType.Fma);
-                Skip.If(chosen == CuDnnNative.CudnnConvolutionFwdAlgo.ImplicitPrecompGemm,
-                    "cuDNN's heuristic picks the previous fixed default here, so the new path is not exercised.");
+                // Whatever cuDNN ranks first, the default may only run an algorithm that keeps a NaN in its receptive
+                // field. With FFT and Winograd excluded, cuDNN 9.26 on an RTX 1000 Ada picks implicit-precomp GEMM for all
+                // three shapes; the query and its workspace growth still happen inside the capture below.
+                Assert.True(CuDnnConvolution.KeepsNonFiniteLocal(0, (int)chosen), $"algo {chosen} does not keep a NaN local");
             }
             float[] x = Fill(n * c * h * h, 3), w = Fill(k * c * r * r, 4);
             using var bx = backend.AllocateBuffer(x);
