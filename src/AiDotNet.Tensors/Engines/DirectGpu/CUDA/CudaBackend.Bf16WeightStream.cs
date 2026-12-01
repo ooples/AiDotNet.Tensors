@@ -1,5 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 using System;
+using System.Collections.Generic;
+using System.Threading;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 
@@ -91,6 +93,124 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
         }
     }
 
+    // Store bytes page-locked for direct copies (address -> length), and whether the driver has refused a registration
+    // (page-locked memory exhausted): later weights then stage as before without asking again.
+    private readonly Dictionary<IntPtr, long> _weightHosts = new Dictionary<IntPtr, long>();
+    private bool _weightHostRefused;
+    private long _weightHostDirectBytes;
+
+    bool IBf16WeightStreamBackend.CanRegisterWeightHost
+    {
+        get { lock (_weightStreamLock) return !_weightHostRefused && ((IBf16WeightStreamBackend)this).CanStreamBf16Weights; }
+    }
+
+    bool IBf16WeightStreamBackend.TryRegisterWeightHost(IntPtr host, long bytes)
+    {
+        if (host == IntPtr.Zero || bytes <= 0) return false;
+        lock (_weightStreamLock)
+        {
+            if (_weightHosts.ContainsKey(host)) return true;
+            if (_weightHostRefused) return false;
+            using var _ = PushContext();
+            var result = CudaNativeBindings.cuMemHostRegister(host, (ulong)bytes, CudaNativeBindings.CU_MEMHOSTREGISTER_PORTABLE);
+            if (result != CudaResult.Success)
+            {
+                if ((int)result is 700 or 709 or 719) CuBlasNative.CheckCudaResult(result, "cuMemHostRegister(weight store)");
+                _weightHostRefused = true;
+                System.Diagnostics.Trace.TraceWarning(
+                    $"bf16 weight store not page-locked ({result}); weights stream through staging buffers.");
+                return false;
+            }
+            _weightHosts[host] = bytes;
+            return true;
+        }
+    }
+
+    void IBf16WeightStreamBackend.ReleaseWeightHost(IntPtr host)
+    {
+        lock (_weightStreamLock)
+        {
+            if (!_weightHosts.Remove(host)) return;
+            if (IsRuntimeTearingDown || ProcessExiting || AiDotNetEngine.GpuCircuitBroken) return;
+            using var _ = PushContext();
+            // Every copy from the bytes is queued on the copy stream or the compute stream: both finish before unlock.
+            if (_weightStreamCopyStream != IntPtr.Zero)
+                CuBlasNative.CheckCudaResult(CudaNativeBindings.cuStreamSynchronize(_weightStreamCopyStream), "cuStreamSynchronize(weight host release)");
+            CuBlasNative.CheckCudaResult(CudaNativeBindings.cuStreamSynchronize(_stream), "cuStreamSynchronize(weight host release)");
+            ReleaseHostInLiveContext(host, _cudaContext, _contextGeneration, unregister: true);
+        }
+    }
+
+    bool IBf16WeightStreamBackend.TryStreamBf16WidenFromHost(IntPtr host, long byteLength, IGpuBuffer fp32, int count)
+    {
+        if (fp32 is null) throw new ArgumentNullException(nameof(fp32));
+        if (count <= 0 || fp32.Size < count || byteLength < 2L * count) return false;
+        long bytes = 4L * ((2L * count + 3) / 4);
+        if (!((IBf16WeightStreamBackend)this).CanStreamBf16Weights) return false;
+        using var _ = PushContext();
+        lock (_weightStreamLock)
+        {
+            if (!_weightHosts.TryGetValue(host, out long registered) || registered < byteLength) return false;
+            var slot = UploadToWeightStreamSlot(default, bytes, host, 2L * count);
+            if (slot is null) return false;
+            using (var view = new WeightStreamSlotView(slot.Device, (int)(bytes / 4)))
+                ((IBf16WidenBackend)this).WidenBf16ToFp32(view, fp32, count);
+            RecordSlotConsumed(slot);
+            return true;
+        }
+    }
+
+    IGpuBuffer? IBf16WeightStreamBackend.TryStreamBf16BitsFromHost(IntPtr host, long byteLength, int words)
+    {
+        if (words <= 0 || byteLength % 2 != 0 || byteLength > 4L * words || 4L * words - byteLength > 2
+            || !((IBf16WeightStreamBackend)this).CanStreamBf16Weights)
+            return null;
+        using var _ = PushContext();
+        lock (_weightStreamLock)
+        {
+            if (!_weightHosts.TryGetValue(host, out long registered) || registered < byteLength) return null;
+            var slot = UploadToWeightStreamSlot(default, 4L * words, host, byteLength);
+            if (slot is null) return null;
+            slot.InUse = true;
+            slot.View = new WeightStreamSlotView(slot.Device, words);
+            return slot.View;
+        }
+    }
+
+    bool IBf16WeightStreamBackend.TryUploadFromWeightHost(IntPtr host, long byteLength, IGpuBuffer destination)
+    {
+        if (destination is null) throw new ArgumentNullException(nameof(destination));
+        if (byteLength <= 0 || destination.SizeInBytes < byteLength) return false;
+        using var _ = PushContext();
+        lock (_weightStreamLock)
+        {
+            if (!_weightHosts.TryGetValue(host, out long registered) || registered < byteLength) return false;
+            // On the compute stream, ahead of every op that reads the copy.
+            CuBlasNative.CheckCudaResult(
+                CudaNativeBindings.cuMemcpyHtoDAsync(destination.Handle, host, (ulong)byteLength, _stream),
+                "cuMemcpyHtoDAsync(bf16 copy, page-locked)");
+            Interlocked.Add(ref _weightHostDirectBytes, byteLength);
+            return true;
+        }
+    }
+
+    /// <summary>Host bytes page-locked for direct weight copies (diagnostics, tests).</summary>
+    internal long RegisteredWeightHostBytes
+    {
+        get
+        {
+            lock (_weightStreamLock)
+            {
+                long total = 0;
+                foreach (var kv in _weightHosts) total += kv.Value;
+                return total;
+            }
+        }
+    }
+
+    /// <summary>Bytes copied to the device straight from page-locked store bytes (diagnostics, tests).</summary>
+    internal long WeightHostDirectBytes => Interlocked.Read(ref _weightHostDirectBytes);
+
     void IBf16WeightStreamBackend.ReleaseStreamedBf16(IGpuBuffer bits)
     {
         if (bits is null) throw new ArgumentNullException(nameof(bits));
@@ -140,7 +260,10 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
     // Caller holds _weightStreamLock under a pushed context. Copies the bytes into the next free slot on the copy
     // stream and orders the compute stream after the copy; null when every slot is handed out or the stream's resources
     // cannot be set up (nothing is queued then).
-    private unsafe WeightStreamSlot? UploadToWeightStreamSlot(ReadOnlySpan<byte> bf16Bytes, long bytes)
+    // With host set (page-locked by TryRegisterWeightHost), the slot is filled straight from those hostLength bytes on the
+    // copy stream instead of through the staging chunks.
+    private unsafe WeightStreamSlot? UploadToWeightStreamSlot(ReadOnlySpan<byte> bf16Bytes, long bytes,
+        IntPtr host = default, long hostLength = 0)
     {
         if (_weightStreamCopyStream == IntPtr.Zero
             && !WeightStreamSetup(
@@ -171,8 +294,9 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
         // Every staging chunk this copy cycles through, before any copy is queued. The whole slot extent is written:
         // the bytes given, then zeros up to the 32-bit word boundary (an odd element count leaves half a word), so no
         // byte of an earlier weight survives in the slot.
-        long valid = Math.Min(bytes, bf16Bytes.Length);
-        long chunksUsed = Math.Min(WeightStreamChunks, (bytes + WeightStreamChunkBytes - 1) / WeightStreamChunkBytes);
+        bool direct = host != IntPtr.Zero;
+        long valid = Math.Min(bytes, direct ? hostLength : bf16Bytes.Length);
+        long chunksUsed = direct ? 0 : Math.Min(WeightStreamChunks, (bytes + WeightStreamChunkBytes - 1) / WeightStreamChunkBytes);
         for (int i = 0; i < chunksUsed; i++)
             if (!EnsureWeightStreamChunk(_weightStreamChunks[(_weightStreamNextChunk + i) % _weightStreamChunks.Length]))
                 return null;
@@ -181,6 +305,19 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
         if (slot.ConsumedRecorded)
             CuBlasNative.CheckCudaResult(
                 CudaNativeBindings.cuStreamWaitEvent(_weightStreamCopyStream, slot.Consumed, 0), "cuStreamWaitEvent(slot consumed)");
+        if (direct)
+        {
+            // One copy from the page-locked bytes; zeros up to the word boundary so no byte of an earlier weight survives.
+            CuBlasNative.CheckCudaResult(
+                CudaNativeBindings.cuMemcpyHtoDAsync(slot.Device, host, (ulong)valid, _weightStreamCopyStream),
+                "cuMemcpyHtoDAsync(weight stream, page-locked)");
+            if (valid < bytes)
+                CuBlasNative.CheckCudaResult(
+                    CudaNativeBindings.cuMemsetD8Async((IntPtr)((long)slot.Device + valid), 0, (ulong)(bytes - valid), _weightStreamCopyStream),
+                    "cuMemsetD8Async(weight stream padding)");
+            Interlocked.Add(ref _weightHostDirectBytes, valid);
+        }
+        else
         fixed (byte* src = bf16Bytes)
         {
             long copied = 0;
@@ -272,12 +409,6 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
 
     long IBf16WeightStreamBackend.StreamSlotBytes => WeightStreamSlotBytes;
 
-    /// <summary>Host bytes page-locked for direct weight copies (diagnostics, tests). None yet.</summary>
-    internal long RegisteredWeightHostBytes => 0;
-
-    /// <summary>Bytes copied to the device straight from page-locked store bytes (diagnostics, tests). None yet.</summary>
-    internal long WeightHostDirectBytes => 0;
-
     /// <summary>Device bytes held by the weight-stream slots (diagnostics, tests).</summary>
     internal long WeightStreamSlotBytes
     {
@@ -297,9 +428,10 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
     {
         lock (_weightStreamLock)
         {
-            if (_weightStreamCopyStream == IntPtr.Zero) return;
+            if (_weightStreamCopyStream == IntPtr.Zero && _weightHosts.Count == 0) return;
             using var _ = PushContext();
-            try { CudaNativeBindings.cuStreamSynchronize(_weightStreamCopyStream); } catch { }
+            if (_weightStreamCopyStream != IntPtr.Zero)
+                try { CudaNativeBindings.cuStreamSynchronize(_weightStreamCopyStream); } catch { }
             try { CudaNativeBindings.cuStreamSynchronize(_stream); } catch { }
             foreach (var slot in _weightStreamSlots)
             {
@@ -315,7 +447,11 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
                 if (chunk.Copied != IntPtr.Zero) try { CudaNativeBindings.cuEventDestroy(chunk.Copied); } catch { }
                 chunk.Pinned = IntPtr.Zero; chunk.Copied = IntPtr.Zero; chunk.CopiedRecorded = false;
             }
-            try { CudaNativeBindings.cuStreamDestroy(_weightStreamCopyStream); } catch { }
+            foreach (var kv in _weightHosts)
+                try { ReleaseHostInLiveContext(kv.Key, _cudaContext, _contextGeneration, unregister: true); } catch { }
+            _weightHosts.Clear();
+            if (_weightStreamCopyStream != IntPtr.Zero)
+                try { CudaNativeBindings.cuStreamDestroy(_weightStreamCopyStream); } catch { }
             _weightStreamCopyStream = IntPtr.Zero;
         }
     }

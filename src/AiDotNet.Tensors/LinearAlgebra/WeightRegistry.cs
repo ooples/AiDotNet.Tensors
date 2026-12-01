@@ -2074,6 +2074,30 @@ public static partial class WeightRegistry
         lock (_lock) return _streamingPool is not null;
     }
 
+    /// <summary>
+    /// The weight's bf16 store bytes by address, pinned in place for a device reader that copies straight from them (see
+    /// <see cref="StreamingTensorPool.TryReadResidentPinned"/>). False, and <paramref name="reader"/> not called, for a
+    /// weight whose streaming store is not bf16 or whose bytes are not resident.
+    /// </summary>
+    internal static bool TryReadBf16StorePinned<T>(Tensor<T> weight, object owner, Action<IntPtr> release,
+        StreamingTensorPool.PinnedBytesReader reader)
+    {
+        if (weight is null) throw new ArgumentNullException(nameof(weight));
+        if (weight.Lifetime != WeightLifetime.Streaming || weight.StreamingPoolHandle < 0
+            || weight.StreamingStoreEncoding != StreamingEncoding.Bf16) return false;
+        StreamingTensorPool? pool;
+        lock (_lock) { pool = _streamingPool; }
+        if (pool is null) return false;
+        long expected = 2L * weight.Length;
+        return pool.TryReadResidentPinned(weight.StreamingPoolHandle, owner, release, (address, length) =>
+        {
+            if (length != expected)
+                throw new InvalidOperationException(
+                    $"The bf16 store entry of a {weight.Length}-element weight holds {length} bytes, not {expected}.");
+            reader(address, length);
+        });
+    }
+
     internal static bool TryReadBf16Store<T>(Tensor<T> weight, StreamingTensorPool.ResidentBytesReader reader)
     {
         if (weight is null) throw new ArgumentNullException(nameof(weight));

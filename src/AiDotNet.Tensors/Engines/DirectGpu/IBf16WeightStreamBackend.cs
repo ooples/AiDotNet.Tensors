@@ -29,6 +29,33 @@ internal interface IBf16WeightStreamBackend
     /// </summary>
     IGpuBuffer? TryStreamBf16Bits(ReadOnlySpan<byte> bf16Bytes, int words);
 
+    /// <summary>
+    /// Whether <see cref="TryRegisterWeightHost"/> may page-lock store bytes now: false once the driver has refused one
+    /// (page-locked memory exhausted), so the caller does not pin bytes it will only stage.
+    /// </summary>
+    bool CanRegisterWeightHost { get; }
+
+    /// <summary>
+    /// Page-locks <paramref name="bytes"/> of host memory the caller keeps pinned in place (once per address), so the
+    /// *FromHost methods copy straight from it with no staging copy. False when the driver refuses; the caller stages.
+    /// </summary>
+    bool TryRegisterWeightHost(IntPtr host, long bytes);
+
+    /// <summary>Waits for every copy queued from <paramref name="host"/>, then unlocks it: before the bytes go or move.</summary>
+    void ReleaseWeightHost(IntPtr host);
+
+    /// <summary><see cref="TryStreamBf16Widen"/> from registered page-locked bytes; false when not registered.</summary>
+    bool TryStreamBf16WidenFromHost(IntPtr host, long byteLength, IGpuBuffer fp32, int count);
+
+    /// <summary><see cref="TryStreamBf16Bits"/> from registered page-locked bytes; null when not registered.</summary>
+    IGpuBuffer? TryStreamBf16BitsFromHost(IntPtr host, long byteLength, int words);
+
+    /// <summary>
+    /// Copies <paramref name="byteLength"/> registered page-locked bytes into <paramref name="destination"/> on the compute
+    /// stream, ahead of the ops that read it; false when not registered.
+    /// </summary>
+    bool TryUploadFromWeightHost(IntPtr host, long byteLength, IGpuBuffer destination);
+
     /// <summary>Returns a slot from <see cref="TryStreamBf16Bits"/>; its next copy waits for the ops queued so far.</summary>
     void ReleaseStreamedBf16(IGpuBuffer bits);
 

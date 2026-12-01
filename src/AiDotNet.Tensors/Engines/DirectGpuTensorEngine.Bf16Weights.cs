@@ -265,13 +265,30 @@ public partial class DirectGpuTensorEngine
     // (the store snapshot and a packed float[] of it), so under a device budget every eviction and re-upload left two
     // fresh large-object arrays behind, and host memory grew about two bytes per byte uploaded faster than the collector
     // reclaimed it. An odd count (a last half word), or a backend without async uploads, takes one packed array.
+    // The weight's bf16 store read in place: its resident bytes pinned and page-locked once (the backend registers them;
+    // the pool unregisters them before they go), then use copies straight from the address with no staging copy. False
+    // when the bytes are not resident, the backend cannot page-lock them, or use declines; the caller stages then.
+    private static bool TryUseBf16StoreInPlace<T>(IDirectGpuBackend backend, Tensor<T> t, Func<IBf16WeightStreamBackend, IntPtr, long, bool> use)
+    {
+        if (backend is not IBf16WeightStreamBackend streamer || !streamer.CanRegisterWeightHost) return false;
+        bool done = false;
+        WeightRegistry.TryReadBf16StorePinned(t, streamer, streamer.ReleaseWeightHost, (address, length) =>
+        {
+            if (streamer.TryRegisterWeightHost(address, length)) done = use(streamer, address, length);
+        });
+        return done;
+    }
+
     private static IGpuBuffer? UploadBf16Store<T>(IDirectGpuBackend backend, Tensor<T> t, int words)
     {
         var bits = backend.AllocateBuffer(words);
         try
         {
             bool read;
-            if (backend is IAsyncGpuBackend async && t.Length % 2 == 0)
+            if (t.Length % 2 == 0
+                && TryUseBf16StoreInPlace(backend, t, (streamer, address, length) => streamer.TryUploadFromWeightHost(address, length, bits)))
+                read = true;
+            else if (backend is IAsyncGpuBackend async && t.Length % 2 == 0)
             {
                 read = WeightRegistry.TryReadBf16Store(t, bytes =>
                     async.UploadBufferAsync(MemoryMarshal.Cast<byte, float>(bytes), bits, async.DefaultStream));
@@ -305,7 +322,9 @@ public partial class DirectGpuTensorEngine
             bool done = false;
             if (backend is IBf16WeightStreamBackend streamer && streamer.CanStreamBf16Weights)
             {
-                if (!WeightRegistry.TryReadBf16Store(t, bytes => done = streamer.TryStreamBf16Widen(bytes, fp32, t.Length)))
+                done = TryUseBf16StoreInPlace(backend, t,
+                    (s, address, length) => s.TryStreamBf16WidenFromHost(address, length, fp32, t.Length));
+                if (!done && !WeightRegistry.TryReadBf16Store(t, bytes => done = streamer.TryStreamBf16Widen(bytes, fp32, t.Length)))
                 {
                     fp32.Dispose();
                     return false;
@@ -631,7 +650,12 @@ public partial class DirectGpuTensorEngine
                     case Bf16Copy.Stream:
                         IGpuBuffer? slot = null;
                         if (backend is IBf16WeightStreamBackend streamer && streamer.CanStreamBf16Weights)
-                            WeightRegistry.TryReadBf16Store(t, bytes => slot = streamer.TryStreamBf16Bits(bytes, words));
+                        {
+                            TryUseBf16StoreInPlace(backend, t, (s, address, length) =>
+                                (slot = s.TryStreamBf16BitsFromHost(address, length, words)) is not null);
+                            if (slot is null)
+                                WeightRegistry.TryReadBf16Store(t, bytes => slot = streamer.TryStreamBf16Bits(bytes, words));
+                        }
                         if (slot is not null)
                         {
                             lease.AddSlot(slot);
