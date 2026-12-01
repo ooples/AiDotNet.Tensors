@@ -52,6 +52,10 @@ public partial class CpuEngine
         InPlaceEager(this, target, opName, op);
     }
 
+    /// <summary>The engine that can keep a taped in-place write's snapshot in its own device storage (null: the CPU
+    /// engine, whose snapshot is an ordinary clone).</summary>
+    private protected virtual DirectGpuTensorEngine? InPlaceSnapshotEngine => null;
+
     private static void InPlaceEager<U>(IEngine engine, Tensor<U> target, string opName, Func<IEngine, Tensor<U>, Tensor<U>> op,
         DirectGpuTensorEngine? snapshotEngine = null)
     {

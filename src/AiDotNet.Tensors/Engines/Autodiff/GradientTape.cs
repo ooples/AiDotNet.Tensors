@@ -3246,7 +3246,7 @@ public sealed class GradientTape<T> : IDisposable
             ? snapshotEngine.TryCloneOwnedOnDevice(target)
             : null;
         if (old is null)
-            old = (Tensor<T>)target.Clone();
+            old = target.Clone();
         else
             old.Layout = target.Layout;
         // The target stays the caller's: a release of recorded outputs at tape end must not free it.
