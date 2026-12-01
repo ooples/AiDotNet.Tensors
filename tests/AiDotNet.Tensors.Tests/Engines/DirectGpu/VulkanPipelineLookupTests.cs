@@ -33,8 +33,9 @@ public class VulkanPipelineLookupTests
     {
         var method = typeof(VulkanBackend).GetMethod("GetOrCreateGlslPipeline", BindingFlags.NonPublic | BindingFlags.Instance)
             ?? throw new InvalidOperationException("GetOrCreateGlslPipeline not found");
-        return (Func<string, int, uint, VulkanComputePipeline?>)Delegate.CreateDelegate(
-            typeof(Func<string, int, uint, VulkanComputePipeline?>), backend, method);
+        // The last parameter (the GLSL compiler) is optional: null is the backend's default compiler.
+        return (source, bindings, push) =>
+            (VulkanComputePipeline?)method.Invoke(backend, new object?[] { source, bindings, push, null });
     }
 
     private const string Source = @"#version 450

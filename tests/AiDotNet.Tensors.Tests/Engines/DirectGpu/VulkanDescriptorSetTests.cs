@@ -45,7 +45,7 @@ void main() {
     {
         var method = typeof(VulkanBackend).GetMethod("GetOrCreateGlslPipeline", BindingFlags.NonPublic | BindingFlags.Instance)
             ?? throw new InvalidOperationException("GetOrCreateGlslPipeline not found");
-        return (VulkanComputePipeline?)method.Invoke(backend, new object[] { Source, 2, 8u })
+        return (VulkanComputePipeline?)method.Invoke(backend, new object?[] { Source, 2, 8u, null })   // the default GLSL compiler
             ?? throw new InvalidOperationException("pipeline was not built");
     }
 
