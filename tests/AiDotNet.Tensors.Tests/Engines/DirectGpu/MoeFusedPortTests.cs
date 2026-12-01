@@ -185,11 +185,22 @@ public class MoeFusedPortTests
         }
     }
 
+    // The portable kernels compile on every backend, so they keep to WebGPU's guaranteed 16 KB of workgroup storage.
     [Fact]
-    public void Every_kernel_fits_16_KB_of_shared_memory()
+    public void Every_portable_kernel_fits_16_KB_of_shared_memory()
     {
-        foreach (var spec in MoeKernelTemplate.Kernels.Concat(MoeKernelTemplate.TensorCoreKernels))
+        foreach (var spec in MoeKernelTemplate.Kernels)
             Assert.True(spec.SharedFloats * sizeof(float) <= 16384, $"{spec.Name} declares {spec.SharedFloats} floats");
+    }
+
+    // The tensor-core kernels compile only on CUDA (CudaBackend's tensor-core module) and declare static __shared__
+    // arrays, whose per-block limit there is 48 KB; the cp.async-staged forward GEMMs hold three operand stages
+    // (up 21.75 KB, down 41.75 KB).
+    [Fact]
+    public void Every_tensor_core_kernel_fits_CUDAs_48_KB_of_static_shared_memory()
+    {
+        foreach (var spec in MoeKernelTemplate.TensorCoreKernels)
+            Assert.True(spec.SharedFloats * sizeof(float) <= 48 * 1024, $"{spec.Name} declares {spec.SharedFloats} floats");
     }
 
     [SkippableFact]
