@@ -163,6 +163,19 @@ public class Conv3x3Stride1Tests
         shared = (float[])x.Clone();
         Conv3x3Stride1.BackwardInput(kernel, shared, 0, wt, 0, shared, 0, accumulate: false, n, c, h, w, c);
         Assert.Equal(expectedDx, shared);
+        // Weight gradient into storage that starts with x, then with dy (dw [C, C, 3, 3] and the activations differ in
+        // length, so the shared buffer holds the longer).
+        var dy = Fill(new Random(78), x.Length);
+        var expectedDw = new float[c * c * 9];
+        Conv3x3Stride1.BackwardKernel(kernel, x, 0, dy, 0, expectedDw, 0, accumulate: false, n, c, h, w, c);
+        foreach (bool aliasX in new[] { true, false })
+        {
+            var buffer = new float[Math.Max(x.Length, expectedDw.Length)];
+            (aliasX ? x : dy).CopyTo(buffer, 0);
+            float[] xs = aliasX ? buffer : x, dys = aliasX ? dy : buffer;
+            Conv3x3Stride1.BackwardKernel(kernel, xs, 0, dys, 0, buffer, 0, accumulate: false, n, c, h, w, c);
+            Assert.Equal(expectedDw, buffer[..expectedDw.Length]);
+        }
     }
 
     [SkippableFact]
