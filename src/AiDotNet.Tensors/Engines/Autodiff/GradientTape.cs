@@ -3240,8 +3240,11 @@ public sealed class GradientTape<T> : IDisposable
     {
         if (target is null) throw new ArgumentNullException(nameof(target));
         // Keep the pre-write value in independent device storage when the executing engine owns it.
-        // Other storage and custom tensor implementations retain their normal Clone semantics.
-        var old = snapshotEngine is not null && target.GetType() == typeof(Tensor<T>) && !target.IsSparse && !target.IsView
+        // Other storage and custom tensor implementations retain their normal Clone semantics. Not under an outer
+        // tape: its entries are repointed to the snapshot below, but this tape's backward cannot see them, so its
+        // last-use release could free a device-only snapshot the outer backward still reads.
+        var old = snapshotEngine is not null && _parent is null
+            && target.GetType() == typeof(Tensor<T>) && !target.IsSparse && !target.IsView
             && !Compilation.GraphMode.IsActive && target._gpuBackend is { } owner && ReferenceEquals(owner, snapshotEngine.PlacementBackend)
             ? snapshotEngine.TryCloneOwnedOnDevice(target)
             : null;
