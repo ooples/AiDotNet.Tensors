@@ -517,7 +517,8 @@ public sealed partial class MetalBackend
     {
         foreach (var buffer in buffers)
         {
-            var metal = (MetalGpuBuffer)buffer;
+            if (buffer is not MetalGpuBuffer metal)
+                throw new ArgumentException("An STFT backward operand is not a Metal buffer.", nameof(buffers));
             if (metal.IsDisposed || GpuBufferViewRoot.Of(metal) is MetalGpuBuffer { IsDisposed: true } || metal.Handle == IntPtr.Zero)
                 throw new ObjectDisposedException(nameof(IGpuBuffer), "An STFT backward operand was released before launch.");
         }

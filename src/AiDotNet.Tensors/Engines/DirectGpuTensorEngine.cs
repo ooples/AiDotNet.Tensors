@@ -34049,18 +34049,19 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             try
             {
                 using var input = GetOrAllocateBuffer(backend, t);
-                output = AllocateOutputBuffer(backend, t.Length);
-                backend.Permute(input.Buffer, output.Value.Buffer, t.Shape._dims, perm);
-                var result = DeferTensorResult<T>(backend, output.Value.Buffer, t.Length, dims);
+                var allocated = AllocateOutputBuffer(backend, t.Length);
+                output = allocated;
+                backend.Permute(input.Buffer, allocated.Buffer, t.Shape._dims, perm);
+                var result = DeferTensorResult<T>(backend, allocated.Buffer, t.Length, dims);
                 output = null;   // the result owns it
                 return result;
             }
-            catch (Exception) when (output is not null)
+            catch (Exception ex)
             {
-                output.Value.Dispose();
-                output = null;
+                output?.Dispose();
+                if (ThrowOnGpuKernelFallback) throw;
+                LogGpuFallback(nameof(PermutedContiguous), ex);
             }
-            catch (Exception) { }
         }
         var hostOutput = new Tensor<T>(new T[t.Length], dims);
         TensorPermuteInto(hostOutput, t, perm);
