@@ -61,15 +61,41 @@ internal static class Conv3x3Stride1
 
     internal static bool Applies(Pass pass, int batch, int inChannels, int outChannels, int height, int width,
         int kernelH, int kernelW, int strideH, int strideW, int padH, int padW, int dilationH, int dilationW)
-        => Choose(pass, batch, inChannels, outChannels, height, width, kernelH, kernelW, strideH, strideW, padH, padW,
-            dilationH, dilationW) != Kernel.None;
+        => TryChoose(pass, batch, inChannels, outChannels, height, width, kernelH, kernelW, strideH, strideW, padH, padW,
+            dilationH, dilationW, out _);
 
-    /// <summary>y [N, K, H, W] (=, or += when accumulate) from x [N, C, H, W] and w [K, C, 3, 3]; the shape must be one
-    /// <see cref="Applies"/> takes.</summary>
-    internal static void Forward(float[] x, int xOff, float[] w, int wOff, float[] y, int yOff, bool accumulate,
+    /// <summary>Whether a kernel takes the shape, and which: callers run the kernel chosen here, so a call admitted
+    /// before <see cref="CpuEngineOptions.Winograd"/> changes still finishes on its kernel.</summary>
+    internal static bool TryChoose(Pass pass, int batch, int inChannels, int outChannels, int height, int width,
+        int kernelH, int kernelW, int strideH, int strideW, int padH, int padW, int dilationH, int dilationW,
+        out Kernel kernel)
+    {
+        kernel = Choose(pass, batch, inChannels, outChannels, height, width, kernelH, kernelW, strideH, strideW, padH,
+            padW, dilationH, dilationW);
+        return kernel != Kernel.None;
+    }
+
+    // Both kernels read their inputs after writing some of the output (column jobs run in parallel), so an input that
+    // shares storage with the output is read from a copy.
+    private static void Detach(ref float[] source, ref int offset, long length, float[] output, int outputOffset,
+        long outputLength)
+    {
+        if (!ReferenceEquals(source, output)) return;
+        if (offset + length <= outputOffset || outputOffset + outputLength <= offset) return;
+        source = source.AsSpan(offset, checked((int)length)).ToArray();
+        offset = 0;
+    }
+
+    /// <summary>y [N, K, H, W] (=, or += when accumulate) from x [N, C, H, W] and w [K, C, 3, 3]; run on the kernel
+    /// <see cref="TryChoose"/> picked for the shape.</summary>
+    internal static void Forward(Kernel kernel, float[] x, int xOff, float[] w, int wOff, float[] y, int yOff,
+        bool accumulate,
         int batch, int inChannels, int height, int width, int outChannels)
     {
-        switch (Choose(Pass.Forward, batch, inChannels, outChannels, height, width, 3, 3, 1, 1, 1, 1, 1, 1))
+        long outputLength = (long)batch * outChannels * height * width;
+        Detach(ref x, ref xOff, (long)batch * inChannels * height * width, y, yOff, outputLength);
+        Detach(ref w, ref wOff, 9L * outChannels * inChannels, y, yOff, outputLength);
+        switch (kernel)
         {
             case Kernel.SmallPlane:
                 SmallPlaneConv3x3.Forward(x, xOff, w, wOff, y, yOff, accumulate, batch, inChannels, height, width, outChannels);
@@ -78,15 +104,19 @@ internal static class Conv3x3Stride1
                 WinogradF23.Forward(x, xOff, w, wOff, y, yOff, accumulate, batch, inChannels, height, width, outChannels);
                 return;
             default:
-                throw new InvalidOperationException("Conv3x3Stride1.Forward called for a shape it does not take.");
+                throw new ArgumentOutOfRangeException(nameof(kernel), kernel, "Pass the kernel TryChoose picked.");
         }
     }
 
     /// <summary>dx [N, C, H, W] (=, or += when accumulate) from dy [N, K, H, W] and w [K, C, 3, 3].</summary>
-    internal static void BackwardInput(float[] dy, int dyOff, float[] w, int wOff, float[] dx, int dxOff, bool accumulate,
+    internal static void BackwardInput(Kernel kernel, float[] dy, int dyOff, float[] w, int wOff, float[] dx, int dxOff,
+        bool accumulate,
         int batch, int inChannels, int height, int width, int outChannels)
     {
-        switch (Choose(Pass.InputGradient, batch, inChannels, outChannels, height, width, 3, 3, 1, 1, 1, 1, 1, 1))
+        long outputLength = (long)batch * inChannels * height * width;
+        Detach(ref dy, ref dyOff, (long)batch * outChannels * height * width, dx, dxOff, outputLength);
+        Detach(ref w, ref wOff, 9L * outChannels * inChannels, dx, dxOff, outputLength);
+        switch (kernel)
         {
             case Kernel.SmallPlane:
                 SmallPlaneConv3x3.BackwardInput(dy, dyOff, w, wOff, dx, dxOff, accumulate, batch, inChannels, height, width,
@@ -97,15 +127,19 @@ internal static class Conv3x3Stride1
                     outChannels);
                 return;
             default:
-                throw new InvalidOperationException("Conv3x3Stride1.BackwardInput called for a shape it does not take.");
+                throw new ArgumentOutOfRangeException(nameof(kernel), kernel, "Pass the kernel TryChoose picked.");
         }
     }
 
     /// <summary>dw [K, C, 3, 3] (=, or += when accumulate) from x [N, C, H, W] and dy [N, K, H, W].</summary>
-    internal static void BackwardKernel(float[] x, int xOff, float[] dy, int dyOff, float[] dw, int dwOff, bool accumulate,
+    internal static void BackwardKernel(Kernel kernel, float[] x, int xOff, float[] dy, int dyOff, float[] dw, int dwOff,
+        bool accumulate,
         int batch, int inChannels, int height, int width, int outChannels)
     {
-        switch (Choose(Pass.WeightGradient, batch, inChannels, outChannels, height, width, 3, 3, 1, 1, 1, 1, 1, 1))
+        long outputLength = 9L * outChannels * inChannels;
+        Detach(ref x, ref xOff, (long)batch * inChannels * height * width, dw, dwOff, outputLength);
+        Detach(ref dy, ref dyOff, (long)batch * outChannels * height * width, dw, dwOff, outputLength);
+        switch (kernel)
         {
             case Kernel.SmallPlane:
                 SmallPlaneConv3x3.BackwardKernel(x, xOff, dy, dyOff, dw, dwOff, accumulate, batch, inChannels, height, width,
@@ -116,7 +150,7 @@ internal static class Conv3x3Stride1
                     outChannels);
                 return;
             default:
-                throw new InvalidOperationException("Conv3x3Stride1.BackwardKernel called for a shape it does not take.");
+                throw new ArgumentOutOfRangeException(nameof(kernel), kernel, "Pass the kernel TryChoose picked.");
         }
     }
 }

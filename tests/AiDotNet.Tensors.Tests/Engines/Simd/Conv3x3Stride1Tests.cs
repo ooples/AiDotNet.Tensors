@@ -71,8 +71,11 @@ public class Conv3x3Stride1Tests
         Action<float[], float[], float[], bool> forward, Action<float[], float[], float[], bool> inputGradient,
         Action<float[], float[], float[], bool> weightGradient)
     {
+        // The kernels run directly below; the route only reaches F(2x2) while Winograd is not opted out.
+        var route = expectedRoute == Conv3x3Stride1.Kernel.WinogradF23 && !CpuEngineOptions.Winograd
+            ? Conv3x3Stride1.Kernel.None : expectedRoute;
         foreach (var pass in new[] { Conv3x3Stride1.Pass.Forward, Conv3x3Stride1.Pass.InputGradient, Conv3x3Stride1.Pass.WeightGradient })
-            Assert.Equal(expectedRoute, Conv3x3Stride1.Choose(pass, n, c, k, h, w, 3, 3, 1, 1, 1, 1, 1, 1));
+            Assert.Equal(route, Conv3x3Stride1.Choose(pass, n, c, k, h, w, 3, 3, 1, 1, 1, 1, 1, 1));
         var rng = new Random(n * 1000 + c * 10 + k + h * 7 + w);
         float[] x = Fill(rng, n * c * h * w), wt = Fill(rng, k * c * 9, 1 / Math.Sqrt(9.0 * c)), dy = Fill(rng, n * k * h * w);
         var exact = new Reference(n, c, k, h, w, x, wt, dy);
@@ -120,6 +123,43 @@ public class Conv3x3Stride1Tests
         // A 1x1 plane's input gradient sums as few products as the plain order does at small K; allow rounding ties.
         Assert.True(rel <= plainRel * 1.05 + 1e-9,
             $"{pass}: relative error {rel:E3} against the plain FP32 sum's {plainRel:E3}.");
+    }
+
+    [SkippableFact]
+    public void SmallPlane_LeavesShapesWhosePackedPairsOverflowInt()
+    {
+        Skip.IfNot(KernelsRun, "The kernels need AVX2 + FMA.");
+        // 2x2 weight gradient: 16 pairs x 8,388,608 images x 16 channels = 2^31 packed floats.
+        Assert.False(SmallPlaneConv3x3.Applies(8_388_608, 8, 16, 2, 2, 3, 3, 1, 1, 1, 1, 1, 1));
+        Assert.True(SmallPlaneConv3x3.Applies(8_388_607, 8, 16, 2, 2, 3, 3, 1, 1, 1, 1, 1, 1));
+        Assert.True(SmallPlaneConv3x3.Applies(33_554_431, 8, 16, 1, 1, 3, 3, 1, 1, 1, 1, 1, 1));
+    }
+
+    /// <summary>An output sharing storage with its input (a 1x1 plane, C = K, several column jobs) is computed from the
+    /// input as it was, by each kernel the route picks.</summary>
+    [SkippableTheory]
+    [InlineData(4, 192, 1, 1)]    // small plane, centre tap straight into the output
+    [InlineData(4, 192, 2, 2)]    // small plane, pixel blocks then scatter
+    [InlineData(4, 64, 8, 8)]     // F(2x2)
+    public void Route_ReadsAnAliasedInputAsItWas(int n, int c, int h, int w)
+    {
+        Skip.IfNot(KernelsRun, "The kernels need AVX2 + FMA.");
+        var rng = new Random(77);
+        float[] x = Fill(rng, n * c * h * w), wt = Fill(rng, c * c * 9, 1 / Math.Sqrt(9.0 * c));
+        Assert.True(Conv3x3Stride1.TryChoose(Conv3x3Stride1.Pass.Forward, n, c, c, h, w, 3, 3, 1, 1, 1, 1, 1, 1,
+            out var kernel) || !CpuEngineOptions.Winograd);
+        Skip.If(kernel == Conv3x3Stride1.Kernel.None, "Winograd is opted out.");
+        var expected = new float[x.Length];
+        Conv3x3Stride1.Forward(kernel, x, 0, wt, 0, expected, 0, accumulate: false, n, c, h, w, c);
+        var shared = (float[])x.Clone();
+        Conv3x3Stride1.Forward(kernel, shared, 0, wt, 0, shared, 0, accumulate: false, n, c, h, w, c);
+        Assert.Equal(expected, shared);
+        // Input gradient: dy and dx are both [N, C, H, W] when C = K.
+        var expectedDx = new float[x.Length];
+        Conv3x3Stride1.BackwardInput(kernel, x, 0, wt, 0, expectedDx, 0, accumulate: false, n, c, h, w, c);
+        shared = (float[])x.Clone();
+        Conv3x3Stride1.BackwardInput(kernel, shared, 0, wt, 0, shared, 0, accumulate: false, n, c, h, w, c);
+        Assert.Equal(expectedDx, shared);
     }
 
     [SkippableFact]

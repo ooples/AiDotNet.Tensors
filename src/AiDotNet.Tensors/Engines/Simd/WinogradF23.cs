@@ -48,8 +48,10 @@ internal static unsafe class WinogradF23
     /// host sums the same partials in the same order.</summary>
     private const int WeightGradientSplits = 8;
 
-    /// <summary>Most floats the partial weight gradients hold together (32 MiB): a 512 -> 512 layer's partial is 4.2M
-    /// floats, so it runs two splits rather than eight.</summary>
+    /// <summary>Most floats the partial weight gradients hold together (32 MiB) when there is more than one: a 512 -> 512
+    /// layer's partial is 4.2M floats, so it runs two splits rather than eight. It bounds the split count, not the
+    /// single partial every weight gradient needs (16 points x K x C, 64 MiB at 1024 -> 1024): that one is the
+    /// transformed gradient itself, the same size as the transformed weights the forward holds.</summary>
     private const long MaxPartialFloats = 1L << 23;
 
     /// <summary>The weight gradient's partials for a shape: at most <see cref="WeightGradientSplits"/>, one per job at
@@ -283,16 +285,24 @@ internal static unsafe class WinogradF23
                 {
                     int o0 = ob * 8;
                     float* basePtr = wp + wOff + (inputGradient ? (long)ic * cOut * 9 + (long)o0 * 9 : (long)o0 * cIn * 9 + (long)ic * 9);
-                    for (int e = 0; e < 9; e++)
-                        g[e] = Avx2.GatherVector256(basePtr + (inputGradient ? 8 - e : e), lanes, 4);
-                    // t = G g (4 x 3), column by column; U = t G^T (4 x 4), row by row.
-                    for (int j = 0; j < 3; j++) KernelTransform(g, j, 3, t, j, 3);
-                    for (int i = 0; i < 4; i++) KernelTransform(t, i * 3, 1, uu, i * 4, 1);
-                    float* dst = up + (long)ic * cOut + o0;
-                    for (int xi = 0; xi < Points; xi++) Avx.Store(dst + xi * uStride, uu[xi]);
+                    TransformWeightBlock(basePtr, lanes, inputGradient, g, t, uu, up + (long)ic * cOut + o0, uStride);
                 }
             }
         }, deterministicSafe: true);
+    }
+
+    // Eight output columns' 3x3 weights (lane l at basePtr + lanes[l], flipped for the input gradient) to their 16
+    // transformed points, stored uStride apart from dst.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void TransformWeightBlock(float* basePtr, Vector256<int> lanes, bool inputGradient, Vector256<float>* g,
+        Vector256<float>* t, Vector256<float>* uu, float* dst, long uStride)
+    {
+        for (int e = 0; e < 9; e++)
+            g[e] = Avx2.GatherVector256(basePtr + (inputGradient ? 8 - e : e), lanes, 4);
+        // t = G g (4 x 3), column by column; U = t G^T (4 x 4), row by row.
+        for (int j = 0; j < 3; j++) KernelTransform(g, j, 3, t, j, 3);
+        for (int i = 0; i < 4; i++) KernelTransform(t, i * 3, 1, uu, i * 4, 1);
+        for (int xi = 0; xi < Points; xi++) Avx.Store(dst + xi * uStride, uu[xi]);
     }
 
     // G (4 x 3) = [1 0 0; 1/2 1/2 1/2; 1/2 -1/2 1/2; 0 0 1] applied to src[s + r * ss], written to dst[o + r * os].
@@ -329,17 +339,25 @@ internal static unsafe class WinogradF23
             for (int th = 0; th < r1 - r0; th++)
                 for (int tw = 0; tw < tilesW; tw++)
                 {
-                    float* src = tp + (th * Tile * padW + tw * Tile) * 8;
-                    for (int r = 0; r < 4; r++)
-                        for (int c = 0; c < 4; c++)
-                            d[r * 4 + c] = Avx.LoadVector256(src + (r * padW + c) * 8);
-                    // Columns: t[., j] = B^T d[., j]; rows: V[i, .] = t[i, .] B.
-                    for (int j = 0; j < 4; j++) InputTransform(d, j, 4, t, j, 4);
-                    for (int i = 0; i < 4; i++) InputTransform(t, i * 4, 1, d, i * 4, 1);
-                    float* dst = v + (long)(th * tilesW + tw) * cIn + cb * 8;
-                    for (int xi = 0; xi < Points; xi++) Avx.Store(dst + xi * vStride, d[xi]);
+                    TransformInputTile(tp + (th * Tile * padW + tw * Tile) * 8, padW, d, t,
+                        v + (long)(th * tilesW + tw) * cIn + cb * 8, vStride);
                 }
         }
+    }
+
+    // One 4x4 input tile of eight channels (blocked rows padW x 8 floats from src) to its 16 transformed points,
+    // stored vStride apart from dst.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void TransformInputTile(float* src, int padW, Vector256<float>* d, Vector256<float>* t, float* dst,
+        long vStride)
+    {
+        for (int r = 0; r < 4; r++)
+            for (int c = 0; c < 4; c++)
+                d[r * 4 + c] = Avx.LoadVector256(src + (r * padW + c) * 8);
+        // Columns: t[., j] = B^T d[., j]; rows: V[i, .] = t[i, .] B.
+        for (int j = 0; j < 4; j++) InputTransform(d, j, 4, t, j, 4);
+        for (int i = 0; i < 4; i++) InputTransform(t, i * 4, 1, d, i * 4, 1);
+        for (int xi = 0; xi < Points; xi++) Avx.Store(dst + xi * vStride, d[xi]);
     }
 
     // B^T = [1 0 -1 0; 0 1 1 0; 0 -1 1 0; 0 1 0 -1] applied to src[s + r * ss], written to dst[o + r * os].
@@ -420,17 +438,7 @@ internal static unsafe class WinogradF23
             {
                 for (int i0 = 0; i0 < cIn; i0 += 8)
                 {
-                    float* src = mp + (long)o * cIn + i0;
-                    for (int xi = 0; xi < Points; xi++) mm[xi] = Avx.LoadVector256(src + xi * pointStride);
-                    for (int s = 1; s < partials; s++)
-                    {
-                        float* part = src + s * partialStride;
-                        for (int xi = 0; xi < Points; xi++) mm[xi] = Avx.Add(mm[xi], Avx.LoadVector256(part + xi * pointStride));
-                    }
-                    // Columns: t[., j] = G^T mm[., j] (3 x 4); rows: r[a, .] = t[a, .] G (3 x 3).
-                    for (int j = 0; j < 4; j++) KernelGradientTransform(mm, j, 4, t, j, 4);
-                    for (int a = 0; a < 3; a++) KernelGradientTransform(t, a * 4, 1, r, a * 3, 1);
-                    for (int e = 0; e < 9; e++) Avx.Store(lanes + e * 8, r[e]);
+                    SumAndTransformGradientBlock(mp + (long)o * cIn + i0, partials, partialStride, pointStride, mm, t, r, lanes);
                     float* dst = wp + dwOff + ((long)o * cIn + i0) * 9;
                     for (int l = 0; l < 8; l++)
                         for (int e = 0; e < 9; e++)
@@ -442,6 +450,24 @@ internal static unsafe class WinogradF23
                 }
             }
         }, deterministicSafe: true);
+    }
+
+    // Eight input channels' 16 transformed-gradient points (src, pointStride apart), summed over the partials
+    // (partialStride apart) in order, to their 3x3 weight gradients: lanes[e * 8 + l] is tap e of channel l.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SumAndTransformGradientBlock(float* src, int partials, long partialStride, long pointStride,
+        Vector256<float>* mm, Vector256<float>* t, Vector256<float>* r, float* lanes)
+    {
+        for (int xi = 0; xi < Points; xi++) mm[xi] = Avx.LoadVector256(src + xi * pointStride);
+        for (int s = 1; s < partials; s++)
+        {
+            float* part = src + s * partialStride;
+            for (int xi = 0; xi < Points; xi++) mm[xi] = Avx.Add(mm[xi], Avx.LoadVector256(part + xi * pointStride));
+        }
+        // Columns: t[., j] = G^T mm[., j] (3 x 4); rows: r[a, .] = t[a, .] G (3 x 3).
+        for (int j = 0; j < 4; j++) KernelGradientTransform(mm, j, 4, t, j, 4);
+        for (int a = 0; a < 3; a++) KernelGradientTransform(t, a * 4, 1, r, a * 3, 1);
+        for (int e = 0; e < 9; e++) Avx.Store(lanes + e * 8, r[e]);
     }
 
     // G^T (3 x 4) = [1 1/2 1/2 0; 0 1/2 -1/2 0; 0 1/2 1/2 1] applied to src[s + r * ss], written as three to dst[o + r * os].

@@ -37,8 +37,11 @@ internal static unsafe class SmallPlaneConv3x3
             || dilationH != 1 || dilationW != 1) return false;
         if (height < 1 || width < 1 || height > 2 || width > 2 || batch <= 0) return false;
         if (inChannels <= 0 || outChannels <= 0 || inChannels % 8 != 0 || outChannels % 8 != 0) return false;
-        // Packed weights (nine taps of C x K) and the packed batch stay addressable with int offsets.
-        return 9L * inChannels * outChannels <= int.MaxValue && 4L * batch * Math.Max(inChannels, outChannels) <= int.MaxValue;
+        // Packed weights (nine taps of C x K) and the packed operands stay addressable with int offsets: the weight
+        // gradient packs one row per (pixel pair, image), (H W)^2 pairs, the other passes one per (pixel, image).
+        long pairs = (long)height * width * height * width;
+        return 9L * inChannels * outChannels <= int.MaxValue
+            && pairs * batch * Math.Max(inChannels, outChannels) <= int.MaxValue;
     }
 
     // Tap index (row-major in the 3x3 kernel) joining output pixel p and input pixel q of a plane `width` wide.
@@ -177,21 +180,21 @@ internal static unsafe class SmallPlaneConv3x3
         float[] sums = ArrayPool<float>.Shared.Rent((int)(9 * tapFloats));
         try
         {
-            fixed (float* xp = x, gp = dy, ap = packedA, bp = packedB)
+            // A_tap blocks side by side within each row k: row k is [pairs N], the tap's columns from first[t] N.
+            for (int k = 0; k < cOut; k++)
             {
-                // A_tap blocks side by side within each row k: row k is [pairs N], the tap's columns from first[t] N.
-                for (int k = 0; k < cOut; k++)
-                    for (int i = 0; i < pairs; i++)
-                        for (int n = 0; n < batch; n++)
-                            ap[(long)k * depthAll + i * batch + n] = gp[dyOff + ((long)n * cOut + k) * hw + pairP[i]];
+                var aRow = packedA.AsSpan(k * depthAll, depthAll);
                 for (int i = 0; i < pairs; i++)
                     for (int n = 0; n < batch; n++)
-                    {
-                        float* dst = bp + ((long)i * batch + n) * cIn;
-                        float* src = xp + xOff + (long)n * cIn * hw + pairQ[i];
-                        for (int c = 0; c < cIn; c++) dst[c] = src[(long)c * hw];
-                    }
+                        aRow[i * batch + n] = dy[dyOff + (n * cOut + k) * hw + pairP[i]];
             }
+            for (int i = 0; i < pairs; i++)
+                for (int n = 0; n < batch; n++)
+                {
+                    var bRow = packedB.AsSpan((i * batch + n) * cIn, cIn);
+                    int src = xOff + n * cIn * hw + pairQ[i];
+                    for (int c = 0; c < cIn; c++) bRow[c] = x[src + c * hw];
+                }
             int[] tapFirst = first.ToArray();
             int columnJobs = (cIn + ColumnBlock - 1) / ColumnBlock;
             CpuParallelSettings.ParallelForOrSerial(0, columnJobs, (long)batch * hw * hw * cIn * cOut * 2,

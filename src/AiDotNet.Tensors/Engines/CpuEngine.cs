@@ -11276,8 +11276,8 @@ public partial class CpuEngine : ITensorLevelEngine
 #if NET5_0_OR_GREATER
         // 3x3 stride-1 padding-1: Conv3x3Stride1 (small planes, Winograd F(2x2, 3x3)).
         if (!routePinned && input.Layout == LinearAlgebra.TensorLayout.Nchw
-            && Simd.Conv3x3Stride1.Applies(Simd.Conv3x3Stride1.Pass.Forward, batch, inChannels, outChannels, height, width, kernelHeight, kernelWidth,
-                strideH, strideW, padH, padW, dilationH, dilationW))
+            && Simd.Conv3x3Stride1.TryChoose(Simd.Conv3x3Stride1.Pass.Forward, batch, inChannels, outChannels, height, width, kernelHeight, kernelWidth,
+                strideH, strideW, padH, padW, dilationH, dilationW, out var conv3x3Route))
         {
             int inOffW = 0, kOffW = 0, outOffW = 0;
             float[]? inArrW = inputData ?? (input.IsContiguous ? input.GetCpuBackingForStridedRead(out inOffW) : null);
@@ -11285,7 +11285,7 @@ public partial class CpuEngine : ITensorLevelEngine
             float[]? outArrW = outputData ?? output.GetCpuBackingForContiguousWrite(out outOffW);
             if (inArrW is not null && kArrW is not null && outArrW is not null)
             {
-                Simd.Conv3x3Stride1.Forward(inArrW, inOffW, kArrW, kOffW, outArrW, outOffW, accumulate: false,
+                Simd.Conv3x3Stride1.Forward(conv3x3Route, inArrW, inOffW, kArrW, kOffW, outArrW, outOffW, accumulate: false,
                     batch, inChannels, height, width, outChannels);
                 return;
             }
@@ -16566,15 +16566,15 @@ public partial class CpuEngine : ITensorLevelEngine
 #if NET5_0_OR_GREATER
         // 3x3 stride-1 padding-1: Conv3x3Stride1, as Conv2DBackwardInputInto.
         if (typeof(T) == typeof(float) && outputHeight == height && outputWidth == width
-            && Simd.Conv3x3Stride1.Applies(Simd.Conv3x3Stride1.Pass.InputGradient, batch, inChannels, outChannels, height, width, kernelHeight, kernelWidth,
-                strideH, strideW, padH, padW, dilationH, dilationW))
+            && Simd.Conv3x3Stride1.TryChoose(Simd.Conv3x3Stride1.Pass.InputGradient, batch, inChannels, outChannels, height, width, kernelHeight, kernelWidth,
+                strideH, strideW, padH, padW, dilationH, dilationW, out var conv3x3Route))
         {
             var gW = gradOutput.GetCpuBackingForStridedRead(out int gOffW) as float[];
             var kW = kernel.GetCpuBackingForStridedRead(out int kOffW) as float[];
             if (gW is not null && kW is not null)
             {
                 var dXW = CpuStorageAllocationDiagnostics.NewNumericArray<float>(batch * inChannels * height * width, "numeric.conv_output_or_scratch");
-                Simd.Conv3x3Stride1.BackwardInput(gW, gOffW, kW, kOffW, dXW, 0, accumulate: false,
+                Simd.Conv3x3Stride1.BackwardInput(conv3x3Route, gW, gOffW, kW, kOffW, dXW, 0, accumulate: false,
                     batch, inChannels, height, width, outChannels);
                 return RentFloatResult<T>(inputShape, dXW);
             }
@@ -17116,8 +17116,8 @@ public partial class CpuEngine : ITensorLevelEngine
             }
             // The input gradient of a 3x3 stride-1 padding-1 convolution is the same convolution of dY with the kernel turned
             // 180 degrees and its channel axes swapped: Conv3x3Stride1 routes it with the forward.
-            if (Simd.Conv3x3Stride1.Applies(Simd.Conv3x3Stride1.Pass.InputGradient, batch, inChannels, outChannels, height, width, kernelHeight,
-                    kernelWidth, strideH, strideW, padH, padW, dilationH, dilationW)
+            if (Simd.Conv3x3Stride1.TryChoose(Simd.Conv3x3Stride1.Pass.InputGradient, batch, inChannels, outChannels, height, width, kernelHeight,
+                    kernelWidth, strideH, strideW, padH, padW, dilationH, dilationW, out var conv3x3Route)
                 && outputHeight == height && outputWidth == width)
             {
                 var gArrW = gradOutput.GetCpuBackingForStridedRead(out int gOffW) as float[];
@@ -17125,7 +17125,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 var dArrW = dest.GetCpuBackingForContiguousWrite(out int dOffW) as float[];
                 if (gArrW is not null && kArrW is not null && dArrW is not null)
                 {
-                    Simd.Conv3x3Stride1.BackwardInput(gArrW, gOffW, kArrW, kOffW, dArrW, dOffW, accumulate,
+                    Simd.Conv3x3Stride1.BackwardInput(conv3x3Route, gArrW, gOffW, kArrW, kOffW, dArrW, dOffW, accumulate,
                         batch, inChannels, height, width, outChannels);
                     return;
                 }
@@ -17860,15 +17860,15 @@ public partial class CpuEngine : ITensorLevelEngine
             && input.IsContiguous && gradOutput.IsContiguous && kernelShape[1] == inChannels
             && gradOutput._shape[0] == batch && gradOutput._shape[1] == outChannels
             && outputHeight == height && outputWidth == width
-            && Simd.Conv3x3Stride1.Applies(Simd.Conv3x3Stride1.Pass.WeightGradient, batch, inChannels, outChannels, height, width, kernelHeight, kernelWidth,
-                strideH, strideW, padH, padW, dilationH, dilationW))
+            && Simd.Conv3x3Stride1.TryChoose(Simd.Conv3x3Stride1.Pass.WeightGradient, batch, inChannels, outChannels, height, width, kernelHeight, kernelWidth,
+                strideH, strideW, padH, padW, dilationH, dilationW, out var conv3x3Route))
         {
             var xArrW = input.GetCpuBackingForStridedRead(out int xOffW) as float[];
             var gArrW = gradOutput.GetCpuBackingForStridedRead(out int gOffW) as float[];
             if (xArrW is not null && gArrW is not null)
             {
                 var dWW = CpuStorageAllocationDiagnostics.NewNumericArray<float>(outChannels * inChannels * 9, "numeric.conv_output_or_scratch");
-                Simd.Conv3x3Stride1.BackwardKernel(xArrW, xOffW, gArrW, gOffW, dWW, 0, accumulate: false,
+                Simd.Conv3x3Stride1.BackwardKernel(conv3x3Route, xArrW, xOffW, gArrW, gOffW, dWW, 0, accumulate: false,
                     batch, inChannels, height, width, outChannels);
                 return RentFloatResult<T>(kernelShape, dWW);
             }
@@ -18349,15 +18349,15 @@ public partial class CpuEngine : ITensorLevelEngine
             }
             // 3x3 stride-1 padding-1: Conv3x3Stride1's weight gradient.
             if (input.Layout == LinearAlgebra.TensorLayout.Nchw
-                && Simd.Conv3x3Stride1.Applies(Simd.Conv3x3Stride1.Pass.WeightGradient, batch, inChannels, outChannels, height, width, kernelHeight, kernelWidth,
-                    strideH, strideW, padH, padW, dilationH, dilationW))
+                && Simd.Conv3x3Stride1.TryChoose(Simd.Conv3x3Stride1.Pass.WeightGradient, batch, inChannels, outChannels, height, width, kernelHeight, kernelWidth,
+                    strideH, strideW, padH, padW, dilationH, dilationW, out var conv3x3Route))
             {
                 var xArrW = input.GetCpuBackingForStridedRead(out int xOffW) as float[];
                 var gArrW = gradOutput.GetCpuBackingForStridedRead(out int gOffW) as float[];
                 var dArrW = dest.GetCpuBackingForContiguousWrite(out int dOffW) as float[];
                 if (xArrW is not null && gArrW is not null && dArrW is not null)
                 {
-                    Simd.Conv3x3Stride1.BackwardKernel(xArrW, xOffW, gArrW, gOffW, dArrW, dOffW, accumulate,
+                    Simd.Conv3x3Stride1.BackwardKernel(conv3x3Route, xArrW, xOffW, gArrW, gOffW, dArrW, dOffW, accumulate,
                         batch, inChannels, height, width, outChannels);
                     return;
                 }
