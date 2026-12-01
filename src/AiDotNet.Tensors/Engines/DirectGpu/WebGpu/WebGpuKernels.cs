@@ -10466,9 +10466,11 @@ fn geglu_forward(@builtin(global_invocation_id) gid: vec3u) {
     let full_dim = ga_params.half_dim * 2u;
     let value = ga_input[outer * full_dim + d];
     let gate = ga_input[outer * full_dim + ga_params.half_dim + d];
-    let x3 = value * value * value;
-    let gelu = 0.5 * value * (1.0 + tanh(0.7978845608 * (value + 0.044715 * x3)));
-    ga_output[idx] = gelu * gate;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    let g3 = gate * gate * gate;
+    let gelu = 0.5 * gate * (1.0 + tanh(clamp(0.7978845608 * (gate + 0.044715 * g3), -10.0, 10.0)));
+    ga_output[idx] = value * gelu;
 }
 
 @compute @workgroup_size(256)
@@ -10480,7 +10482,9 @@ fn reglu_forward(@builtin(global_invocation_id) gid: vec3u) {
     let full_dim = ga_params.half_dim * 2u;
     let value = ga_input[outer * full_dim + d];
     let gate = ga_input[outer * full_dim + ga_params.half_dim + d];
-    ga_output[idx] = max(value, 0.0) * gate;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    ga_output[idx] = value * max(gate, 0.0);
 }
 
 @compute @workgroup_size(256)
@@ -10492,8 +10496,10 @@ fn swiglu_forward(@builtin(global_invocation_id) gid: vec3u) {
     let full_dim = ga_params.half_dim * 2u;
     let value = ga_input[outer * full_dim + d];
     let gate = ga_input[outer * full_dim + ga_params.half_dim + d];
-    let sig = 1.0 / (1.0 + exp(-value));
-    ga_output[idx] = value * sig * gate;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    let sig = 1.0 / (1.0 + exp(-gate));
+    ga_output[idx] = value * gate * sig;
 }
 
 @compute @workgroup_size(256)

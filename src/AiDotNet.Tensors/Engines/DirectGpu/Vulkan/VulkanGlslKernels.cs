@@ -1151,9 +1151,11 @@ void main() {
     uint outer = idx / halfDim; uint d = idx % halfDim; uint fullDim = halfDim * 2;
     float value = a[outer * fullDim + d];
     float gate = a[outer * fullDim + halfDim + d];
-    float x3 = value * value * value;
-    float gelu = 0.5 * value * (1.0 + tanh(clamp(0.7978845608 * (value + 0.044715 * x3), -10.0, 10.0)));
-    b[idx] = gelu * gate;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    float g3 = gate * gate * gate;
+    float gelu = 0.5 * gate * (1.0 + tanh(clamp(0.7978845608 * (gate + 0.044715 * g3), -10.0, 10.0)));
+    b[idx] = value * gelu;
 }";
 
     public static string ReGluForward => Header + TwoBufferLayout + @"
@@ -1165,7 +1167,9 @@ void main() {
     uint outer = idx / halfDim; uint d = idx % halfDim; uint fullDim = halfDim * 2;
     float value = a[outer * fullDim + d];
     float gate = a[outer * fullDim + halfDim + d];
-    b[idx] = max(value, 0.0) * gate;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    b[idx] = value * max(gate, 0.0);
 }";
 
     public static string SwiGluForward => Header + TwoBufferLayout + @"
@@ -1177,8 +1181,10 @@ void main() {
     uint outer = idx / halfDim; uint d = idx % halfDim; uint fullDim = halfDim * 2;
     float value = a[outer * fullDim + d];
     float gate = a[outer * fullDim + halfDim + d];
-    float sig = 1.0 / (1.0 + exp(-value));
-    b[idx] = value * sig * gate;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    float sig = 1.0 / (1.0 + exp(-gate));
+    b[idx] = value * gate * sig;
 }";
 
     // Backward gated activation GLSL kernels.
@@ -1212,17 +1218,18 @@ void main() {
     float grad = a[idx];
     float value = bdata[outer * fullDim + d];
     float gate = bdata[outer * fullDim + halfDim + d];
-    float x3 = value * value * value;
-    float z = 0.7978845608 * (value + 0.044715 * x3);
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    float g3 = gate * gate * gate;
+    float z = 0.7978845608 * (gate + 0.044715 * g3);
     float tanh_z = tanh(clamp(z, -10.0, 10.0));
-    float gelu = 0.5 * value * (1.0 + tanh_z);
-    // GELU derivative: 0.5*(1+tanh(z)) + 0.5*x*sech^2(z)*z'
-    // where z' = 0.7978845608 * (1 + 3*0.044715*x^2)
+    float gelu = 0.5 * gate * (1.0 + tanh_z);
+    // GELU derivative: 0.5*(1+tanh(z)) + 0.5*x*sech^2(z)*z', z' = 0.7978845608 * (1 + 3*0.044715*x^2)
     float sech2 = 1.0 - tanh_z * tanh_z;
-    float z_deriv = 0.7978845608 * (1.0 + 3.0 * 0.044715 * value * value);
-    float gelu_deriv = 0.5 * (1.0 + tanh_z) + 0.5 * value * sech2 * z_deriv;
-    c[outer * fullDim + d] = grad * gate * gelu_deriv;
-    c[outer * fullDim + halfDim + d] = grad * gelu;
+    float z_deriv = 0.7978845608 * (1.0 + 3.0 * 0.044715 * gate * gate);
+    float gelu_deriv = 0.5 * (1.0 + tanh_z) + 0.5 * gate * sech2 * z_deriv;
+    c[outer * fullDim + d] = grad * gelu;
+    c[outer * fullDim + halfDim + d] = grad * value * gelu_deriv;
 }";
 
     public static string ReGluBackward => Header + ThreeBufferLayout + @"
@@ -1235,8 +1242,10 @@ void main() {
     float grad = a[idx];
     float value = bdata[outer * fullDim + d];
     float gate = bdata[outer * fullDim + halfDim + d];
-    c[outer * fullDim + d] = grad * gate * (value > 0.0 ? 1.0 : 0.0);
-    c[outer * fullDim + halfDim + d] = grad * max(value, 0.0);
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    c[outer * fullDim + d] = grad * max(gate, 0.0);
+    c[outer * fullDim + halfDim + d] = grad * value * (gate > 0.0 ? 1.0 : 0.0);
 }";
 
     public static string SwiGluBackward => Header + ThreeBufferLayout + @"
@@ -1249,11 +1258,13 @@ void main() {
     float grad = a[idx];
     float value = bdata[outer * fullDim + d];
     float gate = bdata[outer * fullDim + halfDim + d];
-    float sig = 1.0 / (1.0 + exp(-value));
-    float swish = value * sig;
-    float swish_deriv = sig + value * sig * (1.0 - sig);
-    c[outer * fullDim + d] = grad * gate * swish_deriv;
-    c[outer * fullDim + halfDim + d] = grad * swish;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    float sig = 1.0 / (1.0 + exp(-gate));
+    float swish = gate * sig;
+    float swish_deriv = sig + gate * sig * (1.0 - sig);
+    c[outer * fullDim + d] = grad * swish;
+    c[outer * fullDim + halfDim + d] = grad * value * swish_deriv;
 }";
 
     public static string ReluDerivative => Header + TwoBufferLayout + @"

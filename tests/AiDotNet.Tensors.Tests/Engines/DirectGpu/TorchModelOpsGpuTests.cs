@@ -590,6 +590,38 @@ public abstract class TorchModelOpsGpuTestsBase
     }
 
     [SkippableFact]
+    public void GatedLinearUnits_ActOnTheGate_AsOnTheCpu()
+    {
+        // GeGLU/SwiGLU/ReGLU are value * f(gate), the activation on the SECOND half. Vulkan and WebGPU applied f to the
+        // first half and multiplied by the second (gpu 0.115 vs cpu 0.163 on the parity sweep's [2,3,4]).
+        // Values only: residency is not the point here, and a fixture without a device GLU backward downloads.
+        var gpu = GpuOrSkip();
+        var cpu = new CpuEngine();
+        foreach (var (name, op, seed) in new (string, Func<IEngine, Tensor<float>, Tensor<float>>, int)[]
+        {
+            ("GeGLU", (e, x) => e.GeGLU(x, -1), 61), ("SwiGLU", (e, x) => e.SwiGLU(x, -1), 62), ("ReGLU", (e, x) => e.ReGLU(x, -1), 63),
+        })
+        {
+            var input = Rand(seed, 2.0, 2, 3, 8);
+            var g = Rand(seed + 10, 1.0, 2, 3, 4);
+            float[] Grad(IEngine e, Tensor<float> x, out float[] y)
+            {
+                using var tape = new GradientTape<float>();
+                var output = op(e, x);
+                y = output.ToArray();
+                var loss = e.ReduceSum(e.TensorMultiply(output, Copy(g)), new[] { 0, 1, 2 }, keepDims: false);
+                return tape.ComputeGradients(loss, new[] { x })[x].ToArray();
+            }
+            var cx = Copy(input);
+            var gx = gpu.TensorMultiplyScalar(Copy(input), 1f);
+            var cGrad = Grad(cpu, cx, out var cY);
+            var gGrad = Grad(gpu, gx, out var gY);
+            AssertClose(name + " forward", cY, gY, 1e-5);
+            AssertClose(name + " gradient", cGrad, gGrad, 1e-4);
+        }
+    }
+
+    [SkippableFact]
     public void ComposedOps_MatchCpu_AndStayOnDevice()
     {
         var gpu = GpuOrSkip();

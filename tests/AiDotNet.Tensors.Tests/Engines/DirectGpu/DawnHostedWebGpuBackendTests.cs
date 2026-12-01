@@ -184,6 +184,30 @@ public sealed class DawnHostedWebGpuBackendTests
         Close("dQ", cdq, gdq); Close("dK", cdk, gdk); Close("dV", cdv, gdv);
     }
 
+    [SkippableTheory]
+    [InlineData("GeGLU")]
+    [InlineData("SwiGLU")]
+    [InlineData("ReGLU")]
+    public void GatedLinearUnits_ActOnTheGate_AsOnTheCpu(string op)
+    {
+        // value * f(gate), the activation on the second half; the WGSL kernels applied f to the first half.
+        var backend = DawnHostedWebGpu.BackendOrSkip();
+        using var direct = new DirectGpuEngine(backend, borrowsBackend: true);
+        using var gpu = new DirectGpuTensorEngine(direct);
+        var rng = new Random(61);
+        var data = new float[2 * 3 * 8];
+        for (int i = 0; i < data.Length; i++) data[i] = (float)(rng.NextDouble() * 4 - 2);
+        AiDotNet.Tensors.LinearAlgebra.Tensor<float> Run(IEngine e)
+        {
+            var x = new AiDotNet.Tensors.LinearAlgebra.Tensor<float>((float[])data.Clone(), new[] { 2, 3, 8 });
+            return op switch { "GeGLU" => e.GeGLU(x, -1), "SwiGLU" => e.SwiGLU(x, -1), _ => e.ReGLU(x, -1) };
+        }
+        float[] expected = Run(new CpuEngine()).ToArray(), actual = Run(gpu).ToArray();
+        for (int i = 0; i < expected.Length; i++)
+            Assert.True(Math.Abs(expected[i] - actual[i]) <= 1e-5 * Math.Max(1.0, Math.Abs(expected[i])),
+                $"{op}[{i}]: gpu {actual[i]}, cpu {expected[i]}");
+    }
+
     [SkippableFact]
     public void BorrowedEngineDisposal_PreservesSharedBackend()
     {
