@@ -283,7 +283,39 @@ public sealed unsafe partial class VulkanBackend
         return VulkanGpuBuffer.Create(data, _transfer, this);
     }
 
-    private VulkanGpuBuffer AllocateAndRecordBatchUpload(float[] data)
+    // AllocateBuffer(float[]) over a span: the values go straight into the new buffer's staging memory, so a caller
+    // holding them in a span (UploadBufferAsync(ReadOnlySpan<float>)) needs no array copy of them.
+    private IGpuBuffer AllocateBufferFromSpan(ReadOnlySpan<float> data)
+    {
+        EnsureInitialized();
+        if (data.Length == 0) throw new ArgumentException("Data must not be empty.", nameof(data));
+        if (_transfer is null)
+            throw new GpuCapabilityUnavailableException("Vulkan buffer transfer not initialized.");
+        GpuBufferSizeGuard.EnsureFits("Vulkan", (long)data.Length * sizeof(float), MaxBufferAllocBytes, DeviceName);
+        InferenceWorkspaceDemandScope.BeforeAllocation(this, data.Length);
+
+        GpuLaunchProbe.OnUpload((long)data.Length * sizeof(float), GpuBackendType.Vulkan);
+        if (_batchMode && Environment.CurrentManagedThreadId == _batchOwnerThreadId)
+            return AllocateAndRecordBatchUpload(data);
+        return VulkanGpuBuffer.Create(data, _transfer, this);
+    }
+
+    /// <summary>
+    /// <see cref="InOrderAsyncGpu.UploadBufferAsync"/> for a span: the values are staged in a new buffer written from
+    /// the span and copied into <paramref name="buffer"/> in queue order, with no array copy of them.
+    /// </summary>
+    private void UploadSpanInOrder(ReadOnlySpan<float> data, IGpuBuffer buffer, AiDotNet.Tensors.Engines.Gpu.IGpuStream stream)
+    {
+        if (buffer is null) throw new ArgumentNullException(nameof(buffer));
+        if (stream is null) throw new ArgumentNullException(nameof(stream));
+        if (data.Length > buffer.Size)
+            throw new ArgumentException($"Host data ({data.Length}) exceeds buffer capacity ({buffer.Size}).", nameof(data));
+        if (data.Length == 0) return;
+        using var staged = AllocateBufferFromSpan(data);
+        Copy(staged, buffer, data.Length);
+    }
+
+    private VulkanGpuBuffer AllocateAndRecordBatchUpload(ReadOnlySpan<float> data)
     {
         var buffer = VulkanGpuBuffer.Create(data.Length, this);
         try

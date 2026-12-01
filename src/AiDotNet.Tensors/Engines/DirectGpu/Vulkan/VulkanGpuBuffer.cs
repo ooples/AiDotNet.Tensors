@@ -272,6 +272,12 @@ public sealed class VulkanGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBuffer
     internal static VulkanGpuBuffer Create(float[] data, VulkanBufferTransfer transfer, IDirectGpuBackend? owner)
     {
         if (data is null) throw new ArgumentNullException(nameof(data));
+        return Create((ReadOnlySpan<float>)data, transfer, owner);
+    }
+
+    /// <summary>A buffer holding <paramref name="data"/>, written straight into its staging memory (no host copy).</summary>
+    internal static VulkanGpuBuffer Create(ReadOnlySpan<float> data, VulkanBufferTransfer transfer, IDirectGpuBackend? owner)
+    {
         if (data.Length == 0) throw new ArgumentException("Data array must not be empty.", nameof(data));
         if (transfer is null) throw new ArgumentNullException(nameof(transfer));
 
