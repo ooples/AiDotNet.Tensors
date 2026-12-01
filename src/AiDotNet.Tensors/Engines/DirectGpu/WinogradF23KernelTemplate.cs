@@ -592,7 +592,7 @@ internal static class WinogradF23KernelTemplate
                         + "    int lid = (int)get_local_id(0), grp = (int)get_group_id(0);\n",
                     WinogradKernelDialect.Metal => $"    threadgroup float sm[{spec.SharedFloats}];\n"
                         + "    int lid = (int)lidU, grp = (int)grpU;\n",
-                    _ => $"    __shared__ float sm[{spec.SharedFloats}];\n"
+                    _ => $"    __shared__ __align__(16) float sm[{spec.SharedFloats}];\n"
                         + "    int lid = (int)threadIdx.x, grp = (int)blockIdx.x;\n",
                 });
             sb.Append(Spell(spec.Body, dialect)).Append("}\n");
@@ -601,9 +601,9 @@ internal static class WinogradF23KernelTemplate
     }
 
     // The bodies' dialect-neutral spellings: the work-group barrier, fused multiply-add, reciprocal square root, float
-    // maximum, an int parameter's bits read as a float (float parameters ride in the int list), and a float value
-    // converted to int (GLSL has no C cast).
-    private static string Spell(string body, WinogradKernelDialect dialect)
+    // maximum, an int parameter's bits read as a float (float parameters ride in the int list), a float value
+    // converted to int (GLSL has no C cast), and a float's bits as an unsigned int and back (UBITS, UFLOAT).
+    internal static string Spell(string body, WinogradKernelDialect dialect)
         => body.Replace("BARRIER();", dialect switch
         {
             WinogradKernelDialect.OpenCl => "barrier(CLK_LOCAL_MEM_FENCE);",
@@ -640,6 +640,20 @@ internal static class WinogradF23KernelTemplate
             WinogradKernelDialect.Glsl => "floatBitsToInt(",
             WinogradKernelDialect.Metal => "as_type<int>(",
             _ => "__float_as_int(",
+        })
+        .Replace("UBITS(", dialect switch
+        {
+            WinogradKernelDialect.OpenCl => "as_uint(",
+            WinogradKernelDialect.Glsl => "floatBitsToUint(",
+            WinogradKernelDialect.Metal => "as_type<uint>(",
+            _ => "__float_as_uint(",
+        })
+        .Replace("UFLOAT(", dialect switch
+        {
+            WinogradKernelDialect.OpenCl => "as_float(",
+            WinogradKernelDialect.Glsl => "uintBitsToFloat(",
+            WinogradKernelDialect.Metal => "as_type<float>(",
+            _ => "__uint_as_float(",
         });
 
     /// <summary>

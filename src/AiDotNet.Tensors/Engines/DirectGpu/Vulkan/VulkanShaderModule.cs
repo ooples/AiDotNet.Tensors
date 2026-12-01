@@ -260,6 +260,16 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
         VulkanShaderModule shaderModule,
         int bindingCount,
         uint pushConstantSize = 0)
+        => Create(shaderModule, bindingCount, pushConstantSize, stageFlags: 0);
+
+    /// <summary>As <see cref="Create(VulkanShaderModule, int, uint)"/>, with the compute stage's
+    /// VkPipelineShaderStageCreateFlags (<see cref="VulkanCooperativeMatrix.StageRequireFullSubgroups"/> for a
+    /// cooperative-matrix shader).</summary>
+    internal static VulkanComputePipeline? Create(
+        VulkanShaderModule shaderModule,
+        int bindingCount,
+        uint pushConstantSize,
+        uint stageFlags)
     {
         if (!shaderModule.IsValid)
         {
@@ -270,7 +280,7 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
 
         if (!pipeline.CreateDescriptorSetLayout() ||
             !pipeline.CreatePipelineLayout() ||
-            !pipeline.CreatePipeline(shaderModule) ||
+            !pipeline.CreatePipeline(shaderModule, stageFlags) ||
             !pipeline.CreateDescriptorPool(1) ||
             (pipeline._descriptorSet = pipeline.AllocateDescriptorSet()) == IntPtr.Zero)
         {
@@ -366,13 +376,14 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
         return result == VulkanNativeBindings.VK_SUCCESS && _pipelineLayout != IntPtr.Zero;
     }
 
-    private bool CreatePipeline(VulkanShaderModule shaderModule)
+    private bool CreatePipeline(VulkanShaderModule shaderModule, uint stageFlags)
     {
         var entryPointBytes = Encoding.UTF8.GetBytes(shaderModule.EntryPoint + "\0");
 
         fixed (byte* pEntryPoint = entryPointBytes)
         {
             var stageInfo = shaderModule.CreateShaderStageInfo(pEntryPoint);
+            stageInfo.flags = stageFlags;
 
             var createInfo = new VkComputePipelineCreateInfo
             {

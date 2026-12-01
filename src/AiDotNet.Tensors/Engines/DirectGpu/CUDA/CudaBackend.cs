@@ -21282,6 +21282,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             System.Diagnostics.Trace.WriteLine($"CudaBackend.Dispose StagedUploadTracker failed: {ex.Message}");
         }
         try { DisposeOverlappedUploads(); } catch { }
+        try { DisposeWeightStream(); } catch { }
         if (_streamOrderEvent != IntPtr.Zero)
         {
             try { CudaNativeBindings.cuEventDestroy(_streamOrderEvent); } catch { }

@@ -169,7 +169,47 @@ for await (const line of rl) {
             _node.StandardInput.Write(argumentsJson);
             _node.StandardInput.WriteLine("}");
             _node.StandardInput.Flush();
+            return Complete(function);
+        }
+    }
 
+    // The pipe carries text, so the bytes go as base64 to the module's writeBufferBase64, encoded a block at a time
+    // through one reused character buffer straight into the pipe: no string or array the size of the upload, which the
+    // library's no-host-copy-per-upload tests would count (they measure the calling thread's allocations).
+    public void WriteBuffer(int bufferId, ReadOnlySpan<byte> bytes, int offsetBytes)
+    {
+        const string function = "writeBufferBase64";
+        lock (_gate)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(DawnWebGpuHost));
+            if (_dead is not null) throw new InvalidOperationException($"The WebGPU host is no longer usable ({function} not sent): {_dead}");
+            Calls[function] = Calls.TryGetValue(function, out int n) ? n + 1 : 1;
+            var input = _node.StandardInput;
+            input.Write("{\"f\":\"" + function + "\",\"a\":[");
+            input.Write(bufferId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            input.Write(",\"");
+            const int block = 3 * 4096;   // a multiple of 3: no padding inside the encoded text
+            for (int start = 0; start < bytes.Length; start += block)
+            {
+                var slice = bytes.Slice(start, Math.Min(block, bytes.Length - start));
+                if (!Convert.TryToBase64Chars(slice, _base64Chars, out int written))
+                    throw new InvalidOperationException("The base64 block buffer is too small.");
+                input.Write(_base64Chars, 0, written);
+            }
+            input.Write("\",");
+            input.Write(offsetBytes.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            input.WriteLine("]}");
+            input.Flush();
+            Complete(function);
+        }
+    }
+
+    private readonly char[] _base64Chars = new char[4 * 4096];
+
+    // Caller holds _gate and has sent the call: its reply's result as JSON, or the call's failure.
+    private string Complete(string function)
+    {
+        {
             using var reply = JsonDocument.Parse(ReadReply(function));
             var root = reply.RootElement;
             string reported = "";

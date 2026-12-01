@@ -361,12 +361,29 @@ public sealed class WebGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IDisposable, 
             throw new ArgumentNullException(nameof(data));
         }
 
+        CopyFrom(data.AsSpan());
+    }
+
+    /// <summary>Copies <paramref name="data"/> to the start of the buffer, with no host copy of it.</summary>
+    internal void CopyFrom(ReadOnlySpan<float> data)
+    {
+        ThrowIfDisposed();
         if (data.Length > _elementCount)
         {
             throw new ArgumentException($"Data length ({data.Length}) exceeds buffer capacity ({_elementCount})", nameof(data));
         }
 
-        WebGpuNativeBindings.WriteBuffer(_bufferId, data, _offsetBytes);
+        WebGpuNativeBindings.WriteBufferBytes(_bufferId, System.Runtime.InteropServices.MemoryMarshal.AsBytes(data), _offsetBytes);
+    }
+
+    /// <summary>Copies <paramref name="bytes"/> to the start of the buffer, with no host copy of them (a disposed
+    /// buffer throws, as <see cref="CopyBytesFrom"/> does).</summary>
+    internal void CopyBytesFrom(ReadOnlySpan<byte> bytes)
+    {
+        ThrowIfDisposed();
+        if (bytes.Length > SizeInBytes)
+            throw new ArgumentException($"Data length ({bytes.Length} bytes) exceeds buffer capacity ({SizeInBytes} bytes)", nameof(bytes));
+        WebGpuNativeBindings.WriteBufferBytes(_bufferId, bytes, _offsetBytes);
     }
 
     /// <summary>

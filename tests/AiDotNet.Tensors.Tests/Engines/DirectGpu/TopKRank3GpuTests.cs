@@ -13,6 +13,19 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// </summary>
 public class TopKRank3GpuTests
 {
+    // A random permutation of 0 .. n - 1 (Fisher-Yates, in place): distinct values with no sort of random keys.
+    private static int[] Permutation(System.Random rng, int n)
+    {
+        var perm = new int[n];
+        for (int i = 0; i < n; i++) perm[i] = i;
+        for (int i = n - 1; i > 0; i--)
+        {
+            int j = rng.Next(i + 1);
+            (perm[i], perm[j]) = (perm[j], perm[i]);
+        }
+        return perm;
+    }
+
     [SkippableFact]
     public void Rank3_last_axis_topk_matches_the_reference()
     {
@@ -86,7 +99,7 @@ public class TopKRank3GpuTests
         for (int r = 0; r < rows; r++)
         {
             // A random permutation of 0..columns-1 per row, scaled: distinct values, worst cases spread over chunks.
-            var perm = Enumerable.Range(0, columns).OrderBy(_ => rng.Next()).ToArray();
+            var perm = Permutation(rng, columns);
             for (int c = 0; c < columns; c++) data[r * columns + c] = perm[c] * 0.5f - 7f;
         }
         int[] shape = { rows, columns };
@@ -99,6 +112,38 @@ public class TopKRank3GpuTests
         Assert.Equal(new[] { rows, k }, indices.Shape.ToArray());
         Assert.Equal(ev, values.ToArray());
         Assert.Equal(ei, indices.ToArray());
+    }
+
+    /// <summary>
+    /// IEngine.TopK (values and indices as a tuple) on the GPU engine runs the device selection for a float
+    /// largest-first top-k over logits-sized rows, instead of reading the whole input back to the host.
+    /// </summary>
+    [SkippableFact]
+    public void Tuple_topk_runs_on_the_device_and_matches_the_reference()
+    {
+        using var gpu = new DirectGpuTensorEngine();
+        Skip.IfNot(gpu.IsGpuAvailable, "No DirectGpu backend available");
+        const int rows = 6, columns = 50304, k = 64;
+        var rng = RandomHelper.CreateSeededRandom(4242);
+        var data = new float[rows * columns];
+        for (int r = 0; r < rows; r++)
+        {
+            var perm = Permutation(rng, columns);
+            for (int c = 0; c < columns; c++) data[r * columns + c] = perm[c] * 0.25f - 11f;
+        }
+        int[] shape = { rows, columns };
+        int tournamentsBefore = gpu.TopKTournamentsCompleted;
+        var (values, indices) = ((IEngine)gpu).TopK(new Tensor<float>(data, shape), k, -1);
+        Assert.Equal(tournamentsBefore + 1, gpu.TopKTournamentsCompleted);
+        var (ev, ei) = TopKAnyAxisTests.Reference(data, shape, 1, k, largest: true);
+        Assert.Equal(ev, values.ToArray());
+        Assert.Equal(ei, indices.ToArray());
+
+        // Smallest-first stays on the host selection and agrees with the reference too.
+        var (sv, si) = ((IEngine)gpu).TopK(new Tensor<float>(data, shape), 5, 1, largest: false);
+        var (rv, ri) = TopKAnyAxisTests.Reference(data, shape, 1, 5, largest: false);
+        Assert.Equal(rv, sv.ToArray());
+        Assert.Equal(ri, si.ToArray());
     }
 
     /// <summary>

@@ -844,11 +844,12 @@ kernel void topk_axis_serial(
         for (uint column = 0; column < reduceSize; ++column) {
             bool used = false;
             for (uint previous = 0; previous < rank; ++previous)
-                if (uint(indices[outputOffset + previous]) == column) { used = true; break; }
+                if (as_type<uint>(indices[outputOffset + previous]) == column) { used = true; break; }
             float value = input[inputOffset + column];
             if (!used && value > best) { best = value; bestIndex = column; }
         }
-        values[outputOffset + rank] = best; indices[outputOffset + rank] = float(bestIndex);
+        // Raw int32 bits, the IDirectGpuBackend.TopK index contract every backend shares.
+        values[outputOffset + rank] = best; indices[outputOffset + rank] = as_type<float>(bestIndex);
     }
 }
 

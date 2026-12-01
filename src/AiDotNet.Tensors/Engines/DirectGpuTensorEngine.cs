@@ -20775,7 +20775,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // Create output shape [batch, k]
         int[] outputShape = input.Shape._dims.Length > 1 ? [outerSize, k] : [k];
 
-        indices = Tensor<int>.FromGpuBuffer(backend, indicesBuffer, outputShape, GpuTensorRole.Activation, ownsBuffer: true);
+        // Every backend's TopK writes the indices as raw int32 bits (IDirectGpuBackend.TopK), not one float per index;
+        // read as floats they are denormals and every index came back 0.
+        indices = Tensor<int>.FromGpuBuffer(backend, indicesBuffer, outputShape, GpuTensorRole.Activation, ownsBuffer: true,
+            bufferContainsRawInt32: true);
         return Tensor<T>.FromGpuBuffer(backend, valuesBuffer, outputShape, GpuTensorRole.Activation, true);
     }
 

@@ -50,6 +50,18 @@ internal static class MoeKernelTemplate
     /// <summary>The suffix of a GEMM kernel's tensor-core variant (<see cref="TensorCoreKernels"/>).</summary>
     internal const string TensorCoreSuffix = "_tc";
 
+    /// <summary>
+    /// The suffix of a forward GEMM's variant whose expert weights are bf16 (<see cref="TensorCoreKernels"/>): two values
+    /// per 32-bit word, the lower-addressed in the low half, widened as the operand loads, so no fp32 copy of the weights
+    /// is made.
+    /// </summary>
+    internal const string Bf16WeightSuffix = "_bf16w";
+
+    // Element e of a bf16 array packed two per 32-bit word, as fp32 (exact). UBITS/UFLOAT are the template's dialect-neutral
+    // unsigned bit casts (WinogradF23KernelTemplate.Spell).
+    private static string Bf16At(string buffer, string index) =>
+        "UFLOAT(((UBITS(" + buffer + "[(" + index + ") >> 1]) >> (((" + index + ") & 1) * 16)) & 0xFFFFu) << 16)";
+
     /// <summary>Shared floats of a tensor-core GEMM group: A 64 x (16 + 4) and B 16 x (64 + 8).</summary>
     private const int TensorCoreSharedFloats = 64 * 20 + 16 * 72;
 
@@ -130,8 +142,9 @@ internal static class MoeKernelTemplate
 
     // GroupedRowsBody's GEMM on the tensor cores (CUDA, compute capability 8.0+): the same 64 x 64 tile, operands staged
     // 16 deep and the same expert walk, but each of the 8 warps owns a 32 x 16 block of the tile as 2 x 2 m16n8k8 TF32
-    // mma.sync products (fp32 accumulate). Rows of other experts are staged as zeros, so each pass adds only its own
-    // expert's rows. Shared rows are padded (A by 4, B by 8) so the fragment reads hit 32 distinct banks.
+    // mma.sync products (fp32 accumulate). Rows of other experts are staged as zeros; each pass starts from a zero
+    // accumulator and stores only its own expert's rows, so a non-finite weight of one expert (0 * Inf is NaN) never
+    // reaches another expert's rows, as in GroupedRowsBody. Shared rows are padded (A by 4, B by 8) so the fragment reads hit 32 distinct banks.
     private static string GroupedRowsTensorCoreBody(string loadA, string loadB, string store, bool transposedB) => @"
     int tid = lid;
     int t = grp + tileBase;
@@ -143,7 +156,6 @@ internal static class MoeKernelTemplate
     int wr = warp / 4, wc = warp - (warp / 4) * 4;
     int fg = lane / 4, ft = lane - (lane / 4) * 4;
     float acc[16];
-    for (int i = 0; i < 16; i++) acc[i] = 0.0f;
     int lo = 0, hi = G;
     while (lo < hi)
     {
@@ -160,6 +172,7 @@ internal static class MoeKernelTemplate
         int r1 = ge < rowHi ? ge : rowHi;
         if (r1 > r0)
         {
+            for (int i = 0; i < 16; i++) acc[i] = 0.0f;
             for (int k0 = 0; k0 < Kd; k0 += 16)
             {
                 for (int q = 0; q < 4; q++)
@@ -200,26 +213,194 @@ internal static class MoeKernelTemplate
                 }
                 BARRIER();
             }
-        }
-        g++;
-    }
-    for (int mi = 0; mi < 2; mi++)
-    {
-        for (int ni = 0; ni < 2; ni++)
-        {
-            for (int e = 0; e < 4; e++)
+            // This expert's rows only: the mma ran over the whole tile, so the other rows hold 0 * this expert's
+            // weights, which is NaN where a weight is not finite.
+            for (int mi = 0; mi < 2; mi++)
             {
-                int row = row0 + wr * 32 + mi * 16 + fg + (e >= 2 ? 8 : 0);
-                int col = col0 + wc * 16 + ni * 8 + ft * 2 + (e & 1);
-                if (row < M && col < N)
+                for (int ni = 0; ni < 2; ni++)
                 {
-                    float v = acc[(mi * 2 + ni) * 4 + e];
-                    " + store + @"
+                    for (int e = 0; e < 4; e++)
+                    {
+                        int row = row0 + wr * 32 + mi * 16 + fg + (e >= 2 ? 8 : 0);
+                        int col = col0 + wc * 16 + ni * 8 + ft * 2 + (e & 1);
+                        if (row >= r0 && row < r1 && col < N)
+                        {
+                            float v = acc[(mi * 2 + ni) * 4 + e];
+                            " + store + @"
+                        }
+                    }
                 }
             }
         }
+        g++;
     }
 ";
+
+    /// <summary>The suffix of a bf16-weight forward GEMM's cp.async-staged tensor-core variant (<see cref="TensorCoreKernels"/>).</summary>
+    internal const string AsyncStagedSuffix = "_tca";
+
+    // Async-staged layout, per stage: A [64 x 20 floats] (down: h1 then h3, two of them), then B [16 x 36 words of packed
+    // bf16]; three stages, then (down) one 64 x 20 activation tile.
+    private static int AsyncStageFloats(bool down) => (down ? 2 : 1) * 64 * 20 + 16 * 36;
+    private static int AsyncSharedFloats(bool down) => 3 * AsyncStageFloats(down) + (down ? 64 * 20 : 0);
+
+    // One stage's copies (16 bytes each, zero-filled outside the expert's rows and past N): A row ar, k0 + ak .. + 3 per
+    // thread; B row bk, packed words bw .. bw + 3 (bf16 columns bcol .. bcol + 7) for the first 128 threads.
+    private static string AsyncIssue(bool down, string stageOffset, string k0)
+    {
+        int b = down ? 2 * 64 * 20 : 64 * 20;
+        string cp = "asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16, %2;\" :: \"r\"(";
+        string a = down
+            ? cp + "st + (unsigned int)(ar * 20 + ak) * 4u), \"l\"(h13 + abase + " + k0 + " + ak), \"r\"(aok ? 16 : 0));\n"
+              + "            " + cp + "st + (unsigned int)(1280 + ar * 20 + ak) * 4u), \"l\"(h13 + abase + F + " + k0 + " + ak), \"r\"(aok ? 16 : 0));\n"
+            : cp + "st + (unsigned int)(ar * 20 + ak) * 4u), \"l\"(xin + abase + " + k0 + " + ak), \"r\"(aok ? 16 : 0));\n";
+        string be = down
+            ? "long long be = ((long long)g * Kd + " + k0 + " + bk) * N + bcol;"
+            : "long long be = bcol < F ? ((long long)g * Kd + " + k0 + " + bk) * F + bcol : ((long long)g * Kd + " + k0 + " + bk) * F + bcol - F;";
+        string src = down ? "w2" : "(bcol < F ? w1 : w3)";
+        return @"
+        {
+            unsigned int st = smBase + (unsigned int)(" + stageOffset + @") * 4u;
+            " + a + @"
+            if (tid < 128)
+            {
+                " + be + @"
+                const float* gb = " + src + @" + (bok ? (be >> 1) : 0);
+                " + cp + "st + (unsigned int)(" + b + @" + bk * 36 + bw) * 4u), ""l""(gb), ""r""(bok ? 16 : 0));
+            }
+        }";
+    }
+
+    // GroupedRowsTensorCoreBody for the bf16-weight forward GEMMs, with the operands staged by cp.async in a 3-stage
+    // pipeline instead of through registers. Every output element sees the same mma.sync sequence on the same TF32
+    // operands as GroupedRowsTensorCoreBody (the same expert passes, k ascending in steps of 8, the same fragments and
+    // cvt.rna of A; B is packed bf16, exact in TF32, widened at the fragment read), so the results are bit-identical.
+    // down: h1 and h3 are staged raw and the activation silu(h1) * h3 is formed once per step, with the same expression.
+    // Requires Kd % 16 == 0 and N % 8 == 0 (up: F % 64 == 0); AsyncStagingApplies checks it.
+    private static string GroupedRowsAsyncBody(bool down)
+    {
+        int stage = AsyncStageFloats(down), bOff = down ? 2 * 64 * 20 : 64 * 20, act = 3 * stage;
+        return @"
+    int tid = lid;
+    int t = grp + tileBase;
+    int rt = t / tilesN;
+    int ct = t - rt * tilesN;
+    int row0 = rt * 64, col0 = ct * 64;
+    int rowHi = row0 + 64 < M ? row0 + 64 : M;
+    int warp = tid / 32, lane = tid - (tid / 32) * 32;
+    int wr = warp / 4, wc = warp - (warp / 4) * 4;
+    int fg = lane / 4, ft = lane - (lane / 4) * 4;
+    float acc[16];
+    unsigned int smBase = (unsigned int)__cvta_generic_to_shared(sm);
+    int ar = tid / 4, ak = (tid - (tid / 4) * 4) * 4;
+    int bk = (tid & 127) / 8, bw = ((tid & 127) - ((tid & 127) / 8) * 8) * 4;
+    int bcol = col0 + bw * 2;
+    int bok = bcol < N;
+    int nk = Kd / 16;
+    int lo = 0, hi = G;
+    while (lo < hi)
+    {
+        int mid = (lo + hi) / 2;
+        if (TOINT(ends[mid]) > row0) hi = mid; else lo = mid + 1;
+    }
+    int g = lo;
+    while (g < G)
+    {
+        int gs = g == 0 ? 0 : TOINT(ends[g - 1]);
+        if (gs >= rowHi) break;
+        int ge = TOINT(ends[g]);
+        int r0 = gs > row0 ? gs : row0;
+        int r1 = ge < rowHi ? ge : rowHi;
+        if (r1 > r0)
+        {
+            for (int i = 0; i < 16; i++) acc[i] = 0.0f;
+            int arow = row0 + ar;
+            int aok = arow >= r0 && arow < r1;
+            " + (down
+                ? "long long abase = aok ? (long long)arow * F2 : 0;"
+                : "long long abase = aok ? (long long)(TOINT(perm[arow]) / TOPK) * Kd : 0;") + @"
+            for (int s = 0; s < 3; s++)
+            {
+                if (s < nk)" + AsyncIssue(down, "s * " + stage, "s * 16") + @"
+                asm volatile(""cp.async.commit_group;"");
+            }
+            for (int kt = 0; kt < nk; kt++)
+            {
+                asm volatile(""cp.async.wait_group 2;"");
+                BARRIER();
+                int so = (kt - (kt / 3) * 3) * " + stage + @";" + (down ? @"
+                for (int j = 0; j < 4; j++)
+                {
+                    float h = sm[so + ar * 20 + ak + j];
+                    sm[" + act + @" + ar * 20 + ak + j] = (h / (1.0f + EXP(-h))) * sm[so + 1280 + ar * 20 + ak + j];
+                }
+                BARRIER();
+                int ao = " + act + ";" : @"
+                int ao = so;") + @"
+                for (int ks = 0; ks < 16; ks += 8)
+                {
+                    for (int mi = 0; mi < 2; mi++)
+                    {
+                        int ra = ao + (wr * 32 + mi * 16 + fg) * 20 + ks + ft;
+                        unsigned int a0, a1, a2, a3;
+                        asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a0) : ""f""(sm[ra]));
+                        asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a1) : ""f""(sm[ra + 160]));
+                        asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a2) : ""f""(sm[ra + 4]));
+                        asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a3) : ""f""(sm[ra + 164]));
+                        for (int ni = 0; ni < 2; ni++)
+                        {
+                            int bc = wc * 16 + ni * 8 + fg;
+                            int rb = so + " + bOff + @" + (ks + ft) * 36 + (bc >> 1);
+                            int sh = (bc & 1) * 16;
+                            unsigned int b0 = ((__float_as_uint(sm[rb]) >> sh) & 0xFFFFu) << 16;
+                            unsigned int b1 = ((__float_as_uint(sm[rb + 144]) >> sh) & 0xFFFFu) << 16;
+                            float* d = acc + (mi * 2 + ni) * 4;
+                            asm volatile(""mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};""
+                                : ""+f""(d[0]), ""+f""(d[1]), ""+f""(d[2]), ""+f""(d[3])
+                                : ""r""(a0), ""r""(a1), ""r""(a2), ""r""(a3), ""r""(b0), ""r""(b1));
+                        }
+                    }
+                }
+                BARRIER();
+                if (kt + 3 < nk)" + AsyncIssue(down, "so", "(kt + 3) * 16") + @"
+                asm volatile(""cp.async.commit_group;"");
+            }
+            asm volatile(""cp.async.wait_group 0;"");
+            // This expert's rows only (GroupedRowsTensorCoreBody).
+            for (int mi = 0; mi < 2; mi++)
+            {
+                for (int ni = 0; ni < 2; ni++)
+                {
+                    for (int e = 0; e < 4; e++)
+                    {
+                        int row = row0 + wr * 32 + mi * 16 + fg + (e >= 2 ? 8 : 0);
+                        int col = col0 + wc * 16 + ni * 8 + ft * 2 + (e & 1);
+                        if (row >= r0 && row < r1 && col < N)
+                        {
+                            float v = acc[(mi * 2 + ni) * 4 + e];
+                            " + (down ? "o[row * N + col] = v;" : "h13[row * F2 + col] = v;") + @"
+                        }
+                    }
+                }
+            }
+        }
+        g++;
+    }
+";
+    }
+
+    /// <summary>
+    /// Whether the bf16-weight forward GEMMs take their cp.async-staged variant on eligible shapes (default true; the
+    /// register-staged kernel is the fallback). Internal A/B hook for tests and timing, bit-identical either way.
+    /// </summary>
+    internal static bool AsyncStagingEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Whether a bf16-weight forward GEMM runs its cp.async-staged variant: <see cref="AsyncStagingEnabled"/> and a shape
+    /// that keeps every 16-byte copy whole and aligned.
+    /// </summary>
+    internal static bool AsyncStagingApplies(bool up, int n, int kd, int f) =>
+        AsyncStagingEnabled && kd % 16 == 0 && n % 8 == 0 && (!up || f % 64 == 0) && f % 4 == 0;
 
     // Per-expert weight gradient W[g][p][n] = sum over g's rows of A(row, p) C(row, n): P x Nn per expert, tiles of 64.
     private static string WeightGradBody(string loadA, string loadC, string store) => @"
@@ -504,57 +685,107 @@ internal static class MoeKernelTemplate
     // h13 holds 2F floats per row; F2 is spelled out so every kernel keeps the same int list.
     private static string WithF2(string body) => body.Replace("F2", "(2 * F)");
 
-    // The four expert-grouped GEMMs (the forward's up/down projections, the backward's activation and input gradients),
-    // as the portable FMA kernel or its tensor-core variant (named with TensorCoreSuffix).
-    private static WinogradF23KernelTemplate.Spec GroupedGemm(string name, bool tensorCores)
+    /// <summary>
+    /// What a grouped GEMM kernel reads and writes, in the body conventions: its buffers (binding order), the A operand at
+    /// (arow, acol), the B operand at (brow, bcol) of expert g, the epilogue storing v at (row, col), whether B is staged
+    /// reduction-index-fastest (stored [.., n, k]), and the buffers it writes. Every variant of a grouped GEMM (FMA,
+    /// tensor-core, matrix-core) is built from these.
+    /// </summary>
+    internal sealed class GemmOperands
     {
-        string[] buffers;
-        string loadA, loadB, store;
-        bool transposedB;
-        int[] written;
+        internal GemmOperands(string[] buffers, string loadA, string loadB, string store, bool transposedB, int[] written)
+        {
+            Buffers = buffers; LoadA = loadA; LoadB = loadB; Store = store; TransposedB = transposedB; Written = written;
+        }
+
+        internal string[] Buffers { get; }
+        internal string LoadA { get; }
+        internal string LoadB { get; }
+        internal string Store { get; }
+        internal bool TransposedB { get; }
+        internal int[] Written { get; }
+    }
+
+    /// <summary>The operands of the grouped GEMM <paramref name="name"/> (<see cref="Up"/>, <see cref="Down"/>,
+    /// <see cref="DAct"/>, <see cref="DX"/>); <paramref name="bf16Weights"/> reads the forward's weights as packed bf16.</summary>
+    internal static GemmOperands Operands(string name, bool bf16Weights = false)
+    {
+        if (bf16Weights && name != Up && name != Down)
+            throw new System.ArgumentException($"'{name}' has no bf16-weight variant.", nameof(name));
         switch (name)
         {
             case Up:
-                buffers = new[] { "xin", "perm", "w1", "w3", "ends", "h13" };
-                loadA = "xin[(TOINT(perm[arow]) / TOPK) * Kd + acol]";
-                loadB = "bcol < F ? w1[(g * Kd + brow) * F + bcol] : w3[(g * Kd + brow) * F + bcol - F]";
-                store = "h13[row * F2 + col] = v;";
-                transposedB = false; written = new[] { 5 };
-                break;
+                return new(new[] { "xin", "perm", "w1", "w3", "ends", "h13" },
+                    "xin[(TOINT(perm[arow]) / TOPK) * Kd + acol]",
+                    bf16Weights
+                        ? "bcol < F ? " + Bf16At("w1", "(g * Kd + brow) * F + bcol") + " : " + Bf16At("w3", "(g * Kd + brow) * F + bcol - F")
+                        : "bcol < F ? w1[(g * Kd + brow) * F + bcol] : w3[(g * Kd + brow) * F + bcol - F]",
+                    "h13[row * F2 + col] = v;", false, new[] { 5 });
             case Down:
-                buffers = new[] { "h13", "w2", "ends", "o" };
-                loadA = Act;
-                loadB = "w2[(g * Kd + brow) * N + bcol]";
-                store = "o[row * N + col] = v;";
-                transposedB = false; written = new[] { 3 };
-                break;
+                return new(new[] { "h13", "w2", "ends", "o" }, Act,
+                    bf16Weights ? Bf16At("w2", "(g * Kd + brow) * N + bcol") : "w2[(g * Kd + brow) * N + bcol]",
+                    "o[row * N + col] = v;", false, new[] { 3 });
             case DAct:
-                buffers = new[] { "dy", "perm", "gates", "w2", "ends", "h13", "dh13" };
-                loadA = "gates[TOINT(perm[arow])] * dy[(TOINT(perm[arow]) / TOPK) * Kd + acol]";
-                loadB = "w2[(g * N + bcol) * Kd + brow]";
-                store = "float h = h13[row * F2 + col]; float u = h13[row * F2 + F + col]; float sg = 1.0f / (1.0f + EXP(-h)); "
-                    + "dh13[row * F2 + col] = v * u * sg * (1.0f + h * (1.0f - sg)); dh13[row * F2 + F + col] = v * h * sg;";
-                transposedB = true; written = new[] { 6 };
-                break;
+                return new(new[] { "dy", "perm", "gates", "w2", "ends", "h13", "dh13" },
+                    "gates[TOINT(perm[arow])] * dy[(TOINT(perm[arow]) / TOPK) * Kd + acol]",
+                    "w2[(g * N + bcol) * Kd + brow]",
+                    "float h = h13[row * F2 + col]; float u = h13[row * F2 + F + col]; float sg = 1.0f / (1.0f + EXP(-h)); "
+                    + "dh13[row * F2 + col] = v * u * sg * (1.0f + h * (1.0f - sg)); dh13[row * F2 + F + col] = v * h * sg;",
+                    true, new[] { 6 });
             case DX:
-                buffers = new[] { "dh13", "w1", "w3", "ends", "dxs" };
-                loadA = "dh13[arow * Kd + acol]";
-                loadB = "brow < F ? w1[(g * N + bcol) * F + brow] : w3[(g * N + bcol) * F + brow - F]";
-                store = "dxs[row * N + col] = v;";
-                transposedB = true; written = new[] { 4 };
-                break;
+                return new(new[] { "dh13", "w1", "w3", "ends", "dxs" },
+                    "dh13[arow * Kd + acol]",
+                    "brow < F ? w1[(g * N + bcol) * F + brow] : w3[(g * N + bcol) * F + brow - F]",
+                    "dxs[row * N + col] = v;", true, new[] { 4 });
             default:
                 throw new System.ArgumentException($"'{name}' is not a grouped GEMM kernel.", nameof(name));
         }
-        return tensorCores
-            ? new(name + TensorCoreSuffix, buffers, GemmInts, WithF2(GroupedRowsTensorCoreBody(loadA, loadB, store, transposedB)),
-                TensorCoreSharedFloats, written)
-            : new(name, buffers, GemmInts, WithF2(GroupedRowsBody(loadA, loadB, store, transposedB)), 2048, written);
     }
 
     /// <summary>
-    /// The tensor-core variants of the grouped GEMMs (TF32 inputs, fp32 accumulate): HIP-dialect C++ with PTX mma.sync,
-    /// so only the CUDA backend compiles them, and only on compute capability 8.0+.
+    /// The grouped GEMMs a backend's matrix-core variants replace, as (kernel name with <see cref="TensorCoreSuffix"/>,
+    /// base GEMM, bf16 weights): the four expert-grouped GEMMs and the forward's two over bf16 expert weights. The
+    /// weight-gradient GEMMs stay fp32 FMA everywhere.
+    /// </summary>
+    internal static readonly (string Name, string Gemm, bool Bf16Weights)[] MatrixCoreGemms =
+    {
+        (Up + TensorCoreSuffix, Up, false),
+        (Down + TensorCoreSuffix, Down, false),
+        (DAct + TensorCoreSuffix, DAct, false),
+        (DX + TensorCoreSuffix, DX, false),
+        (Up + TensorCoreSuffix + Bf16WeightSuffix, Up, true),
+        (Down + TensorCoreSuffix + Bf16WeightSuffix, Down, true),
+    };
+
+    /// <summary>
+    /// A backend's matrix-core variant of a grouped GEMM in the body conventions: the body <paramref name="body"/> builds
+    /// from the operands of <paramref name="gemm"/>, under the GEMM kernels' int list, named <paramref name="name"/>.
+    /// </summary>
+    internal static WinogradF23KernelTemplate.Spec MatrixCoreSpec(string name, string gemm, bool bf16Weights,
+        System.Func<GemmOperands, string> body, int sharedFloats)
+    {
+        var ops = Operands(gemm, bf16Weights);
+        return new(name, ops.Buffers, GemmInts, WithF2(body(ops)), sharedFloats, ops.Written);
+    }
+
+    // The four expert-grouped GEMMs (the forward's up/down projections, the backward's activation and input gradients),
+    // as the portable FMA kernel or its tensor-core variant (named with TensorCoreSuffix).
+    private static WinogradF23KernelTemplate.Spec GroupedGemm(string name, bool tensorCores, bool bf16Weights = false)
+    {
+        var ops = Operands(name, bf16Weights);
+        string kernel = name + (tensorCores ? TensorCoreSuffix : "") + (bf16Weights ? Bf16WeightSuffix : "");
+        return tensorCores
+            ? new(kernel, ops.Buffers, GemmInts, WithF2(GroupedRowsTensorCoreBody(ops.LoadA, ops.LoadB, ops.Store, ops.TransposedB)),
+                TensorCoreSharedFloats, ops.Written)
+            : new(kernel, ops.Buffers, GemmInts, WithF2(GroupedRowsBody(ops.LoadA, ops.LoadB, ops.Store, ops.TransposedB)), 2048,
+                ops.Written);
+    }
+
+    /// <summary>
+    /// The CUDA-only grouped GEMM variants: the tensor-core GEMMs (TF32 inputs, fp32 accumulate; HIP-dialect C++ with PTX
+    /// mma.sync, compute capability 8.0+), and the forward GEMMs over bf16 expert weights on the tensor cores (a bf16
+    /// value is exact in TF32, so only the activations are rounded). The bf16-weight forward GEMMs on fp32 FMA are in
+    /// <see cref="Kernels"/>, built on every backend.
     /// </summary>
     internal static readonly WinogradF23KernelTemplate.Spec[] TensorCoreKernels =
     {
@@ -562,7 +793,20 @@ internal static class MoeKernelTemplate
         GroupedGemm(Down, tensorCores: true),
         GroupedGemm(DAct, tensorCores: true),
         GroupedGemm(DX, tensorCores: true),
+        GroupedGemm(Up, tensorCores: true, bf16Weights: true),
+        GroupedGemm(Down, tensorCores: true, bf16Weights: true),
+        AsyncStagedGemm(Up),
+        AsyncStagedGemm(Down),
     };
+
+    // The cp.async-staged bf16-weight tensor-core forward GEMMs (bit-identical to their GroupedRowsTensorCoreBody variants).
+    private static WinogradF23KernelTemplate.Spec AsyncStagedGemm(string name)
+    {
+        bool down = name == Down;
+        var buffers = down ? new[] { "h13", "w2", "ends", "o" } : new[] { "xin", "perm", "w1", "w3", "ends", "h13" };
+        return new(name + AsyncStagedSuffix + Bf16WeightSuffix, buffers, GemmInts, WithF2(GroupedRowsAsyncBody(down)),
+            AsyncSharedFloats(down), new[] { down ? 3 : 5 });
+    }
 
     internal static string[] GetTensorCoreKernelNames()
     {
@@ -588,6 +832,8 @@ internal static class MoeKernelTemplate
             DScoresSource(DScoresBody), GroupSize + MaxTopK, new[] { 6 }),
         GroupedGemm(DAct, tensorCores: false),
         GroupedGemm(DX, tensorCores: false),
+        GroupedGemm(Up, tensorCores: false, bf16Weights: true),
+        GroupedGemm(Down, tensorCores: false, bf16Weights: true),
         new(WUp, new[] { "xin", "perm", "dh13", "ends", "dw1", "dw3" }, WgradInts, WithF2(WeightGradBody(
             "xin[(TOINT(perm[row]) / TOPK) * P + pa]",
             "dh13[row * Nn + nc]",

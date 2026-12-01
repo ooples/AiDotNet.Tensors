@@ -12,6 +12,8 @@ namespace AiDotNet.Tensors.Tests.Engines;
 /// independent per-token loop (no sort, no grouping), its per-sequence loads, the selection bias and tie rule, and every
 /// gradient against central finite differences in double.
 /// </summary>
+// Serial with the other DirectGpu MoE classes: the GPU test below scopes the process-wide CudaDispatchPolicy.AllowTF32
+// (MoeFusedPortTests.Fp32Gemms), and an overlapping scope from another class could restore TF32 mid-comparison.
 [Collection("DirectGpuSerial")]
 public class MixtureOfExpertsTests
 {
@@ -186,8 +188,11 @@ public class MixtureOfExpertsTests
     {
         using var gpu = new DirectGpuTensorEngine();
         Skip.IfNot(gpu.IsGpuAvailable, "No DirectGpu backend available.");
-        Skip.IfNot(gpu.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.IMoeKernelBackend moe && moe.MoeKernelsReady,
-            "Fused MoE kernels are not available on this DirectGpu backend.");
+        bool fused;
+        // Under an op lease: GetBackend asserts one under AIDOTNET_GPU_LEASE_STRICT=1.
+        using (gpu.EnterGpuOp())
+            fused = gpu.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.IMoeKernelBackend moe && moe.MoeKernelsReady;
+        Skip.IfNot(fused, "Fused MoE kernels are not available on this DirectGpu backend.");
 
         const int n = 8, d = 6, g = 4, f = 5, k = 2;
         var cpu = new CpuEngine();

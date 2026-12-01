@@ -491,12 +491,29 @@ internal static class HostShadowMemory
         s_arrays.GetValue(array, static key => new Charge((long)key.Length * ElementBytes(key)));
     }
 
-    // Managed element size: Buffer.ByteLength covers primitive arrays; anything else counts as a reference slot.
-    private static long ElementBytes(Array array)
+    private static readonly ConcurrentDictionary<Type, long> s_elementBytes = new();
+
+    // Managed element size, found once per element type: a value type is stored inline at its managed size
+    // (Unsafe.SizeOf<T>; Buffer.ByteLength threw for enums, decimal, Half and structs, which then counted as a reference
+    // slot), a reference type as one reference slot.
+    internal static long ElementBytes(Array array)
     {
-        try { return Buffer.ByteLength(array) / array.Length; }
-        catch (ArgumentException) { return IntPtr.Size; }
+        var elementType = array.GetType().GetElementType();
+        if (elementType is null) return IntPtr.Size;
+        return s_elementBytes.GetOrAdd(elementType, static t =>
+        {
+            if (!t.IsValueType) return IntPtr.Size;
+            try { return s_sizeOf.MakeGenericMethod(t).Invoke(null, null) is int bytes ? bytes : IntPtr.Size; }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or System.Reflection.TargetInvocationException)
+            {
+                return IntPtr.Size;
+            }
+        });
     }
+
+    private static readonly System.Reflection.MethodInfo s_sizeOf =
+        typeof(System.Runtime.CompilerServices.Unsafe).GetMethod(nameof(System.Runtime.CompilerServices.Unsafe.SizeOf))
+        ?? throw new MissingMethodException(nameof(System.Runtime.CompilerServices.Unsafe), nameof(System.Runtime.CompilerServices.Unsafe.SizeOf));
 
     internal static long CurrentBytes => Interlocked.Read(ref s_current);
     internal static long PeakBytes => Interlocked.Read(ref s_peak);

@@ -1242,6 +1242,16 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
     /// </remarks>
     public Vector<T> ToVector()
     {
+        if (!IsSparse)
+        {
+            // Dense storage: one row-major bulk copy (a memmove when contiguous) instead of a per-element
+            // multi-index read, which costs a residency check per element on large outputs such as logits.
+            var dense = new Vector<T>(Length, skipZeroInit: true);
+            using var keepDense = new KeepAliveScope(dense);
+            CopyTo(dense.AsWritableSpanUnmarked());
+            return dense;
+        }
+
         var vector = new Vector<T>(this.Length);
         int index = 0;
 

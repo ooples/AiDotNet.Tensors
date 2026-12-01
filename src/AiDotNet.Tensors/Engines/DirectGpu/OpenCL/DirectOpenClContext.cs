@@ -120,11 +120,21 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         {
             internal readonly IntPtr CompletionEvent;
             internal readonly GCHandle PinnedMemory;
+            // Staging rented from ArrayPool<float>.Shared, returned once the transfer completes (null: not pooled).
+            internal readonly float[]? PooledStaging;
 
-            internal PendingHostTransfer(IntPtr completionEvent, GCHandle pinnedMemory)
+            internal PendingHostTransfer(IntPtr completionEvent, GCHandle pinnedMemory, float[]? pooledStaging)
             {
                 CompletionEvent = completionEvent;
                 PinnedMemory = pinnedMemory;
+                PooledStaging = pooledStaging;
+            }
+
+            // The transfer has completed (or the context is going away after waiting for it): unpin, return the staging.
+            internal void ReleaseHost()
+            {
+                if (PinnedMemory.IsAllocated) PinnedMemory.Free();
+                if (PooledStaging is not null) System.Buffers.ArrayPool<float>.Shared.Return(PooledStaging);
             }
         }
 
@@ -191,16 +201,24 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         /// <c>fixed</c> statement that ends immediately after <c>clEnqueueRead/WriteBuffer</c> is not a valid
         /// asynchronous lifetime: the GC may move that array while the device still owns its pointer.
         /// </summary>
-        internal void TrackHostTransfer(IntPtr completionEvent, GCHandle pinnedMemory)
+        internal void TrackHostTransfer(IntPtr completionEvent, GCHandle pinnedMemory) =>
+            TrackHostTransfer(completionEvent, pinnedMemory, pooledStaging: null);
+
+        /// <summary>
+        /// <see cref="TrackHostTransfer(IntPtr, GCHandle)"/> for a transfer whose host side is an array rented from
+        /// <c>ArrayPool&lt;float&gt;.Shared</c>: it is returned to the pool, after the pin is freed, once the transfer completes.
+        /// </summary>
+        internal void TrackHostTransfer(IntPtr completionEvent, GCHandle pinnedMemory, float[]? pooledStaging)
         {
+            var transfer = new PendingHostTransfer(completionEvent, pinnedMemory, pooledStaging);
             if (completionEvent == IntPtr.Zero)
             {
-                if (pinnedMemory.IsAllocated) pinnedMemory.Free();
+                transfer.ReleaseHost();
                 throw new ArgumentException("An asynchronous host transfer requires a completion event.", nameof(completionEvent));
             }
 
             lock (_retirementLock)
-                _pendingHostTransfers.Add(new PendingHostTransfer(completionEvent, pinnedMemory));
+                _pendingHostTransfers.Add(transfer);
             ReapCompletedResources();
         }
 
@@ -305,7 +323,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                     if (!IsEventComplete(transfer.CompletionEvent)) continue;
                     _pendingHostTransfers.RemoveAt(i);
                     OpenClNativeBindings.ReleaseEvent(transfer.CompletionEvent);
-                    if (transfer.PinnedMemory.IsAllocated) transfer.PinnedMemory.Free();
+                    transfer.ReleaseHost();
                 }
             }
         }
@@ -814,7 +832,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                     {
                         var transfer = _pendingHostTransfers[i];
                         OpenClNativeBindings.ReleaseEvent(transfer.CompletionEvent);
-                        if (transfer.PinnedMemory.IsAllocated) transfer.PinnedMemory.Free();
+                        transfer.ReleaseHost();
                     }
                     _pendingHostTransfers.Clear();
                 }

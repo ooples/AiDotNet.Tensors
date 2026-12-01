@@ -5161,14 +5161,21 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         /// <inheritdoc/>
         public void UploadBufferAsync(float[] data, IGpuBuffer buffer, IGpuStream stream)
         {
+            if (data == null) throw new ArgumentNullException(nameof(data));
+            UploadBufferAsync(data, data.Length, buffer, stream, pooled: false);
+        }
+
+        // Writes data[0 .. count) into buffer on stream; the pin (and, when pooled, the array, rented from
+        // ArrayPool<float>.Shared) is released once the copy completes.
+        private void UploadBufferAsync(float[] data, int count, IGpuBuffer buffer, IGpuStream stream, bool pooled)
+        {
             if (_context == null)
                 throw new GpuCapabilityUnavailableException("OpenCL context not available");
-            if (data == null) throw new ArgumentNullException(nameof(data));
             if (buffer == null) throw new ArgumentNullException(nameof(buffer));
             if (stream == null) throw new ArgumentNullException(nameof(stream));
-            if (data.Length > buffer.Size)
+            if (count > buffer.Size)
                 throw new ArgumentException(
-                    $"Source length {data.Length} exceeds buffer capacity {buffer.Size}.", nameof(data));
+                    $"Source length {count} exceeds buffer capacity {buffer.Size}.", nameof(data));
 
             var openClBuffer = (DirectOpenClGpuBuffer)buffer;
             GCHandle pinned = GCHandle.Alloc(data, GCHandleType.Pinned);
@@ -5183,7 +5190,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                     using var waits = DirectOpenClSubmission.PrepareLocked(stream.Handle, memories);
                     err = OpenClNativeBindings.EnqueueWriteBufferWithEvent(
                         stream.Handle, openClBuffer.Buffer.Handle, 0, UIntPtr.Zero,
-                        (UIntPtr)(data.Length * sizeof(float)), pinned.AddrOfPinnedObject(),
+                        (UIntPtr)((long)count * sizeof(float)), pinned.AddrOfPinnedObject(),
                         waits.Count, waits.Pointer, out transferEvent);
                     if (err == OpenClNativeBindings.CL_SUCCESS)
                         DirectOpenClSubmission.CommitLocked(stream.Handle, memories);
@@ -5193,8 +5200,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                     throw new InvalidOperationException($"clEnqueueWriteBuffer failed: {err}");
 
                 OpenClNativeBindings.Flush(stream.Handle);
-                _context.TrackHostTransfer(transferEvent, pinned);
                 ownershipTransferred = true;
+                _context.TrackHostTransfer(transferEvent, pinned, pooled ? data : null);
             }
             finally
             {
@@ -5207,6 +5214,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                         OpenClNativeBindings.ReleaseEvent(transferEvent);
                     }
                     if (pinned.IsAllocated) pinned.Free();
+                    if (pooled) System.Buffers.ArrayPool<float>.Shared.Return(data);
                 }
             }
         }
@@ -5219,10 +5227,26 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             if (buffer == null) throw new ArgumentNullException(nameof(buffer));
             if (stream == null) throw new ArgumentNullException(nameof(stream));
 
+            if (data.Length > buffer.Size)
+                throw new ArgumentException(
+                    $"Source length {data.Length} exceeds buffer capacity {buffer.Size}.", nameof(data));
+
             // A ReadOnlySpan may point at movable managed memory or the caller's stack. Neither can legally
-            // outlive this asynchronous method, so stage it into an owned array whose pin is retained by the
-            // event-backed array overload until the device copy completes.
-            UploadBufferAsync(data.ToArray(), buffer, stream);
+            // outlive this asynchronous method, so stage it into an array whose pin is retained until the device
+            // copy completes. The array is rented and returned to the pool then: a fresh array per upload made a
+            // host copy the size of every upload (a bf16 weight re-uploaded under a device budget allocated its
+            // whole size each time).
+            var staging = System.Buffers.ArrayPool<float>.Shared.Rent(data.Length);
+            try
+            {
+                data.CopyTo(staging);
+            }
+            catch
+            {
+                System.Buffers.ArrayPool<float>.Shared.Return(staging);
+                throw;
+            }
+            UploadBufferAsync(staging, data.Length, buffer, stream, pooled: true);
         }
 
         /// <inheritdoc/>
