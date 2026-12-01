@@ -388,6 +388,10 @@ var<workgroup> wgEnd: i32;
 
     private const string ActA = "(h13[arow * F2 + acol] / (1.0 + exp(-h13[arow * F2 + acol]))) * h13[arow * F2 + pm.F + acol]";
 
+    // Element e of a bf16 array packed two per 32-bit word (MoeKernelTemplate.Bf16WeightSuffix), as f32 (exact).
+    private static string Bf16At(string buffer, string index) =>
+        "bitcast<f32>(((bitcast<u32>(" + buffer + "[(" + index + ") >> 1u]) >> (u32((" + index + ") & 1) * 16u)) & 0xFFFFu) << 16u)";
+
     private static readonly Dictionary<string, string> Sources = Build();
 
     private static Dictionary<string, string> Build()
@@ -411,6 +415,13 @@ var<workgroup> wgEnd: i32;
             "select(w3[(g * pm.Kd + brow) * pm.F + max(bcol - pm.F, 0)], w1[(g * pm.Kd + brow) * pm.F + min(bcol, pm.F - 1)], bcol < pm.F)",
             "h13[row * F2 + col] = v;", false));
         Add(MoeKernelTemplate.Down, GroupedRows(ActA, "w2[(g * pm.Kd + brow) * pm.N + bcol]", "o[row * pm.N + col] = v;", false));
+        Add(MoeKernelTemplate.Up + MoeKernelTemplate.Bf16WeightSuffix, GroupedRows(
+            "xin[(i32(perm[arow]) / pm.TOPK) * pm.Kd + acol]",
+            "select(" + Bf16At("w3", "(g * pm.Kd + brow) * pm.F + max(bcol - pm.F, 0)") + ", "
+                + Bf16At("w1", "(g * pm.Kd + brow) * pm.F + min(bcol, pm.F - 1)") + ", bcol < pm.F)",
+            "h13[row * F2 + col] = v;", false));
+        Add(MoeKernelTemplate.Down + MoeKernelTemplate.Bf16WeightSuffix, GroupedRows(ActA,
+            Bf16At("w2", "(g * pm.Kd + brow) * pm.N + bcol"), "o[row * pm.N + col] = v;", false));
         Add(MoeKernelTemplate.Combine, CombineBody);
         Add(MoeKernelTemplate.DScores, MoeKernelTemplate.DScoresSource(DScoresBody));
         Add(MoeKernelTemplate.DAct, GroupedRows(

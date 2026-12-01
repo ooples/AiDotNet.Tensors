@@ -259,7 +259,8 @@ public class MoeFusedPortTests
         Skip.IfNot(CudaBackend.IsCudaAvailable, "CUDA is not available.");
         using var backend = new CudaBackend();
         Skip.IfNot(backend.IsAvailable, "CUDA backend did not initialize.");
-        CheckLargeSort(backend);
+        // The 1e-5 checks are exact fp32: TF32 (on by default on Ampere+) rounds x and moves y[4096] by about 2e-5.
+        using (Fp32Gemms()) CheckLargeSort(backend);
     }
 
     [SkippableFact]
@@ -480,6 +481,337 @@ public class MoeFusedPortTests
         var dsOut = backend.DownloadBuffer(rDs);
         Assert.Equal(3.0f, dsOut[(nRoute - 1) * 2]);
         Assert.Equal(0.0f, dsOut[(nRoute - 1) * 2 + 1]);
+    }
+
+    // ---- bf16 expert weights and non-finite weights ---------------------------------------------------------------
+
+    /// <summary>
+    /// The forward GEMMs over bf16 expert weights (<see cref="MoeKernelTemplate.Bf16WeightSuffix"/>, two values per 32-bit
+    /// word) on every backend: bit-identical to the fp32 kernels over the same (bf16-rounded) weights, with no fp32 copy
+    /// of the banks. Only CUDA had them; every other backend reported <see cref="IMoeKernelBackend.MoeBf16WeightGemm"/>
+    /// false, so its MoE forward widened every bank to an fp32 temporary.
+    /// </summary>
+    [SkippableFact]
+    public void OpenCl_bf16_weight_forward_matches_fp32_bit_for_bit()
+    {
+        Skip.IfNot(DirectOpenClContext.IsAvailable && DirectOpenClContext.GetDeviceCount() > 0, "No OpenCL device.");
+        using var backend = new OpenClBackend(deviceIndex: 0);
+        Skip.IfNot(backend.IsAvailable, "OpenCL backend did not initialize.");
+        CheckBf16Weights(backend);
+    }
+
+    [SkippableFact]
+    public void Vulkan_bf16_weight_forward_matches_fp32_bit_for_bit()
+    {
+        var backend = VulkanBackend.Instance;
+        Skip.IfNot(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan with a GLSL compiler is not available.");
+        CheckBf16Weights(backend);
+    }
+
+    [SkippableFact]
+    public void Metal_bf16_weight_forward_matches_fp32_bit_for_bit()
+    {
+        Skip.IfNot(System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.OSX),
+            "Metal is only available on macOS.");
+        using var backend = new MetalBackend();
+        Skip.IfNot(backend.IsAvailable, "Metal is not available.");
+        CheckBf16Weights(backend);
+    }
+
+    [SkippableFact]
+    public void Cuda_bf16_weight_forward_matches_fp32_bit_for_bit()
+    {
+        Skip.IfNot(CudaBackend.IsCudaAvailable, "CUDA is not available.");
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA backend did not initialize.");
+        using (Fp32Gemms()) CheckBf16Weights(backend);
+    }
+
+#if NET7_0_OR_GREATER
+    [SkippableFact]
+    public void WebGpu_bf16_weight_forward_matches_fp32_bit_for_bit()
+    {
+        var backend = DawnHostedWebGpu.BackendOrSkip();
+        CheckBf16Weights(backend);
+    }
+#endif
+
+    /// <summary>
+    /// A row tile shared by two experts, one of whose weights holds NaN and Inf: the other expert's tokens stay finite
+    /// and match the reference, fp32 and bf16 weights alike. The tensor-core GEMMs (CUDA mma.sync, HIP MFMA) run each
+    /// expert's pass over the whole tile with the other rows staged as zeros and kept one accumulator across the passes,
+    /// so 0 * NaN reached every row of the tile; the FMA kernels skip the other rows.
+    /// </summary>
+    [SkippableFact]
+    public void OpenCl_non_finite_expert_weights_stay_in_their_expert()
+    {
+        Skip.IfNot(DirectOpenClContext.IsAvailable && DirectOpenClContext.GetDeviceCount() > 0, "No OpenCL device.");
+        using var backend = new OpenClBackend(deviceIndex: 0);
+        Skip.IfNot(backend.IsAvailable, "OpenCL backend did not initialize.");
+        CheckNonFiniteExpert(backend, 1e-4);
+    }
+
+    [SkippableFact]
+    public void Vulkan_non_finite_expert_weights_stay_in_their_expert()
+    {
+        var backend = VulkanBackend.Instance;
+        Skip.IfNot(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan with a GLSL compiler is not available.");
+        CheckNonFiniteExpert(backend, 1e-4);
+    }
+
+    [SkippableFact]
+    public void Metal_non_finite_expert_weights_stay_in_their_expert()
+    {
+        Skip.IfNot(System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.OSX),
+            "Metal is only available on macOS.");
+        using var backend = new MetalBackend();
+        Skip.IfNot(backend.IsAvailable, "Metal is not available.");
+        CheckNonFiniteExpert(backend, 1e-4);
+    }
+
+    [SkippableFact]
+    public void Cuda_non_finite_expert_weights_stay_in_their_expert()
+    {
+        Skip.IfNot(CudaBackend.IsCudaAvailable, "CUDA is not available.");
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA backend did not initialize.");
+        using (Fp32Gemms()) CheckNonFiniteExpert(backend, 1e-4);
+        bool before = CudaDispatchPolicy.AllowTF32;
+        CudaDispatchPolicy.AllowTF32 = true;
+        try
+        {
+            var moe = (IMoeKernelBackend)backend;
+            if (!moe.MoeTensorCoreGemm) return;   // compute capability below 8.0: no tensor-core GEMMs to check
+            bool staging = MoeKernelTemplate.AsyncStagingEnabled;
+            try
+            {
+                // The register-staged and the cp.async-staged tensor-core bodies (the shape admits both).
+                MoeKernelTemplate.AsyncStagingEnabled = false;
+                CheckNonFiniteExpert(backend, 3e-3);
+                MoeKernelTemplate.AsyncStagingEnabled = true;
+                CheckNonFiniteExpert(backend, 3e-3);
+            }
+            finally
+            {
+                MoeKernelTemplate.AsyncStagingEnabled = staging;
+            }
+        }
+        finally
+        {
+            CudaDispatchPolicy.AllowTF32 = before;
+        }
+    }
+
+#if NET7_0_OR_GREATER
+    [SkippableFact]
+    public void WebGpu_non_finite_expert_weights_stay_in_their_expert()
+    {
+        var backend = DawnHostedWebGpu.BackendOrSkip();
+        CheckNonFiniteExpert(backend, 1e-4);
+    }
+#endif
+
+    /// <summary>
+    /// The cp.async-staged forward GEMMs copy 16 bytes at a time from their operands' base addresses, so they run only
+    /// when every one of those starts on a 16-byte boundary. A CUDA view (a contiguous input at a storage offset) starts
+    /// at its parent's address plus the offset; it used to get the async kernel, whose every copy was then misaligned.
+    /// </summary>
+    [Fact]
+    public void Async_staged_forward_gemms_need_16_byte_aligned_operands()
+    {
+        const int n = 8, d = 16, g = 2, k = 1, f = 64;
+        var s = new MoeShape(n, d, g, k, f, 1);
+        bool before = MoeKernelTemplate.AsyncStagingEnabled;
+        MoeKernelTemplate.AsyncStagingEnabled = true;
+        try
+        {
+            Assert.True(MoeKernelTemplate.AsyncStagingApplies(true, 2 * f, d, f) && MoeKernelTemplate.AsyncStagingApplies(false, d, f, f));
+            string upAsync = MoeKernelTemplate.Up + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string downAsync = MoeKernelTemplate.Down + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string upRegister = MoeKernelTemplate.Up + MoeKernelTemplate.TensorCoreSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string downRegister = MoeKernelTemplate.Down + MoeKernelTemplate.TensorCoreSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+
+            var aligned = ForwardKernels(s, xOffsetBytes: 0, w2OffsetBytes: 0);
+            Assert.Contains(upAsync, aligned);
+            Assert.Contains(downAsync, aligned);
+
+            // x at 4, 8 and 12 bytes past a 16-byte boundary (a view at a storage offset of 1, 2 or 3 floats).
+            foreach (long offset in new[] { 4L, 8L, 12L })
+            {
+                var unalignedX = ForwardKernels(s, xOffsetBytes: offset, w2OffsetBytes: 0);
+                Assert.DoesNotContain(upAsync, unalignedX);
+                Assert.Contains(upRegister, unalignedX);
+                Assert.Contains(downAsync, unalignedX);
+            }
+            var unalignedW2 = ForwardKernels(s, xOffsetBytes: 0, w2OffsetBytes: 4);
+            Assert.Contains(upAsync, unalignedW2);
+            Assert.DoesNotContain(downAsync, unalignedW2);
+            Assert.Contains(downRegister, unalignedW2);
+        }
+        finally
+        {
+            MoeKernelTemplate.AsyncStagingEnabled = before;
+        }
+    }
+
+    // The kernels PortableMoe.Forward launches with bf16 weights on a tensor-core backend, x and w2 at the given byte
+    // offsets from a 256-byte-aligned address.
+    private static System.Collections.Generic.List<string> ForwardKernels(in MoeShape s, long xOffsetBytes, long w2OffsetBytes)
+    {
+        var be = new KernelNameRecordingMoeBackend();
+        IGpuBuffer B(long address) => new AddressOnlyBuffer(new IntPtr(address));
+        PortableMoe.Forward(be, s, B(0x10000 + xOffsetBytes), B(0x20000), null, B(0x30000), B(0x40000),
+            B(0x50000 + w2OffsetBytes), B(0x60000), B(0x70000), B(0x80000), B(0x90000), B(0xA0000), B(0xB0000), B(0xC0000),
+            B(0xD0000), B(0xE0000), B(0xF0000), bf16Weights: true);
+        return be.Launched;
+    }
+
+    private sealed class KernelNameRecordingMoeBackend : IMoeKernelBackend
+    {
+        public System.Collections.Generic.List<string> Launched { get; } = new();
+        public bool MoeKernelsReady => true;
+        public bool MoeTensorCoreGemm => true;
+        public bool MoeBf16WeightGemm => true;
+        public void LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints) => Launched.Add(kernelName);
+    }
+
+    // A device address and nothing else: PortableMoe reads only the handle of a buffer it does not launch on a device.
+    private sealed class AddressOnlyBuffer : IGpuBuffer
+    {
+        public AddressOnlyBuffer(IntPtr handle) => Handle = handle;
+        public IntPtr Handle { get; }
+        public GpuElementType ElementType => GpuElementType.Float32;
+        public int Size => 0;
+        public long SizeInBytes => 0;
+        public void Dispose() { }
+    }
+
+    private static uint Bits(float v) => BitConverter.ToUInt32(BitConverter.GetBytes(v), 0);
+
+    private static float FromBits(uint u) => BitConverter.ToSingle(BitConverter.GetBytes(u), 0);
+
+    // v rounded to bf16 (its upper 16 bits; NaN and Inf stay NaN and Inf).
+    private static Tensor<float> Bf16Rounded(Tensor<float> t)
+    {
+        var r = new Tensor<float>(t._shape.ToArray());
+        var src = t.GetDataArray();
+        var dst = r.GetDataArray();
+        for (int i = 0; i < src.Length; i++) dst[i] = FromBits(Bits(src[i]) & 0xFFFF0000u);
+        return r;
+    }
+
+    // The bf16 values of t two per 32-bit word, the lower-addressed element in the low half (the weight-copy layout).
+    private static float[] PackBf16(Tensor<float> t)
+    {
+        var v = t.GetDataArray();
+        var words = new float[(v.Length + 1) / 2];
+        for (int w = 0; w < words.Length; w++)
+        {
+            uint lo = Bits(v[2 * w]) >> 16;
+            uint hi = 2 * w + 1 < v.Length ? Bits(v[2 * w + 1]) >> 16 : 0u;
+            words[w] = FromBits(lo | (hi << 16));
+        }
+        return words;
+    }
+
+    private sealed class ForwardOutputs
+    {
+        public float[] H13 = Array.Empty<float>();
+        public float[] O = Array.Empty<float>();
+        public float[] Y = Array.Empty<float>();
+    }
+
+    private static ForwardOutputs RunForward(IDirectGpuBackend backend, in MoeShape s, Tensor<float> x, Tensor<float> sc,
+        float[] w1, float[] w3, float[] w2, bool bf16Weights)
+    {
+        var moe = Assert.IsAssignableFrom<IMoeKernelBackend>(backend);
+        IGpuBuffer Out(int count)
+        {
+            var buf = backend.AllocateBuffer(count);
+            backend.Fill(buf, float.NaN, count);
+            return buf;
+        }
+        int nk = s.NK;
+        using var bx = backend.AllocateBuffer(x.ToArray()); using var bs = backend.AllocateBuffer(sc.ToArray());
+        using var bw1 = backend.AllocateBuffer(w1); using var bw3 = backend.AllocateBuffer(w3); using var bw2 = backend.AllocateBuffer(w2);
+        using var ids = Out(nk); using var gates = Out(nk); using var ssum = Out(s.N); using var perm = Out(nk);
+        using var pos = Out(nk); using var ends = Out(s.G); using var loads = Out(s.B * s.G);
+        using var h13 = Out(nk * 2 * s.F); using var o = Out(nk * s.D); using var y = Out(s.N * s.D);
+        PortableMoe.Forward(moe, s, bx, bs, null, bw1, bw3, bw2, ids, gates, ssum, perm, pos, ends, loads, h13, o, y,
+            bf16Weights);
+        backend.Synchronize();
+        return new ForwardOutputs { H13 = backend.DownloadBuffer(h13), O = backend.DownloadBuffer(o), Y = backend.DownloadBuffer(y) };
+    }
+
+    private static void CheckBf16Weights(IDirectGpuBackend backend)
+    {
+        var moe = Assert.IsAssignableFrom<IMoeKernelBackend>(backend);
+        Assert.True(moe.MoeKernelsReady, "the fused MoE kernels did not build");
+        Assert.True(moe.MoeBf16WeightGemm, "the backend has no bf16-weight MoE GEMMs");
+        // Expert boundaries inside 64-row tiles, partial column tiles, D and F off the 16 / 64 tiles, an odd bank size.
+        foreach (var (n, d, g, k, f) in new[] { (70, 24, 6, 2, 20), (37, 13, 5, 3, 7) })
+        {
+            var s = new MoeShape(n, d, g, k, f, 1);
+            var x = Ref.Random<float>(41, -1, 1, n, d);
+            var sc = Ref.Random<float>(42, 0.05, 0.95, n, g);
+            var w1 = Bf16Rounded(Ref.Random<float>(43, -0.5, 0.5, g, d, f));
+            var w3 = Bf16Rounded(Ref.Random<float>(44, -0.5, 0.5, g, d, f));
+            var w2 = Bf16Rounded(Ref.Random<float>(45, -0.5, 0.5, g, f, d));
+            var fp32 = RunForward(backend, s, x, sc, w1.ToArray(), w3.ToArray(), w2.ToArray(), bf16Weights: false);
+            var bf16 = RunForward(backend, s, x, sc, PackBf16(w1), PackBf16(w3), PackBf16(w2), bf16Weights: true);
+            string label = $"N{n} D{d} G{g} K{k} F{f}";
+            SameBits($"h13 {label}", fp32.H13, bf16.H13);
+            SameBits($"o {label}", fp32.O, bf16.O);
+            SameBits($"y {label}", fp32.Y, bf16.Y);
+        }
+    }
+
+    private static void SameBits(string what, float[] expected, float[] actual)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        for (int i = 0; i < expected.Length; i++)
+            Assert.True(Bits(expected[i]) == Bits(actual[i]), $"{what}[{i}]: expected {expected[i]:R}, got {actual[i]:R}");
+    }
+
+    private static void CheckNonFiniteExpert(IDirectGpuBackend backend, double tolerance)
+    {
+        var moe = Assert.IsAssignableFrom<IMoeKernelBackend>(backend);
+        Assert.True(moe.MoeKernelsReady, "the fused MoE kernels did not build");
+        // 40 rows, one 64-row tile, both experts in it; even tokens pick expert 0, odd tokens expert 1. The shape admits
+        // the async-staged CUDA kernels (D % 16, F % 64).
+        const int n = 40, d = 16, g = 2, k = 1, f = 64;
+        var s = new MoeShape(n, d, g, k, f, 1);
+        var x = Ref.Random<float>(51, -1, 1, n, d);
+        var sc = new Tensor<float>(new[] { n, g });
+        for (int t = 0; t < n; t++)
+        {
+            sc[t, 0] = t % 2 == 0 ? 0.9f : 0.1f;
+            sc[t, 1] = t % 2 == 0 ? 0.1f : 0.9f;
+        }
+        var w1 = Bf16Rounded(Ref.Random<float>(52, -0.5, 0.5, g, d, f));
+        var w3 = Bf16Rounded(Ref.Random<float>(53, -0.5, 0.5, g, d, f));
+        var w2 = Bf16Rounded(Ref.Random<float>(54, -0.5, 0.5, g, f, d));
+        // The host reference for expert 0's tokens, which never read expert 1.
+        var expected = Ref.D(new CpuEngine().MoeSwiGluHost(x, sc, null, w1, w3, w2, k, 1, out _, out _));
+        w1[1, 3, 5] = float.NaN;
+        w3[1, 0, 0] = float.PositiveInfinity;
+        w2[1, 7, 2] = float.NegativeInfinity;
+
+        foreach (bool bf16 in new[] { false, true })
+        {
+            if (bf16 && !moe.MoeBf16WeightGemm) continue;
+            var outputs = bf16
+                ? RunForward(backend, s, x, sc, PackBf16(w1), PackBf16(w3), PackBf16(w2), bf16Weights: true)
+                : RunForward(backend, s, x, sc, w1.ToArray(), w3.ToArray(), w2.ToArray(), bf16Weights: false);
+            double scale = Math.Max(1, expected.Max(Math.Abs));
+            for (int t = 0; t < n; t += 2)
+                for (int c = 0; c < d; c++)
+                {
+                    int i = t * d + c;
+                    Assert.True(Math.Abs(expected[i] - outputs.Y[i]) <= tolerance * scale,
+                        $"bf16 {bf16}: y[{t}, {c}] of an expert-0 token: expected {expected[i]:R}, got {outputs.Y[i]:R}");
+                }
+        }
     }
 
     private static void Check(IDirectGpuBackend backend, int n, int d, int g, int k, int f, int b, int empty,

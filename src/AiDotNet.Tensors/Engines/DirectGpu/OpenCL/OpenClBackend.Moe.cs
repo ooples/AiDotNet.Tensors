@@ -9,11 +9,10 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         // 0 not yet asked, 1 ready, 2 declined.
         private int _moeReady;
 
-        bool IMoeKernelBackend.MoeBf16WeightGemm => false;
+        // The bf16-weight forward GEMMs (MoeKernelTemplate.Bf16WeightSuffix) are in the same module as every other MoE kernel.
+        bool IMoeKernelBackend.MoeBf16WeightGemm => ((IMoeKernelBackend)this).MoeKernelsReady;
 
         bool IMoeKernelBackend.MoeTensorCoreGemm => false;
-
-
 
         bool IMoeKernelBackend.MoeKernelsReady
         {

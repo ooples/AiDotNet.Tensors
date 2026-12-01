@@ -12,6 +12,9 @@ namespace AiDotNet.Tensors.Tests.Engines;
 /// independent per-token loop (no sort, no grouping), its per-sequence loads, the selection bias and tie rule, and every
 /// gradient against central finite differences in double.
 /// </summary>
+// Serial with the other DirectGpu MoE classes: the GPU test below scopes the process-wide CudaDispatchPolicy.AllowTF32
+// (MoeFusedPortTests.Fp32Gemms), and an overlapping scope from another class could restore TF32 mid-comparison.
+[Collection("DirectGpuSerial")]
 public class MixtureOfExpertsTests
 {
     internal static Tensor<T> Random<T>(int seed, double lo, double hi, params int[] shape)

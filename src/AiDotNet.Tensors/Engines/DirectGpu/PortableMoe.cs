@@ -138,11 +138,23 @@ internal static class PortableMoe
         name + (be.MoeTensorCoreGemm ? MoeKernelTemplate.TensorCoreSuffix : "") + (bf16Weights ? MoeKernelTemplate.Bf16WeightSuffix : "");
 
     // A forward GEMM's kernel: the cp.async-staged tensor-core variant (bit-identical) when bf16 weights run on the tensor
-    // cores and MoeKernelTemplate.AsyncStagingApplies.
-    private static string ForwardGemmKernel(IMoeKernelBackend be, string name, bool bf16Weights, bool up, int n, int kd, int f) =>
-        bf16Weights && be.MoeTensorCoreGemm && MoeKernelTemplate.AsyncStagingApplies(up, n, kd, f)
+    // cores, MoeKernelTemplate.AsyncStagingApplies, and every operand it copies 16 bytes at a time starts on a 16-byte
+    // boundary (the shape check covers only the offsets within each buffer); otherwise the register-staged variant.
+    private static string ForwardGemmKernel(IMoeKernelBackend be, string name, bool bf16Weights, bool up, int n, int kd, int f,
+        params IGpuBuffer[] staged) =>
+        bf16Weights && be.MoeTensorCoreGemm && MoeKernelTemplate.AsyncStagingApplies(up, n, kd, f) && AsyncAligned(staged)
             ? name + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix
             : GemmKernel(be, name, bf16Weights);
+
+    // The async-staged kernels exist only on CUDA, where a buffer's handle is its device address; a view of a buffer
+    // (CudaBufferView, e.g. a contiguous input at a storage offset) starts at the parent's address plus its byte offset,
+    // which need not be a multiple of 16.
+    private static bool AsyncAligned(IGpuBuffer[] buffers)
+    {
+        foreach (var b in buffers)
+            if ((b.Handle.ToInt64() & 15) != 0) return false;
+        return true;
+    }
 
     private static int[] Gemm(int m, int n, int kd, in MoeShape s) =>
         new[] { m, n, kd, s.G, Tiles(n), 0, s.K, s.F };
@@ -175,9 +187,9 @@ internal static class PortableMoe
             throw new InvalidOperationException("The backend has no bf16-weight MoE GEMMs.");
         LaunchRoute(be, s.N, s.G, s.K, scores, bias, ids, gates, ssum);
         LaunchSort(be, s, ids, perm, pos, ends, loads);
-        Tiled(be, ForwardGemmKernel(be, MoeKernelTemplate.Up, bf16Weights, true, 2 * s.F, s.D, s.F), (long)Tiles(s.NK) * Tiles(2 * s.F), new[] { x, perm, w1, w3, ends, h13 },
+        Tiled(be, ForwardGemmKernel(be, MoeKernelTemplate.Up, bf16Weights, true, 2 * s.F, s.D, s.F, x, w1, w3), (long)Tiles(s.NK) * Tiles(2 * s.F), new[] { x, perm, w1, w3, ends, h13 },
             Gemm(s.NK, 2 * s.F, s.D, s));
-        Tiled(be, ForwardGemmKernel(be, MoeKernelTemplate.Down, bf16Weights, false, s.D, s.F, s.F), (long)Tiles(s.NK) * Tiles(s.D), new[] { h13, w2, ends, o },
+        Tiled(be, ForwardGemmKernel(be, MoeKernelTemplate.Down, bf16Weights, false, s.D, s.F, s.F, h13, w2), (long)Tiles(s.NK) * Tiles(s.D), new[] { h13, w2, ends, o },
             Gemm(s.NK, s.D, s.F, s));
         Elementwise(be, MoeKernelTemplate.Combine, s.N * s.D, new[] { o, pos, gates, y },
             new[] { s.N, s.D, s.K, 1, 0 });

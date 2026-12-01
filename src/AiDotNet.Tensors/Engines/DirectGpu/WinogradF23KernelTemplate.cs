@@ -601,8 +601,8 @@ internal static class WinogradF23KernelTemplate
     }
 
     // The bodies' dialect-neutral spellings: the work-group barrier, fused multiply-add, reciprocal square root, float
-    // maximum, an int parameter's bits read as a float (float parameters ride in the int list), and a float value
-    // converted to int (GLSL has no C cast).
+    // maximum, an int parameter's bits read as a float (float parameters ride in the int list), a float value
+    // converted to int (GLSL has no C cast), and a float's bits as an unsigned int and back (UBITS, UFLOAT).
     private static string Spell(string body, WinogradKernelDialect dialect)
         => body.Replace("BARRIER();", dialect switch
         {
@@ -640,6 +640,20 @@ internal static class WinogradF23KernelTemplate
             WinogradKernelDialect.Glsl => "floatBitsToInt(",
             WinogradKernelDialect.Metal => "as_type<int>(",
             _ => "__float_as_int(",
+        })
+        .Replace("UBITS(", dialect switch
+        {
+            WinogradKernelDialect.OpenCl => "as_uint(",
+            WinogradKernelDialect.Glsl => "floatBitsToUint(",
+            WinogradKernelDialect.Metal => "as_type<uint>(",
+            _ => "__float_as_uint(",
+        })
+        .Replace("UFLOAT(", dialect switch
+        {
+            WinogradKernelDialect.OpenCl => "as_float(",
+            WinogradKernelDialect.Glsl => "uintBitsToFloat(",
+            WinogradKernelDialect.Metal => "as_type<float>(",
+            _ => "__uint_as_float(",
         });
 
     /// <summary>

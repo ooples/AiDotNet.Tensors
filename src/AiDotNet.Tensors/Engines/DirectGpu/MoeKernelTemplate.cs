@@ -57,9 +57,10 @@ internal static class MoeKernelTemplate
     /// </summary>
     internal const string Bf16WeightSuffix = "_bf16w";
 
-    // Element e of a bf16 array packed two per 32-bit word, as fp32 (exact).
+    // Element e of a bf16 array packed two per 32-bit word, as fp32 (exact). UBITS/UFLOAT are the template's dialect-neutral
+    // unsigned bit casts (WinogradF23KernelTemplate.Spell).
     private static string Bf16At(string buffer, string index) =>
-        "__uint_as_float(((__float_as_uint(" + buffer + "[(" + index + ") >> 1]) >> (((" + index + ") & 1) * 16)) & 0xFFFFu) << 16)";
+        "UFLOAT(((UBITS(" + buffer + "[(" + index + ") >> 1]) >> (((" + index + ") & 1) * 16)) & 0xFFFFu) << 16)";
 
     /// <summary>Shared floats of a tensor-core GEMM group: A 64 x (16 + 4) and B 16 x (64 + 8).</summary>
     private const int TensorCoreSharedFloats = 64 * 20 + 16 * 72;
@@ -141,8 +142,9 @@ internal static class MoeKernelTemplate
 
     // GroupedRowsBody's GEMM on the tensor cores (CUDA, compute capability 8.0+): the same 64 x 64 tile, operands staged
     // 16 deep and the same expert walk, but each of the 8 warps owns a 32 x 16 block of the tile as 2 x 2 m16n8k8 TF32
-    // mma.sync products (fp32 accumulate). Rows of other experts are staged as zeros, so each pass adds only its own
-    // expert's rows. Shared rows are padded (A by 4, B by 8) so the fragment reads hit 32 distinct banks.
+    // mma.sync products (fp32 accumulate). Rows of other experts are staged as zeros; each pass starts from a zero
+    // accumulator and stores only its own expert's rows, so a non-finite weight of one expert (0 * Inf is NaN) never
+    // reaches another expert's rows, as in GroupedRowsBody. Shared rows are padded (A by 4, B by 8) so the fragment reads hit 32 distinct banks.
     private static string GroupedRowsTensorCoreBody(string loadA, string loadB, string store, bool transposedB) => @"
     int tid = lid;
     int t = grp + tileBase;
@@ -154,7 +156,6 @@ internal static class MoeKernelTemplate
     int wr = warp / 4, wc = warp - (warp / 4) * 4;
     int fg = lane / 4, ft = lane - (lane / 4) * 4;
     float acc[16];
-    for (int i = 0; i < 16; i++) acc[i] = 0.0f;
     int lo = 0, hi = G;
     while (lo < hi)
     {
@@ -171,6 +172,7 @@ internal static class MoeKernelTemplate
         int r1 = ge < rowHi ? ge : rowHi;
         if (r1 > r0)
         {
+            for (int i = 0; i < 16; i++) acc[i] = 0.0f;
             for (int k0 = 0; k0 < Kd; k0 += 16)
             {
                 for (int q = 0; q < 4; q++)
@@ -211,24 +213,26 @@ internal static class MoeKernelTemplate
                 }
                 BARRIER();
             }
-        }
-        g++;
-    }
-    for (int mi = 0; mi < 2; mi++)
-    {
-        for (int ni = 0; ni < 2; ni++)
-        {
-            for (int e = 0; e < 4; e++)
+            // This expert's rows only: the mma ran over the whole tile, so the other rows hold 0 * this expert's
+            // weights, which is NaN where a weight is not finite.
+            for (int mi = 0; mi < 2; mi++)
             {
-                int row = row0 + wr * 32 + mi * 16 + fg + (e >= 2 ? 8 : 0);
-                int col = col0 + wc * 16 + ni * 8 + ft * 2 + (e & 1);
-                if (row < M && col < N)
+                for (int ni = 0; ni < 2; ni++)
                 {
-                    float v = acc[(mi * 2 + ni) * 4 + e];
-                    " + store + @"
+                    for (int e = 0; e < 4; e++)
+                    {
+                        int row = row0 + wr * 32 + mi * 16 + fg + (e >= 2 ? 8 : 0);
+                        int col = col0 + wc * 16 + ni * 8 + ft * 2 + (e & 1);
+                        if (row >= r0 && row < r1 && col < N)
+                        {
+                            float v = acc[(mi * 2 + ni) * 4 + e];
+                            " + store + @"
+                        }
+                    }
                 }
             }
         }
+        g++;
     }
 ";
 
@@ -287,7 +291,6 @@ internal static class MoeKernelTemplate
     int wr = warp / 4, wc = warp - (warp / 4) * 4;
     int fg = lane / 4, ft = lane - (lane / 4) * 4;
     float acc[16];
-    for (int i = 0; i < 16; i++) acc[i] = 0.0f;
     unsigned int smBase = (unsigned int)__cvta_generic_to_shared(sm);
     int ar = tid / 4, ak = (tid - (tid / 4) * 4) * 4;
     int bk = (tid & 127) / 8, bw = ((tid & 127) - ((tid & 127) / 8) * 8) * 4;
@@ -310,6 +313,7 @@ internal static class MoeKernelTemplate
         int r1 = ge < rowHi ? ge : rowHi;
         if (r1 > r0)
         {
+            for (int i = 0; i < 16; i++) acc[i] = 0.0f;
             int arow = row0 + ar;
             int aok = arow >= r0 && arow < r1;
             " + (down
@@ -362,24 +366,25 @@ internal static class MoeKernelTemplate
                 asm volatile(""cp.async.commit_group;"");
             }
             asm volatile(""cp.async.wait_group 0;"");
-        }
-        g++;
-    }
-    for (int mi = 0; mi < 2; mi++)
-    {
-        for (int ni = 0; ni < 2; ni++)
-        {
-            for (int e = 0; e < 4; e++)
+            // This expert's rows only (GroupedRowsTensorCoreBody).
+            for (int mi = 0; mi < 2; mi++)
             {
-                int row = row0 + wr * 32 + mi * 16 + fg + (e >= 2 ? 8 : 0);
-                int col = col0 + wc * 16 + ni * 8 + ft * 2 + (e & 1);
-                if (row < M && col < N)
+                for (int ni = 0; ni < 2; ni++)
                 {
-                    float v = acc[(mi * 2 + ni) * 4 + e];
-                    " + (down ? "o[row * N + col] = v;" : "h13[row * F2 + col] = v;") + @"
+                    for (int e = 0; e < 4; e++)
+                    {
+                        int row = row0 + wr * 32 + mi * 16 + fg + (e >= 2 ? 8 : 0);
+                        int col = col0 + wc * 16 + ni * 8 + ft * 2 + (e & 1);
+                        if (row >= r0 && row < r1 && col < N)
+                        {
+                            float v = acc[(mi * 2 + ni) * 4 + e];
+                            " + (down ? "o[row * N + col] = v;" : "h13[row * F2 + col] = v;") + @"
+                        }
+                    }
                 }
             }
         }
+        g++;
     }
 ";
     }
@@ -735,8 +740,9 @@ internal static class MoeKernelTemplate
 
     /// <summary>
     /// The CUDA-only grouped GEMM variants: the tensor-core GEMMs (TF32 inputs, fp32 accumulate; HIP-dialect C++ with PTX
-    /// mma.sync, compute capability 8.0+), and the forward GEMMs over bf16 expert weights, both on fp32 FMA and on the
-    /// tensor cores (a bf16 value is exact in TF32, so only the activations are rounded).
+    /// mma.sync, compute capability 8.0+), and the forward GEMMs over bf16 expert weights on the tensor cores (a bf16
+    /// value is exact in TF32, so only the activations are rounded). The bf16-weight forward GEMMs on fp32 FMA are in
+    /// <see cref="Kernels"/>, built on every backend.
     /// </summary>
     internal static readonly WinogradF23KernelTemplate.Spec[] TensorCoreKernels =
     {
@@ -744,8 +750,6 @@ internal static class MoeKernelTemplate
         GroupedGemm(Down, tensorCores: true),
         GroupedGemm(DAct, tensorCores: true),
         GroupedGemm(DX, tensorCores: true),
-        GroupedGemm(Up, tensorCores: false, bf16Weights: true),
-        GroupedGemm(Down, tensorCores: false, bf16Weights: true),
         GroupedGemm(Up, tensorCores: true, bf16Weights: true),
         GroupedGemm(Down, tensorCores: true, bf16Weights: true),
         AsyncStagedGemm(Up),
@@ -785,6 +789,8 @@ internal static class MoeKernelTemplate
             DScoresSource(DScoresBody), GroupSize + MaxTopK, new[] { 6 }),
         GroupedGemm(DAct, tensorCores: false),
         GroupedGemm(DX, tensorCores: false),
+        GroupedGemm(Up, tensorCores: false, bf16Weights: true),
+        GroupedGemm(Down, tensorCores: false, bf16Weights: true),
         new(WUp, new[] { "xin", "perm", "dh13", "ends", "dw1", "dw3" }, WgradInts, WithF2(WeightGradBody(
             "xin[(TOINT(perm[row]) / TOPK) * P + pa]",
             "dh13[row * Nn + nc]",
