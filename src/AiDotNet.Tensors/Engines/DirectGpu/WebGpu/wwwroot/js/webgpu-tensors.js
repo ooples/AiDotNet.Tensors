@@ -473,6 +473,34 @@ export function writeBufferBase64(bufferId, base64, offsetBytes) {
 }
 
 /**
+ * Writes bytes, given as a memory view over the caller's span, to a GPU buffer. A length that is not a multiple of four
+ * is padded with zeros. The view is valid only during this call; queue.writeBuffer copies the bytes before returning,
+ * so a whole-word length is written straight from the WebAssembly heap with no copy here.
+ * @param {number} bufferId - Buffer handle ID.
+ * @param {object} view - An IMemoryView (the .NET runtime's JSType.MemoryView) of the bytes.
+ * @param {number} offsetBytes - Offset in bytes.
+ */
+export function writeBufferBytes(bufferId, view, offsetBytes) {
+    if (!device || !queue) return;
+
+    const buffer = buffers.get(bufferId);
+    if (!buffer) {
+        console.error(`Buffer ${bufferId} not found`);
+        return;
+    }
+
+    const length = view.byteLength;
+    if ((length & 3) === 0 && typeof view._unsafe_create_view === 'function') {
+        const bytes = view._unsafe_create_view();
+        queue.writeBuffer(buffer, offsetBytes, bytes.buffer, bytes.byteOffset, length);
+        return;
+    }
+    const padded = new Uint8Array((length + 3) & ~3);
+    view.copyTo(padded);
+    queue.writeBuffer(buffer, offsetBytes, padded);
+}
+
+/**
  * Reads bytes from a GPU buffer as base64.
  * @param {number} bufferId - Buffer handle ID.
  * @param {number} sizeBytes - Size to read in bytes.

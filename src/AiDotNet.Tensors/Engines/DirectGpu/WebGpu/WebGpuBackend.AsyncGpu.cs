@@ -29,8 +29,21 @@ public sealed partial class WebGpuBackend : IAsyncGpuBackend
 
     public void UploadBufferAsync(float[] data, IGpuBuffer buffer, IGpuStream stream)
         => InOrderAsyncGpu.UploadBufferAsync(this, data, buffer, stream);
+    // Written straight into the destination: the bytes cross to the device queue before this returns (see
+    // WebGpuNativeBindings.WriteBufferBytes), ordered after every dispatch submitted so far and before every later one,
+    // as UploadBufferInPlace is. It used to copy the span to a new array and stage that through a second device buffer:
+    // a host array the size of every upload (each re-upload of an evicted bf16 weight).
     public void UploadBufferAsync(ReadOnlySpan<float> data, IGpuBuffer buffer, IGpuStream stream)
-        => InOrderAsyncGpu.UploadBufferAsync(this, data.ToArray(), buffer, stream);
+    {
+        if (buffer is null) throw new ArgumentNullException(nameof(buffer));
+        if (stream is null) throw new ArgumentNullException(nameof(stream));
+        ThrowIfNotInitialized();
+        if (data.Length > buffer.Size)
+            throw new ArgumentException($"Host data ({data.Length}) exceeds buffer capacity ({buffer.Size}).", nameof(data));
+        if (data.IsEmpty) return;
+        AsWebGpu(buffer).CopyFrom(data);
+        GpuLaunchProbe.OnUpload((long)data.Length * sizeof(float), GpuBackendType.WebGpu);
+    }
     public void DownloadBufferAsync(IGpuBuffer buffer, float[] destination, IGpuStream stream)
         => InOrderAsyncGpu.DownloadBufferAsync(this, buffer, destination, stream);
     public IGpuBuffer AllocateBufferAsync(float[] data, IGpuStream stream) => InOrderAsyncGpu.AllocateBufferAsync(this, data, stream);
