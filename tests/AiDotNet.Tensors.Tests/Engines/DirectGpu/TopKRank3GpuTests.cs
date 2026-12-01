@@ -13,6 +13,19 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// </summary>
 public class TopKRank3GpuTests
 {
+    // A random permutation of 0 .. n - 1 (Fisher-Yates, in place): distinct values with no sort of random keys.
+    private static int[] Permutation(System.Random rng, int n)
+    {
+        var perm = new int[n];
+        for (int i = 0; i < n; i++) perm[i] = i;
+        for (int i = n - 1; i > 0; i--)
+        {
+            int j = rng.Next(i + 1);
+            (perm[i], perm[j]) = (perm[j], perm[i]);
+        }
+        return perm;
+    }
+
     [SkippableFact]
     public void Rank3_last_axis_topk_matches_the_reference()
     {
@@ -86,7 +99,7 @@ public class TopKRank3GpuTests
         for (int r = 0; r < rows; r++)
         {
             // A random permutation of 0..columns-1 per row, scaled: distinct values, worst cases spread over chunks.
-            var perm = Enumerable.Range(0, columns).OrderBy(_ => rng.Next()).ToArray();
+            var perm = Permutation(rng, columns);
             for (int c = 0; c < columns; c++) data[r * columns + c] = perm[c] * 0.5f - 7f;
         }
         int[] shape = { rows, columns };
@@ -115,7 +128,7 @@ public class TopKRank3GpuTests
         var data = new float[rows * columns];
         for (int r = 0; r < rows; r++)
         {
-            var perm = Enumerable.Range(0, columns).OrderBy(_ => rng.Next()).ToArray();
+            var perm = Permutation(rng, columns);
             for (int c = 0; c < columns; c++) data[r * columns + c] = perm[c] * 0.25f - 11f;
         }
         int[] shape = { rows, columns };
