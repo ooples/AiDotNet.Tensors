@@ -472,6 +472,19 @@ public sealed unsafe partial class VulkanBackend
         _transfer.CopyToDevice(vb.Staging, vb.Storage);
     }
 
+    // Copies 32-bit words as raw bits (a NaN payload and a double's halves are preserved).
+    private const string WordCopyKernel = @"#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer A { uint a[]; };
+layout(set = 0, binding = 1) writeonly buffer B { uint b[]; };
+layout(push_constant) uniform P { uint srcOffset; uint dstOffset; uint count; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    b[p.dstOffset + i] = a[p.srcOffset + i];
+}
+";
+
     public void Copy(IGpuBuffer source, int srcOffset, IGpuBuffer destination, int destOffset, int size)
     {
         EnsureInitialized();
@@ -503,6 +516,23 @@ public sealed unsafe partial class VulkanBackend
         {
             GpuCopyLayout.ThroughScratch(this, source, srcOffset, destination, destOffset, size);
             return;
+        }
+
+        // A whole-word copy runs as a compute dispatch on the deferred queue, ordered with the kernels around it by
+        // the dispatch barriers. The transfer path submits and waits on a fence, which made every device copy (a taped
+        // in-place op's snapshot, a deferred result's clone) a host synchronization.
+        if (width % 4 == 0 && IsGlslCompilerAvailable)
+        {
+            ulong wordsPerElement = width / 4;
+            ulong words = checked((ulong)size * wordsPerElement);
+            ulong srcWord = checked((ulong)srcOffset * wordsPerElement);
+            ulong dstWord = checked((ulong)destOffset * wordsPerElement);
+            if (words <= int.MaxValue && srcWord <= uint.MaxValue && dstWord <= uint.MaxValue)
+            {
+                GlslUnaryOp(WordCopyKernel, source, destination, (int)words,
+                    new[] { (uint)srcWord, (uint)dstWord, (uint)words }, 3 * sizeof(uint));
+                return;
+            }
         }
 
         GpuLaunchProbe.OnLaunch();
