@@ -992,23 +992,22 @@ void main()
         if (size > a.Size) throw new ArgumentOutOfRangeException(nameof(size), $"Size ({size}) exceeds buffer A length ({a.Size}).");
         if (size > b.Size) throw new ArgumentOutOfRangeException(nameof(size), $"Size ({size}) exceeds buffer B length ({b.Size}).");
 
-        // Zero result first to ensure deterministic output
-        Scale(result, result, 0f, Math.Max(1, result.Size));
-
-        // Direct GPU dispatch using pre-compiled DotProduct SPIR-V kernel
-        var vbA = AsVulkan(a);
-        var vbB = AsVulkan(b);
-        var vbR = AsVulkan(result);
-
-        var pipeline = GetOrCreatePipeline(VulkanKernelType.DotProduct, 3, sizeof(uint));
-        if (pipeline is null)
-            throw new InvalidOperationException("Failed to create DotProduct pipeline.");
-
-        var threadRes = _device.AcquireThreadResources();
-        lock (_computeLock)
+        // The products, then their sum into result[0] through the row sum (split across workgroups for a long vector).
+        // This ran the hand-assembled DotProduct SPIR-V, which (as its own remarks say) only writes c[idx] = a[idx] *
+        // b[idx] and never reduces: result[0] came back a[0] * b[0] (sum of squares 0.377 for a true 1371.4), and every
+        // other invocation wrote past a one-element result buffer.
+        // Inside a batch the dispatches are only recorded: the queued release holds the products until they have run.
+        var release = (IQueuedBufferRelease)this;
+        IGpuBuffer products;
+        using (DeviceMemoryReclaim.EnterScopedScratch()) products = AllocateBuffer(size);
+        try
         {
-            pipeline.UpdateDescriptorSet(vbA.Storage, vbB.Storage, vbR.Storage);
-            RecordAndExecuteComputeUnlocked(pipeline, size, threadRes);
+            Multiply(a, b, products, size);
+            SumAxis(products, result, 1, size);
+        }
+        finally
+        {
+            release.ReleaseAfterQueuedWork(products);
         }
     }
 

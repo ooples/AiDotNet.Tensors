@@ -209,6 +209,22 @@ public sealed class DawnHostedWebGpuBackendTests
     }
 
     [SkippableFact]
+    public void EyeAndDotProduct_MatchTheCpu()
+    {
+        // Pins the WebGPU equivalents of the Vulkan eye (push constant) and dot-product (no reduction) defects.
+        var backend = DawnHostedWebGpu.BackendOrSkip();
+        using var direct = new DirectGpuEngine(backend, borrowsBackend: true);
+        using var gpu = new DirectGpuTensorEngine(direct);
+        Assert.Equal(new CpuEngine().TensorEye<float>(5).ToArray(), ((IEngine)gpu).TensorEye<float>(5).ToArray());
+        var rng = new Random(91);
+        var x = new float[70001];
+        double expected = 0;
+        for (int i = 0; i < x.Length; i++) { x[i] = (float)(rng.NextDouble() * 2 - 1); expected += (double)x[i] * x[i]; }
+        float got = ((IEngine)gpu).TensorSumOfSquares(new AiDotNet.Tensors.LinearAlgebra.Tensor<float>(x, new[] { x.Length }));
+        Assert.True(Math.Abs(got - expected) <= 1e-4 * expected, $"sum of squares: gpu {got}, cpu {expected}");
+    }
+
+    [SkippableFact]
     public void BorrowedEngineDisposal_PreservesSharedBackend()
     {
         var backend = DawnHostedWebGpu.BackendOrSkip();

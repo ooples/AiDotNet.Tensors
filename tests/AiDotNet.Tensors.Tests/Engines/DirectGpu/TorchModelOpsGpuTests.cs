@@ -621,6 +621,46 @@ public abstract class TorchModelOpsGpuTestsBase
         }
     }
 
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(7)]
+    public void Eye_HasOnesOnTheWholeDiagonal(int n)
+    {
+        // Vulkan pushed the element count n * n where its shader reads the side n, so only [0, 0] was set.
+        var gpu = GpuOrSkip();
+        var expected = new CpuEngine().TensorEye<float>(n).ToArray();
+        AssertClose($"eye({n})", expected, ((IEngine)gpu).TensorEye<float>(n).ToArray(), 0);
+    }
+
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(300)]
+    [InlineData(4096)]
+    [InlineData(70001)]
+    public void SumOfSquaresAndDotProduct_ReduceTheWholeVector(int length)
+    {
+        // Vulkan's DotProduct ran a SPIR-V kernel that only formed the products: result[0] was x[0]^2 (0.377 for a sum
+        // of squares of 1371.4), and the other invocations wrote past the one-element result.
+        var gpu = GpuOrSkip();
+        var x = Rand(91, 1.0, length);
+        var y = Rand(92, 1.0, length);
+        double sumSq = 0, dot = 0;
+        float[] xs = x.ToArray(), ys = y.ToArray();
+        for (int i = 0; i < length; i++) { sumSq += (double)xs[i] * xs[i]; dot += (double)xs[i] * ys[i]; }
+        float gotSumSq = ((IEngine)gpu).TensorSumOfSquares(gpu.TensorMultiplyScalar(Copy(x), 1f));
+        Assert.True(Math.Abs(gotSumSq - sumSq) <= 1e-4 * Math.Max(1, sumSq), $"sum of squares ({length}): gpu {gotSumSq}, cpu {sumSq}");
+
+        var backend = gpu.GetBackend()!;
+        using var a = backend.AllocateBuffer(xs);
+        using var b = backend.AllocateBuffer(ys);
+        // A guard past the one-element result: a kernel writing out of bounds lands here first.
+        using var result = backend.AllocateBuffer(new float[] { 123f, 7f, 7f, 7f });
+        backend.DotProduct(a, b, result, length);
+        var got = backend.DownloadBuffer(result);
+        Assert.True(Math.Abs(got[0] - dot) <= 1e-4 * Math.Max(1, Math.Abs(dot)), $"dot ({length}): gpu {got[0]}, cpu {dot}");
+    }
+
     [SkippableFact]
     public void ComposedOps_MatchCpu_AndStayOnDevice()
     {
