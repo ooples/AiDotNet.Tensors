@@ -1,11 +1,13 @@
 #if NET6_0_OR_GREATER
 using System;
 using System.Collections.Generic;
+using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.DirectGpu.HIP;
 using AiDotNet.Tensors.Engines.DirectGpu.OpenCL;
 using AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
 using AiDotNet.Tensors.Helpers;
+using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
@@ -254,9 +256,93 @@ public sealed class BackendContractParityTests
         Assert.Equal(5 * size + 4, got[1]);          // x 1.5 -> 2 .. 3.5 -> 4, y 2.5 -> 3 .. 4.5 -> 5: max at (5, 4)
     }
 
+    // RoI bins whose edges are exact integers: a box of m * out pixels split into out bins. The CPU divides in IEEE
+    // float (RoIPool) or double (the others), so every edge lands on its integer. A device division that is not
+    // correctly rounded (WGSL, GLSL and OpenCL allow ulps of error; fast-math CUDA and Metal too) returned 3/3 as
+    // 0.99999994 on Dawn, which moved a window a row up, or adds a sample row to RoIAlign's average. RoIPool's maxima
+    // of exact values must match bit for bit; every pooled channel is monotonic (decreasing or increasing), so a
+    // window that starts early or ends late changes the answer. The align planes are quadratic, so an extra sample
+    // row changes the average.
+    internal static void CheckRoiBinDivision(IDirectGpuBackend backend)
+    {
+        var roi = Assert.IsAssignableFrom<IRoiBackend>(backend);
+        var cpu = new CpuEngine();
+        const int size = 24;
+        foreach (int o in new[] { 3, 5, 6, 7 })
+        {
+            // Boxes (0, 1, 1, ...) spanning m * o pixels, m = 1..3; RoIPool counts both corners, the others do not.
+            var poolBoxes = new List<float>();
+            var spanBoxes = new List<float>();
+            for (int m = 1; m <= 3; m++)
+            {
+                poolBoxes.AddRange(new[] { 0f, 1f, 1f, 1f + m * o - 1, 1f + m * o - 1 });
+                spanBoxes.AddRange(new[] { 0f, 1f, 1f, 1f + m * o, 1f + (4 - m) * o });
+            }
+            int k = 3;
+
+            // RoIPool: channel 0 decreasing (its max is the window's first pixel), channel 1 increasing (its last).
+            var monotonic = new float[2 * size * size];
+            for (int i = 0; i < size * size; i++) { monotonic[i] = -i; monotonic[size * size + i] = i; }
+            var pool = cpu.RoIPool(new Tensor<float>(monotonic, new[] { 1, 2, size, size }),
+                new Tensor<float>(poolBoxes.ToArray(), new[] { k, 5 }), o, o, 1f).ToArray();
+            using (var x = backend.AllocateBuffer(monotonic))
+            using (var b = backend.AllocateBuffer(poolBoxes.ToArray()))
+            using (var y = backend.AllocateBuffer(new float[pool.Length]))
+            {
+                roi.RoIPool(x, b, y, 1, 2, size, size, k, o, o, 1f);
+                Assert.Equal(pool, backend.DownloadBuffer(y));
+            }
+
+            // PsRoIPool: o * o channels (one per bin), each increasing or decreasing by parity.
+            int psC = o * o;
+            var psMonotonic = new float[psC * size * size];
+            for (int c = 0; c < psC; c++)
+                for (int i = 0; i < size * size; i++) psMonotonic[c * size * size + i] = (c & 1) == 0 ? -i : i;
+            var psPool = cpu.PsRoIPool(new Tensor<float>(psMonotonic, new[] { 1, psC, size, size }),
+                new Tensor<float>(spanBoxes.ToArray(), new[] { k, 5 }), o, o, 1, 1f).ToArray();
+            using (var x = backend.AllocateBuffer(psMonotonic))
+            using (var b = backend.AllocateBuffer(spanBoxes.ToArray()))
+            using (var y = backend.AllocateBuffer(new float[psPool.Length]))
+            {
+                roi.PsRoIPool(x, b, y, 1, psC, size, size, k, o, o, 1, 1f);
+                // An average (float on the device, double on the CPU); a window off by a pixel moves it by >= 0.5.
+                AssertRelative(psPool, backend.DownloadBuffer(y), $"PsRoIPool out={o}");
+            }
+
+            // RoIAlign and PsRoIAlign with the adaptive sample count ceil(roi / out) = m.
+            var quadratic = new float[psC * size * size];
+            for (int c = 0; c < psC; c++)
+                for (int yy = 0; yy < size; yy++)
+                    for (int xx = 0; xx < size; xx++)
+                        quadratic[(c * size + yy) * size + xx] = 0.01f * (yy * yy + 3 * xx * xx) + c;
+            var spans = new Tensor<float>(spanBoxes.ToArray(), new[] { k, 5 });
+            var align = cpu.RoIAlign(new Tensor<float>(quadratic, new[] { 1, psC, size, size }), spans, o, o, 1f, 0, false).ToArray();
+            var psAlign = cpu.PsRoIAlign(new Tensor<float>(quadratic, new[] { 1, psC, size, size }), spans, o, o, 1, 1f, 0).ToArray();
+            using (var x = backend.AllocateBuffer(quadratic))
+            using (var b = backend.AllocateBuffer(spanBoxes.ToArray()))
+            using (var y = backend.AllocateBuffer(new float[align.Length]))
+            using (var ps = backend.AllocateBuffer(new float[psAlign.Length]))
+            {
+                roi.RoIAlign(x, b, y, 1, psC, size, size, k, o, o, 1f, 0, false);
+                roi.PsRoIAlign(x, b, ps, 1, psC, size, size, k, o, o, 1, 1f, 0);
+                AssertRelative(align, backend.DownloadBuffer(y), $"RoIAlign out={o}");
+                AssertRelative(psAlign, backend.DownloadBuffer(ps), $"PsRoIAlign out={o}");
+            }
+        }
+    }
+
+    private static void AssertRelative(float[] expected, float[] actual, string what)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        for (int i = 0; i < expected.Length; i++)
+            Assert.True(MathF.Abs(expected[i] - actual[i]) <= 1e-5f * MathF.Max(1f, MathF.Abs(expected[i])),
+                $"{what} element {i}: expected {expected[i]:R}, got {actual[i]:R}");
+    }
+
     private static void Check(IDirectGpuBackend backend)
     {
         CheckRoiPoolRounding(backend);
+        CheckRoiBinDivision(backend);
         CheckFp16(backend);
         CheckFusedIndex(backend);
         CheckDeviceOps(backend);
@@ -283,6 +369,9 @@ public sealed class BackendContractParityTests
     // ties-to-even, the regression this guards against.
     [SkippableFact]
     public void WebGpu_RoiPool_RoundsHalfAwayFromZero() => CheckRoiPoolRounding(DawnHostedWebGpu.BackendOrSkip());
+
+    [SkippableFact]
+    public void WebGpu_RoiBins_DivideAsTheCpuDoes() => CheckRoiBinDivision(DawnHostedWebGpu.BackendOrSkip());
 #endif
 
     [SkippableFact]

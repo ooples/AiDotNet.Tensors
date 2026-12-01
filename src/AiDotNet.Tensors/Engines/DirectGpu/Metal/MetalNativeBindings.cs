@@ -252,6 +252,37 @@ public static class MetalNativeBindings
     [DllImport(LibObjc, EntryPoint = "objc_release")]
     public static extern void Release(IntPtr obj);
 
+    [DllImport(LibObjc, EntryPoint = "objc_autoreleasePoolPush")]
+    internal static extern IntPtr AutoreleasePoolPush();
+
+    [DllImport(LibObjc, EntryPoint = "objc_autoreleasePoolPop")]
+    internal static extern void AutoreleasePoolPop(IntPtr pool);
+
+    /// <summary>
+    /// An Objective-C autorelease pool around one synchronous span of native calls. A .NET thread has no pool of its
+    /// own: what Metal autoreleases on it (command buffers, encoders, and the framework's own temporaries) goes to the
+    /// implicit per-thread pool, which drains only when the thread exits, so a long-lived thread accumulated every
+    /// command buffer it ever made, each holding its MTLBuffers. Scope every call that can autorelease with
+    /// <c>using var pool = MetalNativeBindings.AutoreleasePool.Enter();</c>, and retain (or copy into managed memory)
+    /// anything returned at +0 that must outlive the scope.
+    /// </summary>
+    /// <remarks>Pools must pop in reverse order on the thread that pushed them: keep a scope within one synchronous
+    /// method body, never across an await or in a field.</remarks>
+    internal readonly struct AutoreleasePool : IDisposable
+    {
+        private readonly IntPtr _token;
+
+        private AutoreleasePool(IntPtr token) => _token = token;
+
+        /// <summary>Pushes a pool; <see cref="Dispose"/> pops it, releasing what was autoreleased since.</summary>
+        public static AutoreleasePool Enter() => new AutoreleasePool(AutoreleasePoolPush());
+
+        public void Dispose()
+        {
+            if (_token != IntPtr.Zero) AutoreleasePoolPop(_token);
+        }
+    }
+
     #endregion
 
     #region Metal Types
@@ -478,6 +509,11 @@ public static class MetalNativeBindings
 
         // NSString selectors
         public static readonly IntPtr StringWithUTF8String = RegisterSelector("stringWithUTF8String:");
+        // alloc + initWithUTF8String: makes a string the caller owns (+1). stringWithUTF8String: makes one the current
+        // autorelease pool owns (+0); CreateNSString's callers release what it returns, so with that selector the pool
+        // kept a dangling pointer and released it again when it drained (on a .NET thread, when the thread exits):
+        // SIGSEGV in objc_release under AutoreleasePoolPage::releaseUntil.
+        internal static readonly IntPtr InitWithUTF8String = RegisterSelector("initWithUTF8String:");
         public static readonly IntPtr UTF8String = RegisterSelector("UTF8String");
 
         // NSError selectors
@@ -527,7 +563,7 @@ public static class MetalNativeBindings
     #region Helper Methods
 
     /// <summary>
-    /// Creates an NSString from a C# string.
+    /// Creates an NSString from a C# string. The caller owns the result and must <see cref="Release"/> it.
     /// </summary>
     public static IntPtr CreateNSString(string str)
     {
@@ -540,7 +576,10 @@ public static class MetalNativeBindings
         var handle = GCHandle.Alloc(utf8Bytes, GCHandleType.Pinned);
         try
         {
-            return SendMessage(Classes.NSString, Selectors.StringWithUTF8String, handle.AddrOfPinnedObject());
+            IntPtr allocated = SendMessage(Classes.NSString, Selectors.Alloc);
+            if (allocated == IntPtr.Zero) return IntPtr.Zero;
+            // On failure init releases the allocation itself and returns nil.
+            return SendMessage(allocated, Selectors.InitWithUTF8String, handle.AddrOfPinnedObject());
         }
         finally
         {

@@ -12,6 +12,7 @@ namespace AiDotNet.Tensors.Tests.Engines;
 /// independent per-token loop (no sort, no grouping), its per-sequence loads, the selection bias and tie rule, and every
 /// gradient against central finite differences in double.
 /// </summary>
+[Collection("DirectGpuSerial")]
 public class MixtureOfExpertsTests
 {
     internal static Tensor<T> Random<T>(int seed, double lo, double hi, params int[] shape)
@@ -208,6 +209,8 @@ public class MixtureOfExpertsTests
         }
 
         System.Collections.Generic.Dictionary<Tensor<float>, Tensor<float>> gpuGrads;
+        // An exact-fp32 comparison: TF32 disabled, so the expert GEMMs run fp32 FMA.
+        using (DirectGpu.MoeFusedPortTests.Fp32Gemms())
         using (var cpuBoundTape = new GradientTape<float>())
         {
             cpuBoundTape.BindEngineIfUnset(cpu);

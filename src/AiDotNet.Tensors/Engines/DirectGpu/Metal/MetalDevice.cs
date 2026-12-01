@@ -174,6 +174,8 @@ public sealed class MetalDevice : IDisposable
             return;
         }
 
+        // Every getter below returns +0 (the name, objectAtIndex's device, which is retained): one pool for them all.
+        using var pool = AutoreleasePool.Enter();
         try
         {
             if (deviceIndex == 0)
@@ -332,7 +334,9 @@ public sealed class MetalDevice : IDisposable
             throw new ArgumentException("Buffer size must be greater than zero.", nameof(sizeInBytes));
         }
 
-        IntPtr buffer = SendMessageULong2(_device, Selectors.NewBufferWithLength, sizeInBytes, (ulong)options);
+        IntPtr buffer;
+        using (AutoreleasePool.Enter())
+            buffer = SendMessageULong2(_device, Selectors.NewBufferWithLength, sizeInBytes, (ulong)options);
         if (buffer == IntPtr.Zero)
         {
             throw new InvalidOperationException($"Metal failed to create buffer with {sizeInBytes} bytes");
@@ -362,7 +366,9 @@ public sealed class MetalDevice : IDisposable
             throw new ArgumentException("Buffer size must be greater than zero.", nameof(sizeInBytes));
         }
 
-        IntPtr buffer = SendMessagePtr(_device, Selectors.NewBufferWithBytes, data, sizeInBytes, (ulong)options);
+        IntPtr buffer;
+        using (AutoreleasePool.Enter())
+            buffer = SendMessagePtr(_device, Selectors.NewBufferWithBytes, data, sizeInBytes, (ulong)options);
         if (buffer == IntPtr.Zero)
         {
             throw new InvalidOperationException($"Metal failed to create buffer with {sizeInBytes} bytes");
@@ -378,6 +384,7 @@ public sealed class MetalDevice : IDisposable
     public IntPtr CreateCommandQueue()
     {
         ThrowIfDisposed();
+        using var pool = AutoreleasePool.Enter();
         return SendMessage(_device, Selectors.NewCommandQueue);
     }
 
@@ -389,6 +396,7 @@ public sealed class MetalDevice : IDisposable
     public IntPtr CreateCommandQueue(ulong maxCommandBufferCount)
     {
         ThrowIfDisposed();
+        using var pool = AutoreleasePool.Enter();
         return SendMessageULong(_device, Selectors.NewCommandQueueWithMaxCommandBufferCount, maxCommandBufferCount);
     }
 
@@ -421,6 +429,7 @@ public sealed class MetalDevice : IDisposable
     {
         IntPtr optionsClass = MetalNativeBindings.Classes.MTLCompileOptions;
         if (optionsClass == IntPtr.Zero) return IntPtr.Zero;
+        using var pool = AutoreleasePool.Enter();
 
         IntPtr allocated = MetalNativeBindings.SendMessage(optionsClass, Selectors.Alloc);
         if (allocated == IntPtr.Zero) return IntPtr.Zero;
@@ -472,6 +481,9 @@ public sealed class MetalDevice : IDisposable
             return IntPtr.Zero;
         }
 
+        // The compiler autoreleases its temporaries, and the NSError out-parameter is +0: its description is read
+        // before this pool drains.
+        using var pool = AutoreleasePool.Enter();
         try
         {
             IntPtr errorPtr = IntPtr.Zero;
@@ -506,6 +518,8 @@ public sealed class MetalDevice : IDisposable
             return IntPtr.Zero;
         }
 
+        // As for the library: the NSError out-parameter is +0, read before this pool drains.
+        using var pool = AutoreleasePool.Enter();
         IntPtr errorPtr = IntPtr.Zero;
         var pipelineState = MetalNativeBindings.SendMessageWithError(_device, Selectors.NewComputePipelineStateWithFunction, function, ref errorPtr);
 
@@ -527,6 +541,7 @@ public sealed class MetalDevice : IDisposable
             return Array.Empty<MetalDeviceInfo>();
         }
 
+        using var pool = AutoreleasePool.Enter();
         try
         {
             var devices = new System.Collections.Generic.List<MetalDeviceInfo>();

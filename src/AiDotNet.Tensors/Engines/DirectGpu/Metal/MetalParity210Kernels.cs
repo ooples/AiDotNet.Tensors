@@ -520,7 +520,11 @@ kernel void parity210_copysign(
     uint gid [[thread_position_in_grid]])
 {
     if ((int)gid >= size) return;
-    out[gid] = copysign(a[gid], b[gid]);
+    // IEngine.TensorCopysign semantics: negative only for a sign source below zero (-0 and NaN give |a|). Decided
+    // on the bits, so a device that flushes subnormals in comparisons still sees -1e-45 as negative.
+    uint sb = as_type<uint>(b[gid]), mag = as_type<uint>(a[gid]) & 0x7FFFFFFFu;
+    uint sm = sb & 0x7FFFFFFFu;
+    out[gid] = as_type<float>((sb >> 31) != 0u && sm != 0u && sm <= 0x7F800000u ? (mag | 0x80000000u) : mag);
 }
 
 kernel void parity210_fmod(
@@ -529,8 +533,9 @@ kernel void parity210_fmod(
     uint gid [[thread_position_in_grid]])
 {
     if ((int)gid >= size) return;
-    // torch.fmod(x, 0) = NaN for fp; Metal's fmod follows IEEE.
-    out[gid] = fmod(a[gid], b[gid]);
+    // IEngine.TensorFmod: a zero divisor gives 0, otherwise a - trunc(a / b) * b (so an infinite divisor gives NaN).
+    float av = a[gid], bv = b[gid];
+    out[gid] = bv == 0.0f ? 0.0f : av - trunc(av / bv) * bv;
 }
 
 kernel void parity210_remainder(
@@ -540,7 +545,7 @@ kernel void parity210_remainder(
 {
     if ((int)gid >= size) return;
     float av = a[gid], bv = b[gid];
-    if (bv == 0.0f) { out[gid] = NAN; return; }
+    if (bv == 0.0f) { out[gid] = 0.0f; return; } // as IEngine.TensorRemainder
     float q = floor(av / bv);
     out[gid] = av - q * bv;
 }
@@ -835,7 +840,8 @@ kernel void parity210_cosine_similarity_last(
         float av = a[base_ + k], bv = b[base_ + k];
         dot += av * bv; na += av * av; nb += bv * bv;
     }
-    float denom = max(sqrt(na * nb), eps);
+    // Each norm clamped on its own (max(|a|, eps) * max(|b|, eps)), as IEngine.TensorCosineSimilarity does.
+    float denom = max(sqrt(na), eps) * max(sqrt(nb), eps);
     out[gid] = dot / denom;
 }
 

@@ -49,6 +49,10 @@ namespace AiDotNet.Tensors.Engines;
 /// </remarks>
 public partial class CpuEngine : ITensorLevelEngine
 {
+    // The caller has selected the element type. Keep the original tensor, including its storage and tape identity.
+    [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(tensor))]
+    private static Tensor<TElement>? CastTensorReference<TElement>(object? tensor) => (Tensor<TElement>?)tensor;
+
     // Conv3D's im2col expansion can be tens of times larger than the input. Keep the combined
     // columns + GEMM-output scratch below a fixed process-friendly ceiling and stream larger
     // volumes through row tiles instead of risking multi-gigabyte allocations.
@@ -625,12 +629,13 @@ public partial class CpuEngine : ITensorLevelEngine
 
         if (count < 0)
         {
-            count = offset < source.Length ? (source.Length - offset + stride - 1) / stride : 0;
+            // 1 + (length - offset - 1) / stride: the rounded-up form overflows for a stride near int.MaxValue.
+            count = offset < source.Length ? 1 + (source.Length - offset - 1) / stride : 0;
         }
 
         if (count == 0) return new Vector<T>(0);
 
-        int lastIndex = offset + (count - 1) * stride;
+        long lastIndex = offset + (long)(count - 1) * stride;
         if (lastIndex >= source.Length)
             throw new ArgumentOutOfRangeException(nameof(count),
                 $"Strided gather would access index {lastIndex} but source length is {source.Length}.");
@@ -691,7 +696,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (stride <= 0) throw new ArgumentOutOfRangeException(nameof(stride), "Stride must be positive.");
 
         int count = source.Length;
-        int lastIndex = count > 0 ? offset + (count - 1) * stride : -1;
+        long lastIndex = count > 0 ? offset + (long)(count - 1) * stride : -1;
         if (lastIndex >= destination.Length)
             throw new ArgumentOutOfRangeException(nameof(source),
                 $"Strided scatter would access index {lastIndex} but destination length is {destination.Length}.");
@@ -10721,6 +10726,8 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         if (input == null) throw new ArgumentNullException(nameof(input));
         if (kernel == null) throw new ArgumentNullException(nameof(kernel));
+        if (CpuBFloat16Products<T>())
+            return BFloat16Conv2D(input, kernel, new[] { stride, stride }, new[] { padding, padding }, new[] { dilation, dilation });
         var inputOrig = input;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!input.IsContiguous) input = input.Contiguous();
         var kernelOrig = kernel;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
@@ -14503,6 +14510,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentException(
                 $"TensorMatMulTransposed K mismatch: a's trailing dim {K} != b's trailing dim {Kb}.");
 
+        if (CpuBFloat16Products<T>()) return BFloat16MatMul(a, b, transposed: true);
+
         // Output shape mirrors TensorMatMul(a, b^T): [..., M, N].
         var outShape = new int[a.Rank];
         for (int d = 0; d < a.Rank - 2; d++) outShape[d] = a._shape[d];
@@ -14619,6 +14628,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (b == null) throw new ArgumentNullException(nameof(b));
         if (a.Rank < 2) throw new ArgumentException($"TensorMatMul requires tensors of rank >= 2. Got rank {a.Rank} for first tensor.");
         if (b.Rank < 2) throw new ArgumentException($"TensorMatMul requires tensors of rank >= 2. Got rank {b.Rank} for second tensor.");
+        if (CpuBFloat16Products<T>()) return BFloat16MatMul(a, b, transposed: false);
 
         // Lazy graph mode: record and return placeholder
         if (GraphMode.IsActive)
@@ -15772,6 +15782,7 @@ public partial class CpuEngine : ITensorLevelEngine
     public virtual Tensor<T> Conv2D<T>(Tensor<T> input, Tensor<T> kernel, int[] stride, int[] padding, int[] dilation)
     {
         using var _opScope = AiDotNet.Tensors.Engines.Profiling.Profiler.OpScope("Conv2D");
+        if (CpuBFloat16Products<T>()) return BFloat16Conv2D(input, kernel, stride, padding, dilation);
         return Conv2DIntoImpl<T>(input, kernel, stride, padding, dilation, preAllocatedOutput: null);
     }
 
@@ -33162,7 +33173,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // Lazy graph mode: record + return placeholder. Mirror of LayerNorm's
         // GraphMode branch (this file, line ~19498). FlashAttention was
         // previously the ONLY tape-recorded Engine op missing this branch —
-        // the eager fast paths (FlashAttentionFloat / FlashAttentionDouble)
+        // its eager floating-point kernels
         // ran at compile time and returned a materialised Tensor<T>, which
         // downstream lazy ops captured as a frozen constant. plan.Step()
         // replayed everything EXCEPT FlashAttention with fresh Q/K/V (so the
@@ -33242,13 +33253,8 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        // Validate bias shape *before* the float fast-path branch below. The
-        // fast path (FlashAttentionFloat) trusts its caller to hand it a
-        // correctly-shaped bias, so the rank/dimension check has to run here
-        // or we silently accept malformed bias tensors on the float path.
-        // (Regression exposed by FlashAttention_InvalidBiasRank_Throws +
-        // FlashAttention_Mismatched{3D,}BiasDimensions_Throws after the fast
-        // path was added.)
+        // The engine accepts per-head or per-batch/per-head bias. Validate its rank-four API before
+        // dispatching to the more general broadcast rules of the tiled kernel.
         bool biasBroadcastBatch = false;
         if (attentionBias is not null)
         {
@@ -33278,76 +33284,27 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        // ────────────────────────────────────────────────────────────────────
-        // Fast path for float: materialized-softmax with SimdGemm, same pattern
-        // as the SDPA fix (Issue #162). Replaces the scalar virtual-dispatch
-        // triple-loop below which was dominated by INumericOperations<T>.Multiply
-        // / .Add calls per FMA.
-        //
-        // The tiled online-softmax approach of the scalar path is memory-efficient
-        // for very long sequences (O(N) memory), but at DiT-XL's N=256 the
-        // materialized [N,N] scores matrix is only 256 KB per head — fits in L2
-        // comfortably. For that regime, materializing + batched SGEMMs is
-        // substantially faster than the tiled scalar loop.
-        //
-        // Non-float T continues through the existing scalar path below.
-        // ────────────────────────────────────────────────────────────────────
-        if (typeof(T) == typeof(float))
+        // Reuse the online-softmax kernels for the host's floating-point types. The tape owns the
+        // same Q/K/V references and logarithmic row normalizers as the scalar path below.
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
         {
-            double scaleValF = scale ?? 1.0 / Math.Sqrt(headDim);
-            var resultF = FlashAttentionFloat(
-                (Tensor<float>)(object)query,
-                (Tensor<float>)(object)key,
-                (Tensor<float>)(object)value,
-                attentionBias is null ? null : (Tensor<float>)(object)attentionBias,
-                scaleValF, isCausal,
-                batch, heads, seqQ, headDim, seqK,
-                out var statsF);
-            softmaxStats = (Tensor<T>)(object)statsF;
-            var resultFCast = (Tensor<T>)(object)resultF;
-            // attentionBias is nullable; encode as variable-length savedState
-            // (3 entries when null, 4 when present). The SavedStateSerializer's
-            // default branch throws NotSupportedException for unknown types, so
-            // we can't pack DBNull.Value or any other sentinel — only a missing
-            // entry is portable across the tape's checkpoint/replay surface.
-            var savedF = attentionBias is null
-                ? new object[] { softmaxStats, scaleValF, isCausal }
-                : new object[] { softmaxStats, scaleValF, isCausal, attentionBias };
-            DifferentiableOps.RecordIfActive("FlashAttention", resultFCast,
-                new[] { query, key, value },
-                BackwardFunctions<T>.FlashAttentionBackward,
-                savedF);
-            return resultFCast;
-        }
-
-        // Double fast path mirrors the float branch but uses inline double
-        // arithmetic + DgemmSequential (or BLAS dgemm when libopenblas is
-        // loaded) instead of SgemmSequential. Same materialized-softmax
-        // strategy: scores = Q · K^T (per head, with a pre-transposed K
-        // scratch buffer because SimdGemm.Dgemm has no transB flag), then
-        // fused scale + mask + bias + numerically stable softmax row-wise,
-        // then output = softmax · V.
-        if (typeof(T) == typeof(double))
-        {
-            double scaleValD = scale ?? 1.0 / Math.Sqrt(headDim);
-            var resultD = FlashAttentionDouble(
-                (Tensor<double>)(object)query,
-                (Tensor<double>)(object)key,
-                (Tensor<double>)(object)value,
-                attentionBias is null ? null : (Tensor<double>)(object)attentionBias,
-                scaleValD, isCausal,
-                batch, heads, seqQ, headDim, seqK,
-                out var statsD);
-            softmaxStats = (Tensor<T>)(object)statsD;
-            var resultDCast = (Tensor<T>)(object)resultD;
-            var savedD = attentionBias is null
-                ? new object[] { softmaxStats, scaleValD, isCausal }
-                : new object[] { softmaxStats, scaleValD, isCausal, attentionBias };
-            DifferentiableOps.RecordIfActive("FlashAttention", resultDCast,
-                new[] { query, key, value },
-                BackwardFunctions<T>.FlashAttentionBackward,
-                savedD);
-            return resultDCast;
+            double factor = scale ?? 1.0 / Math.Sqrt(headDim);
+            (Tensor<T> Output, Tensor<T> LogSumExp) RunTiled<TFloat>() where TFloat : unmanaged
+            {
+                var result = Autodiff.FlashAttention<TFloat>.ForwardCore(
+                    CastTensorReference<TFloat>(query), CastTensorReference<TFloat>(key), CastTensorReference<TFloat>(value),
+                    blockSizeQ: 0, blockSizeKV: 0, factor, isCausal, queryOffset: 0,
+                    CastTensorReference<TFloat>(attentionBias), requireCausalWindowWithinKeys: false);
+                return (CastTensorReference<T>(result.Output), CastTensorReference<T>(result.LogSumExp));
+            }
+            var tiled = typeof(T) == typeof(float) ? RunTiled<float>() : RunTiled<double>();
+            softmaxStats = tiled.LogSumExp;
+            var savedState = attentionBias is null
+                ? new object[] { softmaxStats, factor, isCausal }
+                : new object[] { softmaxStats, factor, isCausal, attentionBias };
+            DifferentiableOps.RecordIfActive("FlashAttention", tiled.Output,
+                new[] { query, key, value }, BackwardFunctions<T>.FlashAttentionBackward, savedState);
+            return tiled.Output;
         }
 
         // Extract bias data for the scalar path (shape already validated above).
@@ -33524,392 +33481,6 @@ public partial class CpuEngine : ITensorLevelEngine
         return resultGen;
     }
 
-    /// <summary>Multiplies <paramref name="n"/> floats at <paramref name="off"/> by <paramref name="scale"/> in place and
-    /// returns their maximum.</summary>
-    private static float ScaleRowAndMax(float[] x, int off, int n, float scale)
-    {
-        int w = System.Numerics.Vector<float>.Count, i = 0;
-        float max = float.NegativeInfinity;
-        if (n >= w)
-        {
-            var vs = new System.Numerics.Vector<float>(scale);
-            var vmax = new System.Numerics.Vector<float>(float.NegativeInfinity);
-            for (; i <= n - w; i += w)
-            {
-                var v = new System.Numerics.Vector<float>(x, off + i) * vs;
-                v.CopyTo(x, off + i);
-                vmax = System.Numerics.Vector.Max(vmax, v);
-            }
-            for (int l = 0; l < w; l++) if (vmax[l] > max) max = vmax[l];
-        }
-        for (; i < n; i++) { float v = x[off + i] * scale; x[off + i] = v; if (v > max) max = v; }
-        return max;
-    }
-
-    /// <summary>Multiplies <paramref name="n"/> floats at <paramref name="off"/> by <paramref name="scale"/> in place.</summary>
-    private static void ScaleRow(float[] x, int off, int n, float scale)
-    {
-        int w = System.Numerics.Vector<float>.Count, i = 0;
-        var vs = new System.Numerics.Vector<float>(scale);
-        for (; i <= n - w; i += w) (new System.Numerics.Vector<float>(x, off + i) * vs).CopyTo(x, off + i);
-        for (; i < n; i++) x[off + i] *= scale;
-    }
-
-    /// <summary>
-    /// SimdGemm-backed float fast path for <see cref="FlashAttention{T}"/>.
-    /// Uses materialized softmax (not tiled online-softmax): computes
-    /// scores = Q·K^T via batched SimdGemm, applies scale + optional bias + optional
-    /// causal mask, numerically-stable softmax per row, then output = softmax · V
-    /// via batched SimdGemm. Also computes the log-sum-exp statistics the backward
-    /// pass needs.
-    ///
-    /// For DiT-XL-scale attention (N=256, headDim=72), this is substantially faster
-    /// than the scalar online-softmax path. For very long sequences (N ≥ ~2K), the
-    /// materialized [N,N] scores matrix starts to matter — the scalar path's tiled
-    /// approach has O(N) memory vs our O(N²). Callers that know they need very-long-
-    /// sequence semantics should still be able to hit the scalar path by using a
-    /// non-float tensor type, or we can add a tile-threshold check later if the need
-    /// arises.
-    /// </summary>
-    [MethodImpl(Hot)]
-    private Tensor<float> FlashAttentionFloat(
-        Tensor<float> query,
-        Tensor<float> key,
-        Tensor<float> value,
-        Tensor<float>? attentionBias,
-        double scaleValue,
-        bool isCausal,
-        int batch, int heads, int seqQ, int headDim, int seqK,
-        out Tensor<float> softmaxStats)
-    {
-        int bhCount = batch * heads;
-        int d_v = headDim; // FlashAttention takes headDim for both Q/K and V
-
-        var queryOrig = query;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
-        if (!query.IsContiguous) query = query.Contiguous();
-        var keyOrig = key;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
-        if (!key.IsContiguous) key = key.Contiguous();
-        var valueOrig = value;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
-        if (!value.IsContiguous) value = value.Contiguous();
-
-        var qf = query.GetFlattenedData();
-        var kf = key.GetFlattenedData();
-        using var vfLease = value.LeaseArray();
-        var vf = vfLease.Array;
-        float[]? biasData = null;
-        bool biasBroadcastBatch = false;
-        if (attentionBias is not null)
-        {
-            var attentionBiasOrig = attentionBias;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
-            if (!attentionBias.IsContiguous) attentionBias = attentionBias.Contiguous();
-            biasData = attentionBias.GetDataArray();
-            biasBroadcastBatch = attentionBias.Rank == 3;
-        }
-
-        // scoresData is internal scratch pooled from ArrayPool; the softmax is computed in place in it (the
-        // probabilities never leave this method). outputData and statsData are returned to the caller.
-        int scoresLen = bhCount * seqQ * seqK;
-        var scoresData = System.Buffers.ArrayPool<float>.Shared.Rent(scoresLen);
-        // Kᵀ for every head, transposed once (SimdGemm has no transB) and shared by that head's query blocks.
-        var ktData = System.Buffers.ArrayPool<float>.Shared.Rent(bhCount * headDim * seqK);
-        try
-        {
-            var outputData = new float[bhCount * seqQ * d_v];
-            var statsData = new float[bhCount * seqQ];
-
-            float scaleF  = (float)scaleValue;
-            float negInfF = float.NegativeInfinity;
-
-            CpuParallelSettings.ParallelForOrSerial(0, bhCount, (long)bhCount * seqK * headDim, [MethodImpl(Hot)] (bh) =>
-            {
-                int kOff = bh * seqK * headDim, tOff = bh * headDim * seqK;
-                for (int i = 0; i < seqK; i++)
-                    for (int j = 0; j < headDim; j++)
-                        ktData[tOff + j * seqK + i] = kf[kOff + i * headDim + j];
-            });
-
-            // #653: the work runs in fixed blocks of query rows per head, not one task per head: a single image's 8
-            // heads were 8 tasks, and the per-call 32 MB probability array (1024x1024 per head) was allocated and
-            // zeroed besides. The block size does not depend on the thread count, so neither does the result.
-            const int QueryBlock = 64;
-            int queryBlocks = (seqQ + QueryBlock - 1) / QueryBlock;
-            CpuParallelSettings.ParallelForOrSerial(0, bhCount * queryBlocks, (long)bhCount * seqQ * seqK * headDim, [MethodImpl(Hot)] (task) =>
-            {
-                int bh = task / queryBlocks;
-                int b = bh / heads;
-                int h = bh % heads;
-                int r0 = (task % queryBlocks) * QueryBlock;
-                int rows = Math.Min(QueryBlock, seqQ - r0);
-
-                int qOff = (bh * seqQ + r0) * headDim;
-                int sOff = bh * seqQ * seqK;
-
-                // Step 1: scores = Q · Kᵀ for this block's rows.
-                Engines.Simd.SimdGemm.SgemmSequential(
-                    qf.AsSpan(qOff, rows * headDim),
-                    ktData.AsSpan(bh * headDim * seqK, headDim * seqK),
-                    scoresData.AsSpan(sOff + r0 * seqK, rows * seqK),
-                    rows, headDim, seqK);
-
-                // Step 2: fused scale + causal-mask + bias + stable softmax per row, in place. Without a mask or bias
-                // no score is -inf, so the row runs vectorized (the polynomial exp other attention kernels use); a
-                // masked row keeps the scalar path, which gives its masked positions an exact 0.
-                if (!isCausal && biasData is null)
-                {
-                    for (int i = r0; i < r0 + rows; i++)
-                    {
-                        int rowOff = sOff + i * seqK;
-                        float maxVal = ScaleRowAndMax(scoresData, rowOff, seqK, scaleF);
-                        // No mask or bias can make a score -inf, but a non-finite INPUT can (and an empty row
-                        // leaves the max at its -inf seed): -inf - -inf is NaN in the exp. Same guard as the
-                        // scalar path: an all-zero row and a -inf log-sum-exp.
-                        if (float.IsNegativeInfinity(maxVal))
-                        {
-                            Array.Clear(scoresData, rowOff, seqK);
-                            statsData[bh * seqQ + i] = negInfF;
-                            continue;
-                        }
-                        float sumExp = ExpShiftedSum(scoresData, rowOff, seqK, maxVal);
-                        ScaleRow(scoresData, rowOff, seqK, sumExp != 0f ? 1f / sumExp : 0f);
-                        statsData[bh * seqQ + i] = maxVal + MathF.Log(sumExp);
-                    }
-                }
-                else
-                {
-                    for (int i = r0; i < r0 + rows; i++)
-                    {
-                        int rowOff = sOff + i * seqK;
-                        float maxVal = negInfF;
-                        for (int j = 0; j < seqK; j++)
-                        {
-                            float v = scoresData[rowOff + j] * scaleF;
-                            // Additive attention bias (3D [heads,seqQ,seqK] or 4D [B,H,seqQ,seqK])
-                            if (biasData is not null)
-                            {
-                                int biasIdx = biasBroadcastBatch
-                                    ? (h * seqQ * seqK + i * seqK + j)
-                                    : (b * heads * seqQ * seqK + h * seqQ * seqK + i * seqK + j);
-                                v += biasData[biasIdx];
-                            }
-                            // Causal mask: positions j > i don't attend
-                            if (isCausal && j > i) v = negInfF;
-                            if (v > maxVal) maxVal = v;
-                            scoresData[rowOff + j] = v;
-                        }
-
-                        // Fully-masked row guard (SDPA fix pattern): if every position
-                        // was masked out, the exp(x - (-Inf)) = +Inf trick produces NaN.
-                        // Emit all-zero softmax + log-sum-exp = -Inf for that row.
-                        if (float.IsNegativeInfinity(maxVal))
-                        {
-                            for (int j = 0; j < seqK; j++)
-                                scoresData[rowOff + j] = 0f;
-                            statsData[bh * seqQ + i] = negInfF;
-                            continue;
-                        }
-
-                        float sumExp = 0f;
-                        for (int j = 0; j < seqK; j++)
-                        {
-                            float e = MathF.Exp(scoresData[rowOff + j] - maxVal);
-                            scoresData[rowOff + j] = e;
-                            sumExp += e;
-                        }
-                        float inv = sumExp != 0f ? 1f / sumExp : 0f;
-                        for (int j = 0; j < seqK; j++)
-                            scoresData[rowOff + j] *= inv;
-
-                        // logsumexp = max + log(sum) — the backward pass needs this.
-                        statsData[bh * seqQ + i] = maxVal + MathF.Log(sumExp);
-                    }
-                }
-
-                // Step 3: output = softmax · V for this block's rows (no transpose).
-                Engines.Simd.SimdGemm.SgemmSequential(
-                    scoresData.AsSpan(sOff + r0 * seqK, rows * seqK),
-                    vf.AsSpan(bh * seqK * d_v, seqK * d_v),
-                    outputData.AsSpan((bh * seqQ + r0) * d_v, rows * d_v),
-                    rows, seqK, d_v);
-            });
-
-            softmaxStats = TensorAllocator.Rent<float>(
-                new[] { batch, heads, seqQ },
-                new Vector<float>(statsData));
-            return TensorAllocator.Rent<float>(
-                new[] { batch, heads, seqQ, headDim },
-                new Vector<float>(outputData));
-        }
-        finally
-        {
-            System.Buffers.ArrayPool<float>.Shared.Return(scoresData, clearArray: false);
-            System.Buffers.ArrayPool<float>.Shared.Return(ktData, clearArray: false);
-        }
-    }
-
-    /// <summary>
-    /// Double-precision counterpart of <see cref="FlashAttentionFloat"/>. Same
-    /// materialized-softmax structure (per-head pre-transpose of K, fused
-    /// scale + causal/bias mask + numerically stable softmax, output = P · V).
-    /// Routes scores=Q·K^T and out=P·V through cblas_dgemm via
-    /// <see cref="Helpers.BlasProvider.GemmEx"/> when libopenblas is loaded;
-    /// falls back to the in-house <see cref="Simd.SimdGemm.DgemmSequential"/>
-    /// tiled Vector256&lt;double&gt; FMA kernel when BLAS is absent. The outer
-    /// <c>Parallel.For</c> across (batch * heads) demands the sequential GEMM
-    /// variant so workers don't nest.
-    /// </summary>
-    [MethodImpl(Hot)]
-    private Tensor<double> FlashAttentionDouble(
-        Tensor<double> query,
-        Tensor<double> key,
-        Tensor<double> value,
-        Tensor<double>? attentionBias,
-        double scaleValue,
-        bool isCausal,
-        int batch, int heads, int seqQ, int headDim, int seqK,
-        out Tensor<double> softmaxStats)
-    {
-        int bhCount = batch * heads;
-        int d_v = headDim;
-
-        if (!query.IsContiguous) query = query.Contiguous();
-        if (!key.IsContiguous) key = key.Contiguous();
-        if (!value.IsContiguous) value = value.Contiguous();
-
-        var qd = query.GetFlattenedData();
-        var kd = key.GetFlattenedData();
-        using var vdLease = value.LeaseArray();
-        var vd = vdLease.Array;
-        double[]? biasData = null;
-        bool biasBroadcastBatch = false;
-        if (attentionBias is not null)
-        {
-            if (!attentionBias.IsContiguous) attentionBias = attentionBias.Contiguous();
-            biasData = attentionBias.GetDataArray();
-            biasBroadcastBatch = attentionBias.Rank == 3;
-        }
-
-        int scoresLen = bhCount * seqQ * seqK;
-        var scoresData = System.Buffers.ArrayPool<double>.Shared.Rent(scoresLen);
-        try
-        {
-            var weightsData = new double[scoresLen];
-            var outputData = new double[bhCount * seqQ * d_v];
-            var statsData = new double[bhCount * seqQ];
-
-            double scaleD = scaleValue;
-            double negInfD = double.NegativeInfinity;
-
-            CpuParallelSettings.ParallelForOrSerial(0, bhCount, (long)bhCount * seqQ * headDim, [MethodImpl(Hot)] (bh) =>
-            {
-                int b = bh / heads;
-                int h = bh % heads;
-
-                int qOff = bh * seqQ * headDim;
-                int kOff = bh * seqK * headDim;
-                int sOff = bh * seqQ * seqK;
-
-                // Step 1: scores = Q · K^T. Pre-transpose this head's K into a
-                // pooled scratch buffer so the GEMM doesn't need transB support.
-                //
-                // PR #426 Linux CI follow-up: bypass BlasProvider.GemmEx
-                // entirely and call SimdGemm.DgemmSequential directly — matches
-                // the float path's design (FlashAttentionFloat goes straight
-                // to SgemmSequential without trying OpenBLAS first). Pre-fix
-                // the double path preferred native OpenBLAS; even with the
-                // ScopeOpenBlasThreads(1) cap from PR #410, 8 concurrent worker
-                // threads contending on OpenBLAS's internal mutex serialised
-                // badly on Linux CI runners and the
-                // FlashAttentionDouble_SdUnetShape_CompletesUnderBudget test
-                // (#411 regression guard) timed out at 30s. SimdGemm's
-                // managed kernel is per-thread stateless (no global mutex)
-                // and at FlashAttention's per-head shapes (M=seqQ,
-                // K=headDim≤128, N=seqK) the AVX2/AVX-512 SIMD kernel is
-                // competitive with native DGEMM.
-                var kt = System.Buffers.ArrayPool<double>.Shared.Rent(headDim * seqK);
-                try
-                {
-                    for (int i = 0; i < seqK; i++)
-                        for (int j = 0; j < headDim; j++)
-                            kt[j * seqK + i] = kd[kOff + i * headDim + j];
-
-                    SimdGemm.DgemmSequential(
-                        qd.AsSpan(qOff, seqQ * headDim),
-                        kt.AsSpan(0, headDim * seqK),
-                        scoresData.AsSpan(sOff, seqQ * seqK),
-                        seqQ, headDim, seqK);
-                }
-                finally { System.Buffers.ArrayPool<double>.Shared.Return(kt); }
-
-                // Step 2: fused scale + causal-mask + bias + stable softmax per row.
-                for (int i = 0; i < seqQ; i++)
-                {
-                    int rowOff = sOff + i * seqK;
-                    double maxVal = negInfD;
-                    for (int j = 0; j < seqK; j++)
-                    {
-                        double v = scoresData[rowOff + j] * scaleD;
-                        if (biasData is not null)
-                        {
-                            int biasIdx = biasBroadcastBatch
-                                ? (h * seqQ * seqK + i * seqK + j)
-                                : (b * heads * seqQ * seqK + h * seqQ * seqK + i * seqK + j);
-                            v += biasData[biasIdx];
-                        }
-                        if (isCausal && j > i) v = negInfD;
-                        if (v > maxVal) maxVal = v;
-                        scoresData[rowOff + j] = v;
-                    }
-
-                    // Fully-masked row guard — matches the float path.
-                    if (double.IsNegativeInfinity(maxVal))
-                    {
-                        for (int j = 0; j < seqK; j++)
-                            weightsData[rowOff + j] = 0.0;
-                        statsData[bh * seqQ + i] = negInfD;
-                        continue;
-                    }
-
-                    double sumExp = 0.0;
-                    for (int j = 0; j < seqK; j++)
-                    {
-                        double e = Math.Exp(scoresData[rowOff + j] - maxVal);
-                        weightsData[rowOff + j] = e;
-                        sumExp += e;
-                    }
-                    double inv = sumExp != 0.0 ? 1.0 / sumExp : 0.0;
-                    for (int j = 0; j < seqK; j++)
-                        weightsData[rowOff + j] *= inv;
-
-                    statsData[bh * seqQ + i] = maxVal + Math.Log(sumExp);
-                }
-
-                // Step 3: output = softmax · V. No transpose, V is row-major.
-                // Same SimdGemm-direct rationale as Step 1 (PR #426 CI fix).
-                int wOff = bh * seqQ * seqK;
-                int vOff = bh * seqK * d_v;
-                int oOff = bh * seqQ * d_v;
-                SimdGemm.DgemmSequential(
-                    weightsData.AsSpan(wOff, seqQ * seqK),
-                    vd.AsSpan(vOff, seqK * d_v),
-                    outputData.AsSpan(oOff, seqQ * d_v),
-                    seqQ, seqK, d_v);
-            });
-
-            softmaxStats = TensorAllocator.Rent<double>(
-                new[] { batch, heads, seqQ },
-                new Vector<double>(statsData));
-            return TensorAllocator.Rent<double>(
-                new[] { batch, heads, seqQ, headDim },
-                new Vector<double>(outputData));
-        }
-        finally
-        {
-            System.Buffers.ArrayPool<double>.Shared.Return(scoresData, clearArray: false);
-            // PR #410 CodeRabbit fix: thread-count restore is handled by the
-            // `using var blasScope` declaration above. No explicit restore here.
-        }
-    }
-
     /// <summary>
     /// Computes the backward pass for FlashAttention.
     /// </summary>
@@ -33999,7 +33570,6 @@ public partial class CpuEngine : ITensorLevelEngine
         var gradVData = new T[batch * heads * seqK * headDim];
 
         // Extract and validate bias data if provided (same validation as forward pass)
-        T[]? biasData = null;
         bool hasBias = false;
         bool biasBroadcastBatch = false;
         if (attentionBias is not null)
@@ -34028,7 +33598,6 @@ public partial class CpuEngine : ITensorLevelEngine
                     $"Attention bias must be rank 3 [heads, seqQ, seqK] or rank 4 [batch, heads, seqQ, seqK], got rank {biasRank}.",
                     nameof(attentionBias));
             }
-            biasData = attentionBias.GetDataArray();
             hasBias = true;
         }
 
@@ -34056,7 +33625,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 (float[])(object)gradOutData, (float[])(object)statsData,
                 (float[])(object)gradQData, (float[])(object)gradKData,
                 (float[])(object)gradVData,
-                biasData is null ? null : (float[])(object)biasData,
+                AttentionBiasReader<float>.From(attentionBias),
                 biasBroadcastBatch, (float)scale, isCausal,
                 batch, heads, seqQ, headDim, seqK, BLOCK_Q, BLOCK_KV);
         }
@@ -34068,12 +33637,13 @@ public partial class CpuEngine : ITensorLevelEngine
                 (double[])(object)gradOutData, (double[])(object)statsData,
                 (double[])(object)gradQData, (double[])(object)gradKData,
                 (double[])(object)gradVData,
-                biasData is null ? null : (double[])(object)biasData,
+                AttentionBiasReader<double>.From(attentionBias),
                 biasBroadcastBatch, scale, isCausal,
                 batch, heads, seqQ, headDim, seqK, BLOCK_Q, BLOCK_KV);
         }
         else
         {
+            var biasData = AttentionBiasReader<T>.From(attentionBias);
             AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batch * heads, (long)batch * heads * seqQ * seqK * headDim, bh =>
             {
                 int b = bh / heads;
@@ -34251,7 +33821,7 @@ public partial class CpuEngine : ITensorLevelEngine
         float[] queryData, float[] keyData, float[] valueData, float[] outputData,
         float[] gradOutData, float[] statsData,
         float[] gradQData, float[] gradKData, float[] gradVData,
-        float[]? biasData, bool biasBroadcastBatch, float scaleFactor, bool isCausal,
+        AttentionBiasReader<float>? biasData, bool biasBroadcastBatch, float scaleFactor, bool isCausal,
         int batch, int heads, int seqQ, int headDim, int seqK,
         int BLOCK_Q, int BLOCK_KV)
     {
@@ -34276,6 +33846,7 @@ public partial class CpuEngine : ITensorLevelEngine
                         if (isCausal && kvBlockStart > qi) continue;
 
                         float logsumexp = statsData[sOffset + qi];
+                        if (float.IsNegativeInfinity(logsumexp)) continue; // Fully masked rows contribute no gradients.
                         int qRowOff = qOffset + qi * headDim;
                         int oRowOff = oOffset + qi * headDim;
 
@@ -34324,7 +33895,7 @@ public partial class CpuEngine : ITensorLevelEngine
         double[] queryData, double[] keyData, double[] valueData, double[] outputData,
         double[] gradOutData, double[] statsData,
         double[] gradQData, double[] gradKData, double[] gradVData,
-        double[]? biasData, bool biasBroadcastBatch, double scaleFactor, bool isCausal,
+        AttentionBiasReader<double>? biasData, bool biasBroadcastBatch, double scaleFactor, bool isCausal,
         int batch, int heads, int seqQ, int headDim, int seqK,
         int BLOCK_Q, int BLOCK_KV)
     {
@@ -34349,6 +33920,7 @@ public partial class CpuEngine : ITensorLevelEngine
                         if (isCausal && kvBlockStart > qi) continue;
 
                         double logsumexp = statsData[sOffset + qi];
+                        if (double.IsNegativeInfinity(logsumexp)) continue; // Fully masked rows contribute no gradients.
                         int qRowOff = qOffset + qi * headDim;
                         int oRowOff = oOffset + qi * headDim;
 
@@ -45617,6 +45189,14 @@ public partial class CpuEngine : ITensorLevelEngine
             return Reshape(promotedResult, new[] { promotedResult._shape[promotedResult.Rank - 1] });
         }
 
+        if (CpuBFloat16Products<T>())
+        {
+            var product = TensorMatMul(input, weights);
+            if (bias is not null) product = TensorBroadcastAdd(product, bias);
+            return activationParams is null ? ApplyActivationRecorded(product, activation)
+                : BackwardFunctions<T>.ApplyFusedActivationRecorded(this, product, activation, activationParams);
+        }
+
         // Lazy graph mode: record the fused operation for later compilation
         if (GraphMode.IsActive)
         {
@@ -46403,12 +45983,12 @@ public partial class CpuEngine : ITensorLevelEngine
         // hookup matches the actual values. The lazy-graph branch is
         // critical for CompiledTrainingPlan — without it the compiled
         // backward graph has no entry for this op (cf. AiDotNet#1328).
-        if (DifferentiableOps.IsTapeActiveForThread<T>() || GraphMode.IsActive)
+        if (DifferentiableOps.IsTapeActiveForThread<T>() || GraphMode.IsActive || CpuBFloat16Products<T>())
         {
             // Float, eager tape, channel bias, ReLU or no activation: one tape entry and one epilogue pass instead of
             // three entries and three full passes each way. Lazy graph mode keeps the three-op chain its compiled
             // training plan pattern-matches.
-            if (typeof(T) == typeof(float) && !GraphMode.IsActive && bias is not null
+            if (typeof(T) == typeof(float) && !GraphMode.IsActive && !CpuBFloat16Products<T>() && bias is not null
                 && TryConv2DBiasActivationRecorded((Tensor<float>)(object)input, (Tensor<float>)(object)kernel,
                     (Tensor<float>)(object)bias, strideH, strideW, padH, padW, dilationH, dilationW, activation) is { } fused)
                 return (Tensor<T>)(object)fused;
@@ -53370,7 +52950,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public virtual Tensor<T> FusedLinearReLU<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
-        if (GraphMode.IsActive)
+        if (GraphMode.IsActive || CpuBFloat16Products<T>())
             return FusedLinear(input, weight, bias, FusedActivationType.ReLU);
 
         var linear = TensorMatMul(input, weight);
@@ -53389,7 +52969,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public virtual Tensor<T> FusedLinearSigmoid<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
-        if (GraphMode.IsActive)
+        if (GraphMode.IsActive || CpuBFloat16Products<T>())
             return FusedLinear(input, weight, bias, FusedActivationType.Sigmoid);
 
         var linear = TensorMatMul(input, weight);
@@ -53406,7 +52986,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public virtual Tensor<T> FusedLinearTanh<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
-        if (GraphMode.IsActive)
+        if (GraphMode.IsActive || CpuBFloat16Products<T>())
             return FusedLinear(input, weight, bias, FusedActivationType.Tanh);
 
         var linear = TensorMatMul(input, weight);
@@ -53423,7 +53003,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public virtual Tensor<T> FusedLinearGELU<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
-        if (GraphMode.IsActive)
+        if (GraphMode.IsActive || CpuBFloat16Products<T>())
             return FusedLinear(input, weight, bias, FusedActivationType.GELU);
 
         var linear = TensorMatMul(input, weight);
@@ -53442,7 +53022,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public virtual Tensor<T> FusedLinearSwish<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
-        if (GraphMode.IsActive)
+        if (GraphMode.IsActive || CpuBFloat16Products<T>())
             return FusedLinear(input, weight, bias, FusedActivationType.Swish);
 
         var linear = TensorMatMul(input, weight);

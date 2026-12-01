@@ -124,14 +124,18 @@ struct P {
             acc = acc + wy[yy] * rowAcc;
         }
         output_[gid] = acc;
-    } else {  // Area — overlap-weighted averaging
+    } else {  // Area â€” overlap-weighted averaging
         // Positions in units of 1/Hout (1/Wout): output cell y covers [y * Hin, (y + 1) * Hin) and input pixel yy
         // covers [yy * Hout, (yy + 1) * Hout), so every bound and overlap is an exact integer; a float division is
         // not correctly rounded here and could open the window a pixel wide with a spurious sliver of weight.
         let yLo = y * p.Hin; let yHi = (y + 1) * p.Hin;
         let xLo = x * p.Win; let xHi = (x + 1) * p.Win;
-        let yL = yLo / p.Hout; let yH = min((yHi + p.Hout - 1) / p.Hout, p.Hin);
-        let xL = xLo / p.Wout; let xH = min((xHi + p.Wout - 1) / p.Wout, p.Win);
+        let yL = yLo / p.Hout; let yH = min((yHi - 1) / p.Hout + 1, p.Hin);
+        let xL = xLo / p.Wout; let xH = min((xHi - 1) / p.Wout + 1, p.Win);
+        if (yH - yL == 1 && xH - xL == 1) {
+            output_[gid] = input_[srcBase + yL * p.Win + xL];
+            return;
+        }
         var acc : f32 = 0.0;
         for (var yy : i32 = yL; yy < yH; yy = yy + 1) {
             let oy = min(yHi, (yy + 1) * p.Hout) - max(yLo, yy * p.Hout);
@@ -188,7 +192,7 @@ struct P {
 ";
 
     // -----------------------------------------------------------------------
-    // GridSample 2D, NCHW input/output — 3 SSBO.
+    // GridSample 2D, NCHW input/output â€” 3 SSBO.
     // -----------------------------------------------------------------------
 
     public static string GridSample2D => @"

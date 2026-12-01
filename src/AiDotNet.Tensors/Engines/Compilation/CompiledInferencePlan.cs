@@ -13,7 +13,7 @@ using AiDotNet.Tensors.LinearAlgebra;
 namespace AiDotNet.Tensors.Engines.Compilation;
 
 /// <summary>
-/// A compiled inference plan — a flat array of pre-resolved execution steps.
+/// A compiled inference plan â€” a flat array of pre-resolved execution steps.
 /// Zero overhead per-operation: no graph traversal, no shape validation, no allocation.
 /// All buffers are pre-allocated at compile time and reused across replays.
 ///
@@ -25,7 +25,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     private readonly Tensor<T> _finalOutput;
     private readonly IEngine _engine;
     private readonly int[] _compiledInputShape;
-    // Tensors the plan was traced against — the array is the primary storage
+    // Tensors the plan was traced against â€” the array is the primary storage
     // so SetInputs generalizes cleanly to multi-input graphs. Today Compile()
     // captures exactly one entry (steps[0].Inputs[0]); discovering all leaf
     // inputs of a LazyTensorScope for true multi-input plans is a future
@@ -96,11 +96,11 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     private readonly List<GCHandle> _pinnedHandles = new();
     private TensorStorageLeaseSet? _storageLeases;
 
-    // Source plans that were stitched to form this plan — empty for plans
+    // Source plans that were stitched to form this plan â€” empty for plans
     // constructed from a scope compile, length 2 for each ThenAsync result.
     // Held for two reasons:
     //   1. Keep A and B GC-reachable through the stitched plan's lifetime,
-    //      matching the xmldoc's "caller retains ownership" contract — the
+    //      matching the xmldoc's "caller retains ownership" contract â€” the
     //      caller cannot accidentally let the sources be collected while
     //      the stitched plan is alive and in use.
     //   2. Let Execute() detect the "caller disposed a source prematurely"
@@ -112,13 +112,13 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
 
     private bool _disposed;
 
-    // #91/#1650 — inference CUDA-graph capture (the inference analog of #638's training-step capture).
+    // #91/#1650 â€” inference CUDA-graph capture (the inference analog of #638's training-step capture).
     // The plan executes into PRE-ALLOCATED, stable buffers with zero allocation during execution (see
-    // Execute), so the kernel-launch sequence AND device addresses are stable across Execute() calls —
+    // Execute), so the kernel-launch sequence AND device addresses are stable across Execute() calls â€”
     // exactly the precondition cuStreamBeginCapture needs. After a short warmup we capture the whole
     // step's launches once and replay it as a single cuGraphLaunch, refreshing the input buffer CONTENTS
-    // in place (same pointers) each call. This collapses hundreds of per-kernel launches into one — the
-    // TensorRT-LLM / vLLM decode-graph lever — which dominates latency at the low batch a diffusion
+    // in place (same pointers) each call. This collapses hundreds of per-kernel launches into one â€” the
+    // TensorRT-LLM / vLLM decode-graph lever â€” which dominates latency at the low batch a diffusion
     // denoising step runs. Opt-in via AIDOTNET_INFERENCE_CUDA_GRAPH=1; disabled automatically (eager
     // fallback) if any op issues a non-capturable sync alloc/copy during capture.
     private IntPtr _graphExec = IntPtr.Zero;
@@ -134,7 +134,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     // reference resident intermediate buffers in the activation cache that must not be freed before replay.
     private bool _graphEvictionSuspended;
     // Structural flag: this plan contains steps that run on a DIFFERENT engine than _engine (a cross-engine
-    // stitch — see ThenAsync). Capturing only _engine's backend would record the CUDA work but run the
+    // stitch â€” see ThenAsync). Capturing only _engine's backend would record the CUDA work but run the
     // CPU/other-backend steps once at capture and skip them on replay, leaving stale downstream outputs.
     // So graph capture is refused for such plans (TryGetGraphBackend returns false).
     private readonly bool _containsCrossEngineSteps;
@@ -150,7 +150,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     // Lazy-initialized execution stream cached across ExecuteAsync /
     // ChainAsync calls. The first call constructs the stream (Channel +
     // long-lived worker on CPU; lightweight wrapper on GPU); every
-    // subsequent call reuses it — zero per-call allocation for the
+    // subsequent call reuses it â€” zero per-call allocation for the
     // submission infrastructure. This is what lets ChainAsync hit
     // criterion #6 of issue #296 ("0-byte boundary handoff") in steady
     // state: the previous design allocated a fresh stream + worker per
@@ -161,16 +161,28 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     private IExecutionStream<T>? _cachedStream;
     private readonly object _streamLock = new();
 
+    // Routed ExecuteAsync(IAsyncEngine) calls still running, and whether Dispose deferred releasing the pinned buffers
+    // and storage leases to the last of them: Dispose cannot wait for one (in a browser that wait would block the
+    // event loop the execution needs), so the execution that finishes last releases them. Guarded by _routedLock.
+    private readonly object _routedLock = new();
+    private int _routedInFlight;
+    private bool _releaseDeferred;
+
+    // The latest cross-engine execution of a stitched plan. A cancelled ExecuteAsync returns while its device suffix
+    // still drains and reads the shared boundary buffers, so the next execution starts only after it ends; otherwise
+    // a retry could rerun the CPU prefix into storage the earlier suffix is still reading. Guarded by _routedLock.
+    private Task? _crossEngineTail;
+
     /// <summary>
     /// Upstream final-output tensor that this plan was last stitched onto,
     /// or <c>null</c> if this plan has never been a stitch target.
     /// <see cref="ThenAsync"/> rebinds this plan's captured input to the
     /// upstream's output, so a second stitch targeting this plan must
-    /// either reuse the same upstream tensor (idempotent; fine — the
+    /// either reuse the same upstream tensor (idempotent; fine â€” the
     /// associativity case <c>(A.Then B).Then C</c> vs <c>A.Then(B.Then C)</c>
     /// rebinds every intermediate to the same target) or go through a fresh
     /// compiled plan. Pointing the rebind at a different upstream would
-    /// silently rewire any earlier stitched pipeline — the bug we're
+    /// silently rewire any earlier stitched pipeline â€” the bug we're
     /// guarding against.
     /// </summary>
     private Tensor<T>? _lastStitchUpstream;
@@ -196,7 +208,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// <see cref="FinalOutputBuffer"/>: stitching needs to rebind the
     /// downstream plan's storage to point at the upstream plan's output.
     /// Null for empty plans (no steps to consume an input). Multi-input
-    /// plans — when Compile() eventually supports them — expose additional
+    /// plans â€” when Compile() eventually supports them â€” expose additional
     /// captured tensors through <see cref="SetInputs"/>; stitching remains
     /// a single-input operation since rebinding "the" input is ambiguous
     /// for N>1.
@@ -273,11 +285,11 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     }
 
     /// <summary>
-    /// Internal factory for the deserialization path — constructs a plan from
+    /// Internal factory for the deserialization path â€” constructs a plan from
     /// pre-built steps without running the compiler or optimization passes.
     /// The steps' closures were reconstructed by the op registry; the tensor
     /// buffers were reconstituted from the tensor table. This is the "zero
-    /// warmup" entry point: load from disk → ready to Execute() immediately.
+    /// warmup" entry point: load from disk â†’ ready to Execute() immediately.
     /// </summary>
     internal static CompiledInferencePlan<T> CreateFromDeserialized(
         CompiledStep<T>[] steps,
@@ -291,7 +303,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // Without this, the loaded plan's generic engine-method closures
         // produce slightly different floating-point results due to
         // accumulation-order differences (6th decimal place on MatMul).
-        // Graph-level optimization passes are NOT re-run — the saved plan
+        // Graph-level optimization passes are NOT re-run â€” the saved plan
         // was already optimized before serialization.
         //
         // Carry the same mutable-B guard the freshly-compiled path uses
@@ -350,7 +362,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         }
     }
 
-    // ── Internal accessors for serialization ────────────────────────────
+    // â”€â”€ Internal accessors for serialization â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     // Note: CompiledInputTensor is already defined above for ThenAsync stitching.
     internal CompiledStep<T>[] Steps => _steps;
 
@@ -374,14 +386,14 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// Implementation: we rebind <paramref name="next"/>'s captured input
     /// tensor to share backing storage with <c>this.FinalOutputBuffer</c>
     /// (via <see cref="TensorBase{T}.RebindStorageFrom"/>), then splice the
-    /// two plans' step arrays into one flat array —
+    /// two plans' step arrays into one flat array â€”
     /// <c>[this.steps, next.steps]</c>. No boundary step. The upstream plan's
     /// last step writes into the same <see cref="Vector{T}"/> the downstream
     /// plan's first step reads from, so data flows through without any
     /// per-execute copy. Satisfies the issue's "same object reference,
     /// no copy" semantic to the strongest degree possible given the existing
-    /// Tensor contract (Tensor OBJECT identity is not restored — the source
-    /// and target Tensor instances stay distinct — but they share a single
+    /// Tensor contract (Tensor OBJECT identity is not restored â€” the source
+    /// and target Tensor instances stay distinct â€” but they share a single
     /// backing Vector and TensorStorage after rebind).
     /// </para>
     /// <para>
@@ -408,64 +420,241 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     {
         if (_disposed) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
 
-        // Same source-disposed guard as Execute() — see the long comment
-        // there. Run BEFORE acquiring the stream so a stale stitched plan
-        // raises ObjectDisposedException instead of half-running and
-        // leaving the stream stuck.
-        for (int i = 0; i < _sourcePlans.Length; i++)
-        {
-            if (_sourcePlans[i]._disposed)
-                throw new ObjectDisposedException(
-                    nameof(CompiledInferencePlan<T>),
-                    $"Stitched plan's source at index {i} has been disposed.");
-        }
-
         cancellationToken.ThrowIfCancellationRequested();
+        bool cpu = IsCpuEngine(_engine);
+        if (cpu && _sourcePlans.Length == 0) return new ValueTask<Tensor<T>>(ExecuteCpuSteps());
 
-        // CPU fast path: when the engine has no async device backend, the
-        // step kernels are pure CPU compute — there's no opportunity to
-        // overlap with the host thread, so going through a Channel-backed
-        // worker just adds queueing overhead. Inline the steps on the
-        // calling thread and return a completed ValueTask. Measured win
-        // is ~10 µs / call at BS=1 (the async state machine + channel
-        // write cost) which is the difference between hitting and missing
-        // criterion #1 in issue #296. GPU plans take the streaming path
-        // below where the kernels DO run concurrently with the host.
-        if (IsCpuEngine(_engine))
+        ValueTask<Tensor<T>> work;
+        if (_containsCrossEngineSteps)
         {
-            using var recordingSuspension = GraphMode.SuspendRecording();
-            var steps = _steps;
-            for (int i = 0; i < steps.Length; i++)
+            Task? predecessor;
+            var finished = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_routedLock)
             {
-                steps[i].Execute(_engine, steps[i].OutputBuffer);
+                if (_disposed) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
+                _routedInFlight++;
+                predecessor = _crossEngineTail is { IsCompleted: false } pending ? pending : null;
+                _crossEngineTail = finished.Task;
             }
-            return new ValueTask<Tensor<T>>(_finalOutput);
+            work = ExecuteCrossEngineAsync(predecessor, cpu, cancellationToken, finished);
         }
-
-        return ExecuteAsyncStreamed(cancellationToken);
+        else
+        {
+            AcquireRoutedLease();
+            work = ExecuteStepsAsync(null, cpu, cancellationToken);
+        }
+        if (work.IsCompleted || !cancellationToken.CanBeCanceled) return work;
+        return new ValueTask<Tensor<T>>(ObserveStreamAsync(work.AsTask(), cancellationToken));
     }
 
-    private async ValueTask<Tensor<T>> ExecuteAsyncStreamed(CancellationToken cancellationToken)
+    private async ValueTask<Tensor<T>> ExecuteCrossEngineAsync(Task? predecessor, bool cpu,
+        CancellationToken cancellationToken, TaskCompletionSource<bool> finished)
     {
-        // GPU/streaming path. Reuse the plan's cached stream — every call
-        // after the first pays zero allocation for the submission
-        // infrastructure.
-        var stream = GetOrCreateStream();
-        var steps = _steps;
-        using (GraphMode.SuspendRecording())
+        try
         {
-            for (int i = 0; i < steps.Length; i++)
-                stream.Submit(steps[i], _engine);
+            return await ExecuteStepsAsync(null, cpu, cancellationToken, predecessor).ConfigureAwait(false);
         }
-        await stream.SyncAsync(cancellationToken).ConfigureAwait(false);
+        finally
+        {
+            finished.TrySetResult(true);
+        }
+    }
+
+    // A synchronous execution of a stitched cross-engine plan waits, as ExecuteAsync does, for an earlier execution
+    // whose caller stopped observing it on cancellation but whose device suffix still reads the shared buffers.
+    private void WaitForCrossEngineTail()
+    {
+        Task? pending;
+        lock (_routedLock) pending = _crossEngineTail;
+        if (pending is null || pending.IsCompleted) return;
+        // In a browser the earlier execution's device suffix completes on the page's event loop, the thread this call
+        // would block, so waiting here never returns: refuse instead of hanging the page.
+        if (DirectGpu.BrowserPlatform.IsBrowser)
+            throw new InvalidOperationException(
+                "An earlier cancelled execution of this stitched plan is still draining its device work. " +
+                "In a browser a synchronous Execute cannot wait for it; use ExecuteAsync.");
+        // The tail never faults: it completes when the earlier execution has released the shared buffers.
+        ((IAsyncResult)pending).AsyncWaitHandle.WaitOne();
+    }
+
+    private Tensor<T> ExecuteCpuSteps()
+    {
+        using var recordingSuspension = GraphMode.SuspendRecording();
+        foreach (var step in _steps) step.Execute(_engine, step.OutputBuffer);
         return _finalOutput;
+    }
+
+    /// <summary>
+    /// Runs the plan with every step that is one plain engine operation awaited on <paramref name="asyncEngine"/>, so a
+    /// device that completes work through an event loop (WebGPU in a browser) is never waited on synchronously (#1811).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A step routed to <paramref name="asyncEngine"/> (elementwise arithmetic, the unary activations, transpose and
+    /// matrix product with their async twins on <see cref="IAsyncEngine"/>) is awaited and its result written into the
+    /// step's buffer. Every other step (fused, parameterized, in place) runs through the engine the plan was compiled
+    /// with, which in a browser is the CPU engine. The result is the same tensor <see cref="Execute"/> returns.
+    /// </para>
+    /// <para>
+    /// A plan compiled for a GPU engine keeps its device-resident buffers and runs as
+    /// <see cref="ExecuteAsync(CancellationToken)"/> does: each step is submitted to the stream in turn, not replayed from
+    /// a captured graph. A CPU <paramref name="asyncEngine"/> gains nothing from routing and runs the plan's own steps,
+    /// so the result is <see cref="Execute"/>'s bit for bit. A device engine's kernels round as the device does (WebGPU
+    /// float transcendentals and GEMM accumulation differ from the CPU's in the last bits). Calls to one plan must not
+    /// overlap.
+    /// </para>
+    /// </remarks>
+    /// <param name="asyncEngine">The engine that runs the routed steps.</param>
+    /// <param name="cancellationToken">Checked before each step; a step already started runs to completion.</param>
+    public ValueTask<Tensor<T>> ExecuteAsync(IAsyncEngine asyncEngine, CancellationToken cancellationToken = default)
+    {
+        if (asyncEngine is null) throw new ArgumentNullException(nameof(asyncEngine));
+        // A CPU async engine computes on the calling thread, as the plan's own steps do: run those steps, so the result
+        // is Execute()'s bit for bit. Routing a step to the eager CPU operation instead could round differently (the
+        // plan's matrix-product step is TensorMatMulInto, whose kernel choice differs from TensorMatMul's on .NET
+        // Framework). A GPU plan submits its existing steps to the stream.
+        if (_containsCrossEngineSteps || !IsCpuEngine(_engine) || (asyncEngine is IEngine syncTwin && IsCpuEngine(syncTwin)))
+            return ExecuteAsync(cancellationToken);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        AcquireRoutedLease();
+        return ExecuteStepsAsync(asyncEngine, false, cancellationToken);
+    }
+
+    private void AcquireRoutedLease()
+    {
+        lock (_routedLock)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
+            _routedInFlight++;
+        }
+    }
+
+    private void ReleaseRoutedLease()
+    {
+        bool release;
+        lock (_routedLock)
+        {
+            release = --_routedInFlight == 0 && _releaseDeferred;
+            if (release) _releaseDeferred = false;
+        }
+        if (release) BestEffortTeardown(ReleaseResources, "release deferred inference resources");
+    }
+
+    private async ValueTask<Tensor<T>> ExecuteStepsAsync(IAsyncEngine? asyncEngine, bool cpu, CancellationToken cancellationToken,
+        Task? predecessor = null)
+    {
+        int held = 0;
+        try
+        {
+            if (predecessor is not null)
+            {
+                // Completes (never faults) once the earlier execution has released the shared buffers.
+                await predecessor.ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            for (; held < _sourcePlans.Length; held++) _sourcePlans[held].AcquireRoutedLease();
+            if (asyncEngine != null)
+                return await ExecuteRoutedStepsAsync(asyncEngine, cancellationToken).ConfigureAwait(false);
+            if (_containsCrossEngineSteps)
+            {
+                // Each leaf owns the stream its steps actually submit to. Drain it before the
+                // next engine consumes its output, keeping every source lease through the last drain.
+                foreach (var source in _sourcePlans)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (Volatile.Read(ref _disposed) || Volatile.Read(ref source._disposed))
+                        throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
+                    if (IsCpuEngine(source._engine)) source.ExecuteCpuSteps();
+                    else await source.ExecuteAsyncStreamed().ConfigureAwait(false);
+                }
+                return _finalOutput;
+            }
+            if (cpu) return ExecuteCpuSteps();
+            return await ExecuteAsyncStreamed().ConfigureAwait(false);
+        }
+        finally
+        {
+            while (held > 0) _sourcePlans[--held].ReleaseRoutedLease();
+            ReleaseRoutedLease();
+        }
+    }
+
+    private async ValueTask<Tensor<T>> ExecuteRoutedStepsAsync(IAsyncEngine asyncEngine, CancellationToken cancellationToken)
+    {
+        var steps = _steps;
+        for (int i = 0; i < steps.Length; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // No step starts once Dispose has begun; the buffers stay valid until this execution ends.
+            if (Volatile.Read(ref _disposed)) throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>));
+            foreach (var source in _sourcePlans)
+                if (Volatile.Read(ref source._disposed))
+                    throw new ObjectDisposedException(nameof(CompiledInferencePlan<T>), "A stitched source was disposed.");
+            var step = steps[i];
+            // Recording is suspended around each synchronous part only: the suspension is thread-local, and the
+            // continuation after an await may run on another thread.
+            ValueTask<Tensor<T>>? routed;
+            using (GraphMode.SuspendRecording())
+                routed = AsyncStepRouting.TryStart(asyncEngine, step, cancellationToken);
+            if (routed is { } pending)
+            {
+                var result = await pending.ConfigureAwait(false);
+                if (AsyncStepRouting.TryWrite(result, step.OutputBuffer)) continue;
+            }
+            using (GraphMode.SuspendRecording())
+                step.Execute(_engine, step.OutputBuffer);
+        }
+        return _finalOutput;
+    }
+
+    private async ValueTask<Tensor<T>> ExecuteAsyncStreamed()
+    {
+        var stream = GetOrCreateStream();
+        try
+        {
+            using var suspension = GraphMode.SuspendRecording();
+            foreach (var step in _steps) stream.Submit(step, _engine);
+        }
+        catch (Exception submissionError)
+        {
+            // A failed submission can leave earlier steps in flight. Preserve both faults if the drain fails too.
+            try
+            {
+                await stream.SyncAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception drainError)
+            {
+                throw new AggregateException(submissionError, drainError);
+            }
+            throw;
+        }
+        await stream.SyncAsync(CancellationToken.None).ConfigureAwait(false);
+        return _finalOutput;
+    }
+
+    private static async Task<Tensor<T>> ObserveStreamAsync(Task<Tensor<T>> work, CancellationToken token)
+    {
+        var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = token.Register(() => cancelled.TrySetResult(true));
+        if (await Task.WhenAny(work, cancelled.Task).ConfigureAwait(false) != work)
+        {
+            _ = work.ContinueWith(t =>
+                {
+                    if (t.Exception is { } fault) TraceGraphTeardownFailure("drain cancelled inference", fault);
+                },
+                CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            token.ThrowIfCancellationRequested();
+        }
+        return await work.ConfigureAwait(false);
     }
 
     /// <summary>
     /// Whether the engine runs steps on CPU (no native device backend
     /// to overlap host work with). When true, <see cref="ExecuteAsync"/>
     /// and <see cref="ChainAsync(ICompiledPlan{T}, int, CancellationToken)"/>
-    /// take a fast path that inlines the steps on the calling thread —
+    /// take a fast path that inlines the steps on the calling thread â€”
     /// going through the Channel-backed worker is pure overhead when
     /// there's no opportunity for host/device overlap.
     /// </summary>
@@ -475,14 +664,14 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// usable DirectGPU backend AND doesn't claim GPU support. This
     /// catches both the canonical <c>CpuEngine</c> ("CPU Engine") AND
     /// CPU-fallback variants like
-    /// <c>DirectGpuTensorEngine</c> when GPU initialization fails — that
+    /// <c>DirectGpuTensorEngine</c> when GPU initialization fails â€” that
     /// path reports <c>"CPU Engine (DirectGpu unavailable)"</c> from
     /// its Name and would have missed an exact-name match. Reviewer
     /// feedback on PR #298 (review-comment 7tW0).
     /// </para>
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsCpuEngine(IEngine engine)
+    internal static bool IsCpuEngine(IEngine engine)
     {
         // Two-pronged check: SupportsGpu must be false (so DirectGpuEngine
         // and similar that claim GPU don't take this fast path) AND the
@@ -502,7 +691,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// Lazy-initializes <see cref="_cachedStream"/> on first async call
     /// and returns it on every subsequent call. Double-checked locking
     /// keeps construction cost off the hot path. Disposal is centralized
-    /// in <see cref="Dispose"/> — the plan owns the stream's lifetime.
+    /// in <see cref="Dispose"/> â€” the plan owns the stream's lifetime.
     /// </summary>
     private IExecutionStream<T> GetOrCreateStream()
     {
@@ -548,11 +737,11 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 "Cannot chain into an empty plan (no steps to consume the upstream output).", nameof(next));
 
         // Slot validation. The single-input case (overload above) passes
-        // slot=0; the multi-input case (text-encoder → cross-attention)
+        // slot=0; the multi-input case (text-encoder â†’ cross-attention)
         // passes the explicit slot the caller wants to feed.
         if (nextPlan._compiledInputTensors.Length == 0)
             throw new ArgumentException(
-                "Next plan has no captured input tensors — it cannot be chained onto.", nameof(next));
+                "Next plan has no captured input tensors â€” it cannot be chained onto.", nameof(next));
         if ((uint)nextInputSlot >= (uint)nextPlan._compiledInputTensors.Length)
             throw new ArgumentOutOfRangeException(
                 nameof(nextInputSlot), nextInputSlot,
@@ -561,7 +750,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
 
         var nextPlanInput = nextPlan._compiledInputTensors[nextInputSlot];
 
-        // Same shape-equality check Stitch performs — fail at chain time,
+        // Same shape-equality check Stitch performs â€” fail at chain time,
         // not partway through the stream.
         var thisOut = _finalOutput._shape;
         var nextIn = nextPlanInput._shape;
@@ -575,14 +764,14 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // Cancellation check happens BEFORE any persistent state
         // mutation. If the caller already canceled the token, we throw
         // OperationCanceledException without rewiring next-plan's input
-        // storage — keeping cancellation side-effect-free as a contract.
+        // storage â€” keeping cancellation side-effect-free as a contract.
         // Previously the rebind ran first, so a canceled ChainAsync
         // call still permanently aliased the boundary tensor; subsequent
         // standalone next.Execute calls would then silently read this
         // plan's stale output instead of the caller-provided input.
         cancellationToken.ThrowIfCancellationRequested();
 
-        // Boundary rebind — zero-byte handoff of the intermediate buffer
+        // Boundary rebind â€” zero-byte handoff of the intermediate buffer
         // (criterion #6 of issue #296). The rebind is persistent (same
         // semantics as Stitch) so subsequent ChainAsync / Execute calls
         // on `next` keep reading from this plan's output. Idempotent
@@ -603,7 +792,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         }
         nextPlan._lastStitchUpstream = _finalOutput;
 
-        // CPU fast path — same rationale as ExecuteAsync. Inline both
+        // CPU fast path â€” same rationale as ExecuteAsync. Inline both
         // plans' steps on the calling thread, no Channel queueing.
         // Closes the gap between ChainAsync and the existing
         // Stitch+Execute path on CPU.
@@ -631,7 +820,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     private async ValueTask<Tensor<T>> ChainAsyncStreamed(
         CompiledInferencePlan<T> nextPlan, bool crossEngine, CancellationToken cancellationToken)
     {
-        // GPU/streaming path. Reuse the upstream plan's cached stream —
+        // GPU/streaming path. Reuse the upstream plan's cached stream â€”
         // same one ExecuteAsync uses, so the worker thread is amortized
         // across every async call. A single stream preserves FIFO ordering
         // (next's first step starts only after this plan's last step
@@ -654,7 +843,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             // engine it was created against. If we keep submitting next's
             // steps to the upstream stream while running them on a
             // DIFFERENT GPU engine, those kernels enqueue on a stream the
-            // upstream backend doesn't know about — so SyncAsync on the
+            // upstream backend doesn't know about â€” so SyncAsync on the
             // upstream stream returns BEFORE next's kernels finish, and
             // ChainAsync's await would resume against a still-pending
             // GPU output. Sync the upstream first to flush this plan's
@@ -691,7 +880,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     {
         if (next is null) throw new ArgumentNullException(nameof(next));
 
-        // Stitching needs to splice each plan's step array — that's a
+        // Stitching needs to splice each plan's step array â€” that's a
         // concrete-type concern, not interface-level. Reject foreign
         // implementations cleanly rather than guessing.
         if (next is not CompiledInferencePlan<T> nextPlan)
@@ -720,7 +909,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // multi-input Compile lands later.
         if (nextPlan._compiledInputTensors.Length == 0)
             throw new ArgumentException(
-                "Next plan has no captured input tensor — it cannot be stitched onto.", nameof(next));
+                "Next plan has no captured input tensor â€” it cannot be stitched onto.", nameof(next));
         if (nextPlan._compiledInputTensors.Length > 1)
             throw new NotSupportedException(
                 "ThenAsync stitching is only supported for single-input plans. " +
@@ -731,7 +920,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // nextPlan's input storage to this plan's output; calling Then again
         // on the same nextPlan from a different upstream would silently
         // rewire any earlier stitched pipeline because nextPlan is shared by
-        // reference. Idempotent re-stitch to the same upstream is allowed —
+        // reference. Idempotent re-stitch to the same upstream is allowed â€”
         // the associativity case (A.Then B).Then C vs A.Then(B.Then C) ends
         // up rebinding every intermediate to the same target tensor.
         if (nextPlan._lastStitchUpstream is not null &&
@@ -759,7 +948,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
 
         // Rebind nextPlan's captured input to share storage with this plan's
         // final output. After this point, writes to _finalOutput are
-        // immediately visible to nextPlan's first step's closure reads — no
+        // immediately visible to nextPlan's first step's closure reads â€” no
         // boundary memcpy, no intermediate materialization. RebindStorageFrom
         // validates shape/contiguity/offset-zero and throws descriptively
         // if the invariants don't hold (pre-filtered above, so in practice
@@ -771,14 +960,14 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         }
         nextPlan._lastStitchUpstream = _finalOutput;
 
-        // Splice: [thisSteps..., nextSteps...]. No boundary step — the
+        // Splice: [thisSteps..., nextSteps...]. No boundary step â€” the
         // rebind above is a one-shot stitch-time operation, not a
         // per-execute copy.
         //
         // Cross-engine handling: if the two plans were compiled against
         // different engines (e.g. plan A with CpuEngine, plan B with
         // DirectGpuEngine), running B's steps with A's engine produces
-        // wrong results — each op is dispatched to the wrong kernel set.
+        // wrong results â€” each op is dispatched to the wrong kernel set.
         // The previous implementation handed the stitched plan's single
         // _engine to every step's Execute, so cross-engine stitches silently
         // computed garbage. Wrap each of nextPlan's steps in a shim that
@@ -791,7 +980,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         {
             Trace.WriteLine(
                 $"[CompiledInferencePlan] Stitching across engines: " +
-                $"{_engine.GetType().Name} → {nextPlan._engine.GetType().Name}. " +
+                $"{_engine.GetType().Name} â†’ {nextPlan._engine.GetType().Name}. " +
                 "Next plan's steps will run against their original engine; " +
                 "the boundary tensor is aliased via RebindStorageFrom, so the " +
                 "device-transfer cost is paid by the first cross-engine read.");
@@ -819,7 +1008,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
 
         // The stitched plan inherits this plan's input shape (callers re-use
         // their existing IsValid checks) but reports next plan's final
-        // output as its result. Pinned handles stay with the originals —
+        // output as its result. Pinned handles stay with the originals â€”
         // the stitched plan owns no new pins, so its Dispose is a no-op
         // for handles. The sourcePlans array holds strong references to
         // every LEAF plan (not just the immediate operands): if this or
@@ -847,7 +1036,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             handles: null,
             sourcePlans: stitchedSources,
             // A stitched plan contains cross-engine steps if THIS stitch crosses engines or either operand
-            // already did — so graph capture stays disabled for the whole chain, not just the first hop.
+            // already did â€” so graph capture stays disabled for the whole chain, not just the first hop.
             containsCrossEngineSteps: crossEngine || _containsCrossEngineSteps || nextPlan._containsCrossEngineSteps)
         {
             _containsStitchedState = _containsStitchedState || nextPlan._containsStitchedState
@@ -874,6 +1063,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Tensor<T> Execute()
     {
+        if (_containsCrossEngineSteps) WaitForCrossEngineTail();
         // The plan drives the engine's backend directly (graph capture and replay): lease it so a concurrent Dispose
         // waits.
         using var __gpuOp = (_engine.As<DirectGpuTensorEngine>())?.EnterGpuOp() ?? default;
@@ -904,7 +1094,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             try
             {
                 File.AppendAllText(Path.Combine(Path.GetTempPath(), "aidotnet_infgraph_diag.txt"),
-                    $"Execute: enabled={InferenceCudaGraphEnabled} disabled={_graphCaptureDisabled} backendOk={TryGetGraphBackend(out _)} warmup={_graphWarmupCalls} hasGraph={_graphExec != IntPtr.Zero} steps={steps.Length} engine={_engine.GetType().Name}\n");
+                    $"Execute: enabled={InferenceCudaGraphEnabled} disabled={_graphCaptureDisabled} backendOk={GraphBackendOrNull() is not null} warmup={_graphWarmupCalls} hasGraph={_graphExec != IntPtr.Zero} steps={steps.Length} engine={_engine.GetType().Name}\n");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
             {
@@ -912,10 +1102,10 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             }
         }
 
-        if (InferenceCudaGraphEnabled && !_graphCaptureDisabled && TryGetGraphBackend(out var cb))
+        if (InferenceCudaGraphEnabled && !_graphCaptureDisabled && GraphBackendOrNull() is { } cb)
         {
-            // REPLAY: refresh the input buffer contents in place (stable pointers) — the caller's
-            // SetInputs already copied this call's data into the captured input tensor's host array —
+            // REPLAY: refresh the input buffer contents in place (stable pointers) â€” the caller's
+            // SetInputs already copied this call's data into the captured input tensor's host array â€”
             // then run the whole forward as one cuGraphLaunch.
             if (_graphExec != IntPtr.Zero)
             {
@@ -943,7 +1133,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 }
 
                 // Fail closed: an input could not be refreshed in place, or the output could not be downloaded
-                // — discard the captured graph and run this call eagerly so we never serve a result computed
+                // â€” discard the captured graph and run this call eagerly so we never serve a result computed
                 // from stale device inputs or read from a stale host buffer. The next call captures again; only a
                 // replay that keeps failing leaves the plan eager for good.
                 if (replayError is not null)
@@ -979,7 +1169,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             if (_graphWarmupCalls >= InferenceGraphWarmup && _engine.TryGet<DirectGpuTensorEngine>(out var gte))
             {
                 // Enter the resident capture path. ResidentStepActive (capture-path depth + eviction
-                // suspended) flips the engine's GPU ops to stable resident buffers — no host round-trips —
+                // suspended) flips the engine's GPU ops to stable resident buffers â€” no host round-trips â€”
                 // and BeginInferenceCapture lets the resident in-place ops engage for inference. Eviction
                 // stays suspended for the plan's LIFETIME (resumed in Dispose) so the resident intermediate
                 // buffers the captured graph references aren't evicted/freed before replay.
@@ -994,7 +1184,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                         {
                             // Pre-residency pass: run the body once under ResidentStepActive so every op
                             // binds its STABLE resident buffer; the capture below then records reads/writes
-                            // against those exact addresses. (Sync uploads here are fine — not capturing yet.)
+                            // against those exact addresses. (Sync uploads here are fine â€” not capturing yet.)
                             // Every input slot gets its own persistent device buffer first: the replay refreshes
                             // inputs in place, so each must have a bound address (an input read only through the
                             // engine's transient upload path would otherwise have none).
@@ -1121,7 +1311,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                                 RearmStates();
                                 // Force a fresh DtoH into _finalOutput's host storage (else the returned tensor
                                 // exposes capture-time host data). If the output is not resident-downloadable,
-                                // treat capture as failed — the outer catch disables it and falls back to eager.
+                                // treat capture as failed â€” the outer catch disables it and falls back to eager.
                                 if (!RefreshFinalOutputFromResident())
                                     throw new InvalidOperationException(
                                         "Captured-graph output is not resident-downloadable; abandoning capture.");
@@ -1129,7 +1319,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                                 return _finalOutput;
                             }
                         }
-                        // Capture failed (a non-capturable op remains) — disable + resume eviction.
+                        // Capture failed (a non-capturable op remains) â€” disable + resume eviction.
                         _graphCaptureDisabled = true;
                         UnpinInputs(gte);
                         if (_graphEvictionSuspended)
@@ -1150,7 +1340,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                     _graphCaptureDisabled = true;
                     UnpinInputs(gte);
                     // A throw after _graphExec was assigned (the first LaunchCapturedGraph or the output
-                    // download above) leaves the graph executable allocated — destroy it so it isn't leaked
+                    // download above) leaves the graph executable allocated â€” destroy it so it isn't leaked
                     // until Dispose, and HasGraph-style state reflects that capture was abandoned.
                     if (_graphExec != IntPtr.Zero)
                     {
@@ -1383,24 +1573,21 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             throw new InvalidOperationException("The state writes of a stateful plan did not survive compilation as its last steps.");
     }
 
-    /// <summary>True when this plan is float + running on a CUDA backend that can capture graphs.</summary>
-    private bool TryGetGraphBackend(out Engines.DirectGpu.IGpuGraphCapture cb)
+    /// <summary>The capturing backend when this plan is float + running on a CUDA backend that can capture graphs, else null.</summary>
+    private Engines.DirectGpu.IGpuGraphCapture? GraphBackendOrNull()
     {
-        cb = null!;
         // A cross-engine stitched plan runs some steps on a non-_engine backend; capturing only _engine's
         // CUDA work would skip those steps on replay and serve stale downstream outputs. Refuse capture.
-        if (_containsCrossEngineSteps || _containsStitchedState) return false;
-        if (typeof(T) != typeof(float)) return false;
-        if (!_engine.TryGet<DirectGpuTensorEngine>(out var gte)) return false;
-        if (gte.GetBackend() is not Engines.DirectGpu.IGpuGraphCapture { SupportsGraphCapture: true } backend) return false;
-        cb = backend;
-        return true;
+        if (_containsCrossEngineSteps || _containsStitchedState) return null;
+        if (typeof(T) != typeof(float)) return null;
+        if (!_engine.TryGet<DirectGpuTensorEngine>(out var gte)) return null;
+        return gte.GetBackend() is Engines.DirectGpu.IGpuGraphCapture { SupportsGraphCapture: true } backend ? backend : null;
     }
 
     /// <summary>
     /// Uploads each captured input tensor's current host data into its EXISTING resident GPU buffer
-    /// in place (stable pointer), so a replayed graph — which reads the address captured at record
-    /// time — sees fresh per-call data. Mirrors CompiledTrainingPlan.RefreshGraphInputInPlace.
+    /// in place (stable pointer), so a replayed graph â€” which reads the address captured at record
+    /// time â€” sees fresh per-call data. Mirrors CompiledTrainingPlan.RefreshGraphInputInPlace.
     /// </summary>
     private void RefreshInferenceInputsInPlace(Engines.DirectGpu.IGpuGraphCapture cb)
     {
@@ -1478,7 +1665,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
 
     /// <summary>
     /// After a captured-graph launch the result lives in <c>_finalOutput</c>'s resident GPU buffer; force a
-    /// fresh device→host download into its host storage so a CPU read of the returned tensor observes THIS
+    /// fresh deviceâ†’host download into its host storage so a CPU read of the returned tensor observes THIS
     /// call's output, not the capture-time host data. Mirrors <see cref="ResidentInferenceGraph"/>'s explicit
     /// output-download contract. Returns false when no resident buffer is available to download (the caller
     /// then fails closed and falls back to eager). float only.
@@ -1516,7 +1703,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // Run the plan into its internal buffer, then copy the final tensor's
         // data into the caller's buffer. Copy (not rebind) because many
         // specialized kernel paths capture array references at compile time
-        // via GetDataArray() closure — a post-compile storage rebind would
+        // via GetDataArray() closure â€” a post-compile storage rebind would
         // not reach those closures, leaving the caller's buffer untouched.
         // The extra copy is one memcpy of the output-tensor size per call;
         // under CUDA graph capture it's recorded as a device memcpy node and
@@ -1535,7 +1722,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // The uniform length-match check below handles every case: zero-input
         // plans accept SetInputs(Array.Empty<Tensor<T>>()) as a no-op, N-input
         // plans require exactly N, and the error names the expected count.
-        // No special case for empty plans — callers get one consistent
+        // No special case for empty plans â€” callers get one consistent
         // contract across 0-, 1-, and future N-input graphs.
         if (inputs.Length != _compiledInputTensors.Length)
             throw new ArgumentException(
@@ -1547,7 +1734,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // array reference at compile time (see
         // CompiledTrainingPlan.TryBuildSpecializedForward), so a storage
         // rebind after compile is invisible to them. Copying refreshes the
-        // captured buffer in-place — the kernels read the new data next
+        // captured buffer in-place â€” the kernels read the new data next
         // Execute and stay graph-capture-safe.
         for (int i = 0; i < inputs.Length; i++)
         {
@@ -1794,9 +1981,22 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     }
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        GC.SuppressFinalize(this);
+        lock (_routedLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            GC.SuppressFinalize(this);
+            if (_routedInFlight > 0)
+            {
+                _releaseDeferred = true;
+                return;
+            }
+        }
+        ReleaseResources();
+    }
+
+    private void ReleaseResources()
+    {
 
         // Free the captured CUDA graph (if any) before the buffers it references are torn down,
         // then resume the eviction we suspended for the graph's lifetime.
@@ -1817,7 +2017,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         }
 
         // Tear down the cached execution stream BEFORE freeing pinned
-        // handles — the stream's worker thread might still be draining
+        // handles â€” the stream's worker thread might still be draining
         // a final ExecuteAsync that races against Dispose, and the
         // step delegates it's running reference the pinned buffers.
         // Letting the worker finish (synchronous Dispose blocks for it
@@ -1831,6 +2031,11 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         }
         streamToDispose?.Dispose();
 
+        ReleasePinnedStorage();
+    }
+
+    private void ReleasePinnedStorage()
+    {
         foreach (var handle in _pinnedHandles)
         {
             if (handle.IsAllocated)
@@ -1849,10 +2054,10 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// measurement iterations. Warms up for <paramref name="warmup"/> full
     /// plan runs first so JIT / cache effects are amortised.
     ///
-    /// <para>Internal because this is a diagnostic tool — not part of the
+    /// <para>Internal because this is a diagnostic tool â€” not part of the
     /// public ICompiledPlan contract. The bookkeeping per-step (~20 ns for
     /// two Stopwatch.GetTimestamp calls) would be visible on workloads with
-    /// sub-µs steps, so we DON'T fold this into the production Execute path.</para>
+    /// sub-Âµs steps, so we DON'T fold this into the production Execute path.</para>
     ///
     /// <para>Returns a tuple per step: the OpName of the underlying lazy op
     /// (same string the LazyNode carried), and the average wall-clock ms
@@ -1868,7 +2073,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         var steps = _steps;
         var engine = _engine;
 
-        // Warm up — run the full plan N times so JIT / CPU cache / branch
+        // Warm up â€” run the full plan N times so JIT / CPU cache / branch
         // predictor / allocator state matches steady-state conditions.
         // Guard stitched sources before EACH warmup iteration (same contract
         // as the measurement loop below): profiling a stitched plan whose
@@ -1891,7 +2096,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         for (int it = 0; it < iters; it++)
         {
             // Match Execute's stitched-disposal safety even in the profiling
-            // path — a caller profiling a stitched plan whose source was
+            // path â€” a caller profiling a stitched plan whose source was
             // disposed mid-run should see the same crisp error, not a crash.
             for (int s = 0; s < _sourcePlans.Length; s++)
             {
@@ -1947,8 +2152,8 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// Multi-input compile: every tensor in <paramref name="explicitInputs"/> is marked as
     /// a mutable input slot that <c>SetInputs</c> re-binds on each <c>Execute</c>; all other
     /// traced leaves (weights, true constants) stay frozen. This is what lets a forward with
-    /// more than one per-call-varying input — e.g. a diffusion denoiser reading both the noisy
-    /// sample AND a per-step timestep embedding — replay correctly instead of baking all but the
+    /// more than one per-call-varying input â€” e.g. a diffusion denoiser reading both the noisy
+    /// sample AND a per-step timestep embedding â€” replay correctly instead of baking all but the
     /// first input as constants. Each supplied tensor must be a traced leaf the graph reads
     /// directly (see <see cref="ValidateExplicitInputsAreLeaves"/>).
     /// </summary>
@@ -2281,7 +2486,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
 
         // Prefer the caller's returned tensor (#228). When the forward ends in
         // a pure-view op, explicitOutput shares storage with one of the step
-        // output buffers — writes to the producer buffer flow through the view
+        // output buffers â€” writes to the producer buffer flow through the view
         // at Execute() time. When the forward returns a regular lazy-node
         // output, explicitOutput is that node's output buffer itself.
         //
@@ -2293,7 +2498,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         {
             // Issue #238 partial mitigation: if the plan captured zero steps
             // (e.g., a pure cross-type chain where every node is a
-            // CrossTypeLazyNode or a LazyNode<OtherT> — neither of which
+            // CrossTypeLazyNode or a LazyNode<OtherT> â€” neither of which
             // Compile currently admits into steps), the lazy source chain
             // is the ONLY way the output ever gets populated. Clearing
             // LazySource here would strand the output at its uninitialised
@@ -2367,7 +2572,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// <summary>
     /// Verifies every tensor the caller declared as a mutable input is actually a traced leaf
     /// (a tensor the graph consumes but no step produces). A tensor that fails this check is one
-    /// the forward never reads directly — re-binding it via <c>SetInputs</c> would have no effect
+    /// the forward never reads directly â€” re-binding it via <c>SetInputs</c> would have no effect
     /// and the value the graph actually uses would stay frozen at its trace-time content. Fail
     /// closed with a clear message so the caller falls back to eager rather than replaying stale data.
     /// </summary>
@@ -2391,7 +2596,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             if (!leaves.Contains(inp))
                 throw new InvalidOperationException(
                     $"explicitInputs[{i}] (shape [{string.Join(",", inp._shape)}]) is not a traced leaf of " +
-                    "the captured graph — the forward never reads it directly, so it cannot be a mutable " +
+                    "the captured graph â€” the forward never reads it directly, so it cannot be a mutable " +
                     "input slot. Pass the exact tensor object the graph consumes, with no reshape/clone " +
                     "between capture and first use.");
         }
@@ -2412,9 +2617,9 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         {
             // When the caller pinned a specific input shape, it must
             // resolve to EXACTLY ONE traced leaf. Silent fallbacks were:
-            //   - 0 matches → return steps[0].Inputs[0] (compiles a
-            //     constant as the input slot — silent wrong-result bug)
-            //   - 2+ matches → return the first match (graphs with
+            //   - 0 matches â†’ return steps[0].Inputs[0] (compiles a
+            //     constant as the input slot â€” silent wrong-result bug)
+            //   - 2+ matches â†’ return the first match (graphs with
             //     repeated shapes silently bind the wrong leaf)
             // Fail closed in both cases so SetInputs(...) at run time can
             // never flow into a compiled-as-constant slot.
@@ -2433,12 +2638,12 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 throw new InvalidOperationException(
                     $"Compile(explicitInputShape=[{string.Join(",", requestedInputShape)}]) " +
                     "could not resolve any traced leaf with that shape. The forward " +
-                    "trace did not consume an input matching that shape — verify the " +
+                    "trace did not consume an input matching that shape â€” verify the " +
                     "shape and that the input is actually read by the captured graph.");
             if (matchCount > 1)
                 throw new InvalidOperationException(
                     $"Compile(explicitInputShape=[{string.Join(",", requestedInputShape)}]) " +
-                    "is ambiguous — the forward trace contains multiple distinct leaves " +
+                    "is ambiguous â€” the forward trace contains multiple distinct leaves " +
                     "with that shape. Pass the input tensor explicitly via " +
                     "Compile(explicitInput, ...) so the compiler knows which leaf is " +
                     "the mutable input slot.");
@@ -2530,7 +2735,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // buffer that dies at its original last-use, but the later BlasBatchPass HOISTS grouped
         // matmuls to a single position and could move an aliased matmul write ahead of the
         // donor buffer's last consumer. The fix lives in BlasBatchPass (it now refuses to batch
-        // matmuls whose output buffer was aliased by MemoryPlanning) — see BlasBatchPass.HasAliasedOutput.
+        // matmuls whose output buffer was aliased by MemoryPlanning) â€” see BlasBatchPass.HasAliasedOutput.
         // Verified eager-parity across the full attention/SDPA fan-out suite (MultiInputReplayAliasingTests).
         var arr = steps.ToArray();
         var reordering = new AiDotNet.Tensors.Engines.Optimization.OperatorReorderingPass();

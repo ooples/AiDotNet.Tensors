@@ -385,29 +385,39 @@ __kernel void parity210_copysign(
 {
     int gid = get_global_id(0);
     if (gid >= size) return;
-    out[gid] = copysign(a[gid], b[gid]);
+    // IEngine.TensorCopysign semantics: negative only for a sign source below zero (-0 and NaN give |a|). Decided
+    // on the bits, so a device that flushes subnormals in comparisons still sees -1e-45 as negative.
+    uint sb = as_uint(b[gid]), mag = as_uint(a[gid]) & 0x7FFFFFFFu;
+    uint sm = sb & 0x7FFFFFFFu;
+    out[gid] = as_float((sb >> 31) != 0u && sm != 0u && sm <= 0x7F800000u ? (mag | 0x80000000u) : mag);
+}
+
+// Keep exceptional values as raw bits under -cl-finite-math-only. Both operations
+// return +0 for a zero divisor (including a NaN dividend) and NaN for other nonfinite pairs.
+inline uint parity210_mod_bits(uint aBits, uint bBits, int useFloor)
+{
+    uint aMagnitude = aBits & 0x7FFFFFFFu, bMagnitude = bBits & 0x7FFFFFFFu;
+    if (bMagnitude == 0u) return 0u;
+    if (aMagnitude >= 0x7F800000u || bMagnitude >= 0x7F800000u) return 0x7FC00000u;
+    float a = as_float(aBits), b = as_float(bBits);
+    float quotient = a / b;
+    return as_uint(a - (useFloor ? floor(quotient) : trunc(quotient)) * b);
 }
 
 __kernel void parity210_fmod(
-    __global const float* a, __global const float* b,
-    __global float* out, const int size)
+    __global const uint* a, __global const uint* b,
+    __global uint* out, const int size)
 {
     int gid = get_global_id(0);
-    if (gid >= size) return;
-    // torch.fmod(x, 0) = NaN for fp; IEEE-compliant fmod does this.
-    out[gid] = fmod(a[gid], b[gid]);
+    if (gid < size) out[gid] = parity210_mod_bits(a[gid], b[gid], 0);
 }
 
 __kernel void parity210_remainder(
-    __global const float* a, __global const float* b,
-    __global float* out, const int size)
+    __global const uint* a, __global const uint* b,
+    __global uint* out, const int size)
 {
     int gid = get_global_id(0);
-    if (gid >= size) return;
-    float av = a[gid], bv = b[gid];
-    if (bv == 0.0f) { out[gid] = NAN; return; }
-    float q = floor(av / bv);
-    out[gid] = av - q * bv;
+    if (gid < size) out[gid] = parity210_mod_bits(a[gid], b[gid], 1);
 }
 
 __kernel void parity210_float_power(
@@ -695,7 +705,8 @@ __kernel void parity210_cosine_similarity_last(
         float av = a[base_ + k], bv = b[base_ + k];
         dot += av * bv; na += av * av; nb += bv * bv;
     }
-    float denom = fmax(sqrt(na * nb), eps);
+    // Each norm clamped on its own (max(|a|, eps) * max(|b|, eps)), as IEngine.TensorCosineSimilarity does.
+    float denom = fmax(sqrt(na), eps) * fmax(sqrt(nb), eps);
     out[row] = dot / denom;
 }
 

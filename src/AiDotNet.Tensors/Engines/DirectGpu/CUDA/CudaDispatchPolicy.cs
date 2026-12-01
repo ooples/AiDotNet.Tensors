@@ -71,15 +71,16 @@ internal static class CudaDispatchPolicy
     /// fp32, and runs on the Tensor Cores. The result is ~5× the throughput
     /// of strict fp32 with bit-comparable training-loss curves on every
     /// published benchmark (NVIDIA: BERT, ResNet-50, Mask-R-CNN, T5).
+    /// The fused mixture-of-experts GEMMs (<c>MixtureOfExperts.SwiGluExperts</c>) follow the same policy, read at each
+    /// launch: their TF32 tensor-core kernels run on Ampere+ while it is true, fp32 FMA otherwise.
     /// </summary>
     /// <remarks>
     /// <para>Default: true. Opt out by:
     /// <list type="bullet">
     /// <item>setting <c>AIDOTNET_DISABLE_TF32</c> to any non-empty value
     /// before process startup (checked at <see cref="CudaBackend"/> init time), or</item>
-    /// <item>flipping the static <see cref="AllowTF32"/> property at runtime —
-    /// changes take effect on the next <see cref="CudaBackend"/> instance
-    /// (current backends keep the math mode they were initialized with).</item>
+    /// <item>setting <see cref="AllowTF32"/> at runtime. Fused MoE dispatch reads it on each launch.
+    /// cuBLAS handles retain their math mode until a new <see cref="CudaBackend"/> is created.</item>
     /// </list></para>
     /// <para>When to disable: numerical-reproducibility runs that need bit-exact
     /// fp32 arithmetic (regression tests pinned to a reference output), Volta or

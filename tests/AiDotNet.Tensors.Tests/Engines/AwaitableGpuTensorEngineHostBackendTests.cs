@@ -231,6 +231,10 @@ public sealed class AwaitableGpuTensorEngineHostBackendTests
         var m = Values(2, 2, 2);
         await Assert.ThrowsAsync<ObjectDisposedException>(() => owner.TensorMatMulAsync(m, m).AsTask());
 
+        var doubles = new Tensor<double>(new[] { 1d, 2d, 3d, 4d }, new[] { 2, 2 });
+        Assert.Equal(new[] { 1d, 3d, 2d, 4d }, (await owner.TensorTransposeAsync(doubles)).ToArray());
+        Assert.Equal(0, owned.Kernels);
+
         var borrowed = new HostAwaitableBackend();
         new AwaitableGpuTensorEngine(borrowed).Dispose();
         Assert.Equal(0, borrowed.Disposals);
@@ -249,6 +253,104 @@ public sealed class AwaitableGpuTensorEngineHostBackendTests
         {
             (engine as IDisposable)?.Dispose();
         }
+    }
+    [Fact]
+    public async Task The_added_float_operations_run_one_backend_kernel_each_and_match_the_cpu()
+    {
+        var backend = new HostAwaitableBackend();
+        using var engine = new AwaitableGpuTensorEngine(backend);
+        var cpu = new CpuEngine();
+        var a = Values(1, 3, 5);
+        var b = Values(2, 3, 5);
+        var negative = cpu.TensorNegate(a);
+        AssertClose(cpu.TensorMax(a, b), await engine.TensorMaxAsync(a, b));
+        AssertClose(cpu.TensorMin(a, b), await engine.TensorMinAsync(a, b));
+        AssertClose(cpu.TensorSquare(a), await engine.TensorSquareAsync(a));
+        AssertClose(cpu.Swish(a), await engine.SwishAsync(a));
+        AssertClose(cpu.LeakyReLU<float>(negative, 0.2f), await engine.LeakyReLUAsync<float>(negative, 0.2f));
+        AssertClose(cpu.TensorAddScalar(a, 2.5f), await engine.TensorAddScalarAsync(a, 2.5f));
+        AssertClose(cpu.TensorMultiplyScalar(a, -3f), await engine.TensorMultiplyScalarAsync(a, -3f));
+        AssertClose(cpu.TensorTranspose(a), await engine.TensorTransposeAsync(a));
+        AssertClose(cpu.Softmax(a), await engine.SoftmaxAsync(a));
+        Assert.Equal(9, backend.Kernels);
+        // Whole-tensor reductions run on the backend; a softmax over another axis is the CPU's.
+        Assert.Equal(cpu.TensorSum(a), await engine.TensorSumAsync(a), 4);
+        Assert.Equal(cpu.TensorMaxValue(a), await engine.TensorMaxValueAsync(a));
+        Assert.Equal(cpu.TensorMinValue(a), await engine.TensorMinValueAsync(a));
+        Assert.Equal(12, backend.Kernels);
+        AssertClose(cpu.Softmax(a, 0), await engine.SoftmaxAsync(a, 0));
+        Assert.Equal(12, backend.Kernels);
+        Assert.Equal(0, backend.LiveBuffers);
+    }
+
+    [Fact]
+    public async Task Float64_max_propagates_nan_only_inside_the_reduced_prefix()
+    {
+        var backend = new HostAwaitableBackend { SupportsFloat64 = true };
+        using var buffer = backend.AllocateBuffer(4, GpuElementType.Float64);
+        backend.UploadFloat64(buffer, new[] { -3.0, -1.0, double.NaN, 5.0 });
+        Assert.Equal(-1.0, await backend.MaxFloat64Async(buffer, 2));
+        Assert.True(double.IsNaN(await backend.MaxFloat64Async(buffer, 4)));
+    }
+
+    [Fact]
+    public async Task On_a_backend_with_float64_doubles_take_the_awaitable_double_kernels()
+    {
+        var backend = new HostAwaitableBackend { SupportsFloat64 = true };
+        using var engine = new AwaitableGpuTensorEngine(backend);
+        var cpu = new CpuEngine();
+        var d = new Tensor<double>(Enumerable.Range(0, 12).Select(i => Math.Sin(i) * 3 + 0.5).ToArray(), new[] { 3, 4 });
+        var e = new Tensor<double>(Enumerable.Range(0, 12).Select(i => Math.Cos(i) * 2 + 3).ToArray(), new[] { 3, 4 });
+        var m = new Tensor<double>(Enumerable.Range(0, 8).Select(i => i * 0.25 - 1).ToArray(), new[] { 4, 2 });
+        Assert.Equal(cpu.TensorAdd(d, e).ToArray(), (await engine.TensorAddAsync(d, e)).ToArray());
+        Assert.Equal(cpu.TensorSubtract(d, e).ToArray(), (await engine.TensorSubtractAsync(d, e)).ToArray());
+        Assert.Equal(cpu.TensorMultiply(d, e).ToArray(), (await engine.TensorMultiplyAsync(d, e)).ToArray());
+        Assert.Equal(cpu.TensorDivide(d, e).ToArray(), (await engine.TensorDivideAsync(d, e)).ToArray());
+        Assert.Equal(cpu.TensorAbs(d).ToArray(), (await engine.TensorAbsAsync(d)).ToArray());
+        Assert.Equal(cpu.TensorNegate(d).ToArray(), (await engine.TensorNegateAsync(d)).ToArray());
+        Assert.Equal(cpu.TensorSqrt(e).ToArray(), (await engine.TensorSqrtAsync(e)).ToArray());
+        Assert.Equal(cpu.ReLU(d).ToArray(), (await engine.ReLUAsync(d)).ToArray());
+        Assert.Equal(cpu.TensorSquare(d).ToArray(), (await engine.TensorSquareAsync(d)).ToArray());
+        Assert.Equal(cpu.TensorAddScalar(d, 0.1).ToArray(), (await engine.TensorAddScalarAsync(d, 0.1)).ToArray());
+        Assert.Equal(cpu.TensorMultiplyScalar(d, 0.3).ToArray(), (await engine.TensorMultiplyScalarAsync(d, 0.3)).ToArray());
+        var product = (await engine.TensorMatMulAsync(d, m)).ToArray();
+        var expected = cpu.TensorMatMul(d, m).ToArray();
+        for (int i = 0; i < expected.Length; i++) Assert.Equal(expected[i], product[i], 12);
+        Assert.Equal(cpu.TensorMaxValue(d), await engine.TensorMaxValueAsync(d));
+        Assert.Equal(cpu.TensorMinValue(d), await engine.TensorMinValueAsync(d));
+        Assert.Equal(cpu.TensorSum(d), await engine.TensorSumAsync(d), 12);
+        Assert.Equal(15, backend.Kernels);
+        Assert.Equal(0, backend.LiveBuffers);
+
+        // Operations with no double kernel stay on the CPU.
+        Assert.Equal(cpu.TensorMax(d, e).ToArray(), (await engine.TensorMaxAsync(d, e)).ToArray());
+        Assert.Equal(cpu.Swish(d).ToArray(), (await engine.SwishAsync(d)).ToArray());
+        Assert.Equal(15, backend.Kernels);
+    }
+
+    [Fact]
+    public async Task A_compiled_plan_and_an_adam_step_run_their_operations_on_the_backend()
+    {
+        var backend = new HostAwaitableBackend();
+        using var engine = new AwaitableGpuTensorEngine(backend);
+        var cpu = new CpuEngine();
+        using var plan = AsyncEngineParityTests.CompileChain(cpu, AsyncEngineParityTests.Signed(1, 6, 5),
+            AsyncEngineParityTests.Signed(2, 5, 7), AsyncEngineParityTests.Signed(3, 6, 7));
+        var expected = plan.Execute().Clone();
+        var actual = await ((AiDotNet.Tensors.Engines.Compilation.ICompiledPlan<float>)plan).ExecuteAsync(engine);
+        Assert.True(backend.Kernels > 0, "no step of the plan ran on the backend");
+        AssertClose(expected, actual);
+
+        int before = backend.Kernels;
+        var parameter = AsyncEngineParityTests.Signed(4, 3, 9);
+        var gradient = AsyncEngineParityTests.Signed(5, 3, 9);
+        var (p, _, _) = AsyncEngineParityTests.AdamReference(cpu, parameter, gradient, steps: 1);
+        var m = new Tensor<float>(new[] { 3, 9 });
+        var v = new Tensor<float>(new[] { 3, 9 });
+        await engine.AdamStepAsync(parameter, gradient, m, v, 1, 0.01f, 0.9f, 0.999f, 1e-8f);
+        Assert.True(backend.Kernels > before);
+        AssertClose(new Tensor<float>(p, new[] { 3, 9 }), parameter);
+        Assert.Equal(0, backend.LiveBuffers);
     }
 }
 
@@ -317,9 +419,10 @@ public sealed class AwaitableGpuTensorEngineBufferCapTests
 
         Assert.Equal(0, backend.LiveBuffers);
     }
+
 }
 
-internal sealed class HostAwaitableBackend : IAwaitableGpuBackend
+internal sealed partial class HostAwaitableBackend : IAwaitableGpuBackend
 {
     private int _kernels, _allocations, _live, _disposals;
 
@@ -336,6 +439,8 @@ internal sealed class HostAwaitableBackend : IAwaitableGpuBackend
 
     /// <summary>The most elements one buffer may hold, when set: a larger one is refused as past the device's cap.</summary>
     public int? MaxBufferElements { get; set; }
+
+    /// <summary>Fill size-only float allocations with a nonzero sentinel to simulate reused device memory.</summary>
 
     /// <summary>Extra elements a download returns past the buffer's size, as a pooled buffer has.</summary>
     public int DownloadPadding { get; set; }
@@ -364,10 +469,20 @@ internal sealed class HostAwaitableBackend : IAwaitableGpuBackend
         return Track(copy);
     }
 
+    /// <summary>
+    /// When set, a size-only allocation holds this value instead of zeros, as uninitialized device memory may: a kernel
+    /// that accumulates into its output then gives a wrong answer unless the engine asked for a zeroed buffer (an
+    /// upload of zeros). Uploads are unchanged.
+    /// </summary>
+    public float? SizeOnlyFill { get; set; }
+
     public IGpuBuffer AllocateBuffer(int size)
     {
         RequireUnderCap(size);
-        return Track(new float[size]);
+        var data = new float[size];
+        if (SizeOnlyFill is { } fill)
+            for (int i = 0; i < data.Length; i++) data[i] = fill;
+        return Track(data);
     }
 
     private void RequireUnderCap(int elements)
@@ -376,10 +491,18 @@ internal sealed class HostAwaitableBackend : IAwaitableGpuBackend
             throw new GpuBufferTooLargeException(BackendName, (long)elements * sizeof(float), (long)cap * sizeof(float), DeviceName);
     }
 
-    public bool SupportsElementType(GpuElementType type) => type == GpuElementType.Float32;
+    public bool SupportsElementType(GpuElementType type)
+        => type == GpuElementType.Float32 || (type == GpuElementType.Float64 && SupportsFloat64);
 
     public IGpuBuffer AllocateBuffer(int size, GpuElementType type)
-        => type == GpuElementType.Float32 ? AllocateBuffer(size) : throw new NotSupportedException(type.ToString());
+    {
+        if (type == GpuElementType.Float32) return AllocateBuffer(size);
+        if (type != GpuElementType.Float64 || !SupportsFloat64) throw new NotSupportedException(type.ToString());
+        RequireUnderCap(size);
+        Interlocked.Increment(ref _allocations);
+        Interlocked.Increment(ref _live);
+        return new HostDoubleBuffer(new double[size], () => Interlocked.Decrement(ref _live));
+    }
 
     private HostBuffer Track(float[] data)
     {
@@ -400,10 +523,27 @@ internal sealed class HostAwaitableBackend : IAwaitableGpuBackend
     }
 
     // Completes asynchronously, so the engine's continuations run as they do after a device operation.
+    /// <summary>When set, every kernel waits for this task before computing: holds an operation in flight.</summary>
+    public Task? Gate { get; set; }
+
+    // Polls for a kernel launch, failing instead of hanging when it never comes (or the operation ends first).
+    internal static async Task WaitUntil(Func<bool> condition, Task operation)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (!condition())
+        {
+            if (operation.IsCompleted) { await operation; throw new Xunit.Sdk.XunitException("the operation ended before the condition held"); }
+            if (DateTime.UtcNow > deadline) throw new TimeoutException("the condition never held");
+            await Task.Delay(1);
+        }
+    }
+
     private async Task Run(Action compute)
     {
+        var gate = Gate;
         Interlocked.Increment(ref _kernels);
         await Task.Yield();
+        if (gate is not null) await gate.ConfigureAwait(false);
         if (Failure is { } failure) throw failure;
         if (Unsupported) throw new NotSupportedException("The host backend was told not to support this.");
         compute();
@@ -449,7 +589,151 @@ internal sealed class HostAwaitableBackend : IAwaitableGpuBackend
                 }
         });
 
+    public Task MaximumAsync(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int size) => Binary(A, B, C, size, MathF.Max);
+    public Task MinimumAsync(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int size) => Binary(A, B, C, size, MathF.Min);
+    public Task AddScalarAsync(IGpuBuffer A, IGpuBuffer B, float scalar, int size) => Unary(A, B, size, x => x + scalar);
+    public Task ScaleAsync(IGpuBuffer A, IGpuBuffer B, float scalar, int size) => Unary(A, B, size, x => x * scalar);
+    public Task SquareAsync(IGpuBuffer A, IGpuBuffer B, int size) => Unary(A, B, size, x => x * x);
+    public Task SwishAsync(IGpuBuffer A, IGpuBuffer B, int size) => Unary(A, B, size, x => x / (1f + MathF.Exp(-x)));
+    public Task LeakyReluAsync(IGpuBuffer A, IGpuBuffer B, int size, float alpha) => Unary(A, B, size, x => x > 0f ? x : alpha * x);
+
+    public Task SoftmaxAsync(IGpuBuffer input, IGpuBuffer output, int rows, int columns)
+        => Run(() =>
+        {
+            float[] x = Data(input), o = Data(output);
+            for (int r = 0; r < rows; r++)
+            {
+                float max = float.NegativeInfinity, sum = 0f;
+                for (int c = 0; c < columns; c++) max = MathF.Max(max, x[r * columns + c]);
+                for (int c = 0; c < columns; c++) sum += o[r * columns + c] = MathF.Exp(x[r * columns + c] - max);
+                for (int c = 0; c < columns; c++) o[r * columns + c] /= sum;
+            }
+        });
+
+    public Task TransposeAsync(IGpuBuffer input, IGpuBuffer output, int rows, int columns)
+        => Run(() =>
+        {
+            float[] x = Data(input), o = Data(output);
+            for (int r = 0; r < rows; r++)
+                for (int c = 0; c < columns; c++) o[c * rows + r] = x[r * columns + c];
+        });
+
+    private async Task<float> ReduceFloat(IGpuBuffer a, int size, Func<float[], int, float> reduce)
+    {
+        float result = 0;
+        await Run(() => result = reduce(Data(a), size));
+        return result;
+    }
+
+    public Task<float> SumAsync(IGpuBuffer A, int size) => ReduceFloat(A, size, (x, n) => x.Take(n).Sum());
+    public Task<float> MaxAsync(IGpuBuffer A, int size) => ReduceFloat(A, size, (x, n) => x.Take(n).Max());
+    public Task<float> MinAsync(IGpuBuffer A, int size) => ReduceFloat(A, size, (x, n) => x.Take(n).Min());
+
+    // Doubles are held in host arrays too, and computed in double, as the device's binary64 kernels compute them.
+    public bool SupportsFloat64 { get; set; }
+
+    private static double[] Doubles(IGpuBuffer buffer)
+        => buffer is HostDoubleBuffer host ? host.Data : throw new ArgumentException("Not a Float64 buffer of this backend.", nameof(buffer));
+
+    public void UploadFloat64(IGpuBuffer buffer, double[] data) => Array.Copy(data, Doubles(buffer), data.Length);
+
+    public Task<double[]> DownloadFloat64Async(IGpuBuffer buffer, int count)
+    {
+        var copy = new double[count];
+        Array.Copy(Doubles(buffer), copy, count);
+        return Task.FromResult(copy);
+    }
+
+    private static double Apply(GpuFloat64BinaryOperation operation, double x, double y) => operation switch
+    {
+        GpuFloat64BinaryOperation.Add => x + y,
+        GpuFloat64BinaryOperation.Subtract => x - y,
+        GpuFloat64BinaryOperation.Multiply => x * y,
+        _ => x / y,
+    };
+
+    public Task BinaryFloat64Async(GpuFloat64BinaryOperation operation, IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int size)
+        => Run(() =>
+        {
+            double[] x = Doubles(a), y = Doubles(b), o = Doubles(output);
+            for (int i = 0; i < size; i++) o[i] = Apply(operation, x[i], y[i]);
+        });
+
+    public Task UnaryFloat64Async(GpuFloat64UnaryOperation operation, IGpuBuffer a, IGpuBuffer output, int size)
+        => Run(() =>
+        {
+            double[] x = Doubles(a), o = Doubles(output);
+            for (int i = 0; i < size; i++)
+                o[i] = operation switch
+                {
+                    GpuFloat64UnaryOperation.Negate => -x[i],
+                    GpuFloat64UnaryOperation.Abs => Math.Abs(x[i]),
+                    GpuFloat64UnaryOperation.Sqrt => Math.Sqrt(x[i]),
+                    GpuFloat64UnaryOperation.Exp => Math.Exp(x[i]),
+                    GpuFloat64UnaryOperation.Log => Math.Log(x[i]),
+                    GpuFloat64UnaryOperation.Tanh => Math.Tanh(x[i]),
+                    GpuFloat64UnaryOperation.Sigmoid => 1.0 / (1.0 + Math.Exp(-x[i])),
+                    _ => Math.Max(x[i], 0.0),
+                };
+        });
+
+    public Task ScalarFloat64Async(GpuFloat64BinaryOperation operation, IGpuBuffer a, double scalar, IGpuBuffer output, int size)
+        => Run(() =>
+        {
+            double[] x = Doubles(a), o = Doubles(output);
+            for (int i = 0; i < size; i++) o[i] = Apply(operation, x[i], scalar);
+        });
+
+    private async Task<double> Reduce(IGpuBuffer a, int size, Func<double[], int, double> reduce)
+    {
+        double result = 0;
+        await Run(() => result = reduce(Doubles(a), size));
+        return result;
+    }
+
+    public Task<double> SumFloat64Async(IGpuBuffer a, int size) => Reduce(a, size, (x, n) => x.Take(n).Sum());
+    // A NaN anywhere makes the maximum and minimum NaN, as the device kernels and the CPU engine do (Enumerable.Max
+    // skips a NaN after the first element, and Min returns it).
+    public Task<double> MaxFloat64Async(IGpuBuffer a, int size)
+        => Reduce(a, size, (x, n) => x.Take(n).Any(double.IsNaN) ? double.NaN : x.Take(n).Max());
+    public Task<double> MinFloat64Async(IGpuBuffer a, int size)
+        => Reduce(a, size, (x, n) => x.Take(n).Any(double.IsNaN) ? double.NaN : x.Take(n).Min());
+    public Task<double> DotFloat64Async(IGpuBuffer a, IGpuBuffer b, int size)
+        => Reduce(a, size, (x, n) => Enumerable.Range(0, n).Sum(i => x[i] * Doubles(b)[i]));
+
+    public Task MatrixMultiplyFloat64Async(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int m, int n, int k)
+        => Run(() =>
+        {
+            double[] a = Doubles(A), b = Doubles(B), c = Doubles(C);
+            for (int i = 0; i < m; i++)
+                for (int j = 0; j < n; j++)
+                {
+                    double sum = 0;
+                    for (int p = 0; p < k; p++) sum += a[i * k + p] * b[p * n + j];
+                    c[i * n + j] = sum;
+                }
+        });
+
     public void Dispose() => Interlocked.Increment(ref _disposals);
+
+    private sealed class HostDoubleBuffer : IGpuBuffer
+    {
+        private Action? _released;
+
+        public HostDoubleBuffer(double[] data, Action released)
+        {
+            Data = data;
+            _released = released;
+        }
+
+        public double[] Data { get; }
+        public int Size => Data.Length;
+        public long SizeInBytes => (long)Data.Length * sizeof(double);
+        public GpuElementType ElementType => GpuElementType.Float64;
+        public IntPtr Handle => IntPtr.Zero;
+
+        public void Dispose() => Interlocked.Exchange(ref _released, null)?.Invoke();
+    }
 
     private sealed class HostBuffer : IGpuBuffer
     {
