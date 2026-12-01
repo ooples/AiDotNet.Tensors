@@ -363,6 +363,30 @@ public class StreamingBf16InferenceTests
         var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
         if (BackendOf(gpu) is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        EvictAndReuploadMakeNoHostCopy(gpu, poolResidentBytes, compressed);
+    }
+
+#if NET7_0_OR_GREATER
+    /// <summary>
+    /// <see cref="Gpu_bf16_evict_and_reupload_cycles_make_no_host_copy_of_the_weight"/> on the WebGPU backend, executing
+    /// on Dawn (AIDOTNET_WEBGPU_NODE_DIR), which the default engine never selects. WebGPU uploads crossed to JavaScript
+    /// as base64 text: each one made a byte array and a string of the data on top of a copy of the span.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(64L * 1024 * 1024, false)]
+    [InlineData(64L * 1024, false)]
+    [InlineData(64L * 1024, true)]
+    public void WebGpu_bf16_evict_and_reupload_cycles_make_no_host_copy_of_the_weight(long poolResidentBytes, bool compressed)
+    {
+        var backend = AiDotNet.Tensors.Tests.Engines.DirectGpu.DawnHostedWebGpu.BackendOrSkip();
+        var gpu = new DirectGpuTensorEngine(new DirectGpuEngine(backend, borrowsBackend: true));
+        Assert.True(gpu.IsGpuAvailable);
+        EvictAndReuploadMakeNoHostCopy(gpu, poolResidentBytes, compressed);
+    }
+#endif
+
+    private static void EvictAndReuploadMakeNoHostCopy(DirectGpuTensorEngine gpu, long poolResidentBytes, bool compressed)
+    {
         const int k = 512, n = 1024;   // 1 MiB of bf16 per weight
         var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-bf16-churn-{Guid.NewGuid():N}");
         WeightRegistry.Configure(new GpuOffloadOptions
