@@ -224,6 +224,77 @@ public sealed class OpenClTunedKernelTests
         }
     }
 
+    /// <summary>
+    /// A command queued after LayerNorm's input gradient must see that gradient. The reference once bound the gradient
+    /// buffer to the kernel's unused gradGamma / gradBeta arguments as well, and the AMD driver then let a following
+    /// copy read the buffer before the kernel's writes landed: a compiled training step read last step's (or the
+    /// zero-filled) gradient through LayerNorm. Nothing here waits between the launch and the copy.
+    /// </summary>
+    [SkippableFact]
+    public void LayerNormBackward_EveryCandidate_IsVisibleToTheNextQueuedCommand()
+    {
+        using var backend = RequireBackend();
+        const int rows = 24, n = 4;
+        const float sentinel = 7f;
+        float[] x = Values(rows * n, 23, 3f), gamma = Values(n, 29, 1f), dy = Values(rows * n, 31, 1f);
+        var mean = new float[rows];
+        var inv = new float[rows];
+        var dx = new float[rows * n];
+        double dxTermScale = 1e-30;
+        for (int r = 0; r < rows; r++)
+        {
+            double m = 0, v = 0;
+            for (int i = 0; i < n; i++) m += x[r * n + i];
+            m /= n;
+            for (int i = 0; i < n; i++) v += (x[r * n + i] - m) * (x[r * n + i] - m);
+            double iv = 1.0 / Math.Sqrt(v / n + 1e-5);
+            mean[r] = (float)m;
+            inv[r] = (float)iv;
+            double sumDy = 0, sumDyXmu = 0;
+            for (int i = 0; i < n; i++)
+            {
+                double g = (double)dy[r * n + i] * gamma[i];
+                dxTermScale = Math.Max(dxTermScale, Math.Abs(g) * iv);
+                sumDy += g;
+                sumDyXmu += g * (x[r * n + i] - m);
+            }
+            for (int i = 0; i < n; i++)
+            {
+                double xmu = x[r * n + i] - m;
+                dx[r * n + i] = (float)(iv * ((double)dy[r * n + i] * gamma[i] - (sumDy + xmu * iv * iv * sumDyXmu) / n));
+            }
+        }
+
+        using var xb = backend.AllocateBuffer(x);
+        using var gb = backend.AllocateBuffer(gamma);
+        using var dyb = backend.AllocateBuffer(dy);
+        using var mb = backend.AllocateBuffer(mean);
+        using var ib = backend.AllocateBuffer(inv);
+        using var dxb = backend.AllocateBuffer(rows * n);
+        using var dgb = backend.AllocateBuffer(n);
+        using var dbb = backend.AllocateBuffer(n);
+        using var copy = backend.AllocateBuffer(rows * n);
+        // Unrelated work ahead of the launch keeps the queue busy, so a copy that does not wait for the kernel runs first.
+        const int busyCount = 1 << 24;
+        using var busy = backend.AllocateBuffer(busyCount);
+
+        void Check(string what, Action launch)
+        {
+            backend.Fill(dxb, sentinel, rows * n);
+            backend.Fill(copy, -sentinel, rows * n);
+            for (int k = 0; k < 8; k++) backend.Fill(busy, k, busyCount);
+            launch();
+            backend.Copy(dxb, copy, rows * n);
+            AssertClose(dx, backend.DownloadBuffer(copy), dx.Length, $"{what} dx copied straight after the launch", dxTermScale);
+        }
+
+        var bwd = new TunedNormBackwardArgs(dyb, xb, gb, mb, ib, dxb, null, rows, n);
+        foreach (var c in Applicable(backend.LayerNormBackwardSlot, TunedShape.Of2(TunedKernelDType.Float32, rows, n)))
+            Check(c.Id, () => c.Execute(bwd));
+        // The public entry, as a training step calls it: the input gradient, then the affine gradients.
+        Check("LayerNormBackward", () => backend.LayerNormBackward(dyb, xb, gb, mb, ib, dxb, dgb, dbb, rows, n, 1e-5f));
+    }
+
     [SkippableFact]
     public void RmsNormGradGamma_EveryCandidate_MatchesCpu()
     {

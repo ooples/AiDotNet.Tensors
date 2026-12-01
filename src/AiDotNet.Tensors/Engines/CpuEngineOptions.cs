@@ -375,72 +375,8 @@ public static class CpuEngineOptions
     internal static readonly LegacyEnvironmentOption<bool> WinogradOption = LegacyEnvironmentParse.DefaultOn(
         "AIDOTNET_CONV_WINOGRAD", "CpuEngineOptions.Winograd", readEveryTime: false);
 
-    /// <summary>3x3 convolutions may take the Winograd F(4x4, 3x3) kernels. Default: on. Replaces <c>AIDOTNET_CONV_WINOGRAD</c>.</summary>
+    /// <summary>3x3 stride-1 convolutions may take the Winograd F(2x2, 3x3) kernel. Default: on. Replaces <c>AIDOTNET_CONV_WINOGRAD</c>.</summary>
     public static bool Winograd { get => WinogradOption.Value; set => WinogradOption.Set(value); }
-
-    internal static readonly LegacyEnvironmentOption<bool?> WinogradBlockedOption = new(
-        "AIDOTNET_WINOGRAD_BLOCKED", "CpuEngineOptions.WinogradBlocked", null,
-        static v => v == "1" ? true : v == "0" ? false : (bool?)null, readEveryTime: false);
-
-    /// <summary>Winograd's blocked form: null (the default) for the shapes it suits, true for every shape, false for none (narrow layers keep the direct kernel). Replaces <c>AIDOTNET_WINOGRAD_BLOCKED</c>.</summary>
-    public static bool? WinogradBlocked { get => WinogradBlockedOption.Value; set => WinogradBlockedOption.Set(value); }
-
-    internal static readonly LegacyEnvironmentOption<int?> WinogradMinPatchesOption = new(
-        "AIDOTNET_WINOGRAD_MIN_PATCHES", "CpuEngineOptions.WinogradMinPatches", null,
-        static v => int.TryParse(v, out int n) && n > 0 ? n : (int?)null, readEveryTime: false);
-
-    /// <summary>Fewest patches the Winograd forward takes, or null for the built-in floor. Replaces <c>AIDOTNET_WINOGRAD_MIN_PATCHES</c>.</summary>
-    public static int? WinogradMinPatches
-    {
-        get => WinogradMinPatchesOption.Value;
-        set
-        {
-            if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), value, "Positive.");
-            WinogradMinPatchesOption.Set(value);
-        }
-    }
-
-    internal static readonly LegacyEnvironmentOption<int?> WinogradMinBackwardPatchesOption = new(
-        "AIDOTNET_WINOGRAD_MIN_BACKWARD_PATCHES", "CpuEngineOptions.WinogradMinBackwardPatches", null,
-        static v => int.TryParse(v, out int n) && n > 0 ? n : (int?)null, readEveryTime: false);
-
-    /// <summary>Fewest patches the Winograd input and weight gradients take, or null for the built-in floors. Replaces <c>AIDOTNET_WINOGRAD_MIN_BACKWARD_PATCHES</c>.</summary>
-    public static int? WinogradMinBackwardPatches
-    {
-        get => WinogradMinBackwardPatchesOption.Value;
-        set
-        {
-            if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), value, "Positive.");
-            WinogradMinBackwardPatchesOption.Set(value);
-        }
-    }
-
-    internal static readonly LegacyEnvironmentOption<bool> WinogradFewPatches512Option = LegacyEnvironmentParse.DefaultOn(
-        "AIDOTNET_WINOGRAD_FEW512", "CpuEngineOptions.WinogradFewPatches512", readEveryTime: false);
-
-    /// <summary>Winograd's few-patch form runs 512-bit tiles where the hardware has them. Default: on. Replaces <c>AIDOTNET_WINOGRAD_FEW512</c>.</summary>
-    public static bool WinogradFewPatches512 { get => WinogradFewPatches512Option.Value; set => WinogradFewPatches512Option.Set(value); }
-
-    internal static readonly LegacyEnvironmentOption<int> WinogradFewMaxPatchesOption = new(
-        "AIDOTNET_WINOGRAD_FEW_MAX_PATCHES", "CpuEngineOptions.WinogradFewMaxPatches", 32,
-        static v => int.TryParse(v, out int n) && n >= 0 ? n : 32, readEveryTime: false);
-
-    /// <summary>Most patches Winograd's few-patch form takes. Default: 32. Replaces <c>AIDOTNET_WINOGRAD_FEW_MAX_PATCHES</c>.</summary>
-    public static int WinogradFewMaxPatches
-    {
-        get => WinogradFewMaxPatchesOption.Value;
-        set
-        {
-            if (value < 0) throw new ArgumentOutOfRangeException(nameof(value), value, "Not negative.");
-            WinogradFewMaxPatchesOption.Set(value);
-        }
-    }
-
-    internal static readonly LegacyEnvironmentOption<bool> WinogradGemm512Option = LegacyEnvironmentParse.DefaultOn(
-        "AIDOTNET_WINOGRAD_GEMM512", "CpuEngineOptions.WinogradGemm512", readEveryTime: false);
-
-    /// <summary>Winograd's blocked GEMM uses the 512-bit tile where the hardware has it. Default: on. Replaces <c>AIDOTNET_WINOGRAD_GEMM512</c>.</summary>
-    public static bool WinogradGemm512 { get => WinogradGemm512Option.Value; set => WinogradGemm512Option.Set(value); }
 
     internal static readonly LegacyEnvironmentOption<bool> ConvTransposeBatchedGemmOption = LegacyEnvironmentParse.DefaultOn(
         "AIDOTNET_CONV_TRANSPOSE_BATCHED_GEMM", "CpuEngineOptions.ConvTransposeBatchedGemm", readEveryTime: false);

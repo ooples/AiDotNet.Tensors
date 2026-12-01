@@ -12,11 +12,21 @@ namespace AiDotNet.Tensors.Tests.Engines;
 /// Small 3x3 stride-1 kernel gradients run on a direct FMA kernel (one task per (oc, ic) pair over every image)
 /// instead of im2col plus a native GEMM per image. These pin it against a double-precision reference over shapes
 /// that hit every edge of its tiling (maps narrower than one 8-wide chunk, a masked last chunk, paddings 0/1/2,
-/// odd channel counts, one image), the accumulate contract, and thread-count independence.
+/// odd channel counts, one image), the accumulate contract, and thread-count independence. Shapes the 3x3 stride-1
+/// router would send to Winograd F(2x2) are pinned to the direct kernel here; that route has its own tests.
 /// </summary>
 [Collection("Conv3x3KernelSerial")]
 public sealed class Conv3x3KernelGradDirectTests
 {
+    private static void DirectBackwardKernel(CpuEngine engine, Tensor<float> dk, Tensor<float> dy, Tensor<float> x,
+        int[] kernelShape, int[] stride, int[] padding, int[] dilation, bool accumulate)
+    {
+        bool previous = AiDotNet.Tensors.Engines.Simd.Conv3x3Stride1.s_disable;
+        AiDotNet.Tensors.Engines.Simd.Conv3x3Stride1.s_disable = true;
+        try { engine.Conv2DBackwardKernelInto(dk, dy, x, kernelShape, stride, padding, dilation, accumulate); }
+        finally { AiDotNet.Tensors.Engines.Simd.Conv3x3Stride1.s_disable = previous; }
+    }
+
     private static Tensor<float> Rnd(int[] shape, int seed)
     {
         var rng = new Random(seed);
@@ -41,12 +51,12 @@ public sealed class Conv3x3KernelGradDirectTests
         var dy = Rnd(new[] { batch, oc, oh, ow }, 2);
         var dk = new Tensor<float>(new[] { oc, ic, 3, 3 });
         for (int i = 0; i < dk.Length; i++) dk[i] = float.NaN;   // overwrite mode must replace every element
-        engine.Conv2DBackwardKernelInto(dk, dy, x, dk._shape, new[] { 1, 1 }, new[] { pad, pad }, new[] { 1, 1 }, false);
+        DirectBackwardKernel(engine, dk, dy, x, dk._shape, new[] { 1, 1 }, new[] { pad, pad }, new[] { 1, 1 }, false);
 
         var prior = Rnd(dk._shape, 3);
         var dkAcc = new Tensor<float>(dk._shape);
         prior.AsSpan().CopyTo(dkAcc.AsWritableSpan());
-        engine.Conv2DBackwardKernelInto(dkAcc, dy, x, dk._shape, new[] { 1, 1 }, new[] { pad, pad }, new[] { 1, 1 }, true);
+        DirectBackwardKernel(engine, dkAcc, dy, x, dk._shape, new[] { 1, 1 }, new[] { pad, pad }, new[] { 1, 1 }, true);
 
         for (int o = 0; o < oc; o++)
         for (int i = 0; i < ic; i++)
@@ -118,7 +128,7 @@ public sealed class Conv3x3KernelGradDirectTests
             {
                 CpuParallelSettings.MaxDegreeOfParallelism = dop;
                 var dk = new Tensor<float>(new[] { oc, ic, 3, 3 });
-                engine.Conv2DBackwardKernelInto(dk, dy, x, dk._shape, new[] { 1, 1 }, new[] { pad, pad }, new[] { 1, 1 }, false);
+                DirectBackwardKernel(engine, dk, dy, x, dk._shape, new[] { 1, 1 }, new[] { pad, pad }, new[] { 1, 1 }, false);
                 for (int k = 0; k < expected.Length; k++)
                     Assert.True(BitConverter.SingleToInt32Bits(expected[k]) == BitConverter.SingleToInt32Bits(dk[k]),
                         $"threads {dop}, dK[{k}]: expected {expected[k]:R} got {dk[k]:R}");
@@ -142,10 +152,10 @@ public sealed class Conv3x3KernelGradDirectTests
         {
             CpuParallelSettings.MaxDegreeOfParallelism = 1;
             var serial = new Tensor<float>(new[] { 32, 16, 3, 3 });
-            engine.Conv2DBackwardKernelInto(serial, dy, x, serial._shape, new[] { 1, 1 }, new[] { 1, 1 }, new[] { 1, 1 }, false);
+            DirectBackwardKernel(engine, serial, dy, x, serial._shape, new[] { 1, 1 }, new[] { 1, 1 }, new[] { 1, 1 }, false);
             CpuParallelSettings.MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount);
             var parallel = new Tensor<float>(serial._shape);
-            engine.Conv2DBackwardKernelInto(parallel, dy, x, serial._shape, new[] { 1, 1 }, new[] { 1, 1 }, new[] { 1, 1 }, false);
+            DirectBackwardKernel(engine, parallel, dy, x, serial._shape, new[] { 1, 1 }, new[] { 1, 1 }, new[] { 1, 1 }, false);
             for (int i = 0; i < serial.Length; i++)
                 Assert.Equal(BitConverter.SingleToInt32Bits(serial[i]), BitConverter.SingleToInt32Bits(parallel[i]));
         }

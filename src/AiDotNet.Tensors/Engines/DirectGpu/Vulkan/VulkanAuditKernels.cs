@@ -975,7 +975,7 @@ float p210_lgamma(float x) {
 void main() {
 
     int idx = int(gl_GlobalInvocationID.x); if (idx>=rows*numClasses) return; int c=idx%numClasses; int r=idx/numClasses; int gbase=r*treeDepth; float prob=1.0; int node=1;
-    for (int level=0; level<treeDepth; level++) { bool goRight=(c&(1<<(treeDepth-level-1)))!=0; float g=1.0/(1.0+exp(-acts[gbase+level])); prob*=goRight?g:(1.0-g); node=node*2+(goRight?1:0); if (node>=numClasses) break; }
+    for (int level=0; level<treeDepth; level++) { int sh=treeDepth-level-1; bool goRight=sh<32 && (c&(1<<sh))!=0; /* a shift >= 32 is undefined (drivers mask it), bits past 31 are 0 */ float g=1.0/(1.0+exp(-acts[gbase+level])); prob*=goRight?g:(1.0-g); node=node*2+(goRight?1:0); if (node>=numClasses) break; }
     outValues[idx]=prob;
 
 }";
