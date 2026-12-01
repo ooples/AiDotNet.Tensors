@@ -213,7 +213,9 @@ public class MoeFusedPortTests
             0, IntPtr.Zero, IntPtr.Zero));
         try
         {
-            var result = NvrtcNativeBindings.nvrtcCompileProgram(program, 1, new[] { "--gpu-architecture=compute_80" });
+            // sm_80 rather than compute_80: NVRTC then assembles a cubin, so ptxas checks the kernels' resources (the
+            // 48 KB static shared limit among them), not only that the source is valid.
+            var result = NvrtcNativeBindings.nvrtcCompileProgram(program, 1, new[] { "--gpu-architecture=sm_80" });
             Assert.True(result == NvrtcResult.Success, $"the tensor-core module did not compile ({result})");
         }
         finally
