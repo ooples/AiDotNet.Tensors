@@ -9,6 +9,8 @@
 // Precision: the descriptors use FMA math (strict fp32) unless the TF32 policy (default on, as PyTorch)
 // (CudaDispatchPolicy.ConvReducedPrecisionTF32) allows tensor-core TF32, the policy the backend's own engine follows
 // (the forward used to request tensor-op math, which is TF32 for fp32 data on Ampere, whatever the opt-in).
+// Non-finite values: only the GEMM, implicit-GEMM and direct algorithms are offered (CuDnnConvolution.KeepsNonFiniteLocal).
+// FFT and Winograd mix a whole tile through transform coefficients, so a NaN input reached every output of its map.
 // Determinism: cuDNN's backward-data algorithm 0 and backward-filter algorithms 0 and 3 accumulate with atomics, so
 // under GpuDeterminism the slot never considers them.
 
@@ -198,6 +200,8 @@ public sealed partial class CudaBackend
                         TunedKernelOrigin.Vendor, true, _ => true, (in CudaConv2DArgs a) => RunCudnnForwardChannelsLast(a, -1)));
                     for (int algorithm = 0; algorithm < (int)CuDnnNative.CudnnConvolutionFwdAlgo.Count; algorithm++)
                     {
+                        // FFT and Winograd spread a NaN or infinity beyond its receptive field: never offered.
+                        if (!CuDnnConvolution.KeepsNonFiniteLocal(0, algorithm)) continue;
                         int al = algorithm;
                         candidates.Add(new CudaTunedKernelCandidate<CudaConv2DArgs>("cudnn.conv2d.algo" + al,
                             TunedKernelOrigin.Vendor, CudnnAlgorithmIsDeterministic(0, al), shape => CudnnAdmits(0, al, shape),
@@ -238,6 +242,7 @@ public sealed partial class CudaBackend
                     : (int)CuDnnNative.CudnnConvolutionBwdDataAlgo.Count;
                 for (int algorithm = 0; algorithm < count; algorithm++)
                 {
+                    if (!CuDnnConvolution.KeepsNonFiniteLocal(pass, algorithm)) continue;   // as the forward's
                     int al = algorithm;
                     candidates.Add(new CudaTunedKernelCandidate<TunedConv2DBackwardArgs>(prefix + al, TunedKernelOrigin.Vendor,
                         CudnnAlgorithmIsDeterministic(pass, al), shape => CudnnAdmits(pass, al, shape),
