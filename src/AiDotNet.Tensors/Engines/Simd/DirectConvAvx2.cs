@@ -970,6 +970,9 @@ internal static partial class DirectConvAvx2
         int pass = ForwardRunInputBlocksPerPass(inBlocks, taps);
         int channelBase = tile * OutputBlocksPerTile * Block;
         float* stage = stackalloc float[(MaxForwardRunPositions + RowPositions512) * 32];
+        // An empty channel dimension has no first input pass to seed the scratch tile.
+        if (inBlocks == 0)
+            new Span<float>(stage, (MaxForwardRunPositions + RowPositions512) * 32).Clear();
         // The run's receptive-field origins, computed once per run (InputOrigin divides; per triple and pass it was a
         // tenth of the forward's time) and stepped along a grid row; the tail repeats the last real position.
         int* origin = stackalloc int[MaxForwardRunPositions + RowPositions512];
