@@ -241,7 +241,7 @@ public class StreamingBf16InferenceTests
             var staged = MixtureOfExperts.SwiGluExperts(gpu, x, scores, null, w1, w3, w2, k, 1, out _).ToArray();
             Assert.Equal(reference.Length, staged.Length);
             for (int i = 0; i < reference.Length; i++)
-                Assert.True(BitConverter.SingleToInt32Bits(reference[i]) == BitConverter.SingleToInt32Bits(staged[i]),
+                Assert.True(TestHelpers.MathCompat.SingleToInt32Bits(reference[i]) == TestHelpers.MathCompat.SingleToInt32Bits(staged[i]),
                     $"[{i}] {staged[i]:R} vs {reference[i]:R}");
         }
         finally
