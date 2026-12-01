@@ -116,7 +116,8 @@ void main() {
         case 18u: y = sinh(x); break;
         case 19u: y = cosh(x); break;
         case 20u: y = asinh(x); break;
-        case 21u: y = acosh(x); break;
+        // GLSL acosh is undefined below 1; IEEE acosh is NaN there (the CPU engine), and NaN passes through.
+        case 21u: y = x >= 1.0 ? acosh(x) : uintBitsToFloat(0x7fc00000u); break;
         case 22u: {
             // GLSL atanh is undefined for |x| >= 1, and drivers return finite garbage there (0.82 for an input above 1 on
             // an AMD Radeon). IEEE atanh: NaN outside [-1, 1], +-Inf at +-1, NaN passed through.

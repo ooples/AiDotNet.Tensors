@@ -1683,8 +1683,10 @@ kernel void acosh_kernel(
     uint gid [[thread_position_in_grid]])
 {
     if (gid < size) {
-        float x = max(A[gid], 1.0f);
-        B[gid] = log(x + sqrt(x * x - 1.0f));
+        // acosh is NaN below 1 (the CPU engine and CUDA); clamping to 1 returned 0 there. NaN passes through: x < 1
+        // is false for it, and log(NaN) is NaN.
+        float x = A[gid];
+        B[gid] = x < 1.0f ? NAN : log(x + sqrt(x * x - 1.0f));
     }
 }
 

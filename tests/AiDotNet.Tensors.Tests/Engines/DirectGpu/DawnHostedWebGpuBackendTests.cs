@@ -129,6 +129,24 @@ public sealed class DawnHostedWebGpuBackendTests
             ((IArgExtremeRowLaunchCounter)backend).ArgExtremeRowLaunches - launches);
     }
 
+    [SkippableFact]
+    public void Acosh_IsNaNBelowOne_AsOnTheCpu()
+    {
+        // WGSL acosh is undefined below 1; the kernel says NaN there explicitly, as the CPU engine does.
+        var backend = DawnHostedWebGpu.BackendOrSkip();
+        using var direct = new DirectGpuEngine(backend, borrowsBackend: true);
+        using var gpu = new DirectGpuTensorEngine(direct);
+        var values = new[] { -2f, 0f, 0.5f, 0.999f, 1f, 1.0001f, 2f, 1e10f, float.PositiveInfinity, float.NaN };
+        var cpu = new CpuEngine().TensorAcosh(new AiDotNet.Tensors.LinearAlgebra.Tensor<float>((float[])values.Clone(), new[] { values.Length })).ToArray();
+        var device = gpu.TensorAcosh(new AiDotNet.Tensors.LinearAlgebra.Tensor<float>((float[])values.Clone(), new[] { values.Length })).ToArray();
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (float.IsNaN(cpu[i])) Assert.True(float.IsNaN(device[i]), $"acosh({values[i]}): gpu {device[i]}, cpu NaN");
+            else if (float.IsInfinity(cpu[i])) Assert.Equal(cpu[i], device[i]);
+            else Assert.True(Math.Abs(cpu[i] - device[i]) <= 1e-5 * Math.Max(1.0, Math.Abs(cpu[i])), $"acosh({values[i]}): gpu {device[i]}, cpu {cpu[i]}");
+        }
+    }
+
     [SkippableTheory]
     [InlineData(3, 5)]
     [InlineData(5, 3)]

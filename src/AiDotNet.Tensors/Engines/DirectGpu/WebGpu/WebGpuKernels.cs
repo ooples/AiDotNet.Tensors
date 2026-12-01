@@ -1978,7 +1978,12 @@ fn asinh_op(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn acosh_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
-        B[idx] = acosh(A[idx]);
+        // WGSL acosh is undefined below 1 (an implementation may return any value); IEEE acosh is NaN, as on the CPU, and
+        // NaN passes through (x >= 1 is false for it).
+        // A var, not a constant: WGSL rejects a constant-evaluated NaN.
+        var nan_bits: u32 = 0x7fc00000u;
+        let x = A[idx];
+        B[idx] = select(bitcast<f32>(nan_bits), acosh(x), x >= 1.0);
     }
 }
 
