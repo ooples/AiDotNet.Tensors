@@ -515,23 +515,27 @@ extern ""C"" __global__ __launch_bounds__(256) void parity210_copysign(
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
-    out[idx] = copysignf(a[idx], b[idx]);
+    // IEngine.TensorCopysign semantics: negative only for a sign source below zero (-0 and NaN give |a|). Decided
+    // on the bits, so a device that flushes subnormals in comparisons still sees -1e-45 as negative.
+    unsigned int sb = __float_as_uint(b[idx]), mag = __float_as_uint(a[idx]) & 0x7FFFFFFFu;
+    unsigned int sm = sb & 0x7FFFFFFFu;
+    out[idx] = __uint_as_float((sb >> 31) != 0u && sm != 0u && sm <= 0x7F800000u ? (mag | 0x80000000u) : mag);
 }
 
-// fmod: truncation-based. Matches C fmodf, which PyTorch torch.fmod mirrors.
+// fmod: truncation-based.
 extern ""C"" __global__ __launch_bounds__(256) void parity210_fmod(
     const float* __restrict__ a, const float* __restrict__ b,
     float* __restrict__ out, int size)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
-    // torch.fmod(x, 0) returns NaN for floating types. fmodf(x, 0) is
-    // already NaN under IEEE 754 so no branch is needed.
-    out[idx] = fmodf(a[idx], b[idx]);
+    // IEngine.TensorFmod: a zero divisor gives 0, otherwise a - trunc(a / b) * b (so an infinite divisor gives NaN).
+    float av = a[idx], bv = b[idx];
+    out[idx] = bv == 0.0f ? 0.0f : av - __fmul_rn(truncf(av / bv), bv);
 }
 
 // torch.remainder: floor-based mod (result has the same sign as divisor).
-// Returns NaN when the divisor is zero to match PyTorch.
+// Returns 0 when the divisor is zero, as IEngine.TensorRemainder does.
 extern ""C"" __global__ __launch_bounds__(256) void parity210_remainder(
     const float* __restrict__ a, const float* __restrict__ b,
     float* __restrict__ out, int size)
@@ -540,7 +544,7 @@ extern ""C"" __global__ __launch_bounds__(256) void parity210_remainder(
     if (idx >= size) return;
     float av = a[idx];
     float bv = b[idx];
-    if (bv == 0.0f) { out[idx] = nanf(""""); return; }
+    if (bv == 0.0f) { out[idx] = 0.0f; return; }
     float q = floorf(av / bv);
     out[idx] = av - q * bv;
 }
@@ -850,7 +854,8 @@ extern ""C"" __global__ __launch_bounds__(256) void parity210_cosine_similarity_
         na  += av * av;
         nb  += bv * bv;
     }
-    float denom = fmaxf(sqrtf(na * nb), eps);
+    // Each norm clamped on its own (max(|a|, eps) * max(|b|, eps)), as IEngine.TensorCosineSimilarity does.
+    float denom = fmaxf(sqrtf(na), eps) * fmaxf(sqrtf(nb), eps);
     out[row] = dot / denom;
 }
 

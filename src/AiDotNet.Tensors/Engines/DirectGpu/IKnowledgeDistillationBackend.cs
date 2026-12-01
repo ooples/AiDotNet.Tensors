@@ -35,6 +35,13 @@ internal static class KnowledgeDistillationKernelLimits
     /// Zero-based slot index within each row of <c>rowStats</c> holding <c>rowTotalLoss</c> for sparse Top-K distillation.
     /// </summary>
     internal const int SparseRowLossSlot = 6;
+
+    /// <summary>
+    /// Number of <see cref="float"/> elements a forward kernel writes per row, at <c>componentOffset + row * 6</c> in
+    /// <c>rowStats</c>, when loss components are requested (see <see cref="DistillationLossComponents"/> for the slots).
+    /// The region follows the row statistics, so the backward kernels, which read only the statistics, are unaffected.
+    /// </summary>
+    internal const int ComponentStride = DistillationLossComponents.Count;
 }
 
 /// <summary>
@@ -53,6 +60,9 @@ internal static class KnowledgeDistillationKernelLimits
 /// </remarks>
 internal interface IKnowledgeDistillationBackend
 {
+    /// <summary>Whether this backend accepts a resident accumulator in its forward command.</summary>
+    bool AccumulatesComponentsInForward { get; }
+
     /// <summary>
     /// Computes the forward pass of full-vocabulary temperature-scaled KL + optional hard cross-entropy distillation loss,
     /// writing per-row statistics to <paramref name="rowStats"/> (<c>6 * rows</c> floats) and the batch-mean scalar loss
@@ -68,7 +78,9 @@ internal interface IKnowledgeDistillationBackend
         int rows,
         int cols,
         float temperature,
-        float alpha);
+        float alpha,
+        int componentOffset = 0,
+        IGpuBuffer? inlineAccumulator = null);
 
     /// <summary>
     /// Computes the one-pass backward gradient with respect to <paramref name="studentLogits"/> for full-vocabulary
@@ -105,7 +117,9 @@ internal interface IKnowledgeDistillationBackend
         int cols,
         int k,
         float temperature,
-        float alpha);
+        float alpha,
+        int componentOffset = 0,
+        IGpuBuffer? inlineAccumulator = null);
 
     /// <summary>
     /// Computes the <c>O(cols + k)</c> backward gradient with respect to <paramref name="studentLogits"/> for sparse Top-K
@@ -126,6 +140,17 @@ internal interface IKnowledgeDistillationBackend
         float temperature,
         float alpha,
         bool add);
+
+    /// <summary>
+    /// Adds each of the <see cref="KnowledgeDistillationKernelLimits.ComponentStride"/> per-row components a forward
+    /// pass wrote at <paramref name="componentOffset"/> in <paramref name="rowStats"/>, summed over <paramref name="rows"/>,
+    /// into <paramref name="accumulator"/>[0..6) on the device, in stream order and without a host synchronization.
+    /// </summary>
+    bool TryAccumulateDistillationComponents(
+        IGpuBuffer rowStats,
+        int componentOffset,
+        int rows,
+        IGpuBuffer accumulator);
 
     /// <summary>
     /// Extracts the exact top-<paramref name="k"/> (<c>1 &lt;= k &lt;= min(256, cols)</c>) temperature-scaled softmax

@@ -7,6 +7,25 @@ namespace AiDotNet.Tensors.Engines;
 
 public partial class DirectGpuTensorEngine
 {
+    private protected override void PrepareSparseRoutingIndicesForGraph(Tensor<int> indices)
+    {
+        using var __gpuOp = EnterGpuOp();
+        if (TryGetBackend(out var prepBackend) && HasResidentIndexStorage(indices))
+            PrepareResidentIndexForCompiledStep(prepBackend, indices);
+    }
+
+    private protected override Tensor<int> SnapshotSparseRoutingIndices(Tensor<int> indices)
+    {
+        using var __gpuOp = EnterGpuOp();
+        if (TryGetBackend(out var backend))
+        {
+            var contiguous = indices.IsContiguous ? indices : indices.Contiguous();
+            if (HasResidentIndexStorage(contiguous))
+                return SnapshotIndices(backend, contiguous);
+        }
+        return base.SnapshotSparseRoutingIndices(indices);
+    }
+
     public override Tensor<T> TensorGatherRowValues<T>(Tensor<T> values, Tensor<int> indices)
     {
         using var __gpuOp = EnterGpuOp();
@@ -29,7 +48,7 @@ public partial class DirectGpuTensorEngine
         try
         {
             using var vB = GetOrAllocateBuffer(backend, contiguousValues);
-            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices);
+            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices);
             using var yB = AllocateFullyWrittenOutputBuffer(backend, indices.Length);
             sr.GatherRowValuesForward(vB.Buffer, idxB.Buffer, yB.Buffer, rows, cols, k);
             var result = DeferTensorResult<T>(backend, yB.Buffer, indices.Length, (int[])indices._shape.Clone());
@@ -71,7 +90,7 @@ public partial class DirectGpuTensorEngine
         try
         {
             using var gB = GetOrAllocateBuffer(backend, contiguousGrad);
-            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices);
+            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices);
             using var dvB = AllocateFullyWrittenOutputBuffer(backend, outLen);
             sr.GatherRowValuesBackward(gB.Buffer, idxB.Buffer, dvB.Buffer, rows, numCols, k);
             var result = DeferTensorResult<T>(backend, dvB.Buffer, outLen, outShape);
@@ -108,7 +127,7 @@ public partial class DirectGpuTensorEngine
         try
         {
             using var tblB = GetOrAllocateBuffer(backend, contiguousTable);
-            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices);
+            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices);
             using var wB = GetOrAllocateBuffer(backend, contiguousWeights);
             using var yB = AllocateFullyWrittenOutputBuffer(backend, outLen);
             sr.TopKWeightedRowMixForward(tblB.Buffer, idxB.Buffer, wB.Buffer, yB.Buffer, rows, numEntries, k, channels);
@@ -157,7 +176,7 @@ public partial class DirectGpuTensorEngine
         {
             using var goB = GetOrAllocateBuffer(backend, contiguousGrad);
             using var tblB = GetOrAllocateBuffer(backend, contiguousTable);
-            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices);
+            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices);
             using var dwB = AllocateFullyWrittenOutputBuffer(backend, indices.Length);
             sr.TopKWeightedRowMixBackwardWeights(goB.Buffer, tblB.Buffer, idxB.Buffer, dwB.Buffer,
                 rows, numEntries, k, channels);
@@ -199,7 +218,7 @@ public partial class DirectGpuTensorEngine
         try
         {
             using var goB = GetOrAllocateBuffer(backend, contiguousGrad);
-            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices);
+            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices);
             using var wB = GetOrAllocateBuffer(backend, contiguousWeights);
             using var dtB = AllocateFullyWrittenOutputBuffer(backend, outLen);
             sr.TopKWeightedRowMixBackwardTable(goB.Buffer, idxB.Buffer, wB.Buffer, dtB.Buffer,
@@ -236,7 +255,7 @@ public partial class DirectGpuTensorEngine
         var contiguousIndices = indices.IsContiguous ? indices : indices.Contiguous();
         try
         {
-            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices);
+            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices);
             using var outB = AllocateFullyWrittenOutputBuffer(backend, numBins);
             sr.CountIndicesInt32(idxB.Buffer, outB.Buffer, contiguousIndices.Length, numBins);
             var result = DeferTensorResult<T>(backend, outB.Buffer, numBins, new[] { numBins });

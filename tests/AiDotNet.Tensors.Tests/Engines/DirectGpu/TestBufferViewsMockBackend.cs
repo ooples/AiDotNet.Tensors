@@ -720,6 +720,10 @@ public class TestBufferViewsMockBackend : DispatchProxy
             // IMoeKernelBackend
             case "get_MoeKernelsReady":
                 return true;
+            case "get_MoeTensorCoreGemm":
+                return false; // ExecuteMoeKernel implements the standard GEMM kernels.
+            case "get_MoeBf16WeightGemm":
+                return false; // ExecuteMoeKernel reads fp32 expert weights only.
             case "LaunchMoeKernel":
             {
                 string kernelName = (string)(callArgs[0] ?? string.Empty);

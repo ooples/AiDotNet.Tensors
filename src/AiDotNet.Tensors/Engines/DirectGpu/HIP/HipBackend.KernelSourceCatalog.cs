@@ -136,6 +136,8 @@ public sealed partial class HipBackend
         Add("ann", HipAnnKernels.GetSource(), HipAnnKernels.GetKernelNames());
 
         // Lazily compiled modules (their own partial files).
+        Add(KnowledgeDistillationHipModuleName, HipKnowledgeDistillationKernels.GetSource(),
+            HipKnowledgeDistillationKernels.GetKernelNames(), fastMath: false);
         Add("channel_epilogue", ChannelEpilogueKernelTemplate.GetModuleSource(WinogradKernelDialect.Hip),
             ChannelEpilogueKernelTemplate.GetKernelNames(), fastMath: false);
         Add("conv_dgrad_s2", ConvDgradS2KernelTemplate.GetModuleSource(WinogradKernelDialect.Hip),

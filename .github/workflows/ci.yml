@@ -17,12 +17,12 @@ on:
   push:
     branches: [ main, master ]
 
-# A newer push to a pull request cancels the superseded run. Pushes to main never cancel or queue behind one
-# another (each run has its own group): a cancelled main run uploads no coverage, and codecov then scores open
-# pull requests against an older base (see build.yml).
+# Supersede older CI for the same PR or for main. Cancelling the parent stops its called workflows,
+# even when a called workflow has a run-specific concurrency group. Intermediate main commits may
+# consequently have no Codecov base. Other push targets retain an independent run per event.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'push-main' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 permissions:
   contents: read

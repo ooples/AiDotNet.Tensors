@@ -135,7 +135,10 @@ struct P { outerSize: i32, axisSize: i32, innerSize: i32, shift: i32 };
     let tmp = gid / p.innerSize;
     let ax = tmp % p.axisSize;
     let outer = tmp / p.axisSize;
-    let src = ((ax - p.shift) % p.axisSize + p.axisSize) % p.axisSize;
+    var shift = p.shift % p.axisSize;
+    if (shift < 0) { shift += p.axisSize; }
+    var src = ax - shift;
+    if (src < 0) { src += p.axisSize; }
     o[gid] = a[(outer * p.axisSize + src) * p.innerSize + inner];
 }
 ";
@@ -350,9 +353,9 @@ struct P { outerSize: i32, dstAxis: i32, innerSize: i32, idxLen: i32 };
 ";
 
     public static string IndexFill => @"
-@group(0) @binding(0) var<storage, read_write> o : array<f32>;
+@group(0) @binding(0) var<storage, read_write> o : array<atomic<u32>>;
 @group(0) @binding(1) var<storage, read> idx : array<i32>;
-struct P { outerSize: i32, dstAxis: i32, innerSize: i32, idxLen: i32, fillValue: f32 };
+struct P { outerSize: i32, dstAxis: i32, innerSize: i32, idxLen: i32, fillValue: u32 };
 @group(0) @binding(2) var<uniform> p : P;
 @compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id : vec3<u32>) {
     let gid = i32(id.x);
@@ -364,7 +367,7 @@ struct P { outerSize: i32, dstAxis: i32, innerSize: i32, idxLen: i32, fillValue:
     let outer = tmp / p.idxLen;
     let tgt = idx[i];
     if (tgt < 0 || tgt >= p.dstAxis) { return; }
-    o[(outer * p.dstAxis + tgt) * p.innerSize + inner] = p.fillValue;
+    atomicStore(&o[(outer * p.dstAxis + tgt) * p.innerSize + inner], p.fillValue);
 }
 ";
 
@@ -404,10 +407,13 @@ struct P { size: i32 };
 @compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id : vec3<u32>) {
     let gid = i32(id.x);
     if (gid >= p.size) { return; }
-    // Sign-bit transplant so copysign(1.0, -0.0) returns -1.0 (IEEE).
-    let magBits = bitcast<u32>(abs(a[gid])) & 0x7FFFFFFFu;
-    let signBit = bitcast<u32>(b[gid]) & 0x80000000u;
-    o[gid] = bitcast<f32>(magBits | signBit);
+    // IEngine.TensorCopysign semantics: negative only for a sign source below zero (-0 and NaN give |a|). Decided
+    // on the bits, so a device that flushes subnormals in comparisons still sees -1e-45 as negative.
+    let sb = bitcast<u32>(b[gid]);
+    let mag = bitcast<u32>(a[gid]) & 0x7FFFFFFFu;
+    let sm = sb & 0x7FFFFFFFu;
+    let negative = (sb >> 31u) != 0u && sm != 0u && sm <= 0x7F800000u;
+    o[gid] = bitcast<f32>(select(mag, mag | 0x80000000u, negative));
 }
 ";
 
@@ -421,8 +427,8 @@ struct P { size: i32 };
     let gid = i32(id.x);
     if (gid >= p.size) { return; }
     let bv = b[gid];
-    // torch.fmod(x, 0) = NaN for fp; WGSL rejects a NaN constant expression, so NaN comes from wgsl_f32_bits(0x7FC00000u).
-    if (bv == 0.0) { o[gid] = wgsl_f32_bits(0x7FC00000u); return; }
+    // A zero divisor gives 0, as IEngine.TensorFmod does.
+    if (bv == 0.0) { o[gid] = 0.0; return; }
     let av = a[gid];
     let q = trunc(av / bv);
     o[gid] = av - q * bv;
@@ -439,7 +445,7 @@ struct P { size: i32 };
     let gid = i32(id.x);
     if (gid >= p.size) { return; }
     let av = a[gid]; let bv = b[gid];
-    if (bv == 0.0) { o[gid] = wgsl_f32_bits(0x7FC00000u); return; }
+    if (bv == 0.0) { o[gid] = 0.0; return; } // as IEngine.TensorRemainder
     let q = floor(av / bv);
     o[gid] = av - q * bv;
 }
@@ -745,16 +751,16 @@ struct P { size: i32 };
     public static string NanToNum => @"
 @group(0) @binding(0) var<storage, read> a : array<u32>;
 @group(0) @binding(1) var<storage, read_write> o : array<u32>;
-struct P { size: i32, nanVal: f32, posInfVal: f32, negInfVal: f32 };
+struct P { size: i32, nanVal: u32, posInfVal: u32, negInfVal: u32 };
 @group(0) @binding(2) var<uniform> p : P;
 @compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id : vec3<u32>) {
     let gid = i32(id.x);
     if (gid >= p.size) { return; }
     let x = a[gid];
     let mag = x & 0x7FFFFFFFu;
-    if (mag > 0x7F800000u) { o[gid] = bitcast<u32>(p.nanVal); }
+    if (mag > 0x7F800000u) { o[gid] = p.nanVal; }
     else if (mag == 0x7F800000u) {
-        if ((x & 0x80000000u) == 0u) { o[gid] = bitcast<u32>(p.posInfVal); } else { o[gid] = bitcast<u32>(p.negInfVal); }
+        if ((x & 0x80000000u) == 0u) { o[gid] = p.posInfVal; } else { o[gid] = p.negInfVal; }
     }
     else { o[gid] = x; }
 }
@@ -779,7 +785,9 @@ struct P { n: i32, d: i32, eps: f32 };
         na = na + av * av;
         nb = nb + bv * bv;
     }
-    let denom = max(sqrt(na * nb), p.eps);
+    // Each norm clamped on its own, as torch.nn.functional.cosine_similarity and IEngine.TensorCosineSimilarity do:
+    // clamping the product instead differs when one vector's norm is below eps.
+    let denom = max(sqrt(na), p.eps) * max(sqrt(nb), p.eps);
     o[row] = dotv / denom;
 }
 ";
