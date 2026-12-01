@@ -35,7 +35,7 @@ namespace AiDotNet.Tensors.Engines;
 /// </summary>
 public partial class DirectGpuTensorEngine
 {
-    private sealed class Bf16DeviceWeight
+    internal sealed class Bf16DeviceWeight
     {
         internal IGpuBuffer Bits = null!;
         internal IDirectGpuBackend Backend = null!;
@@ -43,6 +43,8 @@ public partial class DirectGpuTensorEngine
         internal int Length;
         internal long Bytes;
         internal bool Released;
+        // Leases (Bf16WeightBits) whose op reads this copy and is not queued yet: eviction skips it while positive.
+        internal int Pins;
         internal WeakReference<object> Key = null!;
         internal LinkedListNode<Bf16DeviceWeight>? Node;
     }
@@ -70,6 +72,12 @@ public partial class DirectGpuTensorEngine
     /// Device bytes the bf16 copies of streamed weights may hold; 0 (the default) means unbounded. Over the budget, the
     /// least recently used copies are released before a new one is uploaded. A single weight larger than the budget is
     /// still uploaded, after every other copy is released. A lowered budget takes effect at the next upload.
+    /// <para>
+    /// The budget covers the kept copies only. A backend that streams weights on a copy stream also holds up to four
+    /// device slots, each the size of the largest weight streamed through it and kept for reuse (reported by
+    /// <see cref="Bf16WeightStreamSlotBytes"/>), and a fixed 128 MiB of page-locked host staging; leave room for them
+    /// when the budget is sized to the device.
+    /// </para>
     /// </summary>
     public long Bf16WeightDeviceBudgetBytes
     {
@@ -97,12 +105,19 @@ public partial class DirectGpuTensorEngine
         }
     }
 
-    /// <summary>Bytes of bf16 weight data streamed (uploaded for one use, not kept) under
-    /// <see cref="Bf16WeightResidency.KeepAdmitted"/>.</summary>
+    /// <summary>Bytes of bf16 weight data streamed (uploaded for one use, not kept): under
+    /// <see cref="Bf16WeightResidency.KeepAdmitted"/>, or when the copies an op in flight reads leave the budget no room.</summary>
     public long Bf16WeightBytesStreamed => Interlocked.Read(ref _bf16WeightBytesStreamed);
 
     /// <summary>Device bytes currently held by bf16 copies of streamed weights.</summary>
     public long Bf16WeightDeviceBytes => Interlocked.Read(ref _bf16WeightDeviceBytes);
+
+    /// <summary>
+    /// Device bytes held by the backend's weight-streaming slots (outside <see cref="Bf16WeightDeviceBudgetBytes"/>):
+    /// each slot keeps the size of the largest weight it has carried. 0 on a backend that does not stream.
+    /// </summary>
+    public long Bf16WeightStreamSlotBytes
+        => QueryBackend is IBf16WeightStreamBackend streamer ? streamer.StreamSlotBytes : 0;
 
     /// <summary>bf16 weight copies released to stay within <see cref="Bf16WeightDeviceBudgetBytes"/>.</summary>
     public long Bf16WeightEvictions => Interlocked.Read(ref _bf16WeightEvictions);
@@ -203,8 +218,9 @@ public partial class DirectGpuTensorEngine
             {
                 var bits = UploadBf16Store(backend, t, words);
                 if (bits is null) { fp32.Dispose(); return false; }
-                widen.WidenBf16ToFp32(bits, fp32, t.Length);
-                DisposeBufferAfterQueuedUse(backend, bits);
+                // The temporary is released even when the widen throws (the catch below releases fp32).
+                try { widen.WidenBf16ToFp32(bits, fp32, t.Length); }
+                finally { DisposeBufferAfterQueuedUse(backend, bits); }
             }
             Interlocked.Add(ref _bf16WeightBytesStreamed, 2L * t.Length);
             Interlocked.Add(ref _bf16WeightBytesUploaded, 2L * t.Length);
@@ -281,7 +297,8 @@ public partial class DirectGpuTensorEngine
     private enum Bf16Copy { None, Kept, Stream }
 
     // Caller holds _bf16WeightsLock. The weight's kept device copy (uploaded and admitted now if it has none and the
-    // policy admits it; entry is then set), Stream when KeepAdmitted has no room for it, or None when its store is gone.
+    // policy admits it; entry is then set), Stream when KeepAdmitted has no room for it or the copies pinned by a lease
+    // leave none, or None when its store is gone.
     private Bf16Copy ResolveBf16Copy<T>(IDirectGpuBackend backend, Tensor<T> t, out Bf16DeviceWeight? entry, out int words)
     {
         words = checked((int)((2L * t.Length + 3) / 4));
@@ -309,11 +326,22 @@ public partial class DirectGpuTensorEngine
             && Bf16WeightResidencyPolicy == Bf16WeightResidency.KeepAdmitted)
             return Bf16Copy.Stream;
         if (budget > 0)
-            while (_bf16Lru.Last is { } oldest && Bf16WeightDeviceBytes + size > budget)
+        {
+            // Least recently used first, skipping the copies a lease pins (an op over several weights holds the earlier
+            // ones' buffers while it resolves the later ones; releasing one would free memory the op is about to read).
+            for (var node = _bf16Lru.Last; node is not null && Bf16WeightDeviceBytes + size > budget;)
             {
-                ReleaseBf16Copy(oldest.Value, queued: true);
-                Interlocked.Increment(ref _bf16WeightEvictions);
+                var newer = node.Previous;
+                if (node.Value.Pins == 0)
+                {
+                    ReleaseBf16Copy(node.Value, queued: true);
+                    Interlocked.Increment(ref _bf16WeightEvictions);
+                }
+                node = newer;
             }
+            // Every copy left is pinned and the budget still has no room: this use streams a copy that is not kept.
+            if (Bf16WeightDeviceBytes + size > budget && _bf16Lru.First is not null) return Bf16Copy.Stream;
+        }
         var bits = UploadBf16Store(backend, t, words);
         if (bits is null) return Bf16Copy.None;
         var admitted = new Bf16DeviceWeight
@@ -339,12 +367,13 @@ public partial class DirectGpuTensorEngine
     /// it releases the streamed copies (in queue order) and the lock that keeps the kept copies from being released
     /// while the op is launched.
     /// </summary>
-    private sealed class Bf16WeightBits : IDisposable
+    internal sealed class Bf16WeightBits : IDisposable
     {
         private readonly DirectGpuTensorEngine _engine;
         private readonly IDirectGpuBackend _backend;
         private readonly System.Collections.Generic.List<IGpuBuffer> _slots = new();
         private readonly System.Collections.Generic.List<IGpuBuffer> _temps = new();
+        private readonly System.Collections.Generic.List<Bf16DeviceWeight> _pinned = new();
         private bool _locked;
 
         internal Bf16WeightBits(DirectGpuTensorEngine engine, IDirectGpuBackend backend)
@@ -360,10 +389,20 @@ public partial class DirectGpuTensorEngine
 
         internal void AddTemp(IGpuBuffer temp) => _temps.Add(temp);
 
+        // A kept copy the op reads: not evicted while this lease resolves its other weights (the lock is reentrant, so it
+        // does not stop that), until Dispose, after the op is queued.
+        internal void Pin(Bf16DeviceWeight entry)
+        {
+            entry.Pins++;
+            _pinned.Add(entry);
+        }
+
         public void Dispose()
         {
             try
             {
+                foreach (var entry in _pinned) entry.Pins--;
+                _pinned.Clear();
                 if (_backend is IBf16WeightStreamBackend streamer)
                     foreach (var slot in _slots) streamer.ReleaseStreamedBf16(slot);
                 foreach (var temp in _temps) DisposeBufferAfterQueuedUse(_backend, temp);
@@ -379,7 +418,7 @@ public partial class DirectGpuTensorEngine
     /// The bf16 bits of every one of <paramref name="weights"/> (see <see cref="Bf16WeightBits"/>), or null when any of
     /// them is not a bf16-streamed weight this engine can serve so. The caller launches its op, then disposes.
     /// </summary>
-    private Bf16WeightBits? TryBf16WeightBits<T>(IDirectGpuBackend backend, params Tensor<T>[] weights)
+    internal Bf16WeightBits? TryBf16WeightBits<T>(IDirectGpuBackend backend, params Tensor<T>[] weights)
     {
         foreach (var w in weights)
             if (Bf16DeviceCandidate(backend, w) is null) return null;
@@ -394,6 +433,7 @@ public partial class DirectGpuTensorEngine
                 switch (copy)
                 {
                     case Bf16Copy.Kept when entry is not null:
+                        lease.Pin(entry);
                         buffers[i] = entry.Bits;
                         break;
                     case Bf16Copy.Stream:

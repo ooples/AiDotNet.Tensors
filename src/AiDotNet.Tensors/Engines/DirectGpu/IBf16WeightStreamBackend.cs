@@ -31,4 +31,10 @@ internal interface IBf16WeightStreamBackend
 
     /// <summary>Returns a slot from <see cref="TryStreamBf16Bits"/>; its next copy waits for the ops queued so far.</summary>
     void ReleaseStreamedBf16(IGpuBuffer bits);
+
+    /// <summary>
+    /// Device bytes the streaming slots hold: each slot keeps the size of the largest weight it has carried, outside any
+    /// bf16 weight budget.
+    /// </summary>
+    long StreamSlotBytes { get; }
 }

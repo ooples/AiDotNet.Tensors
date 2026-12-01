@@ -1259,6 +1259,7 @@ AiDotNet.Tensors.Engines.Bf16WeightResidency
 AiDotNet.Tensors.Engines.Bf16WeightResidency.KeepAdmitted = 1 -> AiDotNet.Tensors.Engines.Bf16WeightResidency
 AiDotNet.Tensors.Engines.Bf16WeightResidency.LeastRecentlyUsed = 0 -> AiDotNet.Tensors.Engines.Bf16WeightResidency
 AiDotNet.Tensors.Engines.DirectGpuTensorEngine.Bf16WeightDeviceBytes.get -> long
+AiDotNet.Tensors.Engines.DirectGpuTensorEngine.Bf16WeightStreamSlotBytes.get -> long
 AiDotNet.Tensors.Engines.DirectGpuTensorEngine.Bf16WeightEvictions.get -> long
 AiDotNet.Tensors.Engines.DirectGpu.GpuHostWaitPolicy
 AiDotNet.Tensors.Engines.DirectGpu.GpuHostWaitPolicy.Auto = 4 -> AiDotNet.Tensors.Engines.DirectGpu.GpuHostWaitPolicy

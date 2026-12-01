@@ -105,14 +105,30 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
         }
     }
 
+    // A setup call of the stream (the copy stream, events, slot memory, page-locked staging): false when it failed and
+    // left the context usable, so TryStreamBf16Widen / TryStreamBf16Bits report "not streamed" and the engine uploads
+    // synchronously instead. A sticky fault still throws through CheckCudaResult, which trips the circuit breaker.
+    private static bool WeightStreamSetup(CudaResult result, string operation)
+    {
+        if (result == CudaResult.Success) return true;
+        if ((int)result is 700 or 709 or 719) CuBlasNative.CheckCudaResult(result, operation);
+        System.Diagnostics.Trace.TraceWarning($"bf16 weight streaming unavailable for this weight: {operation} returned {result}.");
+        return false;
+    }
+
     // Caller holds _weightStreamLock under a pushed context. Copies the bytes into the next free slot on the copy
-    // stream and orders the compute stream after the copy; null when every slot is handed out.
+    // stream and orders the compute stream after the copy; null when every slot is handed out or the stream's resources
+    // cannot be set up (nothing is queued then).
     private unsafe WeightStreamSlot? UploadToWeightStreamSlot(ReadOnlySpan<byte> bf16Bytes, long bytes)
     {
-        if (_weightStreamCopyStream == IntPtr.Zero)
-            CuBlasNative.CheckCudaResult(
+        if (_weightStreamCopyStream == IntPtr.Zero
+            && !WeightStreamSetup(
                 CudaNativeBindings.cuStreamCreate(out _weightStreamCopyStream, CudaNativeBindings.CU_STREAM_NON_BLOCKING),
-                "cuStreamCreate(weight stream)");
+                "cuStreamCreate(weight stream)"))
+        {
+            _weightStreamCopyStream = IntPtr.Zero;
+            return null;
+        }
         WeightStreamSlot? slot = null;
         for (int i = 0; i < _weightStreamSlots.Length && slot is null; i++)
         {
@@ -123,8 +139,13 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
                 _weightStreamNextSlot = (_weightStreamNextSlot + i + 1) % _weightStreamSlots.Length;
             }
         }
-        if (slot is null) return null;
-        EnsureWeightStreamSlot(slot, bytes);
+        if (slot is null || !EnsureWeightStreamSlot(slot, bytes)) return null;
+        // Every staging chunk this copy cycles through, before any copy is queued.
+        long valid = Math.Min(bytes, bf16Bytes.Length);
+        long chunksUsed = Math.Min(WeightStreamChunks, (valid + WeightStreamChunkBytes - 1) / WeightStreamChunkBytes);
+        for (int i = 0; i < chunksUsed; i++)
+            if (!EnsureWeightStreamChunk(_weightStreamChunks[(_weightStreamNextChunk + i) % _weightStreamChunks.Length]))
+                return null;
 
         // The copy stream refills the slot only after the compute stream's last read of it.
         if (slot.ConsumedRecorded)
@@ -132,22 +153,14 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
                 CudaNativeBindings.cuStreamWaitEvent(_weightStreamCopyStream, slot.Consumed, 0), "cuStreamWaitEvent(slot consumed)");
         fixed (byte* src = bf16Bytes)
         {
-            long copied = 0, valid = Math.Min(bytes, bf16Bytes.Length);
+            long copied = 0;
             while (copied < valid)
             {
                 int n = (int)Math.Min(WeightStreamChunkBytes, valid - copied);
                 var chunk = _weightStreamChunks[_weightStreamNextChunk];
                 _weightStreamNextChunk = (_weightStreamNextChunk + 1) % _weightStreamChunks.Length;
-                if (chunk.Pinned == IntPtr.Zero)
-                {
-                    CuBlasNative.CheckCudaResult(CuBlasNative.cuMemAllocHost(out chunk.Pinned, WeightStreamChunkBytes),
-                        "cuMemAllocHost(weight stream)");
-                    CuBlasNative.CheckCudaResult(
-                        CudaNativeBindings.cuEventCreate(out chunk.Copied, CudaNativeBindings.CU_EVENT_DISABLE_TIMING),
-                        "cuEventCreate(chunk copied)");
-                }
                 // The chunk's previous copy may still be reading its pinned bytes.
-                else if (chunk.CopiedRecorded)
+                if (chunk.CopiedRecorded)
                     CuBlasNative.CheckCudaResult(CudaNativeBindings.cuEventSynchronize(chunk.Copied), "cuEventSynchronize(chunk copied)");
                 Buffer.MemoryCopy(src + copied, (void*)chunk.Pinned, WeightStreamChunkBytes, n);
                 CuBlasNative.CheckCudaResult(
@@ -165,17 +178,45 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
         return slot;
     }
 
-    // Caller holds _weightStreamLock under a pushed context. A slot grows to the largest weight streamed through it.
-    private void EnsureWeightStreamSlot(WeightStreamSlot slot, long bytes)
+    // Caller holds _weightStreamLock under a pushed context. A chunk's page-locked bytes and copy event; false when
+    // either cannot be made (the chunk keeps what it has and is set up again on the next stream).
+    private bool EnsureWeightStreamChunk(WeightStreamChunk chunk)
     {
-        if (slot.Uploaded == IntPtr.Zero)
+        if (chunk.Copied == IntPtr.Zero
+            && !WeightStreamSetup(CudaNativeBindings.cuEventCreate(out chunk.Copied, CudaNativeBindings.CU_EVENT_DISABLE_TIMING),
+                "cuEventCreate(chunk copied)"))
         {
-            CuBlasNative.CheckCudaResult(CudaNativeBindings.cuEventCreate(out slot.Uploaded, CudaNativeBindings.CU_EVENT_DISABLE_TIMING),
-                "cuEventCreate(slot uploaded)");
-            CuBlasNative.CheckCudaResult(CudaNativeBindings.cuEventCreate(out slot.Consumed, CudaNativeBindings.CU_EVENT_DISABLE_TIMING),
-                "cuEventCreate(slot consumed)");
+            chunk.Copied = IntPtr.Zero;
+            return false;
         }
-        if (slot.Bytes >= bytes) return;
+        if (chunk.Pinned == IntPtr.Zero
+            && !WeightStreamSetup(CuBlasNative.cuMemAllocHost(out chunk.Pinned, WeightStreamChunkBytes), "cuMemAllocHost(weight stream)"))
+        {
+            chunk.Pinned = IntPtr.Zero;
+            return false;
+        }
+        return true;
+    }
+
+    // Caller holds _weightStreamLock under a pushed context. A slot grows to the largest weight streamed through it;
+    // false when its events or memory cannot be made.
+    private bool EnsureWeightStreamSlot(WeightStreamSlot slot, long bytes)
+    {
+        if (slot.Uploaded == IntPtr.Zero
+            && !WeightStreamSetup(CudaNativeBindings.cuEventCreate(out slot.Uploaded, CudaNativeBindings.CU_EVENT_DISABLE_TIMING),
+                "cuEventCreate(slot uploaded)"))
+        {
+            slot.Uploaded = IntPtr.Zero;
+            return false;
+        }
+        if (slot.Consumed == IntPtr.Zero
+            && !WeightStreamSetup(CudaNativeBindings.cuEventCreate(out slot.Consumed, CudaNativeBindings.CU_EVENT_DISABLE_TIMING),
+                "cuEventCreate(slot consumed)"))
+        {
+            slot.Consumed = IntPtr.Zero;
+            return false;
+        }
+        if (slot.Bytes >= bytes) return true;
         if (slot.Device != IntPtr.Zero)
         {
             // Both streams must be past the slot before its memory goes.
@@ -186,9 +227,16 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
             slot.Bytes = 0;
             slot.ConsumedRecorded = false;
         }
-        CuBlasNative.CheckCudaResult(CudaNativeBindings.cuMemAlloc(out slot.Device, (ulong)bytes), "cuMemAlloc(weight stream slot)");
+        if (!WeightStreamSetup(CudaNativeBindings.cuMemAlloc(out slot.Device, (ulong)bytes), "cuMemAlloc(weight stream slot)"))
+        {
+            slot.Device = IntPtr.Zero;
+            return false;
+        }
         slot.Bytes = bytes;
+        return true;
     }
+
+    long IBf16WeightStreamBackend.StreamSlotBytes => WeightStreamSlotBytes;
 
     /// <summary>Device bytes held by the weight-stream slots (diagnostics, tests).</summary>
     internal long WeightStreamSlotBytes

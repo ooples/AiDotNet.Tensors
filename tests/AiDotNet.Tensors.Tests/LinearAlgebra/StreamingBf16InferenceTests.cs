@@ -837,4 +837,62 @@ public class StreamingBf16InferenceTests
         }
         finally { gpu.StrictGpuLeases = false; gpu.Dispose(); }
     }
+
+    /// <summary>
+    /// An op over several bf16 weights (the MoE forward reading w1, w3 and w2 as bf16) keeps every kept copy it has
+    /// resolved until it is queued. Under least-recently-used eviction with a budget of one bank, resolving w3 used to
+    /// evict w1's copy while the lease already held w1's buffer (the lock is reentrant, so it did not stop that), and the
+    /// forward then read released device memory. Now a lease pins its kept copies; a weight the pinned copies leave no
+    /// room for is streamed for the call instead, and the budget still holds.
+    /// </summary>
+    [SkippableFact]
+    public void Gpu_bf16_lease_keeps_the_copies_it_reads_until_the_op_is_queued()
+    {
+        DirectGpuTensorEngine gpu;
+        try { gpu = new DirectGpuTensorEngine(); }
+        catch { Skip.If(true, "No GPU backend"); return; }
+        if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
+        var backend = gpu.GetBackend();
+        if (backend is not IMoeKernelBackend { MoeKernelsReady: true, MoeBf16WeightGemm: true })
+        { gpu.Dispose(); Skip.If(true, "The backend has no bf16-weight MoE GEMMs"); return; }
+        const int n = 70, d = 24, g = 6, k = 2, f = 20;
+        var cpu = new CpuEngine();
+        var x = Filled(new[] { n, d }, 11, v => v);
+        var scores = Filled(new[] { n, g }, 12, v => 0.5f + 0.4f * v);
+        var dir = Configure();
+        try
+        {
+            var w1 = Stream(Filled(new[] { g, d, f }, 13, v => 0.5f * v));
+            var w3 = Stream(Filled(new[] { g, d, f }, 14, v => 0.5f * v));
+            var w2 = Stream(Filled(new[] { g, f, d }, 15, v => 0.5f * v));
+            var expected = MixtureOfExperts.SwiGluExperts(cpu, x, scores, null, w1.Clone(), w3.Clone(), w2.Clone(), k, 1, out _);
+            long bank = 4L * ((2L * g * d * f + 3) / 4);
+            gpu.Bf16WeightDeviceBudgetBytes = bank;
+            gpu.Bf16WeightResidencyPolicy = Bf16WeightResidency.LeastRecentlyUsed;
+
+            using (var lease = gpu.TryBf16WeightBits(backend, w1, w3, w2))
+            {
+                Assert.NotNull(lease);
+                Assert.Equal(3, lease.Buffers.Length);
+                // w1 was admitted first and the lease reads it: still the kept copy, not released by w3 or w2.
+                Assert.Same(gpu.Bf16DeviceCopyOf(w1), lease.Buffers[0]);
+                Assert.NotEqual(IntPtr.Zero, lease.Buffers[0].Handle);
+                Assert.NotSame(lease.Buffers[0], lease.Buffers[1]);
+                Assert.NotSame(lease.Buffers[0], lease.Buffers[2]);
+                Assert.True(gpu.Bf16WeightDeviceBytes <= bank, $"{gpu.Bf16WeightDeviceBytes} device bytes held, budget {bank}");
+            }
+
+            for (int rep = 0; rep < 3; rep++)
+            {
+                var y = MixtureOfExperts.SwiGluExperts(gpu, x, scores, null, w1, w3, w2, k, 1, out _);
+                double scale = 1;
+                for (int i = 0; i < expected.Length; i++) scale = Math.Max(scale, Math.Abs(expected.GetFlat(i)));
+                for (int i = 0; i < expected.Length; i++)
+                    Assert.True(Math.Abs(y.GetFlat(i) - expected.GetFlat(i)) <= 3e-3 * scale,
+                        $"rep {rep} [{i}] {y.GetFlat(i)} vs {expected.GetFlat(i)}");
+                Assert.True(gpu.Bf16WeightDeviceBytes <= bank, $"rep {rep}: {gpu.Bf16WeightDeviceBytes} device bytes held, budget {bank}");
+            }
+        }
+        finally { gpu.Dispose(); Cleanup(dir); }
+    }
 }
