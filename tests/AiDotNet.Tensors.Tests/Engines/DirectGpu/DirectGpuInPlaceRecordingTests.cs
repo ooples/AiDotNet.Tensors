@@ -92,10 +92,22 @@ public sealed class DirectGpuInPlaceRecordingTests : IClassFixture<DirectGpuTens
         var gpu = Gpu();
         IEngine engine = gpu;
         var p = gpu.UploadToGpu(new Tensor<float>((float[])Xs.Clone(), new[] { Xs.Length }), GpuTensorRole.General);
+        var lastUse = new GradientTapeOptions { Persistent = false, ReleaseDeviceActivationsAtLastUse = true };
+
+        // A graph's first last-use backward is a probe that frees nothing. Run the inner graph once on its own first,
+        // with the same read of its result afterwards, so the nested run below really frees at last use.
+        var warm = engine.TensorMultiplyScalar(p, 2f);
+        using (var probe = new GradientTape<float>(lastUse))
+        {
+            engine.TensorMultiplyScalarInPlace(warm, 3f);
+            Assert.NotNull(probe.ComputeGradients(engine.ReduceSum(warm, null), new[] { p }));
+        }
+        Assert.Equal(Xs.Select(v => 6f * v), warm.ToArray());
+
         using var outer = new GradientTape<float>(new GradientTapeOptions { Persistent = true });
         var x = engine.TensorMultiplyScalar(p, 2f);
         var c = engine.TensorMultiply(x, x);
-        using (var inner = new GradientTape<float>(new GradientTapeOptions { Persistent = false, ReleaseDeviceActivationsAtLastUse = true }))
+        using (var inner = new GradientTape<float>(lastUse))
         {
             engine.TensorMultiplyScalarInPlace(x, 3f);
             var innerGradient = inner.ComputeGradients(engine.ReduceSum(x, null), new[] { p });

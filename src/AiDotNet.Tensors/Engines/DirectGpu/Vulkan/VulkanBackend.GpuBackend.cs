@@ -541,6 +541,19 @@ void main() {
         }
 
         GpuLaunchProbe.OnLaunch();
+        // Inside an open batch the copy is recorded into the batch's command buffer. CopyDeviceToDevice resets and
+        // submits the thread's command buffer, which is the batch's, so it would discard the work recorded so far.
+        lock (_computeLock)
+        {
+            if (_batchMode && Environment.CurrentManagedThreadId == _batchOwnerThreadId)
+            {
+                _transfer.RecordDeviceToDevice(_batchThreadRes.CommandBuffer,
+                    src.Storage, checked((ulong)srcOffset * width),
+                    dst.Storage, checked((ulong)destOffset * width),
+                    checked((ulong)size * width));
+                return;
+            }
+        }
         _transfer.CopyDeviceToDevice(
             src.Storage, checked((ulong)srcOffset * width),
             dst.Storage, checked((ulong)destOffset * width),

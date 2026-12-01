@@ -54,4 +54,29 @@ public sealed class VulkanCopyBoundsTests
         foreach (int i in new[] { 0, 1, 255, 256, length / 2, length - 257, length - 1 })
             Assert.Equal(values[i], back[i]);
     }
+
+    [SkippableFact]
+    public void A_transfer_copy_inside_a_batch_keeps_the_work_recorded_before_it()
+    {
+        var backend = Device() as AiDotNet.Tensors.Engines.DirectGpu.Vulkan.VulkanBackend;
+        Skip.If(backend is null, "No Vulkan device.");
+        const int length = 16_777_216; // Too wide for one dispatch: takes the transfer path.
+        using var a = backend.AllocateBuffer(new float[] { 7f });
+        using var b = backend.AllocateBuffer(length);
+        using var c = backend.AllocateBuffer(length);
+        backend.Synchronize();
+        backend.BeginBatch();
+        try
+        {
+            backend.Copy(a, 0, b, 0, 1);           // Recorded as a compute dispatch.
+            backend.Copy(b, 0, c, 0, length);      // Recorded transfer, ordered after the dispatch.
+        }
+        finally
+        {
+            backend.EndBatch();
+        }
+        backend.Synchronize();
+        Assert.Equal(7f, backend.DownloadBuffer(b)[0]);
+        Assert.Equal(7f, backend.DownloadBuffer(c)[0]);
+    }
 }
