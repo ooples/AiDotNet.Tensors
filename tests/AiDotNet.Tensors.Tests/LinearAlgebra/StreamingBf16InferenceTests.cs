@@ -411,6 +411,75 @@ public class StreamingBf16InferenceTests
         finally { gpu.Dispose(); Cleanup(dir); }
     }
 
+    /// <summary>
+    /// A streamed bf16 weight whose store bytes are resident is copied to the device straight from those bytes, page-locked
+    /// once, with no staging copy: the host used to copy every streamed weight into small page-locked chunks first, and
+    /// that copy (not the transfer or the kernels) took most of a forward over a mixture-of-experts teacher whose banks
+    /// stream on every batch. Outputs stay exact, and when the pool drops the bytes the device stops reading them and
+    /// they are unlocked.
+    /// </summary>
+    [SkippableFact]
+    public void Gpu_streamed_bf16_weights_copy_straight_from_page_locked_store_bytes()
+    {
+        var gpu = new DirectGpuTensorEngine();
+        if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
+        if (BackendOf(gpu) is not AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend cuda)
+        { gpu.Dispose(); Skip.If(true, "Page-locked store reads are a CUDA backend path"); return; }
+        var cpu = new CpuEngine();
+        var x = Filled(new[] { M, K }, 1, v => v);
+        var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-bf16-inf-{Guid.NewGuid():N}");
+        // A pool large enough that every store entry stays resident.
+        WeightRegistry.Configure(new GpuOffloadOptions
+        {
+            StreamingBackingStorePath = dir,
+            StreamingPoolMaxResidentBytes = 64L * 1024 * 1024,
+            StreamingStoreDtype = StreamingStoreDtype.Bf16,
+        });
+        WeightRegistry.SetStreamingExecutionTraining(false);
+        try
+        {
+            const int layers = 3, passes = 3;
+            var w = new Tensor<float>[layers];
+            var b = new Tensor<float>[layers];
+            var expected = new Tensor<float>[layers];
+            for (int l = 0; l < layers; l++)
+            {
+                expected[l] = cpu.FusedLinear(x, Filled(new[] { K, N }, 2 + l, v => v), Filled(new[] { N }, 7 + l, v => v), FusedActivationType.None);
+                w[l] = Stream(Filled(new[] { K, N }, 2 + l, v => v));
+                b[l] = Stream(Filled(new[] { N }, 7 + l, v => v));
+            }
+            long pair = 4L * ((2 * K * N + 3) / 4) + 4L * ((2 * N + 3) / 4);
+            gpu.Bf16WeightDeviceBudgetBytes = 2 * pair;
+            gpu.Bf16WeightResidencyPolicy = Bf16WeightResidency.KeepAdmitted;
+            long direct0 = cuda.WeightHostDirectBytes, streamed0 = gpu.Bf16WeightBytesStreamed;
+            for (int pass = 0; pass < passes; pass++)
+                for (int l = 0; l < layers; l++)
+                {
+                    var y = gpu.FusedLinear(x, w[l], b[l], FusedActivationType.None);
+                    for (int i = 0; i < M * N; i++)
+                        Assert.True(Math.Abs(y.GetFlat(i) - expected[l].GetFlat(i)) <= 1e-5,
+                            $"pass {pass} layer {l} [{i}] {y.GetFlat(i)} vs {expected[l].GetFlat(i)}");
+                }
+            long streamed = gpu.Bf16WeightBytesStreamed - streamed0;
+            Assert.True(streamed > 0, "the budget should leave a layer to stream");
+            // Every streamed byte (and the kept copies' first uploads) went straight from the page-locked store bytes.
+            Assert.True(cuda.WeightHostDirectBytes - direct0 >= streamed,
+                $"{cuda.WeightHostDirectBytes - direct0} bytes copied from page-locked store bytes, {streamed} streamed");
+            var pool = WeightRegistry.CurrentStreamingPool;
+            Assert.NotNull(pool);
+            Assert.True(pool?.IsResidentPinned(w[2].StreamingPoolHandle) == true, "the streamed weight's store bytes are not pinned");
+            long registered = cuda.RegisteredWeightHostBytes;
+            Assert.True(registered >= 2L * K * N, $"{registered} host bytes page-locked");
+
+            // The pool drops the streamed weight's bytes: the device stops reading them and they are unlocked first.
+            pool?.Unregister(w[2].StreamingPoolHandle);
+            Assert.False(pool?.IsResidentPinned(w[2].StreamingPoolHandle) == true);
+            Assert.True(cuda.RegisteredWeightHostBytes <= registered - 2L * K * N,
+                $"{cuda.RegisteredWeightHostBytes} host bytes still page-locked after the weight's bytes went (was {registered})");
+        }
+        finally { gpu.Dispose(); Cleanup(dir); }
+    }
+
 #if NET5_0_OR_GREATER
     /// <summary>
     /// Evicting and re-uploading bf16 copies under a device budget makes no host copy of the weight. Each upload used to

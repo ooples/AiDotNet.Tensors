@@ -697,6 +697,9 @@ public sealed class StreamingTensorPool : IDisposable
         }
     }
 
+    /// <summary>Test view: whether the entry's resident bytes are pinned for a device reader. Never yet.</summary>
+    internal bool IsResidentPinned(long handleId) => false;
+
     // ReadResident's buffers for paged-out entries, reused across reads and grown to the largest one (guarded by _lock).
     private byte[]? _readScratch;
     private byte[]? _decodeScratch;

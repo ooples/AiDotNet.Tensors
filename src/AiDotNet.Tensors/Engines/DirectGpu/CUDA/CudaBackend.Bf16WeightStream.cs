@@ -272,6 +272,12 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
 
     long IBf16WeightStreamBackend.StreamSlotBytes => WeightStreamSlotBytes;
 
+    /// <summary>Host bytes page-locked for direct weight copies (diagnostics, tests). None yet.</summary>
+    internal long RegisteredWeightHostBytes => 0;
+
+    /// <summary>Bytes copied to the device straight from page-locked store bytes (diagnostics, tests). None yet.</summary>
+    internal long WeightHostDirectBytes => 0;
+
     /// <summary>Device bytes held by the weight-stream slots (diagnostics, tests).</summary>
     internal long WeightStreamSlotBytes
     {
