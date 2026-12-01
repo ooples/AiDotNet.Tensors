@@ -685,6 +685,11 @@ public sealed unsafe class VulkanBufferTransfer : IDisposable
             return;
         }
 
+        // A destroyed buffer has a null handle; recording a barrier or copy on it crashes the driver instead of
+        // failing (an engine evacuating a result whose storage was already freed). Fail as OpenCL does.
+        if (device.Handle == IntPtr.Zero || staging.Handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(device), "GPU buffer was released before its download.");
+
         var threadRes = _device.AcquireThreadResources();
         var cmdBuffer = threadRes.CommandBuffer;
 
