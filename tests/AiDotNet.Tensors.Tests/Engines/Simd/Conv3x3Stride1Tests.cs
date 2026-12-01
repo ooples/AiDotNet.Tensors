@@ -192,6 +192,7 @@ public class Conv3x3Stride1Tests
         Assert.Equal(Conv3x3Stride1.Kernel.None, K(32, 64, 64, 32, 32, p: 0));    // padding 0
         Assert.Equal(Conv3x3Stride1.Kernel.None, K(32, 64, 64, 32, 32, p: 2, d: 2));
         Assert.Equal(Conv3x3Stride1.Kernel.None, K(32, 64, 64, 32, 32, kh: 5, p: 2));
+        bool previous = Conv3x3Stride1.s_disable;
         Conv3x3Stride1.s_disable = true;
         try
         {
@@ -199,7 +200,7 @@ public class Conv3x3Stride1Tests
         }
         finally
         {
-            Conv3x3Stride1.s_disable = false;
+            Conv3x3Stride1.s_disable = previous;
         }
     }
 

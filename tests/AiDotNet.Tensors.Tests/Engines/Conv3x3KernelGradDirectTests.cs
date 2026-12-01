@@ -21,9 +21,10 @@ public sealed class Conv3x3KernelGradDirectTests
     private static void DirectBackwardKernel(CpuEngine engine, Tensor<float> dk, Tensor<float> dy, Tensor<float> x,
         int[] kernelShape, int[] stride, int[] padding, int[] dilation, bool accumulate)
     {
+        bool previous = AiDotNet.Tensors.Engines.Simd.Conv3x3Stride1.s_disable;
         AiDotNet.Tensors.Engines.Simd.Conv3x3Stride1.s_disable = true;
         try { engine.Conv2DBackwardKernelInto(dk, dy, x, kernelShape, stride, padding, dilation, accumulate); }
-        finally { AiDotNet.Tensors.Engines.Simd.Conv3x3Stride1.s_disable = false; }
+        finally { AiDotNet.Tensors.Engines.Simd.Conv3x3Stride1.s_disable = previous; }
     }
 
     private static Tensor<float> Rnd(int[] shape, int seed)
