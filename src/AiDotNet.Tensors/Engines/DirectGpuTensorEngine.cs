@@ -311,6 +311,9 @@ public sealed class GpuScope : IDisposable
 /// </remarks>
 public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDisposable, Engines.Gpu.IInferenceGraphCaptureEngine, Helpers.IRecycledArrayListener
 {
+    /// <inheritdoc />
+    private protected override DirectGpuTensorEngine? InPlaceSnapshotEngine => this;
+
     private readonly DirectGpuEngine? _directGpu;
 
     // Leases every op takes while it uses the backend, so Dispose (and AiDotNetEngine.ReleaseGpu) frees native
