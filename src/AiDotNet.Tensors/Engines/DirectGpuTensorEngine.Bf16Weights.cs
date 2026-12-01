@@ -183,6 +183,68 @@ public partial class DirectGpuTensorEngine
         }
     }
 
+    // Free and total device bytes (the probe, else the backend's driver query); false when neither can say.
+    private bool TryBf16DeviceMemory(IDirectGpuBackend backend, out long free, out long total)
+    {
+        if (Bf16DeviceMemoryProbe is { } probe)
+        {
+            (free, total) = probe();
+            return total > 0;
+        }
+        if (backend is DirectGpu.IDeviceMemoryPressure pressure && pressure.TryGetDeviceMemory(out ulong f, out ulong t) && t > 0)
+        {
+            free = (long)Math.Min(f, (ulong)long.MaxValue);
+            total = (long)Math.Min(t, (ulong)long.MaxValue);
+            return true;
+        }
+        free = total = 0;
+        return false;
+    }
+
+    private long Bf16DeviceHeadroom(long total)
+        => Bf16DeviceHeadroomBytes >= 0 ? Bf16DeviceHeadroomBytes : Math.Max(1L << 30, total / 8);
+
+    // Called without _bf16WeightsLock, before an op resolves its copies. When the forward's own allocations have taken
+    // the headroom, unpinned kept copies go, least recently used first, until it is free again: a released copy is
+    // counted as freed at once (its memory returns in queue order).
+    private void ShrinkBf16CopiesToHeadroom(IDirectGpuBackend backend)
+    {
+        lock (_bf16WeightsLock)
+        {
+            if (_bf16Lru.Last is null || !TryBf16DeviceMemory(backend, out long free, out long total)) return;
+            ReleaseUnpinnedBf16CopiesForHeadroom(free, Bf16DeviceHeadroom(total));
+        }
+    }
+
+    // Caller holds _bf16WeightsLock. Releases unpinned copies, least recently used first, while free is below need;
+    // the free bytes once done.
+    private long ReleaseUnpinnedBf16CopiesForHeadroom(long free, long need)
+    {
+        for (var node = _bf16Lru.Last; node is not null && free < need;)
+        {
+            var newer = node.Previous;
+            if (node.Value.Pins == 0)
+            {
+                free += node.Value.Bytes;
+                ReleaseBf16Copy(node.Value, queued: true);
+                Interlocked.Increment(ref _bf16WeightEvictions);
+            }
+            node = newer;
+        }
+        return free;
+    }
+
+    // Caller holds _bf16WeightsLock. Whether admitting `size` more bytes leaves the headroom free; least-recently-used
+    // residency first releases unpinned copies (not the ones the current op already resolved) to make room.
+    private bool Bf16DeviceRoomFor(IDirectGpuBackend backend, long size)
+    {
+        if (!TryBf16DeviceMemory(backend, out long free, out long total)) return true;
+        long headroom = Bf16DeviceHeadroom(total);
+        if (free - size >= headroom) return true;
+        if (Bf16WeightResidencyPolicy == Bf16WeightResidency.KeepAdmitted) return false;
+        return ReleaseUnpinnedBf16CopiesForHeadroom(free, headroom + size) - size >= headroom;
+    }
+
     /// <summary>
     /// Frees every bf16 device copy. Engine teardown only: the engine is closed to ops, so no widen can read a copy
     /// after it is freed. Without this a copy outlived the engine until its weight was collected, holding device memory
@@ -296,6 +358,7 @@ public partial class DirectGpuTensorEngine
     {
         buffer = default;
         if (Bf16DeviceCandidate(backend, t) is not { } widen) return false;
+        ShrinkBf16CopiesToHeadroom(backend);
         var copy = ResolveBf16Copy(backend, t, out var entry, out int words);
         if (copy == Bf16Copy.Stream) return TryStreamBf16Weight(backend, widen, t, words, out buffer);
         if (entry is null) return false;
@@ -422,6 +485,10 @@ public partial class DirectGpuTensorEngine
                     && (_bf16Lru.First is not null || _bf16UploadsInFlight > 0 || _bf16RetiredPinned > 0))
                     return Bf16Copy.Stream;
             }
+            // The budget bounds the copies; the device's free memory bounds them too, so that the forward's own
+            // allocations (activations, logits, widened temporaries) keep their headroom: without room the weight
+            // streams for this use instead of being kept.
+            if (!Bf16DeviceRoomFor(backend, size)) return Bf16Copy.Stream;
             // Reserve the bytes before the lock is left, so concurrent misses see them against the budget.
             Interlocked.Add(ref _bf16WeightDeviceBytes, size);
             _bf16UploadsInFlight++;
@@ -550,6 +617,7 @@ public partial class DirectGpuTensorEngine
         try
         {
             var buffers = new IGpuBuffer[weights.Length];
+            ShrinkBf16CopiesToHeadroom(backend);
             for (int i = 0; i < weights.Length; i++)
             {
                 var t = weights[i];
