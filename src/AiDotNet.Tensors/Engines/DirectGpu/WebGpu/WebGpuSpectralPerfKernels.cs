@@ -17,6 +17,11 @@ fn ieee_atan2(y: f32, x: f32) -> f32 {
         if ((xBits & 0x80000000u) != 0u) { return bitcast<f32>(ySign | 0x40490fdbu); }
         return bitcast<f32>(ySign);
     }
+    // x = +-0 with a nonzero, non-NaN y is +-pi/2 by y's sign.
+    let yBits = bitcast<u32>(y);
+    if (x == 0.0 && (yBits & 0x7fffffffu) <= 0x7f800000u) {
+        return bitcast<f32>((yBits & 0x80000000u) | 0x3fc90fdbu);
+    }
     return atan2(y, x);
 }
 ";

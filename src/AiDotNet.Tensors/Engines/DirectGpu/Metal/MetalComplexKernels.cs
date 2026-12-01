@@ -19,6 +19,10 @@ static inline float ieee_atan2(float y, float x) {
         uint ySign = as_type<uint>(y) & 0x80000000u;
         return as_type<float>((xBits & 0x80000000u) != 0u ? (ySign | 0x40490fdbu) : ySign);
     }
+    // x = +-0 with a nonzero, non-NaN y is +-pi/2 by y's sign; fast-math atan2 returned -pi/2 for atan2(0.5, -0).
+    uint yBits = as_type<uint>(y);
+    if (x == 0.0f && (yBits & 0x7fffffffu) <= 0x7f800000u)
+        return as_type<float>((yBits & 0x80000000u) | 0x3fc90fdbu);
     return atan2(y, x);
 }
 
