@@ -324,13 +324,16 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         }
 
         // layernorm_backward takes gradGamma / gradBeta arguments but writes only the input gradient (the affine
-        // gradients are layernorm_grad_params' job), so the input-gradient reference binds Out0 to those slots too.
+        // gradients are layernorm_grad_params' job), so the input-gradient reference passes NULL for those slots. It
+        // must not bind Out0 there: with one buffer behind three written arguments, the AMD driver let the next queued
+        // command (a copy of the gradient) run before the kernel's writes landed, so a compiled training step read a
+        // stale input gradient through LayerNorm.
         private void LayerNormBackwardInputReference(in TunedNormBackwardArgs a)
         {
             var k = _kernelCache["layernorm_backward"];
             k.SetArg(0, BufferHandle(a.GradOutput)); k.SetArg(1, BufferHandle(a.Input)); k.SetArg(2, BufferHandle(Required(a.Gamma)));
             k.SetArg(3, BufferHandle(a.Stat0)); k.SetArg(4, BufferHandle(Required(a.Stat1))); k.SetArg(5, BufferHandle(a.Out0));
-            k.SetArg(6, BufferHandle(a.Out0)); k.SetArg(7, BufferHandle(a.Out0));
+            k.SetArg(6, IntPtr.Zero); k.SetArg(7, IntPtr.Zero);
             k.SetArg(8, a.Rows); k.SetArg(9, a.N); k.SetArg(10, 0f);
             int local = PowerOfTwoLocal(a.N);
             k.SetLocalArg(11, local * sizeof(float));
