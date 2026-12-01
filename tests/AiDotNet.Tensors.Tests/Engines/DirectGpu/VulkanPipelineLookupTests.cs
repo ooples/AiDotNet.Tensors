@@ -35,7 +35,7 @@ public class VulkanPipelineLookupTests
             ?? throw new InvalidOperationException("GetOrCreateGlslPipeline not found");
         // The last parameter (the GLSL compiler) is optional: null is the backend's default compiler.
         return (source, bindings, push) =>
-            (VulkanComputePipeline?)method.Invoke(backend, new object?[] { source, bindings, push, null });
+            (VulkanComputePipeline?)method.Invoke(backend, new object?[] { source, bindings, push, Type.Missing, Type.Missing });
     }
 
     private const string Source = @"#version 450

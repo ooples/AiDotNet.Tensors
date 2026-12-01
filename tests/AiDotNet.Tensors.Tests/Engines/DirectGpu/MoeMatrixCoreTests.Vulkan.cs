@@ -69,11 +69,19 @@ public partial class MoeMatrixCoreTests
     {
         var device = VulkanDevice.Instance;
         Skip.IfNot(device.CooperativeMatrixEnabled,
-            $"The Vulkan device '{device.DeviceName}' does not expose VK_KHR_cooperative_matrix (cooperativeMatrix feature).");
-        var shape = backend.MoeCooperativeMatrixShape(fp16);
-        Skip.If(shape is null, $"The Vulkan device '{device.DeviceName}' reports no usable "
+            $"The Vulkan device '{device.DeviceName}' does not expose VK_KHR_cooperative_matrix (cooperativeMatrix feature, "
+            + "with VK_EXT_subgroup_size_control computeFullSubgroups).");
+        // Skip only when the device has no usable shape; a usable shape whose kernels did not build is a failure.
+        var usable = fp16 && !device.ShaderFloat16Enabled
+            ? null
+            : VulkanCooperativeMatrix.SelectShape(device.CooperativeMatrixShapes, fp16, device.ComputeSubgroupSize,
+                device.MaxSharedMemorySize);
+        Skip.If(usable is null, $"The Vulkan device '{device.DeviceName}' reports no usable "
             + (fp16 ? "fp16" : "fp32") + "-input, fp32-accumulator subgroup cooperative-matrix shape (reported: "
             + string.Join("; ", device.CooperativeMatrixShapes) + $"; subgroup {device.ComputeSubgroupSize}).");
+        var shape = backend.MoeCooperativeMatrixShape(fp16);
+        Assert.True(shape is not null, $"The Vulkan device '{device.DeviceName}' has the usable shape {usable} but its "
+            + "cooperative-matrix MoE GEMMs did not build: " + backend.MoeCooperativeMatrixBuildFailure(fp16));
         return shape ?? default;
     }
 

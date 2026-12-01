@@ -243,8 +243,9 @@ public class StreamingBf16InferenceTests
     {
         var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
-        if (BackendOf(gpu) is not IMoeKernelBackend { MoeKernelsReady: true, MoeBf16WeightGemm: true, MoeTensorCoreGemm: true })
-        { gpu.Dispose(); Skip.If(true, "The backend has no tensor-core bf16-weight MoE GEMMs"); return; }
+        // Only a backend with the cp.async-staged GEMMs (CUDA) has two staging variants to compare.
+        if (BackendOf(gpu) is not IMoeKernelBackend { MoeKernelsReady: true, MoeBf16WeightGemm: true, MoeTensorCoreGemm: true, MoeAsyncStagedGemm: true })
+        { gpu.Dispose(); Skip.If(true, "The backend has no cp.async-staged bf16-weight MoE GEMMs"); return; }
         var x = Filled(new[] { n, d }, 21, v => v);
         var scores = Filled(new[] { n, g }, 22, v => 0.5f + 0.4f * v);
         var dir = Configure();

@@ -67,9 +67,9 @@ internal static class PortableMoe
     internal const int MaxSortSlotsPerSlice = 65536;
     private const int T = MoeKernelTemplate.Tile;
 
-    /// <summary>Tests: the up and down GEMM kernels each <see cref="Forward"/> on this thread launches, reported before
-    /// they are queued (an engine-level test cannot otherwise tell a bf16-weight or cp.async-staged launch from a
-    /// fallback that computes the same values).</summary>
+    /// <summary>Tests: the up and down GEMM kernels each <see cref="Forward"/> on this thread launches, each reported once
+    /// all its launches were submitted (an engine-level test cannot otherwise tell a bf16-weight or cp.async-staged launch
+    /// from a fallback that computes the same values). A launch the backend rejects is not reported.</summary>
     [ThreadStatic] internal static Action<string>? ForwardGemmObserver;
 
     private static int Tiles(int extent) => (extent + T - 1) / T;
@@ -201,10 +201,10 @@ internal static class PortableMoe
         LaunchSort(be, s, ids, perm, pos, ends, loads);
         string up = ForwardGemmKernel(be, MoeKernelTemplate.Up, bf16Weights, true, 2 * s.F, s.D, s.F, x, w1, w3);
         string down = ForwardGemmKernel(be, MoeKernelTemplate.Down, bf16Weights, false, s.D, s.F, s.F, h13, w2);
-        ForwardGemmObserver?.Invoke(up);
-        ForwardGemmObserver?.Invoke(down);
         Tiled(be, up, (long)Tiles(s.NK) * Tiles(2 * s.F), new[] { x, perm, w1, w3, ends, h13 }, Gemm(s.NK, 2 * s.F, s.D, s));
+        ForwardGemmObserver?.Invoke(up);
         Tiled(be, down, (long)Tiles(s.NK) * Tiles(s.D), new[] { h13, w2, ends, o }, Gemm(s.NK, s.D, s.F, s));
+        ForwardGemmObserver?.Invoke(down);
         Elementwise(be, MoeKernelTemplate.Combine, s.N * s.D, new[] { o, pos, gates, y },
             new[] { s.N, s.D, s.K, 1, 0 });
     }

@@ -97,7 +97,18 @@ public static partial class WebGpuNativeBindings
     /// configs empty when the device was not created with the feature.
     /// </summary>
     internal static string GetSubgroupMatrixConfigsJson()
-        => Host is { } host ? HostValue<string>(host.Invoke("getSubgroupMatrixConfigsJson", Args())) : JsGetSubgroupMatrixConfigsJson();
+    {
+        if (Host is { } host) return HostValue<string>(host.Invoke("getSubgroupMatrixConfigsJson", Args()));
+        try
+        {
+            return JsGetSubgroupMatrixConfigsJson();
+        }
+        catch (JSException)
+        {
+            // An older webgpu-tensors.js has no such export: no subgroup matrices, so the FMA kernels run.
+            return "{}";
+        }
+    }
 
     [JSImport("getSubgroupMatrixConfigsJson", ModuleName)]
     private static partial string JsGetSubgroupMatrixConfigsJson();

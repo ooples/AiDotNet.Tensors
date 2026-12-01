@@ -103,6 +103,13 @@ public partial class MoeMatrixCoreTests
         var backend = new OpenClBackend(deviceIndex: 0);
         if (!backend.IsAvailable)
         {
+            // A device exists: a failed initialization is a regression to report, not a reason to skip.
+            if (backend.InitializationState == GpuBackendInitializationState.Failed)
+            {
+                var failure = backend.InitializationException;
+                backend.Dispose();
+                throw new InvalidOperationException("OpenCL initialization failed.", failure);
+            }
             backend.Dispose();
             Skip.If(true, "OpenCL backend did not initialize.");
         }

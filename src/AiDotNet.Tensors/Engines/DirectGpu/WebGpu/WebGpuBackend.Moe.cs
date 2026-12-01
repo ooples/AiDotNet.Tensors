@@ -28,7 +28,7 @@ public sealed partial class WebGpuBackend : IMoeKernelBackend
     private const int MoeMatrixCoreWorkgroupBytes = 16384;
     // 0 not yet asked, 1 asked (the dictionary below holds what built).
     private int _moeMatrixCoreState;
-    private readonly System.Collections.Generic.Dictionary<string, (string Module, string Source)> _moeMatrixCorePipelines =
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Module, string Source)> _moeMatrixCorePipelines =
         new(StringComparer.Ordinal);
     private WebGpuSubgroupMatrixShape? _moeSubgroupMatrixFp32;
     private WebGpuSubgroupMatrixShape? _moeSubgroupMatrixFp16;
@@ -72,8 +72,9 @@ public sealed partial class WebGpuBackend : IMoeKernelBackend
         catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException or KeyNotFoundException
             or FormatException or NotSupportedException)
         {
-            // A host without the export (an older webgpu-tensors.js) or an unexpected answer: no subgroup matrices.
-            return (0, false, configs);
+            // An unexpected answer: no subgroup matrices (not the entries parsed before the bad one, whose metadata the
+            // response no longer vouches for). A host without the export answers "{}" (GetSubgroupMatrixConfigsJson).
+            return (0, false, new System.Collections.Generic.List<(string, string, int, int, int)>());
         }
     }
 

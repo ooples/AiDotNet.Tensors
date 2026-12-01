@@ -41,6 +41,15 @@ internal unsafe struct VkCooperativeMatrixPropertiesKHR
     public int scope;
 }
 
+/// <summary>VkPhysicalDeviceSubgroupSizeControlFeaturesEXT (VK_EXT_subgroup_size_control).</summary>
+internal unsafe struct VkPhysicalDeviceSubgroupSizeControlFeatures
+{
+    public int sType;
+    public void* pNext;
+    public uint subgroupSizeControl;
+    public uint computeFullSubgroups;
+}
+
 /// <summary>VkPhysicalDeviceSubgroupProperties (Vulkan 1.1).</summary>
 internal unsafe struct VkPhysicalDeviceSubgroupProperties
 {
@@ -84,6 +93,12 @@ internal static unsafe class VulkanCooperativeMatrix
     internal const int StructureTypeProperties = 1000506001;
     internal const int StructureTypeFloat16Int8Features = 1000082000;
     internal const int StructureTypeSubgroupProperties = 1000094000;
+    // A pipeline with cooperative-matrix instructions must run full subgroups: a SPIR-V 1.6 module (Vulkan 1.3, beyond
+    // the 1.1 instance this device uses), or VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT on its stage,
+    // which needs VK_EXT_subgroup_size_control's computeFullSubgroups feature enabled.
+    internal const string SubgroupSizeControlExtension = "VK_EXT_subgroup_size_control";
+    internal const int StructureTypeSubgroupSizeControlFeatures = 1000225002;
+    internal const uint StageRequireFullSubgroups = 0x2;
     internal const int ComponentFloat16 = 0;
     internal const int ComponentFloat32 = 1;
     internal const int ScopeSubgroup = 3;

@@ -92,6 +92,7 @@ export async function initializeWebGpu() {
 
         // Dawn's subgroup matrices (the fused MoE GEMMs' matrix units), with the features their shaders enable; requested
         // only where the adapter has them, so every other device is created as before.
+        const baselineFeatures = requiredFeatures.slice();
         if (adapter.features.has('chromium-experimental-subgroup-matrix') && adapter.features.has('subgroups')) {
             requiredFeatures.push('chromium-experimental-subgroup-matrix', 'subgroups');
             if (adapter.features.has('shader-f16')) {
@@ -99,10 +100,23 @@ export async function initializeWebGpu() {
             }
         }
 
-        device = await adapter.requestDevice({
-            requiredFeatures,
-            requiredLimits
-        });
+        try {
+            device = await adapter.requestDevice({
+                requiredFeatures,
+                requiredLimits
+            });
+        } catch (optionalError) {
+            // The optional features can still be refused: retry with the baseline ones (no subgroup matrices), and
+            // let that request's rejection fail initialization as before.
+            if (requiredFeatures.length === baselineFeatures.length) {
+                throw optionalError;
+            }
+            console.warn('WebGPU device request with subgroup-matrix features failed; retrying without them:', optionalError);
+            device = await adapter.requestDevice({
+                requiredFeatures: baselineFeatures,
+                requiredLimits
+            });
+        }
 
         if (!device) {
             console.error('Failed to get WebGPU device');

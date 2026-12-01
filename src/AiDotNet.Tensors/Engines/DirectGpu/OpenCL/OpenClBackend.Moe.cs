@@ -26,7 +26,9 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
         /// <summary>The precision the matrix-core MoE GEMMs run at now (None: the FMA kernels). Read at each launch.</summary>
         internal MatrixCorePrecision MoeMatrixCorePrecision =>
-            ((IMoeKernelBackend)this).MoeKernelsReady && MatrixCorePolicy.AllowFp32 && MatrixCorePolicy.AllowReducedPrecision
+            // Select reads both switches from one snapshot; OpenCL's matrix GEMMs are fp16-input only, so Select gives
+            // None unless reduced precision is on.
+            ((IMoeKernelBackend)this).MoeKernelsReady
                 ? MatrixCorePolicy.Select(fp32Built: false, fp16Built: MoeMatrixCoreBuilt)
                 : MatrixCorePrecision.None;
 
@@ -109,18 +111,26 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                         program.Dispose();
                         throw;
                     }
-                    _programs.Add(program);
-                    foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
-                    foreach (var name in MatrixCoreMoeKernels.GetIntelOpenClKernelNames())
+                    // The limits are checked on the new handles before anything is registered, so a declined build
+                    // releases its program and kernels at once instead of holding them unused until disposal. A failed
+                    // query (0) falls back to the device's work-group limit, as the fused MoE build does.
+                    foreach (var (name, kernel) in built)
                     {
-                        int size = KernelWorkGroupSize(name);
-                        if (size != 0 && size < MoeKernelTemplate.GroupSize)
+                        var reported = OpenClNativeBindings.GetKernelWorkGroupInfoSizeT(kernel.Handle, context.Device,
+                            OpenClNativeBindings.CL_KERNEL_WORK_GROUP_SIZE);
+                        int size = reported == UIntPtr.Zero ? 0 : (int)Math.Min(reported.ToUInt64(), (ulong)int.MaxValue);
+                        if (size == 0) size = (int)Math.Min(_maxWorkGroupSize, (ulong)int.MaxValue);
+                        if (size < MoeKernelTemplate.GroupSize)
                         {
                             System.Diagnostics.Trace.TraceWarning($"OpenCL matrix-core MoE GEMMs unavailable: '{name}' runs at most {size} work-items.");
+                            foreach (var (_, k) in built) k.Dispose();
+                            program.Dispose();
                             System.Threading.Volatile.Write(ref _moeMatrixCoreState, 2);
                             return false;
                         }
                     }
+                    _programs.Add(program);
+                    foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
                     _moeMatrixCoreSubGroup = subGroupSize;
                     System.Threading.Volatile.Write(ref _moeMatrixCoreState, 1);
                     return true;

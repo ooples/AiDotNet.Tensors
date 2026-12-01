@@ -67,10 +67,20 @@ public sealed unsafe partial class VulkanBackend : IMoeKernelBackend
 
     // 0 not yet asked, 1 asked (the dictionaries below hold what built).
     private int _moeMatrixCoreState;
-    private readonly Dictionary<string, string> _moeMatrixCoreShaders = new(StringComparer.Ordinal);
+    // Published whole (a new map per build, Volatile): a launch reads it without the lock while a build may run.
+    private IReadOnlyDictionary<string, string> _moeMatrixCoreShaders = new Dictionary<string, string>(StringComparer.Ordinal);
     private MatrixCoreMoeKernels.CoopShape? _moeCoopFp32;
     private MatrixCoreMoeKernels.CoopShape? _moeCoopFp16;
     private VulkanGlslCompiler? _glslCompilerVulkan11;
+    // Why a precision whose device shape exists has no kernels (tests tell a build failure from a missing shape).
+    private string? _moeCoopFp32Failure, _moeCoopFp16Failure;
+
+    /// <summary>Tests: why the matrix-core MoE GEMMs of this input precision did not build, or null.</summary>
+    internal string? MoeCooperativeMatrixBuildFailure(bool fp16Inputs)
+    {
+        EnsureMoeMatrixCoreKernels();
+        return fp16Inputs ? _moeCoopFp16Failure : _moeCoopFp32Failure;
+    }
 
     /// <summary>The precision the matrix-core MoE GEMMs run at now (None: the FMA kernels).</summary>
     internal MatrixCorePrecision MoeMatrixCorePrecision
@@ -98,16 +108,17 @@ public sealed unsafe partial class VulkanBackend : IMoeKernelBackend
             if (_moeMatrixCoreState != 0) return;
             if (_device.CooperativeMatrixEnabled && _device.ComputeSubgroupSize > 0)
             {
-                _moeCoopFp32 = BuildMoeCoopKernels(fp16Inputs: false);
-                if (_device.ShaderFloat16Enabled) _moeCoopFp16 = BuildMoeCoopKernels(fp16Inputs: true);
+                _moeCoopFp32 = BuildMoeCoopKernels(fp16Inputs: false, out _moeCoopFp32Failure);
+                if (_device.ShaderFloat16Enabled) _moeCoopFp16 = BuildMoeCoopKernels(fp16Inputs: true, out _moeCoopFp16Failure);
             }
             System.Threading.Volatile.Write(ref _moeMatrixCoreState, 1);
         }
     }
 
     // The six GEMMs at the device's best shape of this input precision, or null when it has none or one does not build.
-    private MatrixCoreMoeKernels.CoopShape? BuildMoeCoopKernels(bool fp16Inputs)
+    private MatrixCoreMoeKernels.CoopShape? BuildMoeCoopKernels(bool fp16Inputs, out string? failure)
     {
+        failure = null;
         var shape = VulkanCooperativeMatrix.SelectShape(_device.CooperativeMatrixShapes, fp16Inputs, _device.ComputeSubgroupSize,
             _device.MaxSharedMemorySize);
         if (shape is not { } s) return null;
@@ -120,20 +131,27 @@ public sealed unsafe partial class VulkanBackend : IMoeKernelBackend
             {
                 string source = MatrixCoreMoeKernels.GetVulkanSource(name, s);
                 int buffers = MoeKernelTemplate.Operands(gemm).Buffers.Length;
-                if (GetOrCreateGlslPipeline(source, buffers, (uint)(8 * sizeof(uint)), _glslCompilerVulkan11) is null)
+                if (GetOrCreateGlslPipeline(source, buffers, (uint)(8 * sizeof(uint)), _glslCompilerVulkan11,
+                        VulkanCooperativeMatrix.StageRequireFullSubgroups) is null)
                 {
-                    System.Diagnostics.Trace.TraceWarning(
-                        $"Vulkan cooperative-matrix MoE GEMM '{name}' ({s}) did not build: {_glslCompilerVulkan11.LastError}");
+                    failure = $"Vulkan cooperative-matrix MoE GEMM '{name}' ({s}) did not build: "
+                        + (_glslCompilerVulkan11.LastError ?? "the pipeline was not created");
+                    System.Diagnostics.Trace.TraceWarning(failure);
                     return null;
                 }
                 built[MatrixCoreMoeKernels.KernelName(name, precision)] = source;
             }
-            foreach (var entry in built) _moeMatrixCoreShaders[entry.Key] = entry.Value;
+            var published = new Dictionary<string, string>(
+                System.Threading.Volatile.Read(ref _moeMatrixCoreShaders).Count + built.Count, StringComparer.Ordinal);
+            foreach (var entry in System.Threading.Volatile.Read(ref _moeMatrixCoreShaders)) published[entry.Key] = entry.Value;
+            foreach (var entry in built) published[entry.Key] = entry.Value;
+            System.Threading.Volatile.Write(ref _moeMatrixCoreShaders, published);
             return s;
         }
         catch (Exception ex) when (PortableGroupedGemm.IsBuildFailure(ex))
         {
-            System.Diagnostics.Trace.TraceWarning($"Vulkan cooperative-matrix MoE GEMMs ({s}) unavailable: {ex.Message}");
+            failure = $"Vulkan cooperative-matrix MoE GEMMs ({s}) unavailable: {ex}";
+            System.Diagnostics.Trace.TraceWarning(failure);
             return null;
         }
     }
@@ -145,7 +163,9 @@ public sealed unsafe partial class VulkanBackend : IMoeKernelBackend
         var push = new uint[ints.Length];
         for (int i = 0; i < ints.Length; i++) push[i] = unchecked((uint)ints[i]);
         string resolved = MatrixCoreMoeKernels.ResolveLaunch(kernelName, MoeMatrixCorePrecision);
-        string shader = _moeMatrixCoreShaders.TryGetValue(resolved, out var matrixCore) ? matrixCore : s_moeShaders[resolved];
+        string shader = System.Threading.Volatile.Read(ref _moeMatrixCoreShaders).TryGetValue(resolved, out var matrixCore)
+            ? matrixCore
+            : s_moeShaders[resolved];
         if (!TryDispatchConvPoolGlsl(shader, push, groups * MoeKernelTemplate.GroupSize, buffers))
             throw new InvalidOperationException($"Vulkan could not dispatch the fused MoE kernel '{kernelName}'.");
     }

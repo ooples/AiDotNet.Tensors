@@ -57,10 +57,16 @@ public partial class MoeMatrixCoreTests
                 foreach (var arg in new[] { "--format", "spvasm", file, "-o", Path.Combine(dir, entry + ".spvasm") })
                     psi.ArgumentList.Add(arg);
                 using var process = Process.Start(psi) ?? throw new InvalidOperationException("tint did not start.");
+                // Both streams read asynchronously before the bounded wait, so a stalled tint reaches the timeout.
                 var stdout = process.StandardOutput.ReadToEndAsync();
-                string stderr = process.StandardError.ReadToEnd();
-                Assert.True(process.WaitForExit(60000), $"tint timed out on {entry}.");
-                string output = stdout.Result + stderr;
+                var stderr = process.StandardError.ReadToEndAsync();
+                if (!process.WaitForExit(60000))
+                {
+                    try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                    Assert.Fail($"tint timed out on {entry}.");
+                }
+                process.WaitForExit();
+                string output = stdout.Result + stderr.Result;
                 Assert.True(process.ExitCode == 0 && !output.Contains("error", StringComparison.OrdinalIgnoreCase),
                     $"{entry} at {shape} ({(legacy ? "col_major bool" : "majorness")} spelling) does not compile:\n{output}");
             }

@@ -34,8 +34,11 @@ internal readonly struct WebGpuSubgroupMatrixShape
         M is 8 or 16 or 32 && N is 8 or 16 or 32 or 64 && K is 8 or 16 or 32
         && MaxSubgroupSize is >= 4 and <= 256 && 256 % MaxSubgroupSize == 0;
 
-    /// <summary>Workgroup bytes: A and B staged in their component type, a 32 x 64 f32 result half-tile.</summary>
-    internal int WorkgroupBytes => 2 * 64 * Ks * (Fp16Inputs ? 2 : 4) + 32 * 64 * 4;
+    /// <summary>
+    /// Workgroup bytes: A and B staged in their component type, a 32 x 64 f32 result half-tile (with f32 inputs it reuses
+    /// the A/B staging, which is idle by then), and wgStart and wgEnd, each an i32 that WebGPU rounds up to 16 bytes.
+    /// </summary>
+    internal int WorkgroupBytes => 2 * 64 * Ks * (Fp16Inputs ? 2 : 4) + (Fp16Inputs ? 32 * 64 * 4 : 0) + 2 * 16;
 
     public override string ToString() =>
         M.ToString(CultureInfo.InvariantCulture) + "x" + N.ToString(CultureInfo.InvariantCulture) + "x"
@@ -109,9 +112,23 @@ internal static class WebGpuMatrixCoreMoeKernels
         if (s.Fp16Inputs) sb.Append("enable f16;\n");
         sb.Append("enable subgroups;\nenable chromium_experimental_subgroup_matrix;\n");
         sb.Append(WebGpuMoeKernels.Header(spec.Buffers, spec.Written, GemmInts, 0));
-        sb.Append("var<workgroup> smA: array<").Append(t).Append(", ").Append(64 * ks).Append(">;\n");
-        sb.Append("var<workgroup> smB: array<").Append(t).Append(", ").Append(64 * ks).Append(">;\n");
-        sb.Append("var<workgroup> smC: array<f32, 2048>;\n");
+        // With f16 inputs: smA, smB and an f32 smC. With f32 inputs one array holds A (from 0) and B (from bOff), and
+        // the result half-tile reuses it from 0 once the slab loop is done, so f32 K = 16 fits 16 KB.
+        string smA = "smA", smB = "smB", smC = "smC";
+        int bOff = 0;
+        if (s.Fp16Inputs)
+        {
+            sb.Append("var<workgroup> smA: array<f16, ").Append(64 * ks).Append(">;\n");
+            sb.Append("var<workgroup> smB: array<f16, ").Append(64 * ks).Append(">;\n");
+            sb.Append("var<workgroup> smC: array<f32, 2048>;\n");
+        }
+        else
+        {
+            smA = smB = smC = "smAB";
+            bOff = 64 * ks;
+            sb.Append("var<workgroup> smAB: array<f32, ").Append(2 * 64 * ks).Append(">;\n");
+        }
+        string BOff(string index) => bOff == 0 ? index : I(bOff) + " + " + index;
         sb.Append(@"var<workgroup> wgStart: i32;
 var<workgroup> wgEnd: i32;
 fn first_group_past(row: i32) -> i32 {
@@ -163,7 +180,7 @@ fn ").Append(entryPoint).Append(@"(@builtin(local_invocation_index) lidx: u32, @
                     let acol = k0 + ak;
                     var av = 0.0;
                     if (arow >= r0 && arow < r1 && acol < pm.Kd) { av = ").Append(ops.LoadA).Append(@"; }
-                    smA[ar * ").Append(ks).Append(" + ak] = ").Append(t).Append(@"(av);
+                    ").Append(smA).Append("[ar * ").Append(ks).Append(" + ak] = ").Append(t).Append(@"(av);
                     ").Append(ops.TransposedB
                         ? "let bc = idx / " + I(ks) + "; let bk = idx - bc * " + I(ks) + ";"
                         : "let bk = idx / 64; let bc = idx - bk * 64;").Append(@"
@@ -171,13 +188,13 @@ fn ").Append(entryPoint).Append(@"(@builtin(local_invocation_index) lidx: u32, @
                     let brow = k0 + bk;
                     var bv = 0.0;
                     if (bcol < pm.N && brow < pm.Kd) { bv = ").Append(ops.LoadB).Append(@"; }
-                    smB[bk * 64 + bc] = ").Append(t).Append(@"(bv);
+                    ").Append(smB).Append("[").Append(BOff("bk * 64 + bc")).Append("] = ").Append(t).Append(@"(bv);
                 }
                 workgroupBarrier();
                 for (var kk = 0u; kk < ").Append(ks).Append("u; kk = kk + ").Append(s.K).Append("u) {");
         sb.Append(Owned(@"
-                    let l = " + Load(left, "smA", "br * " + I(s.M * ks) + "u + kk", I(ks) + "u") + @";
-                    let r = " + Load(right, "smB", "kk * 64u + bcb * " + I(s.N) + "u", "64u") + @";
+                    let l = " + Load(left, smA, "br * " + I(s.M * ks) + "u + kk", I(ks) + "u") + @";
+                    let r = " + Load(right, smB, (bOff == 0 ? "" : I(bOff) + "u + ") + "kk * 64u + bcb * " + I(s.N) + "u", "64u") + @";
                     acc[i] = subgroupMatrixMultiplyAccumulate(l, r, acc[i]);"));
         sb.Append(@"
                 }
@@ -187,7 +204,7 @@ fn ").Append(entryPoint).Append(@"(@builtin(local_invocation_index) lidx: u32, @
         sb.Append(Owned(@"
                     let rr0 = i32(br * " + I(s.M) + @"u) - sp * 32;
                     if (rr0 >= 0 && rr0 < 32) {
-                        " + Store("smC", "u32(rr0) * 64u + bcb * " + I(s.N) + "u", "acc[i]", "64u") + @"
+                        " + Store(smC, "u32(rr0) * 64u + bcb * " + I(s.N) + "u", "acc[i]", "64u") + @"
                     }"));
         sb.Append(@"
                 workgroupBarrier();
@@ -198,7 +215,7 @@ fn ").Append(entryPoint).Append(@"(@builtin(local_invocation_index) lidx: u32, @
                     let row = row0 + sp * 32 + rr;
                     let col = col0 + cc;
                     if (row >= r0 && row < r1 && col < pm.N) {
-                        let v = smC[rr * 64 + cc];
+                        let v = " + smC + @"[rr * 64 + cc];
                         ").Append(ops.Store).Append(@"
                     }
                 }

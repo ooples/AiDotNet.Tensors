@@ -65,6 +65,8 @@ public partial class DirectGpuTensorEngine
     private int _bf16WeightResidency;
     // Uploads in flight outside the lock: their bytes are already counted in _bf16WeightDeviceBytes (reserved).
     private int _bf16UploadsInFlight;
+    // Copies released while pinned: out of the eviction order, but their bytes stay counted until the last unpin.
+    private int _bf16RetiredPinned;
 
     /// <summary>The bf16 device copy this engine holds for <paramref name="weight"/>, or null (diagnostics, tests).</summary>
     internal IGpuBuffer? Bf16DeviceCopyOf(object weight)
@@ -149,9 +151,10 @@ public partial class DirectGpuTensorEngine
         if (entry.Released) return;
         if (entry.Pins > 0 && !force)
         {
-            entry.RetirePending = true;
+            if (!entry.RetirePending) { entry.RetirePending = true; _bf16RetiredPinned++; }
             return;
         }
+        if (entry.RetirePending) { entry.RetirePending = false; _bf16RetiredPinned--; }
         entry.Released = true;
         if (queued) DisposeBufferAfterQueuedUse(entry.Backend, entry.Bits);
         else entry.Bits.Dispose();
@@ -403,9 +406,10 @@ public partial class DirectGpuTensorEngine
                 if (Bf16WeightDeviceBytes + size > budget && Bf16WeightResidencyPolicy == Bf16WeightResidency.KeepAdmitted)
                     return Bf16Copy.Stream;
                 EvictUnpinnedBf16CopiesTo(budget - size);
-                // Every copy left is pinned or in flight and the budget still has no room: this use streams a copy
-                // that is not kept.
-                if (Bf16WeightDeviceBytes + size > budget && (_bf16Lru.First is not null || _bf16UploadsInFlight > 0))
+                // Every copy left is pinned, in flight, or released but still pinned, and the budget still has no
+                // room: this use streams a copy that is not kept.
+                if (Bf16WeightDeviceBytes + size > budget
+                    && (_bf16Lru.First is not null || _bf16UploadsInFlight > 0 || _bf16RetiredPinned > 0))
                     return Bf16Copy.Stream;
             }
             // Reserve the bytes before the lock is left, so concurrent misses see them against the budget.

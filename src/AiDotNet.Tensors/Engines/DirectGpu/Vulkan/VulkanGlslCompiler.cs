@@ -41,14 +41,20 @@ internal sealed class VulkanGlslCompiler : IDisposable
             }
 
             _options = ShadercNativeBindings.shaderc_compile_options_initialize();
-            if (_options != IntPtr.Zero)
+            if (_options == IntPtr.Zero)
             {
-                ShadercNativeBindings.shaderc_compile_options_set_optimization_level(
-                    _options, ShadercNativeBindings.shaderc_optimization_level_performance);
-                ShadercNativeBindings.shaderc_compile_options_set_target_env(
-                    _options, ShadercNativeBindings.shaderc_target_env_vulkan,
-                    targetEnvVersion);
+                // Without options the target environment cannot be set, and a shader compiled for the default one
+                // is not what the caller asked for: unavailable, so the caller declines its optional build.
+                ShadercNativeBindings.shaderc_compiler_release(_compiler);
+                _compiler = IntPtr.Zero;
+                _available = false;
+                return;
             }
+            ShadercNativeBindings.shaderc_compile_options_set_optimization_level(
+                _options, ShadercNativeBindings.shaderc_optimization_level_performance);
+            ShadercNativeBindings.shaderc_compile_options_set_target_env(
+                _options, ShadercNativeBindings.shaderc_target_env_vulkan,
+                targetEnvVersion);
 
             _available = true;
         }

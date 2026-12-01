@@ -596,7 +596,10 @@ public class MoeFusedPortTests
         try
         {
             var moe = (IMoeKernelBackend)backend;
-            if (!moe.MoeTensorCoreGemm) return;   // compute capability below 8.0: no tensor-core GEMMs to check
+            // Below compute capability 8.0 there are no tensor-core GEMMs to check. At 8.0 or above the module must have
+            // built: a build failure would otherwise skip every tensor-core assertion below.
+            if (backend.ComputeCapabilityMajorForTest < 8) return;
+            Assert.True(moe.MoeTensorCoreGemm, "the tensor-core MoE module did not build on a compute capability 8.0+ device");
             bool staging = MoeKernelTemplate.AsyncStagingEnabled;
             string upAsync = MoeKernelTemplate.Up + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;
             string downAsync = MoeKernelTemplate.Down + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;

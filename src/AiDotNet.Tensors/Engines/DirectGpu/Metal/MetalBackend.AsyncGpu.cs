@@ -41,8 +41,8 @@ public sealed partial class MetalBackend : IAsyncGpuBackend
         using var staged = AllocateBufferCore(data.Length, zeroInitialize: false);   // every element is written
         if (staged is not MetalGpuBuffer metalStaged)
             throw new InvalidOperationException("Metal allocated a staging buffer that is not a MetalGpuBuffer.");
-        fixed (float* source = data)
-            metalStaged.CopyFromPointer((IntPtr)source, data.Length * sizeof(float));
+        // A span copy: no int byte count, which would overflow at 2 GiB (536,870,912 floats).
+        data.CopyTo(metalStaged.AsSpan());
         GpuLaunchProbe.OnUpload((long)data.Length * sizeof(float), GpuBackendType.Metal);
         Copy(staged, buffer, data.Length);
     }

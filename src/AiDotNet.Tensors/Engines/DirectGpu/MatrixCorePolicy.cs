@@ -21,33 +21,58 @@ internal enum MatrixCorePrecision
 /// </summary>
 internal static class MatrixCorePolicy
 {
-    private static bool? _allowFp32Override;
-    private static bool? _allowReducedOverride;
+    // The test overrides, packed so a snapshot reads both at once: bit 0 fp32 set, bit 1 its value, bit 2 reduced set,
+    // bit 3 its value.
+    private const int Fp32Set = 1, Fp32Value = 2, ReducedSet = 4, ReducedValue = 8;
+    private static int _overrides;
+
+    private static void SetOverride(int setBit, int valueBit, bool? value)
+    {
+        int current, next;
+        do
+        {
+            current = System.Threading.Volatile.Read(ref _overrides);
+            next = current & ~(setBit | valueBit);
+            if (value is { } v) next |= setBit | (v ? valueBit : 0);
+        } while (System.Threading.Interlocked.CompareExchange(ref _overrides, next, current) != current);
+    }
+
+    /// <summary>Both switches as one state: each source (the overrides, the options) is read once.</summary>
+    internal static (bool AllowFp32, bool AllowReducedPrecision) Snapshot()
+    {
+        int o = System.Threading.Volatile.Read(ref _overrides);
+        int f = GpuBackendOptions.MatrixCoreFlags;
+        bool fp32 = (o & Fp32Set) != 0 ? (o & Fp32Value) != 0 : (f & GpuBackendOptions.MatrixCoreGemmBit) != 0;
+        bool reduced = (o & ReducedSet) != 0 ? (o & ReducedValue) != 0 : (f & GpuBackendOptions.MatrixCoreReducedPrecisionBit) != 0;
+        return (fp32, reduced);
+    }
 
     /// <summary>Matrix-unit GEMMs at all, fp32-product ones by default (<see cref="GpuBackendOptions.MatrixCoreGemm"/>,
     /// default on).</summary>
     public static bool AllowFp32
     {
-        get => _allowFp32Override ?? GpuBackendOptions.MatrixCoreGemm;
-        set => _allowFp32Override = value;
+        get => Snapshot().AllowFp32;
+        set => SetOverride(Fp32Set, Fp32Value, value);
     }
 
     /// <summary>fp16-input matrix-unit GEMMs (<see cref="GpuBackendOptions.MatrixCoreReducedPrecision"/>, default off).</summary>
     public static bool AllowReducedPrecision
     {
-        get => _allowReducedOverride ?? GpuBackendOptions.MatrixCoreReducedPrecision;
-        set => _allowReducedOverride = value;
+        get => Snapshot().AllowReducedPrecision;
+        set => SetOverride(ReducedSet, ReducedValue, value);
     }
 
     /// <summary>
     /// The precision a backend's matrix-unit GEMMs run at now, given the variants it built: none while
     /// <see cref="AllowFp32"/> (the master switch) is off; fp16 when it has them and reduced precision is opted into
-    /// (they are the faster); else fp32 when it has them; else none (the fp32 FMA kernels).
+    /// (they are the faster); else fp32 when it has them; else none (the fp32 FMA kernels). Both switches come from one
+    /// <see cref="Snapshot"/>.
     /// </summary>
     internal static MatrixCorePrecision Select(bool fp32Built, bool fp16Built)
     {
-        if (!AllowFp32) return MatrixCorePrecision.None;
-        if (fp16Built && AllowReducedPrecision) return MatrixCorePrecision.Fp16;
+        var (allowFp32, allowReduced) = Snapshot();
+        if (!allowFp32) return MatrixCorePrecision.None;
+        if (fp16Built && allowReduced) return MatrixCorePrecision.Fp16;
         if (fp32Built) return MatrixCorePrecision.Fp32;
         return MatrixCorePrecision.None;
     }
@@ -55,7 +80,6 @@ internal static class MatrixCorePolicy
     /// <summary>Clears the overrides (tests).</summary>
     internal static void Reset()
     {
-        _allowFp32Override = null;
-        _allowReducedOverride = null;
+        System.Threading.Volatile.Write(ref _overrides, 0);
     }
 }
