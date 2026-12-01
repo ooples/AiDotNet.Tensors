@@ -159,7 +159,7 @@ internal static unsafe class SmallPlaneConv3x3
         // Each tap's pairs (p, q), in a fixed order, become one GEMM whose depth runs over pair x image:
         // sums[tap] [K x C] = A_tap [K x (pairs N)] B_tap [(pairs N) x C], with A_tap's column (i, n) = dy[n][., p_i] and
         // B_tap's row (i, n) = x[n][., q_i], both packed (pair i of the tap's list).
-        Span<int> first = stackalloc int[10];   // the tap's pairs are slots first[t] .. first[t + 1] of the pair order
+        var first = new int[10];   // the tap's pairs are slots first[t] .. first[t + 1] of the pair order
         Span<int> pairP = stackalloc int[16], pairQ = stackalloc int[16];
         int pairs = 0, metMask = 0;
         for (int t = 0; t < 9; t++)
@@ -195,7 +195,6 @@ internal static unsafe class SmallPlaneConv3x3
                     int src = xOff + n * cIn * hw + pairQ[i];
                     for (int c = 0; c < cIn; c++) bRow[c] = x[src + c * hw];
                 }
-            int[] tapFirst = first.ToArray();
             int columnJobs = (cIn + ColumnBlock - 1) / ColumnBlock;
             CpuParallelSettings.ParallelForOrSerial(0, columnJobs, (long)batch * hw * hw * cIn * cOut * 2,
                 [MethodImpl(MethodImplOptions.AggressiveOptimization)] (job) =>
@@ -205,7 +204,7 @@ internal static unsafe class SmallPlaneConv3x3
                 {
                     for (int t = 0; t < 9; t++)
                     {
-                        int d0 = tapFirst[t] * batch, depth = (tapFirst[t + 1] - tapFirst[t]) * batch;
+                        int d0 = first[t] * batch, depth = (first[t + 1] - first[t]) * batch;
                         if (depth == 0) continue;
                         WinogradF23.BlockGemm(ap + d0, depthAll, 1, bp + (long)d0 * cIn + j0, cIn,
                             sp + t * tapFloats + j0, cIn, cOut, depth, cols, accumulate: false);

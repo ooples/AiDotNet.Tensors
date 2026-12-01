@@ -8,8 +8,9 @@ namespace AiDotNet.Tensors.Engines.Simd;
 /// <summary>
 /// The route for float 3x3, stride-1, padding-1, undilated NCHW convolutions and their gradients: the one place that
 /// picks between <see cref="SmallPlaneConv3x3"/> (planes up to 2x2), <see cref="WinogradF23"/> and the general kernels
-/// (<see cref="Kernel.None"/>: the caller's direct and GEMM routes). Every kernel it picks is at least as accurate as
-/// PyTorch's FP32 CPU convolution against an exact reference, pass by pass.
+/// (<see cref="Kernel.None"/>: the caller's direct and GEMM routes). Every kernel it picks is, pass by pass, within a
+/// few roundings of the exact sum and at least as accurate as a plain FP32 direct sum (Conv3x3Stride1Tests); against
+/// PyTorch's FP32 CPU convolution that is measured, not asserted (the CIFAR-10 DDP benchmark's per-step gate).
 /// </summary>
 internal static class Conv3x3Stride1
 {
