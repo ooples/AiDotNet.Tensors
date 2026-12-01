@@ -133,7 +133,9 @@ public static class GpuBackendOptions
     }
 
     // The deprecated variable's list: none/disable(d) anywhere disables; auto/default add nothing; an unknown token is
-    // skipped with a warning; a list naming no backend is the default order.
+    // skipped with a warning; a list naming no backend is the default order. WebGPU and Metal throw, as the typed setter
+    // does: they are real backends a direct GPU engine cannot host, so skipping them would run a different backend (or
+    // the CPU) than the one asked for, silently.
     private static IReadOnlyList<GpuBackendType> ParseLegacyBackendOrder(string value)
     {
         var tokens = value.Split(new[] { ',', ';', ' ', '|' }, StringSplitOptions.RemoveEmptyEntries);
@@ -149,6 +151,9 @@ public static class GpuBackendOptions
                 "opencl" or "ocl" => GpuBackendType.OpenCl,
                 "hip" or "rocm" => GpuBackendType.Hip,
                 "vulkan" or "vk" => GpuBackendType.Vulkan,
+                "webgpu" or "wgpu" or "metal" => throw new GpuBackendConfigurationException(
+                    $"{BackendOrderOption.Variable} lists '{token.Trim()}', which a direct GPU engine cannot run on: "
+                    + "a direct GPU backend order lists CUDA, OpenCL, HIP or Vulkan. WebGPU runs through AsyncEngine."),
                 "auto" or "default" or "" => null,
                 _ => Unknown(token),
             };
@@ -163,6 +168,13 @@ public static class GpuBackendOptions
             return null;
         }
     }
+
+    /// <summary>
+    /// Whether <paramref name="exception"/> is a backend-selection configuration error: the engine factories that fall
+    /// back to the CPU when a GPU engine cannot be created let it propagate, since the configuration, not the
+    /// hardware, is at fault.
+    /// </summary>
+    internal static bool IsConfigurationError(Exception exception) => exception is GpuBackendConfigurationException;
 
     // An engine created with the direct GPU backends disabled says so where it is seen (the trace listeners and, once
     // per process, stderr): a run that silently trains on the CPU is the failure this exists to surface.
@@ -352,4 +364,10 @@ public static class GpuBackendOptions
         catch (System.IO.IOException) { }
         catch (ObjectDisposedException) { }
     }
+}
+
+/// <summary>A GPU backend selection that names a backend the engine cannot run on.</summary>
+internal sealed class GpuBackendConfigurationException : InvalidOperationException
+{
+    internal GpuBackendConfigurationException(string message) : base(message) { }
 }

@@ -522,6 +522,36 @@ public sealed class LegacyEnvironmentSwitchTests
         }
     }
 
+    [Theory]
+    [InlineData("webgpu")]
+    [InlineData("cuda,wgpu")]
+    [InlineData("metal")]
+    public void A_deprecated_backend_order_naming_webgpu_or_metal_fails_instead_of_running_elsewhere(string value)
+    {
+        // These are real backends the typed setter refuses; skipping them as unknown words ran another backend (or the
+        // CPU) than the one asked for. The engine factories that fall back to the CPU on a creation failure must not
+        // swallow it either.
+        var option = GpuBackendOptions.BackendOrderOption;
+        string? previous = Environment.GetEnvironmentVariable(option.Variable);
+        GpuBackendOptions.ResetForTests();
+        try
+        {
+            Environment.SetEnvironmentVariable(option.Variable, value);
+            var ex = Assert.Throws<GpuBackendConfigurationException>(() => GpuBackendOptions.BackendOrder);
+            Assert.Contains("CUDA, OpenCL, HIP or Vulkan", ex.Message);
+            Assert.Throws<GpuBackendConfigurationException>(() => new DirectGpuEngine());
+            Assert.True(GpuBackendOptions.IsConfigurationError(ex));
+            // An unrecognised word is still skipped with a warning, not an error.
+            Environment.SetEnvironmentVariable(option.Variable, "cuda,bogus");
+            Assert.Equal(new[] { GpuBackendType.Cuda }, GpuBackendOptions.BackendOrder);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(option.Variable, previous);
+            GpuBackendOptions.ResetForTests();
+        }
+    }
+
     private static PropertyInfo PublicProperty(string replacement)
     {
         int dot = replacement.LastIndexOf('.');
