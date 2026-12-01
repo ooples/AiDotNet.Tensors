@@ -94,6 +94,7 @@ public sealed partial class MetalBackend
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
         IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
     {
+        if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         ThrowIfDisposed();
         int outputCount = checked(batch * numHeads * seqQ * headDim);
         int statsCount = checked(batch * numHeads * seqQ);
@@ -118,6 +119,7 @@ public sealed partial class MetalBackend
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
         IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
     {
+        if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         ThrowIfDisposed();
         int queryCount = checked(batch * numHeads * seqQ * headDim);
         int keyCount = checked(batch * numHeads * seqK * headDim);

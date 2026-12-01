@@ -11394,6 +11394,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
         IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
     {
+        if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         using var _ = PushContext();
         // #890 phase 4d: the declared attention program (materialised scores, 1.4-9.8x the fused kernel on a GTX
         // 1660 Ti), with the row log-sum-exp as softmaxStats. Not with a bias, nor causal across unequal lengths: the
@@ -11454,6 +11455,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
         IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
     {
+        if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         using var _ = PushContext();
         if (TryDirectPtxFlashAttentionBackwardD64(
             gradOutput, query, key, value, output, softmaxStats,

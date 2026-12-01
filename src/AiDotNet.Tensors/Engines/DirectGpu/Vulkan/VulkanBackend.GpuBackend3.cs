@@ -55,7 +55,9 @@ public sealed unsafe partial class VulkanBackend
             uint maskMode = mask is null ? 0u :
                 additiveBias ? 3u :
                 mask.Size >= batch * queryHeads * seqQ * seqK ? 2u : 1u;
-            uint effectiveMaskBatchStride = maskMode == 3u ? (uint)Math.Max(0, maskBatchStride)
+            if (maskMode == 3u && maskBatchStride < 0)
+                throw new ArgumentOutOfRangeException(nameof(maskBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
+            uint effectiveMaskBatchStride = maskMode == 3u ? (uint)maskBatchStride
                 : maskMode == 2u
                 ? (uint)(maskBatchStride > 0 ? maskBatchStride : queryHeads * seqQ * seqK)
                 : 0u;
@@ -135,6 +137,7 @@ public sealed unsafe partial class VulkanBackend
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
         IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
     {
+        if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         if (batch <= 0 || numHeads <= 0 || seqQ <= 0 || seqK <= 0 || headDim <= 0)
             throw new ArgumentOutOfRangeException(nameof(batch), "FlashAttention dimensions must be positive.");
         AttentionForwardCore(query, key, value, output, null, attentionBias,
@@ -143,7 +146,8 @@ public sealed unsafe partial class VulkanBackend
         try
         {
             IGpuBuffer bias = attentionBias ?? (dummyBias = AllocateBuffer(1));
-            int effectiveBiasStride = biasBatchStride > 0 ? biasBatchStride : numHeads * seqQ * seqK;
+            // 0 broadcasts one [heads, seqQ, seqK] bias across the batch, as in the forward pass (maskMode 3).
+            int effectiveBiasStride = biasBatchStride;
             GlslQuadOp(VulkanGlslKernels.AttentionStats, query, key, bias, softmaxStats,
                 batch * numHeads * seqQ,
                 new uint[]
@@ -164,6 +168,7 @@ public sealed unsafe partial class VulkanBackend
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
         IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
     {
+        if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         using var attentionWeights = AllocateBuffer(checked(batch * numHeads * seqQ * seqK));
         AttentionForwardCore(query, key, value, output, attentionWeights, attentionBias,
             batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride, additiveBias: true);

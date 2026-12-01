@@ -217,6 +217,7 @@ public sealed partial class WebGpuBackend
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
         IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
     {
+        if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         AttentionForwardResident(query, key, value, output, null, softmaxStats, attentionBias,
             batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride);
     }
@@ -227,6 +228,7 @@ public sealed partial class WebGpuBackend
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
         IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
     {
+        if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         AttentionBackwardResident(gradOutput, query, key, value, null, attentionBias,
             gradQuery, gradKey, gradValue, batch, numHeads, numHeads, seqQ, seqK, headDim,
             scale, isCausal, 1, biasBatchStride);
