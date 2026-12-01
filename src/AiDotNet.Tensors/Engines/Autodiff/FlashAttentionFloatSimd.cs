@@ -102,6 +102,14 @@ internal static class FlashAttentionFloatSimd
         for (; j < kLen; j++)
             if (sRow[j] > scalarMax) scalarMax = sRow[j];
 
+        if (float.IsNegativeInfinity(scalarMax))
+        {
+            new Span<float>(sRow, kLen).Clear();
+            mNew = mPrev;
+            alpha = 1f;
+            lUpdate = 0f;
+            return;
+        }
         mNew = mPrev > scalarMax ? mPrev : scalarMax;
         alpha = float.IsNegativeInfinity(mPrev) ? 0f : MathF.Exp(mPrev - mNew);
 
@@ -124,6 +132,7 @@ internal static class FlashAttentionFloatSimd
             {
                 var s = Avx.LoadVector256(sRow + j);
                 var p = SimdKernels.FastExp256(Avx.Subtract(s, vMNew));
+                p = Avx.AndNot(Avx.CompareEqual(s, Vector256.Create(float.NegativeInfinity)), p);
                 Avx.Store(sRow + j, p);
                 vAcc = Avx.Add(vAcc, p);
             }

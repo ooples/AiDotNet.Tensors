@@ -167,6 +167,7 @@ public sealed class MetalShaderLibrary : IDisposable
             throw new ArgumentException("Function name cannot be empty", nameof(functionName));
         }
 
+        using var pool = AutoreleasePool.Enter();
         var nameNS = CreateNSString(functionName);
         if (nameNS == IntPtr.Zero)
         {
@@ -281,6 +282,8 @@ public sealed class MetalShaderLibrary : IDisposable
         }
 
         var names = new List<string>();
+        // functionNames and its strings are +0: copied into managed strings before the pool drains.
+        using var pool = AutoreleasePool.Enter();
         var nsArray = SendMessage(library, Selectors.FunctionNames);
 
         if (nsArray == IntPtr.Zero)

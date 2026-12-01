@@ -5,7 +5,7 @@ using AiDotNet.Tensors.LinearAlgebra;
 namespace AiDotNet.Tensors.Engines.Compilation;
 
 /// <summary>
-/// Caches compiled inference and training plans keyed by input shape.
+/// Caches compiled inference and training plans keyed by input shape and CPU product precision.
 /// Automatically recompiles when input dimensions change.
 ///
 /// Thread-safe: uses ConcurrentDictionary and locking for safe concurrent access.
@@ -17,9 +17,48 @@ namespace AiDotNet.Tensors.Engines.Compilation;
 /// </summary>
 public sealed class CompiledModelCache<T> : IDisposable
 {
-    private readonly ConcurrentDictionary<long, ICompiledPlan<T>> _inferencePlans = new();
-    private readonly ConcurrentDictionary<long, ICompiledPlan<T>> _ownedInputPlans = new();
-    private readonly ConcurrentDictionary<long, ICompiledTrainingPlan<T>> _trainingPlans = new();
+    // A cache's forward can call a CpuEngine other than the ambient one. The trace identifies
+    // the engine, so match each cached variant against that engine's current precision scope.
+    private sealed class PrecisionCache<TValue> where TValue : class
+    {
+        private readonly ConcurrentDictionary<(long Shape, bool BFloat16), (IEngine Engine, TValue Value)> _entries = new();
+
+        private static bool IsBFloat16(IEngine engine) =>
+            typeof(T) == typeof(float) && engine.TryGet<CpuEngine>(out var cpu) && cpu.CpuBFloat16Products<T>();
+
+        internal bool TryGetValue(long shape, out TValue value) => TryGetValue(shape, out value, out _);
+
+        internal bool TryGetValue(long shape, out TValue value, out IEngine engine)
+        {
+            if ((_entries.TryGetValue((shape, false), out var entry) && !IsBFloat16(entry.Engine)) ||
+                (_entries.TryGetValue((shape, true), out entry) && IsBFloat16(entry.Engine)))
+            {
+                value = entry.Value;
+                engine = entry.Engine;
+                return true;
+            }
+            value = null!;
+            engine = null!;
+            return false;
+        }
+
+        // Writes and invalidation are serialized by the owning cache's compile lock.
+        internal TValue? Set(long shape, IEngine engine, TValue value)
+        {
+            var key = (shape, IsBFloat16(engine));
+            _entries.TryGetValue(key, out var previous);
+            _entries[key] = (engine, value);
+            return previous.Value;
+        }
+
+        internal IEnumerable<TValue> Values => _entries.Values.Select(entry => entry.Value);
+        internal int Count => _entries.Count;
+        internal void Clear() => _entries.Clear();
+    }
+
+    private readonly PrecisionCache<ICompiledPlan<T>> _inferencePlans = new();
+    private readonly PrecisionCache<ICompiledPlan<T>> _ownedInputPlans = new();
+    private readonly PrecisionCache<ICompiledTrainingPlan<T>> _trainingPlans = new();
     private readonly object _compileLock = new();
     private bool _disposed;
 
@@ -57,11 +96,7 @@ public sealed class CompiledModelCache<T> : IDisposable
             ThrowIfForwardRecordedNothing(scope, explicitOutput);
             var plan = scope.CompileInference<T>(explicitOutput, inputShape);
 
-            // Dispose old plan if shape changed
-            if (_inferencePlans.TryGetValue(key, out var old))
-                old.Dispose();
-
-            _inferencePlans[key] = plan;
+            _inferencePlans.Set(key, scope.Engine, plan)?.Dispose();
             return plan;
         }
     }
@@ -112,10 +147,7 @@ public sealed class CompiledModelCache<T> : IDisposable
             ThrowIfForwardRecordedNothing(scope, explicitOutput);
             var plan = scope.CompileInference<T>(explicitOutput, input);
 
-            if (_inferencePlans.TryGetValue(key, out var old))
-                old.Dispose();
-
-            _inferencePlans[key] = plan;
+            _inferencePlans.Set(key, scope.Engine, plan)?.Dispose();
             return plan;
         }
     }
@@ -173,10 +205,7 @@ public sealed class CompiledModelCache<T> : IDisposable
             ThrowIfForwardRecordedNothing(scope, explicitOutput);
             var plan = scope.CompileInference<T>(explicitOutput, slots);
 
-            if (_ownedInputPlans.TryGetValue(key, out var old))
-                old.Dispose();
-
-            _ownedInputPlans[key] = plan;
+            _ownedInputPlans.Set(key, scope.Engine, plan)?.Dispose();
             return plan;
         }
     }
@@ -219,10 +248,7 @@ public sealed class CompiledModelCache<T> : IDisposable
             ThrowIfForwardRecordedNothing(scope, explicitOutput);
             var plan = scope.CompileInference<T>(explicitOutput, inputs);
 
-            if (_inferencePlans.TryGetValue(key, out var old))
-                old.Dispose();
-
-            _inferencePlans[key] = plan;
+            _inferencePlans.Set(key, scope.Engine, plan)?.Dispose();
             return plan;
         }
     }
@@ -291,11 +317,7 @@ public sealed class CompiledModelCache<T> : IDisposable
             ThrowIfForwardRecordedNothing(scope, explicitLoss);
             var plan = scope.CompileTraining(parameters, explicitLoss);
 
-            // Dispose old plan if exists
-            if (_trainingPlans.TryGetValue(key, out var old))
-                old.Dispose();
-
-            _trainingPlans[key] = plan;
+            _trainingPlans.Set(key, scope.Engine, plan)?.Dispose();
             return plan;
         }
     }
@@ -381,7 +403,7 @@ public sealed class CompiledModelCache<T> : IDisposable
             ICompiledPlan<T>? plan = null;
             var symbolDims = symbolicShape.SymbolicDimensions;
             long familyKey = symbolicShape.ComputeKey();
-            _templates.TryGetValue(familyKey, out var template);
+            _templates.TryGetValue(familyKey, out var template, out var engine);
             if (template is not null && template.CanServe(inputShape))
             {
                 // No trace: the template rebuilds the recorded graph at this shape.
@@ -402,6 +424,7 @@ public sealed class CompiledModelCache<T> : IDisposable
             {
                 using var scope = GraphMode.EnableInference();
                 var (explicitOutput, slot) = trace();
+                engine = scope.Engine;
                 ThrowIfForwardRecordedNothing(scope, explicitOutput);
                 // Recorded before compiling: compilation clears the lazy links the recipe numbers.
                 // A size-1 symbolic dim is specialized: that trace teaches the template nothing.
@@ -413,14 +436,12 @@ public sealed class CompiledModelCache<T> : IDisposable
                     : scope.CompileInference<T>(explicitOutput, new[] { slot });
                 if (recipe is not null)
                 {
-                    if (template is null) _templates[familyKey] = new ShapePolymorphicTemplate<T>(recipe, symbolDims);
+                    if (template is null) _templates.Set(familyKey, engine, new ShapePolymorphicTemplate<T>(recipe, symbolDims));
                     else template.Observe(recipe);
                 }
             }
 
-            if (_inferencePlans.TryGetValue(key, out var old))
-                old.Dispose();
-            _inferencePlans[key] = plan;
+            _inferencePlans.Set(key, engine, plan)?.Dispose();
             return plan;
         }
     }
@@ -436,7 +457,7 @@ public sealed class CompiledModelCache<T> : IDisposable
         => _templates.TryGetValue(symbolicShape.ComputeKey(), out var t) ? t.Failure : null;
 
     // Per symbolic family: its first trace, and what later traces showed scales with each symbolic dim.
-    private readonly Dictionary<long, ShapePolymorphicTemplate<T>> _templates = new();
+    private readonly PrecisionCache<ShapePolymorphicTemplate<T>> _templates = new();
 
     /// <summary>
     /// Issue #239 guard: surface a clear, actionable error when the traced

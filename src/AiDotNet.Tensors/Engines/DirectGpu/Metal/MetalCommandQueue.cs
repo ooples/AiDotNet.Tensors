@@ -40,6 +40,11 @@ public sealed class MetalCommandQueue : IDisposable
     private readonly int _maxPooledBuffers;
     private int _activeBufferCount;
 
+    // The encoders made on each command buffer still out, retained: an encoder comes back autoreleased (+0), and the
+    // pool its creation runs in drains before the caller encodes into it. ReturnCommandBuffer, which every command
+    // buffer reaches exactly once, releases them with it.
+    private readonly Dictionary<IntPtr, List<IntPtr>> _encodersByCommandBuffer = new();
+
     /// <summary>
     /// Gets the native Metal command queue handle.
     /// </summary>
@@ -128,11 +133,17 @@ public sealed class MetalCommandQueue : IDisposable
         ThrowIfDisposed();
 
         // Metal command buffers cannot be reused after commit, so always create a new one.
-        var buffer = SendMessage(_commandQueue, Selectors.CommandBuffer);
-        if (buffer != IntPtr.Zero)
+        // The getter returns +0: retain it (balanced by ReturnCommandBuffer) inside a pool that then drains, so the
+        // autoreleased reference does not pile up on this thread.
+        IntPtr buffer;
+        using (AutoreleasePool.Enter())
         {
-            Retain(buffer);
-            Interlocked.Increment(ref _activeBufferCount);
+            buffer = SendMessage(_commandQueue, Selectors.CommandBuffer);
+            if (buffer != IntPtr.Zero)
+            {
+                Retain(buffer);
+                Interlocked.Increment(ref _activeBufferCount);
+            }
         }
 
         return buffer;
@@ -150,11 +161,17 @@ public sealed class MetalCommandQueue : IDisposable
     {
         ThrowIfDisposed();
 
-        var buffer = SendMessage(_commandQueue, Selectors.CommandBufferWithUnretainedReferences);
-        if (buffer != IntPtr.Zero)
+        // The getter returns +0: retain it (balanced by ReturnCommandBuffer) inside a pool that then drains, so the
+        // autoreleased reference does not pile up on this thread.
+        IntPtr buffer;
+        using (AutoreleasePool.Enter())
         {
-            Retain(buffer);
-            Interlocked.Increment(ref _activeBufferCount);
+            buffer = SendMessage(_commandQueue, Selectors.CommandBufferWithUnretainedReferences);
+            if (buffer != IntPtr.Zero)
+            {
+                Retain(buffer);
+                Interlocked.Increment(ref _activeBufferCount);
+            }
         }
 
         return buffer;
@@ -175,6 +192,12 @@ public sealed class MetalCommandQueue : IDisposable
 
         lock (_lock)
         {
+            if (_encodersByCommandBuffer.TryGetValue(commandBuffer, out var encoders))
+            {
+                _encodersByCommandBuffer.Remove(commandBuffer);
+                foreach (var encoder in encoders) Release(encoder);
+            }
+
             // Metal command buffers cannot be reused after commit.
             // Always release them regardless of status.
             Release(commandBuffer);
@@ -195,7 +218,7 @@ public sealed class MetalCommandQueue : IDisposable
             throw new ArgumentException("Invalid command buffer", nameof(commandBuffer));
         }
 
-        return SendMessage(commandBuffer, Selectors.ComputeCommandEncoder);
+        return CreateTrackedEncoder(commandBuffer, Selectors.ComputeCommandEncoder);
     }
 
     /// <summary>
@@ -212,7 +235,28 @@ public sealed class MetalCommandQueue : IDisposable
             throw new ArgumentException("Invalid command buffer", nameof(commandBuffer));
         }
 
-        return SendMessage(commandBuffer, Selectors.BlitCommandEncoder);
+        return CreateTrackedEncoder(commandBuffer, Selectors.BlitCommandEncoder);
+    }
+
+    // An encoder from the command buffer's +0 getter, retained and recorded so ReturnCommandBuffer releases it.
+    private IntPtr CreateTrackedEncoder(IntPtr commandBuffer, IntPtr selector)
+    {
+        using (AutoreleasePool.Enter())
+        {
+            var encoder = SendMessage(commandBuffer, selector);
+            if (encoder == IntPtr.Zero) return IntPtr.Zero;
+            Retain(encoder);
+            lock (_lock)
+            {
+                if (!_encodersByCommandBuffer.TryGetValue(commandBuffer, out var encoders))
+                {
+                    encoders = new List<IntPtr>(1);
+                    _encodersByCommandBuffer[commandBuffer] = encoders;
+                }
+                encoders.Add(encoder);
+            }
+            return encoder;
+        }
     }
 
     /// <summary>
@@ -223,6 +267,7 @@ public sealed class MetalCommandQueue : IDisposable
     {
         if (encoder != IntPtr.Zero)
         {
+            using var pool = AutoreleasePool.Enter();
             SendMessageVoid(encoder, Selectors.EndEncoding);
         }
     }
@@ -235,6 +280,7 @@ public sealed class MetalCommandQueue : IDisposable
     {
         if (commandBuffer != IntPtr.Zero)
         {
+            using var pool = AutoreleasePool.Enter();
             SendMessageVoid(commandBuffer, Selectors.Commit);
         }
     }
@@ -247,7 +293,8 @@ public sealed class MetalCommandQueue : IDisposable
     {
         if (commandBuffer != IntPtr.Zero)
         {
-            SendMessageVoid(commandBuffer, Selectors.WaitUntilCompleted);
+            using (AutoreleasePool.Enter())
+                SendMessageVoid(commandBuffer, Selectors.WaitUntilCompleted);
             // The host blocked until the command buffer finished: a synchronization for the residency probe.
             GpuLaunchProbe.OnSynchronize(GpuBackendType.Metal);
             // Its GPU interval, when the tuned-kernel registry is timing this thread (#1116).
@@ -263,6 +310,7 @@ public sealed class MetalCommandQueue : IDisposable
     {
         if (commandBuffer != IntPtr.Zero)
         {
+            using var pool = AutoreleasePool.Enter();
             SendMessageVoid(commandBuffer, Selectors.WaitUntilScheduled);
         }
     }
@@ -294,6 +342,8 @@ public sealed class MetalCommandQueue : IDisposable
             return null;
         }
 
+        // The error and its description are +0: read them into a managed string before the pool drains.
+        using var pool = AutoreleasePool.Enter();
         var error = SendMessage(commandBuffer, Selectors.Error);
         return GetErrorDescription(error);
     }
@@ -413,6 +463,7 @@ public sealed class MetalCommandQueue : IDisposable
         // theirs at their launch choke point (the launch and residency probes read this).
         GpuLaunchProbe.OnLaunch();
 
+        using var pool = AutoreleasePool.Enter();
         SendMessageDispatch(encoder, Selectors.DispatchThreadgroups, threadgroups, threadsPerThreadgroup);
     }
 
@@ -432,6 +483,7 @@ public sealed class MetalCommandQueue : IDisposable
         GpuKernelDiagnostics.RecordLaunchByHandle(_boundPipeline, (long)(threads.Width * threads.Height * threads.Depth),
             (long)(threadsPerThreadgroup.Width * threadsPerThreadgroup.Height * threadsPerThreadgroup.Depth), 0);
         GpuLaunchProbe.OnLaunch();
+        using var pool = AutoreleasePool.Enter();
         SendMessageDispatch(encoder, Selectors.DispatchThreads, threads, threadsPerThreadgroup);
     }
 
@@ -468,6 +520,7 @@ public sealed class MetalCommandQueue : IDisposable
         }
 
         // This requires a specific overload for 5 parameters
+        using var pool = AutoreleasePool.Enter();
         CopyBufferInternal(encoder, sourceBuffer, sourceOffset, destBuffer, destOffset, size);
     }
 
@@ -668,6 +721,11 @@ public sealed class MetalCommandQueue : IDisposable
                     Release(buffer);
                 }
             }
+
+            // Encoders of command buffers never returned (each was retained when it was made).
+            foreach (var encoders in _encodersByCommandBuffer.Values)
+                foreach (var encoder in encoders) Release(encoder);
+            _encodersByCommandBuffer.Clear();
 
             // Release the command queue
             if (_commandQueue != IntPtr.Zero)

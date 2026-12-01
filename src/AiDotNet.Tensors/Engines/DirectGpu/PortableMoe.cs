@@ -11,6 +11,13 @@ internal interface IMoeKernelBackend
 {
     bool MoeKernelsReady { get; }
 
+    /// <summary>
+    /// Whether the expert-grouped GEMMs launch their tensor-core variants (<see cref="MoeKernelTemplate.TensorCoreKernels"/>,
+    /// named with <see cref="MoeKernelTemplate.TensorCoreSuffix"/>) now: the backend built them and the precision policy
+    /// allows them. Read at each launch.
+    /// </summary>
+    bool MoeTensorCoreGemm { get; }
+
     void LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints);
 }
 
@@ -120,6 +127,10 @@ internal static class PortableMoe
         }
     }
 
+    // A grouped GEMM kernel's name: its tensor-core variant when the backend runs them.
+    private static string GemmKernel(IMoeKernelBackend be, string name) =>
+        be.MoeTensorCoreGemm ? name + MoeKernelTemplate.TensorCoreSuffix : name;
+
     private static int[] Gemm(int m, int n, int kd, in MoeShape s) =>
         new[] { m, n, kd, s.G, Tiles(n), 0, s.K, s.F };
 
@@ -147,9 +158,9 @@ internal static class PortableMoe
     {
         LaunchRoute(be, s.N, s.G, s.K, scores, bias, ids, gates, ssum);
         LaunchSort(be, s, ids, perm, pos, ends, loads);
-        Tiled(be, MoeKernelTemplate.Up, (long)Tiles(s.NK) * Tiles(2 * s.F), new[] { x, perm, w1, w3, ends, h13 },
+        Tiled(be, GemmKernel(be, MoeKernelTemplate.Up), (long)Tiles(s.NK) * Tiles(2 * s.F), new[] { x, perm, w1, w3, ends, h13 },
             Gemm(s.NK, 2 * s.F, s.D, s));
-        Tiled(be, MoeKernelTemplate.Down, (long)Tiles(s.NK) * Tiles(s.D), new[] { h13, w2, ends, o },
+        Tiled(be, GemmKernel(be, MoeKernelTemplate.Down), (long)Tiles(s.NK) * Tiles(s.D), new[] { h13, w2, ends, o },
             Gemm(s.NK, s.D, s.F, s));
         Elementwise(be, MoeKernelTemplate.Combine, s.N * s.D, new[] { o, pos, gates, y },
             new[] { s.N, s.D, s.K, 1, 0 });
@@ -165,9 +176,9 @@ internal static class PortableMoe
         IGpuBuffer dw1, IGpuBuffer dw3, IGpuBuffer dw2)
     {
         LaunchDScores(be, s.N, s.D, s.G, s.K, o, dy, pos, gates, ssum, ids, ds);
-        Tiled(be, MoeKernelTemplate.DAct, (long)Tiles(s.NK) * Tiles(s.F), new[] { dy, perm, gates, w2, ends, h13, dh13 },
+        Tiled(be, GemmKernel(be, MoeKernelTemplate.DAct), (long)Tiles(s.NK) * Tiles(s.F), new[] { dy, perm, gates, w2, ends, h13, dh13 },
             Gemm(s.NK, s.F, s.D, s));
-        Tiled(be, MoeKernelTemplate.DX, (long)Tiles(s.NK) * Tiles(s.D), new[] { dh13, w1, w3, ends, dxs },
+        Tiled(be, GemmKernel(be, MoeKernelTemplate.DX), (long)Tiles(s.NK) * Tiles(s.D), new[] { dh13, w1, w3, ends, dxs },
             Gemm(s.NK, s.D, 2 * s.F, s));
         Elementwise(be, MoeKernelTemplate.Combine, s.N * s.D, new[] { dxs, pos, gates, dx },
             new[] { s.N, s.D, s.K, 0, 0 });

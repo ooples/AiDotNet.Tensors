@@ -4325,13 +4325,15 @@ public static class OpParityRegistry
             e => e.TensorDistillationKlCrossEntropy(kdStudent.F(), kdTeacher.F(), kdDenseTargets.F(), null, 2.0, 0.35),
             e => e.TensorDistillationKlCrossEntropy(kdStudent.D(), kdTeacher.D(), kdDenseTargets.D(), null, 2.0, 0.35),
             ParityTol.Accum(1e-4), opMethod: "TensorDistillationKlCrossEntropy",
-            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput)
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput,
+            graphCaptureSignatureOverload: GraphCaptureSignatureOverload.TensorDistillationKlCrossEntropy_Tensor_T_Tensor_T_Tensor_T_Tensor_Int32_Double_Double)
         { GraphCaptureRecordsMixedSignature = true };
         yield return new OpCase("TensorDistillationKlCrossEntropy[4,16;index]", "loss",
             e => e.TensorDistillationKlCrossEntropy(kdStudent.F(), kdTeacher.F(), null, KdTargetIndices(), 2.0, 0.35),
             e => e.TensorDistillationKlCrossEntropy(kdStudent.D(), kdTeacher.D(), null, KdTargetIndices(), 2.0, 0.35),
             ParityTol.Accum(1e-4), opMethod: "TensorDistillationKlCrossEntropy",
-            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput)
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput,
+            graphCaptureSignatureOverload: GraphCaptureSignatureOverload.TensorDistillationKlCrossEntropy_Tensor_T_Tensor_T_Tensor_T_Tensor_Int32_Double_Double)
         { GraphCaptureRecordsMixedSignature = true };
 
         var kdTopProbs = OpInput.From(new[]
@@ -4352,13 +4354,36 @@ public static class OpParityRegistry
             e => e.TensorSparseTopKTailDistillationLoss(kdStudent.F(), kdTopProbs.F(), KdTopIndices(), kdDenseTargets.F(), null, 2.0, 0.35),
             e => e.TensorSparseTopKTailDistillationLoss(kdStudent.D(), kdTopProbs.D(), KdTopIndices(), kdDenseTargets.D(), null, 2.0, 0.35),
             ParityTol.Accum(1e-4), opMethod: "TensorSparseTopKTailDistillationLoss",
-            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput)
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput,
+            graphCaptureSignatureOverload: GraphCaptureSignatureOverload.TensorSparseTopKTailDistillationLoss_Tensor_T_Tensor_T_Tensor_Int32_Tensor_T_Tensor_Int32_Double_Double)
         { GraphCaptureRecordsMixedSignature = true };
         yield return new OpCase("TensorSparseTopKTailDistillationLoss[4,16;k4;index]", "loss",
             e => e.TensorSparseTopKTailDistillationLoss(kdStudent.F(), kdTopProbs.F(), KdTopIndices(), null, KdTargetIndices(), 2.0, 0.35),
             e => e.TensorSparseTopKTailDistillationLoss(kdStudent.D(), kdTopProbs.D(), KdTopIndices(), null, KdTargetIndices(), 2.0, 0.35),
             ParityTol.Accum(1e-4), opMethod: "TensorSparseTopKTailDistillationLoss",
-            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput)
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput,
+            graphCaptureSignatureOverload: GraphCaptureSignatureOverload.TensorSparseTopKTailDistillationLoss_Tensor_T_Tensor_T_Tensor_Int32_Tensor_T_Tensor_Int32_Double_Double)
+        { GraphCaptureRecordsMixedSignature = true };
+
+        // The loss-component overloads return the same loss and also add [DistillationLossComponents.Count] sums to
+        // their accumulator (KnowledgeDistillationFusedKernelTests.Components checks the sums themselves).
+        yield return new OpCase("TensorDistillationKlCrossEntropy[4,16;index;components]", "loss",
+            e => e.TensorDistillationKlCrossEntropy(kdStudent.F(), kdTeacher.F(), null, KdTargetIndices(), 2.0, 0.35,
+                new Tensor<float>(new[] { DistillationLossComponents.Count })),
+            e => e.TensorDistillationKlCrossEntropy(kdStudent.D(), kdTeacher.D(), null, KdTargetIndices(), 2.0, 0.35,
+                new Tensor<double>(new[] { DistillationLossComponents.Count })),
+            ParityTol.Accum(1e-4), opMethod: "TensorDistillationKlCrossEntropy",
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput,
+            graphCaptureSignatureOverload: GraphCaptureSignatureOverload.TensorDistillationKlCrossEntropy_Tensor_T_Tensor_T_Tensor_T_Tensor_Int32_Double_Double_Tensor_T)
+        { GraphCaptureRecordsMixedSignature = true };
+        yield return new OpCase("TensorSparseTopKTailDistillationLoss[4,16;k4;dense;components]", "loss",
+            e => e.TensorSparseTopKTailDistillationLoss(kdStudent.F(), kdTopProbs.F(), KdTopIndices(), kdDenseTargets.F(), null, 2.0, 0.35,
+                new Tensor<float>(new[] { DistillationLossComponents.Count })),
+            e => e.TensorSparseTopKTailDistillationLoss(kdStudent.D(), kdTopProbs.D(), KdTopIndices(), kdDenseTargets.D(), null, 2.0, 0.35,
+                new Tensor<double>(new[] { DistillationLossComponents.Count })),
+            ParityTol.Accum(1e-4), opMethod: "TensorSparseTopKTailDistillationLoss",
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput,
+            graphCaptureSignatureOverload: GraphCaptureSignatureOverload.TensorSparseTopKTailDistillationLoss_Tensor_T_Tensor_T_Tensor_Int32_Tensor_T_Tensor_Int32_Double_Double_Tensor_T)
         { GraphCaptureRecordsMixedSignature = true };
 
         // Concat / stack — pure movement, bit-exact.

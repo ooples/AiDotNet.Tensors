@@ -8,6 +8,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 
 public sealed partial class CudaBackend : IKnowledgeDistillationBackend
 {
+    bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => false;
+
     internal const string KnowledgeDistillationCudaModuleName = "aidn_cuda_knowledge_distillation_kernels";
 
     internal static string[] KnowledgeDistillationCudaKernelNames => CudaKnowledgeDistillationKernels.GetKernelNames();
@@ -60,8 +62,11 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
         int rows,
         int cols,
         float temperature,
-        float alpha)
+        float alpha,
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || IsInvalidTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
             return false;
         if (!EnsureKnowledgeDistillationKernelsLoaded()
@@ -74,6 +79,17 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
         GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
         GpuBufferCapacity.Require(teacherLogits, total, nameof(teacherLogits));
         GpuBufferCapacity.Require(rowStats, (long)KnowledgeDistillationKernelLimits.FullRowStatsStride * rows, nameof(rowStats));
+        if (componentOffset > 0)
+        {
+            if (componentOffset < (long)KnowledgeDistillationKernelLimits.FullRowStatsStride * rows)
+                return false;
+            GpuBufferCapacity.Require(rowStats, (long)componentOffset + (long)KnowledgeDistillationKernelLimits.ComponentStride * rows, nameof(rowStats));
+        }
+        else if (componentOffset < 0)
+        {
+            return false;
+        }
+        int co = componentOffset;
         GpuBufferCapacity.Require(lossOut, 1, nameof(lossOut));
 
         bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
@@ -98,7 +114,7 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
             if (!_kernelCache.TryGetValue("kd_full_fwd_index_f32", out IntPtr fwdIdx))
                 return false;
             IntPtr pIdx = trueTargetIndices.Handle;
-            void** args = stackalloc void*[10];
+            void** args = stackalloc void*[11];
             args[0] = &pS;
             args[1] = &pT;
             args[2] = &pIdx;
@@ -109,6 +125,7 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
             args[7] = &tempSq;
             args[8] = &effAlpha;
             args[9] = &softWeight;
+            args[10] = &co;
 
             using (PushContext())
             {
@@ -134,7 +151,7 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
 
         IntPtr pDense = hasLabels && trueTargets is not null ? trueTargets.Handle : pS;
         int hl = hasLabels ? 1 : 0;
-        void** dargs = stackalloc void*[11];
+        void** dargs = stackalloc void*[12];
         dargs[0] = &pS;
         dargs[1] = &pT;
         dargs[2] = &pDense;
@@ -146,6 +163,7 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
         dargs[8] = &effAlpha;
         dargs[9] = &softWeight;
         dargs[10] = &hl;
+        dargs[11] = &co;
 
         using (PushContext())
         {
@@ -159,6 +177,42 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
                 rargs[3] = &stride;
                 rargs[4] = &slot;
                 LaunchKernel3D(reduceKernel, 1, 1, 1, 256, 1, 1, rargs, 0);
+            }
+        }
+        return true;
+    }
+
+    unsafe bool IKnowledgeDistillationBackend.TryAccumulateDistillationComponents(
+        IGpuBuffer rowStats,
+        int componentOffset,
+        int rows,
+        IGpuBuffer accumulator)
+    {
+        if (rows <= 0 || componentOffset <= 0)
+            return false;
+        if (!EnsureKnowledgeDistillationKernelsLoaded()
+            || !_kernelCache.TryGetValue("kd_accumulate_components_f32", out IntPtr accumulateKernel))
+        {
+            return false;
+        }
+
+        GpuBufferCapacity.Require(rowStats, (long)componentOffset + (long)KnowledgeDistillationKernelLimits.ComponentStride * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(accumulator, KnowledgeDistillationKernelLimits.ComponentStride, nameof(accumulator));
+
+        IntPtr pStats = rowStats.Handle;
+        IntPtr pAcc = accumulator.Handle;
+        int r = rows;
+        int co = componentOffset;
+        void** args = stackalloc void*[4];
+        args[0] = &pStats;
+        args[1] = &pAcc;
+        args[2] = &r;
+        args[3] = &co;
+        using (PushContext())
+        {
+            lock (GpuDispatchLock)
+            {
+                LaunchKernel3D(accumulateKernel, 1, 1, 1, 256, 1, 1, args, 0);
             }
         }
         return true;
@@ -282,8 +336,11 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
         int cols,
         int k,
         float temperature,
-        float alpha)
+        float alpha,
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
             || IsInvalidTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
         {
@@ -301,6 +358,17 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
         GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
         GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
         GpuBufferCapacity.Require(rowStats, (long)KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows, nameof(rowStats));
+        if (componentOffset > 0)
+        {
+            if (componentOffset < (long)KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows)
+                return false;
+            GpuBufferCapacity.Require(rowStats, (long)componentOffset + (long)KnowledgeDistillationKernelLimits.ComponentStride * rows, nameof(rowStats));
+        }
+        else if (componentOffset < 0)
+        {
+            return false;
+        }
+        int co = componentOffset;
         GpuBufferCapacity.Require(lossOut, 1, nameof(lossOut));
 
         bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
@@ -327,7 +395,7 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
             if (!_kernelCache.TryGetValue("kd_sparse_fwd_index_f32", out IntPtr fwdIdx))
                 return false;
             IntPtr pTgtIdx = trueTargetIndices.Handle;
-            void** args = stackalloc void*[12];
+            void** args = stackalloc void*[13];
             args[0] = &pS;
             args[1] = &pQ;
             args[2] = &pTopIdx;
@@ -340,6 +408,7 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
             args[9] = &tempSq;
             args[10] = &effAlpha;
             args[11] = &softWeight;
+            args[12] = &co;
 
             using (PushContext())
             {
@@ -365,7 +434,7 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
 
         IntPtr pDense = hasLabels && trueTargets is not null ? trueTargets.Handle : pS;
         int hl = hasLabels ? 1 : 0;
-        void** dargs = stackalloc void*[13];
+        void** dargs = stackalloc void*[14];
         dargs[0] = &pS;
         dargs[1] = &pQ;
         dargs[2] = &pTopIdx;
@@ -379,6 +448,7 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
         dargs[10] = &effAlpha;
         dargs[11] = &softWeight;
         dargs[12] = &hl;
+        dargs[13] = &co;
 
         using (PushContext())
         {

@@ -437,7 +437,11 @@ extern ""C"" __global__ __launch_bounds__(256) void parity210_copysign(
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
-    out[idx] = copysignf(a[idx], b[idx]);
+    // IEngine.TensorCopysign semantics: negative only for a sign source below zero (-0 and NaN give |a|). Decided
+    // on the bits, so a device that flushes subnormals in comparisons still sees -1e-45 as negative.
+    unsigned int sb = __float_as_uint(b[idx]), mag = __float_as_uint(a[idx]) & 0x7FFFFFFFu;
+    unsigned int sm = sb & 0x7FFFFFFFu;
+    out[idx] = __uint_as_float((sb >> 31) != 0u && sm != 0u && sm <= 0x7F800000u ? (mag | 0x80000000u) : mag);
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void parity210_fmod(
@@ -445,8 +449,9 @@ extern ""C"" __global__ __launch_bounds__(256) void parity210_fmod(
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
-    // torch.fmod(x, 0) returns NaN for fp; fmodf already does so under IEEE 754.
-    out[idx] = fmodf(a[idx], b[idx]);
+    // IEngine.TensorFmod: a zero divisor gives 0, otherwise a - trunc(a / b) * b (so an infinite divisor gives NaN).
+    float av = a[idx], bv = b[idx];
+    out[idx] = bv == 0.0f ? 0.0f : av - truncf(av / bv) * bv;
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void parity210_remainder(
@@ -455,7 +460,7 @@ extern ""C"" __global__ __launch_bounds__(256) void parity210_remainder(
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
     float av = a[idx], bv = b[idx];
-    if (bv == 0.0f) { out[idx] = nanf(""""); return; }
+    if (bv == 0.0f) { out[idx] = 0.0f; return; } // as IEngine.TensorRemainder
     float q = floorf(av / bv);
     out[idx] = av - q * bv;
 }
@@ -738,7 +743,8 @@ extern ""C"" __global__ __launch_bounds__(256) void parity210_cosine_similarity_
         na  += av * av;
         nb  += bv * bv;
     }
-    float denom = fmaxf(sqrtf(na * nb), eps);
+    // Each norm clamped on its own (max(|a|, eps) * max(|b|, eps)), as IEngine.TensorCosineSimilarity does.
+    float denom = fmaxf(sqrtf(na), eps) * fmaxf(sqrtf(nb), eps);
     out[row] = dot / denom;
 }
 

@@ -8,7 +8,36 @@ public static class WebGpuRoiKernels
         "roi_align", "roi_pool", "ps_roi_align", "ps_roi_pool",
     };
 
-    public static string RoIAlign => @"
+    // a / b rounded as IEEE division on the CPU. WGSL's division may be off by a few ulps (some drivers compute
+    // a * (1 / b)), and a floor or ceil of a bin edge then crosses an integer: 3.0 / 3.0 came back 0.99999994 on Dawn
+    // and moved an RoIPool window a row up. The approximate quotient moves to whichever neighbour leaves the smallest
+    // exact residual a - q * b (Dekker's split product, which needs no fma). The quotient of two floats is never a
+    // midpoint between floats, so the nearest is unique. Non-positive or non-finite operands keep the plain quotient.
+    private const string DivRn = @"
+fn div_rn_split(x: f32) -> f32 { let c = 4097.0 * x; return c - (c - x); }
+fn div_rn_residual(a: f32, b: f32, q: f32) -> f32 {
+    let p = q * b;
+    let qh = div_rn_split(q); let ql = q - qh;
+    let bh = div_rn_split(b); let bl = b - bh;
+    let e = ((qh * bh - p) + qh * bl + ql * bh) + ql * bl;
+    return abs((a - p) - e);
+}
+fn div_rn(a: f32, b: f32) -> f32 {
+    var q = a / b;
+    if (!(a > 0.0) || !(b > 0.0) || !(q > 0.0) || q > 1e30) { return q; }
+    for (var i = 0; i < 4; i = i + 1) {
+        let r = div_rn_residual(a, b, q);
+        let up = bitcast<f32>(bitcast<u32>(q) + 1u);
+        let down = bitcast<f32>(bitcast<u32>(q) - 1u);
+        if (div_rn_residual(a, b, up) < r) { q = up; }
+        else if (div_rn_residual(a, b, down) < r) { q = down; }
+        else { break; }
+    }
+    return q;
+}
+";
+
+    public static string RoIAlign => DivRn + @"
 @group(0) @binding(0) var<storage, read> input_ : array<f32>;
 @group(0) @binding(1) var<storage, read> boxes : array<f32>;
 @group(0) @binding(2) var<storage, read_write> output_ : array<f32>;
@@ -55,10 +84,10 @@ fn bilinear_sample(planeBase: i32, y_in: f32, x_in: f32) -> f32 {
     let y2 = boxes[k * 5 + 4] * p.spatialScale - offset;
     var roiW = select(max(x2 - x1, 1.0), x2 - x1, p.aligned != 0);
     var roiH = select(max(y2 - y1, 1.0), y2 - y1, p.aligned != 0);
-    let binH = roiH / f32(p.outH);
-    let binW = roiW / f32(p.outW);
-    let ry = select(i32(ceil(roiH / f32(p.outH))), p.samplingRatio, p.samplingRatio > 0);
-    let rx = select(i32(ceil(roiW / f32(p.outW))), p.samplingRatio, p.samplingRatio > 0);
+    let binH = div_rn(roiH, f32(p.outH));
+    let binW = div_rn(roiW, f32(p.outW));
+    let ry = select(i32(ceil(div_rn(roiH, f32(p.outH)))), p.samplingRatio, p.samplingRatio > 0);
+    let rx = select(i32(ceil(div_rn(roiW, f32(p.outW)))), p.samplingRatio, p.samplingRatio > 0);
     // torchvision: an aligned RoI of zero or negative size has an empty sampling grid and averages to 0.
     let planeBase = (n * p.C + c) * p.H * p.W;
     var acc : f32 = 0.0;
@@ -73,7 +102,7 @@ fn bilinear_sample(planeBase: i32, y_in: f32, x_in: f32) -> f32 {
 }
 ";
 
-    public static string RoIPool => @"
+    public static string RoIPool => DivRn + @"
 @group(0) @binding(0) var<storage, read> input_ : array<f32>;
 @group(0) @binding(1) var<storage, read> boxes : array<f32>;
 @group(0) @binding(2) var<storage, read_write> output_ : array<f32>;
@@ -104,8 +133,8 @@ fn round_away(v: f32) -> i32 {
     let y2 = round_away(boxes[k * 5 + 4] * p.spatialScale);
     var roiW = x2 - x1 + 1; if (roiW < 1) { roiW = 1; }
     var roiH = y2 - y1 + 1; if (roiH < 1) { roiH = 1; }
-    let binH = f32(roiH) / f32(p.outH);
-    let binW = f32(roiW) / f32(p.outW);
+    let binH = div_rn(f32(roiH), f32(p.outH));
+    let binW = div_rn(f32(roiW), f32(p.outW));
     var hstart = i32(floor(f32(ph) * binH)) + y1;
     var hend = i32(ceil(f32(ph + 1) * binH)) + y1;
     var wstart = i32(floor(f32(pw) * binW)) + x1;
@@ -127,7 +156,7 @@ fn round_away(v: f32) -> i32 {
 }
 ";
 
-    public static string PsRoIAlign => @"
+    public static string PsRoIAlign => DivRn + @"
 @group(0) @binding(0) var<storage, read> input_ : array<f32>;
 @group(0) @binding(1) var<storage, read> boxes : array<f32>;
 @group(0) @binding(2) var<storage, read_write> output_ : array<f32>;
@@ -172,10 +201,10 @@ fn ps_bilinear_sample(planeBase: i32, y_in: f32, x_in: f32) -> f32 {
     let y2 = boxes[k * 5 + 4] * p.spatialScale;
     let roiW = max(x2 - x1, 0.1);
     let roiH = max(y2 - y1, 0.1);
-    let binH = roiH / f32(p.outH);
-    let binW = roiW / f32(p.outW);
-    var ry = select(i32(ceil(roiH / f32(p.outH))), p.samplingRatio, p.samplingRatio > 0);
-    var rx = select(i32(ceil(roiW / f32(p.outW))), p.samplingRatio, p.samplingRatio > 0);
+    let binH = div_rn(roiH, f32(p.outH));
+    let binW = div_rn(roiW, f32(p.outW));
+    var ry = select(i32(ceil(div_rn(roiH, f32(p.outH)))), p.samplingRatio, p.samplingRatio > 0);
+    var rx = select(i32(ceil(div_rn(roiW, f32(p.outW)))), p.samplingRatio, p.samplingRatio > 0);
     if (ry < 1) { ry = 1; }
     if (rx < 1) { rx = 1; }
     let c = (co * p.outH + ph) * p.outW + pw;
@@ -193,7 +222,7 @@ fn ps_bilinear_sample(planeBase: i32, y_in: f32, x_in: f32) -> f32 {
 }
 ";
 
-    public static string PsRoIPool => @"
+    public static string PsRoIPool => DivRn + @"
 @group(0) @binding(0) var<storage, read> input_ : array<f32>;
 @group(0) @binding(1) var<storage, read> boxes : array<f32>;
 @group(0) @binding(2) var<storage, read_write> output_ : array<f32>;
@@ -216,8 +245,8 @@ struct P {
     let y1 = boxes[k * 5 + 2] * p.spatialScale;
     let x2 = boxes[k * 5 + 3] * p.spatialScale;
     let y2 = boxes[k * 5 + 4] * p.spatialScale;
-    let binH = max(y2 - y1, 0.1) / f32(p.outH);
-    let binW = max(x2 - x1, 0.1) / f32(p.outW);
+    let binH = div_rn(max(y2 - y1, 0.1), f32(p.outH));
+    let binW = div_rn(max(x2 - x1, 0.1), f32(p.outW));
     let c = (co * p.outH + ph) * p.outW + pw;
     var hs = i32(max(0.0, floor(y1 + f32(ph) * binH)));
     var he = i32(min(f32(p.H), ceil(y1 + f32(ph + 1) * binH)));

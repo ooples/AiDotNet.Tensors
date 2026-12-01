@@ -1531,6 +1531,15 @@
     <Right>lib/net10.0/AiDotNet.Tensors.dll</Right>
     <IsBaselineSuppression>true</IsBaselineSuppression>
   </Suppression>
+  <!-- Direct IEngine implementers must add both component-accumulator overloads.
+       CpuEngine and DirectGpuTensorEngine provide the implementations for derived engines. -->
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
+    <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorDistillationKlCrossEntropy``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double,AiDotNet.Tensors.LinearAlgebra.Tensor{``0})</Target>
+    <Left>lib/net10.0/AiDotNet.Tensors.dll</Left>
+    <Right>lib/net10.0/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorDistillationKlCrossEntropy``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double)</Target>
@@ -1632,6 +1641,13 @@
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorSoftSplit``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},System.Int32,System.Double,System.Double)</Target>
+    <Left>lib/net10.0/AiDotNet.Tensors.dll</Left>
+    <Right>lib/net10.0/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
+    <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorSparseTopKTailDistillationLoss``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double,AiDotNet.Tensors.LinearAlgebra.Tensor{``0})</Target>
     <Left>lib/net10.0/AiDotNet.Tensors.dll</Left>
     <Right>lib/net10.0/AiDotNet.Tensors.dll</Right>
     <IsBaselineSuppression>true</IsBaselineSuppression>
@@ -1890,6 +1906,13 @@
   </Suppression>
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
+    <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorDistillationKlCrossEntropy``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double,AiDotNet.Tensors.LinearAlgebra.Tensor{``0})</Target>
+    <Left>lib/net462/AiDotNet.Tensors.dll</Left>
+    <Right>lib/net462/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorDistillationKlCrossEntropy``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double)</Target>
     <Left>lib/net462/AiDotNet.Tensors.dll</Left>
     <Right>lib/net462/AiDotNet.Tensors.dll</Right>
@@ -1989,6 +2012,13 @@
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorSoftSplit``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},System.Int32,System.Double,System.Double)</Target>
+    <Left>lib/net462/AiDotNet.Tensors.dll</Left>
+    <Right>lib/net462/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
+    <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorSparseTopKTailDistillationLoss``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double,AiDotNet.Tensors.LinearAlgebra.Tensor{``0})</Target>
     <Left>lib/net462/AiDotNet.Tensors.dll</Left>
     <Right>lib/net462/AiDotNet.Tensors.dll</Right>
     <IsBaselineSuppression>true</IsBaselineSuppression>
@@ -2247,6 +2277,13 @@
   </Suppression>
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
+    <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorDistillationKlCrossEntropy``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double,AiDotNet.Tensors.LinearAlgebra.Tensor{``0})</Target>
+    <Left>lib/net471/AiDotNet.Tensors.dll</Left>
+    <Right>lib/net471/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorDistillationKlCrossEntropy``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double)</Target>
     <Left>lib/net471/AiDotNet.Tensors.dll</Left>
     <Right>lib/net471/AiDotNet.Tensors.dll</Right>
@@ -2346,6 +2383,13 @@
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorSoftSplit``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},System.Int32,System.Double,System.Double)</Target>
+    <Left>lib/net471/AiDotNet.Tensors.dll</Left>
+    <Right>lib/net471/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
+    <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorSparseTopKTailDistillationLoss``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double,AiDotNet.Tensors.LinearAlgebra.Tensor{``0})</Target>
     <Left>lib/net471/AiDotNet.Tensors.dll</Left>
     <Right>lib/net471/AiDotNet.Tensors.dll</Right>
     <IsBaselineSuppression>true</IsBaselineSuppression>
@@ -2604,6 +2648,13 @@
   </Suppression>
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
+    <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorDistillationKlCrossEntropy``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double,AiDotNet.Tensors.LinearAlgebra.Tensor{``0})</Target>
+    <Left>lib/net8.0/AiDotNet.Tensors.dll</Left>
+    <Right>lib/net8.0/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorDistillationKlCrossEntropy``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double)</Target>
     <Left>lib/net8.0/AiDotNet.Tensors.dll</Left>
     <Right>lib/net8.0/AiDotNet.Tensors.dll</Right>
@@ -2703,6 +2754,13 @@
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorSoftSplit``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},System.Int32,System.Double,System.Double)</Target>
+    <Left>lib/net8.0/AiDotNet.Tensors.dll</Left>
+    <Right>lib/net8.0/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
+    <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorSparseTopKTailDistillationLoss``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double,AiDotNet.Tensors.LinearAlgebra.Tensor{``0})</Target>
     <Left>lib/net8.0/AiDotNet.Tensors.dll</Left>
     <Right>lib/net8.0/AiDotNet.Tensors.dll</Right>
     <IsBaselineSuppression>true</IsBaselineSuppression>
@@ -2997,6 +3055,13 @@
   </Suppression>
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
+    <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorDistillationKlCrossEntropy``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double,AiDotNet.Tensors.LinearAlgebra.Tensor{``0})</Target>
+    <Left>lib/netstandard2.0/AiDotNet.Tensors.dll</Left>
+    <Right>lib/netstandard2.0/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorDistillationKlCrossEntropy``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double)</Target>
     <Left>lib/netstandard2.0/AiDotNet.Tensors.dll</Left>
     <Right>lib/netstandard2.0/AiDotNet.Tensors.dll</Right>
@@ -3096,6 +3161,13 @@
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorSoftSplit``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},System.Int32,System.Double,System.Double)</Target>
+    <Left>lib/netstandard2.0/AiDotNet.Tensors.dll</Left>
+    <Right>lib/netstandard2.0/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
+    <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorSparseTopKTailDistillationLoss``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{System.Int32},System.Double,System.Double,AiDotNet.Tensors.LinearAlgebra.Tensor{``0})</Target>
     <Left>lib/netstandard2.0/AiDotNet.Tensors.dll</Left>
     <Right>lib/netstandard2.0/AiDotNet.Tensors.dll</Right>
     <IsBaselineSuppression>true</IsBaselineSuppression>

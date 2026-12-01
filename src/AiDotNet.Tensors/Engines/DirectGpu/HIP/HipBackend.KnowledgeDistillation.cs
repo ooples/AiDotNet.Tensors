@@ -10,6 +10,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.HIP;
 
 public sealed partial class HipBackend : IKnowledgeDistillationBackend
 {
+    bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => false;
+
     private const string KnowledgeDistillationHipModuleName = "aidn_hip_knowledge_distillation_kernels";
 
     internal static string KnowledgeDistillationHipSource => HipKnowledgeDistillationKernels.GetSource();
@@ -140,6 +142,7 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
             IntPtr kSparseBwdDense = Resolve("kd_sparse_bwd_dense_f32");
             IntPtr kSparseBwdIndex = Resolve("kd_sparse_bwd_index_f32");
             IntPtr kTopK = Resolve("kd_temp_softmax_topk_f32");
+            IntPtr kAccumulate = Resolve("kd_accumulate_components_f32");
             IntPtr[] allFunctions = registeredFunctions.ToArray();
             IntPtr handedModule = module;
             module = IntPtr.Zero;
@@ -157,6 +160,7 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
                 kSparseBwdDense,
                 kSparseBwdIndex,
                 kTopK,
+                kAccumulate,
                 allFunctions);
         }
         finally
@@ -198,8 +202,11 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
         int rows,
         int cols,
         float temperature,
-        float alpha)
+        float alpha,
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || IsInvalidHipTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
             return false;
         CompiledHipKdModule? mod = EnsureKnowledgeDistillationKernelsLoaded();
@@ -210,6 +217,11 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
         GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
         GpuBufferCapacity.Require(teacherLogits, total, nameof(teacherLogits));
         GpuBufferCapacity.Require(rowStats, (long)KnowledgeDistillationKernelLimits.FullRowStatsStride * rows, nameof(rowStats));
+        if (componentOffset < 0 || (componentOffset > 0 && componentOffset < (long)KnowledgeDistillationKernelLimits.FullRowStatsStride * rows))
+            return false;
+        if (componentOffset > 0)
+            GpuBufferCapacity.Require(rowStats, (long)componentOffset + (long)KnowledgeDistillationKernelLimits.ComponentStride * rows, nameof(rowStats));
+        int co = componentOffset;
         GpuBufferCapacity.Require(lossOut, 1, nameof(lossOut));
 
         bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
@@ -235,9 +247,10 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
         {
             GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
             IntPtr pIdx = GetHipFusedBufferHandle(trueTargetIndices, nameof(trueTargetIndices));
-            void** args = stackalloc void*[10];
+            void** args = stackalloc void*[11];
             args[0] = &pS; args[1] = &pT; args[2] = &pIdx; args[3] = &pStats;
             args[4] = &r; args[5] = &c; args[6] = &invTemp; args[7] = &tempSq; args[8] = &effAlpha; args[9] = &softWeight;
+            args[10] = &co;
             LaunchKernel(mod.FullFwdIndex, gridX, blockX, args);
         }
         else
@@ -246,15 +259,42 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
                 GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
             IntPtr pDense = hasLabels && trueTargets is not null ? GetHipFusedBufferHandle(trueTargets, nameof(trueTargets)) : pS;
             int hl = hasLabels ? 1 : 0;
-            void** args = stackalloc void*[11];
+            void** args = stackalloc void*[12];
             args[0] = &pS; args[1] = &pT; args[2] = &pDense; args[3] = &pStats;
             args[4] = &r; args[5] = &c; args[6] = &invTemp; args[7] = &tempSq; args[8] = &effAlpha; args[9] = &softWeight; args[10] = &hl;
+            args[11] = &co;
             LaunchKernel(mod.FullFwdDense, gridX, blockX, args);
         }
 
         void** rargs = stackalloc void*[5];
         rargs[0] = &pStats; rargs[1] = &pLoss; rargs[2] = &r; rargs[3] = &stride; rargs[4] = &slot;
         LaunchKernel(mod.ReduceLossStrided, 1, blockX, rargs);
+        return true;
+    }
+
+    unsafe bool IKnowledgeDistillationBackend.TryAccumulateDistillationComponents(
+        IGpuBuffer rowStats,
+        int componentOffset,
+        int rows,
+        IGpuBuffer accumulator)
+    {
+        if (rows <= 0 || componentOffset <= 0)
+            return false;
+        CompiledHipKdModule? mod = EnsureKnowledgeDistillationKernelsLoaded();
+        if (mod is null)
+            return false;
+
+        GpuBufferCapacity.Require(rowStats, (long)componentOffset + (long)KnowledgeDistillationKernelLimits.ComponentStride * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(accumulator, KnowledgeDistillationKernelLimits.ComponentStride, nameof(accumulator));
+        IntPtr pStats = GetHipFusedBufferHandle(rowStats, nameof(rowStats));
+        IntPtr pAcc = GetHipFusedBufferHandle(accumulator, nameof(accumulator));
+        int r = rows;
+        int co = componentOffset;
+        ((IThreadContextBackend)this).EnsureContextCurrent();
+        uint blockX = SelectHipRowReductionBlockSize(256);
+        void** args = stackalloc void*[4];
+        args[0] = &pStats; args[1] = &pAcc; args[2] = &r; args[3] = &co;
+        LaunchKernel(mod.AccumulateComponents, 1, blockX, args);
         return true;
     }
 
@@ -340,8 +380,11 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
         int cols,
         int k,
         float temperature,
-        float alpha)
+        float alpha,
+        int componentOffset,
+        IGpuBuffer? inlineAccumulator)
     {
+        if (inlineAccumulator is not null) return false;
         if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
             || IsInvalidHipTemperature(temperature) || (trueTargets is not null && trueTargetIndices is not null))
         {
@@ -357,6 +400,11 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
         GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
         GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
         GpuBufferCapacity.Require(rowStats, (long)KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows, nameof(rowStats));
+        if (componentOffset < 0 || (componentOffset > 0 && componentOffset < (long)KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows))
+            return false;
+        if (componentOffset > 0)
+            GpuBufferCapacity.Require(rowStats, (long)componentOffset + (long)KnowledgeDistillationKernelLimits.ComponentStride * rows, nameof(rowStats));
+        int co = componentOffset;
         GpuBufferCapacity.Require(lossOut, 1, nameof(lossOut));
 
         bool hasLabels = alpha > 0f && (trueTargets is not null || trueTargetIndices is not null);
@@ -384,9 +432,10 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
         {
             GpuBufferCapacity.Require(trueTargetIndices, rows, nameof(trueTargetIndices));
             IntPtr pTgtIdx = GetHipFusedBufferHandle(trueTargetIndices, nameof(trueTargetIndices));
-            void** args = stackalloc void*[12];
+            void** args = stackalloc void*[13];
             args[0] = &pS; args[1] = &pQ; args[2] = &pTopIdx; args[3] = &pTgtIdx; args[4] = &pStats;
             args[5] = &r; args[6] = &c; args[7] = &kk; args[8] = &invTemp; args[9] = &tempSq; args[10] = &effAlpha; args[11] = &softWeight;
+            args[12] = &co;
             LaunchKernel(mod.SparseFwdIndex, gridX, blockX, args);
         }
         else
@@ -395,9 +444,10 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
                 GpuBufferCapacity.Require(trueTargets, total, nameof(trueTargets));
             IntPtr pDense = hasLabels && trueTargets is not null ? GetHipFusedBufferHandle(trueTargets, nameof(trueTargets)) : pS;
             int hl = hasLabels ? 1 : 0;
-            void** args = stackalloc void*[13];
+            void** args = stackalloc void*[14];
             args[0] = &pS; args[1] = &pQ; args[2] = &pTopIdx; args[3] = &pDense; args[4] = &pStats;
             args[5] = &r; args[6] = &c; args[7] = &kk; args[8] = &invTemp; args[9] = &tempSq; args[10] = &effAlpha; args[11] = &softWeight; args[12] = &hl;
+            args[13] = &co;
             LaunchKernel(mod.SparseFwdDense, gridX, blockX, args);
         }
 
@@ -541,6 +591,7 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
             IntPtr sparseBwdDense,
             IntPtr sparseBwdIndex,
             IntPtr tempSoftmaxTopK,
+            IntPtr accumulateComponents,
             IntPtr[] functions)
         {
             _module = module;
@@ -554,6 +605,7 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
             SparseBwdDense = sparseBwdDense;
             SparseBwdIndex = sparseBwdIndex;
             TempSoftmaxTopK = tempSoftmaxTopK;
+            AccumulateComponents = accumulateComponents;
             _functions = functions;
         }
 
@@ -567,6 +619,7 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
         internal IntPtr SparseBwdDense { get; }
         internal IntPtr SparseBwdIndex { get; }
         internal IntPtr TempSoftmaxTopK { get; }
+        internal IntPtr AccumulateComponents { get; }
 
         public void Dispose()
         {

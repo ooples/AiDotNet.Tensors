@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Concurrent;
+using System.Threading.Tasks;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
 
@@ -29,10 +30,11 @@ public sealed partial class WebGpuBackend : IGpuFloat64Reductions, IGpuFloat64El
     /// <inheritdoc/>
     public bool SupportsFloat64MatrixMultiply => SynchronousRouteAvailable;
 
-    private WebGpuBuffer Float64Operand(IGpuBuffer buffer, int size, string name)
+    // The synchronous members below wait on these task-returning ones; only they check the synchronous route. The
+    // awaitable backend (WebGpuAwaitableBackend) calls the task-returning ones directly, which never wait.
+    private WebGpuBuffer Float64OperandUnchecked(IGpuBuffer buffer, int size, string name)
     {
         EnsureInitialized();
-        RequireSynchronousRoute();
         if (buffer is null) throw new ArgumentNullException(name);
         if (buffer.ElementType != GpuElementType.Float64 || buffer is not WebGpuBuffer typed)
             throw new ArgumentException($"Expected a {GpuElementType.Float64} buffer of this backend, got {buffer.ElementType}.", name);
@@ -60,86 +62,156 @@ public sealed partial class WebGpuBackend : IGpuFloat64Reductions, IGpuFloat64El
 
     // WebGPU rejects a bind group that binds one buffer both read-only and writable. An output that is also an input
     // is computed into a scratch buffer and copied back.
-    private void IntoOutput(WebGpuBuffer output, int size, Func<WebGpuBuffer, System.Threading.Tasks.Task> compute, params WebGpuBuffer[] inputs)
+    private async Task IntoOutputAsync(WebGpuBuffer output, int size, Func<WebGpuBuffer, Task> compute, params WebGpuBuffer[] inputs)
     {
         bool aliased = false;
         foreach (var input in inputs) aliased |= ReferenceEquals(input, output) || input.BufferId == output.BufferId;
         if (!aliased)
         {
-            compute(output).GetAwaiter().GetResult();
+            await compute(output).ConfigureAwait(false);
             return;
         }
 
         using var scratch = AllocateBuffer(size, GpuElementType.Float64);
-        compute((WebGpuBuffer)scratch).GetAwaiter().GetResult();
-        Copy(scratch, output, size);
+        await compute((WebGpuBuffer)scratch).ConfigureAwait(false);
+        // The scratch buffer is its own allocation, so the word copy binds two distinct buffers.
+        int words = checked(size * 2);
+        await Dispatch2BufferAsync("WordCopy", WebGpuFloat64Kernels.CopyWords, "main", scratch, output,
+            Uniforms(words, 0, 0), words).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
     public void BinaryFloat64(GpuFloat64BinaryOperation operation, IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int size)
     {
-        var left = Float64Operand(a, size, nameof(a));
-        var right = Float64Operand(b, size, nameof(b));
-        var destination = Float64Operand(output, size, nameof(output));
-        string source = WebGpuFloat64Kernels.Binary(operation);
-        if (size == 0) return;
-        IntoOutput(destination, size, target => Dispatch3BufferAsync("F64Binary" + operation, source, "main", left, right, target,
-            Uniforms(size), size), left, right);
+        EnsureInitialized();
+        RequireSynchronousRoute();
+        BinaryFloat64Async(operation, a, b, output, size).GetAwaiter().GetResult();
     }
 
     /// <inheritdoc/>
     public void UnaryFloat64(GpuFloat64UnaryOperation operation, IGpuBuffer a, IGpuBuffer output, int size)
     {
-        var input = Float64Operand(a, size, nameof(a));
-        var destination = Float64Operand(output, size, nameof(output));
-        string source = WebGpuFloat64Kernels.Unary(operation);
-        if (size == 0) return;
-        IntoOutput(destination, size, target => Dispatch2BufferAsync("F64Unary" + operation, source, "main", input, target,
-            Uniforms(size), size), input);
+        EnsureInitialized();
+        RequireSynchronousRoute();
+        UnaryFloat64Async(operation, a, output, size).GetAwaiter().GetResult();
     }
 
     /// <inheritdoc/>
     public void ScalarFloat64(GpuFloat64BinaryOperation operation, IGpuBuffer a, double scalar, IGpuBuffer output, int size)
     {
-        var input = Float64Operand(a, size, nameof(a));
-        var destination = Float64Operand(output, size, nameof(output));
-        string source = WebGpuFloat64Kernels.Scalar(operation);
-        if (size == 0) return;
-        IntoOutput(destination, size, target => Dispatch2BufferAsync("F64Scalar" + operation, source, "main", input, target,
-            Uniforms(size, scalar: scalar), size), input);
+        EnsureInitialized();
+        RequireSynchronousRoute();
+        ScalarFloat64Async(operation, a, scalar, output, size).GetAwaiter().GetResult();
     }
 
     /// <inheritdoc/>
     public double SumFloat64(IGpuBuffer a, int size)
     {
-        var input = Float64Operand(a, size, nameof(a));
-        return size == 0 ? 0.0 : ReduceFloat64(input, null, size);
+        EnsureInitialized();
+        RequireSynchronousRoute();
+        return SumFloat64Async(a, size).GetAwaiter().GetResult();
     }
 
     /// <inheritdoc/>
-    public double MaxFloat64(IGpuBuffer a, int size) => ExtremeFloat64(a, size, GpuFloat64Reduction.Max);
+    public double MaxFloat64(IGpuBuffer a, int size)
+    {
+        EnsureInitialized();
+        RequireSynchronousRoute();
+        return MaxFloat64Async(a, size).GetAwaiter().GetResult();
+    }
 
     /// <inheritdoc/>
-    public double MinFloat64(IGpuBuffer a, int size) => ExtremeFloat64(a, size, GpuFloat64Reduction.Min);
-
-    private double ExtremeFloat64(IGpuBuffer a, int size, GpuFloat64Reduction reduction)
+    public double MinFloat64(IGpuBuffer a, int size)
     {
-        var input = Float64Operand(a, size, nameof(a));
-        if (size == 0) throw new ArgumentException("An empty range has no minimum or maximum.", nameof(size));
-        return ReduceFloat64(input, null, size, reduction);
+        EnsureInitialized();
+        RequireSynchronousRoute();
+        return MinFloat64Async(a, size).GetAwaiter().GetResult();
     }
 
     /// <inheritdoc/>
     public double DotFloat64(IGpuBuffer a, IGpuBuffer b, int size)
     {
-        var left = Float64Operand(a, size, nameof(a));
-        var right = Float64Operand(b, size, nameof(b));
-        return size == 0 ? 0.0 : ReduceFloat64(left, right, size);
+        EnsureInitialized();
+        RequireSynchronousRoute();
+        return DotFloat64Async(a, b, size).GetAwaiter().GetResult();
+    }
+
+    /// <inheritdoc/>
+    public void MatrixMultiplyFloat64(IGpuBuffer a, IGpuBuffer b, IGpuBuffer c, int m, int n, int k)
+    {
+        EnsureInitialized();
+        RequireSynchronousRoute();
+        MatrixMultiplyFloat64Async(a, b, c, m, n, k).GetAwaiter().GetResult();
+    }
+
+    // The task-returning forms, which the awaitable backend exposes. An argument error is thrown by the call itself,
+    // before anything is queued.
+
+    /// <summary>The task-returning form of <see cref="BinaryFloat64"/>.</summary>
+    internal Task BinaryFloat64Async(GpuFloat64BinaryOperation operation, IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int size)
+    {
+        var left = Float64OperandUnchecked(a, size, nameof(a));
+        var right = Float64OperandUnchecked(b, size, nameof(b));
+        var destination = Float64OperandUnchecked(output, size, nameof(output));
+        string source = WebGpuFloat64Kernels.Binary(operation);
+        if (size == 0) return Task.CompletedTask;
+        return IntoOutputAsync(destination, size, target => Dispatch3BufferAsync("F64Binary" + operation, source, "main", left, right, target,
+            Uniforms(size), size), left, right);
+    }
+
+    /// <summary>The task-returning form of <see cref="UnaryFloat64"/>.</summary>
+    internal Task UnaryFloat64Async(GpuFloat64UnaryOperation operation, IGpuBuffer a, IGpuBuffer output, int size)
+    {
+        var input = Float64OperandUnchecked(a, size, nameof(a));
+        var destination = Float64OperandUnchecked(output, size, nameof(output));
+        string source = WebGpuFloat64Kernels.Unary(operation);
+        if (size == 0) return Task.CompletedTask;
+        return IntoOutputAsync(destination, size, target => Dispatch2BufferAsync("F64Unary" + operation, source, "main", input, target,
+            Uniforms(size), size), input);
+    }
+
+    /// <summary>The task-returning form of <see cref="ScalarFloat64"/>.</summary>
+    internal Task ScalarFloat64Async(GpuFloat64BinaryOperation operation, IGpuBuffer a, double scalar, IGpuBuffer output, int size)
+    {
+        var input = Float64OperandUnchecked(a, size, nameof(a));
+        var destination = Float64OperandUnchecked(output, size, nameof(output));
+        string source = WebGpuFloat64Kernels.Scalar(operation);
+        if (size == 0) return Task.CompletedTask;
+        return IntoOutputAsync(destination, size, target => Dispatch2BufferAsync("F64Scalar" + operation, source, "main", input, target,
+            Uniforms(size, scalar: scalar), size), input);
+    }
+
+    /// <summary>The task-returning form of <see cref="SumFloat64"/>.</summary>
+    internal Task<double> SumFloat64Async(IGpuBuffer a, int size)
+    {
+        var input = Float64OperandUnchecked(a, size, nameof(a));
+        return size == 0 ? Task.FromResult(0.0) : ReduceFloat64Async(input, null, size);
+    }
+
+    /// <summary>The task-returning form of <see cref="MaxFloat64"/>.</summary>
+    internal Task<double> MaxFloat64Async(IGpuBuffer a, int size) => ExtremeFloat64Async(a, size, GpuFloat64Reduction.Max);
+
+    /// <summary>The task-returning form of <see cref="MinFloat64"/>.</summary>
+    internal Task<double> MinFloat64Async(IGpuBuffer a, int size) => ExtremeFloat64Async(a, size, GpuFloat64Reduction.Min);
+
+    private Task<double> ExtremeFloat64Async(IGpuBuffer a, int size, GpuFloat64Reduction reduction)
+    {
+        var input = Float64OperandUnchecked(a, size, nameof(a));
+        if (size == 0) throw new ArgumentException("An empty range has no minimum or maximum.", nameof(size));
+        return ReduceFloat64Async(input, null, size, reduction);
+    }
+
+    /// <summary>The task-returning form of <see cref="DotFloat64"/>.</summary>
+    internal Task<double> DotFloat64Async(IGpuBuffer a, IGpuBuffer b, int size)
+    {
+        var left = Float64OperandUnchecked(a, size, nameof(a));
+        var right = Float64OperandUnchecked(b, size, nameof(b));
+        return size == 0 ? Task.FromResult(0.0) : ReduceFloat64Async(left, right, size);
     }
 
     // Each pass folds blocks of WebGpuFloat64Kernels.ReduceBlock elements into one partial each, until one value is
     // left. The first pass multiplies by `second` when it is given (the dot product); every later pass sums partials.
-    private double ReduceFloat64(WebGpuBuffer first, WebGpuBuffer? second, int size, GpuFloat64Reduction reduction = GpuFloat64Reduction.Sum)
+    private async Task<double> ReduceFloat64Async(WebGpuBuffer first, WebGpuBuffer? second, int size, GpuFloat64Reduction reduction = GpuFloat64Reduction.Sum)
     {
         int block = WebGpuFloat64Kernels.ReduceBlock;
         int partials = (size + block - 1) / block;
@@ -154,37 +226,67 @@ public sealed partial class WebGpuBackend : IGpuFloat64Reductions, IGpuFloat64El
         {
             int outputs = (count + block - 1) / block;
             if (firstPass && second is not null)
-                Dispatch3BufferAsync("F64Dot", WebGpuFloat64Kernels.DotBlocks, "main", current, second, target,
-                    Uniforms(outputs, count), outputs).GetAwaiter().GetResult();
+                await Dispatch3BufferAsync("F64Dot", WebGpuFloat64Kernels.DotBlocks, "main", current, second, target,
+                    Uniforms(outputs, count), outputs).ConfigureAwait(false);
             else
-                Dispatch2BufferAsync(reduction == GpuFloat64Reduction.Sum ? "F64Sum" : reduction == GpuFloat64Reduction.Max ? "F64Max" : "F64Min",
+                await Dispatch2BufferAsync(reduction == GpuFloat64Reduction.Sum ? "F64Sum" : reduction == GpuFloat64Reduction.Max ? "F64Max" : "F64Min",
                     reduction == GpuFloat64Reduction.Sum ? WebGpuFloat64Kernels.SumBlocks : WebGpuFloat64Kernels.ExtremeBlocks(reduction == GpuFloat64Reduction.Max),
                     "main", current, target,
-                    Uniforms(outputs, count), outputs).GetAwaiter().GetResult();
+                    Uniforms(outputs, count), outputs).ConfigureAwait(false);
             firstPass = false;
             if (outputs == 1)
-                return BitConverter.ToDouble(DownloadByteBuffer(target, sizeof(double)), 0);
+            {
+                var bytes = new byte[sizeof(double)];
+                GpuLaunchProbe.OnReadback(bytes.Length, GpuBackendType.WebGpu);
+                await AsWebGpu(target).CopyBytesToAsync(bytes).ConfigureAwait(false);
+                return BitConverter.ToDouble(bytes, 0);
+            }
             current = target;
             target = ReferenceEquals(target, even) ? odd : even;
             count = outputs;
         }
     }
 
-    /// <inheritdoc/>
-    public void MatrixMultiplyFloat64(IGpuBuffer a, IGpuBuffer b, IGpuBuffer c, int m, int n, int k)
+    /// <summary>The task-returning form of <see cref="MatrixMultiplyFloat64"/>.</summary>
+    internal Task MatrixMultiplyFloat64Async(IGpuBuffer a, IGpuBuffer b, IGpuBuffer c, int m, int n, int k)
     {
         if (m <= 0) throw new ArgumentOutOfRangeException(nameof(m), m, "Matrix dimensions must be positive.");
         if (n <= 0) throw new ArgumentOutOfRangeException(nameof(n), n, "Matrix dimensions must be positive.");
         if (k <= 0) throw new ArgumentOutOfRangeException(nameof(k), k, "Matrix dimensions must be positive.");
-        var left = Float64Operand(a, checked(m * k), nameof(a));
-        var right = Float64Operand(b, checked(k * n), nameof(b));
-        var product = Float64Operand(c, checked(m * n), nameof(c));
+        var left = Float64OperandUnchecked(a, checked(m * k), nameof(a));
+        var right = Float64OperandUnchecked(b, checked(k * n), nameof(b));
+        var product = Float64OperandUnchecked(c, checked(m * n), nameof(c));
         if (ReferenceEquals(product, left) || ReferenceEquals(product, right)
             || product.BufferId == left.BufferId || product.BufferId == right.BufferId)
             throw new ArgumentException("The product buffer must not be one of the operands.", nameof(c));
         int elements = checked(m * n);
-        Dispatch3BufferAsync("F64MatMul", WebGpuFloat64Kernels.MatrixMultiply, "main", left, right, product,
-            Uniforms(elements, n, k), elements).GetAwaiter().GetResult();
+        return Dispatch3BufferAsync("F64MatMul", WebGpuFloat64Kernels.MatrixMultiply, "main", left, right, product,
+            Uniforms(elements, n, k), elements);
+    }
+
+    /// <summary>Queues a write of <paramref name="data"/> into the start of a Float64 buffer (no wait).</summary>
+    internal void UploadFloat64(IGpuBuffer buffer, double[] data)
+    {
+        if (data is null) throw new ArgumentNullException(nameof(data));
+        var target = Float64OperandUnchecked(buffer, data.Length, nameof(buffer));
+        if (data.Length == 0) return;
+        var bytes = new byte[data.Length * sizeof(double)];
+        Buffer.BlockCopy(data, 0, bytes, 0, bytes.Length);
+        GpuLaunchProbe.OnUpload(data, sizeof(double), GpuBackendType.WebGpu);
+        target.CopyBytesFrom(bytes);
+    }
+
+    /// <summary>Reads the first <paramref name="count"/> doubles of a Float64 buffer.</summary>
+    internal async Task<double[]> DownloadFloat64Async(IGpuBuffer buffer, int count)
+    {
+        var source = Float64OperandUnchecked(buffer, count, nameof(buffer));
+        var result = new double[count];
+        if (count == 0) return result;
+        var bytes = new byte[count * sizeof(double)];
+        GpuLaunchProbe.OnReadback(bytes.Length, GpuBackendType.WebGpu);
+        await source.CopyBytesToAsync(bytes).ConfigureAwait(false);
+        Buffer.BlockCopy(bytes, 0, result, 0, bytes.Length);
+        return result;
     }
 
     // A device copy moves 4-byte words as integers. A copy within one buffer would bind it read-only and writable at
