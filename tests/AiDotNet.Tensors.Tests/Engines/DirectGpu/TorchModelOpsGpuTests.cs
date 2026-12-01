@@ -520,6 +520,39 @@ public abstract class TorchModelOpsGpuTestsBase
         }
     }
 
+    [SkippableTheory]
+    [InlineData(3, 5)]
+    [InlineData(5, 3)]
+    [InlineData(1, 6)]
+    public void CausalFlashAttention_WithUnequalLengths_MatchesCpu(int seqQ, int seqK)
+    {
+        // FlashAttention's causal mask is top-left (key j <= query i), on the CPU and the CUDA/OpenCL kernels; the KV-cache
+        // offset i + (seqK - seqQ) belongs to the GQA/SDPA entry points. Vulkan ran FlashAttention through its SDPA
+        // kernel (bottom-right) and its softmax statistics through a top-left one, so a rectangular causal call disagreed
+        // with the CPU in the output and the gradients.
+        var gpu = GpuOrSkip();
+        var cpu = new CpuEngine();
+        const int b = 1, h = 2, d = 4;
+        var q = Rand(81, 1.0, b, h, seqQ, d);
+        var k = Rand(82, 1.0, b, h, seqK, d);
+        var v = Rand(83, 1.0, b, h, seqK, d);
+        var g = Rand(84, 1.0, b, h, seqQ, d);
+        double scale = 1.0 / Math.Sqrt(d);
+
+        var cy = cpu.FlashAttention(q, k, v, scale, true, out var cStats);
+        cpu.FlashAttentionBackward(g, q, k, v, cy, cStats, scale, true, out var cdq, out var cdk, out var cdv);
+        var gy = gpu.FlashAttention(Copy(q), Copy(k), Copy(v), scale, true, out var gStats);
+        gpu.FlashAttentionBackward(Copy(g), Copy(q), Copy(k), Copy(v), gy, gStats, scale, true,
+            out var gdq, out var gdk, out var gdv);
+
+        string what = $"FlashAttention causal seqQ={seqQ} seqK={seqK}";
+        AssertClose(what + " output", cy.ToArray(), gy.ToArray(), 1e-5);
+        AssertClose(what + " stats", cStats.ToArray(), gStats.ToArray(), 1e-5);
+        AssertClose(what + " dQ", cdq.ToArray(), gdq.ToArray(), 1e-4);
+        AssertClose(what + " dK", cdk.ToArray(), gdk.ToArray(), 1e-4);
+        AssertClose(what + " dV", cdv.ToArray(), gdv.ToArray(), 1e-4);
+    }
+
     [SkippableFact]
     public void LogSoftminOverANonLastAxis_OwnsItsDeviceResult()
     {

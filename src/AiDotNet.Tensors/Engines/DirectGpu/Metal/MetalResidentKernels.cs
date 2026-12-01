@@ -1402,14 +1402,15 @@ kernel void attention_forward_serial(
         uint maskOffset = (maskMode == 2u ? (b * heads + h) * queryLength * keyLength : 0u);
         for (uint i = 0; i < queryLength; ++i) {
             // KV-cache causal offset: query i is at absolute position i + (keyLength - queryLength); queryLength
-            // ==keyLength collapses to j > i (prefill), decode attends to the whole cached prefix.
-            uint qPos = i + (keyLength - queryLength);
+            // ==keyLength collapses to j > i (prefill), decode attends to the whole cached prefix. Signed: with
+            // queryLength > keyLength the first rows see no key (the unsigned difference wrapped and showed them all).
+            int qPos = int(i) + int(keyLength) - int(queryLength);
             float maximum = -INFINITY;
-            for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && j > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; maximum = max(maximum, score); }
+            for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && int(j) > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; maximum = max(maximum, score); }
             float sumExp = 0.0f;
-            for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && j > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; sumExp += exp(score - maximum); }
-            for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && j > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; float weight = sumExp > 0.0f ? exp(score - maximum) / sumExp : 0.0f; if (hasWeights != 0u) weights[weightOffset + i * keyLength + j] = weight; }
-            for (uint d = 0; d < dimension; ++d) { float sum = 0.0f; for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && j > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; sum += (sumExp > 0.0f ? exp(score - maximum) / sumExp : 0.0f) * value[keyOffset + j * dimension + d]; } output[queryOffset + i * dimension + d] = sum; }
+            for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && int(j) > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; sumExp += exp(score - maximum); }
+            for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && int(j) > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; float weight = sumExp > 0.0f ? exp(score - maximum) / sumExp : 0.0f; if (hasWeights != 0u) weights[weightOffset + i * keyLength + j] = weight; }
+            for (uint d = 0; d < dimension; ++d) { float sum = 0.0f; for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && int(j) > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; sum += (sumExp > 0.0f ? exp(score - maximum) / sumExp : 0.0f) * value[keyOffset + j * dimension + d]; } output[queryOffset + i * dimension + d] = sum; }
         }
     }
 }
@@ -1497,11 +1498,14 @@ kernel void grouped_attention_forward_serial(
     constant uint& scaleBits [[buffer(11)]], constant uint& causal [[buffer(12)]], constant uint& hasWeights [[buffer(13)]], uint gid [[thread_position_in_grid]])
 {
     if (gid != 0u) return; float scale = as_type<float>(scaleBits); uint headsPerGroup = queryHeads / keyHeads;
+    // Causal with the KV-cache alignment of the CPU and CUDA/OpenCL GQA: query i sees keys up to i + (keyLength -
+    // queryLength). It was top-left (j <= i), so a decode step saw only the first cached key.
+    int causalOffset = int(keyLength) - int(queryLength);
     for (uint b = 0; b < batch; ++b) for (uint qh = 0; qh < queryHeads; ++qh) { uint kh = qh / headsPerGroup, queryOffset = (b * queryHeads + qh) * queryLength * dimension, keyOffset = (b * keyHeads + kh) * keyLength * dimension, weightOffset = (b * queryHeads + qh) * queryLength * keyLength;
-        for (uint i = 0; i < queryLength; ++i) { float maximum = -INFINITY; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || j <= i) maximum = max(maximum, resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale);
-            float sumExp = 0.0f; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || j <= i) sumExp += exp(resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale - maximum);
-            if (hasWeights != 0u) for (uint j = 0; j < keyLength; ++j) weights[weightOffset + i * keyLength + j] = (causal != 0u && j > i) ? 0.0f : exp(resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale - maximum) / sumExp;
-            for (uint d = 0; d < dimension; ++d) { float sum = 0.0f; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || j <= i) sum += exp(resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale - maximum) / sumExp * value[keyOffset + j * dimension + d]; output[queryOffset + i * dimension + d] = sum; }
+        for (uint i = 0; i < queryLength; ++i) { float maximum = -INFINITY; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || int(j) <= int(i) + causalOffset) maximum = max(maximum, resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale);
+            float sumExp = 0.0f; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || int(j) <= int(i) + causalOffset) sumExp += exp(resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale - maximum);
+            if (hasWeights != 0u) for (uint j = 0; j < keyLength; ++j) weights[weightOffset + i * keyLength + j] = (causal != 0u && int(j) > int(i) + causalOffset) || sumExp <= 0.0f ? 0.0f : exp(resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale - maximum) / sumExp;
+            for (uint d = 0; d < dimension; ++d) { float sum = 0.0f; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || int(j) <= int(i) + causalOffset) sum += exp(resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale - maximum) / max(sumExp, 1.0e-30f) * value[keyOffset + j * dimension + d]; output[queryOffset + i * dimension + d] = sum; }
         }
     }
 }

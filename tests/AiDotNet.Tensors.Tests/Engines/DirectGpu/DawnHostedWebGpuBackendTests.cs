@@ -129,6 +129,43 @@ public sealed class DawnHostedWebGpuBackendTests
             ((IArgExtremeRowLaunchCounter)backend).ArgExtremeRowLaunches - launches);
     }
 
+    [SkippableTheory]
+    [InlineData(3, 5)]
+    [InlineData(5, 3)]
+    [InlineData(1, 6)]
+    public void CausalFlashAttention_WithUnequalLengths_MatchesCpu(int seqQ, int seqK)
+    {
+        // FlashAttention's causal mask is top-left (key j <= query i) on the CPU and the CUDA/OpenCL kernels. WebGPU ran
+        // its forward through the SDPA kernel's KV-cache alignment (bottom-right) and its backward top-left.
+        var backend = DawnHostedWebGpu.BackendOrSkip();
+        using var direct = new DirectGpuEngine(backend, borrowsBackend: true);
+        using var gpu = new DirectGpuTensorEngine(direct);
+        var cpu = new CpuEngine();
+        var rng = new Random(81);
+        AiDotNet.Tensors.LinearAlgebra.Tensor<float> Rand(int s)
+        {
+            var data = new float[2 * s * 4];
+            for (int i = 0; i < data.Length; i++) data[i] = (float)(rng.NextDouble() * 2 - 1);
+            return new AiDotNet.Tensors.LinearAlgebra.Tensor<float>(data, new[] { 1, 2, s, 4 });
+        }
+        AiDotNet.Tensors.LinearAlgebra.Tensor<float> Copy(AiDotNet.Tensors.LinearAlgebra.Tensor<float> t)
+            => new(t.ToArray(), (int[])t._shape.Clone());
+        var q = Rand(seqQ); var k = Rand(seqK); var v = Rand(seqK); var g = Rand(seqQ);
+        double scale = 0.5;
+        var cy = cpu.FlashAttention(q, k, v, scale, true, out var cStats);
+        cpu.FlashAttentionBackward(g, q, k, v, cy, cStats, scale, true, out var cdq, out var cdk, out var cdv);
+        var gy = gpu.FlashAttention(Copy(q), Copy(k), Copy(v), scale, true, out var gStats);
+        gpu.FlashAttentionBackward(Copy(g), Copy(q), Copy(k), Copy(v), gy, gStats, scale, true, out var gdq, out var gdk, out var gdv);
+        void Close(string what, AiDotNet.Tensors.LinearAlgebra.Tensor<float> expected, AiDotNet.Tensors.LinearAlgebra.Tensor<float> actual)
+        {
+            float[] e = expected.ToArray(), a = actual.ToArray();
+            for (int i = 0; i < e.Length; i++)
+                Assert.True(Math.Abs(e[i] - a[i]) <= 1e-4, $"{what} seqQ={seqQ} seqK={seqK} [{i}]: gpu {a[i]}, cpu {e[i]}");
+        }
+        Close("output", cy, gy); Close("stats", cStats, gStats);
+        Close("dQ", cdq, gdq); Close("dK", cdk, gdk); Close("dV", cdv, gdv);
+    }
+
     [SkippableFact]
     public void BorrowedEngineDisposal_PreservesSharedBackend()
     {

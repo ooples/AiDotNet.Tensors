@@ -588,6 +588,7 @@ layout(set = 0, binding = 5) readonly buffer Mask { float maskData[]; };
 layout(push_constant) uniform Params {
     uint batch; uint queryHeads; uint kvHeads; uint seqQ; uint seqK; uint headDim;
     float scale; uint causal; uint writeWeights; uint maskMode; uint maskBatchStride; float softcap;
+    int causalOffset;
 };
 float attentionScore(uint batchIndex, uint queryHead, uint kvHead, uint queryIndex, uint keyIndex) {
     uint queryOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
@@ -612,9 +613,11 @@ void main() {
     uint row = gl_GlobalInvocationID.x;
     if (row >= batch * queryHeads * seqQ) return;
     uint queryIndex = row % seqQ;
-    // KV-cache causal offset: query row queryIndex is at absolute position queryIndex + (seqK - seqQ);
-    // seqQ==seqK collapses to keyIndex > queryIndex (prefill), decode attends to the whole cached prefix.
-    uint qPos = queryIndex + (seqK - seqQ);
+    // Causal: query row queryIndex sees keys up to queryIndex + causalOffset. SDPA/GQA pass the KV-cache offset
+    // seqK - seqQ (bottom-right: a decode step attends to the whole cached prefix); FlashAttention passes 0 (top-left),
+    // as the CPU and the CUDA/OpenCL kernels do. Signed: with seqQ > seqK the first rows see no key at all, where the
+    // unsigned seqK - seqQ wrapped and let them see every key.
+    int qPos = int(queryIndex) + causalOffset;
     uint q = row / seqQ;
     uint queryHead = q % queryHeads;
     uint batchIndex = q / queryHeads;
@@ -622,19 +625,19 @@ void main() {
     uint kvHead = queryHead / queriesPerKv;
     float rowMax = -3.402823466e+38;
     for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
-        if ((causal != 0u && keyIndex > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex)) continue;
+        if ((causal != 0u && int(keyIndex) > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex)) continue;
         rowMax = max(rowMax, attentionScore(batchIndex, queryHead, kvHead, queryIndex, keyIndex));
     }
     float denominator = 0.0;
     for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
-        if ((causal != 0u && keyIndex > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex)) continue;
+        if ((causal != 0u && int(keyIndex) > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex)) continue;
         denominator += exp(attentionScore(batchIndex, queryHead, kvHead, queryIndex, keyIndex) - rowMax);
     }
     uint weightOffset = row * seqK;
     if (writeWeights != 0u) {
         for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
             float weight = 0.0;
-            if ((causal == 0u || keyIndex <= qPos) && !attentionMasked(batchIndex, queryHead, queryIndex, keyIndex) && denominator > 0.0)
+            if ((causal == 0u || int(keyIndex) <= qPos) && !attentionMasked(batchIndex, queryHead, queryIndex, keyIndex) && denominator > 0.0)
                 weight = exp(attentionScore(batchIndex, queryHead, kvHead, queryIndex, keyIndex) - rowMax) / denominator;
             weightData[weightOffset + keyIndex] = weight;
         }
@@ -644,7 +647,7 @@ void main() {
     for (uint d0 = 0u; d0 < headDim; ++d0) {
         float sum = 0.0;
         for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
-            if ((causal != 0u && keyIndex > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex) || denominator <= 0.0) continue;
+            if ((causal != 0u && int(keyIndex) > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex) || denominator <= 0.0) continue;
             float weight = exp(attentionScore(batchIndex, queryHead, kvHead, queryIndex, keyIndex) - rowMax) / denominator;
             sum += weight * valueData[valueOffset + keyIndex * headDim + d0];
         }
@@ -659,7 +662,7 @@ layout(set = 0, binding = 2) readonly buffer Bias { float biasData[]; };
 layout(set = 0, binding = 3) writeonly buffer Stats { float statsData[]; };
 layout(push_constant) uniform Params {
     uint batch; uint heads; uint seqQ; uint seqK; uint headDim; float scale;
-    uint causal; uint hasBias; uint biasBatchStride;
+    uint causal; uint hasBias; uint biasBatchStride; int causalOffset;
 };
 void main(){
     uint row=gl_GlobalInvocationID.x;if(row>=batch*heads*seqQ)return;
@@ -668,9 +671,9 @@ void main(){
     uint keyBase=(batchIndex*heads+head)*seqK*headDim;
     uint biasBase=batchIndex*biasBatchStride+head*seqQ*seqK+queryIndex*seqK;
     float rowMax=-3.402823466e+38;
-    for(uint keyIndex=0u;keyIndex<seqK;++keyIndex){if(causal!=0u&&keyIndex>queryIndex)continue;float score=0.0;for(uint d=0u;d<headDim;++d)score+=queryData[queryOffset+d]*keyData[keyBase+keyIndex*headDim+d];score*=scale;if(hasBias!=0u)score+=biasData[biasBase+keyIndex];rowMax=max(rowMax,score);}
+    for(uint keyIndex=0u;keyIndex<seqK;++keyIndex){if(causal!=0u&&int(keyIndex)>int(queryIndex)+causalOffset)continue;float score=0.0;for(uint d=0u;d<headDim;++d)score+=queryData[queryOffset+d]*keyData[keyBase+keyIndex*headDim+d];score*=scale;if(hasBias!=0u)score+=biasData[biasBase+keyIndex];rowMax=max(rowMax,score);}
     float rowSum=0.0;
-    for(uint keyIndex=0u;keyIndex<seqK;++keyIndex){if(causal!=0u&&keyIndex>queryIndex)continue;float score=0.0;for(uint d=0u;d<headDim;++d)score+=queryData[queryOffset+d]*keyData[keyBase+keyIndex*headDim+d];score*=scale;if(hasBias!=0u)score+=biasData[biasBase+keyIndex];rowSum+=exp(score-rowMax);}
+    for(uint keyIndex=0u;keyIndex<seqK;++keyIndex){if(causal!=0u&&int(keyIndex)>int(queryIndex)+causalOffset)continue;float score=0.0;for(uint d=0u;d<headDim;++d)score+=queryData[queryOffset+d]*keyData[keyBase+keyIndex*headDim+d];score*=scale;if(hasBias!=0u)score+=biasData[biasBase+keyIndex];rowSum+=exp(score-rowMax);}
     statsData[row]=rowMax+log(max(rowSum,1.0e-20));
 }";
 
@@ -683,7 +686,7 @@ layout(set = 0, binding = 4) readonly buffer Weights { float weightData[]; };
 layout(set = 0, binding = 5) writeonly buffer Grad { float gradData[]; };
 layout(push_constant) uniform Params {
     uint batch; uint queryHeads; uint kvHeads; uint seqQ; uint seqK; uint headDim;
-    float scale; uint causal; uint operation; uint queriesPerKv;
+    float scale; uint causal; uint operation; uint queriesPerKv; int causalOffset;
 };
 float gradAttention(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex, uint kvHead) {
     uint goOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
@@ -693,8 +696,8 @@ float gradAttention(uint batchIndex, uint queryHead, uint queryIndex, uint keyIn
     return sum;
 }
 float gradScore(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex, uint kvHead) {
-    uint qPos = queryIndex + (seqK - seqQ);   // as the forward: the query position among the keys
-    if (causal != 0u && keyIndex > qPos) return 0.0;
+    // As the forward: query row queryIndex sees keys up to queryIndex + causalOffset (signed).
+    if (causal != 0u && int(keyIndex) > int(queryIndex) + causalOffset) return 0.0;
     uint weightOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * seqK;
     float dot = 0.0;
     for (uint j = 0u; j < seqK; ++j)

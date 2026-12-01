@@ -4768,14 +4768,15 @@ struct AttentionForwardParams {
     store_stats: u32,
     boolean_mask_mode: u32,
     softcap: f32,
-    _pad3: u32,
+    causal_offset: i32,
 }
 @group(0) @binding(7) var<uniform> attention_params: AttentionForwardParams;
 
 fn attention_forward_excluded(b: u32, q_head: u32, q_pos: u32, k_pos: u32) -> bool {
-    // KV-cache causal offset: query q_pos sits at absolute position q_pos + (seq_k - seq_q); seq_q==seq_k
-    // collapses to k_pos > q_pos (prefill), while a decode step attends to the whole cached prefix.
-    if (attention_params.is_causal != 0u && k_pos > q_pos + (attention_params.seq_k - attention_params.seq_q)) { return true; }
+    // Causal: query q_pos sees keys up to q_pos + causal_offset. SDPA/GQA pass the KV-cache offset seq_k - seq_q
+    // (bottom-right: a decode step attends to the whole cached prefix); FlashAttention passes 0 (top-left), as the
+    // CPU and CUDA/OpenCL do. Signed, so with seq_q > seq_k the first rows see no key (the u32 difference wrapped).
+    if (attention_params.is_causal != 0u && i32(k_pos) > i32(q_pos) + attention_params.causal_offset) { return true; }
     if (attention_params.boolean_mask_mode == 0u) { return false; }
     var mask_base: u32 = 0u;
     if (attention_params.boolean_mask_mode == 2u) {
@@ -9779,12 +9780,12 @@ struct AttentionBackwardResidentParams {
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
-    _pad3: u32,
+    causal_offset: i32,
 }
 @group(0) @binding(8) var<uniform> backward_params: AttentionBackwardResidentParams;
 
 fn attention_backward_resident_score(b: u32, q_head: u32, kv_head: u32, q_pos: u32, k_pos: u32) -> f32 {
-    if (backward_params.is_causal != 0u && k_pos > q_pos) {
+    if (backward_params.is_causal != 0u && i32(k_pos) > i32(q_pos) + backward_params.causal_offset) {
         return -3.402823e+38;
     }
 

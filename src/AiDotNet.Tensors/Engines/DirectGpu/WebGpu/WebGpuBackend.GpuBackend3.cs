@@ -32,7 +32,7 @@ public sealed partial class WebGpuBackend
     private static float[] MakeAttentionParams(
         int batch, int numQHeads, int numKVHeads, int seqQ, int seqK, int headDim,
         int queriesPerKV, float scale, bool isCausal, bool hasBias, int biasBatchStride,
-        bool flag0, bool flag1 = false, int booleanMaskMode = 0, float softcap = 0f)
+        bool flag0, bool flag1 = false, int booleanMaskMode = 0, float softcap = 0f, int causalOffset = 0)
     {
         return new float[]
         {
@@ -50,7 +50,9 @@ public sealed partial class WebGpuBackend
             BitConverter.Int32BitsToSingle(flag0 ? 1 : 0),
             BitConverter.Int32BitsToSingle(flag1 ? 1 : 0),
             BitConverter.Int32BitsToSingle(booleanMaskMode),
-            softcap, 0
+            softcap,
+            // The causal diagonal (signed): key j is visible to query i when j <= i + causalOffset.
+            BitConverter.Int32BitsToSingle(causalOffset)
         };
     }
 
@@ -58,7 +60,8 @@ public sealed partial class WebGpuBackend
         IGpuBuffer query, IGpuBuffer key, IGpuBuffer value, IGpuBuffer output,
         IGpuBuffer? attentionWeights, IGpuBuffer? softmaxStats, IGpuBuffer? attentionBias,
         int batch, int numQHeads, int numKVHeads, int seqQ, int seqK, int headDim,
-        float scale, bool isCausal, int biasBatchStride, int booleanMaskMode = 0, float softcap = 0f)
+        float scale, bool isCausal, int biasBatchStride, int booleanMaskMode = 0, float softcap = 0f,
+        int? causalOffset = null)
     {
         if (numKVHeads <= 0 || numQHeads <= 0 || numQHeads % numKVHeads != 0)
             throw new ArgumentException("The number of query heads must be divisible by the number of KV heads.");
@@ -94,7 +97,8 @@ public sealed partial class WebGpuBackend
 
         var uniforms = MakeAttentionParams(batch, numQHeads, numKVHeads, seqQ, seqK, headDim,
             queriesPerKV, scale, isCausal, attentionBias is not null, biasBatchStride,
-            attentionWeights is not null, softmaxStats is not null, booleanMaskMode, softcap);
+            attentionWeights is not null, softmaxStats is not null, booleanMaskMode, softcap,
+            causalOffset ?? seqK - seqQ);
         IGpuBuffer dummy = SharedDummyBuffer;
         DispatchNBufferAsync("AttentionResident", WebGpuKernels.AttentionSource, "attention_forward_resident",
             new[]
@@ -109,7 +113,7 @@ public sealed partial class WebGpuBackend
         IGpuBuffer? attentionWeights, IGpuBuffer? attentionBias,
         IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
         int batch, int numQHeads, int numKVHeads, int seqQ, int seqK, int headDim,
-        float scale, bool isCausal, int queriesPerKV, int biasBatchStride)
+        float scale, bool isCausal, int queriesPerKV, int biasBatchStride, int? causalOffset = null)
     {
         if (queriesPerKV <= 0 || (numQHeads - 1) / queriesPerKV >= numKVHeads)
             throw new ArgumentOutOfRangeException(nameof(queriesPerKV),
@@ -142,7 +146,7 @@ public sealed partial class WebGpuBackend
 
         var uniforms = MakeAttentionParams(batch, numQHeads, numKVHeads, seqQ, seqK, headDim,
             queriesPerKV, scale, isCausal, attentionBias is not null, biasBatchStride,
-            attentionWeights is not null);
+            attentionWeights is not null, causalOffset: causalOffset ?? seqK - seqQ);
         IGpuBuffer dummy = SharedDummyBuffer;
         var queryBuffers = new[]
         {
@@ -218,8 +222,9 @@ public sealed partial class WebGpuBackend
         IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
     {
         if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
+        // FlashAttention's causal mask is top-left (offset 0), as on the CPU and the CUDA/OpenCL flash kernels.
         AttentionForwardResident(query, key, value, output, null, softmaxStats, attentionBias,
-            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride);
+            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride, causalOffset: 0);
     }
 
     public void FlashAttentionBackward(IGpuBuffer gradOutput, IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
@@ -231,7 +236,7 @@ public sealed partial class WebGpuBackend
         if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         AttentionBackwardResident(gradOutput, query, key, value, null, attentionBias,
             gradQuery, gradKey, gradValue, batch, numHeads, numHeads, seqQ, seqK, headDim,
-            scale, isCausal, 1, biasBatchStride);
+            scale, isCausal, 1, biasBatchStride, causalOffset: 0);
     }
 
     public void GroupedQueryAttention(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
