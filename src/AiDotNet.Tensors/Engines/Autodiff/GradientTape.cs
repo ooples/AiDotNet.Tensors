@@ -3236,10 +3236,19 @@ public sealed class GradientTape<T> : IDisposable
     /// <para>The scan runs from the newest entry back to the target's producer (every consumer of the old value was
     /// recorded after it), so its cost is the ops since the producer, not the tape length.</para>
     /// </remarks>
-    internal Tensor<T> RebaseForInPlace(Tensor<T> target)
+    internal Tensor<T> RebaseForInPlace(Tensor<T> target, DirectGpuTensorEngine? snapshotEngine)
     {
         if (target is null) throw new ArgumentNullException(nameof(target));
-        var old = (Tensor<T>)target.Clone();
+        // Keep the pre-write value in independent device storage when the executing engine owns it.
+        // Other storage and custom tensor implementations retain their normal Clone semantics.
+        var old = snapshotEngine is not null && target.GetType() == typeof(Tensor<T>) && !target.IsSparse && !target.IsView
+            && !Compilation.GraphMode.IsActive && target._gpuBackend is { } owner && ReferenceEquals(owner, snapshotEngine.PlacementBackend)
+            ? snapshotEngine.TryCloneOwnedOnDevice(target)
+            : null;
+        if (old is null)
+            old = (Tensor<T>)target.Clone();
+        else
+            old.Layout = target.Layout;
         // The target stays the caller's: a release of recorded outputs at tape end must not free it.
         (_inPlaceTargets ??= new System.Runtime.CompilerServices.ConditionalWeakTable<Tensor<T>, object>())
             .GetValue(target, _ => InPlaceTargetMark);

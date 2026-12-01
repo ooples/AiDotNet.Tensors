@@ -5771,7 +5771,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         if (_releasedUnusedMemory || !ReleaseUnusedMemoryBeforeCapture) return;
         _releasedUnusedMemory = true;
         ReleaseTraceTimeDeviceCopies();
-        gte.ReleaseUnusedDeviceMemory();
+        gte.ReleaseUnusedDeviceMemory(beforeFirstResidentStep: true);
     }
 
     /// <summary>

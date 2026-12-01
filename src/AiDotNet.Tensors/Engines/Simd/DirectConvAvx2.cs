@@ -760,7 +760,8 @@ internal static partial class DirectConvAvx2
         // order: [tap][input lane][output lane]. The source reads stay within Block rows of
         // Block*taps contiguous floats, so both sides stream instead of striding a cache line per
         // store (the old lane-outer order touched every destination line Block times).
-        CpuParallelSettings.ParallelForOrSerial(0, (packedOut / Block) * packedInBlocks, (long)outChannels * inChannels * taps, [MethodImpl(Hot)] (task) =>
+        // The transpose writes each scratch lane before the second transpose reads it.
+        CpuParallelSettings.ParallelForOrSerial(0, (packedOut / Block) * packedInBlocks, (long)outChannels * inChannels * taps, [SkipLocalsInit, MethodImpl(Hot)] (task) =>
         {
             int ob = task / packedInBlocks, ib = task % packedInBlocks;
             fixed (float* ps = source)
@@ -955,7 +956,8 @@ internal static partial class DirectConvAvx2
     /// Each output's FMA chain is unchanged (from zero, input blocks, taps and channels in order), so the result is
     /// bit-identical to the single-pass tile; an accumulating call adds the finished sum to the output, as that tile did.
     /// </remarks>
-    [MethodImpl(Hot)]
+    // Each run writes its schedule and seeds every active stage slot on the first input pass.
+    [SkipLocalsInit, MethodImpl(Hot)]
     private static unsafe void ForwardTileRuns(float[] packedInput, float[] packedKernel, int kernelOffset, float[] output, int outputOffset,
         bool accumulate, in ForwardGeometry g, int tile, int first, int last, bool interleaved)
     {
@@ -968,6 +970,9 @@ internal static partial class DirectConvAvx2
         int pass = ForwardRunInputBlocksPerPass(inBlocks, taps);
         int channelBase = tile * OutputBlocksPerTile * Block;
         float* stage = stackalloc float[(MaxForwardRunPositions + RowPositions512) * 32];
+        // An empty channel dimension has no first input pass to seed the scratch tile.
+        if (inBlocks == 0)
+            new Span<float>(stage, (MaxForwardRunPositions + RowPositions512) * 32).Clear();
         // The run's receptive-field origins, computed once per run (InputOrigin divides; per triple and pass it was a
         // tenth of the forward's time) and stepped along a grid row; the tail repeats the last real position.
         int* origin = stackalloc int[MaxForwardRunPositions + RowPositions512];
@@ -1793,7 +1798,8 @@ internal static partial class DirectConvAvx2
     /// column group x output-channel half) running over a chunk before the next, with each pass's accumulators parked
     /// in a small stack buffer between chunks: a whole-plane sweep per pass re-streamed the operands from L2.
     /// </summary>
-    [MethodImpl(Hot)]
+    // The explicit clear below initializes every accumulator, including partial column groups.
+    [SkipLocalsInit, MethodImpl(Hot)]
     private static unsafe void BackwardKernelTile(float[] packedInput, float[] packedGrad, int[] offsets, float[] dest, int destOffset,
         bool accumulate, int ob, int ib, int batchBegin, int batchEnd, int inChannels, int outBlocks, int paddedW, int planeIn,
         int kernelHeight, int kernelWidth, int dilationH, int dilationW, int positions)
