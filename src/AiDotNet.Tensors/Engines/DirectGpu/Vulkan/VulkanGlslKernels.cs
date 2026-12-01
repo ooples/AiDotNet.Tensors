@@ -106,7 +106,8 @@ void main() {
             // GLSL atanh is undefined for |x| >= 1, and drivers return finite garbage there (0.82 for an input above 1 on
             // an AMD Radeon). IEEE atanh: NaN outside [-1, 1], +-Inf at +-1, NaN passed through.
             float ax = abs(x);
-            if (ax < 1.0) y = atanh(x);
+            if (isnan(x)) y = x;
+            else if (ax < 1.0) y = atanh(x);
             else if (ax == 1.0) y = x > 0.0 ? uintBitsToFloat(F32_POS_INF_BITS) : uintBitsToFloat(0xff800000u);
             else y = uintBitsToFloat(0x7fc00000u);
             break;
