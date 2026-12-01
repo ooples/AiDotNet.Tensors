@@ -102,7 +102,15 @@ void main() {
         case 19u: y = cosh(x); break;
         case 20u: y = asinh(x); break;
         case 21u: y = acosh(x); break;
-        case 22u: y = atanh(x); break;
+        case 22u: {
+            // GLSL atanh is undefined for |x| >= 1, and drivers return finite garbage there (0.82 for an input above 1 on
+            // an AMD Radeon). IEEE atanh: NaN outside [-1, 1], +-Inf at +-1, NaN passed through.
+            float ax = abs(x);
+            if (ax < 1.0) y = atanh(x);
+            else if (ax == 1.0) y = x > 0.0 ? uintBitsToFloat(F32_POS_INF_BITS) : uintBitsToFloat(0xff800000u);
+            else y = uintBitsToFloat(0x7fc00000u);
+            break;
+        }
         case 23u: y = 1.0 / x; break;
         case 24u: y = sign(x) * pow(abs(x), 0.3333333333333333); break;
         case 27u: y = floor(x); break;
@@ -127,6 +135,14 @@ void main() {
         }
         case 41u: y = max(v1, 10.0 * log(max(1e-10, x / v0)) * 0.4342944819032518); break;
         case 42u: y = v0 * pow(10.0, x / 10.0); break;
+        case 43u: {
+            // tanh: a driver's exp-based tanh overflows to Inf / Inf = NaN for large |x|. In float tanh is
+            // exactly +-1 from |x| >= 9.01, so clamping to 10 is exact; NaN is passed through (GLSL clamp of NaN is
+            // undefined).
+            uint xa = floatBitsToUint(x) & F32_ABS_MASK;
+            y = xa > F32_POS_INF_BITS ? x : tanh(clamp(x, -10.0, 10.0));
+            break;
+        }
         default: y = x; break;
     }
     b[idx] = y;
@@ -564,10 +580,15 @@ float attentionScore(uint batchIndex, uint queryHead, uint kvHead, uint queryInd
     for (uint d0 = 0u; d0 < headDim; ++d0) score += queryData[queryOffset + d0] * keyData[keyOffset + d0];
     float logit = score * scale;
     // Attention-logit soft-cap (Gemma-2): softcap * tanh(logit / softcap); softcap<=0 disables.
-    return softcap > 0.0 ? softcap * tanh(clamp(logit / softcap, -10.0, 10.0)) : logit;
+    logit = softcap > 0.0 ? softcap * tanh(clamp(logit / softcap, -10.0, 10.0)) : logit;
+    // maskMode 3: an ADDITIVE per-head bias [batch?, heads, seqQ, seqK] (FlashAttention's attentionBias), batch
+    // stride maskBatchStride (0 when shared across the batch). Modes 1 and 2 are boolean keep-masks instead.
+    if (maskMode == 3u)
+        logit += maskData[batchIndex * maskBatchStride + (queryHead * seqQ + queryIndex) * seqK + keyIndex];
+    return logit;
 }
 bool attentionMasked(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex) {
-    if (maskMode == 0u) return false;
+    if (maskMode == 0u || maskMode == 3u) return false;
     uint maskOffset = maskMode == 2u ? batchIndex * maskBatchStride + queryHead * seqQ * seqK : 0u;
     return maskData[maskOffset + queryIndex * seqK + keyIndex] == 0.0;
 }
@@ -646,7 +667,7 @@ layout(set = 0, binding = 4) readonly buffer Weights { float weightData[]; };
 layout(set = 0, binding = 5) writeonly buffer Grad { float gradData[]; };
 layout(push_constant) uniform Params {
     uint batch; uint queryHeads; uint kvHeads; uint seqQ; uint seqK; uint headDim;
-    float scale; uint causal; uint operation;
+    float scale; uint causal; uint operation; uint queriesPerKv;
 };
 float gradAttention(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex, uint kvHead) {
     uint goOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
@@ -667,7 +688,9 @@ float gradScore(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex,
 }
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    uint queriesPerKv = queryHeads / kvHeads;
+    // KV head h owns query heads [h * queriesPerKv, (h + 1) * queriesPerKv) clipped to queryHeads, the CPU
+    // reference's mapping. queriesPerKv is the caller's, not queryHeads / kvHeads: a query head past
+    // kvHeads * queriesPerKv belongs to no KV head and has a zero gradient.
     if (operation == 0u) {
         if (idx >= batch * queryHeads * seqQ * headDim) return;
         uint dim = idx % headDim;
@@ -675,6 +698,7 @@ void main() {
         uint queryIndex = q % seqQ; q /= seqQ;
         uint queryHead = q % queryHeads; uint batchIndex = q / queryHeads;
         uint kvHead = queryHead / queriesPerKv;
+        if (kvHead >= kvHeads) { gradData[idx] = 0.0; return; }
         uint keyBase = (batchIndex * kvHeads + kvHead) * seqK * headDim;
         float sum = 0.0;
         for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex)
@@ -687,7 +711,8 @@ void main() {
         uint keyIndex = q % seqK; q /= seqK;
         uint kvHead = q % kvHeads; uint batchIndex = q / kvHeads;
         float sum = 0.0;
-        for (uint queryHead = kvHead * queriesPerKv; queryHead < (kvHead + 1u) * queriesPerKv; ++queryHead) {
+        uint queryHeadEnd = min((kvHead + 1u) * queriesPerKv, queryHeads);
+        for (uint queryHead = kvHead * queriesPerKv; queryHead < queryHeadEnd; ++queryHead) {
             uint weightHeadOffset = (batchIndex * queryHeads + queryHead) * seqQ * seqK;
             for (uint queryIndex = 0u; queryIndex < seqQ; ++queryIndex) {
                 if (operation == 2u) {

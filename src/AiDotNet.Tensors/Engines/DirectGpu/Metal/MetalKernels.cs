@@ -789,9 +789,10 @@ kernel void tanh_activation(
     uint gid [[thread_position_in_grid]])
 {
     if (gid < size) {
-        // Clamp to avoid NaN on some GPU drivers; tanh saturates to +/-1 for |x| > ~10
-        float x = clamp(A[gid], -20.0f, 20.0f);
-        B[gid] = tanh(x);
+        // Clamp to avoid NaN on some GPU drivers; tanh saturates to +/-1 for |x| > ~10. MSL clamp is fmin(fmax(..)),
+        // which turns a NaN into the lower bound, so a NaN input is passed through instead.
+        float v = A[gid];
+        B[gid] = isnan(v) ? v : tanh(clamp(v, -20.0f, 20.0f));
     }
 }
 
@@ -1695,8 +1696,13 @@ kernel void atanh_kernel(
     uint gid [[thread_position_in_grid]])
 {
     if (gid < size) {
-        float x = clamp_value(A[gid], -0.9999999f, 0.9999999f);
-        B[gid] = 0.5f * log((1.0f + x) / (1.0f - x));
+        // IEEE atanh: NaN outside [-1, 1], +-Inf at +-1, NaN passed through. Clamping into the open interval
+        // returned a finite ~8.3 for every |x| >= 1 instead.
+        float x = A[gid];
+        float ax = fabs(x);
+        if (ax < 1.0f) B[gid] = 0.5f * log((1.0f + x) / (1.0f - x));
+        else if (ax == 1.0f) B[gid] = x > 0.0f ? as_type<float>(0x7f800000u) : as_type<float>(0xff800000u);
+        else B[gid] = as_type<float>(0x7fc00000u);
     }
 }
 
