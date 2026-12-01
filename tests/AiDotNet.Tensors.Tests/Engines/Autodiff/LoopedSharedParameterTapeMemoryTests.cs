@@ -14,7 +14,11 @@ using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Engines.Autodiff;
 
-[Collection("Sequential")]
+// These tests assign the process-wide AiDotNetEngine.Current around their tape loops. "Sequential" had no collection
+// definition, so it ran in parallel with every other collection, and a test elsewhere assigning Current mid-loop sent
+// the backward to another engine, which left this engine's device intermediates live (8 owned buffers, not 4-5, on
+// CI). EngineCurrentGlobalState disables parallelization for exactly this state.
+[Collection("EngineCurrentGlobalState")]
 public class LoopedSharedParameterTapeMemoryTests
 {
     private static Tensor<float> CreateDeterministicTensor(int seed, params int[] shape)
