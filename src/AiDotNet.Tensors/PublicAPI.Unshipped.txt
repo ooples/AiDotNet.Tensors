@@ -2509,3 +2509,7 @@ const AiDotNet.Tensors.Engines.DistillationLossComponents.Rows = 4 -> int
 const AiDotNet.Tensors.Engines.DistillationLossComponents.LabeledRows = 5 -> int
 const AiDotNet.Tensors.Engines.DistillationLossComponents.Count = 6 -> int
 const AiDotNet.Tensors.Engines.DistillationLossComponents.MaxExactFloatCount = 16777216 -> int
+static AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.MatrixCoreGemm.get -> bool
+static AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.MatrixCoreGemm.set -> void
+static AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.MatrixCoreReducedPrecision.get -> bool
+static AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.MatrixCoreReducedPrecision.set -> void

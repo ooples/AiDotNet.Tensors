@@ -685,57 +685,100 @@ internal static class MoeKernelTemplate
     // h13 holds 2F floats per row; F2 is spelled out so every kernel keeps the same int list.
     private static string WithF2(string body) => body.Replace("F2", "(2 * F)");
 
+    /// <summary>
+    /// What a grouped GEMM kernel reads and writes, in the body conventions: its buffers (binding order), the A operand at
+    /// (arow, acol), the B operand at (brow, bcol) of expert g, the epilogue storing v at (row, col), whether B is staged
+    /// reduction-index-fastest (stored [.., n, k]), and the buffers it writes. Every variant of a grouped GEMM (FMA,
+    /// tensor-core, matrix-core) is built from these.
+    /// </summary>
+    internal sealed class GemmOperands
+    {
+        internal GemmOperands(string[] buffers, string loadA, string loadB, string store, bool transposedB, int[] written)
+        {
+            Buffers = buffers; LoadA = loadA; LoadB = loadB; Store = store; TransposedB = transposedB; Written = written;
+        }
+
+        internal string[] Buffers { get; }
+        internal string LoadA { get; }
+        internal string LoadB { get; }
+        internal string Store { get; }
+        internal bool TransposedB { get; }
+        internal int[] Written { get; }
+    }
+
+    /// <summary>The operands of the grouped GEMM <paramref name="name"/> (<see cref="Up"/>, <see cref="Down"/>,
+    /// <see cref="DAct"/>, <see cref="DX"/>); <paramref name="bf16Weights"/> reads the forward's weights as packed bf16.</summary>
+    internal static GemmOperands Operands(string name, bool bf16Weights = false)
+    {
+        if (bf16Weights && name != Up && name != Down)
+            throw new System.ArgumentException($"'{name}' has no bf16-weight variant.", nameof(name));
+        switch (name)
+        {
+            case Up:
+                return new(new[] { "xin", "perm", "w1", "w3", "ends", "h13" },
+                    "xin[(TOINT(perm[arow]) / TOPK) * Kd + acol]",
+                    bf16Weights
+                        ? "bcol < F ? " + Bf16At("w1", "(g * Kd + brow) * F + bcol") + " : " + Bf16At("w3", "(g * Kd + brow) * F + bcol - F")
+                        : "bcol < F ? w1[(g * Kd + brow) * F + bcol] : w3[(g * Kd + brow) * F + bcol - F]",
+                    "h13[row * F2 + col] = v;", false, new[] { 5 });
+            case Down:
+                return new(new[] { "h13", "w2", "ends", "o" }, Act,
+                    bf16Weights ? Bf16At("w2", "(g * Kd + brow) * N + bcol") : "w2[(g * Kd + brow) * N + bcol]",
+                    "o[row * N + col] = v;", false, new[] { 3 });
+            case DAct:
+                return new(new[] { "dy", "perm", "gates", "w2", "ends", "h13", "dh13" },
+                    "gates[TOINT(perm[arow])] * dy[(TOINT(perm[arow]) / TOPK) * Kd + acol]",
+                    "w2[(g * N + bcol) * Kd + brow]",
+                    "float h = h13[row * F2 + col]; float u = h13[row * F2 + F + col]; float sg = 1.0f / (1.0f + EXP(-h)); "
+                    + "dh13[row * F2 + col] = v * u * sg * (1.0f + h * (1.0f - sg)); dh13[row * F2 + F + col] = v * h * sg;",
+                    true, new[] { 6 });
+            case DX:
+                return new(new[] { "dh13", "w1", "w3", "ends", "dxs" },
+                    "dh13[arow * Kd + acol]",
+                    "brow < F ? w1[(g * N + bcol) * F + brow] : w3[(g * N + bcol) * F + brow - F]",
+                    "dxs[row * N + col] = v;", true, new[] { 4 });
+            default:
+                throw new System.ArgumentException($"'{name}' is not a grouped GEMM kernel.", nameof(name));
+        }
+    }
+
+    /// <summary>
+    /// The grouped GEMMs a backend's matrix-core variants replace, as (kernel name with <see cref="TensorCoreSuffix"/>,
+    /// base GEMM, bf16 weights): the four expert-grouped GEMMs and the forward's two over bf16 expert weights. The
+    /// weight-gradient GEMMs stay fp32 FMA everywhere.
+    /// </summary>
+    internal static readonly (string Name, string Gemm, bool Bf16Weights)[] MatrixCoreGemms =
+    {
+        (Up + TensorCoreSuffix, Up, false),
+        (Down + TensorCoreSuffix, Down, false),
+        (DAct + TensorCoreSuffix, DAct, false),
+        (DX + TensorCoreSuffix, DX, false),
+        (Up + TensorCoreSuffix + Bf16WeightSuffix, Up, true),
+        (Down + TensorCoreSuffix + Bf16WeightSuffix, Down, true),
+    };
+
+    /// <summary>
+    /// A backend's matrix-core variant of a grouped GEMM in the body conventions: the body <paramref name="body"/> builds
+    /// from the operands of <paramref name="gemm"/>, under the GEMM kernels' int list, named <paramref name="name"/>.
+    /// </summary>
+    internal static WinogradF23KernelTemplate.Spec MatrixCoreSpec(string name, string gemm, bool bf16Weights,
+        System.Func<GemmOperands, string> body, int sharedFloats)
+    {
+        var ops = Operands(gemm, bf16Weights);
+        return new(name, ops.Buffers, GemmInts, WithF2(body(ops)), sharedFloats, ops.Written);
+    }
+
     // The four expert-grouped GEMMs (the forward's up/down projections, the backward's activation and input gradients),
     // as the portable FMA kernel or its tensor-core variant (named with TensorCoreSuffix).
     private static WinogradF23KernelTemplate.Spec GroupedGemm(string name, bool tensorCores, bool bf16Weights = false)
     {
-        string[] buffers;
-        string loadA, loadB, store;
-        bool transposedB;
-        int[] written;
-        switch (name)
-        {
-            case Up:
-                buffers = new[] { "xin", "perm", "w1", "w3", "ends", "h13" };
-                loadA = "xin[(TOINT(perm[arow]) / TOPK) * Kd + acol]";
-                loadB = bf16Weights
-                    ? "bcol < F ? " + Bf16At("w1", "(g * Kd + brow) * F + bcol") + " : " + Bf16At("w3", "(g * Kd + brow) * F + bcol - F")
-                    : "bcol < F ? w1[(g * Kd + brow) * F + bcol] : w3[(g * Kd + brow) * F + bcol - F]";
-                store = "h13[row * F2 + col] = v;";
-                transposedB = false; written = new[] { 5 };
-                break;
-            case Down:
-                buffers = new[] { "h13", "w2", "ends", "o" };
-                loadA = Act;
-                loadB = bf16Weights ? Bf16At("w2", "(g * Kd + brow) * N + bcol") : "w2[(g * Kd + brow) * N + bcol]";
-                store = "o[row * N + col] = v;";
-                transposedB = false; written = new[] { 3 };
-                break;
-            case DAct:
-                buffers = new[] { "dy", "perm", "gates", "w2", "ends", "h13", "dh13" };
-                loadA = "gates[TOINT(perm[arow])] * dy[(TOINT(perm[arow]) / TOPK) * Kd + acol]";
-                loadB = "w2[(g * N + bcol) * Kd + brow]";
-                store = "float h = h13[row * F2 + col]; float u = h13[row * F2 + F + col]; float sg = 1.0f / (1.0f + EXP(-h)); "
-                    + "dh13[row * F2 + col] = v * u * sg * (1.0f + h * (1.0f - sg)); dh13[row * F2 + F + col] = v * h * sg;";
-                transposedB = true; written = new[] { 6 };
-                break;
-            case DX:
-                buffers = new[] { "dh13", "w1", "w3", "ends", "dxs" };
-                loadA = "dh13[arow * Kd + acol]";
-                loadB = "brow < F ? w1[(g * N + bcol) * F + brow] : w3[(g * N + bcol) * F + brow - F]";
-                store = "dxs[row * N + col] = v;";
-                transposedB = true; written = new[] { 4 };
-                break;
-            default:
-                throw new System.ArgumentException($"'{name}' is not a grouped GEMM kernel.", nameof(name));
-        }
-        if (bf16Weights && name != Up && name != Down)
-            throw new System.ArgumentException($"'{name}' has no bf16-weight variant.", nameof(name));
+        var ops = Operands(name, bf16Weights);
         string kernel = name + (tensorCores ? TensorCoreSuffix : "") + (bf16Weights ? Bf16WeightSuffix : "");
         return tensorCores
-            ? new(kernel, buffers, GemmInts, WithF2(GroupedRowsTensorCoreBody(loadA, loadB, store, transposedB)),
-                TensorCoreSharedFloats, written)
-            : new(kernel, buffers, GemmInts, WithF2(GroupedRowsBody(loadA, loadB, store, transposedB)), 2048, written);
+            ? new(kernel, ops.Buffers, GemmInts, WithF2(GroupedRowsTensorCoreBody(ops.LoadA, ops.LoadB, ops.Store, ops.TransposedB)),
+                TensorCoreSharedFloats, ops.Written)
+            : new(kernel, ops.Buffers, GemmInts, WithF2(GroupedRowsBody(ops.LoadA, ops.LoadB, ops.Store, ops.TransposedB)), 2048,
+                ops.Written);
     }
 
     /// <summary>

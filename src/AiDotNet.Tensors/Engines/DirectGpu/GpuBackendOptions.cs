@@ -331,6 +331,34 @@ public static class GpuBackendOptions
     /// <summary>Diagnostic, OpenCL: records where each context was created and reports the live ones at exit. Default: off. Replaces <c>AIDOTNET_OPENCL_TRACE_CONTEXTS</c>.</summary>
     public static bool OpenClTraceContexts { get => OpenClTraceContextsOption.Value; set => OpenClTraceContextsOption.Set(value); }
 
+    private static int _matrixCoreGemm = 1;
+    private static int _matrixCoreReducedPrecision;
+
+    /// <summary>
+    /// The matrix units of the Vulkan, Metal, OpenCL and WebGPU backends (cooperative matrices, simdgroup matrices,
+    /// subgroup matrix multiply-accumulate) may run GEMMs whose products are fp32 (fp32 inputs, fp32 accumulate: only
+    /// the summation order differs from the FMA kernels). Default: on. Read at each launch. CUDA's tensor cores follow
+    /// <see cref="CudaBackendOptions.AllowTf32"/> instead; HIP's MFMA kernels, which are fp32, follow
+    /// <c>HipMatrixCoreOptions</c>.
+    /// </summary>
+    public static bool MatrixCoreGemm
+    {
+        get => System.Threading.Volatile.Read(ref _matrixCoreGemm) != 0;
+        set => System.Threading.Volatile.Write(ref _matrixCoreGemm, value ? 1 : 0);
+    }
+
+    /// <summary>
+    /// Opt-in reduced precision on the matrix units of the Vulkan, Metal, OpenCL and WebGPU backends: their GEMMs may
+    /// round fp32 inputs to fp16 (10-bit mantissa, as CUDA's TF32; finite only below 65504) and accumulate in fp32 where
+    /// the device has no fp32 matrix unit. Default: off, so those backends' GEMMs stay fp32 exact unless asked. Needs
+    /// <see cref="MatrixCoreGemm"/>. Read at each launch.
+    /// </summary>
+    public static bool MatrixCoreReducedPrecision
+    {
+        get => System.Threading.Volatile.Read(ref _matrixCoreReducedPrecision) != 0;
+        set => System.Threading.Volatile.Write(ref _matrixCoreReducedPrecision, value ? 1 : 0);
+    }
+
     internal static string NameOf(GpuBackendType backend) => backend switch
     {
         GpuBackendType.Cuda => "cuda",

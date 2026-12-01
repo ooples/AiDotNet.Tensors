@@ -21,6 +21,9 @@ public sealed unsafe partial class VulkanBackend : IMoeKernelBackend
     private int _moeReady;
 
     // The bf16-weight forward GEMMs (MoeKernelTemplate.Bf16WeightSuffix) are in the same module as every other MoE kernel.
+    // The cp.async-staged forward GEMMs are CUDA-only.
+    bool IMoeKernelBackend.MoeAsyncStagedGemm => false;
+
     bool IMoeKernelBackend.MoeBf16WeightGemm => ((IMoeKernelBackend)this).MoeKernelsReady;
 
     bool IMoeKernelBackend.MoeTensorCoreGemm => false;

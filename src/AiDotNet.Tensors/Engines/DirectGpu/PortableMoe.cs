@@ -19,6 +19,12 @@ internal interface IMoeKernelBackend
     bool MoeTensorCoreGemm { get; }
 
     /// <summary>
+    /// Whether the backend has the cp.async-staged bf16-weight forward GEMMs (<see cref="MoeKernelTemplate.AsyncStagedSuffix"/>,
+    /// CUDA only) to run while <see cref="MoeTensorCoreGemm"/>; the other backends' matrix-core GEMMs have no such variant.
+    /// </summary>
+    bool MoeAsyncStagedGemm { get; }
+
+    /// <summary>
     /// Whether the forward's grouped GEMMs can read bf16 expert weights (<see cref="MoeKernelTemplate.Bf16WeightSuffix"/>):
     /// two values per 32-bit word, widened as they load.
     /// </summary>
@@ -142,7 +148,8 @@ internal static class PortableMoe
     // boundary (the shape check covers only the offsets within each buffer); otherwise the register-staged variant.
     private static string ForwardGemmKernel(IMoeKernelBackend be, string name, bool bf16Weights, bool up, int n, int kd, int f,
         params IGpuBuffer[] staged) =>
-        bf16Weights && be.MoeTensorCoreGemm && MoeKernelTemplate.AsyncStagingApplies(up, n, kd, f) && AsyncAligned(staged)
+        bf16Weights && be.MoeTensorCoreGemm && be.MoeAsyncStagedGemm && MoeKernelTemplate.AsyncStagingApplies(up, n, kd, f)
+            && AsyncAligned(staged)
             ? name + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix
             : GemmKernel(be, name, bf16Weights);
 

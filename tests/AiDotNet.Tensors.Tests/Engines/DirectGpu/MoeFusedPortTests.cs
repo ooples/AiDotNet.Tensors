@@ -109,13 +109,14 @@ public class MoeFusedPortTests
         }
     }
 
-    private sealed class RecordingMoeBackend : IMoeKernelBackend
+    internal sealed class RecordingMoeBackend : IMoeKernelBackend
     {
         private readonly IMoeKernelBackend _inner;
         public System.Collections.Generic.HashSet<string> Launched { get; } = new();
         public RecordingMoeBackend(IMoeKernelBackend inner) => _inner = inner;
         public bool MoeKernelsReady => _inner.MoeKernelsReady;
         public bool MoeTensorCoreGemm => _inner.MoeTensorCoreGemm;
+        public bool MoeAsyncStagedGemm => _inner.MoeAsyncStagedGemm;
         public bool MoeBf16WeightGemm => _inner.MoeBf16WeightGemm;
 
         public void LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints)
@@ -231,6 +232,7 @@ public class MoeFusedPortTests
         public MaxWorkgroupAssertingMoeBackend(IMoeKernelBackend inner) => _inner = inner;
         public bool MoeKernelsReady => _inner.MoeKernelsReady;
         public bool MoeTensorCoreGemm => _inner.MoeTensorCoreGemm;
+        public bool MoeAsyncStagedGemm => _inner.MoeAsyncStagedGemm;
         public bool MoeBf16WeightGemm => _inner.MoeBf16WeightGemm;
 
         public void LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints)
@@ -684,6 +686,7 @@ public class MoeFusedPortTests
         public System.Collections.Generic.List<string> Launched { get; } = new();
         public bool MoeKernelsReady => true;
         public bool MoeTensorCoreGemm => true;
+        public bool MoeAsyncStagedGemm => true;
         public bool MoeBf16WeightGemm => true;
         public void LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints) => Launched.Add(kernelName);
     }
@@ -786,7 +789,7 @@ public class MoeFusedPortTests
             Assert.True(Bits(expected[i]) == Bits(actual[i]), $"{what}[{i}]: expected {expected[i]:R}, got {actual[i]:R}");
     }
 
-    private static void CheckNonFiniteExpert(IDirectGpuBackend backend, double tolerance)
+    internal static void CheckNonFiniteExpert(IDirectGpuBackend backend, double tolerance)
     {
         var moe = Assert.IsAssignableFrom<IMoeKernelBackend>(backend);
         Assert.True(moe.MoeKernelsReady, "the fused MoE kernels did not build");
@@ -827,7 +830,7 @@ public class MoeFusedPortTests
         }
     }
 
-    private static void Check(IDirectGpuBackend backend, int n, int d, int g, int k, int f, int b, int empty,
+    internal static void Check(IDirectGpuBackend backend, int n, int d, int g, int k, int f, int b, int empty,
         IMoeKernelBackend? launcher = null, double gemmTolerance = 1e-4)
     {
         var moe = launcher ?? Assert.IsAssignableFrom<IMoeKernelBackend>(backend);

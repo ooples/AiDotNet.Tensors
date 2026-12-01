@@ -603,7 +603,7 @@ internal static class WinogradF23KernelTemplate
     // The bodies' dialect-neutral spellings: the work-group barrier, fused multiply-add, reciprocal square root, float
     // maximum, an int parameter's bits read as a float (float parameters ride in the int list), a float value
     // converted to int (GLSL has no C cast), and a float's bits as an unsigned int and back (UBITS, UFLOAT).
-    private static string Spell(string body, WinogradKernelDialect dialect)
+    internal static string Spell(string body, WinogradKernelDialect dialect)
         => body.Replace("BARRIER();", dialect switch
         {
             WinogradKernelDialect.OpenCl => "barrier(CLK_LOCAL_MEM_FENCE);",

@@ -18,6 +18,9 @@ public sealed partial class CudaBackend : IMoeKernelBackend
 
     // The bf16-weight forward GEMMs on fp32 FMA are in the portable module (every compute capability); their tensor-core
     // variants are in the tensor-core module and run only when MoeTensorCoreGemm does.
+    // The cp.async-staged forward GEMMs are in the tensor-core module; PortableMoe takes them only while MoeTensorCoreGemm.
+    bool IMoeKernelBackend.MoeAsyncStagedGemm => true;
+
     bool IMoeKernelBackend.MoeBf16WeightGemm => ((IMoeKernelBackend)this).MoeKernelsReady;
 
     bool IMoeKernelBackend.MoeKernelsReady
