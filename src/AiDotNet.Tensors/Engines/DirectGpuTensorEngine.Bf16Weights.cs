@@ -107,6 +107,16 @@ public partial class DirectGpuTensorEngine
     }
 
     /// <summary>
+    /// Device bytes that must stay free beyond the bf16 copies, for the forward's own allocations (activations, logits,
+    /// widened fp32 temporaries, top-K scratch). Negative (the default): max(1 GiB, total / 8). Internal: the budget is
+    /// a ceiling for the copies; this keeps them from pushing the card past its memory (WDDM pages instead of failing).
+    /// </summary>
+    internal long Bf16DeviceHeadroomBytes { get; set; } = -1;
+
+    /// <summary>Free and total device bytes in place of the driver's (tests); null reads the backend.</summary>
+    internal Func<(long Free, long Total)>? Bf16DeviceMemoryProbe { get; set; }
+
+    /// <summary>
     /// Which bf16 copies stay on the device under <see cref="Bf16WeightDeviceBudgetBytes"/>: the least recently used are
     /// evicted (the default), or the copies admitted while the budget had room are kept and the other weights are
     /// streamed on each use (<see cref="Bf16WeightResidency.KeepAdmitted"/>). Takes effect at the next upload.

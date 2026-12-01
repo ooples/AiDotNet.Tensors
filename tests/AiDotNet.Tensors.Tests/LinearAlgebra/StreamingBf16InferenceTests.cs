@@ -344,6 +344,73 @@ public class StreamingBf16InferenceTests
         finally { gpu.Dispose(); Cleanup(dir); }
     }
 
+    /// <summary>
+    /// The device cap binds the bf16 copies, not only the budget: with a budget far above the card's free memory (a
+    /// budget sized for the weights alone, ignoring activations, logits and temporaries), a copy is admitted only while
+    /// the device keeps its headroom free, and the rest stream. When the forward's own allocations later take the
+    /// headroom, kept copies are released (least recently used first) before anything else is admitted, under either
+    /// policy. Outputs stay exact throughout. The device's free memory is simulated through the engine's probe.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(Bf16WeightResidency.KeepAdmitted)]
+    [InlineData(Bf16WeightResidency.LeastRecentlyUsed)]
+    public void Gpu_bf16_copies_respect_the_device_headroom_not_only_the_budget(Bf16WeightResidency policy)
+    {
+        DirectGpuTensorEngine gpu;
+        try { gpu = new DirectGpuTensorEngine(); }
+        catch { Skip.If(true, "No GPU backend"); return; }
+        if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
+        if (gpu.GetBackend() is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        var cpu = new CpuEngine();
+        var x = Filled(new[] { M, K }, 1, v => v);
+        var dir = Configure();
+        try
+        {
+            const int layers = 3, passes = 3;
+            var w = new Tensor<float>[layers];
+            var b = new Tensor<float>[layers];
+            var expected = new Tensor<float>[layers];
+            for (int l = 0; l < layers; l++)
+            {
+                expected[l] = cpu.FusedLinear(x, Filled(new[] { K, N }, 2 + l, v => v), Filled(new[] { N }, 7 + l, v => v), FusedActivationType.None);
+                w[l] = Stream(Filled(new[] { K, N }, 2 + l, v => v));
+                b[l] = Stream(Filled(new[] { N }, 7 + l, v => v));
+            }
+            long pair = 4L * ((2 * K * N + 3) / 4) + 4L * ((2 * N + 3) / 4);   // one layer's device copies
+            const long headroom = 1L << 20;
+            long activations = 0;
+            // A card whose free memory is two layers' copies above the headroom, minus what the copies and the
+            // simulated activations hold. The budget alone would admit all three layers.
+            gpu.Bf16WeightDeviceBudgetBytes = 100 * pair;
+            gpu.Bf16WeightResidencyPolicy = policy;
+            gpu.Bf16DeviceHeadroomBytes = headroom;
+            gpu.Bf16DeviceMemoryProbe = () => (headroom + 2 * pair - gpu.Bf16WeightDeviceBytes - activations, 1L << 34);
+            for (int pass = 0; pass < passes; pass++)
+                for (int l = 0; l < layers; l++)
+                {
+                    var y = gpu.FusedLinear(x, w[l], b[l], FusedActivationType.None);
+                    for (int i = 0; i < M * N; i++)
+                        Assert.True(Math.Abs(y.GetFlat(i) - expected[l].GetFlat(i)) <= 1e-5,
+                            $"pass {pass} layer {l} [{i}] {y.GetFlat(i)} vs {expected[l].GetFlat(i)}");
+                    Assert.True(gpu.Bf16WeightDeviceBytes <= 2 * pair,
+                        $"pass {pass} layer {l}: {gpu.Bf16WeightDeviceBytes} device bytes held, device room {2 * pair}");
+                }
+            // The forward's own allocations grow by one layer's copies: the next use must free room first.
+            activations = pair;
+            long evictions0 = gpu.Bf16WeightEvictions;
+            for (int l = 0; l < layers; l++)
+            {
+                var y = gpu.FusedLinear(x, w[l], b[l], FusedActivationType.None);
+                for (int i = 0; i < M * N; i++)
+                    Assert.True(Math.Abs(y.GetFlat(i) - expected[l].GetFlat(i)) <= 1e-5, $"shrunk layer {l} [{i}]");
+                Assert.True(gpu.Bf16WeightDeviceBytes <= pair,
+                    $"after the activations grew, layer {l}: {gpu.Bf16WeightDeviceBytes} device bytes held, device room {pair}");
+            }
+            Assert.True(gpu.Bf16WeightEvictions > evictions0, "no kept copy was released when the headroom was taken");
+        }
+        finally { gpu.Dispose(); Cleanup(dir); }
+    }
+
 #if NET5_0_OR_GREATER
     /// <summary>
     /// Evicting and re-uploading bf16 copies under a device budget makes no host copy of the weight. Each upload used to
