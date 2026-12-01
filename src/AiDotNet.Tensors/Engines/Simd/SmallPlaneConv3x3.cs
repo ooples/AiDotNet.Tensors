@@ -159,12 +159,12 @@ internal static unsafe class SmallPlaneConv3x3
         // Each tap's pairs (p, q), in a fixed order, become one GEMM whose depth runs over pair x image:
         // sums[tap] [K x C] = A_tap [K x (pairs N)] B_tap [(pairs N) x C], with A_tap's column (i, n) = dy[n][., p_i] and
         // B_tap's row (i, n) = x[n][., q_i], both packed (pair i of the tap's list).
-        var first = new int[10];   // the tap's pairs are slots first[t] .. first[t + 1] of the pair order
+        var tapFirstPair = new int[10];   // tap t owns pairs tapFirstPair[t] .. tapFirstPair[t + 1] - 1; read-only once the jobs start
         Span<int> pairP = stackalloc int[16], pairQ = stackalloc int[16];
         int pairs = 0, metMask = 0;
         for (int t = 0; t < 9; t++)
         {
-            first[t] = pairs;
+            tapFirstPair[t] = pairs;
             for (int p = 0; p < hw; p++)
                 for (int q = 0; q < hw; q++)
                     if (TapOf(p, q, width) == t)
@@ -173,14 +173,14 @@ internal static unsafe class SmallPlaneConv3x3
                         metMask |= 1 << t;
                     }
         }
-        first[9] = pairs;
+        tapFirstPair[9] = pairs;
         int depthAll = pairs * batch;
         float[] packedA = ArrayPool<float>.Shared.Rent(cOut * depthAll);
         float[] packedB = ArrayPool<float>.Shared.Rent(depthAll * cIn);
         float[] sums = ArrayPool<float>.Shared.Rent((int)(9 * tapFloats));
         try
         {
-            // A_tap blocks side by side within each row k: row k is [pairs N], the tap's columns from first[t] N.
+            // A_tap blocks side by side within each row k: row k is [pairs N], the tap's columns from tapFirstPair[t] N.
             for (int k = 0; k < cOut; k++)
             {
                 var aRow = packedA.AsSpan(k * depthAll, depthAll);
@@ -204,7 +204,7 @@ internal static unsafe class SmallPlaneConv3x3
                 {
                     for (int t = 0; t < 9; t++)
                     {
-                        int d0 = first[t] * batch, depth = (first[t + 1] - first[t]) * batch;
+                        int d0 = tapFirstPair[t] * batch, depth = (tapFirstPair[t + 1] - tapFirstPair[t]) * batch;
                         if (depth == 0) continue;
                         WinogradF23.BlockGemm(ap + d0, depthAll, 1, bp + (long)d0 * cIn + j0, cIn,
                             sp + t * tapFloats + j0, cIn, cOut, depth, cols, accumulate: false);
