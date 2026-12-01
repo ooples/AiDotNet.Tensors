@@ -92,6 +92,17 @@ public static partial class WebGpuNativeBindings
     private static partial string JsGetDeviceLimitsJson();
 
     /// <summary>
+    /// The device's subgroup-matrix configurations (Dawn's chromium-experimental-subgroup-matrix) as JSON:
+    /// <c>{ subgroupMinSize, subgroupMaxSize, shaderF16, configs: [{ componentType, resultComponentType, M, N, K }] }</c>,
+    /// configs empty when the device was not created with the feature.
+    /// </summary>
+    internal static string GetSubgroupMatrixConfigsJson()
+        => Host is { } host ? HostValue<string>(host.Invoke("getSubgroupMatrixConfigsJson", Args())) : JsGetSubgroupMatrixConfigsJson();
+
+    [JSImport("getSubgroupMatrixConfigsJson", ModuleName)]
+    private static partial string JsGetSubgroupMatrixConfigsJson();
+
+    /// <summary>
     /// Destroys the WebGPU device and releases resources.
     /// </summary>
     public static void DestroyDevice()

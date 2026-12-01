@@ -90,6 +90,15 @@ export async function initializeWebGpu() {
             requiredFeatures.push('timestamp-query');
         }
 
+        // Dawn's subgroup matrices (the fused MoE GEMMs' matrix units), with the features their shaders enable; requested
+        // only where the adapter has them, so every other device is created as before.
+        if (adapter.features.has('chromium-experimental-subgroup-matrix') && adapter.features.has('subgroups')) {
+            requiredFeatures.push('chromium-experimental-subgroup-matrix', 'subgroups');
+            if (adapter.features.has('shader-f16')) {
+                requiredFeatures.push('shader-f16');
+            }
+        }
+
         device = await adapter.requestDevice({
             requiredFeatures,
             requiredLimits
@@ -153,6 +162,28 @@ export function getDeviceLimitsJson() {
         maxBindGroups: limits.maxBindGroups,
         maxBindingsPerBindGroup: limits.maxBindingsPerBindGroup,
         maxStorageBuffersPerShaderStage: limits.maxStorageBuffersPerShaderStage
+    });
+}
+
+/**
+ * Gets the device's subgroup-matrix configurations (chromium-experimental-subgroup-matrix) as JSON.
+ * @returns {string} JSON: subgroup size range, whether shader-f16 is enabled, and the adapter's configurations
+ * (empty when the device was not created with the feature).
+ */
+export function getSubgroupMatrixConfigsJson() {
+    if (!device || !adapter || !device.features.has('chromium-experimental-subgroup-matrix')) {
+        return JSON.stringify({ subgroupMinSize: 0, subgroupMaxSize: 0, shaderF16: false, configs: [] });
+    }
+    const info = adapter.info || {};
+    const configs = [];
+    for (const c of (info.subgroupMatrixConfigs || [])) {
+        configs.push({ componentType: c.componentType, resultComponentType: c.resultComponentType, M: c.M, N: c.N, K: c.K });
+    }
+    return JSON.stringify({
+        subgroupMinSize: info.subgroupMinSize || 0,
+        subgroupMaxSize: info.subgroupMaxSize || 0,
+        shaderF16: device.features.has('shader-f16'),
+        configs
     });
 }
 
