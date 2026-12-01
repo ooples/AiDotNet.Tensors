@@ -16,8 +16,9 @@ extern ""C"" __global__ __launch_bounds__(256) void tanh_activation(
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
-    float x = fminf(fmaxf(input[idx], -20.0f), 20.0f);
-    output[idx] = tanhf(x);
+    // The clamp keeps tanhf in its saturated range; fmaxf would turn a NaN into -20 (tanh -1), so NaN passes through.
+    float v = input[idx];
+    output[idx] = isnan(v) ? v : tanhf(fminf(fmaxf(v, -20.0f), 20.0f));
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void tanh_activation_vec4(
