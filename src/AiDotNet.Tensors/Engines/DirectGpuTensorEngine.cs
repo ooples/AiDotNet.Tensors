@@ -34033,14 +34033,38 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         return inv;
     }
 
-    /// <summary>The permutation materialized contiguously on the device (TensorPermuteInto), not a strided view.</summary>
+    /// <summary>The permutation materialized contiguously on the device, not a strided view.</summary>
+    /// <remarks>
+    /// The result owns its device buffer, like any other op's deferred result. It used to be a host-array tensor written
+    /// by TensorPermuteInto, whose device copy lived only in the activation cache: once that entry was evicted, the next
+    /// op that read it (e.g. LogSoftmaxBackward's exp of a non-last-axis log-softmin) downloaded and re-uploaded it.
+    /// </remarks>
     private Tensor<T> PermutedContiguous<T>(Tensor<T> t, int[] perm)
     {
         var dims = new int[perm.Length];
         for (int i = 0; i < perm.Length; i++) dims[i] = t.Shape._dims[perm[i]];
-        var output = new Tensor<T>(new T[t.Length], dims);
-        TensorPermuteInto(output, t, perm);
-        return output;
+        if (typeof(T) == typeof(float) && t.Length > 0 && !ResidentStepActive && TryGetBackend(out var backend))
+        {
+            OwnedBuffer? output = null;
+            try
+            {
+                using var input = GetOrAllocateBuffer(backend, t);
+                output = AllocateOutputBuffer(backend, t.Length);
+                backend.Permute(input.Buffer, output.Value.Buffer, t.Shape._dims, perm);
+                var result = DeferTensorResult<T>(backend, output.Value.Buffer, t.Length, dims);
+                output = null;   // the result owns it
+                return result;
+            }
+            catch (Exception) when (output is not null)
+            {
+                output.Value.Dispose();
+                output = null;
+            }
+            catch (Exception) { }
+        }
+        var hostOutput = new Tensor<T>(new T[t.Length], dims);
+        TensorPermuteInto(hostOutput, t, perm);
+        return hostOutput;
     }
 
     /// <summary>Runs a last-axis row op along <paramref name="axis"/>: move the axis last, apply, move it back.</summary>

@@ -521,6 +521,21 @@ public abstract class TorchModelOpsGpuTestsBase
     }
 
     [SkippableFact]
+    public void LogSoftminOverANonLastAxis_OwnsItsDeviceResult()
+    {
+        // The non-last-axis path moves the axis last and back with device permutes. Its result was a host-array tensor
+        // whose device copy lived only in the activation cache, so the backward's read of it downloaded once that entry
+        // was evicted (ComposedOps_MatchCpu_AndStayOnDevice failed on Vulkan under cache pressure).
+        var gpu = GpuOrSkip();
+        var x = gpu.TensorMultiplyScalar(Rand(52, 3.0, 4, 9), 1f);
+        var y = gpu.TensorLogSoftmin(x, 0);
+        Assert.NotNull(y._gpuBuffer);
+        Assert.Null(y.GetBackingArrayForCacheLookupUnsafe());
+        var cpu = new CpuEngine().TensorLogSoftmin(Rand(52, 3.0, 4, 9), 0).ToArray();
+        AssertClose("TensorLogSoftmin axis 0", cpu, y.ToArray(), 2e-6);
+    }
+
+    [SkippableFact]
     public void ComposedOps_MatchCpu_AndStayOnDevice()
     {
         var gpu = GpuOrSkip();
