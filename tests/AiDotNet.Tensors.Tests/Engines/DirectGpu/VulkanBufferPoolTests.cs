@@ -58,6 +58,35 @@ public class VulkanBufferPoolTests
     }
 
     [SkippableFact]
+    public void ReleasedBuffer_IsNotReused_WhileADeferredScopeHoldsReleases()
+    {
+        // A DeferredScope replays its recorded uploads and kernels at Execute, so a buffer disposed while recording is
+        // still read then. Reused while recording, TensorMatMul(a, b) uploaded a into the buffer b had been released
+        // from, and the replay computed a * a (DeferredScope_MatMulThenRmsNorm_MaterializesSameAsEager).
+        var backend = BackendOrSkip();
+        const int size = OddSize + 31;
+        IntPtr handle;
+        AiDotNet.Tensors.Engines.Gpu.GpuBufferReleaseDeferral.Begin();
+        try
+        {
+            var first = backend.AllocateBuffer(size);
+            handle = first.Handle;
+            first.Dispose();
+            using var second = backend.AllocateBuffer(size);
+            Assert.NotEqual(handle, second.Handle);
+        }
+        finally
+        {
+            AiDotNet.Tensors.Engines.Gpu.GpuBufferReleaseDeferral.EndAndRelease();
+        }
+
+        // Released at the scope's end (with the second), so one of the next two allocations of the size takes it.
+        using var third = backend.AllocateBuffer(size);
+        using var fourth = backend.AllocateBuffer(size);
+        Assert.Contains(handle, new[] { third.Handle, fourth.Handle });
+    }
+
+    [SkippableFact]
     public void TwoLiveBuffers_OfOneSize_NeverShareStorage()
     {
         var backend = BackendOrSkip();

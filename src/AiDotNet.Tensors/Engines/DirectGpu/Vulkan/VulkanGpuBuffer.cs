@@ -322,6 +322,12 @@ public sealed class VulkanGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBuffer
         var batchOwner = System.Threading.Interlocked.Exchange(ref _batchUploadOwner, null);
         if (batchOwner is not null && batchOwner.TryDeferDisposedBatchUpload(this))
             return;
+        // A DeferredScope replays its recorded uploads and kernels at Execute, so a buffer an op disposed while
+        // recording is still read by the replay. Pooled now, the next allocation of its size took it while recording:
+        // TensorMatMul(a, b) uploaded b, released it, uploaded a into the same buffer, and the replay computed a * a.
+        // Hold the release to the scope's end, as CUDA and OpenCL do.
+        if (Gpu.GpuBufferReleaseDeferral.IsActive && Gpu.GpuBufferReleaseDeferral.TryDefer(() => ReleaseWhenIdle(this)))
+            return;
         ReleaseWhenIdle(this);
     }
 
