@@ -241,29 +241,34 @@ internal static class MoeKernelTemplate
 
     /// <summary>
     /// The suffix (after <see cref="AsyncStagedSuffix"/>) of the cp.async-staged forward GEMMs that pass the SwiGLU
-    /// activation between them (not built yet).
+    /// activation between them: the up-projection's tile holds matching columns of w1 and w3, so its epilogue writes
+    /// <c>silu(h1) * h3</c> ([rows, F]) instead of h13 ([rows, 2F]), and the down-projection reads that activation as a
+    /// plain operand. The activation is formed once per element, with the same expression the register-staged
+    /// down-projection uses, so the output is bit-identical.
     /// </summary>
     internal const string SwiGluActSuffix = "_act";
 
-    // Async-staged layout, per stage: A [64 x 20 floats] (down: h1 then h3, two of them), then B [16 x 36 words of packed
-    // bf16]; three stages, then (down) one 64 x 20 activation tile.
-    private static int AsyncStageFloats(bool down) => (down ? 2 : 1) * 64 * 20 + 16 * 36;
-    private static int AsyncSharedFloats(bool down) => 3 * AsyncStageFloats(down) + (down ? 64 * 20 : 0);
+    // Async-staged layout, per stage: A [64 x 20 floats], then B [16 x 36 words of packed bf16]; three stages. The up
+    // epilogue reuses the stages as one 64 x 68 float tile of the accumulators.
+    private const int AsyncStageFloats = 64 * 20 + 16 * 36;
+    private const int AsyncSharedFloats = 3 * AsyncStageFloats;
+    private const int EpilogueStride = 68;
 
-    // One stage's copies (16 bytes each, zero-filled outside the expert's rows and past N): A row ar, k0 + ak .. + 3 per
-    // thread; B row bk, packed words bw .. bw + 3 (bf16 columns bcol .. bcol + 7) for the first 128 threads.
+    // One stage's copies (16 bytes each, zero-filled outside the expert's rows and past the columns): A row ar,
+    // k0 + ak .. + 3 per thread; B row bk, packed words bw .. bw + 3 (8 bf16 columns) for the first 128 threads.
+    // up: tile columns lb < 32 come from w1, the rest from w3, both at weight column c0 + (lb & 31).
+    // down: A is the activation [rows, F], B is w2.
     private static string AsyncIssue(bool down, string stageOffset, string k0)
     {
-        int b = down ? 2 * 64 * 20 : 64 * 20;
+        const int b = 64 * 20;
         string cp = "asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16, %2;\" :: \"r\"(";
         string a = down
             ? cp + "st + (unsigned int)(ar * 20 + ak) * 4u), \"l\"(h13 + abase + " + k0 + " + ak), \"r\"(aok ? 16 : 0));\n"
-              + "            " + cp + "st + (unsigned int)(1280 + ar * 20 + ak) * 4u), \"l\"(h13 + abase + F + " + k0 + " + ak), \"r\"(aok ? 16 : 0));\n"
             : cp + "st + (unsigned int)(ar * 20 + ak) * 4u), \"l\"(xin + abase + " + k0 + " + ak), \"r\"(aok ? 16 : 0));\n";
         string be = down
             ? "long long be = ((long long)g * Kd + " + k0 + " + bk) * N + bcol;"
-            : "long long be = bcol < F ? ((long long)g * Kd + " + k0 + " + bk) * F + bcol : ((long long)g * Kd + " + k0 + " + bk) * F + bcol - F;";
-        string src = down ? "w2" : "(bcol < F ? w1 : w3)";
+            : "long long be = ((long long)g * Kd + " + k0 + " + bk) * F + bcol;";
+        string src = down ? "w2" : "(lb < 32 ? w1 : w3)";
         return @"
         {
             unsigned int st = smBase + (unsigned int)(" + stageOffset + @") * 4u;
@@ -277,15 +282,17 @@ internal static class MoeKernelTemplate
         }";
     }
 
-    // GroupedRowsTensorCoreBody for the bf16-weight forward GEMMs, with the operands staged by cp.async in a 3-stage
-    // pipeline instead of through registers. Every output element sees the same mma.sync sequence on the same TF32
-    // operands as GroupedRowsTensorCoreBody (the same expert passes, k ascending in steps of 8, the same fragments and
-    // cvt.rna of A; B is packed bf16, exact in TF32, widened at the fragment read), so the results are bit-identical.
-    // down: h1 and h3 are staged raw and the activation silu(h1) * h3 is formed once per step, with the same expression.
-    // Requires Kd % 16 == 0 and N % 8 == 0 (up: F % 64 == 0); AsyncStagingApplies checks it.
+    // The bf16-weight forward GEMMs of GroupedRowsTensorCoreBody with the operands staged by cp.async in a 3-stage
+    // pipeline and the SwiGLU activation passed between them (SwiGluActSuffix). Every output element sees the same
+    // mma.sync sequence on the same TF32 operands as GroupedRowsTensorCoreBody (the same expert passes, k ascending in
+    // steps of 8, the same fragments and cvt.rna of A; B is packed bf16, exact in TF32, widened at the fragment read),
+    // and the activation is the same fp32 expression of the same h1 and h3, so the results are bit-identical.
+    // up: N = 2F (the grid's column tiles), each tile 32 activation columns; writes act[row * F + c] into h13.
+    // down: reads act from h13 with row stride F.
+    // Requires Kd % 16 == 0 and N % 8 == 0 (up: F % 32 == 0); AsyncStagingApplies checks it.
     private static string GroupedRowsAsyncBody(bool down)
     {
-        int stage = AsyncStageFloats(down), bOff = down ? 2 * 64 * 20 : 64 * 20, act = 3 * stage;
+        const int stage = AsyncStageFloats, bOff = 64 * 20;
         return @"
     int tid = lid;
     int t = grp + tileBase;
@@ -300,8 +307,12 @@ internal static class MoeKernelTemplate
     unsigned int smBase = (unsigned int)__cvta_generic_to_shared(sm);
     int ar = tid / 4, ak = (tid - (tid / 4) * 4) * 4;
     int bk = (tid & 127) / 8, bw = ((tid & 127) - ((tid & 127) / 8) * 8) * 4;
-    int bcol = col0 + bw * 2;
-    int bok = bcol < N;
+    int lb = bw * 2;" + (down ? @"
+    int bcol = col0 + lb;
+    int bok = bcol < N;" : @"
+    int c0 = ct * 32;
+    int bcol = c0 + (lb & 31);
+    int bok = bcol < F;") + @"
     int nk = Kd / 16;
     int lo = 0, hi = G;
     while (lo < hi)
@@ -323,7 +334,7 @@ internal static class MoeKernelTemplate
             int arow = row0 + ar;
             int aok = arow >= r0 && arow < r1;
             " + (down
-                ? "long long abase = aok ? (long long)arow * F2 : 0;"
+                ? "long long abase = aok ? (long long)arow * F : 0;"
                 : "long long abase = aok ? (long long)(TOINT(perm[arow]) / TOPK) * Kd : 0;") + @"
             for (int s = 0; s < 3; s++)
             {
@@ -334,20 +345,12 @@ internal static class MoeKernelTemplate
             {
                 asm volatile(""cp.async.wait_group 2;"");
                 BARRIER();
-                int so = (kt - (kt / 3) * 3) * " + stage + @";" + (down ? @"
-                for (int j = 0; j < 4; j++)
-                {
-                    float h = sm[so + ar * 20 + ak + j];
-                    sm[" + act + @" + ar * 20 + ak + j] = (h / (1.0f + EXP(-h))) * sm[so + 1280 + ar * 20 + ak + j];
-                }
-                BARRIER();
-                int ao = " + act + ";" : @"
-                int ao = so;") + @"
+                int so = (kt - (kt / 3) * 3) * " + stage + @";
                 for (int ks = 0; ks < 16; ks += 8)
                 {
                     for (int mi = 0; mi < 2; mi++)
                     {
-                        int ra = ao + (wr * 32 + mi * 16 + fg) * 20 + ks + ft;
+                        int ra = so + (wr * 32 + mi * 16 + fg) * 20 + ks + ft;
                         unsigned int a0, a1, a2, a3;
                         asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a0) : ""f""(sm[ra]));
                         asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a1) : ""f""(sm[ra + 160]));
@@ -371,7 +374,7 @@ internal static class MoeKernelTemplate
                 if (kt + 3 < nk)" + AsyncIssue(down, "so", "(kt + 3) * 16") + @"
                 asm volatile(""cp.async.commit_group;"");
             }
-            asm volatile(""cp.async.wait_group 0;"");
+            asm volatile(""cp.async.wait_group 0;"");" + (down ? @"
             // This expert's rows only (GroupedRowsTensorCoreBody).
             for (int mi = 0; mi < 2; mi++)
             {
@@ -382,13 +385,31 @@ internal static class MoeKernelTemplate
                         int row = row0 + wr * 32 + mi * 16 + fg + (e >= 2 ? 8 : 0);
                         int col = col0 + wc * 16 + ni * 8 + ft * 2 + (e & 1);
                         if (row >= r0 && row < r1 && col < N)
-                        {
-                            float v = acc[(mi * 2 + ni) * 4 + e];
-                            " + (down ? "o[row * N + col] = v;" : "h13[row * F2 + col] = v;") + @"
-                        }
+                            o[row * N + col] = acc[(mi * 2 + ni) * 4 + e];
                     }
                 }
+            }" : @"
+            // The tile's h1 (columns 0..31) and h3 (32..63) through shared memory, then this expert's rows of
+            // silu(h1) * h3 (the expression of the register-staged down-projection's operand).
+            BARRIER();
+            for (int mi = 0; mi < 2; mi++)
+                for (int ni = 0; ni < 2; ni++)
+                    for (int e = 0; e < 4; e++)
+                        sm[(wr * 32 + mi * 16 + fg + (e >= 2 ? 8 : 0)) * " + EpilogueStride + @" + wc * 16 + ni * 8 + ft * 2 + (e & 1)]
+                            = acc[(mi * 2 + ni) * 4 + e];
+            BARRIER();
+            for (int q = 0; q < 8; q++)
+            {
+                int idx = tid + q * 256;
+                int er = idx / 32, ec = idx - (idx / 32) * 32;
+                int row = row0 + er, col = c0 + ec;
+                if (row >= r0 && row < r1 && col < F)
+                {
+                    float h = sm[er * " + EpilogueStride + @" + ec];
+                    h13[row * F + col] = (h / (1.0f + EXP(-h))) * sm[er * " + EpilogueStride + @" + 32 + ec];
+                }
             }
+            BARRIER();") + @"
         }
         g++;
     }
@@ -403,10 +424,11 @@ internal static class MoeKernelTemplate
 
     /// <summary>
     /// Whether a bf16-weight forward GEMM runs its cp.async-staged variant: <see cref="AsyncStagingEnabled"/> and a shape
-    /// that keeps every 16-byte copy whole and aligned.
+    /// that keeps every 16-byte copy whole and aligned. The up and down variants pass the activation between them, so
+    /// both must apply (<see cref="PortableMoe"/> checks the pair).
     /// </summary>
     internal static bool AsyncStagingApplies(bool up, int n, int kd, int f) =>
-        AsyncStagingEnabled && kd % 16 == 0 && n % 8 == 0 && (!up || f % 64 == 0) && f % 4 == 0;
+        AsyncStagingEnabled && kd % 16 == 0 && n % 8 == 0 && f % 32 == 0;
 
     // Per-expert weight gradient W[g][p][n] = sum over g's rows of A(row, p) C(row, n): P x Nn per expert, tiles of 64.
     private static string WeightGradBody(string loadA, string loadC, string store) => @"
@@ -805,13 +827,14 @@ internal static class MoeKernelTemplate
         AsyncStagedGemm(Down),
     };
 
-    // The cp.async-staged bf16-weight tensor-core forward GEMMs (bit-identical to their GroupedRowsTensorCoreBody variants).
+    // The cp.async-staged bf16-weight tensor-core forward GEMMs that pass the SwiGLU activation between them (bit-identical
+    // to their GroupedRowsTensorCoreBody variants).
     private static WinogradF23KernelTemplate.Spec AsyncStagedGemm(string name)
     {
         bool down = name == Down;
         var buffers = down ? new[] { "h13", "w2", "ends", "o" } : new[] { "xin", "perm", "w1", "w3", "ends", "h13" };
-        return new(name + AsyncStagedSuffix + Bf16WeightSuffix, buffers, GemmInts, WithF2(GroupedRowsAsyncBody(down)),
-            AsyncSharedFloats(down), new[] { down ? 3 : 5 });
+        return new(name + AsyncStagedSuffix + SwiGluActSuffix + Bf16WeightSuffix, buffers, GemmInts, GroupedRowsAsyncBody(down),
+            AsyncSharedFloats, new[] { down ? 3 : 5 });
     }
 
     internal static string[] GetTensorCoreKernelNames()
