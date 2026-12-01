@@ -33602,11 +33602,15 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// the buffers the backend's pool keeps for reuse. Live tensors and ops running on other threads are untouched.
     /// Returns how many pooled buffers were freed.
     /// </summary>
-    public int ReleaseUnusedDeviceMemory()
+    public int ReleaseUnusedDeviceMemory() => ReleaseUnusedDeviceMemory(beforeFirstResidentStep: false);
+
+    internal int ReleaseUnusedDeviceMemory(bool beforeFirstResidentStep)
     {
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend) || backend is not IDeviceMemoryPressure pressure) return 0;
-        pressure.ReclaimNow();
+        if (!beforeFirstResidentStep || !DeviceMemorySweep.CanDeferFirstPlanSweep(pressure,
+                (backend as DevicePrimitives.IDeviceMemoryAccounted)?.MemoryAccount))
+            pressure.ReclaimNow();
         return pressure.ReleaseCachedBuffers();
     }
 
