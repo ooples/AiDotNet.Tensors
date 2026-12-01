@@ -11,7 +11,7 @@ internal static class WebGpuMoeKernels
 {
     internal const int UniformWords = 8;
 
-    private static string Header(string[] buffers, int[] written, string[] ints, int sharedFloats)
+    internal static string Header(string[] buffers, int[] written, string[] ints, int sharedFloats)
     {
         var sb = new StringBuilder("struct Params { ");
         for (int i = 0; i < UniformWords; i++) sb.Append(i < ints.Length ? ints[i] : "pad" + i).Append(": i32, ");
@@ -388,6 +388,43 @@ var<workgroup> wgEnd: i32;
 
     private const string ActA = "(h13[arow * F2 + acol] / (1.0 + exp(-h13[arow * F2 + acol]))) * h13[arow * F2 + pm.F + acol]";
 
+    // Element e of a bf16 array packed two per 32-bit word (MoeKernelTemplate.Bf16WeightSuffix), as f32 (exact).
+    private static string Bf16At(string buffer, string index) =>
+        "bitcast<f32>(((bitcast<u32>(" + buffer + "[(" + index + ") >> 1u]) >> (u32((" + index + ") & 1) * 16u)) & 0xFFFFu) << 16u)";
+
+    /// <summary>
+    /// The WGSL operands of the grouped GEMM <paramref name="gemm"/> (MoeKernelTemplate.Operands restated): A at
+    /// (arow, acol), B at (brow, bcol) of expert g, the epilogue storing v at (row, col) (F2 is 2 * pm.F), and whether B
+    /// is staged reduction-index-fastest. <paramref name="bf16Weights"/>: the forward's weights as packed bf16.
+    /// </summary>
+    internal static (string LoadA, string LoadB, string Store, bool TransposedB) Operands(string gemm, bool bf16Weights = false)
+    {
+        switch (gemm)
+        {
+            case MoeKernelTemplate.Up:
+                return ("xin[(i32(perm[arow]) / pm.TOPK) * pm.Kd + acol]",
+                    bf16Weights
+                        ? "select(" + Bf16At("w3", "(g * pm.Kd + brow) * pm.F + max(bcol - pm.F, 0)") + ", "
+                            + Bf16At("w1", "(g * pm.Kd + brow) * pm.F + min(bcol, pm.F - 1)") + ", bcol < pm.F)"
+                        : "select(w3[(g * pm.Kd + brow) * pm.F + max(bcol - pm.F, 0)], w1[(g * pm.Kd + brow) * pm.F + min(bcol, pm.F - 1)], bcol < pm.F)",
+                    "h13[row * F2 + col] = v;", false);
+            case MoeKernelTemplate.Down:
+                return (ActA, bf16Weights ? Bf16At("w2", "(g * pm.Kd + brow) * pm.N + bcol") : "w2[(g * pm.Kd + brow) * pm.N + bcol]",
+                    "o[row * pm.N + col] = v;", false);
+            case MoeKernelTemplate.DAct when !bf16Weights:
+                return ("gates[i32(perm[arow])] * dy[(i32(perm[arow]) / pm.TOPK) * pm.Kd + acol]",
+                    "w2[(g * pm.N + bcol) * pm.Kd + brow]",
+                    "let h = h13[row * F2 + col]; let u = h13[row * F2 + pm.F + col]; let sg = 1.0 / (1.0 + exp(-h)); "
+                    + "dh13[row * F2 + col] = v * u * sg * (1.0 + h * (1.0 - sg)); dh13[row * F2 + pm.F + col] = v * h * sg;", true);
+            case MoeKernelTemplate.DX when !bf16Weights:
+                return ("dh13[arow * pm.Kd + acol]",
+                    "select(w3[(g * pm.N + bcol) * pm.F + max(brow - pm.F, 0)], w1[(g * pm.N + bcol) * pm.F + min(brow, pm.F - 1)], brow < pm.F)",
+                    "dxs[row * pm.N + col] = v;", true);
+            default:
+                throw new System.ArgumentException($"'{gemm}' has no WGSL grouped GEMM{(bf16Weights ? " over bf16 weights" : "")}.", nameof(gemm));
+        }
+    }
+
     private static readonly Dictionary<string, string> Sources = Build();
 
     private static Dictionary<string, string> Build()
@@ -406,22 +443,17 @@ var<workgroup> wgEnd: i32;
         }
         Add(MoeKernelTemplate.Route, RouteBody);
         Add(MoeKernelTemplate.Sort, SortBody);
-        Add(MoeKernelTemplate.Up, GroupedRows(
-            "xin[(i32(perm[arow]) / pm.TOPK) * pm.Kd + acol]",
-            "select(w3[(g * pm.Kd + brow) * pm.F + max(bcol - pm.F, 0)], w1[(g * pm.Kd + brow) * pm.F + min(bcol, pm.F - 1)], bcol < pm.F)",
-            "h13[row * F2 + col] = v;", false));
-        Add(MoeKernelTemplate.Down, GroupedRows(ActA, "w2[(g * pm.Kd + brow) * pm.N + bcol]", "o[row * pm.N + col] = v;", false));
+        foreach (var (gemm, bf16) in new[]
+            {
+                (MoeKernelTemplate.Up, false), (MoeKernelTemplate.Down, false), (MoeKernelTemplate.Up, true),
+                (MoeKernelTemplate.Down, true), (MoeKernelTemplate.DAct, false), (MoeKernelTemplate.DX, false),
+            })
+        {
+            var ops = Operands(gemm, bf16);
+            Add(gemm + (bf16 ? MoeKernelTemplate.Bf16WeightSuffix : ""), GroupedRows(ops.LoadA, ops.LoadB, ops.Store, ops.TransposedB));
+        }
         Add(MoeKernelTemplate.Combine, CombineBody);
         Add(MoeKernelTemplate.DScores, MoeKernelTemplate.DScoresSource(DScoresBody));
-        Add(MoeKernelTemplate.DAct, GroupedRows(
-            "gates[i32(perm[arow])] * dy[(i32(perm[arow]) / pm.TOPK) * pm.Kd + acol]",
-            "w2[(g * pm.N + bcol) * pm.Kd + brow]",
-            "let h = h13[row * F2 + col]; let u = h13[row * F2 + pm.F + col]; let sg = 1.0 / (1.0 + exp(-h)); "
-            + "dh13[row * F2 + col] = v * u * sg * (1.0 + h * (1.0 - sg)); dh13[row * F2 + pm.F + col] = v * h * sg;", true));
-        Add(MoeKernelTemplate.DX, GroupedRows(
-            "dh13[arow * pm.Kd + acol]",
-            "select(w3[(g * pm.N + bcol) * pm.F + max(brow - pm.F, 0)], w1[(g * pm.N + bcol) * pm.F + min(brow, pm.F - 1)], brow < pm.F)",
-            "dxs[row * pm.N + col] = v;", true));
         Add(MoeKernelTemplate.WUp, Wgrad(
             "xin[(i32(perm[row]) / pm.TOPK) * pm.P + pa]",
             "dh13[row * pm.Nn + nc]",

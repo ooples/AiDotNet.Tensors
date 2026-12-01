@@ -92,6 +92,28 @@ public static partial class WebGpuNativeBindings
     private static partial string JsGetDeviceLimitsJson();
 
     /// <summary>
+    /// The device's subgroup-matrix configurations (Dawn's chromium-experimental-subgroup-matrix) as JSON:
+    /// <c>{ subgroupMinSize, subgroupMaxSize, shaderF16, configs: [{ componentType, resultComponentType, M, N, K }] }</c>,
+    /// configs empty when the device was not created with the feature.
+    /// </summary>
+    internal static string GetSubgroupMatrixConfigsJson()
+    {
+        if (Host is { } host) return HostValue<string>(host.Invoke("getSubgroupMatrixConfigsJson", Args()));
+        try
+        {
+            return JsGetSubgroupMatrixConfigsJson();
+        }
+        catch (JSException)
+        {
+            // An older webgpu-tensors.js has no such export: no subgroup matrices, so the FMA kernels run.
+            return "{}";
+        }
+    }
+
+    [JSImport("getSubgroupMatrixConfigsJson", ModuleName)]
+    private static partial string JsGetSubgroupMatrixConfigsJson();
+
+    /// <summary>
     /// Destroys the WebGPU device and releases resources.
     /// </summary>
     public static void DestroyDevice()
@@ -152,6 +174,28 @@ public static partial class WebGpuNativeBindings
     [JSImport("writeBufferBase64", ModuleName)]
     private static partial void JsWriteBufferBase64(int bufferId, string base64, int offsetBytes);
 
+    /// <summary>
+    /// Writes <paramref name="bytes"/> into a buffer at <paramref name="offsetBytes"/> with no managed copy of them: in a
+    /// browser the span crosses as a memory view over the WebAssembly heap, which the module hands to
+    /// <c>queue.writeBuffer</c> (that copies it before returning); a host carries it its own way
+    /// (<see cref="IWebGpuJsHost.WriteBuffer"/>). Uploads used to make a byte array and a base64 string of the data,
+    /// three host copies the size of every upload. A length that is not a multiple of four is padded with zeros to the
+    /// next word, which the buffer must have room for. Synchronous in both cases: nothing waits on a promise.
+    /// </summary>
+    internal static void WriteBufferBytes(int bufferId, ReadOnlySpan<byte> bytes, int offsetBytes)
+    {
+        if (bytes.IsEmpty) return;
+        if (Host is { } host) host.WriteBuffer(bufferId, bytes, offsetBytes);
+        // The import marshals a Span (a MemoryView needs one); the module only reads it.
+        else JsWriteBufferBytes(bufferId,
+            System.Runtime.InteropServices.MemoryMarshal.CreateSpan(
+                ref System.Runtime.InteropServices.MemoryMarshal.GetReference(bytes), bytes.Length),
+            offsetBytes);
+    }
+
+    [JSImport("writeBufferBytes", ModuleName)]
+    private static partial void JsWriteBufferBytes(int bufferId, [JSMarshalAs<JSType.MemoryView>] Span<byte> bytes, int offsetBytes);
+
     /// <summary>Reads <paramref name="sizeBytes"/> bytes of a buffer as base64 text.</summary>
     internal static Task<string> ReadBufferBase64Async(int bufferId, int sizeBytes, int offsetBytes)
         => Host is { } host ? Task.FromResult(HostValue<string>(host.Invoke("readBufferBase64", Args(bufferId, sizeBytes, offsetBytes)))) : JsReadBufferBase64Async(bufferId, sizeBytes, offsetBytes);
@@ -168,9 +212,8 @@ public static partial class WebGpuNativeBindings
     /// <param name="offsetBytes">Offset in bytes.</param>
     public static void WriteBuffer(int bufferId, float[] data, int offsetBytes)
     {
-        var bytes = new byte[data.Length * sizeof(float)];
-        Buffer.BlockCopy(data, 0, bytes, 0, bytes.Length);
-        WriteBufferBase64(bufferId, Convert.ToBase64String(bytes), offsetBytes);
+        if (data is null) throw new ArgumentNullException(nameof(data));
+        WriteBufferBytes(bufferId, System.Runtime.InteropServices.MemoryMarshal.AsBytes(data.AsSpan()), offsetBytes);
     }
 
     /// <summary>
@@ -181,7 +224,10 @@ public static partial class WebGpuNativeBindings
     /// <param name="data">Bytes to write.</param>
     /// <param name="offsetBytes">Offset in bytes.</param>
     public static void WriteByteBuffer(int bufferId, byte[] data, int offsetBytes)
-        => WriteBufferBase64(bufferId, Convert.ToBase64String(data), offsetBytes);
+    {
+        if (data is null) throw new ArgumentNullException(nameof(data));
+        WriteBufferBytes(bufferId, data, offsetBytes);
+    }
 
     /// <summary>
     /// Reads float data from a GPU buffer, bit for bit.

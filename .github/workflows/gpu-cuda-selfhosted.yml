@@ -710,8 +710,19 @@ jobs:
         # told apart from another workload's, which may also be a dotnet or a testhost. Ids, parents and names only (a
         # command line could carry a credential).
         $ownIds = @{}
+        # The last tree walked for the current dotnet test process. On 2026-11-30 one Get-CimInstance call failed with
+        # "Out of memory" (WMI's own quota or the host's) 24 minutes into a part and, uncaught, ended the step with
+        # the suites still running. A failed walk now keeps the previous tree and the next 30-second tick retries.
+        $script:runTree = @()
+        $script:runTreeOf = 0
         function Update-RunTree {
-          $all = @(Get-CimInstance Win32_Process)
+          if ($script:runTreeOf -ne $run.Id) { $script:runTree = @(); $script:runTreeOf = $run.Id }
+          try {
+            $all = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+          } catch {
+            Write-Host "::warning::Listing processes failed ($($_.Exception.Message)); keeping the previous process tree, retrying next tick."
+            return $script:runTree
+          }
           $tree = @{ [uint32]$run.Id = $true }
           do {
             $added = 0
@@ -722,7 +733,44 @@ jobs:
             }
           } while ($added -gt 0)
           foreach ($id in $tree.Keys) { $ownIds[$id] = $true }
-          return @($all | Where-Object { $tree.ContainsKey([uint32]$_.ProcessId) })
+          $script:runTree = @($all | Where-Object { $tree.ContainsKey([uint32]$_.ProcessId) })
+          return $script:runTree
+        }
+        # One line per tick: the host's available physical memory and each test host's working set and private bytes,
+        # so a run that runs out of memory shows whether the host was short and which suite's host grew. Neither query
+        # uses WMI, and a failure only skips that tick's line.
+        Add-Type -Namespace AiDotNetCi -Name HostMemory -MemberDefinition @'
+        [StructLayout(LayoutKind.Sequential)]
+        public struct Status
+        {
+            public uint Length, MemoryLoad;
+            public ulong TotalPhys, AvailPhys, TotalPageFile, AvailPageFile, TotalVirtual, AvailVirtual, AvailExtendedVirtual;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GlobalMemoryStatusEx(ref Status status);
+        '@
+        function Write-MemorySample($tree) {
+          try {
+            $status = New-Object AiDotNetCi.HostMemory+Status
+            $status.Length = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($status)
+            if (-not [AiDotNetCi.HostMemory]::GlobalMemoryStatusEx([ref]$status)) { throw "GlobalMemoryStatusEx failed." }
+            $availableMb = [math]::Round($status.AvailPhys / 1MB)
+            $totalMb = [math]::Round($status.TotalPhys / 1MB)
+            $commitMb = [math]::Round(($status.TotalPageFile - $status.AvailPageFile) / 1MB)
+            $limitMb = [math]::Round($status.TotalPageFile / 1MB)
+            $hosts = foreach ($p in @($tree | Where-Object { $_.Name -like 'testhost*' })) {
+              $proc = Get-Process -Id ([int]$p.ProcessId) -ErrorAction SilentlyContinue
+              if ($proc) {
+                "$($proc.ProcessName) $($proc.Id) working set $([math]::Round($proc.WorkingSet64 / 1MB)) MB, " +
+                  "private $([math]::Round($proc.PrivateMemorySize64 / 1MB)) MB"
+              }
+            }
+            $hostText = if ($hosts) { $hosts -join '; ' } else { 'no test host yet' }
+            Write-Output ("Memory $((Get-Date).ToUniversalTime().ToString('HH:mm:ss'))Z: $availableMb of $totalMb MB physical available, " +
+              "commit $commitMb of $limitMb MB; $hostText.")
+          } catch {
+            Write-Output "::warning::Memory sample failed: $($_.Exception.Message)"
+          }
         }
         function Stop-GpuSampling {
           foreach ($sampler in $samplers) { Stop-Process -Id $sampler.Id -Force -ErrorAction SilentlyContinue }
@@ -809,7 +857,7 @@ jobs:
             # Wait in 30-second slices (the sampling interval), recording the run's processes at each.
             $finished = $false
             while ($true) {
-              $null = Update-RunTree
+              Write-MemorySample (Update-RunTree)
               $waitMs = [Math]::Max(0, [int]($deadline - (Get-Date)).TotalMilliseconds)
               if ($run.WaitForExit([Math]::Min($waitMs, 30000))) { $finished = $true; break }
               if ($waitMs -le 30000) { break }
@@ -839,6 +887,14 @@ jobs:
               }
               if (Test-Path "$tools/dotnet-stack*") {
                 foreach ($testHost in @($mine | Where-Object { $_.Name -like 'testhost*' })) {
+                  # $mine can be the tree kept from an earlier tick (a failed walk keeps it). A test host that exited
+                  # since may have had its id reused by another workload's process, and dotnet-stack reports whatever
+                  # holds the id now, so the live process must still be the one recorded: same id, name and start time.
+                  $live = Get-CimInstance Win32_Process -Filter "ProcessId = $($testHost.ProcessId)" -ErrorAction SilentlyContinue
+                  if (-not $live -or $live.Name -ne $testHost.Name -or $live.CreationDate -ne $testHost.CreationDate) {
+                    Write-Output "::warning::testhost $($testHost.ProcessId) is no longer the process this run started (exited, id reused, or unreadable); its stacks are skipped."
+                    continue
+                  }
                   Write-Output "::group::Managed stacks of testhost $($testHost.ProcessId)"
                   $report = Start-Process "$tools/dotnet-stack" -ArgumentList "report -p $($testHost.ProcessId)" -NoNewWindow -PassThru
                   if (-not $report.WaitForExit(120000)) {

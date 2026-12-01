@@ -17,5 +17,13 @@ internal interface IWebGpuJsHost
     /// the call fails.
     /// </summary>
     string Invoke(string function, string argumentsJson);
+
+    /// <summary>
+    /// Writes <paramref name="bytes"/> into the buffer <paramref name="bufferId"/> at <paramref name="offsetBytes"/>, as
+    /// the module's <c>writeBufferBase64</c> does (a length that is not a multiple of four padded with zeros), and
+    /// returns once the module has queued the write. The bytes are read before this returns and not kept: a host must
+    /// carry them without making a managed copy of the payload (an upload per evicted weight is a copy of the weight).
+    /// </summary>
+    void WriteBuffer(int bufferId, System.ReadOnlySpan<byte> bytes, int offsetBytes);
 }
 #endif

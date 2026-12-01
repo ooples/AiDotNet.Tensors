@@ -94,6 +94,8 @@ __device__ __forceinline__ void aidn_mc_mma_nn(aidn_mc_v16f& acc, const float* a
 
 // ---- MoE grouped GEMMs (MoeKernelTemplate.Up / Down on matrix cores) --------------------------------------------
 // One 256-thread group (4 waves, 2 x 2 blocks of 32 x 32) per 64 x 64 tile t = blockIdx.x + tileBase.
+// Each expert pass starts from a zero accumulator and stores only its own rows: the MFMA runs over the whole tile,
+// and the other experts' rows (staged as zeros) would pick up 0 * a non-finite weight as NaN.
 #define AIDN_MC_MOE_BODY(LOAD_A, LOAD_B, STORE) \
     __shared__ float As[64 * 17]; \
     __shared__ float Bs[64 * 17]; \
@@ -106,7 +108,6 @@ __device__ __forceinline__ void aidn_mc_mma_nn(aidn_mc_v16f& acc, const float* a
     const int rowHi = row0 + 64 < M ? row0 + 64 : M; \
     const int waveRow = (wave / 2) * 32, waveCol = (wave % 2) * 32; \
     aidn_mc_v16f acc; \
-    for (int i = 0; i < 16; i++) acc[i] = 0.0f; \
     int lo = 0, hi = G; \
     while (lo < hi) { \
         const int mid = (lo + hi) / 2; \
@@ -119,6 +120,7 @@ __device__ __forceinline__ void aidn_mc_mma_nn(aidn_mc_v16f& acc, const float* a
         const int r0 = gs > row0 ? gs : row0; \
         const int r1 = ge < rowHi ? ge : rowHi; \
         if (r1 <= r0) continue; \
+        for (int i = 0; i < 16; i++) acc[i] = 0.0f; \
         for (int k0 = 0; k0 < Kd; k0 += 16) { \
             for (int q = 0; q < 4; q++) { \
                 const int idx = tid + q * 256; \
@@ -133,13 +135,13 @@ __device__ __forceinline__ void aidn_mc_mma_nn(aidn_mc_v16f& acc, const float* a
             aidn_mc_mma_nt(acc, As + waveRow * 17, 17, Bs + waveCol * 17, 17, 16, lane); \
             __syncthreads(); \
         } \
-    } \
-    for (int i = 0; i < 16; i++) { \
-        const int row = row0 + waveRow + aidn_mc_row(i, lane); \
-        const int col = col0 + waveCol + lane % 32; \
-        if (row < M && col < N) { \
-            const float v = acc[i]; \
-            STORE; \
+        for (int i = 0; i < 16; i++) { \
+            const int row = row0 + waveRow + aidn_mc_row(i, lane); \
+            const int col = col0 + waveCol + lane % 32; \
+            if (row >= r0 && row < r1 && col < N) { \
+                const float v = acc[i]; \
+                STORE; \
+            } \
         } \
     }
 

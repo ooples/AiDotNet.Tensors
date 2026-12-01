@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Threading;
+using System.Runtime.InteropServices;
 using K4os.Compression.LZ4;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
@@ -402,6 +403,7 @@ public sealed class StreamingTensorPool : IDisposable
     /// <summary>Installs <paramref name="length"/> bytes of <paramref name="buffer"/> as the entry's content. Caller holds <see cref="_lock"/>.</summary>
     private void InstallEntryDataUnlocked(long handleId, Entry entry, byte[] buffer, int length)
     {
+        ReleasePinUnlocked(entry);
         long oldResident = entry.Data?.Length ?? 0;
         entry.Data = buffer;
         entry.DataLength = length;
@@ -697,6 +699,79 @@ public sealed class StreamingTensorPool : IDisposable
         }
     }
 
+    /// <summary>Receives the address and length of a weight's resident bytes, pinned in place.</summary>
+    internal delegate void PinnedBytesReader(IntPtr address, int length);
+
+    /// <summary>
+    /// Hands a weight's resident bytes to <paramref name="reader"/> by address, under the pool lock, pinned so the
+    /// array does not move: for a device backend that page-locks the bytes once and copies straight from them on every
+    /// later use, with no staging copy. The pin lasts until the bytes go or are replaced (an eviction, a write-back,
+    /// unregistration, dispose); <paramref name="release"/> runs first then, once per <paramref name="owner"/>, under
+    /// the pool lock, and must end every read of the address. False, and <paramref name="reader"/> not called, for an
+    /// entry that is not resident (paged out).
+    /// </summary>
+    internal bool TryReadResidentPinned(long handleId, object owner, Action<IntPtr> release, PinnedBytesReader reader)
+    {
+        if (owner is null) throw new ArgumentNullException(nameof(owner));
+        if (release is null) throw new ArgumentNullException(nameof(release));
+        if (reader is null) throw new ArgumentNullException(nameof(reader));
+        lock (_lock)
+        {
+            ThrowIfDisposed();
+            if (!_entries.TryGetValue(handleId, out var entry))
+                throw new InvalidOperationException($"Streaming pool: handle {handleId} is unknown.");
+            if (entry.Data is null || entry.DataLength <= 0) return false;
+            // A resident read's bookkeeping (LRU position, prefetch schedule), as ReadResident does.
+            RehydrateCore(handleId, isPrefetch: false, lend: false);
+            if (entry.Data is not { } data) return false;
+            if (!entry.Pin.IsAllocated)
+            {
+                entry.Pin = GCHandle.Alloc(data, GCHandleType.Pinned);
+                // A write-back must install a new buffer rather than refill one a device may still be reading.
+                entry.DataLent = true;
+            }
+            var readers = entry.PinReaders ??= new List<KeyValuePair<object, Action<IntPtr>>>(1);
+            bool known = false;
+            foreach (var r in readers)
+                if (ReferenceEquals(r.Key, owner)) { known = true; break; }
+            if (!known) readers.Add(new KeyValuePair<object, Action<IntPtr>>(owner, release));
+            reader(entry.Pin.AddrOfPinnedObject(), entry.DataLength);
+            return true;
+        }
+    }
+
+    // Caller holds _lock. Ends the device readers' use of the entry's pinned bytes, then unpins them: before the bytes
+    // are dropped, replaced or moved. The pin is freed only once every reader has released: a reader that fails (a
+    // device that may still be registered over the bytes, or reading them) keeps its place and the bytes stay pinned,
+    // so the GC never moves memory a device can reach, and a later release retries it. The first failure is rethrown
+    // after every reader has run, before the caller changes the entry.
+    private static void ReleasePinUnlocked(Entry entry)
+    {
+        if (!entry.Pin.IsAllocated) return;
+        Exception? first = null;
+        var address = entry.Pin.AddrOfPinnedObject();
+        if (entry.PinReaders is { } readers)
+        {
+            for (int i = readers.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    readers[i].Value(address);
+                    readers.RemoveAt(i);
+                }
+                catch (Exception ex) { first ??= ex; }
+            }
+        }
+        if (first is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
+        entry.Pin.Free();
+    }
+
+    /// <summary>Test view: whether the entry's resident bytes are pinned for a device reader.</summary>
+    internal bool IsResidentPinned(long handleId)
+    {
+        lock (_lock) return _entries.TryGetValue(handleId, out var e) && e.Pin.IsAllocated;
+    }
+
     // ReadResident's buffers for paged-out entries, reused across reads and grown to the largest one (guarded by _lock).
     private byte[]? _readScratch;
     private byte[]? _decodeScratch;
@@ -787,6 +862,7 @@ public sealed class StreamingTensorPool : IDisposable
         lock (_lock)
         {
             if (!_entries.TryGetValue(handleId, out var entry)) return;
+            ReleasePinUnlocked(entry);
             Interlocked.Add(ref _residentBytes, -entry.ResidentBytes);
             _entries.Remove(handleId);
             if (_lruIndex.TryGetValue(handleId, out var node))
@@ -1079,6 +1155,9 @@ public sealed class StreamingTensorPool : IDisposable
             _lruIndex.Remove(id);
             return true; // we did make progress — try the next iteration
         }
+
+        // A device reading the bytes in place stops (and they are unpinned) before they are written out and dropped.
+        ReleasePinUnlocked(entry);
 
         // Page out: write to backing store, drop resident reference,
         // remove from LRU index (Rehydrate re-adds it). When
@@ -1560,6 +1639,28 @@ public sealed class StreamingTensorPool : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            // Device readers of pinned bytes stop before the bytes go; a failure is reported, not thrown from Dispose.
+            int pinFailures = 0;
+            string? firstPinFailure = null;
+            foreach (var e in _entries.Values)
+            {
+                try { ReleasePinUnlocked(e); }
+                catch (Exception ex) { pinFailures++; firstPinFailure ??= ex.Message; }
+            }
+            // Their bytes stay pinned (ReleasePinUnlocked). The warning goes to user-supplied trace listeners: one
+            // that throws must not stop the cleanup below, which a second Dispose (already _disposed) cannot finish.
+            if (pinFailures > 0)
+            {
+                try
+                {
+                    System.Diagnostics.Trace.TraceWarning(
+                        $"Streaming pool dispose: {pinFailures} device reader(s) failed to release pinned bytes (they stay pinned): {firstPinFailure}");
+                }
+                catch (Exception)
+                {
+                    // A diagnostic failure must not interrupt the release of the remaining entries and the backing file.
+                }
+            }
             // Free resident byte[]s + LRU bookkeeping eagerly so Dispose
             // doesn't leave the dictionary populated until GC. Without this,
             // a long-lived host that swaps pools via Configure() would hold
@@ -1595,6 +1696,10 @@ public sealed class StreamingTensorPool : IDisposable
     private sealed class Entry
     {
         public byte[]? Data;
+        // While a device backend reads Data in place (TryReadResidentPinned): Data's GC pin, and per reader the action
+        // that ends its use of the address (run under the pool lock before the bytes go or move).
+        public GCHandle Pin;
+        public List<KeyValuePair<object, Action<IntPtr>>>? PinReaders;
         // Bytes of Data that are the entry's content. Data can be longer: a write-back refills the entry's existing
         // buffer when the new content fits (#2322), so a variable-size (lossless) entry keeps one buffer across steps
         // instead of allocating a fresh one each time. ResidentBytes accounts the whole buffer, which is what is held.

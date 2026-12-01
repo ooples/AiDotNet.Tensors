@@ -107,6 +107,8 @@ public sealed class MetalShaderCompilationTests
         yield return ("PreActivatedConv", () => PreActivatedConvKernelTemplate.GetModuleSource(WinogradKernelDialect.Metal), false);
         // Strict: false, as MetalBackend.Moe compiles it (the two-argument overload).
         yield return ("Moe", () => MoeKernelTemplate.GetModuleSource(WinogradKernelDialect.Metal), false);
+        // Strict: false, as MetalBackend.Moe compiles it (the two-argument overload): the simdgroup_matrix GEMMs.
+        yield return ("MoeMatrixCore", () => MatrixCoreMoeKernels.GetMetalSource(), false);
         // Strict: false, as MetalBackend.ConvWinogradF43 compiles it (the two-argument overload).
         yield return ("WinogradF43", () => WinogradF43KernelTemplate.GetModuleSource(WinogradKernelDialect.Metal), false);
         // Strict: false, as MetalBackend.ConvWinogradFused compiles it (the two-argument overload).

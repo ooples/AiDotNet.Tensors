@@ -331,6 +331,49 @@ public static class GpuBackendOptions
     /// <summary>Diagnostic, OpenCL: records where each context was created and reports the live ones at exit. Default: off. Replaces <c>AIDOTNET_OPENCL_TRACE_CONTEXTS</c>.</summary>
     public static bool OpenClTraceContexts { get => OpenClTraceContextsOption.Value; set => OpenClTraceContextsOption.Set(value); }
 
+    // MatrixCoreGemm (bit 0, default on) and MatrixCoreReducedPrecision (bit 1) in one word, so a launch reads the pair
+    // from one state (MatrixCorePolicy.Snapshot) and never combines one setting from before a change with one after.
+    internal const int MatrixCoreGemmBit = 1, MatrixCoreReducedPrecisionBit = 2;
+    private static int _matrixCoreFlags = MatrixCoreGemmBit;
+
+    internal static int MatrixCoreFlags => System.Threading.Volatile.Read(ref _matrixCoreFlags);
+
+    private static void SetMatrixCoreFlag(int bit, bool value)
+    {
+        int current, next;
+        do
+        {
+            current = System.Threading.Volatile.Read(ref _matrixCoreFlags);
+            next = value ? current | bit : current & ~bit;
+        } while (System.Threading.Interlocked.CompareExchange(ref _matrixCoreFlags, next, current) != current);
+    }
+
+    /// <summary>
+    /// The matrix units of the Vulkan, Metal, OpenCL and WebGPU backends (cooperative matrices, simdgroup matrices,
+    /// subgroup matrix multiply-accumulate) may run GEMMs whose products are fp32 (fp32 inputs, fp32 accumulate: only
+    /// the summation order differs from the FMA kernels). Default: on. Read at each launch. CUDA's tensor cores follow
+    /// <see cref="CudaBackendOptions.AllowTf32"/> instead; HIP's MFMA kernels, which are fp32, follow
+    /// <c>HipMatrixCoreOptions</c>.
+    /// </summary>
+    public static bool MatrixCoreGemm
+    {
+        get => (MatrixCoreFlags & MatrixCoreGemmBit) != 0;
+        set => SetMatrixCoreFlag(MatrixCoreGemmBit, value);
+    }
+
+    /// <summary>
+    /// Opt-in reduced precision on the matrix units of the Vulkan, Metal, OpenCL and WebGPU backends: their GEMMs may
+    /// round fp32 inputs to fp16 (10-bit mantissa, as CUDA's TF32; finite only below 65504) and accumulate in fp32 where
+    /// the device has no fp32 matrix unit. Default: off, so those backends' GEMMs stay fp32 exact unless asked. Needs
+    /// <see cref="MatrixCoreGemm"/>. Read at each launch. When on, a backend that built fp16-input matrix GEMMs runs them
+    /// in preference to its fp32 ones (they are the faster), even on a device that also has an fp32 matrix unit.
+    /// </summary>
+    public static bool MatrixCoreReducedPrecision
+    {
+        get => (MatrixCoreFlags & MatrixCoreReducedPrecisionBit) != 0;
+        set => SetMatrixCoreFlag(MatrixCoreReducedPrecisionBit, value);
+    }
+
     internal static string NameOf(GpuBackendType backend) => backend switch
     {
         GpuBackendType.Cuda => "cuda",

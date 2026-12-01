@@ -21,9 +21,15 @@ public partial class DirectGpuTensorEngine
         using var xB = GetOrAllocateBuffer(backend, x);
         using var sB = GetOrAllocateBuffer(backend, scores);
         using var bB = bias is null ? (OwnedBuffer?)null : GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
-        using var w1B = GetWeightBufferPreferResident(backend, w1, PersistentTensorRole.Weights);
-        using var w3B = GetWeightBufferPreferResident(backend, w3, PersistentTensorRole.Weights);
-        using var w2B = GetWeightBufferPreferResident(backend, w2, PersistentTensorRole.Weights);
+        // bf16-streamed expert banks are read as bf16 by the forward GEMMs (their kept device copies, or copies streamed
+        // for this call), so no fp32 copy of a bank is made; any other weights go through their fp32 buffers.
+        using var wBits = !keepSaved && moe.MoeBf16WeightGemm ? TryBf16WeightBits(backend, w1, w3, w2) : null;
+        using var w1B = wBits is null ? GetWeightBufferPreferResident(backend, w1, PersistentTensorRole.Weights) : (OwnedBuffer?)null;
+        using var w3B = wBits is null ? GetWeightBufferPreferResident(backend, w3, PersistentTensorRole.Weights) : (OwnedBuffer?)null;
+        using var w2B = wBits is null ? GetWeightBufferPreferResident(backend, w2, PersistentTensorRole.Weights) : (OwnedBuffer?)null;
+        var w1Buf = wBits?.Buffers[0] ?? w1B?.Buffer ?? throw new InvalidOperationException("No w1 buffer.");
+        var w3Buf = wBits?.Buffers[1] ?? w3B?.Buffer ?? throw new InvalidOperationException("No w3 buffer.");
+        var w2Buf = wBits?.Buffers[2] ?? w2B?.Buffer ?? throw new InvalidOperationException("No w2 buffer.");
         int nk = s.NK;
         OwnedBuffer ids = default, gates = default, ssum = default, perm = default, pos = default,
             ends = default, load = default, h13 = default, o = default, y = default;
@@ -39,8 +45,12 @@ public partial class DirectGpuTensorEngine
             h13 = AllocateFullyWrittenOutputBuffer(backend, nk * 2 * f);
             o = AllocateFullyWrittenOutputBuffer(backend, nk * d);
             y = AllocateFullyWrittenOutputBuffer(backend, n * d);
-            PortableMoe.Forward(moe, s, xB.Buffer, sB.Buffer, bB?.Buffer, w1B.Buffer, w3B.Buffer, w2B.Buffer, ids.Buffer,
-                gates.Buffer, ssum.Buffer, perm.Buffer, pos.Buffer, ends.Buffer, load.Buffer, h13.Buffer, o.Buffer, y.Buffer);
+            PortableMoe.Forward(moe, s, xB.Buffer, sB.Buffer, bB?.Buffer, w1Buf, w3Buf, w2Buf, ids.Buffer,
+                gates.Buffer, ssum.Buffer, perm.Buffer, pos.Buffer, ends.Buffer, load.Buffer, h13.Buffer, o.Buffer, y.Buffer,
+                bf16Weights: wBits is not null);
+            // The GEMMs that read the banks are queued: unpin the kept copies and hand the streamed slots back now
+            // rather than at the end of the method (Dispose is idempotent; the using is then a no-op).
+            wBits?.Dispose();
         }
         catch
         {

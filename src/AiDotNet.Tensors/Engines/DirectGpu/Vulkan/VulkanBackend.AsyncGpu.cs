@@ -28,8 +28,9 @@ public sealed partial class VulkanBackend : IAsyncGpuBackend
 
     public void UploadBufferAsync(float[] data, IGpuBuffer buffer, IGpuStream stream)
         => InOrderAsyncGpu.UploadBufferAsync(this, data, buffer, stream);
+    // No array copy of the span (a bf16 weight re-uploaded under a device budget allocated its whole size each time).
     public void UploadBufferAsync(ReadOnlySpan<float> data, IGpuBuffer buffer, IGpuStream stream)
-        => InOrderAsyncGpu.UploadBufferAsync(this, data.ToArray(), buffer, stream);
+        => UploadSpanInOrder(data, buffer, stream);
     public void DownloadBufferAsync(IGpuBuffer buffer, float[] destination, IGpuStream stream)
         => InOrderAsyncGpu.DownloadBufferAsync(this, buffer, destination, stream);
     public IGpuBuffer AllocateBufferAsync(float[] data, IGpuStream stream) => InOrderAsyncGpu.AllocateBufferAsync(this, data, stream);

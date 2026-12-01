@@ -604,6 +604,19 @@ public sealed unsafe partial class VulkanDevice : IDisposable
     /// <summary>Whether 32-bit float buffer atomic add (VK_EXT_shader_atomic_float) was enabled.</summary>
     public bool BufferFloat32AtomicAddEnabled { get; private set; }
 
+    /// <summary>Whether VK_KHR_cooperative_matrix was enabled (the device has its cooperativeMatrix feature).</summary>
+    internal bool CooperativeMatrixEnabled { get; private set; }
+
+    /// <summary>Whether shaderFloat16 was enabled (with the cooperative-matrix extension, for its fp16 shapes).</summary>
+    internal bool ShaderFloat16Enabled { get; private set; }
+
+    /// <summary>The cooperative-matrix shapes the device reports (empty without the extension).</summary>
+    internal IReadOnlyList<VulkanCooperativeMatrixShape> CooperativeMatrixShapes { get; private set; } =
+        Array.Empty<VulkanCooperativeMatrixShape>();
+
+    /// <summary>The device's subgroup size where compute shaders have the basic subgroup operations, else 0.</summary>
+    internal int ComputeSubgroupSize { get; private set; }
+
     /// <summary>
     /// Whether CUDA_VISIBLE_DEVICES leaves this NVIDIA device visible, matched by UUID. Without Vulkan 1.1 the UUID
     /// cannot be read; the device then counts as hidden whenever the variable is set.
@@ -660,6 +673,74 @@ public sealed unsafe partial class VulkanDevice : IDisposable
         return names;
     }
 
+    // Queries the cooperative-matrix and fp16 features into *coop and *float16 and, where cooperativeMatrix is supported,
+    // adds the extension(s) and the two structs (only the features being enabled) to the creation chain, and records the
+    // reported shapes and the compute subgroup size.
+    private void EnableCooperativeMatrix(HashSet<string> available, uint deviceApiVersion, List<string> extensionNames,
+        ref void* chain, VkPhysicalDeviceCooperativeMatrixFeaturesKHR* coop, VkPhysicalDeviceShaderFloat16Int8Features* float16,
+        VkPhysicalDeviceSubgroupSizeControlFeatures* subgroupControl)
+    {
+        // A core feature exists only at the API version the application uses: the lower of the instance's (at most 1.1,
+        // SelectInstanceApiVersion) and the device's. Below 1.2 shaderFloat16 comes from VK_KHR_shader_float16_int8.
+        uint effectiveApiVersion = Math.Min(deviceApiVersion, _instanceApiVersion);
+        bool float16Core = effectiveApiVersion >= (uint)VulkanNativeBindings.VK_API_VERSION_1_2;
+        bool float16Extension = !float16Core && available.Contains(VulkanCooperativeMatrix.Float16Int8Extension);
+        bool subgroupControlExtension = available.Contains(VulkanCooperativeMatrix.SubgroupSizeControlExtension);
+        coop->pNext = float16Core || float16Extension ? float16 : null;
+        float16->pNext = null;
+        subgroupControl->pNext = coop->pNext;
+        if (subgroupControlExtension) coop->pNext = subgroupControl;
+        var query = new VkPhysicalDeviceFeatures2
+        {
+            sType = VulkanNativeBindings.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            pNext = coop,
+        };
+        VulkanNativeBindings.vkGetPhysicalDeviceFeatures2(_physicalDevice, &query);
+        if (coop->cooperativeMatrix == 0) return;
+        bool shaderFloat16 = (float16Core || float16Extension) && float16->shaderFloat16 != 0;
+        // Without computeFullSubgroups a cooperative-matrix pipeline cannot be given the full-subgroup requirement it
+        // needs at Vulkan 1.1, so the extension is not enabled and the MoE GEMMs stay on the FMA kernels.
+        if (!subgroupControlExtension || subgroupControl->computeFullSubgroups == 0) return;
+
+        var subgroup = new VkPhysicalDeviceSubgroupProperties { sType = VulkanCooperativeMatrix.StructureTypeSubgroupProperties };
+        var properties2 = new VkPhysicalDeviceProperties2
+        {
+            sType = VulkanNativeBindings.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            pNext = &subgroup,
+        };
+        VulkanNativeBindings.vkGetPhysicalDeviceProperties2(_physicalDevice, &properties2);
+        ComputeSubgroupSize = (subgroup.supportedStages & VulkanCooperativeMatrix.ShaderStageCompute) != 0
+            && (subgroup.supportedOperations & VulkanCooperativeMatrix.SubgroupFeatureBasic) != 0
+                ? (int)subgroup.subgroupSize
+                : 0;
+        try
+        {
+            CooperativeMatrixShapes = VulkanCooperativeMatrix.QueryShapes(_instance_vk, _physicalDevice);
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or MarshalDirectiveException)
+        {
+            CooperativeMatrixShapes = Array.Empty<VulkanCooperativeMatrixShape>();
+        }
+
+        extensionNames.Add(VulkanCooperativeMatrix.Extension);
+        extensionNames.Add(VulkanCooperativeMatrix.SubgroupSizeControlExtension);
+        coop->cooperativeMatrixRobustBufferAccess = 0;
+        coop->pNext = chain;
+        chain = coop;
+        subgroupControl->subgroupSizeControl = 0;
+        subgroupControl->pNext = chain;
+        chain = subgroupControl;
+        CooperativeMatrixEnabled = true;
+        if (shaderFloat16)
+        {
+            if (float16Extension) extensionNames.Add(VulkanCooperativeMatrix.Float16Int8Extension);
+            float16->shaderInt8 = 0;
+            float16->pNext = chain;
+            chain = float16;
+            ShaderFloat16Enabled = true;
+        }
+    }
+
     private bool CreateLogicalDevice()
     {
         float queuePriority = 1.0f;
@@ -695,6 +776,9 @@ public sealed unsafe partial class VulkanDevice : IDisposable
         var available = DeviceExtensions();
         var atomicInt64 = new VkPhysicalDeviceShaderAtomicInt64Features { sType = VulkanNativeBindings.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES };
         var atomicFloat = new VkPhysicalDeviceShaderAtomicFloatFeaturesEXT { sType = VulkanNativeBindings.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
+        var coopFeatures = new VkPhysicalDeviceCooperativeMatrixFeaturesKHR { sType = VulkanCooperativeMatrix.StructureTypeFeatures };
+        var float16Features = new VkPhysicalDeviceShaderFloat16Int8Features { sType = VulkanCooperativeMatrix.StructureTypeFloat16Int8Features };
+        var subgroupControlFeatures = new VkPhysicalDeviceSubgroupSizeControlFeatures { sType = VulkanCooperativeMatrix.StructureTypeSubgroupSizeControlFeatures };
         var extensionNames = new List<string>();
         void* chain = null;
         VkPhysicalDeviceProperties deviceProperties;
@@ -753,6 +837,11 @@ public sealed unsafe partial class VulkanDevice : IDisposable
                 if ((SignedZeroInfNanPreserveFloat64 || DenormPreserveFloat64) && !floatControlsCore)
                     extensionNames.Add(FloatControlsExtension);
             }
+            // VK_KHR_cooperative_matrix (the fused MoE GEMMs' matrix units, MatrixCoreMoeKernels), enabled only where the
+            // device has its cooperativeMatrix feature; shaderFloat16 with it for the fp16 shapes.
+            if (available.Contains(VulkanCooperativeMatrix.Extension))
+                EnableCooperativeMatrix(available, deviceProperties.apiVersion, extensionNames, ref chain, &coopFeatures, &float16Features,
+                    &subgroupControlFeatures);
         }
         VulkanTorchParityElementwiseKernels.PreserveDoubleSpecials = SignedZeroInfNanPreserveFloat64;
         VulkanTorchParityElementwiseKernels.PreserveDoubleDenormals = DenormPreserveFloat64;
@@ -1037,6 +1126,12 @@ public sealed unsafe partial class VulkanDevice : IDisposable
     private void Cleanup()
     {
         DestroyDeferredSubmissionResources();
+
+        // The capabilities belong to the device being released: a retry of Initialize must not inherit them.
+        CooperativeMatrixEnabled = false;
+        ShaderFloat16Enabled = false;
+        CooperativeMatrixShapes = Array.Empty<VulkanCooperativeMatrixShape>();
+        ComputeSubgroupSize = 0;
 
         // Clean up per-thread resources
         foreach (var kvp in _threadResources)
