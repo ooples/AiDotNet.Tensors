@@ -6172,6 +6172,19 @@ kernel void ciou_loss_backward(device const float* goB [[buffer(0)]], device con
 ";
 
     public const string SpectralPerfKernels = CommonHeader + @"
+// atan2(y, x) with the IEEE 754 / C99 results the CPU reference (Math.Atan2) gives. This library compiles with fast
+// math, under which atan2 need not return 0 for atan2(0, 0) (GLSL and WGSL drivers return -pi/2 and pi/2) nor honour
+// the sign of a zero, so a zero y is resolved from the operands' sign bits: +-0 when x is +0 or positive, +-pi when
+// x is -0 or negative.
+static inline float ieee_atan2(float y, float x) {
+    uint xBits = as_type<uint>(x);
+    if (y == 0.0f && (xBits & 0x7fffffffu) <= 0x7f800000u) {
+        uint ySign = as_type<uint>(y) & 0x80000000u;
+        return as_type<float>((xBits & 0x80000000u) != 0u ? (ySign | 0x40490fdbu) : ySign);
+    }
+    return atan2(y, x);
+}
+
 kernel void atan2_elementwise(
     device const float* imag [[buffer(0)]],
     device const float* real [[buffer(1)]],
@@ -6180,7 +6193,7 @@ kernel void atan2_elementwise(
     uint idx [[thread_position_in_grid]])
 {
     if ((int)idx >= n) return;
-    output[idx] = atan2(imag[idx], real[idx]);
+    output[idx] = ieee_atan2(imag[idx], real[idx]);
 }
 
 kernel void analytic_signal_mask(

@@ -75,8 +75,37 @@ public sealed class SpectralElementwiseBackendParityTests
         Assert.True(t_mismatches.Count == 0, string.Join(Environment.NewLine, t_mismatches));
     }
 
+    // atan2 with a zero imaginary part, which random inputs never hit: GLSL leaves atan(y, x) undefined at (0, 0) (a
+    // Vulkan driver returned -pi/2, so a zero complex value's phase was -pi/2, not 0) and a driver may drop the sign
+    // of a zero (atan(-0, -2) came back +pi). The reference is IEEE atan2: +-0 for x >= +0, +-pi for x <= -0.
+    private static void RunZeroImaginaryPhase(IDirectGpuBackend backend)
+    {
+        float[] re = { 0f, 0f, -0f, -0f, 2f, -2f, -2f, 0f, 0f, -0f };
+        float[] im = { 0f, -0f, 0f, -0f, 0f, 0f, -0f, 1f, -1f, 0.5f };
+        int n = re.Length;
+        double[] expected = Map(n, i => Math.Atan2(im[i], re[i]));
+        using var dRe = backend.AllocateBuffer(re);
+        using var dIm = backend.AllocateBuffer(im);
+        using (var o = Blank(backend, n))
+        {
+            backend.SplitComplexPhase(dRe, dIm, o, n);
+            AssertClose(expected, backend, o, Transcendental, "SplitComplexPhase zero-imaginary");
+        }
+        using (var o = Blank(backend, n))
+        {
+            backend.ComplexPhase(dRe, dIm, o, n);
+            AssertClose(expected, backend, o, Transcendental, "ComplexPhase zero-imaginary");
+        }
+        using (var o = Blank(backend, n))
+        {
+            backend.Atan2Elementwise(dRe, dIm, o, n);
+            AssertClose(expected, backend, o, Transcendental, "Atan2Elementwise zero-imaginary");
+        }
+    }
+
     private static void Run(IDirectGpuBackend backend)
     {
+        RunZeroImaginaryPhase(backend);
         foreach (int n in Sizes)
         {
             float[] aR = Values(n, 1 + n), aI = Values(n, 2 + n), bR = Values(n, 3 + n), bI = Values(n, 4 + n);

@@ -3370,6 +3370,29 @@ public static class OpParityRegistry
             e => e.NativeComplexPhase(re.CF(im)), e => e.NativeComplexPhase(re.CD(im)),
             ParityTol.Accum(1e-3), opMethod: "NativeComplexPhase",
             graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput);
+
+        // Zero-imaginary values, the case GLSL's atan(y, x) leaves undefined: a Vulkan driver returned -pi/2 for
+        // atan(0, 0), so the phase of a zero complex value (e.g. an entry NativeComplexTopK drops) was -pi/2, not 0.
+        // atan2(+-0, +0) = +-0 and atan2(+-0, negative) = +-pi; the real parts are never -0, whose atan2 the CPU's
+        // vectorised and scalar paths do not resolve alike.
+        var zeroRe = OpInput.From(new[]
+        {
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 1.5, -1.5, -0.25, 2.0, 0.0,
+            0.0, -3.0, 0.75, 0.0, 0.0, -1.0,
+            0.0, 0.5, -0.5, 0.0, -2.0, 0.0
+        }, new[] { 4, 6 });
+        var zeroIm = OpInput.From(new[]
+        {
+            0.0, -0.0, 0.0, 0.0, -0.0, 0.0,
+            1.0, 0.0, 0.0, -0.0, -0.0, -1.0,
+            0.0, -0.0, 0.0, 0.0, 0.5, 0.0,
+            -0.0, 0.25, -0.75, 0.0, 0.0, 0.0
+        }, new[] { 4, 6 });
+        yield return new OpCase("NativeComplexPhase[4,6;zero-imaginary]", "complex",
+            e => e.NativeComplexPhase(zeroRe.CF(zeroIm)), e => e.NativeComplexPhase(zeroRe.CD(zeroIm)),
+            ParityTol.Accum(1e-3), opMethod: "NativeComplexPhase",
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput);
     }
 
     // Scalar-minus-tensor, add-scaled, at-least-Nd shape promotion, N-d pad.

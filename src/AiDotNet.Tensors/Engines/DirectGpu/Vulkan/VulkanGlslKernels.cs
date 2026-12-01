@@ -11,6 +11,21 @@ public static class VulkanGlslKernels
 layout(local_size_x = 256) in;
 ";
 
+    // atan2(y, x) with the IEEE 754 / C99 results the CPU reference (Math.Atan2) gives. GLSL leaves atan(y, x)
+    // undefined when x and y are both 0 (a Vulkan driver returns -pi/2 for atan(0, 0), so the phase of a zero
+    // complex value came out as -pi/2 instead of 0) and does not promise to honour the sign of a zero, so a zero y
+    // is resolved from the operands' sign bits: +-0 when x is +0 or positive, +-pi when x is -0 or negative.
+    internal const string IeeeAtan2Function = @"
+float ieee_atan2(float y, float x) {
+    uint xBits = floatBitsToUint(x);
+    if (y == 0.0 && (xBits & 0x7fffffffu) <= 0x7f800000u) {
+        uint ySign = floatBitsToUint(y) & 0x80000000u;
+        return (xBits & 0x80000000u) != 0u ? uintBitsToFloat(ySign | 0x40490fdbu) : uintBitsToFloat(ySign);
+    }
+    return atan(y, x);
+}
+";
+
     private const string TwoBufferLayout = @"
 layout(set = 0, binding = 0) readonly buffer A { float a[]; };
 layout(set = 0, binding = 1) writeonly buffer B { float b[]; };
@@ -171,7 +186,7 @@ void main() {
     c[idx] = y;
 }";
 
-    public static string BinaryElementwise => Header + ThreeBufferLayout + @"
+    public static string BinaryElementwise => Header + ThreeBufferLayout + IeeeAtan2Function + @"
 layout(push_constant) uniform Params { uint size; uint op; uint p0; uint p1; uint p2; };
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -200,7 +215,7 @@ void main() {
         case 14u: z = fma(v0, y - x, x); break;
         case 15u: z = fma(v0, x, v1 * y); break;
         case 16u: z = sqrt(x*x + y*y); break;
-        case 17u: z = atan(y, x); break;
+        case 17u: z = ieee_atan2(y, x); break;
         case 18u: z = x * y; break;
         case 19u: {
             float sig = 1.0 / (1.0 + exp(-y));

@@ -5,7 +5,23 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.WebGpu
 {
     internal static class WebGpuSpectralPerfKernels
     {
-        public const string Atan2Source = @"
+        // atan2(y, x) with the IEEE 754 / C99 results the CPU reference (Math.Atan2) gives. WGSL does not define
+        // atan2(0, 0) (Dawn returns pi/2, so the phase of a zero complex value came out as pi/2 instead of 0) nor promise
+        // to honour the sign of a zero, so a zero y is resolved from the operands' sign bits: +-0 when x is +0 or
+        // positive, +-pi when x is -0 or negative.
+        internal const string IeeeAtan2Function = @"
+fn ieee_atan2(y: f32, x: f32) -> f32 {
+    let xBits = bitcast<u32>(x);
+    if (y == 0.0 && (xBits & 0x7fffffffu) <= 0x7f800000u) {
+        let ySign = bitcast<u32>(y) & 0x80000000u;
+        if ((xBits & 0x80000000u) != 0u) { return bitcast<f32>(ySign | 0x40490fdbu); }
+        return bitcast<f32>(ySign);
+    }
+    return atan2(y, x);
+}
+";
+
+        public const string Atan2Source = IeeeAtan2Function + @"
 @group(0) @binding(0) var<storage, read> imag: array<f32>;
 @group(0) @binding(1) var<storage, read> real: array<f32>;
 @group(0) @binding(2) var<storage, read_write> output: array<f32>;
@@ -14,7 +30,7 @@ struct Params { n: u32 }
 @compute @workgroup_size(256)
 fn atan2_elementwise(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
-    if (idx < p.n) { output[idx] = atan2(imag[idx], real[idx]); }
+    if (idx < p.n) { output[idx] = ieee_atan2(imag[idx], real[idx]); }
 }";
 
         public const string NormalizeRowsSource = @"

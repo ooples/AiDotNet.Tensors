@@ -4982,7 +4982,7 @@ fn fft_1d(@builtin(global_invocation_id) gid: vec3<u32>) {
     /// <summary>
     /// Complex number operations (magnitude, phase, polar, matvec, rotation).
     /// </summary>
-    public const string ComplexOpsSource = @"
+    public const string ComplexOpsSource = WebGpuSpectralPerfKernels.IeeeAtan2Function + @"
 @group(0) @binding(0) var<storage, read> A: array<f32>;
 @group(0) @binding(1) var<storage, read> B: array<f32>;
 @group(0) @binding(2) var<storage, read_write> C: array<f32>;
@@ -5005,7 +5005,7 @@ fn complex_magnitude(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(256)
 fn complex_phase(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
-    if (idx < params.size) { C[idx] = atan2(B[idx], A[idx]); }
+    if (idx < params.size) { C[idx] = ieee_atan2(B[idx], A[idx]); }
 }
 
 @compute @workgroup_size(256)
