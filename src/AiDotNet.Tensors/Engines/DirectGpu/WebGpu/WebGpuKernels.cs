@@ -2655,6 +2655,16 @@ fn huber_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(256)
+fn huber_delta_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx < params.size) {
+        let d = predictions[idx] - targets[idx];
+        let delta = params.param1;
+        grad_input[idx] = select(delta * sign(d), d, abs(d) <= delta) * params.inv_size;
+    }
+}
+
+@compute @workgroup_size(256)
 fn bce_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
@@ -7128,6 +7138,15 @@ fn smooth_l1_elem(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(256)
+fn huber_elem(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= params.size) { return; }
+    let d = abs(A[idx] - B[idx]);
+    let delta = params.param1;
+    C[idx] = select(delta * (d - 0.5 * delta), 0.5 * d * d, d <= delta);
+}
+
+@compute @workgroup_size(256)
 fn hinge_elem(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx >= params.size) { return; }
@@ -7299,7 +7318,8 @@ fn contrastive_loss_elem(@builtin(global_invocation_id) gid: vec3<u32>) {
     dist = sqrt(dist);
     let label = C[b];
     let hinge = max(0.0, params.margin - dist);
-    output[b] = select(hinge * hinge, dist * dist, label > 0.5);
+    // Label 0 is a similar pair (pulled together), 1 a dissimilar one (pushed past the margin), as CUDA and OpenCL.
+    output[b] = 0.5 * ((1.0 - label) * dist * dist + label * hinge * hinge);
 }
 
 @compute @workgroup_size(256)
@@ -7388,16 +7408,12 @@ fn contrastive_loss_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
     dist = sqrt(dist);
     let label = C[b];
     let diff = A[idx] - B[idx];
-    if (label > 0.5) {
-        output[idx] = 2.0 * diff / f32(params.batch_size);
-    } else {
-        let hinge = params.margin - dist;
-        if (hinge > 0.0 && dist > 1e-10) {
-            output[idx] = -2.0 * hinge * diff / (dist * f32(params.batch_size));
-        } else {
-            output[idx] = 0.0;
-        }
+    var coeff: f32 = 1.0 - label;
+    let hinge = params.margin - dist;
+    if (hinge > 0.0 && dist > 1e-7) {
+        coeff = coeff - label * hinge / dist;
     }
+    output[idx] = coeff * diff / f32(params.batch_size);
 }
 ";
 

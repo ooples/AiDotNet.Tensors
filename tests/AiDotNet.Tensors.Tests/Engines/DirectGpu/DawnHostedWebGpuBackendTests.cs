@@ -225,6 +225,70 @@ public sealed class DawnHostedWebGpuBackendTests
     }
 
     [SkippableFact]
+    public void HuberAndContrastiveLosses_MatchTheReference()
+    {
+        // WebGPU's Huber was SmoothL1 (the loss and gradient divided by delta), and its contrastive loss swapped the
+        // labels and dropped the halves (CUDA and OpenCL: label 0 pulls the pair together, 1 pushes it past the margin).
+        var backend = DawnHostedWebGpu.BackendOrSkip();
+        var rng = new Random(17);
+        float[] Inputs(int n) { var v = new float[n]; for (int i = 0; i < n; i++) v[i] = (float)(rng.NextDouble() * 4 - 2); return v; }
+
+        const int n = 1000;
+        const float delta = 0.75f;
+        var p = Inputs(n);
+        var t = Inputs(n);
+        using var pb = backend.AllocateBuffer(p);
+        using var tb = backend.AllocateBuffer(t);
+        double huber = 0;
+        for (int i = 0; i < n; i++)
+        {
+            double d = p[i] - t[i], a = Math.Abs(d);
+            huber += a <= delta ? 0.5 * d * d : delta * (a - 0.5 * delta);
+        }
+        Assert.Equal(huber / n, backend.HuberLoss(pb, tb, n, delta), 3);
+        using var hg = backend.AllocateBuffer(n);
+        backend.HuberBackward(pb, tb, hg, n, delta);
+        var hgr = backend.DownloadBuffer(hg);
+        for (int i = 0; i < n; i++)
+        {
+            double d = p[i] - t[i];
+            double expected = (Math.Abs(d) <= delta ? d : delta * Math.Sign(d)) / n;
+            Assert.True(Math.Abs(expected - hgr[i]) <= 1e-6, $"huber grad[{i}]: expected {expected}, got {hgr[i]}");
+        }
+
+        const int batch = 3, dim = 7;
+        const float margin = 2.5f;
+        var a1 = Inputs(batch * dim);
+        var b1 = Inputs(batch * dim);
+        var labels = new float[] { 0f, 1f, 1f };
+        using var ab = backend.AllocateBuffer(a1);
+        using var bb = backend.AllocateBuffer(b1);
+        using var lb = backend.AllocateBuffer(labels);
+        double total = 0;
+        var g1 = new double[batch * dim];
+        for (int s = 0; s < batch; s++)
+        {
+            double distSq = 0;
+            for (int d = 0; d < dim; d++) { double diff = a1[s * dim + d] - b1[s * dim + d]; distSq += diff * diff; }
+            double dist = Math.Sqrt(distSq), md = Math.Max(0, margin - dist), y = labels[s];
+            total += (1 - y) * 0.5 * distSq + y * 0.5 * md * md;
+            double coeff = (1 - y) - (md > 0 && dist > 1e-7 ? y * (margin - dist) / dist : 0);
+            for (int d = 0; d < dim; d++) g1[s * dim + d] = coeff * (a1[s * dim + d] - b1[s * dim + d]) / batch;
+        }
+        Assert.Equal(total / batch, backend.ContrastiveLoss(ab, bb, lb, batch, dim, margin), 4);
+        using var grad1 = backend.AllocateBuffer(batch * dim);
+        using var grad2 = backend.AllocateBuffer(batch * dim);
+        backend.ContrastiveBackward(ab, bb, lb, grad1, grad2, batch, dim, margin);
+        var r1 = backend.DownloadBuffer(grad1);
+        var r2 = backend.DownloadBuffer(grad2);
+        for (int i = 0; i < batch * dim; i++)
+        {
+            Assert.True(Math.Abs(g1[i] - r1[i]) <= 1e-5, $"contrastive grad1[{i}]: expected {g1[i]}, got {r1[i]}");
+            Assert.True(Math.Abs(g1[i] + r2[i]) <= 1e-5, $"contrastive grad2[{i}]: expected {-g1[i]}, got {r2[i]}");
+        }
+    }
+
+    [SkippableFact]
     public void BorrowedEngineDisposal_PreservesSharedBackend()
     {
         var backend = DawnHostedWebGpu.BackendOrSkip();

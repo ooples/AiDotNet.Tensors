@@ -805,6 +805,7 @@ float lossValue(float prediction, float target) {
     if (operation == 11u) { float yp=target*prediction; float h=max(0.0,1.0-yp); return yp>=-1.0?h*h:-4.0*yp; }
     if (operation == 12u) return -target*log(max(1e-7,prediction));
     if (operation == 13u) return sqrt(difference*difference+p0*p0);
+    if (operation == 15u) { float d=abs(difference); return d<=p0 ? 0.5*d*d : p0*(d-0.5*p0); }
     return p0*abs(difference)+p1*difference*difference;
 }
 void main() {
@@ -831,6 +832,7 @@ float lossGradient(float prediction, float target) {
     if(operation==11u){float yp=target*prediction;return yp>=1.0?0.0:(yp>=-1.0?-2.0*target*(1.0-yp):-4.0*target);}
     if(operation==12u)return -target/max(1e-7,prediction);
     if(operation==13u)return difference/sqrt(difference*difference+p0*p0);
+    if(operation==15u)return abs(difference)<=p0?difference:p0*sign(difference);
     return p0*sign(difference)+2.0*p1*difference;
 }
 void main(){uint idx=gl_GlobalInvocationID.x;if(idx>=size)return;c[idx]=lossGradient(a[idx],bdata[idx])/float(size);}";
@@ -867,11 +869,11 @@ void main(){uint idx=gl_GlobalInvocationID.x;if(idx>=batchSize*embeddingDim)retu
 
     public static string ContrastiveLossRows => Header + FourBufferLayout + @"
 layout(push_constant) uniform Params { uint batchSize; uint embeddingDim; float margin; };
-void main(){uint row=gl_GlobalInvocationID.x;if(row>=batchSize)return;uint offset=row*embeddingDim;float ds=0.0;for(uint j=0u;j<embeddingDim;++j){float x=a[offset+j]-bdata[offset+j];ds+=x*x;}float dist=sqrt(ds),h=max(0.0,margin-dist),label=c[row];d[row]=0.5*(label*ds+(1.0-label)*h*h);}";
+void main(){uint row=gl_GlobalInvocationID.x;if(row>=batchSize)return;uint offset=row*embeddingDim;float ds=0.0;for(uint j=0u;j<embeddingDim;++j){float x=a[offset+j]-bdata[offset+j];ds+=x*x;}float dist=sqrt(ds),h=max(0.0,margin-dist),label=c[row];d[row]=0.5*((1.0-label)*ds+label*h*h);}";
 
     public static string ContrastiveLossBackward => Header + FourBufferLayout + @"
 layout(push_constant) uniform Params { uint batchSize; uint embeddingDim; float margin; uint operation; };
-void main(){uint idx=gl_GlobalInvocationID.x;if(idx>=batchSize*embeddingDim)return;uint row=idx/embeddingDim,offset=row*embeddingDim;float ds=0.0;for(uint j=0u;j<embeddingDim;++j){float x=a[offset+j]-bdata[offset+j];ds+=x*x;}float dist=sqrt(ds+1e-8),diff=a[idx]-bdata[idx],label=c[row];float value=label*diff;if(margin-dist>0.0)value-=(1.0-label)*(margin-dist)*diff/dist;d[idx]=(operation==0u?value:-value)/float(batchSize);}";
+void main(){uint idx=gl_GlobalInvocationID.x;if(idx>=batchSize*embeddingDim)return;uint row=idx/embeddingDim,offset=row*embeddingDim;float ds=0.0;for(uint j=0u;j<embeddingDim;++j){float x=a[offset+j]-bdata[offset+j];ds+=x*x;}float dist=sqrt(ds),diff=a[idx]-bdata[idx],label=c[row];float value=(1.0-label)*diff;if(margin-dist>0.0&&dist>1e-7)value-=label*(margin-dist)*diff/dist;d[idx]=(operation==0u?value:-value)/float(batchSize);}";
 
     public static string NormalizationForward => Header + @"
 layout(set=0,binding=0) readonly buffer Input { float inputData[]; };

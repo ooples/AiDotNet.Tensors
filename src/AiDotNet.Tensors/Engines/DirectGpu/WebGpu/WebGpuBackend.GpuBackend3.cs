@@ -709,11 +709,17 @@ public sealed partial class WebGpuBackend
             anchor, positive, negative, gradNegative, uniforms, total).GetAwaiter().GetResult();
     }
 
+    // Huber is not SmoothL1 of beta = delta: it is delta times it (0.5 d^2 against 0.5 d^2 / beta inside, delta(|d| - delta/2)
+    // against |d| - beta/2 outside), so it has its own kernels.
     public float HuberLoss(IGpuBuffer predictions, IGpuBuffer targets, int size, float delta) =>
-        SmoothL1Loss(predictions, targets, size, delta);
+        GpuLossReduce(predictions, targets, size, "huber_elem", delta);
 
-    public void HuberBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int size, float delta) =>
-        SmoothL1Backward(predictions, targets, gradInput, size, delta);
+    public void HuberBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int size, float delta)
+    {
+        float invSize = 1f / size;
+        Dispatch3BufferAsync("LossBackward", WebGpuKernels.LossBackwardSource, "huber_delta_backward",
+            predictions, targets, gradInput, MakeUniform4(size, invSize, delta, 0), size).GetAwaiter().GetResult();
+    }
 
     public float FocalLoss(IGpuBuffer predictions, IGpuBuffer targets, int size, float alpha, float gamma) =>
         GpuLossReduce(predictions, targets, size, "focal_elem", alpha, gamma);

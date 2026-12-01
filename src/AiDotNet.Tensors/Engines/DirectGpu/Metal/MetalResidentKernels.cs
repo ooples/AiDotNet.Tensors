@@ -1724,6 +1724,7 @@ kernel void loss_scalar_serial(
         else if (operation == 13u) { float p = max(prediction, 1.0e-7f); value = -target * log(p); }
         else if (operation == 14u) value = sqrt(diff * diff + parameter0 * parameter0);
         else if (operation == 15u) value = parameter0 * abs(diff) + parameter1 * diff * diff;
+        else if (operation == 16u) { float absolute = abs(diff); value = absolute <= parameter0 ? 0.5f * absolute * absolute : parameter0 * (absolute - 0.5f * parameter0); }
         total += value;
     }
     result[0] = divisor == 0u ? 0.0f : total / float(divisor);
@@ -1751,6 +1752,7 @@ kernel void loss_elementwise_backward(
     else if (operation == 13u) { float p = max(prediction, 1.0e-7f); value = -target / p * invCount; }
     else if (operation == 14u) value = diff / sqrt(diff * diff + parameter0 * parameter0) * invCount;
     else if (operation == 15u) value = (parameter0 * resident_loss_sign(diff) + 2.0f * parameter1 * diff) * invCount;
+    else if (operation == 16u) value = (abs(diff) <= parameter0 ? diff : parameter0 * resident_loss_sign(diff)) * invCount;
     gradient[gid] = value;
 }
 
@@ -1779,7 +1781,7 @@ kernel void contrastive_loss_serial(
     constant uint& batch [[buffer(4)]], constant uint& embedding [[buffer(5)]], constant uint& marginBits [[buffer(6)]], uint gid [[thread_position_in_grid]])
 {
     if (gid != 0u) return; float margin = as_type<float>(marginBits), total = 0.0f;
-    for (uint b = 0; b < batch; ++b) { float distance = 0.0f; for (uint d = 0; d < embedding; ++d) { float diff = output1[b * embedding + d] - output2[b * embedding + d]; distance += diff * diff; } distance = sqrt(distance); if (labels[b] == 0.0f) total += distance * distance; else { float marginDistance = max(0.0f, margin - distance); total += marginDistance * marginDistance; } }
+    for (uint b = 0; b < batch; ++b) { float distance = 0.0f; for (uint d = 0; d < embedding; ++d) { float diff = output1[b * embedding + d] - output2[b * embedding + d]; distance += diff * diff; } distance = sqrt(distance); float label = labels[b], marginDistance = max(0.0f, margin - distance); total += 0.5f * ((1.0f - label) * distance * distance + label * marginDistance * marginDistance); }
     result[0] = batch == 0u ? 0.0f : total / float(batch);
 }
 
@@ -1789,8 +1791,9 @@ kernel void contrastive_loss_backward(
     constant uint& embedding [[buffer(6)]], constant uint& marginBits [[buffer(7)]], uint gid [[thread_position_in_grid]])
 {
     if (gid >= batch) return; float distance = 0.0f, margin = as_type<float>(marginBits);
-    for (uint d = 0; d < embedding; ++d) { float diff = output1[gid * embedding + d] - output2[gid * embedding + d]; distance += diff * diff; } distance = sqrt(distance + 1.0e-7f);
-    for (uint d = 0; d < embedding; ++d) { uint i = gid * embedding + d; float diff = output1[i] - output2[i], first = 0.0f; if (labels[gid] == 0.0f) first = 2.0f * diff / float(batch); else if (margin - distance > 0.0f) first = -2.0f * (margin - distance) * diff / distance / float(batch); gradOutput1[i] = first; gradOutput2[i] = -first; }
+    for (uint d = 0; d < embedding; ++d) { float diff = output1[gid * embedding + d] - output2[gid * embedding + d]; distance += diff * diff; } distance = sqrt(distance);
+    float label = labels[gid], coeff = 1.0f - label; if (margin - distance > 0.0f && distance > 1.0e-7f) coeff -= label * (margin - distance) / distance; coeff /= float(batch);
+    for (uint d = 0; d < embedding; ++d) { uint i = gid * embedding + d; float first = coeff * (output1[i] - output2[i]); gradOutput1[i] = first; gradOutput2[i] = -first; }
 }
 
 kernel void loss_backward_with_scalar_gradient(

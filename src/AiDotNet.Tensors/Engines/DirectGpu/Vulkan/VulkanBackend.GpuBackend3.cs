@@ -531,11 +531,13 @@ public sealed unsafe partial class VulkanBackend
     public void SmoothL1Backward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int size, float beta)
         => ResidentLossBackward(predictions, targets, gradInput, size, 3, beta);
 
+    // Huber is not SmoothL1 of beta = delta: it is delta times it (0.5 d^2 against 0.5 d^2 / beta inside, delta(|d| - delta/2)
+    // against |d| - beta/2 outside), so it has its own operation.
     public float HuberLoss(IGpuBuffer predictions, IGpuBuffer targets, int size, float delta)
-        => SmoothL1Loss(predictions, targets, size, delta);
+        => ResidentLossReduce(predictions, targets, size, 15, delta);
 
     public void HuberBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int size, float delta)
-        => SmoothL1Backward(predictions, targets, gradInput, size, delta);
+        => ResidentLossBackward(predictions, targets, gradInput, size, 15, delta);
 
     public float TripletLoss(IGpuBuffer anchor, IGpuBuffer positive, IGpuBuffer negative, int batchSize, int embeddingDim, float margin)
     {
