@@ -493,19 +493,27 @@ internal static class HostShadowMemory
 
     private static readonly ConcurrentDictionary<Type, long> s_elementBytes = new();
 
-    // Managed element size, measured once per element type on a one-element array: Buffer.ByteLength covers primitive
-    // arrays (and returns an int, so measuring the tracked array itself overflows past 2 GB); anything else counts as a
-    // reference slot.
+    // Managed element size, found once per element type: a value type is stored inline at its managed size
+    // (Unsafe.SizeOf<T>; Buffer.ByteLength threw for enums, decimal, Half and structs, which then counted as a reference
+    // slot), a reference type as one reference slot.
     internal static long ElementBytes(Array array)
     {
         var elementType = array.GetType().GetElementType();
         if (elementType is null) return IntPtr.Size;
         return s_elementBytes.GetOrAdd(elementType, static t =>
         {
-            try { return Buffer.ByteLength(Array.CreateInstance(t, 1)); }
-            catch (ArgumentException) { return IntPtr.Size; }
+            if (!t.IsValueType) return IntPtr.Size;
+            try { return s_sizeOf.MakeGenericMethod(t).Invoke(null, null) is int bytes ? bytes : IntPtr.Size; }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or System.Reflection.TargetInvocationException)
+            {
+                return IntPtr.Size;
+            }
         });
     }
+
+    private static readonly System.Reflection.MethodInfo s_sizeOf =
+        typeof(System.Runtime.CompilerServices.Unsafe).GetMethod(nameof(System.Runtime.CompilerServices.Unsafe.SizeOf))
+        ?? throw new MissingMethodException(nameof(System.Runtime.CompilerServices.Unsafe), nameof(System.Runtime.CompilerServices.Unsafe.SizeOf));
 
     internal static long CurrentBytes => Interlocked.Read(ref s_current);
     internal static long PeakBytes => Interlocked.Read(ref s_peak);
