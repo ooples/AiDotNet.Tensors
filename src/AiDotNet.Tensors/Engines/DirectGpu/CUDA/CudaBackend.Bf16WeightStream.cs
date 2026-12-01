@@ -140,9 +140,11 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
             }
         }
         if (slot is null || !EnsureWeightStreamSlot(slot, bytes)) return null;
-        // Every staging chunk this copy cycles through, before any copy is queued.
+        // Every staging chunk this copy cycles through, before any copy is queued. The whole slot extent is written:
+        // the bytes given, then zeros up to the 32-bit word boundary (an odd element count leaves half a word), so no
+        // byte of an earlier weight survives in the slot.
         long valid = Math.Min(bytes, bf16Bytes.Length);
-        long chunksUsed = Math.Min(WeightStreamChunks, (valid + WeightStreamChunkBytes - 1) / WeightStreamChunkBytes);
+        long chunksUsed = Math.Min(WeightStreamChunks, (bytes + WeightStreamChunkBytes - 1) / WeightStreamChunkBytes);
         for (int i = 0; i < chunksUsed; i++)
             if (!EnsureWeightStreamChunk(_weightStreamChunks[(_weightStreamNextChunk + i) % _weightStreamChunks.Length]))
                 return null;
@@ -154,15 +156,17 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
         fixed (byte* src = bf16Bytes)
         {
             long copied = 0;
-            while (copied < valid)
+            while (copied < bytes)
             {
-                int n = (int)Math.Min(WeightStreamChunkBytes, valid - copied);
+                int n = (int)Math.Min(WeightStreamChunkBytes, bytes - copied);
+                int data = (int)Math.Max(0, Math.Min(n, valid - copied));
                 var chunk = _weightStreamChunks[_weightStreamNextChunk];
                 _weightStreamNextChunk = (_weightStreamNextChunk + 1) % _weightStreamChunks.Length;
                 // The chunk's previous copy may still be reading its pinned bytes.
                 if (chunk.CopiedRecorded)
                     CuBlasNative.CheckCudaResult(CudaNativeBindings.cuEventSynchronize(chunk.Copied), "cuEventSynchronize(chunk copied)");
-                Buffer.MemoryCopy(src + copied, (void*)chunk.Pinned, WeightStreamChunkBytes, n);
+                Buffer.MemoryCopy(src + copied, (void*)chunk.Pinned, WeightStreamChunkBytes, data);
+                if (data < n) new Span<byte>((byte*)chunk.Pinned + data, n - data).Clear();
                 CuBlasNative.CheckCudaResult(
                     CudaNativeBindings.cuMemcpyHtoDAsync((IntPtr)((long)slot.Device + copied), chunk.Pinned, (ulong)n, _weightStreamCopyStream),
                     "cuMemcpyHtoDAsync(weight stream)");
@@ -222,12 +226,14 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
             // Both streams must be past the slot before its memory goes.
             CuBlasNative.CheckCudaResult(CudaNativeBindings.cuStreamSynchronize(_weightStreamCopyStream), "cuStreamSynchronize(weight stream)");
             CuBlasNative.CheckCudaResult(CudaNativeBindings.cuStreamSynchronize(_stream), "cuStreamSynchronize(slot grow)");
-            CudaNativeBindings.cuMemFree(slot.Device);
+            CudaAccountedMemory.Free(slot.Device);
             slot.Device = IntPtr.Zero;
             slot.Bytes = 0;
             slot.ConsumedRecorded = false;
         }
-        if (!WeightStreamSetup(CudaNativeBindings.cuMemAlloc(out slot.Device, (ulong)bytes), "cuMemAlloc(weight stream slot)"))
+        // Counted on the device's memory account like every other allocation, and refused past its budget (the
+        // engine then uploads synchronously).
+        if (!WeightStreamSetup(CudaAccountedMemory.Alloc(out slot.Device, (ulong)bytes), "cuMemAlloc(weight stream slot)"))
         {
             slot.Device = IntPtr.Zero;
             return false;
@@ -263,7 +269,7 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
             try { CudaNativeBindings.cuStreamSynchronize(_stream); } catch { }
             foreach (var slot in _weightStreamSlots)
             {
-                if (slot.Device != IntPtr.Zero) try { CudaNativeBindings.cuMemFree(slot.Device); } catch { }
+                if (slot.Device != IntPtr.Zero) try { CudaAccountedMemory.Free(slot.Device); } catch { }
                 if (slot.Uploaded != IntPtr.Zero) try { CudaNativeBindings.cuEventDestroy(slot.Uploaded); } catch { }
                 if (slot.Consumed != IntPtr.Zero) try { CudaNativeBindings.cuEventDestroy(slot.Consumed); } catch { }
                 slot.Device = IntPtr.Zero; slot.Bytes = 0; slot.Uploaded = IntPtr.Zero; slot.Consumed = IntPtr.Zero;
