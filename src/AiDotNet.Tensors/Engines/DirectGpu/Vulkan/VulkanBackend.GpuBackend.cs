@@ -495,9 +495,10 @@ void main() {
             throw new ArgumentOutOfRangeException(nameof(srcOffset), "Source offset must be non-negative.");
         if (destOffset < 0)
             throw new ArgumentOutOfRangeException(nameof(destOffset), "Destination offset must be non-negative.");
-        if (srcOffset + size > source.Size)
+        // In long: an int sum wraps for an offset near int.MaxValue and would let an out-of-range copy through.
+        if ((long)srcOffset + size > source.Size)
             throw new ArgumentOutOfRangeException(nameof(size), $"Source offset ({srcOffset}) + size ({size}) exceeds source buffer length ({source.Size}).");
-        if (destOffset + size > destination.Size)
+        if ((long)destOffset + size > destination.Size)
             throw new ArgumentOutOfRangeException(nameof(size), $"Destination offset ({destOffset}) + size ({size}) exceeds destination buffer length ({destination.Size}).");
 
         if (_transfer is null)
@@ -527,7 +528,11 @@ void main() {
             ulong words = checked((ulong)size * wordsPerElement);
             ulong srcWord = checked((ulong)srcOffset * wordsPerElement);
             ulong dstWord = checked((ulong)destOffset * wordsPerElement);
-            if (words <= int.MaxValue && srcWord <= uint.MaxValue && dstWord <= uint.MaxValue)
+            // One 256-wide workgroup per 256 words, within the device's X dispatch limit (65535 at minimum); a larger
+            // copy takes the transfer path below.
+            ulong workgroups = (words + 255) / 256;
+            if (words <= int.MaxValue && srcWord <= uint.MaxValue && dstWord <= uint.MaxValue
+                && workgroups <= _device.Limits.maxComputeWorkGroupCountX)
             {
                 GlslUnaryOp(WordCopyKernel, source, destination, (int)words,
                     new[] { (uint)srcWord, (uint)dstWord, (uint)words }, 3 * sizeof(uint));
