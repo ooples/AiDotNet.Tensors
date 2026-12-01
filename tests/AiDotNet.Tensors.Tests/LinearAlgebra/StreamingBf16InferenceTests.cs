@@ -344,6 +344,142 @@ public class StreamingBf16InferenceTests
         finally { gpu.Dispose(); Cleanup(dir); }
     }
 
+    /// <summary>
+    /// The device cap binds the bf16 copies, not only the budget: with a budget far above the card's free memory (a
+    /// budget sized for the weights alone, ignoring activations, logits and temporaries), a copy is admitted only while
+    /// the device keeps its headroom free, and the rest stream. When the forward's own allocations later take the
+    /// headroom, kept copies are released (least recently used first) before anything else is admitted, under either
+    /// policy. Outputs stay exact throughout. The device's free memory is simulated through the engine's probe.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(Bf16WeightResidency.KeepAdmitted)]
+    [InlineData(Bf16WeightResidency.LeastRecentlyUsed)]
+    public void Gpu_bf16_copies_respect_the_device_headroom_not_only_the_budget(Bf16WeightResidency policy)
+    {
+        DirectGpuTensorEngine gpu;
+        try { gpu = new DirectGpuTensorEngine(); }
+        catch { Skip.If(true, "No GPU backend"); return; }
+        if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
+        if (gpu.GetBackend() is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        var cpu = new CpuEngine();
+        var x = Filled(new[] { M, K }, 1, v => v);
+        var dir = Configure();
+        try
+        {
+            const int layers = 3, passes = 3;
+            var w = new Tensor<float>[layers];
+            var b = new Tensor<float>[layers];
+            var expected = new Tensor<float>[layers];
+            for (int l = 0; l < layers; l++)
+            {
+                expected[l] = cpu.FusedLinear(x, Filled(new[] { K, N }, 2 + l, v => v), Filled(new[] { N }, 7 + l, v => v), FusedActivationType.None);
+                w[l] = Stream(Filled(new[] { K, N }, 2 + l, v => v));
+                b[l] = Stream(Filled(new[] { N }, 7 + l, v => v));
+            }
+            long pair = 4L * ((2 * K * N + 3) / 4) + 4L * ((2 * N + 3) / 4);   // one layer's device copies
+            const long headroom = 1L << 20;
+            long activations = 0;
+            // A card whose free memory is two layers' copies above the headroom, minus what the copies and the
+            // simulated activations hold. The budget alone would admit all three layers.
+            gpu.Bf16WeightDeviceBudgetBytes = 100 * pair;
+            gpu.Bf16WeightResidencyPolicy = policy;
+            gpu.Bf16DeviceHeadroomBytes = headroom;
+            gpu.Bf16DeviceMemoryProbe = () => (headroom + 2 * pair - gpu.Bf16WeightDeviceBytes - activations, 1L << 34);
+            for (int pass = 0; pass < passes; pass++)
+                for (int l = 0; l < layers; l++)
+                {
+                    var y = gpu.FusedLinear(x, w[l], b[l], FusedActivationType.None);
+                    for (int i = 0; i < M * N; i++)
+                        Assert.True(Math.Abs(y.GetFlat(i) - expected[l].GetFlat(i)) <= 1e-5,
+                            $"pass {pass} layer {l} [{i}] {y.GetFlat(i)} vs {expected[l].GetFlat(i)}");
+                    Assert.True(gpu.Bf16WeightDeviceBytes <= 2 * pair,
+                        $"pass {pass} layer {l}: {gpu.Bf16WeightDeviceBytes} device bytes held, device room {2 * pair}");
+                }
+            // The forward's own allocations grow by one layer's copies: the next use must free room first.
+            activations = pair;
+            long evictions0 = gpu.Bf16WeightEvictions;
+            for (int l = 0; l < layers; l++)
+            {
+                var y = gpu.FusedLinear(x, w[l], b[l], FusedActivationType.None);
+                for (int i = 0; i < M * N; i++)
+                    Assert.True(Math.Abs(y.GetFlat(i) - expected[l].GetFlat(i)) <= 1e-5, $"shrunk layer {l} [{i}]");
+                Assert.True(gpu.Bf16WeightDeviceBytes <= pair,
+                    $"after the activations grew, layer {l}: {gpu.Bf16WeightDeviceBytes} device bytes held, device room {pair}");
+            }
+            Assert.True(gpu.Bf16WeightEvictions > evictions0, "no kept copy was released when the headroom was taken");
+        }
+        finally { gpu.Dispose(); Cleanup(dir); }
+    }
+
+    /// <summary>
+    /// A streamed bf16 weight whose store bytes are resident is copied to the device straight from those bytes, page-locked
+    /// once, with no staging copy: the host used to copy every streamed weight into small page-locked chunks first, and
+    /// that copy (not the transfer or the kernels) took most of a forward over a mixture-of-experts teacher whose banks
+    /// stream on every batch. Outputs stay exact, and when the pool drops the bytes the device stops reading them and
+    /// they are unlocked.
+    /// </summary>
+    [SkippableFact]
+    public void Gpu_streamed_bf16_weights_copy_straight_from_page_locked_store_bytes()
+    {
+        var gpu = new DirectGpuTensorEngine();
+        if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
+        if (BackendOf(gpu) is not AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend cuda)
+        { gpu.Dispose(); Skip.If(true, "Page-locked store reads are a CUDA backend path"); return; }
+        var cpu = new CpuEngine();
+        var x = Filled(new[] { M, K }, 1, v => v);
+        var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-bf16-inf-{Guid.NewGuid():N}");
+        // A pool large enough that every store entry stays resident.
+        WeightRegistry.Configure(new GpuOffloadOptions
+        {
+            StreamingBackingStorePath = dir,
+            StreamingPoolMaxResidentBytes = 64L * 1024 * 1024,
+            StreamingStoreDtype = StreamingStoreDtype.Bf16,
+        });
+        WeightRegistry.SetStreamingExecutionTraining(false);
+        try
+        {
+            const int layers = 3, passes = 3;
+            var w = new Tensor<float>[layers];
+            var b = new Tensor<float>[layers];
+            var expected = new Tensor<float>[layers];
+            for (int l = 0; l < layers; l++)
+            {
+                expected[l] = cpu.FusedLinear(x, Filled(new[] { K, N }, 2 + l, v => v), Filled(new[] { N }, 7 + l, v => v), FusedActivationType.None);
+                w[l] = Stream(Filled(new[] { K, N }, 2 + l, v => v));
+                b[l] = Stream(Filled(new[] { N }, 7 + l, v => v));
+            }
+            long pair = 4L * ((2 * K * N + 3) / 4) + 4L * ((2 * N + 3) / 4);
+            gpu.Bf16WeightDeviceBudgetBytes = 2 * pair;
+            gpu.Bf16WeightResidencyPolicy = Bf16WeightResidency.KeepAdmitted;
+            long direct0 = cuda.WeightHostDirectBytes, streamed0 = gpu.Bf16WeightBytesStreamed;
+            for (int pass = 0; pass < passes; pass++)
+                for (int l = 0; l < layers; l++)
+                {
+                    var y = gpu.FusedLinear(x, w[l], b[l], FusedActivationType.None);
+                    for (int i = 0; i < M * N; i++)
+                        Assert.True(Math.Abs(y.GetFlat(i) - expected[l].GetFlat(i)) <= 1e-5,
+                            $"pass {pass} layer {l} [{i}] {y.GetFlat(i)} vs {expected[l].GetFlat(i)}");
+                }
+            long streamed = gpu.Bf16WeightBytesStreamed - streamed0;
+            Assert.True(streamed > 0, "the budget should leave a layer to stream");
+            // Every streamed byte (and the kept copies' first uploads) went straight from the page-locked store bytes.
+            Assert.True(cuda.WeightHostDirectBytes - direct0 >= streamed,
+                $"{cuda.WeightHostDirectBytes - direct0} bytes copied from page-locked store bytes, {streamed} streamed");
+            var pool = WeightRegistry.CurrentStreamingPool;
+            Assert.NotNull(pool);
+            Assert.True(pool?.IsResidentPinned(w[2].StreamingPoolHandle) == true, "the streamed weight's store bytes are not pinned");
+            long registered = cuda.RegisteredWeightHostBytes;
+            Assert.True(registered >= 2L * K * N, $"{registered} host bytes page-locked");
+
+            // The pool drops the streamed weight's bytes: the device stops reading them and they are unlocked first.
+            pool?.Unregister(w[2].StreamingPoolHandle);
+            Assert.False(pool?.IsResidentPinned(w[2].StreamingPoolHandle) == true);
+            Assert.True(cuda.RegisteredWeightHostBytes <= registered - 2L * K * N,
+                $"{cuda.RegisteredWeightHostBytes} host bytes still page-locked after the weight's bytes went (was {registered})");
+        }
+        finally { gpu.Dispose(); Cleanup(dir); }
+    }
+
 #if NET5_0_OR_GREATER
     /// <summary>
     /// Evicting and re-uploading bf16 copies under a device budget makes no host copy of the weight. Each upload used to
@@ -363,6 +499,30 @@ public class StreamingBf16InferenceTests
         var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
         if (BackendOf(gpu) is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        EvictAndReuploadMakeNoHostCopy(gpu, poolResidentBytes, compressed);
+    }
+
+#if NET7_0_OR_GREATER
+    /// <summary>
+    /// <see cref="Gpu_bf16_evict_and_reupload_cycles_make_no_host_copy_of_the_weight"/> on the WebGPU backend, executing
+    /// on Dawn (AIDOTNET_WEBGPU_NODE_DIR), which the default engine never selects. WebGPU uploads crossed to JavaScript
+    /// as base64 text: each one made a byte array and a string of the data on top of a copy of the span.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(64L * 1024 * 1024, false)]
+    [InlineData(64L * 1024, false)]
+    [InlineData(64L * 1024, true)]
+    public void WebGpu_bf16_evict_and_reupload_cycles_make_no_host_copy_of_the_weight(long poolResidentBytes, bool compressed)
+    {
+        var backend = AiDotNet.Tensors.Tests.Engines.DirectGpu.DawnHostedWebGpu.BackendOrSkip();
+        var gpu = new DirectGpuTensorEngine(new DirectGpuEngine(backend, borrowsBackend: true));
+        Assert.True(gpu.IsGpuAvailable);
+        EvictAndReuploadMakeNoHostCopy(gpu, poolResidentBytes, compressed);
+    }
+#endif
+
+    private static void EvictAndReuploadMakeNoHostCopy(DirectGpuTensorEngine gpu, long poolResidentBytes, bool compressed)
+    {
         const int k = 512, n = 1024;   // 1 MiB of bf16 per weight
         var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-bf16-churn-{Guid.NewGuid():N}");
         WeightRegistry.Configure(new GpuOffloadOptions
