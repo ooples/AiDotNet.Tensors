@@ -142,6 +142,13 @@ public sealed class VulkanGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBuffer
     /// <inheritdoc/>
     public IntPtr Handle => Storage.Handle;
 
+    /// <summary>
+    /// Whether this wrapper, or the buffer it is a view of, was disposed. A disposed buffer's storage is parked in the
+    /// pool (its handle stays valid and goes to the next allocation of its size), so the handle alone cannot tell.
+    /// </summary>
+    internal bool IsDisposed =>
+        System.Threading.Volatile.Read(ref _disposed) != 0 || (_viewParent is { } parent && parent.IsDisposed);
+
     internal VulkanGpuBuffer(VulkanBuffer storage, VulkanBuffer staging, int size)
     {
         Storage = storage ?? throw new ArgumentNullException(nameof(storage));

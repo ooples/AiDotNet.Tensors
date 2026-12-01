@@ -243,20 +243,32 @@ public sealed partial class VulkanBackend
             new IGpuBuffer[] { specRe, specIm, window, result, windowSum },
             new uint[] { (uint)batch, (uint)numFrames, (uint)nFft, (uint)hop, (uint)outputLength, (uint)center });
     }
+    // A disposed operand's storage is parked in the pool, not freed, so its handle still binds: the launch would read or
+    // write whichever tensor the next allocation of that size handed it to. Refuse before recording, as OpenCL, CUDA
+    // and HIP do.
+    private static void RequireLiveStftBuffers(params IGpuBuffer[] buffers)
+    {
+        foreach (var buffer in buffers)
+            if (AsVulkan(buffer).IsDisposed)
+                throw new ObjectDisposedException(nameof(IGpuBuffer), "An STFT backward operand was released before launch.");
+    }
     public void StftBackwardFrames(IGpuBuffer grad, IGpuBuffer magnitude, IGpuBuffer phase, IGpuBuffer frameGrad, int batch, int nFft, int numFrames, int numFreqs, int phaseTarget)
     {
+        RequireLiveStftBuffers(grad, magnitude, phase, frameGrad);
         GlslDispatchN(VulkanAuditKernels.StftBackwardFrames, GpuBufferCapacity.RequireStftFrames(grad, magnitude, phase, frameGrad, batch, nFft, numFrames, numFreqs, phaseTarget),
             new IGpuBuffer[] { grad, magnitude, phase, frameGrad },
             new uint[] { (uint)batch, (uint)nFft, (uint)numFrames, (uint)numFreqs, (uint)phaseTarget });
     }
     public void StftBackwardSignal(IGpuBuffer frameGrad, IGpuBuffer window, IGpuBuffer gradSignal, int batch, int length, int pad, int nFft, int hop, int numFrames)
     {
+        RequireLiveStftBuffers(frameGrad, window, gradSignal);
         GlslDispatchN(VulkanAuditKernels.StftBackwardSignal, GpuBufferCapacity.RequireStftSignal(frameGrad, window, gradSignal, batch, length, pad, nFft, hop, numFrames),
             new IGpuBuffer[] { frameGrad, window, gradSignal },
             new uint[] { (uint)batch, (uint)length, (uint)pad, (uint)nFft, (uint)hop, (uint)numFrames });
     }
     public void StftBackwardWindow(IGpuBuffer frameGrad, IGpuBuffer signal, IGpuBuffer gradWindow, int batch, int length, int pad, int nFft, int hop, int numFrames)
     {
+        RequireLiveStftBuffers(frameGrad, signal, gradWindow);
         GlslDispatchN(VulkanAuditKernels.StftBackwardWindow, GpuBufferCapacity.RequireStftWindow(frameGrad, signal, gradWindow, batch, length, pad, nFft, hop, numFrames),
             new IGpuBuffer[] { frameGrad, signal, gradWindow },
             new uint[] { (uint)batch, (uint)length, (uint)pad, (uint)nFft, (uint)hop, (uint)numFrames });
