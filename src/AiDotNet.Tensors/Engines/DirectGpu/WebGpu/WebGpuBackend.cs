@@ -201,8 +201,7 @@ public sealed partial class WebGpuBackend : IDirectGpuBackend, IDisposable, IFus
         if (data.Length > webGpuBuffer.Size)
             throw new ArgumentException($"Host data ({data.Length}) exceeds buffer capacity ({webGpuBuffer.Size}).", nameof(data));
         if (data.Length == 0) return;
-        WebGpuNativeBindings.WriteBufferBytes(webGpuBuffer.BufferId,
-            System.Runtime.InteropServices.MemoryMarshal.AsBytes(data.AsSpan()), webGpuBuffer.OffsetBytes);
+        webGpuBuffer.CopyBytesFrom(System.Runtime.InteropServices.MemoryMarshal.AsBytes(data.AsSpan()));
         GpuLaunchProbe.OnUpload(data, sizeof(int), GpuBackendType.WebGpu);
     }
 

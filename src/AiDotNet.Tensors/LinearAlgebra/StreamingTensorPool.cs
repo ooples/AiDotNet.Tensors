@@ -741,7 +741,10 @@ public sealed class StreamingTensorPool : IDisposable
     }
 
     // Caller holds _lock. Ends the device readers' use of the entry's pinned bytes, then unpins them: before the bytes
-    // are dropped, replaced or moved. A reader's failure to release is rethrown after every reader has run.
+    // are dropped, replaced or moved. The pin is freed only once every reader has released: a reader that fails (a
+    // device that may still be registered over the bytes, or reading them) keeps its place and the bytes stay pinned,
+    // so the GC never moves memory a device can reach, and a later release retries it. The first failure is rethrown
+    // after every reader has run, before the caller changes the entry.
     private static void ReleasePinUnlocked(Entry entry)
     {
         if (!entry.Pin.IsAllocated) return;
@@ -749,15 +752,18 @@ public sealed class StreamingTensorPool : IDisposable
         var address = entry.Pin.AddrOfPinnedObject();
         if (entry.PinReaders is { } readers)
         {
-            foreach (var r in readers)
+            for (int i = readers.Count - 1; i >= 0; i--)
             {
-                try { r.Value(address); }
+                try
+                {
+                    readers[i].Value(address);
+                    readers.RemoveAt(i);
+                }
                 catch (Exception ex) { first ??= ex; }
             }
-            readers.Clear();
         }
-        entry.Pin.Free();
         if (first is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
+        entry.Pin.Free();
     }
 
     /// <summary>Test view: whether the entry's resident bytes are pinned for a device reader.</summary>
@@ -1641,9 +1647,20 @@ public sealed class StreamingTensorPool : IDisposable
                 try { ReleasePinUnlocked(e); }
                 catch (Exception ex) { pinFailures++; firstPinFailure ??= ex.Message; }
             }
+            // Their bytes stay pinned (ReleasePinUnlocked). The warning goes to user-supplied trace listeners: one
+            // that throws must not stop the cleanup below, which a second Dispose (already _disposed) cannot finish.
             if (pinFailures > 0)
-                System.Diagnostics.Trace.TraceWarning(
-                    $"Streaming pool dispose: {pinFailures} device reader(s) failed to release pinned bytes: {firstPinFailure}");
+            {
+                try
+                {
+                    System.Diagnostics.Trace.TraceWarning(
+                        $"Streaming pool dispose: {pinFailures} device reader(s) failed to release pinned bytes (they stay pinned): {firstPinFailure}");
+                }
+                catch (Exception)
+                {
+                    // A diagnostic failure must not interrupt the release of the remaining entries and the backing file.
+                }
+            }
             // Free resident byte[]s + LRU bookkeeping eagerly so Dispose
             // doesn't leave the dictionary populated until GC. Without this,
             // a long-lived host that swaps pools via Configure() would hold

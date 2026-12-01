@@ -376,6 +376,16 @@ public sealed class WebGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IDisposable, 
         WebGpuNativeBindings.WriteBufferBytes(_bufferId, System.Runtime.InteropServices.MemoryMarshal.AsBytes(data), _offsetBytes);
     }
 
+    /// <summary>Copies <paramref name="bytes"/> to the start of the buffer, with no host copy of them (a disposed
+    /// buffer throws, as <see cref="CopyBytesFrom"/> does).</summary>
+    internal void CopyBytesFrom(ReadOnlySpan<byte> bytes)
+    {
+        ThrowIfDisposed();
+        if (bytes.Length > SizeInBytes)
+            throw new ArgumentException($"Data length ({bytes.Length} bytes) exceeds buffer capacity ({SizeInBytes} bytes)", nameof(bytes));
+        WebGpuNativeBindings.WriteBufferBytes(_bufferId, bytes, _offsetBytes);
+    }
+
     /// <summary>
     /// Copies data from the GPU buffer to a float array.
     /// </summary>

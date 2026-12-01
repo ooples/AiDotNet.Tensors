@@ -130,14 +130,26 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
     {
         lock (_weightStreamLock)
         {
-            if (!_weightHosts.Remove(host)) return;
-            if (IsRuntimeTearingDown || ProcessExiting || AiDotNetEngine.GpuCircuitBroken) return;
+            if (!_weightHosts.ContainsKey(host)) return;
+            if (IsRuntimeTearingDown || ProcessExiting)
+            {
+                _weightHosts.Remove(host);
+                return;
+            }
+            // The host stays registered (and in _weightHosts, so a retry can finish) until it is unregistered: the
+            // caller keeps the bytes pinned while this throws, so the GC never moves memory a queued copy can read.
+            if (AiDotNetEngine.GpuCircuitBroken)
+                throw new InvalidOperationException(
+                    "The GPU circuit is broken: the bf16 weight store cannot be unregistered, so it stays pinned.");
             using var _ = PushContext();
             // Every copy from the bytes is queued on the copy stream or the compute stream: both finish before unlock.
             if (_weightStreamCopyStream != IntPtr.Zero)
                 CuBlasNative.CheckCudaResult(CudaNativeBindings.cuStreamSynchronize(_weightStreamCopyStream), "cuStreamSynchronize(weight host release)");
             CuBlasNative.CheckCudaResult(CudaNativeBindings.cuStreamSynchronize(_stream), "cuStreamSynchronize(weight host release)");
-            ReleaseHostInLiveContext(host, _cudaContext, _contextGeneration, unregister: true);
+            // null: the context is gone, and the registration with it.
+            if (ReleaseHostInLiveContext(host, _cudaContext, _contextGeneration, unregister: true) is { } unregistered)
+                CuBlasNative.CheckCudaResult(unregistered, "cuMemHostUnregister(weight store)");
+            _weightHosts.Remove(host);
         }
     }
 

@@ -356,11 +356,10 @@ public class StreamingBf16InferenceTests
     [InlineData(Bf16WeightResidency.LeastRecentlyUsed)]
     public void Gpu_bf16_copies_respect_the_device_headroom_not_only_the_budget(Bf16WeightResidency policy)
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        // Constructed directly: an initialization failure fails the test; only a missing GPU skips.
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
-        if (gpu.GetBackend() is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        if (BackendOf(gpu) is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
         var cpu = new CpuEngine();
         var x = Filled(new[] { M, K }, 1, v => v);
         var dir = Configure();

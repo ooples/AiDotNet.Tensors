@@ -65,6 +65,10 @@ public partial class DirectGpuTensorEngine
     private int _bf16WeightResidency;
     // Uploads in flight outside the lock: their bytes are already counted in _bf16WeightDeviceBytes (reserved).
     private int _bf16UploadsInFlight;
+    // The bytes of those uploads: admitted but not yet allocated, so the driver's free memory does not show them yet
+    // (guarded by _bf16WeightsLock). The headroom check subtracts them, or concurrent misses could each see the same
+    // free memory and together take the headroom.
+    private long _bf16UploadingBytes;
     // Copies released while pinned: out of the eviction order, but their bytes stay counted until the last unpin.
     private int _bf16RetiredPinned;
 
@@ -239,6 +243,7 @@ public partial class DirectGpuTensorEngine
     private bool Bf16DeviceRoomFor(IDirectGpuBackend backend, long size)
     {
         if (!TryBf16DeviceMemory(backend, out long free, out long total)) return true;
+        free -= _bf16UploadingBytes;
         long headroom = Bf16DeviceHeadroom(total);
         if (free - size >= headroom) return true;
         if (Bf16WeightResidencyPolicy == Bf16WeightResidency.KeepAdmitted) return false;
@@ -511,6 +516,7 @@ public partial class DirectGpuTensorEngine
             // Reserve the bytes before the lock is left, so concurrent misses see them against the budget.
             Interlocked.Add(ref _bf16WeightDeviceBytes, size);
             _bf16UploadsInFlight++;
+            _bf16UploadingBytes += size;
         }
 
         IGpuBuffer? bits = null;
@@ -524,6 +530,7 @@ public partial class DirectGpuTensorEngine
                 lock (_bf16WeightsLock)
                 {
                     _bf16UploadsInFlight--;
+                    _bf16UploadingBytes -= size;
                     Interlocked.Add(ref _bf16WeightDeviceBytes, -size);
                 }
         }
@@ -532,6 +539,7 @@ public partial class DirectGpuTensorEngine
         lock (_bf16WeightsLock)
         {
             _bf16UploadsInFlight--;
+            _bf16UploadingBytes -= size;   // allocated now: the driver's free memory counts it
             // Another use of the same weight uploaded it meanwhile: keep that copy, drop this one.
             if (CurrentBf16Copy(backend, t, handle) is { } raced)
             {
