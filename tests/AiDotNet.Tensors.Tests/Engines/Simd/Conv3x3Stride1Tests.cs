@@ -206,6 +206,7 @@ public class Conv3x3Stride1Tests
     [InlineData(8, 64, 72, 16, 16)]
     [InlineData(4, 512, 512, 1, 1)]
     [InlineData(4, 256, 256, 2, 2)]
+    [InlineData(4, 128, 128, 4, 4)]   // one patch job: at four workers F(2x2) splits it into output-channel groups
     public void Engine_EntryPoints_TakeTheRoute_AndAreDeterministic(int n, int c, int k, int h, int w)
     {
         Skip.IfNot(KernelsRun && CpuEngineOptions.Winograd, "Needs AVX2 + FMA and Winograd not opted out.");

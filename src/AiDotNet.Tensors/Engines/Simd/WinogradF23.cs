@@ -48,7 +48,8 @@ internal static unsafe class WinogradF23
     /// host sums the same partials in the same order.</summary>
     private const int WeightGradientSplits = 8;
 
-    /// <summary>Most floats the partial weight gradients hold together (32 MiB) when there is more than one: a 512 -> 512
+    /// <summary>Most floats the partial weight gradients hold together (32 MiB, not counting each point's padding) when
+    /// there is more than one: a 512 -> 512
     /// layer's partial is 4.2M floats, so it runs two splits rather than eight. It bounds the split count, not the
     /// single partial every weight gradient needs (16 points x K x C, 64 MiB at 1024 -> 1024): that one is the
     /// transformed gradient itself, the same size as the transformed weights the forward holds.</summary>
@@ -58,7 +59,8 @@ internal static unsafe class WinogradF23
     /// most, and within <see cref="MaxPartialFloats"/>.</summary>
     private static int WeightGradientPartials(int jobs, int inChannels, int outChannels)
     {
-        long partial = Points * PointStride(outChannels, inChannels);
+        // Unpadded: the point padding (16 floats a point) must not cost a 512 -> 512 layer its second split.
+        long partial = (long)Points * outChannels * inChannels;
         return (int)Math.Max(1, Math.Min(Math.Min(jobs, WeightGradientSplits), MaxPartialFloats / partial));
     }
 
@@ -149,13 +151,21 @@ internal static unsafe class WinogradF23
         int inTileFloats = (bandRows * Tile + 2) * padW * 8, outTileFloats = bandRows * Tile * outW * 8;
         int hw = height * width;
         long uStride = PointStride(cIn, cOut);
+        // Fewer patch jobs than workers (a small batch of small planes): each also splits its output channels into
+        // column groups. Every output element sums the same products in the same order whatever its group, so the
+        // result does not depend on the split.
+        int columnGroups = ColumnGroups(blocking.Jobs, cOut);
+        int groupColumns = (cOut / 8 + columnGroups - 1) / columnGroups * 8;
         float[] u = ArrayPool<float>.Shared.Rent((int)(Points * uStride));
         try
         {
             TransformWeights(w, wOff, u, uStride, cIn, cOut, inputGradient);
-            CpuParallelSettings.ParallelForOrSerial(0, blocking.Jobs, (long)batch * hw * cIn * cOut * 4,
-                [MethodImpl(MethodImplOptions.AggressiveOptimization)] (job) =>
+            CpuParallelSettings.ParallelForOrSerial(0, blocking.Jobs * columnGroups, (long)batch * hw * cIn * cOut * 4,
+                [MethodImpl(MethodImplOptions.AggressiveOptimization)] (task) =>
             {
+                int job = task / columnGroups, k0 = task % columnGroups * groupColumns;
+                int k1 = Math.Min(cOut, k0 + groupColumns);
+                if (k0 >= k1) return;
                 blocking.Job(job, batch, out int n0, out int n1, out int r0, out int r1);
                 int imagePatches = (r1 - r0) * tilesW, patches = (n1 - n0) * imagePatches;
                 float[] vb = ThreadBuffer(ref t_blockV, (int)(Points * PointStride(blocking.MaxPatches, cIn)));
@@ -170,15 +180,15 @@ internal static unsafe class WinogradF23
                         TransformInputBand(xp + xOff, vp + (long)(n - n0) * imagePatches * cIn, vStride, n, r0, r1, tilesW,
                             cIn, height, width, tp, d, t);
                     for (int xi = 0; xi < Points; xi++)
-                        BlockGemm(vp + xi * vStride, cIn, 1, up + xi * uStride, cOut, mp + xi * mStride, cOut,
-                            patches, cIn, cOut, accumulate: false);
+                        BlockGemm(vp + xi * vStride, cIn, 1, up + xi * uStride + k0, cOut, mp + xi * mStride + k0, cOut,
+                            patches, cIn, k1 - k0, accumulate: false);
                     // Output transform: rows t[a, j] = A^T m[., j] (2 x 4); columns r[a, b] = t[a, .] A (2 x 2).
                     float* tmp = tp + outTileFloats;
                     int rowLo = r0 * Tile, rowHi = Math.Min(height, r1 * Tile);
                     for (int n = n0; n < n1; n++)
                     {
                         float* mImage = mp + (long)(n - n0) * imagePatches * cOut;
-                        for (int kb = 0; kb < cOut / 8; kb++)
+                        for (int kb = k0 / 8; kb < k1 / 8; kb++)
                         {
                             for (int th = 0; th < r1 - r0; th++)
                                 for (int tw = 0; tw < tilesW; tw++)
@@ -204,6 +214,15 @@ internal static unsafe class WinogradF23
         {
             ArrayPool<float>.Shared.Return(u);
         }
+    }
+
+    /// <summary>Output-channel groups per patch job: enough that the jobs reach the worker count, each at least 32
+    /// channels wide (a narrower GEMM no longer pays for its share of the repeated input transform).</summary>
+    private static int ColumnGroups(int jobs, int cOut)
+    {
+        int workers = Math.Max(1, CpuParallelSettings.MaxDegreeOfParallelism);
+        if (jobs >= workers) return 1;
+        return Math.Max(1, Math.Min((workers + jobs - 1) / jobs, cOut / 32));
     }
 
     /// <summary>
