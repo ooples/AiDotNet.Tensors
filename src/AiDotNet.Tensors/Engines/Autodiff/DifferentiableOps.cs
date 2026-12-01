@@ -544,12 +544,12 @@ internal static class DifferentiableOps
     /// returns the snapshot, or null when no tape records in-place ops (see <see cref="GradientTape{T}.RebaseForInPlace"/>).
     /// The in-place op reads the snapshot and records snapshot -> target.
     /// </summary>
-    internal static Tensor<T>? RebaseForInPlace<T>(Tensor<T> target)
+    internal static Tensor<T>? RebaseForInPlace<T>(Tensor<T> target, DirectGpuTensorEngine? snapshotEngine = null)
     {
         if (_anyTapeActive == 0) return null;
         var tape = GradientTape<T>.Current;
         if (tape is null || !tape.Options.RecordInPlace || NoGradScope<T>.IsSuppressed) return null;
-        return tape.RebaseForInPlace(target);
+        return tape.RebaseForInPlace(target, snapshotEngine);
     }
 
     /// <summary>
