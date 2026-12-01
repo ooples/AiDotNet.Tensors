@@ -659,6 +659,7 @@ public abstract class TorchModelOpsGpuTestsBase
         backend.DotProduct(a, b, result, length);
         var got = backend.DownloadBuffer(result);
         Assert.True(Math.Abs(got[0] - dot) <= 1e-4 * Math.Max(1, Math.Abs(dot)), $"dot ({length}): gpu {got[0]}, cpu {dot}");
+        for (int i = 1; i < 4; i++) Assert.True(got[i] == 7f, $"dot ({length}) wrote past its result: guard[{i}] = {got[i]}");
     }
 
     [SkippableFact]

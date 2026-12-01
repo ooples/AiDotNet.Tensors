@@ -50,11 +50,17 @@ public sealed class SpectralElementwiseBackendParityTests
         }
         for (int i = 0; i < expected.Length; i++)
         {
-            if (Math.Abs(expected[i] - actual[i]) <= tolerance * Math.Max(1.0, Math.Abs(expected[i]))) continue;
+            if (Math.Abs(expected[i] - actual[i]) <= tolerance * Math.Max(1.0, Math.Abs(expected[i])))
+            {
+                // A zero result must also keep its sign (atan2(-0, x > 0) is -0): the tolerance alone accepts +0.
+                if (expected[i] != 0.0 || IsNegative(expected[i]) == IsNegative(actual[i])) continue;
+            }
             t_mismatches!.Add($"{what}[{i}]: expected {expected[i]}, got {actual[i]}");
             return;
         }
     }
+
+    private static bool IsNegative(double x) => x < 0.0 || (x == 0.0 && 1.0 / x < 0.0);
 
     private static double[] Map(int n, Func<int, double> f)
     {

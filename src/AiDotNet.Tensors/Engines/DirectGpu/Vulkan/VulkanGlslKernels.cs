@@ -1188,7 +1188,9 @@ void main() {
     // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
     // compute it. This applied f to the value and multiplied by the gate.
     float sig = 1.0 / (1.0 + exp(-gate));
-    b[idx] = value * gate * sig;
+    // swish(gate) first: value * gate can overflow (1e38 * -10) where value * swish(gate) is finite.
+    float swish = gate * sig;
+    b[idx] = value * swish;
 }";
 
     // Backward gated activation GLSL kernels.

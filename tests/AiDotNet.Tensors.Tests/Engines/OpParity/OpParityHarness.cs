@@ -159,6 +159,7 @@ public static class OpParityHarness
         double[] oracleD = op.RunDouble(fx.Cpu).ToArray();
 
         AssertResults("forward", op, fx, cpuF, cpuF2, gpuF, gpuF2, oracleD, op.Fwd);
+        if (op.ChecksSignedZeros) AssertSignedZeros(op, cpuF, gpuF, oracleD);
     }
 
     public static void CheckBackward(OpCase op, OpParityFixture fx)
@@ -446,6 +447,20 @@ public static class OpParityHarness
 
     private static double WrappedRadiansDistance(double left, double right) =>
         Math.Abs(Math.IEEERemainder(left - right, 2.0 * Math.PI));
+
+    private static void AssertSignedZeros(OpCase op, float[] cpuF, float[] gpuF, double[] oracleD)
+    {
+        static bool IsNegative(double x) => x < 0.0 || (x == 0.0 && 1.0 / x < 0.0);
+        for (int i = 0; i < oracleD.Length; i++)
+        {
+            if (oracleD[i] != 0.0) continue;
+            bool negative = IsNegative(oracleD[i]);
+            Assert.True(IsNegative(cpuF[i]) == negative,
+                $"{op.Name}: CPU element {i} is {cpuF[i]}, but the oracle's zero is {(negative ? "-0" : "+0")}.");
+            Assert.True(IsNegative(gpuF[i]) == negative,
+                $"{op.Name}: GPU element {i} is {gpuF[i]}, but the oracle's zero is {(negative ? "-0" : "+0")}.");
+        }
+    }
 
     private static void AssertResults(
         string phase, OpCase op, OpParityFixture fx,
