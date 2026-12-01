@@ -895,4 +895,59 @@ public class StreamingBf16InferenceTests
         }
         finally { gpu.Dispose(); Cleanup(dir); }
     }
+
+    /// <summary>
+    /// A budget lowered after warm-up takes effect at the next upload under KeepAdmitted too: the copies admitted under
+    /// the old budget are trimmed to the new one, least recently used first. KeepAdmitted used to stream every later
+    /// miss and keep the copies above the lowered budget for good, so the device memory could not be reclaimed.
+    /// </summary>
+    [SkippableFact]
+    public void Gpu_bf16_keep_admitted_trims_to_a_lowered_budget()
+    {
+        DirectGpuTensorEngine gpu;
+        try { gpu = new DirectGpuTensorEngine(); }
+        catch { Skip.If(true, "No GPU backend"); return; }
+        if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
+        if (gpu.GetBackend() is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        var cpu = new CpuEngine();
+        var x = Filled(new[] { M, K }, 1, v => v);
+        var dir = Configure();
+        try
+        {
+            const int layers = 3;
+            var w = new Tensor<float>[layers];
+            var b = new Tensor<float>[layers];
+            var expected = new Tensor<float>[layers];
+            for (int l = 0; l < layers; l++)
+            {
+                expected[l] = cpu.FusedLinear(x, Filled(new[] { K, N }, 2 + l, v => v), Filled(new[] { N }, 7 + l, v => v), FusedActivationType.None);
+                w[l] = Stream(Filled(new[] { K, N }, 2 + l, v => v));
+                b[l] = Stream(Filled(new[] { N }, 7 + l, v => v));
+            }
+            long pair = 4L * ((2 * K * N + 3) / 4) + 4L * ((2 * N + 3) / 4);   // one layer's device copies
+            gpu.Bf16WeightDeviceBudgetBytes = 2 * pair;
+            gpu.Bf16WeightResidencyPolicy = Bf16WeightResidency.KeepAdmitted;
+            void RunLayer(int l, string when)
+            {
+                var y = gpu.FusedLinear(x, w[l], b[l], FusedActivationType.None);
+                for (int i = 0; i < M * N; i++)
+                    Assert.True(Math.Abs(y.GetFlat(i) - expected[l].GetFlat(i)) <= 1e-5,
+                        $"{when}, layer {l} [{i}] {y.GetFlat(i)} vs {expected[l].GetFlat(i)}");
+            }
+            for (int l = 0; l < layers; l++) RunLayer(l, "warm-up");
+            Assert.Equal(2 * pair, gpu.Bf16WeightDeviceBytes);   // layers 0 and 1 kept, layer 2 streamed
+
+            gpu.Bf16WeightDeviceBudgetBytes = pair;
+            long evictions0 = gpu.Bf16WeightEvictions;
+            RunLayer(2, "after lowering the budget");
+            Assert.True(gpu.Bf16WeightDeviceBytes <= pair,
+                $"{gpu.Bf16WeightDeviceBytes} device bytes held after the budget was lowered to {pair}");
+            Assert.Equal(2, gpu.Bf16WeightEvictions - evictions0);   // layer 0's weight and bias, the least recent
+            Assert.Null(gpu.Bf16DeviceCopyOf(w[0]));
+            Assert.NotNull(gpu.Bf16DeviceCopyOf(w[1]));
+            for (int l = 0; l < layers; l++) RunLayer(l, "under the lowered budget");
+            Assert.True(gpu.Bf16WeightDeviceBytes <= pair, $"{gpu.Bf16WeightDeviceBytes} device bytes held, budget {pair}");
+        }
+        finally { gpu.Dispose(); Cleanup(dir); }
+    }
 }

@@ -294,6 +294,23 @@ public partial class DirectGpuTensorEngine
         return widen;
     }
 
+    // Caller holds _bf16WeightsLock. Releases the least recently used copies until the copies hold at most limit bytes,
+    // skipping the copies a lease pins (an op over several weights holds the earlier ones' buffers while it resolves
+    // the later ones; releasing one would free memory the op is about to read).
+    private void EvictUnpinnedBf16CopiesTo(long limit)
+    {
+        for (var node = _bf16Lru.Last; node is not null && Bf16WeightDeviceBytes > limit;)
+        {
+            var newer = node.Previous;
+            if (node.Value.Pins == 0)
+            {
+                ReleaseBf16Copy(node.Value, queued: true);
+                Interlocked.Increment(ref _bf16WeightEvictions);
+            }
+            node = newer;
+        }
+    }
+
     private enum Bf16Copy { None, Kept, Stream }
 
     // Caller holds _bf16WeightsLock. The weight's kept device copy (uploaded and admitted now if it has none and the
@@ -322,23 +339,14 @@ public partial class DirectGpuTensorEngine
         ReleaseCollectedBf16Copies();
         long size = 4L * words;
         long budget = Bf16WeightDeviceBudgetBytes;
-        if (budget > 0 && Bf16WeightDeviceBytes + size > budget
-            && Bf16WeightResidencyPolicy == Bf16WeightResidency.KeepAdmitted)
-            return Bf16Copy.Stream;
         if (budget > 0)
         {
-            // Least recently used first, skipping the copies a lease pins (an op over several weights holds the earlier
-            // ones' buffers while it resolves the later ones; releasing one would free memory the op is about to read).
-            for (var node = _bf16Lru.Last; node is not null && Bf16WeightDeviceBytes + size > budget;)
-            {
-                var newer = node.Previous;
-                if (node.Value.Pins == 0)
-                {
-                    ReleaseBf16Copy(node.Value, queued: true);
-                    Interlocked.Increment(ref _bf16WeightEvictions);
-                }
-                node = newer;
-            }
+            // A budget lowered since the copies were admitted takes effect here, under either policy: KeepAdmitted
+            // used to stream every later miss and keep the copies above the new budget for good.
+            EvictUnpinnedBf16CopiesTo(budget);
+            if (Bf16WeightDeviceBytes + size > budget && Bf16WeightResidencyPolicy == Bf16WeightResidency.KeepAdmitted)
+                return Bf16Copy.Stream;
+            EvictUnpinnedBf16CopiesTo(budget - size);
             // Every copy left is pinned and the budget still has no room: this use streams a copy that is not kept.
             if (Bf16WeightDeviceBytes + size > budget && _bf16Lru.First is not null) return Bf16Copy.Stream;
         }
