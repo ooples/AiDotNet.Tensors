@@ -10,6 +10,9 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// kernel engaged -- a declined shape would silently fall back to cuBLAS and prove nothing -- and compares every
 /// element with a double-precision reference.
 /// </summary>
+// CUDA graph capture is invalidated by a device-synchronizing call on any other thread (error 901), so capturing
+// classes run with the other GPU classes serialized.
+[Collection("DirectGpuSerial")]
 public class CudaSkinnyGemmTests
 {
     [SkippableTheory]
