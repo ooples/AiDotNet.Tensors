@@ -285,7 +285,8 @@ public sealed unsafe partial class VulkanBackend : IDirectGpuBackend, IGpuBatchE
     /// <summary>
     /// Gets or creates a compute pipeline from a GLSL source string using runtime compilation.
     /// </summary>
-    private VulkanComputePipeline? GetOrCreateGlslPipeline(string glslSource, int bindingCount, uint pushConstantSize = 0)
+    private VulkanComputePipeline? GetOrCreateGlslPipeline(string glslSource, int bindingCount, uint pushConstantSize = 0,
+        VulkanGlslCompiler? compiler = null)
     {
         // Every dispatch comes through here. Hashing the source with SHA-256, formatting the digest and building the
         // key string below cost 2-4 microseconds and 1.5-4 KB of garbage per op. Most kernel sources are string
@@ -309,10 +310,11 @@ public sealed unsafe partial class VulkanBackend : IDirectGpuBackend, IGpuBatchE
             return cached;
         }
 
-        if (_glslCompiler is null || !_glslCompiler.IsAvailable)
+        var glslCompiler = compiler ?? _glslCompiler;
+        if (glslCompiler is null || !glslCompiler.IsAvailable)
             return null;
 
-        var shader = _glslCompiler.CompileToShaderModule(glslSource);
+        var shader = glslCompiler.CompileToShaderModule(glslSource);
         if (shader is null)
             return null;
 
@@ -1396,6 +1398,7 @@ public sealed unsafe partial class VulkanBackend : IDirectGpuBackend, IGpuBatchE
 
         // Dispose GLSL compiler
         _glslCompiler?.Dispose();
+        _glslCompilerVulkan11?.Dispose();
 
         _parityFlagSlots?.Dispose();
         _parityFlagSlots = null;

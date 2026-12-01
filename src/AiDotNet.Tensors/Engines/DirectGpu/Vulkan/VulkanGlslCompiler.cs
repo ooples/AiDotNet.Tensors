@@ -23,6 +23,13 @@ internal sealed class VulkanGlslCompiler : IDisposable
     public string? LastError { get; private set; }
 
     public VulkanGlslCompiler()
+        : this(ShadercNativeBindings.shaderc_env_version_vulkan_1_0)
+    {
+    }
+
+    /// <summary>A compiler targeting the Vulkan version <paramref name="targetEnvVersion"/> (a shaderc_env_version_*
+    /// value): 1.1 for shaders that need SPIR-V 1.3 (subgroup operations, cooperative matrices).</summary>
+    public VulkanGlslCompiler(uint targetEnvVersion)
     {
         try
         {
@@ -40,7 +47,7 @@ internal sealed class VulkanGlslCompiler : IDisposable
                     _options, ShadercNativeBindings.shaderc_optimization_level_performance);
                 ShadercNativeBindings.shaderc_compile_options_set_target_env(
                     _options, ShadercNativeBindings.shaderc_target_env_vulkan,
-                    ShadercNativeBindings.shaderc_env_version_vulkan_1_0);
+                    targetEnvVersion);
             }
 
             _available = true;
