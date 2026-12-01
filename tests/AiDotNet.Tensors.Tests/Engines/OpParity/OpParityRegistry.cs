@@ -3373,14 +3373,14 @@ public static class OpParityRegistry
 
         // Zero-imaginary values, the case GLSL's atan(y, x) leaves undefined: a Vulkan driver returned -pi/2 for
         // atan(0, 0), so the phase of a zero complex value (e.g. an entry NativeComplexTopK drops) was -pi/2, not 0.
-        // atan2(+-0, +0) = +-0 and atan2(+-0, negative) = +-pi; the real parts are never -0, whose atan2 the CPU's
-        // vectorised and scalar paths do not resolve alike.
+        // atan2(+-0, +0) = +-0 and atan2(+-0, -0 or negative) = +-pi. The -0 real parts are the case the CPU's
+        // vectorised path resolved as +-0 (its quadrant test was re < 0) while its scalar tail and Math.Atan2 gave +-pi.
         var zeroRe = OpInput.From(new[]
         {
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, -0.0, -0.0, 0.0, 0.0,
             0.0, 1.5, -1.5, -0.25, 2.0, 0.0,
-            0.0, -3.0, 0.75, 0.0, 0.0, -1.0,
-            0.0, 0.5, -0.5, 0.0, -2.0, 0.0
+            -0.0, -3.0, 0.75, 0.0, 0.0, -1.0,
+            0.0, 0.5, -0.5, -0.0, -2.0, 0.0
         }, new[] { 4, 6 });
         var zeroIm = OpInput.From(new[]
         {

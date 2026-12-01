@@ -241,6 +241,31 @@ public class NativeComplexOpsTests : IDisposable
         Assert.Equal(Math.PI / 4, result[3], 10);
     }
 
+    // The float path runs SimdComplexKernels.ComplexPhase, AVX eight at a time with a scalar tail. Its quadrant test was
+    // re < 0, which -0 fails, so atan2(+-0, -0) came out +-0 in the vector lanes and +-pi in the tail (and in Math.Atan2).
+    // Nineteen values: two full vectors, then a three-value scalar tail, so each case lands in both paths.
+    [Fact]
+    public void ComplexPhase_Float_NegativeZeroReal_IsPlusMinusPi_InEveryLane()
+    {
+        float[] re = { -0f, -0f, -0f, -0f, 0f, 0f, -0f, -0f, -0f, -0f, -0f, -0f, 0f, 0f, -0f, -2f, -0f, -0f, -0f };
+        float[] im = { 0f, -0f, 1f, -1f, 0f, -0f, 0f, -0f, 0f, -0f, 1f, -1f, 0f, -0f, 0f, -0f, 0.5f, 0f, -0f };
+        var a = new Tensor<Complex<float>>([re.Length]);
+        for (int i = 0; i < re.Length; i++) a[i] = new Complex<float>(re[i], im[i]);
+
+        var result = new CpuEngine().NativeComplexPhase(a);
+
+        for (int i = 0; i < re.Length; i++)
+        {
+            float expected = (float)Math.Atan2(im[i], re[i]);
+            float actual = result[i];
+            Assert.True(Math.Abs(expected - actual) <= 1e-6f
+                && IsNegative(expected) == IsNegative(actual),
+                $"[{i}] atan2({im[i]:R}, {re[i]:R}): expected {expected:R}, got {actual:R}");
+        }
+    }
+
+    private static bool IsNegative(float x) => x < 0f || (x == 0f && 1f / x < 0f);
+
     // ================================================================
     // FromPolar
     // ================================================================
