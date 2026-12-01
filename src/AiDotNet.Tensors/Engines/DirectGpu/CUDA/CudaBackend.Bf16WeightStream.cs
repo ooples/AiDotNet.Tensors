@@ -11,6 +11,9 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 // slots: an op that reads three streamed weights at once (a mixture of experts' gate, up and down banks) holds three.
 public sealed partial class CudaBackend : IBf16WeightStreamBackend
 {
+    // Page-locked staging grows on demand: a chunk is pinned the first time a copy cycles through it, and a copy cycles
+    // through at most ceil(bytes / 16 MiB) of them, so weights of up to 16 MiB pin 16 MiB in all; only weights of
+    // 128 MiB or more reach the full eight chunks.
     private const int WeightStreamChunkBytes = 16 * 1024 * 1024;
     private const int WeightStreamChunks = 8;
 
@@ -22,6 +25,9 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
         public IntPtr Consumed;   // recorded on the compute stream after the widen that read the slot
         public bool ConsumedRecorded;
         public bool InUse;        // handed out by TryStreamBf16Bits until ReleaseStreamedBf16
+        // Its consumption event could not be recorded, so nothing orders a refill after its last read: the compute
+        // stream is drained before the slot is reused.
+        public bool NeedsDrain;
         public IGpuBuffer? View;
     }
 
@@ -63,15 +69,15 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
             if (slot is null) return false;
             using (var view = new WeightStreamSlotView(slot.Device, (int)(bytes / 4)))
                 ((IBf16WidenBackend)this).WidenBf16ToFp32(view, fp32, count);
-            CuBlasNative.CheckCudaResult(CudaNativeBindings.cuEventRecord(slot.Consumed, _stream), "cuEventRecord(slot consumed)");
-            slot.ConsumedRecorded = true;
+            RecordSlotConsumed(slot);
             return true;
         }
     }
 
     IGpuBuffer? IBf16WeightStreamBackend.TryStreamBf16Bits(ReadOnlySpan<byte> bf16Bytes, int words)
     {
-        if (words <= 0 || bf16Bytes.Length > 4L * words || 4L * words - bf16Bytes.Length > 2
+        // bf16 values are 2 bytes: exactly 4 * words bytes, or 4 * words - 2 when the last word holds one value.
+        if (words <= 0 || bf16Bytes.Length % 2 != 0 || bf16Bytes.Length > 4L * words || 4L * words - bf16Bytes.Length > 2
             || !((IBf16WeightStreamBackend)this).CanStreamBf16Weights)
             return null;
         using var _ = PushContext();
@@ -94,15 +100,30 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
             foreach (var slot in _weightStreamSlots)
             {
                 if (!slot.InUse || !ReferenceEquals(slot.View, bits)) continue;
-                // Everything that read the slot is queued on the compute stream before this.
-                CuBlasNative.CheckCudaResult(CudaNativeBindings.cuEventRecord(slot.Consumed, _stream), "cuEventRecord(slot consumed)");
-                slot.ConsumedRecorded = true;
+                // Handed back either way: a failed record leaves the slot to be drained before its next use.
                 slot.InUse = false;
                 slot.View = null;
+                // Everything that read the slot is queued on the compute stream before this.
+                RecordSlotConsumed(slot);
                 return;
             }
             throw new ArgumentException("The buffer is not a streamed weight slot of this backend.", nameof(bits));
         }
+    }
+
+    // Caller holds _weightStreamLock under a pushed context. Records the slot's last read on the compute stream. When the
+    // record fails the slot's old event no longer covers the reads just queued, so the slot is marked to be drained
+    // before reuse, and the failure is rethrown.
+    private void RecordSlotConsumed(WeightStreamSlot slot)
+    {
+        var result = CudaNativeBindings.cuEventRecord(slot.Consumed, _stream);
+        if (result != CudaResult.Success)
+        {
+            slot.ConsumedRecorded = false;
+            slot.NeedsDrain = true;
+            CuBlasNative.CheckCudaResult(result, "cuEventRecord(slot consumed)");
+        }
+        slot.ConsumedRecorded = true;
     }
 
     // A setup call of the stream (the copy stream, events, slot memory, page-locked staging): false when it failed and
@@ -139,7 +160,14 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
                 _weightStreamNextSlot = (_weightStreamNextSlot + i + 1) % _weightStreamSlots.Length;
             }
         }
-        if (slot is null || !EnsureWeightStreamSlot(slot, bytes)) return null;
+        if (slot is null) return null;
+        if (slot.NeedsDrain)
+        {
+            // The slot's last reads were not recorded: wait for the compute stream before it is overwritten.
+            CuBlasNative.CheckCudaResult(CudaNativeBindings.cuStreamSynchronize(_stream), "cuStreamSynchronize(slot drain)");
+            slot.NeedsDrain = false;
+        }
+        if (!EnsureWeightStreamSlot(slot, bytes)) return null;
         // Every staging chunk this copy cycles through, before any copy is queued. The whole slot extent is written:
         // the bytes given, then zeros up to the 32-bit word boundary (an odd element count leaves half a word), so no
         // byte of an earlier weight survives in the slot.
@@ -273,7 +301,7 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
                 if (slot.Uploaded != IntPtr.Zero) try { CudaNativeBindings.cuEventDestroy(slot.Uploaded); } catch { }
                 if (slot.Consumed != IntPtr.Zero) try { CudaNativeBindings.cuEventDestroy(slot.Consumed); } catch { }
                 slot.Device = IntPtr.Zero; slot.Bytes = 0; slot.Uploaded = IntPtr.Zero; slot.Consumed = IntPtr.Zero;
-                slot.ConsumedRecorded = false; slot.InUse = false; slot.View = null;
+                slot.ConsumedRecorded = false; slot.InUse = false; slot.NeedsDrain = false; slot.View = null;
             }
             foreach (var chunk in _weightStreamChunks)
             {

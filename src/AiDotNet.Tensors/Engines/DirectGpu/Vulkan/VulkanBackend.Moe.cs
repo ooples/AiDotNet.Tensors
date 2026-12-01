@@ -17,14 +17,47 @@ public sealed unsafe partial class VulkanBackend : IMoeKernelBackend
         return shaders;
     }
 
-    // 0 not yet asked, 1 ready, 2 declined.
-    private int _moeReady;
+    // 0 not yet asked, 1 ready, 2 declined: the fp32-weight kernels, and separately the bf16-weight forward GEMMs
+    // (MoeKernelTemplate.Bf16WeightSuffix). Each kernel is its own pipeline here, so one bf16 pipeline that fails to build
+    // declines only the bf16-weight path; the fused MoE keeps running on fp32 weights.
+    private int _moeReady, _moeBf16Ready;
 
-    // The bf16-weight forward GEMMs (MoeKernelTemplate.Bf16WeightSuffix) are in the same module as every other MoE kernel.
     // The cp.async-staged forward GEMMs are CUDA-only.
     bool IMoeKernelBackend.MoeAsyncStagedGemm => false;
 
-    bool IMoeKernelBackend.MoeBf16WeightGemm => ((IMoeKernelBackend)this).MoeKernelsReady;
+    bool IMoeKernelBackend.MoeBf16WeightGemm
+        => ((IMoeKernelBackend)this).MoeKernelsReady
+            && MoeKernelsBuilt(ref _moeBf16Ready, bf16Weights: true, "Vulkan bf16-weight MoE GEMMs");
+
+    private static bool IsBf16WeightKernel(string name) => name.EndsWith(MoeKernelTemplate.Bf16WeightSuffix, StringComparison.Ordinal);
+
+    // Builds (once) every MoE pipeline of one weight precision; the result is cached in state.
+    private bool MoeKernelsBuilt(ref int state, bool bf16Weights, string what)
+    {
+        int cached = System.Threading.Volatile.Read(ref state);
+        if (cached != 0) return cached == 1;
+        lock (_tunedSlotsLock)
+        {
+            if (state == 0)
+            {
+                bool ok;
+                try
+                {
+                    ok = MoeKernelTemplate.Kernels.Where(spec => IsBf16WeightKernel(spec.Name) == bf16Weights).All(spec =>
+                        GetOrCreateGlslPipeline(s_moeShaders[spec.Name], spec.Buffers.Length,
+                            (uint)(spec.Ints.Length * sizeof(uint))) is not null);
+                    if (!ok) System.Diagnostics.Trace.TraceWarning($"{what} unavailable: a pipeline did not build.");
+                }
+                catch (Exception ex) when (PortableGroupedGemm.IsBuildFailure(ex))
+                {
+                    System.Diagnostics.Trace.TraceWarning($"{what} unavailable: {ex.Message}");
+                    ok = false;
+                }
+                System.Threading.Volatile.Write(ref state, ok ? 1 : 2);
+            }
+            return state == 1;
+        }
+    }
 
     // The matrix-core GEMMs: VK_KHR_cooperative_matrix at the shapes the device reports (MatrixCoreMoeKernels), fp32
     // inputs where the device has an fp32 shape, fp16 inputs (opt-in reduced precision) where it has an fp16 one; built on
@@ -105,35 +138,7 @@ public sealed unsafe partial class VulkanBackend : IMoeKernelBackend
         }
     }
 
-    bool IMoeKernelBackend.MoeKernelsReady
-    {
-        get
-        {
-            int cached = System.Threading.Volatile.Read(ref _moeReady);
-            if (cached != 0) return cached == 1;
-            lock (_tunedSlotsLock)
-            {
-                if (_moeReady == 0)
-                {
-                    bool ok;
-                    try
-                    {
-                        ok = MoeKernelTemplate.Kernels.All(spec =>
-                            GetOrCreateGlslPipeline(s_moeShaders[spec.Name], spec.Buffers.Length,
-                                (uint)(spec.Ints.Length * sizeof(uint))) is not null);
-                        if (!ok) System.Diagnostics.Trace.TraceWarning("Vulkan fused MoE kernels unavailable: a pipeline did not build.");
-                    }
-                    catch (Exception ex) when (PortableGroupedGemm.IsBuildFailure(ex))
-                    {
-                        System.Diagnostics.Trace.TraceWarning($"Vulkan fused MoE kernels unavailable: {ex.Message}");
-                        ok = false;
-                    }
-                    System.Threading.Volatile.Write(ref _moeReady, ok ? 1 : 2);
-                }
-                return _moeReady == 1;
-            }
-        }
-    }
+    bool IMoeKernelBackend.MoeKernelsReady => MoeKernelsBuilt(ref _moeReady, bf16Weights: false, "Vulkan fused MoE kernels");
 
     void IMoeKernelBackend.LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints)
     {

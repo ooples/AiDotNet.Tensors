@@ -48,6 +48,9 @@ public partial class DirectGpuTensorEngine
             PortableMoe.Forward(moe, s, xB.Buffer, sB.Buffer, bB?.Buffer, w1Buf, w3Buf, w2Buf, ids.Buffer,
                 gates.Buffer, ssum.Buffer, perm.Buffer, pos.Buffer, ends.Buffer, load.Buffer, h13.Buffer, o.Buffer, y.Buffer,
                 bf16Weights: wBits is not null);
+            // The GEMMs that read the banks are queued: unpin the kept copies and hand the streamed slots back now
+            // rather than at the end of the method (Dispose is idempotent; the using is then a no-op).
+            wBits?.Dispose();
         }
         catch
         {

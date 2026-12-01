@@ -598,13 +598,28 @@ public class MoeFusedPortTests
             var moe = (IMoeKernelBackend)backend;
             if (!moe.MoeTensorCoreGemm) return;   // compute capability below 8.0: no tensor-core GEMMs to check
             bool staging = MoeKernelTemplate.AsyncStagingEnabled;
+            string upAsync = MoeKernelTemplate.Up + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string downAsync = MoeKernelTemplate.Down + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string upRegister = MoeKernelTemplate.Up + MoeKernelTemplate.TensorCoreSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string downRegister = MoeKernelTemplate.Down + MoeKernelTemplate.TensorCoreSuffix + MoeKernelTemplate.Bf16WeightSuffix;
             try
             {
-                // The register-staged and the cp.async-staged tensor-core bodies (the shape admits both).
+                // The register-staged and the cp.async-staged tensor-core bodies (the shape admits both). Each run
+                // records its launches, so a dispatcher that ignored AsyncStagingEnabled could not pass by running
+                // the same kernels twice.
                 MoeKernelTemplate.AsyncStagingEnabled = false;
-                CheckNonFiniteExpert(backend, 3e-3);
+                var register = new RecordingMoeBackend(moe);
+                CheckNonFiniteExpert(backend, 3e-3, register);
+                Assert.Contains(upRegister, register.Launched);
+                Assert.Contains(downRegister, register.Launched);
+                Assert.DoesNotContain(upAsync, register.Launched);
+                Assert.DoesNotContain(downAsync, register.Launched);
+
                 MoeKernelTemplate.AsyncStagingEnabled = true;
-                CheckNonFiniteExpert(backend, 3e-3);
+                var async = new RecordingMoeBackend(moe);
+                CheckNonFiniteExpert(backend, 3e-3, async);
+                Assert.Contains(upAsync, async.Launched);
+                Assert.Contains(downAsync, async.Launched);
             }
             finally
             {
@@ -738,9 +753,9 @@ public class MoeFusedPortTests
     }
 
     private static ForwardOutputs RunForward(IDirectGpuBackend backend, in MoeShape s, Tensor<float> x, Tensor<float> sc,
-        float[] w1, float[] w3, float[] w2, bool bf16Weights)
+        float[] w1, float[] w3, float[] w2, bool bf16Weights, IMoeKernelBackend? launcher = null)
     {
-        var moe = Assert.IsAssignableFrom<IMoeKernelBackend>(backend);
+        var moe = launcher ?? Assert.IsAssignableFrom<IMoeKernelBackend>(backend);
         IGpuBuffer Out(int count)
         {
             var buf = backend.AllocateBuffer(count);
@@ -789,9 +804,9 @@ public class MoeFusedPortTests
             Assert.True(Bits(expected[i]) == Bits(actual[i]), $"{what}[{i}]: expected {expected[i]:R}, got {actual[i]:R}");
     }
 
-    internal static void CheckNonFiniteExpert(IDirectGpuBackend backend, double tolerance)
+    internal static void CheckNonFiniteExpert(IDirectGpuBackend backend, double tolerance, IMoeKernelBackend? launcher = null)
     {
-        var moe = Assert.IsAssignableFrom<IMoeKernelBackend>(backend);
+        var moe = launcher ?? Assert.IsAssignableFrom<IMoeKernelBackend>(backend);
         Assert.True(moe.MoeKernelsReady, "the fused MoE kernels did not build");
         // 40 rows, one 64-row tile, both experts in it; even tokens pick expert 0, odd tokens expert 1. The shape admits
         // the async-staged CUDA kernels (D % 16, F % 64).
@@ -817,8 +832,8 @@ public class MoeFusedPortTests
         {
             if (bf16 && !moe.MoeBf16WeightGemm) continue;
             var outputs = bf16
-                ? RunForward(backend, s, x, sc, PackBf16(w1), PackBf16(w3), PackBf16(w2), bf16Weights: true)
-                : RunForward(backend, s, x, sc, w1.ToArray(), w3.ToArray(), w2.ToArray(), bf16Weights: false);
+                ? RunForward(backend, s, x, sc, PackBf16(w1), PackBf16(w3), PackBf16(w2), bf16Weights: true, launcher)
+                : RunForward(backend, s, x, sc, w1.ToArray(), w3.ToArray(), w2.ToArray(), bf16Weights: false, launcher);
             double scale = Math.Max(1, expected.Max(Math.Abs));
             for (int t = 0; t < n; t += 2)
                 for (int c = 0; c < d; c++)

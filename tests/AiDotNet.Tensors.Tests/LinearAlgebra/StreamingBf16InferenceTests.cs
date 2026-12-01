@@ -31,6 +31,28 @@ public class StreamingBf16InferenceTests
         return t;
     }
 
+    // The engine's backend, looked up under an op lease (GetBackend asserts one under AIDOTNET_GPU_LEASE_STRICT=1).
+    private static IDirectGpuBackend? BackendOf(DirectGpuTensorEngine gpu)
+    {
+        using (gpu.EnterGpuOp()) return gpu.GetBackend();
+    }
+
+    private static bool HasDeviceMemory(DirectGpuTensorEngine gpu, IDeviceMemoryPressure memory)
+    {
+        using (gpu.EnterGpuOp()) return memory.TryGetDeviceMemory(out _, out _);
+    }
+
+    // The up and down forward GEMM kernels the fused MoE launches during run (PortableMoe.ForwardGemmObserver).
+    private static System.Collections.Generic.List<string> ForwardGemms(Action run)
+    {
+        var launched = new System.Collections.Generic.List<string>();
+        var before = PortableMoe.ForwardGemmObserver;
+        PortableMoe.ForwardGemmObserver = launched.Add;
+        try { run(); }
+        finally { PortableMoe.ForwardGemmObserver = before; }
+        return launched;
+    }
+
     private static string Configure()
     {
         var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-bf16-inf-{Guid.NewGuid():N}");
@@ -86,9 +108,7 @@ public class StreamingBf16InferenceTests
     [SkippableFact]
     public void Gpu_keeps_bf16_streamed_weights_bf16_on_the_device_and_matches_the_reference()
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
         try
         {
@@ -110,11 +130,9 @@ public class StreamingBf16InferenceTests
     [SkippableFact]
     public void Gpu_bf16_weight_budget_evicts_least_recently_used_copies_and_keeps_results()
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
-        if (gpu.GetBackend() is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        if (BackendOf(gpu) is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
         var cpu = new CpuEngine();
         var x = Filled(new[] { M, K }, 1, v => v);
         var dir = Configure();
@@ -159,11 +177,9 @@ public class StreamingBf16InferenceTests
     [InlineData(true)]
     public void Gpu_moe_forward_reads_bf16_expert_banks_directly(bool streamed)
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
-        if (gpu.GetBackend() is not IMoeKernelBackend { MoeKernelsReady: true, MoeBf16WeightGemm: true })
+        if (BackendOf(gpu) is not IMoeKernelBackend { MoeKernelsReady: true, MoeBf16WeightGemm: true })
         { gpu.Dispose(); Skip.If(true, "The backend has no bf16-weight MoE GEMMs"); return; }
         const int n = 70, d = 24, g = 6, k = 2, f = 20;
         var cpu = new CpuEngine();
@@ -186,7 +202,13 @@ public class StreamingBf16InferenceTests
             long streamed0 = gpu.Bf16WeightBytesStreamed;
             for (int rep = 0; rep < 3; rep++)
             {
-                var y = MixtureOfExperts.SwiGluExperts(gpu, x, scores, null, w1, w3, w2, k, 1, out _);
+                Tensor<float> y = null!;
+                var gemms = ForwardGemms(() => y = MixtureOfExperts.SwiGluExperts(gpu, x, scores, null, w1, w3, w2, k, 1, out _));
+                // Both GEMMs read the banks as bf16: an fp32 fallback over widened copies would give the same values.
+                Assert.Equal(2, gemms.Count);
+                Assert.All(gemms, name => Assert.EndsWith(MoeKernelTemplate.Bf16WeightSuffix, name));
+                Assert.StartsWith(MoeKernelTemplate.Up, gemms[0]);
+                Assert.StartsWith(MoeKernelTemplate.Down, gemms[1]);
                 double scale = 1;
                 for (int i = 0; i < expected.Length; i++) scale = Math.Max(scale, Math.Abs(expected.GetFlat(i)));
                 for (int i = 0; i < expected.Length; i++)
@@ -219,11 +241,9 @@ public class StreamingBf16InferenceTests
     [InlineData(300, 256, 16, 4, 192)]
     public void Gpu_moe_async_staged_forward_is_bit_identical(int n, int d, int g, int k, int f)
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
-        if (gpu.GetBackend() is not IMoeKernelBackend { MoeKernelsReady: true, MoeBf16WeightGemm: true, MoeTensorCoreGemm: true })
+        if (BackendOf(gpu) is not IMoeKernelBackend { MoeKernelsReady: true, MoeBf16WeightGemm: true, MoeTensorCoreGemm: true })
         { gpu.Dispose(); Skip.If(true, "The backend has no tensor-core bf16-weight MoE GEMMs"); return; }
         var x = Filled(new[] { n, d }, 21, v => v);
         var scores = Filled(new[] { n, g }, 22, v => 0.5f + 0.4f * v);
@@ -234,11 +254,20 @@ public class StreamingBf16InferenceTests
             var w1 = Stream(Filled(new[] { g, d, f }, 23, v => 0.5f * v));
             var w3 = Stream(Filled(new[] { g, d, f }, 24, v => 0.5f * v));
             var w2 = Stream(Filled(new[] { g, f, d }, 25, v => 0.5f * v));
+            string upRegister = MoeKernelTemplate.Up + MoeKernelTemplate.TensorCoreSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string downRegister = MoeKernelTemplate.Down + MoeKernelTemplate.TensorCoreSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string upAsync = MoeKernelTemplate.Up + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string downAsync = MoeKernelTemplate.Down + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;
             MoeKernelTemplate.AsyncStagingEnabled = false;
-            var reference = MixtureOfExperts.SwiGluExperts(gpu, x, scores, null, w1, w3, w2, k, 1, out _).ToArray();
+            float[] reference = null!;
+            var registerGemms = ForwardGemms(() => reference = MixtureOfExperts.SwiGluExperts(gpu, x, scores, null, w1, w3, w2, k, 1, out _).ToArray());
+            Assert.Equal(new[] { upRegister, downRegister }, registerGemms);
             MoeKernelTemplate.AsyncStagingEnabled = true;
             Assert.True(MoeKernelTemplate.AsyncStagingApplies(true, 2 * f, d, f) && MoeKernelTemplate.AsyncStagingApplies(false, d, f, f));
-            var staged = MixtureOfExperts.SwiGluExperts(gpu, x, scores, null, w1, w3, w2, k, 1, out _).ToArray();
+            float[] staged = null!;
+            var asyncGemms = ForwardGemms(() => staged = MixtureOfExperts.SwiGluExperts(gpu, x, scores, null, w1, w3, w2, k, 1, out _).ToArray());
+            // Two different kernels, or the bit-identity below would compare a kernel with itself.
+            Assert.Equal(new[] { upAsync, downAsync }, asyncGemms);
             Assert.Equal(reference.Length, staged.Length);
             for (int i = 0; i < reference.Length; i++)
                 Assert.True(TestHelpers.MathCompat.SingleToInt32Bits(reference[i]) == TestHelpers.MathCompat.SingleToInt32Bits(staged[i]),
@@ -261,11 +290,9 @@ public class StreamingBf16InferenceTests
     [InlineData(Bf16WeightResidency.LeastRecentlyUsed)]
     public void Gpu_bf16_keep_admitted_streams_only_what_the_budget_cannot_hold(Bf16WeightResidency policy)
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
-        if (gpu.GetBackend() is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        if (BackendOf(gpu) is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
         var cpu = new CpuEngine();
         var x = Filled(new[] { M, K }, 1, v => v);
         var dir = Configure();
@@ -332,11 +359,9 @@ public class StreamingBf16InferenceTests
     [InlineData(64L * 1024, true)]
     public void Gpu_bf16_evict_and_reupload_cycles_make_no_host_copy_of_the_weight(long poolResidentBytes, bool compressed)
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
-        if (gpu.GetBackend() is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        if (BackendOf(gpu) is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
         const int k = 512, n = 1024;   // 1 MiB of bf16 per weight
         var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-bf16-churn-{Guid.NewGuid():N}");
         WeightRegistry.Configure(new GpuOffloadOptions
@@ -383,12 +408,10 @@ public class StreamingBf16InferenceTests
     [SkippableFact]
     public void Gpu_bf16_evict_and_reupload_cycles_keep_device_memory_within_the_budget_plus_one_layer()
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
-        if (gpu.GetBackend() is not IBf16WidenBackend { CanWidenBf16: true } || gpu.GetBackend() is not IDeviceMemoryPressure memory
-            || !memory.TryGetDeviceMemory(out _, out _))
+        if (BackendOf(gpu) is not IBf16WidenBackend { CanWidenBf16: true } || BackendOf(gpu) is not IDeviceMemoryPressure memory
+            || !HasDeviceMemory(gpu, memory))
         { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies or reports no device memory"); return; }
         const int k = 2048, n = 4096, layers = 4;   // 16 MiB of bf16, 32 MiB widened, per weight
         var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-bf16-dev-{Guid.NewGuid():N}");
@@ -408,12 +431,12 @@ public class StreamingBf16InferenceTests
             long pair = 4L * ((2L * k * n + 3) / 4) + 4L * ((2L * n + 3) / 4);
             gpu.Bf16WeightDeviceBudgetBytes = 2 * pair;
             for (int l = 0; l < layers; l++) _ = gpu.FusedLinear(x, w[l], b[l], FusedActivationType.None).GetFlat(0);
-            memory.TryGetDeviceMemory(out ulong free0, out _);
+            ulong free0; using (gpu.EnterGpuOp()) memory.TryGetDeviceMemory(out free0, out _);
             long peakGrowth = 0;
             for (int c = 0; c < 6 * layers; c++)
             {
                 _ = gpu.FusedLinear(x, w[c % layers], b[c % layers], FusedActivationType.None).GetFlat(0);
-                memory.TryGetDeviceMemory(out ulong free, out _);
+                ulong free; using (gpu.EnterGpuOp()) memory.TryGetDeviceMemory(out free, out _);
                 peakGrowth = Math.Max(peakGrowth, (long)free0 - (long)free);
             }
             long layerWorkingSet = 4L * k * n + 4L * n + 4L * 8 * n;
@@ -432,11 +455,9 @@ public class StreamingBf16InferenceTests
     [SkippableFact]
     public void Gpu_forward_over_bf16_weights_holds_no_fp32_host_copy_of_them()
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
-        if (gpu.GetBackend() is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        if (BackendOf(gpu) is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
         const int k = 512, n = 1024, experts = 16;   // 2 MiB of fp32 per expert weight
         var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-bf16-experts-{Guid.NewGuid():N}");
         WeightRegistry.Configure(new GpuOffloadOptions
@@ -626,11 +647,9 @@ public class StreamingBf16InferenceTests
     [SkippableFact]
     public void Gpu_forward_over_a_resident_bf16_weight_keeps_it_most_recent_in_the_owner_budget()
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
-        if (gpu.GetBackend() is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        if (BackendOf(gpu) is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
         const int k = 64, n = 64;   // 16 KiB of fp32 per weight
         long oneWeight = 4L * k * n;
         var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-bf16-owners-{Guid.NewGuid():N}");
@@ -665,11 +684,9 @@ public class StreamingBf16InferenceTests
     [SkippableFact]
     public void Gpu_bf16_copy_of_a_collected_weight_is_released_by_the_next_upload()
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
-        if (gpu.GetBackend() is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        if (BackendOf(gpu) is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
         var x = Filled(new[] { M, K }, 1, v => v);
         var dir = Configure();
         try
@@ -711,9 +728,7 @@ public class StreamingBf16InferenceTests
     [SkippableFact]
     public void Gpu_bf16_weight_written_after_its_device_copy_is_read_with_the_written_values()
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
         var cpu = new CpuEngine();
         var x = Filled(new[] { M, K }, 1, v => v);
@@ -750,10 +765,9 @@ public class StreamingBf16InferenceTests
     [SkippableFact]
     public void A_streamed_load_after_gpu_forwards_stays_within_the_budget_plus_one_layer()
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
-        if (!gpu.IsGpuAvailable || gpu.GetBackend() is not { } backend) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
+        var gpu = new DirectGpuTensorEngine();
+        if (!gpu.IsGpuAvailable || BackendOf(gpu) is not { } backend) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
+        long Allocated() { using (gpu.EnterGpuOp()) return GpuMemoryStats.Snapshot(backend).AllocatedBytes; }
         const int Layers = 12, In = 256, Out = 512;
         long layerBytes = 4L * In * Out;
         var dir = Configure();
@@ -763,7 +777,7 @@ public class StreamingBf16InferenceTests
             var x = Filled(new[] { 1, In }, 1, v => v);
             var warm = Filled(new[] { In, Out }, 2, v => v);
             gpu.FusedLinear(x, warm, null, FusedActivationType.None);   // the engine's own scratch, before the baseline
-            long baseline = GpuMemoryStats.Snapshot(backend).AllocatedBytes;
+            long baseline = Allocated();
             int cachedBefore = gpu.CachedTensorCount;
             long peak = 0;
             var kept = new Tensor<float>[Layers];
@@ -773,7 +787,7 @@ public class StreamingBf16InferenceTests
                 gpu.FusedLinear(x, w, null, FusedActivationType.None);   // the materializing forward
                 kept[l] = Stream(w);
                 gpu.FusedLinear(x, w, null, FusedActivationType.None);   // inference on the streamed weight
-                peak = Math.Max(peak, GpuMemoryStats.Snapshot(backend).AllocatedBytes - baseline);
+                peak = Math.Max(peak, Allocated() - baseline);
             }
             Assert.Equal(cachedBefore, gpu.CachedTensorCount);
             Assert.True(peak <= gpu.Bf16WeightDeviceBudgetBytes + 2 * layerBytes,
@@ -790,9 +804,7 @@ public class StreamingBf16InferenceTests
     [SkippableFact]
     public void A_streaming_drop_keeps_the_device_copy_of_an_array_another_tensor_still_reads()
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
         const int In = 64, Out = 32;
         var dir = Configure();
@@ -819,9 +831,7 @@ public class StreamingBf16InferenceTests
     [SkippableFact]
     public void Recycling_an_array_releases_its_device_copy_without_a_lease()
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
         try
         {
@@ -848,11 +858,9 @@ public class StreamingBf16InferenceTests
     [SkippableFact]
     public void Gpu_bf16_lease_keeps_the_copies_it_reads_until_the_op_is_queued()
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
-        var backend = gpu.GetBackend();
+        var backend = BackendOf(gpu);
         if (backend is not IMoeKernelBackend { MoeKernelsReady: true, MoeBf16WeightGemm: true })
         { gpu.Dispose(); Skip.If(true, "The backend has no bf16-weight MoE GEMMs"); return; }
         const int n = 70, d = 24, g = 6, k = 2, f = 20;
@@ -870,7 +878,10 @@ public class StreamingBf16InferenceTests
             gpu.Bf16WeightDeviceBudgetBytes = bank;
             gpu.Bf16WeightResidencyPolicy = Bf16WeightResidency.LeastRecentlyUsed;
 
-            using (var lease = gpu.TryBf16WeightBits(backend, w1, w3, w2))
+            // Direct backend work: under an op lease (GetBackend asserts one under AIDOTNET_GPU_LEASE_STRICT=1), held
+            // through the lease's disposal.
+            using (gpu.EnterGpuOp())
+            using (var lease = gpu.TryBf16WeightBits(backend!, w1, w3, w2))
             {
                 Assert.NotNull(lease);
                 Assert.Equal(3, lease.Buffers.Length);
@@ -904,11 +915,9 @@ public class StreamingBf16InferenceTests
     [SkippableFact]
     public void Gpu_bf16_keep_admitted_trims_to_a_lowered_budget()
     {
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
+        var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
-        if (gpu.GetBackend() is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
+        if (BackendOf(gpu) is not IBf16WidenBackend { CanWidenBf16: true }) { gpu.Dispose(); Skip.If(true, "The backend keeps no bf16 weight copies"); return; }
         var cpu = new CpuEngine();
         var x = Filled(new[] { M, K }, 1, v => v);
         var dir = Configure();

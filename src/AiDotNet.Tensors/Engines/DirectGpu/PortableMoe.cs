@@ -67,6 +67,11 @@ internal static class PortableMoe
     internal const int MaxSortSlotsPerSlice = 65536;
     private const int T = MoeKernelTemplate.Tile;
 
+    /// <summary>Tests: the up and down GEMM kernels each <see cref="Forward"/> on this thread launches, reported before
+    /// they are queued (an engine-level test cannot otherwise tell a bf16-weight or cp.async-staged launch from a
+    /// fallback that computes the same values).</summary>
+    [ThreadStatic] internal static Action<string>? ForwardGemmObserver;
+
     private static int Tiles(int extent) => (extent + T - 1) / T;
 
     private static int Groups(long threads) => (int)((threads + MoeKernelTemplate.GroupSize - 1) / MoeKernelTemplate.GroupSize);
@@ -194,10 +199,12 @@ internal static class PortableMoe
             throw new InvalidOperationException("The backend has no bf16-weight MoE GEMMs.");
         LaunchRoute(be, s.N, s.G, s.K, scores, bias, ids, gates, ssum);
         LaunchSort(be, s, ids, perm, pos, ends, loads);
-        Tiled(be, ForwardGemmKernel(be, MoeKernelTemplate.Up, bf16Weights, true, 2 * s.F, s.D, s.F, x, w1, w3), (long)Tiles(s.NK) * Tiles(2 * s.F), new[] { x, perm, w1, w3, ends, h13 },
-            Gemm(s.NK, 2 * s.F, s.D, s));
-        Tiled(be, ForwardGemmKernel(be, MoeKernelTemplate.Down, bf16Weights, false, s.D, s.F, s.F, h13, w2), (long)Tiles(s.NK) * Tiles(s.D), new[] { h13, w2, ends, o },
-            Gemm(s.NK, s.D, s.F, s));
+        string up = ForwardGemmKernel(be, MoeKernelTemplate.Up, bf16Weights, true, 2 * s.F, s.D, s.F, x, w1, w3);
+        string down = ForwardGemmKernel(be, MoeKernelTemplate.Down, bf16Weights, false, s.D, s.F, s.F, h13, w2);
+        ForwardGemmObserver?.Invoke(up);
+        ForwardGemmObserver?.Invoke(down);
+        Tiled(be, up, (long)Tiles(s.NK) * Tiles(2 * s.F), new[] { x, perm, w1, w3, ends, h13 }, Gemm(s.NK, 2 * s.F, s.D, s));
+        Tiled(be, down, (long)Tiles(s.NK) * Tiles(s.D), new[] { h13, w2, ends, o }, Gemm(s.NK, s.D, s.F, s));
         Elementwise(be, MoeKernelTemplate.Combine, s.N * s.D, new[] { o, pos, gates, y },
             new[] { s.N, s.D, s.K, 1, 0 });
     }

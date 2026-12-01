@@ -887,6 +887,14 @@ jobs:
               }
               if (Test-Path "$tools/dotnet-stack*") {
                 foreach ($testHost in @($mine | Where-Object { $_.Name -like 'testhost*' })) {
+                  # $mine can be the tree kept from an earlier tick (a failed walk keeps it). A test host that exited
+                  # since may have had its id reused by another workload's process, and dotnet-stack reports whatever
+                  # holds the id now, so the live process must still be the one recorded: same id, name and start time.
+                  $live = Get-CimInstance Win32_Process -Filter "ProcessId = $($testHost.ProcessId)" -ErrorAction SilentlyContinue
+                  if (-not $live -or $live.Name -ne $testHost.Name -or $live.CreationDate -ne $testHost.CreationDate) {
+                    Write-Output "::warning::testhost $($testHost.ProcessId) is no longer the process this run started (exited, id reused, or unreadable); its stacks are skipped."
+                    continue
+                  }
                   Write-Output "::group::Managed stacks of testhost $($testHost.ProcessId)"
                   $report = Start-Process "$tools/dotnet-stack" -ArgumentList "report -p $($testHost.ProcessId)" -NoNewWindow -PassThru
                   if (-not $report.WaitForExit(120000)) {
