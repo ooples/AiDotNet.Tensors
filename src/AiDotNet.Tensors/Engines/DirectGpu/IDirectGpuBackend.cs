@@ -2130,7 +2130,8 @@ public interface IDirectGpuBackend : IGpuDevice
     /// </summary>
     /// <param name="A">Input buffer with shape [outerSize, reduceSize] in row-major order.</param>
     /// <param name="values">Output buffer for top K values [outerSize, K].</param>
-    /// <param name="indices">Output buffer for top K indices [outerSize, K] (int buffer).</param>
+    /// <param name="indices">Output buffer for top K indices [outerSize, K], written as raw int32 bits (not one float
+    /// value per index).</param>
     /// <param name="outerSize">Number of rows (batch dimension).</param>
     /// <param name="reduceSize">Size of the axis to select from (columns).</param>
     /// <param name="k">Number of top elements to select.</param>
