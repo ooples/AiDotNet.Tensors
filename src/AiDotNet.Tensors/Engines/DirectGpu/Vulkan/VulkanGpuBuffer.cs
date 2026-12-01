@@ -72,6 +72,18 @@ public sealed class VulkanGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBuffer
     /// <inheritdoc/>
     void IPoolableGpuBuffer.Release()
     {
+        // Already released: the memory was freed and the hold settled once.
+        if (Storage.Handle == IntPtr.Zero && Staging.Handle == IntPtr.Zero) return;
+        // Released is final, as OpenCL's pool state, WebGPU's id and Metal's handle make it. A live buffer released by
+        // its owner (a compiled plan handing its private gradients back for inference) used to stay undisposed, so the
+        // Dispose that followed parked the destroyed storage in the pool, and the next allocation of its size got a
+        // null VkBuffer: "Staging buffer handle is invalid after allocation", or a result whose download failed.
+        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            GC.SuppressFinalize(this);
+            long charge = System.Threading.Interlocked.Exchange(ref _reclaimCharge, 0);
+            if (charge > 0) DeviceMemoryReclaim.OnDeviceRelease(charge, _reclaimEpoch);
+        }
         _memory.OnFreed();
         Storage.Dispose();
         Staging.Dispose();

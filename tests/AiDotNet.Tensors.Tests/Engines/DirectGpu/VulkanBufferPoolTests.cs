@@ -58,6 +58,25 @@ public class VulkanBufferPoolTests
     }
 
     [SkippableFact]
+    public void NativelyReleasedBuffer_IsNotParked_WhenItsOwnerDisposesItLater()
+    {
+        // A compiled plan hands its private gradient buffers back for inference with IPoolableGpuBuffer.Release while a
+        // tensor still holds them; that tensor's Dispose then parked the destroyed storage, and the next allocation of
+        // its size got a null VkBuffer (LSTM, conv and MLP tests failing after InferenceWorkspaceHandoffTests).
+        var backend = BackendOrSkip();
+        const int size = OddSize + 57;
+        var released = backend.AllocateBuffer(size);
+        ((IPoolableGpuBuffer)released).Release();
+        released.Dispose();
+
+        using var next = backend.AllocateBuffer(new float[size]);
+        Assert.NotEqual(IntPtr.Zero, next.Handle);
+        var data = Enumerable.Range(0, size).Select(i => (float)i).ToArray();
+        using var uploaded = backend.AllocateBuffer(data);
+        Assert.Equal(data, backend.DownloadBuffer(uploaded));
+    }
+
+    [SkippableFact]
     public void ReleasedBuffer_IsNotReused_WhileADeferredScopeHoldsReleases()
     {
         // A DeferredScope replays its recorded uploads and kernels at Execute, so a buffer disposed while recording is
