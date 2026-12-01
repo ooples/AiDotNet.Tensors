@@ -99,6 +99,23 @@ jobs:
         echo "::error::dotnet restore failed after three attempts."
         exit 1
 
+    - name: Install tint (Dawn release, pinned)
+      # The subgroup-matrix MoE WGSL (MoeMatrixCoreTests.WebGpu_subgroup_matrix_shaders_compile) is compiled with the
+      # tint of a pinned Dawn release: lavapipe's Dawn adapter has no chromium-experimental-subgroup-matrix, so tint is
+      # the only check of that WGSL on this lane.
+      env:
+        DAWN_RELEASE: v20261127.173033
+        DAWN_COMMIT: e4775a0d00343d02d32daecd45e1eb683224214b
+        DAWN_SHA256: 84d837340e30063745765624e1176be4c548ab3d77f5ecf912b48dbdcfcdc060
+      run: |
+        archive="Dawn-${DAWN_COMMIT}-ubuntu-latest-Release"
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/dawn.tar.gz" \
+          "https://github.com/google/dawn/releases/download/${DAWN_RELEASE}/${archive}.tar.gz"
+        echo "${DAWN_SHA256}  $RUNNER_TEMP/dawn.tar.gz" | sha256sum -c -
+        tar xzf "$RUNNER_TEMP/dawn.tar.gz" -C "$RUNNER_TEMP" "${archive}/bin/tint"
+        test -x "$RUNNER_TEMP/${archive}/bin/tint"
+        echo "AIDOTNET_TINT=$RUNNER_TEMP/${archive}/bin/tint" >> "$GITHUB_ENV"
+
     - name: Build tests (net10.0)
       run: dotnet build tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --framework net10.0 --no-restore
 
@@ -113,10 +130,11 @@ jobs:
           --blame-hang --blame-hang-timeout 600s --blame-crash
 
     - name: Report skipped tests
-      # A skip does not fail a build: an unexpected one means a suite did not run. The one exemption is the shipped
-      # tuning profile, asserted only on the device it was measured on.
+      # A skip does not fail a build: an unexpected one means a suite did not run. The exemptions: the shipped tuning
+      # profile, asserted only on the device it was measured on, and the subgroup-matrix MoE runs, which need
+      # chromium-experimental-subgroup-matrix (absent from lavapipe; their WGSL is compiled by tint above).
       if: always()
       run: >-
         python3 scripts/ci/summarize-test-skips.py --title "WebGPU Dawn ${{ matrix.name }}" --fail-on-skip
-        --allowed-skip '^No shipped profile is asserted for '
+        --allowed-skip '^(No shipped profile is asserted for |The Dawn adapter does not expose chromium-experimental-subgroup-matrix)'
         "${{ runner.temp }}/trx/*.trx"
