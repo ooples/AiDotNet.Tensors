@@ -40,8 +40,8 @@ internal static unsafe class SmallPlaneConv3x3
         // Packed weights (nine taps of C x K) and the packed operands stay addressable with int offsets: the weight
         // gradient packs one row per (pixel pair, image), (H W)^2 pairs, the other passes one per (pixel, image).
         long pairs = (long)height * width * height * width;
-        return 9L * inChannels * outChannels <= int.MaxValue
-            && pairs * batch * Math.Max(inChannels, outChannels) <= int.MaxValue;
+        return 9L * inChannels * outChannels <= Array.MaxLength
+            && pairs * batch * Math.Max(inChannels, outChannels) <= Array.MaxLength;
     }
 
     // Tap index (row-major in the 3x3 kernel) joining output pixel p and input pixel q of a plane `width` wide.

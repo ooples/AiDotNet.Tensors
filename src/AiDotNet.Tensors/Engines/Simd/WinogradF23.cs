@@ -78,11 +78,21 @@ internal static unsafe class WinogradF23
     [ThreadStatic] private static float[]? t_blockM;
     [ThreadStatic] private static float[]? t_blockTile;
 
+    /// <summary>Largest scratch a worker keeps between calls (16 MiB): a wider block (a plane thousands of tiles wide)
+    /// is rented for the job and returned, so one unusual convolution does not pin its scratch to every worker.</summary>
+    private const int CachedScratchFloats = 1 << 22;
+
     private static float[] ThreadBuffer(ref float[]? slot, int length)
     {
+        if (length > CachedScratchFloats) return ArrayPool<float>.Shared.Rent(length);
         var s = slot;
         if (s is null || s.Length < length) slot = s = new float[length];
         return s;
+    }
+
+    private static void ReleaseThreadBuffer(float[] buffer, int length)
+    {
+        if (length > CachedScratchFloats) ArrayPool<float>.Shared.Return(buffer);
     }
 
     /// <summary>Whether U, a job's V and M blocks and the weight gradient's partials stay addressable with int offsets
@@ -91,8 +101,8 @@ internal static unsafe class WinogradF23
     {
         long channels = Math.Max(inChannels, outChannels);
         long jobPatches = Math.Max(BlockPatches, (width + Tile - 1) / Tile);
-        return (long)Points * PointStride(inChannels, outChannels) <= int.MaxValue
-               && Points * (jobPatches * channels + PointPad) <= int.MaxValue;
+        return (long)Points * PointStride(inChannels, outChannels) <= Array.MaxLength
+               && Points * (jobPatches * channels + PointPad) <= Array.MaxLength;
     }
 
     /// <summary>y [N, K, H, W] (=, or += when accumulate) = the 3x3 padding-1 convolution of x [N, C, H, W] with w [K, C, 3, 3].</summary>
@@ -168,9 +178,13 @@ internal static unsafe class WinogradF23
                 if (k0 >= k1) return;
                 blocking.Job(job, batch, out int n0, out int n1, out int r0, out int r1);
                 int imagePatches = (r1 - r0) * tilesW, patches = (n1 - n0) * imagePatches;
-                float[] vb = ThreadBuffer(ref t_blockV, (int)(Points * PointStride(blocking.MaxPatches, cIn)));
-                float[] mb = ThreadBuffer(ref t_blockM, (int)(Points * PointStride(blocking.MaxPatches, cOut)));
-                float[] tb = ThreadBuffer(ref t_blockTile, Math.Max(inTileFloats, outTileFloats + 64));
+                int vLength = (int)(Points * PointStride(blocking.MaxPatches, cIn));
+                int mLength = (int)(Points * PointStride(blocking.MaxPatches, cOut));
+                int tLength = Math.Max(inTileFloats, outTileFloats + 64);
+                float[] vb = ThreadBuffer(ref t_blockV, vLength), mb = ThreadBuffer(ref t_blockM, mLength);
+                float[] tb = ThreadBuffer(ref t_blockTile, tLength);
+                try
+                {
                 fixed (float* xp = x, up = u, yp = y, vp = vb, mp = mb, tp = tb)
                 {
                     var d = stackalloc Vector256<float>[16];
@@ -207,6 +221,13 @@ internal static unsafe class WinogradF23
                                 rowHi, width, hw, accumulate, tmp);
                         }
                     }
+                }
+                }
+                finally
+                {
+                    ReleaseThreadBuffer(vb, vLength);
+                    ReleaseThreadBuffer(mb, mLength);
+                    ReleaseThreadBuffer(tb, tLength);
                 }
             }, deterministicSafe: true);
         }
@@ -248,9 +269,13 @@ internal static unsafe class WinogradF23
             {
                 int first = (int)((long)split * blocking.Jobs / splits);
                 int last = (int)((long)(split + 1) * blocking.Jobs / splits);
-                float[] vb = ThreadBuffer(ref t_blockV, (int)(Points * PointStride(blocking.MaxPatches, cIn)));
-                float[] db = ThreadBuffer(ref t_blockM, (int)(Points * PointStride(blocking.MaxPatches, cOut)));
+                int vLength = (int)(Points * PointStride(blocking.MaxPatches, cIn));
+                int mLength = (int)(Points * PointStride(blocking.MaxPatches, cOut));
+                float[] vb = ThreadBuffer(ref t_blockV, vLength), db = ThreadBuffer(ref t_blockM, mLength);
                 float[] tb = ThreadBuffer(ref t_blockTile, tileFloats);
+                int tLength = tileFloats;
+                try
+                {
                 fixed (float* xp = x, gp = dy, mp = m, vp = vb, dp = db, tp = tb)
                 {
                     var d = stackalloc Vector256<float>[16];
@@ -274,6 +299,13 @@ internal static unsafe class WinogradF23
                             BlockGemm(dp + xi * dStride, 1, cOut, vp + xi * vStride, cIn, mSplit + xi * mStride, cIn,
                                 cOut, patches, cIn, accumulate: job != first);
                     }
+                }
+                }
+                finally
+                {
+                    ReleaseThreadBuffer(vb, vLength);
+                    ReleaseThreadBuffer(db, mLength);
+                    ReleaseThreadBuffer(tb, tLength);
                 }
             }, deterministicSafe: true);
             TransformWeightGradient(m, splits, partialFloats, mStride, dw, dwOff, accumulate, cIn, cOut);

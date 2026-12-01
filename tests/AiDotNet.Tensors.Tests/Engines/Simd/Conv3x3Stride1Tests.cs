@@ -146,9 +146,12 @@ public class Conv3x3Stride1Tests
         Skip.IfNot(KernelsRun, "The kernels need AVX2 + FMA.");
         var rng = new Random(77);
         float[] x = Fill(rng, n * c * h * w), wt = Fill(rng, c * c * 9, 1 / Math.Sqrt(9.0 * c));
+        bool smallPlane = h <= 2 && w <= 2;
+        // Only the F(2x2) row depends on the Winograd option; the small-plane rows must always take their kernel.
+        Skip.If(!smallPlane && !CpuEngineOptions.Winograd, "Winograd is opted out.");
         Assert.True(Conv3x3Stride1.TryChoose(Conv3x3Stride1.Pass.Forward, n, c, c, h, w, 3, 3, 1, 1, 1, 1, 1, 1,
-            out var kernel) || !CpuEngineOptions.Winograd);
-        Skip.If(kernel == Conv3x3Stride1.Kernel.None, "Winograd is opted out.");
+            out var kernel));
+        Assert.Equal(smallPlane ? Conv3x3Stride1.Kernel.SmallPlane : Conv3x3Stride1.Kernel.WinogradF23, kernel);
         var expected = new float[x.Length];
         Conv3x3Stride1.Forward(kernel, x, 0, wt, 0, expected, 0, accumulate: false, n, c, h, w, c);
         var shared = (float[])x.Clone();
@@ -241,7 +244,7 @@ public class Conv3x3Stride1Tests
             AssertAtLeastAsAccurate(exact.Y, y, exact.PlainY(), "Conv2D");
             AssertAtLeastAsAccurate(exact.Dx, dx, exact.PlainDx(), "Conv2DBackwardInput");
             AssertAtLeastAsAccurate(exact.Dw, dw, exact.PlainDw(), "Conv2DBackwardKernel");
-            return new[] { y, dx, dw };
+            return new[] { y, dx, dw, yInto.ToArray(), dxInto.ToArray(), dwInto.ToArray() };
         }
         try
         {
