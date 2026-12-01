@@ -239,6 +239,12 @@ internal static class MoeKernelTemplate
     /// <summary>The suffix of a bf16-weight forward GEMM's cp.async-staged tensor-core variant (<see cref="TensorCoreKernels"/>).</summary>
     internal const string AsyncStagedSuffix = "_tca";
 
+    /// <summary>
+    /// The suffix (after <see cref="AsyncStagedSuffix"/>) of the cp.async-staged forward GEMMs that pass the SwiGLU
+    /// activation between them (not built yet).
+    /// </summary>
+    internal const string SwiGluActSuffix = "_act";
+
     // Async-staged layout, per stage: A [64 x 20 floats] (down: h1 then h3, two of them), then B [16 x 36 words of packed
     // bf16]; three stages, then (down) one 64 x 20 activation tile.
     private static int AsyncStageFloats(bool down) => (down ? 2 : 1) * 64 * 20 + 16 * 36;

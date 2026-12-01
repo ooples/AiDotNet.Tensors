@@ -232,11 +232,15 @@ public class StreamingBf16InferenceTests
 
     /// <summary>
     /// The cp.async-staged bf16-weight tensor-core forward GEMMs (the default on eligible shapes) give bit-identical outputs
-    /// to the register-staged ones: same expert passes, same mma order, same TF32 operands. The shapes cover partial row
-    /// and column tiles, row tiles that straddle experts, and more k steps than pipeline stages.
+    /// to the register-staged ones: same expert passes, same mma order, same TF32 operands, and the SwiGLU activation the
+    /// staged up-projection writes for the staged down-projection is the register-staged down-projection's own expression
+    /// of the same h1 and h3. The shapes cover partial row and column tiles, row tiles that straddle experts, more k steps
+    /// than pipeline stages, and expert widths that are a multiple of 32 but not of 64.
     /// </summary>
     [SkippableTheory]
     [InlineData(150, 48, 6, 2, 64)]
+    [InlineData(130, 64, 8, 2, 96)]
+    [InlineData(64, 32, 4, 1, 32)]
     [InlineData(97, 80, 8, 3, 128)]
     [InlineData(300, 256, 16, 4, 192)]
     public void Gpu_moe_async_staged_forward_is_bit_identical(int n, int d, int g, int k, int f)
@@ -257,8 +261,8 @@ public class StreamingBf16InferenceTests
             var w2 = Stream(Filled(new[] { g, f, d }, 25, v => 0.5f * v));
             string upRegister = MoeKernelTemplate.Up + MoeKernelTemplate.TensorCoreSuffix + MoeKernelTemplate.Bf16WeightSuffix;
             string downRegister = MoeKernelTemplate.Down + MoeKernelTemplate.TensorCoreSuffix + MoeKernelTemplate.Bf16WeightSuffix;
-            string upAsync = MoeKernelTemplate.Up + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;
-            string downAsync = MoeKernelTemplate.Down + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string upAsync = MoeKernelTemplate.Up + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.SwiGluActSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string downAsync = MoeKernelTemplate.Down + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.SwiGluActSuffix + MoeKernelTemplate.Bf16WeightSuffix;
             MoeKernelTemplate.AsyncStagingEnabled = false;
             float[] reference = null!;
             var registerGemms = ForwardGemms(() => reference = MixtureOfExperts.SwiGluExperts(gpu, x, scores, null, w1, w3, w2, k, 1, out _).ToArray());
