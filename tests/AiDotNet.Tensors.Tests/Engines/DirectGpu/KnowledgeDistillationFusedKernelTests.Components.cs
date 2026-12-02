@@ -315,10 +315,11 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
             var tT = new Tensor<float>((float[])t.Clone(), new[] { cc.Rows, cc.Cols });
             var acc = new Tensor<float>(new[] { C });
 
-            var prev = AiDotNetEngine.Current;
+            // Scoped to this context: a process-wide swap would hand the mock engine to tests running in parallel.
+            System.IDisposable? engineScope = null;
             try
             {
-                AiDotNetEngine.Current = eng;
+                engineScope = AiDotNetEngine.UseInCurrentContext(eng);
                 AiDotNet.Tensors.Engines.Compilation.ICompiledPlan<float> plan;
                 using (var scope = GraphMode.Enable())
                 {
@@ -342,7 +343,7 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
             }
             finally
             {
-                AiDotNetEngine.Current = prev;
+                engineScope?.Dispose();
             }
         }
     }

@@ -108,6 +108,8 @@ public class CudnnForwardHeuristicTests : IDisposable
             var chosen = conv.DefaultForwardAlgorithm(n, c, h, h, k, r, r, pad, pad, stride, stride, 1, 1,
                 CuDnnNative.CudnnDataType.Float, fma);
             Assert.True(chosen >= 0 && chosen < CuDnnNative.CudnnConvolutionFwdAlgo.Count, $"algo {chosen}");
+            // Never a transform-domain algorithm (FFT, Winograd): those carry a NaN past its receptive field.
+            Assert.True(CuDnnConvolution.KeepsNonFiniteLocal(0, (int)chosen), $"algo {chosen} does not keep a NaN local");
             // Cached per shape: the same answer twice.
             Assert.Equal(chosen, conv.DefaultForwardAlgorithm(n, c, h, h, k, r, r, pad, pad, stride, stride, 1, 1,
                 CuDnnNative.CudnnDataType.Float, fma));
@@ -164,8 +166,10 @@ public class CudnnForwardHeuristicTests : IDisposable
             {
                 var chosen = query.DefaultForwardAlgorithm(n, c, h, h, k, r, r, pad, pad, stride, stride, 1, 1,
                     CuDnnNative.CudnnDataType.Float, CuDnnNative.CudnnMathType.Fma);
-                Skip.If(chosen == CuDnnNative.CudnnConvolutionFwdAlgo.ImplicitPrecompGemm,
-                    "cuDNN's heuristic picks the previous fixed default here, so the new path is not exercised.");
+                // Whatever cuDNN ranks first, the default may only run an algorithm that keeps a NaN in its receptive
+                // field. With FFT and Winograd excluded, cuDNN 9.26 on an RTX 1000 Ada picks implicit-precomp GEMM for all
+                // three shapes; the query and its workspace growth still happen inside the capture below.
+                Assert.True(CuDnnConvolution.KeepsNonFiniteLocal(0, (int)chosen), $"algo {chosen} does not keep a NaN local");
             }
             float[] x = Fill(n * c * h * h, 3), w = Fill(k * c * r * r, 4);
             using var bx = backend.AllocateBuffer(x);
@@ -189,8 +193,9 @@ public class CudnnForwardHeuristicTests : IDisposable
                 float[] expected = backend.DownloadBuffer(byFixed);
                 AssertClose(expected, backend.DownloadBuffer(byGraph), "first replay");
 
-                // Regrow the workspace eagerly with the largest-workspace algorithm that runs here, then replay again.
-                foreach (int algo in new[] { 4, 5, 7, 6, 0, 2 })
+                // Regrow the workspace eagerly with the largest-workspace algorithm offered here (explicit GEMM's
+                // im2col; FFT and Winograd are never offered), then replay again.
+                foreach (int algo in new[] { 2, 0 })
                 {
                     var candidate = slot.Candidate("cudnn.conv2d.algo" + algo);
                     if (candidate is null || !candidate.IsApplicable(fixedArgs.Shape())) continue;

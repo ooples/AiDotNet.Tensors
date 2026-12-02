@@ -1159,10 +1159,11 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
             var rawS = new Tensor<float>(new[] { 1.0f, -0.5f, 0.2f, -1.0f, 0.8f, 0.4f }, new[] { 3, 2 });
             var rawT = new Tensor<float>(new[] { 0.3f, 1.2f, -0.4f, 0.9f, -0.2f, -0.7f }, new[] { 3, 2 });
 
-            var prevEngine = AiDotNetEngine.Current;
+            // Scoped to this context: a process-wide swap would hand the mock engine to tests running in parallel.
+            System.IDisposable? engineScope = null;
             try
             {
-                AiDotNetEngine.Current = eng;
+                engineScope = AiDotNetEngine.UseInCurrentContext(eng);
                 AiDotNet.Tensors.Engines.Compilation.ICompiledPlan<float> plan;
                 using (var scope = GraphMode.Enable())
                 {
@@ -1188,7 +1189,7 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
             }
             finally
             {
-                AiDotNetEngine.Current = prevEngine;
+                engineScope?.Dispose();
             }
         }
     }
@@ -1226,10 +1227,11 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
     {
         using var mockGpu = new MockKdGpuFixture();
         var eng = mockGpu.Engine;
-        var prevEngine = AiDotNetEngine.Current;
+        // Scoped to this context: a process-wide swap would hand the mock engine to tests running in parallel.
+        System.IDisposable? engineScope = null;
         try
         {
-            AiDotNetEngine.Current = eng;
+            engineScope = AiDotNetEngine.UseInCurrentContext(eng);
             var teacher = new Tensor<float>(new[]
             {
                 0.1f, 3.5f, -1.0f, 1.2f,
@@ -1269,7 +1271,7 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
         }
         finally
         {
-            AiDotNetEngine.Current = prevEngine;
+            engineScope?.Dispose();
         }
     }
 
@@ -1340,10 +1342,11 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
         }
 
         // Also verify GraphMode second-allocation owner replacement on live GPU hardware.
-        var prevEngine = AiDotNetEngine.Current;
+        // Scoped to this context: a process-wide swap would hand the mock engine to tests running in parallel.
+        System.IDisposable? engineScope = null;
         try
         {
-            AiDotNetEngine.Current = gpu;
+            engineScope = AiDotNetEngine.UseInCurrentContext(gpu);
             Tensor<int> liveHeldIdx;
             AiDotNet.Tensors.Engines.Compilation.ICompiledPlan<float> livePlan;
             using (var scope = GraphMode.Enable())
@@ -1368,7 +1371,7 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
         }
         finally
         {
-            AiDotNetEngine.Current = prevEngine;
+            engineScope?.Dispose();
         }
     }
 

@@ -257,4 +257,41 @@ public class CudnnConvCandidateTests : IDisposable
         }
         Assert.True(worst <= tolerance * Math.Max(1, largest), $"{what}: error {worst:E3} of {largest:E3}");
     }
+
+    /// <summary>
+    /// Only cuDNN's GEMM, implicit-GEMM and direct algorithms keep a NaN or infinity inside its receptive field. The
+    /// transform-domain ones (FFT, FFT tiling, Winograd) mix a whole tile through transform coefficients: forced through
+    /// the forward slot, FFT (algorithm 4) turned a single NaN input into NaN at every output of the map.
+    /// </summary>
+    [Theory]
+    [InlineData(0, new[] { 0, 1, 2, 3 }, new[] { 4, 5, 6, 7 })]
+    [InlineData(1, new[] { 0, 1 }, new[] { 2, 3, 4, 5 })]
+    [InlineData(2, new[] { 0, 1, 3 }, new[] { 2, 4, 5, 6 })]
+    public void OnlyAlgorithmsSummingOverTheReceptiveFieldKeepNonFiniteLocal(int pass, int[] local, int[] transform)
+    {
+        foreach (int algorithm in local) Assert.True(CuDnnConvolution.KeepsNonFiniteLocal(pass, algorithm), $"pass {pass} algo {algorithm}");
+        foreach (int algorithm in transform) Assert.False(CuDnnConvolution.KeepsNonFiniteLocal(pass, algorithm), $"pass {pass} algo {algorithm}");
+    }
+
+    /// <summary>No vendor slot offers a transform-domain cuDNN algorithm (see the theory above).</summary>
+    [SkippableFact]
+    public void VendorSlotsOfferNoTransformDomainAlgorithm()
+    {
+        using var backend = RequireCudnnBackend();
+        var slots = new (ITunedKernelSlotInfo Slot, string Prefix, int Pass)[]
+        {
+            (backend.Conv2DForwardVendorSlot, "cudnn.conv2d.algo", 0),
+            (backend.Conv2DBackwardVendorSlot(false), "cudnn.conv2d_dx.algo", 1),
+            (backend.Conv2DBackwardVendorSlot(true), "cudnn.conv2d_dw.algo", 2),
+        };
+        foreach (var (slot, prefix, pass) in slots)
+        {
+            var algorithms = slot.CandidateIds.Where(id => id.StartsWith(prefix, StringComparison.Ordinal))
+                .Select(id => int.Parse(id.Substring(prefix.Length).Split('.')[0], System.Globalization.CultureInfo.InvariantCulture))
+                .ToArray();
+            Assert.NotEmpty(algorithms);
+            foreach (int algorithm in algorithms)
+                Assert.True(CuDnnConvolution.KeepsNonFiniteLocal(pass, algorithm), $"{prefix}{algorithm} is offered");
+        }
+    }
 }

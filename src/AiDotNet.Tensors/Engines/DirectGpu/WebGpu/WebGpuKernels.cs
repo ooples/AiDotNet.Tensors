@@ -429,11 +429,159 @@ struct Params {
 }
 @group(0) @binding(2) var<uniform> params: Params;
 
+// sin, cos and tan to about 1 ulp for every float: the same algorithm as the Vulkan kernels
+// (VulkanGlslKernels.AccurateTrigFunctions). WGSL's sin / cos / tan promise only an absolute 2^-11 inside [-pi, pi]
+// (on Dawn sin(6302170) came back 0.383 for -0.048). |x| = n*pi/2 + r, |r| <= pi/4, is reduced exactly in integers
+// (Payne-Hanek over the 96 bits of 2/pi that matter for x's exponent), r is rounded to float in integers, and the
+// cephes minimax polynomials evaluate on [-pi/4, pi/4] with add and multiply, which WGSL rounds correctly.
+var<private> ACC_TWO_OVER_PI: array<u32, 8> = array<u32, 8>(0xA2F9836Eu, 0x4E441529u, 0xFC2757D1u, 0xF534DDC0u,
+    0xDB629599u, 0x3C439041u, 0xFE5163ABu, 0xDEBBC561u);
+
+// a * b as (high word, low word).
+fn acc_mul_wide(a: u32, b: u32) -> vec2<u32> {
+    let a0 = a & 0xFFFFu; let a1 = a >> 16u; let b0 = b & 0xFFFFu; let b1 = b >> 16u;
+    let p00 = a0 * b0; let p01 = a0 * b1; let p10 = a1 * b0; let p11 = a1 * b1;
+    let mid = (p00 >> 16u) + (p01 & 0xFFFFu) + (p10 & 0xFFFFu);
+    return vec2<u32>(p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u), (mid << 16u) | (p00 & 0xFFFFu));
+}
+
+// Word k (from the least significant) of the 128-bit product p = (p.x:p.y:p.z:p.w), zero above it.
+fn acc_word(p: vec4<u32>, k: i32) -> u32 {
+    if (k == 0) { return p.w; }
+    if (k == 1) { return p.z; }
+    if (k == 2) { return p.y; }
+    if (k == 3) { return p.x; }
+    return 0u;
+}
+
+// Bits [top - 32, top) of p; bits below 0 read as zero.
+fn acc_bits32(p: vec4<u32>, top: i32) -> u32 {
+    let lo = top - 32;
+    if (lo < 0) { return acc_word(p, 0) << u32(-lo); }
+    let k = lo >> 5u;
+    let off = u32(lo & 31);
+    if (off == 0u) { return acc_word(p, k); }
+    return (acc_word(p, k) >> off) | (acc_word(p, k + 1) << (32u - off));
+}
+
+struct AccReduced { r: f32, n: u32 }
+
+// ax = n*pi/2 + r for a finite ax > pi/4: r (|r| <= pi/4) and the quadrant n mod 4.
+fn acc_reduce(ax: f32) -> AccReduced {
+    let bits = bitcast<u32>(ax);
+    let e = i32(bits >> 23u) - 150;                          // ax = m * 2^e, 2^23 <= m < 2^24
+    let m = (bits & 0x7FFFFFu) | 0x800000u;
+    // Bits of 2/pi with weight 2^-i for i < e - 1 turn m*2^e into multiples of 4: the window starts past them.
+    let i0 = max(1, e - 1);
+    let q = (i0 - 1) >> 5u;
+    let o = u32((i0 - 1) & 31);
+    var w0 = ACC_TWO_OVER_PI[q];
+    var w1 = ACC_TWO_OVER_PI[q + 1];
+    var w2 = ACC_TWO_OVER_PI[q + 2];
+    if (o != 0u) {
+        let w3 = ACC_TWO_OVER_PI[q + 3];
+        w0 = (w0 << o) | (w1 >> (32u - o));
+        w1 = (w1 << o) | (w2 >> (32u - o));
+        w2 = (w2 << o) | (w3 >> (32u - o));
+    }
+    // p = m * (w0:w1:w2), and ax * 2/pi = p * 2^-s (mod 4).
+    let t0 = acc_mul_wide(m, w0);
+    let t1 = acc_mul_wide(m, w1);
+    let t2 = acc_mul_wide(m, w2);
+    let r2 = t2.x + t1.y;
+    let c1 = select(0u, 1u, r2 < t2.x);
+    let r1a = t1.x + t0.y;
+    let c2 = select(0u, 1u, r1a < t1.x);
+    let r1 = r1a + c1;
+    let c3 = select(0u, 1u, r1 < r1a);
+    let p = vec4<u32>(t0.x + c2 + c3, r1, r2, t2.y);
+    let s = i0 + 95 - e;
+    var n = acc_bits32(p, s + 32) & 3u;
+    var g0 = acc_bits32(p, s);
+    var g1 = acc_bits32(p, s - 32);
+    var g2 = acc_bits32(p, s - 64);
+    let negative = (g0 & 0x80000000u) != 0u;
+    if (negative) {                                          // fraction >= 1/2: the next quadrant, with r < 0
+        n = (n + 1u) & 3u;
+        g2 = ~g2 + 1u;
+        let b2 = select(0u, 1u, g2 == 0u);
+        g1 = ~g1 + b2;
+        let b1 = select(0u, 1u, b2 == 1u && g1 == 0u);
+        g0 = ~g0 + b1;
+    }
+    var lz: i32;
+    var mant: u32;
+    if (g0 != 0u) {
+        let z = 31u - firstLeadingBit(g0);
+        if (z == 0u) { mant = g0; } else { mant = (g0 << z) | (g1 >> (32u - z)); }
+        lz = i32(z);
+    } else if (g1 != 0u) {
+        let z = 31u - firstLeadingBit(g1);
+        if (z == 0u) { mant = g1; } else { mant = (g1 << z) | (g2 >> (32u - z)); }
+        lz = 32 + i32(z);
+    } else if (g2 != 0u) {
+        let z = 31u - firstLeadingBit(g2);
+        mant = g2 << z;
+        lz = 64 + i32(z);
+    } else {
+        return AccReduced(0.0, n);
+    }
+    // r = fraction * pi/2 = (ph:pl) * 2^-(63 + lz), from mant * 2^-(32 + lz) times pi/2 = 0xC90FDAA2 * 2^-31,
+    // rounded to 24 bits in integers (round half to even, the low word as sticky).
+    let pr = acc_mul_wide(mant, 0xC90FDAA2u);
+    var ph = pr.x;
+    var pl = pr.y;
+    var k = 0;
+    if (ph < 0x80000000u) { ph = (ph << 1u) | (pl >> 31u); pl = pl << 1u; k = 1; }
+    var q24 = ph >> 8u;
+    let rem = ph & 0xFFu;
+    if (rem > 0x80u || (rem == 0x80u && (pl != 0u || (q24 & 1u) != 0u))) { q24 = q24 + 1u; }
+    var r = ldexp(f32(q24), -(23 + lz + k));
+    if (negative) { r = -r; }
+    return AccReduced(r, n);
+}
+
+fn acc_sin_poly(r: f32) -> f32 { let z = r * r; return r + r * z * (-1.6666654611e-1 + z * (8.3321608736e-3 + z * -1.9515295891e-4)); }
+fn acc_cos_poly(r: f32) -> f32 { let z = r * r; return 1.0 - 0.5 * z + z * z * (4.166664568298827e-2 + z * (-1.388731625493765e-3 + z * 2.443315711809948e-5)); }
+fn acc_tan_poly(r: f32) -> f32 { let z = r * r; return r + r * z * (3.33331568548e-1 + z * (1.33387994085e-1 + z * (5.34112807005e-2 + z * (2.44301354525e-2 + z * (3.11992232697e-3 + z * 9.38540185543e-3))))); }
+
+fn acc_sin(x: f32) -> f32 {
+    let ux = bitcast<u32>(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) { return bitcast<f32>(ux | 0x7FC00000u); }   // NaN for NaN and +-infinity
+    if (ux < 0x39800000u) { return x; }                       // |x| < 2^-12: sin x rounds to x (keeps -0)
+    if (ux <= 0x3F490FDBu) { return acc_sin_poly(x); }        // |x| <= pi/4
+    let red = acc_reduce(bitcast<f32>(ux));
+    var v = select(acc_cos_poly(red.r), acc_sin_poly(red.r), (red.n & 1u) == 0u);
+    if ((red.n & 2u) != 0u) { v = -v; }
+    return select(v, -v, x < 0.0);
+}
+
+fn acc_cos(x: f32) -> f32 {
+    let ux = bitcast<u32>(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) { return bitcast<f32>(ux | 0x7FC00000u); }
+    if (ux <= 0x3F490FDBu) { return acc_cos_poly(x); }
+    let red = acc_reduce(bitcast<f32>(ux));
+    let v = select(acc_sin_poly(red.r), acc_cos_poly(red.r), (red.n & 1u) == 0u);
+    return select(v, -v, ((red.n + 1u) & 2u) != 0u);
+}
+
+fn acc_tan(x: f32) -> f32 {
+    let ux = bitcast<u32>(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) { return bitcast<f32>(ux | 0x7FC00000u); }
+    if (ux < 0x39800000u) { return x; }                       // |x| < 2^-12: tan x rounds to x
+    if (ux <= 0x3F490FDBu) { return acc_tan_poly(x); }
+    let red = acc_reduce(bitcast<f32>(ux));
+    let t = acc_tan_poly(red.r);
+    var v = t;
+    if ((red.n & 1u) != 0u) { v = -1.0 / t; }                 // tan(r + pi/2) = -1 / tan(r)
+    return select(v, -v, x < 0.0);
+}
+
 @compute @workgroup_size(256)
 fn sin_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
-        B[idx] = sin(A[idx]);
+        B[idx] = acc_sin(A[idx]);
     }
 }
 
@@ -441,7 +589,7 @@ fn sin_op(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn cos_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
-        B[idx] = cos(A[idx]);
+        B[idx] = acc_cos(A[idx]);
     }
 }
 
@@ -449,7 +597,7 @@ fn cos_op(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn tan_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
-        B[idx] = tan(A[idx]);
+        B[idx] = acc_tan(A[idx]);
     }
 }
 
@@ -1978,7 +2126,12 @@ fn asinh_op(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn acosh_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
-        B[idx] = acosh(A[idx]);
+        // WGSL acosh is undefined below 1 (an implementation may return any value); IEEE acosh is NaN, as on the CPU, and
+        // NaN passes through (x >= 1 is false for it).
+        // A var, not a constant: WGSL rejects a constant-evaluated NaN.
+        var nan_bits: u32 = 0x7fc00000u;
+        let x = A[idx];
+        B[idx] = select(bitcast<f32>(nan_bits), acosh(x), x >= 1.0);
     }
 }
 
@@ -2485,12 +2638,12 @@ fn bilinear_upsample2d(@builtin(global_invocation_id) gid: vec3<u32>) {
     let oh = (idx / bu_params.outW) % bu_params.outH;
     let c = (idx / (bu_params.outW * bu_params.outH)) % bu_params.channels;
     let b = idx / (bu_params.outW * bu_params.outH * bu_params.channels);
-    let h_ratio = select(0.0, f32(bu_params.inH - 1) / f32(bu_params.outH - 1), bu_params.outH > 1);
-    let w_ratio = select(0.0, f32(bu_params.inW - 1) / f32(bu_params.outW - 1), bu_params.outW > 1);
-    let h_in = f32(oh) * h_ratio; let w_in = f32(ow) * w_ratio;
-    let h0 = u32(h_in); let h1 = min(h0 + 1, bu_params.inH - 1);
-    let w0 = u32(w_in); let w1 = min(w0 + 1, bu_params.inW - 1);
-    let hd = h_in - f32(h0); let wd = w_in - f32(w0);
+    // align_corners=False (half-pixel centres), as CpuEngine.TensorUpsampleBilinear and PyTorch's default.
+    let srcH = (f32(oh) + 0.5) * f32(bu_params.inH) / f32(bu_params.outH) - 0.5;
+    let srcW = (f32(ow) + 0.5) * f32(bu_params.inW) / f32(bu_params.outW) - 0.5;
+    let h0 = u32(max(0, i32(floor(srcH)))); let h1 = min(h0 + 1, bu_params.inH - 1);
+    let w0 = u32(max(0, i32(floor(srcW)))); let w1 = min(w0 + 1, bu_params.inW - 1);
+    let hd = max(0.0, srcH - f32(h0)); let wd = max(0.0, srcW - f32(w0));
     let base_idx = (b * bu_params.channels + c) * bu_params.inH * bu_params.inW;
     bu_out[idx] = (1-hd)*(1-wd)*bu_in[base_idx+h0*bu_params.inW+w0] + (1-hd)*wd*bu_in[base_idx+h0*bu_params.inW+w1] + hd*(1-wd)*bu_in[base_idx+h1*bu_params.inW+w0] + hd*wd*bu_in[base_idx+h1*bu_params.inW+w1];
 }
@@ -2646,6 +2799,16 @@ fn huber_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             grad_input[idx] = sign(d) * params.inv_size;
         }
+    }
+}
+
+@compute @workgroup_size(256)
+fn huber_delta_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx < params.size) {
+        let d = predictions[idx] - targets[idx];
+        let delta = params.param1;
+        grad_input[idx] = select(delta * sign(d), d, abs(d) <= delta) * params.inv_size;
     }
 }
 
@@ -4768,14 +4931,15 @@ struct AttentionForwardParams {
     store_stats: u32,
     boolean_mask_mode: u32,
     softcap: f32,
-    _pad3: u32,
+    causal_offset: i32,
 }
 @group(0) @binding(7) var<uniform> attention_params: AttentionForwardParams;
 
 fn attention_forward_excluded(b: u32, q_head: u32, q_pos: u32, k_pos: u32) -> bool {
-    // KV-cache causal offset: query q_pos sits at absolute position q_pos + (seq_k - seq_q); seq_q==seq_k
-    // collapses to k_pos > q_pos (prefill), while a decode step attends to the whole cached prefix.
-    if (attention_params.is_causal != 0u && k_pos > q_pos + (attention_params.seq_k - attention_params.seq_q)) { return true; }
+    // Causal: query q_pos sees keys up to q_pos + causal_offset. SDPA/GQA pass the KV-cache offset seq_k - seq_q
+    // (bottom-right: a decode step attends to the whole cached prefix); FlashAttention passes 0 (top-left), as the
+    // CPU and CUDA/OpenCL do. Signed, so with seq_q > seq_k the first rows see no key (the u32 difference wrapped).
+    if (attention_params.is_causal != 0u && i32(k_pos) > i32(q_pos) + attention_params.causal_offset) { return true; }
     if (attention_params.boolean_mask_mode == 0u) { return false; }
     var mask_base: u32 = 0u;
     if (attention_params.boolean_mask_mode == 2u) {
@@ -4982,7 +5146,7 @@ fn fft_1d(@builtin(global_invocation_id) gid: vec3<u32>) {
     /// <summary>
     /// Complex number operations (magnitude, phase, polar, matvec, rotation).
     /// </summary>
-    public const string ComplexOpsSource = @"
+    public const string ComplexOpsSource = WebGpuSpectralPerfKernels.IeeeAtan2Function + @"
 @group(0) @binding(0) var<storage, read> A: array<f32>;
 @group(0) @binding(1) var<storage, read> B: array<f32>;
 @group(0) @binding(2) var<storage, read_write> C: array<f32>;
@@ -5005,7 +5169,7 @@ fn complex_magnitude(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(256)
 fn complex_phase(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
-    if (idx < params.size) { C[idx] = atan2(B[idx], A[idx]); }
+    if (idx < params.size) { C[idx] = ieee_atan2(B[idx], A[idx]); }
 }
 
 @compute @workgroup_size(256)
@@ -7122,6 +7286,15 @@ fn smooth_l1_elem(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(256)
+fn huber_elem(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= params.size) { return; }
+    let d = abs(A[idx] - B[idx]);
+    let delta = params.param1;
+    C[idx] = select(delta * (d - 0.5 * delta), 0.5 * d * d, d <= delta);
+}
+
+@compute @workgroup_size(256)
 fn hinge_elem(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx >= params.size) { return; }
@@ -7293,7 +7466,8 @@ fn contrastive_loss_elem(@builtin(global_invocation_id) gid: vec3<u32>) {
     dist = sqrt(dist);
     let label = C[b];
     let hinge = max(0.0, params.margin - dist);
-    output[b] = select(hinge * hinge, dist * dist, label > 0.5);
+    // Label 0 is a similar pair (pulled together), 1 a dissimilar one (pushed past the margin), as CUDA and OpenCL.
+    output[b] = 0.5 * ((1.0 - label) * dist * dist + label * hinge * hinge);
 }
 
 @compute @workgroup_size(256)
@@ -7382,16 +7556,12 @@ fn contrastive_loss_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
     dist = sqrt(dist);
     let label = C[b];
     let diff = A[idx] - B[idx];
-    if (label > 0.5) {
-        output[idx] = 2.0 * diff / f32(params.batch_size);
-    } else {
-        let hinge = params.margin - dist;
-        if (hinge > 0.0 && dist > 1e-10) {
-            output[idx] = -2.0 * hinge * diff / (dist * f32(params.batch_size));
-        } else {
-            output[idx] = 0.0;
-        }
+    var coeff: f32 = 1.0 - label;
+    let hinge = params.margin - dist;
+    if (hinge > 0.0 && dist > 1e-7) {
+        coeff = coeff - label * hinge / dist;
     }
+    output[idx] = coeff * diff / f32(params.batch_size);
 }
 ";
 
@@ -9779,12 +9949,12 @@ struct AttentionBackwardResidentParams {
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
-    _pad3: u32,
+    causal_offset: i32,
 }
 @group(0) @binding(8) var<uniform> backward_params: AttentionBackwardResidentParams;
 
 fn attention_backward_resident_score(b: u32, q_head: u32, kv_head: u32, q_pos: u32, k_pos: u32) -> f32 {
-    if (backward_params.is_causal != 0u && k_pos > q_pos) {
+    if (backward_params.is_causal != 0u && i32(k_pos) > i32(q_pos) + backward_params.causal_offset) {
         return -3.402823e+38;
     }
 
@@ -10460,9 +10630,11 @@ fn geglu_forward(@builtin(global_invocation_id) gid: vec3u) {
     let full_dim = ga_params.half_dim * 2u;
     let value = ga_input[outer * full_dim + d];
     let gate = ga_input[outer * full_dim + ga_params.half_dim + d];
-    let x3 = value * value * value;
-    let gelu = 0.5 * value * (1.0 + tanh(0.7978845608 * (value + 0.044715 * x3)));
-    ga_output[idx] = gelu * gate;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    let g3 = gate * gate * gate;
+    let gelu = 0.5 * gate * (1.0 + tanh(clamp(0.7978845608 * (gate + 0.044715 * g3), -10.0, 10.0)));
+    ga_output[idx] = value * gelu;
 }
 
 @compute @workgroup_size(256)
@@ -10474,7 +10646,9 @@ fn reglu_forward(@builtin(global_invocation_id) gid: vec3u) {
     let full_dim = ga_params.half_dim * 2u;
     let value = ga_input[outer * full_dim + d];
     let gate = ga_input[outer * full_dim + ga_params.half_dim + d];
-    ga_output[idx] = max(value, 0.0) * gate;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    ga_output[idx] = value * max(gate, 0.0);
 }
 
 @compute @workgroup_size(256)
@@ -10486,8 +10660,12 @@ fn swiglu_forward(@builtin(global_invocation_id) gid: vec3u) {
     let full_dim = ga_params.half_dim * 2u;
     let value = ga_input[outer * full_dim + d];
     let gate = ga_input[outer * full_dim + ga_params.half_dim + d];
-    let sig = 1.0 / (1.0 + exp(-value));
-    ga_output[idx] = value * sig * gate;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    let sig = 1.0 / (1.0 + exp(-gate));
+    // swish(gate) first: value * gate can overflow (1e38 * -10) where value * swish(gate) is finite.
+    let swish = gate * sig;
+    ga_output[idx] = value * swish;
 }
 
 @compute @workgroup_size(256)
@@ -10584,7 +10762,10 @@ fn one_hot_kernel(@builtin(global_invocation_id) gid: vec3u) {
     let batch = shape_params.outer_size; let classes = shape_params.inner_size_a;
     if (idx >= batch * classes) { return; }
     let b = idx / classes; let c = idx % classes;
-    shape_out[idx] = select(0.0, 1.0, u32(shape_a[b]) == c);
+    // The index truncated toward zero, as CUDA and OpenCL's (int) cast. WGSL's u32() saturates a negative float to 0,
+    // so the ignore-index -1 selected class 0; a negative or NaN index selects nothing.
+    let t = trunc(shape_a[b]);
+    shape_out[idx] = select(0.0, 1.0, t >= 0.0 && t < f32(classes) && u32(t) == c);
 }
 
 @compute @workgroup_size(256)

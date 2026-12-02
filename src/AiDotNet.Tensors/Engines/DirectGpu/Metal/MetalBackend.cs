@@ -189,8 +189,9 @@ public sealed partial class MetalBackend : IDirectGpuBackend, IFusedAdvancedKern
             // Compile activation functions
             _activationLibrary = _shaderLibrary.CompileLibrary("Activation", MetalKernels.ActivationKernels);
 
-            // Compile trigonometric functions
-            _trigLibrary = _shaderLibrary.CompileLibrary("Trig", MetalKernels.TrigKernels);
+            // Compile trigonometric functions. Strict floating point: sin / cos / tan reduce their argument exactly
+            // and evaluate minimax polynomials, which fast math (reassociation, approximate reciprocal) would undo.
+            _trigLibrary = _shaderLibrary.CompileLibrary("Trig", MetalKernels.TrigKernels, requireStrictFloatingPoint: true);
 
             // Compile reduction operations
             _reductionLibrary = _shaderLibrary.CompileLibrary("Reduction", MetalKernels.ReductionKernels);

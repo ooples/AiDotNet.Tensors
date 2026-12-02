@@ -868,7 +868,12 @@ void main()
 " + Index + @"
     int64_t total = L(totalLo, totalHi), stride = L(strideLo, strideHi), extent = L(extentLo, extentHi);
     double t = d_trunc(D(indices[i]));
-    if (d_isnan(t) || t < -double(total) || t >= double(total))
+    // The bound as a double built from the push-constant words: on an AMD Radeon Vulkan driver double(total) of the
+    // int64 assembled from those words compiled to the wrong value inside this comparison (in-range indices >= n were
+    // rejected), while the int64 arithmetic below is right. hi * 2^32 is exact and the sum rounds once, so this is
+    // double(total) for every total >= 0.
+    double totalD = double(totalHi) * 4294967296.0 + double(totalLo);
+    if (d_isnan(t) || t < -totalD || t >= totalD)
     {
         if (validate != 0) parity_flag(0u, i, 1u);
         return;

@@ -547,6 +547,10 @@ public sealed class OpCase
     /// removing the marker, so the fix is noticed. Keeps CI green without hiding the finding.</summary>
     public string? KnownDivergence { get; init; }
 
+    /// <summary>Whether a zero in the double oracle's forward result must keep its sign on the CPU and GPU (atan2 and
+    /// phase, where -0 and +0 differ); the tolerance comparison alone accepts either.</summary>
+    public bool ChecksSignedZeros { get; init; }
+
     /// <summary>Set when the op's GPU kernel is not just numerically divergent but actively UNSAFE —
     /// it crashes / hangs the host process or corrupts GPU state for subsequent ops (e.g. an OpenCL
     /// kernel that over-allocates private memory and errors the command queue). Unlike

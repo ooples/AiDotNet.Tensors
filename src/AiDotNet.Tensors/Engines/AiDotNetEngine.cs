@@ -545,7 +545,8 @@ public static class AiDotNetEngine
             EmitLog($"[AiDotNet] {why}, using CPU", verbose);
             return false;
         }
-        catch (Exception ex) when (global::AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend == GpuBackendType.None)
+        catch (Exception ex) when (global::AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend == GpuBackendType.None
+            && !global::AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.IsConfigurationError(ex))
         {
             EmitLog($"[AiDotNet] Failed to initialize DirectGpu: {ex.Message}", verbose);
             EmitLog("[AiDotNet] Falling back to CPU", verbose);

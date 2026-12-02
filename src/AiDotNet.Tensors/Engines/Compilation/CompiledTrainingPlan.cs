@@ -5771,7 +5771,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         if (_releasedUnusedMemory || !ReleaseUnusedMemoryBeforeCapture) return;
         _releasedUnusedMemory = true;
         ReleaseTraceTimeDeviceCopies();
-        gte.ReleaseUnusedDeviceMemory();
+        gte.ReleaseUnusedDeviceMemory(beforeFirstResidentStep: true);
     }
 
     /// <summary>
@@ -11881,16 +11881,27 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     // ARBITRARY gradient buffer (gradAcc.Values.First()) and would have pushed it through the step.
                     if (!gradAcc.TryGetValue(stepCopy.OutputBuffer, out var gradOut))
                         return;
-                    if (relevance is null)
+                    // A contribution the backward adds in place into a gradient is released when the backward returns,
+                    // not inside AccumulateGrad: the function may still read it (the tridiagonal solve's g feeds the
+                    // right-hand side's gradient and then the diagonal's and the bands').
+                    DifferentiableOps.BeginContributionReleaseDeferral();
+                    try
                     {
-                        stepCopy.BackwardFn(gradOut, stepCopy.Inputs, stepCopy.OutputBuffer,
-                            stepCopy.SavedState ?? Array.Empty<object>(), eng, gradAcc);
-                        return;
+                        if (relevance is null)
+                        {
+                            stepCopy.BackwardFn(gradOut, stepCopy.Inputs, stepCopy.OutputBuffer,
+                                stepCopy.SavedState ?? Array.Empty<object>(), eng, gradAcc);
+                            return;
+                        }
+                        using (DifferentiableOps.PushGradientRelevance(relevance))
+                        {
+                            stepCopy.BackwardFn(gradOut, stepCopy.Inputs, stepCopy.OutputBuffer,
+                                stepCopy.SavedState ?? Array.Empty<object>(), eng, gradAcc);
+                        }
                     }
-                    using (DifferentiableOps.PushGradientRelevance(relevance))
+                    finally
                     {
-                        stepCopy.BackwardFn(gradOut, stepCopy.Inputs, stepCopy.OutputBuffer,
-                            stepCopy.SavedState ?? Array.Empty<object>(), eng, gradAcc);
+                        DifferentiableOps.EndContributionReleaseDeferral<T>();
                     }
                 });
             }

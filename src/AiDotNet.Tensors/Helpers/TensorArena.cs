@@ -1131,9 +1131,11 @@ public sealed class TensorArena : IDisposable
                 }
                 int cursor = _tensorRingCursors![i];
                 // Skip wrappers a finished step handed to its caller (see ResetKeeping); they are still in use, and
-                // reissuing one would reshape and overwrite a tensor the caller holds.
+                // reissuing one would reshape and overwrite a tensor the caller holds. The caller may hold just the
+                // wrapper's array: a buffer returned within the step (ReturnIssued) is reissued under a NEW tensor, so
+                // a gradient formed there is a different wrapper over this one's array.
                 if (_heldOver is not null)
-                    while (cursor < bucket.Count && _heldOver.Contains(bucket[cursor])) cursor++;
+                    while (cursor < bucket.Count && IsHeldOverRingWrapper<T>(bucket[cursor])) cursor++;
                 if (cursor < bucket.Count)
                 {
                     _tensorRingCursors[i] = cursor + 1;
@@ -1188,6 +1190,10 @@ public sealed class TensorArena : IDisposable
         if (overflowArr is null) return null; // disposed
         return Watched(LinearAlgebra.Tensor<T>.FromMemory(new Memory<T>(overflowArr, 0, totalSize), shape), overflowArr);
     }
+
+    private bool IsHeldOverRingWrapper<T>(object wrapper) =>
+        _heldOver!.Contains(wrapper)
+        || (((LinearAlgebra.Tensor<T>)wrapper).GetBackingArrayForCacheLookupUnsafe() is { } array && _heldOver.Contains(array));
 
     // Hands out the ring wrapper at a bucket position again, under the requested shape and with no previous owner's
     // state. Shared by the cursor's reuse and the free list of wrappers returned earlier this step.

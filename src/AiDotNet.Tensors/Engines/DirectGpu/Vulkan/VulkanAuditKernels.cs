@@ -34,6 +34,7 @@ void main() {
 
     public static string StftMagPhase => @"#version 450
 layout(local_size_x = 256) in;
+" + VulkanGlslKernels.IeeeAtan2Function + @"
 layout(set=0, binding=0) buffer B0 { float padded[]; };
 layout(set=0, binding=1) buffer B1 { float window[]; };
 layout(set=0, binding=2) buffer B2 { float mag[]; };
@@ -77,7 +78,7 @@ void main() {
         m += k; if (m >= nFft) m -= nFft;
     }
     int outOff = b*numFreqs*numFrames + k*numFrames + frame;
-    mag[outOff] = sqrt(re*re + im*im); phase[outOff] = atan(im, re);
+    mag[outOff] = sqrt(re*re + im*im); phase[outOff] = ieee_atan2(im, re);
 
 }";
 

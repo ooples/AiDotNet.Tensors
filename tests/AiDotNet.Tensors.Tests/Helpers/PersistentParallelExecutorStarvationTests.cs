@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Threading;
+using System.Threading.Tasks;
 using AiDotNet.Tensors.Helpers;
 using Xunit;
 
@@ -95,5 +96,56 @@ public class PersistentParallelExecutorStarvationTests
             Assert.Equal(inits, finals);
             Assert.InRange(inits, 1, PersistentParallelExecutor.Instance.MaxParticipants);
         }
+    }
+
+    [SkippableTheory]
+    [InlineData(4, 1)]
+    [InlineData(1, 0)]
+    [InlineData(0, 0)]
+    [InlineData(-1, 0)]
+    public async Task SingleParticipantDispatch_IndependentCallersCanRunConcurrently(int globalBudget, int callBudget)
+    {
+        Skip.If(!CpuParallelSettings.UseCooperativePool, "Tests the cooperative executor.");
+        var pool = PersistentParallelExecutor.Instance;
+        using var entered = new CountdownEvent(2);
+        Task StartCaller() => Task.Factory.StartNew(() =>
+        {
+            int calls = 0;
+            pool.Execute(2, callBudget, chunk =>
+            {
+                calls++;
+                if (chunk != 0) return;
+                entered.Signal();
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(5)), "A serial caller held the shared dispatch lock.");
+            });
+            Assert.Equal(2, calls);
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        int previousBudget = CpuParallelSettings.MaxDegreeOfParallelism;
+        try
+        {
+            CpuParallelSettings.MaxDegreeOfParallelism = globalBudget;
+            await Task.WhenAll(StartCaller(), StartCaller());
+        }
+        finally
+        {
+            CpuParallelSettings.MaxDegreeOfParallelism = previousBudget;
+        }
+    }
+
+    [SkippableFact]
+    public void SingleParticipantDispatch_FinishesChunksBeforeRethrowingFirstFailure()
+    {
+        Skip.If(!CpuParallelSettings.UseCooperativePool, "Tests the cooperative executor.");
+        int calls = 0;
+        var first = new InvalidOperationException();
+        var caught = Assert.Throws<InvalidOperationException>(() =>
+            PersistentParallelExecutor.Instance.Execute(3, maxDop: 1, chunk =>
+            {
+                calls++;
+                if (chunk == 0) throw first;
+                if (chunk == 1) throw new ArithmeticException();
+            }));
+        Assert.Equal(3, calls);
+        Assert.Same(first, caught);
     }
 }

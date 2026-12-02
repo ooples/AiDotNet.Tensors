@@ -235,7 +235,7 @@ internal static unsafe class CcxGemmPool
     [MethodImpl(Hot)]
     internal static bool TryRun(float* a, int lda, float* b, int ldb, float* c, int ldc, int m, int n, int k)
     {
-        if (s_disable || !IsAvailable) return false;
+        if (s_disable) return false;
         // Win regime (measured): large + BALANCED squares (CCX 1.12-1.19x on sq2048 = ~46% MKL). Below
         // ~1536 the win is noise-level (±5%) so gate it out to GUARANTEE no regression; skewed/wide-N
         // (DiT) regress and are excluded by the balance check below.
@@ -244,8 +244,10 @@ internal static unsafe class CcxGemmPool
         if (m < s_minM || n < 512 || k < 256) return false;
         long work = (long)m * n * k;
         if (!s_ignoreWorkGate && (work < CcxMinWork || work > CcxMaxWork)) return false; // CCX win window only; else RunParallel
-        if (CpuParallelSettings.MaxDegreeOfParallelism < _total) return false; // restricted budget → per-tile
-
+        // IsAvailable discovers the topology and starts the CCX workers on first use.
+        // A serial dispatch cannot use the team, even when the matrix dimensions qualify.
+        int budget = CpuParallelSettings.MaxDegreeOfParallelism;
+        if (budget <= 1 || !IsAvailable || budget < _total) return false;
         // Deep-K-aware kc for the 2D path: more K per panel ⇒ fewer (pc-panels × 2) per-CCX barriers, which
         // dominate when K is large. Capped so the per-C-tile working set still ~fits L1. s_kc2dOverride (env
         // AIDOTNET_CCX_KC) for the sweep.

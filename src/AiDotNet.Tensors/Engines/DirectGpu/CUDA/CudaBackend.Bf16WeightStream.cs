@@ -99,6 +99,15 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
     private bool _weightHostRefused;
     private long _weightHostDirectBytes;
 
+    /// <summary>Tests: behave as if the driver had refused to page-lock a weight store (page-locked memory exhausted).</summary>
+    internal void RefuseWeightHostRegistrationForTest()
+    {
+        lock (_weightStreamLock) _weightHostRefused = true;
+    }
+
+    /// <summary>Tests: no staging chunk can be allocated (cuMemAllocHost failing under host memory pressure).</summary>
+    internal bool FailWeightStreamChunksForTest { get; set; }
+
     bool IBf16WeightStreamBackend.CanRegisterWeightHost
     {
         get { lock (_weightStreamLock) return !_weightHostRefused && ((IBf16WeightStreamBackend)this).CanStreamBf16Weights; }
@@ -363,6 +372,7 @@ public sealed partial class CudaBackend : IBf16WeightStreamBackend
     // either cannot be made (the chunk keeps what it has and is set up again on the next stream).
     private bool EnsureWeightStreamChunk(WeightStreamChunk chunk)
     {
+        if (FailWeightStreamChunksForTest) return false;
         if (chunk.Copied == IntPtr.Zero
             && !WeightStreamSetup(CudaNativeBindings.cuEventCreate(out chunk.Copied, CudaNativeBindings.CU_EVENT_DISABLE_TIMING),
                 "cuEventCreate(chunk copied)"))

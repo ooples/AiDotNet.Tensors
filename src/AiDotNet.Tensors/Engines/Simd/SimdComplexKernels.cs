@@ -676,8 +676,12 @@ public static class SimdComplexKernels
                 // If swapped: atan = pi/2 - atan
                 atanVal = Avx.BlendVariable(atanVal, Avx.Subtract(halfPi, atanVal), swap);
 
-                // Quadrant correction
-                var reNeg = Avx.Compare(re, zero, FloatComparisonMode.OrderedLessThanSignaling);
+                // Quadrant correction: re < 0, or re = -0 (atan2(+-0, -0) is +-pi, as Math.Atan2 and the scalar tail give).
+                // A compare sees -0 == 0, so -0 is told from its sign bit: the equal-to-zero mask ANDed with re keeps
+                // the sign bit only for -0, which BlendVariable reads.
+                var reNeg = Avx.Or(
+                    Avx.Compare(re, zero, FloatComparisonMode.OrderedLessThanSignaling),
+                    Avx.And(Avx.Compare(re, zero, FloatComparisonMode.OrderedEqualNonSignaling), re));
                 atanVal = Avx.BlendVariable(atanVal, Avx.Subtract(pi, atanVal), reNeg);
 
                 // Sign from im

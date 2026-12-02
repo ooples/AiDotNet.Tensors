@@ -9508,6 +9508,7 @@ KERNEL VARIANTS (A/B testing):
             int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
             IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
         {
+            if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
             // FlashAttention V2 with online softmax and log-sum-exp statistics
             // Uses tiled computation for O(N) memory complexity
             var k = _kernelCache["flash_attention_v2"];
@@ -9544,6 +9545,7 @@ KERNEL VARIANTS (A/B testing):
             int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
             IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
         {
+            if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
             if (GpuDeterminism.IsActive)
             {
                 // Issue #382: atomic_add_float scatter into gradKey/gradValue is FP-

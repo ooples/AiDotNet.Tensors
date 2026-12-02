@@ -1798,6 +1798,28 @@ public sealed partial class CuDnnConvolution : IDisposable
     internal const ulong HeuristicMaxWorkspace = 256UL << 20;
 
     /// <summary>
+    /// True when cuDNN's <paramref name="algorithm"/> for <paramref name="pass"/> (0 forward, 1 backward data, 2 backward
+    /// filter) computes each result as a sum of products over that result's own receptive field: the GEMM, implicit-GEMM
+    /// and direct algorithms. The transform-domain ones (FFT, FFT tiling, Winograd fused and non-fused) multiply every
+    /// element of a tile by transform coefficients and sum them, so one NaN or infinity reaches results outside its
+    /// receptive field (an FFT spreads it to the whole map; a NaN times a zero coefficient is still NaN), and an infinity
+    /// can meet its negation (NaN where the direct sum is infinite). The CPU engine's convolution keeps a NaN within its
+    /// receptive field, so neither the heuristic default nor a tuned slot may run one of those.
+    /// </summary>
+    internal static bool KeepsNonFiniteLocal(int pass, int algorithm) => pass switch
+    {
+        0 => algorithm is (int)CuDnnNative.CudnnConvolutionFwdAlgo.ImplicitGemm
+            or (int)CuDnnNative.CudnnConvolutionFwdAlgo.ImplicitPrecompGemm
+            or (int)CuDnnNative.CudnnConvolutionFwdAlgo.Gemm
+            or (int)CuDnnNative.CudnnConvolutionFwdAlgo.Direct,
+        1 => algorithm is (int)CuDnnNative.CudnnConvolutionBwdDataAlgo.Algo0
+            or (int)CuDnnNative.CudnnConvolutionBwdDataAlgo.Algo1,
+        _ => algorithm is (int)CuDnnNative.CudnnConvolutionBwdFilterAlgo.Algo0
+            or (int)CuDnnNative.CudnnConvolutionBwdFilterAlgo.Algo1
+            or (int)CuDnnNative.CudnnConvolutionBwdFilterAlgo.Algo3,
+    };
+
+    /// <summary>
     /// cuDNN's ranked heuristic for the shape (cudnnGetConvolutionForwardAlgorithm_v7, a host-side query): the first
     /// supported result in the requested math type within <see cref="HeuristicMaxWorkspace"/>. Under FMA (strict fp32)
     /// a tensor-op result is never taken. Falls back to implicit-precomp GEMM, the previous fixed default.
@@ -1824,6 +1846,7 @@ public sealed partial class CuDnnConvolution : IDisposable
                 {
                     var perf = Marshal.PtrToStructure<CuDnnNative.CudnnConvolutionFwdAlgoPerf>(results + i * size);
                     if (perf.Status != CuDnnNative.CudnnStatus.Success) continue;
+                    if (!KeepsNonFiniteLocal(0, (int)perf.Algo)) continue;
                     if ((ulong)perf.Memory > HeuristicMaxWorkspace) continue;
                     bool tensorOp = perf.MathType == CuDnnNative.CudnnMathType.TensorOp
                         || perf.MathType == CuDnnNative.CudnnMathType.TensorOpAllowConversion;

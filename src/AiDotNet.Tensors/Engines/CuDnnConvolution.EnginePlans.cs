@@ -32,7 +32,8 @@ public static partial class CuDnnNative
 
     internal const long HeurModeInstant = 0, HeurModeFallback = 2;
     internal const int NoteTensorCore = 0, NoteDownConvertInputs = 1, NoteReducedPrecisionReduction = 2,
-        NoteNondeterministic = 4;
+        NoteFft = 3, NoteNondeterministic = 4, NoteWinograd = 5, NoteWinogradTile4x4 = 6, NoteWinogradTile6x6 = 7,
+        NoteWinogradTile13x13 = 8;
 
     [DllImport(CudnnLibrary, EntryPoint = "cudnnBackendCreateDescriptor")]
     internal static extern CudnnStatus cudnnBackendCreateDescriptor(int descriptorType, out IntPtr descriptor);
@@ -247,7 +248,9 @@ public sealed partial class CuDnnConvolution
     }
 
     // Whether the configuration's engine computes the pass as asked: FP32 accumulation of unconverted inputs, without
-    // atomics when deterministic, and on tensor cores only where the math type allows them.
+    // atomics when deterministic, on tensor cores only where the math type allows them, and not through an FFT or
+    // Winograd transform, which spreads a non-finite input past its receptive field (the legacy algorithms are held to
+    // the same rule by KeepsNonFiniteLocal).
     private static unsafe bool Admissible(IntPtr config, bool deterministic, bool tensorOpAllowed, List<IntPtr> owned)
     {
         var engine = CreateDescriptor(CuDnnNative.BackendEngineDescriptor, owned);
@@ -264,6 +267,11 @@ public sealed partial class CuDnnConvolution
             {
                 case CuDnnNative.NoteDownConvertInputs:
                 case CuDnnNative.NoteReducedPrecisionReduction:
+                case CuDnnNative.NoteFft:
+                case CuDnnNative.NoteWinograd:
+                case CuDnnNative.NoteWinogradTile4x4:
+                case CuDnnNative.NoteWinogradTile6x6:
+                case CuDnnNative.NoteWinogradTile13x13:
                     return false;
                 case CuDnnNative.NoteNondeterministic when deterministic:
                     return false;

@@ -87,13 +87,24 @@ internal sealed partial class CompiledTrainingPlan<T>
 
         void Run(CompiledStep<T> step, Tensor<T> gradOut, HashSet<Tensor<T>>? scope, IEngine eng)
         {
-            if (scope is null)
+            var backward = step.BackwardFn
+                ?? throw new InvalidOperationException($"The fused shortcut pair's {step.OpName} step has no backward.");
+            // As the generic backward action: an in-place-added contribution is released after the backward returns.
+            DifferentiableOps.BeginContributionReleaseDeferral();
+            try
             {
-                step.BackwardFn!(gradOut, step.Inputs, step.OutputBuffer, step.SavedState ?? Array.Empty<object>(), eng, gradMap);
-                return;
+                if (scope is null)
+                {
+                    backward(gradOut, step.Inputs, step.OutputBuffer, step.SavedState ?? Array.Empty<object>(), eng, gradMap);
+                    return;
+                }
+                using (DifferentiableOps.PushGradientRelevance(scope))
+                    backward(gradOut, step.Inputs, step.OutputBuffer, step.SavedState ?? Array.Empty<object>(), eng, gradMap);
             }
-            using (DifferentiableOps.PushGradientRelevance(scope))
-                step.BackwardFn!(gradOut, step.Inputs, step.OutputBuffer, step.SavedState ?? Array.Empty<object>(), eng, gradMap);
+            finally
+            {
+                DifferentiableOps.EndContributionReleaseDeferral<T>();
+            }
         }
 
         return eng =>

@@ -19,12 +19,12 @@ layout(set = 0, binding = 1) readonly buffer InputB { float b[]; };
 layout(set = 0, binding = 2) writeonly buffer OutputC { float c[]; };
 ";
 
-        public static string Atan2Elementwise => Header + ThreeBufferLayout + @"
+        public static string Atan2Elementwise => Header + ThreeBufferLayout + VulkanGlslKernels.IeeeAtan2Function + @"
 layout(push_constant) uniform Params { uint n; };
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= n) return;
-    c[idx] = atan(a[idx], b[idx]);
+    c[idx] = ieee_atan2(a[idx], b[idx]);
 }";
 
         public static string NormalizeRowsFused => Header + TwoBufferLayout + @"

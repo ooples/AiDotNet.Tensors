@@ -1,13 +1,29 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL;
 
-// OpenCL has no standard free-memory query. Pressure-gated reclamation therefore never triggers; the unconditional sweep still runs.
 public sealed partial class OpenClBackend : IDeviceMemoryPressure
 {
-    bool IDeviceMemoryPressure.TryGetDeviceMemory(out ulong free, out ulong total)
+    unsafe bool IDeviceMemoryPressure.TryGetDeviceMemory(out ulong free, out ulong total)
     {
         free = 0; total = 0;
-        return false;
+        var context = _context;
+        if (context is null || GlobalMemoryBytes <= 0 || !context.Extensions.Contains("cl_amd_device_attribute_query"))
+            return false;
+
+        // AMD reports free KiB in the first cl_ulong. ROCm also returns the largest free block as a second one, and
+        // refuses (CL_INVALID_VALUE) a destination too small for both, so room for two is passed; a driver that
+        // returns one fills the first. Accept only a complete, plausible first reading.
+        const uint ClDeviceGlobalFreeMemoryAmd = 0x4039;
+        ulong* words = stackalloc ulong[2];
+        int status = OpenClNativeBindings.GetDeviceInfo(context.Device, ClDeviceGlobalFreeMemoryAmd,
+            (UIntPtr)(2 * sizeof(ulong)), (IntPtr)words, out var returned);
+        ulong kib = words[0];
+        if (status != OpenClNativeBindings.CL_SUCCESS || returned.ToUInt64() < sizeof(ulong)
+            || kib > (ulong)GlobalMemoryBytes / 1024)
+            return false;
+        free = kib * 1024;
+        total = (ulong)GlobalMemoryBytes;
+        return true;
     }
 
     void IDeviceMemoryPressure.ReclaimUnderPressure()

@@ -16,9 +16,10 @@ extern ""C"" __global__ __launch_bounds__(256) void tanh_activation(
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
-    // The clamp keeps tanhf in its saturated range; fmaxf would turn a NaN into -20 (tanh -1), so NaN passes through.
     float v = input[idx];
-    output[idx] = isnan(v) ? v : tanhf(fminf(fmaxf(v, -20.0f), 20.0f));
+    // fmaxf/fminf drop a NaN operand, so the clamp alone turned tanh(NaN) into -1.
+    float x = fminf(fmaxf(v, -20.0f), 20.0f);
+    output[idx] = (__float_as_uint(v) & 0x7fffffffu) > 0x7f800000u ? v : tanhf(x);   // a bit test: fast math folds v != v
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void tanh_activation_vec4(
@@ -28,10 +29,10 @@ extern ""C"" __global__ __launch_bounds__(256) void tanh_activation_vec4(
     if (idx >= size4) return;
     float4 x = reinterpret_cast<const float4*>(input)[idx];
     float4 result;
-    result.x = tanhf(fminf(fmaxf(x.x, -20.0f), 20.0f));
-    result.y = tanhf(fminf(fmaxf(x.y, -20.0f), 20.0f));
-    result.z = tanhf(fminf(fmaxf(x.z, -20.0f), 20.0f));
-    result.w = tanhf(fminf(fmaxf(x.w, -20.0f), 20.0f));
+    result.x = (__float_as_uint(x.x) & 0x7fffffffu) > 0x7f800000u ? x.x : tanhf(fminf(fmaxf(x.x, -20.0f), 20.0f));
+    result.y = (__float_as_uint(x.y) & 0x7fffffffu) > 0x7f800000u ? x.y : tanhf(fminf(fmaxf(x.y, -20.0f), 20.0f));
+    result.z = (__float_as_uint(x.z) & 0x7fffffffu) > 0x7f800000u ? x.z : tanhf(fminf(fmaxf(x.z, -20.0f), 20.0f));
+    result.w = (__float_as_uint(x.w) & 0x7fffffffu) > 0x7f800000u ? x.w : tanhf(fminf(fmaxf(x.w, -20.0f), 20.0f));
     reinterpret_cast<float4*>(output)[idx] = result;
 }
 

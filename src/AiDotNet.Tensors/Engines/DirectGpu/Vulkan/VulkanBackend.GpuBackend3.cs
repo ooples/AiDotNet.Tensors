@@ -39,8 +39,10 @@ public sealed unsafe partial class VulkanBackend
     private void AttentionForwardCore(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer output, IGpuBuffer? attentionWeights, IGpuBuffer? mask,
         int batch, int queryHeads, int kvHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        int maskBatchStride = 0, float softcap = 0.0f, bool additiveBias = false)
+        int maskBatchStride = 0, float softcap = 0.0f, bool additiveBias = false, int? causalOffset = null)
     {
+        // The causal diagonal: null is the SDPA/GQA KV-cache alignment seqK - seqQ; FlashAttention passes 0 (top-left).
+        int offset = causalOffset ?? seqK - seqQ;
         if (queryHeads <= 0 || kvHeads <= 0 || queryHeads % kvHeads != 0)
             throw new ArgumentException("queryHeads must be a positive multiple of kvHeads.");
         IGpuBuffer? dummyWeights = null;
@@ -55,7 +57,9 @@ public sealed unsafe partial class VulkanBackend
             uint maskMode = mask is null ? 0u :
                 additiveBias ? 3u :
                 mask.Size >= batch * queryHeads * seqQ * seqK ? 2u : 1u;
-            uint effectiveMaskBatchStride = maskMode == 3u ? (uint)Math.Max(0, maskBatchStride)
+            if (maskMode == 3u && maskBatchStride < 0)
+                throw new ArgumentOutOfRangeException(nameof(maskBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
+            uint effectiveMaskBatchStride = maskMode == 3u ? (uint)maskBatchStride
                 : maskMode == 2u
                 ? (uint)(maskBatchStride > 0 ? maskBatchStride : queryHeads * seqQ * seqK)
                 : 0u;
@@ -65,7 +69,7 @@ public sealed unsafe partial class VulkanBackend
                 {
                     (uint)batch, (uint)queryHeads, (uint)kvHeads, (uint)seqQ, (uint)seqK, (uint)headDim,
                     FloatBits(scale), isCausal ? 1u : 0u, attentionWeights is null ? 0u : 1u, maskMode,
-                    effectiveMaskBatchStride, FloatBits(softcap)
+                    effectiveMaskBatchStride, FloatBits(softcap), unchecked((uint)offset)
                 });
         }
         finally
@@ -83,12 +87,13 @@ public sealed unsafe partial class VulkanBackend
 
     private void AttentionBackwardGeneral(IGpuBuffer gradOutput, IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer attentionWeights, IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
-        int batch, int queryHeads, int kvHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal)
+        int batch, int queryHeads, int kvHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
+        int? causalOffset = null)
     {
         if (queryHeads <= 0 || kvHeads <= 0 || queryHeads % kvHeads != 0)
             throw new ArgumentException("queryHeads must be a positive multiple of kvHeads.");
         AttentionBackwardGrouped(gradOutput, query, key, value, attentionWeights, gradQuery, gradKey, gradValue,
-            batch, queryHeads, kvHeads, seqQ, seqK, headDim, scale, isCausal, queryHeads / kvHeads);
+            batch, queryHeads, kvHeads, seqQ, seqK, headDim, scale, isCausal, queryHeads / kvHeads, causalOffset);
     }
 
     /// <summary>
@@ -99,14 +104,14 @@ public sealed unsafe partial class VulkanBackend
     private void AttentionBackwardGrouped(IGpuBuffer gradOutput, IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer attentionWeights, IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
         int batch, int queryHeads, int kvHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        int queriesPerKv)
+        int queriesPerKv, int? causalOffset = null)
     {
         if (queryHeads <= 0 || kvHeads <= 0 || queriesPerKv <= 0)
             throw new ArgumentException("queryHeads, kvHeads and queriesPerKv must be positive.");
         var common = new uint[]
         {
             (uint)batch, (uint)queryHeads, (uint)kvHeads, (uint)seqQ, (uint)seqK, (uint)headDim,
-            FloatBits(scale), isCausal ? 1u : 0u, 0, (uint)queriesPerKv
+            FloatBits(scale), isCausal ? 1u : 0u, 0, (uint)queriesPerKv, unchecked((uint)(causalOffset ?? seqK - seqQ))
         };
         var buffers = new[] { gradOutput, query, key, value, attentionWeights, gradQuery };
         GlslNaryOp(VulkanGlslKernels.AttentionBackward, buffers, batch * queryHeads * seqQ * headDim, common);
@@ -135,22 +140,27 @@ public sealed unsafe partial class VulkanBackend
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
         IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
     {
+        if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         if (batch <= 0 || numHeads <= 0 || seqQ <= 0 || seqK <= 0 || headDim <= 0)
             throw new ArgumentOutOfRangeException(nameof(batch), "FlashAttention dimensions must be positive.");
+        // FlashAttention's causal mask is top-left (offset 0), as on the CPU and the CUDA/OpenCL flash kernels; the
+        // shared attention kernel defaults to the SDPA/GQA KV-cache alignment, which disagreed for seqQ != seqK.
         AttentionForwardCore(query, key, value, output, null, attentionBias,
-            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride, additiveBias: true);
+            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride, additiveBias: true,
+            causalOffset: 0);
         IGpuBuffer? dummyBias = null;
         try
         {
             IGpuBuffer bias = attentionBias ?? (dummyBias = AllocateBuffer(1));
-            int effectiveBiasStride = biasBatchStride > 0 ? biasBatchStride : numHeads * seqQ * seqK;
+            // 0 broadcasts one [heads, seqQ, seqK] bias across the batch, as in the forward pass (maskMode 3).
+            int effectiveBiasStride = biasBatchStride;
             GlslQuadOp(VulkanGlslKernels.AttentionStats, query, key, bias, softmaxStats,
                 batch * numHeads * seqQ,
                 new uint[]
                 {
                     (uint)batch, (uint)numHeads, (uint)seqQ, (uint)seqK, (uint)headDim, FloatBits(scale),
-                    isCausal ? 1u : 0u, attentionBias is null ? 0u : 1u, (uint)effectiveBiasStride
-                }, 9 * sizeof(uint));
+                    isCausal ? 1u : 0u, attentionBias is null ? 0u : 1u, (uint)effectiveBiasStride, 0u
+                }, 10 * sizeof(uint));
         }
         finally
         {
@@ -164,11 +174,13 @@ public sealed unsafe partial class VulkanBackend
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
         IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
     {
+        if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         using var attentionWeights = AllocateBuffer(checked(batch * numHeads * seqQ * seqK));
         AttentionForwardCore(query, key, value, output, attentionWeights, attentionBias,
-            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride, additiveBias: true);
+            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride, additiveBias: true,
+            causalOffset: 0);
         AttentionBackwardGeneral(gradOutput, query, key, value, attentionWeights, gradQuery, gradKey, gradValue,
-            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal);
+            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, causalOffset: 0);
     }
 
     public void GroupedQueryAttention(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
@@ -519,11 +531,13 @@ public sealed unsafe partial class VulkanBackend
     public void SmoothL1Backward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int size, float beta)
         => ResidentLossBackward(predictions, targets, gradInput, size, 3, beta);
 
+    // Huber is not SmoothL1 of beta = delta: it is delta times it (0.5 d^2 against 0.5 d^2 / beta inside, delta(|d| - delta/2)
+    // against |d| - beta/2 outside), so it has its own operation.
     public float HuberLoss(IGpuBuffer predictions, IGpuBuffer targets, int size, float delta)
-        => SmoothL1Loss(predictions, targets, size, delta);
+        => ResidentLossReduce(predictions, targets, size, 15, delta);
 
     public void HuberBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int size, float delta)
-        => SmoothL1Backward(predictions, targets, gradInput, size, delta);
+        => ResidentLossBackward(predictions, targets, gradInput, size, 15, delta);
 
     public float TripletLoss(IGpuBuffer anchor, IGpuBuffer positive, IGpuBuffer negative, int batchSize, int embeddingDim, float margin)
     {

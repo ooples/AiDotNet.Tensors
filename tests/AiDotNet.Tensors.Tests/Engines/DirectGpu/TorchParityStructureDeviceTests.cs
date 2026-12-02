@@ -210,6 +210,21 @@ public abstract class TorchParityStructureDeviceTestsBase
     }
 
     [SkippableTheory]
+    [InlineData(new[] { 3, 4 }, new float[] { 0, 5, 11, 7 })]
+    [InlineData(new[] { 3, 4, 5 }, new float[] { 0, 5, 11, 7 })]
+    [InlineData(new[] { 3, 4 }, new float[] { 0, 5, 11, 7, 1, 2, 3, 4, 6, 8 })]
+    public void UnravelIndex_InRangeIndices_MatchCpu(int[] shape, float[] values)
+    {
+        var gpu = GpuOrSkip();
+        var cpu = new CpuEngine();
+        var indices = new Tensor<float>(values, new[] { values.Length });
+        var expected = cpu.TensorUnravelIndex(indices, shape);
+        var actual = OnDevice(() => gpu.TensorUnravelIndex(indices, shape), r => _ = r[0][0]);
+        Assert.Equal(expected.Length, actual.Length);
+        for (int d = 0; d < expected.Length; d++) AssertClose($"unravel[{d}]", expected[d], actual[d], 0);
+    }
+
+    [SkippableTheory]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(-1)]

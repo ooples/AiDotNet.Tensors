@@ -148,15 +148,23 @@ internal static class PortableMoe
     private static string GemmKernel(IMoeKernelBackend be, string name, bool bf16Weights = false) =>
         name + (be.MoeTensorCoreGemm ? MoeKernelTemplate.TensorCoreSuffix : "") + (bf16Weights ? MoeKernelTemplate.Bf16WeightSuffix : "");
 
-    // A forward GEMM's kernel: the cp.async-staged tensor-core variant (bit-identical) when bf16 weights run on the tensor
-    // cores, MoeKernelTemplate.AsyncStagingApplies, and every operand it copies 16 bytes at a time starts on a 16-byte
-    // boundary (the shape check covers only the offsets within each buffer); otherwise the register-staged variant.
-    private static string ForwardGemmKernel(IMoeKernelBackend be, string name, bool bf16Weights, bool up, int n, int kd, int f,
-        params IGpuBuffer[] staged) =>
-        bf16Weights && be.MoeTensorCoreGemm && be.MoeAsyncStagedGemm && MoeKernelTemplate.AsyncStagingApplies(up, n, kd, f)
-            && AsyncAligned(staged)
-            ? name + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix
-            : GemmKernel(be, name, bf16Weights);
+    // The forward GEMMs' kernels: the cp.async-staged tensor-core pair, which passes the SwiGLU activation from the up- to
+    // the down-projection (MoeKernelTemplate.SwiGluActSuffix; bit-identical), when bf16 weights run on the tensor cores,
+    // MoeKernelTemplate.AsyncStagingApplies to both, and every operand they copy 16 bytes at a time starts on a 16-byte
+    // boundary (the shape check covers only the offsets within each buffer); otherwise the register-staged pair. The
+    // pair is chosen together: the staged down-projection reads the activation only the staged up-projection writes.
+    private static (string Up, string Down) ForwardGemmKernels(IMoeKernelBackend be, bool bf16Weights, in MoeShape s,
+        IGpuBuffer x, IGpuBuffer w1, IGpuBuffer w3, IGpuBuffer h13, IGpuBuffer w2)
+    {
+        bool staged = bf16Weights && be.MoeTensorCoreGemm && be.MoeAsyncStagedGemm
+            && MoeKernelTemplate.AsyncStagingApplies(true, 2 * s.F, s.D, s.F)
+            && MoeKernelTemplate.AsyncStagingApplies(false, s.D, s.F, s.F)
+            && AsyncAligned(new[] { x, w1, w3, h13, w2 });
+        const string suffix = MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.SwiGluActSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+        return staged
+            ? (MoeKernelTemplate.Up + suffix, MoeKernelTemplate.Down + suffix)
+            : (GemmKernel(be, MoeKernelTemplate.Up, bf16Weights), GemmKernel(be, MoeKernelTemplate.Down, bf16Weights));
+    }
 
     // The async-staged kernels exist only on CUDA, where a buffer's handle is its device address; a view of a buffer
     // (CudaBufferView, e.g. a contiguous input at a storage offset) starts at the parent's address plus its byte offset,
@@ -189,7 +197,9 @@ internal static class PortableMoe
     /// The forward: route, sort, up-projection (h13 [NK, 2F], kept for the backward), down-projection (o [NK, D], kept),
     /// and the gated combine into y [N, D]. Writes ids/gates [NK], ssum [N], perm/pos [NK], ends [G], loads [B, G].
     /// <paramref name="bf16Weights"/>: w1, w3 and w2 hold bf16 values two per word (the backend has
-    /// <see cref="IMoeKernelBackend.MoeBf16WeightGemm"/>).
+    /// <see cref="IMoeKernelBackend.MoeBf16WeightGemm"/>). With bf16 weights on the cp.async-staged pair, h13 holds the
+    /// SwiGLU activation [NK, F] instead (<see cref="MoeKernelTemplate.SwiGluActSuffix"/>); bf16 weights run only without
+    /// a kept backward state.
     /// </summary>
     internal static void Forward(IMoeKernelBackend be, in MoeShape s, IGpuBuffer x, IGpuBuffer scores, IGpuBuffer? bias,
         IGpuBuffer w1, IGpuBuffer w3, IGpuBuffer w2, IGpuBuffer ids, IGpuBuffer gates, IGpuBuffer ssum, IGpuBuffer perm,
@@ -199,8 +209,7 @@ internal static class PortableMoe
             throw new InvalidOperationException("The backend has no bf16-weight MoE GEMMs.");
         LaunchRoute(be, s.N, s.G, s.K, scores, bias, ids, gates, ssum);
         LaunchSort(be, s, ids, perm, pos, ends, loads);
-        string up = ForwardGemmKernel(be, MoeKernelTemplate.Up, bf16Weights, true, 2 * s.F, s.D, s.F, x, w1, w3);
-        string down = ForwardGemmKernel(be, MoeKernelTemplate.Down, bf16Weights, false, s.D, s.F, s.F, h13, w2);
+        var (up, down) = ForwardGemmKernels(be, bf16Weights, s, x, w1, w3, h13, w2);
         Tiled(be, up, (long)Tiles(s.NK) * Tiles(2 * s.F), new[] { x, perm, w1, w3, ends, h13 }, Gemm(s.NK, 2 * s.F, s.D, s));
         ForwardGemmObserver?.Invoke(up);
         Tiled(be, down, (long)Tiles(s.NK) * Tiles(s.D), new[] { h13, w2, ends, o }, Gemm(s.NK, s.D, s.F, s));

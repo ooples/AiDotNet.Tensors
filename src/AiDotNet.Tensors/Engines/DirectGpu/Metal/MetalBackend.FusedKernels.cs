@@ -510,9 +510,23 @@ public sealed partial class MetalBackend
         encoder.SetBytes(center, 10);
         encoder.DispatchThreadgroups(tgr, tpg);
     }
+    // A disposed operand's MTLBuffer is parked in the pool under a new wrapper, not freed, so the old wrapper's handle
+    // still binds: the launch would read or write whichever tensor the next allocation of that size handed it to.
+    // Refuse before encoding, as OpenCL, CUDA, HIP and Vulkan do.
+    private static void RequireLiveStftBuffers(params IGpuBuffer[] buffers)
+    {
+        foreach (var buffer in buffers)
+        {
+            if (buffer is not MetalGpuBuffer metal)
+                throw new ArgumentException("An STFT backward operand is not a Metal buffer.", nameof(buffers));
+            if (metal.IsDisposed || GpuBufferViewRoot.Of(metal) is MetalGpuBuffer { IsDisposed: true } || metal.Handle == IntPtr.Zero)
+                throw new ObjectDisposedException(nameof(IGpuBuffer), "An STFT backward operand was released before launch.");
+        }
+    }
     public void StftBackwardFrames(IGpuBuffer grad, IGpuBuffer magnitude, IGpuBuffer phase, IGpuBuffer frameGrad, int batch, int nFft, int numFrames, int numFreqs, int phaseTarget)
     {
         ThrowIfDisposed();
+        RequireLiveStftBuffers(grad, magnitude, phase, frameGrad);
         var pipeline = GetParity210Pipeline("parity210_stft_backward_frames");
         int __total = GpuBufferCapacity.RequireStftFrames(grad, magnitude, phase, frameGrad, batch, nFft, numFrames, numFreqs, phaseTarget);
         var (tgr, tpg) = pipeline.Calculate1DDispatch(__total);
@@ -532,6 +546,7 @@ public sealed partial class MetalBackend
     public void StftBackwardSignal(IGpuBuffer frameGrad, IGpuBuffer window, IGpuBuffer gradSignal, int batch, int length, int pad, int nFft, int hop, int numFrames)
     {
         ThrowIfDisposed();
+        RequireLiveStftBuffers(frameGrad, window, gradSignal);
         var pipeline = GetParity210Pipeline("parity210_stft_backward_signal");
         int __total = GpuBufferCapacity.RequireStftSignal(frameGrad, window, gradSignal, batch, length, pad, nFft, hop, numFrames);
         var (tgr, tpg) = pipeline.Calculate1DDispatch(__total);
@@ -551,6 +566,7 @@ public sealed partial class MetalBackend
     public void StftBackwardWindow(IGpuBuffer frameGrad, IGpuBuffer signal, IGpuBuffer gradWindow, int batch, int length, int pad, int nFft, int hop, int numFrames)
     {
         ThrowIfDisposed();
+        RequireLiveStftBuffers(frameGrad, signal, gradWindow);
         var pipeline = GetParity210Pipeline("parity210_stft_backward_window");
         int __total = GpuBufferCapacity.RequireStftWindow(frameGrad, signal, gradWindow, batch, length, pad, nFft, hop, numFrames);
         var (tgr, tpg) = pipeline.Calculate1DDispatch(__total);

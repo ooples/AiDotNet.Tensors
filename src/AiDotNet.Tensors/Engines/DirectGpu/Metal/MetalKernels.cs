@@ -1258,11 +1258,12 @@ kernel void bilinear_upsample2d(
     uint total = batch * channels * outH * outW;
     if (gid < total) {
         uint ow = gid % outW; uint oh = (gid / outW) % outH; uint c = (gid / (outW * outH)) % channels; uint b = gid / (outW * outH * channels);
-        float h_ratio = (outH > 1) ? float(inH - 1) / float(outH - 1) : 0.0f;
-        float w_ratio = (outW > 1) ? float(inW - 1) / float(outW - 1) : 0.0f;
-        float h_in = float(oh) * h_ratio; float w_in = float(ow) * w_ratio;
-        uint h0 = uint(h_in); uint h1 = min(h0 + 1, inH - 1); uint w0 = uint(w_in); uint w1 = min(w0 + 1, inW - 1);
-        float hd = h_in - float(h0); float wd = w_in - float(w0);
+        // align_corners=False (half-pixel centres), as CpuEngine.TensorUpsampleBilinear and PyTorch's default.
+        float srcH = (float(oh) + 0.5f) * float(inH) / float(outH) - 0.5f;
+        float srcW = (float(ow) + 0.5f) * float(inW) / float(outW) - 0.5f;
+        uint h0 = uint(max(0, int(floor(srcH)))); uint h1 = min(h0 + 1, inH - 1);
+        uint w0 = uint(max(0, int(floor(srcW)))); uint w1 = min(w0 + 1, inW - 1);
+        float hd = max(0.0f, srcH - float(h0)); float wd = max(0.0f, srcW - float(w0));
         uint base_idx = (b * channels + c) * inH * inW;
         output[gid] = (1-hd)*(1-wd)*input[base_idx+h0*inW+w0] + (1-hd)*wd*input[base_idx+h0*inW+w1] + hd*(1-wd)*input[base_idx+h1*inW+w0] + hd*wd*input[base_idx+h1*inW+w1];
     }
@@ -1564,6 +1565,118 @@ kernel void hardswish_backward(
     /// </summary>
     public const string TrigKernels = CommonHeader + ExactFloatKernels.Msl + @"
 
+// sin, cos and tan to about 1 ulp for every float: the same algorithm as the Vulkan and WebGPU kernels
+// (VulkanGlslKernels.AccurateTrigFunctions, WebGpuKernels.TrigSource), which are measured against the CPU on device.
+// Metal's sin / cos / tan are only as accurate as the compiler's math mode allows (fast math by default).
+// |x| = n*pi/2 + r, |r| <= pi/4, is reduced exactly in integers (Payne-Hanek over the 96 bits of 2/pi that matter
+// for x's exponent), r is rounded to float in integers, and the cephes minimax polynomials evaluate on [-pi/4, pi/4].
+constant uint ACC_TWO_OVER_PI[8] = { 0xA2F9836Eu, 0x4E441529u, 0xFC2757D1u, 0xF534DDC0u, 0xDB629599u, 0x3C439041u,
+    0xFE5163ABu, 0xDEBBC561u };
+
+// Word k (from the least significant) of the 128-bit product p = (p.x:p.y:p.z:p.w), zero above it.
+static inline uint acc_word(uint4 p, int k) { return k == 0 ? p.w : (k == 1 ? p.z : (k == 2 ? p.y : (k == 3 ? p.x : 0u))); }
+
+// Bits [top - 32, top) of p; bits below 0 read as zero.
+static inline uint acc_bits32(uint4 p, int top) {
+    int lo = top - 32;
+    if (lo < 0) return acc_word(p, 0) << uint(-lo);
+    int k = lo >> 5, off = lo & 31;
+    return off == 0 ? acc_word(p, k) : (acc_word(p, k) >> uint(off)) | (acc_word(p, k + 1) << uint(32 - off));
+}
+
+// ax = n*pi/2 + r for a finite ax > pi/4: returns r (|r| <= pi/4) and the quadrant n mod 4.
+static float acc_reduce(float ax, thread uint &n) {
+    uint bits = as_type<uint>(ax);
+    int e = int(bits >> 23) - 150;                           // ax = m * 2^e, 2^23 <= m < 2^24
+    uint m = (bits & 0x7FFFFFu) | 0x800000u;
+    // Bits of 2/pi with weight 2^-i for i < e - 1 turn m*2^e into multiples of 4: the window starts past them.
+    int i0 = max(1, e - 1);
+    int q = (i0 - 1) >> 5, o = (i0 - 1) & 31;
+    uint w0 = ACC_TWO_OVER_PI[q], w1 = ACC_TWO_OVER_PI[q + 1], w2 = ACC_TWO_OVER_PI[q + 2];
+    if (o != 0) {
+        uint w3 = ACC_TWO_OVER_PI[q + 3];
+        w0 = (w0 << uint(o)) | (w1 >> uint(32 - o));
+        w1 = (w1 << uint(o)) | (w2 >> uint(32 - o));
+        w2 = (w2 << uint(o)) | (w3 >> uint(32 - o));
+    }
+    // p = m * (w0:w1:w2), and ax * 2/pi = p * 2^-s (mod 4).
+    uint h0 = mulhi(m, w0), l0 = m * w0;
+    uint h1 = mulhi(m, w1), l1 = m * w1;
+    uint h2 = mulhi(m, w2), l2 = m * w2;
+    uint r2 = h2 + l1;
+    uint c1 = r2 < h2 ? 1u : 0u;
+    uint r1a = h1 + l0;
+    uint c2 = r1a < h1 ? 1u : 0u;
+    uint r1 = r1a + c1;
+    uint c3 = r1 < r1a ? 1u : 0u;
+    uint4 p = uint4(h0 + c2 + c3, r1, r2, l2);
+    int s = i0 + 95 - e;
+    n = acc_bits32(p, s + 32) & 3u;
+    uint g0 = acc_bits32(p, s), g1 = acc_bits32(p, s - 32), g2 = acc_bits32(p, s - 64);
+    bool negative = (g0 & 0x80000000u) != 0u;
+    if (negative) {                                          // fraction >= 1/2: the next quadrant, with r < 0
+        n = (n + 1u) & 3u;
+        g2 = ~g2 + 1u;
+        uint b2 = g2 == 0u ? 1u : 0u;
+        g1 = ~g1 + b2;
+        uint b1 = (b2 == 1u && g1 == 0u) ? 1u : 0u;
+        g0 = ~g0 + b1;
+    }
+    int lz;
+    uint mant;
+    if (g0 != 0u) { int z = int(clz(g0)); mant = z == 0 ? g0 : (g0 << uint(z)) | (g1 >> uint(32 - z)); lz = z; }
+    else if (g1 != 0u) { int z = int(clz(g1)); mant = z == 0 ? g1 : (g1 << uint(z)) | (g2 >> uint(32 - z)); lz = 32 + z; }
+    else if (g2 != 0u) { int z = int(clz(g2)); mant = g2 << uint(z); lz = 64 + z; }
+    else return 0.0f;
+    // r = fraction * pi/2 = (ph:pl) * 2^-(63 + lz), from mant * 2^-(32 + lz) times pi/2 = 0xC90FDAA2 * 2^-31,
+    // rounded to 24 bits in integers (round half to even, the low word as sticky).
+    uint ph = mulhi(mant, 0xC90FDAA2u), pl = mant * 0xC90FDAA2u;
+    int k = 0;
+    if (ph < 0x80000000u) { ph = (ph << 1) | (pl >> 31); pl <<= 1; k = 1; }
+    uint q24 = ph >> 8, rem = ph & 0xFFu;
+    if (rem > 0x80u || (rem == 0x80u && (pl != 0u || (q24 & 1u) != 0u))) q24 += 1u;
+    float r = ldexp(float(q24), -(23 + lz + k));
+    return negative ? -r : r;
+}
+
+static inline float acc_sin_poly(float r) { float z = r * r; return r + r * z * (-1.6666654611e-1f + z * (8.3321608736e-3f + z * -1.9515295891e-4f)); }
+static inline float acc_cos_poly(float r) { float z = r * r; return 1.0f - 0.5f * z + z * z * (4.166664568298827e-2f + z * (-1.388731625493765e-3f + z * 2.443315711809948e-5f)); }
+static inline float acc_tan_poly(float r) { float z = r * r; return r + r * z * (3.33331568548e-1f + z * (1.33387994085e-1f + z * (5.34112807005e-2f + z * (2.44301354525e-2f + z * (3.11992232697e-3f + z * 9.38540185543e-3f))))); }
+
+static float acc_sin(float x) {
+    uint ux = as_type<uint>(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) return as_type<float>(ux | 0x7FC00000u);   // NaN for NaN and +-infinity
+    if (ux < 0x39800000u) return x;                          // |x| < 2^-12: sin x rounds to x (keeps -0)
+    if (ux <= 0x3F490FDBu) return acc_sin_poly(x);           // |x| <= pi/4
+    uint n;
+    float r = acc_reduce(as_type<float>(ux), n);
+    float v = (n & 1u) == 0u ? acc_sin_poly(r) : acc_cos_poly(r);
+    if ((n & 2u) != 0u) v = -v;
+    return (as_type<uint>(x) & 0x80000000u) != 0u ? -v : v;
+}
+
+static float acc_cos(float x) {
+    uint ux = as_type<uint>(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) return as_type<float>(ux | 0x7FC00000u);
+    if (ux <= 0x3F490FDBu) return acc_cos_poly(x);
+    uint n;
+    float r = acc_reduce(as_type<float>(ux), n);
+    float v = (n & 1u) == 0u ? acc_cos_poly(r) : acc_sin_poly(r);
+    return ((n + 1u) & 2u) != 0u ? -v : v;
+}
+
+static float acc_tan(float x) {
+    uint ux = as_type<uint>(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) return as_type<float>(ux | 0x7FC00000u);
+    if (ux < 0x39800000u) return x;                          // |x| < 2^-12: tan x rounds to x
+    if (ux <= 0x3F490FDBu) return acc_tan_poly(x);
+    uint n;
+    float r = acc_reduce(as_type<float>(ux), n);
+    float t = acc_tan_poly(r);
+    float v = (n & 1u) == 0u ? t : -1.0f / t;                // tan(r + pi/2) = -1 / tan(r)
+    return (as_type<uint>(x) & 0x80000000u) != 0u ? -v : v;
+}
+
 // Sine
 kernel void sin_kernel(
     device const float* A [[buffer(0)]],
@@ -1572,7 +1685,7 @@ kernel void sin_kernel(
     uint gid [[thread_position_in_grid]])
 {
     if (gid < size) {
-        B[gid] = sin(A[gid]);
+        B[gid] = acc_sin(A[gid]);
     }
 }
 
@@ -1584,7 +1697,7 @@ kernel void cos_kernel(
     uint gid [[thread_position_in_grid]])
 {
     if (gid < size) {
-        B[gid] = cos(A[gid]);
+        B[gid] = acc_cos(A[gid]);
     }
 }
 
@@ -1596,7 +1709,7 @@ kernel void tan_kernel(
     uint gid [[thread_position_in_grid]])
 {
     if (gid < size) {
-        B[gid] = tan(A[gid]);
+        B[gid] = acc_tan(A[gid]);
     }
 }
 
@@ -1683,8 +1796,10 @@ kernel void acosh_kernel(
     uint gid [[thread_position_in_grid]])
 {
     if (gid < size) {
-        float x = max(A[gid], 1.0f);
-        B[gid] = log(x + sqrt(x * x - 1.0f));
+        // acosh is NaN below 1 (the CPU engine and CUDA); clamping to 1 returned 0 there. NaN passes through: x < 1
+        // is false for it, and log(NaN) is NaN.
+        float x = A[gid];
+        B[gid] = x < 1.0f ? NAN : log(x + sqrt(x * x - 1.0f));
     }
 }
 
@@ -5048,7 +5163,10 @@ kernel void one_hot_kernel(device const float* indices [[buffer(0)]],
                            uint gid [[thread_position_in_grid]]) {
     if (gid >= batchSize * numClasses) return;
     uint b = gid / numClasses; uint c = gid % numClasses;
-    output[gid] = (uint(indices[b]) == c) ? 1.0f : 0.0f;
+    // The index truncated toward zero, as CUDA and OpenCL's (int) cast; uint() of a negative float is undefined, so
+    // a negative (ignore-index -1) or NaN index selects nothing instead of whatever the conversion gives.
+    float t = trunc(indices[b]);
+    output[gid] = (t >= 0.0f && t < float(numClasses) && uint(t) == c) ? 1.0f : 0.0f;
 }
 
 kernel void outer_product(device const float* a [[buffer(0)]],
@@ -6172,6 +6290,23 @@ kernel void ciou_loss_backward(device const float* goB [[buffer(0)]], device con
 ";
 
     public const string SpectralPerfKernels = CommonHeader + @"
+// atan2(y, x) with the IEEE 754 / C99 results the CPU reference (Math.Atan2) gives. This library compiles with fast
+// math, under which atan2 need not return 0 for atan2(0, 0) (GLSL and WGSL drivers return -pi/2 and pi/2) nor honour
+// the sign of a zero, so a zero y is resolved from the operands' sign bits: +-0 when x is +0 or positive, +-pi when
+// x is -0 or negative.
+static inline float ieee_atan2(float y, float x) {
+    uint xBits = as_type<uint>(x);
+    if (y == 0.0f && (xBits & 0x7fffffffu) <= 0x7f800000u) {
+        uint ySign = as_type<uint>(y) & 0x80000000u;
+        return as_type<float>((xBits & 0x80000000u) != 0u ? (ySign | 0x40490fdbu) : ySign);
+    }
+    // x = +-0 with a nonzero, non-NaN y is +-pi/2 by y's sign; fast-math atan2 returned -pi/2 for atan2(0.5, -0).
+    uint yBits = as_type<uint>(y);
+    if (x == 0.0f && (yBits & 0x7fffffffu) <= 0x7f800000u)
+        return as_type<float>((yBits & 0x80000000u) | 0x3fc90fdbu);
+    return atan2(y, x);
+}
+
 kernel void atan2_elementwise(
     device const float* imag [[buffer(0)]],
     device const float* real [[buffer(1)]],
@@ -6180,7 +6315,7 @@ kernel void atan2_elementwise(
     uint idx [[thread_position_in_grid]])
 {
     if ((int)idx >= n) return;
-    output[idx] = atan2(imag[idx], real[idx]);
+    output[idx] = ieee_atan2(imag[idx], real[idx]);
 }
 
 kernel void analytic_signal_mask(

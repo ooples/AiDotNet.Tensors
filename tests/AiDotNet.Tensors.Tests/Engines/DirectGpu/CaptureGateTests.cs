@@ -169,6 +169,10 @@ public class BackendOwnerRegistryTests
         Skip.IfNot(direct is not null && direct.IsAvailable, "GPU backend did not resolve.");
         using (direct)
         {
+            // Vulkan's backend is a process-wide singleton: an engine another test left alive (the auto-detected
+            // AiDotNetEngine.Current, a fixture's engine) can already own it. Disposing both engines must hand it back
+            // to that one, which is null only when there is none.
+            var prior = DirectGpuTensorEngine.EngineOwning(direct!.Backend);
             var older = new DirectGpuTensorEngine(direct!);
             var newer = new DirectGpuTensorEngine(direct!);
             var backend = older.GetBackend();
@@ -176,7 +180,8 @@ public class BackendOwnerRegistryTests
             newer.Dispose();
             Assert.Same(older, DirectGpuTensorEngine.EngineOwning(backend));
             older.Dispose();
-            Assert.Null(DirectGpuTensorEngine.EngineOwning(backend));
+            Assert.Same(prior, DirectGpuTensorEngine.EngineOwning(backend));
+            GC.KeepAlive(prior);
         }
     }
 }

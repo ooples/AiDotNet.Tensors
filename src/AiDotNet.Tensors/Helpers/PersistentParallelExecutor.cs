@@ -1038,16 +1038,30 @@ internal sealed class PersistentParallelExecutor
             // shrinking, varying inner shapes) would observe a
             // behavior change between the two paths: chunks 1+
             // skipped on the serial path, run on the parallel path.
-            Exception? firstException = null;
-            for (int c = 0; c < numChunks; c++)
-            {
-                try { action(c); }
-                catch (Exception ex) { firstException ??= ex; }
-            }
-            if (firstException is not null) throw firstException;
+            RunSerialChunks(numChunks, action);
             return;
         }
         Execute(numChunks, action);
+    }
+
+    private static void RunSerialChunks(int numChunks, Action<int> action)
+    {
+        Exception? first = null;
+        for (int c = 0; c < numChunks; c++)
+        {
+            try { action(c); }
+            catch (Exception ex) { first ??= ex; }
+        }
+        if (first is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
+    }
+
+    // The calling thread's chunks, marked as executing so a nested dispatch from a chunk runs inline. _isExecuting is
+    // thread-static: the mark belongs to this thread, not to an instance.
+    private static void RunSerialChunksAsExecuting(int numChunks, Action<int> action)
+    {
+        _isExecuting = true;
+        try { RunSerialChunks(numChunks, action); }
+        finally { _isExecuting = false; }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1134,6 +1148,14 @@ internal sealed class PersistentParallelExecutor
 
                 throw;
             }
+            return;
+        }
+
+        // A single participant has no shared job to publish. Independent rank threads can each run
+        // their own chunks, retaining the nested-dispatch and exception behavior of a pool job.
+        if (maxDop == 1 || CpuParallelSettings.MaxDegreeOfParallelism <= 1)
+        {
+            RunSerialChunksAsExecuting(numChunks, action);
             return;
         }
 

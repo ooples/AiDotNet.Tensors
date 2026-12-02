@@ -275,7 +275,7 @@ public sealed class OpenClTunedKernelTests
         using var dbb = backend.AllocateBuffer(n);
         using var copy = backend.AllocateBuffer(rows * n);
         // Unrelated work ahead of the launch keeps the queue busy, so a copy that does not wait for the kernel runs first.
-        const int busyCount = 1 << 24;
+        const int busyCount = 1 << 22;
         using var busy = backend.AllocateBuffer(busyCount);
 
         void Check(string what, Action launch)

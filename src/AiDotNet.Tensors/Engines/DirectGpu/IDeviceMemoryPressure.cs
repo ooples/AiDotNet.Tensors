@@ -30,6 +30,19 @@ internal interface IDeviceMemoryPressure
 /// <summary>The sweep every backend runs: finalizers release device buffers unreachable managed objects held.</summary>
 internal static class DeviceMemorySweep
 {
+    // A first resident step drains reusable buffers separately. Defer the process-wide full collections only
+    // when both the library and the driver confirm little memory could be returned, even counting other processes.
+    internal static bool CanDeferFirstPlanSweep(IDeviceMemoryPressure pressure, DevicePrimitives.DeviceMemoryAccount? account)
+    {
+        if (!pressure.ReclaimsOnAllocationFailure || account is null || !account.HasActivity
+            || account.LimitBytes.HasValue || account.AllocatedBytes >= DeviceMemoryReclaim.CollectAfterDeviceBytes)
+            return false;
+
+        return pressure.TryGetDeviceMemory(out ulong free, out ulong total)
+            && total > 0 && free <= total && free > total / 5
+            && total - free < (ulong)DeviceMemoryReclaim.CollectNowAfterDeviceBytes;
+    }
+
     public static void Run()
     {
         System.GC.Collect();
