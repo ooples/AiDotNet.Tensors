@@ -314,7 +314,8 @@ public partial class CpuEngine
                 tc = trueTargetIndices is null ? null
                     : whole ? trueTargetIndices : TensorNarrow(trueTargetIndices, 0, start, rows).Contiguous();
                 z = TensorMatMul(hc, weight);
-                if (bias is not null) TensorBroadcastAddInPlace(z, bias);
+                // Out of place: an in-place add on a device-resident tensor would update a host copy only.
+                if (bias is not null) z = TensorBroadcastAdd(z, bias);
             }
 
             var share = numOps.FromDouble((double)rows / n);
