@@ -388,8 +388,13 @@ public partial class CpuEngine
             using (new NoGradScope<T>())
             {
                 z = TensorMatMul(hc, weight);
-                // Out of place: an in-place add on a device-resident tensor would update a host copy only.
-                if (bias is not null) z = TensorBroadcastAdd(z, bias);
+                // In place on the host; out of place on a device-resident tensor, where the in-place add would
+                // update a host copy only.
+                if (bias is not null)
+                {
+                    if (z.IsGpuResident) z = TensorBroadcastAdd(z, bias);
+                    else TensorBroadcastAddInPlace(z, bias);
+                }
             }
 
             var share = numOps.FromDouble((double)rows / n);
@@ -449,13 +454,15 @@ public partial class CpuEngine
                                 if (computeReadoutGrads)
                                 {
                                     var dwc = TensorMatMul(TensorTranspose(hc), dz);
-                                    dWeight = chunkScope.Keep(dWeight is null ? dwc : TensorAdd(dWeight, dwc));
-                                    tape.Retain(dWeight);
+                                    // Accumulated in place: a fresh sum per chunk held one readout-sized tensor per chunk
+                                    // until collection.
+                                    if (dWeight is null) { dWeight = chunkScope.Keep(dwc); tape.Retain(dWeight); }
+                                    else TensorAddInPlace(dWeight, dwc);
                                     if (bias is not null)
                                     {
                                         var dbc = ReduceSum(dz, new[] { 0 }, keepDims: false);
-                                        dBias = chunkScope.Keep(dBias is null ? dbc : TensorAdd(dBias, dbc));
-                                        tape.Retain(dBias);
+                                        if (dBias is null) { dBias = chunkScope.Keep(dbc); tape.Retain(dBias); }
+                                        else TensorAddInPlace(dBias, dbc);
                                     }
                                 }
                             }
