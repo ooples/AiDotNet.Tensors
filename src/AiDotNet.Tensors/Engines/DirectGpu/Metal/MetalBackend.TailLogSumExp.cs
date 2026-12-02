@@ -10,7 +10,7 @@ public sealed partial class MetalBackend : ITailLogSumExpBackend
     bool ITailLogSumExpBackend.TryTailLogSumExpForward(
         IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, int rows, int cols, int k)
     {
-        if (!IsAvailable || rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK)
+        if (!IsAvailable || rows <= 0 || cols <= 0 || k <= 0 || k > cols)
             return false;
 
         GpuBufferCapacity.Require(x, (long)rows * cols, nameof(x));
@@ -41,7 +41,7 @@ public sealed partial class MetalBackend : ITailLogSumExpBackend
     bool ITailLogSumExpBackend.TryTailLogSumExpBackward(
         IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, IGpuBuffer gradTail, IGpuBuffer gradX, int rows, int cols, int k)
     {
-        if (!IsAvailable || rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK)
+        if (!IsAvailable || rows <= 0 || cols <= 0 || k <= 0 || k > cols)
             return false;
 
         GpuBufferCapacity.Require(x, (long)rows * cols, nameof(x));

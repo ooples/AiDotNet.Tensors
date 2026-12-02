@@ -8,8 +8,10 @@ using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines;
 
-// The masked row logsumexp on the device (ITailLogSumExpBackend), forward and backward; the CPU loop when the backend
-// declines or the element type is not float.
+// The masked row logsumexp on the device (ITailLogSumExpBackend), forward and backward, for any K. Element types other
+// than float, GraphMode and autocast route as for every other op. A float call on a GPU backend that cannot run the
+// kernel is never computed on the host quietly: it throws under ThrowOnGpuKernelFallback, and otherwise counts the
+// fallback in GpuLaunchProbe (and AIDOTNET_GPU_FALLBACK_LOG) and writes a trace warning before the CPU loop runs.
 public partial class DirectGpuTensorEngine
 {
     internal override Tensor<T> TailLogSumExp<T>(Tensor<T> logProbs, Tensor<int> topIndices)
@@ -20,6 +22,7 @@ public partial class DirectGpuTensorEngine
             ?? base.TailLogSumExpGradient(logProbs, topIndices, tail, gradTail);
 
     private bool TryGetTailLogSumExpBackend<T>(
+        string op,
         Tensor<T> logProbs, Tensor<int> topIndices, out IDirectGpuBackend? backend, out ITailLogSumExpBackend? tailBackend,
         out int rows, out int cols, out int k)
     {
@@ -40,19 +43,37 @@ public partial class DirectGpuTensorEngine
         rows = logProbs._shape[0];
         cols = logProbs._shape[1];
         k = topIndices._shape[1];
-        if (rows < 1 || k < 1 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK)
+        if (rows < 1 || k < 1 || k > cols)
             return false;
-        if (!TryGetBackend(out var found) || found is not ITailLogSumExpBackend cap)
+        if (!TryGetBackend(out var found))
             return false;
+        if (found is not ITailLogSumExpBackend cap)
+        {
+            DeclineTailLogSumExp(op, found, null);
+            return false;
+        }
         backend = found;
         tailBackend = cap;
         return true;
     }
 
+    // A GPU backend that cannot run the kernel: loud, never a quiet host computation.
+    internal static void DeclineTailLogSumExp(string op, IDirectGpuBackend backend, Exception? reason)
+        => DeclineTailLogSumExp(op, backend.GetType().Name, reason);
+
+    internal static void DeclineTailLogSumExp(string op, string backendName, Exception? reason)
+    {
+        string message = $"{op}: the {backendName} backend declined the masked logsumexp kernel; computing it on the CPU.";
+        if (ThrowOnGpuKernelFallback)
+            throw new NotSupportedException(message, reason);
+        GpuLaunchProbe.OnFallback(op, reason ?? new NotSupportedException(message));
+        System.Diagnostics.Trace.TraceWarning(reason is null ? message : message + " " + reason.Message);
+    }
+
     private Tensor<T>? TryTailLogSumExpGpu<T>(Tensor<T> logProbs, Tensor<int> topIndices)
     {
         using var __gpuOp = EnterGpuOp();
-        if (!TryGetTailLogSumExpBackend(logProbs, topIndices, out var backend, out var cap, out int rows, out int cols, out int k)
+        if (!TryGetTailLogSumExpBackend("TailLogSumExp", logProbs, topIndices, out var backend, out var cap, out int rows, out int cols, out int k)
             || backend is null
             || cap is null)
         {
@@ -69,7 +90,10 @@ public partial class DirectGpuTensorEngine
             using var idxBuf = GetOrAllocateInt32IndexBuffer(backend, idxContig, originalIndices: topIndices, upperBound: cols);
             using var tailBuf = AllocateFullyWrittenOutputBuffer(backend, rows);
             if (!cap.TryTailLogSumExpForward(xBuf.Buffer, idxBuf.Buffer, tailBuf.Buffer, rows, cols, k))
+            {
+                DeclineTailLogSumExp("TailLogSumExp", backend, null);
                 return null;
+            }
 
             var result = DeferTensorResult<T>(backend, tailBuf.Buffer, rows, new[] { rows, 1 });
             tailBuf.RelinquishOwnership();
@@ -82,10 +106,9 @@ public partial class DirectGpuTensorEngine
             }
             return result;
         }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
+        catch (Exception ex) when (ex is not OutOfMemoryException && !ThrowOnGpuKernelFallback)
         {
-            if (ThrowOnGpuKernelFallback) throw;
-            GpuLaunchProbe.OnFallback("TailLogSumExp", ex);
+            DeclineTailLogSumExp("TailLogSumExp", backend, ex);
             return null;
         }
         finally
@@ -98,7 +121,7 @@ public partial class DirectGpuTensorEngine
     private Tensor<T>? TryTailLogSumExpGradientGpu<T>(Tensor<T> logProbs, Tensor<int> topIndices, Tensor<T> tail, Tensor<T> gradTail)
     {
         using var __gpuOp = EnterGpuOp();
-        if (!TryGetTailLogSumExpBackend(logProbs, topIndices, out var backend, out var cap, out int rows, out int cols, out int k)
+        if (!TryGetTailLogSumExpBackend("TailLogSumExpGradient", logProbs, topIndices, out var backend, out var cap, out int rows, out int cols, out int k)
             || backend is null
             || cap is null
             || tail is null
@@ -121,16 +144,18 @@ public partial class DirectGpuTensorEngine
             using var gBuf = GetOrAllocateBuffer(backend, gContig);
             using var dxBuf = AllocateFullyWrittenOutputBuffer(backend, logProbs.Length);
             if (!cap.TryTailLogSumExpBackward(xBuf.Buffer, idxBuf.Buffer, tBuf.Buffer, gBuf.Buffer, dxBuf.Buffer, rows, cols, k))
+            {
+                DeclineTailLogSumExp("TailLogSumExpGradient", backend, null);
                 return null;
+            }
 
             var grad = DeferTensorResult<T>(backend, dxBuf.Buffer, logProbs.Length, new[] { rows, cols });
             dxBuf.RelinquishOwnership();
             return grad;
         }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
+        catch (Exception ex) when (ex is not OutOfMemoryException && !ThrowOnGpuKernelFallback)
         {
-            if (ThrowOnGpuKernelFallback) throw;
-            GpuLaunchProbe.OnFallback("TailLogSumExpGradient", ex);
+            DeclineTailLogSumExp("TailLogSumExpGradient", backend, ex);
             return null;
         }
     }

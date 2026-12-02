@@ -5,14 +5,14 @@ using AiDotNet.Tensors.Engines.Compilation.GeneratedKernels;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
 
-// The masked row logsumexp kernels (see ITailLogSumExpBackend): one 256-thread workgroup per row.
+// The masked row logsumexp kernels (see TailLogSumExpKernels for the structure): one 256-thread workgroup per row, the
+// row walked in 8192-column tiles with a workgroup bit mask of the tile's ids, any K. Every barrier sits in control
+// flow that depends only on the uniform parameters and the workgroup id.
 public sealed partial class WebGpuBackend : ITailLogSumExpBackend
 {
     private static string? s_wgslTailLogSumExpFwd;
     private static string? s_wgslTailLogSumExpBwd;
 
-    // The row's ids, sorted into workgroup memory by rank (they are distinct), and a binary-search membership test.
-    // Every barrier sits in control flow that depends only on the uniform parameters and the workgroup id.
     private static string WgslTailLogSumExpCommon => GeneratedKernelUtf8.Decode(@"
 struct Params {
     rows : u32,
@@ -21,42 +21,32 @@ struct Params {
     pad : u32,
 };
 
-var<workgroup> s_ids : array<i32, 256>;
+var<workgroup> s_mask : array<atomic<u32>, 256>;
 
 fn tail_lse_isnan(v : f32) -> bool {
     let bits : u32 = bitcast<u32>(v);
     return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
 }
 
-fn tail_lse_in_set(k : u32, j : i32) -> bool {
-    var lo : u32 = 0u;
-    var hi : u32 = k;
-    loop {
-        if (lo >= hi) { break; }
-        let mid : u32 = (lo + hi) >> 1u;
-        if (s_ids[mid] < j) { lo = mid + 1u; } else { hi = mid; }
-    }
-    if (lo >= k) { return false; }
-    return s_ids[lo] == j;
-}
-
-fn tail_lse_sort_ids(row : u32, k : u32, tid : u32) {
+// Clears the mask, then marks the ids of `row` that fall in columns c0 to c0 + 8191.
+fn tail_lse_mark(row : u32, k : u32, c0 : u32, tid : u32) {
+    atomicStore(&s_mask[tid], 0u);
+    workgroupBarrier();
     var j : u32 = tid;
     loop {
         if (j >= k) { break; }
-        let id : i32 = idx_buf[row * k + j];
-        var rank : u32 = 0u;
-        var m : u32 = 0u;
-        loop {
-            if (m >= k) { break; }
-            let o : i32 = idx_buf[row * k + m];
-            rank = rank + select(0u, 1u, o < id || (o == id && m < j));
-            m = m + 1u;
+        let off : i32 = idx_buf[row * k + j] - i32(c0);
+        if (off >= 0i && off < 8192i) {
+            let o : u32 = u32(off);
+            atomicOr(&s_mask[o >> 5u], 1u << (o & 31u));
         }
-        s_ids[rank] = id;
         j = j + 256u;
     }
     workgroupBarrier();
+}
+
+fn tail_lse_marked(off : u32) -> bool {
+    return ((atomicLoad(&s_mask[off >> 5u]) >> (off & 31u)) & 1u) != 0u;
 }
 "u8);
 
@@ -81,18 +71,41 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
         @builtin(num_workgroups) numWg : vec3<u32>) {
     let tid : u32 = lid.x;
     let negInf : f32 = bitcast<f32>(0xff800000u);
+    let posInf : f32 = bitcast<f32>(0x7f800000u);
     var row : u32 = wid.x;
     loop {
         if (row >= p.rows) { break; }
-        tail_lse_sort_ids(row, p.kVal, tid);
         let base : u32 = row * p.cols;
         var m : f32 = negInf;
-        var j : u32 = tid;
+        var s : f32 = 0.0;
+        var sawNan : bool = false;
+        var c0 : u32 = 0u;
         loop {
-            if (j >= p.cols) { break; }
-            if (!tail_lse_in_set(p.kVal, i32(j))) { m = tail_lse_max(m, x_buf[base + j]); }
-            j = j + 256u;
+            if (c0 >= p.cols) { break; }
+            tail_lse_mark(row, p.kVal, c0, tid);
+            let width : u32 = min(p.cols - c0, 8192u);
+            var off : u32 = tid;
+            loop {
+                if (off >= width) { break; }
+                if (!tail_lse_marked(off)) {
+                    let v : f32 = x_buf[base + c0 + off];
+                    if (tail_lse_isnan(v)) {
+                        sawNan = true;
+                    } else if (v != negInf) {
+                        if (v > m) {
+                            s = s * exp(m - v) + 1.0;
+                            m = v;
+                        } else if (m != posInf) {
+                            s = s + exp(v - m);
+                        }
+                    }
+                }
+                off = off + 256u;
+            }
+            workgroupBarrier();
+            c0 = c0 + 8192u;
         }
+        if (sawNan) { m = bitcast<f32>(0x7fc00000u); }
         s_red[tid] = m;
         workgroupBarrier();
         var st : u32 = 128u;
@@ -105,16 +118,9 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
         let mx : f32 = s_red[0];
         workgroupBarrier();
         let finite : bool = (bitcast<u32>(mx) & 0x7f800000u) != 0x7f800000u;
-        var acc : f32 = 0.0;
-        if (finite) {
-            j = tid;
-            loop {
-                if (j >= p.cols) { break; }
-                if (!tail_lse_in_set(p.kVal, i32(j))) { acc = acc + exp(x_buf[base + j] - mx); }
-                j = j + 256u;
-            }
-        }
-        s_red[tid] = acc;
+        var contrib : f32 = 0.0;
+        if (finite && m != negInf) { contrib = s * exp(m - mx); }
+        s_red[tid] = contrib;
         workgroupBarrier();
         st = 128u;
         loop {
@@ -147,20 +153,26 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
     var row : u32 = wid.x;
     loop {
         if (row >= p.rows) { break; }
-        tail_lse_sort_ids(row, p.kVal, tid);
         let base : u32 = row * p.cols;
         let t : f32 = tail_buf[row];
         let g : f32 = grad_tail_buf[row];
         let none : bool = bitcast<u32>(t) == 0xff800000u;
-        var j : u32 = tid;
+        var c0 : u32 = 0u;
         loop {
-            if (j >= p.cols) { break; }
-            var v : f32 = 0.0;
-            if (!none && !tail_lse_in_set(p.kVal, i32(j))) { v = g * exp(x_buf[base + j] - t); }
-            grad_x_buf[base + j] = v;
-            j = j + 256u;
+            if (c0 >= p.cols) { break; }
+            tail_lse_mark(row, p.kVal, c0, tid);
+            let width : u32 = min(p.cols - c0, 8192u);
+            var off : u32 = tid;
+            loop {
+                if (off >= width) { break; }
+                var v : f32 = 0.0;
+                if (!none && !tail_lse_marked(off)) { v = g * exp(x_buf[base + c0 + off] - t); }
+                grad_x_buf[base + c0 + off] = v;
+                off = off + 256u;
+            }
+            workgroupBarrier();
+            c0 = c0 + 8192u;
         }
-        workgroupBarrier();
         row = row + numWg.x;
     }
 }
@@ -169,7 +181,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
     bool ITailLogSumExpBackend.TryTailLogSumExpForward(
         IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, int rows, int cols, int k)
     {
-        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK)
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols)
             return false;
         int workgroups = ComputeWebGpuKdWorkgroups(rows);
         if (!CanLaunchGeneratedFused(3, workgroups))
@@ -194,7 +206,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
     bool ITailLogSumExpBackend.TryTailLogSumExpBackward(
         IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, IGpuBuffer gradTail, IGpuBuffer gradX, int rows, int cols, int k)
     {
-        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK)
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols)
             return false;
         int workgroups = ComputeWebGpuKdWorkgroups(rows);
         if (!CanLaunchGeneratedFused(5, workgroups))

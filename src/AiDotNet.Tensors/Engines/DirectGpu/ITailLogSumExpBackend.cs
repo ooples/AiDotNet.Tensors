@@ -6,10 +6,9 @@ namespace AiDotNet.Tensors.Engines.DirectGpu;
 
 /// <summary>
 /// The masked row logsumexp on the device: <c>tail[r] = log(sum over j not in topIndices[r] of exp(x[r, j]))</c> for a
-/// <c>[rows, cols]</c> float matrix and <c>[rows, K]</c> int column ids per row, in <c>[0, cols)</c> (a repeated id counts once; <c>K</c> at most
-/// <see cref="KnowledgeDistillationKernelLimits.MaxFusedTopK"/>), and its gradient. One workgroup per row sorts the
-/// row's ids into shared memory, then streams over the row twice (max, then the shifted sum), skipping the ids by binary
-/// search; nothing <c>[rows, cols]</c>-sized is allocated. Implemented by every DirectGpu backend.
+/// <c>[rows, cols]</c> float matrix and <c>[rows, K]</c> int column ids per row (any <c>K</c>; an id repeated or
+/// outside <c>[0, cols)</c> excludes nothing extra), and its gradient. Nothing <c>[rows, cols]</c>-sized is allocated.
+/// Implemented by every DirectGpu backend.
 /// </summary>
 internal interface ITailLogSumExpBackend
 {
@@ -25,13 +24,22 @@ internal interface ITailLogSumExpBackend
 }
 
 /// <summary>
-/// The masked row logsumexp kernels (<see cref="ITailLogSumExpBackend"/>) in each backend's language. Every variant runs
-/// one workgroup of <see cref="WorkgroupSize"/> threads per row (rows strided by the grid), with the same arithmetic:
-/// a NaN-propagating max over the unselected entries, then <c>max + log(sum exp(x - max))</c>.
+/// The masked row logsumexp kernels (<see cref="ITailLogSumExpBackend"/>) in each backend's language, all with the same
+/// structure. One workgroup (at most <see cref="WorkgroupSize"/> threads, a power of two) per row, rows strided by the
+/// grid. The row is walked in tiles of <see cref="TileColumns"/> columns: for each tile the workgroup clears a
+/// <see cref="TileColumns"/>-bit mask in shared memory, scans all K ids in chunks of one id per thread and sets the bit
+/// of every id inside the tile, then each thread folds its unmasked columns of the tile into a running (max, sum)
+/// pair, an online logsumexp. The per-thread pairs are combined by a max reduction and a rescaled sum reduction, giving
+/// <c>max + log(sum)</c>; a NaN anywhere in the unselected entries gives NaN, and an empty tail gives <c>-inf</c>.
+/// The backward walks the same tiles and writes the gradient of every column. There is no limit on K: it costs
+/// <c>ceil(cols / TileColumns) * ceil(K / threads)</c> id reads per thread and row.
 /// </summary>
 internal static class TailLogSumExpKernels
 {
     internal const int WorkgroupSize = 256;
+
+    /// <summary>Columns per tile: a 256-word bit mask in shared memory.</summary>
+    internal const int TileColumns = 8192;
 
     internal const string ForwardName = "tail_logsumexp_fwd_f32";
     internal const string BackwardName = "tail_logsumexp_bwd_f32";
@@ -42,10 +50,19 @@ internal static class TailLogSumExpKernels
 
     /// <summary>The CUDA dialect, compiled by NVRTC and (through HIP's compatibility layer) by HIPRTC.</summary>
     internal static string CudaSource => s_CudaSource ??= GeneratedKernelUtf8.Decode(@"
-__device__ __forceinline__ int tail_lse_in_set(const int* s_ids, int k, int j) {
-    int lo = 0, hi = k;
-    while (lo < hi) { int mid = (lo + hi) >> 1; if (s_ids[mid] < j) lo = mid + 1; else hi = mid; }
-    return lo < k && s_ids[lo] == j;
+// Marks the ids of row `row` that fall in columns c0 to c0 + 8191 in the 256-word mask, after clearing it.
+__device__ __forceinline__ void tail_lse_mark(const int* top_idx, unsigned int* s_mask, long long row, int k, int c0, int tid, int nt) {
+    for (int w = tid; w < 256; w += nt) s_mask[w] = 0u;
+    __syncthreads();
+    for (int j = tid; j < k; j += nt) {
+        int off = top_idx[row * k + j] - c0;
+        if (off >= 0 && off < 8192) atomicOr(&s_mask[off >> 5], 1u << (off & 31));
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ int tail_lse_marked(const unsigned int* s_mask, int off) {
+    return (int)((s_mask[off >> 5] >> (off & 31)) & 1u);
 }
 
 __device__ __forceinline__ float tail_lse_max_nan(float a, float b) {
@@ -54,52 +71,47 @@ __device__ __forceinline__ float tail_lse_max_nan(float a, float b) {
     return b > a ? b : a;
 }
 
-__device__ __forceinline__ void tail_lse_sort_ids(const int* top_idx, int* s_ids, int row, int k, int tid, int nt) {
-    for (int j = tid; j < k; j += nt) {
-        int id = top_idx[(long long)row * k + j];
-        int rank = 0;
-        for (int m = 0; m < k; m++) { int o = top_idx[(long long)row * k + m]; rank += (o < id || (o == id && m < j)) ? 1 : 0; }
-        s_ids[rank] = id;
-    }
-}
-
 extern ""C"" __global__ void tail_logsumexp_fwd_f32(
     const float* x, const int* top_idx, float* tail, int rows, int cols, int k)
 {
-    __shared__ int s_ids[256];
+    __shared__ unsigned int s_mask[256];
     __shared__ float s_red[256];
     int tid = (int)threadIdx.x;
     int nt = (int)blockDim.x;
     float negInf = __uint_as_float(0xff800000u);
+    float posInf = __uint_as_float(0x7f800000u);
     for (int row = (int)blockIdx.x; row < rows; row += (int)gridDim.x) {
-        tail_lse_sort_ids(top_idx, s_ids, row, k, tid, nt);
-        __syncthreads();
         const float* xr = x + (long long)row * cols;
         float m = negInf;
-        for (int j = tid; j < cols; j += nt) {
-            if (tail_lse_in_set(s_ids, k, j)) continue;
-            m = tail_lse_max_nan(m, xr[j]);
+        float s = 0.0f;
+        int saw_nan = 0;
+        for (int c0 = 0; c0 < cols; c0 += 8192) {
+            tail_lse_mark(top_idx, s_mask, (long long)row, k, c0, tid, nt);
+            int width = cols - c0 < 8192 ? cols - c0 : 8192;
+            for (int off = tid; off < width; off += nt) {
+                if (tail_lse_marked(s_mask, off)) continue;
+                float v = xr[c0 + off];
+                if (v != v) { saw_nan = 1; continue; }
+                if (v == negInf) continue;
+                if (v > m) { s = s * expf(m - v) + 1.0f; m = v; }
+                else if (m != posInf) s += expf(v - m);
+            }
+            __syncthreads();
         }
+        if (saw_nan) m = __uint_as_float(0x7fc00000u);
         s_red[tid] = m;
         __syncthreads();
-        for (int s = nt >> 1; s > 0; s >>= 1) {
-            if (tid < s) s_red[tid] = tail_lse_max_nan(s_red[tid], s_red[tid + s]);
+        for (int st = nt >> 1; st > 0; st >>= 1) {
+            if (tid < st) s_red[tid] = tail_lse_max_nan(s_red[tid], s_red[tid + st]);
             __syncthreads();
         }
         float mx = s_red[0];
         __syncthreads();
-        float acc = 0.0f;
-        int finite = (mx == mx) && mx != negInf && mx != -negInf;
-        if (finite) {
-            for (int j = tid; j < cols; j += nt) {
-                if (tail_lse_in_set(s_ids, k, j)) continue;
-                acc += expf(xr[j] - mx);
-            }
-        }
-        s_red[tid] = acc;
+        int finite = (mx == mx) && mx != negInf && mx != posInf;
+        s_red[tid] = (finite && m != negInf) ? s * expf(m - mx) : 0.0f;
         __syncthreads();
-        for (int s = nt >> 1; s > 0; s >>= 1) {
-            if (tid < s) s_red[tid] += s_red[tid + s];
+        for (int st = nt >> 1; st > 0; st >>= 1) {
+            if (tid < st) s_red[tid] += s_red[tid + st];
             __syncthreads();
         }
         if (tid == 0) tail[row] = finite ? mx + logf(s_red[0]) : mx;
@@ -111,32 +123,42 @@ extern ""C"" __global__ void tail_logsumexp_bwd_f32(
     const float* x, const int* top_idx, const float* tail, const float* grad_tail, float* grad_x,
     int rows, int cols, int k)
 {
-    __shared__ int s_ids[256];
+    __shared__ unsigned int s_mask[256];
     int tid = (int)threadIdx.x;
     int nt = (int)blockDim.x;
     float negInf = __uint_as_float(0xff800000u);
     for (int row = (int)blockIdx.x; row < rows; row += (int)gridDim.x) {
-        tail_lse_sort_ids(top_idx, s_ids, row, k, tid, nt);
-        __syncthreads();
         const float* xr = x + (long long)row * cols;
         float* gr = grad_x + (long long)row * cols;
         float t = tail[row];
         float g = grad_tail[row];
         int none = t == negInf;
-        for (int j = tid; j < cols; j += nt) {
-            gr[j] = (none || tail_lse_in_set(s_ids, k, j)) ? 0.0f : g * expf(xr[j] - t);
+        for (int c0 = 0; c0 < cols; c0 += 8192) {
+            tail_lse_mark(top_idx, s_mask, (long long)row, k, c0, tid, nt);
+            int width = cols - c0 < 8192 ? cols - c0 : 8192;
+            for (int off = tid; off < width; off += nt) {
+                gr[c0 + off] = (none || tail_lse_marked(s_mask, off)) ? 0.0f : g * expf(xr[c0 + off] - t);
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 "u8);
 
     /// <summary>OpenCL C.</summary>
     internal static string OpenClSource => s_OpenClSource ??= GeneratedKernelUtf8.Decode(@"
-inline int tail_lse_in_set(__local const int* s_ids, int k, int j) {
-    int lo = 0, hi = k;
-    while (lo < hi) { int mid = (lo + hi) >> 1; if (s_ids[mid] < j) lo = mid + 1; else hi = mid; }
-    return lo < k && s_ids[lo] == j;
+inline void tail_lse_mark(__global const int* top_idx, __local volatile uint* s_mask, long row, int k, int c0, int tid, int nt) {
+    for (int w = tid; w < 256; w += nt) s_mask[w] = 0u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int j = tid; j < k; j += nt) {
+        int off = top_idx[row * k + j] - c0;
+        if (off >= 0 && off < 8192) atomic_or(&s_mask[off >> 5], 1u << (off & 31));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+inline int tail_lse_marked(__local volatile uint* s_mask, int off) {
+    return (int)((s_mask[off >> 5] >> (off & 31)) & 1u);
 }
 
 inline float tail_lse_max_nan(float a, float b) {
@@ -145,52 +167,47 @@ inline float tail_lse_max_nan(float a, float b) {
     return b > a ? b : a;
 }
 
-inline void tail_lse_sort_ids(__global const int* top_idx, __local int* s_ids, int row, int k, int tid, int nt) {
-    for (int j = tid; j < k; j += nt) {
-        int id = top_idx[(long)row * k + j];
-        int rank = 0;
-        for (int m = 0; m < k; m++) { int o = top_idx[(long)row * k + m]; rank += (o < id || (o == id && m < j)) ? 1 : 0; }
-        s_ids[rank] = id;
-    }
-}
-
 __kernel void tail_logsumexp_fwd_f32(
     __global const float* x, __global const int* top_idx, __global float* tail, int rows, int cols, int k)
 {
-    __local int s_ids[256];
+    __local volatile uint s_mask[256];
     __local float s_red[256];
     int tid = (int)get_local_id(0);
     int nt = (int)get_local_size(0);
     float negInf = as_float(0xff800000u);
+    float posInf = as_float(0x7f800000u);
     for (int row = (int)get_group_id(0); row < rows; row += (int)get_num_groups(0)) {
-        tail_lse_sort_ids(top_idx, s_ids, row, k, tid, nt);
-        barrier(CLK_LOCAL_MEM_FENCE);
         __global const float* xr = x + (long)row * cols;
         float m = negInf;
-        for (int j = tid; j < cols; j += nt) {
-            if (tail_lse_in_set(s_ids, k, j)) continue;
-            m = tail_lse_max_nan(m, xr[j]);
+        float s = 0.0f;
+        int saw_nan = 0;
+        for (int c0 = 0; c0 < cols; c0 += 8192) {
+            tail_lse_mark(top_idx, s_mask, (long)row, k, c0, tid, nt);
+            int width = cols - c0 < 8192 ? cols - c0 : 8192;
+            for (int off = tid; off < width; off += nt) {
+                if (tail_lse_marked(s_mask, off)) continue;
+                float v = xr[c0 + off];
+                if (isnan(v)) { saw_nan = 1; continue; }
+                if (v == negInf) continue;
+                if (v > m) { s = s * exp(m - v) + 1.0f; m = v; }
+                else if (m != posInf) s += exp(v - m);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
         }
+        if (saw_nan) m = as_float(0x7fc00000u);
         s_red[tid] = m;
         barrier(CLK_LOCAL_MEM_FENCE);
-        for (int s = nt >> 1; s > 0; s >>= 1) {
-            if (tid < s) s_red[tid] = tail_lse_max_nan(s_red[tid], s_red[tid + s]);
+        for (int st = nt >> 1; st > 0; st >>= 1) {
+            if (tid < st) s_red[tid] = tail_lse_max_nan(s_red[tid], s_red[tid + st]);
             barrier(CLK_LOCAL_MEM_FENCE);
         }
         float mx = s_red[0];
         barrier(CLK_LOCAL_MEM_FENCE);
-        float acc = 0.0f;
         int finite = !isnan(mx) && !isinf(mx);
-        if (finite) {
-            for (int j = tid; j < cols; j += nt) {
-                if (tail_lse_in_set(s_ids, k, j)) continue;
-                acc += exp(xr[j] - mx);
-            }
-        }
-        s_red[tid] = acc;
+        s_red[tid] = (finite && m != negInf) ? s * exp(m - mx) : 0.0f;
         barrier(CLK_LOCAL_MEM_FENCE);
-        for (int s = nt >> 1; s > 0; s >>= 1) {
-            if (tid < s) s_red[tid] += s_red[tid + s];
+        for (int st = nt >> 1; st > 0; st >>= 1) {
+            if (tid < st) s_red[tid] += s_red[tid + st];
             barrier(CLK_LOCAL_MEM_FENCE);
         }
         if (tid == 0) tail[row] = finite ? mx + log(s_red[0]) : mx;
@@ -202,46 +219,50 @@ __kernel void tail_logsumexp_bwd_f32(
     __global const float* x, __global const int* top_idx, __global const float* tail, __global const float* grad_tail,
     __global float* grad_x, int rows, int cols, int k)
 {
-    __local int s_ids[256];
+    __local volatile uint s_mask[256];
     int tid = (int)get_local_id(0);
     int nt = (int)get_local_size(0);
     for (int row = (int)get_group_id(0); row < rows; row += (int)get_num_groups(0)) {
-        tail_lse_sort_ids(top_idx, s_ids, row, k, tid, nt);
-        barrier(CLK_LOCAL_MEM_FENCE);
         __global const float* xr = x + (long)row * cols;
         __global float* gr = grad_x + (long)row * cols;
         float t = tail[row];
         float g = grad_tail[row];
         int none = isinf(t) && t < 0.0f;
-        for (int j = tid; j < cols; j += nt) {
-            gr[j] = (none || tail_lse_in_set(s_ids, k, j)) ? 0.0f : g * exp(xr[j] - t);
+        for (int c0 = 0; c0 < cols; c0 += 8192) {
+            tail_lse_mark(top_idx, s_mask, (long)row, k, c0, tid, nt);
+            int width = cols - c0 < 8192 ? cols - c0 : 8192;
+            for (int off = tid; off < width; off += nt) {
+                gr[c0 + off] = (none || tail_lse_marked(s_mask, off)) ? 0.0f : g * exp(xr[c0 + off] - t);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
 "u8);
 
-    /// <summary>Metal Shading Language, appended to a source that includes metal_stdlib. Dispatched with <see cref="WorkgroupSize"/> threads per threadgroup.</summary>
+    /// <summary>
+    /// Metal Shading Language, appended to a source that includes metal_stdlib. Dispatched with at most
+    /// <see cref="WorkgroupSize"/> threads per threadgroup.
+    /// </summary>
     internal static string MetalSource => s_MetalSource ??= GeneratedKernelUtf8.Decode(@"
-static inline int tail_lse_in_set(threadgroup const int* s_ids, int k, int j) {
-    int lo = 0, hi = k;
-    while (lo < hi) { int mid = (lo + hi) >> 1; if (s_ids[mid] < j) lo = mid + 1; else hi = mid; }
-    return (lo < k && s_ids[lo] == j) ? 1 : 0;
+static inline void tail_lse_mark(device const int* top_idx, threadgroup atomic_uint* s_mask, long row, int k, int c0, int tid, int nt) {
+    for (int w = tid; w < 256; w += nt) atomic_store_explicit(&s_mask[w], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int j = tid; j < k; j += nt) {
+        int off = top_idx[row * k + j] - c0;
+        if (off >= 0 && off < 8192) atomic_fetch_or_explicit(&s_mask[off >> 5], 1u << (off & 31), memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline bool tail_lse_marked(threadgroup atomic_uint* s_mask, int off) {
+    return ((atomic_load_explicit(&s_mask[off >> 5], memory_order_relaxed) >> (off & 31)) & 1u) != 0u;
 }
 
 static inline float tail_lse_max_nan(float a, float b) {
     if (isnan(a)) return a;
     if (isnan(b)) return b;
     return b > a ? b : a;
-}
-
-static inline void tail_lse_sort_ids(device const int* top_idx, threadgroup int* s_ids, int row, int k, int tid, int nt) {
-    for (int j = tid; j < k; j += nt) {
-        int id = top_idx[(long)row * k + j];
-        int rank = 0;
-        for (int m = 0; m < k; m++) { int o = top_idx[(long)row * k + m]; rank += (o < id || (o == id && m < j)) ? 1 : 0; }
-        s_ids[rank] = id;
-    }
 }
 
 kernel void tail_logsumexp_fwd_f32(
@@ -256,40 +277,44 @@ kernel void tail_logsumexp_fwd_f32(
     uint ltid [[thread_position_in_threadgroup]],
     uint lsize [[threads_per_threadgroup]])
 {
-    threadgroup int s_ids[256];
+    threadgroup atomic_uint s_mask[256];
     threadgroup float s_red[256];
     int tid = (int)ltid;
     int nt = (int)lsize;
     float negInf = as_type<float>(0xff800000u);
+    float posInf = as_type<float>(0x7f800000u);
     for (int row = (int)tg; row < rows; row += (int)ntg) {
-        tail_lse_sort_ids(top_idx, s_ids, row, k, tid, nt);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         device const float* xr = x + (long)row * cols;
         float m = negInf;
-        for (int j = tid; j < cols; j += nt) {
-            if (tail_lse_in_set(s_ids, k, j)) continue;
-            m = tail_lse_max_nan(m, xr[j]);
+        float s = 0.0f;
+        bool saw_nan = false;
+        for (int c0 = 0; c0 < cols; c0 += 8192) {
+            tail_lse_mark(top_idx, s_mask, (long)row, k, c0, tid, nt);
+            int width = min(cols - c0, 8192);
+            for (int off = tid; off < width; off += nt) {
+                if (tail_lse_marked(s_mask, off)) continue;
+                float v = xr[c0 + off];
+                if (isnan(v)) { saw_nan = true; continue; }
+                if (v == negInf) continue;
+                if (v > m) { s = s * precise::exp(m - v) + 1.0f; m = v; }
+                else if (m != posInf) s += precise::exp(v - m);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        if (saw_nan) m = as_type<float>(0x7fc00000u);
         s_red[tid] = m;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int s = nt >> 1; s > 0; s >>= 1) {
-            if (tid < s) s_red[tid] = tail_lse_max_nan(s_red[tid], s_red[tid + s]);
+        for (int st = nt >> 1; st > 0; st >>= 1) {
+            if (tid < st) s_red[tid] = tail_lse_max_nan(s_red[tid], s_red[tid + st]);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         float mx = s_red[0];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float acc = 0.0f;
         bool finite = !isnan(mx) && !isinf(mx);
-        if (finite) {
-            for (int j = tid; j < cols; j += nt) {
-                if (tail_lse_in_set(s_ids, k, j)) continue;
-                acc += precise::exp(xr[j] - mx);
-            }
-        }
-        s_red[tid] = acc;
+        s_red[tid] = (finite && m != negInf) ? s * precise::exp(m - mx) : 0.0f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int s = nt >> 1; s > 0; s >>= 1) {
-            if (tid < s) s_red[tid] += s_red[tid + s];
+        for (int st = nt >> 1; st > 0; st >>= 1) {
+            if (tid < st) s_red[tid] += s_red[tid + st];
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (tid == 0) tail[row] = finite ? mx + precise::log(s_red[0]) : mx;
@@ -311,21 +336,23 @@ kernel void tail_logsumexp_bwd_f32(
     uint ltid [[thread_position_in_threadgroup]],
     uint lsize [[threads_per_threadgroup]])
 {
-    threadgroup int s_ids[256];
+    threadgroup atomic_uint s_mask[256];
     int tid = (int)ltid;
     int nt = (int)lsize;
     for (int row = (int)tg; row < rows; row += (int)ntg) {
-        tail_lse_sort_ids(top_idx, s_ids, row, k, tid, nt);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         device const float* xr = x + (long)row * cols;
         device float* gr = grad_x + (long)row * cols;
         float t = tail[row];
         float g = grad_tail[row];
         bool none = isinf(t) && t < 0.0f;
-        for (int j = tid; j < cols; j += nt) {
-            gr[j] = (none || tail_lse_in_set(s_ids, k, j)) ? 0.0f : g * precise::exp(xr[j] - t);
+        for (int c0 = 0; c0 < cols; c0 += 8192) {
+            tail_lse_mark(top_idx, s_mask, (long)row, k, c0, tid, nt);
+            int width = min(cols - c0, 8192);
+            for (int off = tid; off < width; off += nt) {
+                gr[c0 + off] = (none || tail_lse_marked(s_mask, off)) ? 0.0f : g * precise::exp(xr[c0 + off] - t);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 "u8);

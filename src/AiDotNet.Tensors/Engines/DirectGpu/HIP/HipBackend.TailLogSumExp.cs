@@ -10,7 +10,7 @@ public sealed partial class HipBackend : ITailLogSumExpBackend
     unsafe bool ITailLogSumExpBackend.TryTailLogSumExpForward(
         IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, int rows, int cols, int k)
     {
-        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK)
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols)
             return false;
         CompiledHipKdModule? mod = EnsureKnowledgeDistillationKernelsLoaded();
         if (mod is null || mod.TailLogSumExpForward == IntPtr.Zero)
@@ -41,7 +41,7 @@ public sealed partial class HipBackend : ITailLogSumExpBackend
     unsafe bool ITailLogSumExpBackend.TryTailLogSumExpBackward(
         IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, IGpuBuffer gradTail, IGpuBuffer gradX, int rows, int cols, int k)
     {
-        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK)
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols)
             return false;
         CompiledHipKdModule? mod = EnsureKnowledgeDistillationKernelsLoaded();
         if (mod is null || mod.TailLogSumExpBackward == IntPtr.Zero)

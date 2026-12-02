@@ -4,42 +4,32 @@ using AiDotNet.Tensors.Engines.Compilation.GeneratedKernels;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
 
-// The masked row logsumexp kernels (see ITailLogSumExpBackend): one 256-thread workgroup per row.
+// The masked row logsumexp kernels (see TailLogSumExpKernels for the structure): one 256-thread workgroup per row, the
+// row walked in 8192-column tiles with a shared bit mask of the tile's ids, any K.
 public sealed unsafe partial class VulkanBackend : ITailLogSumExpBackend
 {
     private static string? s_glslTailLogSumExpFwd;
     private static string? s_glslTailLogSumExpBwd;
 
-    // The row's ids, sorted into shared memory by rank (they are distinct), and a binary-search membership test.
+    // Clears the 256-word mask, then marks the ids of `row` that fall in columns c0 to c0 + 8191.
     private static string GlslTailLogSumExpCommon => GeneratedKernelUtf8.Decode(@"
-shared int s_ids[256];
-bool tail_lse_isnan(float v)
+shared uint s_mask[256];
+void tail_lse_mark(uint row, uint k, uint c0, uint tid)
 {
-    uint bits = floatBitsToUint(v);
-    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
-}
-bool tail_lse_in_set(uint k, int j)
-{
-    uint lo = 0u;
-    uint hi = k;
-    while (lo < hi)
-    {
-        uint mid = (lo + hi) >> 1u;
-        if (s_ids[mid] < j) lo = mid + 1u; else hi = mid;
-    }
-    return lo < k && s_ids[lo] == j;
-}
-void tail_lse_sort_ids(uint row, uint k, uint tid)
-{
+    s_mask[tid] = 0u;
+    memoryBarrierShared();
+    barrier();
     for (uint j = tid; j < k; j += 256u)
     {
-        int id = idx_buf[row * k + j];
-        uint rank = 0u;
-        for (uint m = 0u; m < k; m++) { int o = idx_buf[row * k + m]; rank += (o < id || (o == id && m < j)) ? 1u : 0u; }
-        s_ids[rank] = id;
+        int off = idx_buf[row * k + j] - int(c0);
+        if (off >= 0 && off < 8192) atomicOr(s_mask[uint(off) >> 5u], 1u << (uint(off) & 31u));
     }
     memoryBarrierShared();
     barrier();
+}
+bool tail_lse_marked(uint off)
+{
+    return ((s_mask[off >> 5u] >> (off & 31u)) & 1u) != 0u;
 }
 "u8);
 
@@ -57,6 +47,11 @@ layout(push_constant) uniform Params
 } p;
 shared float s_red[256];
 "u8) + GlslTailLogSumExpCommon + GeneratedKernelUtf8.Decode(@"
+bool tail_lse_isnan(float v)
+{
+    uint bits = floatBitsToUint(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
 float tail_lse_max(float a, float b)
 {
     if (tail_lse_isnan(a)) return a;
@@ -67,22 +62,36 @@ void main()
 {
     uint tid = gl_LocalInvocationID.x;
     float negInf = uintBitsToFloat(0xff800000u);
+    float posInf = uintBitsToFloat(0x7f800000u);
     for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x)
     {
-        tail_lse_sort_ids(row, p.k, tid);
         uint base = row * p.cols;
         float m = negInf;
-        for (uint j = tid; j < p.cols; j += 256u)
+        float s = 0.0;
+        bool sawNan = false;
+        for (uint c0 = 0u; c0 < p.cols; c0 += 8192u)
         {
-            if (tail_lse_in_set(p.k, int(j))) continue;
-            m = tail_lse_max(m, x_buf[base + j]);
+            tail_lse_mark(row, p.k, c0, tid);
+            uint width = min(p.cols - c0, 8192u);
+            for (uint off = tid; off < width; off += 256u)
+            {
+                if (tail_lse_marked(off)) continue;
+                float v = x_buf[base + c0 + off];
+                if (tail_lse_isnan(v)) { sawNan = true; continue; }
+                if (v == negInf) continue;
+                if (v > m) { s = s * exp(m - v) + 1.0; m = v; }
+                else if (m != posInf) s += exp(v - m);
+            }
+            memoryBarrierShared();
+            barrier();
         }
+        if (sawNan) m = uintBitsToFloat(0x7fc00000u);
         s_red[tid] = m;
         memoryBarrierShared();
         barrier();
-        for (uint s = 128u; s > 0u; s >>= 1u)
+        for (uint st = 128u; st > 0u; st >>= 1u)
         {
-            if (tid < s) s_red[tid] = tail_lse_max(s_red[tid], s_red[tid + s]);
+            if (tid < st) s_red[tid] = tail_lse_max(s_red[tid], s_red[tid + st]);
             memoryBarrierShared();
             barrier();
         }
@@ -90,21 +99,12 @@ void main()
         memoryBarrierShared();
         barrier();
         bool finite = (floatBitsToUint(mx) & 0x7f800000u) != 0x7f800000u;
-        float acc = 0.0;
-        if (finite)
-        {
-            for (uint j = tid; j < p.cols; j += 256u)
-            {
-                if (tail_lse_in_set(p.k, int(j))) continue;
-                acc += exp(x_buf[base + j] - mx);
-            }
-        }
-        s_red[tid] = acc;
+        s_red[tid] = (finite && m != negInf) ? s * exp(m - mx) : 0.0;
         memoryBarrierShared();
         barrier();
-        for (uint s = 128u; s > 0u; s >>= 1u)
+        for (uint st = 128u; st > 0u; st >>= 1u)
         {
-            if (tid < s) s_red[tid] += s_red[tid + s];
+            if (tid < st) s_red[tid] += s_red[tid + st];
             memoryBarrierShared();
             barrier();
         }
@@ -135,17 +135,21 @@ void main()
     uint tid = gl_LocalInvocationID.x;
     for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x)
     {
-        tail_lse_sort_ids(row, p.k, tid);
         uint base = row * p.cols;
         float t = tail_buf[row];
         float g = grad_tail_buf[row];
         bool none = floatBitsToUint(t) == 0xff800000u;
-        for (uint j = tid; j < p.cols; j += 256u)
+        for (uint c0 = 0u; c0 < p.cols; c0 += 8192u)
         {
-            grad_x_buf[base + j] = (none || tail_lse_in_set(p.k, int(j))) ? 0.0 : g * exp(x_buf[base + j] - t);
+            tail_lse_mark(row, p.k, c0, tid);
+            uint width = min(p.cols - c0, 8192u);
+            for (uint off = tid; off < width; off += 256u)
+            {
+                grad_x_buf[base + c0 + off] = (none || tail_lse_marked(off)) ? 0.0 : g * exp(x_buf[base + c0 + off] - t);
+            }
+            memoryBarrierShared();
+            barrier();
         }
-        memoryBarrierShared();
-        barrier();
     }
 }
 "u8);
@@ -153,7 +157,7 @@ void main()
     bool ITailLogSumExpBackend.TryTailLogSumExpForward(
         IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, int rows, int cols, int k)
     {
-        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK)
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols)
             return false;
         int workgroups = ComputeVulkanKdWorkgroups(rows);
         if (!CanLaunchGeneratedFused(3, 4u * sizeof(uint), workgroups))
@@ -178,7 +182,7 @@ void main()
     bool ITailLogSumExpBackend.TryTailLogSumExpBackward(
         IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, IGpuBuffer gradTail, IGpuBuffer gradX, int rows, int cols, int k)
     {
-        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK)
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols)
             return false;
         int workgroups = ComputeVulkanKdWorkgroups(rows);
         if (!CanLaunchGeneratedFused(5, 4u * sizeof(uint), workgroups))

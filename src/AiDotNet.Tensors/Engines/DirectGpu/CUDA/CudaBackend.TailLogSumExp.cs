@@ -10,7 +10,7 @@ public sealed partial class CudaBackend : ITailLogSumExpBackend
     unsafe bool ITailLogSumExpBackend.TryTailLogSumExpForward(
         IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, int rows, int cols, int k)
     {
-        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK)
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols)
             return false;
         if (!EnsureKnowledgeDistillationKernelsLoaded()
             || !_kernelCache.TryGetValue("tail_logsumexp_fwd_f32", out IntPtr kernel))
@@ -51,7 +51,7 @@ public sealed partial class CudaBackend : ITailLogSumExpBackend
     unsafe bool ITailLogSumExpBackend.TryTailLogSumExpBackward(
         IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, IGpuBuffer gradTail, IGpuBuffer gradX, int rows, int cols, int k)
     {
-        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK)
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols)
             return false;
         if (!EnsureKnowledgeDistillationKernelsLoaded()
             || !_kernelCache.TryGetValue("tail_logsumexp_bwd_f32", out IntPtr kernel))

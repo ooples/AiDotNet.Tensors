@@ -15,6 +15,7 @@ using AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
 using AiDotNet.Tensors.Engines.Gpu;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 
@@ -23,11 +24,16 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// log-softmax: the tail and its gradient against a float64 reference on the same float inputs, with nothing read back
 /// to the host between the forward and the gradient (a backend that declined the kernel would fall back to the CPU loop
 /// and show up as a download). Rows range from a broad softmax to one whose top-K hold all but about 1e-9 of the mass,
-/// and K from a few ids to 200 (more ids than one pass of the sorting threads covers on a narrow workgroup). Each test
-/// skips where its backend is unavailable; the CI lanes select by name (Metal, Vulkan, OpenCl, Hip, Cuda).
+/// and K from a few ids to 1000, past the 256-thread workgroup, with rows wider than one 8192-column tile. Each test
+/// skips where its backend is unavailable; the CI lanes select by name (Metal, Vulkan, OpenCl, Hip, Cuda, WebGpuDawn).
+/// A decline is made to throw (ThrowOnGpuKernelFallback), so a backend cannot pass by computing on the host.
 /// </summary>
 public sealed class TailLogSumExpBackendTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public TailLogSumExpBackendTests(ITestOutputHelper output) => _output = output;
+
     private static bool RequireGpu =>
         string.Equals(Environment.GetEnvironmentVariable("AIDOTNET_REQUIRE_GPU_TESTS"), "1", StringComparison.Ordinal);
 
@@ -80,7 +86,21 @@ public sealed class TailLogSumExpBackendTests
         Skip.IfNot(backend is ITailLogSumExpBackend, $"{backend.GetType().Name} has no masked logsumexp kernels.");
         using var engine = new DirectGpuTensorEngine(new DirectGpuEngine(backend, borrowsBackend: borrowed));
         Skip.IfNot(engine.IsGpuAvailable, "The backend did not initialize.");
-        foreach (var (rows, cols, k) in new[] { (13, 1000, 8), (5, 700, 200) })
+        bool savedStrict = DirectGpuTensorEngine.ThrowOnGpuKernelFallback;
+        DirectGpuTensorEngine.ThrowOnGpuKernelFallback = true;
+        try
+        {
+            CheckCases(engine, backend);
+        }
+        finally
+        {
+            DirectGpuTensorEngine.ThrowOnGpuKernelFallback = savedStrict;
+        }
+    }
+
+    private static void CheckCases(DirectGpuTensorEngine engine, IDirectGpuBackend backend)
+    {
+        foreach (var (rows, cols, k) in new[] { (13, 1000, 8), (5, 700, 200), (4, 20000, 300), (3, 3000, 1000) })
         {
             var (lsm, idArr) = Make(rows, cols, k, 17 + k);
             var w = Enumerable.Range(0, rows).Select(r => 0.5 + 0.1 * r).ToArray();
@@ -164,6 +184,24 @@ public sealed class TailLogSumExpBackendTests
         Check(backend, borrowed: false);
     }
 
+#if NET7_0_OR_GREATER
+    // WebGpuBackend's WGSL masked logsumexp modules, run on Dawn (dawn.node) with WebGpuBackend's uniforms and grid;
+    // buffers live on an OpenCL host (see DawnWebGpuTailBackend).
+    [SkippableFact]
+    public void WebGpuDawn_TailLogSumExp_matches_float64_on_the_device()
+    {
+        using var dawn = DawnWgslLauncher.TryCreate();
+        Skip.If(dawn is null, "Set AIDOTNET_WEBGPU_NODE_DIR to a directory with node_modules/webgpu (npm install webgpu).");
+        if (dawn is null) return;
+        using var host = new OpenClBackend(OpenClDevice);
+        Skip.IfNot(host.IsAvailable, "OpenCL (the buffer host) is not available.");
+        Check(new DawnWebGpuTailBackend(host, dawn), borrowed: true);
+        _output.WriteLine("Dispatched on Dawn: " + string.Join(", ", dawn.Dispatched.OrderBy(e => e.Key).Select(e => $"{e.Key} x{e.Value}")));
+        Assert.True(dawn.Dispatched.ContainsKey("TailLogSumExpFwd"), "The forward WGSL module never ran on Dawn.");
+        Assert.True(dawn.Dispatched.ContainsKey("TailLogSumExpBwd"), "The backward WGSL module never ran on Dawn.");
+    }
+#endif
+
     [SkippableFact]
     public void Vulkan_TailLogSumExp_matches_float64_on_the_device()
     {
@@ -228,9 +266,73 @@ public sealed class TailLogSumExpBackendTests
         }
     }
 
+    // A float call on a GPU backend that cannot run the kernel is never computed on the host quietly: it throws under
+    // the strict-fallback hook, and otherwise is counted as a fallback (and traced).
+    [Fact]
+    public void A_declined_masked_logsumexp_throws_under_strict_fallback_and_is_counted_otherwise()
+    {
+        bool saved = DirectGpuTensorEngine.ThrowOnGpuKernelFallback;
+        try
+        {
+            DirectGpuTensorEngine.ThrowOnGpuKernelFallback = true;
+            var ex = Assert.Throws<NotSupportedException>(
+                () => DirectGpuTensorEngine.DeclineTailLogSumExp("TailLogSumExp", "TestBackend", null));
+            Assert.Contains("TestBackend", ex.Message);
+
+            DirectGpuTensorEngine.ThrowOnGpuKernelFallback = false;
+            DirectGpuTensorEngine.DeclineTailLogSumExp("TailLogSumExpGradient", "TestBackend", null);
+            Assert.Contains(GpuLaunchProbe.Fallbacks, f => f.Contains("TailLogSumExpGradient"));
+        }
+        finally
+        {
+            DirectGpuTensorEngine.ThrowOnGpuKernelFallback = saved;
+        }
+    }
+
     private static void AssertBalanced(string source)
     {
         foreach (var (open, close) in new[] { ('(', ')'), ('{', '}'), ('[', ']') })
             Assert.Equal(source.Count(ch => ch == open), source.Count(ch => ch == close));
     }
 }
+
+#if NET7_0_OR_GREATER
+/// <summary>
+/// WebGpuBackend's masked logsumexp (its ITailLogSumExpBackend body: WgslTailLogSumExpFwd / Bwd, the same uniforms and
+/// min(4096, rows) workgroups) dispatched on Dawn; buffers live on an OpenCL host and every other operation is forwarded
+/// to it, as in DawnWebGpuKdBackend.
+/// </summary>
+internal sealed class DawnWebGpuTailBackend : DelegatingGpuBackend, ITailLogSumExpBackend
+{
+    private readonly OpenClBackend _host;
+    private readonly DawnWgslLauncher _dawn;
+
+    public DawnWebGpuTailBackend(OpenClBackend host, DawnWgslLauncher dawn) : base(host)
+    {
+        _host = host;
+        _dawn = dawn;
+    }
+
+    private static float U32Bits(int value) => BitConverter.UInt32BitsToSingle((uint)value);
+
+    // WebGpuBackend.ComputeWebGpuKdWorkgroups.
+    private static int Workgroups(int rows) => Math.Min(4096, Math.Max(1, rows));
+
+    bool ITailLogSumExpBackend.TryTailLogSumExpForward(IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, int rows, int cols, int k)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols) return false;
+        _dawn.Dispatch(_host, "TailLogSumExpFwd", WebGpuBackend.WgslTailLogSumExpFwd, "main", new[] { x, topIndices, tail },
+            new[] { U32Bits(rows), U32Bits(cols), U32Bits(k), 0f }, Workgroups(rows));
+        return true;
+    }
+
+    bool ITailLogSumExpBackend.TryTailLogSumExpBackward(IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, IGpuBuffer gradTail,
+        IGpuBuffer gradX, int rows, int cols, int k)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols) return false;
+        _dawn.Dispatch(_host, "TailLogSumExpBwd", WebGpuBackend.WgslTailLogSumExpBwd, "main", new[] { x, topIndices, tail, gradTail, gradX },
+            new[] { U32Bits(rows), U32Bits(cols), U32Bits(k), 0f }, Workgroups(rows));
+        return true;
+    }
+}
+#endif

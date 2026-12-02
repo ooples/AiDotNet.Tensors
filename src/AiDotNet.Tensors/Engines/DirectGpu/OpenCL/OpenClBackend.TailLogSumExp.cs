@@ -8,7 +8,7 @@ public sealed partial class OpenClBackend : ITailLogSumExpBackend
     bool ITailLogSumExpBackend.TryTailLogSumExpForward(
         IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, int rows, int cols, int k)
     {
-        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK)
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols)
             return false;
         CompiledOpenClKdModule? mod = EnsureKnowledgeDistillationKernelsLoaded(out DirectOpenClContext? context);
         if (mod is null || context is null || mod.TailLogSumExpForward is not { } kern || !kern.FitsDeviceLocalMemory)
@@ -34,7 +34,7 @@ public sealed partial class OpenClBackend : ITailLogSumExpBackend
     bool ITailLogSumExpBackend.TryTailLogSumExpBackward(
         IGpuBuffer x, IGpuBuffer topIndices, IGpuBuffer tail, IGpuBuffer gradTail, IGpuBuffer gradX, int rows, int cols, int k)
     {
-        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK)
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols)
             return false;
         CompiledOpenClKdModule? mod = EnsureKnowledgeDistillationKernelsLoaded(out DirectOpenClContext? context);
         if (mod is null || context is null || mod.TailLogSumExpBackward is not { } kern || !kern.FitsDeviceLocalMemory)
