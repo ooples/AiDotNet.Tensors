@@ -135,6 +135,23 @@ public sealed class FusedLinearSparseDistillationBackendTests
         Check(backend, borrowed: false);
     }
 
+#if NET7_0_OR_GREATER
+    /// <summary>
+    /// WebGPU's GEMM and sparse distillation WGSL kernels on Dawn (<see cref="DawnWebGpuKdBackend"/>), the rest of the
+    /// composition on the OpenCL host that holds the buffers. Needs AIDOTNET_WEBGPU_NODE_DIR and an OpenCL device.
+    /// </summary>
+    [SkippableFact]
+    public void WebGpuDawn_FusedLinearSparseDistillation_matches_the_reference_on_the_device()
+    {
+        using var dawn = DawnWgslLauncher.TryCreate();
+        Skip.If(dawn is null, "Set AIDOTNET_WEBGPU_NODE_DIR to a directory with node_modules/webgpu (npm install webgpu).");
+        if (dawn is null) return;
+        using var host = new OpenClBackend(OpenClDevice);
+        Skip.IfNot(host.IsAvailable, "OpenCL (the buffer host) is not available.");
+        Check(new DawnWebGpuKdBackend(host, dawn), borrowed: true);
+    }
+#endif
+
     [SkippableFact]
     public void Vulkan_FusedLinearSparseDistillation_matches_the_reference_on_the_device()
     {
