@@ -5051,7 +5051,10 @@ kernel void one_hot_kernel(device const float* indices [[buffer(0)]],
                            uint gid [[thread_position_in_grid]]) {
     if (gid >= batchSize * numClasses) return;
     uint b = gid / numClasses; uint c = gid % numClasses;
-    output[gid] = (uint(indices[b]) == c) ? 1.0f : 0.0f;
+    // The index truncated toward zero, as CUDA and OpenCL's (int) cast; uint() of a negative float is undefined, so
+    // a negative (ignore-index -1) or NaN index selects nothing instead of whatever the conversion gives.
+    float t = trunc(indices[b]);
+    output[gid] = (t >= 0.0f && t < float(numClasses) && uint(t) == c) ? 1.0f : 0.0f;
 }
 
 kernel void outer_product(device const float* a [[buffer(0)]],

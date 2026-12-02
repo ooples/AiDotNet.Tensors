@@ -1447,7 +1447,10 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= batchSize * numClasses) return;
     uint batch = idx / numClasses; uint cls = idx % numClasses;
-    b[idx] = (uint(a[batch]) == cls) ? 1.0 : 0.0;
+    // The index truncated toward zero, as CUDA and OpenCL's (int) cast. uint() of a negative float is undefined in
+    // GLSL (an AMD driver gave 0, so the ignore-index -1 selected class 0); a negative or NaN index selects nothing.
+    float t = trunc(a[batch]);
+    b[idx] = (t >= 0.0 && t < float(numClasses) && uint(t) == cls) ? 1.0 : 0.0;
 }";
 
     public static string DiagKernel => Header + TwoBufferLayout + @"

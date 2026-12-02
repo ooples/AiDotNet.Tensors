@@ -10614,7 +10614,10 @@ fn one_hot_kernel(@builtin(global_invocation_id) gid: vec3u) {
     let batch = shape_params.outer_size; let classes = shape_params.inner_size_a;
     if (idx >= batch * classes) { return; }
     let b = idx / classes; let c = idx % classes;
-    shape_out[idx] = select(0.0, 1.0, u32(shape_a[b]) == c);
+    // The index truncated toward zero, as CUDA and OpenCL's (int) cast. WGSL's u32() saturates a negative float to 0,
+    // so the ignore-index -1 selected class 0; a negative or NaN index selects nothing.
+    let t = trunc(shape_a[b]);
+    shape_out[idx] = select(0.0, 1.0, t >= 0.0 && t < f32(classes) && u32(t) == c);
 }
 
 @compute @workgroup_size(256)
