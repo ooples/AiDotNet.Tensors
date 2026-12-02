@@ -70,8 +70,13 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
         @builtin(workgroup_id) wid : vec3<u32>,
         @builtin(num_workgroups) numWg : vec3<u32>) {
     let tid : u32 = lid.x;
-    let negInf : f32 = bitcast<f32>(0xff800000u);
-    let posInf : f32 = bitcast<f32>(0x7f800000u);
+    // Through var, not a constant: Tint const-evaluates bitcast<f32>(constant) and rejects an infinite or NaN result.
+    var negInfBits : u32 = 0xff800000u;
+    var posInfBits : u32 = 0x7f800000u;
+    var nanBits : u32 = 0x7fc00000u;
+    let negInf : f32 = bitcast<f32>(negInfBits);
+    let posInf : f32 = bitcast<f32>(posInfBits);
+    let qnan : f32 = bitcast<f32>(nanBits);
     var row : u32 = wid.x;
     loop {
         if (row >= p.rows) { break; }
@@ -105,7 +110,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
             workgroupBarrier();
             c0 = c0 + 8192u;
         }
-        if (sawNan) { m = bitcast<f32>(0x7fc00000u); }
+        if (sawNan) { m = qnan; }
         s_red[tid] = m;
         workgroupBarrier();
         var st : u32 = 128u;
