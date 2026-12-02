@@ -1479,7 +1479,8 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
         }
     }
 
-    internal interface IMockKdBackend : IDirectGpuBackend, IKnowledgeDistillationBackend, IFusedRowKernelBackend
+    internal interface IMockKdBackend : IDirectGpuBackend, IKnowledgeDistillationBackend, IFusedRowKernelBackend,
+        ISparseDistillationTeacherGradientBackend
     {
     }
 
@@ -1489,6 +1490,7 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
         public int FullBwdCalls;
         public int SparseFwdCalls;
         public int SparseBwdCalls;
+        public int SparseTeacherGradCalls;
         public int TempSoftmaxTopKCalls;
         public int AccumulateComponentCalls;
         public int DownloadCalls;
@@ -1788,6 +1790,8 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
                     return ExecuteSparseFwd(callArgs);
                 case nameof(IKnowledgeDistillationBackend.TrySparseTopKDistillationLossBackward):
                     return ExecuteSparseBwd(callArgs);
+                case nameof(ISparseDistillationTeacherGradientBackend.TrySparseTopKDistillationTeacherGradient):
+                    return ExecuteSparseTeacherGrad(callArgs);
                 case nameof(IKnowledgeDistillationBackend.TryTemperatureSoftmaxTopK):
                     return ExecuteTempTopK(callArgs);
                 case nameof(IKnowledgeDistillationBackend.TryAccumulateDistillationComponents):
@@ -1971,6 +1975,64 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
                 float g = (float)(gradS[i] * upstream);
                 if (add) dst[i] += g;
                 else dst[i] = g;
+            }
+            return true;
+        }
+
+        // The gradient of the mean sparse Top-K + tail KL with respect to the teacher's top-K probabilities, from the
+        // logits (the mock's forward keeps no row statistics): per slot T²·w·(log q + 1 − log p_j) − T²·w·(log q_tail + 1 −
+        // log p_tail) over rows, with p the student's temperature softmax and p_tail its mass off the top-K ids.
+        private bool ExecuteSparseTeacherGrad(object?[] args)
+        {
+            if (_telemetry is null) return false;
+            _telemetry.SparseTeacherGradCalls++;
+            var s = Buf(args[0]).Data;
+            var q = Buf(args[1]).Data;
+            int rows = Convert.ToInt32(args[6]);
+            int cols = Convert.ToInt32(args[7]);
+            int k = Convert.ToInt32(args[8]);
+            var topIdx = ReadInt32(Buf(args[2]), rows * k);
+            float upstream = Buf(args[4]).Data[0];
+            var dst = Buf(args[5]).Data;
+            double temp = Convert.ToSingle(args[9]);
+            double softWeight = Convert.ToSingle(args[10]);
+            bool add = Convert.ToBoolean(args[11]);
+            double scale = upstream / (double)rows * softWeight * temp * temp;
+            for (int r = 0; r < rows; r++)
+            {
+                double max = double.NegativeInfinity;
+                for (int c = 0; c < cols; c++) max = Math.Max(max, s[r * cols + c]);
+                double sum = 0.0;
+                for (int c = 0; c < cols; c++) sum += Math.Exp((s[r * cols + c] - max) / temp);
+                double logSum = Math.Log(sum);
+                var isTop = new bool[cols];
+                double mass = 0.0;
+                for (int j = 0; j < k; j++)
+                {
+                    int id = topIdx[r * k + j];
+                    if (id >= 0 && id < cols) isTop[id] = true;
+                    mass += q[r * k + j];
+                }
+                double tailTerm = 0.0;
+                double qTail = Math.Max(0.0, 1.0 - mass);
+                if (k < cols && mass < 1.0 && qTail > 0.0)
+                {
+                    double tailSum = 0.0;
+                    for (int c = 0; c < cols; c++)
+                        if (!isTop[c]) tailSum += Math.Exp((s[r * cols + c] - max) / temp);
+                    tailTerm = Math.Log(qTail) + 1.0 - (Math.Log(tailSum) - logSum);
+                }
+                for (int j = 0; j < k; j++)
+                {
+                    double qj = q[r * k + j];
+                    int id = topIdx[r * k + j];
+                    double top = qj > 0.0 && id >= 0 && id < cols
+                        ? Math.Log(qj) + 1.0 - ((s[r * cols + id] - max) / temp - logSum)
+                        : 0.0;
+                    float g = (float)(scale * (top - tailTerm));
+                    if (add) dst[r * k + j] += g;
+                    else dst[r * k + j] = g;
+                }
             }
             return true;
         }
