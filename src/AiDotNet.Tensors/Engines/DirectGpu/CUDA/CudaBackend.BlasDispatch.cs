@@ -96,8 +96,9 @@ public sealed partial class CudaBackend : IGemmAutocastBackend
     /// down-convert them inside its kernel. Operands and results stay FP32 tensors, so
     /// nothing else in a step changes. A captured graph keeps the compute type its capture ran with. A 16-bit scope is
     /// refused (<see cref="GpuCapabilityUnavailableException"/>) where its GEMMs could not honour it: without cuBLAS (the
-    /// generated FP32 GEMM has no 16-bit path), or for operand casting to a type the device cannot convert to (BF16 below
-    /// compute capability 8.0), as torch.autocast refuses BF16 there.
+    /// generated FP32 GEMM has no 16-bit path), or for operand casting when no rounding kernel for the type loaded. BF16
+    /// operand casting below compute capability 8.0 (no BF16 conversion or tensor cores) rounds the operands in FP32 and
+    /// multiplies them with FP32 accumulation: the same products, without the tensor-core speed.
     /// </summary>
     IDisposable IGemmAutocastBackend.EnterGemmAutocast(Gpu.PrecisionMode precision, Gpu.MatMulAutocastMode mode)
     {
@@ -114,8 +115,7 @@ public sealed partial class CudaBackend : IGemmAutocastBackend
             throw new GpuCapabilityUnavailableException(
                 $"Matmul autocast to {precision} needs cuBLAS on CUDA; {DeviceName} runs the generated FP32 GEMM, which has no "
                 + "16-bit path.");
-        if (castType != 0
-            && !TryGetCastKernel(castType == CuBlasNative.CUDA_R_16BF ? FftElementType.BFloat16 : FftElementType.Float16, out _, out string? why))
+        if (castType != 0 && !TryGetAutocastCast(castType, out _, out string? why))
             throw new GpuCapabilityUnavailableException(
                 $"Matmul autocast cannot round GEMM operands to {precision} on {DeviceName}: {why}.");
         var scope = new GemmAutocastScope(this, compute == 0 ? 0 : compute | (castType << 8));

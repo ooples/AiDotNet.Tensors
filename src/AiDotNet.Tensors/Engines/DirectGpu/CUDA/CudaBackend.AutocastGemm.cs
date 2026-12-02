@@ -289,9 +289,11 @@ public sealed partial class CudaBackend
     /// split-K); a strided batch runs cublasGemmStridedBatchedEx; a GEMM fan-out slice runs the classic GemmEx on its
     /// own stream, with its scratch in that stream's order. The scratch comes from the backend's allocator (its OOM
     /// reclamation, memory accounting and budget); an allocation that still fails throws, as any other allocation does,
-    /// rather than run the GEMM unrounded. False -- nothing launched -- for an empty GEMM (nothing to round) and on a
-    /// device without the 16-bit conversion kernel (BF16 below compute capability 8.0): the caller then runs the fast
-    /// compute type, counted and warned about once per backend.
+    /// rather than run the GEMM unrounded. BF16 below compute capability 8.0 (no cvt.rn.bf16.f32, no BF16 tensor cores)
+    /// rounds the operands in FP32 instead (<see cref="TryGetAutocastCast"/>) and multiplies them with FP32
+    /// accumulation: the same products. False -- nothing launched -- for an empty GEMM (nothing to round) and on a
+    /// device with no rounding kernel for the type: the caller then runs the fast compute type, counted and warned about
+    /// once per backend.
     /// </summary>
     private unsafe bool TryCastAutocastGemm(bool transA, bool transB, int m, int n, int k, float alpha,
         IntPtr a, int lda, long strideA, IntPtr b, int ldb, long strideB, float beta, IntPtr c, int ldc, long strideC,
@@ -299,7 +301,7 @@ public sealed partial class CudaBackend
     {
         if (m <= 0 || n <= 0 || k <= 0 || batch <= 0) return false;
         var storage = castType == CuBlasNative.CUDA_R_16BF ? FftElementType.BFloat16 : FftElementType.Float16;
-        if (!TryGetCastKernel(storage, out IntPtr kernel, out string? why))
+        if (!TryGetAutocastCast(castType, out AutocastCast cast, out string? why))
         {
             System.Threading.Interlocked.Increment(ref _autocastCastDeclines);
             if (System.Threading.Interlocked.Exchange(ref _autocastCastDeclineWarned, 1) == 0)
@@ -311,7 +313,9 @@ public sealed partial class CudaBackend
         CastGemmObserver?.Invoke(new CastGemmRecord(castType, transA, transB, m, n, k, batch));
         long aCount = OperandSpan(transA ? k : m, transA ? m : k, lda, strideA, batch);
         long bCount = OperandSpan(transB ? n : k, transB ? k : n, ldb, strideB, batch);
-        int aWords = HalfWords(aCount, what), bWords = HalfWords(bCount, what);
+        IntPtr kernel = cast.Kernel;
+        bool widened = cast.Widened;
+        int aWords = CastWords(aCount, widened, what), bWords = CastWords(bCount, widened, what);
 
         IntPtr fanout = GemmLaunchStream;
         if (fanout == IntPtr.Zero)
@@ -326,10 +330,10 @@ public sealed partial class CudaBackend
             using var a16 = keptA is null ? AllocateStreamOrderedScratchBufferUninitialized(aWords) : null;
             using var b16 = keptB is null ? AllocateStreamOrderedScratchBufferUninitialized(bWords) : null;
             IntPtr a16h = keptA?.Handle ?? a16!.Handle, b16h = keptB?.Handle ?? b16!.Handle;
-            if (keptA is null || !aFilled) LaunchCast(kernel, a, a16h, aCount, _stream);
-            if (keptB is null || !bFilled) LaunchCast(kernel, b, b16h, bCount, _stream);
+            if (keptA is null || !aFilled) LaunchCast(kernel, a, a16h, aCount, _stream, widened);
+            if (keptB is null || !bFilled) LaunchCast(kernel, b, b16h, bCount, _stream, widened);
             RunCastGemm(transA, transB, m, n, k, alpha, a16h, lda, strideA, b16h, ldb, strideB, beta, c, ldc,
-                strideC, batch, castType, what, routed: true);
+                strideC, batch, castType, what, routed: true, widened);
             return true;
         }
 
@@ -340,10 +344,10 @@ public sealed partial class CudaBackend
         {
             a16p = AllocCastScratchOnStream(fanout, aWords, what);
             b16p = AllocCastScratchOnStream(fanout, bWords, what);
-            LaunchCast(kernel, a, a16p, aCount, fanout);
-            LaunchCast(kernel, b, b16p, bCount, fanout);
+            LaunchCast(kernel, a, a16p, aCount, fanout, widened);
+            LaunchCast(kernel, b, b16p, bCount, fanout, widened);
             RunCastGemm(transA, transB, m, n, k, alpha, a16p, lda, strideA, b16p, ldb, strideB, beta, c, ldc, strideC,
-                batch, castType, what, routed: false);
+                batch, castType, what, routed: false, widened);
             return true;
         }
         finally
@@ -355,13 +359,18 @@ public sealed partial class CudaBackend
 
     private unsafe void RunCastGemm(bool transA, bool transB, int m, int n, int k, float alpha, IntPtr a16, int lda,
         long strideA, IntPtr b16, int ldb, long strideB, float beta, IntPtr c, int ldc, long strideC, int batch,
-        int castType, string what, bool routed)
+        int castType, string what, bool routed, bool widened)
     {
+        // Widened operands are the 16-bit values held in FP32: an FP32 GEMM under the pedantic compute type (no TF32,
+        // no down-conversion) multiplies them exactly -- a product of two BF16 values fits FP32's significand -- and
+        // accumulates in FP32, as the 16-bit-input GEMM does. It takes the classic GemmEx: the measured routes are
+        // chosen for 16-bit inputs.
+        int inputType = widened ? CuBlasNative.CUDA_R_32F : castType;
+        int compute = widened ? CuBlasNative.CUBLAS_COMPUTE_32F_PEDANTIC : CuBlasNative.CUBLAS_COMPUTE_32F;
         if (batch == 1)
         {
-            var problem = new AutocastGemmProblem(transA, transB, m, n, k, lda, ldb, ldc, CuBlasNative.CUBLAS_COMPUTE_32F,
-                castType);
-            bool ok = routed ? RunAutocastGemmOnRoute(problem, a16, b16, c, alpha, beta)
+            var problem = new AutocastGemmProblem(transA, transB, m, n, k, lda, ldb, ldc, compute, inputType);
+            bool ok = routed && !widened ? RunAutocastGemmOnRoute(problem, a16, b16, c, alpha, beta)
                 : RunAutocastClassic(problem, a16, b16, c, alpha, beta);
             // The operands are already rounded: an FP32 GEMM on the original operands would silently drop the cast.
             if (!ok) throw new InvalidOperationException(what + " (autocast, cast operands): cuBLAS declined the GEMM.");
@@ -372,9 +381,56 @@ public sealed partial class CudaBackend
             CuBlasNative.cublasGemmStridedBatchedEx(_cublasHandle,
                 transA ? CublasOperation.Transpose : CublasOperation.None,
                 transB ? CublasOperation.Transpose : CublasOperation.None,
-                m, n, k, (IntPtr)(&alphaValue), a16, castType, lda, strideA, b16, castType, ldb, strideB,
+                m, n, k, (IntPtr)(&alphaValue), a16, inputType, lda, strideA, b16, inputType, ldb, strideB,
                 (IntPtr)(&betaValue), c, CuBlasNative.CUDA_R_32F, ldc, strideC, batch,
-                CuBlasNative.CUBLAS_COMPUTE_32F, CuBlasNative.CUBLAS_GEMM_DEFAULT), what + " (autocast, cast operands)");
+                compute, CuBlasNative.CUBLAS_GEMM_DEFAULT), what + " (autocast, cast operands)");
+    }
+
+    /// <summary>
+    /// How this device rounds an autocast GEMM's operands: <see cref="Kernel"/> takes (const float* source,
+    /// destination, int count). Not <see cref="Widened"/>: the destination is 16-bit storage (fftg_from_f32*, cvt.rn),
+    /// multiplied by cuBLAS on 16-bit inputs. <see cref="Widened"/>: the destination is FP32 holding the 16-bit value
+    /// (nfround_*, round to nearest even on the bits, every compute capability), multiplied by cuBLAS on FP32 inputs.
+    /// </summary>
+    private readonly record struct AutocastCast(IntPtr Kernel, bool Widened);
+
+    /// <summary>
+    /// The rounding an autocast GEMM's operands take to <paramref name="castType"/> (CUDA_R_16F or CUDA_R_16BF). BF16
+    /// below compute capability 8.0 -- Turing and older have neither cvt.rn.bf16.f32 nor BF16 tensor cores -- rounds in
+    /// FP32 (<see cref="AutocastCast.Widened"/>), as PyTorch emulates BF16 there: the products are those of the BF16
+    /// operands, accumulated in FP32. A device that has the BF16 type but whose conversion module failed to build is a
+    /// defect, and declines with its reason rather than fall back.
+    /// </summary>
+    private bool TryGetAutocastCast(int castType, out AutocastCast cast, out string? why)
+    {
+        var storage = castType == CuBlasNative.CUDA_R_16BF ? FftElementType.BFloat16 : FftElementType.Float16;
+        if (TryGetCastKernel(storage, out IntPtr kernel, out why))
+        {
+            cast = new AutocastCast(kernel, false);
+            return true;
+        }
+        cast = default;
+        if (storage != FftElementType.BFloat16 || !IsAvailable || FftElementTypeHardwareSupported(storage)) return false;
+        string round = GpuNarrowFloatKernelSource.Round(GpuElementType.BFloat16);
+        if (NarrowFloatKernelsReady(GpuElementType.BFloat16)
+            && _kernelCache.TryGetValue(round, out IntPtr rounding) && rounding != IntPtr.Zero)
+        {
+            cast = new AutocastCast(rounding, true);
+            why = null;
+            return true;
+        }
+        why += $"; the FP32 BF16 rounding kernel ({round}) is not loaded either";
+        return false;
+    }
+
+    // Whole floats of cast scratch for `count` operand elements: 16-bit storage, or FP32 when widened.
+    private static int CastWords(long count, bool widened, string what)
+    {
+        if (!widened) return HalfWords(count, what);
+        if (count > int.MaxValue)
+            throw new NotSupportedException(
+                $"{what} (autocast, cast operands): an operand of {count} elements is beyond one FP32 scratch buffer.");
+        return (int)count;
     }
 
     private bool TryGetCastKernel(FftElementType storage, out IntPtr kernel, out string? why)
@@ -444,15 +500,18 @@ public sealed partial class CudaBackend
         CuBlasNative.cuMemFreeAsync(pointer, stream);
     }
 
-    // The conversion kernel over `count` elements, in launches of at most 2^30 elements (its count is an int).
-    private unsafe void LaunchCast(IntPtr kernel, IntPtr source, IntPtr destination, long count, IntPtr stream)
+    // The conversion kernel over `count` elements, in launches of at most 2^30 elements (its count is an int). The
+    // destination holds 16-bit elements, or FP32 ones when `widened` (TryGetAutocastCast).
+    private unsafe void LaunchCast(IntPtr kernel, IntPtr source, IntPtr destination, long count, IntPtr stream,
+        bool widened = false)
     {
+        int destinationBytes = widened ? sizeof(float) : 2;
         const long chunk = 1L << 30;
         void** args = stackalloc void*[3];
         for (long offset = 0; offset < count; offset += chunk)
         {
             IntPtr src = (IntPtr)((long)source + offset * sizeof(float));
-            IntPtr dst = (IntPtr)((long)destination + offset * 2);
+            IntPtr dst = (IntPtr)((long)destination + offset * destinationBytes);
             int n = (int)Math.Min(chunk, count - offset);
             args[0] = &src;
             args[1] = &dst;

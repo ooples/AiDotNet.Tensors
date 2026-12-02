@@ -38,11 +38,28 @@ public sealed partial class CudaBackend
             ? castType == CuBlasNative.CUDA_R_16BF
             : AutocastComputeOf(state) == (int)CublasComputeType.Float32FastBF16;
         var storage = bf16 ? FftElementType.BFloat16 : FftElementType.Float16;
-        if (!TryGetCastKernel(storage, out System.IntPtr narrow, out string? why))
+        if (!TryGetAutocastCast(bf16 ? CuBlasNative.CUDA_R_16BF : CuBlasNative.CUDA_R_16F, out AutocastCast cast,
+                out string? why))
             throw new GpuCapabilityUnavailableException(
                 $"{what} under matmul autocast cannot round its operands to {storage}: {why}.");
-        System.IntPtr widen = RequireGenericFftKernel("fftg_to_f32" + storage.KernelSuffix(), storage);
         using var _ = PushContext();
+        if (cast.Widened)
+        {
+            // The rounding kernel writes the 16-bit value in FP32 directly.
+            var direct = AllocateStreamOrderedScratchBufferUninitialized(count);
+            try
+            {
+                LaunchCast(cast.Kernel, source.Handle, direct.Handle, count, _stream, widened: true);
+                return direct;
+            }
+            catch
+            {
+                direct.Dispose();
+                throw;
+            }
+        }
+        System.IntPtr narrow = cast.Kernel;
+        System.IntPtr widen = RequireGenericFftKernel("fftg_to_f32" + storage.KernelSuffix(), storage);
         using var half = AllocateStreamOrderedScratchBufferUninitialized(HalfWords(count, what));
         var rounded = AllocateStreamOrderedScratchBufferUninitialized(count);
         try
