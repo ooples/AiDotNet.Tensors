@@ -415,6 +415,82 @@ public class StreamingBf16InferenceTests
     }
 
     /// <summary>
+    /// Every way a streamed bf16 weight can reach the device gives the same bits:
+    /// <list type="bullet">
+    /// <item>straight from the page-locked store bytes;</item>
+    /// <item>through the staging chunks after the driver refuses to page-lock the store;</item>
+    /// <item>through the weight's fp32 buffer when the store is not page-locked and no staging chunk can be allocated;</item>
+    /// <item>from store bytes the pool paged out to its backing file and back in between passes.</item>
+    /// </list>
+    /// Host memory pressure is what selects the last three, so a forward under pressure must not differ from one
+    /// without it. Regression guard: this passes on the current code.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("refused")]
+    [InlineData("no-staging")]
+    [InlineData("paged")]
+    public void Gpu_streamed_bf16_weights_give_the_same_bits_on_every_upload_path(string path)
+    {
+        const int m = 37, k = 256, n = 384, layers = 3, passes = 3;
+        var probe = new DirectGpuTensorEngine();
+        bool cudaAvailable = probe.IsGpuAvailable && BackendOf(probe) is AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend;
+        probe.Dispose();
+        Skip.IfNot(cudaAvailable, "The upload paths are CUDA backend paths");
+        var x = Filled(new[] { m, k }, 1, v => v);
+        long layerBytes = 2L * k * n + 2L * n;
+
+        float[][] Run(string variant)
+        {
+            var gpu = new DirectGpuTensorEngine();
+            var cuda = BackendOf(gpu) as AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend
+                ?? throw new InvalidOperationException("no CUDA backend");
+            var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-bf16-inf-{Guid.NewGuid():N}");
+            WeightRegistry.Configure(new GpuOffloadOptions
+            {
+                StreamingBackingStorePath = dir,
+                // "paged": room for one layer's store bytes, so every pass pages the others in from the backing file.
+                StreamingPoolMaxResidentBytes = variant == "paged" ? layerBytes + 4096 : 64L * 1024 * 1024,
+                StreamingStoreDtype = StreamingStoreDtype.Bf16,
+            });
+            WeightRegistry.SetStreamingExecutionTraining(false);
+            try
+            {
+                // "no-staging": the store is not page-locked and no staging chunk can be allocated either.
+                if (variant is "refused" or "no-staging") cuda.RefuseWeightHostRegistrationForTest();
+                if (variant == "no-staging") cuda.FailWeightStreamChunksForTest = true;
+                var w = new Tensor<float>[layers];
+                var b = new Tensor<float>[layers];
+                for (int l = 0; l < layers; l++)
+                {
+                    w[l] = Stream(Filled(new[] { k, n }, 2 + l, v => v));
+                    b[l] = Stream(Filled(new[] { n }, 7 + l, v => v));
+                }
+                // A 1-byte budget keeps no device copy: every use streams.
+                gpu.Bf16WeightDeviceBudgetBytes = 1;
+                long direct0 = cuda.WeightHostDirectBytes, reads0 = WeightRegistry.GetStreamingReport().DiskReadCount;
+                var outputs = new float[passes * layers][];
+                for (int pass = 0; pass < passes; pass++)
+                    for (int l = 0; l < layers; l++)
+                        outputs[pass * layers + l] = gpu.FusedLinear(x, w[l], b[l], FusedActivationType.None).ToArray();
+                long direct = cuda.WeightHostDirectBytes - direct0, reads = WeightRegistry.GetStreamingReport().DiskReadCount - reads0;
+                // Each arm took the path it names.
+                if (variant == "direct") Assert.True(direct > 0, "no weight was copied from page-locked store bytes");
+                if (variant is "refused" or "no-staging") Assert.Equal(0L, direct);
+                if (variant == "paged") Assert.True(reads > 0, "the pool paged nothing back in");
+                return outputs;
+            }
+            finally { gpu.Dispose(); Cleanup(dir); }
+        }
+
+        var reference = Run("direct");
+        var actual = Run(path);
+        for (int o = 0; o < reference.Length; o++)
+            for (int i = 0; i < reference[o].Length; i++)
+                Assert.True(TestHelpers.MathCompat.SingleToInt32Bits(reference[o][i]) == TestHelpers.MathCompat.SingleToInt32Bits(actual[o][i]),
+                    $"{path}: pass {o / layers} layer {o % layers} [{i}] {actual[o][i]:R} vs {reference[o][i]:R}");
+    }
+
+    /// <summary>
     /// A streamed bf16 weight whose store bytes are resident is copied to the device straight from those bytes, page-locked
     /// once, with no staging copy: the host used to copy every streamed weight into small page-locked chunks first, and
     /// that copy (not the transfer or the kernels) took most of a forward over a mixture-of-experts teacher whose banks
