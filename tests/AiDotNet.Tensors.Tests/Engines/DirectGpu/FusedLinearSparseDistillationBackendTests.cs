@@ -152,7 +152,7 @@ public sealed class FusedLinearSparseDistillationBackendTests
                 engine.UploadToGpu(x.Hidden, GpuTensorRole.Input), engine.UploadToGpu(x.Weight, GpuTensorRole.Weight),
                 x.Bias is null ? null : engine.UploadToGpu(x.Bias, GpuTensorRole.Weight),
                 engine.UploadToGpu(x.Probs, GpuTensorRole.Input), x.Ids, x.Labels, c.Temperature, c.Alpha);
-            Assert.True(float.IsFinite(loss.ToArray()[0]));
+            Assert.True(AiDotNet.Tensors.Tests.TestHelpers.MathCompat.IsFinite(loss.ToArray()[0]));
         }
         finally
         {
