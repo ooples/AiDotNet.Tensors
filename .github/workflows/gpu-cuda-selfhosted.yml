@@ -237,7 +237,9 @@ jobs:
     # keeps, drop what is stale or regenerable when space is short, and stop with the measurements if it is still short.
     - name: Runner disk
       run: |
-        $minFreeGb = 20
+        # Measured 2026-12-02 by the "Runner disk use" step (run 46882634541): the full suite on rtx3080-cuda used at most
+        # 13 GB; cuda-sm89 used 0.1 GB. 16 GB keeps a margin over that without failing gtx1660ti-cuda, which has ~16-21 GB.
+        $minFreeGb = 16
         $drive = Split-Path -Qualifier $env:GITHUB_WORKSPACE
         function Free-Gb { [math]::Round((Get-PSDrive ($drive.TrimEnd(':'))).Free / 1GB, 1) }
         function Size-Gb([string] $path) {
