@@ -171,6 +171,13 @@ public partial class CpuEngine
         return e.Reshape(loss, new[] { 1 });
     }
 
+    /// <summary>
+    /// A row block of a chunk operand. The host kernels read dense, zero-offset storage, so the block is copied here; a
+    /// GPU engine returns the view itself, which its kernels read on the device.
+    /// </summary>
+    internal virtual Tensor<T> FusedSparseDistillationRowBlock<T>(Tensor<T> tensor, int start, int rows)
+        => TensorNarrow(tensor, 0, start, rows).Contiguous();
+
     private static readonly GradientTapeOptions PrivateChunkTapeOptions = new GradientTapeOptions { SuppressArenaScope = true };
 
     /// <summary>The gradients the chunked forward computed for a unit upstream gradient; handed out once.</summary>
@@ -296,12 +303,23 @@ public partial class CpuEngine
             dProbs = Recompute(probsGradOnly: true).TeacherTopProbs;
         }
 
-        // Scaled by the upstream gradient on the engine, so a device-resident upstream is never read back.
-        var g = engine.Reshape(gradOutput, new[] { 1 });
+        // Scaled by the upstream gradient. A host upstream (the usual loss seed) is read as a scalar, and a unit one
+        // leaves the gradients as they are: broadcasting a host scalar against device gradients would bring them back to
+        // the host. A device-resident upstream is applied on the engine, never read back.
+        var numOps = MathHelper.GetNumericOperations<T>();
+        bool hostUpstream = !gradOutput.IsGpuResident;
+        T upstream = hostUpstream ? gradOutput.GetDataArray()[0] : numOps.One;
+        bool unit = hostUpstream && numOps.Equals(upstream, numOps.One);
         Tensor<T> Scale(Tensor<T> grad)
         {
+            if (unit) return grad;
             using (new NoGradScope<T>())
-                return engine.TensorMultiply(grad, engine.TensorBroadcastTo(g, (int[])grad._shape.Clone()));
+            {
+                return hostUpstream
+                    ? engine.TensorMultiplyScalar(grad, upstream)
+                    : engine.TensorMultiply(grad, engine.TensorBroadcastTo(
+                        engine.Reshape(gradOutput, new[] { 1 }), (int[])grad._shape.Clone()));
+            }
         }
 
         void Give(Tensor<T>? grad, int index)
@@ -350,14 +368,25 @@ public partial class CpuEngine
             Tensor<T> hc, qc;
             Tensor<int> ic;
             Tensor<int>? tc;
-            Tensor<T> z;
+            Tensor<T> qk;
             using (new NoGradScope<T>())
             {
-                hc = whole ? hidden : TensorNarrow(hidden, 0, start, rows).Contiguous();
-                qc = whole ? teacherTopProbs : TensorNarrow(teacherTopProbs, 0, start, rows).Contiguous();
+                hc = whole ? hidden : FusedSparseDistillationRowBlock(hidden, start, rows);
+                qc = whole ? teacherTopProbs : FusedSparseDistillationRowBlock(teacherTopProbs, start, rows);
                 ic = whole ? teacherTopIndices : TensorNarrow(teacherTopIndices, 0, start, rows).Contiguous();
                 tc = trueTargetIndices is null ? null
                     : whole ? trueTargetIndices : TensorNarrow(trueTargetIndices, 0, start, rows).Contiguous();
+                // The probabilities enter the private tape below as an object of their own, never the caller's tensor.
+                qk = whole && needGrads ? TensorNarrow(qc, 0, 0, rows) : qc;
+            }
+
+            // The chunk's temporaries (its logits, their gradient, the loss op's state) go back to the pool when the chunk
+            // ends instead of waiting for a collection: on a GPU engine, device buffers held until finalization pushed every
+            // step into memory-budget reclamation. What outlives the chunk is kept.
+            using var chunkScope = TensorScope.Begin();
+            Tensor<T> z;
+            using (new NoGradScope<T>())
+            {
                 z = TensorMatMul(hc, weight);
                 // Out of place: an in-place add on a device-resident tensor would update a host copy only.
                 if (bias is not null) z = TensorBroadcastAdd(z, bias);
@@ -373,24 +402,12 @@ public partial class CpuEngine
             else
             {
                 // A private tape differentiates the sparse loss for this chunk. It sees only tensors of its own: the
-                // logits are fresh, and the teacher probabilities enter as a copy when the chunk is the caller's whole
-                // tensor, so the private walk never touches the gradient slot of anything on an enclosing tape. When this
-                // runs inside an enclosing backward (a recompute), that backward's no-grad suppression is lifted and its
-                // thread-wide gradient tables and source filters are set aside for the private walk, then restored. The
-                // private tape never manages an arena or a training step: inside an enclosing backward it sees no parent
-                // and would otherwise reset the arena that the enclosing pass (and these results) live in.
-                // A copy of its own, not Clone(): a copy-on-write clone puts the caller's tensor in an alias family,
-                // and a later read that leases its array detaches it and advances its version, so every tape entry
-                // that recorded it would see an in-place mutation that never happened.
-                Tensor<T> qk = qc;
-                if (whole)
-                {
-                    using (new NoGradScope<T>())
-                    {
-                        qk = new Tensor<T>((int[])qc._shape.Clone());
-                        TensorCopy(qc, qk);
-                    }
-                }
+                // logits are fresh, and the teacher probabilities enter as a view of their own when the chunk is the
+                // caller's whole tensor, so the private walk never touches the gradient slot of anything on an enclosing
+                // tape. When this runs inside an enclosing backward (a recompute), that backward's no-grad suppression is
+                // lifted and its thread-wide gradient tables and source filters are set aside for the private walk, then
+                // restored. The private tape never manages an arena or a training step: inside an enclosing backward it
+                // sees no parent and would otherwise reset the arena that the enclosing pass (and these results) live in.
                 int savedSuppression = NoGradScope<T>.SuspendSuppression();
                 var savedIndexed = DifferentiableOps._indexedGrads;
                 var savedSparse = DifferentiableOps._indexedSparseGrads;
@@ -420,20 +437,26 @@ public partial class CpuEngine
                         {
                             if (probsGradOnly)
                             {
-                                tape.Retain(dz);
-                                dProbsChunks.Add(dz);
+                                var dpc = chunkScope.Keep(dz);
+                                tape.Retain(dpc);
+                                dProbsChunks.Add(dpc);
                             }
                             else
                             {
-                                var dhc = TensorMatMulTransposed(dz, weight);
+                                var dhc = chunkScope.Keep(TensorMatMulTransposed(dz, weight));
                                 tape.Retain(dhc);
                                 dHiddenChunks.Add(dhc);
                                 if (computeReadoutGrads)
                                 {
                                     var dwc = TensorMatMul(TensorTranspose(hc), dz);
-                                    dWeight = Accumulate(tape, dWeight, dwc);
+                                    dWeight = chunkScope.Keep(dWeight is null ? dwc : TensorAdd(dWeight, dwc));
+                                    tape.Retain(dWeight);
                                     if (bias is not null)
-                                        dBias = Accumulate(tape, dBias, ReduceSum(dz, new[] { 0 }, keepDims: false));
+                                    {
+                                        var dbc = ReduceSum(dz, new[] { 0 }, keepDims: false);
+                                        dBias = chunkScope.Keep(dBias is null ? dbc : TensorAdd(dBias, dbc));
+                                        tape.Retain(dBias);
+                                    }
                                 }
                             }
                         }
@@ -450,21 +473,13 @@ public partial class CpuEngine
             using (new NoGradScope<T>())
             {
                 var part = TensorMultiplyScalar(Reshape(chunkLoss, new[] { 1 }), share);
-                total = total is null ? part : TensorAdd(total, part);
+                total = chunkScope.Keep(total is null ? part : TensorAdd(total, part));
             }
         }
 
         var loss = total ?? throw new InvalidOperationException("FusedLinearSparseTopKTailDistillationLoss saw no rows.");
         if (!needGrads)
             return (loss, null);
-
-        // The running sum of a readout gradient, which outlives the private tape it is computed under.
-        Tensor<T> Accumulate(GradientTape<T> tape, Tensor<T>? sum, Tensor<T> chunk)
-        {
-            var next = sum is null ? chunk : TensorAdd(sum, chunk);
-            tape.Retain(next);
-            return next;
-        }
 
         Tensor<T> Joined(List<Tensor<T>> parts)
         {
