@@ -119,11 +119,20 @@ public sealed class InPlaceOnDeviceResidentTensorTests
             gpu.UploadToGpu(right, AiDotNet.Tensors.Engines.Gpu.GpuTensorRole.Weight));
         Apply(gpu, gpu, throughInterface, op, got);
 
+        // Read twice: through a device op that consumes the tensor's device buffer (where a host-only write leaves the
+        // old values), and on the host.
+        var zeros = gpu.UploadToGpu(new Tensor<float>(new[] { Rows, Cols }), AiDotNet.Tensors.Engines.Gpu.GpuTensorRole.Input);
+        var throughDevice = gpu.TensorAdd(got, zeros);
         var w = want.ToArray();
-        var g = got.ToArray();
-        Assert.Equal(w.Length, g.Length);
-        for (int i = 0; i < w.Length; i++)
-            Assert.True(Math.Abs(w[i] - g[i]) <= 1e-4f + 1e-4f * Math.Abs(w[i]),
-                $"{op} ({(throughInterface ? "IEngine" : "CpuEngine reference")}): element {i} is {g[i]}, expected {w[i]}.");
+        Compare(w, throughDevice.ToArray(), "read through a device op");
+        Compare(w, got.ToArray(), "read on the host");
+
+        void Compare(float[] expected, float[] actual, string route)
+        {
+            Assert.Equal(expected.Length, actual.Length);
+            for (int i = 0; i < expected.Length; i++)
+                Assert.True(Math.Abs(expected[i] - actual[i]) <= 1e-4f + 1e-4f * Math.Abs(expected[i]),
+                    $"{op} ({(throughInterface ? "IEngine" : "CpuEngine reference")}, {route}): element {i} is {actual[i]}, expected {expected[i]}.");
+        }
     }
 }
