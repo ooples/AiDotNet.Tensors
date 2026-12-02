@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using System.Linq;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
@@ -178,7 +179,7 @@ public sealed class TailLogSumExpBackendTests
     [SkippableFact]
     public void Metal_TailLogSumExp_matches_float64_on_the_device()
     {
-        Skip.IfNot(OperatingSystem.IsMacOS() || OperatingSystem.IsIOS(), "Metal is only available on macOS/iOS.");
+        Skip.IfNot(RuntimeInformation.IsOSPlatform(OSPlatform.OSX), "Metal is only available on macOS.");
         var backend = new MetalBackend();
         if (!backend.IsAvailable) { backend.Dispose(); Skip.If(true, "Metal is not available."); return; }
         Check(backend, borrowed: false);
