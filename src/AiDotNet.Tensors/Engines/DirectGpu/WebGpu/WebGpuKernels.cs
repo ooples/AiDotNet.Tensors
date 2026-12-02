@@ -429,11 +429,159 @@ struct Params {
 }
 @group(0) @binding(2) var<uniform> params: Params;
 
+// sin, cos and tan to about 1 ulp for every float: the same algorithm as the Vulkan kernels
+// (VulkanGlslKernels.AccurateTrigFunctions). WGSL's sin / cos / tan promise only an absolute 2^-11 inside [-pi, pi]
+// (on Dawn sin(6302170) came back 0.383 for -0.048). |x| = n*pi/2 + r, |r| <= pi/4, is reduced exactly in integers
+// (Payne-Hanek over the 96 bits of 2/pi that matter for x's exponent), r is rounded to float in integers, and the
+// cephes minimax polynomials evaluate on [-pi/4, pi/4] with add and multiply, which WGSL rounds correctly.
+var<private> ACC_TWO_OVER_PI: array<u32, 8> = array<u32, 8>(0xA2F9836Eu, 0x4E441529u, 0xFC2757D1u, 0xF534DDC0u,
+    0xDB629599u, 0x3C439041u, 0xFE5163ABu, 0xDEBBC561u);
+
+// a * b as (high word, low word).
+fn acc_mul_wide(a: u32, b: u32) -> vec2<u32> {
+    let a0 = a & 0xFFFFu; let a1 = a >> 16u; let b0 = b & 0xFFFFu; let b1 = b >> 16u;
+    let p00 = a0 * b0; let p01 = a0 * b1; let p10 = a1 * b0; let p11 = a1 * b1;
+    let mid = (p00 >> 16u) + (p01 & 0xFFFFu) + (p10 & 0xFFFFu);
+    return vec2<u32>(p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u), (mid << 16u) | (p00 & 0xFFFFu));
+}
+
+// Word k (from the least significant) of the 128-bit product p = (p.x:p.y:p.z:p.w), zero above it.
+fn acc_word(p: vec4<u32>, k: i32) -> u32 {
+    if (k == 0) { return p.w; }
+    if (k == 1) { return p.z; }
+    if (k == 2) { return p.y; }
+    if (k == 3) { return p.x; }
+    return 0u;
+}
+
+// Bits [top - 32, top) of p; bits below 0 read as zero.
+fn acc_bits32(p: vec4<u32>, top: i32) -> u32 {
+    let lo = top - 32;
+    if (lo < 0) { return acc_word(p, 0) << u32(-lo); }
+    let k = lo >> 5u;
+    let off = u32(lo & 31);
+    if (off == 0u) { return acc_word(p, k); }
+    return (acc_word(p, k) >> off) | (acc_word(p, k + 1) << (32u - off));
+}
+
+struct AccReduced { r: f32, n: u32 }
+
+// ax = n*pi/2 + r for a finite ax > pi/4: r (|r| <= pi/4) and the quadrant n mod 4.
+fn acc_reduce(ax: f32) -> AccReduced {
+    let bits = bitcast<u32>(ax);
+    let e = i32(bits >> 23u) - 150;                          // ax = m * 2^e, 2^23 <= m < 2^24
+    let m = (bits & 0x7FFFFFu) | 0x800000u;
+    // Bits of 2/pi with weight 2^-i for i < e - 1 turn m*2^e into multiples of 4: the window starts past them.
+    let i0 = max(1, e - 1);
+    let q = (i0 - 1) >> 5u;
+    let o = u32((i0 - 1) & 31);
+    var w0 = ACC_TWO_OVER_PI[q];
+    var w1 = ACC_TWO_OVER_PI[q + 1];
+    var w2 = ACC_TWO_OVER_PI[q + 2];
+    if (o != 0u) {
+        let w3 = ACC_TWO_OVER_PI[q + 3];
+        w0 = (w0 << o) | (w1 >> (32u - o));
+        w1 = (w1 << o) | (w2 >> (32u - o));
+        w2 = (w2 << o) | (w3 >> (32u - o));
+    }
+    // p = m * (w0:w1:w2), and ax * 2/pi = p * 2^-s (mod 4).
+    let t0 = acc_mul_wide(m, w0);
+    let t1 = acc_mul_wide(m, w1);
+    let t2 = acc_mul_wide(m, w2);
+    let r2 = t2.x + t1.y;
+    let c1 = select(0u, 1u, r2 < t2.x);
+    let r1a = t1.x + t0.y;
+    let c2 = select(0u, 1u, r1a < t1.x);
+    let r1 = r1a + c1;
+    let c3 = select(0u, 1u, r1 < r1a);
+    let p = vec4<u32>(t0.x + c2 + c3, r1, r2, t2.y);
+    let s = i0 + 95 - e;
+    var n = acc_bits32(p, s + 32) & 3u;
+    var g0 = acc_bits32(p, s);
+    var g1 = acc_bits32(p, s - 32);
+    var g2 = acc_bits32(p, s - 64);
+    let negative = (g0 & 0x80000000u) != 0u;
+    if (negative) {                                          // fraction >= 1/2: the next quadrant, with r < 0
+        n = (n + 1u) & 3u;
+        g2 = ~g2 + 1u;
+        let b2 = select(0u, 1u, g2 == 0u);
+        g1 = ~g1 + b2;
+        let b1 = select(0u, 1u, b2 == 1u && g1 == 0u);
+        g0 = ~g0 + b1;
+    }
+    var lz: i32;
+    var mant: u32;
+    if (g0 != 0u) {
+        let z = 31u - firstLeadingBit(g0);
+        if (z == 0u) { mant = g0; } else { mant = (g0 << z) | (g1 >> (32u - z)); }
+        lz = i32(z);
+    } else if (g1 != 0u) {
+        let z = 31u - firstLeadingBit(g1);
+        if (z == 0u) { mant = g1; } else { mant = (g1 << z) | (g2 >> (32u - z)); }
+        lz = 32 + i32(z);
+    } else if (g2 != 0u) {
+        let z = 31u - firstLeadingBit(g2);
+        mant = g2 << z;
+        lz = 64 + i32(z);
+    } else {
+        return AccReduced(0.0, n);
+    }
+    // r = fraction * pi/2 = (ph:pl) * 2^-(63 + lz), from mant * 2^-(32 + lz) times pi/2 = 0xC90FDAA2 * 2^-31,
+    // rounded to 24 bits in integers (round half to even, the low word as sticky).
+    let pr = acc_mul_wide(mant, 0xC90FDAA2u);
+    var ph = pr.x;
+    var pl = pr.y;
+    var k = 0;
+    if (ph < 0x80000000u) { ph = (ph << 1u) | (pl >> 31u); pl = pl << 1u; k = 1; }
+    var q24 = ph >> 8u;
+    let rem = ph & 0xFFu;
+    if (rem > 0x80u || (rem == 0x80u && (pl != 0u || (q24 & 1u) != 0u))) { q24 = q24 + 1u; }
+    var r = ldexp(f32(q24), -(23 + lz + k));
+    if (negative) { r = -r; }
+    return AccReduced(r, n);
+}
+
+fn acc_sin_poly(r: f32) -> f32 { let z = r * r; return r + r * z * (-1.6666654611e-1 + z * (8.3321608736e-3 + z * -1.9515295891e-4)); }
+fn acc_cos_poly(r: f32) -> f32 { let z = r * r; return 1.0 - 0.5 * z + z * z * (4.166664568298827e-2 + z * (-1.388731625493765e-3 + z * 2.443315711809948e-5)); }
+fn acc_tan_poly(r: f32) -> f32 { let z = r * r; return r + r * z * (3.33331568548e-1 + z * (1.33387994085e-1 + z * (5.34112807005e-2 + z * (2.44301354525e-2 + z * (3.11992232697e-3 + z * 9.38540185543e-3))))); }
+
+fn acc_sin(x: f32) -> f32 {
+    let ux = bitcast<u32>(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) { return bitcast<f32>(ux | 0x7FC00000u); }   // NaN for NaN and +-infinity
+    if (ux < 0x39800000u) { return x; }                       // |x| < 2^-12: sin x rounds to x (keeps -0)
+    if (ux <= 0x3F490FDBu) { return acc_sin_poly(x); }        // |x| <= pi/4
+    let red = acc_reduce(bitcast<f32>(ux));
+    var v = select(acc_cos_poly(red.r), acc_sin_poly(red.r), (red.n & 1u) == 0u);
+    if ((red.n & 2u) != 0u) { v = -v; }
+    return select(v, -v, x < 0.0);
+}
+
+fn acc_cos(x: f32) -> f32 {
+    let ux = bitcast<u32>(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) { return bitcast<f32>(ux | 0x7FC00000u); }
+    if (ux <= 0x3F490FDBu) { return acc_cos_poly(x); }
+    let red = acc_reduce(bitcast<f32>(ux));
+    let v = select(acc_sin_poly(red.r), acc_cos_poly(red.r), (red.n & 1u) == 0u);
+    return select(v, -v, ((red.n + 1u) & 2u) != 0u);
+}
+
+fn acc_tan(x: f32) -> f32 {
+    let ux = bitcast<u32>(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) { return bitcast<f32>(ux | 0x7FC00000u); }
+    if (ux < 0x39800000u) { return x; }                       // |x| < 2^-12: tan x rounds to x
+    if (ux <= 0x3F490FDBu) { return acc_tan_poly(x); }
+    let red = acc_reduce(bitcast<f32>(ux));
+    let t = acc_tan_poly(red.r);
+    var v = t;
+    if ((red.n & 1u) != 0u) { v = -1.0 / t; }                 // tan(r + pi/2) = -1 / tan(r)
+    return select(v, -v, x < 0.0);
+}
+
 @compute @workgroup_size(256)
 fn sin_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
-        B[idx] = sin(A[idx]);
+        B[idx] = acc_sin(A[idx]);
     }
 }
 
@@ -441,7 +589,7 @@ fn sin_op(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn cos_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
-        B[idx] = cos(A[idx]);
+        B[idx] = acc_cos(A[idx]);
     }
 }
 
@@ -449,7 +597,7 @@ fn cos_op(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn tan_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
-        B[idx] = tan(A[idx]);
+        B[idx] = acc_tan(A[idx]);
     }
 }
 
