@@ -270,6 +270,13 @@ jobs:
             if (Test-Path -LiteralPath $path) { Write-Output "Low on space: clearing $path"; Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
           }
         }
+        if ((Free-Gb) -lt $minFreeGb) {
+          # Still short: the NuGet global packages folder is the next largest regenerable cache. This job's restore
+          # downloads what it needs again, which costs minutes, not a failed run. (gtx1660ti-cuda stopped at 19.6 GB
+          # with 5.1 GB of packages still on disk.)
+          $packages = Join-Path $env:USERPROFILE '.nuget\packages'
+          if (Test-Path -LiteralPath $packages) { Write-Output "Still low on space: clearing $packages"; Remove-Item -LiteralPath $packages -Recurse -Force -ErrorAction SilentlyContinue }
+        }
         $free = Free-Gb
         if ($free -lt $minFreeGb) {
           & $report

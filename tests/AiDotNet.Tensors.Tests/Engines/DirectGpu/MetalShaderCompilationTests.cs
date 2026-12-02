@@ -33,7 +33,7 @@ public sealed class MetalShaderCompilationTests
     {
         yield return ("ElementWise", () => MetalKernels.ElementWiseKernels, false);
         yield return ("Activation", () => MetalKernels.ActivationKernels, false);
-        yield return ("Trig", () => MetalKernels.TrigKernels, false);
+        yield return ("Trig", () => MetalKernels.TrigKernels, true);
         yield return ("Reduction", () => MetalKernels.ReductionKernels, false);
         yield return ("Matrix", () => MetalKernels.MatrixKernels, false);
         yield return ("Normalization", () => MetalKernels.NormalizationKernels, false);

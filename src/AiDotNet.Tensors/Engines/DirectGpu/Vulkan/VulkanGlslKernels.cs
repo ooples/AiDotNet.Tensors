@@ -30,13 +30,14 @@ float ieee_atan2(float y, float x) {
 }
 ";
 
-    // sin and cos to about 1 ulp for every float. GLSL's sin/cos carry no precision guarantee (the spec only bounds
+    // sin, cos and tan to about 1 ulp for every float. GLSL's sin/cos carry no precision guarantee (the spec only bounds
     // the absolute error by 2^-11 inside [-pi, pi]): on an AMD Radeon Vulkan driver they were off by 2.7e-6 absolute at
     // |x| = 30, 7e-3 at 1e5 and returned garbage past 1e7, so sin of a value near a multiple of pi came out hundreds of
     // thousands of ulp from the CPU (Math.Sin rounded to float). Here |x| = n*pi/2 + r, |r| <= pi/4, is reduced exactly
     // in integers (Payne-Hanek: x = m*2^e, and only the 96 bits of 2/pi that can change (x*2/pi) mod 4 are multiplied
     // in, which leaves the fraction to far below the closest a float comes to a multiple of pi/2), then the cephes
-    // minimax polynomials evaluate sin / cos on [-pi/4, pi/4]. Only add and multiply, which Vulkan rounds correctly.
+    // minimax polynomials evaluate sin / cos / tan on [-pi/4, pi/4] (tan takes -1/tan(r) in the odd quadrants). The
+    // reduced argument is rounded to float in integers; the rest is add and multiply, which Vulkan rounds correctly.
     internal const string AccurateTrigFunctions = @"
 const uint ACC_TWO_OVER_PI[8] = uint[8](0xA2F9836Eu, 0x4E441529u, 0xFC2757D1u, 0xF534DDC0u, 0xDB629599u, 0x3C439041u,
     0xFE5163ABu, 0xDEBBC561u);
@@ -90,14 +91,21 @@ float acc_reduce(float ax, out uint n) {
     else if (g1 != 0u) { int z = 31 - findMSB(g1); mant = z == 0 ? g1 : (g1 << uint(z)) | (g2 >> uint(32 - z)); lz = 32 + z; }
     else if (g2 != 0u) { int z = 31 - findMSB(g2); mant = g2 << uint(z); lz = 64 + z; }
     else return 0.0;
-    // r = fraction * pi/2 = mant * 2^-(32 + lz) * (0xC90FDAA2 * 2^-31); the low word folds into a sticky bit.
+    // r = fraction * pi/2 = (ph:pl) * 2^-(63 + lz), from mant * 2^-(32 + lz) times pi/2 = 0xC90FDAA2 * 2^-31.
     uint ph, pl;
     umulExtended(mant, 0xC90FDAA2u, ph, pl);
-    float r = ldexp(float(ph | (pl != 0u ? 1u : 0u)), -(31 + lz));
+    // Rounded to 24 bits in integers (round half to even, the low word as sticky), so no int-to-float conversion
+    // rounding is relied on; ph >= 2^30, so at most one shift brings its top bit to bit 31.
+    int k = 0;
+    if (ph < 0x80000000u) { ph = (ph << 1) | (pl >> 31); pl <<= 1; k = 1; }
+    uint q24 = ph >> 8, rem = ph & 0xFFu;
+    if (rem > 0x80u || (rem == 0x80u && (pl != 0u || (q24 & 1u) != 0u))) q24 += 1u;
+    float r = ldexp(float(q24), -(23 + lz + k));
     return negative ? -r : r;
 }
 float acc_sin_poly(float r) { float z = r * r; return r + r * z * (-1.6666654611e-1 + z * (8.3321608736e-3 + z * -1.9515295891e-4)); }
 float acc_cos_poly(float r) { float z = r * r; return 1.0 - 0.5 * z + z * z * (4.166664568298827e-2 + z * (-1.388731625493765e-3 + z * 2.443315711809948e-5)); }
+float acc_tan_poly(float r) { float z = r * r; return r + r * z * (3.33331568548e-1 + z * (1.33387994085e-1 + z * (5.34112807005e-2 + z * (2.44301354525e-2 + z * (3.11992232697e-3 + z * 9.38540185543e-3))))); }
 float acc_sin(float x) {
     uint ux = floatBitsToUint(x) & 0x7FFFFFFFu;
     if (ux >= 0x7F800000u) return uintBitsToFloat(0x7FC00000u);   // NaN for NaN and +-infinity
@@ -117,6 +125,17 @@ float acc_cos(float x) {
     float r = acc_reduce(uintBitsToFloat(ux), n);
     float v = (n & 1u) == 0u ? acc_cos_poly(r) : acc_sin_poly(r);
     return ((n + 1u) & 2u) != 0u ? -v : v;
+}
+float acc_tan(float x) {
+    uint ux = floatBitsToUint(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) return uintBitsToFloat(0x7FC00000u);
+    if (ux < 0x39800000u) return x;                          // |x| < 2^-12: tan x rounds to x
+    if (ux <= 0x3F490FDBu) return acc_tan_poly(x);
+    uint n;
+    float r = acc_reduce(uintBitsToFloat(ux), n);
+    float t = acc_tan_poly(r);
+    float v = (n & 1u) == 0u ? t : -1.0 / t;                 // tan(r + pi/2) = -1 / tan(r)
+    return x < 0.0 ? -v : v;
 }
 ";
 
@@ -203,7 +222,7 @@ void main() {
         case 11u: y = 0.5*x*(1.0+tanh(clamp(0.7978845608*(x+0.044715*x*x*x), -10.0, 10.0))); break;
         case 12u: y = acc_sin(x); break;
         case 13u: y = acc_cos(x); break;
-        case 14u: y = tan(x); break;
+        case 14u: y = acc_tan(x); break;
         case 15u: y = asin(x); break;
         case 16u: y = acos(x); break;
         case 17u: y = atan(x); break;
