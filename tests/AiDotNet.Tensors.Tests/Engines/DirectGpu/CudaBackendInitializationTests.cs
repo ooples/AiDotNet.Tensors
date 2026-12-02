@@ -14,6 +14,12 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// kernel module that no longer compiles turned every CUDA test into a skip and every caller into the OpenCL fallback:
 /// NVRTC 13.1 rejected the conv-engine mainloops' generic lambdas as host functions (GTX 1660 Ti), and nothing failed.
 /// </summary>
+/// <remarks>
+/// Not parallel with anything: two tests install a <see cref="ThrowingTraceListener"/> in the process-wide
+/// <see cref="Trace.Listeners"/>, and a test that created a CUDA backend meanwhile traced into it and failed with
+/// "trace sink failed" (KnowledgeDistillationGpuCpuTests.Gpu_LossComponents_MatchCpu on rtx1000ada-cuda, run 46928874501).
+/// </remarks>
+[Collection(ProcessTraceListenerCollection.Name)]
 public class CudaBackendInitializationTests
 {
     [Fact]
@@ -142,4 +148,11 @@ public class CudaBackendInitializationTests
             listener.Dispose();
         }
     }
+}
+
+/// <summary>Tests that replace process-wide <see cref="Trace.Listeners"/> state run alone.</summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class ProcessTraceListenerCollection
+{
+    public const string Name = "ProcessTraceListeners";
 }
