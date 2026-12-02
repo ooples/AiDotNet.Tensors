@@ -10,8 +10,9 @@ namespace AiDotNet.Tensors.Engines;
 /// kernels: each row chunk's logits are <see cref="IEngine.TensorMatMul{T}"/> plus the bias, the loss and its logit
 /// gradient are <see cref="IEngine.TensorSparseTopKTailDistillationLoss{T}(Tensor{T}, Tensor{T}, Tensor{int}, Tensor{T}?, Tensor{int}?, double, double, Tensor{T}?)"/>
 /// and its backward, and the hidden and readout gradients are <see cref="IEngine.TensorMatMulTransposed{T}"/> /
-/// <see cref="IEngine.TensorMatMul{T}"/> / <see cref="IEngine.ReduceSum{T}"/>. Only one chunk of logits exists at a
-/// time. A dedicated fused kernel would replace the composition here without changing callers.</para>
+/// <see cref="IEngine.TensorMatMul{T}"/> / <see cref="IEngine.ReduceSum{T}"/>. Row blocks are storage views, so no
+/// chunk operand round-trips through the host. Only one chunk of logits exists at a time. A dedicated fused kernel would
+/// replace the composition here without changing callers.</para>
 /// </remarks>
 public partial class DirectGpuTensorEngine
 {
@@ -30,4 +31,8 @@ public partial class DirectGpuTensorEngine
         => base.FusedLinearSparseTopKTailDistillationLoss(
             hidden, weight, bias, teacherTopProbs, teacherTopIndices, trueTargetIndices, temperature, alpha,
             componentAccumulator, computeReadoutGrads);
+
+    /// <summary>The row block as a storage view: device kernels gather it, so no host copy is made.</summary>
+    internal override Tensor<T> FusedSparseDistillationRowBlock<T>(Tensor<T> tensor, int start, int rows)
+        => TensorNarrow(tensor, 0, start, rows);
 }
