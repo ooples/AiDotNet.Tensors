@@ -4386,6 +4386,17 @@ public static class OpParityRegistry
             graphCaptureSignatureOverload: GraphCaptureSignatureOverload.TensorSparseTopKTailDistillationLoss_Tensor_T_Tensor_T_Tensor_Int32_Tensor_T_Tensor_Int32_Double_Double_Tensor_T)
         { GraphCaptureRecordsMixedSignature = true };
 
+        // Fused linear readout + sparse top-K tail distillation loss: [4,8]x[8,16] + bias, the same top-4 targets.
+        var kdHidden = OpInput.Rand(4930, new[] { 4, 8 });
+        var kdReadout = OpInput.Rand(4931, new[] { 8, 16 });
+        var kdReadoutBias = OpInput.Rand(4932, new[] { 16 });
+        yield return new OpCase("FusedLinearSparseTopKTailDistillationLoss[4,8;v16;k4;index]", "loss",
+            e => e.FusedLinearSparseTopKTailDistillationLoss(kdHidden.F(), kdReadout.F(), kdReadoutBias.F(), kdTopProbs.F(), KdTopIndices(), KdTargetIndices(), 2.0, 0.35),
+            e => e.FusedLinearSparseTopKTailDistillationLoss(kdHidden.D(), kdReadout.D(), kdReadoutBias.D(), kdTopProbs.D(), KdTopIndices(), KdTargetIndices(), 2.0, 0.35),
+            ParityTol.Accum(1e-4), opMethod: "FusedLinearSparseTopKTailDistillationLoss",
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousInput)
+        { GraphCaptureRecordsMixedSignature = true };
+
         // Concat / stack — pure movement, bit-exact.
         var c1 = OpInput.Rand(730, new[] { 4, 8 }); var c2 = OpInput.Rand(731, new[] { 4, 8 });
         yield return new OpCase("TensorConcatenate[2x4,8;ax0]", "shape",

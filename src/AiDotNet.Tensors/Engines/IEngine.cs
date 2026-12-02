@@ -9296,6 +9296,46 @@ public partial interface IEngine
         Tensor<T>? componentAccumulator = null);
 
     /// <summary>
+    /// Fused linear readout + sparse <c>(K + 1)</c>-outcome Top-K + remainder tail-bucket distillation loss: the loss of
+    /// <see cref="TensorSparseTopKTailDistillationLoss{T}(Tensor{T}, Tensor{T}, Tensor{int}, Tensor{T}?, Tensor{int}?, double, double, Tensor{T}?)"/>
+    /// on the logits <c>hidden·weight + bias</c>, computed in row chunks so the full <c>[N, vocab]</c> logits are never
+    /// materialized, with gradients for <paramref name="hidden"/>, <paramref name="weight"/> and <paramref name="bias"/>.
+    /// </summary>
+    /// <remarks>
+    /// Per row, with <c>p = softmax(z / T)</c>, teacher mass <c>m = sum_j q_j</c> on the top set <c>I</c> and tail
+    /// <c>q_tail = max(0, 1 - m)</c>, the soft term is
+    /// <c>T^2 [ sum_j q_j (log q_j - log p_{i_j}) + q_tail (log q_tail - log p_tail) ]</c> with
+    /// <c>p_tail = sum over c not in I of p_c</c>; when labels are given it is blended with the hard cross-entropy at
+    /// <c>T = 1</c> as <c>(1 - alpha) soft + alpha hard</c>. The result is the mean over the <c>N</c> rows.
+    /// </remarks>
+    /// <param name="hidden">Pre-readout hidden states <c>[N, d]</c>.</param>
+    /// <param name="weight">Readout weight <c>[d, vocab]</c>.</param>
+    /// <param name="bias">Readout bias <c>[vocab]</c>, or <see langword="null"/> for a readout without one.</param>
+    /// <param name="teacherTopProbs">Un-renormalized teacher probabilities at <paramref name="temperature"/> over the
+    /// top-<c>K</c> classes per row, <c>[N, K]</c>; they receive a gradient as in the unfused loss.</param>
+    /// <param name="teacherTopIndices">Distinct class indices in <c>[0, vocab)</c> per row, <c>[N, K]</c>.</param>
+    /// <param name="trueTargetIndices">Optional class index per row <c>[N]</c>; negative entries are ignored (zero hard
+    /// loss and gradient).</param>
+    /// <param name="temperature">Positive softmax temperature <c>T</c>.</param>
+    /// <param name="alpha">Blend weight in <c>[0, 1]</c> on the hard cross-entropy when labels are supplied.</param>
+    /// <param name="componentAccumulator">Optional loss-component accumulator, as for
+    /// <see cref="TensorSparseTopKTailDistillationLoss{T}(Tensor{T}, Tensor{T}, Tensor{int}, Tensor{T}?, Tensor{int}?, double, double, Tensor{T}?)"/>.</param>
+    /// <param name="computeReadoutGrads">When <see langword="false"/>, only <paramref name="hidden"/> receives a gradient
+    /// (a frozen or detached readout); no <c>[d, vocab]</c> weight gradient is computed.</param>
+    /// <returns>The mean loss over the <c>N</c> rows as a length-1 tensor of shape <c>[1]</c>.</returns>
+    Tensor<T> FusedLinearSparseTopKTailDistillationLoss<T>(
+        Tensor<T> hidden,
+        Tensor<T> weight,
+        Tensor<T>? bias,
+        Tensor<T> teacherTopProbs,
+        Tensor<int> teacherTopIndices,
+        Tensor<int>? trueTargetIndices = null,
+        double temperature = 1.0,
+        double alpha = 0.0,
+        Tensor<T>? componentAccumulator = null,
+        bool computeReadoutGrads = true);
+
+    /// <summary>
     /// Extracts each row's exact top-<paramref name="k"/> un-renormalized temperature-scaled softmax probabilities
     /// <c>softmax(logits / temperature)</c> and their class indices along the trailing axis without allocating a full
     /// <c>[rows, V]</c> probability tensor when <paramref name="k"/> fits the fused selection budget.

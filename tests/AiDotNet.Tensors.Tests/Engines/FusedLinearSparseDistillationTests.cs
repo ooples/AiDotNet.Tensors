@@ -1,0 +1,304 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using AiDotNet.Tensors.Engines;
+using AiDotNet.Tensors.Engines.Autodiff;
+using AiDotNet.Tensors.LinearAlgebra;
+using Xunit;
+
+namespace AiDotNet.Tensors.Tests.Engines;
+
+/// <summary>
+/// <see cref="IEngine.FusedLinearSparseTopKTailDistillationLoss{T}"/> against its definition: the readout's logits on the
+/// tape followed by <see cref="IEngine.TensorSparseTopKTailDistillationLoss{T}(Tensor{T}, Tensor{T}, Tensor{int}, Tensor{T}?, Tensor{int}?, double, double, Tensor{T}?)"/>.
+/// Same loss and same gradients for the hidden states, the readout and the teacher probabilities, whatever the row
+/// chunking, on the CPU (float and double) and on a GPU engine when one is available.
+/// </summary>
+[Collection("FusedLinearSparseDistillation")]
+public sealed class FusedLinearSparseDistillationTests
+{
+    private sealed class ChunkScope : IDisposable
+    {
+        private readonly long _previous = CpuEngine.FusedSparseDistillationChunkElements;
+        public ChunkScope(long elements) => CpuEngine.FusedSparseDistillationChunkElements = elements;
+        public void Dispose() => CpuEngine.FusedSparseDistillationChunkElements = _previous;
+    }
+
+    public sealed record Case(
+        int N, int D, int V, int K, bool Bias, bool Labels, double Temperature, double Alpha, int TailFreeRows, int Seed);
+
+    private sealed record Inputs<T>(
+        Tensor<T> Hidden, Tensor<T> Weight, Tensor<T>? Bias, Tensor<T> Probs, Tensor<int> Ids, Tensor<int>? Labels);
+
+    private static Inputs<T> Make<T>(Case c, Func<double, T> from)
+    {
+        var rng = new Random(c.Seed);
+        Tensor<T> Rand(int[] shape, double scale)
+        {
+            int len = shape.Aggregate(1, (a, b) => a * b);
+            var data = new T[len];
+            for (int i = 0; i < len; i++) data[i] = from((rng.NextDouble() - 0.5) * 2.0 * scale);
+            return new Tensor<T>(data, shape);
+        }
+
+        var probs = new T[c.N * c.K];
+        var ids = new int[c.N * c.K];
+        for (int r = 0; r < c.N; r++)
+        {
+            var chosen = Enumerable.Range(0, c.V).OrderBy(_ => rng.Next()).Take(c.K).ToArray();
+            var raw = chosen.Select(_ => 0.1 + rng.NextDouble()).ToArray();
+            // Interior top-K mass in [0.45, 0.9], or exactly 1 (no tail) for the first TailFreeRows rows.
+            double mass = r < c.TailFreeRows ? 1.0 : 0.45 + 0.45 * rng.NextDouble();
+            double sum = raw.Sum();
+            for (int j = 0; j < c.K; j++)
+            {
+                ids[r * c.K + j] = chosen[j];
+                probs[r * c.K + j] = from(raw[j] / sum * mass);
+            }
+        }
+
+        int[]? labels = null;
+        if (c.Labels)
+        {
+            labels = new int[c.N];
+            for (int r = 0; r < c.N; r++) labels[r] = r % 7 == 3 ? -100 : rng.Next(c.V);
+        }
+
+        return new Inputs<T>(
+            Rand(new[] { c.N, c.D }, 1.0),
+            Rand(new[] { c.D, c.V }, 0.8),
+            c.Bias ? Rand(new[] { c.V }, 0.5) : null,
+            new Tensor<T>(probs, new[] { c.N, c.K }),
+            new Tensor<int>(ids, new[] { c.N, c.K }),
+            labels is null ? null : new Tensor<int>(labels, new[] { c.N }));
+    }
+
+    private static List<Tensor<T>> Sources<T>(Inputs<T> x, bool readout)
+    {
+        var s = new List<Tensor<T>> { x.Hidden };
+        if (readout)
+        {
+            s.Add(x.Weight);
+            if (x.Bias is not null) s.Add(x.Bias);
+        }
+        s.Add(x.Probs);
+        return s;
+    }
+
+    private static (double Loss, Dictionary<Tensor<T>, Tensor<T>> Grads) Reference<T>(
+        IEngine engine, Inputs<T> x, Case c, bool readout)
+    {
+        using var tape = new GradientTape<T>();
+        var w = readout ? x.Weight : engine.StopGradient(x.Weight);
+        var logits = engine.TensorMatMul(x.Hidden, w);
+        if (x.Bias is not null)
+            logits = engine.TensorAdd(logits, engine.TensorBroadcastTo(readout ? x.Bias : engine.StopGradient(x.Bias), new[] { c.N, c.V }));
+        var loss = engine.TensorSparseTopKTailDistillationLoss(logits, x.Probs, x.Ids, null, x.Labels, c.Temperature, c.Alpha);
+        var grads = tape.ComputeGradients(loss, Sources(x, readout));
+        return (Convert.ToDouble(loss.ToArray()[0]), grads);
+    }
+
+    private static (double Loss, Dictionary<Tensor<T>, Tensor<T>> Grads) Fused<T>(
+        IEngine engine, Inputs<T> x, Case c, bool readout)
+    {
+        using var tape = new GradientTape<T>();
+        var loss = engine.FusedLinearSparseTopKTailDistillationLoss(
+            x.Hidden, x.Weight, x.Bias, x.Probs, x.Ids, x.Labels, c.Temperature, c.Alpha, computeReadoutGrads: readout);
+        Assert.Equal(new[] { 1 }, loss.Shape.ToArray());
+        var grads = tape.ComputeGradients(loss, Sources(x, readout));
+        return (Convert.ToDouble(loss.ToArray()[0]), grads);
+    }
+
+    private static void AssertClose<T>(
+        Inputs<T> x, (double Loss, Dictionary<Tensor<T>, Tensor<T>> Grads) want,
+        (double Loss, Dictionary<Tensor<T>, Tensor<T>> Grads) got, bool readout, double rel)
+    {
+        Assert.True(Math.Abs(want.Loss - got.Loss) <= rel * Math.Max(1.0, Math.Abs(want.Loss)),
+            $"loss: reference {want.Loss:R}, fused {got.Loss:R}");
+        var named = new List<(string, Tensor<T>)> { ("hidden", x.Hidden), ("probs", x.Probs) };
+        if (readout)
+        {
+            named.Add(("weight", x.Weight));
+            if (x.Bias is not null) named.Add(("bias", x.Bias));
+        }
+        foreach (var (name, t) in named)
+        {
+            Assert.True(want.Grads.TryGetValue(t, out var gw), $"reference has no {name} gradient");
+            Assert.True(got.Grads.TryGetValue(t, out var gf), $"fused has no {name} gradient");
+            var a = gw.ToArray().Select(v => Convert.ToDouble(v)).ToArray();
+            var b = gf.ToArray().Select(v => Convert.ToDouble(v)).ToArray();
+            Assert.Equal(a.Length, b.Length);
+            double maxAbs = a.Length == 0 ? 0 : a.Max(Math.Abs);
+            double tol = rel * 1e-2 + rel * 10 * maxAbs;
+            double worst = 0;
+            for (int i = 0; i < a.Length; i++) worst = Math.Max(worst, Math.Abs(a[i] - b[i]));
+            Assert.True(worst <= tol, $"{name} gradient differs by {worst:R} (tolerance {tol:R}, max |g| {maxAbs:R})");
+        }
+    }
+
+    public static IEnumerable<object[]> Cases()
+    {
+        // N, D, V, K, bias, labels, T, alpha, tail-free rows, seed; then the chunk budget in logit elements.
+        yield return new object[] { new Case(37, 8, 50, 5, true, false, 1.0, 0.0, 0, 1), 1L << 25 };   // one chunk
+        yield return new object[] { new Case(37, 8, 50, 5, true, false, 1.0, 0.0, 0, 2), 500L };      // 10-row chunks, ragged tail
+        yield return new object[] { new Case(37, 8, 50, 5, true, false, 1.0, 0.0, 0, 3), 50L };       // one row per chunk
+        yield return new object[] { new Case(37, 8, 50, 5, true, true, 2.0, 0.5, 0, 4), 500L };       // labels (some ignored), T = 2
+        yield return new object[] { new Case(37, 8, 50, 5, false, true, 1.5, 0.3, 6, 5), 500L };      // no bias, tail-free rows
+        yield return new object[] { new Case(70, 6, 40, 1, true, false, 1.0, 0.0, 0, 6), 1200L };     // K = 1, 30-row chunks
+        yield return new object[] { new Case(20, 6, 12, 12, true, true, 1.0, 0.25, 20, 7), 60L };     // K = vocab (no tail)
+    }
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void Cpu_float_matches_the_unfused_loss_and_gradients(Case c, long chunk)
+    {
+        var engine = new CpuEngine();
+        foreach (bool readout in new[] { true, false })
+        {
+            var x = Make(c, v => (float)v);
+            var want = Reference(engine, x, c, readout);
+            using (new ChunkScope(chunk))
+                AssertClose(x, want, Fused(engine, x, c, readout), readout, rel: 1e-4);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void Cpu_double_matches_the_unfused_loss_and_gradients(Case c, long chunk)
+    {
+        var engine = new CpuEngine();
+        foreach (bool readout in new[] { true, false })
+        {
+            var x = Make(c, v => v);
+            var want = Reference(engine, x, c, readout);
+            using (new ChunkScope(chunk))
+                AssertClose(x, want, Fused(engine, x, c, readout), readout, rel: 1e-10);
+        }
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(Cases))]
+    public void Gpu_float_matches_the_unfused_loss_and_gradients(Case c, long chunk)
+    {
+        DirectGpuTensorEngine gpu;
+        try { gpu = new DirectGpuTensorEngine(); }
+        catch (Exception e) { Skip.If(true, "No GPU backend: " + e.Message); return; }
+        using (gpu)
+        {
+            if (Environment.GetEnvironmentVariable("AIDOTNET_REQUIRE_GPU_TESTS") == "1")
+                Assert.True(gpu.IsGpuAvailable, "The required GPU backend failed to initialize.");
+            Skip.If(!gpu.IsGpuAvailable, "No GPU available.");
+            foreach (bool readout in new[] { true, false })
+            {
+                var x = Make(c, v => (float)v);
+                var want = Reference(new CpuEngine(), x, c, readout);
+                using (new ChunkScope(chunk))
+                    AssertClose(x, want, Fused<float>(gpu, x, c, readout), readout, rel: 1e-4);
+            }
+        }
+    }
+
+    [Fact]
+    public void Constant_teacher_targets_take_no_gradient_pass()
+    {
+        var engine = new CpuEngine();
+        var c = new Case(37, 8, 50, 5, true, true, 2.0, 0.5, 0, 15);
+        var x = Make(c, v => (float)v);
+        var reference = Reference(engine, x, c, readout: true);
+        using var _ = new ChunkScope(500L);
+        int before = CpuEngine.FusedSparseDistillationProbsGradPasses;
+        Dictionary<Tensor<float>, Tensor<float>> grads;
+        using (var tape = new GradientTape<float>())
+        {
+            var loss = engine.FusedLinearSparseTopKTailDistillationLoss(
+                x.Hidden, x.Weight, x.Bias, x.Probs, x.Ids, x.Labels, c.Temperature, c.Alpha);
+            grads = tape.ComputeGradients(loss, new[] { x.Hidden, x.Weight, x.Bias ?? throw new InvalidOperationException() });
+        }
+        Assert.Equal(before, CpuEngine.FusedSparseDistillationProbsGradPasses);
+        Assert.False(grads.ContainsKey(x.Probs));
+        foreach (var t in new[] { x.Hidden, x.Weight })
+        {
+            var a = reference.Grads[t].ToArray();
+            var b = grads[t].ToArray();
+            double maxAbs = a.Max(v => Math.Abs((double)v));
+            for (int i = 0; i < a.Length; i++)
+                Assert.True(Math.Abs(a[i] - b[i]) <= 1e-6 + 1e-3 * maxAbs, $"element {i}: {a[i]} vs {b[i]}");
+        }
+    }
+
+    [Fact]
+    public void Value_without_a_tape_equals_the_recorded_value_and_the_unfused_value()
+    {
+        var engine = new CpuEngine();
+        var c = new Case(37, 8, 50, 5, true, true, 2.0, 0.5, 3, 11);
+        var x = Make(c, v => (float)v);
+        using var _ = new ChunkScope(500L);
+        float plain = engine.FusedLinearSparseTopKTailDistillationLoss(
+            x.Hidden, x.Weight, x.Bias, x.Probs, x.Ids, x.Labels, c.Temperature, c.Alpha).ToArray()[0];
+        float noGrad;
+        using (new NoGradScope<float>())
+            noGrad = engine.FusedLinearSparseTopKTailDistillationLoss(
+                x.Hidden, x.Weight, x.Bias, x.Probs, x.Ids, x.Labels, c.Temperature, c.Alpha).ToArray()[0];
+        var taped = Fused(engine, x, c, readout: true).Loss;
+        var reference = Reference(engine, x, c, readout: true).Loss;
+        Assert.Equal(plain, noGrad);
+        Assert.Equal(plain, (float)taped);
+        Assert.True(Math.Abs(plain - reference) <= 1e-4 * Math.Max(1.0, Math.Abs(reference)), $"{plain} vs {reference}");
+    }
+
+    [Fact]
+    public void A_second_backward_over_a_persistent_tape_gives_the_same_gradients()
+    {
+        var engine = new CpuEngine();
+        var c = new Case(37, 8, 50, 5, true, true, 1.0, 0.4, 0, 12);
+        var x = Make(c, v => (double)v);
+        using var _ = new ChunkScope(500L);
+        using var tape = new GradientTape<double>(new GradientTapeOptions { Persistent = true });
+        var loss = engine.FusedLinearSparseTopKTailDistillationLoss(
+            x.Hidden, x.Weight, x.Bias, x.Probs, x.Ids, x.Labels, c.Temperature, c.Alpha);
+        var sources = Sources(x, readout: true);
+        var first = tape.ComputeGradients(loss, sources);
+        var second = tape.ComputeGradients(loss, sources);
+        foreach (var s in sources)
+            Assert.Equal(first[s].ToArray(), second[s].ToArray());
+    }
+
+    [Fact]
+    public void Component_accumulator_matches_the_unfused_loss()
+    {
+        var engine = new CpuEngine();
+        var c = new Case(37, 8, 50, 5, true, true, 2.0, 0.5, 2, 13);
+        var x = Make(c, v => (double)v);
+        var want = new Tensor<double>(new[] { DistillationLossComponents.Count });
+        var got = new Tensor<double>(new[] { DistillationLossComponents.Count });
+        var logits = engine.TensorAdd(engine.TensorMatMul(x.Hidden, x.Weight), engine.TensorBroadcastTo(x.Bias ?? throw new InvalidOperationException(), new[] { c.N, c.V }));
+        engine.TensorSparseTopKTailDistillationLoss(logits, x.Probs, x.Ids, null, x.Labels, c.Temperature, c.Alpha, want);
+        using (new ChunkScope(500L))
+            engine.FusedLinearSparseTopKTailDistillationLoss(
+                x.Hidden, x.Weight, x.Bias, x.Probs, x.Ids, x.Labels, c.Temperature, c.Alpha, componentAccumulator: got);
+        var a = want.ToArray();
+        var b = got.ToArray();
+        for (int i = 0; i < a.Length; i++)
+            Assert.True(Math.Abs(a[i] - b[i]) <= 1e-9 * Math.Max(1.0, Math.Abs(a[i])), $"component {i}: {a[i]:R} vs {b[i]:R}");
+    }
+
+    [Fact]
+    public void Invalid_inputs_are_refused()
+    {
+        var engine = new CpuEngine();
+        var c = new Case(6, 4, 10, 3, true, false, 1.0, 0.0, 0, 14);
+        var x = Make(c, v => (float)v);
+        Assert.Throws<ArgumentException>(() => engine.FusedLinearSparseTopKTailDistillationLoss(
+            x.Hidden, x.Weight, new Tensor<float>(new[] { 9 }), x.Probs, x.Ids));
+        Assert.Throws<ArgumentException>(() => engine.FusedLinearSparseTopKTailDistillationLoss(
+            x.Hidden, x.Weight, x.Bias, new Tensor<float>(new[] { 6, 11 }), new Tensor<int>(new[] { 6, 11 })));
+        Assert.Throws<ArgumentException>(() => engine.FusedLinearSparseTopKTailDistillationLoss(
+            x.Hidden, x.Weight, x.Bias, x.Probs, new Tensor<int>(new[] { 6, 2 })));
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.FusedLinearSparseTopKTailDistillationLoss(
+            x.Hidden, x.Weight, x.Bias, x.Probs, x.Ids, temperature: 0.0));
+        var dup = x.Ids.ToArray();
+        dup[1] = dup[0];
+        Assert.ThrowsAny<ArgumentException>(() => engine.FusedLinearSparseTopKTailDistillationLoss(
+            x.Hidden, x.Weight, x.Bias, x.Probs, new Tensor<int>(dup, new[] { 6, 3 })));
+    }
+}
