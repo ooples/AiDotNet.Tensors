@@ -82,11 +82,23 @@ public sealed class TailLogSumExpBackendTests
         return (tail, grad);
     }
 
+    // A backend that is absent or failed to initialize skips the test, except under AIDOTNET_REQUIRE_GPU_TESTS=1, where
+    // the lane exists to run it and a skip would pass without one assertion.
+    private static void Unavailable(string reason)
+    {
+        if (RequireGpu)
+            throw new InvalidOperationException(reason + " (AIDOTNET_REQUIRE_GPU_TESTS=1 requires the backend).");
+        Skip.If(true, reason);
+    }
+
     private static void Check(IDirectGpuBackend backend, bool borrowed)
     {
-        Skip.IfNot(backend is ITailLogSumExpBackend, $"{backend.GetType().Name} has no masked logsumexp kernels.");
-        using var engine = new DirectGpuTensorEngine(new DirectGpuEngine(backend, borrowsBackend: borrowed));
-        Skip.IfNot(engine.IsGpuAvailable, "The backend did not initialize.");
+        // Every GPU backend implements the kernels; one that does not is a defect, not an absence.
+        Assert.True(backend is ITailLogSumExpBackend, $"{backend.GetType().Name} has no masked logsumexp kernels.");
+        // The tensor engine does not own a DirectGpuEngine it is handed, so both are disposed here.
+        using var direct = new DirectGpuEngine(backend, borrowsBackend: borrowed);
+        using var engine = new DirectGpuTensorEngine(direct);
+        if (!engine.IsGpuAvailable) { Unavailable("The backend did not initialize."); return; }
         bool savedStrict = DirectGpuTensorEngine.ThrowOnGpuKernelFallback;
         DirectGpuTensorEngine.ThrowOnGpuKernelFallback = true;
         try
@@ -151,7 +163,7 @@ public sealed class TailLogSumExpBackendTests
         CudaBackend backend;
         try { backend = new CudaBackend(); }
         catch (Exception e) when (!RequireGpu) { Skip.If(true, "CUDA: " + e.Message); return; }
-        if (!backend.IsAvailable) { backend.Dispose(); Skip.If(true, "CUDA is not available."); return; }
+        if (!backend.IsAvailable) { backend.Dispose(); Unavailable("CUDA is not available."); return; }
         Check(backend, borrowed: false);
     }
 
@@ -161,7 +173,7 @@ public sealed class TailLogSumExpBackendTests
         OpenClBackend backend;
         try { backend = new OpenClBackend(OpenClDevice); }
         catch (Exception e) when (!RequireGpu) { Skip.If(true, "OpenCL: " + e.Message); return; }
-        if (!backend.IsAvailable) { backend.Dispose(); Skip.If(true, "OpenCL is not available."); return; }
+        if (!backend.IsAvailable) { backend.Dispose(); Unavailable("OpenCL is not available."); return; }
         Check(backend, borrowed: false);
     }
 
@@ -171,8 +183,8 @@ public sealed class TailLogSumExpBackendTests
         HipBackend backend;
         try { backend = new HipBackend(); }
         catch (Exception e) when (e is DllNotFoundException or PlatformNotSupportedException or TypeInitializationException
-            or InvalidOperationException) { Skip.If(true, "HIP: " + e.Message); return; }
-        if (!backend.IsAvailable) { backend.Dispose(); Skip.If(true, "HIP is not available."); return; }
+            or InvalidOperationException) { Unavailable("HIP: " + e.Message); return; }
+        if (!backend.IsAvailable) { backend.Dispose(); Unavailable("HIP is not available."); return; }
         Check(backend, borrowed: false);
     }
 
@@ -181,7 +193,7 @@ public sealed class TailLogSumExpBackendTests
     {
         Skip.IfNot(RuntimeInformation.IsOSPlatform(OSPlatform.OSX), "Metal is only available on macOS.");
         var backend = new MetalBackend();
-        if (!backend.IsAvailable) { backend.Dispose(); Skip.If(true, "Metal is not available."); return; }
+        if (!backend.IsAvailable) { backend.Dispose(); Unavailable("Metal is not available."); return; }
         Check(backend, borrowed: false);
     }
 
@@ -192,10 +204,9 @@ public sealed class TailLogSumExpBackendTests
     public void WebGpuDawn_TailLogSumExp_matches_float64_on_the_device()
     {
         using var dawn = DawnWgslLauncher.TryCreate();
-        Skip.If(dawn is null, "Set AIDOTNET_WEBGPU_NODE_DIR to a directory with node_modules/webgpu (npm install webgpu).");
-        if (dawn is null) return;
+        if (dawn is null) { Unavailable("Set AIDOTNET_WEBGPU_NODE_DIR to a directory with node_modules/webgpu (npm install webgpu)."); return; }
         using var host = new OpenClBackend(OpenClDevice);
-        Skip.IfNot(host.IsAvailable, "OpenCL (the buffer host) is not available.");
+        if (!host.IsAvailable) { Unavailable("OpenCL (the buffer host) is not available."); return; }
         Check(new DawnWebGpuTailBackend(host, dawn), borrowed: true);
         _output.WriteLine("Dispatched on Dawn: " + string.Join(", ", dawn.Dispatched.OrderBy(e => e.Key).Select(e => $"{e.Key} x{e.Value}")));
         Assert.True(dawn.Dispatched.ContainsKey("TailLogSumExpFwd"), "The forward WGSL module never ran on Dawn.");
@@ -207,7 +218,7 @@ public sealed class TailLogSumExpBackendTests
     public void Vulkan_TailLogSumExp_matches_float64_on_the_device()
     {
         var backend = VulkanBackend.Instance;
-        Skip.IfNot(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan with a GLSL compiler is not available.");
+        if (!(backend.Initialize() && backend.IsGlslCompilerAvailable)) { Unavailable("Vulkan with a GLSL compiler is not available."); return; }
         Check(backend, borrowed: true);
     }
 
