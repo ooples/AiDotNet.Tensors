@@ -4681,83 +4681,93 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         if (!b.IsContiguous) b = b.Contiguous();
 
-        var numOps = MathHelper.GetNumericOperations<T>();
-        using var aDataKeep1 = new KeepAliveScope(a);
-        var aSpan = a.DataUnmarked.Span;
-        using var bDataKeep7 = new KeepAliveScope(b);
-        var bSpan = b.ReadOnlyDataUnmarked.Span;
-
-        // Fast path: same shape — no broadcasting needed
-        if (ShapesMatch(a._shape, b._shape))
+        // After the host write (finally: the kernels below return from several places), a device copy of `a` is stale.
+        // Without it a device-resident tensor (a GPU result reached through a CpuEngine-typed reference) kept its old
+        // device values and the add was lost.
+        try
         {
-            for (int i = 0; i < aSpan.Length; i++)
-                aSpan[i] = numOps.Add(aSpan[i], bSpan[i]);
-            return;
-        }
+            var numOps = MathHelper.GetNumericOperations<T>();
+            using var aDataKeep1 = new KeepAliveScope(a);
+            var aSpan = a.DataUnmarked.Span;
+            using var bDataKeep7 = new KeepAliveScope(b);
+            var bSpan = b.ReadOnlyDataUnmarked.Span;
 
-        // Conv bias pattern: a=[B,C,H,W], b=[1,C,1,1] — most common case
-        if (a.Rank == 4 && b.Rank == 4 &&
-            b._shape[0] == 1 && b._shape[2] == 1 && b._shape[3] == 1 &&
-            a._shape[1] == b._shape[1])
-        {
-            int batch = a._shape[0];
-            int channels = a._shape[1];
-            int spatial = a._shape[2] * a._shape[3];
-
-            for (int n = 0; n < batch; n++)
+            // Fast path: same shape — no broadcasting needed
+            if (ShapesMatch(a._shape, b._shape))
             {
-                for (int c = 0; c < channels; c++)
+                for (int i = 0; i < aSpan.Length; i++)
+                    aSpan[i] = numOps.Add(aSpan[i], bSpan[i]);
+                return;
+            }
+
+            // Conv bias pattern: a=[B,C,H,W], b=[1,C,1,1] — most common case
+            if (a.Rank == 4 && b.Rank == 4 &&
+                b._shape[0] == 1 && b._shape[2] == 1 && b._shape[3] == 1 &&
+                a._shape[1] == b._shape[1])
+            {
+                int batch = a._shape[0];
+                int channels = a._shape[1];
+                int spatial = a._shape[2] * a._shape[3];
+
+                for (int n = 0; n < batch; n++)
                 {
-                    T biasVal = bSpan[c];
-                    int offset = (n * channels + c) * spatial;
-                    for (int s = 0; s < spatial; s++)
+                    for (int c = 0; c < channels; c++)
                     {
-                        aSpan[offset + s] = numOps.Add(aSpan[offset + s], biasVal);
+                        T biasVal = bSpan[c];
+                        int offset = (n * channels + c) * spatial;
+                        for (int s = 0; s < spatial; s++)
+                        {
+                            aSpan[offset + s] = numOps.Add(aSpan[offset + s], biasVal);
+                        }
                     }
                 }
+                return;
             }
-            return;
-        }
 
-        // Scalar broadcast: b has 1 element
-        if (b.Length == 1)
-        {
-            T scalar = bSpan[0];
-            for (int i = 0; i < aSpan.Length; i++)
-                aSpan[i] = numOps.Add(aSpan[i], scalar);
-            return;
-        }
-
-        // 1D bias along last dimension: a=[..., N], b=[N]
-        if (b.Rank == 1 && a._shape[^1] == b._shape[0])
-        {
-            int lastDim = b._shape[0];
-            // A zero-extent last axis means `a` is empty: nothing to add, and a.Length / 0 throws.
-            if (lastDim == 0) return;
-            int outerSize = a.Length / lastDim;
-            for (int outer = 0; outer < outerSize; outer++)
+            // Scalar broadcast: b has 1 element
+            if (b.Length == 1)
             {
-                int offset = outer * lastDim;
-                for (int i = 0; i < lastDim; i++)
-                    aSpan[offset + i] = numOps.Add(aSpan[offset + i], bSpan[i]);
+                T scalar = bSpan[0];
+                for (int i = 0; i < aSpan.Length; i++)
+                    aSpan[i] = numOps.Add(aSpan[i], scalar);
+                return;
             }
-            return;
-        }
 
-        // General fallback: compute broadcast result and copy back.
-        // This allocates a temporary — acceptable for rare arbitrary broadcast shapes.
-        var result = TensorBroadcastAdd(a, b);
-        // In place cannot grow or shrink the target. Stretching one of a's size-1 axes to a larger
-        // extent already failed in CopyTo (destination too short), but stretching it to 0 produced an
-        // empty result that "copied" nothing and returned a non-empty target silently unmodified.
-        // Compared by length, not shape, so the long-standing tolerance for a result that differs
-        // from `a` only by padded leading 1s ([C] += [1,C]) is left exactly as it was.
-        if (result.Length != a.Length)
-            throw new ArgumentException(
-                $"In-place broadcast add cannot resize its target: {FormatShape(a._shape)} " +
-                $"+= {FormatShape(b._shape)} broadcasts to {FormatShape(result._shape)}.", nameof(b));
-        using var resultDataKeep4 = new KeepAliveScope(result);
-        result.ReadOnlyDataUnmarked.Span.CopyTo(aSpan);
+            // 1D bias along last dimension: a=[..., N], b=[N]
+            if (b.Rank == 1 && a._shape[^1] == b._shape[0])
+            {
+                int lastDim = b._shape[0];
+                // A zero-extent last axis means `a` is empty: nothing to add, and a.Length / 0 throws.
+                if (lastDim == 0) return;
+                int outerSize = a.Length / lastDim;
+                for (int outer = 0; outer < outerSize; outer++)
+                {
+                    int offset = outer * lastDim;
+                    for (int i = 0; i < lastDim; i++)
+                        aSpan[offset + i] = numOps.Add(aSpan[offset + i], bSpan[i]);
+                }
+                return;
+            }
+
+            // General fallback: compute broadcast result and copy back.
+            // This allocates a temporary — acceptable for rare arbitrary broadcast shapes.
+            var result = TensorBroadcastAdd(a, b);
+            // In place cannot grow or shrink the target. Stretching one of a's size-1 axes to a larger
+            // extent already failed in CopyTo (destination too short), but stretching it to 0 produced an
+            // empty result that "copied" nothing and returned a non-empty target silently unmodified.
+            // Compared by length, not shape, so the long-standing tolerance for a result that differs
+            // from `a` only by padded leading 1s ([C] += [1,C]) is left exactly as it was.
+            if (result.Length != a.Length)
+                throw new ArgumentException(
+                    $"In-place broadcast add cannot resize its target: {FormatShape(a._shape)} " +
+                    $"+= {FormatShape(b._shape)} broadcasts to {FormatShape(result._shape)}.", nameof(b));
+            using var resultDataKeep4 = new KeepAliveScope(result);
+            result.ReadOnlyDataUnmarked.Span.CopyTo(aSpan);
+            }
+        finally
+        {
+            a.IncrementVersion();
+        }
     }
 
     /// <summary>
@@ -5031,6 +5041,9 @@ public partial class CpuEngine : ITensorLevelEngine
         else
             numOps.Swish(tensor.AsSpanUnmarked(), tensor.AsWritableSpanUnmarked());
         if (!ReferenceEquals(tensor, tensorOrig)) WriteBackToView(tensorOrig, tensor);
+        // After the host write: a device copy of this tensor is now stale. Without it a device-resident tensor (reached
+        // through a CpuEngine-typed reference) kept its old device values and the op was lost.
+        tensorOrig.IncrementVersion();
     }
 
     /// <inheritdoc/>
@@ -5103,6 +5116,9 @@ public partial class CpuEngine : ITensorLevelEngine
         using var tensorKeep2 = new KeepAliveScope(tensor);
         numOps.GELU(tensor.AsSpanUnmarked(), tensor.AsWritableSpanUnmarked());
         if (!ReferenceEquals(tensor, tensorOrig)) WriteBackToView(tensorOrig, tensor);
+        // After the host write: a device copy of this tensor is now stale. Without it a device-resident tensor (reached
+        // through a CpuEngine-typed reference) kept its old device values and the op was lost.
+        tensorOrig.IncrementVersion();
     }
 
     /// <inheritdoc/>
@@ -5179,6 +5195,9 @@ public partial class CpuEngine : ITensorLevelEngine
         using var tensorKeep3 = new KeepAliveScope(tensor);
         numOps.Tanh(tensor.AsSpanUnmarked(), tensor.AsWritableSpanUnmarked());
         if (!ReferenceEquals(tensor, tensorOrig)) WriteBackToView(tensorOrig, tensor);
+        // After the host write: a device copy of this tensor is now stale. Without it a device-resident tensor (reached
+        // through a CpuEngine-typed reference) kept its old device values and the op was lost.
+        tensorOrig.IncrementVersion();
     }
 
     /// <inheritdoc/>
@@ -5247,6 +5266,9 @@ public partial class CpuEngine : ITensorLevelEngine
         using var tensorKeep4 = new KeepAliveScope(tensor);
         numOps.Mish(tensor.AsSpanUnmarked(), tensor.AsWritableSpanUnmarked());
         if (!ReferenceEquals(tensor, tensorOrig)) WriteBackToView(tensorOrig, tensor);
+        // After the host write: a device copy of this tensor is now stale. Without it a device-resident tensor (reached
+        // through a CpuEngine-typed reference) kept its old device values and the op was lost.
+        tensorOrig.IncrementVersion();
     }
 
     /// <inheritdoc/>
@@ -5311,6 +5333,9 @@ public partial class CpuEngine : ITensorLevelEngine
         using var tensorKeep5 = new KeepAliveScope(tensor);
         numOps.LeakyReLU(tensor.AsSpanUnmarked(), alpha, tensor.AsWritableSpanUnmarked());
         if (!ReferenceEquals(tensor, tensorOrig)) WriteBackToView(tensorOrig, tensor);
+        // After the host write: a device copy of this tensor is now stale. Without it a device-resident tensor (reached
+        // through a CpuEngine-typed reference) kept its old device values and the op was lost.
+        tensorOrig.IncrementVersion();
     }
 
     /// <inheritdoc/>
