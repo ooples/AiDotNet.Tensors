@@ -30,6 +30,10 @@
     <PackageLicenseFile>LICENSE</PackageLicenseFile>
     <PackageRequireLicenseAcceptance>True</PackageRequireLicenseAcceptance>
     <LangVersion>latest</LangVersion>
+    <!-- The ECMA-335 #US heap caps an assembly's string literals at 16 MB, and the GPU kernel sources embedded as literals
+         filled it (16,773,676 bytes on main at b8fcfc6b, 3.5 KB to spare). Literals of 4096+ characters (301 of them, 5.2 M
+         chars, nearly all kernel source) go to the data section instead, which has no such cap. -->
+    <Features>$(Features);experimental-data-section-string-literals=4096</Features>
     <EvolutionProjectPath Condition="'$(EvolutionProjectPath)' == ''">$(MSBuildProjectDirectory)\..\..\..\AiDotNet.Evolution\src\AiDotNet.Evolution\AiDotNet.Evolution.csproj</EvolutionProjectPath>
     <PackageIcon>Favicon.jpg</PackageIcon>
     <PackageReadmeFile>README.md</PackageReadmeFile>
