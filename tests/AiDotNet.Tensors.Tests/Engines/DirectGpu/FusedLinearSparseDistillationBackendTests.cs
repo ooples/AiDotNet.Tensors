@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Diagnostics;
@@ -129,7 +130,7 @@ public sealed class FusedLinearSparseDistillationBackendTests
     [SkippableFact]
     public void Metal_FusedLinearSparseDistillation_matches_the_reference_on_the_device()
     {
-        Skip.IfNot(OperatingSystem.IsMacOS() || OperatingSystem.IsIOS(), "Metal is only available on macOS/iOS.");
+        Skip.IfNot(RuntimeInformation.IsOSPlatform(OSPlatform.OSX), "Metal is only available on macOS.");
         var backend = new MetalBackend();
         if (!backend.IsAvailable) { backend.Dispose(); Skip.If(true, "Metal is not available."); return; }
         Check(backend, borrowed: false);

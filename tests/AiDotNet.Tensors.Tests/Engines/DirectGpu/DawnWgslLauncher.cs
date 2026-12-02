@@ -36,8 +36,7 @@ for await (const line of rl) {
   const job = JSON.parse(line);
   try {
     const entryPoint = job.entry || 'main';
-    const pipeKey = entryPoint + '
-' + job.code;
+    const pipeKey = entryPoint + ':' + job.code;
     let pipe = pipelines.get(pipeKey);
     if (!pipe) {
       device.pushErrorScope('validation');
