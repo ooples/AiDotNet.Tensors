@@ -58,6 +58,52 @@ public sealed class NumericRecurrenceGpuTests : IClassFixture<GpuCpuCorrectnessF
         AssertNoHostFallback("TridiagonalSolve");
     }
 
+    // A compiled training step over the solve: its backward reads the forward's output (x) and runs the transposed
+    // solve, so the plan must keep every device intermediate it reads alive until that read. Every operand is a
+    // parameter, as in the gradient sweep, and the step runs twice so a second step reuses the plan's buffers.
+    [SkippableFact]
+    public void TridiagonalSolve_CompiledTraining_MatchesTheTape()
+    {
+        Skip.IfNot(_fixture.IsGpuReady, "No DirectGpu backend available on this system.");
+        var gpu = _fixture.Gpu;
+        int batch = 2, n = 3;
+        var lo = Ref.Random(41, 1, 0, batch, n - 1); var up = Ref.Random(42, 1, 0, batch, n - 1);
+        var dg = Ref.Random(43, 1, 4, batch, n); var rh = Ref.Random(44, 1, 0, batch, n);
+        var parameters = new[] { lo, dg, up, rh };
+        Dictionary<Tensor<float>, Tensor<float>> tapeGrads;
+        using (var tape = new GradientTape<float>())
+        {
+            var loss = gpu.ReduceSum(gpu.TensorTridiagonalSolve(lo, dg, up, rh), null);
+            tapeGrads = tape.ComputeGradients(loss, parameters);
+        }
+        var expected = parameters.Select(p => D(tapeGrads[p])).ToArray();
+
+        var previous = AiDotNet.Tensors.Engines.AiDotNetEngine.Current;
+        AiDotNet.Tensors.Engines.AiDotNetEngine.Current = gpu;
+        try
+        {
+            AiDotNet.Tensors.Engines.Compilation.ICompiledTrainingPlan<float> plan;
+            using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.EnableTraining(parameters))
+            {
+                gpu.ReduceSum(gpu.TensorTridiagonalSolve(lo, dg, up, rh), null);
+                plan = scope.CompileTraining(parameters);
+            }
+            using (plan)
+            {
+                for (int step = 0; step < 2; step++)
+                {
+                    plan.Step();
+                    for (int i = 0; i < parameters.Length; i++)
+                        Ref.AssertClose(expected[i], plan.Gradients[i], 1e-4, $"step {step} gradient {i}");
+                }
+            }
+        }
+        finally
+        {
+            AiDotNet.Tensors.Engines.AiDotNetEngine.Current = previous;
+        }
+    }
+
     [SkippableFact]
     public void FritschCarlsonLimit_MatchesScalarRecurrence()
     {

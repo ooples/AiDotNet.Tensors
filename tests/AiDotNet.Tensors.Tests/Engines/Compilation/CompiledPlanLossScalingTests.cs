@@ -99,6 +99,11 @@ public sealed class CompiledPlanLossScalingTests : IClassFixture<DirectGpuTensor
     {
         SkipUnlessAvailable(onGpu: true);
         var engine = _fixture.Engine!;
+        // Only a backend with device graphs captures a step (CUDA today); OpenCL, Vulkan, HIP, Metal and WebGPU report
+        // SupportsGraphCapture = false and run every step eagerly, so there is no graph to replay. Their scaled step's
+        // numerics are covered by ScaledTraining_MatchesUnscaled_AndGrowsTheScale(onGpu: true).
+        Skip.IfNot(engine.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.IGpuGraphCapture { SupportsGraphCapture: true },
+            "The backend has no device graph capture.");
         var previous = AiDotNetEngine.Current;
         AiDotNetEngine.Current = engine;
         try
