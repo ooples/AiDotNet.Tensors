@@ -59,6 +59,13 @@ fn tail_lse_marked(off : u32) -> bool {
 var<workgroup> s_red : array<f32, 256>;
 var<workgroup> s_tag : array<u32, 256>;
 
+// exp(a - b) for finite a <= b. A difference below -104 rounds to 0 in f32, and is returned as 0 before the subtraction,
+// which could overflow for operands of opposite sign near the f32 limit (-3e38 - 3e38).
+fn tail_lse_exp_shift(a : f32, b : f32) -> f32 {
+    if (a < b - 104.0) { return 0.0; }
+    return exp(a - b);
+}
+
 struct TailRow {
     tag : u32,
     mx : f32,
@@ -91,10 +98,10 @@ fn tail_lse_row(row : u32, tid : u32) -> TailRow {
                         s = 1.0;
                         tag = 1u;
                     } else if (v > m) {
-                        s = s * exp(m - v) + 1.0;
+                        s = s * tail_lse_exp_shift(m, v) + 1.0;
                         m = v;
                     } else {
-                        s = s + exp(v - m);
+                        s = s + tail_lse_exp_shift(v, m);
                     }
                 }
             }
@@ -126,7 +133,7 @@ fn tail_lse_row(row : u32, tid : u32) -> TailRow {
     let mx : f32 = s_red[0];
     workgroupBarrier();
     var contrib : f32 = 0.0;
-    if (rowTag == 1u && tag == 1u) { contrib = s * exp(m - mx); }
+    if (rowTag == 1u && tag == 1u) { contrib = s * tail_lse_exp_shift(m, mx); }
     s_red[tid] = contrib;
     workgroupBarrier();
     st = 128u;
@@ -216,7 +223,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
                         if (vb == 0xff800000u) {
                             bits = bitcast<u32>(g * 0.0);
                         } else {
-                            bits = bitcast<u32>(g * (exp(v - r.mx) / r.sum));
+                            bits = bitcast<u32>(g * (tail_lse_exp_shift(v, r.mx) / r.sum));
                         }
                     } else if (r.tag == 3u || vb == 0x7f800000u) {
                         bits = 0x7fc00000u;

@@ -168,6 +168,18 @@ public sealed class TailLogSumExpBackendTests
             Assert.Equal(new[] { 0f, 0.5f, 0.5f }, grad.ToArray());
         }
 
+        // Finite logits whose shifted difference overflows f32 (-3e38 - 3e38): the tail is the max and the far class
+        // gets no weight.
+        {
+            var x = engine.UploadToGpu(new Tensor<float>(new[] { 0f, 3e38f, -3e38f }, new[] { 1, 3 }), GpuTensorRole.Input);
+            var ids = new Tensor<int>(new[] { 0 }, new[] { 1, 1 });
+            using var tape = new GradientTape<float>();
+            var tail = engine.TailLogSumExp(x, ids);
+            Assert.Equal(3e38f, tail.ToArray()[0]);
+            var grad = tape.ComputeGradients(engine.ReduceSum(tail, new[] { 0, 1 }, keepDims: false), new[] { x })[x];
+            Assert.Equal(new[] { 0f, 1f, 0f }, grad.ToArray());
+        }
+
         // Under autocast the exact FP32 kernel still runs: strict fallback is on, so the host loop over device-resident
         // logits would throw.
         {

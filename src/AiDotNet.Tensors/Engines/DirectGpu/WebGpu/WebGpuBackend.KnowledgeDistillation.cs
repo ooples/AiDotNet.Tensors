@@ -2035,6 +2035,26 @@ fn aidn_kd_isnan(v : f32) -> bool {
     return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
 }
 
+// a + b with a non-finite operand resolved by bits (WGSL leaves a non-finite runtime sum indeterminate): NaN if either
+// is NaN or they are opposite infinities, otherwise the infinity; ordinary addition for two finite values.
+fn aidn_kd_add(a : f32, b : f32) -> f32 {
+    let ab : u32 = bitcast<u32>(a);
+    let bb : u32 = bitcast<u32>(b);
+    let aInf : bool = (ab & 0x7fffffffu) == 0x7f800000u;
+    let bInf : bool = (bb & 0x7fffffffu) == 0x7f800000u;
+    var bits : u32 = 0x7fc00000u;
+    if (aidn_kd_isnan(a) || aidn_kd_isnan(b)) {
+        return bitcast<f32>(bits);
+    }
+    if (aInf && bInf) {
+        if (ab == bb) { bits = ab; }
+        return bitcast<f32>(bits);
+    }
+    if (aInf) { bits = ab; return bitcast<f32>(bits); }
+    if (bInf) { bits = bb; return bitcast<f32>(bits); }
+    return a + b;
+}
+
 @compute @workgroup_size(256)
 fn main(
     @builtin(global_invocation_id) gid : vec3<u32>,
@@ -2076,20 +2096,32 @@ fn main(
             let q : f32 = top_probs_buf[i];
             let idx : i32 = top_idx_buf[i];
             var topTerm : f32 = 0.0;
+            // A selected class with no student mass (logit -inf) makes the CPU's top term +inf; it is classified by its
+            // bits too. With both infinite the CPU computes +inf - +inf, NaN.
+            var topInf : bool = false;
             if (q > 0.0 && idx >= 0 && u32(idx) < p.cols) {
-                let logP : f32 = (student_buf[row * p.cols + u32(idx)] - maxS) * p.invTemp - logSumST;
-                topTerm = log(q) + 1.0 - logP;
+                let z : f32 = student_buf[row * p.cols + u32(idx)];
+                if (bitcast<u32>(z) == 0xff800000u) {
+                    topInf = true;
+                } else {
+                    let logP : f32 = (z - maxS) * p.invTemp - logSumST;
+                    topTerm = log(q) + 1.0 - logP;
+                }
             }
-            if (tailInf) {
+            if (topInf || tailInf) {
+                // scale * (+inf) for the top term, scale * (-inf) for the tail term, NaN for both or a zero scale.
                 var infBits : u32 = 0x7fc00000u;
-                if (scale > 0.0) { infBits = 0xff800000u; } else if (scale < 0.0) { infBits = 0x7f800000u; }
+                if (!(topInf && tailInf)) {
+                    let positive : bool = (scale > 0.0) == topInf;
+                    if (scale != 0.0) { infBits = select(0xff800000u, 0x7f800000u, positive); }
+                }
                 g = bitcast<f32>(infBits);
             } else {
                 g = scale * (topTerm - tailTerm);
             }
         }
         if (p.addFlag != 0u) {
-            grad_top_probs_buf[i] = grad_top_probs_buf[i] + g;
+            grad_top_probs_buf[i] = aidn_kd_add(grad_top_probs_buf[i], g);
         } else {
             grad_top_probs_buf[i] = g;
         }

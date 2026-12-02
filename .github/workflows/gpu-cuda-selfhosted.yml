@@ -296,7 +296,7 @@ jobs:
         "DISK_START_FREE_GB=$free" | Out-File -Append -Encoding utf8 -FilePath $env:GITHUB_ENV
         $minFile = Join-Path $env:RUNNER_TEMP 'disk-min-free-gb.txt'
         "$free" | Set-Content -LiteralPath $minFile
-        $sampler = "`$min = [double]::MaxValue; while (`$true) { `$f = [math]::Round((Get-PSDrive '$($drive.TrimEnd(':'))').Free / 1GB, 2); if (`$f -lt `$min) { `$min = `$f; `"`$min`" | Set-Content -LiteralPath '$minFile.tmp'; Move-Item -LiteralPath '$minFile.tmp' -Destination '$minFile' -Force }; Start-Sleep -Seconds 5 }"
+        $sampler = "`$min = [double]'$free'; while (`$true) { `$f = [math]::Round((Get-PSDrive '$($drive.TrimEnd(':'))').Free / 1GB, 2); if (`$f -lt `$min) { `$min = `$f; `"`$min`" | Set-Content -LiteralPath '$minFile.tmp'; Move-Item -LiteralPath '$minFile.tmp' -Destination '$minFile' -Force }; Start-Sleep -Seconds 5 }"
         Start-Process pwsh -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', $sampler) | Out-Null
 
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

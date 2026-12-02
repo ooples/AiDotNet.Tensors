@@ -38,5 +38,10 @@ public partial class DirectGpuTensorEngine
 
     /// <summary>Device-resident ids are copied on the device (no host read); host ids on the host.</summary>
     internal override Tensor<int> FusedSparseDistillationSnapshotIndices(Tensor<int> indices)
-        => TryGetBackend(out var backend) ? SnapshotIndices(backend, indices) : base.FusedSparseDistillationSnapshotIndices(indices);
+    {
+        // The backend is read under the op lease, as every sibling override does: without it a concurrent Dispose can
+        // release it mid-copy, and StrictGpuLeases rejects the read.
+        using var lease = EnterGpuOp();
+        return TryGetBackend(out var backend) ? SnapshotIndices(backend, indices) : base.FusedSparseDistillationSnapshotIndices(indices);
+    }
 }
