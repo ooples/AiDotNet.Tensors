@@ -46,6 +46,11 @@ public partial class CpuEngine
     {
         ValidateFusedLinearSparseDistillation(
             hidden, weight, bias, teacherTopProbs, teacherTopIndices, trueTargetIndices, temperature, alpha);
+        // Against every original operand, before either path runs: the sparse loss downstream sees only the computed
+        // logits, so an accumulator sharing the readout's storage (a bias of length DistillationLossComponents.Count)
+        // would get through, and each chunk would write diagnostics into the readout the next chunk reads.
+        ValidateDistillationComponentAccumulator(componentAccumulator, hidden, weight, bias, trueTargetIndices, teacherTopIndices);
+        ValidateDistillationComponentAccumulator(componentAccumulator, teacherTopProbs, teacherTopProbs, null, null);
         GradientTape<T>.Current?.BindEngineIfUnset(this);
 
         if (GraphMode.IsActive || (typeof(T) != typeof(float) && typeof(T) != typeof(double)))
@@ -115,9 +120,9 @@ public partial class CpuEngine
                 nameof(teacherTopIndices));
         if (trueTargetIndices is not null && (trueTargetIndices.Rank != 1 || trueTargetIndices.Length != n))
             throw new ArgumentException($"trueTargetIndices must be rank-1 [N={n}].", nameof(trueTargetIndices));
-        if (!(temperature > 0.0) || double.IsInfinity(temperature))
+        if (double.IsNaN(temperature) || temperature <= 0.0 || double.IsInfinity(temperature))
             throw new ArgumentOutOfRangeException(nameof(temperature), temperature, "temperature must be positive and finite.");
-        if (!(alpha >= 0.0 && alpha <= 1.0))
+        if (double.IsNaN(alpha) || alpha < 0.0 || alpha > 1.0)
             throw new ArgumentOutOfRangeException(nameof(alpha), alpha, "alpha must be in [0, 1].");
     }
 
@@ -135,6 +140,35 @@ public partial class CpuEngine
         var loss = TensorSparseTopKTailDistillationLoss(
             logits, teacherTopProbs, teacherTopIndices, null, trueTargetIndices, temperature, alpha, componentAccumulator);
         return Reshape(loss, new[] { 1 });
+    }
+
+    // The decomposed definition over the recorded inputs, for a create-graph backward: every step is a differentiable
+    // engine op, so the gradients it yields stay connected to hidden, the readout and the teacher probabilities. A frozen
+    // readout enters as a constant, as in the forward.
+    private static Tensor<T> FusedLinearSparseDistillationComposite<T>(
+        IEngine e, Tensor<T>[] inputs, FusedSparseDistillationReplay<T> replay)
+    {
+        var hidden = inputs[0];
+        var probs = inputs[inputs.Length - 1];
+        Tensor<T> weight;
+        Tensor<T>? bias;
+        if (replay.ComputeReadoutGrads)
+        {
+            weight = inputs[1];
+            bias = replay.Bias is null ? null : inputs[2];
+        }
+        else
+        {
+            weight = e.StopGradient(replay.Weight);
+            bias = replay.Bias is null ? null : e.StopGradient(replay.Bias);
+        }
+
+        var logits = e.TensorMatMul(hidden, weight);
+        if (bias is not null)
+            logits = e.TensorAdd(logits, e.TensorBroadcastTo(bias, (int[])logits._shape.Clone()));
+        var loss = e.TensorSparseTopKTailDistillationLoss(
+            logits, probs, replay.TeacherTopIndices, null, replay.TrueTargetIndices, replay.Temperature, replay.Alpha, null);
+        return e.Reshape(loss, new[] { 1 });
     }
 
     private static readonly GradientTapeOptions PrivateChunkTapeOptions = new GradientTapeOptions { SuppressArenaScope = true };
@@ -209,6 +243,17 @@ public partial class CpuEngine
     {
         var pre = (FusedSparseDistillationGradients<T>)savedState[0];
         var replay = (FusedSparseDistillationReplay<T>)savedState[1];
+
+        // A create-graph backward differentiates the decomposed definition, so a further derivative reaches hidden and
+        // the readout. The cached and recomputed gradients are values only and serve ordinary first-order passes.
+        if (BackwardFunctions<T>.CreatesGraph)
+        {
+            replay.ThrowIfMutated();
+            if (BackwardFunctions<T>.TryCompositeBackward(
+                    gradOutput, inputs, engine, grads, e => FusedLinearSparseDistillationComposite(e, inputs, replay)))
+                return;
+        }
+
         var dHidden = System.Threading.Interlocked.Exchange(ref pre.Hidden, null);
         var dWeight = System.Threading.Interlocked.Exchange(ref pre.Weight, null);
         var dBias = System.Threading.Interlocked.Exchange(ref pre.Bias, null);
@@ -270,7 +315,7 @@ public partial class CpuEngine
         if (replay.ComputeReadoutGrads)
         {
             Give(dWeight, next++);
-            if (replay.Bias is not null) Give(dBias, next++);
+            if (replay.Bias is not null) Give(dBias, next);
         }
         Give(dProbs, probsIndex);
     }
@@ -334,7 +379,18 @@ public partial class CpuEngine
                 // thread-wide gradient tables and source filters are set aside for the private walk, then restored. The
                 // private tape never manages an arena or a training step: inside an enclosing backward it sees no parent
                 // and would otherwise reset the arena that the enclosing pass (and these results) live in.
-                var qk = whole ? qc.Clone() : qc;
+                // A copy of its own, not Clone(): a copy-on-write clone puts the caller's tensor in an alias family,
+                // and a later read that leases its array detaches it and advances its version, so every tape entry
+                // that recorded it would see an in-place mutation that never happened.
+                Tensor<T> qk = qc;
+                if (whole)
+                {
+                    using (new NoGradScope<T>())
+                    {
+                        qk = new Tensor<T>((int[])qc._shape.Clone());
+                        TensorCopy(qc, qk);
+                    }
+                }
                 int savedSuppression = NoGradScope<T>.SuspendSuppression();
                 var savedIndexed = DifferentiableOps._indexedGrads;
                 var savedSparse = DifferentiableOps._indexedSparseGrads;
@@ -357,25 +413,27 @@ public partial class CpuEngine
                             ? got
                             : throw new InvalidOperationException("The sparse distillation loss produced no gradient for its input.");
 
-                        // Consume the gradient while the private tape is alive: it may release its buffers on dispose.
+                        // Consume the gradient while the private tape is alive, and retain what outlives it: on a GPU
+                        // engine the tape frees the device buffers of everything created under it when it is disposed,
+                        // and the joined and scaled gradients are read after that.
                         using (new NoGradScope<T>())
                         {
                             if (probsGradOnly)
                             {
+                                tape.Retain(dz);
                                 dProbsChunks.Add(dz);
                             }
                             else
                             {
-                                dHiddenChunks.Add(TensorMatMulTransposed(dz, weight));
+                                var dhc = TensorMatMulTransposed(dz, weight);
+                                tape.Retain(dhc);
+                                dHiddenChunks.Add(dhc);
                                 if (computeReadoutGrads)
                                 {
                                     var dwc = TensorMatMul(TensorTranspose(hc), dz);
-                                    dWeight = dWeight is null ? dwc : TensorAdd(dWeight, dwc);
+                                    dWeight = Accumulate(tape, dWeight, dwc);
                                     if (bias is not null)
-                                    {
-                                        var dbc = ReduceSum(dz, new[] { 0 }, keepDims: false);
-                                        dBias = dBias is null ? dbc : TensorAdd(dBias, dbc);
-                                    }
+                                        dBias = Accumulate(tape, dBias, ReduceSum(dz, new[] { 0 }, keepDims: false));
                                 }
                             }
                         }
@@ -399,6 +457,14 @@ public partial class CpuEngine
         var loss = total ?? throw new InvalidOperationException("FusedLinearSparseTopKTailDistillationLoss saw no rows.");
         if (!needGrads)
             return (loss, null);
+
+        // The running sum of a readout gradient, which outlives the private tape it is computed under.
+        Tensor<T> Accumulate(GradientTape<T> tape, Tensor<T>? sum, Tensor<T> chunk)
+        {
+            var next = sum is null ? chunk : TensorAdd(sum, chunk);
+            tape.Retain(next);
+            return next;
+        }
 
         Tensor<T> Joined(List<Tensor<T>> parts)
         {

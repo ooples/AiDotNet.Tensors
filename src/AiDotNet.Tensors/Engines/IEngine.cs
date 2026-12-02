@@ -9298,8 +9298,9 @@ public partial interface IEngine
     /// <summary>
     /// Fused linear readout + sparse <c>(K + 1)</c>-outcome Top-K + remainder tail-bucket distillation loss: the loss of
     /// <see cref="TensorSparseTopKTailDistillationLoss{T}(Tensor{T}, Tensor{T}, Tensor{int}, Tensor{T}?, Tensor{int}?, double, double, Tensor{T}?)"/>
-    /// on the logits <c>hidden·weight + bias</c>, computed in row chunks so the full <c>[N, vocab]</c> logits are never
-    /// materialized, with gradients for <paramref name="hidden"/>, <paramref name="weight"/> and <paramref name="bias"/>.
+    /// on the logits <c>hidden·weight + bias</c>, with gradients for <paramref name="hidden"/>, <paramref name="weight"/>
+    /// and <paramref name="bias"/>. For <see langword="float"/> and <see langword="double"/> outside a compiled-graph
+    /// capture it runs in row chunks, so the full <c>[N, vocab]</c> logits are never materialized.
     /// </summary>
     /// <remarks>
     /// Per row, with <c>p = softmax(z / T)</c>, teacher mass <c>m = sum_j q_j</c> on the top set <c>I</c> and tail
@@ -9307,6 +9308,9 @@ public partial interface IEngine
     /// <c>T^2 [ sum_j q_j (log q_j - log p_{i_j}) + q_tail (log q_tail - log p_tail) ]</c> with
     /// <c>p_tail = sum over c not in I of p_c</c>; when labels are given it is blended with the hard cross-entropy at
     /// <c>T = 1</c> as <c>(1 - alpha) soft + alpha hard</c>. The result is the mean over the <c>N</c> rows.
+    /// <para>Inside a compiled-graph capture, and for element types other than <see langword="float"/> and
+    /// <see langword="double"/>, the op runs decomposed and allocates the full <c>[N, vocab]</c> logits; plan memory for
+    /// them there.</para>
     /// </remarks>
     /// <param name="hidden">Pre-readout hidden states <c>[N, d]</c>.</param>
     /// <param name="weight">Readout weight <c>[d, vocab]</c>.</param>
@@ -9320,8 +9324,9 @@ public partial interface IEngine
     /// <param name="alpha">Blend weight in <c>[0, 1]</c> on the hard cross-entropy when labels are supplied.</param>
     /// <param name="componentAccumulator">Optional loss-component accumulator, as for
     /// <see cref="TensorSparseTopKTailDistillationLoss{T}(Tensor{T}, Tensor{T}, Tensor{int}, Tensor{T}?, Tensor{int}?, double, double, Tensor{T}?)"/>.</param>
-    /// <param name="computeReadoutGrads">When <see langword="false"/>, only <paramref name="hidden"/> receives a gradient
-    /// (a frozen or detached readout); no <c>[d, vocab]</c> weight gradient is computed.</param>
+    /// <param name="computeReadoutGrads">When <see langword="false"/>, <paramref name="weight"/> and
+    /// <paramref name="bias"/> receive no gradient (a frozen or detached readout) and no <c>[d, vocab]</c> weight gradient
+    /// is computed; <paramref name="hidden"/> and trainable <paramref name="teacherTopProbs"/> keep theirs.</param>
     /// <returns>The mean loss over the <c>N</c> rows as a length-1 tensor of shape <c>[1]</c>.</returns>
     Tensor<T> FusedLinearSparseTopKTailDistillationLoss<T>(
         Tensor<T> hidden,
