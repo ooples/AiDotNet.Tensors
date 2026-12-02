@@ -285,6 +285,15 @@ jobs:
         }
         "Free on ${drive} after cleanup: $free GB" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
 
+        # Measure what this job really uses, so $minFreeGb can be set from evidence: a detached sampler records the
+        # lowest free space seen until the job ends (the runner reaps it with the job's other orphan processes), and
+        # the "Runner disk use" step reports start minus minimum as the job's peak use.
+        "DISK_START_FREE_GB=$free" | Out-File -Append -Encoding utf8 -FilePath $env:GITHUB_ENV
+        $minFile = Join-Path $env:RUNNER_TEMP 'disk-min-free-gb.txt'
+        "$free" | Set-Content -LiteralPath $minFile
+        $sampler = "`$min = [double]::MaxValue; while (`$true) { `$f = [math]::Round((Get-PSDrive '$($drive.TrimEnd(':'))').Free / 1GB, 2); if (`$f -lt `$min) { `$min = `$f; `"`$min`" | Set-Content -LiteralPath '$minFile' }; Start-Sleep -Seconds 5 }"
+        Start-Process pwsh -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', $sampler) | Out-Null
+
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         path: AiDotNet.Tensors
@@ -1270,6 +1279,16 @@ jobs:
         # A leg whose suites never ran has no coverage; that failure is the suites' to report, not a second red step.
         if-no-files-found: warn
         retention-days: 3
+
+    - name: Runner disk use
+      if: always()
+      run: |
+        $minFile = Join-Path $env:RUNNER_TEMP 'disk-min-free-gb.txt'
+        if (-not $env:DISK_START_FREE_GB -or -not (Test-Path -LiteralPath $minFile)) { Write-Output 'No disk samples (the Runner disk step did not finish).'; exit 0 }
+        $min = [double](Get-Content -LiteralPath $minFile -Raw)
+        $peak = [math]::Round([double]$env:DISK_START_FREE_GB - $min, 1)
+        "Disk: $($env:DISK_START_FREE_GB) GB free after the cleanup, $min GB at the lowest; this job used up to $peak GB." |
+          Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
 
     - name: Upload results
       if: always()
