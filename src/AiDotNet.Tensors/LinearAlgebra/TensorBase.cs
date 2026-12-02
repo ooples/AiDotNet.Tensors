@@ -3457,6 +3457,12 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         // preserves the BERT-SQuAD × 100 fix: a lazy tensor whose
         // upstream hasn't run yet would have had its placeholder-filled
         // backing pinned, leaking stale/zero bytes into every replay.
+        // A deferred host buffer (a training-trace output whose storage is created on first host access) has no
+        // backing array yet, so the fallback below would hand out a ToArray() copy and an op filling its output
+        // through LeaseArray would write into that copy, leaving the output itself zero. Install the buffer first
+        // (storage only: this does not realize a recorded node, which may be the one now writing it).
+        if (_device == TensorDevice.CPU && IsContiguous && _storageOffset == 0 && _storage.GetVector().IsLazyAllocated)
+            _ = _storage.GetVector().AsSpanUnmarked().Length;
         var live = GetLiveBackingArrayIdentityOrNull();
         if (live is not null)
         {
