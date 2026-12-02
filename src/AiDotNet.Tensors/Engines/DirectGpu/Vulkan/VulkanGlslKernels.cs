@@ -30,6 +30,96 @@ float ieee_atan2(float y, float x) {
 }
 ";
 
+    // sin and cos to about 1 ulp for every float. GLSL's sin/cos carry no precision guarantee (the spec only bounds
+    // the absolute error by 2^-11 inside [-pi, pi]): on an AMD Radeon Vulkan driver they were off by 2.7e-6 absolute at
+    // |x| = 30, 7e-3 at 1e5 and returned garbage past 1e7, so sin of a value near a multiple of pi came out hundreds of
+    // thousands of ulp from the CPU (Math.Sin rounded to float). Here |x| = n*pi/2 + r, |r| <= pi/4, is reduced exactly
+    // in integers (Payne-Hanek: x = m*2^e, and only the 96 bits of 2/pi that can change (x*2/pi) mod 4 are multiplied
+    // in, which leaves the fraction to far below the closest a float comes to a multiple of pi/2), then the cephes
+    // minimax polynomials evaluate sin / cos on [-pi/4, pi/4]. Only add and multiply, which Vulkan rounds correctly.
+    internal const string AccurateTrigFunctions = @"
+const uint ACC_TWO_OVER_PI[8] = uint[8](0xA2F9836Eu, 0x4E441529u, 0xFC2757D1u, 0xF534DDC0u, 0xDB629599u, 0x3C439041u,
+    0xFE5163ABu, 0xDEBBC561u);
+// Word k (from the least significant) of the 128-bit product p = (p.x:p.y:p.z:p.w), zero above it.
+uint acc_word(uvec4 p, int k) { return k == 0 ? p.w : (k == 1 ? p.z : (k == 2 ? p.y : (k == 3 ? p.x : 0u))); }
+// Bits [top - 32, top) of p; bits below 0 read as zero.
+uint acc_bits32(uvec4 p, int top) {
+    int lo = top - 32;
+    if (lo < 0) return acc_word(p, 0) << uint(-lo);
+    int k = lo >> 5, off = lo & 31;
+    return off == 0 ? acc_word(p, k) : (acc_word(p, k) >> uint(off)) | (acc_word(p, k + 1) << uint(32 - off));
+}
+// ax = n*pi/2 + r for a finite ax > pi/4: returns r (|r| <= pi/4) and the quadrant n mod 4.
+float acc_reduce(float ax, out uint n) {
+    uint bits = floatBitsToUint(ax);
+    int e = int(bits >> 23) - 150;                           // ax = m * 2^e, 2^23 <= m < 2^24 (ax is normal here)
+    uint m = (bits & 0x7FFFFFu) | 0x800000u;
+    // Bits of 2/pi with weight 2^-i for i < e - 1 turn m*2^e into multiples of 4: the window starts past them.
+    int i0 = max(1, e - 1);
+    int q = (i0 - 1) >> 5, o = (i0 - 1) & 31;
+    uint w0 = ACC_TWO_OVER_PI[q], w1 = ACC_TWO_OVER_PI[q + 1], w2 = ACC_TWO_OVER_PI[q + 2];
+    if (o != 0) {
+        uint w3 = ACC_TWO_OVER_PI[q + 3];
+        w0 = (w0 << uint(o)) | (w1 >> uint(32 - o));
+        w1 = (w1 << uint(o)) | (w2 >> uint(32 - o));
+        w2 = (w2 << uint(o)) | (w3 >> uint(32 - o));
+    }
+    // p = m * (w0:w1:w2), and ax * 2/pi = p * 2^-s (mod 4).
+    uint h0, l0, h1, l1, h2, l2, c1, c2, c3;
+    umulExtended(m, w0, h0, l0);
+    umulExtended(m, w1, h1, l1);
+    umulExtended(m, w2, h2, l2);
+    uint r2 = uaddCarry(h2, l1, c1);
+    uint r1 = uaddCarry(h1, l0, c2);
+    r1 = uaddCarry(r1, c1, c3);
+    uvec4 p = uvec4(h0 + c2 + c3, r1, r2, l2);
+    int s = i0 + 95 - e;
+    n = acc_bits32(p, s + 32) & 3u;
+    uint g0 = acc_bits32(p, s), g1 = acc_bits32(p, s - 32), g2 = acc_bits32(p, s - 64);
+    bool negative = (g0 & 0x80000000u) != 0u;
+    if (negative) {                                          // fraction >= 1/2: the next quadrant, with r < 0
+        n = (n + 1u) & 3u;
+        uint b;
+        g2 = uaddCarry(~g2, 1u, b);
+        g1 = uaddCarry(~g1, b, b);
+        g0 = ~g0 + b;
+    }
+    int lz;
+    uint mant;
+    if (g0 != 0u) { int z = 31 - findMSB(g0); mant = z == 0 ? g0 : (g0 << uint(z)) | (g1 >> uint(32 - z)); lz = z; }
+    else if (g1 != 0u) { int z = 31 - findMSB(g1); mant = z == 0 ? g1 : (g1 << uint(z)) | (g2 >> uint(32 - z)); lz = 32 + z; }
+    else if (g2 != 0u) { int z = 31 - findMSB(g2); mant = g2 << uint(z); lz = 64 + z; }
+    else return 0.0;
+    // r = fraction * pi/2 = mant * 2^-(32 + lz) * (0xC90FDAA2 * 2^-31); the low word folds into a sticky bit.
+    uint ph, pl;
+    umulExtended(mant, 0xC90FDAA2u, ph, pl);
+    float r = ldexp(float(ph | (pl != 0u ? 1u : 0u)), -(31 + lz));
+    return negative ? -r : r;
+}
+float acc_sin_poly(float r) { float z = r * r; return r + r * z * (-1.6666654611e-1 + z * (8.3321608736e-3 + z * -1.9515295891e-4)); }
+float acc_cos_poly(float r) { float z = r * r; return 1.0 - 0.5 * z + z * z * (4.166664568298827e-2 + z * (-1.388731625493765e-3 + z * 2.443315711809948e-5)); }
+float acc_sin(float x) {
+    uint ux = floatBitsToUint(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) return uintBitsToFloat(0x7FC00000u);   // NaN for NaN and +-infinity
+    if (ux < 0x39800000u) return x;                          // |x| < 2^-12: sin x rounds to x (keeps -0, subnormals)
+    if (ux <= 0x3F490FDBu) return acc_sin_poly(x);           // |x| <= pi/4
+    uint n;
+    float r = acc_reduce(uintBitsToFloat(ux), n);
+    float v = (n & 1u) == 0u ? acc_sin_poly(r) : acc_cos_poly(r);
+    if ((n & 2u) != 0u) v = -v;
+    return x < 0.0 ? -v : v;
+}
+float acc_cos(float x) {
+    uint ux = floatBitsToUint(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) return uintBitsToFloat(0x7FC00000u);
+    if (ux <= 0x3F490FDBu) return acc_cos_poly(x);
+    uint n;
+    float r = acc_reduce(uintBitsToFloat(ux), n);
+    float v = (n & 1u) == 0u ? acc_cos_poly(r) : acc_sin_poly(r);
+    return ((n + 1u) & 2u) != 0u ? -v : v;
+}
+";
+
     private const string TwoBufferLayout = @"
 layout(set = 0, binding = 0) readonly buffer A { float a[]; };
 layout(set = 0, binding = 1) writeonly buffer B { float b[]; };
@@ -47,7 +137,7 @@ layout(set = 0, binding = 1) readonly buffer B { float bdata[]; };
 layout(set = 0, binding = 2) writeonly buffer C { float c[]; };
 ";
 
-    public static string UnaryElementwise => Header + TwoBufferLayout + @"
+    public static string UnaryElementwise => Header + TwoBufferLayout + AccurateTrigFunctions + @"
 layout(push_constant) uniform Params { uint size; uint op; uint p0; uint p1; uint p2; };
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -111,8 +201,8 @@ void main() {
             break; }
         case 9u: y = sqrt(x); break;
         case 11u: y = 0.5*x*(1.0+tanh(clamp(0.7978845608*(x+0.044715*x*x*x), -10.0, 10.0))); break;
-        case 12u: y = sin(x); break;
-        case 13u: y = cos(x); break;
+        case 12u: y = acc_sin(x); break;
+        case 13u: y = acc_cos(x); break;
         case 14u: y = tan(x); break;
         case 15u: y = asin(x); break;
         case 16u: y = acos(x); break;
@@ -1357,7 +1447,10 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= batchSize * numClasses) return;
     uint batch = idx / numClasses; uint cls = idx % numClasses;
-    b[idx] = (uint(a[batch]) == cls) ? 1.0 : 0.0;
+    // The index truncated toward zero, as CUDA and OpenCL's (int) cast. uint() of a negative float is undefined in
+    // GLSL (an AMD driver gave 0, so the ignore-index -1 selected class 0); a negative or NaN index selects nothing.
+    float t = trunc(a[batch]);
+    b[idx] = (t >= 0.0 && t < float(numClasses) && uint(t) == cls) ? 1.0 : 0.0;
 }";
 
     public static string DiagKernel => Header + TwoBufferLayout + @"
@@ -1792,20 +1885,20 @@ void main() {
     b[idx] = fract(a[idx]);
 }";
 
-    public static string SinKernel => Header + TwoBufferLayout + @"
+    public static string SinKernel => Header + TwoBufferLayout + AccurateTrigFunctions + @"
 layout(push_constant) uniform Params { uint size; };
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= size) return;
-    b[idx] = sin(a[idx]);
+    b[idx] = acc_sin(a[idx]);
 }";
 
-    public static string CosKernel => Header + TwoBufferLayout + @"
+    public static string CosKernel => Header + TwoBufferLayout + AccurateTrigFunctions + @"
 layout(push_constant) uniform Params { uint size; };
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= size) return;
-    b[idx] = cos(a[idx]);
+    b[idx] = acc_cos(a[idx]);
 }";
 
     public static string BroadcastSubLast => Header + ThreeBufferLayout + @"
@@ -2476,11 +2569,13 @@ void main() {
     uint total = batch * channels * outH * outW;
     if (idx >= total) return;
     uint ow = idx % outW; uint oh = (idx / outW) % outH; uint ch = (idx / (outW * outH)) % channels; uint batchIndex = idx / (outW * outH * channels);
-    float h_ratio = (outH > 1) ? float(inH - 1) / float(outH - 1) : 0.0;
-    float w_ratio = (outW > 1) ? float(inW - 1) / float(outW - 1) : 0.0;
-    float h_in = float(oh) * h_ratio; float w_in = float(ow) * w_ratio;
-    uint h0 = uint(h_in); uint h1 = min(h0 + 1, inH - 1); uint w0 = uint(w_in); uint w1 = min(w0 + 1, inW - 1);
-    float hd = h_in - float(h0); float wd = w_in - float(w0);
+    // align_corners=False (half-pixel centres), as CpuEngine.TensorUpsampleBilinear and PyTorch's default: the source
+    // coordinate clamps at 0 below and the far neighbour at the last row/column.
+    float srcH = (float(oh) + 0.5) * float(inH) / float(outH) - 0.5;
+    float srcW = (float(ow) + 0.5) * float(inW) / float(outW) - 0.5;
+    uint h0 = uint(max(0, int(floor(srcH)))); uint h1 = min(h0 + 1, inH - 1);
+    uint w0 = uint(max(0, int(floor(srcW)))); uint w1 = min(w0 + 1, inW - 1);
+    float hd = max(0.0, srcH - float(h0)); float wd = max(0.0, srcW - float(w0));
     uint base_idx = (batchIndex * channels + ch) * inH * inW;
     b[idx] = (1-hd)*(1-wd)*a[base_idx+h0*inW+w0] + (1-hd)*wd*a[base_idx+h0*inW+w1] + hd*(1-wd)*a[base_idx+h1*inW+w0] + hd*wd*a[base_idx+h1*inW+w1];
 }";
