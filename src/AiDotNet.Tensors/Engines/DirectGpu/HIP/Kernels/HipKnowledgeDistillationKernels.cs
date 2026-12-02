@@ -23,6 +23,8 @@ internal static class HipKnowledgeDistillationKernels
         "kd_sparse_bwd_index_f32",
         "kd_sparse_bwd_teacher_f32",
         "kd_temp_softmax_topk_f32",
+        TailLogSumExpKernels.ForwardName,
+        TailLogSumExpKernels.BackwardName,
     };
 
     public static string GetSource() => DistillationLossComponents.CKernelDefines + @"
@@ -1269,5 +1271,5 @@ extern ""C"" __global__ void kd_temp_softmax_topk_f32(
         }
     }
 }
-";
+" + TailLogSumExpKernels.CudaSource;
 }

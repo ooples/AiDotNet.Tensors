@@ -602,8 +602,11 @@ public partial class CpuEngine
             var oneRow = Tensor<T>.CreateDefault(new[] { rows, 1 }, numOps.One);
             var qTail = engine.TensorMax(engine.TensorAddScalar(engine.TensorNegate(mTeacher), numOps.One), zeroRow);
 
-            var isTopBinary = BuildBinaryTopMask<T>(engine, numOps, flatIdx, rows, cols, k);
-            var logTailStu = ComputeUnselectedTailLogProb(engine, numOps, lsm, isTopBinary, rows, cols);
+            // The masked row logsumexp over the unselected classes: exact, and with no [rows, vocab] temporaries on an
+            // engine that computes it directly (summing a dense mask built about sixteen of them, forward and backward).
+            var logTailStu = engine.As<CpuEngine>() is { } tailEngine
+                ? tailEngine.TailLogSumExp(lsm, idx2D)
+                : TailLogSumExpComposed(engine, lsm, idx2D);
 
             var posTailMask = engine.TensorGreaterThan(qTail, zeroRow);
             var qTailSafe = engine.TensorWhere(posTailMask, qTail, oneRow);

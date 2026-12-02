@@ -25,6 +25,8 @@ public sealed partial class MetalBackend : IKnowledgeDistillationBackend, ISpars
         "kd_sparse_bwd_index_f32",
         "kd_sparse_bwd_teacher_f32",
         "kd_temp_softmax_topk_f32",
+        TailLogSumExpKernels.ForwardName,
+        TailLogSumExpKernels.BackwardName,
     };
 
     internal static readonly string MslKnowledgeDistillationSource = DistillationLossComponents.CKernelDefines + @"#include <metal_stdlib>
@@ -1480,7 +1482,7 @@ kernel void kd_temp_softmax_topk_f32(
         }
     }
 }
-";
+" + TailLogSumExpKernels.MetalSource;
 
     private struct MetalKdEncoderScope : IDisposable
     {

@@ -115,6 +115,8 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend, ISpar
             DirectOpenClKernel kSparseBwdTeacher = Create("kd_sparse_bwd_teacher_f32");
             DirectOpenClKernel kTopK = Create("kd_temp_softmax_topk_f32");
             DirectOpenClKernel kAccumulate = Create("kd_accumulate_components_f32");
+            DirectOpenClKernel kTailFwd = Create("tail_logsumexp_fwd_f32");
+            DirectOpenClKernel kTailBwd = Create("tail_logsumexp_bwd_f32");
             DirectOpenClKernel[] allKernels = createdKernels.ToArray();
             createdKernels.Clear();
 
@@ -134,6 +136,8 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend, ISpar
                 allKernels)
             {
                 SparseBwdTeacher = kSparseBwdTeacher,
+                TailLogSumExpForward = kTailFwd,
+                TailLogSumExpBackward = kTailBwd,
             };
         }
         catch
@@ -730,6 +734,8 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend, ISpar
         internal DirectOpenClKernel? SparseBwdTeacher { get; set; }
         internal DirectOpenClKernel TempSoftmaxTopK { get; }
         internal DirectOpenClKernel AccumulateComponents { get; }
+        internal DirectOpenClKernel? TailLogSumExpForward { get; init; }
+        internal DirectOpenClKernel? TailLogSumExpBackward { get; init; }
 
         public void Dispose()
         {
