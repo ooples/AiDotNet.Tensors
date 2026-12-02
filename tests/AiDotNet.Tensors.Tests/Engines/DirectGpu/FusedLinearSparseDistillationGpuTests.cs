@@ -103,6 +103,6 @@ public sealed class FusedLinearSparseDistillationGpuTests
         Assert.True(grown < fullLogitsBytes / 2,
             $"the activation cache grew by {grown} bytes over the forward, against {fullLogitsBytes} for the full logits");
         var grads = tape.ComputeGradients(loss, new[] { x.Hidden, x.Weight });
-        Assert.All(grads[x.Hidden].ToArray(), v => Assert.True(float.IsFinite(v)));
+        Assert.All(grads[x.Hidden].ToArray(), v => Assert.False(float.IsNaN(v) || float.IsInfinity(v)));
     }
 }
