@@ -2049,12 +2049,11 @@ public sealed class GradientTape<T> : IDisposable
     {
         if (sources is null) return null;
 
-        // The forward reachability walk costs more than it saves on small tapes. Explicitly
-        // empty sources remain special: they must install an empty set and produce no gradients.
-        // Create-graph passes always walk: the leaf filter keeps every tensor with a GradFn, so a frozen weight seen
-        // through a reshape or transpose would still be differentiated, and every gradient computed there is also
-        // recorded and carried into the next order (issue #1855).
-        if (sources.Count > 0 && _entries.Count < 100 && !createGraph) return null;
+        // Every tape walks, whatever its length. The walk-free leaf filter keeps every tensor with a GradFn, so on a short
+        // tape a recorded view of a constant (a reshaped teacher target) was "required": a loss then computed a gradient,
+        // and its temporaries, for it that a longer tape skipped, and whether a backward ran its cheap or its expensive
+        // path depended on the tape's length. The same held for a frozen weight seen through a reshape or transpose on
+        // create-graph passes (issue #1855). Explicitly empty sources still install an empty set and produce no gradients.
 
         bool canCache = _options.Persistent
             && (_retainGrad is null || _retainGrad.Count == 0)
