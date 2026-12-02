@@ -77,6 +77,19 @@ public partial class DifferentiableOpsGradCheckSweep
             0.35,
             new Tensor<double>(new[] { DistillationLossComponents.Count }));
         cases["TensorTemperatureSoftmaxTopK"] = r => [WellSeparatedRows(3, 6, r), 1.7, 3];
+        // The fused readout + sparse loss: hidden [3, 4], weight [4, 6], bias [6], the same interior top-3 targets, hard
+        // labels, T = 2, alpha = 0.35, the readout taking gradients.
+        cases["FusedLinearSparseTopKTailDistillationLoss"] = r => WrapNullableArgs(
+            SafeTensor([3, 4], r),
+            SafeTensor([4, 6], r),
+            SafeTensor([6], r),
+            InteriorTopKProbRows(3, 3, r),
+            new Tensor<int>(new[] { 0, 2, 4, 1, 3, 5, 0, 4, 5 }, new[] { 3, 3 }),
+            new Tensor<int>(new[] { 1, 3, 5 }, new[] { 3 }),
+            2.0,
+            0.35,
+            null,
+            true);
     }
 
     private static object[] WrapNullableArgs(params object?[] items)

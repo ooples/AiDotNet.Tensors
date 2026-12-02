@@ -20,7 +20,10 @@ internal static class CudaKnowledgeDistillationKernels
         "kd_sparse_fwd_index_f32",
         "kd_sparse_bwd_dense_f32",
         "kd_sparse_bwd_index_f32",
+        "kd_sparse_bwd_teacher_f32",
         "kd_temp_softmax_topk_f32",
+        TailLogSumExpKernels.ForwardName,
+        TailLogSumExpKernels.BackwardName,
     };
 
     public static string GetSource() => DistillationLossComponents.CKernelDefines + @"
@@ -1154,6 +1157,56 @@ extern ""C"" __global__ void kd_sparse_bwd_index_f32(
     }
 }
 
+// Gradient of the sparse Top-K + tail-bucket KL with respect to the teacher's Top-K probabilities. With the
+// teacher's remainder mass q_tail = 1 - sum_j q_j, dKL/dq_j = (log q_j + 1 - log p_j) - (log q_tail + 1 - log p_tail),
+// p the student's temperature softmax and p_tail its mass outside the Top-K, scaled by upstream * soft_weight * T^2.
+// One thread per (row, slot); the row statistics come from the sparse forward.
+extern ""C"" __global__ void kd_sparse_bwd_teacher_f32(
+    const float* student_logits,
+    const float* top_probs,
+    const int* top_indices,
+    const float* row_stats,
+    const float* grad_out,
+    float* grad_top_probs,
+    int rows,
+    int cols,
+    int k,
+    float inv_temp,
+    float soft_weight_temp_sq,
+    int add_flag)
+{
+    float upstream = grad_out[0] / (float)rows;
+    float scale = upstream * soft_weight_temp_sq;
+    float qnan = __uint_as_float(0x7fc00000u);
+    long long total = (long long)rows * (long long)k;
+    long long stride = (long long)gridDim.x * (long long)blockDim.x;
+    for (long long i = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x; i < total; i += stride) {
+        int row = (int)(i / (long long)k);
+        unsigned long long st = (unsigned long long)row * 8ULL;
+        float maxS = row_stats[st];
+        float logSumST = row_stats[st + 1ULL];
+        float mTeacher = row_stats[st + 3ULL];
+        float qTail = row_stats[st + 4ULL];
+        float logSTail = row_stats[st + 5ULL];
+        float g;
+        if (aidn_kd_isnan(maxS) || aidn_kd_isnan(mTeacher) || aidn_kd_isnan(upstream)) {
+            g = qnan;
+        } else {
+            float tailTerm = (k < cols && mTeacher < 1.0f && qTail > 0.0f) ? (logf(qTail) + 1.0f - logSTail) : 0.0f;
+            float q = top_probs[i];
+            int idx = top_indices[i];
+            float topTerm = 0.0f;
+            if (q > 0.0f && idx >= 0 && idx < cols) {
+                float logP = (student_logits[(unsigned long long)row * (unsigned long long)cols + (unsigned long long)idx] - maxS) * inv_temp - logSumST;
+                topTerm = logf(q) + 1.0f - logP;
+            }
+            g = scale * (topTerm - tailTerm);
+        }
+        if (add_flag != 0) grad_top_probs[i] += g;
+        else grad_top_probs[i] = g;
+    }
+}
+
 extern ""C"" __global__ void kd_temp_softmax_topk_f32(
     const float* logits,
     float* top_probs,
@@ -1291,5 +1344,5 @@ extern ""C"" __global__ void kd_temp_softmax_topk_f32(
         }
     }
 }
-";
+" + TailLogSumExpKernels.CudaSource;
 }

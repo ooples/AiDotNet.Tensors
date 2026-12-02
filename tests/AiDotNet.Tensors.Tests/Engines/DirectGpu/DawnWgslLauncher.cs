@@ -25,7 +25,7 @@ internal sealed class DawnWgslLauncher : IDisposable
 import { create, globals } from 'webgpu';
 import readline from 'readline';
 Object.assign(globalThis, globals);
-const gpu = create([]);
+const gpu = create((process.env.AIDOTNET_WEBGPU_DAWN_FLAGS || '').split(';').filter(f => f.length > 0));
 const adapter = await gpu.requestAdapter();
 if (!adapter) { console.log(JSON.stringify({ ready: false, reason: 'no-adapter' })); process.exit(0); }
 const device = await adapter.requestDevice();
@@ -35,14 +35,16 @@ const rl = readline.createInterface({ input: process.stdin });
 for await (const line of rl) {
   const job = JSON.parse(line);
   try {
-    let pipe = pipelines.get(job.code);
+    const entryPoint = job.entry || 'main';
+    const pipeKey = entryPoint + ':' + job.code;
+    let pipe = pipelines.get(pipeKey);
     if (!pipe) {
       device.pushErrorScope('validation');
       const module = device.createShaderModule({ code: job.code });
-      pipe = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'main' } });
+      pipe = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint } });
       const err = await device.popErrorScope();
       if (err) throw new Error(err.message);
-      pipelines.set(job.code, pipe);
+      pipelines.set(pipeKey, pipe);
     }
     if (job.compileOnly) { console.log(JSON.stringify({ ok: true, out: [] })); continue; }
     const bufs = job.buffers.map(b => {
@@ -59,7 +61,7 @@ for await (const line of rl) {
     const bind = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
     const enc = device.createCommandEncoder();
     const pass = enc.beginComputePass();
-    pass.setPipeline(pipe); pass.setBindGroup(0, bind); pass.dispatchWorkgroups(job.workgroups); pass.end();
+    pass.setPipeline(pipe); pass.setBindGroup(0, bind); pass.dispatchWorkgroups(job.workgroups, job.workgroupsY || 1); pass.end();
     const reads = bufs.map(b => {
       const r = device.createBuffer({ size: Math.max(16, b.size), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
       enc.copyBufferToBuffer(b.buf, 0, r, 0, Math.max(16, b.size));
@@ -95,6 +97,9 @@ for await (const line of rl) {
     // this many launches. Each launch is self-contained (its buffers go in and come back with it), so nothing is lost but
     // the compiled-pipeline cache.
     private const int LaunchesPerServer = 200;
+
+    /// <summary>Every module this launcher has dispatched on Dawn, with its dispatch count.</summary>
+    public System.Collections.Concurrent.ConcurrentDictionary<string, int> Dispatched { get; } = new();
 
     private readonly string _script;
     private readonly IReadOnlyDictionary<string, string>? _modules;
@@ -235,41 +240,13 @@ for await (const line of rl) {
         if (!(_modules?.TryGetValue(name, out source) ?? false) && !WebGpuBatchExecutionKernels.ByKernelName.TryGetValue(name, out source))
             throw new InvalidOperationException($"No WGSL port for {name}.");
         string code = WebGpuShaderPrelude.Prepare(source ?? "");
-        AiDotNet.Tensors.Engines.DirectGpu.GpuLaunchProbe.OnLaunch();   // device work, as a backend's own launch counts it
-        // Moving the operands from the host backend to Dawn and the results back is this harness's, not the op's: a
-        // WebGPU backend's buffers already live on its device, so residency checks must not see these transfers.
-        using var harness = AiDotNet.Tensors.Engines.DirectGpu.GpuLaunchProbe.HarnessScope();
-        var writable = new HashSet<int>();
-        foreach (Match m in Binding.Matches(code))
-            if (m.Groups[2].Value == "read_write") writable.Add(int.Parse(m.Groups[1].Value));
-
-        var buffers = new List<IGpuBuffer>();
-        var encoded = new List<string>();
         var fields = new List<byte>();
+        var bufferArgs = new List<IGpuBuffer>();
         foreach (var arg in args)
         {
             switch (arg)
             {
-                case IGpuBuffer buffer:
-                    byte[] bytes;
-                    if (IsByteBuffer(buffer))
-                    {
-                        // A byte buffer (FP16 or int8 operands): its Size is a byte count, and the host reads it
-                        // through its own call. The shader binds it as 32-bit words, so the copy is padded to a
-                        // whole word; the kernels mask every element out of its word and never use the padding.
-                        byte[] raw = host.DownloadByteBuffer(buffer, checked((int)buffer.SizeInBytes));
-                        bytes = new byte[(raw.Length + 3) / 4 * 4];
-                        Buffer.BlockCopy(raw, 0, bytes, 0, raw.Length);
-                    }
-                    else
-                    {
-                        float[] data = host.DownloadBuffer(buffer);
-                        bytes = new byte[data.Length * 4];
-                        Buffer.BlockCopy(data, 0, bytes, 0, bytes.Length);
-                    }
-                    buffers.Add(buffer);
-                    encoded.Add(Convert.ToBase64String(bytes));
-                    break;
+                case IGpuBuffer buffer: bufferArgs.Add(buffer); break;
                 case int value: fields.AddRange(BitConverter.GetBytes(value)); break;
                 case float value: fields.AddRange(BitConverter.GetBytes(value)); break;
                 case ulong value: fields.AddRange(BitConverter.GetBytes(value)); break;
@@ -279,8 +256,64 @@ for await (const line of rl) {
         // The zero word a translated module reads after its own scalars (CudaDialectToWgsl.ZeroField), as
         // WebGpuBackend.DispatchBatchAsync appends it.
         fields.AddRange(BitConverter.GetBytes(0u));
+        Run(host, name, code, "main", bufferArgs, fields, (threads + 255) / 256, 1);
+    }
+
+    /// <summary>
+    /// Runs one compute pass of <paramref name="source"/>'s <paramref name="entryPoint"/> the way WebGpuBackend dispatches
+    /// a WGSL module with a uniform block: the buffers bound in order, then <paramref name="uniforms"/> (each a 4-byte
+    /// field, integers as their bit patterns) at the next binding, over the given workgroup grid.
+    /// </summary>
+    public void Dispatch(IDirectGpuBackend host, string name, string source, string entryPoint, IGpuBuffer[] buffers,
+        float[] uniforms, int workgroupsX, int workgroupsY = 1)
+    {
+        if (workgroupsX <= 0 || workgroupsY <= 0) return;
+        var fields = new List<byte>(uniforms.Length * 4);
+        foreach (float u in uniforms) fields.AddRange(BitConverter.GetBytes(u));
+        Run(host, name, WebGpuShaderPrelude.Prepare(source), entryPoint, new List<IGpuBuffer>(buffers), fields, workgroupsX, workgroupsY);
+    }
+
+    private void Run(IDirectGpuBackend host, string name, string code, string entryPoint, List<IGpuBuffer> bufferArgs,
+        List<byte> fields, int workgroupsX, int workgroupsY)
+    {
+        AiDotNet.Tensors.Engines.DirectGpu.GpuLaunchProbe.OnLaunch();   // device work, as a backend's own launch counts it
+        Dispatched.AddOrUpdate(name, 1, (_, count) => count + 1);
+        // Moving the operands from the host backend to Dawn and the results back is this harness's, not the op's: a
+        // WebGPU backend's buffers already live on its device, so residency checks must not see these transfers.
+        using var harness = AiDotNet.Tensors.Engines.DirectGpu.GpuLaunchProbe.HarnessScope();
+        var writable = new HashSet<int>();
+        foreach (Match m in Binding.Matches(code))
+            if (m.Groups[2].Value == "read_write") writable.Add(int.Parse(m.Groups[1].Value));
+
+        var buffers = new List<IGpuBuffer>();
+        var encoded = new List<string>();
+        foreach (var buffer in bufferArgs)
+        {
+            byte[] bytes;
+            if (IsByteBuffer(buffer))
+            {
+                // A byte buffer (FP16 or int8 operands): its Size is a byte count, and the host reads it
+                // through its own call. The shader binds it as 32-bit words, so the copy is padded to a
+                // whole word; the kernels mask every element out of its word and never use the padding.
+                byte[] raw = host.DownloadByteBuffer(buffer, checked((int)buffer.SizeInBytes));
+                bytes = new byte[(raw.Length + 3) / 4 * 4];
+                Buffer.BlockCopy(raw, 0, bytes, 0, raw.Length);
+            }
+            else
+            {
+                float[] data = host.DownloadBuffer(buffer);
+                bytes = new byte[data.Length * 4];
+                Buffer.BlockCopy(data, 0, bytes, 0, bytes.Length);
+            }
+            buffers.Add(buffer);
+            encoded.Add(Convert.ToBase64String(bytes));
+        }
         while (fields.Count % 16 != 0) fields.Add(0);
-        var job = new { code, buffers = encoded, uniform = Convert.ToBase64String(fields.ToArray()), workgroups = (threads + 255) / 256 };
+        var job = new
+        {
+            code, entry = entryPoint, buffers = encoded, uniform = Convert.ToBase64String(fields.ToArray()),
+            workgroups = workgroupsX, workgroupsY,
+        };
         RecycleServerIfDue();
         _node.StandardInput.WriteLine(JsonSerializer.Serialize(job));
         _node.StandardInput.Flush();

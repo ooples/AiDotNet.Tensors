@@ -267,8 +267,10 @@ public class GraphModeRecordingAuditTests
         var eagerSpan = eager.AsSpan();
         var lazySpan = lazyOutput.AsSpan();
         Assert.Equal(eagerSpan.Length, lazySpan.Length);
+        // An absolute tolerance, not precision: 3, which rounds each side to 3 decimals and fails when a value sits on a
+        // rounding boundary (2.1194999 vs 2.1195002) although the two differ only by float summation order.
         for (int i = 0; i < eagerSpan.Length; i++)
-            Assert.Equal(eagerSpan[i], lazySpan[i], precision: 3);
+            Assert.Equal(eagerSpan[i], lazySpan[i], 1e-4f);
     }
 
     /// <summary>

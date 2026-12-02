@@ -247,6 +247,15 @@ public class StreamingBf16InferenceTests
     {
         var gpu = new DirectGpuTensorEngine();
         if (!gpu.IsGpuAvailable) { gpu.Dispose(); Skip.If(true, "No GPU available"); return; }
+        // cp.async and the MoE tensor-core module need compute capability 8.0: a pre-Ampere CUDA device has neither variant
+        // by design. Any other CUDA device that lacks them is a defect, and skips with the generic reason below.
+        if (BackendOf(gpu) is AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend { ComputeCapabilityMajorForTest: < 8 } cuda)
+        {
+            int major = cuda.ComputeCapabilityMajorForTest;
+            gpu.Dispose();
+            Skip.If(true, $"The cp.async-staged bf16-weight MoE GEMMs require sm_80 or later (compute capability {major}.x here)");
+            return;
+        }
         // Only a backend with the cp.async-staged GEMMs (CUDA) has two staging variants to compare.
         if (BackendOf(gpu) is not IMoeKernelBackend { MoeKernelsReady: true, MoeBf16WeightGemm: true, MoeTensorCoreGemm: true, MoeAsyncStagedGemm: true })
         { gpu.Dispose(); Skip.If(true, "The backend has no cp.async-staged bf16-weight MoE GEMMs"); return; }

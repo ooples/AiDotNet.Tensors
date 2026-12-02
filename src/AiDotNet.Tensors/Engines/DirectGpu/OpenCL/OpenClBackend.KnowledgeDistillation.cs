@@ -7,7 +7,7 @@ using AiDotNet.Tensors.Engines.DirectGpu.OpenCL.Kernels;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL;
 
-public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
+public sealed partial class OpenClBackend : IKnowledgeDistillationBackend, ISparseDistillationTeacherGradientBackend
 {
     bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => false;
 
@@ -112,8 +112,11 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
             DirectOpenClKernel kSparseFwdIndex = Create("kd_sparse_fwd_index_f32");
             DirectOpenClKernel kSparseBwdDense = Create("kd_sparse_bwd_dense_f32");
             DirectOpenClKernel kSparseBwdIndex = Create("kd_sparse_bwd_index_f32");
+            DirectOpenClKernel kSparseBwdTeacher = Create("kd_sparse_bwd_teacher_f32");
             DirectOpenClKernel kTopK = Create("kd_temp_softmax_topk_f32");
             DirectOpenClKernel kAccumulate = Create("kd_accumulate_components_f32");
+            DirectOpenClKernel kTailFwd = Create("tail_logsumexp_fwd_f32");
+            DirectOpenClKernel kTailBwd = Create("tail_logsumexp_bwd_f32");
             DirectOpenClKernel[] allKernels = createdKernels.ToArray();
             createdKernels.Clear();
 
@@ -130,7 +133,12 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
                 kSparseBwdIndex,
                 kTopK,
                 kAccumulate,
-                allKernels);
+                allKernels)
+            {
+                SparseBwdTeacher = kSparseBwdTeacher,
+                TailLogSumExpForward = kTailFwd,
+                TailLogSumExpBackward = kTailBwd,
+            };
         }
         catch
         {
@@ -723,8 +731,11 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
         internal DirectOpenClKernel SparseFwdIndex { get; }
         internal DirectOpenClKernel SparseBwdDense { get; }
         internal DirectOpenClKernel SparseBwdIndex { get; }
+        internal DirectOpenClKernel? SparseBwdTeacher { get; set; }
         internal DirectOpenClKernel TempSoftmaxTopK { get; }
         internal DirectOpenClKernel AccumulateComponents { get; }
+        internal DirectOpenClKernel? TailLogSumExpForward { get; init; }
+        internal DirectOpenClKernel? TailLogSumExpBackward { get; init; }
 
         public void Dispose()
         {
@@ -738,5 +749,65 @@ public sealed partial class OpenClBackend : IKnowledgeDistillationBackend
             DirectOpenClProgram? prog = Interlocked.Exchange(ref _program, null);
             prog?.Dispose();
         }
+    }
+
+    /// <inheritdoc/>
+    bool ISparseDistillationTeacherGradientBackend.TrySparseTopKDistillationTeacherGradient(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs,
+        IGpuBuffer teacherTopIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer gradOutput,
+        IGpuBuffer gradTeacherTopProbs,
+        int rows,
+        int cols,
+        int k,
+        float temperature,
+        float softWeight,
+        bool add)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
+            || IsInvalidOpenClTemperature(temperature) || float.IsNaN(softWeight) || float.IsInfinity(softWeight))
+        {
+            return false;
+        }
+        CompiledOpenClKdModule? mod = EnsureKnowledgeDistillationKernelsLoaded(out DirectOpenClContext? context);
+        if (mod is null || context is null || mod.SparseBwdTeacher is not { } kern)
+            return false;
+
+        long total = (long)rows * cols;
+        long topTotal = (long)rows * k;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
+        GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
+        GpuBufferCapacity.Require(rowStats, (long)KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(gradOutput, 1, nameof(gradOutput));
+        GpuBufferCapacity.Require(gradTeacherTopProbs, topTotal, nameof(gradTeacherTopProbs));
+
+        IntPtr hS = GetOpenClFusedBufferHandle(context, studentLogits, nameof(studentLogits));
+        IntPtr hQ = GetOpenClFusedBufferHandle(context, teacherTopProbs, nameof(teacherTopProbs));
+        IntPtr hTopIdx = GetOpenClFusedBufferHandle(context, teacherTopIndices, nameof(teacherTopIndices));
+        IntPtr hStats = GetOpenClFusedBufferHandle(context, rowStats, nameof(rowStats));
+        IntPtr hGradOut = GetOpenClFusedBufferHandle(context, gradOutput, nameof(gradOutput));
+        IntPtr hGradQ = GetOpenClFusedBufferHandle(context, gradTeacherTopProbs, nameof(gradTeacherTopProbs));
+        float invTemp = 1f / temperature;
+        float softWeightTempSq = softWeight * temperature * temperature;
+        int addFlag = add ? 1 : 0;
+
+        uint arg = 0;
+        kern.SetArg(arg++, hS);
+        kern.SetArg(arg++, hQ);
+        kern.SetArg(arg++, hTopIdx);
+        kern.SetArg(arg++, hStats);
+        kern.SetArg(arg++, hGradOut);
+        kern.SetArg(arg++, hGradQ);
+        kern.SetArg(arg++, rows);
+        kern.SetArg(arg++, cols);
+        kern.SetArg(arg++, k);
+        kern.SetArg(arg++, invTemp);
+        kern.SetArg(arg++, softWeightTempSq);
+        kern.SetArg(arg, addFlag);
+        LaunchOpenClGridStride1D(kern, (int)Math.Min(int.MaxValue, topTotal));
+        return true;
     }
 }

@@ -33,6 +33,11 @@ public class Conv3x3Stride1Tests
         { 18, 64, 64, 3, 5 },     // 2x3 tiles an image, 5 images a job (rows not a multiple of the six-row tile)
         { 8, 48, 16, 6, 6 },      // 72 patches in jobs of 27 + 27 + 18
         { 33, 32, 32, 2, 4 },     // 2x4 plane (F(2x2), not small-plane): 66 patches, 16 images a job
+        { 16, 128, 128, 4, 4 },   // 64 patches: the few-patch forward and input gradient, the batch-wide weight gradient
+        { 4, 128, 144, 8, 8 },    // few-patch over 64 patches (144 = 9 panels of 16); batch-wide rows 64 + 64 + 16
+        { 4, 136, 128, 8, 8 },    // few-patch forward, its last weight slab 8 channels; batch-wide with an 8-wide panel
+        { 4, 128, 128, 12, 12 },  // 144 patches (past the few-patch limit): patch-blocked forward through packed U,
+                                  // batch-wide weight gradient
     };
 
     public static TheoryData<int, int, int, int, int> SmallPlaneShapes => new()
@@ -54,6 +59,66 @@ public class Conv3x3Stride1Tests
             (x, wt, y, acc) => WinogradF23.Forward(x, 0, wt, 0, y, 0, acc, n, c, h, w, k),
             (dy, wt, dx, acc) => WinogradF23.BackwardInput(dy, 0, wt, 0, dx, 0, acc, n, c, h, w, k),
             (x, dy, dw, acc) => WinogradF23.BackwardKernel(x, 0, dy, 0, dw, 0, acc, n, c, h, w, k));
+    }
+
+#if NET9_0_OR_GREATER
+    /// <summary>The 512-bit GEMM tile (run in software where the hardware lacks it) sums every output's products in the
+    /// order the 256-bit tile does, on every F(2x2) form, so each pass gives the same bits on either.</summary>
+    [SkippableTheory]
+    [InlineData(8, 128, 128, 4, 4)]      // few-patch and batch-wide
+    [InlineData(2, 128, 144, 6, 6)]      // 144 columns: 32-wide tiles, then a 16-wide tail
+    [InlineData(3, 24, 40, 9, 11)]       // patch-blocked, 40 columns: a 32-wide tile and an 8-wide 256-bit tail
+    [InlineData(4, 136, 128, 8, 8)]
+    public void WinogradF23_512BitTile_GivesTheSameBits(int n, int c, int k, int h, int w)
+    {
+        Skip.IfNot(KernelsRun, "The kernels need AVX2 + FMA.");
+        var rng = new Random(91);
+        float[] x = Fill(rng, n * c * h * w), wt = Fill(rng, k * c * 9, 1 / Math.Sqrt(9.0 * c)), dy = Fill(rng, n * k * h * w);
+        float[][] Run()
+        {
+            float[] y = new float[n * k * h * w], dx = new float[n * c * h * w], dw = new float[k * c * 9];
+            WinogradF23.Forward(x, 0, wt, 0, y, 0, false, n, c, h, w, k);
+            WinogradF23.BackwardInput(dy, 0, wt, 0, dx, 0, false, n, c, h, w, k);
+            WinogradF23.BackwardKernel(x, 0, dy, 0, dw, 0, false, n, c, h, w, k);
+            return new[] { y, dx, dw };
+        }
+        bool? previous = SimdGemm.s_forceVector512Direct;
+        try
+        {
+            SimdGemm.s_forceVector512Direct = false;
+            var narrow = Run();
+            SimdGemm.s_forceVector512Direct = true;
+            var wide = Run();
+            // Bit patterns, not values: +0 and -0 compare equal as floats.
+            for (int i = 0; i < narrow.Length; i++)
+                Assert.Equal(System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(narrow[i]).ToArray(),
+                    System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(wide[i]).ToArray());
+        }
+        finally
+        {
+            SimdGemm.s_forceVector512Direct = previous;
+        }
+    }
+#endif
+
+    /// <summary>The split weight gradient keeps its 32-patch jobs (the forward's 48-patch blocking would regroup its
+    /// partials): at batch 16 on 4x4 planes the two partials are images 0-7 and 8-15, so contributions of 2^25 and -2^25
+    /// in images 8 and 12 cancel before the 1 of image 0 is added. In 48-patch jobs the 1 is rounded away into 2^25.</summary>
+    [SkippableFact]
+    public void WinogradF23_SplitWeightGradient_KeepsItsPartialBoundaries()
+    {
+        Skip.IfNot(KernelsRun, "The kernels need AVX2 + FMA.");
+        const int n = 16, c = 64, k = 64, h = 4, w = 4;
+        Assert.False(WinogradF23.UsesBatchWideWeightGradient(n, c, k, h, w));
+        float[] x = new float[n * c * h * w], dy = new float[n * k * h * w], dw = new float[k * c * 9];
+        int pixel = 1 * w + 1;
+        foreach (var (image, gradient) in new[] { (0, 1f), (8, 33554432f), (12, -33554432f) })
+        {
+            x[image * c * h * w + pixel] = 1f;
+            dy[image * k * h * w + pixel] = gradient;
+        }
+        WinogradF23.BackwardKernel(x, 0, dy, 0, dw, 0, false, n, c, h, w, k);
+        Assert.Equal(1f, dw[4], 3); // dw[k=0, c=0, centre tap]
     }
 
     [SkippableTheory]

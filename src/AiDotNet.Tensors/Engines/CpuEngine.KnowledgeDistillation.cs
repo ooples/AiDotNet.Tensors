@@ -602,8 +602,11 @@ public partial class CpuEngine
             var oneRow = Tensor<T>.CreateDefault(new[] { rows, 1 }, numOps.One);
             var qTail = engine.TensorMax(engine.TensorAddScalar(engine.TensorNegate(mTeacher), numOps.One), zeroRow);
 
-            var isTopBinary = BuildBinaryTopMask<T>(engine, numOps, flatIdx, rows, cols, k);
-            var logTailStu = ComputeUnselectedTailLogProb(engine, numOps, lsm, isTopBinary, rows, cols);
+            // The masked row logsumexp over the unselected classes: exact, and with no [rows, vocab] temporaries on an
+            // engine that computes it directly (summing a dense mask built about sixteen of them, forward and backward).
+            var logTailStu = engine.As<CpuEngine>() is { } tailEngine
+                ? tailEngine.TailLogSumExp(lsm, idx2D)
+                : TailLogSumExpComposed(engine, lsm, idx2D);
 
             var posTailMask = engine.TensorGreaterThan(qTail, zeroRow);
             var qTailSafe = engine.TensorWhere(posTailMask, qTail, oneRow);
@@ -952,6 +955,31 @@ public partial class CpuEngine
         if (engine.TryGet<DirectGpuTensorEngine>(out var gpu) && accumulator is Tensor<float> accF)
             gpu.EnsureDistillationAccumulatorResident(accF);
         AddDistillationDelta(engine, accumulator, engine.TensorConcatenate(parts, 0), rows, labeledRows);
+    }
+
+    /// <summary>
+    /// Adds a delta that is itself a component accumulator (counts included) into <paramref name="accumulator"/>, with the
+    /// counters' exact-float limit: a float count that would pass <see cref="DistillationLossComponents.MaxExactFloatCount"/>
+    /// becomes NaN. Engine ops only, so a device-resident delta is never read back.
+    /// </summary>
+    private protected static void PublishDistillationComponentDelta<T>(IEngine engine, Tensor<T> accumulator, Tensor<T> delta)
+    {
+        using (GradientTape<T>.NoGrad())
+        {
+            if (typeof(T) == typeof(float))
+            {
+                // Max - count is exact for integral counts up to the limit, so the comparison is decided before the FP32
+                // addition can round; NaN limits leave the non-counter slots unchanged.
+                var ops = MathHelper.GetNumericOperations<T>();
+                var max = Enumerable.Repeat(ops.FromDouble(double.NaN), DistillationLossComponents.Count).ToArray();
+                max[DistillationLossComponents.Rows] = ops.FromDouble(DistillationLossComponents.MaxExactFloatCount);
+                max[DistillationLossComponents.LabeledRows] = ops.FromDouble(DistillationLossComponents.MaxExactFloatCount);
+                var limits = engine.TensorSubtract(new Tensor<T>(max, new[] { max.Length }), delta);
+                var overLimit = engine.TensorGreaterThan(accumulator, limits);
+                delta = engine.TensorWhere(overLimit, Tensor<T>.CreateDefault(new[] { max.Length }, ops.FromDouble(double.NaN)), delta);
+            }
+            engine.TensorAddInPlace(accumulator, delta);
+        }
     }
 
     private static void AddDistillationDelta<T>(IEngine engine, Tensor<T> accumulator, Tensor<T> delta, int rows, int labeledRows)

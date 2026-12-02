@@ -234,6 +234,8 @@ internal static class OpRegistry
         // Fused linear (LM head) + cross-entropy-with-logits — avoids materializing the [N, vocab]
         // logits on the tape for huge-vocab heads.
         "FusedLinearCrossEntropyWithLogits",
+        // Fused linear readout + sparse Top-K + tail-bucket distillation loss, in row chunks.
+        "FusedLinearSparseTopKTailDistillationLoss",
 
         // Signal
         "RFFT", "IRFFT", "FftGeneric",

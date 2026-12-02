@@ -275,6 +275,38 @@ public class SavedStatePinningReproTests
     }
 
     [Fact]
+    public void PersistentTape_Reset_DropsCachedRelevance_ForARerecordedLossObject()
+    {
+        // Relevance is cached by loss object, entry count and sources. A re-recording after Reset can repeat all three
+        // with a different intermediate; the stale set then omits it and the source loses its gradient.
+        var x = Fixed(new[] { 2 }, 1f, 1f);
+        var loss = Fixed(new[] { 2 }, 0f, 0f);
+        using var tape = new GradientTape<float>(new GradientTapeOptions { Persistent = true });
+
+        void RecordChain(string through)
+        {
+            var hidden = Fixed(new[] { 2 }, 0f, 0f);
+            tape.Record(new TapeEntry<float>
+            {
+                OperationName = through, Output = hidden, Input0 = x, InputCount = 1, Backward = PassThroughBackward
+            });
+            tape.Record(new TapeEntry<float>
+            {
+                OperationName = "loss", Output = loss, Input0 = hidden, InputCount = 1, Backward = PassThroughBackward
+            });
+        }
+
+        RecordChain("h1");
+        Assert.True(tape.ComputeGradients(loss, new[] { x }).ContainsKey(x));
+
+        tape.Reset();
+        RecordChain("h2");
+        var grads = tape.ComputeGradients(loss, new[] { x });
+        Assert.True(grads.ContainsKey(x), "the re-recorded chain's source must receive its gradient");
+        Assert.Equal(new[] { 1f, 1f }, grads[x].ToArray());
+    }
+
+    [Fact]
     public void ManualTapeEntry_SavedState_IsPinnedAndReleased()
     {
         TensorPool<float>.Clear();

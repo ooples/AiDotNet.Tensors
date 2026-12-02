@@ -6,7 +6,7 @@ using AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 
-public sealed partial class CudaBackend : IKnowledgeDistillationBackend
+public sealed partial class CudaBackend : IKnowledgeDistillationBackend, ISparseDistillationTeacherGradientBackend
 {
     bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => false;
 
@@ -630,6 +630,79 @@ public sealed partial class CudaBackend : IKnowledgeDistillationBackend
             lock (GpuDispatchLock)
             {
                 LaunchKernel3D(kernel, gridX, 1, 1, 256, 1, 1, args, 0);
+            }
+        }
+        return true;
+    }
+
+    /// <inheritdoc/>
+    unsafe bool ISparseDistillationTeacherGradientBackend.TrySparseTopKDistillationTeacherGradient(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs,
+        IGpuBuffer teacherTopIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer gradOutput,
+        IGpuBuffer gradTeacherTopProbs,
+        int rows,
+        int cols,
+        int k,
+        float temperature,
+        float softWeight,
+        bool add)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
+            || IsInvalidTemperature(temperature) || float.IsNaN(softWeight) || float.IsInfinity(softWeight))
+        {
+            return false;
+        }
+        if (!EnsureKnowledgeDistillationKernelsLoaded()
+            || !_kernelCache.TryGetValue("kd_sparse_bwd_teacher_f32", out IntPtr teacherKernel))
+        {
+            return false;
+        }
+
+        long total = (long)rows * cols;
+        long topTotal = (long)rows * k;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
+        GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
+        GpuBufferCapacity.Require(rowStats, (long)KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(gradOutput, 1, nameof(gradOutput));
+        GpuBufferCapacity.Require(gradTeacherTopProbs, topTotal, nameof(gradTeacherTopProbs));
+
+        IntPtr pS = studentLogits.Handle;
+        IntPtr pQ = teacherTopProbs.Handle;
+        IntPtr pTopIdx = teacherTopIndices.Handle;
+        IntPtr pStats = rowStats.Handle;
+        IntPtr pGradOut = gradOutput.Handle;
+        IntPtr pGradQ = gradTeacherTopProbs.Handle;
+        int r = rows;
+        int c = cols;
+        int kk = k;
+        float invTemp = 1f / temperature;
+        float softWeightTempSq = softWeight * temperature * temperature;
+        int addFlag = add ? 1 : 0;
+        uint gridX = (uint)Math.Min(4096L, Math.Max(1L, (topTotal + 255L) / 256L));
+
+        void** args = stackalloc void*[12];
+        args[0] = &pS;
+        args[1] = &pQ;
+        args[2] = &pTopIdx;
+        args[3] = &pStats;
+        args[4] = &pGradOut;
+        args[5] = &pGradQ;
+        args[6] = &r;
+        args[7] = &c;
+        args[8] = &kk;
+        args[9] = &invTemp;
+        args[10] = &softWeightTempSq;
+        args[11] = &addFlag;
+
+        using (PushContext())
+        {
+            lock (GpuDispatchLock)
+            {
+                LaunchKernel3D(teacherKernel, gridX, 1, 1, 256, 1, 1, args, 0);
             }
         }
         return true;

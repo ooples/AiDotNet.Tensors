@@ -7,7 +7,7 @@ using AiDotNet.Tensors.Engines.Compilation.GeneratedKernels;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
 
-public sealed partial class WebGpuBackend : IKnowledgeDistillationBackend
+public sealed partial class WebGpuBackend : IKnowledgeDistillationBackend, ISparseDistillationTeacherGradientBackend
 {
     bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => false;
 
@@ -33,6 +33,7 @@ const KD_MAX_EXACT_COUNT: u32 = {DistillationLossComponents.MaxExactFloatCount}u
     private static string? s_wgslKdSparseBwdDense;
     private static string? s_wgslKdSparseBwdIndex;
     private static string? s_wgslKdTempSoftmaxTopK;
+    private static string? s_wgslKdSparseBwdTeacher;
 
     internal static string WgslKdReduceLossStrided => s_wgslKdReduceLossStrided ??= GeneratedKernelUtf8.Decode(@"
 @group(0) @binding(0) var<storage, read> row_stats_buf : array<f32>;
@@ -2007,6 +2008,128 @@ fn main(
 }
 "u8);
 
+    // Gradient of the sparse Top-K + tail-bucket KL with respect to the teacher's Top-K probabilities:
+    // dKL/dq_j = (log q_j + 1 - log p_j) - (log q_tail + 1 - log p_tail), scaled by upstream * softWeight * T^2.
+    // One invocation per (row, slot) in a grid-stride loop; the row statistics come from the sparse forward.
+    internal static string WgslKdSparseBwdTeacher => s_wgslKdSparseBwdTeacher ??= GeneratedKernelUtf8.Decode(@"
+@group(0) @binding(0) var<storage, read> student_buf : array<f32>;
+@group(0) @binding(1) var<storage, read> top_probs_buf : array<f32>;
+@group(0) @binding(2) var<storage, read> top_idx_buf : array<i32>;
+@group(0) @binding(3) var<storage, read> row_stats_buf : array<f32>;
+@group(0) @binding(4) var<storage, read> grad_out_buf : array<f32>;
+@group(0) @binding(5) var<storage, read_write> grad_top_probs_buf : array<f32>;
+struct Params {
+    rows : u32,
+    cols : u32,
+    kVal : u32,
+    invTemp : f32,
+    softWeightTempSq : f32,
+    addFlag : u32,
+    pad0 : u32,
+    pad1 : u32,
+};
+@group(0) @binding(6) var<uniform> p : Params;
+
+fn aidn_kd_isnan(v : f32) -> bool {
+    let bits : u32 = bitcast<u32>(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+
+// a + b with a non-finite operand resolved by bits (WGSL leaves a non-finite runtime sum indeterminate): NaN if either
+// is NaN or they are opposite infinities, otherwise the infinity; ordinary addition for two finite values.
+fn aidn_kd_add(a : f32, b : f32) -> f32 {
+    let ab : u32 = bitcast<u32>(a);
+    let bb : u32 = bitcast<u32>(b);
+    let aInf : bool = (ab & 0x7fffffffu) == 0x7f800000u;
+    let bInf : bool = (bb & 0x7fffffffu) == 0x7f800000u;
+    var bits : u32 = 0x7fc00000u;
+    if (aidn_kd_isnan(a) || aidn_kd_isnan(b)) {
+        return bitcast<f32>(bits);
+    }
+    if (aInf && bInf) {
+        if (ab == bb) { bits = ab; }
+        return bitcast<f32>(bits);
+    }
+    if (aInf) { bits = ab; return bitcast<f32>(bits); }
+    if (bInf) { bits = bb; return bitcast<f32>(bits); }
+    return a + b;
+}
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(global_invocation_id) gid : vec3<u32>,
+    @builtin(num_workgroups) numWg : vec3<u32>
+) {
+    if (p.rows == 0u || p.cols == 0u || p.kVal == 0u) { return; }
+    let upstream : f32 = grad_out_buf[0] / f32(p.rows);
+    let scale : f32 = upstream * p.softWeightTempSq;
+    var qnanBits : u32 = 0x7fc00000u;
+    let qnan : f32 = bitcast<f32>(qnanBits);
+    let total : u32 = p.rows * p.kVal;
+    let stride : u32 = numWg.x * 256u;
+    var i : u32 = gid.x;
+    loop {
+        if (i >= total) { break; }
+        let row : u32 = i / p.kVal;
+        let st : u32 = row * 8u;
+        let maxS : f32 = row_stats_buf[st];
+        let logSumST : f32 = row_stats_buf[st + 1u];
+        let mTeacher : f32 = row_stats_buf[st + 3u];
+        let qTail : f32 = row_stats_buf[st + 4u];
+        let logSTail : f32 = row_stats_buf[st + 5u];
+        var g : f32 = 0.0;
+        if (aidn_kd_isnan(maxS) || aidn_kd_isnan(mTeacher) || aidn_kd_isnan(upstream)) {
+            g = qnan;
+        } else {
+            var tailTerm : f32 = 0.0;
+            // A student tail with no mass saves logSTail = -inf: classified by its bits, never subtracted (WGSL leaves a
+            // non-finite runtime intermediate indeterminate). The CPU's tail term is then +inf, so its gradient is
+            // scale * -inf.
+            var tailInf : bool = false;
+            if (p.kVal < p.cols && mTeacher < 1.0 && qTail > 0.0) {
+                if (bitcast<u32>(logSTail) == 0xff800000u) {
+                    tailInf = true;
+                } else {
+                    tailTerm = log(qTail) + 1.0 - logSTail;
+                }
+            }
+            let q : f32 = top_probs_buf[i];
+            let idx : i32 = top_idx_buf[i];
+            var topTerm : f32 = 0.0;
+            // A selected class with no student mass (logit -inf) makes the CPU's top term +inf; it is classified by its
+            // bits too. With both infinite the CPU computes +inf - +inf, NaN.
+            var topInf : bool = false;
+            if (q > 0.0 && idx >= 0 && u32(idx) < p.cols) {
+                let z : f32 = student_buf[row * p.cols + u32(idx)];
+                if (bitcast<u32>(z) == 0xff800000u) {
+                    topInf = true;
+                } else {
+                    let logP : f32 = (z - maxS) * p.invTemp - logSumST;
+                    topTerm = log(q) + 1.0 - logP;
+                }
+            }
+            if (topInf || tailInf) {
+                // scale * (+inf) for the top term, scale * (-inf) for the tail term, NaN for both or a zero scale.
+                var infBits : u32 = 0x7fc00000u;
+                if (!(topInf && tailInf)) {
+                    let positive : bool = (scale > 0.0) == topInf;
+                    if (scale != 0.0) { infBits = select(0xff800000u, 0x7f800000u, positive); }
+                }
+                g = bitcast<f32>(infBits);
+            } else {
+                g = scale * (topTerm - tailTerm);
+            }
+        }
+        if (p.addFlag != 0u) {
+            grad_top_probs_buf[i] = aidn_kd_add(grad_top_probs_buf[i], g);
+        } else {
+            grad_top_probs_buf[i] = g;
+        }
+        i = i + stride;
+    }
+}
+"u8);
+
     private static int ComputeWebGpuKdWorkgroups(int rows)
         => Math.Min(4096, Math.Max(1, rows));
 
@@ -2429,6 +2552,52 @@ fn main(
             WgslKdTempSoftmaxTopK,
             new[] { logits, topProbs, topIndices },
             new[] { U32Bits(rows), U32Bits(cols), U32Bits(k), 1f / temperature },
+            workgroups).GetAwaiter().GetResult();
+        return true;
+    }
+
+    /// <inheritdoc/>
+    bool ISparseDistillationTeacherGradientBackend.TrySparseTopKDistillationTeacherGradient(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs,
+        IGpuBuffer teacherTopIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer gradOutput,
+        IGpuBuffer gradTeacherTopProbs,
+        int rows,
+        int cols,
+        int k,
+        float temperature,
+        float softWeight,
+        bool add)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
+            || IsInvalidWebGpuTemperature(temperature) || float.IsNaN(softWeight) || float.IsInfinity(softWeight))
+        {
+            return false;
+        }
+
+        long total = (long)rows * cols;
+        long topTotal = (long)rows * k;
+        long statsElements = (long)KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows;
+        if (ExceedsWebGpuKdStorageLimits(total, Math.Max(topTotal, statsElements)))
+            return false;
+        int workgroups = (int)Math.Min(4096L, Math.Max(1L, (topTotal + 255L) / 256L));
+        if (!CanLaunchGeneratedFused(6, workgroups))
+            return false;
+
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
+        GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
+        GpuBufferCapacity.Require(rowStats, statsElements, nameof(rowStats));
+        GpuBufferCapacity.Require(gradOutput, 1, nameof(gradOutput));
+        GpuBufferCapacity.Require(gradTeacherTopProbs, topTotal, nameof(gradTeacherTopProbs));
+
+        DispatchGeneratedFusedAsync(
+            "KdSparseBwdTeacher",
+            WgslKdSparseBwdTeacher,
+            new[] { studentLogits, teacherTopProbs, teacherTopIndices, rowStats, gradOutput, gradTeacherTopProbs },
+            new[] { U32Bits(rows), U32Bits(cols), U32Bits(k), 1f / temperature, softWeight * temperature * temperature, U32Bits(add ? 1 : 0), 0f, 0f },
             workgroups).GetAwaiter().GetResult();
         return true;
     }

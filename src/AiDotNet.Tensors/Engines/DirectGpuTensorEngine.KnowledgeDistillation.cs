@@ -1071,10 +1071,18 @@ public partial class DirectGpuTensorEngine
         int rows = student.Length / cols;
         int k = topProbs._shape[topProbs.Rank - 1];
 
-        // If teacherTopProbs itself requires gradient, compute its exact analytical gradient via a lightweight nested tape
-        // over the decomposed graph while still executing the student gradient via the fused GPU kernel below.
-        if (needTopProbs)
+        // If teacherTopProbs itself requires gradient, compute its analytical KL gradient on the device from the forward's
+        // row statistics. A backend without that kernel is a loud decline: it throws under ThrowOnGpuKernelFallback and is
+        // otherwise reported as a fallback before the nested tape over the decomposed graph computes it.
+        if (needTopProbs && !TrySparseTeacherGradientOnDevice(gradOutput, student, topProbs, engine, grads, node, hasLabels, rows, cols, k))
         {
+            const string fallbackOp = "SparseTopKTailDistillationLoss.TeacherGradient";
+            if (ThrowOnGpuKernelFallback)
+                throw new NotSupportedException("The GPU backend declined the sparse Top-K distillation teacher-probability gradient.");
+            GpuLaunchProbe.OnFallback(fallbackOp, null);
+            System.Diagnostics.Trace.TraceWarning(
+                $"[DirectGpuTensorEngine.{fallbackOp}] The GPU backend has no device kernel; composing the gradient instead.");
+
             using var nested = new GradientTape<T>();
             var comp = SparseTopKTailDistillationLossDecomposed(
                 engine, engine.StopGradient(student), topProbs, node.TopIndices,
@@ -1166,6 +1174,57 @@ public partial class DirectGpuTensorEngine
         var grad = gpu.DeferTensorResult<T>(backend, dz.Buffer, student.Length, (int[])student._shape.Clone());
         dz.RelinquishOwnership();
         DifferentiableOps.AccumulateGrad(grads, student, grad, engine);
+    }
+
+    /// <summary>
+    /// Gradient of the sparse Top-K + tail-bucket distillation loss with respect to the teacher's Top-K probabilities,
+    /// computed by the backend's device kernel from the row statistics the forward wrote. Returns false when the backend
+    /// has no such kernel (or the forward's statistics are not device resident), so the caller can decline loudly.
+    /// </summary>
+    private static bool TrySparseTeacherGradientOnDevice<T>(
+        Tensor<T> gradOutput,
+        Tensor<T> student,
+        Tensor<T> topProbs,
+        IEngine engine,
+        Dictionary<Tensor<T>, Tensor<T>> grads,
+        SparseDistillationNodeBase node,
+        bool hasLabels,
+        int rows,
+        int cols,
+        int k)
+    {
+        if (engine.As<DirectGpuTensorEngine>() is not { } gpu)
+            return false;
+        using var __gpuOp = gpu.EnterGpuOp();
+        if (gpu.GetBackend() is not { } backend
+            || backend is not ISparseDistillationTeacherGradientBackend teacherKd
+            || node.RowStats?._gpuBuffer is not { } stats)
+        {
+            return false;
+        }
+
+        var sContig = student.IsContiguous ? student : student.Contiguous();
+        var qContig = topProbs.IsContiguous ? topProbs : topProbs.Contiguous();
+        var topIdxContig = node.TopIndices.IsContiguous ? node.TopIndices : node.TopIndices.Contiguous();
+        var gContig = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
+
+        using var sBuf = gpu.GetOrAllocateBuffer(backend, sContig);
+        using var qBuf = gpu.GetOrAllocateBuffer(backend, qContig);
+        using var topIdxBuf = gpu.GetOrAllocateInt32IndexBuffer(backend, topIdxContig, originalIndices: node.TopIndices, upperBound: cols);
+        using var gBuf = gpu.GetOrAllocateBuffer(backend, gContig);
+        using var dq = AllocateFullyWrittenOutputBuffer(backend, topProbs.Length);
+        float softWeight = hasLabels ? (float)(1.0 - node.Alpha) : 1f;
+        if (!teacherKd.TrySparseTopKDistillationTeacherGradient(
+                sBuf.Buffer, qBuf.Buffer, topIdxBuf.Buffer, stats, gBuf.Buffer, dq.Buffer,
+                rows, cols, k, (float)node.Temperature, softWeight, add: false))
+        {
+            return false;
+        }
+
+        var grad = gpu.DeferTensorResult<T>(backend, dq.Buffer, topProbs.Length, (int[])topProbs._shape.Clone());
+        dq.RelinquishOwnership();
+        DifferentiableOps.AccumulateGrad(grads, topProbs, grad, engine);
+        return true;
     }
 
     // =====================================================================

@@ -32,14 +32,21 @@ namespace AiDotNet.Tensors.Engines.Simd;
 /// 12.2 / 12.1 / 11.3 against 17.0 / 16.1 / 15.2; 512 -> 512 on 4x4, 16.6 / 16.2 / 17.7 against 20.9 / 17.6 / 18.7.
 /// </para>
 /// </summary>
-internal static unsafe class WinogradF23
+internal static unsafe partial class WinogradF23
 {
     private const int Alpha = 4;              // patch side
     private const int Points = Alpha * Alpha; // 16 transformed points
     private const int Tile = 2;               // output tile side
 
-    /// <summary>Patches per job (whole tile rows, at least one).</summary>
-    private const int BlockPatches = 32;
+    /// <summary>Patches per job (whole tile rows, at least one): 48 fills the GEMMs' six- and eight-row register tiles,
+    /// where 32 left a third of the last six-row tile computed and discarded (ResNet-18 at batch 8, four threads, Ryzen 7
+    /// 5825U: forward and input gradient 3-5% faster on 64 -> 64 at 32x32 and 128 -> 128 at 16x16).</summary>
+    private const int BlockPatches = 48;
+
+    /// <summary>Patches per job of the split weight gradient. Its GEMMs take the patches as depth, not rows, so the
+    /// register-tile argument for <see cref="BlockPatches"/> does not apply; 32 keeps the partial boundaries (and so
+    /// the rounding) the weight gradient has always had.</summary>
+    private const int WeightGradientBlockPatches = 32;
 
     /// <summary>Channels each register accumulator sums before it is added to the stored partial.</summary>
     private const int DepthChunk = 16;
@@ -125,14 +132,14 @@ internal static unsafe class WinogradF23
     {
         public readonly int TilesH, TilesW, BandRows, Bands, Images, Jobs, MaxPatches;
 
-        public Blocking(int batch, int height, int width)
+        public Blocking(int batch, int height, int width, int blockPatches = BlockPatches)
         {
             TilesH = (height + Tile - 1) / Tile;
             TilesW = (width + Tile - 1) / Tile;
             int tiles = TilesH * TilesW;
-            BandRows = Math.Max(1, Math.Min(TilesH, BlockPatches / TilesW));
+            BandRows = Math.Max(1, Math.Min(TilesH, blockPatches / TilesW));
             Bands = (TilesH + BandRows - 1) / BandRows;
-            Images = Bands == 1 ? Math.Max(1, Math.Min(batch, BlockPatches / tiles)) : 1;
+            Images = Bands == 1 ? Math.Max(1, Math.Min(batch, blockPatches / tiles)) : 1;
             Jobs = Bands == 1 ? (batch + Images - 1) / Images : batch * Bands;
             MaxPatches = Images * BandRows * TilesW;
         }
@@ -155,6 +162,12 @@ internal static unsafe class WinogradF23
     private static void Run(float[] x, int xOff, float[] w, int wOff, float[] y, int yOff, bool accumulate,
         int batch, int cIn, int height, int width, int cOut, bool inputGradient)
     {
+        int panelColumns = PanelColumns;
+        if (UsesFewPatches(batch, cIn, cOut, height, width))
+        {
+            RunFewPatches(x, xOff, w, wOff, y, yOff, accumulate, batch, cIn, height, width, cOut, inputGradient, panelColumns);
+            return;
+        }
         var blocking = new Blocking(batch, height, width);
         int tilesW = blocking.TilesW, bandRows = blocking.BandRows;
         int padW = tilesW * Tile + 2, outW = tilesW * Tile;
@@ -165,11 +178,11 @@ internal static unsafe class WinogradF23
         // column groups. Every output element sums the same products in the same order whatever its group, so the
         // result does not depend on the split.
         int columnGroups = ColumnGroups(blocking.Jobs, cOut);
-        int groupColumns = (cOut / 8 + columnGroups - 1) / columnGroups * 8;
+        int groupColumns = ((cOut + panelColumns - 1) / panelColumns + columnGroups - 1) / columnGroups * panelColumns;
         float[] u = ArrayPool<float>.Shared.Rent((int)(Points * uStride));
         try
         {
-            TransformWeights(w, wOff, u, uStride, cIn, cOut, inputGradient);
+            TransformWeights(w, wOff, u, uStride, cIn, cOut, inputGradient, panelColumns);
             CpuParallelSettings.ParallelForOrSerial(0, blocking.Jobs * columnGroups, (long)batch * hw * cIn * cOut * 4,
                 [MethodImpl(MethodImplOptions.AggressiveOptimization)] (task) =>
             {
@@ -191,11 +204,15 @@ internal static unsafe class WinogradF23
                     var t = stackalloc Vector256<float>[16];
                     long vStride = PointStride(patches, cIn), mStride = PointStride(patches, cOut);
                     for (int n = n0; n < n1; n++)
-                        TransformInputBand(xp + xOff, vp + (long)(n - n0) * imagePatches * cIn, vStride, n, r0, r1, tilesW,
+                        TransformInputBand(xp + xOff, vp, vStride, (n - n0) * imagePatches, patches, cIn, n, r0, r1, tilesW,
                             cIn, height, width, tp, d, t);
                     for (int xi = 0; xi < Points; xi++)
-                        BlockGemm(vp + xi * vStride, cIn, 1, up + xi * uStride + k0, cOut, mp + xi * mStride + k0, cOut,
-                            patches, cIn, k1 - k0, accumulate: false);
+                        for (int j = k0; j < k1; j += panelColumns)
+                        {
+                            int panel = PanelWidth(j, cOut, panelColumns);
+                            BlockGemm(vp + xi * vStride, cIn, 1, up + xi * uStride + (long)j * cIn, panel,
+                                mp + xi * mStride + j, cOut, patches, cIn, panel, accumulate: false);
+                        }
                     // Output transform: rows t[a, j] = A^T m[., j] (2 x 4); columns r[a, b] = t[a, .] A (2 x 2).
                     float* tmp = tp + outTileFloats;
                     int rowLo = r0 * Tile, rowHi = Math.Min(height, r1 * Tile);
@@ -255,7 +272,12 @@ internal static unsafe class WinogradF23
     internal static void BackwardKernel(float[] x, int xOff, float[] dy, int dyOff, float[] dw, int dwOff, bool accumulate,
         int batch, int cIn, int height, int width, int cOut)
     {
-        var blocking = new Blocking(batch, height, width);
+        if (UsesBatchWideWeightGradient(batch, cIn, cOut, height, width))
+        {
+            BackwardKernelBatchWide(x, xOff, dy, dyOff, dw, dwOff, accumulate, batch, cIn, height, width, cOut);
+            return;
+        }
+        var blocking = new Blocking(batch, height, width, WeightGradientBlockPatches);
         int tilesW = blocking.TilesW, bandRows = blocking.BandRows;
         int splits = WeightGradientPartials(blocking.Jobs, cIn, cOut);
         int padW = tilesW * Tile + 2;
@@ -289,8 +311,8 @@ internal static unsafe class WinogradF23
                         for (int n = n0; n < n1; n++)
                         {
                             long local = (long)(n - n0) * imagePatches;
-                            TransformInputBand(xp + xOff, vp + local * cIn, vStride, n, r0, r1, tilesW, cIn, height, width,
-                                tp, d, t);
+                            TransformInputBand(xp + xOff, vp, vStride, (int)local, patches, cIn, n, r0, r1, tilesW, cIn,
+                                height, width, tp, d, t);
                             TransformOutputGradientBand(gp + dyOff, dp + local * cOut, dStride, n, r0, r1, tilesW, cOut,
                                 height, width, tp, d, t);
                         }
@@ -316,46 +338,55 @@ internal static unsafe class WinogradF23
         }
     }
 
-    // U [16][cIn][cOut] = G g G^T per (input channel, output channel), eight output channels per vector.
-    private static void TransformWeights(float[] w, int wOff, float[] u, long uStride, int cIn, int cOut, bool inputGradient)
+    /// <summary>
+    /// Columns per panel of a packed GEMM operand (U, and the batch-wide weight gradient's V): the register tile's width,
+    /// 32 where the 512-bit tile runs and 16 otherwise. The GEMM reads a panel's rows back to back, so they cover every
+    /// L1 set; rows a whole layer apart (cOut floats, U unpacked) put a 16-column panel of a 256- or 512-wide layer in two
+    /// to four sets, and the panel missed L1 on every row tile (ResNet-18's 512 -> 512 forward on 4x4 planes at batch 8,
+    /// four threads, Ryzen 7 5825U: the GEMMs' summed thread time 12.1 ms unpacked, 6.0 packed).
+    /// </summary>
+    private static int PanelColumns => UseGemm512 ? 32 : 16;
+
+    /// <summary>Columns of the panel starting at channel <paramref name="j"/> (a multiple of
+    /// <paramref name="panelColumns"/>): the panel width, or what remains of <paramref name="channels"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int PanelWidth(int j, int channels, int panelColumns) => Math.Min(panelColumns, channels - j);
+
+    /// <summary>Input channels per staged slab of <see cref="TransformWeights"/>.</summary>
+    private const int WeightStageChannels = 16;
+
+    // U [16][cOut panels][cIn][panel width] = G g G^T per (input channel, output channel), eight output channels per
+    // vector. One job per panel, its input channels in order, so each point's panel rows fill whole cache lines in
+    // sequence; the taps are staged by 8x8 transposes (StageWeights) a slab of input channels at a time rather than
+    // gathered one channel at a time across eight weight rows.
+    private static void TransformWeights(float[] w, int wOff, float[] u, long uStride, int cIn, int cOut, bool inputGradient,
+        int panelColumns)
     {
-        int outBlocks = cOut / 8;
-        int laneStride = inputGradient ? 9 : cIn * 9;
-        var lanes = Vector256.Create(0, 1, 2, 3, 4, 5, 6, 7) * laneStride;
-        // One job per input channel, its output blocks in order: each of the 16 point planes then fills whole cache lines
-        // in sequence (blocks in the outer loop left every line half-written between visits, twice the traffic).
-        CpuParallelSettings.ParallelForOrSerial(0, cIn, (long)cIn * cOut * 40, [MethodImpl(MethodImplOptions.AggressiveOptimization)] (ic) =>
+        int panels = (cOut + panelColumns - 1) / panelColumns;
+        CpuParallelSettings.ParallelForOrSerial(0, panels, (long)cIn * cOut * 40, [MethodImpl(MethodImplOptions.AggressiveOptimization)] (panel) =>
         {
             var g = stackalloc Vector256<float>[9];
-            var t = stackalloc Vector256<float>[12];
+            var t = stackalloc Vector256<float>[16];
             var uu = stackalloc Vector256<float>[16];
+            const int cb = WeightStageChannels;
+            float* stage = stackalloc float[9 * cb * 32];
+            int j0 = panel * panelColumns, width = PanelWidth(j0, cOut, panelColumns), groups = width / 8;
             fixed (float* wp = w)
             fixed (float* up = u)
             {
-                for (int ob = 0; ob < outBlocks; ob++)
+                float* panelBase = up + (long)j0 * cIn;
+                for (int c0 = 0; c0 < cIn; c0 += cb)
                 {
-                    int o0 = ob * 8;
-                    float* basePtr = wp + wOff + (inputGradient ? (long)ic * cOut * 9 + (long)o0 * 9 : (long)o0 * cIn * 9 + (long)ic * 9);
-                    TransformWeightBlock(basePtr, lanes, inputGradient, g, t, uu, up + (long)ic * cOut + o0, uStride);
+                    int cCount = Math.Min(cb, cIn - c0);
+                    StageWeights(wp + wOff, stage, j0, groups, c0, cCount, cb, cIn, cOut, inputGradient);
+                    for (int c = 0; c < cCount; c++)
+                        for (int grp = 0; grp < groups; grp++)
+                            TransformStagedTaps(stage + (grp * cb * 9 + c * 9) * 8, panelBase + (long)(c0 + c) * width + grp * 8,
+                                uStride, g, t, uu);
                 }
             }
         }, deterministicSafe: true);
     }
-
-    // Eight output columns' 3x3 weights (lane l at basePtr + lanes[l], flipped for the input gradient) to their 16
-    // transformed points, stored uStride apart from dst.
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void TransformWeightBlock(float* basePtr, Vector256<int> lanes, bool inputGradient, Vector256<float>* g,
-        Vector256<float>* t, Vector256<float>* uu, float* dst, long uStride)
-    {
-        for (int e = 0; e < 9; e++)
-            g[e] = Avx2.GatherVector256(basePtr + (inputGradient ? 8 - e : e), lanes, 4);
-        // t = G g (4 x 3), column by column; U = t G^T (4 x 4), row by row.
-        for (int j = 0; j < 3; j++) KernelTransform(g, j, 3, t, j, 3);
-        for (int i = 0; i < 4; i++) KernelTransform(t, i * 3, 1, uu, i * 4, 1);
-        for (int xi = 0; xi < Points; xi++) Avx.Store(dst + xi * uStride, uu[xi]);
-    }
-
     // G (4 x 3) = [1 0 0; 1/2 1/2 1/2; 1/2 -1/2 1/2; 0 0 1] applied to src[s + r * ss], written to dst[o + r * os].
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void KernelTransform(Vector256<float>* src, int s, int ss, Vector256<float>* dst, int o, int os)
@@ -369,10 +400,13 @@ internal static unsafe class WinogradF23
         dst[o + 3 * os] = c;
     }
 
-    // V [16][patches][cIn] for tile rows r0..r1 of image n: eight channels at a time through a padded band of the image
-    // (tp holds (r1 - r0) * 2 + 2 rows of tilesW * 2 + 2 eight-channel columns).
-    private static void TransformInputBand(float* x, float* v, long vStride, int n, int r0, int r1, int tilesW, int cIn,
-        int height, int width, float* tp, Vector256<float>* d, Vector256<float>* t)
+    // V [16][patches][cIn] for tile rows r0..r1 of image n, whose first patch is the block's firstPatch: eight channels at
+    // a time through a padded band of the image (tp holds (r1 - r0) * 2 + 2 rows of tilesW * 2 + 2 eight-channel
+    // columns). Each point's block is stored in panels of panelColumns channels, [panel][patches][panel width]; a
+    // panelColumns of cIn or more is the plain [patches][cIn].
+    private static void TransformInputBand(float* x, float* v, long vStride, int firstPatch, int patches, int panelColumns,
+        int n, int r0, int r1, int tilesW, int cIn, int height, int width, float* tp, Vector256<float>* d,
+        Vector256<float>* t)
     {
         int padW = tilesW * Tile + 2, hw = height * width;
         int firstRow = r0 * Tile - 1;                       // input row of the band's padded row 0
@@ -387,11 +421,13 @@ internal static unsafe class WinogradF23
                 if (h < 0 || h >= height) continue;
                 ToBlocked(planes + h * width, hw, width, tp + (pr * padW + 1) * 8);
             }
+            int c = cb * 8, j0 = c - c % panelColumns, panel = Math.Min(panelColumns, cIn - j0);
+            float* column = v + (long)j0 * patches + (c - j0) + (long)firstPatch * panel;
             for (int th = 0; th < r1 - r0; th++)
                 for (int tw = 0; tw < tilesW; tw++)
                 {
                     TransformInputTile(tp + (th * Tile * padW + tw * Tile) * 8, padW, d, t,
-                        v + (long)(th * tilesW + tw) * cIn + cb * 8, vStride);
+                        column + (long)(th * tilesW + tw) * panel, vStride);
                 }
         }
     }
@@ -538,8 +574,22 @@ internal static unsafe class WinogradF23
     // accumulators, two loads and six broadcasts per depth step: fifteen of the sixteen AVX registers), one 16-column
     // panel of b at a time across every row so the panel stays in L1. The registers sum DepthChunk steps at a time and
     // each run is added to c in order. Rows past the last multiple of six alias row 0 and are never stored.
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void BlockGemm(float* a, int aRow, int aStep, float* b, int ldb, float* c, int ldc, int rows,
+        int depth, int cols, bool accumulate)
+    {
+#if NET9_0_OR_GREATER
+        if (UseGemm512 && cols >= 16)
+        {
+            BlockGemm512(a, aRow, aStep, b, ldb, c, ldc, rows, depth, cols, accumulate);
+            return;
+        }
+#endif
+        BlockGemm256(a, aRow, aStep, b, ldb, c, ldc, rows, depth, cols, accumulate);
+    }
+
+    // BlockGemm on the 256-bit registers.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void BlockGemm256(float* a, int aRow, int aStep, float* b, int ldb, float* c, int ldc, int rows,
         int depth, int cols, bool accumulate)
     {
         int wide = cols & ~15;
