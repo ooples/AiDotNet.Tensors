@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.155.0](https://github.com/ooples/AiDotNet.Tensors/compare/v0.154.0...v0.155.0) (2026-12-02)
+
+
+### Features
+
+* consolidate cpu, webgpu, cuda moe and distillation changes ([#1906](https://github.com/ooples/AiDotNet.Tensors/issues/1906)) ([5da57fd](https://github.com/ooples/AiDotNet.Tensors/commit/5da57fdb704ffa3d2857407c5e560e44322aad3f))
+* **gpu:** backend conv ports with CPU NaN semantics; HIP matrix-core GEMMs ([#1893](https://github.com/ooples/AiDotNet.Tensors/issues/1893)) ([4b6261f](https://github.com/ooples/AiDotNet.Tensors/commit/4b6261fd33830de00e43f80e321bad9ebad16530))
+* **moe:** tensor-core grouped GEMMs and bf16 expert residency on GPU ([#1911](https://github.com/ooples/AiDotNet.Tensors/issues/1911)) ([51b37b3](https://github.com/ooples/AiDotNet.Tensors/commit/51b37b39998b475aacf05d9b0d43757c41c6f54e))
+
+
+### Bug Fixes
+
+* **autodiff:** keep a selected checkpoint input that is the segment input ([#1887](https://github.com/ooples/AiDotNet.Tensors/issues/1887)) ([9516f3a](https://github.com/ooples/AiDotNet.Tensors/commit/9516f3a84bcdbe48d1768af0e0c8685259985a95))
+* batch of open-issue fixes (autodiff pruning, capture counters, GLA backward, argmax, AVX-512 ratchet) ([#1890](https://github.com/ooples/AiDotNet.Tensors/issues/1890)) ([3a1977a](https://github.com/ooples/AiDotNet.Tensors/commit/3a1977ac6f73bc4c08143b0aa3566417d3d374ef))
+* **compilation:** support leaf and auxiliary int32 indices in sparse routing GraphMode and CUDA-Graph capture ([#1910](https://github.com/ooples/AiDotNet.Tensors/issues/1910)) ([5075116](https://github.com/ooples/AiDotNet.Tensors/commit/5075116cf973e7020c6767862a2a0e10fbffaee1))
+* **compile:** checkpoint state saved before its first recomputed reader ([#1888](https://github.com/ooples/AiDotNet.Tensors/issues/1888)) ([4dd71ad](https://github.com/ooples/AiDotNet.Tensors/commit/4dd71ad78f49886ebd4656a9b9d4a98e423b3a81))
+* **compile:** zero a first-write candidate a verified step did not write ([#1898](https://github.com/ooples/AiDotNet.Tensors/issues/1898)) ([0889fd0](https://github.com/ooples/AiDotNet.Tensors/commit/0889fd0d309cacf98a1b327f3824a192c6db8dce))
+* **cpu:** exact fp32 batch-norm statistics and backward sums ([#1912](https://github.com/ooples/AiDotNet.Tensors/issues/1912)) ([e5af199](https://github.com/ooples/AiDotNet.Tensors/commit/e5af19936950d94f1edc192e476dbde149e70cbb))
+* **distributed:** retry a refused TCP rendezvous connect ([#1897](https://github.com/ooples/AiDotNet.Tensors/issues/1897)) ([ec76cf7](https://github.com/ooples/AiDotNet.Tensors/commit/ec76cf78f3acadc712a10bb23ab6965d3717c643))
+* **gpu:** [#1914](https://github.com/ooples/AiDotNet.Tensors/issues/1914) review follow-ups — Vulkan bias-stride statistics, deferred-scope buffer reuse, backend selection ([#1917](https://github.com/ooples/AiDotNet.Tensors/issues/1917)) ([ce6c496](https://github.com/ooples/AiDotNet.Tensors/commit/ce6c496ab054582306beae9174831c20195f8174))
+* **gpu:** accurate Sin, Cos and Tan on Vulkan, WebGPU and Metal; CUDA runner disk cleanup ([#1920](https://github.com/ooples/AiDotNet.Tensors/issues/1920)) ([b8fcfc6](https://github.com/ooples/AiDotNet.Tensors/commit/b8fcfc6b339135fd6c7fd39a8ca070d0c335a2f3))
+* **gpu:** exact row top-k selection on CUDA, HIP and OpenCL ([#1903](https://github.com/ooples/AiDotNet.Tensors/issues/1903)) ([fbd971f](https://github.com/ooples/AiDotNet.Tensors/commit/fbd971fad4c48db5a7e4ad6cc7bd1a21c4da609d))
+* **gpu:** saturate tanh, guard atanh and hsoftmax, fix Vulkan attention bias and GQA backward ([#1914](https://github.com/ooples/AiDotNet.Tensors/issues/1914)) ([6c3cc5a](https://github.com/ooples/AiDotNet.Tensors/commit/6c3cc5abf7450c31599c42b436cb621f6892819d))
+* **gpu:** views of device-resident arrays read device values, not the stale host copy ([#1900](https://github.com/ooples/AiDotNet.Tensors/issues/1900)) ([a90b456](https://github.com/ooples/AiDotNet.Tensors/commit/a90b456f398945fd944437fa83760c336c9fd023))
+* release 0.155.0 (ResNet-18 CPU speed, BF16 on sm75, CUDA baselines, string heap, sparse KD [#1921](https://github.com/ooples/AiDotNet.Tensors/issues/1921)/[#1922](https://github.com/ooples/AiDotNet.Tensors/issues/1922)/[#1923](https://github.com/ooples/AiDotNet.Tensors/issues/1923)) ([#1924](https://github.com/ooples/AiDotNet.Tensors/issues/1924)) ([fa5a905](https://github.com/ooples/AiDotNet.Tensors/commit/fa5a905f89179e6d37b6fea8647cab5e58c2554c))
+
+
+### Performance
+
+* **cpu:** accurate F(2x2,3x3) and small-plane routes for 3x3 stride-1 conv; remove CPU F(4x4) ([#1913](https://github.com/ooples/AiDotNet.Tensors/issues/1913)) ([15940d3](https://github.com/ooples/AiDotNet.Tensors/commit/15940d3bcf88b837b65268991c9f66db3cc2bda0))
+* **cuda:** FP16 conv/linear training steps at PyTorch parity ([#1751](https://github.com/ooples/AiDotNet.Tensors/issues/1751)) ([#1894](https://github.com/ooples/AiDotNet.Tensors/issues/1894)) ([36de0e6](https://github.com/ooples/AiDotNet.Tensors/commit/36de0e6c5bb5366a94322e629d375e1d85b9c0de))
+* **gpu,autodiff:** add 6-backend fused kd kernels and persistent view caching ([#1895](https://github.com/ooples/AiDotNet.Tensors/issues/1895)) ([f03e1d5](https://github.com/ooples/AiDotNet.Tensors/commit/f03e1d5372216e95bc7aef52d767b681286a4a2a))
+* **kd,gpu,autodiff:** borrowed compiled teacher outputs, warp-shuffle Top-K, and device int32 copy ([#1904](https://github.com/ooples/AiDotNet.Tensors/issues/1904)) ([6945832](https://github.com/ooples/AiDotNet.Tensors/commit/69458327c3bd81e8e86063b4a838e9fbed6a70df))
+
+
+### Refactoring
+
+* **cpu:** name the small-plane tap ranges; state the 3x3 route accuracy bound ([#1916](https://github.com/ooples/AiDotNet.Tensors/issues/1916)) ([051edd5](https://github.com/ooples/AiDotNet.Tensors/commit/051edd5c1515993138e4f3f1b037bac04c276019))
+* **kd:** drop redundant Tensor&lt;int&gt; casts and dead ownership writes ([#1899](https://github.com/ooples/AiDotNet.Tensors/issues/1899)) ([89b3494](https://github.com/ooples/AiDotNet.Tensors/commit/89b3494d2d7bb4cfa9fb8e91b0249b1dab0274d8))
+
 ## [0.154.0](https://github.com/ooples/AiDotNet.Tensors/compare/v0.153.0...v0.154.0) (2026-11-29)
 
 
