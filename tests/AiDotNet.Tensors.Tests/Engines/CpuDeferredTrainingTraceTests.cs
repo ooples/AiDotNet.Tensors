@@ -96,4 +96,59 @@ public class CpuDeferredTrainingTraceTests
             AiDotNetEngine.Current = engine;
         }
     }
+
+    /// <summary>
+    /// An op that fills its output through <c>LeaseArray</c> (the float-index embedding gather) wrote into a throwaway
+    /// copy when the output's host storage was deferred: the lease fell back to <c>ToArray()</c> because no backing
+    /// array existed yet, so a host read during the trace saw zeros and the compiled loss and gradients diverged from
+    /// the eager tape.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void An_output_filled_through_a_leased_array_keeps_its_values_when_its_storage_is_deferred(bool defer)
+    {
+        bool previous = LazyTensorScope.DeferCpuTrainingOutputs;
+        var engine = AiDotNetEngine.Current;
+        try
+        {
+            LazyTensorScope.DeferCpuTrainingOutputs = defer;
+            var cpu = new CpuEngine();
+            AiDotNetEngine.Current = cpu;
+            var table = new float[15];
+            for (int i = 0; i < table.Length; i++) table[i] = i + 1;
+            using var embeddings = new Tensor<float>(table, new[] { 5, 3 });
+            using var ids = new Tensor<float>(new[] { 0f, 3f, 4f, 1f }, new[] { 2, 2 });
+            var weights = new float[12];
+            for (int i = 0; i < weights.Length; i++) weights[i] = (i % 3) - 1;
+            using var coefficients = new Tensor<float>(weights, new[] { 12, 1 });
+
+            // Host reference: loss = sum_i sum_d table[ids[i], d] * w[i*3+d]; d loss / d table[ids[i], d] = w[i*3+d].
+            int[] rows = { 0, 3, 4, 1 };
+            float expectedLoss = 0;
+            var expectedGrad = new float[15];
+            for (int i = 0; i < 4; i++)
+                for (int d = 0; d < 3; d++)
+                {
+                    expectedLoss += table[rows[i] * 3 + d] * weights[i * 3 + d];
+                    expectedGrad[rows[i] * 3 + d] += weights[i * 3 + d];
+                }
+
+            using var scope = GraphMode.EnableTraining(new[] { embeddings });
+            var gathered = cpu.TensorEmbeddingLookupFromFloatIndices(embeddings, ids);
+            // A layer that reads its gathered rows on the host during the trace (to build a table, pick a branch)
+            // realizes the gather there; that read must see the rows, and so must everything traced after it.
+            Assert.Equal(table[3 * 3 + 2], gathered[0, 1, 2]);
+            var loss = cpu.TensorMatMul(cpu.Reshape(gathered, new[] { 1, 12 }), coefficients);
+            using var plan = scope.CompileTraining(new[] { embeddings }, loss);
+            Assert.Equal(expectedLoss, plan.Step().ToArray()[0]);
+            var grad = embeddings.Grad ?? throw new InvalidOperationException("The plan produced no embedding gradient.");
+            Assert.Equal(expectedGrad, grad.ToArray());
+        }
+        finally
+        {
+            LazyTensorScope.DeferCpuTrainingOutputs = previous;
+            AiDotNetEngine.Current = engine;
+        }
+    }
 }
