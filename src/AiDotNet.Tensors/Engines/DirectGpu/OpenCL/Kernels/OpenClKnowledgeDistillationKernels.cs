@@ -20,6 +20,7 @@ internal static class OpenClKnowledgeDistillationKernels
         "kd_sparse_fwd_index_f32",
         "kd_sparse_bwd_dense_f32",
         "kd_sparse_bwd_index_f32",
+        "kd_sparse_bwd_teacher_f32",
         "kd_temp_softmax_topk_f32",
     };
 
@@ -1105,6 +1106,56 @@ __kernel void kd_sparse_bwd_index_f32(
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    }
+}
+
+// Gradient of the sparse Top-K + tail-bucket KL with respect to the teacher's Top-K probabilities. With the
+// teacher's remainder mass q_tail = 1 - sum_j q_j, dKL/dq_j = (log q_j + 1 - log p_j) - (log q_tail + 1 - log p_tail),
+// p the student's temperature softmax and p_tail its mass outside the Top-K, scaled by upstream * soft_weight * T^2.
+// One thread per (row, slot); the row statistics come from the sparse forward.
+__kernel void kd_sparse_bwd_teacher_f32(
+    __global const float* student_logits,
+    __global const float* top_probs,
+    __global const int* top_indices,
+    __global const float* row_stats,
+    __global const float* grad_out,
+    __global float* grad_top_probs,
+    int rows,
+    int cols,
+    int k,
+    float inv_temp,
+    float soft_weight_temp_sq,
+    int add_flag)
+{
+    float upstream = grad_out[0] / (float)rows;
+    float scale = upstream * soft_weight_temp_sq;
+    float qnan = as_float(0x7fc00000u);
+    long total = (long)rows * (long)k;
+    long stride = (long)get_global_size(0);
+    for (long i = (long)get_global_id(0); i < total; i += stride) {
+        int row = (int)(i / (long)k);
+        ulong st = (ulong)row * 8UL;
+        float maxS = row_stats[st];
+        float logSumST = row_stats[st + 1UL];
+        float mTeacher = row_stats[st + 3UL];
+        float qTail = row_stats[st + 4UL];
+        float logSTail = row_stats[st + 5UL];
+        float g;
+        if (aidn_kd_isnan(maxS) || aidn_kd_isnan(mTeacher) || aidn_kd_isnan(upstream)) {
+            g = qnan;
+        } else {
+            float tailTerm = (k < cols && mTeacher < 1.0f && qTail > 0.0f) ? (log(qTail) + 1.0f - logSTail) : 0.0f;
+            float q = top_probs[i];
+            int idx = top_indices[i];
+            float topTerm = 0.0f;
+            if (q > 0.0f && idx >= 0 && idx < cols) {
+                float logP = (student_logits[(ulong)row * (ulong)cols + (ulong)idx] - maxS) * inv_temp - logSumST;
+                topTerm = log(q) + 1.0f - logP;
+            }
+            g = scale * (topTerm - tailTerm);
+        }
+        if (add_flag != 0) grad_top_probs[i] += g;
+        else grad_top_probs[i] = g;
     }
 }
 

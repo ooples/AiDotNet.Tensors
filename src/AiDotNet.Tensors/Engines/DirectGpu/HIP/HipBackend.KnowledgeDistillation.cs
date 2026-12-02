@@ -8,7 +8,7 @@ using AiDotNet.Tensors.Engines.DirectGpu.HIP.Kernels;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.HIP;
 
-public sealed partial class HipBackend : IKnowledgeDistillationBackend
+public sealed partial class HipBackend : IKnowledgeDistillationBackend, ISparseDistillationTeacherGradientBackend
 {
     bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => false;
 
@@ -141,6 +141,7 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
             IntPtr kSparseFwdIndex = Resolve("kd_sparse_fwd_index_f32");
             IntPtr kSparseBwdDense = Resolve("kd_sparse_bwd_dense_f32");
             IntPtr kSparseBwdIndex = Resolve("kd_sparse_bwd_index_f32");
+            IntPtr kSparseBwdTeacher = Resolve("kd_sparse_bwd_teacher_f32");
             IntPtr kTopK = Resolve("kd_temp_softmax_topk_f32");
             IntPtr kAccumulate = Resolve("kd_accumulate_components_f32");
             IntPtr[] allFunctions = registeredFunctions.ToArray();
@@ -161,7 +162,10 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
                 kSparseBwdIndex,
                 kTopK,
                 kAccumulate,
-                allFunctions);
+                allFunctions)
+            {
+                SparseBwdTeacher = kSparseBwdTeacher,
+            };
         }
         finally
         {
@@ -618,6 +622,7 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
         internal IntPtr SparseFwdIndex { get; }
         internal IntPtr SparseBwdDense { get; }
         internal IntPtr SparseBwdIndex { get; }
+        internal IntPtr SparseBwdTeacher { get; set; }
         internal IntPtr TempSoftmaxTopK { get; }
         internal IntPtr AccumulateComponents { get; }
 
@@ -637,5 +642,61 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
             if (mod != IntPtr.Zero)
                 HipNativeBindings.hipModuleUnload(mod);
         }
+    }
+
+    /// <inheritdoc/>
+    unsafe bool ISparseDistillationTeacherGradientBackend.TrySparseTopKDistillationTeacherGradient(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs,
+        IGpuBuffer teacherTopIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer gradOutput,
+        IGpuBuffer gradTeacherTopProbs,
+        int rows,
+        int cols,
+        int k,
+        float temperature,
+        float softWeight,
+        bool add)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
+            || IsInvalidHipTemperature(temperature) || float.IsNaN(softWeight) || float.IsInfinity(softWeight))
+        {
+            return false;
+        }
+        CompiledHipKdModule? mod = EnsureKnowledgeDistillationKernelsLoaded();
+        if (mod is null || mod.SparseBwdTeacher == IntPtr.Zero)
+            return false;
+
+        long total = (long)rows * cols;
+        long topTotal = (long)rows * k;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
+        GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
+        GpuBufferCapacity.Require(rowStats, (long)KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(gradOutput, 1, nameof(gradOutput));
+        GpuBufferCapacity.Require(gradTeacherTopProbs, topTotal, nameof(gradTeacherTopProbs));
+
+        IntPtr pS = GetHipFusedBufferHandle(studentLogits, nameof(studentLogits));
+        IntPtr pQ = GetHipFusedBufferHandle(teacherTopProbs, nameof(teacherTopProbs));
+        IntPtr pTopIdx = GetHipFusedBufferHandle(teacherTopIndices, nameof(teacherTopIndices));
+        IntPtr pStats = GetHipFusedBufferHandle(rowStats, nameof(rowStats));
+        IntPtr pGradOut = GetHipFusedBufferHandle(gradOutput, nameof(gradOutput));
+        IntPtr pGradQ = GetHipFusedBufferHandle(gradTeacherTopProbs, nameof(gradTeacherTopProbs));
+        int r = rows;
+        int c = cols;
+        int kk = k;
+        float invTemp = 1f / temperature;
+        float softWeightTempSq = softWeight * temperature * temperature;
+        int addFlag = add ? 1 : 0;
+
+        ((IThreadContextBackend)this).EnsureContextCurrent();
+        uint blockX = SelectHipPointwiseBlockSize();
+        uint gridX = (uint)Math.Min(4096L, Math.Max(1L, (topTotal + blockX - 1L) / blockX));
+        void** args = stackalloc void*[12];
+        args[0] = &pS; args[1] = &pQ; args[2] = &pTopIdx; args[3] = &pStats; args[4] = &pGradOut; args[5] = &pGradQ;
+        args[6] = &r; args[7] = &c; args[8] = &kk; args[9] = &invTemp; args[10] = &softWeightTempSq; args[11] = &addFlag;
+        LaunchKernel(mod.SparseBwdTeacher, gridX, blockX, args);
+        return true;
     }
 }

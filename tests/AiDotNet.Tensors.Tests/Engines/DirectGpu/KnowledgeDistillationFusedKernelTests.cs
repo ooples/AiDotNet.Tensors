@@ -35,6 +35,7 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
         "kd_sparse_fwd_index_f32",
         "kd_sparse_bwd_dense_f32",
         "kd_sparse_bwd_index_f32",
+        "kd_sparse_bwd_teacher_f32",
         "kd_temp_softmax_topk_f32",
         "kd_accumulate_components_f32",
     };
@@ -931,8 +932,9 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
             VulkanBackend.GlslKdSparseBwdIndex,
             VulkanBackend.GlslKdTempSoftmaxTopK,
             VulkanBackend.GlslKdAccumulateComponents,
+            VulkanBackend.GlslKdSparseBwdTeacher,
         };
-        Assert.Equal(11, glslShaders.Length);
+        Assert.Equal(12, glslShaders.Length);
         foreach (string glsl in glslShaders)
         {
             Assert.StartsWith("#version 450", glsl);
@@ -954,8 +956,9 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
             WebGpuBackend.WgslKdSparseBwdIndex,
             WebGpuBackend.WgslKdTempSoftmaxTopK,
             WebGpuBackend.WgslKdAccumulateComponents,
+            WebGpuBackend.WgslKdSparseBwdTeacher,
         };
-        Assert.Equal(11, wgslShaders.Length);
+        Assert.Equal(12, wgslShaders.Length);
         foreach (string wgsl in wgslShaders)
         {
             Assert.Contains("@compute @workgroup_size(256)", wgsl);
@@ -1002,6 +1005,7 @@ public sealed partial class KnowledgeDistillationFusedKernelTests
                 (nameof(VulkanBackend.GlslKdSparseBwdIndex), VulkanBackend.GlslKdSparseBwdIndex),
                 (nameof(VulkanBackend.GlslKdTempSoftmaxTopK), VulkanBackend.GlslKdTempSoftmaxTopK),
                 (nameof(VulkanBackend.GlslKdAccumulateComponents), VulkanBackend.GlslKdAccumulateComponents),
+                (nameof(VulkanBackend.GlslKdSparseBwdTeacher), VulkanBackend.GlslKdSparseBwdTeacher),
             };
 
             foreach (var (name, source) in shaders)

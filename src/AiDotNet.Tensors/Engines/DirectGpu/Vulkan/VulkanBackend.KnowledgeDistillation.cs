@@ -5,7 +5,7 @@ using AiDotNet.Tensors.Engines.Compilation.GeneratedKernels;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
 
-public sealed unsafe partial class VulkanBackend : IKnowledgeDistillationBackend
+public sealed unsafe partial class VulkanBackend : IKnowledgeDistillationBackend, ISparseDistillationTeacherGradientBackend
 {
     bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => false;
 
@@ -19,6 +19,7 @@ public sealed unsafe partial class VulkanBackend : IKnowledgeDistillationBackend
     private static string? s_glslKdSparseBwdDense;
     private static string? s_glslKdSparseBwdIndex;
     private static string? s_glslKdTempSoftmaxTopK;
+    private static string? s_glslKdSparseBwdTeacher;
     private static string? s_glslKdAccumulateComponents;
 
     internal static string GlslKdReduceLossStrided => s_glslKdReduceLossStrided ??= GeneratedKernelUtf8.Decode(@"#version 450
@@ -1753,6 +1754,73 @@ void main()
 }
 "u8);
 
+    // Gradient of the sparse Top-K + tail-bucket KL with respect to the teacher's Top-K probabilities:
+    // dKL/dq_j = (log q_j + 1 - log p_j) - (log q_tail + 1 - log p_tail), scaled by upstream * softWeight * T^2.
+    // One invocation per (row, slot) in a grid-stride loop; the row statistics come from the sparse forward.
+    internal static string GlslKdSparseBwdTeacher => s_glslKdSparseBwdTeacher ??= GeneratedKernelUtf8.Decode(@"#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer B0 { float student_buf[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B1 { float top_probs_buf[]; };
+layout(std430, set = 0, binding = 2) readonly buffer B2 { int top_idx_buf[]; };
+layout(std430, set = 0, binding = 3) readonly buffer B3 { float row_stats_buf[]; };
+layout(std430, set = 0, binding = 4) readonly buffer B4 { float grad_out_buf[]; };
+layout(std430, set = 0, binding = 5) buffer B5 { float grad_top_probs_buf[]; };
+layout(push_constant) uniform Params
+{
+    uint rows;
+    uint cols;
+    uint k;
+    uint invTempBits;
+    uint softWeightTempSqBits;
+    uint addFlag;
+} p;
+bool aidn_kd_isnan(float v)
+{
+    uint bits = floatBitsToUint(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+void main()
+{
+    if (p.rows == 0u || p.cols == 0u || p.k == 0u) return;
+    float invTemp = uintBitsToFloat(p.invTempBits);
+    float upstream = grad_out_buf[0] / float(p.rows);
+    float scale = upstream * uintBitsToFloat(p.softWeightTempSqBits);
+    float qnan = uintBitsToFloat(0x7fc00000u);
+    uint total = p.rows * p.k;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint i = gl_GlobalInvocationID.x; i < total; i += stride)
+    {
+        uint row = i / p.k;
+        uint st = row * 8u;
+        float maxS = row_stats_buf[st];
+        float logSumST = row_stats_buf[st + 1u];
+        float mTeacher = row_stats_buf[st + 3u];
+        float qTail = row_stats_buf[st + 4u];
+        float logSTail = row_stats_buf[st + 5u];
+        float g;
+        if (aidn_kd_isnan(maxS) || aidn_kd_isnan(mTeacher) || aidn_kd_isnan(upstream))
+        {
+            g = qnan;
+        }
+        else
+        {
+            float tailTerm = (p.k < p.cols && mTeacher < 1.0 && qTail > 0.0) ? (log(qTail) + 1.0 - logSTail) : 0.0;
+            float q = top_probs_buf[i];
+            int idx = top_idx_buf[i];
+            float topTerm = 0.0;
+            if (q > 0.0 && idx >= 0 && uint(idx) < p.cols)
+            {
+                float logP = (student_buf[row * p.cols + uint(idx)] - maxS) * invTemp - logSumST;
+                topTerm = log(q) + 1.0 - logP;
+            }
+            g = scale * (topTerm - tailTerm);
+        }
+        if (p.addFlag != 0u) grad_top_probs_buf[i] += g;
+        else grad_top_probs_buf[i] = g;
+    }
+}
+"u8);
+
     private static int ComputeVulkanKdWorkgroups(int rows)
         => Math.Min(4096, Math.Max(1, rows));
 
@@ -2127,6 +2195,52 @@ void main()
             new[] { logits, topProbs, topIndices },
             workgroups * GeneratedFusedWorkgroupSize,
             new[] { (uint)rows, (uint)cols, (uint)k, FloatBits(1f / temperature) },
+            GeneratedFusedWorkgroupSize);
+        return true;
+    }
+
+    /// <inheritdoc/>
+    bool ISparseDistillationTeacherGradientBackend.TrySparseTopKDistillationTeacherGradient(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs,
+        IGpuBuffer teacherTopIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer gradOutput,
+        IGpuBuffer gradTeacherTopProbs,
+        int rows,
+        int cols,
+        int k,
+        float temperature,
+        float softWeight,
+        bool add)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
+            || IsInvalidVulkanTemperature(temperature) || float.IsNaN(softWeight) || float.IsInfinity(softWeight))
+        {
+            return false;
+        }
+
+        long total = (long)rows * cols;
+        long topTotal = (long)rows * k;
+        long statsElements = (long)KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows;
+        if (ExceedsVulkanKdStorageLimits(total, Math.Max(topTotal, statsElements)))
+            return false;
+        int workgroups = (int)Math.Min(4096L, Math.Max(1L, (topTotal + GeneratedFusedWorkgroupSize - 1L) / GeneratedFusedWorkgroupSize));
+        if (!CanLaunchGeneratedFused(6, 6u * sizeof(uint), workgroups))
+            return false;
+
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
+        GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
+        GpuBufferCapacity.Require(rowStats, statsElements, nameof(rowStats));
+        GpuBufferCapacity.Require(gradOutput, 1, nameof(gradOutput));
+        GpuBufferCapacity.Require(gradTeacherTopProbs, topTotal, nameof(gradTeacherTopProbs));
+
+        GlslNaryOp(
+            GlslKdSparseBwdTeacher,
+            new[] { studentLogits, teacherTopProbs, teacherTopIndices, rowStats, gradOutput, gradTeacherTopProbs },
+            workgroups * GeneratedFusedWorkgroupSize,
+            new[] { (uint)rows, (uint)cols, (uint)k, FloatBits(1f / temperature), FloatBits(softWeight * temperature * temperature), add ? 1u : 0u },
             GeneratedFusedWorkgroupSize);
         return true;
     }

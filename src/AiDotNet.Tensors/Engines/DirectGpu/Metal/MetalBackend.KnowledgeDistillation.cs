@@ -5,7 +5,7 @@ using static AiDotNet.Tensors.Engines.DirectGpu.Metal.MetalNativeBindings;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.Metal;
 
-public sealed partial class MetalBackend : IKnowledgeDistillationBackend
+public sealed partial class MetalBackend : IKnowledgeDistillationBackend, ISparseDistillationTeacherGradientBackend
 {
     bool IKnowledgeDistillationBackend.AccumulatesComponentsInForward => true;
 
@@ -23,6 +23,7 @@ public sealed partial class MetalBackend : IKnowledgeDistillationBackend
         "kd_sparse_fwd_index_f32",
         "kd_sparse_bwd_dense_f32",
         "kd_sparse_bwd_index_f32",
+        "kd_sparse_bwd_teacher_f32",
         "kd_temp_softmax_topk_f32",
     };
 
@@ -1273,6 +1274,63 @@ kernel void kd_sparse_bwd_index_f32(
     }
 }
 
+// Gradient of the sparse Top-K + tail-bucket KL with respect to the teacher's Top-K probabilities. With the
+// teacher's remainder mass q_tail = 1 - sum_j q_j, dKL/dq_j = (log q_j + 1 - log p_j) - (log q_tail + 1 - log p_tail),
+// p the student's temperature softmax and p_tail its mass outside the Top-K, scaled by upstream * soft_weight * T^2.
+// One thread per (row, slot); the row statistics come from the sparse forward.
+kernel void kd_sparse_bwd_teacher_f32(
+    device const float* student_logits [[buffer(0)]],
+    device const float* top_probs [[buffer(1)]],
+    device const int* top_indices [[buffer(2)]],
+    device const float* row_stats [[buffer(3)]],
+    device const float* grad_out [[buffer(4)]],
+    device float* grad_top_probs [[buffer(5)]],
+    constant uint& rows [[buffer(6)]],
+    constant uint& cols [[buffer(7)]],
+    constant uint& k [[buffer(8)]],
+    constant float& inv_temp [[buffer(9)]],
+    constant float& soft_weight_temp_sq [[buffer(10)]],
+    constant uint& add_flag [[buffer(11)]],
+    uint gid [[thread_position_in_grid]],
+    uint gridSize [[threads_per_grid]])
+{
+    if (rows == 0u || cols == 0u || k == 0u) return;
+    float upstream = grad_out[0] / float(rows);
+    float scale = upstream * soft_weight_temp_sq;
+    float qnan = as_type<float>(0x7fc00000u);
+    ulong total = ulong(rows) * ulong(k);
+    for (ulong i = ulong(gid); i < total; i += ulong(gridSize))
+    {
+        uint row = uint(i / ulong(k));
+        ulong st = ulong(row) * 8ul;
+        float maxS = row_stats[st];
+        float logSumST = row_stats[st + 1ul];
+        float mTeacher = row_stats[st + 3ul];
+        float qTail = row_stats[st + 4ul];
+        float logSTail = row_stats[st + 5ul];
+        float g;
+        if (aidn_kd_isnan(maxS) || aidn_kd_isnan(mTeacher) || aidn_kd_isnan(upstream))
+        {
+            g = qnan;
+        }
+        else
+        {
+            float tailTerm = (k < cols && mTeacher < 1.0f && qTail > 0.0f) ? (log(qTail) + 1.0f - logSTail) : 0.0f;
+            float q = top_probs[i];
+            int idx = top_indices[i];
+            float topTerm = 0.0f;
+            if (q > 0.0f && idx >= 0 && uint(idx) < cols)
+            {
+                float logP = (student_logits[ulong(row) * ulong(cols) + ulong(idx)] - maxS) * inv_temp - logSumST;
+                topTerm = log(q) + 1.0f - logP;
+            }
+            g = scale * (topTerm - tailTerm);
+        }
+        if (add_flag != 0u) grad_top_probs[i] += g;
+        else grad_top_probs[i] = g;
+    }
+}
+
 kernel void kd_temp_softmax_topk_f32(
     device const float* logits [[buffer(0)]],
     device float* top_probs [[buffer(1)]],
@@ -2006,6 +2064,68 @@ kernel void kd_temp_softmax_topk_f32(
         encoder.SetBytes((uint)cols, 4);
         encoder.SetBytes((uint)k, 5);
         encoder.SetBytes(1f / temperature, 6);
+        encoder.DispatchThreadgroups(new MTLSize(groups, 1, 1), new MTLSize((ulong)groupSize, 1, 1));
+        encoder.Complete();
+        return true;
+    }
+
+    /// <inheritdoc/>
+    bool ISparseDistillationTeacherGradientBackend.TrySparseTopKDistillationTeacherGradient(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs,
+        IGpuBuffer teacherTopIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer gradOutput,
+        IGpuBuffer gradTeacherTopProbs,
+        int rows,
+        int cols,
+        int k,
+        float temperature,
+        float softWeight,
+        bool add)
+    {
+        if (!IsAvailable)
+            return false;
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
+            || IsInvalidMetalTemperature(temperature) || float.IsNaN(softWeight) || float.IsInfinity(softWeight))
+        {
+            return false;
+        }
+
+        long total = (long)rows * cols;
+        long topTotal = (long)rows * k;
+        GpuBufferCapacity.Require(studentLogits, total, nameof(studentLogits));
+        GpuBufferCapacity.Require(teacherTopProbs, topTotal, nameof(teacherTopProbs));
+        GpuBufferCapacity.Require(teacherTopIndices, topTotal, nameof(teacherTopIndices));
+        GpuBufferCapacity.Require(rowStats, (long)KnowledgeDistillationKernelLimits.SparseRowStatsStride * rows, nameof(rowStats));
+        GpuBufferCapacity.Require(gradOutput, 1, nameof(gradOutput));
+        GpuBufferCapacity.Require(gradTeacherTopProbs, topTotal, nameof(gradTeacherTopProbs));
+
+        var mbS = AsMetalGeneratedBuffer(studentLogits, nameof(studentLogits));
+        var mbQ = AsMetalGeneratedBuffer(teacherTopProbs, nameof(teacherTopProbs));
+        var mbTopIdx = AsMetalGeneratedBuffer(teacherTopIndices, nameof(teacherTopIndices));
+        var mbStats = AsMetalGeneratedBuffer(rowStats, nameof(rowStats));
+        var mbGradOut = AsMetalGeneratedBuffer(gradOutput, nameof(gradOutput));
+        var mbGradQ = AsMetalGeneratedBuffer(gradTeacherTopProbs, nameof(gradTeacherTopProbs));
+        var pipe = GetKnowledgeDistillationPipeline("kd_sparse_bwd_teacher_f32");
+        if (!TrySelectRowReductionGroupSize(pipe, out int groupSize))
+            return false;
+
+        ulong groups = (ulong)Math.Min(4096L, Math.Max(1L, (topTotal + groupSize - 1L) / groupSize));
+        using var encoder = new MetalKdEncoderScope(_commandQueue);
+        encoder.SetPipelineState(pipe.Handle);
+        encoder.SetBuffer(mbS, 0);
+        encoder.SetBuffer(mbQ, 1);
+        encoder.SetBuffer(mbTopIdx, 2);
+        encoder.SetBuffer(mbStats, 3);
+        encoder.SetBuffer(mbGradOut, 4);
+        encoder.SetBuffer(mbGradQ, 5);
+        encoder.SetBytes((uint)rows, 6);
+        encoder.SetBytes((uint)cols, 7);
+        encoder.SetBytes((uint)k, 8);
+        encoder.SetBytes(1f / temperature, 9);
+        encoder.SetBytes(softWeight * temperature * temperature, 10);
+        encoder.SetBytes(add ? 1u : 0u, 11);
         encoder.DispatchThreadgroups(new MTLSize(groups, 1, 1), new MTLSize((ulong)groupSize, 1, 1));
         encoder.Complete();
         return true;

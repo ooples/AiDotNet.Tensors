@@ -166,3 +166,39 @@ internal interface IKnowledgeDistillationBackend
         int k,
         float temperature);
 }
+
+/// <summary>
+/// Gradient of the sparse Top-K + tail-bucket distillation loss with respect to the teacher's Top-K probabilities,
+/// computed on the device from the row statistics the sparse forward wrote, so a trainable teacher's gradient never
+/// leaves the device.
+/// </summary>
+/// <remarks>
+/// The loss per row is the KL divergence over the <c>K + 1</c> outcomes (the Top-K classes and the remainder bucket),
+/// with the teacher's remainder mass <c>q_tail = max(0, 1 - sum_j q_j)</c>. Its derivative with respect to <c>q_j</c> is
+/// <c>(log q_j + 1 - log p_j) - (log q_tail + 1 - log p_tail)</c>, where <c>p</c> is the student's temperature softmax
+/// and <c>p_tail</c> its mass outside the Top-K; the tail term is zero when <c>K == cols</c>, when the Top-K mass reaches
+/// one, or when <c>q_tail == 0</c>, and the Top-K term is zero for <c>q_j == 0</c>. The result is scaled by
+/// <c>upstream * softWeight * T^2 / rows</c> (the batch mean of the soft term). A row whose statistics are NaN yields NaN.
+/// </remarks>
+internal interface ISparseDistillationTeacherGradientBackend
+{
+    /// <summary>
+    /// Writes (or, when <paramref name="add"/> is true, adds) the gradient with respect to
+    /// <paramref name="teacherTopProbs"/> (<c>rows * k</c> floats) into <paramref name="gradTeacherTopProbs"/>.
+    /// <paramref name="rowStats"/> is the <see cref="KnowledgeDistillationKernelLimits.SparseRowStatsStride"/>-float
+    /// per-row statistics of the sparse forward.
+    /// </summary>
+    bool TrySparseTopKDistillationTeacherGradient(
+        IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs,
+        IGpuBuffer teacherTopIndices,
+        IGpuBuffer rowStats,
+        IGpuBuffer gradOutput,
+        IGpuBuffer gradTeacherTopProbs,
+        int rows,
+        int cols,
+        int k,
+        float temperature,
+        float softWeight,
+        bool add);
+}

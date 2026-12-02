@@ -15,7 +15,7 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// <see cref="DawnWebGpuBatchBackend"/>; every other operation is forwarded to that host. The dense (full-vocabulary)
 /// distillation kernels and the component accumulation are declined, so the engine composes those.
 /// </summary>
-internal sealed class DawnWebGpuKdBackend : DelegatingGpuBackend, IKnowledgeDistillationBackend
+internal sealed class DawnWebGpuKdBackend : DelegatingGpuBackend, IKnowledgeDistillationBackend, ISparseDistillationTeacherGradientBackend
 {
     private readonly OpenClBackend _host;
     private readonly DawnWgslLauncher _dawn;
@@ -144,6 +144,24 @@ internal sealed class DawnWebGpuKdBackend : DelegatingGpuBackend, IKnowledgeDist
         _dawn.Dispatch(_host, "KdSparseBwdDense", WebGpuBackend.WgslKdSparseBwdDense, "main",
             new[] { studentLogits, teacherTopProbs, teacherTopIndices, denseBuf, rowStats, gradOutput, gradStudentLogits },
             new[] { U32Bits(rows), U32Bits(cols), U32Bits(k), temperature, invTemp, effAlpha, softWeight, U32Bits(hasLabels ? 1 : 0), addBits, 0f, 0f, 0f },
+            workgroups);
+        return true;
+    }
+
+    // WebGpuBackend's ISparseDistillationTeacherGradientBackend body.
+    bool ISparseDistillationTeacherGradientBackend.TrySparseTopKDistillationTeacherGradient(IGpuBuffer studentLogits,
+        IGpuBuffer teacherTopProbs, IGpuBuffer teacherTopIndices, IGpuBuffer rowStats, IGpuBuffer gradOutput,
+        IGpuBuffer gradTeacherTopProbs, int rows, int cols, int k, float temperature, float softWeight, bool add)
+    {
+        if (rows <= 0 || cols <= 0 || k <= 0 || k > cols || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
+            || InvalidTemperature(temperature) || float.IsNaN(softWeight) || float.IsInfinity(softWeight))
+            return false;
+
+        long topTotal = (long)rows * k;
+        int workgroups = (int)Math.Min(4096L, Math.Max(1L, (topTotal + 255L) / 256L));
+        _dawn.Dispatch(_host, "KdSparseBwdTeacher", WebGpuBackend.WgslKdSparseBwdTeacher, "main",
+            new[] { studentLogits, teacherTopProbs, teacherTopIndices, rowStats, gradOutput, gradTeacherTopProbs },
+            new[] { U32Bits(rows), U32Bits(cols), U32Bits(k), 1f / temperature, softWeight * temperature * temperature, U32Bits(add ? 1 : 0), 0f, 0f },
             workgroups);
         return true;
     }
