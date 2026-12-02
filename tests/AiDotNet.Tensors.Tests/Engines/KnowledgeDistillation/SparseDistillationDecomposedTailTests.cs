@@ -174,6 +174,7 @@ public sealed class SparseDistillationDecomposedTailTests
                 Assert.Equal(0.0, analytic[r * cols + idArr[r * k + j]]);
     }
 
+#if NET5_0_OR_GREATER // GC.GetAllocatedBytesForCurrentThread is missing on .NET Framework
     [Fact]
     public void The_tail_builds_no_dense_temporaries()
     {
@@ -190,4 +191,5 @@ public sealed class SparseDistillationDecomposedTailTests
         Assert.True(allocated <= 17 * dense,
             $"forward + backward allocated {allocated} bytes, {allocated / (double)dense:F1} dense [rows, vocab] tensors");
     }
+#endif
 }
