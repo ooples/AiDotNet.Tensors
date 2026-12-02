@@ -12,6 +12,7 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// <see cref="CpuEngine"/>-typed reference to the GPU engine (the way <see cref="CpuEngine"/>'s own composite ops call
 /// it). A broadcast add used to write only the host copy on the second route, so the device values never got the bias.
 /// </summary>
+[Collection("DirectGpuSerial")]
 public sealed class InPlaceOnDeviceResidentTensorTests
 {
     private const int Rows = 6, Inner = 5, Cols = 8;

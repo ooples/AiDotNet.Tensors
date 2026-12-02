@@ -24,7 +24,9 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// backend would show up as a download). Each backend's test skips where the backend is unavailable; the CI lanes that
 /// run them select by name (Metal, Vulkan, OpenCl, Hip, Cuda).
 /// </summary>
-[Collection("FusedLinearSparseDistillation")]
+// Serial with every other DirectGpu suite: the Vulkan case borrows the process-wide VulkanBackend.Instance, and work
+// on it from a parallel collection showed up in another suite's synchronization count.
+[Collection("DirectGpuSerial")]
 public sealed class FusedLinearSparseDistillationBackendTests
 {
     private static bool RequireGpu =>
