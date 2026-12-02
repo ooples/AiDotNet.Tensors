@@ -1055,6 +1055,15 @@ internal sealed class PersistentParallelExecutor
         if (first is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
     }
 
+    // The calling thread's chunks, marked as executing so a nested dispatch from a chunk runs inline. _isExecuting is
+    // thread-static: the mark belongs to this thread, not to an instance.
+    private static void RunSerialChunksAsExecuting(int numChunks, Action<int> action)
+    {
+        _isExecuting = true;
+        try { RunSerialChunks(numChunks, action); }
+        finally { _isExecuting = false; }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Execute(int numChunks, Action<int> action) => Execute(numChunks, 0, action);
 
@@ -1146,9 +1155,7 @@ internal sealed class PersistentParallelExecutor
         // their own chunks, retaining the nested-dispatch and exception behavior of a pool job.
         if (maxDop == 1 || CpuParallelSettings.MaxDegreeOfParallelism <= 1)
         {
-            _isExecuting = true;
-            try { RunSerialChunks(numChunks, action); }
-            finally { _isExecuting = false; }
+            RunSerialChunksAsExecuting(numChunks, action);
             return;
         }
 

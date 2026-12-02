@@ -610,7 +610,23 @@ public sealed unsafe class VulkanBufferTransfer : IDisposable
             pInheritanceInfo = null
         };
         VulkanNativeBindings.vkBeginCommandBuffer(cmdBuffer, &beginInfo);
+        RecordDeviceToDevice(cmdBuffer, source, sourceOffset, destination, destinationOffset, byteCount);
+        VulkanNativeBindings.vkEndCommandBuffer(cmdBuffer);
+        _device.SubmitAndWait(cmdBuffer, threadRes.Fence);
+    }
 
+    /// <summary>
+    /// Records a device-to-device copy into an open command buffer, between barriers that order it after the compute
+    /// work recorded before it and before the compute work recorded after it. Nothing is submitted: a batch records
+    /// its copies this way so EndBatch submits them with the batch, in order.
+    /// </summary>
+    internal void RecordDeviceToDevice(
+        IntPtr cmdBuffer,
+        VulkanBuffer source, ulong sourceOffset,
+        VulkanBuffer destination, ulong destinationOffset,
+        ulong byteCount)
+    {
+        if (byteCount == 0) return;
         var preBarriers = stackalloc VkBufferMemoryBarrier[2];
         preBarriers[0] = new VkBufferMemoryBarrier
         {
@@ -668,9 +684,6 @@ public sealed unsafe class VulkanBufferTransfer : IDisposable
             VkPipelineStageFlags.VK_PIPELINE_STAGE_TRANSFER_BIT,
             VkPipelineStageFlags.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0, 0, IntPtr.Zero, 1, &postBarrier, 0, IntPtr.Zero);
-
-        VulkanNativeBindings.vkEndCommandBuffer(cmdBuffer);
-        _device.SubmitAndWait(cmdBuffer, threadRes.Fence);
     }
 
     /// <summary>
