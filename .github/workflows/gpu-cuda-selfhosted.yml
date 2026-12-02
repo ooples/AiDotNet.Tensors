@@ -237,8 +237,10 @@ jobs:
     # keeps, drop what is stale or regenerable when space is short, and stop with the measurements if it is still short.
     - name: Runner disk
       run: |
-        # Measured 2026-12-02 by the "Runner disk use" step (run 46882634541): the full suite on rtx3080-cuda used at most
-        # 13 GB; cuda-sm89 used 0.1 GB. 16 GB keeps a margin over that without failing gtx1660ti-cuda, which has ~16-21 GB.
+        # Measured 2026-12-02 by the "Runner disk use" step (run 46882634541): the full suite's largest sampled net disk
+        # increase was 13 GB on rtx3080-cuda and 0.1 GB on cuda-sm89 (5-second samples, so use that comes and goes
+        # between two samples is not seen: a margin, not a bound). 16 GB keeps a margin over that without failing
+        # gtx1660ti-cuda, which has ~16-21 GB.
         $minFreeGb = 16
         $drive = Split-Path -Qualifier $env:GITHUB_WORKSPACE
         function Free-Gb { [math]::Round((Get-PSDrive ($drive.TrimEnd(':'))).Free / 1GB, 1) }
@@ -288,12 +290,13 @@ jobs:
         "Free on ${drive} after cleanup: $free GB" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
 
         # Measure what this job really uses, so $minFreeGb can be set from evidence: a detached sampler records the
-        # lowest free space seen until the job ends (the runner reaps it with the job's other orphan processes), and
-        # the "Runner disk use" step reports start minus minimum as the job's peak use.
+        # lowest free space it samples until the job ends (the runner reaps it with the job's other orphan processes),
+        # and the "Runner disk use" step reports start minus that minimum as the largest sampled net disk increase. Each
+        # sample is written to a temporary file and moved over the record, so the report never reads a half-written one.
         "DISK_START_FREE_GB=$free" | Out-File -Append -Encoding utf8 -FilePath $env:GITHUB_ENV
         $minFile = Join-Path $env:RUNNER_TEMP 'disk-min-free-gb.txt'
         "$free" | Set-Content -LiteralPath $minFile
-        $sampler = "`$min = [double]::MaxValue; while (`$true) { `$f = [math]::Round((Get-PSDrive '$($drive.TrimEnd(':'))').Free / 1GB, 2); if (`$f -lt `$min) { `$min = `$f; `"`$min`" | Set-Content -LiteralPath '$minFile' }; Start-Sleep -Seconds 5 }"
+        $sampler = "`$min = [double]::MaxValue; while (`$true) { `$f = [math]::Round((Get-PSDrive '$($drive.TrimEnd(':'))').Free / 1GB, 2); if (`$f -lt `$min) { `$min = `$f; `"`$min`" | Set-Content -LiteralPath '$minFile.tmp'; Move-Item -LiteralPath '$minFile.tmp' -Destination '$minFile' -Force }; Start-Sleep -Seconds 5 }"
         Start-Process pwsh -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', $sampler) | Out-Null
 
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1287,9 +1290,15 @@ jobs:
       run: |
         $minFile = Join-Path $env:RUNNER_TEMP 'disk-min-free-gb.txt'
         if (-not $env:DISK_START_FREE_GB -or -not (Test-Path -LiteralPath $minFile)) { Write-Output 'No disk samples (the Runner disk step did not finish).'; exit 0 }
-        $min = [double](Get-Content -LiteralPath $minFile -Raw)
+        $min = 0.0
+        $sample = ([string](Get-Content -LiteralPath $minFile -Raw)).Trim()
+        if (-not [double]::TryParse($sample, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$min)) {
+          "Disk: no complete sample to read ('$sample'); the sampler did not finish." | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          exit 0
+        }
         $peak = [math]::Round([double]$env:DISK_START_FREE_GB - $min, 1)
-        "Disk: $($env:DISK_START_FREE_GB) GB free after the cleanup, $min GB at the lowest; this job used up to $peak GB." |
+        # Samples 5 s apart: use that comes and goes between two samples is not seen, so this is not an upper bound.
+        "Disk: $($env:DISK_START_FREE_GB) GB free after the cleanup, $min GB at the lowest sample; largest sampled net disk increase $peak GB." |
           Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
 
     - name: Upload results

@@ -59,6 +59,13 @@ public partial class CpuEngine
                 componentAccumulator, computeReadoutGrads);
 
         bool recording = DifferentiableOps.IsRecording<T>();
+        // One snapshot of the ids serves the recorded loss and every replay: an int[] behind the caller's tensor can be
+        // edited without bumping its version, and a replay must differentiate the loss that was computed.
+        if (recording)
+        {
+            teacherTopIndices = FusedSparseDistillationSnapshotIndices(teacherTopIndices);
+            if (trueTargetIndices is not null) trueTargetIndices = FusedSparseDistillationSnapshotIndices(trueTargetIndices);
+        }
         var (loss, grads) = FusedLinearSparseDistillationChunks(
             hidden, weight, bias, teacherTopProbs, teacherTopIndices, trueTargetIndices, temperature, alpha,
             componentAccumulator, computeReadoutGrads, needGrads: recording);
@@ -177,6 +184,11 @@ public partial class CpuEngine
     /// </summary>
     internal virtual Tensor<T> FusedSparseDistillationRowBlock<T>(Tensor<T> tensor, int start, int rows)
         => TensorNarrow(tensor, 0, start, rows).Contiguous();
+
+    /// <summary>A copy of a tape entry's ids that later edits of the caller's tensor cannot reach. A GPU engine copies
+    /// device-resident ids on the device.</summary>
+    internal virtual Tensor<int> FusedSparseDistillationSnapshotIndices(Tensor<int> indices)
+        => new Tensor<int>(indices.ToArray(), (int[])indices._shape.Clone());
 
     private static readonly GradientTapeOptions PrivateChunkTapeOptions = new GradientTapeOptions { SuppressArenaScope = true };
 
@@ -382,8 +394,26 @@ public partial class CpuEngine
             if (computeReadoutGrads) dWeight = new Tensor<T>(new[] { width, vocab });
         }
 
-        for (int start = 0; start < n; start += rowsPerChunk)
+        // Several chunks: every eager host id is checked before any chunk runs, and the chunks' diagnostics go to a private
+        // delta published only when the whole forward succeeded, so a failing later chunk leaves the caller's
+        // accumulator as it was (as the unfused loss, which validates every row before it writes, does).
+        bool chunked = rowsPerChunk < n;
+        Tensor<T>? componentDelta = null;
+        if (chunked)
         {
+            int k = teacherTopIndices._shape[1];
+            if (IsEagerHostReadable(teacherTopIndices)) ValidateHostSparseTopIndices(teacherTopIndices, n, vocab, k);
+            if (trueTargetIndices is not null && IsEagerHostReadable(trueTargetIndices))
+                ValidateHostTargetIndices(trueTargetIndices, n, vocab);
+            if (componentAccumulator is not null)
+                componentDelta = new Tensor<T>(new[] { DistillationLossComponents.Count });
+        }
+        var chunkAccumulator = componentDelta ?? componentAccumulator;
+
+        // A long counter: the last chunk's start plus the chunk size can pass int.MaxValue.
+        for (long nextStart = 0; nextStart < n; nextStart += rowsPerChunk)
+        {
+            int start = (int)nextStart;
             int rows = Math.Min(rowsPerChunk, n - start);
             bool whole = rows == n;
             Tensor<T> hc, qc;
@@ -394,9 +424,9 @@ public partial class CpuEngine
             {
                 hc = whole ? hidden : FusedSparseDistillationRowBlock(hidden, start, rows);
                 qc = whole ? teacherTopProbs : FusedSparseDistillationRowBlock(teacherTopProbs, start, rows);
-                ic = whole ? teacherTopIndices : TensorNarrow(teacherTopIndices, 0, start, rows).Contiguous();
+                ic = whole ? teacherTopIndices : FusedSparseDistillationRowBlock(teacherTopIndices, start, rows);
                 tc = trueTargetIndices is null ? null
-                    : whole ? trueTargetIndices : TensorNarrow(trueTargetIndices, 0, start, rows).Contiguous();
+                    : whole ? trueTargetIndices : FusedSparseDistillationRowBlock(trueTargetIndices, start, rows);
                 // The probabilities enter the private tape below as an object of their own, never the caller's tensor.
                 qk = whole && needGrads ? TensorNarrow(qc, 0, 0, rows) : qc;
             }
@@ -431,7 +461,7 @@ public partial class CpuEngine
             if (!needGrads)
             {
                 using (new NoGradScope<T>())
-                    chunkLoss = TensorSparseTopKTailDistillationLoss(z, qc, ic, null, tc, temperature, alpha, componentAccumulator);
+                    chunkLoss = TensorSparseTopKTailDistillationLoss(z, qc, ic, null, tc, temperature, alpha, chunkAccumulator);
             }
             else
             {
@@ -453,7 +483,7 @@ public partial class CpuEngine
                     using (DifferentiableOps.PushGradientLeafSources<T>(null))
                     using (var tape = new GradientTape<T>(PrivateChunkTapeOptions))
                     {
-                        chunkLoss = TensorSparseTopKTailDistillationLoss(z, qk, ic, null, tc, temperature, alpha, componentAccumulator);
+                        chunkLoss = TensorSparseTopKTailDistillationLoss(z, qk, ic, null, tc, temperature, alpha, chunkAccumulator);
                         var seed = new Tensor<T>((int[])chunkLoss._shape.Clone());
                         seed.Fill(share);
                         var source = probsGradOnly ? qk : z;
@@ -527,6 +557,8 @@ public partial class CpuEngine
         }
 
         var loss = total ?? throw new InvalidOperationException("FusedLinearSparseTopKTailDistillationLoss saw no rows.");
+        if (componentDelta is not null && componentAccumulator is not null)
+            PublishDistillationComponentDelta(this, componentAccumulator, componentDelta);
         if (!needGrads)
             return (loss, null);
 

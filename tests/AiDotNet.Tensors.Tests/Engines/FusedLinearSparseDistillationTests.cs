@@ -25,11 +25,49 @@ public sealed class FusedLinearSparseDistillationTests
         public void Dispose() => CpuEngine.FusedSparseDistillationChunkElements = _previous;
     }
 
-    public sealed record Case(
-        int N, int D, int V, int K, bool Bias, bool Labels, double Temperature, double Alpha, int TailFreeRows, int Seed);
+    // Classes, not positional records: init-only setters need IsExternalInit, which the net471/net462 test builds must
+    // not assume.
+    public sealed class Case
+    {
+        public Case(int n, int d, int v, int k, bool bias, bool labels, double temperature, double alpha, int tailFreeRows,
+            int seed)
+        {
+            N = n; D = d; V = v; K = k; Bias = bias; Labels = labels; Temperature = temperature; Alpha = alpha;
+            TailFreeRows = tailFreeRows; Seed = seed;
+        }
 
-    internal sealed record Inputs<T>(
-        Tensor<T> Hidden, Tensor<T> Weight, Tensor<T>? Bias, Tensor<T> Probs, Tensor<int> Ids, Tensor<int>? Labels);
+        public int N { get; }
+        public int D { get; }
+        public int V { get; }
+        public int K { get; }
+        public bool Bias { get; }
+        public bool Labels { get; }
+        public double Temperature { get; }
+        public double Alpha { get; }
+        public int TailFreeRows { get; }
+        public int Seed { get; }
+
+        // The theory's display name.
+        public override string ToString() =>
+            $"Case {{ N = {N}, D = {D}, V = {V}, K = {K}, Bias = {Bias}, Labels = {Labels}, Temperature = {Temperature}, " +
+            $"Alpha = {Alpha}, TailFreeRows = {TailFreeRows}, Seed = {Seed} }}";
+    }
+
+    internal sealed class Inputs<T>
+    {
+        public Inputs(Tensor<T> hidden, Tensor<T> weight, Tensor<T>? bias, Tensor<T> probs, Tensor<int> ids,
+            Tensor<int>? labels)
+        {
+            Hidden = hidden; Weight = weight; Bias = bias; Probs = probs; Ids = ids; Labels = labels;
+        }
+
+        public Tensor<T> Hidden { get; }
+        public Tensor<T> Weight { get; }
+        public Tensor<T>? Bias { get; }
+        public Tensor<T> Probs { get; }
+        public Tensor<int> Ids { get; }
+        public Tensor<int>? Labels { get; }
+    }
 
     internal static Inputs<T> Make<T>(Case c, Func<double, T> from)
     {
@@ -267,6 +305,61 @@ public sealed class FusedLinearSparseDistillationTests
         var b = got.ToArray();
         for (int i = 0; i < a.Length; i++)
             Assert.True(Math.Abs(a[i] - b[i]) <= 1e-9 * Math.Max(1.0, Math.Abs(a[i])), $"component {i}: {a[i]:R} vs {b[i]:R}");
+    }
+
+    [Fact]
+    public void Ids_edited_in_their_array_after_the_forward_do_not_reach_the_teacher_gradient()
+    {
+        var engine = new CpuEngine();
+        var c = new Case(12, 6, 20, 3, true, false, 1.0, 0.0, 0, 21);
+        var x = Make(c, v => (double)v);
+        using var _ = new ChunkScope(100L);   // 5-row chunks
+        var want = Fused(engine, x, c, readout: true).Grads[x.Probs].ToArray();
+
+        // The same ids over an array the test keeps: an edit to it changes neither tensor version.
+        int[] idArr = x.Ids.ToArray();
+        var ids = new Tensor<int>(idArr, new[] { c.N, c.K });
+        int unused = Enumerable.Range(0, c.V).First(v => !idArr.Take(c.K).Contains(v));
+        double[] got;
+        using (var tape = new GradientTape<double>())
+        {
+            var loss = engine.FusedLinearSparseTopKTailDistillationLoss(
+                x.Hidden, x.Weight, x.Bias, x.Probs, ids, x.Labels, c.Temperature, c.Alpha);
+            idArr[0] = unused;
+            Assert.Equal(unused, ids.ToArray()[0]);
+            got = tape.ComputeGradients(loss, Sources(x, readout: true))[x.Probs].ToArray();
+        }
+        Assert.Equal(want, got);
+    }
+
+    [Fact]
+    public void A_later_chunk_that_fails_leaves_the_accumulator_untouched()
+    {
+        var engine = new CpuEngine();
+        var c = new Case(20, 6, 50, 4, true, true, 1.0, 0.5, 0, 22);
+        var x = Make(c, v => (float)v);
+        using var _ = new ChunkScope(500L);   // 10-row chunks
+        var dup = x.Ids.ToArray();
+        dup[15 * c.K + 1] = dup[15 * c.K];    // a duplicate id in the second chunk
+        var acc = new Tensor<float>(new[] { DistillationLossComponents.Count });
+        Assert.ThrowsAny<ArgumentException>(() => engine.FusedLinearSparseTopKTailDistillationLoss(
+            x.Hidden, x.Weight, x.Bias, x.Probs, new Tensor<int>(dup, new[] { c.N, c.K }), x.Labels, c.Temperature, c.Alpha,
+            componentAccumulator: acc));
+        Assert.All(acc.ToArray(), v => Assert.Equal(0f, v));
+
+        // A retry with the ids fixed counts each row once, as the unfused loss does.
+        engine.FusedLinearSparseTopKTailDistillationLoss(
+            x.Hidden, x.Weight, x.Bias, x.Probs, x.Ids, x.Labels, c.Temperature, c.Alpha, componentAccumulator: acc);
+        var want = new Tensor<float>(new[] { DistillationLossComponents.Count });
+        var logits = engine.TensorAdd(engine.TensorMatMul(x.Hidden, x.Weight),
+            engine.TensorBroadcastTo(x.Bias ?? throw new InvalidOperationException(), new[] { c.N, c.V }));
+        engine.TensorSparseTopKTailDistillationLoss(logits, x.Probs, x.Ids, null, x.Labels, c.Temperature, c.Alpha, want);
+        var a = want.ToArray();
+        var b = acc.ToArray();
+        Assert.Equal(a[DistillationLossComponents.Rows], b[DistillationLossComponents.Rows]);
+        Assert.Equal(a[DistillationLossComponents.LabeledRows], b[DistillationLossComponents.LabeledRows]);
+        for (int i = 0; i < a.Length; i++)
+            Assert.True(Math.Abs(a[i] - b[i]) <= 1e-4 * Math.Max(1.0, Math.Abs(a[i])), $"component {i}: {a[i]:R} vs {b[i]:R}");
     }
 
     [Fact]

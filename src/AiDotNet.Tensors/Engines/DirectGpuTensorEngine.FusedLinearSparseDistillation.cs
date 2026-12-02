@@ -35,4 +35,8 @@ public partial class DirectGpuTensorEngine
     /// <summary>The row block as a storage view: device kernels gather it, so no host copy is made.</summary>
     internal override Tensor<T> FusedSparseDistillationRowBlock<T>(Tensor<T> tensor, int start, int rows)
         => TensorNarrow(tensor, 0, start, rows);
+
+    /// <summary>Device-resident ids are copied on the device (no host read); host ids on the host.</summary>
+    internal override Tensor<int> FusedSparseDistillationSnapshotIndices(Tensor<int> indices)
+        => TryGetBackend(out var backend) ? SnapshotIndices(backend, indices) : base.FusedSparseDistillationSnapshotIndices(indices);
 }

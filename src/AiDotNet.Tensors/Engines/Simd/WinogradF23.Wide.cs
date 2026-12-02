@@ -236,16 +236,17 @@ internal static unsafe partial class WinogradF23
         int tileFloats = Math.Max((tilesH * Tile + 2) * padW * 8, tilesH * Tile * tilesW * Tile * 8);
         long vStride = PointStride(patches, cIn), dStride = PointStride(patches, cOut);
         float[] v = ArrayPool<float>.Shared.Rent((int)(Points * vStride));
-        float[] d = ArrayPool<float>.Shared.Rent((int)(Points * dStride));
+        float[]? d = null;
         try
         {
+            float[] dBuffer = d = ArrayPool<float>.Shared.Rent((int)(Points * dStride));
             CpuParallelSettings.ParallelForOrSerial(0, batch, (long)batch * height * width * (cIn + cOut) * 8,
                 [MethodImpl(MethodImplOptions.AggressiveOptimization)] (n) =>
             {
                 float[] tb = ThreadBuffer(ref t_blockTile, tileFloats);
                 try
                 {
-                    fixed (float* xp = x, gp = dy, vp = v, dp = d, tp = tb)
+                    fixed (float* xp = x, gp = dy, vp = v, dp = dBuffer, tp = tb)
                     {
                         var r = stackalloc Vector256<float>[16];
                         var t = stackalloc Vector256<float>[16];
@@ -274,7 +275,7 @@ internal static unsafe partial class WinogradF23
                 float[] lb = ThreadBuffer(ref t_blockM, lFloats);
                 try
                 {
-                    fixed (float* vp = v, dp = d, lp = lb, wp = dw)
+                    fixed (float* vp = v, dp = dBuffer, lp = lb, wp = dw)
                     {
                         // M_xi [rows x panel] = D_xi^T [rows x patches] V_xi panel [patches x panel].
                         for (int xi = 0; xi < Points; xi++)
@@ -307,7 +308,7 @@ internal static unsafe partial class WinogradF23
         }
         finally
         {
-            ArrayPool<float>.Shared.Return(d);
+            if (d is not null) ArrayPool<float>.Shared.Return(d);
             ArrayPool<float>.Shared.Return(v);
         }
     }

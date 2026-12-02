@@ -126,6 +126,33 @@ public sealed class SparseDistillationDecomposedTailTests
         AssertClose(want.DProbs, got.DProbs, 1e-3, "teacher-probability gradient");
     }
 
+    /// <summary>The gradient's weights are the row's own max and shifted sum, not exp(x - tail) with a tail rounded to its
+    /// max: past class 0, [0, -1e8, -1e8] has tail -1e8 + log 2, which is -1e8 in float (and the same at -1e16 in
+    /// double), yet each unselected class carries half the mass.</summary>
+    [Fact]
+    public void TailLogSumExp_gradient_splits_the_mass_when_the_tail_rounds_to_its_max()
+    {
+        var engine = new CpuEngine();
+        var ids = new Tensor<int>(new[] { 0 }, new[] { 1, 1 });
+
+        var xf = new Tensor<float>(new[] { 0f, -1e8f, -1e8f }, new[] { 1, 3 });
+        using (var tape = new GradientTape<float>())
+        {
+            var tail = engine.TailLogSumExp(xf, ids);
+            Assert.Equal(-1e8f, tail.ToArray()[0]);
+            var grad = tape.ComputeGradients(engine.ReduceSum(tail, new[] { 0, 1 }, keepDims: false), new[] { xf })[xf];
+            Assert.Equal(new[] { 0f, 0.5f, 0.5f }, grad.ToArray());
+        }
+
+        var xd = new Tensor<double>(new[] { 0.0, -1e16, -1e16 }, new[] { 1, 3 });
+        using (var tape = new GradientTape<double>())
+        {
+            var tail = engine.TailLogSumExp(xd, ids);
+            var grad = tape.ComputeGradients(engine.ReduceSum(tail, new[] { 0, 1 }, keepDims: false), new[] { xd })[xd];
+            Assert.Equal(new[] { 0.0, 0.5, 0.5 }, grad.ToArray());
+        }
+    }
+
     [Fact]
     public void TailLogSumExp_gradient_matches_finite_differences()
     {

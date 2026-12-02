@@ -2062,8 +2062,16 @@ fn main(
             g = qnan;
         } else {
             var tailTerm : f32 = 0.0;
+            // A student tail with no mass saves logSTail = -inf: classified by its bits, never subtracted (WGSL leaves a
+            // non-finite runtime intermediate indeterminate). The CPU's tail term is then +inf, so its gradient is
+            // scale * -inf.
+            var tailInf : bool = false;
             if (p.kVal < p.cols && mTeacher < 1.0 && qTail > 0.0) {
-                tailTerm = log(qTail) + 1.0 - logSTail;
+                if (bitcast<u32>(logSTail) == 0xff800000u) {
+                    tailInf = true;
+                } else {
+                    tailTerm = log(qTail) + 1.0 - logSTail;
+                }
             }
             let q : f32 = top_probs_buf[i];
             let idx : i32 = top_idx_buf[i];
@@ -2072,7 +2080,13 @@ fn main(
                 let logP : f32 = (student_buf[row * p.cols + u32(idx)] - maxS) * p.invTemp - logSumST;
                 topTerm = log(q) + 1.0 - logP;
             }
-            g = scale * (topTerm - tailTerm);
+            if (tailInf) {
+                var infBits : u32 = 0x7fc00000u;
+                if (scale > 0.0) { infBits = 0xff800000u; } else if (scale < 0.0) { infBits = 0x7f800000u; }
+                g = bitcast<f32>(infBits);
+            } else {
+                g = scale * (topTerm - tailTerm);
+            }
         }
         if (p.addFlag != 0u) {
             grad_top_probs_buf[i] = grad_top_probs_buf[i] + g;

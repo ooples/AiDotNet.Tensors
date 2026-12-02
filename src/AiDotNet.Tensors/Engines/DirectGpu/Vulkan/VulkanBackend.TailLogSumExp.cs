@@ -129,13 +129,74 @@ layout(push_constant) uniform Params
     uint k;
     uint pad;
 } p;
+shared float s_red[256];
 "u8) + GlslTailLogSumExpCommon + GeneratedKernelUtf8.Decode(@"
+bool tail_lse_isnan(float v)
+{
+    uint bits = floatBitsToUint(v);
+    return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+float tail_lse_max(float a, float b)
+{
+    if (tail_lse_isnan(a)) return a;
+    if (tail_lse_isnan(b)) return b;
+    return (b > a) ? b : a;
+}
 void main()
 {
     uint tid = gl_LocalInvocationID.x;
+    float negInf = uintBitsToFloat(0xff800000u);
+    float posInf = uintBitsToFloat(0x7f800000u);
     for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x)
     {
         uint base = row * p.cols;
+        // The forward's max and shifted sum again: where |max| dwarfs log(sum), max + log(sum) rounds to max and
+        // exp(x - tail) would give every unselected class the whole mass.
+        float m = negInf;
+        float s = 0.0;
+        bool sawNan = false;
+        for (uint c0 = 0u; c0 < p.cols; c0 += 8192u)
+        {
+            tail_lse_mark(row, p.k, c0, tid);
+            uint width = min(p.cols - c0, 8192u);
+            for (uint off = tid; off < width; off += 256u)
+            {
+                if (tail_lse_marked(off)) continue;
+                float v = x_buf[base + c0 + off];
+                if (tail_lse_isnan(v)) { sawNan = true; continue; }
+                if (v == negInf) continue;
+                if (v > m) { s = s * exp(m - v) + 1.0; m = v; }
+                else if (m != posInf) s += exp(v - m);
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+        if (sawNan) m = uintBitsToFloat(0x7fc00000u);
+        s_red[tid] = m;
+        memoryBarrierShared();
+        barrier();
+        for (uint st = 128u; st > 0u; st >>= 1u)
+        {
+            if (tid < st) s_red[tid] = tail_lse_max(s_red[tid], s_red[tid + st]);
+            memoryBarrierShared();
+            barrier();
+        }
+        float mx = s_red[0];
+        memoryBarrierShared();
+        barrier();
+        bool finite = (floatBitsToUint(mx) & 0x7f800000u) != 0x7f800000u;
+        s_red[tid] = (finite && m != negInf) ? s * exp(m - mx) : 0.0;
+        memoryBarrierShared();
+        barrier();
+        for (uint st = 128u; st > 0u; st >>= 1u)
+        {
+            if (tid < st) s_red[tid] += s_red[tid + st];
+            memoryBarrierShared();
+            barrier();
+        }
+        float tail_sum = s_red[0];
+        memoryBarrierShared();
+        barrier();
         float t = tail_buf[row];
         float g = grad_tail_buf[row];
         bool none = floatBitsToUint(t) == 0xff800000u;
@@ -145,7 +206,7 @@ void main()
             uint width = min(p.cols - c0, 8192u);
             for (uint off = tid; off < width; off += 256u)
             {
-                grad_x_buf[base + c0 + off] = (none || tail_lse_marked(off)) ? 0.0 : g * exp(x_buf[base + c0 + off] - t);
+                grad_x_buf[base + c0 + off] = (none || tail_lse_marked(off)) ? 0.0 : (finite ? g * (exp(x_buf[base + c0 + off] - mx) / tail_sum) : g * exp(x_buf[base + c0 + off] - t));
             }
             memoryBarrierShared();
             barrier();

@@ -162,6 +162,45 @@ public sealed class FusedLinearSparseDistillationBackendTests
         using var host = new OpenClBackend(OpenClDevice);
         if (!host.IsAvailable) { Unavailable("OpenCL (the buffer host) is not available."); return; }
         Check(new DawnWebGpuKdBackend(host, dawn), borrowed: true);
+        // The adapter hands every other op to OpenCL: the values alone cannot tell the WGSL kernels ran.
+        int Ran(params string[] names) => names.Sum(n => dawn.Dispatched.TryGetValue(n, out int count) ? count : 0);
+        Assert.True(Ran("MatMul", "MatMulTransposed") > 0, "the WGSL GEMM did not run");
+        Assert.True(Ran("KdSparseFwdIndex", "KdSparseFwdDense") > 0, "the WGSL sparse forward did not run");
+        Assert.True(Ran("KdSparseBwdIndex", "KdSparseBwdDense") > 0, "the WGSL student backward did not run");
+        Assert.True(Ran("KdSparseBwdTeacher") > 0, "the WGSL teacher backward did not run");
+    }
+
+    /// <summary>
+    /// A student tail with no mass (logits [0, -inf] past teacher id 0, which has probability .25) saves logSTail = -inf.
+    /// The WGSL teacher kernel classifies it by its bits and gives the CPU's gradient (scale x -inf), rather than
+    /// subtracting the infinity, which WGSL leaves indeterminate.
+    /// </summary>
+    [SkippableFact]
+    public void WebGpuDawn_zero_student_tail_mass_gives_the_cpu_teacher_gradient()
+    {
+        using var dawn = DawnWgslLauncher.TryCreate();
+        if (dawn is null) { Unavailable("Set AIDOTNET_WEBGPU_NODE_DIR to a directory with node_modules/webgpu (npm install webgpu)."); return; }
+        using var host = new OpenClBackend(OpenClDevice);
+        if (!host.IsAvailable) { Unavailable("OpenCL (the buffer host) is not available."); return; }
+
+        float[] TeacherGradient(IEngine engine, Func<Tensor<float>, Tensor<float>> place)
+        {
+            var logits = place(new Tensor<float>(new[] { 0f, float.NegativeInfinity }, new[] { 1, 2 }));
+            var probs = place(new Tensor<float>(new[] { 0.25f }, new[] { 1, 1 }));
+            var ids = new Tensor<int>(new[] { 0 }, new[] { 1, 1 });
+            using var tape = new GradientTape<float>();
+            var loss = engine.TensorSparseTopKTailDistillationLoss(logits, probs, ids, null, null, 1.0, 0.0);
+            return tape.ComputeGradients(loss, new[] { probs })[probs].ToArray();
+        }
+
+        var want = TeacherGradient(new CpuEngine(), t => t);
+        Assert.True(float.IsNegativeInfinity(want[0]), $"the CPU convention changed: {want[0]:R}");
+        using var direct = new DirectGpuEngine(new DawnWebGpuKdBackend(host, dawn), borrowsBackend: true);
+        using var engine = new DirectGpuTensorEngine(direct);
+        if (!engine.IsGpuAvailable) { Unavailable("The backend did not initialize."); return; }
+        var got = TeacherGradient(engine, t => engine.UploadToGpu(t, GpuTensorRole.Input));
+        Assert.True(dawn.Dispatched.ContainsKey("KdSparseBwdTeacher"), "the WGSL teacher backward did not run");
+        Assert.Equal(want, got);
     }
 #endif
 

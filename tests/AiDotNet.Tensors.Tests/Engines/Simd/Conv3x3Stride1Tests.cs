@@ -36,7 +36,8 @@ public class Conv3x3Stride1Tests
         { 16, 128, 128, 4, 4 },   // 64 patches: the few-patch forward and input gradient, the batch-wide weight gradient
         { 4, 128, 144, 8, 8 },    // few-patch over 64 patches (144 = 9 panels of 16); batch-wide rows 64 + 64 + 16
         { 4, 136, 128, 8, 8 },    // few-patch forward, its last weight slab 8 channels; batch-wide with an 8-wide panel
-        { 2, 128, 128, 12, 12 },  // 72 patches: patch-blocked forward through packed U, batch-wide weight gradient
+        { 4, 128, 128, 12, 12 },  // 144 patches (past the few-patch limit): patch-blocked forward through packed U,
+                                  // batch-wide weight gradient
     };
 
     public static TheoryData<int, int, int, int, int> SmallPlaneShapes => new()
@@ -88,7 +89,10 @@ public class Conv3x3Stride1Tests
             var narrow = Run();
             SimdGemm.s_forceVector512Direct = true;
             var wide = Run();
-            for (int i = 0; i < narrow.Length; i++) Assert.Equal(narrow[i], wide[i]);
+            // Bit patterns, not values: +0 and -0 compare equal as floats.
+            for (int i = 0; i < narrow.Length; i++)
+                Assert.Equal(System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(narrow[i]).ToArray(),
+                    System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(wide[i]).ToArray());
         }
         finally
         {
@@ -96,6 +100,26 @@ public class Conv3x3Stride1Tests
         }
     }
 #endif
+
+    /// <summary>The split weight gradient keeps its 32-patch jobs (the forward's 48-patch blocking would regroup its
+    /// partials): at batch 16 on 4x4 planes the two partials are images 0-7 and 8-15, so contributions of 2^25 and -2^25
+    /// in images 8 and 12 cancel before the 1 of image 0 is added. In 48-patch jobs the 1 is rounded away into 2^25.</summary>
+    [SkippableFact]
+    public void WinogradF23_SplitWeightGradient_KeepsItsPartialBoundaries()
+    {
+        Skip.IfNot(KernelsRun, "The kernels need AVX2 + FMA.");
+        const int n = 16, c = 64, k = 64, h = 4, w = 4;
+        Assert.False(WinogradF23.UsesBatchWideWeightGradient(n, c, k, h, w));
+        float[] x = new float[n * c * h * w], dy = new float[n * k * h * w], dw = new float[k * c * 9];
+        int pixel = 1 * w + 1;
+        foreach (var (image, gradient) in new[] { (0, 1f), (8, 33554432f), (12, -33554432f) })
+        {
+            x[image * c * h * w + pixel] = 1f;
+            dy[image * k * h * w + pixel] = gradient;
+        }
+        WinogradF23.BackwardKernel(x, 0, dy, 0, dw, 0, false, n, c, h, w, k);
+        Assert.Equal(1f, dw[4], 3); // dw[k=0, c=0, centre tap]
+    }
 
     [SkippableTheory]
     [MemberData(nameof(SmallPlaneShapes))]

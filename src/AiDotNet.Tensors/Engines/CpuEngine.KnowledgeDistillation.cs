@@ -957,6 +957,31 @@ public partial class CpuEngine
         AddDistillationDelta(engine, accumulator, engine.TensorConcatenate(parts, 0), rows, labeledRows);
     }
 
+    /// <summary>
+    /// Adds a delta that is itself a component accumulator (counts included) into <paramref name="accumulator"/>, with the
+    /// counters' exact-float limit: a float count that would pass <see cref="DistillationLossComponents.MaxExactFloatCount"/>
+    /// becomes NaN. Engine ops only, so a device-resident delta is never read back.
+    /// </summary>
+    private protected static void PublishDistillationComponentDelta<T>(IEngine engine, Tensor<T> accumulator, Tensor<T> delta)
+    {
+        using (GradientTape<T>.NoGrad())
+        {
+            if (typeof(T) == typeof(float))
+            {
+                // Max - count is exact for integral counts up to the limit, so the comparison is decided before the FP32
+                // addition can round; NaN limits leave the non-counter slots unchanged.
+                var ops = MathHelper.GetNumericOperations<T>();
+                var max = Enumerable.Repeat(ops.FromDouble(double.NaN), DistillationLossComponents.Count).ToArray();
+                max[DistillationLossComponents.Rows] = ops.FromDouble(DistillationLossComponents.MaxExactFloatCount);
+                max[DistillationLossComponents.LabeledRows] = ops.FromDouble(DistillationLossComponents.MaxExactFloatCount);
+                var limits = engine.TensorSubtract(new Tensor<T>(max, new[] { max.Length }), delta);
+                var overLimit = engine.TensorGreaterThan(accumulator, limits);
+                delta = engine.TensorWhere(overLimit, Tensor<T>.CreateDefault(new[] { max.Length }, ops.FromDouble(double.NaN)), delta);
+            }
+            engine.TensorAddInPlace(accumulator, delta);
+        }
+    }
+
     private static void AddDistillationDelta<T>(IEngine engine, Tensor<T> accumulator, Tensor<T> delta, int rows, int labeledRows)
     {
         if (typeof(T) == typeof(float))

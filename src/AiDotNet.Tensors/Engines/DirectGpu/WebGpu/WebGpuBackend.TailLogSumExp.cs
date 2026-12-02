@@ -50,91 +50,126 @@ fn tail_lse_marked(off : u32) -> bool {
 }
 "u8);
 
+    // One row's unselected entries: the precedence tag of what they hold (0 empty, 1 finite, 2 +inf, 3 NaN) and, for a
+    // finite row, their max and sum of exp(x - max). Each lane keeps its state as such a tag and starts its sum at 1 on
+    // its first finite value, so only finite values enter the arithmetic: WGSL leaves a non-finite runtime intermediate
+    // (exp(-inf - v) for a lane's first value) indeterminate. The forward and the backward both use it, so the backward's
+    // weights are the forward's own max and sum, not a tail rounded to max where |max| dwarfs log(sum).
+    private static string WgslTailLogSumExpRow => GeneratedKernelUtf8.Decode(@"
+var<workgroup> s_red : array<f32, 256>;
+var<workgroup> s_tag : array<u32, 256>;
+
+struct TailRow {
+    tag : u32,
+    mx : f32,
+    sum : f32,
+};
+
+fn tail_lse_row(row : u32, tid : u32) -> TailRow {
+    let base : u32 = row * p.cols;
+    var tag : u32 = 0u;
+    var m : f32 = 0.0;
+    var s : f32 = 0.0;
+    var c0 : u32 = 0u;
+    loop {
+        if (c0 >= p.cols) { break; }
+        tail_lse_mark(row, p.kVal, c0, tid);
+        let width : u32 = min(p.cols - c0, 8192u);
+        var off : u32 = tid;
+        loop {
+            if (off >= width) { break; }
+            if (!tail_lse_marked(off)) {
+                let v : f32 = x_buf[base + c0 + off];
+                let bits : u32 = bitcast<u32>(v);
+                if (tail_lse_isnan(v)) {
+                    tag = 3u;
+                } else if (bits == 0x7f800000u) {
+                    tag = max(tag, 2u);
+                } else if (bits != 0xff800000u && tag <= 1u) {
+                    if (tag == 0u) {
+                        m = v;
+                        s = 1.0;
+                        tag = 1u;
+                    } else if (v > m) {
+                        s = s * exp(m - v) + 1.0;
+                        m = v;
+                    } else {
+                        s = s + exp(v - m);
+                    }
+                }
+            }
+            off = off + 256u;
+        }
+        workgroupBarrier();
+        c0 = c0 + 8192u;
+    }
+    s_tag[tid] = tag;
+    s_red[tid] = m;
+    workgroupBarrier();
+    var st : u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            let a : u32 = s_tag[tid];
+            let b : u32 = s_tag[tid + st];
+            if (a == 1u && b == 1u) {
+                s_red[tid] = max(s_red[tid], s_red[tid + st]);
+            } else if (b > a) {
+                s_tag[tid] = b;
+                s_red[tid] = s_red[tid + st];
+            }
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let rowTag : u32 = s_tag[0];
+    let mx : f32 = s_red[0];
+    workgroupBarrier();
+    var contrib : f32 = 0.0;
+    if (rowTag == 1u && tag == 1u) { contrib = s * exp(m - mx); }
+    s_red[tid] = contrib;
+    workgroupBarrier();
+    st = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) { s_red[tid] = s_red[tid] + s_red[tid + st]; }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let sum : f32 = s_red[0];
+    workgroupBarrier();
+    return TailRow(rowTag, mx, sum);
+}
+"u8);
+
     internal static string WgslTailLogSumExpFwd => s_wgslTailLogSumExpFwd ??= GeneratedKernelUtf8.Decode(@"
 @group(0) @binding(0) var<storage, read> x_buf : array<f32>;
 @group(0) @binding(1) var<storage, read> idx_buf : array<i32>;
 @group(0) @binding(2) var<storage, read_write> tail_buf : array<f32>;
 "u8) + WgslTailLogSumExpCommon + GeneratedKernelUtf8.Decode(@"
 @group(0) @binding(3) var<uniform> p : Params;
-
-var<workgroup> s_red : array<f32, 256>;
-
-fn tail_lse_max(a : f32, b : f32) -> f32 {
-    if (tail_lse_isnan(a)) { return a; }
-    if (tail_lse_isnan(b)) { return b; }
-    return select(a, b, b > a);
-}
-
+"u8) + WgslTailLogSumExpRow + GeneratedKernelUtf8.Decode(@"
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_id) lid : vec3<u32>,
         @builtin(workgroup_id) wid : vec3<u32>,
         @builtin(num_workgroups) numWg : vec3<u32>) {
     let tid : u32 = lid.x;
-    // Through var, not a constant: Tint const-evaluates bitcast<f32>(constant) and rejects an infinite or NaN result.
-    var negInfBits : u32 = 0xff800000u;
-    var posInfBits : u32 = 0x7f800000u;
-    var nanBits : u32 = 0x7fc00000u;
-    let negInf : f32 = bitcast<f32>(negInfBits);
-    let posInf : f32 = bitcast<f32>(posInfBits);
-    let qnan : f32 = bitcast<f32>(nanBits);
     var row : u32 = wid.x;
     loop {
         if (row >= p.rows) { break; }
-        let base : u32 = row * p.cols;
-        var m : f32 = negInf;
-        var s : f32 = 0.0;
-        var sawNan : bool = false;
-        var c0 : u32 = 0u;
-        loop {
-            if (c0 >= p.cols) { break; }
-            tail_lse_mark(row, p.kVal, c0, tid);
-            let width : u32 = min(p.cols - c0, 8192u);
-            var off : u32 = tid;
-            loop {
-                if (off >= width) { break; }
-                if (!tail_lse_marked(off)) {
-                    let v : f32 = x_buf[base + c0 + off];
-                    if (tail_lse_isnan(v)) {
-                        sawNan = true;
-                    } else if (v != negInf) {
-                        if (v > m) {
-                            s = s * exp(m - v) + 1.0;
-                            m = v;
-                        } else if (m != posInf) {
-                            s = s + exp(v - m);
-                        }
-                    }
-                }
-                off = off + 256u;
+        let r : TailRow = tail_lse_row(row, tid);
+        if (tid == 0u) {
+            // Non-finite results as bit patterns, never through the finite formula.
+            var bits : u32 = 0xff800000u;
+            if (r.tag == 1u) {
+                bits = bitcast<u32>(r.mx + log(r.sum));
+            } else if (r.tag == 2u) {
+                bits = 0x7f800000u;
+            } else if (r.tag == 3u) {
+                bits = 0x7fc00000u;
             }
-            workgroupBarrier();
-            c0 = c0 + 8192u;
+            tail_buf[row] = bitcast<f32>(bits);
         }
-        if (sawNan) { m = qnan; }
-        s_red[tid] = m;
-        workgroupBarrier();
-        var st : u32 = 128u;
-        loop {
-            if (st == 0u) { break; }
-            if (tid < st) { s_red[tid] = tail_lse_max(s_red[tid], s_red[tid + st]); }
-            workgroupBarrier();
-            st = st >> 1u;
-        }
-        let mx : f32 = s_red[0];
-        workgroupBarrier();
-        let finite : bool = (bitcast<u32>(mx) & 0x7f800000u) != 0x7f800000u;
-        var contrib : f32 = 0.0;
-        if (finite && m != negInf) { contrib = s * exp(m - mx); }
-        s_red[tid] = contrib;
-        workgroupBarrier();
-        st = 128u;
-        loop {
-            if (st == 0u) { break; }
-            if (tid < st) { s_red[tid] = s_red[tid] + s_red[tid + st]; }
-            workgroupBarrier();
-            st = st >> 1u;
-        }
-        if (tid == 0u) { tail_buf[row] = select(mx, mx + log(s_red[0]), finite); }
         workgroupBarrier();
         row = row + numWg.x;
     }
@@ -149,7 +184,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
 @group(0) @binding(4) var<storage, read_write> grad_x_buf : array<f32>;
 "u8) + WgslTailLogSumExpCommon + GeneratedKernelUtf8.Decode(@"
 @group(0) @binding(5) var<uniform> p : Params;
-
+"u8) + WgslTailLogSumExpRow + GeneratedKernelUtf8.Decode(@"
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_id) lid : vec3<u32>,
         @builtin(workgroup_id) wid : vec3<u32>,
@@ -158,10 +193,11 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
     var row : u32 = wid.x;
     loop {
         if (row >= p.rows) { break; }
+        let r : TailRow = tail_lse_row(row, tid);
         let base : u32 = row * p.cols;
-        let t : f32 = tail_buf[row];
         let g : f32 = grad_tail_buf[row];
-        let none : bool = bitcast<u32>(t) == 0xff800000u;
+        // An empty (-inf) tail has no mass to move.
+        let none : bool = bitcast<u32>(tail_buf[row]) == 0xff800000u;
         var c0 : u32 = 0u;
         loop {
             if (c0 >= p.cols) { break; }
@@ -170,9 +206,25 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
             var off : u32 = tid;
             loop {
                 if (off >= width) { break; }
-                var v : f32 = 0.0;
-                if (!none && !tail_lse_marked(off)) { v = g * exp(x_buf[base + c0 + off] - t); }
-                grad_x_buf[base + c0 + off] = v;
+                // As bits: 0 on the selected classes; g * exp(x - max) / sum on a finite row (0 weight at x = -inf);
+                // NaN through a NaN row, and at x = +inf on a +inf row, whose finite entries get 0.
+                var bits : u32 = 0u;
+                if (!none && !tail_lse_marked(off)) {
+                    let v : f32 = x_buf[base + c0 + off];
+                    let vb : u32 = bitcast<u32>(v);
+                    if (r.tag == 1u) {
+                        if (vb == 0xff800000u) {
+                            bits = bitcast<u32>(g * 0.0);
+                        } else {
+                            bits = bitcast<u32>(g * (exp(v - r.mx) / r.sum));
+                        }
+                    } else if (r.tag == 3u || vb == 0x7f800000u) {
+                        bits = 0x7fc00000u;
+                    } else {
+                        bits = bitcast<u32>(g * 0.0);
+                    }
+                }
+                grad_x_buf[base + c0 + off] = bitcast<f32>(bits);
                 off = off + 256u;
             }
             workgroupBarrier();

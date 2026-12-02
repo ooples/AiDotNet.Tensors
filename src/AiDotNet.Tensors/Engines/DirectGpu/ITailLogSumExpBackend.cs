@@ -124,12 +124,50 @@ extern ""C"" __global__ void tail_logsumexp_bwd_f32(
     int rows, int cols, int k)
 {
     __shared__ unsigned int s_mask[256];
+    __shared__ float s_red[256];
     int tid = (int)threadIdx.x;
     int nt = (int)blockDim.x;
     float negInf = __uint_as_float(0xff800000u);
+    float posInf = __uint_as_float(0x7f800000u);
     for (int row = (int)blockIdx.x; row < rows; row += (int)gridDim.x) {
         const float* xr = x + (long long)row * cols;
         float* gr = grad_x + (long long)row * cols;
+        // The forward's max and shifted sum again: where |max| dwarfs log(sum), max + log(sum) rounds to max and
+        // exp(x - tail) would give every unselected class the whole mass.
+        float m = negInf;
+        float s = 0.0f;
+        int saw_nan = 0;
+        for (int c0 = 0; c0 < cols; c0 += 8192) {
+            tail_lse_mark(top_idx, s_mask, (long long)row, k, c0, tid, nt);
+            int width = cols - c0 < 8192 ? cols - c0 : 8192;
+            for (int off = tid; off < width; off += nt) {
+                if (tail_lse_marked(s_mask, off)) continue;
+                float v = xr[c0 + off];
+                if (v != v) { saw_nan = 1; continue; }
+                if (v == negInf) continue;
+                if (v > m) { s = s * expf(m - v) + 1.0f; m = v; }
+                else if (m != posInf) s += expf(v - m);
+            }
+            __syncthreads();
+        }
+        if (saw_nan) m = __uint_as_float(0x7fc00000u);
+        s_red[tid] = m;
+        __syncthreads();
+        for (int st = nt >> 1; st > 0; st >>= 1) {
+            if (tid < st) s_red[tid] = tail_lse_max_nan(s_red[tid], s_red[tid + st]);
+            __syncthreads();
+        }
+        float mx = s_red[0];
+        __syncthreads();
+        int finite = (mx == mx) && mx != negInf && mx != posInf;
+        s_red[tid] = (finite && m != negInf) ? s * expf(m - mx) : 0.0f;
+        __syncthreads();
+        for (int st = nt >> 1; st > 0; st >>= 1) {
+            if (tid < st) s_red[tid] += s_red[tid + st];
+            __syncthreads();
+        }
+        float tail_sum = s_red[0];
+        __syncthreads();
         float t = tail[row];
         float g = grad_tail[row];
         int none = t == negInf;
@@ -137,7 +175,7 @@ extern ""C"" __global__ void tail_logsumexp_bwd_f32(
             tail_lse_mark(top_idx, s_mask, (long long)row, k, c0, tid, nt);
             int width = cols - c0 < 8192 ? cols - c0 : 8192;
             for (int off = tid; off < width; off += nt) {
-                gr[c0 + off] = (none || tail_lse_marked(s_mask, off)) ? 0.0f : g * expf(xr[c0 + off] - t);
+                gr[c0 + off] = (none || tail_lse_marked(s_mask, off)) ? 0.0f : (finite ? g * (expf(xr[c0 + off] - mx) / tail_sum) : g * expf(xr[c0 + off] - t));
             }
             __syncthreads();
         }
@@ -220,11 +258,50 @@ __kernel void tail_logsumexp_bwd_f32(
     __global float* grad_x, int rows, int cols, int k)
 {
     __local volatile uint s_mask[256];
+    __local float s_red[256];
+    float negInf = as_float(0xff800000u);
+    float posInf = as_float(0x7f800000u);
     int tid = (int)get_local_id(0);
     int nt = (int)get_local_size(0);
     for (int row = (int)get_group_id(0); row < rows; row += (int)get_num_groups(0)) {
         __global const float* xr = x + (long)row * cols;
         __global float* gr = grad_x + (long)row * cols;
+        // The forward's max and shifted sum again: where |max| dwarfs log(sum), max + log(sum) rounds to max and
+        // exp(x - tail) would give every unselected class the whole mass.
+        float m = negInf;
+        float s = 0.0f;
+        int saw_nan = 0;
+        for (int c0 = 0; c0 < cols; c0 += 8192) {
+            tail_lse_mark(top_idx, s_mask, (long)row, k, c0, tid, nt);
+            int width = cols - c0 < 8192 ? cols - c0 : 8192;
+            for (int off = tid; off < width; off += nt) {
+                if (tail_lse_marked(s_mask, off)) continue;
+                float v = xr[c0 + off];
+                if (isnan(v)) { saw_nan = 1; continue; }
+                if (v == negInf) continue;
+                if (v > m) { s = s * exp(m - v) + 1.0f; m = v; }
+                else if (m != posInf) s += exp(v - m);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (saw_nan) m = as_float(0x7fc00000u);
+        s_red[tid] = m;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int st = nt >> 1; st > 0; st >>= 1) {
+            if (tid < st) s_red[tid] = tail_lse_max_nan(s_red[tid], s_red[tid + st]);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float mx = s_red[0];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        int finite = !isnan(mx) && !isinf(mx);
+        s_red[tid] = (finite && m != negInf) ? s * exp(m - mx) : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int st = nt >> 1; st > 0; st >>= 1) {
+            if (tid < st) s_red[tid] += s_red[tid + st];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float tail_sum = s_red[0];
+        barrier(CLK_LOCAL_MEM_FENCE);
         float t = tail[row];
         float g = grad_tail[row];
         int none = isinf(t) && t < 0.0f;
@@ -232,7 +309,7 @@ __kernel void tail_logsumexp_bwd_f32(
             tail_lse_mark(top_idx, s_mask, (long)row, k, c0, tid, nt);
             int width = cols - c0 < 8192 ? cols - c0 : 8192;
             for (int off = tid; off < width; off += nt) {
-                gr[c0 + off] = (none || tail_lse_marked(s_mask, off)) ? 0.0f : g * exp(xr[c0 + off] - t);
+                gr[c0 + off] = (none || tail_lse_marked(s_mask, off)) ? 0.0f : (finite ? g * (exp(xr[c0 + off] - mx) / tail_sum) : g * exp(xr[c0 + off] - t));
             }
             barrier(CLK_LOCAL_MEM_FENCE);
         }
@@ -337,11 +414,50 @@ kernel void tail_logsumexp_bwd_f32(
     uint lsize [[threads_per_threadgroup]])
 {
     threadgroup atomic_uint s_mask[256];
+    threadgroup float s_red[256];
+    float negInf = as_type<float>(0xff800000u);
+    float posInf = as_type<float>(0x7f800000u);
     int tid = (int)ltid;
     int nt = (int)lsize;
     for (int row = (int)tg; row < rows; row += (int)ntg) {
         device const float* xr = x + (long)row * cols;
         device float* gr = grad_x + (long)row * cols;
+        // The forward's max and shifted sum again: where |max| dwarfs log(sum), max + log(sum) rounds to max and
+        // exp(x - tail) would give every unselected class the whole mass.
+        float m = negInf;
+        float s = 0.0f;
+        bool saw_nan = false;
+        for (int c0 = 0; c0 < cols; c0 += 8192) {
+            tail_lse_mark(top_idx, s_mask, (long)row, k, c0, tid, nt);
+            int width = min(cols - c0, 8192);
+            for (int off = tid; off < width; off += nt) {
+                if (tail_lse_marked(s_mask, off)) continue;
+                float v = xr[c0 + off];
+                if (isnan(v)) { saw_nan = true; continue; }
+                if (v == negInf) continue;
+                if (v > m) { s = s * precise::exp(m - v) + 1.0f; m = v; }
+                else if (m != posInf) s += precise::exp(v - m);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (saw_nan) m = as_type<float>(0x7fc00000u);
+        s_red[tid] = m;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int st = nt >> 1; st > 0; st >>= 1) {
+            if (tid < st) s_red[tid] = tail_lse_max_nan(s_red[tid], s_red[tid + st]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float mx = s_red[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bool finite = !isnan(mx) && !isinf(mx);
+        s_red[tid] = (finite && m != negInf) ? s * precise::exp(m - mx) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int st = nt >> 1; st > 0; st >>= 1) {
+            if (tid < st) s_red[tid] += s_red[tid + st];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float tail_sum = s_red[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         float t = tail[row];
         float g = grad_tail[row];
         bool none = isinf(t) && t < 0.0f;
@@ -349,7 +465,7 @@ kernel void tail_logsumexp_bwd_f32(
             tail_lse_mark(top_idx, s_mask, (long)row, k, c0, tid, nt);
             int width = min(cols - c0, 8192);
             for (int off = tid; off < width; off += nt) {
-                gr[c0 + off] = (none || tail_lse_marked(s_mask, off)) ? 0.0f : g * precise::exp(xr[c0 + off] - t);
+                gr[c0 + off] = (none || tail_lse_marked(s_mask, off)) ? 0.0f : (finite ? g * (precise::exp(xr[c0 + off] - mx) / tail_sum) : g * precise::exp(xr[c0 + off] - t));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }

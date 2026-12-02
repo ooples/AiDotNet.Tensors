@@ -9,7 +9,8 @@ using AiDotNet.Tensors.LinearAlgebra;
 namespace AiDotNet.Tensors.Engines;
 
 // The masked row logsumexp on the device (ITailLogSumExpBackend), forward and backward, for any K. Element types other
-// than float, GraphMode and autocast route as for every other op. A float call on a GPU backend that cannot run the
+// than float and GraphMode route as for every other op. Autocast runs the kernel too: it is an exact FP32 reduction (an
+// FP32-policy op, as logsumexp is under PyTorch autocast), and the alternative was the host loop over device logits. A float call on a GPU backend that cannot run the
 // kernel is never computed on the host quietly: it throws under ThrowOnGpuKernelFallback, and otherwise counts the
 // fallback in GpuLaunchProbe (and AIDOTNET_GPU_FALLBACK_LOG) and writes a trace warning before the CPU loop runs.
 public partial class DirectGpuTensorEngine
@@ -30,7 +31,6 @@ public partial class DirectGpuTensorEngine
         tailBackend = null;
         rows = cols = k = 0;
         if (typeof(T) != typeof(float)
-            || Gpu.AutocastScope.IsEnabled
             || GraphMode.IsActive
             || logProbs is null
             || topIndices is null

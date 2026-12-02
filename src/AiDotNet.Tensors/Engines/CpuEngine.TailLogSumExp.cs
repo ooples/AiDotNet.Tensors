@@ -209,6 +209,56 @@ public partial class CpuEngine
         }, deterministicSafe: true);
     }
 
+    // The unselected entries' max (NaN if any is NaN), and their sum of exp(x - max) for a finite max: the forward's two
+    // passes, so the backward weights are exactly the forward's.
+    private static float TailMax(float[] x, int rowBase, int[] sorted, int k, int cols)
+    {
+        float max = float.NegativeInfinity;
+        for (int j = 0, p = 0; j < cols; j++)
+        {
+            if (p < k && sorted[p] == j) { p++; continue; }
+            float v = x[rowBase + j];
+            if (float.IsNaN(v)) return float.NaN;
+            if (v > max) max = v;
+        }
+        return max;
+    }
+
+    private static double TailShiftedSum(float[] x, int rowBase, int[] sorted, int k, int cols, float max)
+    {
+        double sum = 0.0;
+        for (int j = 0, p = 0; j < cols; j++)
+        {
+            if (p < k && sorted[p] == j) { p++; continue; }
+            sum += Math.Exp(x[rowBase + j] - max);
+        }
+        return sum;
+    }
+
+    private static double TailMax(double[] x, int rowBase, int[] sorted, int k, int cols)
+    {
+        double max = double.NegativeInfinity;
+        for (int j = 0, p = 0; j < cols; j++)
+        {
+            if (p < k && sorted[p] == j) { p++; continue; }
+            double v = x[rowBase + j];
+            if (double.IsNaN(v)) return double.NaN;
+            if (v > max) max = v;
+        }
+        return max;
+    }
+
+    private static double TailShiftedSum(double[] x, int rowBase, int[] sorted, int k, int cols, double max)
+    {
+        double sum = 0.0;
+        for (int j = 0, p = 0; j < cols; j++)
+        {
+            if (p < k && sorted[p] == j) { p++; continue; }
+            sum += Math.Exp(x[rowBase + j] - max);
+        }
+        return sum;
+    }
+
     private static void TailLogSumExpGradRowsFloat(
         float[] x, int xOff, int[] ids, int idOff, float[] tail, int tOff, float[] gradTail, int gOff, float[] output,
         int rows, int cols, int k)
@@ -225,10 +275,18 @@ public partial class CpuEngine
                 float g = gradTail[gOff + r];
                 // An empty or -inf tail has no mass to move: its gradient is 0 (exp(x - (-inf)) would be infinite).
                 bool none = float.IsNegativeInfinity(t);
+                // The weights come from the row's own max and shifted sum, not the rounded tail: where |max| dwarfs
+                // log(sum) (the tail of [0, -1e8, -1e8] past class 0), max + log(sum) rounds to max and exp(x - tail)
+                // would give every class the whole mass.
+                float max = TailMax(x, rowBase, sorted, k, cols);
+                bool finite = !float.IsNaN(max) && !float.IsInfinity(max);
+                double sum = finite ? TailShiftedSum(x, rowBase, sorted, k, cols, max) : 0.0;
                 for (int j = 0, p = 0; j < cols; j++)
                 {
                     if (p < k && sorted[p] == j) { p++; output[outBase + j] = 0f; continue; }
-                    output[outBase + j] = none ? 0f : g * (float)Math.Exp(x[rowBase + j] - t);
+                    output[outBase + j] = none ? 0f
+                        : finite ? g * (float)(Math.Exp(x[rowBase + j] - max) / sum)
+                        : g * (float)Math.Exp(x[rowBase + j] - t);
                 }
             }
             finally
@@ -253,10 +311,16 @@ public partial class CpuEngine
                 double t = tail[tOff + r];
                 double g = gradTail[gOff + r];
                 bool none = double.IsNegativeInfinity(t);
+                // The row's own max and shifted sum, as in the float kernel.
+                double max = TailMax(x, rowBase, sorted, k, cols);
+                bool finite = !double.IsNaN(max) && !double.IsInfinity(max);
+                double sum = finite ? TailShiftedSum(x, rowBase, sorted, k, cols, max) : 0.0;
                 for (int j = 0, p = 0; j < cols; j++)
                 {
                     if (p < k && sorted[p] == j) { p++; output[outBase + j] = 0.0; continue; }
-                    output[outBase + j] = none ? 0.0 : g * Math.Exp(x[rowBase + j] - t);
+                    output[outBase + j] = none ? 0.0
+                        : finite ? g * (Math.Exp(x[rowBase + j] - max) / sum)
+                        : g * Math.Exp(x[rowBase + j] - t);
                 }
             }
             finally

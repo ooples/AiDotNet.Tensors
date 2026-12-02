@@ -156,6 +156,33 @@ public sealed class TailLogSumExpBackendTests
                 for (int j = 0; j < k; j++)
                     Assert.Equal(0f, gotGrad[r * cols + idArr[r * k + j]]);
         }
+
+        // A tail whose |max| dwarfs log(sum): -1e8 + log 2 rounds to -1e8, and the gradient must still split the mass
+        // between the two unselected classes, not give each of them all of it.
+        {
+            var x = engine.UploadToGpu(new Tensor<float>(new[] { 0f, -1e8f, -1e8f }, new[] { 1, 3 }), GpuTensorRole.Input);
+            var ids = new Tensor<int>(new[] { 0 }, new[] { 1, 1 });
+            using var tape = new GradientTape<float>();
+            var tail = engine.TailLogSumExp(x, ids);
+            var grad = tape.ComputeGradients(engine.ReduceSum(tail, new[] { 0, 1 }, keepDims: false), new[] { x })[x];
+            Assert.Equal(new[] { 0f, 0.5f, 0.5f }, grad.ToArray());
+        }
+
+        // Under autocast the exact FP32 kernel still runs: strict fallback is on, so the host loop over device-resident
+        // logits would throw.
+        {
+            var (lsm, idArr) = Make(13, 1000, 8, 5);
+            var w = Enumerable.Repeat(1.0, 13).ToArray();
+            var want = Reference(lsm, idArr, w, 13, 1000, 8);
+            var x = engine.UploadToGpu(new Tensor<float>(lsm, new[] { 13, 1000 }), GpuTensorRole.Input);
+            var ids = new Tensor<int>(idArr, new[] { 13, 8 });
+            float[] got;
+            using (new AutocastScope(PrecisionMode.Float16))
+                got = engine.TailLogSumExp(x, ids).ToArray();
+            for (int r = 0; r < 13; r++)
+                Assert.True(Math.Abs(got[r] - want.Tail[r]) <= 1e-4,
+                    $"{backend.GetType().Name} under autocast, row {r}: log tail {got[r]:R}, float64 {want.Tail[r]:R}");
+        }
     }
 
     [SkippableFact]

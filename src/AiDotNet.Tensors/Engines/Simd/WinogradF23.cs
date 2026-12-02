@@ -43,6 +43,11 @@ internal static unsafe partial class WinogradF23
     /// 5825U: forward and input gradient 3-5% faster on 64 -> 64 at 32x32 and 128 -> 128 at 16x16).</summary>
     private const int BlockPatches = 48;
 
+    /// <summary>Patches per job of the split weight gradient. Its GEMMs take the patches as depth, not rows, so the
+    /// register-tile argument for <see cref="BlockPatches"/> does not apply; 32 keeps the partial boundaries (and so
+    /// the rounding) the weight gradient has always had.</summary>
+    private const int WeightGradientBlockPatches = 32;
+
     /// <summary>Channels each register accumulator sums before it is added to the stored partial.</summary>
     private const int DepthChunk = 16;
 
@@ -127,14 +132,14 @@ internal static unsafe partial class WinogradF23
     {
         public readonly int TilesH, TilesW, BandRows, Bands, Images, Jobs, MaxPatches;
 
-        public Blocking(int batch, int height, int width)
+        public Blocking(int batch, int height, int width, int blockPatches = BlockPatches)
         {
             TilesH = (height + Tile - 1) / Tile;
             TilesW = (width + Tile - 1) / Tile;
             int tiles = TilesH * TilesW;
-            BandRows = Math.Max(1, Math.Min(TilesH, BlockPatches / TilesW));
+            BandRows = Math.Max(1, Math.Min(TilesH, blockPatches / TilesW));
             Bands = (TilesH + BandRows - 1) / BandRows;
-            Images = Bands == 1 ? Math.Max(1, Math.Min(batch, BlockPatches / tiles)) : 1;
+            Images = Bands == 1 ? Math.Max(1, Math.Min(batch, blockPatches / tiles)) : 1;
             Jobs = Bands == 1 ? (batch + Images - 1) / Images : batch * Bands;
             MaxPatches = Images * BandRows * TilesW;
         }
@@ -272,7 +277,7 @@ internal static unsafe partial class WinogradF23
             BackwardKernelBatchWide(x, xOff, dy, dyOff, dw, dwOff, accumulate, batch, cIn, height, width, cOut);
             return;
         }
-        var blocking = new Blocking(batch, height, width);
+        var blocking = new Blocking(batch, height, width, WeightGradientBlockPatches);
         int tilesW = blocking.TilesW, bandRows = blocking.BandRows;
         int splits = WeightGradientPartials(blocking.Jobs, cIn, cOut);
         int padW = tilesW * Tile + 2;

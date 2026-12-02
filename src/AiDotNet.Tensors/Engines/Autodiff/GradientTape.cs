@@ -3138,6 +3138,9 @@ public sealed class GradientTape<T> : IDisposable
         _recordingEpoch++;
         RetainedOutputCapture<T>.DiscardEagerRecording(this);
         _opaqueOutputs = null;
+        // Cached relevance/leaf sets key on the entry count, which a re-recording after Reset can reach again
+        // with different entries; they describe the dropped graph.
+        ClearGradientCaches();
         // The cached backward chain addresses the entries just dropped.
         _cachedDelegateChain?.Clear();
         _cachedDelegateChain = null;
