@@ -106,3 +106,12 @@ public sealed class FusedLinearSparseDistillationGpuTests
         Assert.All(grads[x.Hidden].ToArray(), v => Assert.False(float.IsNaN(v) || float.IsInfinity(v)));
     }
 }
+
+/// <summary>
+/// The fused sparse distillation tests set a static chunk budget and create GPU backends, so they run alone: as an
+/// undefined (parallel) collection they ran beside the Dawn suites, and the test host crashed on Linux lavapipe.
+/// </summary>
+[CollectionDefinition("FusedLinearSparseDistillation", DisableParallelization = true)]
+public sealed class FusedLinearSparseDistillationCollection
+{
+}

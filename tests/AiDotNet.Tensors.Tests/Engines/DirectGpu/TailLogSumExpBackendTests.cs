@@ -29,6 +29,7 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// skips where its backend is unavailable; the CI lanes select by name (Metal, Vulkan, OpenCl, Hip, Cuda, WebGpuDawn).
 /// A decline is made to throw (ThrowOnGpuKernelFallback), so a backend cannot pass by computing on the host.
 /// </summary>
+[Collection("DirectGpuSerial")]
 public sealed class TailLogSumExpBackendTests
 {
     private readonly ITestOutputHelper _output;
