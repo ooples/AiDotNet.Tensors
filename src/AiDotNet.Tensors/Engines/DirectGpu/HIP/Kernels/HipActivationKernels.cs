@@ -38,9 +38,10 @@ extern ""C"" __global__ __launch_bounds__(256) void tanh_activation(const float*
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
     // Clamp to avoid NaN on some GPU drivers; tanh saturates to +/-1 for |x| > ~10
-    // The clamp keeps tanhf in its saturated range; fmaxf would turn a NaN into -20 (tanh -1), so NaN passes through.
     float v = input[idx];
-    output[idx] = isnan(v) ? v : tanhf(fminf(fmaxf(v, -20.0f), 20.0f));
+    // fmaxf/fminf drop a NaN operand, so the clamp alone turned tanh(NaN) into -1.
+    float x = fminf(fmaxf(v, -20.0f), 20.0f);
+    output[idx] = (__float_as_uint(v) & 0x7fffffffu) > 0x7f800000u ? v : tanhf(x);   // a bit test: fast math folds v != v
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void gelu(const float* input, float* output, int size)

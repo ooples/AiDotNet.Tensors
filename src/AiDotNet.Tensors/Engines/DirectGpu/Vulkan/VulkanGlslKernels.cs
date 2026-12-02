@@ -11,6 +11,115 @@ public static class VulkanGlslKernels
 layout(local_size_x = 256) in;
 ";
 
+    // atan2(y, x) with the IEEE 754 / C99 results the CPU reference (Math.Atan2) gives. GLSL leaves atan(y, x)
+    // undefined when x and y are both 0 (a Vulkan driver returns -pi/2 for atan(0, 0), so the phase of a zero
+    // complex value came out as -pi/2 instead of 0) and does not promise to honour the sign of a zero, so a zero y
+    // is resolved from the operands' sign bits: +-0 when x is +0 or positive, +-pi when x is -0 or negative.
+    internal const string IeeeAtan2Function = @"
+float ieee_atan2(float y, float x) {
+    uint xBits = floatBitsToUint(x);
+    if (y == 0.0 && (xBits & 0x7fffffffu) <= 0x7f800000u) {
+        uint ySign = floatBitsToUint(y) & 0x80000000u;
+        return (xBits & 0x80000000u) != 0u ? uintBitsToFloat(ySign | 0x40490fdbu) : uintBitsToFloat(ySign);
+    }
+    // x = +-0 with a nonzero, non-NaN y is +-pi/2 by y's sign (GLSL leaves atan(y, x) at x = 0 to the driver).
+    uint yBits = floatBitsToUint(y);
+    if (x == 0.0 && (yBits & 0x7fffffffu) <= 0x7f800000u)
+        return uintBitsToFloat((yBits & 0x80000000u) | 0x3fc90fdbu);
+    return atan(y, x);
+}
+";
+
+    // sin and cos to about 1 ulp for every float. GLSL's sin/cos carry no precision guarantee (the spec only bounds
+    // the absolute error by 2^-11 inside [-pi, pi]): on an AMD Radeon Vulkan driver they were off by 2.7e-6 absolute at
+    // |x| = 30, 7e-3 at 1e5 and returned garbage past 1e7, so sin of a value near a multiple of pi came out hundreds of
+    // thousands of ulp from the CPU (Math.Sin rounded to float). Here |x| = n*pi/2 + r, |r| <= pi/4, is reduced exactly
+    // in integers (Payne-Hanek: x = m*2^e, and only the 96 bits of 2/pi that can change (x*2/pi) mod 4 are multiplied
+    // in, which leaves the fraction to far below the closest a float comes to a multiple of pi/2), then the cephes
+    // minimax polynomials evaluate sin / cos on [-pi/4, pi/4]. Only add and multiply, which Vulkan rounds correctly.
+    internal const string AccurateTrigFunctions = @"
+const uint ACC_TWO_OVER_PI[8] = uint[8](0xA2F9836Eu, 0x4E441529u, 0xFC2757D1u, 0xF534DDC0u, 0xDB629599u, 0x3C439041u,
+    0xFE5163ABu, 0xDEBBC561u);
+// Word k (from the least significant) of the 128-bit product p = (p.x:p.y:p.z:p.w), zero above it.
+uint acc_word(uvec4 p, int k) { return k == 0 ? p.w : (k == 1 ? p.z : (k == 2 ? p.y : (k == 3 ? p.x : 0u))); }
+// Bits [top - 32, top) of p; bits below 0 read as zero.
+uint acc_bits32(uvec4 p, int top) {
+    int lo = top - 32;
+    if (lo < 0) return acc_word(p, 0) << uint(-lo);
+    int k = lo >> 5, off = lo & 31;
+    return off == 0 ? acc_word(p, k) : (acc_word(p, k) >> uint(off)) | (acc_word(p, k + 1) << uint(32 - off));
+}
+// ax = n*pi/2 + r for a finite ax > pi/4: returns r (|r| <= pi/4) and the quadrant n mod 4.
+float acc_reduce(float ax, out uint n) {
+    uint bits = floatBitsToUint(ax);
+    int e = int(bits >> 23) - 150;                           // ax = m * 2^e, 2^23 <= m < 2^24 (ax is normal here)
+    uint m = (bits & 0x7FFFFFu) | 0x800000u;
+    // Bits of 2/pi with weight 2^-i for i < e - 1 turn m*2^e into multiples of 4: the window starts past them.
+    int i0 = max(1, e - 1);
+    int q = (i0 - 1) >> 5, o = (i0 - 1) & 31;
+    uint w0 = ACC_TWO_OVER_PI[q], w1 = ACC_TWO_OVER_PI[q + 1], w2 = ACC_TWO_OVER_PI[q + 2];
+    if (o != 0) {
+        uint w3 = ACC_TWO_OVER_PI[q + 3];
+        w0 = (w0 << uint(o)) | (w1 >> uint(32 - o));
+        w1 = (w1 << uint(o)) | (w2 >> uint(32 - o));
+        w2 = (w2 << uint(o)) | (w3 >> uint(32 - o));
+    }
+    // p = m * (w0:w1:w2), and ax * 2/pi = p * 2^-s (mod 4).
+    uint h0, l0, h1, l1, h2, l2, c1, c2, c3;
+    umulExtended(m, w0, h0, l0);
+    umulExtended(m, w1, h1, l1);
+    umulExtended(m, w2, h2, l2);
+    uint r2 = uaddCarry(h2, l1, c1);
+    uint r1 = uaddCarry(h1, l0, c2);
+    r1 = uaddCarry(r1, c1, c3);
+    uvec4 p = uvec4(h0 + c2 + c3, r1, r2, l2);
+    int s = i0 + 95 - e;
+    n = acc_bits32(p, s + 32) & 3u;
+    uint g0 = acc_bits32(p, s), g1 = acc_bits32(p, s - 32), g2 = acc_bits32(p, s - 64);
+    bool negative = (g0 & 0x80000000u) != 0u;
+    if (negative) {                                          // fraction >= 1/2: the next quadrant, with r < 0
+        n = (n + 1u) & 3u;
+        uint b;
+        g2 = uaddCarry(~g2, 1u, b);
+        g1 = uaddCarry(~g1, b, b);
+        g0 = ~g0 + b;
+    }
+    int lz;
+    uint mant;
+    if (g0 != 0u) { int z = 31 - findMSB(g0); mant = z == 0 ? g0 : (g0 << uint(z)) | (g1 >> uint(32 - z)); lz = z; }
+    else if (g1 != 0u) { int z = 31 - findMSB(g1); mant = z == 0 ? g1 : (g1 << uint(z)) | (g2 >> uint(32 - z)); lz = 32 + z; }
+    else if (g2 != 0u) { int z = 31 - findMSB(g2); mant = g2 << uint(z); lz = 64 + z; }
+    else return 0.0;
+    // r = fraction * pi/2 = mant * 2^-(32 + lz) * (0xC90FDAA2 * 2^-31); the low word folds into a sticky bit.
+    uint ph, pl;
+    umulExtended(mant, 0xC90FDAA2u, ph, pl);
+    float r = ldexp(float(ph | (pl != 0u ? 1u : 0u)), -(31 + lz));
+    return negative ? -r : r;
+}
+float acc_sin_poly(float r) { float z = r * r; return r + r * z * (-1.6666654611e-1 + z * (8.3321608736e-3 + z * -1.9515295891e-4)); }
+float acc_cos_poly(float r) { float z = r * r; return 1.0 - 0.5 * z + z * z * (4.166664568298827e-2 + z * (-1.388731625493765e-3 + z * 2.443315711809948e-5)); }
+float acc_sin(float x) {
+    uint ux = floatBitsToUint(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) return uintBitsToFloat(0x7FC00000u);   // NaN for NaN and +-infinity
+    if (ux < 0x39800000u) return x;                          // |x| < 2^-12: sin x rounds to x (keeps -0, subnormals)
+    if (ux <= 0x3F490FDBu) return acc_sin_poly(x);           // |x| <= pi/4
+    uint n;
+    float r = acc_reduce(uintBitsToFloat(ux), n);
+    float v = (n & 1u) == 0u ? acc_sin_poly(r) : acc_cos_poly(r);
+    if ((n & 2u) != 0u) v = -v;
+    return x < 0.0 ? -v : v;
+}
+float acc_cos(float x) {
+    uint ux = floatBitsToUint(x) & 0x7FFFFFFFu;
+    if (ux >= 0x7F800000u) return uintBitsToFloat(0x7FC00000u);
+    if (ux <= 0x3F490FDBu) return acc_cos_poly(x);
+    uint n;
+    float r = acc_reduce(uintBitsToFloat(ux), n);
+    float v = (n & 1u) == 0u ? acc_cos_poly(r) : acc_sin_poly(r);
+    return ((n + 1u) & 2u) != 0u ? -v : v;
+}
+";
+
     private const string TwoBufferLayout = @"
 layout(set = 0, binding = 0) readonly buffer A { float a[]; };
 layout(set = 0, binding = 1) writeonly buffer B { float b[]; };
@@ -28,7 +137,7 @@ layout(set = 0, binding = 1) readonly buffer B { float bdata[]; };
 layout(set = 0, binding = 2) writeonly buffer C { float c[]; };
 ";
 
-    public static string UnaryElementwise => Header + TwoBufferLayout + @"
+    public static string UnaryElementwise => Header + TwoBufferLayout + AccurateTrigFunctions + @"
 layout(push_constant) uniform Params { uint size; uint op; uint p0; uint p1; uint p2; };
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -92,8 +201,8 @@ void main() {
             break; }
         case 9u: y = sqrt(x); break;
         case 11u: y = 0.5*x*(1.0+tanh(clamp(0.7978845608*(x+0.044715*x*x*x), -10.0, 10.0))); break;
-        case 12u: y = sin(x); break;
-        case 13u: y = cos(x); break;
+        case 12u: y = acc_sin(x); break;
+        case 13u: y = acc_cos(x); break;
         case 14u: y = tan(x); break;
         case 15u: y = asin(x); break;
         case 16u: y = acos(x); break;
@@ -101,12 +210,14 @@ void main() {
         case 18u: y = sinh(x); break;
         case 19u: y = cosh(x); break;
         case 20u: y = asinh(x); break;
-        case 21u: y = acosh(x); break;
+        // GLSL acosh is undefined below 1; IEEE acosh is NaN there (the CPU engine), and NaN passes through.
+        case 21u: y = x >= 1.0 ? acosh(x) : uintBitsToFloat(0x7fc00000u); break;
         case 22u: {
             // GLSL atanh is undefined for |x| >= 1, and drivers return finite garbage there (0.82 for an input above 1 on
             // an AMD Radeon). IEEE atanh: NaN outside [-1, 1], +-Inf at +-1, NaN passed through.
             float ax = abs(x);
-            if (ax < 1.0) y = atanh(x);
+            if (isnan(x)) y = x;
+            else if (ax < 1.0) y = atanh(x);
             else if (ax == 1.0) y = x > 0.0 ? uintBitsToFloat(F32_POS_INF_BITS) : uintBitsToFloat(0xff800000u);
             else y = uintBitsToFloat(0x7fc00000u);
             break;
@@ -170,7 +281,7 @@ void main() {
     c[idx] = y;
 }";
 
-    public static string BinaryElementwise => Header + ThreeBufferLayout + @"
+    public static string BinaryElementwise => Header + ThreeBufferLayout + IeeeAtan2Function + @"
 layout(push_constant) uniform Params { uint size; uint op; uint p0; uint p1; uint p2; };
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -199,7 +310,7 @@ void main() {
         case 14u: z = fma(v0, y - x, x); break;
         case 15u: z = fma(v0, x, v1 * y); break;
         case 16u: z = sqrt(x*x + y*y); break;
-        case 17u: z = atan(y, x); break;
+        case 17u: z = ieee_atan2(y, x); break;
         case 18u: z = x * y; break;
         case 19u: {
             float sig = 1.0 / (1.0 + exp(-y));
@@ -572,6 +683,7 @@ layout(set = 0, binding = 5) readonly buffer Mask { float maskData[]; };
 layout(push_constant) uniform Params {
     uint batch; uint queryHeads; uint kvHeads; uint seqQ; uint seqK; uint headDim;
     float scale; uint causal; uint writeWeights; uint maskMode; uint maskBatchStride; float softcap;
+    int causalOffset;
 };
 float attentionScore(uint batchIndex, uint queryHead, uint kvHead, uint queryIndex, uint keyIndex) {
     uint queryOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
@@ -596,9 +708,11 @@ void main() {
     uint row = gl_GlobalInvocationID.x;
     if (row >= batch * queryHeads * seqQ) return;
     uint queryIndex = row % seqQ;
-    // KV-cache causal offset: query row queryIndex is at absolute position queryIndex + (seqK - seqQ);
-    // seqQ==seqK collapses to keyIndex > queryIndex (prefill), decode attends to the whole cached prefix.
-    uint qPos = queryIndex + (seqK - seqQ);
+    // Causal: query row queryIndex sees keys up to queryIndex + causalOffset. SDPA/GQA pass the KV-cache offset
+    // seqK - seqQ (bottom-right: a decode step attends to the whole cached prefix); FlashAttention passes 0 (top-left),
+    // as the CPU and the CUDA/OpenCL kernels do. Signed: with seqQ > seqK the first rows see no key at all, where the
+    // unsigned seqK - seqQ wrapped and let them see every key.
+    int qPos = int(queryIndex) + causalOffset;
     uint q = row / seqQ;
     uint queryHead = q % queryHeads;
     uint batchIndex = q / queryHeads;
@@ -606,19 +720,19 @@ void main() {
     uint kvHead = queryHead / queriesPerKv;
     float rowMax = -3.402823466e+38;
     for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
-        if ((causal != 0u && keyIndex > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex)) continue;
+        if ((causal != 0u && int(keyIndex) > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex)) continue;
         rowMax = max(rowMax, attentionScore(batchIndex, queryHead, kvHead, queryIndex, keyIndex));
     }
     float denominator = 0.0;
     for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
-        if ((causal != 0u && keyIndex > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex)) continue;
+        if ((causal != 0u && int(keyIndex) > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex)) continue;
         denominator += exp(attentionScore(batchIndex, queryHead, kvHead, queryIndex, keyIndex) - rowMax);
     }
     uint weightOffset = row * seqK;
     if (writeWeights != 0u) {
         for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
             float weight = 0.0;
-            if ((causal == 0u || keyIndex <= qPos) && !attentionMasked(batchIndex, queryHead, queryIndex, keyIndex) && denominator > 0.0)
+            if ((causal == 0u || int(keyIndex) <= qPos) && !attentionMasked(batchIndex, queryHead, queryIndex, keyIndex) && denominator > 0.0)
                 weight = exp(attentionScore(batchIndex, queryHead, kvHead, queryIndex, keyIndex) - rowMax) / denominator;
             weightData[weightOffset + keyIndex] = weight;
         }
@@ -628,7 +742,7 @@ void main() {
     for (uint d0 = 0u; d0 < headDim; ++d0) {
         float sum = 0.0;
         for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
-            if ((causal != 0u && keyIndex > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex) || denominator <= 0.0) continue;
+            if ((causal != 0u && int(keyIndex) > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex) || denominator <= 0.0) continue;
             float weight = exp(attentionScore(batchIndex, queryHead, kvHead, queryIndex, keyIndex) - rowMax) / denominator;
             sum += weight * valueData[valueOffset + keyIndex * headDim + d0];
         }
@@ -643,7 +757,7 @@ layout(set = 0, binding = 2) readonly buffer Bias { float biasData[]; };
 layout(set = 0, binding = 3) writeonly buffer Stats { float statsData[]; };
 layout(push_constant) uniform Params {
     uint batch; uint heads; uint seqQ; uint seqK; uint headDim; float scale;
-    uint causal; uint hasBias; uint biasBatchStride;
+    uint causal; uint hasBias; uint biasBatchStride; int causalOffset;
 };
 void main(){
     uint row=gl_GlobalInvocationID.x;if(row>=batch*heads*seqQ)return;
@@ -652,9 +766,9 @@ void main(){
     uint keyBase=(batchIndex*heads+head)*seqK*headDim;
     uint biasBase=batchIndex*biasBatchStride+head*seqQ*seqK+queryIndex*seqK;
     float rowMax=-3.402823466e+38;
-    for(uint keyIndex=0u;keyIndex<seqK;++keyIndex){if(causal!=0u&&keyIndex>queryIndex)continue;float score=0.0;for(uint d=0u;d<headDim;++d)score+=queryData[queryOffset+d]*keyData[keyBase+keyIndex*headDim+d];score*=scale;if(hasBias!=0u)score+=biasData[biasBase+keyIndex];rowMax=max(rowMax,score);}
+    for(uint keyIndex=0u;keyIndex<seqK;++keyIndex){if(causal!=0u&&int(keyIndex)>int(queryIndex)+causalOffset)continue;float score=0.0;for(uint d=0u;d<headDim;++d)score+=queryData[queryOffset+d]*keyData[keyBase+keyIndex*headDim+d];score*=scale;if(hasBias!=0u)score+=biasData[biasBase+keyIndex];rowMax=max(rowMax,score);}
     float rowSum=0.0;
-    for(uint keyIndex=0u;keyIndex<seqK;++keyIndex){if(causal!=0u&&keyIndex>queryIndex)continue;float score=0.0;for(uint d=0u;d<headDim;++d)score+=queryData[queryOffset+d]*keyData[keyBase+keyIndex*headDim+d];score*=scale;if(hasBias!=0u)score+=biasData[biasBase+keyIndex];rowSum+=exp(score-rowMax);}
+    for(uint keyIndex=0u;keyIndex<seqK;++keyIndex){if(causal!=0u&&int(keyIndex)>int(queryIndex)+causalOffset)continue;float score=0.0;for(uint d=0u;d<headDim;++d)score+=queryData[queryOffset+d]*keyData[keyBase+keyIndex*headDim+d];score*=scale;if(hasBias!=0u)score+=biasData[biasBase+keyIndex];rowSum+=exp(score-rowMax);}
     statsData[row]=rowMax+log(max(rowSum,1.0e-20));
 }";
 
@@ -667,7 +781,7 @@ layout(set = 0, binding = 4) readonly buffer Weights { float weightData[]; };
 layout(set = 0, binding = 5) writeonly buffer Grad { float gradData[]; };
 layout(push_constant) uniform Params {
     uint batch; uint queryHeads; uint kvHeads; uint seqQ; uint seqK; uint headDim;
-    float scale; uint causal; uint operation; uint queriesPerKv;
+    float scale; uint causal; uint operation; uint queriesPerKv; int causalOffset;
 };
 float gradAttention(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex, uint kvHead) {
     uint goOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
@@ -677,8 +791,8 @@ float gradAttention(uint batchIndex, uint queryHead, uint queryIndex, uint keyIn
     return sum;
 }
 float gradScore(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex, uint kvHead) {
-    uint qPos = queryIndex + (seqK - seqQ);   // as the forward: the query position among the keys
-    if (causal != 0u && keyIndex > qPos) return 0.0;
+    // As the forward: query row queryIndex sees keys up to queryIndex + causalOffset (signed).
+    if (causal != 0u && int(keyIndex) > int(queryIndex) + causalOffset) return 0.0;
     uint weightOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * seqK;
     float dot = 0.0;
     for (uint j = 0u; j < seqK; ++j)
@@ -781,6 +895,7 @@ float lossValue(float prediction, float target) {
     if (operation == 11u) { float yp=target*prediction; float h=max(0.0,1.0-yp); return yp>=-1.0?h*h:-4.0*yp; }
     if (operation == 12u) return -target*log(max(1e-7,prediction));
     if (operation == 13u) return sqrt(difference*difference+p0*p0);
+    if (operation == 15u) { float d=abs(difference); return d<=p0 ? 0.5*d*d : p0*(d-0.5*p0); }
     return p0*abs(difference)+p1*difference*difference;
 }
 void main() {
@@ -807,6 +922,7 @@ float lossGradient(float prediction, float target) {
     if(operation==11u){float yp=target*prediction;return yp>=1.0?0.0:(yp>=-1.0?-2.0*target*(1.0-yp):-4.0*target);}
     if(operation==12u)return -target/max(1e-7,prediction);
     if(operation==13u)return difference/sqrt(difference*difference+p0*p0);
+    if(operation==15u)return abs(difference)<=p0?difference:p0*sign(difference);
     return p0*sign(difference)+2.0*p1*difference;
 }
 void main(){uint idx=gl_GlobalInvocationID.x;if(idx>=size)return;c[idx]=lossGradient(a[idx],bdata[idx])/float(size);}";
@@ -843,11 +959,11 @@ void main(){uint idx=gl_GlobalInvocationID.x;if(idx>=batchSize*embeddingDim)retu
 
     public static string ContrastiveLossRows => Header + FourBufferLayout + @"
 layout(push_constant) uniform Params { uint batchSize; uint embeddingDim; float margin; };
-void main(){uint row=gl_GlobalInvocationID.x;if(row>=batchSize)return;uint offset=row*embeddingDim;float ds=0.0;for(uint j=0u;j<embeddingDim;++j){float x=a[offset+j]-bdata[offset+j];ds+=x*x;}float dist=sqrt(ds),h=max(0.0,margin-dist),label=c[row];d[row]=0.5*(label*ds+(1.0-label)*h*h);}";
+void main(){uint row=gl_GlobalInvocationID.x;if(row>=batchSize)return;uint offset=row*embeddingDim;float ds=0.0;for(uint j=0u;j<embeddingDim;++j){float x=a[offset+j]-bdata[offset+j];ds+=x*x;}float dist=sqrt(ds),h=max(0.0,margin-dist),label=c[row];d[row]=0.5*((1.0-label)*ds+label*h*h);}";
 
     public static string ContrastiveLossBackward => Header + FourBufferLayout + @"
 layout(push_constant) uniform Params { uint batchSize; uint embeddingDim; float margin; uint operation; };
-void main(){uint idx=gl_GlobalInvocationID.x;if(idx>=batchSize*embeddingDim)return;uint row=idx/embeddingDim,offset=row*embeddingDim;float ds=0.0;for(uint j=0u;j<embeddingDim;++j){float x=a[offset+j]-bdata[offset+j];ds+=x*x;}float dist=sqrt(ds+1e-8),diff=a[idx]-bdata[idx],label=c[row];float value=label*diff;if(margin-dist>0.0)value-=(1.0-label)*(margin-dist)*diff/dist;d[idx]=(operation==0u?value:-value)/float(batchSize);}";
+void main(){uint idx=gl_GlobalInvocationID.x;if(idx>=batchSize*embeddingDim)return;uint row=idx/embeddingDim,offset=row*embeddingDim;float ds=0.0;for(uint j=0u;j<embeddingDim;++j){float x=a[offset+j]-bdata[offset+j];ds+=x*x;}float dist=sqrt(ds),diff=a[idx]-bdata[idx],label=c[row];float value=(1.0-label)*diff;if(margin-dist>0.0&&dist>1e-7)value-=label*(margin-dist)*diff/dist;d[idx]=(operation==0u?value:-value)/float(batchSize);}";
 
     public static string NormalizationForward => Header + @"
 layout(set=0,binding=0) readonly buffer Input { float inputData[]; };
@@ -1131,9 +1247,11 @@ void main() {
     uint outer = idx / halfDim; uint d = idx % halfDim; uint fullDim = halfDim * 2;
     float value = a[outer * fullDim + d];
     float gate = a[outer * fullDim + halfDim + d];
-    float x3 = value * value * value;
-    float gelu = 0.5 * value * (1.0 + tanh(clamp(0.7978845608 * (value + 0.044715 * x3), -10.0, 10.0)));
-    b[idx] = gelu * gate;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    float g3 = gate * gate * gate;
+    float gelu = 0.5 * gate * (1.0 + tanh(clamp(0.7978845608 * (gate + 0.044715 * g3), -10.0, 10.0)));
+    b[idx] = value * gelu;
 }";
 
     public static string ReGluForward => Header + TwoBufferLayout + @"
@@ -1145,7 +1263,9 @@ void main() {
     uint outer = idx / halfDim; uint d = idx % halfDim; uint fullDim = halfDim * 2;
     float value = a[outer * fullDim + d];
     float gate = a[outer * fullDim + halfDim + d];
-    b[idx] = max(value, 0.0) * gate;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    b[idx] = value * max(gate, 0.0);
 }";
 
     public static string SwiGluForward => Header + TwoBufferLayout + @"
@@ -1157,8 +1277,12 @@ void main() {
     uint outer = idx / halfDim; uint d = idx % halfDim; uint fullDim = halfDim * 2;
     float value = a[outer * fullDim + d];
     float gate = a[outer * fullDim + halfDim + d];
-    float sig = 1.0 / (1.0 + exp(-value));
-    b[idx] = value * sig * gate;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    float sig = 1.0 / (1.0 + exp(-gate));
+    // swish(gate) first: value * gate can overflow (1e38 * -10) where value * swish(gate) is finite.
+    float swish = gate * sig;
+    b[idx] = value * swish;
 }";
 
     // Backward gated activation GLSL kernels.
@@ -1192,17 +1316,18 @@ void main() {
     float grad = a[idx];
     float value = bdata[outer * fullDim + d];
     float gate = bdata[outer * fullDim + halfDim + d];
-    float x3 = value * value * value;
-    float z = 0.7978845608 * (value + 0.044715 * x3);
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    float g3 = gate * gate * gate;
+    float z = 0.7978845608 * (gate + 0.044715 * g3);
     float tanh_z = tanh(clamp(z, -10.0, 10.0));
-    float gelu = 0.5 * value * (1.0 + tanh_z);
-    // GELU derivative: 0.5*(1+tanh(z)) + 0.5*x*sech^2(z)*z'
-    // where z' = 0.7978845608 * (1 + 3*0.044715*x^2)
+    float gelu = 0.5 * gate * (1.0 + tanh_z);
+    // GELU derivative: 0.5*(1+tanh(z)) + 0.5*x*sech^2(z)*z', z' = 0.7978845608 * (1 + 3*0.044715*x^2)
     float sech2 = 1.0 - tanh_z * tanh_z;
-    float z_deriv = 0.7978845608 * (1.0 + 3.0 * 0.044715 * value * value);
-    float gelu_deriv = 0.5 * (1.0 + tanh_z) + 0.5 * value * sech2 * z_deriv;
-    c[outer * fullDim + d] = grad * gate * gelu_deriv;
-    c[outer * fullDim + halfDim + d] = grad * gelu;
+    float z_deriv = 0.7978845608 * (1.0 + 3.0 * 0.044715 * gate * gate);
+    float gelu_deriv = 0.5 * (1.0 + tanh_z) + 0.5 * gate * sech2 * z_deriv;
+    c[outer * fullDim + d] = grad * gelu;
+    c[outer * fullDim + halfDim + d] = grad * value * gelu_deriv;
 }";
 
     public static string ReGluBackward => Header + ThreeBufferLayout + @"
@@ -1215,8 +1340,10 @@ void main() {
     float grad = a[idx];
     float value = bdata[outer * fullDim + d];
     float gate = bdata[outer * fullDim + halfDim + d];
-    c[outer * fullDim + d] = grad * gate * (value > 0.0 ? 1.0 : 0.0);
-    c[outer * fullDim + halfDim + d] = grad * max(value, 0.0);
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    c[outer * fullDim + d] = grad * max(gate, 0.0);
+    c[outer * fullDim + halfDim + d] = grad * value * (gate > 0.0 ? 1.0 : 0.0);
 }";
 
     public static string SwiGluBackward => Header + ThreeBufferLayout + @"
@@ -1229,11 +1356,13 @@ void main() {
     float grad = a[idx];
     float value = bdata[outer * fullDim + d];
     float gate = bdata[outer * fullDim + halfDim + d];
-    float sig = 1.0 / (1.0 + exp(-value));
-    float swish = value * sig;
-    float swish_deriv = sig + value * sig * (1.0 - sig);
-    c[outer * fullDim + d] = grad * gate * swish_deriv;
-    c[outer * fullDim + halfDim + d] = grad * swish;
+    // The activation is on the GATE (second half): out = value * f(gate), as the CPU engine, CUDA, OpenCL and Metal
+    // compute it. This applied f to the value and multiplied by the gate.
+    float sig = 1.0 / (1.0 + exp(-gate));
+    float swish = gate * sig;
+    float swish_deriv = sig + gate * sig * (1.0 - sig);
+    c[outer * fullDim + d] = grad * swish;
+    c[outer * fullDim + halfDim + d] = grad * value * swish_deriv;
 }";
 
     public static string ReluDerivative => Header + TwoBufferLayout + @"
@@ -1318,7 +1447,10 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= batchSize * numClasses) return;
     uint batch = idx / numClasses; uint cls = idx % numClasses;
-    b[idx] = (uint(a[batch]) == cls) ? 1.0 : 0.0;
+    // The index truncated toward zero, as CUDA and OpenCL's (int) cast. uint() of a negative float is undefined in
+    // GLSL (an AMD driver gave 0, so the ignore-index -1 selected class 0); a negative or NaN index selects nothing.
+    float t = trunc(a[batch]);
+    b[idx] = (t >= 0.0 && t < float(numClasses) && uint(t) == cls) ? 1.0 : 0.0;
 }";
 
     public static string DiagKernel => Header + TwoBufferLayout + @"
@@ -1753,20 +1885,20 @@ void main() {
     b[idx] = fract(a[idx]);
 }";
 
-    public static string SinKernel => Header + TwoBufferLayout + @"
+    public static string SinKernel => Header + TwoBufferLayout + AccurateTrigFunctions + @"
 layout(push_constant) uniform Params { uint size; };
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= size) return;
-    b[idx] = sin(a[idx]);
+    b[idx] = acc_sin(a[idx]);
 }";
 
-    public static string CosKernel => Header + TwoBufferLayout + @"
+    public static string CosKernel => Header + TwoBufferLayout + AccurateTrigFunctions + @"
 layout(push_constant) uniform Params { uint size; };
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= size) return;
-    b[idx] = cos(a[idx]);
+    b[idx] = acc_cos(a[idx]);
 }";
 
     public static string BroadcastSubLast => Header + ThreeBufferLayout + @"
@@ -2437,11 +2569,13 @@ void main() {
     uint total = batch * channels * outH * outW;
     if (idx >= total) return;
     uint ow = idx % outW; uint oh = (idx / outW) % outH; uint ch = (idx / (outW * outH)) % channels; uint batchIndex = idx / (outW * outH * channels);
-    float h_ratio = (outH > 1) ? float(inH - 1) / float(outH - 1) : 0.0;
-    float w_ratio = (outW > 1) ? float(inW - 1) / float(outW - 1) : 0.0;
-    float h_in = float(oh) * h_ratio; float w_in = float(ow) * w_ratio;
-    uint h0 = uint(h_in); uint h1 = min(h0 + 1, inH - 1); uint w0 = uint(w_in); uint w1 = min(w0 + 1, inW - 1);
-    float hd = h_in - float(h0); float wd = w_in - float(w0);
+    // align_corners=False (half-pixel centres), as CpuEngine.TensorUpsampleBilinear and PyTorch's default: the source
+    // coordinate clamps at 0 below and the far neighbour at the last row/column.
+    float srcH = (float(oh) + 0.5) * float(inH) / float(outH) - 0.5;
+    float srcW = (float(ow) + 0.5) * float(inW) / float(outW) - 0.5;
+    uint h0 = uint(max(0, int(floor(srcH)))); uint h1 = min(h0 + 1, inH - 1);
+    uint w0 = uint(max(0, int(floor(srcW)))); uint w1 = min(w0 + 1, inW - 1);
+    float hd = max(0.0, srcH - float(h0)); float wd = max(0.0, srcW - float(w0));
     uint base_idx = (batchIndex * channels + ch) * inH * inW;
     b[idx] = (1-hd)*(1-wd)*a[base_idx+h0*inW+w0] + (1-hd)*wd*a[base_idx+h0*inW+w1] + hd*(1-wd)*a[base_idx+h1*inW+w0] + hd*wd*a[base_idx+h1*inW+w1];
 }";

@@ -520,6 +520,148 @@ public abstract class TorchModelOpsGpuTestsBase
         }
     }
 
+    [SkippableTheory]
+    [InlineData(3, 5)]
+    [InlineData(5, 3)]
+    [InlineData(1, 6)]
+    public void CausalFlashAttention_WithUnequalLengths_MatchesCpu(int seqQ, int seqK)
+    {
+        // FlashAttention's causal mask is top-left (key j <= query i), on the CPU and the CUDA/OpenCL kernels; the KV-cache
+        // offset i + (seqK - seqQ) belongs to the GQA/SDPA entry points. Vulkan ran FlashAttention through its SDPA
+        // kernel (bottom-right) and its softmax statistics through a top-left one, so a rectangular causal call disagreed
+        // with the CPU in the output and the gradients.
+        var gpu = GpuOrSkip();
+        var cpu = new CpuEngine();
+        const int b = 1, h = 2, d = 4;
+        var q = Rand(81, 1.0, b, h, seqQ, d);
+        var k = Rand(82, 1.0, b, h, seqK, d);
+        var v = Rand(83, 1.0, b, h, seqK, d);
+        var g = Rand(84, 1.0, b, h, seqQ, d);
+        double scale = 1.0 / Math.Sqrt(d);
+
+        var cy = cpu.FlashAttention(q, k, v, scale, true, out var cStats);
+        cpu.FlashAttentionBackward(g, q, k, v, cy, cStats, scale, true, out var cdq, out var cdk, out var cdv);
+        var gy = gpu.FlashAttention(Copy(q), Copy(k), Copy(v), scale, true, out var gStats);
+        gpu.FlashAttentionBackward(Copy(g), Copy(q), Copy(k), Copy(v), gy, gStats, scale, true,
+            out var gdq, out var gdk, out var gdv);
+
+        string what = $"FlashAttention causal seqQ={seqQ} seqK={seqK}";
+        AssertClose(what + " output", cy.ToArray(), gy.ToArray(), 1e-5);
+        AssertClose(what + " stats", cStats.ToArray(), gStats.ToArray(), 1e-5);
+        AssertClose(what + " dQ", cdq.ToArray(), gdq.ToArray(), 1e-4);
+        AssertClose(what + " dK", cdk.ToArray(), gdk.ToArray(), 1e-4);
+        AssertClose(what + " dV", cdv.ToArray(), gdv.ToArray(), 1e-4);
+    }
+
+    [SkippableFact]
+    public void Acosh_IsNaNBelowOne_AsOnTheCpu()
+    {
+        // acosh's domain edge: NaN below 1 and for NaN, 0 at 1, +Inf at +Inf. Metal clamped the input to 1 (so 0 below
+        // it), and GLSL/WGSL acosh are undefined below 1; each kernel now says NaN explicitly.
+        var gpu = GpuOrSkip();
+        var values = new[] { -2f, -0f, 0f, 0.5f, 0.999f, 1f, 1.0001f, 2f, 1e10f, float.PositiveInfinity, float.NaN, float.NegativeInfinity };
+        var cpu = new CpuEngine().TensorAcosh(new Tensor<float>((float[])values.Clone(), new[] { values.Length })).ToArray();
+        var device = gpu.TensorAcosh(gpu.TensorMultiplyScalar(new Tensor<float>((float[])values.Clone(), new[] { values.Length }), 1f)).ToArray();
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (float.IsNaN(cpu[i]))
+                Assert.True(float.IsNaN(device[i]), $"acosh({values[i]}): gpu {device[i]}, cpu NaN");
+            else if (float.IsInfinity(cpu[i]))
+                Assert.Equal(cpu[i], device[i]);
+            else
+                Assert.True(Math.Abs(cpu[i] - device[i]) <= 1e-5 * Math.Max(1.0, Math.Abs(cpu[i])),
+                    $"acosh({values[i]}): gpu {device[i]}, cpu {cpu[i]}");
+        }
+    }
+
+    [SkippableFact]
+    public void LogSoftminOverANonLastAxis_OwnsItsDeviceResult()
+    {
+        // The non-last-axis path moves the axis last and back with device permutes. Its result was a host-array tensor
+        // whose device copy lived only in the activation cache, so the backward's read of it downloaded once that entry
+        // was evicted (ComposedOps_MatchCpu_AndStayOnDevice failed on Vulkan under cache pressure).
+        var gpu = GpuOrSkip();
+        var x = gpu.TensorMultiplyScalar(Rand(52, 3.0, 4, 9), 1f);
+        var y = gpu.TensorLogSoftmin(x, 0);
+        Assert.NotNull(y._gpuBuffer);
+        Assert.Null(y.GetBackingArrayForCacheLookupUnsafe());
+        var cpu = new CpuEngine().TensorLogSoftmin(Rand(52, 3.0, 4, 9), 0).ToArray();
+        AssertClose("TensorLogSoftmin axis 0", cpu, y.ToArray(), 2e-6);
+    }
+
+    [SkippableFact]
+    public void GatedLinearUnits_ActOnTheGate_AsOnTheCpu()
+    {
+        // GeGLU/SwiGLU/ReGLU are value * f(gate), the activation on the SECOND half. Vulkan and WebGPU applied f to the
+        // first half and multiplied by the second (gpu 0.115 vs cpu 0.163 on the parity sweep's [2,3,4]).
+        // Values only: residency is not the point here, and a fixture without a device GLU backward downloads.
+        var gpu = GpuOrSkip();
+        var cpu = new CpuEngine();
+        foreach (var (name, op, seed) in new (string, Func<IEngine, Tensor<float>, Tensor<float>>, int)[]
+        {
+            ("GeGLU", (e, x) => e.GeGLU(x, -1), 61), ("SwiGLU", (e, x) => e.SwiGLU(x, -1), 62), ("ReGLU", (e, x) => e.ReGLU(x, -1), 63),
+        })
+        {
+            var input = Rand(seed, 2.0, 2, 3, 8);
+            var g = Rand(seed + 10, 1.0, 2, 3, 4);
+            float[] Grad(IEngine e, Tensor<float> x, out float[] y)
+            {
+                using var tape = new GradientTape<float>();
+                var output = op(e, x);
+                y = output.ToArray();
+                var loss = e.ReduceSum(e.TensorMultiply(output, Copy(g)), new[] { 0, 1, 2 }, keepDims: false);
+                return tape.ComputeGradients(loss, new[] { x })[x].ToArray();
+            }
+            var cx = Copy(input);
+            var gx = gpu.TensorMultiplyScalar(Copy(input), 1f);
+            var cGrad = Grad(cpu, cx, out var cY);
+            var gGrad = Grad(gpu, gx, out var gY);
+            AssertClose(name + " forward", cY, gY, 1e-5);
+            AssertClose(name + " gradient", cGrad, gGrad, 1e-4);
+        }
+    }
+
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(7)]
+    public void Eye_HasOnesOnTheWholeDiagonal(int n)
+    {
+        // Vulkan pushed the element count n * n where its shader reads the side n, so only [0, 0] was set.
+        var gpu = GpuOrSkip();
+        var expected = new CpuEngine().TensorEye<float>(n).ToArray();
+        AssertClose($"eye({n})", expected, ((IEngine)gpu).TensorEye<float>(n).ToArray(), 0);
+    }
+
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(300)]
+    [InlineData(4096)]
+    [InlineData(70001)]
+    public void SumOfSquaresAndDotProduct_ReduceTheWholeVector(int length)
+    {
+        // Vulkan's DotProduct ran a SPIR-V kernel that only formed the products: result[0] was x[0]^2 (0.377 for a sum
+        // of squares of 1371.4), and the other invocations wrote past the one-element result.
+        var gpu = GpuOrSkip();
+        var x = Rand(91, 1.0, length);
+        var y = Rand(92, 1.0, length);
+        double sumSq = 0, dot = 0;
+        float[] xs = x.ToArray(), ys = y.ToArray();
+        for (int i = 0; i < length; i++) { sumSq += (double)xs[i] * xs[i]; dot += (double)xs[i] * ys[i]; }
+        float gotSumSq = ((IEngine)gpu).TensorSumOfSquares(gpu.TensorMultiplyScalar(Copy(x), 1f));
+        Assert.True(Math.Abs(gotSumSq - sumSq) <= 1e-4 * Math.Max(1, sumSq), $"sum of squares ({length}): gpu {gotSumSq}, cpu {sumSq}");
+
+        var backend = gpu.GetBackend()!;
+        using var a = backend.AllocateBuffer(xs);
+        using var b = backend.AllocateBuffer(ys);
+        // A guard past the one-element result: a kernel writing out of bounds lands here first.
+        using var result = backend.AllocateBuffer(new float[] { 123f, 7f, 7f, 7f });
+        backend.DotProduct(a, b, result, length);
+        var got = backend.DownloadBuffer(result);
+        Assert.True(Math.Abs(got[0] - dot) <= 1e-4 * Math.Max(1, Math.Abs(dot)), $"dot ({length}): gpu {got[0]}, cpu {dot}");
+        for (int i = 1; i < 4; i++) Assert.True(got[i] == 7f, $"dot ({length}) wrote past its result: guard[{i}] = {got[i]}");
+    }
+
     [SkippableFact]
     public void ComposedOps_MatchCpu_AndStayOnDevice()
     {

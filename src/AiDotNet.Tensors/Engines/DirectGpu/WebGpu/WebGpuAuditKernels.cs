@@ -26,7 +26,7 @@ struct P { batch: i32, L: i32, Lp: i32, pad: i32 };
   outp[idx] = inp[b * pc.L + src];
 }";
 
-    public static string StftMagPhase => @"
+    public static string StftMagPhase => WebGpuSpectralPerfKernels.IeeeAtan2Function + @"
 @group(0) @binding(0) var<storage, read> padded : array<f32>;
 @group(0) @binding(1) var<storage, read> window : array<f32>;
 @group(0) @binding(2) var<storage, read_write> mag : array<f32>;
@@ -53,7 +53,7 @@ struct P { batch: i32, Lp: i32, nFft: i32, hop: i32, numFrames: i32, numFreqs: i
     m = m + k; if (m >= pc.nFft) { m = m - pc.nFft; }
   }
   let outOff = b * pc.numFreqs * pc.numFrames + k * pc.numFrames + frame;
-  mag[outOff] = sqrt(re * re + im * im); phase[outOff] = atan2(im, re);
+  mag[outOff] = sqrt(re * re + im * im); phase[outOff] = ieee_atan2(im, re);
 }";
 
     public static string PhaseVocoder => @"

@@ -72,6 +72,18 @@ public sealed class VulkanGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBuffer
     /// <inheritdoc/>
     void IPoolableGpuBuffer.Release()
     {
+        // Already released: the memory was freed and the hold settled once.
+        if (Storage.Handle == IntPtr.Zero && Staging.Handle == IntPtr.Zero) return;
+        // Released is final, as OpenCL's pool state, WebGPU's id and Metal's handle make it. A live buffer released by
+        // its owner (a compiled plan handing its private gradients back for inference) used to stay undisposed, so the
+        // Dispose that followed parked the destroyed storage in the pool, and the next allocation of its size got a
+        // null VkBuffer: "Staging buffer handle is invalid after allocation", or a result whose download failed.
+        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            GC.SuppressFinalize(this);
+            long charge = System.Threading.Interlocked.Exchange(ref _reclaimCharge, 0);
+            if (charge > 0) DeviceMemoryReclaim.OnDeviceRelease(charge, _reclaimEpoch);
+        }
         _memory.OnFreed();
         Storage.Dispose();
         Staging.Dispose();
@@ -95,7 +107,11 @@ public sealed class VulkanGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBuffer
     /// </summary>
     internal static void ReleaseAndDrain(params IGpuBuffer?[] lastBuffers)
     {
-        foreach (var buffer in lastBuffers) buffer?.Dispose();
+        // Released now even inside an open DeferredScope: queued, they would be parked after the drain below.
+        using (Gpu.GpuBufferReleaseDeferral.Suspend())
+        {
+            foreach (var buffer in lastBuffers) buffer?.Dispose();
+        }
         PendingFrees.Drain();
         Pool.DrainAll();
     }
@@ -141,6 +157,13 @@ public sealed class VulkanGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBuffer
 
     /// <inheritdoc/>
     public IntPtr Handle => Storage.Handle;
+
+    /// <summary>
+    /// Whether this wrapper, or the buffer it is a view of, was disposed. A disposed buffer's storage is parked in the
+    /// pool (its handle stays valid and goes to the next allocation of its size), so the handle alone cannot tell.
+    /// </summary>
+    internal bool IsDisposed =>
+        System.Threading.Volatile.Read(ref _disposed) != 0 || (_viewParent is { } parent && parent.IsDisposed);
 
     internal VulkanGpuBuffer(VulkanBuffer storage, VulkanBuffer staging, int size)
     {
@@ -327,6 +350,12 @@ public sealed class VulkanGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBuffer
         if (charge > 0) DeviceMemoryReclaim.OnDeviceRelease(charge, _reclaimEpoch);
         var batchOwner = System.Threading.Interlocked.Exchange(ref _batchUploadOwner, null);
         if (batchOwner is not null && batchOwner.TryDeferDisposedBatchUpload(this))
+            return;
+        // A DeferredScope replays its recorded uploads and kernels at Execute, so a buffer an op disposed while
+        // recording is still read by the replay. Pooled now, the next allocation of its size took it while recording:
+        // TensorMatMul(a, b) uploaded b, released it, uploaded a into the same buffer, and the replay computed a * a.
+        // Hold the release to the scope's end, as CUDA and OpenCL do.
+        if (Gpu.GpuBufferReleaseDeferral.IsActive && Gpu.GpuBufferReleaseDeferral.TryDefer(() => ReleaseWhenIdle(this)))
             return;
         ReleaseWhenIdle(this);
     }

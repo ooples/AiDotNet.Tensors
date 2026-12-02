@@ -52,12 +52,17 @@ public partial class CpuEngine
         InPlaceEager(this, target, opName, op);
     }
 
-    private static void InPlaceEager<U>(IEngine engine, Tensor<U> target, string opName, Func<IEngine, Tensor<U>, Tensor<U>> op)
+    /// <summary>The engine that can keep a taped in-place write's snapshot in its own device storage (null: the CPU
+    /// engine, whose snapshot is an ordinary clone).</summary>
+    private protected virtual DirectGpuTensorEngine? InPlaceSnapshotEngine => null;
+
+    private static void InPlaceEager<U>(IEngine engine, Tensor<U> target, string opName, Func<IEngine, Tensor<U>, Tensor<U>> op,
+        DirectGpuTensorEngine? snapshotEngine = null)
     {
         // Under a tape the target's history moves to a snapshot of its current value (the op's recorded input keeps
         // the pre-write value its backward needs, and the producer's gradient stays the old value's), and the write
         // is recorded snapshot -> target.
-        var old = DifferentiableOps.RebaseForInPlace(target);
+        var old = DifferentiableOps.RebaseForInPlace(target, snapshotEngine);
         bool record = old is not null;
         var result = op(engine, old ?? target);
         if (!ShapesEqual(result._shape, target._shape))

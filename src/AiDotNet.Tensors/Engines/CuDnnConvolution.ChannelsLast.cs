@@ -323,6 +323,7 @@ public sealed partial class CuDnnConvolution
             {
                 var perf = Marshal.PtrToStructure<CuDnnNative.CudnnConvolutionAlgoPerf>(results + i * size);
                 if (perf.Status != CuDnnNative.CudnnStatus.Success) continue;
+                if (!KeepsNonFiniteLocal(pass, perf.Algo)) continue;
                 if ((ulong)perf.Memory > _workspaceSize) continue;
                 if (deterministic && perf.Determinism == 0) continue;
                 bool tensorOp = perf.MathType is CuDnnNative.CudnnMathType.TensorOp
@@ -393,6 +394,7 @@ public sealed partial class CuDnnConvolution
                 {
                     var perf = Marshal.PtrToStructure<CuDnnNative.CudnnConvolutionAlgoPerf>(results + i * size);
                     if (perf.Status != CuDnnNative.CudnnStatus.Success || perf.Time < 0) continue;
+                    if (!KeepsNonFiniteLocal(pass, perf.Algo)) continue;
                     if ((ulong)perf.Memory > ChannelsLastMaxWorkspace) continue;
                     if (deterministic && perf.Determinism == 0) continue;
                     bool tensorOp = perf.MathType is CuDnnNative.CudnnMathType.TensorOp

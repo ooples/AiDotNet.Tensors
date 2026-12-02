@@ -58,6 +58,54 @@ public class VulkanBufferPoolTests
     }
 
     [SkippableFact]
+    public void NativelyReleasedBuffer_IsNotParked_WhenItsOwnerDisposesItLater()
+    {
+        // A compiled plan hands its private gradient buffers back for inference with IPoolableGpuBuffer.Release while a
+        // tensor still holds them; that tensor's Dispose then parked the destroyed storage, and the next allocation of
+        // its size got a null VkBuffer (LSTM, conv and MLP tests failing after InferenceWorkspaceHandoffTests).
+        var backend = BackendOrSkip();
+        const int size = OddSize + 57;
+        var released = backend.AllocateBuffer(size);
+        ((IPoolableGpuBuffer)released).Release();
+        released.Dispose();
+
+        using var next = backend.AllocateBuffer(new float[size]);
+        Assert.NotEqual(IntPtr.Zero, next.Handle);
+        var data = Enumerable.Range(0, size).Select(i => (float)i).ToArray();
+        using var uploaded = backend.AllocateBuffer(data);
+        Assert.Equal(data, backend.DownloadBuffer(uploaded));
+    }
+
+    [SkippableFact]
+    public void ReleasedBuffer_IsNotReused_WhileADeferredScopeHoldsReleases()
+    {
+        // A DeferredScope replays its recorded uploads and kernels at Execute, so a buffer disposed while recording is
+        // still read then. Reused while recording, TensorMatMul(a, b) uploaded a into the buffer b had been released
+        // from, and the replay computed a * a (DeferredScope_MatMulThenRmsNorm_MaterializesSameAsEager).
+        var backend = BackendOrSkip();
+        const int size = OddSize + 31;
+        IntPtr handle;
+        AiDotNet.Tensors.Engines.Gpu.GpuBufferReleaseDeferral.Begin();
+        try
+        {
+            var first = backend.AllocateBuffer(size);
+            handle = first.Handle;
+            first.Dispose();
+            using var second = backend.AllocateBuffer(size);
+            Assert.NotEqual(handle, second.Handle);
+        }
+        finally
+        {
+            AiDotNet.Tensors.Engines.Gpu.GpuBufferReleaseDeferral.EndAndRelease();
+        }
+
+        // Released at the scope's end (with the second), so one of the next two allocations of the size takes it.
+        using var third = backend.AllocateBuffer(size);
+        using var fourth = backend.AllocateBuffer(size);
+        Assert.Contains(handle, new[] { third.Handle, fourth.Handle });
+    }
+
+    [SkippableFact]
     public void TwoLiveBuffers_OfOneSize_NeverShareStorage()
     {
         var backend = BackendOrSkip();

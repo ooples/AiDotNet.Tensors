@@ -243,20 +243,32 @@ public sealed partial class VulkanBackend
             new IGpuBuffer[] { specRe, specIm, window, result, windowSum },
             new uint[] { (uint)batch, (uint)numFrames, (uint)nFft, (uint)hop, (uint)outputLength, (uint)center });
     }
+    // A disposed operand's storage is parked in the pool, not freed, so its handle still binds: the launch would read or
+    // write whichever tensor the next allocation of that size handed it to. Refuse before recording, as OpenCL, CUDA
+    // and HIP do.
+    private static void RequireLiveStftBuffers(params IGpuBuffer[] buffers)
+    {
+        foreach (var buffer in buffers)
+            if (AsVulkan(buffer).IsDisposed)
+                throw new ObjectDisposedException(nameof(IGpuBuffer), "An STFT backward operand was released before launch.");
+    }
     public void StftBackwardFrames(IGpuBuffer grad, IGpuBuffer magnitude, IGpuBuffer phase, IGpuBuffer frameGrad, int batch, int nFft, int numFrames, int numFreqs, int phaseTarget)
     {
+        RequireLiveStftBuffers(grad, magnitude, phase, frameGrad);
         GlslDispatchN(VulkanAuditKernels.StftBackwardFrames, GpuBufferCapacity.RequireStftFrames(grad, magnitude, phase, frameGrad, batch, nFft, numFrames, numFreqs, phaseTarget),
             new IGpuBuffer[] { grad, magnitude, phase, frameGrad },
             new uint[] { (uint)batch, (uint)nFft, (uint)numFrames, (uint)numFreqs, (uint)phaseTarget });
     }
     public void StftBackwardSignal(IGpuBuffer frameGrad, IGpuBuffer window, IGpuBuffer gradSignal, int batch, int length, int pad, int nFft, int hop, int numFrames)
     {
+        RequireLiveStftBuffers(frameGrad, window, gradSignal);
         GlslDispatchN(VulkanAuditKernels.StftBackwardSignal, GpuBufferCapacity.RequireStftSignal(frameGrad, window, gradSignal, batch, length, pad, nFft, hop, numFrames),
             new IGpuBuffer[] { frameGrad, window, gradSignal },
             new uint[] { (uint)batch, (uint)length, (uint)pad, (uint)nFft, (uint)hop, (uint)numFrames });
     }
     public void StftBackwardWindow(IGpuBuffer frameGrad, IGpuBuffer signal, IGpuBuffer gradWindow, int batch, int length, int pad, int nFft, int hop, int numFrames)
     {
+        RequireLiveStftBuffers(frameGrad, signal, gradWindow);
         GlslDispatchN(VulkanAuditKernels.StftBackwardWindow, GpuBufferCapacity.RequireStftWindow(frameGrad, signal, gradWindow, batch, length, pad, nFft, hop, numFrames),
             new IGpuBuffer[] { frameGrad, signal, gradWindow },
             new uint[] { (uint)batch, (uint)length, (uint)pad, (uint)nFft, (uint)hop, (uint)numFrames });
@@ -354,7 +366,13 @@ public sealed partial class VulkanBackend
     public void Stack2(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int sz) => GlslBinaryOp(VulkanGlslKernels.Stack2Glsl, a, b, o, sz * 2, sizeof(uint));
     public void PixelShuffle(IGpuBuffer i, IGpuBuffer o, int ba, int ch, int ih, int iw, int sc) => GlslUnaryOp(VulkanGlslKernels.PixelShuffleGlsl, i, o, ba * ch * ih * sc * iw * sc, new uint[] { (uint)ba, (uint)ch, (uint)ih, (uint)iw, (uint)sc }, 5 * sizeof(uint));
     public void PixelShuffleBackward(IGpuBuffer go, IGpuBuffer gi, int ba, int ch, int ih, int iw, int sc) => GlslUnaryOp(VulkanGlslKernels.PixelShuffleBackwardGlsl, go, gi, ba * ch * sc * sc * ih * iw, new uint[] { (uint)ba, (uint)ch, (uint)ih, (uint)iw, (uint)sc }, 5 * sizeof(uint));
-    public void EyeKernel(IGpuBuffer o, int n) => GlslGenerateOp(VulkanGlslKernels.EyeKernelGlsl, o, n * n, sizeof(uint));
+    // The shader's push constant is n, the side: the size-only overload pushed the element count n * n, so only element 0
+    // landed on the "diagonal" and every other diagonal entry came back 0.
+    public void EyeKernel(IGpuBuffer o, int n)
+    {
+        if (n <= 0) return;
+        GlslGenerateOp(VulkanGlslKernels.EyeKernelGlsl, o, checked(n * n), new[] { (uint)n }, sizeof(uint));
+    }
     public void OneHotKernel(IGpuBuffer idx, IGpuBuffer o, int bs, int nc) => GlslUnaryOp(VulkanGlslKernels.OneHotKernel, idx, o, bs * nc, new uint[] { (uint)bs, (uint)nc }, 2 * sizeof(uint));
     public void MaskedFillKernel(IGpuBuffer i, IGpuBuffer m, IGpuBuffer o, float fv, int sz) => GlslBinaryOp(VulkanGlslKernels.MaskedFillKernel, i, m, o, sz, new uint[] { FloatBits(fv), (uint)sz }, sizeof(float) + sizeof(uint));
     public void IndexSelect(IGpuBuffer i, IGpuBuffer idx, IGpuBuffer o, int ni, int isz) => GlslBinaryOp(VulkanGlslKernels.IndexSelectGlsl, i, idx, o, ni * isz, new uint[] { (uint)ni, (uint)isz }, 2 * sizeof(uint));

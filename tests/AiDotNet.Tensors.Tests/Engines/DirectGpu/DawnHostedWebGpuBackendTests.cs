@@ -130,6 +130,165 @@ public sealed class DawnHostedWebGpuBackendTests
     }
 
     [SkippableFact]
+    public void Acosh_IsNaNBelowOne_AsOnTheCpu()
+    {
+        // WGSL acosh is undefined below 1; the kernel says NaN there explicitly, as the CPU engine does.
+        var backend = DawnHostedWebGpu.BackendOrSkip();
+        using var direct = new DirectGpuEngine(backend, borrowsBackend: true);
+        using var gpu = new DirectGpuTensorEngine(direct);
+        var values = new[] { -2f, 0f, 0.5f, 0.999f, 1f, 1.0001f, 2f, 1e10f, float.PositiveInfinity, float.NaN };
+        var cpu = new CpuEngine().TensorAcosh(new AiDotNet.Tensors.LinearAlgebra.Tensor<float>((float[])values.Clone(), new[] { values.Length })).ToArray();
+        var device = gpu.TensorAcosh(new AiDotNet.Tensors.LinearAlgebra.Tensor<float>((float[])values.Clone(), new[] { values.Length })).ToArray();
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (float.IsNaN(cpu[i])) Assert.True(float.IsNaN(device[i]), $"acosh({values[i]}): gpu {device[i]}, cpu NaN");
+            else if (float.IsInfinity(cpu[i])) Assert.Equal(cpu[i], device[i]);
+            else Assert.True(Math.Abs(cpu[i] - device[i]) <= 1e-5 * Math.Max(1.0, Math.Abs(cpu[i])), $"acosh({values[i]}): gpu {device[i]}, cpu {cpu[i]}");
+        }
+    }
+
+    [SkippableTheory]
+    [InlineData(3, 5)]
+    [InlineData(5, 3)]
+    [InlineData(1, 6)]
+    public void CausalFlashAttention_WithUnequalLengths_MatchesCpu(int seqQ, int seqK)
+    {
+        // FlashAttention's causal mask is top-left (key j <= query i) on the CPU and the CUDA/OpenCL kernels. WebGPU ran
+        // its forward through the SDPA kernel's KV-cache alignment (bottom-right) and its backward top-left.
+        var backend = DawnHostedWebGpu.BackendOrSkip();
+        using var direct = new DirectGpuEngine(backend, borrowsBackend: true);
+        using var gpu = new DirectGpuTensorEngine(direct);
+        var cpu = new CpuEngine();
+        var rng = new Random(81);
+        AiDotNet.Tensors.LinearAlgebra.Tensor<float> Rand(int s)
+        {
+            var data = new float[2 * s * 4];
+            for (int i = 0; i < data.Length; i++) data[i] = (float)(rng.NextDouble() * 2 - 1);
+            return new AiDotNet.Tensors.LinearAlgebra.Tensor<float>(data, new[] { 1, 2, s, 4 });
+        }
+        AiDotNet.Tensors.LinearAlgebra.Tensor<float> Copy(AiDotNet.Tensors.LinearAlgebra.Tensor<float> t)
+            => new(t.ToArray(), (int[])t._shape.Clone());
+        var q = Rand(seqQ); var k = Rand(seqK); var v = Rand(seqK); var g = Rand(seqQ);
+        double scale = 0.5;
+        var cy = cpu.FlashAttention(q, k, v, scale, true, out var cStats);
+        cpu.FlashAttentionBackward(g, q, k, v, cy, cStats, scale, true, out var cdq, out var cdk, out var cdv);
+        var gy = gpu.FlashAttention(Copy(q), Copy(k), Copy(v), scale, true, out var gStats);
+        gpu.FlashAttentionBackward(Copy(g), Copy(q), Copy(k), Copy(v), gy, gStats, scale, true, out var gdq, out var gdk, out var gdv);
+        void Close(string what, AiDotNet.Tensors.LinearAlgebra.Tensor<float> expected, AiDotNet.Tensors.LinearAlgebra.Tensor<float> actual)
+        {
+            float[] e = expected.ToArray(), a = actual.ToArray();
+            for (int i = 0; i < e.Length; i++)
+                Assert.True(Math.Abs(e[i] - a[i]) <= 1e-4, $"{what} seqQ={seqQ} seqK={seqK} [{i}]: gpu {a[i]}, cpu {e[i]}");
+        }
+        Close("output", cy, gy); Close("stats", cStats, gStats);
+        Close("dQ", cdq, gdq); Close("dK", cdk, gdk); Close("dV", cdv, gdv);
+    }
+
+    [SkippableTheory]
+    [InlineData("GeGLU")]
+    [InlineData("SwiGLU")]
+    [InlineData("ReGLU")]
+    public void GatedLinearUnits_ActOnTheGate_AsOnTheCpu(string op)
+    {
+        // value * f(gate), the activation on the second half; the WGSL kernels applied f to the first half.
+        var backend = DawnHostedWebGpu.BackendOrSkip();
+        using var direct = new DirectGpuEngine(backend, borrowsBackend: true);
+        using var gpu = new DirectGpuTensorEngine(direct);
+        var rng = new Random(61);
+        var data = new float[2 * 3 * 8];
+        for (int i = 0; i < data.Length; i++) data[i] = (float)(rng.NextDouble() * 4 - 2);
+        AiDotNet.Tensors.LinearAlgebra.Tensor<float> Run(IEngine e)
+        {
+            var x = new AiDotNet.Tensors.LinearAlgebra.Tensor<float>((float[])data.Clone(), new[] { 2, 3, 8 });
+            return op switch { "GeGLU" => e.GeGLU(x, -1), "SwiGLU" => e.SwiGLU(x, -1), _ => e.ReGLU(x, -1) };
+        }
+        float[] expected = Run(new CpuEngine()).ToArray(), actual = Run(gpu).ToArray();
+        for (int i = 0; i < expected.Length; i++)
+            Assert.True(Math.Abs(expected[i] - actual[i]) <= 1e-5 * Math.Max(1.0, Math.Abs(expected[i])),
+                $"{op}[{i}]: gpu {actual[i]}, cpu {expected[i]}");
+    }
+
+    [SkippableFact]
+    public void EyeAndDotProduct_MatchTheCpu()
+    {
+        // Pins the WebGPU equivalents of the Vulkan eye (push constant) and dot-product (no reduction) defects.
+        var backend = DawnHostedWebGpu.BackendOrSkip();
+        using var direct = new DirectGpuEngine(backend, borrowsBackend: true);
+        using var gpu = new DirectGpuTensorEngine(direct);
+        Assert.Equal(new CpuEngine().TensorEye<float>(5).ToArray(), ((IEngine)gpu).TensorEye<float>(5).ToArray());
+        var rng = new Random(91);
+        var x = new float[70001];
+        double expected = 0;
+        for (int i = 0; i < x.Length; i++) { x[i] = (float)(rng.NextDouble() * 2 - 1); expected += (double)x[i] * x[i]; }
+        float got = ((IEngine)gpu).TensorSumOfSquares(new AiDotNet.Tensors.LinearAlgebra.Tensor<float>(x, new[] { x.Length }));
+        Assert.True(Math.Abs(got - expected) <= 1e-4 * expected, $"sum of squares: gpu {got}, cpu {expected}");
+    }
+
+    [SkippableFact]
+    public void HuberAndContrastiveLosses_MatchTheReference()
+    {
+        // WebGPU's Huber was SmoothL1 (the loss and gradient divided by delta), and its contrastive loss swapped the
+        // labels and dropped the halves (CUDA and OpenCL: label 0 pulls the pair together, 1 pushes it past the margin).
+        var backend = DawnHostedWebGpu.BackendOrSkip();
+        var rng = new Random(17);
+        float[] Inputs(int n) { var v = new float[n]; for (int i = 0; i < n; i++) v[i] = (float)(rng.NextDouble() * 4 - 2); return v; }
+
+        const int n = 1000;
+        const float delta = 0.75f;
+        var p = Inputs(n);
+        var t = Inputs(n);
+        using var pb = backend.AllocateBuffer(p);
+        using var tb = backend.AllocateBuffer(t);
+        double huber = 0;
+        for (int i = 0; i < n; i++)
+        {
+            double d = p[i] - t[i], a = Math.Abs(d);
+            huber += a <= delta ? 0.5 * d * d : delta * (a - 0.5 * delta);
+        }
+        Assert.Equal(huber / n, backend.HuberLoss(pb, tb, n, delta), 3);
+        using var hg = backend.AllocateBuffer(n);
+        backend.HuberBackward(pb, tb, hg, n, delta);
+        var hgr = backend.DownloadBuffer(hg);
+        for (int i = 0; i < n; i++)
+        {
+            double d = p[i] - t[i];
+            double expected = (Math.Abs(d) <= delta ? d : delta * Math.Sign(d)) / n;
+            Assert.True(Math.Abs(expected - hgr[i]) <= 1e-6, $"huber grad[{i}]: expected {expected}, got {hgr[i]}");
+        }
+
+        const int batch = 3, dim = 7;
+        const float margin = 2.5f;
+        var a1 = Inputs(batch * dim);
+        var b1 = Inputs(batch * dim);
+        var labels = new float[] { 0f, 1f, 1f };
+        using var ab = backend.AllocateBuffer(a1);
+        using var bb = backend.AllocateBuffer(b1);
+        using var lb = backend.AllocateBuffer(labels);
+        double total = 0;
+        var g1 = new double[batch * dim];
+        for (int s = 0; s < batch; s++)
+        {
+            double distSq = 0;
+            for (int d = 0; d < dim; d++) { double diff = a1[s * dim + d] - b1[s * dim + d]; distSq += diff * diff; }
+            double dist = Math.Sqrt(distSq), md = Math.Max(0, margin - dist), y = labels[s];
+            total += (1 - y) * 0.5 * distSq + y * 0.5 * md * md;
+            double coeff = (1 - y) - (md > 0 && dist > 1e-7 ? y * (margin - dist) / dist : 0);
+            for (int d = 0; d < dim; d++) g1[s * dim + d] = coeff * (a1[s * dim + d] - b1[s * dim + d]) / batch;
+        }
+        Assert.Equal(total / batch, backend.ContrastiveLoss(ab, bb, lb, batch, dim, margin), 4);
+        using var grad1 = backend.AllocateBuffer(batch * dim);
+        using var grad2 = backend.AllocateBuffer(batch * dim);
+        backend.ContrastiveBackward(ab, bb, lb, grad1, grad2, batch, dim, margin);
+        var r1 = backend.DownloadBuffer(grad1);
+        var r2 = backend.DownloadBuffer(grad2);
+        for (int i = 0; i < batch * dim; i++)
+        {
+            Assert.True(Math.Abs(g1[i] - r1[i]) <= 1e-5, $"contrastive grad1[{i}]: expected {g1[i]}, got {r1[i]}");
+            Assert.True(Math.Abs(g1[i] + r2[i]) <= 1e-5, $"contrastive grad2[{i}]: expected {-g1[i]}, got {r2[i]}");
+        }
+    }
+
+    [SkippableFact]
     public void BorrowedEngineDisposal_PreservesSharedBackend()
     {
         var backend = DawnHostedWebGpu.BackendOrSkip();

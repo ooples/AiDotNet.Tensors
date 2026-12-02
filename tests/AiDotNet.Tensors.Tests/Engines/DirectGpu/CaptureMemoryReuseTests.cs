@@ -12,6 +12,9 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// its later allocations (PyTorch's graph-private pool), instead of every transient staying allocated for the graph's
 /// lifetime. Replays must still compute exactly what the uncaptured body does.
 /// </summary>
+// CUDA graph capture is invalidated by a device-synchronizing call on any other thread (error 901), so capturing
+// classes run with the other GPU classes serialized.
+[Collection("DirectGpuSerial")]
 public class CaptureMemoryReuseTests
 {
     private const int N = 1 << 20;   // 4 MB per scratch buffer

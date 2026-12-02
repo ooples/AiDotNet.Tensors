@@ -472,6 +472,19 @@ public sealed unsafe partial class VulkanBackend
         _transfer.CopyToDevice(vb.Staging, vb.Storage);
     }
 
+    // Copies 32-bit words as raw bits (a NaN payload and a double's halves are preserved).
+    private const string WordCopyKernel = @"#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer A { uint a[]; };
+layout(set = 0, binding = 1) writeonly buffer B { uint b[]; };
+layout(push_constant) uniform P { uint srcOffset; uint dstOffset; uint count; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    b[p.dstOffset + i] = a[p.srcOffset + i];
+}
+";
+
     public void Copy(IGpuBuffer source, int srcOffset, IGpuBuffer destination, int destOffset, int size)
     {
         EnsureInitialized();
@@ -482,9 +495,10 @@ public sealed unsafe partial class VulkanBackend
             throw new ArgumentOutOfRangeException(nameof(srcOffset), "Source offset must be non-negative.");
         if (destOffset < 0)
             throw new ArgumentOutOfRangeException(nameof(destOffset), "Destination offset must be non-negative.");
-        if (srcOffset + size > source.Size)
+        // In long: an int sum wraps for an offset near int.MaxValue and would let an out-of-range copy through.
+        if ((long)srcOffset + size > source.Size)
             throw new ArgumentOutOfRangeException(nameof(size), $"Source offset ({srcOffset}) + size ({size}) exceeds source buffer length ({source.Size}).");
-        if (destOffset + size > destination.Size)
+        if ((long)destOffset + size > destination.Size)
             throw new ArgumentOutOfRangeException(nameof(size), $"Destination offset ({destOffset}) + size ({size}) exceeds destination buffer length ({destination.Size}).");
 
         if (_transfer is null)
@@ -505,11 +519,79 @@ public sealed unsafe partial class VulkanBackend
             return;
         }
 
+        // A whole-word copy runs as a compute dispatch on the deferred queue, ordered with the kernels around it by
+        // the dispatch barriers. The transfer path submits and waits on a fence, which made every device copy (a taped
+        // in-place op's snapshot, a deferred result's clone) a host synchronization.
+        if (width % 4 == 0 && IsGlslCompilerAvailable)
+        {
+            ulong wordsPerElement = width / 4;
+            ulong words = checked((ulong)size * wordsPerElement);
+            ulong srcWord = checked((ulong)srcOffset * wordsPerElement);
+            ulong dstWord = checked((ulong)destOffset * wordsPerElement);
+            // One 256-wide workgroup per 256 words, within the device's X dispatch limit (65535 at minimum); a larger
+            // copy takes the transfer path below.
+            ulong workgroups = (words + 255) / 256;
+            if (words <= int.MaxValue && srcWord <= uint.MaxValue && dstWord <= uint.MaxValue
+                && workgroups <= CopyWorkgroupLimit)
+            {
+                GlslUnaryOp(WordCopyKernel, source, destination, (int)words,
+                    new[] { (uint)srcWord, (uint)dstWord, (uint)words }, 3 * sizeof(uint));
+                return;
+            }
+        }
+
         GpuLaunchProbe.OnLaunch();
+        System.Threading.Interlocked.Increment(ref _transferCopies);
+        // Inside an open batch the copy is recorded into the batch's command buffer. CopyDeviceToDevice resets and
+        // submits the thread's command buffer, which is the batch's, so it would discard the work recorded so far.
+        lock (_computeLock)
+        {
+            if (_batchMode && Environment.CurrentManagedThreadId == _batchOwnerThreadId)
+            {
+                _transfer.RecordDeviceToDevice(_batchThreadRes.CommandBuffer,
+                    src.Storage, checked((ulong)srcOffset * width),
+                    dst.Storage, checked((ulong)destOffset * width),
+                    checked((ulong)size * width));
+                return;
+            }
+        }
         _transfer.CopyDeviceToDevice(
             src.Storage, checked((ulong)srcOffset * width),
             dst.Storage, checked((ulong)destOffset * width),
             checked((ulong)size * width));
+    }
+
+    // The widest compute copy, in workgroups: the device's X dispatch limit, or a lower cap a test sets to reach the
+    // transfer path on a device whose limit admits every copy it can allocate.
+    private uint CopyWorkgroupLimit => s_copyWorkgroupCap.Value is { } cap
+        ? Math.Min(cap, _device.Limits.maxComputeWorkGroupCountX)
+        : _device.Limits.maxComputeWorkGroupCountX;
+
+    private static readonly System.Threading.AsyncLocal<uint?> s_copyWorkgroupCap = new();
+    private long _transferCopies;
+
+    /// <summary>Device copies that took the transfer path (tests).</summary>
+    internal long TransferCopies => System.Threading.Interlocked.Read(ref _transferCopies);
+
+    /// <summary>Caps the compute copy's dispatch width in this execution context until disposed (tests).</summary>
+    internal static IDisposable CapCopyWorkgroups(uint cap)
+    {
+        uint? previous = s_copyWorkgroupCap.Value;
+        s_copyWorkgroupCap.Value = cap;
+        return new CopyWorkgroupCapScope(previous);
+    }
+
+    private sealed class CopyWorkgroupCapScope : IDisposable
+    {
+        private readonly uint? _previous;
+        private bool _disposed;
+        internal CopyWorkgroupCapScope(uint? previous) => _previous = previous;
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            s_copyWorkgroupCap.Value = _previous;
+        }
     }
 
     // Int buffers share the float allocation paths (same width); the tag is what tells a reader the bits are int32.
@@ -992,23 +1074,22 @@ void main()
         if (size > a.Size) throw new ArgumentOutOfRangeException(nameof(size), $"Size ({size}) exceeds buffer A length ({a.Size}).");
         if (size > b.Size) throw new ArgumentOutOfRangeException(nameof(size), $"Size ({size}) exceeds buffer B length ({b.Size}).");
 
-        // Zero result first to ensure deterministic output
-        Scale(result, result, 0f, Math.Max(1, result.Size));
-
-        // Direct GPU dispatch using pre-compiled DotProduct SPIR-V kernel
-        var vbA = AsVulkan(a);
-        var vbB = AsVulkan(b);
-        var vbR = AsVulkan(result);
-
-        var pipeline = GetOrCreatePipeline(VulkanKernelType.DotProduct, 3, sizeof(uint));
-        if (pipeline is null)
-            throw new InvalidOperationException("Failed to create DotProduct pipeline.");
-
-        var threadRes = _device.AcquireThreadResources();
-        lock (_computeLock)
+        // The products, then their sum into result[0] through the row sum (split across workgroups for a long vector).
+        // This ran the hand-assembled DotProduct SPIR-V, which (as its own remarks say) only writes c[idx] = a[idx] *
+        // b[idx] and never reduces: result[0] came back a[0] * b[0] (sum of squares 0.377 for a true 1371.4), and every
+        // other invocation wrote past a one-element result buffer.
+        // Inside a batch the dispatches are only recorded: the queued release holds the products until they have run.
+        var release = (IQueuedBufferRelease)this;
+        IGpuBuffer products;
+        using (DeviceMemoryReclaim.EnterScopedScratch()) products = AllocateBuffer(size);
+        try
         {
-            pipeline.UpdateDescriptorSet(vbA.Storage, vbB.Storage, vbR.Storage);
-            RecordAndExecuteComputeUnlocked(pipeline, size, threadRes);
+            Multiply(a, b, products, size);
+            SumAxis(products, result, 1, size);
+        }
+        finally
+        {
+            release.ReleaseAfterQueuedWork(products);
         }
     }
 

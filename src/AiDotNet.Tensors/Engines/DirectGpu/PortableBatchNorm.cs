@@ -11,6 +11,11 @@ namespace AiDotNet.Tensors.Engines.DirectGpu;
 /// </summary>
 internal static class PortableBatchNorm
 {
+    /// <summary>Whether a pipeline build failed in a way that only leaves this path (not a process-fatal failure).</summary>
+    internal static bool IsBuildFailure(Exception ex) =>
+        ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException
+            or System.Threading.ThreadAbortException);
+
     /// <summary>One launch: the kernel's buffers in binding order and its ints, over <paramref name="groups"/> groups of
     /// <see cref="BatchNormRegisterKernelTemplate.GroupSize"/>.</summary>
     internal delegate void Launcher(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints);

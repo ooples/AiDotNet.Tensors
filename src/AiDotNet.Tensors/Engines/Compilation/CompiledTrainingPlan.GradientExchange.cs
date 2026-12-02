@@ -952,8 +952,9 @@ internal sealed partial class CompiledTrainingPlan<T>
             // update puts x back: a deferred step would leave y in the parameters until the next accepted update.
             ? "the optimizer evaluates the forward at transformed parameters (Schedule-Free), which only its update restores"
             : null;
+        var pinned = PinnedExchangeStaging(backend, gradients);
         var step = new GradientExchange<T>(parameters.ToArray(), gradients.ToArray(), deviceArray, backend, loss, deviceLoss,
-            _exchangeStaging, PinnedExchangeStaging(backend, gradients), FlatExchangeBuffer(backend, gradients, deviceArray),
+            _exchangeStaging, pinned, FlatExchangeBuffer(backend, gradients, deviceArray, pinned is not null),
             _gradientAccumulation, deferRefusal);
         var accumulation = _gradientAccumulation;
         // Held from before the callback until the window checks are done: another plan sharing the accumulator must not
@@ -1017,9 +1018,18 @@ internal sealed partial class CompiledTrainingPlan<T>
     private Engines.DirectGpu.IGpuBuffer? _exchangeFlat;
     private Engines.DirectGpu.IDirectGpuBackend? _exchangeFlatBackend;
 
+    // Only the staged transfers (TryReadStaged/WriteStaged, DownloadInto/UploadRangeFrom) go through the flat buffer, so
+    // a backend without page-locked staging (OpenCL, Vulkan, HIP, Metal: the exchange falls back to Read/Write, one copy
+    // per gradient) gets none: it would be device memory no transfer uses, and the exchange would report itself
+    // coalesced when it is not. A backend that cannot create page-locked staging cannot register host memory either.
     private Engines.DirectGpu.IGpuBuffer? FlatExchangeBuffer(Engines.DirectGpu.IDirectGpuBackend? backend,
-        List<Tensor<T>> gradients, Engines.DirectGpu.IGpuBuffer?[] device)
+        List<Tensor<T>> gradients, Engines.DirectGpu.IGpuBuffer?[] device, bool hostStaging)
     {
+        if (!hostStaging)
+        {
+            ReleaseFlatExchangeBuffer();
+            return null;
+        }
         if (!CoalesceExchangeTransfers || typeof(T) != typeof(float) || backend is null) return null;
         long total = 0;
         int onDevice = 0;

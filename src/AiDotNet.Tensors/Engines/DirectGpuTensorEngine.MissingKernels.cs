@@ -5542,9 +5542,13 @@ public partial class DirectGpuTensorEngine
             var ci = indices.IsContiguous ? indices : indices.Contiguous();
             using var bufG = GetOrAllocateBuffer(backend, cg);
             using var bufIdx = GetOrAllocateInt32IndexBuffer(backend, ci, originalIndices: indices, upperBound: dstDim);
-            // Not fullyWritten: the output starts zeroed and the kernel adds only at the gathered positions.
-            return DispatchDeferredGpuOp<T>(backend, n, (int[])input._shape.Clone(),
-                output => backend.ScatterReduce(output, bufG.Buffer, bufIdx.Buffer, outerSize, srcDim, dstDim, innerSize, 0));
+            // The kernel adds only at the gathered positions, so the output is zeroed first: AllocateOutputBuffer rents
+            // from the pool, whose buffers keep an earlier op's values (a repeated step's same-sized gradient doubled dz).
+            return DispatchDeferredGpuOp<T>(backend, n, (int[])input._shape.Clone(), output =>
+            {
+                backend.Fill(output, 0f, n);
+                backend.ScatterReduce(output, bufG.Buffer, bufIdx.Buffer, outerSize, srcDim, dstDim, innerSize, 0);
+            });
         }
         catch (NotSupportedException ex)
         {

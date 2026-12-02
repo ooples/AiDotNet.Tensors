@@ -19,7 +19,7 @@ internal static class GpuBufferReleaseDeferral
     // Per-flow deferral state. Holds the nesting depth (DeferredScopes can nest — a scope's ctor
     // saves the parent — and only the OUTERMOST end flushes, so an inner EndAndRelease can't free the
     // outer scope's still-in-flight buffers) and the queued releases.
-    private sealed class State
+    internal sealed class State
     {
         public int Depth;
         public readonly List<Action> Releases = new();
@@ -34,6 +34,26 @@ internal static class GpuBufferReleaseDeferral
     // State is locked because a parallel recording region could touch it from several flow-inheriting
     // threads.
     private static readonly System.Threading.AsyncLocal<State?> _state = new();
+
+    /// <summary>
+    /// Releases on the current flow run immediately until the returned scope is disposed, even inside a DeferredScope.
+    /// For backend shutdown: a release queued behind an open scope would run after the final pool drain and park its
+    /// buffer past device teardown. The scope's other queued releases still run when it ends.
+    /// </summary>
+    public static SuspendScope Suspend()
+    {
+        var saved = _state.Value;
+        _state.Value = null;
+        return new SuspendScope(saved);
+    }
+
+    /// <summary>Restores the flow's deferral state that <see cref="Suspend"/> cleared.</summary>
+    public readonly struct SuspendScope : IDisposable
+    {
+        private readonly State? _saved;
+        internal SuspendScope(State? saved) => _saved = saved;
+        public void Dispose() => _state.Value = _saved;
+    }
 
     /// <summary>True while releases on the current async flow are being deferred (any nesting depth).</summary>
     public static bool IsActive => _state.Value is { Depth: > 0 };

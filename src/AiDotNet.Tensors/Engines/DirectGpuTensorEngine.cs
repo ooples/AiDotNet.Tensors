@@ -311,6 +311,9 @@ public sealed class GpuScope : IDisposable
 /// </remarks>
 public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDisposable, Engines.Gpu.IInferenceGraphCaptureEngine, Helpers.IRecycledArrayListener
 {
+    /// <inheritdoc />
+    private protected override DirectGpuTensorEngine? InPlaceSnapshotEngine => this;
+
     private readonly DirectGpuEngine? _directGpu;
 
     // Leases every op takes while it uses the backend, so Dispose (and AiDotNetEngine.ReleaseGpu) frees native
@@ -33602,11 +33605,15 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// the buffers the backend's pool keeps for reuse. Live tensors and ops running on other threads are untouched.
     /// Returns how many pooled buffers were freed.
     /// </summary>
-    public int ReleaseUnusedDeviceMemory()
+    public int ReleaseUnusedDeviceMemory() => ReleaseUnusedDeviceMemory(beforeFirstResidentStep: false);
+
+    internal int ReleaseUnusedDeviceMemory(bool beforeFirstResidentStep)
     {
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend) || backend is not IDeviceMemoryPressure pressure) return 0;
-        pressure.ReclaimNow();
+        if (!beforeFirstResidentStep || !DeviceMemorySweep.CanDeferFirstPlanSweep(pressure,
+                (backend as DevicePrimitives.IDeviceMemoryAccounted)?.MemoryAccount))
+            pressure.ReclaimNow();
         return pressure.ReleaseCachedBuffers();
     }
 
@@ -34036,14 +34043,39 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         return inv;
     }
 
-    /// <summary>The permutation materialized contiguously on the device (TensorPermuteInto), not a strided view.</summary>
+    /// <summary>The permutation materialized contiguously on the device, not a strided view.</summary>
+    /// <remarks>
+    /// The result owns its device buffer, like any other op's deferred result. It used to be a host-array tensor written
+    /// by TensorPermuteInto, whose device copy lived only in the activation cache: once that entry was evicted, the next
+    /// op that read it (e.g. LogSoftmaxBackward's exp of a non-last-axis log-softmin) downloaded and re-uploaded it.
+    /// </remarks>
     private Tensor<T> PermutedContiguous<T>(Tensor<T> t, int[] perm)
     {
         var dims = new int[perm.Length];
         for (int i = 0; i < perm.Length; i++) dims[i] = t.Shape._dims[perm[i]];
-        var output = new Tensor<T>(new T[t.Length], dims);
-        TensorPermuteInto(output, t, perm);
-        return output;
+        if (typeof(T) == typeof(float) && t.Length > 0 && !ResidentStepActive && TryGetBackend(out var backend))
+        {
+            OwnedBuffer? output = null;
+            try
+            {
+                using var input = GetOrAllocateBuffer(backend, t);
+                var allocated = AllocateOutputBuffer(backend, t.Length);
+                output = allocated;
+                backend.Permute(input.Buffer, allocated.Buffer, t.Shape._dims, perm);
+                var result = DeferTensorResult<T>(backend, allocated.Buffer, t.Length, dims);
+                output = null;   // the result owns it
+                return result;
+            }
+            catch (Exception ex)
+            {
+                output?.Dispose();
+                if (ThrowOnGpuKernelFallback) throw;
+                LogGpuFallback(nameof(PermutedContiguous), ex);
+            }
+        }
+        var hostOutput = new Tensor<T>(new T[t.Length], dims);
+        TensorPermuteInto(hostOutput, t, perm);
+        return hostOutput;
     }
 
     /// <summary>Runs a last-axis row op along <paramref name="axis"/>: move the axis last, apply, move it back.</summary>

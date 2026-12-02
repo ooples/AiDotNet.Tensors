@@ -148,7 +148,8 @@ namespace AiDotNet.Tensors.Engines
                             {
                                 _directGpuEngine = new DirectGpuEngine();
                             }
-                            catch when (global::AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend == GpuBackendType.None)
+                            catch (Exception ex) when (global::AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend == GpuBackendType.None
+                                && !GpuBackendOptions.IsConfigurationError(ex))
                             {
                                 // A required backend's failure propagates: it must never become a CPU run.
                                 _directGpuEngine = null;
@@ -182,7 +183,8 @@ namespace AiDotNet.Tensors.Engines
 
                 Console.WriteLine("[Engine] DirectGpu: Not available (no compatible GPU backends found)");
             }
-            catch (Exception ex) when (global::AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend == GpuBackendType.None)
+            catch (Exception ex) when (global::AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend == GpuBackendType.None
+                && !GpuBackendOptions.IsConfigurationError(ex))
             {
                 Console.WriteLine($"[Engine] DirectGpu initialization failed: {ex.Message}");
             }

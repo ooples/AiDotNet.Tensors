@@ -544,12 +544,12 @@ internal static class DifferentiableOps
     /// returns the snapshot, or null when no tape records in-place ops (see <see cref="GradientTape{T}.RebaseForInPlace"/>).
     /// The in-place op reads the snapshot and records snapshot -> target.
     /// </summary>
-    internal static Tensor<T>? RebaseForInPlace<T>(Tensor<T> target)
+    internal static Tensor<T>? RebaseForInPlace<T>(Tensor<T> target, DirectGpuTensorEngine? snapshotEngine = null)
     {
         if (_anyTapeActive == 0) return null;
         var tape = GradientTape<T>.Current;
         if (tape is null || !tape.Options.RecordInPlace || NoGradScope<T>.IsSuppressed) return null;
-        return tape.RebaseForInPlace(target);
+        return tape.RebaseForInPlace(target, snapshotEngine);
     }
 
     /// <summary>
@@ -1388,6 +1388,39 @@ internal static class DifferentiableOps
 
         completed.Clear();
         (GradientAccumulatorOwnership<T>.Available ??= new()).Push(completed);
+    }
+
+    /// <summary>
+    /// Opens a scope in which a contribution <see cref="AccumulateGrad{T}"/> added in place is released only when the
+    /// scope ends, not inside the call. A backward function may read its contribution again after donating it (the
+    /// tridiagonal solve hands <c>g</c> to the right-hand side's gradient, then multiplies it by the output for the
+    /// diagonal's), so the release must wait until that function has returned. Unlike <see cref="BeginBackwardStep{T}"/>
+    /// the accumulator ownership map is left as it is: a compiled plan's adoptions outlive each action.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void BeginContributionReleaseDeferral() => _backwardStepDepth++;
+
+    /// <summary>
+    /// Ends <see cref="BeginContributionReleaseDeferral"/>'s scope: releases the contributions it deferred under the
+    /// conditions an undeferred release checks (no accumulator owns it, no gradient slot holds it).
+    /// </summary>
+    internal static void EndContributionReleaseDeferral<T>()
+    {
+        int finishingDepth = _backwardStepDepth;
+        if (_backwardStepDepth > 0) _backwardStepDepth--;
+        var pending = PendingDeadContributions<T>.Items;
+        if (pending is not { Count: > 0 } || finishingDepth == 0) return;
+        for (int i = pending.Count - 1; i >= 0 && pending[i].StepDepth == finishingDepth; i--)
+        {
+            var entry = pending[i];
+            pending.RemoveAt(i);
+            if (!IsAccumulatorBufferOwned(entry.Grad)
+                && !ContainsReferenceValue(entry.Grads, entry.Grad)
+                && IsReleasableBackwardContribution(entry.Grad, entry.Engine))
+            {
+                entry.Engine.ReleaseDeadDeviceStorage(entry.Grad, afterQueuedWork: true);
+            }
+        }
     }
 
     private static bool IsAccumulatorBufferOwned<T>(Tensor<T> buffer)

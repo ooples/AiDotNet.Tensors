@@ -3532,7 +3532,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // Under a gradient tape the write is differentiated through the out-of-place op: the tensor's history moves to
         // a snapshot and the write is recorded snapshot -> tensor (CpuEngine.InPlace). The kernels below record nothing.
-        if (IsRecordingInPlace<T>()) { InPlaceEager(this, a, "TensorAddInPlace", (e, x) => e.TensorAdd(x, ReferenceEquals(b, a) ? x : b)); return; }
+        if (IsRecordingInPlace<T>()) { InPlaceEager(this, a, "TensorAddInPlace", (e, x) => e.TensorAdd(x, ReferenceEquals(b, a) ? x : b), InPlaceSnapshotEngine); return; }
 
         // Save input before mutation when tape is active (for backward pass)
 
@@ -6926,7 +6926,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // Under a gradient tape the write is differentiated through the out-of-place op: the tensor's history moves to
         // a snapshot and the write is recorded snapshot -> tensor (CpuEngine.InPlace). The kernels below record nothing.
-        if (IsRecordingInPlace<T>()) { InPlaceEager(this, a, "TensorMultiplyScalarInPlace", (e, x) => e.TensorMultiplyScalar(x, scalar)); return; }
+        if (IsRecordingInPlace<T>()) { InPlaceEager(this, a, "TensorMultiplyScalarInPlace", (e, x) => e.TensorMultiplyScalar(x, scalar), InPlaceSnapshotEngine); return; }
 
         // The SIMD and generic kernels write unmarked storage. Notify views, saved tensors and derived-weight
         // caches once before any of those paths mutates it, as the binary in-place operators do.

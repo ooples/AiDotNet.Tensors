@@ -15,6 +15,21 @@ namespace AiDotNet.Tensors.Tests.Engines.Simd;
 [Collection("EngineCurrentGlobalState")]
 public class DirectConvAvx2Tests
 {
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Forward_WithoutInputChannelsUsesZeroSums(bool accumulate)
+    {
+        Skip.IfNot(DirectConvAvx2.IsSupported, "needs AVX2 and FMA");
+        var output = new float[32 * 8 * 8];
+        Array.Fill(output, 17f);
+
+        DirectConvAvx2.Forward(Array.Empty<float>(), 0, Array.Empty<float>(), 0, output, 0,
+            accumulate, 1, 0, 8, 8, 32, 3, 3, 1, 1, 1, 1, 1, 1, 8, 8);
+
+        Assert.All(output, value => Assert.Equal(accumulate ? 17f : 0f, value));
+    }
+
     private static Tensor<float> Random(int seed, params int[] shape)
     {
         var rng = RandomHelper.CreateSeededRandom(seed);

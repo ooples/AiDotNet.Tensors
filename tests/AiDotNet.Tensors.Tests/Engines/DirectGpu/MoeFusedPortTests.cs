@@ -601,8 +601,8 @@ public class MoeFusedPortTests
             if (backend.ComputeCapabilityMajorForTest < 8) return;
             Assert.True(moe.MoeTensorCoreGemm, "the tensor-core MoE module did not build on a compute capability 8.0+ device");
             bool staging = MoeKernelTemplate.AsyncStagingEnabled;
-            string upAsync = MoeKernelTemplate.Up + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;
-            string downAsync = MoeKernelTemplate.Down + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string upAsync = MoeKernelTemplate.Up + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.SwiGluActSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string downAsync = MoeKernelTemplate.Down + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.SwiGluActSuffix + MoeKernelTemplate.Bf16WeightSuffix;
             string upRegister = MoeKernelTemplate.Up + MoeKernelTemplate.TensorCoreSuffix + MoeKernelTemplate.Bf16WeightSuffix;
             string downRegister = MoeKernelTemplate.Down + MoeKernelTemplate.TensorCoreSuffix + MoeKernelTemplate.Bf16WeightSuffix;
             try
@@ -659,8 +659,8 @@ public class MoeFusedPortTests
         try
         {
             Assert.True(MoeKernelTemplate.AsyncStagingApplies(true, 2 * f, d, f) && MoeKernelTemplate.AsyncStagingApplies(false, d, f, f));
-            string upAsync = MoeKernelTemplate.Up + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;
-            string downAsync = MoeKernelTemplate.Down + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string upAsync = MoeKernelTemplate.Up + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.SwiGluActSuffix + MoeKernelTemplate.Bf16WeightSuffix;
+            string downAsync = MoeKernelTemplate.Down + MoeKernelTemplate.AsyncStagedSuffix + MoeKernelTemplate.SwiGluActSuffix + MoeKernelTemplate.Bf16WeightSuffix;
             string upRegister = MoeKernelTemplate.Up + MoeKernelTemplate.TensorCoreSuffix + MoeKernelTemplate.Bf16WeightSuffix;
             string downRegister = MoeKernelTemplate.Down + MoeKernelTemplate.TensorCoreSuffix + MoeKernelTemplate.Bf16WeightSuffix;
 
@@ -668,24 +668,26 @@ public class MoeFusedPortTests
             Assert.Contains(upAsync, aligned);
             Assert.Contains(downAsync, aligned);
 
-            // x at 4, 8 and 12 bytes past a 16-byte boundary (a view at a storage offset of 1, 2 or 3 floats).
+            // x at 4, 8 and 12 bytes past a 16-byte boundary (a view at a storage offset of 1, 2 or 3 floats). The staged
+            // pair passes the SwiGLU activation between its two kernels, so one misaligned operand sends both to the
+            // register-staged pair (a staged down-projection would read an activation no register-staged up wrote).
             foreach (long offset in new[] { 4L, 8L, 12L })
             {
                 var unalignedX = ForwardKernels(s, xOffsetBytes: offset, w2OffsetBytes: 0);
-                Assert.DoesNotContain(upAsync, unalignedX);
-                Assert.Contains(upRegister, unalignedX);
-                Assert.Contains(downAsync, unalignedX);
+                Assert.Equal(new[] { upRegister, downRegister }, Gemms(unalignedX));
             }
             var unalignedW2 = ForwardKernels(s, xOffsetBytes: 0, w2OffsetBytes: 4);
-            Assert.Contains(upAsync, unalignedW2);
-            Assert.DoesNotContain(downAsync, unalignedW2);
-            Assert.Contains(downRegister, unalignedW2);
+            Assert.Equal(new[] { upRegister, downRegister }, Gemms(unalignedW2));
         }
         finally
         {
             MoeKernelTemplate.AsyncStagingEnabled = before;
         }
     }
+
+    // The forward GEMM kernels among the launches, in order.
+    private static string[] Gemms(System.Collections.Generic.List<string> launched) =>
+        launched.FindAll(k => k.StartsWith(MoeKernelTemplate.Up, StringComparison.Ordinal) || k.StartsWith(MoeKernelTemplate.Down, StringComparison.Ordinal)).ToArray();
 
     // The kernels PortableMoe.Forward launches with bf16 weights on a tensor-core backend, x and w2 at the given byte
     // offsets from a 256-byte-aligned address.

@@ -1258,11 +1258,12 @@ kernel void bilinear_upsample2d(
     uint total = batch * channels * outH * outW;
     if (gid < total) {
         uint ow = gid % outW; uint oh = (gid / outW) % outH; uint c = (gid / (outW * outH)) % channels; uint b = gid / (outW * outH * channels);
-        float h_ratio = (outH > 1) ? float(inH - 1) / float(outH - 1) : 0.0f;
-        float w_ratio = (outW > 1) ? float(inW - 1) / float(outW - 1) : 0.0f;
-        float h_in = float(oh) * h_ratio; float w_in = float(ow) * w_ratio;
-        uint h0 = uint(h_in); uint h1 = min(h0 + 1, inH - 1); uint w0 = uint(w_in); uint w1 = min(w0 + 1, inW - 1);
-        float hd = h_in - float(h0); float wd = w_in - float(w0);
+        // align_corners=False (half-pixel centres), as CpuEngine.TensorUpsampleBilinear and PyTorch's default.
+        float srcH = (float(oh) + 0.5f) * float(inH) / float(outH) - 0.5f;
+        float srcW = (float(ow) + 0.5f) * float(inW) / float(outW) - 0.5f;
+        uint h0 = uint(max(0, int(floor(srcH)))); uint h1 = min(h0 + 1, inH - 1);
+        uint w0 = uint(max(0, int(floor(srcW)))); uint w1 = min(w0 + 1, inW - 1);
+        float hd = max(0.0f, srcH - float(h0)); float wd = max(0.0f, srcW - float(w0));
         uint base_idx = (b * channels + c) * inH * inW;
         output[gid] = (1-hd)*(1-wd)*input[base_idx+h0*inW+w0] + (1-hd)*wd*input[base_idx+h0*inW+w1] + hd*(1-wd)*input[base_idx+h1*inW+w0] + hd*wd*input[base_idx+h1*inW+w1];
     }
@@ -1683,8 +1684,10 @@ kernel void acosh_kernel(
     uint gid [[thread_position_in_grid]])
 {
     if (gid < size) {
-        float x = max(A[gid], 1.0f);
-        B[gid] = log(x + sqrt(x * x - 1.0f));
+        // acosh is NaN below 1 (the CPU engine and CUDA); clamping to 1 returned 0 there. NaN passes through: x < 1
+        // is false for it, and log(NaN) is NaN.
+        float x = A[gid];
+        B[gid] = x < 1.0f ? NAN : log(x + sqrt(x * x - 1.0f));
     }
 }
 
@@ -5048,7 +5051,10 @@ kernel void one_hot_kernel(device const float* indices [[buffer(0)]],
                            uint gid [[thread_position_in_grid]]) {
     if (gid >= batchSize * numClasses) return;
     uint b = gid / numClasses; uint c = gid % numClasses;
-    output[gid] = (uint(indices[b]) == c) ? 1.0f : 0.0f;
+    // The index truncated toward zero, as CUDA and OpenCL's (int) cast; uint() of a negative float is undefined, so
+    // a negative (ignore-index -1) or NaN index selects nothing instead of whatever the conversion gives.
+    float t = trunc(indices[b]);
+    output[gid] = (t >= 0.0f && t < float(numClasses) && uint(t) == c) ? 1.0f : 0.0f;
 }
 
 kernel void outer_product(device const float* a [[buffer(0)]],
@@ -6172,6 +6178,23 @@ kernel void ciou_loss_backward(device const float* goB [[buffer(0)]], device con
 ";
 
     public const string SpectralPerfKernels = CommonHeader + @"
+// atan2(y, x) with the IEEE 754 / C99 results the CPU reference (Math.Atan2) gives. This library compiles with fast
+// math, under which atan2 need not return 0 for atan2(0, 0) (GLSL and WGSL drivers return -pi/2 and pi/2) nor honour
+// the sign of a zero, so a zero y is resolved from the operands' sign bits: +-0 when x is +0 or positive, +-pi when
+// x is -0 or negative.
+static inline float ieee_atan2(float y, float x) {
+    uint xBits = as_type<uint>(x);
+    if (y == 0.0f && (xBits & 0x7fffffffu) <= 0x7f800000u) {
+        uint ySign = as_type<uint>(y) & 0x80000000u;
+        return as_type<float>((xBits & 0x80000000u) != 0u ? (ySign | 0x40490fdbu) : ySign);
+    }
+    // x = +-0 with a nonzero, non-NaN y is +-pi/2 by y's sign; fast-math atan2 returned -pi/2 for atan2(0.5, -0).
+    uint yBits = as_type<uint>(y);
+    if (x == 0.0f && (yBits & 0x7fffffffu) <= 0x7f800000u)
+        return as_type<float>((yBits & 0x80000000u) | 0x3fc90fdbu);
+    return atan2(y, x);
+}
+
 kernel void atan2_elementwise(
     device const float* imag [[buffer(0)]],
     device const float* real [[buffer(1)]],
@@ -6180,7 +6203,7 @@ kernel void atan2_elementwise(
     uint idx [[thread_position_in_grid]])
 {
     if ((int)idx >= n) return;
-    output[idx] = atan2(imag[idx], real[idx]);
+    output[idx] = ieee_atan2(imag[idx], real[idx]);
 }
 
 kernel void analytic_signal_mask(

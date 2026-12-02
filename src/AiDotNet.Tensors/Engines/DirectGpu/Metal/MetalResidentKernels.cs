@@ -1403,14 +1403,15 @@ kernel void attention_forward_serial(
         uint maskOffset = (maskMode == 2u ? (b * heads + h) * queryLength * keyLength : 0u);
         for (uint i = 0; i < queryLength; ++i) {
             // KV-cache causal offset: query i is at absolute position i + (keyLength - queryLength); queryLength
-            // ==keyLength collapses to j > i (prefill), decode attends to the whole cached prefix.
-            uint qPos = i + (keyLength - queryLength);
+            // ==keyLength collapses to j > i (prefill), decode attends to the whole cached prefix. Signed: with
+            // queryLength > keyLength the first rows see no key (the unsigned difference wrapped and showed them all).
+            int qPos = int(i) + int(keyLength) - int(queryLength);
             float maximum = -INFINITY;
-            for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && j > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; maximum = max(maximum, score); }
+            for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && int(j) > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; maximum = max(maximum, score); }
             float sumExp = 0.0f;
-            for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && j > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; sumExp += exp(score - maximum); }
-            for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && j > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; float weight = sumExp > 0.0f ? exp(score - maximum) / sumExp : 0.0f; if (hasWeights != 0u) weights[weightOffset + i * keyLength + j] = weight; }
-            for (uint d = 0; d < dimension; ++d) { float sum = 0.0f; for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && j > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; sum += (sumExp > 0.0f ? exp(score - maximum) / sumExp : 0.0f) * value[keyOffset + j * dimension + d]; } output[queryOffset + i * dimension + d] = sum; }
+            for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && int(j) > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; sumExp += exp(score - maximum); }
+            for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && int(j) > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; float weight = sumExp > 0.0f ? exp(score - maximum) / sumExp : 0.0f; if (hasWeights != 0u) weights[weightOffset + i * keyLength + j] = weight; }
+            for (uint d = 0; d < dimension; ++d) { float sum = 0.0f; for (uint j = 0; j < keyLength; ++j) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (softcap > 0.0f) score = softcap * tanh(score / softcap); if ((causal != 0u && int(j) > qPos) || (maskMode != 0u && mask[maskOffset + i * keyLength + j] == 0.0f)) score = -INFINITY; sum += (sumExp > 0.0f ? exp(score - maximum) / sumExp : 0.0f) * value[keyOffset + j * dimension + d]; } output[queryOffset + i * dimension + d] = sum; }
         }
     }
 }
@@ -1498,11 +1499,14 @@ kernel void grouped_attention_forward_serial(
     constant uint& scaleBits [[buffer(11)]], constant uint& causal [[buffer(12)]], constant uint& hasWeights [[buffer(13)]], uint gid [[thread_position_in_grid]])
 {
     if (gid != 0u) return; float scale = as_type<float>(scaleBits); uint headsPerGroup = queryHeads / keyHeads;
+    // Causal with the KV-cache alignment of the CPU and CUDA/OpenCL GQA: query i sees keys up to i + (keyLength -
+    // queryLength). It was top-left (j <= i), so a decode step saw only the first cached key.
+    int causalOffset = int(keyLength) - int(queryLength);
     for (uint b = 0; b < batch; ++b) for (uint qh = 0; qh < queryHeads; ++qh) { uint kh = qh / headsPerGroup, queryOffset = (b * queryHeads + qh) * queryLength * dimension, keyOffset = (b * keyHeads + kh) * keyLength * dimension, weightOffset = (b * queryHeads + qh) * queryLength * keyLength;
-        for (uint i = 0; i < queryLength; ++i) { float maximum = -INFINITY; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || j <= i) maximum = max(maximum, resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale);
-            float sumExp = 0.0f; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || j <= i) sumExp += exp(resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale - maximum);
-            if (hasWeights != 0u) for (uint j = 0; j < keyLength; ++j) weights[weightOffset + i * keyLength + j] = (causal != 0u && j > i) ? 0.0f : exp(resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale - maximum) / sumExp;
-            for (uint d = 0; d < dimension; ++d) { float sum = 0.0f; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || j <= i) sum += exp(resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale - maximum) / sumExp * value[keyOffset + j * dimension + d]; output[queryOffset + i * dimension + d] = sum; }
+        for (uint i = 0; i < queryLength; ++i) { float maximum = -INFINITY; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || int(j) <= int(i) + causalOffset) maximum = max(maximum, resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale);
+            float sumExp = 0.0f; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || int(j) <= int(i) + causalOffset) sumExp += exp(resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale - maximum);
+            if (hasWeights != 0u) for (uint j = 0; j < keyLength; ++j) weights[weightOffset + i * keyLength + j] = (causal != 0u && int(j) > int(i) + causalOffset) || sumExp <= 0.0f ? 0.0f : exp(resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale - maximum) / sumExp;
+            for (uint d = 0; d < dimension; ++d) { float sum = 0.0f; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || int(j) <= int(i) + causalOffset) sum += exp(resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale - maximum) / max(sumExp, 1.0e-30f) * value[keyOffset + j * dimension + d]; output[queryOffset + i * dimension + d] = sum; }
         }
     }
 }
@@ -1720,6 +1724,7 @@ kernel void loss_scalar_serial(
         else if (operation == 13u) { float p = max(prediction, 1.0e-7f); value = -target * log(p); }
         else if (operation == 14u) value = sqrt(diff * diff + parameter0 * parameter0);
         else if (operation == 15u) value = parameter0 * abs(diff) + parameter1 * diff * diff;
+        else if (operation == 16u) { float absolute = abs(diff); value = absolute <= parameter0 ? 0.5f * absolute * absolute : parameter0 * (absolute - 0.5f * parameter0); }
         total += value;
     }
     result[0] = divisor == 0u ? 0.0f : total / float(divisor);
@@ -1747,6 +1752,7 @@ kernel void loss_elementwise_backward(
     else if (operation == 13u) { float p = max(prediction, 1.0e-7f); value = -target / p * invCount; }
     else if (operation == 14u) value = diff / sqrt(diff * diff + parameter0 * parameter0) * invCount;
     else if (operation == 15u) value = (parameter0 * resident_loss_sign(diff) + 2.0f * parameter1 * diff) * invCount;
+    else if (operation == 16u) value = (abs(diff) <= parameter0 ? diff : parameter0 * resident_loss_sign(diff)) * invCount;
     gradient[gid] = value;
 }
 
@@ -1775,7 +1781,7 @@ kernel void contrastive_loss_serial(
     constant uint& batch [[buffer(4)]], constant uint& embedding [[buffer(5)]], constant uint& marginBits [[buffer(6)]], uint gid [[thread_position_in_grid]])
 {
     if (gid != 0u) return; float margin = as_type<float>(marginBits), total = 0.0f;
-    for (uint b = 0; b < batch; ++b) { float distance = 0.0f; for (uint d = 0; d < embedding; ++d) { float diff = output1[b * embedding + d] - output2[b * embedding + d]; distance += diff * diff; } distance = sqrt(distance); if (labels[b] == 0.0f) total += distance * distance; else { float marginDistance = max(0.0f, margin - distance); total += marginDistance * marginDistance; } }
+    for (uint b = 0; b < batch; ++b) { float distance = 0.0f; for (uint d = 0; d < embedding; ++d) { float diff = output1[b * embedding + d] - output2[b * embedding + d]; distance += diff * diff; } distance = sqrt(distance); float label = labels[b], marginDistance = max(0.0f, margin - distance); total += 0.5f * ((1.0f - label) * distance * distance + label * marginDistance * marginDistance); }
     result[0] = batch == 0u ? 0.0f : total / float(batch);
 }
 
@@ -1785,8 +1791,9 @@ kernel void contrastive_loss_backward(
     constant uint& embedding [[buffer(6)]], constant uint& marginBits [[buffer(7)]], uint gid [[thread_position_in_grid]])
 {
     if (gid >= batch) return; float distance = 0.0f, margin = as_type<float>(marginBits);
-    for (uint d = 0; d < embedding; ++d) { float diff = output1[gid * embedding + d] - output2[gid * embedding + d]; distance += diff * diff; } distance = sqrt(distance + 1.0e-7f);
-    for (uint d = 0; d < embedding; ++d) { uint i = gid * embedding + d; float diff = output1[i] - output2[i], first = 0.0f; if (labels[gid] == 0.0f) first = 2.0f * diff / float(batch); else if (margin - distance > 0.0f) first = -2.0f * (margin - distance) * diff / distance / float(batch); gradOutput1[i] = first; gradOutput2[i] = -first; }
+    for (uint d = 0; d < embedding; ++d) { float diff = output1[gid * embedding + d] - output2[gid * embedding + d]; distance += diff * diff; } distance = sqrt(distance);
+    float label = labels[gid], coeff = 1.0f - label; if (margin - distance > 0.0f && distance > 1.0e-7f) coeff -= label * (margin - distance) / distance; coeff /= float(batch);
+    for (uint d = 0; d < embedding; ++d) { uint i = gid * embedding + d; float first = coeff * (output1[i] - output2[i]); gradOutput1[i] = first; gradOutput2[i] = -first; }
 }
 
 kernel void loss_backward_with_scalar_gradient(

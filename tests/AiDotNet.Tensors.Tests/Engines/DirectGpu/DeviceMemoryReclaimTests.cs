@@ -2,6 +2,7 @@
 
 using System;
 using System.Runtime.CompilerServices;
+using AiDotNet.Tensors.Engines.DevicePrimitives;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 using AiDotNet.Tensors.Engines.DirectGpu.OpenCL;
@@ -19,6 +20,52 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 [Collection("VulkanGlobalState")]
 public sealed class DeviceMemoryReclaimTests
 {
+    [Theory]
+    [InlineData(1, 4000, 4096, true, true, true)]
+    [InlineData(64, 4000, 4096, true, true, false)]
+    [InlineData(1, 3840, 4096, true, true, false)]
+    [InlineData(1, 3072, 4096, true, true, false)] // DenseNet's 1 GiB of prior device use
+    [InlineData(1, 4, 20, true, true, false)]
+    [InlineData(1, 4097, 4096, true, true, false)]
+    [InlineData(1, 0, 0, true, true, false)]
+    [InlineData(1, 4000, 4096, false, true, false)]
+    [InlineData(1, 4000, 4096, true, false, false)]
+    public void FirstPlanSweepOnlyDefersOnASmallHealthyDeviceWithAnAllocationRetry(
+        int allocatedMiB, int freeMiB, int totalMiB, bool readable, bool retries, bool expected)
+    {
+        var pressure = new ReportedPressure((ulong)freeMiB << 20, (ulong)totalMiB << 20, readable, retries);
+        var account = DeviceMemoryAccount.CreateDetachedForTests("first-plan-sweep:0");
+        Assert.False(DeviceMemorySweep.CanDeferFirstPlanSweep(pressure, null));
+        Assert.False(DeviceMemorySweep.CanDeferFirstPlanSweep(pressure, account));
+        long bytes = (long)allocatedMiB << 20;
+        account.Acquire(bytes);
+        try
+        {
+            Assert.Equal(expected, DeviceMemorySweep.CanDeferFirstPlanSweep(pressure, account));
+            GpuMemoryBudget.SetMemoryLimit(32L << 20, account.Device);
+            Assert.False(DeviceMemorySweep.CanDeferFirstPlanSweep(pressure, account));
+        }
+        finally
+        {
+            GpuMemoryBudget.ClearLimit(account.Device);
+            account.Relinquish(bytes);
+        }
+    }
+
+    private sealed class ReportedPressure(ulong freeBytes, ulong totalBytes, bool readable, bool retries) : IDeviceMemoryPressure
+    {
+        public bool TryGetDeviceMemory(out ulong free, out ulong total)
+        {
+            free = freeBytes;
+            total = totalBytes;
+            return readable;
+        }
+        public bool ReclaimsOnAllocationFailure => retries;
+        public void ReclaimNow() => throw new NotSupportedException();
+        public void ReclaimUnderPressure() => throw new NotSupportedException();
+        public int ReleaseCachedBuffers() => throw new NotSupportedException();
+    }
+
     [Fact]
     public void AllocateWithRetry_ReclaimsOnceThenSucceeds()
     {

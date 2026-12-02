@@ -247,6 +247,8 @@ internal static class BatchNormRegisterKernelTemplate
     {
         foreach (var spec in Kernels)
             if (spec.Name == name) return WinogradF23KernelTemplate.EmitGlsl(spec);
+        foreach (var spec in UnpackedKernels)
+            if (spec.Name == name) return WinogradF23KernelTemplate.EmitGlsl(spec);
         throw new System.ArgumentException($"No BatchNorm kernel named '{name}'.", nameof(name));
     }
 }

@@ -77,7 +77,8 @@ public sealed partial class MetalBackend
     public float HuberLoss(IGpuBuffer predictions, IGpuBuffer targets, int size, float delta)
     {
         ThrowIfDisposed();
-        return SmoothL1Loss(predictions, targets, size, delta);
+        // Huber is delta times SmoothL1 of beta = delta, not SmoothL1 itself: its own operation.
+        return ResidentLossScalar(predictions, targets, size, size, 16, delta);
     }
 
     /// <summary>
@@ -86,7 +87,7 @@ public sealed partial class MetalBackend
     public void HuberBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int size, float delta)
     {
         ThrowIfDisposed();
-        SmoothL1Backward(predictions, targets, gradInput, size, delta);
+        ResidentLossBackward(predictions, targets, gradInput, size, 16, delta);
     }
 
     /// <summary>

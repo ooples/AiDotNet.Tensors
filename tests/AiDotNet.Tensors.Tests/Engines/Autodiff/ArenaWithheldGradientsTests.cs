@@ -64,6 +64,61 @@ public class ArenaWithheldGradientsTests
         if (failure is not null) throw new InvalidOperationException("Gradient lifetime regression failed.", failure);
     }
 
+    // A weight reached through two products ((x*w)*(x*w)) gets its gradient in a buffer the backward recycler returned
+    // earlier in the walk, which the arena reissues under a NEW tensor. The ring still holds the old wrapper over that
+    // array, and the step boundary's hold matched only wrappers: the next same-size rent took the wrapper and
+    // overwrote the returned gradient (AiDotNet's NoisePredictorTapeGradientTests under an arena).
+    [Fact]
+    public void AGradientInARecycledBuffer_SurvivesSameSizeRentsAfterTheTape()
+    {
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                const int n = 4096;
+                var engine = new CpuEngine();
+                var x = Wave(n, 0.0);
+                var w = Wave(n, 2.0);
+                using var arena = TensorArena.Create();
+                Tensor<double> gradient;
+                using (var tape = new GradientTape<double>())
+                {
+                    var loss = engine.ReduceSum(
+                        engine.TensorMultiply(engine.TensorMultiply(x, w), engine.TensorMultiply(x, w)), null);
+                    gradient = tape.ComputeGradients(loss, new[] { w })[w];
+                }
+                // d/dw sum((x*w)^2) = 2 * x^2 * w.
+                var expected = new double[n];
+                for (int i = 0; i < n; i++) expected[i] = 2.0 * x[i] * x[i] * w[i];
+                Assert.Equal(expected, gradient.ToArray(), new ToleranceComparer(1e-12));
+
+                for (int k = 0; k < 16; k++)
+                    Assert.Equal(n, engine.TensorAdd(engine.TensorMultiplyScalar(x, 1000.0 + k), w).Length);
+                Assert.Equal(expected, gradient.ToArray(), new ToleranceComparer(1e-12));
+            }
+            catch (Exception e) { failure = e; }
+        });
+        thread.Start();
+        thread.Join();
+        if (failure is not null) throw new InvalidOperationException("Gradient lifetime regression failed.", failure);
+    }
+
+    private static Tensor<double> Wave(int n, double phase)
+    {
+        var t = new Tensor<double>(new[] { n });
+        for (int i = 0; i < n; i++) t[i] = Math.Sin(0.01 * i + phase);
+        return t;
+    }
+
+    private sealed class ToleranceComparer : System.Collections.Generic.IEqualityComparer<double>
+    {
+        private readonly double _tolerance;
+        internal ToleranceComparer(double tolerance) => _tolerance = tolerance;
+        public bool Equals(double a, double b) => Math.Abs(a - b) <= _tolerance;
+        public int GetHashCode(double value) => 0;
+    }
+
     // What a finished step keeps out of the pool for its caller: the withheld list (a caller-owned arena's one-step
     // hold) plus the escape quarantine (a tape-owned arena keeps each result until the caller drops it).
     private static int RetainedCount() => WithheldCount() + TensorArena.QuarantinedCount;

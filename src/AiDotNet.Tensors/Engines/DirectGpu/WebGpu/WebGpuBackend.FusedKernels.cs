@@ -241,20 +241,30 @@ public sealed partial class WebGpuBackend
         DispatchNBufferAsync("Audit:IstftFromSpectrum", WebGpuAuditKernels.IstftFromSpectrum, "main",
             new IGpuBuffer[] { specRe, specIm, window, result, windowSum }, new float[] { BitConverter.Int32BitsToSingle(batch), BitConverter.Int32BitsToSingle(numFrames), BitConverter.Int32BitsToSingle(nFft), BitConverter.Int32BitsToSingle(hop), BitConverter.Int32BitsToSingle(outputLength), BitConverter.Int32BitsToSingle(center), 0f, 0f }, __total).GetAwaiter().GetResult();
     }
+    // A disposed or pooled-back WebGpuBuffer keeps its buffer id, so binding it would launch over released storage.
+    private static void RequireLiveStftBuffers(params IGpuBuffer[] buffers)
+    {
+        foreach (var buffer in buffers)
+            if (!((WebGpuBuffer)buffer).IsValid)
+                throw new ObjectDisposedException(nameof(IGpuBuffer), "An STFT backward operand was released before launch.");
+    }
     public void StftBackwardFrames(IGpuBuffer grad, IGpuBuffer magnitude, IGpuBuffer phase, IGpuBuffer frameGrad, int batch, int nFft, int numFrames, int numFreqs, int phaseTarget)
     {
+        RequireLiveStftBuffers(grad, magnitude, phase, frameGrad);
         int __total = GpuBufferCapacity.RequireStftFrames(grad, magnitude, phase, frameGrad, batch, nFft, numFrames, numFreqs, phaseTarget);
         DispatchNBufferAsync("Audit:StftBackwardFrames", WebGpuAuditKernels.StftBackwardFrames, "main",
             new IGpuBuffer[] { grad, magnitude, phase, frameGrad }, new float[] { BitConverter.Int32BitsToSingle(batch), BitConverter.Int32BitsToSingle(nFft), BitConverter.Int32BitsToSingle(numFrames), BitConverter.Int32BitsToSingle(numFreqs), BitConverter.Int32BitsToSingle(phaseTarget), 0f, 0f, 0f }, __total).GetAwaiter().GetResult();
     }
     public void StftBackwardSignal(IGpuBuffer frameGrad, IGpuBuffer window, IGpuBuffer gradSignal, int batch, int length, int pad, int nFft, int hop, int numFrames)
     {
+        RequireLiveStftBuffers(frameGrad, window, gradSignal);
         int __total = GpuBufferCapacity.RequireStftSignal(frameGrad, window, gradSignal, batch, length, pad, nFft, hop, numFrames);
         DispatchNBufferAsync("Audit:StftBackwardSignal", WebGpuAuditKernels.StftBackwardSignal, "main",
             new IGpuBuffer[] { frameGrad, window, gradSignal }, new float[] { BitConverter.Int32BitsToSingle(batch), BitConverter.Int32BitsToSingle(length), BitConverter.Int32BitsToSingle(pad), BitConverter.Int32BitsToSingle(nFft), BitConverter.Int32BitsToSingle(hop), BitConverter.Int32BitsToSingle(numFrames), 0f, 0f }, __total).GetAwaiter().GetResult();
     }
     public void StftBackwardWindow(IGpuBuffer frameGrad, IGpuBuffer signal, IGpuBuffer gradWindow, int batch, int length, int pad, int nFft, int hop, int numFrames)
     {
+        RequireLiveStftBuffers(frameGrad, signal, gradWindow);
         int __total = GpuBufferCapacity.RequireStftWindow(frameGrad, signal, gradWindow, batch, length, pad, nFft, hop, numFrames);
         DispatchNBufferAsync("Audit:StftBackwardWindow", WebGpuAuditKernels.StftBackwardWindow, "main",
             new IGpuBuffer[] { frameGrad, signal, gradWindow }, new float[] { BitConverter.Int32BitsToSingle(batch), BitConverter.Int32BitsToSingle(length), BitConverter.Int32BitsToSingle(pad), BitConverter.Int32BitsToSingle(nFft), BitConverter.Int32BitsToSingle(hop), BitConverter.Int32BitsToSingle(numFrames), 0f, 0f }, __total).GetAwaiter().GetResult();

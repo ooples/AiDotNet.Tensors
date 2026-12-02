@@ -2711,6 +2711,17 @@ internal static partial class SimdGemm
                 int rt = t / colTiles, ct = t % colTiles;
                 int r0 = rt * TransposeTile, r1 = Math.Min(rows, r0 + TransposeTile);
                 int c0 = ct * TransposeTile, c1 = Math.Min(cols, c0 + TransposeTile);
+#if NET5_0_OR_GREATER
+                // Interior tiles can transpose eight contiguous rows with AVX shuffles.
+                // Keep the scalar copy for ragged edges and non-AVX machines.
+                if (Avx.IsSupported && ((r1 - r0) & 7) == 0 && ((c1 - c0) & 7) == 0)
+                {
+                    for (int r = r0; r < r1; r += 8)
+                        for (int col = c0; col < c1; col += 8)
+                            Transpose8x8Avx(s + (long)r * ld + col, ld, d + (long)col * rows + r, rows, 1f, scaled: false);
+                    return;
+                }
+#endif
                 for (int r = r0; r < r1; r++)
                 {
                     float* row = s + (long)r * ld;
