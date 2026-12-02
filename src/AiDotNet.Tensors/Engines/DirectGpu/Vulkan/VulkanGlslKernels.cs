@@ -2476,11 +2476,13 @@ void main() {
     uint total = batch * channels * outH * outW;
     if (idx >= total) return;
     uint ow = idx % outW; uint oh = (idx / outW) % outH; uint ch = (idx / (outW * outH)) % channels; uint batchIndex = idx / (outW * outH * channels);
-    float h_ratio = (outH > 1) ? float(inH - 1) / float(outH - 1) : 0.0;
-    float w_ratio = (outW > 1) ? float(inW - 1) / float(outW - 1) : 0.0;
-    float h_in = float(oh) * h_ratio; float w_in = float(ow) * w_ratio;
-    uint h0 = uint(h_in); uint h1 = min(h0 + 1, inH - 1); uint w0 = uint(w_in); uint w1 = min(w0 + 1, inW - 1);
-    float hd = h_in - float(h0); float wd = w_in - float(w0);
+    // align_corners=False (half-pixel centres), as CpuEngine.TensorUpsampleBilinear and PyTorch's default: the source
+    // coordinate clamps at 0 below and the far neighbour at the last row/column.
+    float srcH = (float(oh) + 0.5) * float(inH) / float(outH) - 0.5;
+    float srcW = (float(ow) + 0.5) * float(inW) / float(outW) - 0.5;
+    uint h0 = uint(max(0, int(floor(srcH)))); uint h1 = min(h0 + 1, inH - 1);
+    uint w0 = uint(max(0, int(floor(srcW)))); uint w1 = min(w0 + 1, inW - 1);
+    float hd = max(0.0, srcH - float(h0)); float wd = max(0.0, srcW - float(w0));
     uint base_idx = (batchIndex * channels + ch) * inH * inW;
     b[idx] = (1-hd)*(1-wd)*a[base_idx+h0*inW+w0] + (1-hd)*wd*a[base_idx+h0*inW+w1] + hd*(1-wd)*a[base_idx+h1*inW+w0] + hd*wd*a[base_idx+h1*inW+w1];
 }";

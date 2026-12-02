@@ -2490,12 +2490,12 @@ fn bilinear_upsample2d(@builtin(global_invocation_id) gid: vec3<u32>) {
     let oh = (idx / bu_params.outW) % bu_params.outH;
     let c = (idx / (bu_params.outW * bu_params.outH)) % bu_params.channels;
     let b = idx / (bu_params.outW * bu_params.outH * bu_params.channels);
-    let h_ratio = select(0.0, f32(bu_params.inH - 1) / f32(bu_params.outH - 1), bu_params.outH > 1);
-    let w_ratio = select(0.0, f32(bu_params.inW - 1) / f32(bu_params.outW - 1), bu_params.outW > 1);
-    let h_in = f32(oh) * h_ratio; let w_in = f32(ow) * w_ratio;
-    let h0 = u32(h_in); let h1 = min(h0 + 1, bu_params.inH - 1);
-    let w0 = u32(w_in); let w1 = min(w0 + 1, bu_params.inW - 1);
-    let hd = h_in - f32(h0); let wd = w_in - f32(w0);
+    // align_corners=False (half-pixel centres), as CpuEngine.TensorUpsampleBilinear and PyTorch's default.
+    let srcH = (f32(oh) + 0.5) * f32(bu_params.inH) / f32(bu_params.outH) - 0.5;
+    let srcW = (f32(ow) + 0.5) * f32(bu_params.inW) / f32(bu_params.outW) - 0.5;
+    let h0 = u32(max(0, i32(floor(srcH)))); let h1 = min(h0 + 1, bu_params.inH - 1);
+    let w0 = u32(max(0, i32(floor(srcW)))); let w1 = min(w0 + 1, bu_params.inW - 1);
+    let hd = max(0.0, srcH - f32(h0)); let wd = max(0.0, srcW - f32(w0));
     let base_idx = (b * bu_params.channels + c) * bu_params.inH * bu_params.inW;
     bu_out[idx] = (1-hd)*(1-wd)*bu_in[base_idx+h0*bu_params.inW+w0] + (1-hd)*wd*bu_in[base_idx+h0*bu_params.inW+w1] + hd*(1-wd)*bu_in[base_idx+h1*bu_params.inW+w0] + hd*wd*bu_in[base_idx+h1*bu_params.inW+w1];
 }

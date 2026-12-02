@@ -1258,11 +1258,12 @@ kernel void bilinear_upsample2d(
     uint total = batch * channels * outH * outW;
     if (gid < total) {
         uint ow = gid % outW; uint oh = (gid / outW) % outH; uint c = (gid / (outW * outH)) % channels; uint b = gid / (outW * outH * channels);
-        float h_ratio = (outH > 1) ? float(inH - 1) / float(outH - 1) : 0.0f;
-        float w_ratio = (outW > 1) ? float(inW - 1) / float(outW - 1) : 0.0f;
-        float h_in = float(oh) * h_ratio; float w_in = float(ow) * w_ratio;
-        uint h0 = uint(h_in); uint h1 = min(h0 + 1, inH - 1); uint w0 = uint(w_in); uint w1 = min(w0 + 1, inW - 1);
-        float hd = h_in - float(h0); float wd = w_in - float(w0);
+        // align_corners=False (half-pixel centres), as CpuEngine.TensorUpsampleBilinear and PyTorch's default.
+        float srcH = (float(oh) + 0.5f) * float(inH) / float(outH) - 0.5f;
+        float srcW = (float(ow) + 0.5f) * float(inW) / float(outW) - 0.5f;
+        uint h0 = uint(max(0, int(floor(srcH)))); uint h1 = min(h0 + 1, inH - 1);
+        uint w0 = uint(max(0, int(floor(srcW)))); uint w1 = min(w0 + 1, inW - 1);
+        float hd = max(0.0f, srcH - float(h0)); float wd = max(0.0f, srcW - float(w0));
         uint base_idx = (b * channels + c) * inH * inW;
         output[gid] = (1-hd)*(1-wd)*input[base_idx+h0*inW+w0] + (1-hd)*wd*input[base_idx+h0*inW+w1] + hd*(1-wd)*input[base_idx+h1*inW+w0] + hd*wd*input[base_idx+h1*inW+w1];
     }
