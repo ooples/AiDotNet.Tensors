@@ -532,7 +532,7 @@ void main() {
             // copy takes the transfer path below.
             ulong workgroups = (words + 255) / 256;
             if (words <= int.MaxValue && srcWord <= uint.MaxValue && dstWord <= uint.MaxValue
-                && workgroups <= _device.Limits.maxComputeWorkGroupCountX)
+                && workgroups <= CopyWorkgroupLimit)
             {
                 GlslUnaryOp(WordCopyKernel, source, destination, (int)words,
                     new[] { (uint)srcWord, (uint)dstWord, (uint)words }, 3 * sizeof(uint));
@@ -541,6 +541,7 @@ void main() {
         }
 
         GpuLaunchProbe.OnLaunch();
+        System.Threading.Interlocked.Increment(ref _transferCopies);
         // Inside an open batch the copy is recorded into the batch's command buffer. CopyDeviceToDevice resets and
         // submits the thread's command buffer, which is the batch's, so it would discard the work recorded so far.
         lock (_computeLock)
@@ -558,6 +559,39 @@ void main() {
             src.Storage, checked((ulong)srcOffset * width),
             dst.Storage, checked((ulong)destOffset * width),
             checked((ulong)size * width));
+    }
+
+    // The widest compute copy, in workgroups: the device's X dispatch limit, or a lower cap a test sets to reach the
+    // transfer path on a device whose limit admits every copy it can allocate.
+    private uint CopyWorkgroupLimit => s_copyWorkgroupCap.Value is { } cap
+        ? Math.Min(cap, _device.Limits.maxComputeWorkGroupCountX)
+        : _device.Limits.maxComputeWorkGroupCountX;
+
+    private static readonly System.Threading.AsyncLocal<uint?> s_copyWorkgroupCap = new();
+    private long _transferCopies;
+
+    /// <summary>Device copies that took the transfer path (tests).</summary>
+    internal long TransferCopies => System.Threading.Interlocked.Read(ref _transferCopies);
+
+    /// <summary>Caps the compute copy's dispatch width in this execution context until disposed (tests).</summary>
+    internal static IDisposable CapCopyWorkgroups(uint cap)
+    {
+        uint? previous = s_copyWorkgroupCap.Value;
+        s_copyWorkgroupCap.Value = cap;
+        return new CopyWorkgroupCapScope(previous);
+    }
+
+    private sealed class CopyWorkgroupCapScope : IDisposable
+    {
+        private readonly uint? _previous;
+        private bool _disposed;
+        internal CopyWorkgroupCapScope(uint? previous) => _previous = previous;
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            s_copyWorkgroupCap.Value = _previous;
+        }
     }
 
     // Int buffers share the float allocation paths (same width); the tag is what tells a reader the bits are int32.

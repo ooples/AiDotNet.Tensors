@@ -51,7 +51,7 @@ public sealed unsafe partial class VulkanBackend : IBatchNormVarianceBackend, IB
                                 break;
                             }
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) when (PortableBatchNorm.IsBuildFailure(ex))
                     {
                         System.Diagnostics.Trace.TraceWarning($"Vulkan register-resident BatchNorm kernels unavailable: {ex.Message}");
                         ok = false;
@@ -76,7 +76,7 @@ public sealed unsafe partial class VulkanBackend : IBatchNormVarianceBackend, IB
                     return false;
             return true;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (PortableBatchNorm.IsBuildFailure(ex))
         {
             System.Diagnostics.Trace.TraceWarning($"Vulkan unpacked BatchNorm kernels unavailable, packing instead: {ex.Message}");
             return false;

@@ -55,25 +55,35 @@ public sealed class VulkanCopyBoundsTests
             Assert.Equal(values[i], back[i]);
     }
 
-    [SkippableFact]
-    public void A_transfer_copy_inside_a_batch_keeps_the_work_recorded_before_it()
+    // The device minimum for maxComputeWorkGroupCountX: on a device at that limit, a 16,777,216-float copy (65,536
+    // workgroups of 256) takes the transfer path. Capping it here reaches that path on any device.
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_wide_copy_inside_a_batch_keeps_the_work_recorded_before_it(bool atTheMinimumDispatchLimit)
     {
         var backend = Device() as AiDotNet.Tensors.Engines.DirectGpu.Vulkan.VulkanBackend;
         Skip.If(backend is null, "No Vulkan device.");
-        const int length = 16_777_216; // Too wide for one dispatch: takes the transfer path.
+        const int length = 16_777_216;
         using var a = backend.AllocateBuffer(new float[] { 7f });
         using var b = backend.AllocateBuffer(length);
         using var c = backend.AllocateBuffer(length);
         backend.Synchronize();
-        backend.BeginBatch();
-        try
+        using (atTheMinimumDispatchLimit ? AiDotNet.Tensors.Engines.DirectGpu.Vulkan.VulkanBackend.CapCopyWorkgroups(65_535) : null)
         {
-            backend.Copy(a, 0, b, 0, 1);           // Recorded as a compute dispatch.
-            backend.Copy(b, 0, c, 0, length);      // Recorded transfer, ordered after the dispatch.
-        }
-        finally
-        {
-            backend.EndBatch();
+            long transfersBefore = backend.TransferCopies;
+            backend.BeginBatch();
+            try
+            {
+                backend.Copy(a, 0, b, 0, 1);           // A compute dispatch, recorded into the batch.
+                backend.Copy(b, 0, c, 0, length);      // The transfer path at the minimum limit, else a compute dispatch.
+            }
+            finally
+            {
+                backend.EndBatch();
+            }
+            if (atTheMinimumDispatchLimit)
+                Assert.Equal(transfersBefore + 1, backend.TransferCopies);
         }
         backend.Synchronize();
         Assert.Equal(7f, backend.DownloadBuffer(b)[0]);
