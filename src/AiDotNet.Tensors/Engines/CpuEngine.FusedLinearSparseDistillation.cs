@@ -242,6 +242,16 @@ public partial class CpuEngine
         }
     }
 
+    // Its own method so the composite's closure is allocated only on a create-graph pass, never on first-order ones.
+    private static bool FusedLinearSparseDistillationCreateGraphBackward<T>(
+        Tensor<T> gradOutput, Tensor<T>[] inputs, FusedSparseDistillationReplay<T> replay, IEngine engine,
+        Dictionary<Tensor<T>, Tensor<T>> grads)
+    {
+        replay.ThrowIfMutated();
+        return BackwardFunctions<T>.TryCompositeBackward(
+            gradOutput, inputs, engine, grads, e => FusedLinearSparseDistillationComposite(e, inputs, replay));
+    }
+
     // Backward: the forward's gradients times the upstream scalar. A second backward (a persistent tape) finds them
     // handed out and recomputes them from the recorded inputs.
     internal static void FusedLinearSparseDistillationBackward<T>(
@@ -253,13 +263,8 @@ public partial class CpuEngine
 
         // A create-graph backward differentiates the decomposed definition, so a further derivative reaches hidden and
         // the readout. The cached and recomputed gradients are values only and serve ordinary first-order passes.
-        if (BackwardFunctions<T>.CreatesGraph)
-        {
-            replay.ThrowIfMutated();
-            if (BackwardFunctions<T>.TryCompositeBackward(
-                    gradOutput, inputs, engine, grads, e => FusedLinearSparseDistillationComposite(e, inputs, replay)))
-                return;
-        }
+        if (BackwardFunctions<T>.CreatesGraph && FusedLinearSparseDistillationCreateGraphBackward(gradOutput, inputs, replay, engine, grads))
+            return;
 
         var dHidden = System.Threading.Interlocked.Exchange(ref pre.Hidden, null);
         var dWeight = System.Threading.Interlocked.Exchange(ref pre.Weight, null);
