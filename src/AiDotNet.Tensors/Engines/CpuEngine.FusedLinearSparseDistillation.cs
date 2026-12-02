@@ -366,6 +366,22 @@ public partial class CpuEngine
         Tensor<T>? dWeight = null;
         Tensor<T>? dBias = null;
 
+        // On the host (float), each chunk's hidden gradient is written straight into its rows of one [n, d] result and
+        // each chunk's weight gradient is accumulated by the GEMM itself (C += h_cᵀ·dz): a [d, vocab] temporary and a
+        // transposed copy of the chunk per chunk, then a concatenation, made the chunked path slower than the unfused one.
+        bool hostFloat = typeof(T) == typeof(float) && !SupportsGpu && !hidden.IsGpuResident && !weight.IsGpuResident;
+        bool hostAccumulate = hostFloat && needGrads && !probsGradOnly;
+        // The chunk logits reuse one [rowsPerChunk, vocab] buffer on the host instead of a fresh one per chunk.
+        Tensor<T>? logitsBuffer = hostFloat && rowsPerChunk < n ? new Tensor<T>(new[] { rowsPerChunk, vocab }) : null;
+        int width = hidden._shape[1];
+        Tensor<T>? dHiddenAll = null;
+        Tensor<float>? dWeightScratch = null;
+        if (hostAccumulate)
+        {
+            dHiddenAll = new Tensor<T>(new[] { n, width });
+            if (computeReadoutGrads) dWeight = new Tensor<T>(new[] { width, vocab });
+        }
+
         for (int start = 0; start < n; start += rowsPerChunk)
         {
             int rows = Math.Min(rowsPerChunk, n - start);
@@ -392,7 +408,15 @@ public partial class CpuEngine
             Tensor<T> z;
             using (new NoGradScope<T>())
             {
-                z = TensorMatMul(hc, weight);
+                if (logitsBuffer is not null)
+                {
+                    z = rows == rowsPerChunk ? logitsBuffer : TensorNarrow(logitsBuffer, 0, 0, rows);
+                    MatMulInto(z, hc, weight);
+                }
+                else
+                {
+                    z = TensorMatMul(hc, weight);
+                }
                 // In place on the host; out of place on a device-resident tensor, where the in-place add would
                 // update a host copy only.
                 if (bias is not null)
@@ -451,6 +475,19 @@ public partial class CpuEngine
                                 tape.Retain(dpc);
                                 dProbsChunks.Add(dpc);
                             }
+                            else if (hostAccumulate && dHiddenAll is not null)
+                            {
+                                AccumulateHostChunkGradients(
+                                    (Tensor<float>)(object)dz, (Tensor<float>)(object)hc, (Tensor<float>)(object)weight,
+                                    (Tensor<float>)(object)dHiddenAll, dWeight is null ? null : (Tensor<float>)(object)dWeight,
+                                    ref dWeightScratch, start == 0, start, rows, width, vocab, this);
+                                if (computeReadoutGrads && bias is not null)
+                                {
+                                    var dbc = ReduceSum(dz, new[] { 0 }, keepDims: false);
+                                    if (dBias is null) dBias = chunkScope.Keep(dbc);
+                                    else TensorAddInPlace(dBias, dbc);
+                                }
+                            }
                             else
                             {
                                 var dhc = chunkScope.Keep(TensorMatMulTransposed(dz, weight));
@@ -501,6 +538,38 @@ public partial class CpuEngine
 
         return probsGradOnly
             ? (loss, new FusedSparseDistillationGradients<T> { TeacherTopProbs = Joined(dProbsChunks) })
-            : (loss, new FusedSparseDistillationGradients<T> { Hidden = Joined(dHiddenChunks), Weight = dWeight, Bias = dBias });
+            : (loss, new FusedSparseDistillationGradients<T> { Hidden = dHiddenAll ?? Joined(dHiddenChunks), Weight = dWeight, Bias = dBias });
+    }
+
+    // dH[start .. start + rows) = dz·Wᵀ, written into its rows of the result; dW = h_cᵀ·dz for the first chunk, and for
+    // each later one into a reused [d, vocab] scratch that is then added in place. Both GEMMs read their operands
+    // transposed in place, so no transposed copy is made.
+    private static void AccumulateHostChunkGradients(
+        Tensor<float> dz, Tensor<float> hc, Tensor<float> weight, Tensor<float> dHidden, Tensor<float>? dWeight,
+        ref Tensor<float>? dWeightScratch, bool firstChunk, int start, int rows, int width, int vocab, CpuEngine engine)
+    {
+        if (!dz.IsContiguous) dz = dz.Contiguous();
+        if (!hc.IsContiguous) hc = hc.Contiguous();
+        if (!weight.IsContiguous) weight = weight.Contiguous();
+        using var keepDz = new KeepAliveScope(dz);
+        using var keepHc = new KeepAliveScope(hc);
+        using var keepW = new KeepAliveScope(weight);
+        using var keepDh = new KeepAliveScope(dHidden);
+        var dzSpan = dz.ReadOnlyDataUnmarked.Span;
+        var options = new BlasManaged.BlasOptions<float> { BetaZero = true };
+        dHidden.IncrementVersion();
+        BlasManaged.BlasManaged.Gemm<float>(
+            dzSpan, vocab, false, weight.ReadOnlyDataUnmarked.Span, vocab, true,
+            dHidden.DataUnmarked.Span.Slice(start * width, rows * width), width, rows, width, vocab, in options);
+        if (dWeight is null) return;
+        var target = firstChunk ? dWeight : (dWeightScratch ??= new Tensor<float>(new[] { width, vocab }));
+        using (new KeepAliveScope(target))
+        {
+            target.IncrementVersion();
+            BlasManaged.BlasManaged.Gemm<float>(
+                hc.ReadOnlyDataUnmarked.Span, width, true, dzSpan, vocab, false,
+                target.DataUnmarked.Span, vocab, width, vocab, rows, in options);
+        }
+        if (!firstChunk) engine.TensorAddInPlace(dWeight, target);
     }
 }

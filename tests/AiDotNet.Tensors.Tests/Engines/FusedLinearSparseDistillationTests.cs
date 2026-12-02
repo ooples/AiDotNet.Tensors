@@ -106,7 +106,9 @@ public sealed class FusedLinearSparseDistillationTests
         var loss = engine.FusedLinearSparseTopKTailDistillationLoss(
             x.Hidden, x.Weight, x.Bias, x.Probs, x.Ids, x.Labels, c.Temperature, c.Alpha, computeReadoutGrads: readout);
         Assert.Equal(new[] { 1 }, loss.Shape.ToArray());
-        var grads = tape.ComputeGradients(loss, Sources(x, readout));
+        // Every source is requested, frozen readout or not, so an op that ignores computeReadoutGrads shows up as
+        // weight and bias gradients that AssertClose rejects.
+        var grads = tape.ComputeGradients(loss, Sources(x, readout: true));
         return (Convert.ToDouble(loss.ToArray()[0]), grads);
     }
 
@@ -134,6 +136,12 @@ public sealed class FusedLinearSparseDistillationTests
             double worst = 0;
             for (int i = 0; i < a.Length; i++) worst = Math.Max(worst, Math.Abs(a[i] - b[i]));
             Assert.True(worst <= tol, $"{name} gradient differs by {worst:R} (tolerance {tol:R}, max |g| {maxAbs:R})");
+        }
+
+        if (!readout)
+        {
+            Assert.False(got.Grads.ContainsKey(x.Weight), "a frozen readout produced a weight gradient");
+            if (x.Bias is not null) Assert.False(got.Grads.ContainsKey(x.Bias), "a frozen readout produced a bias gradient");
         }
     }
 

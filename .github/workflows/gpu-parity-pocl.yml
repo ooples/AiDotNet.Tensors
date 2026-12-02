@@ -83,6 +83,9 @@ jobs:
           # The resident program on OpenCL (#1449): a row-local chain as one kernel, any other as ordinary enqueues, against a double-precision
           # reference. Metal's runs on metal.yml, the WGSL kernels on webgpu-dawn.yml, Vulkan on vulkan-lavapipe.yml; HIP has no CI device.
           - { name: resident-program, coverage: true, filter: "FullyQualifiedName~OpenClResidentProgramTests" }
+          # The fused linear sparse distillation loss on an OpenCL device from device-resident inputs, against the float64
+          # CPU reference with no host read between forward and gradients; and in-place ops on device-resident tensors.
+          - { name: fused-sparse-kd, coverage: true, filter: "FullyQualifiedName~FusedLinearSparseDistillationBackendTests.OpenCl|FullyQualifiedName~InPlaceOnDeviceResidentTensorTests" }
           # The engine lifecycle on a real non-CUDA device: releasing the adopted engine (live results and trained weights
           # downloaded first, cached device memory freed), ResetToCpu, empty slices and concat backward, and deferred-output
           # disposal; and the tape's device-memory release (intermediates freed at their last backward use on an opted-in
