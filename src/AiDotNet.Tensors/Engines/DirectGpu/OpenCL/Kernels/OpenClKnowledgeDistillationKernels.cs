@@ -21,6 +21,8 @@ internal static class OpenClKnowledgeDistillationKernels
         "kd_sparse_bwd_dense_f32",
         "kd_sparse_bwd_index_f32",
         "kd_temp_softmax_topk_f32",
+        TailLogSumExpKernels.ForwardName,
+        TailLogSumExpKernels.BackwardName,
     };
 
     public static string GetSource() => DistillationLossComponents.CKernelDefines + @"
@@ -1230,5 +1232,5 @@ __kernel void kd_temp_softmax_topk_f32(
         }
     }
 }
-";
+" + TailLogSumExpKernels.OpenClSource;
 }

@@ -1,0 +1,236 @@
+using System;
+using System.Linq;
+using AiDotNet.Tensors.Engines;
+using AiDotNet.Tensors.Engines.Autodiff;
+using AiDotNet.Tensors.Engines.Diagnostics;
+using AiDotNet.Tensors.Engines.DirectGpu;
+using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
+using AiDotNet.Tensors.Engines.DirectGpu.HIP;
+using AiDotNet.Tensors.Engines.DirectGpu.Metal;
+using AiDotNet.Tensors.Engines.DirectGpu.OpenCL;
+using AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
+#if NET7_0_OR_GREATER
+using AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
+#endif
+using AiDotNet.Tensors.Engines.Gpu;
+using AiDotNet.Tensors.LinearAlgebra;
+using Xunit;
+
+namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
+
+/// <summary>
+/// The masked row logsumexp (<see cref="CpuEngine.TailLogSumExp{T}"/>) on each GPU backend, from a device-resident
+/// log-softmax: the tail and its gradient against a float64 reference on the same float inputs, with nothing read back
+/// to the host between the forward and the gradient (a backend that declined the kernel would fall back to the CPU loop
+/// and show up as a download). Rows range from a broad softmax to one whose top-K hold all but about 1e-9 of the mass,
+/// and K from a few ids to 200 (more ids than one pass of the sorting threads covers on a narrow workgroup). Each test
+/// skips where its backend is unavailable; the CI lanes select by name (Metal, Vulkan, OpenCl, Hip, Cuda).
+/// </summary>
+public sealed class TailLogSumExpBackendTests
+{
+    private static bool RequireGpu =>
+        string.Equals(Environment.GetEnvironmentVariable("AIDOTNET_REQUIRE_GPU_TESTS"), "1", StringComparison.Ordinal);
+
+    private static int OpenClDevice =>
+        int.TryParse(Environment.GetEnvironmentVariable("AIDOTNET_TEST_OPENCL_DEVICE"), out int index) ? index : 0;
+
+    // A float log-softmax whose rows put more and more mass on their ids (row r peaks at 2r), and the ids.
+    private static (float[] Lsm, int[] Ids) Make(int rows, int cols, int k, int seed)
+    {
+        var rng = new Random(seed);
+        var lsm = new float[rows * cols];
+        var ids = new int[rows * k];
+        for (int r = 0; r < rows; r++)
+        {
+            var chosen = Enumerable.Range(0, cols).OrderBy(_ => rng.Next()).Take(k).ToArray();
+            var z = new double[cols];
+            for (int c = 0; c < cols; c++) z[c] = rng.NextDouble() * 2 - 1;
+            foreach (int c in chosen) z[c] = 2.0 * r + rng.NextDouble();
+            double max = z.Max();
+            double lse = max + Math.Log(z.Sum(v => Math.Exp(v - max)));
+            for (int c = 0; c < cols; c++) lsm[r * cols + c] = (float)(z[c] - lse);
+            Array.Copy(chosen, 0, ids, r * k, k);
+        }
+
+        return (lsm, ids);
+    }
+
+    // float64 on the float inputs: tail[r], and d(sum_r w[r] tail[r]) / d lsm.
+    private static (double[] Tail, double[] Grad) Reference(float[] lsm, int[] ids, double[] w, int rows, int cols, int k)
+    {
+        var tail = new double[rows];
+        var grad = new double[rows * cols];
+        for (int r = 0; r < rows; r++)
+        {
+            var top = new System.Collections.Generic.HashSet<int>(ids.Skip(r * k).Take(k));
+            double max = double.NegativeInfinity;
+            for (int c = 0; c < cols; c++) if (!top.Contains(c)) max = Math.Max(max, lsm[r * cols + c]);
+            double sum = 0;
+            for (int c = 0; c < cols; c++) if (!top.Contains(c)) sum += Math.Exp(lsm[r * cols + c] - max);
+            tail[r] = max + Math.Log(sum);
+            for (int c = 0; c < cols; c++)
+                grad[r * cols + c] = top.Contains(c) ? 0.0 : w[r] * Math.Exp(lsm[r * cols + c] - tail[r]);
+        }
+
+        return (tail, grad);
+    }
+
+    private static void Check(IDirectGpuBackend backend, bool borrowed)
+    {
+        Skip.IfNot(backend is ITailLogSumExpBackend, $"{backend.GetType().Name} has no masked logsumexp kernels.");
+        using var engine = new DirectGpuTensorEngine(new DirectGpuEngine(backend, borrowsBackend: borrowed));
+        Skip.IfNot(engine.IsGpuAvailable, "The backend did not initialize.");
+        foreach (var (rows, cols, k) in new[] { (13, 1000, 8), (5, 700, 200) })
+        {
+            var (lsm, idArr) = Make(rows, cols, k, 17 + k);
+            var w = Enumerable.Range(0, rows).Select(r => 0.5 + 0.1 * r).ToArray();
+            var want = Reference(lsm, idArr, w, rows, cols, k);
+
+            var x = engine.UploadToGpu(new Tensor<float>(lsm, new[] { rows, cols }), GpuTensorRole.Input);
+            var weights = engine.UploadToGpu(new Tensor<float>(w.Select(v => (float)v).ToArray(), new[] { rows, 1 }), GpuTensorRole.Input);
+            var ids = new Tensor<int>(idArr, new[] { rows, k });
+            Tensor<float> tail;
+            Tensor<float> grad;
+            using (var residency = GpuResidencyScope.Begin(captureOperations: true))
+            {
+                using (var tape = new GradientTape<float>())
+                {
+                    tail = engine.TailLogSumExp(x, ids);
+                    var loss = engine.ReduceSum(engine.TensorMultiply(tail, weights), new[] { 0, 1 }, keepDims: false);
+                    grad = tape.ComputeGradients(loss, new[] { x })[x];
+                }
+
+                Assert.True(residency.Downloads == 0,
+                    $"{backend.GetType().Name}: {residency.Downloads} downloads between the forward and the gradient: " +
+                    string.Join("; ", residency.Events.Where(e => e.Kind == GpuTransferKind.DeviceToHost)
+                        .Select(e => e.Operation ?? "?").Distinct()));
+            }
+
+            var gotTail = tail.ToArray();
+            for (int r = 0; r < rows; r++)
+            {
+                Assert.True(Math.Abs(gotTail[r] - want.Tail[r]) <= 1e-4,
+                    $"{backend.GetType().Name} K={k} row {r}: log tail {gotTail[r]:R}, float64 {want.Tail[r]:R}");
+            }
+
+            var gotGrad = grad.ToArray();
+            double scale = want.Grad.Max(Math.Abs);
+            double worst = 0;
+            for (int i = 0; i < gotGrad.Length; i++) worst = Math.Max(worst, Math.Abs(gotGrad[i] - want.Grad[i]));
+            Assert.True(worst <= 1e-4 * scale, $"{backend.GetType().Name} K={k}: gradient off by {worst:R} against max {scale:R}");
+            for (int r = 0; r < rows; r++)
+                for (int j = 0; j < k; j++)
+                    Assert.Equal(0f, gotGrad[r * cols + idArr[r * k + j]]);
+        }
+    }
+
+    [SkippableFact]
+    public void Cuda_TailLogSumExp_matches_float64_on_the_device()
+    {
+        CudaBackend backend;
+        try { backend = new CudaBackend(); }
+        catch (Exception e) when (!RequireGpu) { Skip.If(true, "CUDA: " + e.Message); return; }
+        if (!backend.IsAvailable) { backend.Dispose(); Skip.If(true, "CUDA is not available."); return; }
+        Check(backend, borrowed: false);
+    }
+
+    [SkippableFact]
+    public void OpenCl_TailLogSumExp_matches_float64_on_the_device()
+    {
+        OpenClBackend backend;
+        try { backend = new OpenClBackend(OpenClDevice); }
+        catch (Exception e) when (!RequireGpu) { Skip.If(true, "OpenCL: " + e.Message); return; }
+        if (!backend.IsAvailable) { backend.Dispose(); Skip.If(true, "OpenCL is not available."); return; }
+        Check(backend, borrowed: false);
+    }
+
+    [SkippableFact]
+    public void Hip_TailLogSumExp_matches_float64_on_the_device()
+    {
+        HipBackend backend;
+        try { backend = new HipBackend(); }
+        catch (Exception e) when (e is DllNotFoundException or PlatformNotSupportedException or TypeInitializationException
+            or InvalidOperationException) { Skip.If(true, "HIP: " + e.Message); return; }
+        if (!backend.IsAvailable) { backend.Dispose(); Skip.If(true, "HIP is not available."); return; }
+        Check(backend, borrowed: false);
+    }
+
+    [SkippableFact]
+    public void Metal_TailLogSumExp_matches_float64_on_the_device()
+    {
+        Skip.IfNot(OperatingSystem.IsMacOS() || OperatingSystem.IsIOS(), "Metal is only available on macOS/iOS.");
+        var backend = new MetalBackend();
+        if (!backend.IsAvailable) { backend.Dispose(); Skip.If(true, "Metal is not available."); return; }
+        Check(backend, borrowed: false);
+    }
+
+    [SkippableFact]
+    public void Vulkan_TailLogSumExp_matches_float64_on_the_device()
+    {
+        var backend = VulkanBackend.Instance;
+        Skip.IfNot(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan with a GLSL compiler is not available.");
+        Check(backend, borrowed: true);
+    }
+
+    // CPU-only source gates: every backend carries both kernels, and the GLSL compiles to SPIR-V where shaderc exists.
+    [Fact]
+    public void Every_backend_source_defines_the_masked_logsumexp_kernels()
+    {
+        foreach (string entry in new[] { TailLogSumExpKernels.ForwardName, TailLogSumExpKernels.BackwardName })
+        {
+            Assert.Contains(entry, CudaBackend.KnowledgeDistillationCudaSource);
+            Assert.Contains(entry, HipBackend.KnowledgeDistillationHipSource);
+            Assert.Contains(entry, OpenClBackend.KnowledgeDistillationOpenClSource);
+            Assert.Contains(entry, MetalBackend.MslKnowledgeDistillationSource);
+            Assert.Contains(entry, CudaBackend.KnowledgeDistillationCudaKernelNames);
+            Assert.Contains(entry, OpenClBackend.KnowledgeDistillationOpenClKernelNames);
+            Assert.Contains(entry, MetalBackend.KnowledgeDistillationMetalKernelNames);
+        }
+
+        foreach (string glsl in new[] { VulkanBackend.GlslTailLogSumExpFwd, VulkanBackend.GlslTailLogSumExpBwd })
+        {
+            Assert.StartsWith("#version 450", glsl);
+            Assert.Contains("void main()", glsl);
+            AssertBalanced(glsl);
+        }
+
+#if NET7_0_OR_GREATER
+        foreach (string wgsl in new[] { WebGpuBackend.WgslTailLogSumExpFwd, WebGpuBackend.WgslTailLogSumExpBwd })
+        {
+            Assert.Contains("@compute @workgroup_size(256)", wgsl);
+            Assert.Contains("fn main(", wgsl);
+            Assert.DoesNotContain("?", wgsl);
+            AssertBalanced(wgsl);
+        }
+#endif
+    }
+
+    [SkippableFact]
+    public void Vulkan_masked_logsumexp_shaders_compile_to_spirv_on_the_cpu()
+    {
+        VulkanGlslCompiler? compiler;
+        try { compiler = new VulkanGlslCompiler(); }
+        catch (Exception ex) when (ex is DllNotFoundException or TypeInitializationException or BadImageFormatException) { compiler = null; }
+        Skip.If(compiler is null || !compiler.IsAvailable, "libshaderc is unavailable on this host.");
+        using (compiler)
+        {
+            foreach (var (name, source) in new[]
+                     {
+                         (nameof(VulkanBackend.GlslTailLogSumExpFwd), VulkanBackend.GlslTailLogSumExpFwd),
+                         (nameof(VulkanBackend.GlslTailLogSumExpBwd), VulkanBackend.GlslTailLogSumExpBwd),
+                     })
+            {
+                uint[]? spirv = compiler.CompileToSpirv(source);
+                Assert.NotNull(spirv);
+                Assert.True(spirv.Length > 5, $"{name} failed SPIR-V compilation: {compiler.LastError}");
+                Assert.Equal(0x07230203u, spirv[0]);
+            }
+        }
+    }
+
+    private static void AssertBalanced(string source)
+    {
+        foreach (var (open, close) in new[] { ('(', ')'), ('{', '}'), ('[', ']') })
+            Assert.Equal(source.Count(ch => ch == open), source.Count(ch => ch == close));
+    }
+}

@@ -143,6 +143,8 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
             IntPtr kSparseBwdIndex = Resolve("kd_sparse_bwd_index_f32");
             IntPtr kTopK = Resolve("kd_temp_softmax_topk_f32");
             IntPtr kAccumulate = Resolve("kd_accumulate_components_f32");
+            IntPtr kTailFwd = Resolve("tail_logsumexp_fwd_f32");
+            IntPtr kTailBwd = Resolve("tail_logsumexp_bwd_f32");
             IntPtr[] allFunctions = registeredFunctions.ToArray();
             IntPtr handedModule = module;
             module = IntPtr.Zero;
@@ -161,7 +163,11 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
                 kSparseBwdIndex,
                 kTopK,
                 kAccumulate,
-                allFunctions);
+                allFunctions)
+            {
+                TailLogSumExpForward = kTailFwd,
+                TailLogSumExpBackward = kTailBwd,
+            };
         }
         finally
         {
@@ -620,6 +626,8 @@ public sealed partial class HipBackend : IKnowledgeDistillationBackend
         internal IntPtr SparseBwdIndex { get; }
         internal IntPtr TempSoftmaxTopK { get; }
         internal IntPtr AccumulateComponents { get; }
+        internal IntPtr TailLogSumExpForward { get; init; }
+        internal IntPtr TailLogSumExpBackward { get; init; }
 
         public void Dispose()
         {
