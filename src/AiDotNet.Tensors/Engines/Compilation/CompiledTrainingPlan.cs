@@ -1711,7 +1711,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         _stepIoLossCaptured = false;
     }
 
-    private void RefreshCapturedStateAndLoss(Engines.DirectGpuTensorEngine gte)
+    // The gradients a host reader can ask for, as the captured step graph writes them: collected once when the graph is
+    // captured (the replays run no managed action, so the live gradient map and the leaves' .Grad cannot change between
+    // them) and dropped with the graph, so a replay re-arms them without allocating.
+    private Tensor<T>[]? _capturedResultGradients;
+
+    private void RefreshCapturedStateAndLoss(Engines.DirectGpuTensorEngine gte, bool captured = false)
     {
         // A graph launch runs the writes without repeating their managed bind actions. Rearm the
         // readback for the current binding, including when a host observer read the previous step.
@@ -1721,6 +1726,22 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             {
                 state.IncrementVersion();
                 gte.BindResidentBuffer(state, buffer, backend);
+            }
+        }
+        // The backward's gradient writes are replayed the same way: without a rearm, a host read of a gradient after
+        // a graph launch returned the copy downloaded before the first replay (the device values were current).
+        if (captured || _capturedResultGradients is null)
+        {
+            var results = ResultGradients();
+            _capturedResultGradients = new Tensor<T>[results.Count];
+            results.CopyTo(_capturedResultGradients);
+        }
+        foreach (var gradient in _capturedResultGradients)
+        {
+            if (gradient._gpuBuffer is { } buffer && buffer.Handle != IntPtr.Zero && gradient._gpuBackend is { } backend)
+            {
+                gradient.IncrementVersion();
+                gte.BindResidentBuffer(gradient, buffer, backend);
             }
         }
         RefreshLossFromCapturedGraph(gte);
@@ -1904,6 +1925,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
     private void InvalidateCapturedStepGraph()
     {
+        _capturedResultGradients = null;
         // The plan drives the engine's backend directly here: lease it so a concurrent Dispose waits.
         using var __gpuOp = (_engine.As<Engines.DirectGpuTensorEngine>())?.EnterGpuOp() ?? default;
         // Every part runs even when an earlier one throws, so one failing part cannot leave the graphs, the step I/O,
@@ -5042,7 +5064,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     // Executes THIS step on the just-uploaded indices (through the step I/O's staging when it has one).
                     if (_stepIo is not null) LaunchStepGraphWithStepIo(cb, NextStepGraph);
                     else LaunchStepGraph(cb, exec);
-                    RefreshCapturedStateAndLoss(gte);
+                    RefreshCapturedStateAndLoss(gte, captured: true);
                     if (_capturedOptimizer is not null && _lastStepUpdateDeferred) return _lossOutput;   // no update ran
                     if (_capturedOptimizer is { } capturedFirst)
                     {
