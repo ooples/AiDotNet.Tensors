@@ -1,0 +1,538 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.Linq;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Diagnostics;
+using Microsoft.CodeAnalysis.Operations;
+
+namespace AiDotNet.Tensors.Analyzers;
+
+/// <summary>
+/// Enforces the read side of the copy-on-write storage split: a read-only operand (TENS0050), a writable accessor used
+/// only to read (TENS0051), and a suppression of either (TENS0052).
+/// </summary>
+/// <remarks>
+/// <para>
+/// A copy-on-write clone shares its storage with the model it was cloned from until one of them writes. Engine ops read
+/// operands through read-only accessors so a read neither detaches the clone nor trips the shared-storage guard. The
+/// SIMD leaf kernels keep array and pointer operands for speed, so the type system stops at the one hand-off
+/// (<c>ReadOnlyKernelArray.Of</c>). This analyzer carries the guarantee the rest of the way.
+/// </para>
+/// <para>
+/// Every value derived from a read-only source is tracked: a <c>[ReadOnlyOperand]</c> parameter, a <c>ReadOnlyKernelArray.Of</c>
+/// result, and anything reached from them by a local, a cast, pointer arithmetic, a <c>fixed</c> pin, a <c>ref</c> to an
+/// element or <c>Unsafe.As/Add</c>. A tracked value may only be read: element reads, <c>Length</c>, comparisons, a read-only
+/// span, a <c>[ReadOnlyOperand]</c> parameter, or an allowlisted load (Vector constructors and loads, intrinsic Load/Gather,
+/// copy sources). Everything else is an error, so a new write path fails the build rather than slipping past a list of
+/// known write forms (default deny).
+/// </para>
+/// <para>
+/// The rules are not configurable: they cannot be lowered or silenced by #pragma, [SuppressMessage], .editorconfig or
+/// NoWarn, and any attempt is itself reported (TENS0052). The only exception path is a reviewed change to this file.
+/// </para>
+/// </remarks>
+[DiagnosticAnalyzer(LanguageNames.CSharp)]
+public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
+{
+    private static readonly string[] Locked = { WellKnownDiagnosticTags.NotConfigurable };
+
+    internal static readonly DiagnosticDescriptor ReadOnlyWritten = new(
+        "TENS0050", "Read-only operand written or leaked",
+        "'{0}' is read-only (it comes from {1}) but here it is {2}. Read it, or take the writable accessor if this op owns "
+        + "the tensor it writes.",
+        "ReadOnlyOperand", DiagnosticSeverity.Error, isEnabledByDefault: true,
+        description: "A [ReadOnlyOperand] parameter or a ReadOnlyKernelArray.Of result may be a copy-on-write peer's live "
+                     + "storage. Only reads and allowlisted loads are permitted.",
+        customTags: Locked);
+
+    internal static readonly DiagnosticDescriptor WritableAccessorOnlyRead = new(
+        "TENS0051", "Writable accessor used only to read",
+        "'{0}' takes writable storage but the result is only read. Use ReadFlattened()/ReadMemory() with "
+        + "ReadOnlyKernelArray.Of (or a read-only span): the writable accessor detaches or rejects a copy-on-write clone.",
+        "ReadOnlyOperand", DiagnosticSeverity.Error, isEnabledByDefault: true,
+        description: "Reading through a writable accessor makes every read of a cloned model detach (copy) or throw.",
+        customTags: Locked);
+
+    internal static readonly DiagnosticDescriptor RuleSuppressed = new(
+        "TENS0052", "Read-only rules cannot be suppressed",
+        "{0} suppresses {1}. The read-only rules have no exceptions; change the code, or change ReadOnlyOperandAnalyzer "
+        + "in a reviewed commit.",
+        "ReadOnlyOperand", DiagnosticSeverity.Error, isEnabledByDefault: true,
+        customTags: Locked);
+
+    private static readonly string[] RuleIds = { "TENS0050", "TENS0051", "TENS0052" };
+
+    private static readonly ImmutableHashSet<string> WritableArrayAccessors = ImmutableHashSet.Create(StringComparer.Ordinal,
+        "GetDataArray", "GetDataArrayUnmarked", "LeaseArray");
+
+    /// <inheritdoc/>
+    public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics =>
+        ImmutableArray.Create(ReadOnlyWritten, WritableAccessorOnlyRead, RuleSuppressed);
+
+    /// <inheritdoc/>
+    public override void Initialize(AnalysisContext context)
+    {
+        context.ConfigureGeneratedCodeAnalysis(GeneratedCodeAnalysisFlags.Analyze | GeneratedCodeAnalysisFlags.ReportDiagnostics);
+        context.EnableConcurrentExecution();
+        context.RegisterCompilationStartAction(start =>
+        {
+            var attribute = start.Compilation.GetTypeByMetadataName("AiDotNet.Tensors.Helpers.ReadOnlyOperandAttribute");
+            var kernelArray = start.Compilation.GetTypeByMetadataName("AiDotNet.Tensors.Helpers.ReadOnlyKernelArray");
+            if (attribute is null || kernelArray is null) return;   // not a compilation that carries the split
+
+            start.RegisterSyntaxTreeAction(tree => ReportSuppressions(tree));
+            start.RegisterSyntaxNodeAction(node => ReportSuppressionAttribute(node), SyntaxKind.Attribute);
+            start.RegisterCodeBlockAction(block =>
+                new BodyAnalysis(block.SemanticModel, attribute, kernelArray, block.CodeBlock, block.ReportDiagnostic,
+                    block.CancellationToken).Run());
+        });
+    }
+
+    // ---- TENS0052 --------------------------------------------------------------------------------------------------
+
+    private static void ReportSuppressions(SyntaxTreeAnalysisContext context)
+    {
+        var root = context.Tree.GetRoot(context.CancellationToken);
+        foreach (var trivia in root.DescendantTrivia(descendIntoTrivia: true))
+        {
+            if (trivia.GetStructure() is PragmaWarningDirectiveTriviaSyntax pragma
+                && pragma.DisableOrRestoreKeyword.IsKind(SyntaxKind.DisableKeyword))
+            {
+                // A bare "#pragma warning disable" silences every warning, these included.
+                var ids = pragma.ErrorCodes.Count == 0
+                    ? RuleIds
+                    : pragma.ErrorCodes.Select(c => c.ToString().Trim()).Where(c => RuleIds.Contains(c)).ToArray();
+                if (ids.Length > 0)
+                    context.ReportDiagnostic(Diagnostic.Create(RuleSuppressed, pragma.GetLocation(), "#pragma warning disable",
+                        string.Join(", ", ids)));
+            }
+        }
+
+        var options = context.Options.AnalyzerConfigOptionsProvider.GetOptions(context.Tree);
+        foreach (var id in RuleIds)
+        {
+            if (options.TryGetValue("dotnet_diagnostic." + id + ".severity", out var severity)
+                && !string.Equals(severity.Trim(), "error", StringComparison.OrdinalIgnoreCase))
+                context.ReportDiagnostic(Diagnostic.Create(RuleSuppressed, Location.Create(context.Tree, default),
+                    ".editorconfig severity '" + severity.Trim() + "'", id));
+        }
+    }
+
+    private static void ReportSuppressionAttribute(SyntaxNodeAnalysisContext context)
+    {
+        var attribute = (AttributeSyntax)context.Node;
+        var name = attribute.Name.ToString();
+        if (!name.EndsWith("SuppressMessage", StringComparison.Ordinal)
+            && !name.EndsWith("SuppressMessageAttribute", StringComparison.Ordinal)) return;
+        foreach (var argument in attribute.ArgumentList?.Arguments ?? default)
+        {
+            var text = argument.Expression.ToString();
+            foreach (var id in RuleIds)
+            {
+                if (text.IndexOf(id, StringComparison.Ordinal) >= 0)
+                    context.ReportDiagnostic(Diagnostic.Create(RuleSuppressed, attribute.GetLocation(), "[" + name + "]", id));
+            }
+        }
+    }
+
+    // ---- TENS0050 / TENS0051 ---------------------------------------------------------------------------------------
+
+    private sealed class BodyAnalysis
+    {
+        private readonly SemanticModel _model;
+        private readonly INamedTypeSymbol _attribute;
+        private readonly INamedTypeSymbol _kernelArray;
+        private readonly SyntaxNode _body;
+        private readonly Action<Diagnostic> _report;
+        private readonly System.Threading.CancellationToken _cancel;
+
+        public BodyAnalysis(SemanticModel model, INamedTypeSymbol attribute, INamedTypeSymbol kernelArray, SyntaxNode body,
+            Action<Diagnostic> report, System.Threading.CancellationToken cancel)
+        {
+            _model = model; _attribute = attribute; _kernelArray = kernelArray; _body = body; _report = report; _cancel = cancel;
+        }
+
+        public void Run()
+        {
+            // Sources: [ReadOnlyOperand] parameters (of the member and any local function or lambda in it), and every
+            // ReadOnlyKernelArray.Of call. Locals they flow into join the tracked set until it stops growing.
+            var tracked = new Dictionary<ISymbol, string>(SymbolEqualityComparer.Default);
+            var unwraps = new List<InvocationExpressionSyntax>();
+            var accessors = new List<InvocationExpressionSyntax>();
+            foreach (var node in _body.DescendantNodesAndSelf())
+            {
+                if (node is ParameterSyntax p && p.AttributeLists.Count > 0
+                    && _model.GetDeclaredSymbol(p, _cancel) is IParameterSymbol ps && HasReadOnlyAttribute(ps))
+                    tracked[ps] = "a [ReadOnlyOperand] parameter";
+                else if (node is InvocationExpressionSyntax inv && TargetName(inv) is { } name)
+                {
+                    if (name == "Of" && IsMethodOf(inv, _kernelArray)) unwraps.Add(inv);
+                    else if (WritableArrayAccessors.Contains(name)) accessors.Add(inv);
+                }
+            }
+            if (_body is BaseMethodDeclarationSyntax or LocalFunctionStatementSyntax or AccessorDeclarationSyntax
+                && _model.GetDeclaredSymbol(_body, _cancel) is IMethodSymbol method)
+            {
+                foreach (var parameter in method.Parameters)
+                    if (HasReadOnlyAttribute(parameter)) tracked[parameter] = "a [ReadOnlyOperand] parameter";
+            }
+
+            if (tracked.Count > 0 || unwraps.Count > 0)
+            {
+                var flow = new Flow(this, tracked, unwraps.Cast<ExpressionSyntax>().ToList(), "ReadOnlyKernelArray.Of");
+                foreach (var (node, symbol, origin, misuse) in flow.Denials())
+                    _report(Diagnostic.Create(ReadOnlyWritten, node.GetLocation(), symbol, origin, misuse));
+            }
+
+            foreach (var accessor in accessors)
+            {
+                if (!IsTensorStorageAccessor(accessor)) continue;
+                var seeds = new List<ExpressionSyntax>();
+                if (TargetName(accessor) == "LeaseArray")
+                {
+                    if (!LeaseArraySeeds(accessor, seeds)) continue;
+                }
+                else seeds.Add(accessor);
+                var flow = new Flow(this, new Dictionary<ISymbol, string>(SymbolEqualityComparer.Default), seeds, "writable accessor");
+                if (flow.HasUses && !flow.Denials().Any())
+                    _report(Diagnostic.Create(WritableAccessorOnlyRead, accessor.GetLocation(), accessor.ToString()));
+            }
+        }
+
+        // using var lease = t.LeaseArray();  ...lease.Array...   or   t.LeaseArray().Array
+        private bool LeaseArraySeeds(InvocationExpressionSyntax accessor, List<ExpressionSyntax> seeds)
+        {
+            if (accessor.Parent is MemberAccessExpressionSyntax direct && direct.Name.Identifier.Text == "Array")
+            {
+                seeds.Add(direct);
+                return true;
+            }
+            if (accessor.Parent is EqualsValueClauseSyntax { Parent: VariableDeclaratorSyntax declarator }
+                && _model.GetDeclaredSymbol(declarator, _cancel) is ILocalSymbol lease)
+            {
+                foreach (var (id, symbol) in Variables)
+                {
+                    if (!SymbolEqualityComparer.Default.Equals(symbol, lease)) continue;
+                    if (id.Parent is MemberAccessExpressionSyntax ma && ma.Expression == id && ma.Name.Identifier.Text == "Array")
+                        seeds.Add(ma);
+                    else return false;   // the lease itself handed on: its uses are out of view
+                }
+                return seeds.Count > 0;
+            }
+            return false;
+        }
+
+        private bool IsTensorStorageAccessor(InvocationExpressionSyntax invocation) =>
+            _model.GetSymbolInfo(invocation, _cancel).Symbol is IMethodSymbol m
+            && m.ContainingNamespace?.ToDisplayString() == "AiDotNet.Tensors.LinearAlgebra";
+
+        private bool IsMethodOf(InvocationExpressionSyntax invocation, INamedTypeSymbol type) =>
+            _model.GetSymbolInfo(invocation, _cancel).Symbol is IMethodSymbol m
+            && SymbolEqualityComparer.Default.Equals(m.ContainingType, type);
+
+        private static string? TargetName(InvocationExpressionSyntax invocation) => invocation.Expression switch
+        {
+            MemberAccessExpressionSyntax ma => ma.Name.Identifier.Text,
+            IdentifierNameSyntax id => id.Identifier.Text,
+            GenericNameSyntax g => g.Identifier.Text,
+            _ => null,
+        };
+
+        internal bool HasReadOnlyAttribute(IParameterSymbol parameter) =>
+            parameter.GetAttributes().Any(a => SymbolEqualityComparer.Default.Equals(a.AttributeClass, _attribute));
+
+        private List<(IdentifierNameSyntax, ISymbol)>? _variables;
+
+        // Every reference to a local or parameter in the body, resolved once and shared by all flows.
+        internal List<(IdentifierNameSyntax, ISymbol)> Variables
+        {
+            get
+            {
+                if (_variables is not null) return _variables;
+                var list = new List<(IdentifierNameSyntax, ISymbol)>();
+                foreach (var id in _body.DescendantNodes().OfType<IdentifierNameSyntax>())
+                {
+                    if (id.Parent is NameColonSyntax or NameEqualsSyntax) continue;
+                    if (_model.GetSymbolInfo(id, _cancel).Symbol is ISymbol s && s is ILocalSymbol or IParameterSymbol)
+                        list.Add((id, s));
+                }
+                return _variables = list;
+            }
+        }
+
+        internal SemanticModel Model => _model;
+        internal SyntaxNode Body => _body;
+        internal System.Threading.CancellationToken Cancel => _cancel;
+    }
+
+    private sealed class Flow
+    {
+        private readonly BodyAnalysis _a;
+        private readonly Dictionary<ISymbol, string> _tracked;
+        private readonly List<ExpressionSyntax> _seeds;
+        private readonly string _seedOrigin;
+        private readonly List<(SyntaxNode Node, string Symbol, string Origin, string Misuse)> _denials = new();
+        private int _uses;
+
+        public Flow(BodyAnalysis analysis, Dictionary<ISymbol, string> tracked, List<ExpressionSyntax> seeds, string seedOrigin)
+        {
+            _a = analysis; _tracked = tracked; _seeds = seeds; _seedOrigin = seedOrigin;
+            Solve();
+        }
+
+        public bool HasUses => _uses > 0;
+
+        public IEnumerable<(SyntaxNode Node, string Symbol, string Origin, string Misuse)> Denials() => _denials;
+
+        private void Solve()
+        {
+            // Grow the tracked set to a fixed point, then classify every use once against the final set.
+            while (true)
+            {
+                int before = _tracked.Count;
+                _denials.Clear();
+                _uses = 0;
+                foreach (var seed in _seeds) Classify(seed, seed.ToString(), _seedOrigin);
+                foreach (var (id, symbol) in _a.Variables)
+                {
+                    if (!_tracked.TryGetValue(symbol, out var origin)) continue;
+                    if (IsRefVariable(symbol)) ClassifyElement(id, symbol.Name, origin);
+                    else Classify(id, symbol.Name, origin);
+                }
+                if (_tracked.Count == before) return;
+            }
+        }
+
+        private static bool IsRefVariable(ISymbol symbol) => symbol switch
+        {
+            ILocalSymbol l => l.RefKind != RefKind.None,
+            IParameterSymbol p => p.RefKind != RefKind.None,
+            _ => false,
+        };
+
+        private void Deny(SyntaxNode node, string symbol, string origin, string misuse) =>
+            _denials.Add((node, symbol, origin, misuse));
+
+        private void Track(ISymbol symbol, string origin)
+        {
+            if (!_tracked.ContainsKey(symbol)) _tracked[symbol] = origin;
+        }
+
+        // A tracked array, pointer or reference value: follow it to the place it is used.
+        private void Classify(ExpressionSyntax start, string name, string origin)
+        {
+            _uses++;
+            ExpressionSyntax node = start;
+            while (true)
+            {
+                var parent = node.Parent;
+                switch (parent)
+                {
+                    case ParenthesizedExpressionSyntax p: node = p; continue;
+                    case PostfixUnaryExpressionSyntax nf when nf.IsKind(SyntaxKind.SuppressNullableWarningExpression): node = nf; continue;
+                    case CastExpressionSyntax cast when cast.Expression == node:
+                        var castTo = _a.Model.GetTypeInfo(cast, _a.Cancel).Type;
+                        if (IsWritableView(castTo)) { Deny(cast, name, origin, "cast to a writable view"); return; }
+                        if (IsPointer(node) && castTo is not (IPointerTypeSymbol or IFunctionPointerTypeSymbol))
+                        { Deny(cast, name, origin, "stored as an integer address, which this rule cannot follow"); return; }
+                        node = cast; continue;
+                    case BinaryExpressionSyntax asExpr when asExpr.IsKind(SyntaxKind.AsExpression) && asExpr.Left == node: node = asExpr; continue;
+                    case ConditionalExpressionSyntax c when c.Condition != node: node = c; continue;
+                    case BinaryExpressionSyntax coalesce when coalesce.IsKind(SyntaxKind.CoalesceExpression): node = coalesce; continue;
+                    case BinaryExpressionSyntax b when b.IsKind(SyntaxKind.AddExpression) || b.IsKind(SyntaxKind.SubtractExpression):
+                        if (IsPointer(node)) { node = b; continue; }   // pointer arithmetic stays tracked
+                        Deny(b, name, origin, "used in arithmetic"); return;
+                    case BinaryExpressionSyntax cmp when IsComparison(cmp): return;
+                    case IsPatternExpressionSyntax: return;
+                    case ElementAccessExpressionSyntax ea when ea.Expression == node: ClassifyElement(ea, name, origin); return;
+                    case PrefixUnaryExpressionSyntax deref when deref.IsKind(SyntaxKind.PointerIndirectionExpression): ClassifyElement(deref, name, origin); return;
+                    case MemberAccessExpressionSyntax arrow when arrow.IsKind(SyntaxKind.PointerMemberAccessExpression): ClassifyElement(arrow, name, origin); return;
+                    case PostfixUnaryExpressionSyntax or PrefixUnaryExpressionSyntax when IsPointer(node) && IsIncrementOrDecrement(parent): return;
+                    case AssignmentExpressionSyntax asg when asg.Left == node:
+                        // Re-pointing a tracked pointer or array variable (p += 8; arr = other) changes no element.
+                        if (node is IdentifierNameSyntax && (IsPointer(node) || asg.IsKind(SyntaxKind.SimpleAssignmentExpression))) return;
+                        Deny(asg, name, origin, "written"); return;
+                    case AssignmentExpressionSyntax asg when asg.Right == node && asg.IsKind(SyntaxKind.SimpleAssignmentExpression):
+                        StoreInto(_a.Model.GetSymbolInfo(asg.Left, _a.Cancel).Symbol, asg, name, origin); return;
+                    case EqualsValueClauseSyntax { Parent: VariableDeclaratorSyntax declarator }:
+                        StoreInto(_a.Model.GetDeclaredSymbol(declarator, _a.Cancel), declarator, name, origin); return;
+                    case RefExpressionSyntax r:
+                        if (r.Parent is EqualsValueClauseSyntax { Parent: VariableDeclaratorSyntax rd }
+                            && _a.Model.GetDeclaredSymbol(rd, _a.Cancel) is ILocalSymbol refLocal)
+                        { Track(refLocal, origin); return; }
+                        Deny(r, name, origin, "returned or passed by reference"); return;
+                    case ForEachStatementSyntax fe when fe.Expression == node: return;
+                    case InterpolationSyntax: return;
+                    case MemberAccessExpressionSyntax ma when ma.Expression == node: ClassifyMember(ma, name, origin); return;
+                    case ArgumentSyntax arg: ClassifyArgument(arg, name, origin); return;
+                    case ReturnStatementSyntax or ArrowExpressionClauseSyntax or YieldStatementSyntax:
+                        Deny(parent, name, origin, "returned, which hands it to code this rule cannot see"); return;
+                    case LambdaExpressionSyntax:
+                        Deny(parent, name, origin, "returned from a lambda"); return;
+                    default:
+                        Deny(parent ?? node, name, origin, "used as '" + Short(parent ?? node) + "'"); return;
+                }
+            }
+        }
+
+        // An element (or the target of a ref): a read is fine, anything that can write it is not.
+        private void ClassifyElement(ExpressionSyntax element, string name, string origin)
+        {
+            ExpressionSyntax node = element;
+            while (node.Parent is ParenthesizedExpressionSyntax p) node = p;
+            switch (node.Parent)
+            {
+                case AssignmentExpressionSyntax asg when asg.Left == node:
+                    Deny(asg, name, origin, "written (element store)"); return;
+                case PrefixUnaryExpressionSyntax u when IsIncrementOrDecrement(u):
+                    Deny(u, name, origin, "written (increment)"); return;
+                case PostfixUnaryExpressionSyntax u when IsIncrementOrDecrement(u):
+                    Deny(u, name, origin, "written (increment)"); return;
+                case PrefixUnaryExpressionSyntax addr when addr.IsKind(SyntaxKind.AddressOfExpression):
+                    Classify(addr, name, origin); return;   // &arr[i] is a tracked pointer
+                case RefExpressionSyntax:
+                    Classify(node, name, origin); return;
+                case ArgumentSyntax arg when !arg.RefKindKeyword.IsKind(SyntaxKind.None) && !arg.RefKindKeyword.IsKind(SyntaxKind.InKeyword):
+                    ClassifyArgument(arg, name, origin); return;   // ref arr[i] into Unsafe.As/Add/ReadUnaligned...
+                case ArgumentSyntax inArg when inArg.RefKindKeyword.IsKind(SyntaxKind.InKeyword):
+                    // A readonly reference is safe unless the callee turns it writable (Unsafe.AsRef, MemoryMarshal.CreateSpan).
+                    if (_a.Model.GetOperation(inArg, _a.Cancel) is IArgumentOperation { Parameter.ContainingSymbol: IMethodSymbol callee }
+                        && callee.ContainingType?.ToDisplayString() is "System.Runtime.CompilerServices.Unsafe" or "System.Runtime.InteropServices.MemoryMarshal")
+                    { Deny(inArg, name, origin, "made writable by '" + callee.ContainingType.Name + "." + callee.Name + "'"); return; }
+                    return;
+                case MemberAccessExpressionSyntax ma when ma.Expression == node:
+                    if (ma.Parent is AssignmentExpressionSyntax fieldStore && fieldStore.Left == ma)
+                    { Deny(fieldStore, name, origin, "written (field store)"); return; }
+                    var elementType = _a.Model.GetTypeInfo(node, _a.Cancel).Type;
+                    if (ma.Parent is InvocationExpressionSyntax && elementType is { IsValueType: true, IsReadOnly: false, SpecialType: SpecialType.None })
+                    { Deny(ma, name, origin, "the receiver of a method that may mutate the element"); return; }
+                    return;
+                default: return;   // read
+            }
+        }
+
+        private void ClassifyMember(MemberAccessExpressionSyntax ma, string name, string origin)
+        {
+            var member = ma.Name.Identifier.Text;
+            if (ma.Parent is not InvocationExpressionSyntax invocation)
+            {
+                if (member is "Length" or "LongLength" or "Rank") return;
+                Deny(ma, name, origin, "accessed through '." + member + "'"); return;
+            }
+            switch (member)
+            {
+                case "GetLength" or "GetLongLength" or "GetLowerBound" or "GetUpperBound" or "Clone" or "GetHashCode":
+                    return;
+                case "CopyTo":   // arr.CopyTo(destination, index): arr is the source
+                    return;
+                case "AsSpan" or "AsMemory":
+                    if (IsReadOnlyView(_a.Model.GetTypeInfo(invocation, _a.Cancel).ConvertedType)) return;
+                    Deny(invocation, name, origin, "turned into a writable " + member.Substring(2)); return;
+                default:
+                    Deny(invocation, name, origin, "the receiver of '." + member + "()'"); return;
+            }
+        }
+
+        private void ClassifyArgument(ArgumentSyntax argument, string name, string origin)
+        {
+            if (_a.Model.GetOperation(argument, _a.Cancel) is not IArgumentOperation { Parameter: { } parameter } op)
+            { Deny(argument, name, origin, "passed to a call that does not resolve"); return; }
+            if (_a.HasReadOnlyAttribute(parameter)) return;
+            if (parameter.ContainingSymbol is not IMethodSymbol method)
+            { Deny(argument, name, origin, "passed to '" + parameter.Name + "'"); return; }
+
+            if (IsDerivation(method) && op.Parent is IOperation call && call.Syntax is ExpressionSyntax result)
+            {
+                // Unsafe.As/Add/... yields another tracked reference: a ref result behaves as an element (read it, or
+                // derive again), a pointer or array result as a tracked value.
+                if (method.ReturnsByRef || method.ReturnsByRefReadonly) ClassifyElement(result, name, origin);
+                else Classify(result, name, origin);
+                return;
+            }
+            if (argument.RefKindKeyword.IsKind(SyntaxKind.None) && IsReadOnlyView(parameter.Type)) return;   // implicit read-only span
+            if (IsAllowlistedRead(method, parameter)) return;
+            Deny(argument, name, origin, "passed to '" + method.ContainingType?.Name + "." + method.Name + "' parameter '"
+                + parameter.Name + "', which is not [ReadOnlyOperand]");
+        }
+
+        private void StoreInto(ISymbol? target, SyntaxNode at, string name, string origin)
+        {
+            switch (target)
+            {
+                case IDiscardSymbol: return;
+                case ILocalSymbol local:
+                    if (IsReadOnlyView(local.Type)) return;   // the compiler enforces it from here
+                    if (IsWritableView(local.Type)) { Deny(at, name, origin, "stored in a writable " + local.Type.Name); return; }
+                    Track(local, origin); return;
+                default:
+                    Deny(at, name, origin, "stored outside the method (" + (target?.Kind.ToString() ?? "unknown") + ")"); return;
+            }
+        }
+
+        private static bool IsDerivation(IMethodSymbol method)
+        {
+            var type = method.ContainingType?.ToDisplayString();
+            if (type == "System.Runtime.CompilerServices.Unsafe")
+                return method.Name is "As" or "Add" or "Subtract" or "AddByteOffset" or "SubtractByteOffset" or "AsPointer";
+            if (type == "System.Runtime.InteropServices.MemoryMarshal")
+                return method.Name is "GetArrayDataReference";
+            return false;
+        }
+
+        private static bool IsAllowlistedRead(IMethodSymbol method, IParameterSymbol parameter)
+        {
+            var type = method.ContainingType?.OriginalDefinition.ToDisplayString() ?? "";
+            var ns = method.ContainingNamespace?.ToDisplayString() ?? "";
+            string m = method.Name, p = parameter.Name;
+            switch (type)
+            {
+                case "System.Numerics.Vector<T>": return method.MethodKind == MethodKind.Constructor;
+                case "System.ReadOnlySpan<T>": case "System.ReadOnlyMemory<T>": return method.MethodKind == MethodKind.Constructor;
+                case "System.Array":
+                    return (m is "Copy" or "ConstrainedCopy" && p == "sourceArray")
+                           || (m is "IndexOf" or "LastIndexOf" or "BinarySearch" or "Exists" or "TrueForAll" && p == "array");
+                case "System.Buffer": return (m == "BlockCopy" && p == "src") || (m == "MemoryCopy" && p == "source");
+                case "System.Runtime.CompilerServices.Unsafe":
+                    return (m is "Read" or "ReadUnaligned" && p == "source") || (m is "CopyBlock" or "CopyBlockUnaligned" && p == "source");
+                case "System.Runtime.InteropServices.MemoryMarshal": return m is "CreateReadOnlySpan";
+                case "System.GC": return m == "KeepAlive";
+                case "object": return m == "ReferenceEquals";
+                case "System.Numerics.Vector":
+                    return m.StartsWith("Load", StringComparison.Ordinal);
+            }
+            if (ns == "System.Runtime.Intrinsics" && type.StartsWith("System.Runtime.Intrinsics.Vector", StringComparison.Ordinal))
+                return m is "Create" or "Load" or "LoadUnsafe" or "LoadAligned" or "LoadAlignedNonTemporal";
+            if (ns.StartsWith("System.Runtime.Intrinsics.", StringComparison.Ordinal))
+                return m.StartsWith("Load", StringComparison.Ordinal) || m.StartsWith("Gather", StringComparison.Ordinal)
+                       || m.StartsWith("BroadcastScalarTo", StringComparison.Ordinal) || m.StartsWith("BroadcastVector", StringComparison.Ordinal)
+                       || m == "MaskLoad" || m.StartsWith("Prefetch", StringComparison.Ordinal);
+            return false;
+        }
+
+        private bool IsPointer(ExpressionSyntax e) => _a.Model.GetTypeInfo(e, _a.Cancel).Type is IPointerTypeSymbol or IFunctionPointerTypeSymbol;
+
+        private static bool IsIncrementOrDecrement(SyntaxNode n) =>
+            n.IsKind(SyntaxKind.PreIncrementExpression) || n.IsKind(SyntaxKind.PreDecrementExpression)
+            || n.IsKind(SyntaxKind.PostIncrementExpression) || n.IsKind(SyntaxKind.PostDecrementExpression);
+
+        private static bool IsComparison(BinaryExpressionSyntax b) =>
+            b.IsKind(SyntaxKind.EqualsExpression) || b.IsKind(SyntaxKind.NotEqualsExpression) || b.IsKind(SyntaxKind.LessThanExpression)
+            || b.IsKind(SyntaxKind.LessThanOrEqualExpression) || b.IsKind(SyntaxKind.GreaterThanExpression)
+            || b.IsKind(SyntaxKind.GreaterThanOrEqualExpression);
+
+        private static bool IsReadOnlyView(ITypeSymbol? type) =>
+            type?.OriginalDefinition.ToDisplayString() is "System.ReadOnlySpan<T>" or "System.ReadOnlyMemory<T>";
+
+        private static bool IsWritableView(ITypeSymbol? type) =>
+            type?.OriginalDefinition.ToDisplayString() is "System.Span<T>" or "System.Memory<T>" or "System.ArraySegment<T>";
+
+        private static string Short(SyntaxNode node)
+        {
+            var text = node.ToString().Replace("\r", " ").Replace("\n", " ");
+            return text.Length <= 60 ? text : text.Substring(0, 57) + "...";
+        }
+    }
+}

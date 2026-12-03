@@ -40,8 +40,8 @@ internal static unsafe partial class DepthwiseConv3x3
     }
 
     /// <summary>Forward, or (flip) the stride-1 input gradient over dy, on blocks of eight channels.</summary>
-    private static void ForwardChannelBlocks(float[] x, float[] w, float[] y, int batch, int channels, int h, int wd,
-        int stride, bool flip, float[]? scale = null, float[]? bias = null, float low = 0f, float high = 0f)
+    private static void ForwardChannelBlocks([ReadOnlyOperand] float[] x, [ReadOnlyOperand] float[] w, float[] y, int batch, int channels, int h, int wd,
+        int stride, bool flip, [ReadOnlyOperand] float[]? scale = null, [ReadOnlyOperand] float[]? bias = null, float low = 0f, float high = 0f)
     {
         int oH = (h - 1) / stride + 1, oW = (wd - 1) / stride + 1;
         int blocks = channels / 8, units = batch * blocks;
@@ -186,7 +186,7 @@ internal static unsafe partial class DepthwiseConv3x3
     }
 
     // k[tap * 8 + l] = w[(c0 + l) * 9 + tap], the taps turned 180 degrees when flip.
-    private static void LoadWeights(float* w, float* k, bool flip)
+    private static void LoadWeights([ReadOnlyOperand] float* w, float* k, bool flip)
     {
         for (int l = 0; l < 8; l++)
             for (int tap = 0; tap < 9; tap++)
@@ -204,7 +204,7 @@ internal static unsafe partial class DepthwiseConv3x3
 
     /// <summary>Eight planes [h, wd] into the interior of the zero-bordered tile [(h + 2), (wd + 2), 8], through
     /// scratch [h * wd, 8].</summary>
-    private static void PackPadded(float* s, int h, int wd, float* tile, float* scratch)
+    private static void PackPadded([ReadOnlyOperand] float* s, int h, int wd, float* tile, float* scratch)
     {
         Pack(s, h * wd, scratch);
         int tw = wd + 2;
@@ -255,7 +255,7 @@ internal static unsafe partial class DepthwiseConv3x3
     /// <summary><see cref="ConvTile"/> with the eight channels' batch-norm epilogue, clamp(acc * scale + bias), applied as
     /// <see cref="NchwcBatchNorm"/> applies it (FMA, then max with the low bound first and min with the high one).</summary>
     private static void ConvTileEpilogue(float* tile, int tw, int stride, float* k, float* o, int oH, int oW,
-        float* scale, float* bias, float low, float high)
+        [ReadOnlyOperand] float* scale, [ReadOnlyOperand] float* bias, float low, float high)
     {
         var k0 = Avx.LoadVector256(k); var k1 = Avx.LoadVector256(k + 8); var k2 = Avx.LoadVector256(k + 16);
         var k3 = Avx.LoadVector256(k + 24); var k4 = Avx.LoadVector256(k + 32); var k5 = Avx.LoadVector256(k + 40);

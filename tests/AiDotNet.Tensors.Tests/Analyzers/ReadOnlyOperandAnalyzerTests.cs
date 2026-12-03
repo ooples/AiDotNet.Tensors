@@ -1,0 +1,185 @@
+#if NET10_0_OR_GREATER
+using System;
+using System.Collections.Immutable;
+using System.IO;
+using System.Linq;
+using AiDotNet.Tensors.Analyzers;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Diagnostics;
+using Xunit;
+
+namespace AiDotNet.Tensors.Tests.Analyzers;
+
+/// <summary>
+/// TENS0050-TENS0052 against stand-in types. Each write case is a way a leaf kernel could reach a copy-on-write peer's
+/// storage through an array or pointer it was handed for reading; each read case is a form the SIMD kernels use and
+/// must keep compiling.
+/// </summary>
+public sealed class ReadOnlyOperandAnalyzerTests
+{
+    private const string Stubs = @"
+using System;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+using AiDotNet.Tensors.Helpers;
+/*TOP*/
+namespace AiDotNet.Tensors.Helpers
+{
+    [AttributeUsage(AttributeTargets.Parameter)] internal sealed class ReadOnlyOperandAttribute : Attribute { }
+    internal static class ReadOnlyKernelArray { internal static T[] Of<T>(ReadOnlyMemory<T> m) => m.ToArray(); }
+}
+namespace AiDotNet.Tensors.LinearAlgebra
+{
+    public sealed class Tensor<T>
+    {
+        internal T[] GetDataArray() => new T[1];
+        internal ReadOnlyMemory<T> ReadFlattened() => default;
+        public int Length => 1;
+    }
+}
+namespace Probe
+{
+    using AiDotNet.Tensors.LinearAlgebra;
+    internal static unsafe class Kernels
+    {
+        internal static void Leaf([ReadOnlyOperand] float[] x, float[] y, int n) { /*LEAF*/ }
+        internal static void Sink(float[] anything) { }
+        internal static void Unmarked(float[] x, float[] y, int n) { }
+        internal static void PtrLeaf([ReadOnlyOperand] float* x, int n) { }
+        internal static float Sum(ReadOnlySpan<float> s) => 0f;
+        internal static void Op(Tensor<float> t, float[] y) { /*OP*/ }
+    }
+}";
+
+    private static ImmutableArray<Diagnostic> Analyze(string? leaf = null, string? op = null, string? extra = null, string? top = null)
+    {
+        string source = Stubs.Replace("/*TOP*/", top ?? "").Replace("/*LEAF*/", leaf ?? "").Replace("/*OP*/", op ?? "") + (extra ?? "");
+        var references = ((string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") ?? "")
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Where(p => Path.GetFileName(p).StartsWith("System.", StringComparison.Ordinal)
+                        || Path.GetFileName(p) is "netstandard.dll" or "mscorlib.dll")
+            .Select(p => MetadataReference.CreateFromFile(p));
+        var compilation = CSharpCompilation.Create("ReadOnlyOperandProbe",
+            new[] { CSharpSyntaxTree.ParseText(source) }, references,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true,
+                nullableContextOptions: NullableContextOptions.Disable));
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        return compilation.WithAnalyzers(ImmutableArray.Create<DiagnosticAnalyzer>(new ReadOnlyOperandAnalyzer()))
+            .GetAnalyzerDiagnosticsAsync().GetAwaiter().GetResult();
+    }
+
+    private static string Ids(ImmutableArray<Diagnostic> d) =>
+        string.Join("; ", d.Select(x => x.Id + " " + x.GetMessage()));
+
+    [Fact]
+    public void TheStubsAsWritten_ReportNothing() => Assert.Empty(Analyze());
+
+    [Theory]
+    [InlineData("for (int i = 0; i < n; i++) y[i] += x[i] * 2f;")]
+    [InlineData("var v = new Vector<float>(x, 0); v.CopyTo(y, 0);")]
+    [InlineData("float s = 0; foreach (var e in x) s += e; y[0] = s + x.Length;")]
+    [InlineData("y[0] = Kernels.Sum(x);")]
+    [InlineData("ReadOnlySpan<float> s = x; y[0] = s[0];")]
+    [InlineData("y[0] = Kernels.Sum(x.AsSpan(1));")]
+    [InlineData("Array.Copy(x, 0, y, 0, n); Buffer.BlockCopy(x, 0, y, 0, 4 * n); x.CopyTo(y, 0);")]
+    [InlineData("var alias = x; y[0] = alias[1];")]
+    [InlineData("fixed (float* p = x) { float* end = p + n; for (float* q = p; q < end; q++) y[0] += *q; Kernels.PtrLeaf(p + 1, n); }")]
+    [InlineData("fixed (float* p = x) { var v = Avx.LoadVector256(p + 8); var w = Vector256.Load(p); y[0] = v.GetElement(0) + w.GetElement(0); }")]
+    [InlineData("fixed (float* p = &x[4]) { y[0] = p[0] + p[-1]; }")]
+    [InlineData("ref float r0 = ref MemoryMarshal.GetArrayDataReference(x); var v = Unsafe.ReadUnaligned<Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref r0, 8))); y[0] = v[0] + Unsafe.Add(ref r0, 1);")]
+    [InlineData("var v = Vector256.LoadUnsafe(ref x[0]); y[0] = v.GetElement(0);")]
+    [InlineData("Kernels.Leaf(x, y, n); System.Threading.Tasks.Parallel.For(0, n, i => y[i] = x[i]);")]
+    [InlineData("if (x == null || x is null || n > x.Length) return; y[0] = x[0];")]
+    public void Reads_AreAllowed(string leaf) => Assert.True(Analyze(leaf: leaf).IsEmpty, Ids(Analyze(leaf: leaf)));
+
+    [Theory]
+    [InlineData("x[0] = 1f;", "element store")]
+    [InlineData("x[1] += 1f;", "element store")]
+    [InlineData("x[2]++;", "increment")]
+    [InlineData("var alias = x; alias[0] = 0f;", "element store")]
+    [InlineData("Kernels.Sink(x);", "not [ReadOnlyOperand]")]
+    [InlineData("Kernels.Unmarked(y, x, n);", "not [ReadOnlyOperand]")]
+    [InlineData("Array.Copy(y, x, n);", "not [ReadOnlyOperand]")]
+    [InlineData("Array.Clear(x, 0, n);", "not [ReadOnlyOperand]")]
+    [InlineData("Span<float> s = x; s[0] = 1f;", "writable Span")]
+    [InlineData("x.AsSpan().Fill(0f);", "writable Span")]
+    [InlineData("new Vector<float>(1f).CopyTo(x, 0);", "not [ReadOnlyOperand]")]
+    [InlineData("fixed (float* p = x) { *p = 1f; }", "element store")]
+    [InlineData("fixed (float* p = x) { p[3] = 1f; }", "element store")]
+    [InlineData("fixed (float* p = x) { float* q = p + 4; *q = 1f; }", "element store")]
+    [InlineData("fixed (float* p = x) { Avx.Store(p, Vector256<float>.Zero); }", "not [ReadOnlyOperand]")]
+    [InlineData("fixed (float* p = x) { Unsafe.Write(p, 1f); }", "not [ReadOnlyOperand]")]
+    [InlineData("fixed (float* p = x) { Buffer.MemoryCopy(p, p + 4, 16, 16); }", "not [ReadOnlyOperand]")]
+    [InlineData("fixed (float* p = x) { long a = (long)p; }", "integer address")]
+    [InlineData("ref float r = ref x[0]; r = 2f;", "element store")]
+    [InlineData("Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(x), 3) = 2f;", "element store")]
+    [InlineData("Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref x[0]), 1f);", "not [ReadOnlyOperand]")]
+    [InlineData("Vector256<float>.Zero.StoreUnsafe(ref x[0]);", "not [ReadOnlyOperand]")]
+    [InlineData("System.Threading.Interlocked.Exchange(ref x[0], 1f);", "not [ReadOnlyOperand]")]
+    [InlineData("Unsafe.AsRef(in x[0]) = 1f;", "made writable")]
+    [InlineData("s_keep = x;", "stored outside")]
+    public void Writes_AreErrors(string leaf, string misuse)
+    {
+        var hit = Analyze(leaf: leaf.Replace("s_keep", "Probe.Holder.Keep"), extra: "namespace Probe { internal static class Holder { internal static float[] Keep; } }");
+        Assert.True(hit.Any(d => d.Id == "TENS0050" && d.GetMessage().Contains(misuse, StringComparison.Ordinal)), Ids(hit));
+        Assert.All(hit, d => Assert.Equal(DiagnosticSeverity.Error, d.Severity));
+    }
+
+    [Theory]
+    [InlineData("Kernels.Leaf(ReadOnlyKernelArray.Of(t.ReadFlattened()), y, 1);")]
+    [InlineData("var a = ReadOnlyKernelArray.Of(t.ReadFlattened()); float s = 0; for (int i = 0; i < t.Length; i++) s += a[i]; y[0] = s;")]
+    [InlineData("var a = (float[])(object)ReadOnlyKernelArray.Of(t.ReadFlattened()); fixed (float* p = a) y[0] = *p;")]
+    public void Unwrap_IntoReads_IsAllowed(string op) => Assert.True(Analyze(op: op).IsEmpty, Ids(Analyze(op: op)));
+
+    [Theory]
+    [InlineData("Kernels.Unmarked(ReadOnlyKernelArray.Of(t.ReadFlattened()), y, 1);")]
+    [InlineData("var a = ReadOnlyKernelArray.Of(t.ReadFlattened()); a[0] = 1f;")]
+    [InlineData("Kernels.Sink(ReadOnlyKernelArray.Of(t.ReadFlattened()));")]
+    public void Unwrap_IntoAWrite_IsAnError(string op)
+    {
+        var hit = Analyze(op: op);
+        Assert.True(hit.Any(d => d.Id == "TENS0050" && d.GetMessage().Contains("ReadOnlyKernelArray.Of", StringComparison.Ordinal)), Ids(hit));
+    }
+
+    [Theory]
+    [InlineData("var a = t.GetDataArray(); float s = 0; for (int i = 0; i < t.Length; i++) s += a[i]; y[0] = s;")]
+    [InlineData("Kernels.Leaf(t.GetDataArray(), y, 1);")]
+    public void WritableAccessor_OnlyRead_IsReported(string op)
+    {
+        var hit = Analyze(op: op);
+        Assert.True(hit.Any(d => d.Id == "TENS0051"), Ids(hit));
+    }
+
+    [Theory]
+    [InlineData("var a = t.GetDataArray(); a[0] = 1f;")]
+    [InlineData("Kernels.Unmarked(y, t.GetDataArray(), 1);")]
+    [InlineData("var a = t.GetDataArray(); Kernels.Sink(a);")]
+    public void WritableAccessor_Written_IsNotReported(string op) =>
+        Assert.True(Analyze(op: op).IsEmpty, Ids(Analyze(op: op)));
+
+    // Roslyn honours [SuppressMessage] even for a not-configurable rule (a #pragma it ignores), so for the attribute the
+    // guarantee is TENS0052 plus the RefuseReadOnlyRuleSuppression build check in AiDotNet.Tensors.csproj, which a
+    // second SuppressMessage cannot reach.
+    [Fact]
+    public void SuppressMessage_IsReported()
+    {
+        var hit = Analyze(leaf: "x[0] = 1f;",
+            top: "[assembly: System.Diagnostics.CodeAnalysis.SuppressMessage(\"ReadOnlyOperand\", \"TENS0050\")]\n");
+        Assert.True(hit.Any(d => d.Id == "TENS0052"), Ids(hit));
+    }
+
+    [Theory]
+    [InlineData("#pragma warning disable TENS0050\n")]
+    [InlineData("#pragma warning disable\n")]
+    public void Pragma_IsReported_AndDoesNotSilenceTheRule(string suppression)
+    {
+        var hit = Analyze(leaf: "x[0] = 1f;", top: suppression);
+        Assert.True(hit.Any(d => d.Id == "TENS0052"), Ids(hit));
+        Assert.True(hit.Any(d => d.Id == "TENS0050"), "the suppressed rule went quiet: " + Ids(hit));
+    }
+}
+#endif

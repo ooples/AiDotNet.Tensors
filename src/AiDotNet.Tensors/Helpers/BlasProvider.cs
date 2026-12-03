@@ -156,8 +156,8 @@ internal static class BlasProvider
     /// GEMM with optional transposed operands, writing C without reading it (beta = 0).
     /// </summary>
     internal static void GemmEx(int m, int n, int k,
-        float[] a, int aOffset, int lda, bool transA,
-        float[] b, int bOffset, int ldb, bool transB,
+        [ReadOnlyOperand] float[] a, int aOffset, int lda, bool transA,
+        [ReadOnlyOperand] float[] b, int bOffset, int ldb, bool transB,
         float[] c, int cOffset, int ldc)
     {
         Engines.BlasManaged.BlasManaged.Gemm<float>(
@@ -172,8 +172,8 @@ internal static class BlasProvider
     /// Double-precision counterpart of <see cref="GemmEx(int, int, int, float[], int, int, bool, float[], int, int, bool, float[], int, int)"/>.
     /// </summary>
     internal static void GemmEx(int m, int n, int k,
-        double[] a, int aOffset, int lda, bool transA,
-        double[] b, int bOffset, int ldb, bool transB,
+        [ReadOnlyOperand] double[] a, int aOffset, int lda, bool transA,
+        [ReadOnlyOperand] double[] b, int bOffset, int ldb, bool transB,
         double[] c, int cOffset, int ldc)
     {
         Engines.BlasManaged.BlasManaged.Gemm<double>(

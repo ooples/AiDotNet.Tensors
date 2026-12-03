@@ -65,7 +65,7 @@ internal static unsafe partial class DepthwiseConv3x3
     private static int GroupSize(int planeOutputs) => Math.Max(1, TaskOutputs / Math.Max(1, planeOutputs));
 
     /// <summary>y [B, C, oH, oW] = depthwise 3x3 of x [B, C, H, W], w [C, 1, 3, 3].</summary>
-    internal static void Forward(float[] x, float[] w, float[] y, int batch, int channels, int h, int wd, int stride)
+    internal static void Forward([ReadOnlyOperand] float[] x, [ReadOnlyOperand] float[] w, float[] y, int batch, int channels, int h, int wd, int stride)
         => Forward(x, w, y, batch, channels, h, wd, stride, null, null, 0f, 0f);
 
     /// <summary>
@@ -75,8 +75,8 @@ internal static unsafe partial class DepthwiseConv3x3
     /// bound first, on the stored float product, so the result equals the depthwise convolution followed by that batch
     /// norm bit for bit without writing and re-reading the intermediate activation.
     /// </summary>
-    internal static void Forward(float[] x, float[] w, float[] y, int batch, int channels, int h, int wd, int stride,
-        float[]? scale, float[]? bias, float low, float high)
+    internal static void Forward([ReadOnlyOperand] float[] x, [ReadOnlyOperand] float[] w, float[] y, int batch, int channels, int h, int wd, int stride,
+        [ReadOnlyOperand] float[]? scale, [ReadOnlyOperand] float[]? bias, float low, float high)
     {
 #if NET5_0_OR_GREATER
         if (stride == 1 ? UseChannelBlocksStride1Product(channels, wd) : UseChannelBlocks(channels, wd))
@@ -339,7 +339,7 @@ internal static unsafe partial class DepthwiseConv3x3
     /// Copies plane src [h, wd] into scratch, whose border the caller has zeroed (this never writes it): stride 1 one plane P[r][c] = src[r - 1][c - 1]; stride 2
     /// its even columns E[r][j] = P[r][2j] then its odd columns O[r][j] = P[r][2j + 1], each (h + 2) x rowLen.
     /// </summary>
-    private static void Pad(float* src, int h, int wd, int stride, int rowLen, float* dst)
+    private static void Pad([ReadOnlyOperand] float* src, int h, int wd, int stride, int rowLen, float* dst)
     {
         int planeLen = (h + 2) * rowLen;
         if (stride == 1)

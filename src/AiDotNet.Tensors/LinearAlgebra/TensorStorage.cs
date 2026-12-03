@@ -448,6 +448,15 @@ internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage
     }
 
     /// <summary>
+    /// The whole storage for reading, current on the host, without the copy-on-write write guard: the read side of
+    /// <see cref="GetDataArray"/>. Index it with the owning tensor's storage offset.
+    /// </summary>
+    internal ReadOnlyMemory<T> ReadMemory() => _data.ReadMemory();
+
+    /// <summary><see cref="ReadMemory"/> without the escape mark, for a caller holding the owner with a <see cref="KeepAliveScope"/>.</summary>
+    internal ReadOnlyMemory<T> ReadMemoryUnmarked() => _data.ReadMemoryUnmarked();
+
+    /// <summary>
     /// Gets the raw backing array. Use with care — bypasses safety checks.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

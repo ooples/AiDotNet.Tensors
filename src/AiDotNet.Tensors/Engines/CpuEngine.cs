@@ -14585,8 +14585,8 @@ public partial class CpuEngine : ITensorLevelEngine
             // (0, M*K) on a contiguous-but-offset tensor would index wrong.
             // The _storageOffset is 0 for non-view tensors but the explicit
             // pin keeps the contract clean for any future view caller.
-            var aRaw = (float[])(object)a._storage.GetDataArray();
-            var bRaw = (float[])(object)b._storage.GetDataArray();
+            var aRaw = (float[])(object)ReadOnlyKernelArray.Of(a._storage.ReadMemory());
+            var bRaw = (float[])(object)ReadOnlyKernelArray.Of(b._storage.ReadMemory());
             var rRaw = (float[])(object)result._storage.GetDataArray();
             int aOff = a._storageOffset, bOff = b._storageOffset, rOff = result._storageOffset;
             // Sgemm(a, lda, transA, b, ldb, transB, c, m, k, n).
@@ -14621,8 +14621,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // through MatMulTransposedBackward.
         if (typeof(T) == typeof(double) && a.Rank == 2 && b.Rank == 2 && a.IsContiguous && b.IsContiguous)
         {
-            var aRaw = (double[])(object)a._storage.GetDataArray();
-            var bRaw = (double[])(object)b._storage.GetDataArray();
+            var aRaw = (double[])(object)ReadOnlyKernelArray.Of(a._storage.ReadMemory());
+            var bRaw = (double[])(object)ReadOnlyKernelArray.Of(b._storage.ReadMemory());
             var result = AutoTensorCache.RentOrAllocate<T>(outShape);
             var rRaw = (double[])(object)result._storage.GetDataArray();
             int aOff = a._storageOffset, bOff = b._storageOffset, rOff = result._storageOffset;
@@ -19853,8 +19853,8 @@ public partial class CpuEngine : ITensorLevelEngine
         int outputWidth = (width + 2 * padW - kernelWidth) / strideW + 1;
         int outChannels = inChannels * multiplier;
 
-        var inputData = input.GetFlattenedData();
-        var kernelData = kernel.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
+        var kernelData = ReadOnlyKernelArray.Of(kernel.ReadFlattened());
 
         if (typeof(T) == typeof(float))
         {
@@ -19983,7 +19983,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// multiply then add. Every output sums its in-bounds taps in (kh, kw) order with separate multiply and add, as the
     /// generic loop does, so the result is identical to it. The parallel grain counts the kernel taps.
     /// </summary>
-    private static void DepthwiseConv2DFloat(float[] x, float[] w, float[] y, int batch, int inChannels, int height,
+    private static void DepthwiseConv2DFloat([ReadOnlyOperand] float[] x, [ReadOnlyOperand] float[] w, float[] y, int batch, int inChannels, int height,
         int width, int multiplier, int kH, int kW, int strideH, int strideW, int padH, int padW, int outH, int outW)
     {
         if (Simd.DepthwiseConv3x3.Applies(multiplier, kH, kW, strideH, strideW, padH, padW))
@@ -20067,7 +20067,7 @@ public partial class CpuEngine : ITensorLevelEngine
     [ThreadStatic] private static float[]? t_depthwiseSameTile;
     [ThreadStatic] private static (int Slot, int Lead, int Hw) t_depthwiseSameTileKey;
 
-    private static unsafe void CopyPlanesIntoSlots(float[] x, float[] tile, int firstPlane, int planeCount,
+    private static unsafe void CopyPlanesIntoSlots([ReadOnlyOperand] float[] x, float[] tile, int firstPlane, int planeCount,
         int outChannels, int inChannels, int multiplier, int hw, int slot, int lead)
     {
         int vw = System.Numerics.Vector<float>.Count;
@@ -20096,7 +20096,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// PyTorch 0.5 ms). A padded tap adds 0 * w where the row form skipped it, which only differs for an infinite or NaN
     /// weight (as a padded convolution in PyTorch computes it too).
     /// </summary>
-    private static void DepthwiseSmallPlaneStride1(float[] x, int xPlane, float[] w, int wBase, float[] y, int yPlane,
+    private static void DepthwiseSmallPlaneStride1([ReadOnlyOperand] float[] x, int xPlane, [ReadOnlyOperand] float[] w, int wBase, float[] y, int yPlane,
         int height, int width, int kH, int kW, int padH, int padW, int outH, int outW)
     {
         int vw = System.Numerics.Vector<float>.Count;
@@ -20134,7 +20134,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// for the plane and the taps unrolled, in the same (kh, kw) order and the same multiply-then-add, so the result is
     /// the general loop's to the bit. The general loop reloaded the weight and mask and re-checked bounds on every tap.
     /// </summary>
-    private static unsafe void DepthwiseSame3x3Planes(float[] tile, int slot, int lead, float[] w, float[] y,
+    private static unsafe void DepthwiseSame3x3Planes(float[] tile, int slot, int lead, [ReadOnlyOperand] float[] w, float[] y,
         int firstPlane, int planeCount, int outChannels, int width, int hw, int vectors,
         System.Numerics.Vector<int>[] masks)
     {
@@ -20207,7 +20207,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// each shifted vector load straddle the copy's pending stores, which cannot be forwarded: the per-plane form spent
     /// about 50 cycles per tap there (960 channels at 4x4, batch 128: 2.4 ms, PyTorch 0.5).</para>
     /// </summary>
-    private static void DepthwiseSameSmallPlanes(float[] x, float[] w, float[] y, int firstPlane, int planeCount,
+    private static void DepthwiseSameSmallPlanes([ReadOnlyOperand] float[] x, [ReadOnlyOperand] float[] w, float[] y, int firstPlane, int planeCount,
         int inChannels, int multiplier, int height, int width, int kH, int kW, int padH, int padW)
     {
         int vw = System.Numerics.Vector<float>.Count;
@@ -38776,7 +38776,7 @@ public partial class CpuEngine : ITensorLevelEngine
 #if NET5_0_OR_GREATER
         if (typeof(T) == typeof(float))
         {
-            T[] arr = tensor.GetFlattenedData();
+            T[] arr = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
             float[] fArr = Unsafe.As<T[], float[]>(ref arr);
             int length = tensor.Length;
             float result;
@@ -38790,7 +38790,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         if (typeof(T) == typeof(double))
         {
-            T[] arr = tensor.GetFlattenedData();
+            T[] arr = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
             double[] dArr = Unsafe.As<T[], double[]>(ref arr);
             int length = tensor.Length;
             double result;
@@ -38812,7 +38812,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// Hits L2-regularization terms on Adam/SGD weight decay for fp64 networks.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe double SumOfSquaresUnsafeDouble(double* data, int length)
+    private static unsafe double SumOfSquaresUnsafeDouble([ReadOnlyOperand] double* data, int length)
     {
         int i = 0;
         double result = 0.0;
@@ -38860,7 +38860,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// SIMD sum of squares: sum(x[i] * x[i]) with 4x unrolled FMA accumulation.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe float SumOfSquaresUnsafe(float* data, int length)
+    private static unsafe float SumOfSquaresUnsafe([ReadOnlyOperand] float* data, int length)
     {
         int i = 0;
         float result = 0f;

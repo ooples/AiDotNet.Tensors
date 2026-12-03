@@ -393,4 +393,20 @@
     </EmbeddedResource>
   </ItemGroup>
 
+  <!-- Read-only operand rules (TENS0050-TENS0052) have no exceptions. The analyzer marks them not configurable, which
+       defeats #pragma, .editorconfig and NoWarn, and reports any attempt as TENS0052. Roslyn still honours
+       [SuppressMessage], and an assembly-level SuppressMessage could silence TENS0052 itself, so this check, which no
+       attribute can reach, fails the build on any source file that mentions the rules in a SuppressMessage, and on any
+       NoWarn / WarningsNotAsErrors entry for them. -->
+  <Target Name="RefuseReadOnlyRuleSuppression" BeforeTargets="CoreCompile">
+    <ItemGroup>
+      <_ReadOnlyRuleSuppression Include="@(Compile)"
+          Condition="Exists('%(Compile.FullPath)') And $([System.Text.RegularExpressions.Regex]::IsMatch($([System.IO.File]::ReadAllText('%(Compile.FullPath)')), 'SuppressMessage[^\]]*TENS005'))" />
+    </ItemGroup>
+    <Error Condition="'@(_ReadOnlyRuleSuppression)' != ''"
+           Text="The read-only operand rules (TENS0050-TENS0052) cannot be suppressed, but [SuppressMessage] names them in: @(_ReadOnlyRuleSuppression). Change the code instead." />
+    <Error Condition="$(NoWarn.Contains('TENS005')) Or $(WarningsNotAsErrors.Contains('TENS005'))"
+           Text="The read-only operand rules (TENS0050-TENS0052) cannot be suppressed through NoWarn or WarningsNotAsErrors." />
+  </Target>
+
 </Project>

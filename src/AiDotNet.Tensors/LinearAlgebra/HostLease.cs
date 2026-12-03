@@ -69,6 +69,28 @@ internal readonly ref struct KeepAliveScope
 }
 
 /// <summary>
+/// A tensor's or vector's elements as read-only memory, with the object kept alive until the lease is disposed: the read
+/// form of <see cref="ArrayLease{T}"/>. Reading through it never detaches or rejects a copy-on-write clone; an array kernel
+/// takes it through ReadOnlyKernelArray.Of, which the read-only analyzer (TENS0050) limits to reads.
+/// </summary>
+internal readonly ref struct ReadMemoryLease<T>
+{
+    private readonly object _owner;
+
+    internal ReadMemoryLease(object owner, ReadOnlyMemory<T> memory)
+    {
+        _owner = owner;
+        Memory = memory;
+    }
+
+    /// <summary>The leased elements (the live storage, or a logical-order copy for a strided view).</summary>
+    public ReadOnlyMemory<T> Memory { get; }
+
+    /// <summary>Ends the lease; the owner may be collected (and its storage recycled) after this.</summary>
+    public void Dispose() => GC.KeepAlive(_owner);
+}
+
+/// <summary>
 /// The backing array of a tensor, matrix or vector, with the object kept alive until the lease is disposed: the
 /// array form of <see cref="ReadLease{T}"/>, for code that needs the T[] itself (pinning, interop, legacy kernels).
 /// </summary>
