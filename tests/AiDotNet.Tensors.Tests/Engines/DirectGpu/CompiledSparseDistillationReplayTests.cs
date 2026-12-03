@@ -113,8 +113,8 @@ public class CompiledSparseDistillationReplayTests
             for (int i = 0; i < eagerGrad.Length; i++) gradDiff = Math.Max(gradDiff, Math.Abs(compiledGrad[i] - eagerGrad[i]));
             _output.WriteLine($"{engine.GetType().Name} labels={labels} varyIds={varyIds} spanWrite={spanWrite} step {step + 1}: loss compiled " +
                 $"{compiledLoss:R} eager {eagerLoss:R} (rel {lossRel:E3}); grad max abs diff {gradDiff:E3}");
-            if (lossRel > 1e-5 && firstForward < 0) firstForward = step + 1;
-            if (gradDiff > 1e-5 && firstBackward < 0) firstBackward = step + 1;
+            if (!(lossRel <= 1e-5) && firstForward < 0) firstForward = step + 1;
+            if (!(gradDiff <= 1e-5) && firstBackward < 0) firstBackward = step + 1;
             worstLoss = Math.Max(worstLoss, lossRel);
             worstGrad = Math.Max(worstGrad, gradDiff);
         }
@@ -213,8 +213,8 @@ public class CompiledSparseDistillationReplayTests
                 }
                 prevEagerGrad = eagerGrad;
                 _output.WriteLine($"mse control step {step + 1}: loss compiled {compiledLoss:R} eager {eagerLoss:R} (rel {lossRel:E3}); grad max abs diff {gradDiff:E3}; vs previous step's eager grad {prevDiff:E3}");
-                if (lossRel > 1e-5 && firstForward < 0) firstForward = step + 1;
-                if (gradDiff > 1e-5 && firstBackward < 0) firstBackward = step + 1;
+                if (!(lossRel <= 1e-5) && firstForward < 0) firstForward = step + 1;
+                if (!(gradDiff <= 1e-5) && firstBackward < 0) firstBackward = step + 1;
             }
             Assert.True(firstForward < 0 && firstBackward < 0,
                 $"compiled replay differs from eager: loss first at step {firstForward}, gradient first at step {firstBackward}");
