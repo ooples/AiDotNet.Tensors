@@ -24,29 +24,35 @@ public sealed class GpuMemoryStatsGlobalStateCollection
 [Collection(GpuMemoryStatsGlobalStateCollection.Name)]
 public class GpuMemoryStatsTests
 {
+    // Every device buffer of every backend now feeds the process-wide aggregate, and tests in other collections allocate
+    // on the GPU in parallel with these, so exact deltas are asserted on this test's own label; the aggregate getters
+    // must include them.
     [Fact]
     public void GpuMemoryStats_RecordAllocFree_ReflectInCounters()
     {
         string label = "test_alloc_" + Guid.NewGuid().ToString("N");
-        GpuMemoryStats.ResetPeakStats();
-        long current0 = GpuMemoryStats.CurrentBytes, total0 = GpuMemoryStats.TotalAllocatedBytes;
-        long peak0 = GpuMemoryStats.PeakBytes, active0 = GpuMemoryStats.ActiveAllocations;
         GpuMemoryStats.RecordAllocation(label, 1024);
         GpuMemoryStats.RecordAllocation(label, 2048);
         try
         {
-            Assert.Equal(3072, GpuMemoryStats.CurrentBytes - current0);
-            Assert.Equal(3072, GpuMemoryStats.PeakBytes - peak0);
-            Assert.Equal(3072, GpuMemoryStats.TotalAllocatedBytes - total0);
-            Assert.Equal(2, GpuMemoryStats.ActiveAllocations - active0);
+            var own = GpuMemoryStats.StatsByAllocator()[label];
+            Assert.Equal(3072, own["allocated_bytes.current"]);
+            Assert.Equal(3072, own["allocated_bytes.peak"]);
+            Assert.Equal(3072, own["allocated_bytes.total"]);
+            Assert.Equal(2, own["active.current"]);
+            Assert.True(GpuMemoryStats.CurrentBytes >= 3072);
+            Assert.True(GpuMemoryStats.TotalAllocatedBytes >= 3072);
+            Assert.True(GpuMemoryStats.ActiveAllocations >= 2);
 
             GpuMemoryStats.RecordFree(label, 1024);
-            Assert.Equal(2048, GpuMemoryStats.CurrentBytes - current0);
-            Assert.Equal(3072, GpuMemoryStats.PeakBytes - peak0); // peak is sticky
-            Assert.Equal(1, GpuMemoryStats.ActiveAllocations - active0);
+            own = GpuMemoryStats.StatsByAllocator()[label];
+            Assert.Equal(2048, own["allocated_bytes.current"]);
+            Assert.Equal(3072, own["allocated_bytes.peak"]); // peak is sticky
+            Assert.Equal(1, own["active.current"]);
 
             GpuMemoryStats.ResetPeakStats();
-            Assert.Equal(2048, GpuMemoryStats.PeakBytes - current0);
+            Assert.Equal(2048, GpuMemoryStats.StatsByAllocator()[label]["allocated_bytes.peak"]);
+            Assert.True(GpuMemoryStats.PeakBytes >= 2048);
         }
         finally
         {
@@ -58,16 +64,19 @@ public class GpuMemoryStatsTests
     public void GpuMemoryStats_Stats_ExposesTorchParityKeys()
     {
         string label = "test_alloc_" + Guid.NewGuid().ToString("N");
-        GpuMemoryStats.ResetPeakStats();
-        var before = GpuMemoryStats.Stats();
         GpuMemoryStats.RecordAllocation(label, 512);
         try
         {
             var stats = GpuMemoryStats.Stats();
-            Assert.Equal(512L, stats["allocated_bytes.current"] - before["allocated_bytes.current"]);
-            Assert.Equal(512L, stats["allocated_bytes.peak"] - before["allocated_bytes.peak"]);
-            Assert.Equal(512L, stats["allocated_bytes.total"] - before["allocated_bytes.total"]);
-            Assert.Equal(1L, stats["active.current"] - before["active.current"]);
+            foreach (var key in new[] { "allocated_bytes.current", "allocated_bytes.peak", "allocated_bytes.total", "active.current" })
+                Assert.True(stats.ContainsKey(key), key);
+            Assert.True(stats["allocated_bytes.current"] >= 512);
+            Assert.True(stats["allocated_bytes.peak"] >= stats["allocated_bytes.current"]);   // one snapshot, taken under the lock
+            Assert.True(stats["active.current"] >= 1);
+            var own = GpuMemoryStats.StatsByAllocator()[label];
+            Assert.Equal(512L, own["allocated_bytes.current"]);
+            Assert.Equal(512L, own["allocated_bytes.total"]);
+            Assert.Equal(1L, own["active.current"]);
         }
         finally
         {

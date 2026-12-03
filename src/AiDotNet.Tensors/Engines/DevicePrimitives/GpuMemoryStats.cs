@@ -48,10 +48,11 @@ public static class GpuMemoryStats
     }
 
     /// <summary>
-    /// Bytes currently held by the labelled allocators that report through <see cref="RecordAllocation"/> (page-locked
-    /// host staging, workspaces). Device memory is not among them: every backend counts its device allocations per
-    /// device, read through <see cref="Snapshot(IDirectGpuBackend)"/> (<see cref="GpuMemorySnapshot.AllocatedBytes"/>),
-    /// or summed over devices through <see cref="Snapshot()"/>.
+    /// Bytes currently held by every labelled allocator: the device buffers each GPU backend has handed out
+    /// (<c>cuda_caching</c>, <c>hip_caching</c>, <c>opencl_device</c>, <c>metal_device</c>, <c>vulkan_device</c>,
+    /// <c>webgpu_device</c>), plus the allocators that report through <see cref="RecordAllocation"/> (page-locked host
+    /// staging, workspaces). The device labels together equal <see cref="GpuMemorySnapshot.AllocatedBytes"/> of
+    /// <see cref="Snapshot()"/>; per device, read <see cref="Snapshot(IDirectGpuBackend)"/>.
     /// </summary>
     public static long CurrentBytes
     {
@@ -102,6 +103,52 @@ public static class GpuMemoryStats
             state.TotalBytes += bytes;
             state.ActiveAllocations++;
             if (state.CurrentBytes > state.PeakBytes) state.PeakBytes = state.CurrentBytes;
+        }
+    }
+
+    /// <summary>
+    /// Device-buffer hook: a backend handed <paramref name="bytes"/> of device memory to a caller. Called by every
+    /// device account (see <c>DeviceMemoryAccount.Acquire</c>), so all backends feed the aggregate the same way.
+    /// </summary>
+    internal static void RecordDeviceAcquire(string allocator, long bytes)
+    {
+        if (bytes <= 0) return;
+        lock (_lock)
+        {
+            _currentBytes += bytes;
+            _totalBytes += bytes;
+            _activeAllocations++;
+            if (_currentBytes > _peakBytes) _peakBytes = _currentBytes;
+            if (!_byAllocator.TryGetValue(allocator, out var state))
+            {
+                state = new AllocatorState();
+                _byAllocator[allocator] = state;
+            }
+            state.CurrentBytes += bytes;
+            state.TotalBytes += bytes;
+            state.ActiveAllocations++;
+            if (state.CurrentBytes > state.PeakBytes) state.PeakBytes = state.CurrentBytes;
+        }
+    }
+
+    /// <summary>
+    /// Device-buffer hook: a caller gave back a buffer <see cref="RecordDeviceAcquire"/> counted. Unlike
+    /// <see cref="RecordFree"/> it never throws: it runs from buffer disposal and finalizers, and after a
+    /// <see cref="Reset"/> the label holds less than the buffers still live, so it removes at most what the label
+    /// holds.
+    /// </summary>
+    internal static void RecordDeviceRelinquish(string allocator, long bytes)
+    {
+        if (bytes <= 0) return;
+        lock (_lock)
+        {
+            if (!_byAllocator.TryGetValue(allocator, out var state) || state.ActiveAllocations <= 0)
+                return;
+            long removed = Math.Min(bytes, state.CurrentBytes);
+            state.CurrentBytes -= removed;
+            state.ActiveAllocations--;
+            _currentBytes -= removed;
+            _activeAllocations--;
         }
     }
 
