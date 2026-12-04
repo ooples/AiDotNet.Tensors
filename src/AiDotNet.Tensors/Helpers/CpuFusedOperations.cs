@@ -213,7 +213,7 @@ public static class CpuFusedOperations
     /// </summary>
     [MethodImpl(Hot)]
     internal static void ApplyBiasActivationNCHWInPlace(
-        float[] output, float[]? bias,
+        float[] output, [ReadOnlyOperand] float[]? bias,
         int N, int C, int H, int W, FusedActivationType activation)
     {
         bool hasBias = bias != null;
@@ -335,7 +335,7 @@ public static class CpuFusedOperations
     /// </summary>
     [MethodImpl(Hot)]
     private static unsafe void ApplyNchwPlaneSimd(
-        float[] output, float[]? bias, int planeIdx, int C, int hw, bool applyRelu, float upper)
+        float[] output, [ReadOnlyOperand] float[]? bias, int planeIdx, int C, int hw, bool applyRelu, float upper)
     {
         // An upper bound (6 for a ReLU6) is applied after the NaN-safe ReLU with the bound as the FIRST min operand:
         // MINPS returns its second operand when either is NaN, so a NaN lane stays NaN, as in the scalar tail.
@@ -457,7 +457,7 @@ public static class CpuFusedOperations
     /// </remarks>
     [MethodImpl(Hot)]
     internal static void ApplyBiasActivationNCHWInPlace(
-        double[] output, double[]? bias,
+        double[] output, [ReadOnlyOperand] double[]? bias,
         int N, int C, int H, int W, FusedActivationType activation)
     {
         bool hasBias = bias != null;
@@ -532,7 +532,7 @@ public static class CpuFusedOperations
     /// </summary>
     [MethodImpl(Hot)]
     private static unsafe void ApplyNchwPlaneSimdDouble(
-        double[] output, double[]? bias, int planeIdx, int C, int hw, bool applyRelu)
+        double[] output, [ReadOnlyOperand] double[]? bias, int planeIdx, int C, int hw, bool applyRelu)
     {
         int c = planeIdx % C;
         double b = bias is not null ? bias[c] : 0.0;
@@ -612,7 +612,7 @@ public static class CpuFusedOperations
 #endif
 
     [MethodImpl(Hot)]
-    internal static void ApplyBiasActivationInPlace(float[] output, float[]? bias, int M, int N, FusedActivationType activation, FusedActivationParams? activationParams = null)
+    internal static void ApplyBiasActivationInPlace(float[] output, [ReadOnlyOperand] float[]? bias, int M, int N, FusedActivationType activation, FusedActivationParams? activationParams = null)
     {
         bool hasBias = bias != null;
         bool hasActivation = activation != FusedActivationType.None;
@@ -759,7 +759,7 @@ public static class CpuFusedOperations
     /// written back in-place with bias added and GELU applied.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void ApplyBiasGeluRowSimd(float[] output, float[] bias, int row, int N)
+    private static unsafe void ApplyBiasGeluRowSimd(float[] output, [ReadOnlyOperand] float[] bias, int row, int N)
     {
         int rowOff = row * N;
         fixed (float* pOut = &output[rowOff])
@@ -849,7 +849,7 @@ public static class CpuFusedOperations
     /// on most CPUs — the compute is trivial relative to the read+write bandwidth.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void ApplyBiasReluRowSimd(float[] output, float[]? bias, int row, int N, bool applyRelu)
+    private static unsafe void ApplyBiasReluRowSimd(float[] output, [ReadOnlyOperand] float[]? bias, int row, int N, bool applyRelu)
     {
         int rowOff = row * N;
         fixed (float* pOut = &output[rowOff])
@@ -1571,7 +1571,7 @@ public static class CpuFusedOperations
     /// Applies bias addition and activation function in-place over the double GEMM output.
     /// </summary>
     [MethodImpl(Hot)]
-    internal static void ApplyBiasActivationInPlaceDouble(double[] output, double[]? bias, int M, int N, FusedActivationType activation, FusedActivationParams? activationParams = null)
+    internal static void ApplyBiasActivationInPlaceDouble(double[] output, [ReadOnlyOperand] double[]? bias, int M, int N, FusedActivationType activation, FusedActivationParams? activationParams = null)
     {
         bool hasBias = bias != null;
         bool hasActivation = activation != FusedActivationType.None;

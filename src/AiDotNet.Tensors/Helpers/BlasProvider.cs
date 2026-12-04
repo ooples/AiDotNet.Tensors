@@ -121,8 +121,8 @@ internal static class BlasProvider
     // ────────────────────────────────────────────────────────────────────
 
     internal static void Gemm(int m, int n, int k,
-        float[] a, int aOffset, int lda,
-        float[] b, int bOffset, int ldb,
+        [ReadOnlyOperand] float[] a, int aOffset, int lda,
+        [ReadOnlyOperand] float[] b, int bOffset, int ldb,
         float[] c, int cOffset, int ldc)
         => Gemm(m, n, k,
             new ReadOnlySpan<float>(a, aOffset, a.Length - aOffset), lda,
@@ -130,8 +130,8 @@ internal static class BlasProvider
             new Span<float>(c, cOffset, c.Length - cOffset), ldc);
 
     internal static void Gemm(int m, int n, int k,
-        double[] a, int aOffset, int lda,
-        double[] b, int bOffset, int ldb,
+        [ReadOnlyOperand] double[] a, int aOffset, int lda,
+        [ReadOnlyOperand] double[] b, int bOffset, int ldb,
         double[] c, int cOffset, int ldc)
         => Gemm(m, n, k,
             new ReadOnlySpan<double>(a, aOffset, a.Length - aOffset), lda,

@@ -64,7 +64,7 @@ public partial class CpuEngine
     }
 
     /// <summary>Widens <paramref name="length"/> elements of <paramref name="source"/> from <paramref name="sourceOffset"/>.</summary>
-    internal static void WidenInto<T>(T[] source, int sourceOffset, float[] destination, int destinationOffset, int length)
+    internal static void WidenInto<T>([ReadOnlyOperand] T[] source, int sourceOffset, float[] destination, int destinationOffset, int length)
     {
         if (typeof(T) == typeof(Half))
         {
@@ -102,7 +102,7 @@ public partial class CpuEngine
     }
 
     /// <summary>Widens a whole contiguous run into a new float32 array.</summary>
-    private static float[] WidenRun<T>(T[] source, int offset, int length)
+    private static float[] WidenRun<T>([ReadOnlyOperand] T[] source, int offset, int length)
     {
         var result = new float[length];
         WidenInto(source, offset, result, 0, length);
@@ -148,7 +148,7 @@ public partial class CpuEngine
     /// <paramref name="normalizedAxes"/> of a logical row-major array, in the reduced shape's row-major order,
     /// accumulated in float32 (compensated per slot) and rounded to T once.
     /// </summary>
-    internal static T[] LowPrecisionAxisSum<T>(T[] data, int[] shape, int[] normalizedAxes, int outputSize,
+    internal static T[] LowPrecisionAxisSum<T>([ReadOnlyOperand] T[] data, int[] shape, int[] normalizedAxes, int outputSize,
         bool squares, bool squareRoot)
     {
         int length = 1;
@@ -241,7 +241,7 @@ public partial class CpuEngine
     /// Softmax or log-softmax along the middle axis of an <c>[outer, axisSize, inner]</c> contiguous layout: the max,
     /// the exponentials, their sum and the normalisation all run in float32, and each output is rounded once.
     /// </summary>
-    internal static T[] LowPrecisionSoftmax<T>(T[] data, int outerSize, int axisSize, int innerSize, LowPrecisionSoftmaxForm form)
+    internal static T[] LowPrecisionSoftmax<T>([ReadOnlyOperand] T[] data, int outerSize, int axisSize, int innerSize, LowPrecisionSoftmaxForm form)
     {
         int length = outerSize * axisSize * innerSize;
         var x = WidenRun(data, 0, length);
@@ -286,7 +286,7 @@ public partial class CpuEngine
     /// <c>log(sum(exp(x)))</c> along the middle axis of an <c>[outer, axisSize, inner]</c> contiguous layout, max-shifted
     /// and summed in float32, one output per (outer, inner) pair rounded once.
     /// </summary>
-    internal static T[] LowPrecisionLogSumExp<T>(T[] data, int outerSize, int axisSize, int innerSize)
+    internal static T[] LowPrecisionLogSumExp<T>([ReadOnlyOperand] T[] data, int outerSize, int axisSize, int innerSize)
     {
         var x = WidenRun(data, 0, outerSize * axisSize * innerSize);
         var y = new float[outerSize * innerSize];
@@ -315,7 +315,7 @@ public partial class CpuEngine
     /// Inclusive prefix sum along the middle axis of an <c>[outer, axisSize, inner]</c> contiguous layout with a float32
     /// running sum; each prefix is rounded to T once, never fed back into the running sum.
     /// </summary>
-    internal static T[] LowPrecisionCumSum<T>(T[] data, int outerSize, int axisSize, int innerSize)
+    internal static T[] LowPrecisionCumSum<T>([ReadOnlyOperand] T[] data, int outerSize, int axisSize, int innerSize)
     {
         int length = outerSize * axisSize * innerSize;
         var x = WidenRun(data, 0, length);

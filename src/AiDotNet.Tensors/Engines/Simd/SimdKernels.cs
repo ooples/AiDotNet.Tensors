@@ -8153,7 +8153,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD-accelerated Sigmoid backward for double: result[i] = grad[i] * s[i] * (1 - s[i])
         /// </summary>
         [MethodImpl(Hot)]
-        public static unsafe void SigmoidBackwardDouble(double* grad, double* sigmoidOutput, double* output, int length)
+        public static unsafe void SigmoidBackwardDouble([ReadOnlyOperand] double* grad, [ReadOnlyOperand] double* sigmoidOutput, double* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -8181,7 +8181,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD-accelerated Tanh backward for double: result[i] = grad[i] * (1 - t[i]^2)
         /// </summary>
         [MethodImpl(Hot)]
-        public static unsafe void TanhBackwardDouble(double* grad, double* tanhOutput, double* output, int length)
+        public static unsafe void TanhBackwardDouble([ReadOnlyOperand] double* grad, [ReadOnlyOperand] double* tanhOutput, double* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER

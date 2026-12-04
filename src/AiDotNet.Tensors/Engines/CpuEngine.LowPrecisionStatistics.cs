@@ -27,7 +27,7 @@ public partial class CpuEngine
     internal static bool IsLowPrecisionFloat<T>() => typeof(T) == typeof(Half) || typeof(T) == typeof(BFloat16);
 
     /// <summary>Widens the first <paramref name="length"/> Half or BFloat16 elements to float32.</summary>
-    internal static float[] WidenToFloat<T>(T[] data, int length)
+    internal static float[] WidenToFloat<T>([ReadOnlyOperand] T[] data, int length)
     {
         var result = new float[length];
         if (typeof(T) == typeof(Half))
@@ -144,7 +144,7 @@ public partial class CpuEngine
     }
 
     /// <summary>Mean of the first <paramref name="length"/> elements: float32 sum / count, rounded to T once.</summary>
-    internal static T LowPrecisionMean<T>(T[] data, int length)
+    internal static T LowPrecisionMean<T>([ReadOnlyOperand] T[] data, int length)
         => NarrowFromFloat<T>(CompensatedSum(WidenToFloat(data, length)) / length);
 
     /// <summary>Two-pass float32 mean and sum of squared deviations of the first <paramref name="length"/> elements.</summary>
@@ -253,7 +253,7 @@ public partial class CpuEngine
     /// a logical row-major array, in the reduced shape's row-major order, computed in float32 and rounded to T once.
     /// Variance divides the float32 sum of squared deviations by <c>count - correction</c> in float32.
     /// </summary>
-    internal static T[] LowPrecisionAxisStatistic<T>(T[] data, int[] shape, int[] normalizedAxes, int outputSize,
+    internal static T[] LowPrecisionAxisStatistic<T>([ReadOnlyOperand] T[] data, int[] shape, int[] normalizedAxes, int outputSize,
         bool variance, int correction, bool squareRoot)
     {
         int length = 1;
@@ -280,7 +280,7 @@ public partial class CpuEngine
     /// ReduceMean backward in float32: every input position receives its reduced slot's gradient divided by the
     /// count (1/count is subnormal or zero in Half once the count passes 65,504).
     /// </summary>
-    internal static T[] LowPrecisionMeanBackward<T>(T[] gradOutput, int[] inputShape, int[] normalizedAxes)
+    internal static T[] LowPrecisionMeanBackward<T>([ReadOnlyOperand] T[] gradOutput, int[] inputShape, int[] normalizedAxes)
     {
         var strideForDim = ReducedSlotStrides(inputShape, normalizedAxes, out int reduceCount);
         int slots = 1;
@@ -311,7 +311,7 @@ public partial class CpuEngine
     /// input, as the forward computed it: the saved T-typed mean is rounded (BFloat16 [1, 1.0078125] has float32 mean
     /// 1.00390625 but a saved mean of 1), and centring on it skews every gradient.
     /// </summary>
-    internal static T[] LowPrecisionVarianceBackward<T>(T[] input, T[] gradOutput, int[] inputShape, int[] normalizedAxes)
+    internal static T[] LowPrecisionVarianceBackward<T>([ReadOnlyOperand] T[] input, [ReadOnlyOperand] T[] gradOutput, int[] inputShape, int[] normalizedAxes)
     {
         var strideForDim = ReducedSlotStrides(inputShape, normalizedAxes, out int reduceCount);
         int slots = 1;
