@@ -208,6 +208,40 @@ public sealed class CuBlasLtMatmul : IDisposable
     // per problem is what keeps a process's results reproducible.
     private readonly Dictionary<LtProblem, CublasLtMatmulHeuristicResult> _algoCache = new();
 
+    // The recorded rank of each tuning class (TuningClass), so a new problem in a class already chosen costs only the
+    // heuristic call: no disk lookup, no timing. Guarded by _algoCache's lock.
+    private readonly Dictionary<LtProblem, int> _classRank = new();
+
+    private int _measuredClasses;
+
+    /// <summary>How many tuning classes this wrapper has timed (for tests).</summary>
+    internal int MeasuredClassCount => System.Threading.Volatile.Read(ref _measuredClasses);
+
+    /// <summary>
+    /// The tuning class of a problem: its sizes and leading dimensions rounded up to a quarter-octave grid (exact up
+    /// to 16), plus whether each leading dimension is a multiple of four floats. Problems whose sizes vary from call to
+    /// call -- a grouped GEMM's per-group rows, a variable batch -- would otherwise each be timed and recorded as a new
+    /// problem (thousands of them, each with a disk lookup, eight timed candidates and a file write); one class
+    /// covers sizes within about 19% of each other, and the rank timed on the first problem met in a class is the one
+    /// every problem of the class runs.
+    /// </summary>
+    internal static int TuningBucket(int x)
+    {
+        if (x <= 16) return x;
+        int e = 0;
+        for (int v = x; v > 1; v >>= 1) e++;          // floor(log2 x)
+        int step = 1 << (e - 2);                       // four grid points per octave
+        return checked((x + step - 1) / step * step);
+    }
+
+    private static LtProblem TuningClass(in LtProblem p)
+    {
+        int align = (p.Lda % 4 == 0 ? 1 : 0) | (p.Ldb % 4 == 0 ? 2 : 0) | (p.Ldd % 4 == 0 ? 4 : 0);
+        return new LtProblem(p.TransA, p.TransB, TuningBucket(p.M), TuningBucket(p.N), TuningBucket(p.K),
+            TuningBucket(p.Lda), TuningBucket(p.Ldb), TuningBucket(p.Ldd) * 8 + align, p.ComputeType, p.WorkspaceBytes,
+            p.Deterministic);
+    }
+
     /// <summary>The operands of the call that first meets a problem, for timing the heuristic's candidates on it.</summary>
     private readonly record struct MeasuredProblem(IntPtr A, IntPtr B, int Ldd, int N, float Alpha, float Beta,
         IntPtr Workspace, IntPtr Stream);
@@ -240,7 +274,8 @@ public sealed class CuBlasLtMatmul : IDisposable
     private (Helpers.Autotune.KernelId Id, Helpers.Autotune.ShapeProfile Shape) AutotuneKey(in LtProblem p)
     {
         ulong version = CuBlasLtNative.cublasLtGetVersion().ToUInt64();
-        var id = new Helpers.Autotune.KernelId("cublaslt-sgemm", $"{DeviceIdentity}-lt{version}-{p.ComputeType}");
+        // "-class": the record is a tuning class's (TuningClass), not one exact problem's as before.
+        var id = new Helpers.Autotune.KernelId("cublaslt-sgemm-class", $"{DeviceIdentity}-lt{version}-{p.ComputeType}");
         var shape = new Helpers.Autotune.ShapeProfile(p.TransA ? 1 : 0, p.TransB ? 1 : 0, p.M, p.N, p.K, p.Lda, p.Ldb, p.Ldd,
             checked((int)(p.WorkspaceBytes >> 10)));
         return (id, shape);
@@ -273,21 +308,35 @@ public sealed class CuBlasLtMatmul : IDisposable
             chosen = results[0];
             if (!tune || found < 2) return CublasStatus.Success;
 
-            var (id, shape) = AutotuneKey(key);
-            if (Helpers.Autotune.AutotuneCache.Lookup(id, shape) is { } recorded
+            // The choice is made once per tuning class: in this process (_classRank), from the record of an earlier
+            // process, or by timing this problem's candidates and recording the winner's rank for the class.
+            var cls = TuningClass(key);
+            bool known;
+            int rank;
+            lock (_algoCache) known = _classRank.TryGetValue(cls, out rank);
+            var (id, shape) = AutotuneKey(cls);
+            if (!known
+                && Helpers.Autotune.AutotuneCache.Lookup(id, shape) is { } recorded
                 && recorded.Variant.StartsWith("rank:", StringComparison.Ordinal)
                 && int.TryParse(recorded.Variant.Substring(5), System.Globalization.NumberStyles.None,
-                    System.Globalization.CultureInfo.InvariantCulture, out int rank)
-                && rank < found && results[rank].State == CublasStatus.Success)
+                    System.Globalization.CultureInfo.InvariantCulture, out rank))
             {
-                chosen = results[rank];
+                known = true;
+                lock (_algoCache) _classRank[cls] = rank;
+            }
+            if (known)
+            {
+                // A class's rank this problem's heuristic list cannot run keeps the heuristic's first choice; the class
+                // is not re-timed, which would change the record every other problem of the class reads.
+                if (rank < found && results[rank].State == CublasStatus.Success) chosen = results[rank];
                 return CublasStatus.Success;
             }
 
             // A capture cannot time; the heuristic's first choice runs and nothing is recorded, so the next
-            // uncaptured call of this problem in a later process still measures.
+            // uncaptured call of this class still measures.
             if (IsCapturing(problem.Stream)) return CublasStatus.Success;
             int best = Fastest(opDesc, aDesc, bDesc, dDesc, results, found, problem, workspaceSizeInBytes, out float bestMs);
+            System.Threading.Interlocked.Increment(ref _measuredClasses);
             chosen = results[best];
             bool stored = bestMs < float.MaxValue
                 && Helpers.Autotune.AutotuneCache.TryStore(id, shape,
@@ -297,6 +346,15 @@ public sealed class CuBlasLtMatmul : IDisposable
             // by the next process, so under GpuDeterminism the heuristic's fixed first choice runs instead. Tuning is
             // not simply disabled under determinism: determinism is on by default, so that would disable it for all.
             if (!stored && key.Deterministic) chosen = results[0];
+            else
+            {
+                // Two threads that time the same new class keep the first rank recorded here.
+                lock (_algoCache)
+                {
+                    if (_classRank.TryGetValue(cls, out int first)) { if (first < found && results[first].State == CublasStatus.Success) chosen = results[first]; }
+                    else _classRank[cls] = best;
+                }
+            }
             return CublasStatus.Success;
         }
         finally
