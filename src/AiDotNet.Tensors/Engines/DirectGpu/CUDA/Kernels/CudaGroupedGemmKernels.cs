@@ -1,5 +1,8 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
+using System.Collections.Generic;
+using System.Text;
+
 namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels;
 
 /// <summary>
@@ -8,37 +11,93 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels;
 /// per-group vendor-BLAS call is involved.
 /// </summary>
 /// <remarks>
-/// <para><c>grouped_gemm_rows_f32</c>: <c>y[r, :] = a[r, :] · op(b[g(r)]) (+ bias)</c>, where row r belongs to group g
-/// when <c>ends[g-1] &lt;= r &lt; ends[g]</c>. Row tiles are counted per group, so no tile straddles two groups and
-/// nothing is padded to the largest group. The grid has <c>ceil(M / 64) + G</c> row-tile slots, which is at least the
+/// <para><c>grouped_gemm_rows_f32_*</c>: <c>y[r, :] = a[r, :] · op(b[g(r)]) (+ bias)</c>, where row r belongs to group
+/// g when <c>ends[g-1] &lt;= r &lt; ends[g]</c>. Row tiles are counted per group, so no tile straddles two groups and
+/// nothing is padded to the largest group. The grid has <c>ceil(M / BM) + G</c> row-tile slots, which is at least the
 /// number of per-group tiles plus the tiles that zero the rows past the last offset (rows past <c>ends[G-1]</c> are
 /// zero, as torch defines them). Each block finds its tile from the offsets alone.</para>
-/// <para><c>grouped_gemm_wgrad_f32</c>: <c>w[g] = a_g^T · c_g</c> ([G, K, N]), the rows of group g reduced in chunks
-/// of 16; an empty group's block writes zeros.</para>
+/// <para><c>grouped_gemm_wgrad_f32_*</c>: <c>w[g] = a_g^T · c_g</c> ([G, K, N]), the rows of group g reduced in chunks
+/// of KC; an empty group's block writes zeros.</para>
+/// <para>Each kernel is a family of tile shapes (<see cref="ForwardTiles"/>, <see cref="WeightGradTiles"/>; 256
+/// threads, TM x TN accumulators per thread) that the backend autotunes per (N, K, transB). Every shape accumulates each
+/// output in the same order (k ascending, or rows ascending), so the choice never changes a result bit. The operand
+/// tiles are double-buffered through shared memory: the next KC-deep slice is read from global memory into registers
+/// while the current one is multiplied, with one barrier per slice. IEEE fp32 FMAs (no TF32).</para>
 /// <para>Offsets are read as ints, or (<c>endsFloat</c>) as floats holding integers, and are clamped on the device to a
 /// non-decreasing range within [0, M], so malformed offsets never read or write out of bounds.</para>
 /// <para>Fusion hooks (the compiled-plan gather / activation fusion): <c>gidx</c>, when not null, gathers the rows of a
 /// (output row r reads a[gidx[r]], a float index clamped to a's <c>aRows</c> rows) in both kernels, so a gather
 /// feeding the GEMM is never materialized; <c>act</c> = 1 applies ReLU to the forward's output.</para>
-/// <para>Both use 64 x 64 output tiles, 256 threads, 4 x 4 accumulators per thread and IEEE fp32 FMAs (no TF32), with
-/// the operands staged through shared memory.</para>
 /// </remarks>
 internal static class CudaGroupedGemmKernels
 {
-    internal const string ForwardName = "grouped_gemm_rows_f32";
-    internal const string WeightGradName = "grouped_gemm_wgrad_f32";
-
-    /// <summary>Output tile edge (rows and columns) of both kernels.</summary>
-    internal const int Tile = 64;
-
-    /// <summary>Threads per block.</summary>
+    /// <summary>Threads per block of every shape.</summary>
     internal const int Threads = 256;
 
-    public static string[] GetKernelNames() => new[] { ForwardName, WeightGradName };
+    /// <summary>
+    /// A tile shape: BM x BN outputs per block, TM x TN per thread ((BM / TM) * (BN / TN) = 256), and KC, the depth of
+    /// each double-buffered slice (k columns for the forward, rows for the weight gradient).
+    /// </summary>
+    internal readonly struct TileShape
+    {
+        internal TileShape(int bm, int bn, int tm, int tn, int kc = 16) { BM = bm; BN = bn; TM = tm; TN = tn; KC = kc; }
+        internal int KC { get; }
+        internal int BM { get; }
+        internal int BN { get; }
+        internal int TM { get; }
+        internal int TN { get; }
+    }
 
-    public static string GetSource() => @"
-#define GG_T 64
-#define GG_KC 16
+    /// <summary>Forward shapes (rows x columns of y); index 0 is the default used before a shape is tuned.</summary>
+    internal static readonly TileShape[] ForwardTiles =
+    {
+        new(64, 64, 4, 4), new(128, 64, 8, 4), new(64, 128, 4, 8), new(128, 128, 8, 8),
+        new(64, 32, 4, 2), new(32, 64, 2, 4), new(128, 32, 8, 2), new(32, 32, 2, 2),
+        new(64, 64, 4, 4, 32), new(64, 32, 4, 2, 32), new(32, 64, 2, 4, 32),
+    };
+
+    /// <summary>Weight-gradient shapes (K x N of w[g]); index 0 is the default.</summary>
+    internal static readonly TileShape[] WeightGradTiles =
+    {
+        new(64, 64, 4, 4), new(128, 64, 8, 4), new(64, 128, 4, 8), new(128, 128, 8, 8),
+        new(64, 32, 4, 2), new(32, 64, 2, 4), new(32, 32, 2, 2),
+        new(64, 64, 4, 4, 32), new(64, 32, 4, 2, 32), new(32, 64, 2, 4, 32), new(32, 32, 2, 2, 32),
+    };
+
+    internal static string ForwardName(TileShape s) => $"grouped_gemm_rows_f32_{s.BM}x{s.BN}x{s.KC}";
+
+    internal static string WeightGradName(TileShape s) => $"grouped_gemm_wgrad_f32_{s.BM}x{s.BN}x{s.KC}";
+
+    public static string[] GetKernelNames()
+    {
+        var names = new List<string>();
+        foreach (var s in ForwardTiles) names.Add(ForwardName(s));
+        foreach (var s in WeightGradTiles) names.Add(WeightGradName(s));
+        return names.ToArray();
+    }
+
+    public static string GetSource()
+    {
+        var sb = new StringBuilder(Body);
+        foreach (var s in ForwardTiles)
+            sb.Append($@"
+extern ""C"" __global__ __launch_bounds__(256)
+void {ForwardName(s)}(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y,
+    const int* __restrict__ ends, const float* __restrict__ bias, int M, int N, int K, int G, int transB, int biasMode,
+    int endsFloat, const float* __restrict__ gidx, int aRows, int act)
+{{ gg_rows<{s.BM}, {s.BN}, {s.TM}, {s.TN}, {s.KC}>(a, b, y, ends, bias, M, N, K, G, transB, biasMode, endsFloat, gidx, aRows, act); }}
+");
+        foreach (var s in WeightGradTiles)
+            sb.Append($@"
+extern ""C"" __global__ __launch_bounds__(256)
+void {WeightGradName(s)}(const float* __restrict__ a, const float* __restrict__ c, float* __restrict__ w,
+    const int* __restrict__ ends, int M, int K, int N, int G, int endsFloat, const float* __restrict__ gidx, int aRows)
+{{ gg_wgrad<{s.BM}, {s.BN}, {s.TM}, {s.TN}, {s.KC}>(a, c, w, ends, M, K, N, G, endsFloat, gidx, aRows); }}
+");
+        return sb.ToString();
+    }
+
+    private const string Body = @"
 
 // Offset g, read as an int or (endsFloat) as a float holding an integer, clamped to a non-decreasing [prev, M] so
 // malformed offsets can never index out of bounds.
@@ -56,123 +115,150 @@ __device__ __forceinline__ long gg_src(const float* __restrict__ gidx, int r, in
     return s < 0 ? 0 : (s >= aRows ? aRows - 1 : s);
 }
 
-// The tile owned by slot t: its group (or -1 for a tail tile that zeroes rows past the last offset) and first row.
-__device__ __forceinline__ void gg_find_tile(const int* __restrict__ ends, int endsFloat, int G, int M, int t, int* group, int* row0)
+// The tile owned by slot t (BM rows each): its group (or -1 for a tail tile that zeroes rows past the last offset),
+// its first row, and the group's clamped end.
+template <int BM>
+__device__ __forceinline__ void gg_find_tile(const int* __restrict__ ends, int endsFloat, int G, int M, int t,
+    int* group, int* row0, int* end)
 {
     int start = 0, seen = 0;
     for (int g = 0; g < G; g++)
     {
         int e = gg_end(ends, endsFloat, g, start, M);
-        int nt = (e - start + GG_T - 1) / GG_T;
-        if (t < seen + nt) { *group = g; *row0 = start + (t - seen) * GG_T; return; }
+        int nt = (e - start + BM - 1) / BM;
+        if (t < seen + nt) { *group = g; *row0 = start + (t - seen) * BM; *end = e; return; }
         seen += nt;
         start = e;
     }
-    // Past the group tiles: tail tiles over [last, M).
     *group = -1;
-    *row0 = start + (t - seen) * GG_T;
+    *row0 = start + (t - seen) * BM;
+    *end = M;
 }
 
-extern ""C"" __global__ __launch_bounds__(256)
-void grouped_gemm_rows_f32(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y,
+template <int BM, int BN, int TM, int TN, int GG_KC>
+__device__ __forceinline__ void gg_rows(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y,
     const int* __restrict__ ends, const float* __restrict__ bias, int M, int N, int K, int G, int transB, int biasMode,
     int endsFloat, const float* __restrict__ gidx, int aRows, int act)
 {
-    __shared__ float sa[GG_KC][GG_T + 4];
-    __shared__ float sb[GG_KC][GG_T + 4];
+    constexpr int TX = BN / TN;
+    constexpr int LA = BM * GG_KC / 256;
+    constexpr int LB = GG_KC * BN / 256;
+    __shared__ __align__(16) float sa[2][GG_KC][BM + 4];
+    __shared__ __align__(16) float sb[2][GG_KC][BN + 4];
     __shared__ int s_group, s_row0, s_end;
     const int tid = threadIdx.x;
     if (tid == 0)
     {
-        int g, r0;
-        gg_find_tile(ends, endsFloat, G, M, blockIdx.x, &g, &r0);
-        s_group = g;
-        s_row0 = r0;
-        // The group's clamped end, recomputed in order so it matches gg_find_tile's view of the offsets.
-        int e = 0, prev = 0;
-        if (g >= 0)
-            for (int i = 0; i <= g; i++) { e = gg_end(ends, endsFloat, i, prev, M); prev = e; }
-        s_end = e;
+        int g, r0, e;
+        gg_find_tile<BM>(ends, endsFloat, G, M, blockIdx.x, &g, &r0, &e);
+        s_group = g; s_row0 = r0; s_end = e;
     }
     __syncthreads();
-    const int g = s_group, row0 = s_row0;
-    const int col0 = blockIdx.y * GG_T;
-    const int tr = tid / 16, tc = tid % 16;
+    const int g = s_group, row0 = s_row0, gEnd = s_end;
+    const int col0 = blockIdx.y * BN;
     if (row0 >= M) return;
     if (g < 0)
     {
         // Tail tile: rows past the last offset are zero.
-        for (int i = 0; i < 4; i++)
+        for (int e = tid; e < BM * BN; e += 256)
         {
-            int row = row0 + tr * 4 + i;
-            if (row >= M) continue;
-            for (int j = 0; j < 4; j++)
-            {
-                int col = col0 + tc * 4 + j;
-                if (col < N) y[(long)row * N + col] = 0.0f;
-            }
+            int row = row0 + e / BN, col = col0 + e % BN;
+            if (row < M && col < N) y[(long)row * N + col] = 0.0f;
         }
         return;
     }
-    const int gEnd = s_end;
     const float* bg = b + (long)g * K * N;
-    float acc[4][4];
+    const int tr = tid / TX, tc = tid % TX;
+    float acc[TM][TN];
 #pragma unroll
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < TM; i++)
 #pragma unroll
-        for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
-
-    for (int k0 = 0; k0 < K; k0 += GG_KC)
+        for (int j = 0; j < TN; j++) acc[i][j] = 0.0f;
+    float ra[LA], rb[LB];
+    long srcRow[LA];
+#pragma unroll
+    for (int q = 0; q < LA; q++)
     {
-        // a tile [64 rows][16 k], stored transposed as sa[k][row]; 1024 values over 256 threads.
-#pragma unroll
-        for (int q = 0; q < 4; q++)
+        int row = row0 + (tid + q * 256) / GG_KC;
+        srcRow[q] = row < gEnd ? gg_src(gidx, row, aRows) * K : -1;
+    }
+    const int nk = (K + GG_KC - 1) / GG_KC;
+    for (int c = -1; c < nk; c++)
+    {
+        // Read slice c + 1 into registers while slice c (in shared buffer c & 1) is multiplied.
+        if (c + 1 < nk)
         {
-            int idx = tid + q * 256;
-            int r = idx / GG_KC, kk = idx % GG_KC;
-            int row = row0 + r, kcol = k0 + kk;
-            sa[kk][r] = (row < gEnd && kcol < K) ? a[gg_src(gidx, row, aRows) * K + kcol] : 0.0f;
-            float bv = 0.0f;
-            if (transB)
+            const int k0 = (c + 1) * GG_KC;
+#pragma unroll
+            for (int q = 0; q < LA; q++)
             {
-                // b[g] is [N, K]: consecutive threads walk k.
-                int n = col0 + idx / GG_KC, kb = k0 + idx % GG_KC;
-                if (n < N && kb < K) bv = bg[(long)n * K + kb];
-                sb[idx % GG_KC][idx / GG_KC] = bv;
+                int kcol = k0 + (tid + q * 256) % GG_KC;
+                ra[q] = (srcRow[q] >= 0 && kcol < K) ? a[srcRow[q] + kcol] : 0.0f;
             }
-            else
+#pragma unroll
+            for (int q = 0; q < LB; q++)
             {
-                // b[g] is [K, N]: consecutive threads walk n.
-                int kb = k0 + idx / GG_T, n = col0 + idx % GG_T;
-                if (n < N && kb < K) bv = bg[(long)kb * N + n];
-                sb[idx / GG_T][idx % GG_T] = bv;
+                int idx = tid + q * 256;
+                float bv = 0.0f;
+                if (transB)
+                {
+                    int n = col0 + idx / GG_KC, kb = k0 + idx % GG_KC;
+                    if (n < N && kb < K) bv = bg[(long)n * K + kb];
+                }
+                else
+                {
+                    int kb = k0 + idx / BN, n = col0 + idx % BN;
+                    if (n < N && kb < K) bv = bg[(long)kb * N + n];
+                }
+                rb[q] = bv;
             }
         }
-        __syncthreads();
-#pragma unroll
-        for (int kk = 0; kk < GG_KC; kk++)
+        if (c >= 0)
         {
-            float av[4], bw[4];
+            const int cur = c & 1;
 #pragma unroll
-            for (int i = 0; i < 4; i++) av[i] = sa[kk][tr * 4 + i];
+            for (int kk = 0; kk < GG_KC; kk++)
+            {
+                float av[TM], bw[TN];
 #pragma unroll
-            for (int j = 0; j < 4; j++) bw[j] = sb[kk][tc * 4 + j];
+                for (int i = 0; i < TM; i++) av[i] = sa[cur][kk][tr * TM + i];
 #pragma unroll
-            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < TN; j++) bw[j] = sb[cur][kk][tc * TN + j];
 #pragma unroll
-                for (int j = 0; j < 4; j++) acc[i][j] = __fmaf_rn(av[i], bw[j], acc[i][j]);
+                for (int i = 0; i < TM; i++)
+#pragma unroll
+                    for (int j = 0; j < TN; j++) acc[i][j] = __fmaf_rn(av[i], bw[j], acc[i][j]);
+            }
+        }
+        if (c + 1 < nk)
+        {
+            // Buffer (c + 1) & 1 was last read in iteration c - 1, which ended with the barrier below.
+            const int nxt = (c + 1) & 1;
+#pragma unroll
+            for (int q = 0; q < LA; q++)
+            {
+                int idx = tid + q * 256;
+                sa[nxt][idx % GG_KC][idx / GG_KC] = ra[q];
+            }
+#pragma unroll
+            for (int q = 0; q < LB; q++)
+            {
+                int idx = tid + q * 256;
+                if (transB) sb[nxt][idx % GG_KC][idx / GG_KC] = rb[q];
+                else sb[nxt][idx / BN][idx % BN] = rb[q];
+            }
         }
         __syncthreads();
     }
 #pragma unroll
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < TM; i++)
     {
-        int row = row0 + tr * 4 + i;
+        int row = row0 + tr * TM + i;
         if (row >= gEnd) continue;
 #pragma unroll
-        for (int j = 0; j < 4; j++)
+        for (int j = 0; j < TN; j++)
         {
-            int col = col0 + tc * 4 + j;
+            int col = col0 + tc * TN + j;
             if (col >= N) continue;
             float v = acc[i][j];
             if (biasMode == 1) v += bias[col];
@@ -183,59 +269,92 @@ void grouped_gemm_rows_f32(const float* __restrict__ a, const float* __restrict_
     }
 }
 
-extern ""C"" __global__ __launch_bounds__(256)
-void grouped_gemm_wgrad_f32(const float* __restrict__ a, const float* __restrict__ c, float* __restrict__ w,
+template <int BK, int BN, int TK, int TN, int GG_KC>
+__device__ __forceinline__ void gg_wgrad(const float* __restrict__ a, const float* __restrict__ c, float* __restrict__ w,
     const int* __restrict__ ends, int M, int K, int N, int G, int endsFloat, const float* __restrict__ gidx, int aRows)
 {
-    __shared__ float sa[GG_KC][GG_T + 4];
-    __shared__ float sc[GG_KC][GG_T + 4];
+    constexpr int TX = BN / TN;
+    constexpr int LA = GG_KC * BK / 256;
+    constexpr int LC = GG_KC * BN / 256;
+    __shared__ __align__(16) float sa[2][GG_KC][BK + 4];
+    __shared__ __align__(16) float sc[2][GG_KC][BN + 4];
     const int g = blockIdx.x;
-    const int k0 = blockIdx.y * GG_T, n0 = blockIdx.z * GG_T;
+    const int k0 = blockIdx.y * BK, n0 = blockIdx.z * BN;
     const int tid = threadIdx.x;
-    const int tr = tid / 16, tc = tid % 16;
+    const int tr = tid / TX, tc = tid % TX;
     int gs = 0, ge = 0;
     for (int i = 0; i <= g; i++) { gs = ge; ge = gg_end(ends, endsFloat, i, ge, M); }
-    float acc[4][4];
+    float acc[TK][TN];
 #pragma unroll
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < TK; i++)
 #pragma unroll
-        for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
-    for (int r0 = gs; r0 < ge; r0 += GG_KC)
+        for (int j = 0; j < TN; j++) acc[i][j] = 0.0f;
+    float ra[LA], rc[LC];
+    const int nr = (ge - gs + GG_KC - 1) / GG_KC;
+    for (int s = -1; s < nr; s++)
     {
-#pragma unroll
-        for (int q = 0; q < 4; q++)
+        if (s + 1 < nr)
         {
-            int idx = tid + q * 256;
-            int rr = idx / GG_T, cc = idx % GG_T;
-            int row = r0 + rr;
-            sa[rr][cc] = (row < ge && k0 + cc < K) ? a[gg_src(gidx, row, aRows) * K + k0 + cc] : 0.0f;
-            sc[rr][cc] = (row < ge && n0 + cc < N) ? c[(long)row * N + n0 + cc] : 0.0f;
+            const int r0 = gs + (s + 1) * GG_KC;
+#pragma unroll
+            for (int q = 0; q < LA; q++)
+            {
+                int idx = tid + q * 256;
+                int row = r0 + idx / BK, kc = k0 + idx % BK;
+                ra[q] = (row < ge && kc < K) ? a[gg_src(gidx, row, aRows) * K + kc] : 0.0f;
+            }
+#pragma unroll
+            for (int q = 0; q < LC; q++)
+            {
+                int idx = tid + q * 256;
+                int row = r0 + idx / BN, nc = n0 + idx % BN;
+                rc[q] = (row < ge && nc < N) ? c[(long)row * N + nc] : 0.0f;
+            }
         }
-        __syncthreads();
-#pragma unroll
-        for (int rr = 0; rr < GG_KC; rr++)
+        if (s >= 0)
         {
-            float av[4], cv[4];
+            const int cur = s & 1;
 #pragma unroll
-            for (int i = 0; i < 4; i++) av[i] = sa[rr][tr * 4 + i];
+            for (int rr = 0; rr < GG_KC; rr++)
+            {
+                float av[TK], cv[TN];
 #pragma unroll
-            for (int j = 0; j < 4; j++) cv[j] = sc[rr][tc * 4 + j];
+                for (int i = 0; i < TK; i++) av[i] = sa[cur][rr][tr * TK + i];
 #pragma unroll
-            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < TN; j++) cv[j] = sc[cur][rr][tc * TN + j];
 #pragma unroll
-                for (int j = 0; j < 4; j++) acc[i][j] = __fmaf_rn(av[i], cv[j], acc[i][j]);
+                for (int i = 0; i < TK; i++)
+#pragma unroll
+                    for (int j = 0; j < TN; j++) acc[i][j] = __fmaf_rn(av[i], cv[j], acc[i][j]);
+            }
+        }
+        if (s + 1 < nr)
+        {
+            const int nxt = (s + 1) & 1;
+#pragma unroll
+            for (int q = 0; q < LA; q++)
+            {
+                int idx = tid + q * 256;
+                sa[nxt][idx / BK][idx % BK] = ra[q];
+            }
+#pragma unroll
+            for (int q = 0; q < LC; q++)
+            {
+                int idx = tid + q * 256;
+                sc[nxt][idx / BN][idx % BN] = rc[q];
+            }
         }
         __syncthreads();
     }
 #pragma unroll
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < TK; i++)
     {
-        int k = k0 + tr * 4 + i;
+        int k = k0 + tr * TK + i;
         if (k >= K) continue;
 #pragma unroll
-        for (int j = 0; j < 4; j++)
+        for (int j = 0; j < TN; j++)
         {
-            int n = n0 + tc * 4 + j;
+            int n = n0 + tc * TN + j;
             if (n < N) w[((long)g * K + k) * N + n] = acc[i][j];
         }
     }
