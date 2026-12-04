@@ -121,6 +121,13 @@ namespace Probe
     [InlineData("static string S([ReadOnlyOperand] byte* a, int n) => System.Text.Encoding.UTF8.GetString(a, n);", null)]
     [InlineData("static int U([ReadOnlyOperand] byte* a, int n) { using var s = new System.IO.UnmanagedMemoryStream(a, n); return s.ReadByte(); }", null)]
     [InlineData("static void U([ReadOnlyOperand] byte* a, int n) { using var s = new System.IO.UnmanagedMemoryStream(a, n, n, System.IO.FileAccess.ReadWrite); }", "not [ReadOnlyOperand]")]
+    [InlineData("static float[]? W(System.Memory<float> m) => MemoryMarshal.TryGetArray((System.ReadOnlyMemory<float>)m, out var s) ? s.Array : null;", null)]
+    [InlineData("static float[]? R(System.ReadOnlyMemory<float> m) => MemoryMarshal.TryGetArray((System.ReadOnlyMemory<float>)m, out var s) ? s.Array : null;", "MemoryMarshal.TryGetArray")]
+    [InlineData("static float[]? O(object m) => MemoryMarshal.TryGetArray((System.ReadOnlyMemory<float>)m, out var s) ? s.Array : null;", "MemoryMarshal.TryGetArray")]
+    [InlineData("interface IOwner { int Find(); } static int K([ReadOnlyOperand] object key) => key is IOwner o ? o.Find() : 0;", null)]
+    [InlineData("static void K([ReadOnlyOperand] object key) { if (key is System.Collections.IList l) l[0] = 1; }", "written")]
+    [InlineData("static void K([ReadOnlyOperand] object key) { if (key is System.Collections.Generic.IList<float> l) l[0] = 1; }", "written")]
+    [InlineData("static void K([ReadOnlyOperand] object key) { if (key is float[] a) a[0] = 1; }", "written")]
     public void NativeAndPointerCases(string member, string? misuse)
     {
         var hit = Analyze(extra: "namespace Probe { internal static unsafe class Native { " + member + " } }");

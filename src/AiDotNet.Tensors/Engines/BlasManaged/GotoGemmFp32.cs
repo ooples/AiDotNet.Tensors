@@ -756,7 +756,7 @@ internal static class GotoGemmFp32
     /// <paramref name="ntStart"/>/<paramref name="ntStride"/> let the CCX's lanes split the pack work
     /// (lane, threadsPerCcx) so the pack itself is parallel — no serial-pack stall on skewed shapes.</summary>
     [MethodImpl(Hot)]
-    internal static unsafe void PackBPanel(float* b, int ldb, int jc, int effNc, int k, int kc, float* dst,
+    internal static unsafe void PackBPanel([ReadOnlyOperand] float* b, int ldb, int jc, int effNc, int k, int kc, float* dst,
         int ntStart = 0, int ntStride = 1)
     {
         int nFull = effNc - (effNc % Nr); int nTiles = nFull / Nr;
@@ -788,7 +788,7 @@ internal static class GotoGemmFp32
     /// (nt-stride = kc·Nr). Lane-strided (ntStart/ntStride) for parallel packing within a CCX. Used by the
     /// 2D-NUMA driver: the panel lives in the CCX's L3 and is reused across that block's ic-blocks.</summary>
     [MethodImpl(Hot)]
-    internal static unsafe void PackBPanelPc(float* b, int ldb, int jc, int effNc, int pc, int effKc, int kc,
+    internal static unsafe void PackBPanelPc([ReadOnlyOperand] float* b, int ldb, int jc, int effNc, int pc, int effKc, int kc,
         float* pkB, int ntStart, int ntStride)
     {
         int nFull = effNc - (effNc % Nr); int nTiles = nFull / Nr;
@@ -810,7 +810,7 @@ internal static class GotoGemmFp32
     /// then accumulated across pc (RMW in L2). Tails read original a,b. Deterministic (fixed K order, disjoint C).</summary>
     [MethodImpl(Hot)]
     internal static unsafe void RunMacroPanelStep(
-        float* a, int lda, float* b, int ldb, float* c, int ldc,
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc,
         int ic, int jc, int effMc, int effNc, int pc, int effKc, int mc, int kc, float* pkB, bool firstPc)
     {
         int nFull = effNc - (effNc % Nr); int nTiles = nFull / Nr;
@@ -938,7 +938,7 @@ internal static class GotoGemmFp32
     /// (tails read the original b). Deterministic (fixed K order, disjoint C). Used by the CCX driver.</summary>
     [MethodImpl(Hot)]
     internal static unsafe void RunTilePackedB(
-        float* a, int lda, float* b, int ldb, float* c, int ldc,
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc,
         int ic, int jc, int effMc, int effNc, int k, int mc, int nc, int kc, float* packedB)
     {
         int nFull = effNc - (effNc % Nr); int nTiles = nFull / Nr;

@@ -578,15 +578,7 @@ public sealed class DirectGpuEngine : IDisposable
         if (typeof(T) == typeof(float))
         {
             // Try to get underlying array without copying using MemoryMarshal
-            var floatMemory = Unsafe.As<ReadOnlyMemory<T>, ReadOnlyMemory<float>>(ref data);
-            if (MemoryMarshal.TryGetArray(floatMemory, out var segment)
-                && segment.Offset == 0
-                && segment.Array != null
-                && segment.Count == segment.Array.Length)
-            {
-                return segment.Array;
-            }
-            return floatMemory.ToArray();
+            return Unsafe.As<ReadOnlyMemory<T>, ReadOnlyMemory<float>>(ref data).ToArray();
         }
 
         var numOps = MathHelper.GetNumericOperations<T>();

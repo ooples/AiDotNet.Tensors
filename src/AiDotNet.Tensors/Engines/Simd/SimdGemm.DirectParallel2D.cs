@@ -91,7 +91,10 @@ internal static partial class SimdGemm
 
     private unsafe struct Direct2DWork
     {
-        internal IntPtr ipA, ipB, ipC;
+        // A and B are only loaded (possibly copy-on-write shared storage); C is written.
+        [ReadOnlyOperand] internal IntPtr ipA;
+        [ReadOnlyOperand] internal IntPtr ipB;
+        internal IntPtr ipC;
         internal int mCap, kCap, nCap, ldaCap, ldbCap;
         internal int colChunksCap, rowChunksCap, rowBlocksCap, colStripsCap, stripCap;
 

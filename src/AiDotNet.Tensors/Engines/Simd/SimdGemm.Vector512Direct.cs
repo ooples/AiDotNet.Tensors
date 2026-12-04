@@ -44,7 +44,7 @@ internal static partial class SimdGemm
 
     /// <summary><c>C[6,32] = A[6,k] · B[k,32]</c> (row-major, C overwritten): the 6x16 direct kernel at twice the width.</summary>
     [MethodImpl(HotInline)]
-    internal static unsafe void DirectKernel6x32Store([ReadOnlyOperand] float* pA, int lda, float* pB, int ldb, float* pC, int ldc, int k)
+    internal static unsafe void DirectKernel6x32Store([ReadOnlyOperand] float* pA, int lda, [ReadOnlyOperand] float* pB, int ldb, float* pC, int ldc, int k)
     {
         var c00 = Vector512<float>.Zero; var c01 = Vector512<float>.Zero;
         var c10 = Vector512<float>.Zero; var c11 = Vector512<float>.Zero;

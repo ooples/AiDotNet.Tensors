@@ -44,4 +44,27 @@ internal static class ReadOnlyKernelArray
             return array;
         return memory.ToArray();
     }
+
+    /// <summary>
+    /// The array behind <paramref name="memory"/> for reading, with the memory's start in it as
+    /// <paramref name="offset"/>; null (offset 0) when the memory is not array-backed. Never copies: for consumers that
+    /// index from an offset, and for identity lookups of the backing array.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static T[]? Backing<T>(ReadOnlyMemory<T> memory, out int offset)
+    {
+        if (MemoryMarshal.TryGetArray(memory, out var segment) && segment.Array is { } array)
+        {
+            offset = segment.Offset;
+            return array;
+        }
+        offset = 0;
+        return null;
+    }
+
+    /// <summary>True when <paramref name="memory"/> is exactly the whole of its backing array.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsExact<T>(ReadOnlyMemory<T> memory)
+        => MemoryMarshal.TryGetArray(memory, out var segment) && segment.Array is { } array && segment.Offset == 0
+           && segment.Count == array.Length;
 }

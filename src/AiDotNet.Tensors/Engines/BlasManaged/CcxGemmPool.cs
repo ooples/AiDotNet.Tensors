@@ -46,7 +46,10 @@ internal static unsafe class CcxGemmPool
     private static readonly object _initGate = new();
     private static readonly object _runGate = new();
 
-    private static float* _a, _b, _c;
+    // The operands of the GEMM in flight: A and B are only loaded (possibly copy-on-write shared storage), C is written.
+    [ReadOnlyOperand] private static float* _a;
+    [ReadOnlyOperand] private static float* _b;
+    private static float* _c;
     private static int _m, _n, _k, _mc, _nc, _kc, _lda, _ldb, _ldc;
     private static bool _use2D;       // 2D-NUMA grid (huge squares) vs 1D-N thin strips
     private static volatile bool _faulted; // a lane's compute threw → TryRun returns false (caller falls back)

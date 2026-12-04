@@ -7813,7 +7813,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             // In-house: pin raw storage + storageOffset and call our
             // SimdKernels.AbsUnsafe via ParallelComputeBound.
-            var srcRaw = (float[])(object)tensor._storage.GetDataArray();
+            var srcRaw = (float[])(object)ReadOnlyKernelArray.Of(tensor._storage.ReadMemory());
             var dstRaw = (float[])(object)result._storage.GetDataArray();
             int sOff = tensor._storageOffset, dOff = result._storageOffset;
             fixed (float* pSrcFix = srcRaw, pDstFix = dstRaw)
@@ -9428,7 +9428,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(double) && tensor.IsContiguous)
         {
             // In-house double Max via SimdKernels.MaxUnsafe(double*).
-            var dArr = (double[])(object)tensor._storage.GetDataArray();
+            var dArr = (double[])(object)ReadOnlyKernelArray.Of(tensor._storage.ReadMemory());
             int length = tensor.Length;
             int sOff = tensor._storageOffset;
             fixed (double* basePtr = dArr)
@@ -13101,7 +13101,7 @@ public partial class CpuEngine : ITensorLevelEngine
             // offset so views don't copy. JIT path stays for the small
             // cases that already hit it; large cases use the Vector256
             // 4× unrolled max(0, x) implementation.
-            var srcArr = (float[])(object)tensor._storage.GetDataArrayUnmarked();
+            var srcArr = (float[])(object)ReadOnlyKernelArray.Of(tensor._storage.ReadMemoryUnmarked());
             var dstArr = (float[])(object)result._storage.GetDataArrayUnmarked();
             int sOff = tensor._storageOffset, dOff = result._storageOffset;
             int reluChunks = ElementwiseChunks(length);
@@ -51697,8 +51697,8 @@ public partial class CpuEngine : ITensorLevelEngine
         int length = tensor.Length;
         if (typeof(T) == typeof(float))
         {
-            using var fSrcLease = tensor.LeaseArray();
-            var fSrc = (float[])(object)fSrcLease.Array;
+            using var fSrcLease = tensor.LeaseReadMemory();
+            var fSrc = (float[])(object)ReadOnlyKernelArray.Of(fSrcLease.Memory);
             using var fDstLease = result.LeaseArray();
             var fDst = (float[])(object)fDstLease.Array;
             // Vectorized and split across threads: this ran as one scalar loop, a full serial pass per ReLU6 (every

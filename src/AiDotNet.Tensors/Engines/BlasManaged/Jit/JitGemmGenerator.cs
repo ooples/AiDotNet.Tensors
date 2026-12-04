@@ -74,14 +74,14 @@ internal static class JitGemmGenerator
             {
                 nint kern = GetOrEmit(mr, 2, lda, ldb, ldc, f64: false, hasBias, relu);
                 if (kern == 0) return false;
-                ((delegate* unmanaged<float*, float*, float*, long, float*, void>)kern)(
+                Helpers.JitKernelCalls.Tile(kern, 
                     a + (long)mi * lda, b + nj, c + (long)mi * ldc + nj, k, hasBias ? bias + nj : null);
             }
             for (; nj + 8 <= n; nj += 8)
             {
                 nint kern = GetOrEmit(mr, 1, lda, ldb, ldc, f64: false, hasBias, relu);
                 if (kern == 0) return false;
-                ((delegate* unmanaged<float*, float*, float*, long, float*, void>)kern)(
+                Helpers.JitKernelCalls.Tile(kern, 
                     a + (long)mi * lda, b + nj, c + (long)mi * ldc + nj, k, hasBias ? bias + nj : null);
             }
         }
@@ -106,14 +106,14 @@ internal static class JitGemmGenerator
             {
                 nint kern = GetOrEmit(mr, 2, lda, ldb, ldc, f64: true, hasBias: false, relu: false);
                 if (kern == 0) return false;
-                ((delegate* unmanaged<double*, double*, double*, long, double*, void>)kern)(
+                Helpers.JitKernelCalls.Tile(kern, 
                     a + (long)mi * lda, b + nj, c + (long)mi * ldc + nj, k, null);
             }
             for (; nj + 4 <= n; nj += 4)
             {
                 nint kern = GetOrEmit(mr, 1, lda, ldb, ldc, f64: true, hasBias: false, relu: false);
                 if (kern == 0) return false;
-                ((delegate* unmanaged<double*, double*, double*, long, double*, void>)kern)(
+                Helpers.JitKernelCalls.Tile(kern, 
                     a + (long)mi * lda, b + nj, c + (long)mi * ldc + nj, k, null);
             }
         }
@@ -299,8 +299,8 @@ internal static class JitGemmGenerator
     internal static bool Enabled { get; set; }
     internal static bool IsSupported => false;
     internal static bool EnableBf16 { get; set; }
-    internal static unsafe bool TryRunFp32(float* a, int lda, float* b, int ldb, float* c, int ldc, int m, int n, int k, float* bias = null, bool relu = false) => false;
-    internal static unsafe bool TryRunFp64(double* a, int lda, double* b, int ldb, double* c, int ldc, int m, int n, int k) => false;
+    internal static unsafe bool TryRunFp32([ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc, int m, int n, int k, [ReadOnlyOperand] float* bias = null, bool relu = false) => false;
+    internal static unsafe bool TryRunFp64([ReadOnlyOperand] double* a, int lda, [ReadOnlyOperand] double* b, int ldb, double* c, int ldc, int m, int n, int k) => false;
     internal static bool TryRunBf16(System.ReadOnlySpan<ushort> a, System.ReadOnlySpan<ushort> b, System.Span<float> c, int m, int k, int n) => false;
     internal static void ClearCache() { /* no JIT cache on net471 — IsSupported is always false */ }
     internal static bool HasKernelForStrides(int lda, int ldb, int ldc) => false;

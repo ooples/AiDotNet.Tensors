@@ -217,7 +217,7 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                     tracked[ps] = "a [ReadOnlyOperand] parameter";
                 else if (node is InvocationExpressionSyntax inv && TargetName(inv) is { } name)
                 {
-                    if (name is "Of" or "OfExact" && IsMethodOf(inv, _kernelArray)) unwraps.Add(inv);
+                    if (name is "Of" or "OfExact" or "Backing" && IsMethodOf(inv, _kernelArray)) unwraps.Add(inv);
                     else if (WritableArrayAccessors.Contains(name)) accessors.Add(inv);
                 }
             }
@@ -262,13 +262,32 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
         // back writable access to the same memory. Followed like an unwrapped array: a reference from GetReference, a
         // pointer from `fixed` over a read-only span, a pin from ReadOnlyMemory.Pin(); an unwrap to an array
         // (TryGetArray, AsMemory) is refused outright outside ReadOnlyKernelArray, the one sanctioned unwrap.
+        internal bool IsInterfaceNoArrayHas(ITypeSymbol type)
+        {
+            if (type is not INamedTypeSymbol { TypeKind: TypeKind.Interface } face) return false;
+            var array = _model.Compilation.CreateArrayTypeSymbol(_model.Compilation.GetSpecialType(SpecialType.System_Object));
+            return !array.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, face.OriginalDefinition));
+        }
+
+        // (ReadOnlyMemory<T>)writable: a cast of a Memory<T>, Span<T> or array, which the code could already write.
+        private bool IsWritableViewCast(ExpressionSyntax e)
+        {
+            while (e is ParenthesizedExpressionSyntax p) e = p.Expression;
+            if (e is not CastExpressionSyntax cast) return false;
+            var inner = _model.GetTypeInfo(cast.Expression, _cancel).Type;
+            return inner is IArrayTypeSymbol
+                   || inner is INamedTypeSymbol { IsGenericType: true } g
+                      && g.ConstructedFrom.ToDisplayString() is "System.Memory<T>" or "System.Span<T>";
+        }
+
         private void ReadOnlyViewEscapes()
         {
             var references = new List<ExpressionSyntax>();
             var pins = new List<ExpressionSyntax>();
             var pinned = new Dictionary<ISymbol, string>(SymbolEqualityComparer.Default);
-            bool sanctioned = _model.GetEnclosingSymbol(_body.SpanStart, _cancel)?.ContainingType is { } owner
-                              && SymbolEqualityComparer.Default.Equals(owner, _kernelArray);
+            bool sanctioned = false;
+            for (var s = _model.GetEnclosingSymbol(_body.SpanStart, _cancel); s is not null && !sanctioned; s = s.ContainingSymbol)
+                sanctioned = SymbolEqualityComparer.Default.Equals(s, _kernelArray);
             foreach (var node in _body.DescendantNodesAndSelf())
             {
                 if (node is InvocationExpressionSyntax inv && TargetName(inv) is { } name)
@@ -276,7 +295,8 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                     var target = _model.GetSymbolInfo(inv, _cancel).Symbol as IMethodSymbol;
                     var type = target?.ContainingType?.ToDisplayString();
                     var first = inv.ArgumentList.Arguments.FirstOrDefault()?.Expression;
-                    bool readOnlyArgument = first is not null && IsReadOnlyViewType(_model.GetTypeInfo(first, _cancel).Type);
+                    bool readOnlyArgument = first is not null && IsReadOnlyViewType(_model.GetTypeInfo(first, _cancel).Type)
+                                            && !IsWritableViewCast(first);
                     if (type == "System.Runtime.InteropServices.MemoryMarshal" && readOnlyArgument)
                     {
                         if (name == "GetReference") references.Add(inv);
@@ -482,8 +502,11 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                     case BinaryExpressionSyntax cmp when IsComparison(cmp): return;
                     case IsPatternExpressionSyntax isPattern:
                         // `x is float[] f` binds the same array to f: follow every variable the pattern declares.
+                        // A binding to an interface no array implements cannot be the array: an identity key tested for
+                        // another kind of owner (`key is IHostSyncOwner o`) carries none of the read-only memory.
                         foreach (var designation in isPattern.Pattern.DescendantNodesAndSelf().OfType<SingleVariableDesignationSyntax>())
-                            if (_a.Model.GetDeclaredSymbol(designation, _a.Cancel) is ILocalSymbol bound) Track(bound, origin);
+                            if (_a.Model.GetDeclaredSymbol(designation, _a.Cancel) is ILocalSymbol bound && !_a.IsInterfaceNoArrayHas(bound.Type))
+                                Track(bound, origin);
                         return;
                     case ElementAccessExpressionSyntax ea when ea.Expression == node: ClassifyElement(ea, name, origin); return;
                     case PrefixUnaryExpressionSyntax deref when deref.IsKind(SyntaxKind.PointerIndirectionExpression): ClassifyElement(deref, name, origin); return;

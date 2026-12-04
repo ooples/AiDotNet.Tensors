@@ -98,11 +98,11 @@ internal static class MachineKernelGemm
         ReadOnlySpan<float> packedA, ReadOnlySpan<float> packedB,
         Span<float> c, int ldc, int kc, int njr)
     {
-        var kern = (delegate* unmanaged<float*, float*, float*, long, long, long, void>)_kernPanel32;
+        nint kern = _kernPanel32;
         fixed (float* pa = packedA)
         fixed (float* pb = packedB)
         fixed (float* pc = c)
-            kern(pa, pb, pc, ldc, kc, njr);
+            Helpers.JitKernelCalls.Panel(kern, pa, pb, pc, ldc, kc, njr);
     }
 
     /// <summary>True when the FP32 6×16 MACRO kernel (whole Mr-sweep in asm) is usable.</summary>

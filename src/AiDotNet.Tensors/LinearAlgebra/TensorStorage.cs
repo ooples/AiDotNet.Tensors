@@ -169,6 +169,17 @@ internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage,
     // a writable alias (#1715) exists to be written, its mutations persist via MAP_SHARED.
     internal bool IsReadOnlyMapped => Volatile.Read(ref _mmapOwner) is { Writable: false };
 
+    /// <summary>
+    /// Pins a read-only memory mapping for an export flagged read-only (DLPack). The pages are mapped without write
+    /// access, so the hardware keeps the consumer from writing them; storage that is not a read-only mapping throws.
+    /// </summary>
+    internal System.Buffers.MemoryHandle PinReadOnlyMapping()
+    {
+        if (Volatile.Read(ref _mmapOwner) is { Writable: false, Owner: System.Buffers.MemoryManager<T> mapping })
+            return mapping.Pin();
+        throw new InvalidOperationException("Only storage that aliases a read-only memory mapping can be pinned this way.");
+    }
+
     /// <summary>True when this storage aliases a WRITABLE memory-mapped slice (#1715 param-IO): the
     /// mapped file is the weight's canonical storage (mutations persist via MAP_SHARED), so the registry
     /// must not re-materialize it from the pool (stale bytes) nor drop it on ReleaseToPool.</summary>

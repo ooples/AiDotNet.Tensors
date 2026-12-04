@@ -2980,8 +2980,7 @@ internal static partial class SimdGemm
             {
                 // Iter 42: ONE JIT dispatch does the entire [mFullIter42, n]
                 // output region. Outer M and N loops are in machine code.
-                var fn = (delegate* unmanaged[Stdcall]<float*, float*, float*, void>)fatFn;
-                fn(pAroot, pBroot, pCroot);
+                Helpers.JitKernelCalls.Fat(fatFn, pAroot, pBroot, pCroot);
 
                 // Handle M-edge in C# (≤ Mr-1 rows, at most one per matmul).
                 int mcTail42 = m - mFullIter42;

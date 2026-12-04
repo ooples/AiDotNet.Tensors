@@ -447,7 +447,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     private bool TryPromoteKeyFromActivationToPersistent(
         IDirectGpuBackend backend,
-        object cacheKey,
+        [ReadOnlyOperand] object cacheKey,
         object? secondaryActivationKey,
         PersistentTensorRole role,
         int hostVersion,
@@ -3075,7 +3075,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <summary>Test-only: the fully-initialized GPU backend (kernels compiled). Not part of the public API.</summary>
     internal IDirectGpuBackend? TestBackend => _directGpu?.Backend;
 
-    private OwnedBuffer GetOrAllocateBuffer<T>(IDirectGpuBackend backend, T[] data)
+    private OwnedBuffer GetOrAllocateBuffer<T>(IDirectGpuBackend backend, [ReadOnlyOperand] T[] data)
     {
         ThrowIfNarrowingDouble<T>();
         // First check persistent tensor cache (for weights/biases)
@@ -3124,27 +3124,22 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             MaterializeIfDeferred(data);
         }
 
-        float[] floatData = DirectGpuEngine.ToFloatArray(data);
+        float[] floatData = data is float[] f ? f : DirectGpuEngine.ConvertToFloat<T>(data);
         return new OwnedBuffer(backend.AllocateBuffer(floatData), ownsBuffer: true);
     }
 
     /// <summary>
     /// Gets a GPU buffer for Memory&lt;T&gt; data, using cache if available.
-    /// Uses MemoryMarshal.TryGetArray to extract underlying array for cache lookup and efficient upload.
+    /// Memory that is exactly its backing array goes through the array-keyed cache; anything else is uploaded directly.
     /// </summary>
     private OwnedBuffer GetOrAllocateBuffer<T>(IDirectGpuBackend backend, ReadOnlyMemory<T> memory)
     {
         ThrowIfNarrowingDouble<T>();
-        // Try to get the underlying array for cache lookup
-        if (MemoryMarshal.TryGetArray(memory, out ArraySegment<T> segment) &&
-            segment.Offset == 0 && segment.Count == segment.Array!.Length)
-        {
-            // Memory is backed by a full array - use the array-based overload for caching
-            return GetOrAllocateBuffer(backend, segment.Array);
-        }
+        if (ReadOnlyKernelArray.IsExact(memory))
+            return GetOrAllocateBuffer(backend, ReadOnlyKernelArray.OfExact(memory));
 
         // Memory is a slice or not array-backed - must upload directly (no caching)
-        float[] floatData = DirectGpuEngine.ToFloatArray(memory.ToArray());
+        float[] floatData = DirectGpuEngine.ConvertToFloat<T>(memory.Span);
         return new OwnedBuffer(backend.AllocateBuffer(floatData), ownsBuffer: true);
     }
 
@@ -3541,7 +3536,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// FP32 forever — which is what made every layer + the whole backward re-inflate the activations and negate
     /// the storage win). The activation stays half-resident; only a throwaway float copy lives during the op.
     /// </summary>
-    private bool TryTransientUpcastFp16(object key, IDirectGpuBackend backend, out OwnedBuffer transient)
+    private bool TryTransientUpcastFp16([ReadOnlyOperand] object key, IDirectGpuBackend backend, out OwnedBuffer transient)
     {
         transient = default;
         if (backend is not IFp16ActivationBackend { SupportsFp16ActivationStorage: true } cuda) return false;
@@ -3563,7 +3558,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryTransientUpcastFp16", capabilityGap); return false; }
     }
 
-    private bool TryUpcastActivationFp32ByKey(object key)
+    private bool TryUpcastActivationFp32ByKey([ReadOnlyOperand] object key)
     {
         ActivationCacheEntry? old = null;
         lock (_activationCacheLock)
@@ -6378,7 +6373,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// registered callback closes over its own buffer + backend + type conversion,
     /// so there is no engine-local metadata to consult.
     /// </remarks>
-    private void MaterializeIfDeferred<T>(T[] data)
+    private void MaterializeIfDeferred<T>([ReadOnlyOperand] T[] data)
     {
         Helpers.HostSync.TryMaterialize(data);
     }
@@ -9220,8 +9215,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // buffer, GetOrAllocateBuffer falls through to MaterializeIfDeferred
             // + a fresh upload, which is the correct behavior for the
             // GPU-input + host-resident-A pattern.
-            var aBacking = a.GetBackingArrayUnsafe() ?? a.GetDataArray();
-            var bBacking = b.GetBackingArrayUnsafe() ?? b.GetDataArray();
+            var aBacking = a.GetBackingArrayUnsafe() ?? ReadOnlyKernelArray.Of(a.AsMemory());
+            var bBacking = b.GetBackingArrayUnsafe() ?? ReadOnlyKernelArray.Of(b.AsMemory());
             using var bufA = GetOrAllocateBuffer(backend, aBacking);
             using var bufB = GetOrAllocateBuffer(backend, bBacking);
 
@@ -17815,7 +17810,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return _activationCache.ContainsKey(arr);
     }
 
-    internal IGpuBuffer? TryGetCachedBuffer<T>(T[] tensorData)
+    internal IGpuBuffer? TryGetCachedBuffer<T>([ReadOnlyOperand] T[] tensorData)
     {
         if (_persistentBufferCache.TryGetValue(tensorData, out var entry))
         {

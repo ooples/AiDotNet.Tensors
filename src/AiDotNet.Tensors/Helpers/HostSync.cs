@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -94,7 +95,7 @@ internal sealed class HostSync
     internal static bool HasPendingMaterializations => AnyExists;
 
     /// <summary>The state shared by every storage over <paramref name="array"/>, created on demand.</summary>
-    internal static HostSync ForArray(object array)
+    internal static HostSync ForArray([ReadOnlyOperand] object array)
     {
         MarkAny();
         return s_byKey.GetValue(array, static _ => new HostSync());
@@ -148,11 +149,11 @@ internal sealed class HostSync
     internal object? DeviceEntry;
 
     /// <summary>The state of <paramref name="key"/> (a host array, vector or matrix), created on demand.</summary>
-    internal static HostSync For(object key)
+    internal static HostSync For([ReadOnlyOperand] object key)
         => key is IHostSyncOwner owner ? owner.GetOrCreateHostSync() : ForArray(key);
 
     /// <summary>The state of <paramref name="key"/> if one exists; never creates.</summary>
-    internal static HostSync? Find(object key)
+    internal static HostSync? Find([ReadOnlyOperand] object key)
     {
         if (!AnyExists) return null;
         return key is IHostSyncOwner owner ? owner.FindHostSync()
@@ -179,7 +180,7 @@ internal sealed class HostSync
     /// Runs <paramref name="key"/>'s pending download, if any; throws the release message when its device data
     /// was freed without a host copy. Returns true when a download ran.
     /// </summary>
-    internal static bool TryMaterialize(object key)
+    internal static bool TryMaterialize([ReadOnlyOperand] object key)
     {
         var sync = Find(key);
         return sync is not null && sync.MakeHostCurrent();
@@ -246,7 +247,7 @@ internal sealed class HostSync
     }
 
     /// <summary>True when <paramref name="key"/>'s host data is stale (a device download is pending or running).</summary>
-    internal static bool IsPending(object key)
+    internal static bool IsPending([ReadOnlyOperand] object key)
     {
         var sync = Find(key);
         // In progress counts as pending: a caller about to free the device buffer then materializes, which waits on
