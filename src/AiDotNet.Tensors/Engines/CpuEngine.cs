@@ -3079,8 +3079,8 @@ public partial class CpuEngine : ITensorLevelEngine
                 int ldb = transB ? b._strides[b.Rank - 1] : n;
 
                 // Get raw storage arrays (NOT GetDataArray which copies for views)
-                var aArr = a._storage.GetDataArray();
-                var bArr = b._storage.GetDataArray();
+                var aArr = a._storage.GetReadOnlyDataArray();
+                var bArr = b._storage.GetReadOnlyDataArray();
                 using var rArrLease = result.LeaseArray();
                 var rArr = rArrLease.Array;
                 var aFloat = new ReadOnlySpan<float>((float[])(object)aArr).Slice(a._storageOffset);
@@ -3132,8 +3132,8 @@ public partial class CpuEngine : ITensorLevelEngine
             // generic loop for moderate-size shapes.
             if (typeof(T) == typeof(double) && a.IsContiguous && b.IsContiguous)
             {
-                var aArrD = a._storage.GetDataArray();
-                var bArrD = b._storage.GetDataArray();
+                var aArrD = a._storage.GetReadOnlyDataArray();
+                var bArrD = b._storage.GetReadOnlyDataArray();
                 using var rArrDLease = result.LeaseArray();
                 var rArrD = rArrDLease.Array;
                 var aSpanD = new ReadOnlySpan<double>((double[])(object)aArrD, a._storageOffset, m * k);
@@ -3146,8 +3146,8 @@ public partial class CpuEngine : ITensorLevelEngine
             }
 
             // Generic fallback: stride-aware scalar matmul (raw storage for stride access)
-            var aDataArr = a._storage.GetDataArray();
-            var bDataArr = b._storage.GetDataArray();
+            var aDataArr = a._storage.GetReadOnlyDataArray();
+            var bDataArr = b._storage.GetReadOnlyDataArray();
             using var rDataArrLease = result.LeaseArray();
             var rDataArr = rDataArrLease.Array;
             int aOff = a._storageOffset, bOff = b._storageOffset;
@@ -4073,8 +4073,8 @@ public partial class CpuEngine : ITensorLevelEngine
                 // the allocation-free fast path. The Contiguous() call
                 // above only rebinds when IsContiguous is false, so
                 // offset-bearing contiguous views still reach this point.
-                var aStorage = a._storage.GetDataArray();
-                var bStorage = b._storage.GetDataArray();
+                var aStorage = a._storage.GetReadOnlyDataArray();
+                var bStorage = b._storage.GetReadOnlyDataArray();
                 var rStorage = res._storage.GetDataArray();
                 var ad = (double[])(object)aStorage;
                 var bd = (double[])(object)bStorage;
@@ -5980,7 +5980,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         else
         {
-            var src = a._storage.GetDataArray();
+            var src = a._storage.GetReadOnlyDataArray();
             using var dstLease = destination.LeaseArray();
             var dst = dstLease.Array;
             for (int i = 0; i < a.Length; i++) dst[i] = numOps.Add(src[a.LogicalToStorageIndex(i)], scalar);
@@ -7205,7 +7205,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         else
         {
-            var src = tensor._storage.GetDataArray();
+            var src = tensor._storage.GetReadOnlyDataArray();
             using var dstLease = result.LeaseArray();
             var dst = dstLease.Array;
             for (int i = 0; i < tensor.Length; i++)
@@ -7813,7 +7813,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             // In-house: pin raw storage + storageOffset and call our
             // SimdKernels.AbsUnsafe via ParallelComputeBound.
-            var srcRaw = (float[])(object)tensor._storage.GetDataArray();
+            var srcRaw = Unsafe.As<float[]>(tensor._storage.GetReadOnlyDataArray());
             var dstRaw = (float[])(object)result._storage.GetDataArray();
             int sOff = tensor._storageOffset, dOff = result._storageOffset;
             fixed (float* pSrcFix = srcRaw, pDstFix = dstRaw)
@@ -7828,7 +7828,7 @@ public partial class CpuEngine : ITensorLevelEngine
             // In-house double Abs: bit-clear sign bit via Vector256<long>
             // mask. SimdKernels.AbsUnsafe(double*) is the same kernel
             // family that beat TensorPrimitives on every measured shape.
-            var srcRaw = (double[])(object)tensor._storage.GetDataArray();
+            var srcRaw = Unsafe.As<double[]>(tensor._storage.GetReadOnlyDataArray());
             var dstRaw = (double[])(object)result._storage.GetDataArray();
             int sOff = tensor._storageOffset, dOff = result._storageOffset;
             fixed (double* pSrcFix = srcRaw, pDstFix = dstRaw)
@@ -8967,7 +8967,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (!tensor.IsContiguous)
         {
             var ops = MathHelper.GetNumericOperations<T>();
-            var srcArr = tensor._storage.GetDataArray();
+            var srcArr = tensor._storage.GetReadOnlyDataArray();
             var idxBuf = new int[tensor.Length];
             tensor.FillStorageIndices(idxBuf);
             T sum = ops.Zero;
@@ -9038,7 +9038,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // GEMM paths above.
         if (typeof(T) == typeof(double))
         {
-            T[] storageArr = tensor._storage.GetDataArray();
+            T[] storageArr = tensor._storage.GetReadOnlyDataArray();
             double[] dArr = Unsafe.As<T[], double[]>(ref storageArr);
             fixed (double* basePtr = dArr)
             {
@@ -9250,7 +9250,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var result = AutoTensorCache.RentOrAllocate<T>(outShape.ToArray());
             using var rArrLease = result.LeaseArray();
             var rArr = rArrLease.Array;
-            var srcArr = tensor._storage.GetDataArray();
+            var srcArr = tensor._storage.GetReadOnlyDataArray();
 
             for (int o = 0; o < outerSize; o++)
             {
@@ -9414,7 +9414,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             // In-house: ParallelReduceFloat over SimdKernels.MaxUnsafe.
             // Storage + offset slice avoids GetDataArray() view-copy.
-            var fArr = (float[])(object)tensor._storage.GetDataArray();
+            var fArr = Unsafe.As<float[]>(tensor._storage.GetReadOnlyDataArray());
             int length = tensor.Length;
             int sOff = tensor._storageOffset;
             fixed (float* basePtr = fArr)
@@ -9428,7 +9428,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(double) && tensor.IsContiguous)
         {
             // In-house double Max via SimdKernels.MaxUnsafe(double*).
-            var dArr = (double[])(object)tensor._storage.GetDataArray();
+            var dArr = Unsafe.As<double[]>(tensor._storage.GetReadOnlyDataArray());
             int length = tensor.Length;
             int sOff = tensor._storageOffset;
             fixed (double* basePtr = dArr)
@@ -12671,7 +12671,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 var ops = MathHelper.GetNumericOperations<T>();
                 var resultS = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
-                var srcRaw = tensor._storage.GetDataArray();
+                var srcRaw = tensor._storage.GetReadOnlyDataArray();
                 using var dstArrLease = resultS.LeaseArray();
                 var dstArr = dstArrLease.Array;
                 var idxBuf = new int[tensor.Length];
@@ -12759,7 +12759,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 var ops = MathHelper.GetNumericOperations<T>();
                 var resultS = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
-                var srcRaw = tensor._storage.GetDataArray();
+                var srcRaw = tensor._storage.GetReadOnlyDataArray();
                 using var dstArrLease = resultS.LeaseArray();
                 var dstArr = dstArrLease.Array;
                 var idxBuf = new int[tensor.Length];
@@ -13074,7 +13074,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 var ops = MathHelper.GetNumericOperations<T>();
                 var resultS = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
-                var srcRaw = tensor._storage.GetDataArray();
+                var srcRaw = tensor._storage.GetReadOnlyDataArray();
                 using var dstArrLease = resultS.LeaseArray();
                 var dstArr = dstArrLease.Array;
                 var idxBuf = new int[tensor.Length];
@@ -13101,7 +13101,7 @@ public partial class CpuEngine : ITensorLevelEngine
             // offset so views don't copy. JIT path stays for the small
             // cases that already hit it; large cases use the Vector256
             // 4× unrolled max(0, x) implementation.
-            var srcArr = (float[])(object)tensor._storage.GetDataArrayUnmarked();
+            var srcArr = (float[])(object)tensor._storage.GetReadOnlyDataArrayUnmarked();
             var dstArr = (float[])(object)result._storage.GetDataArrayUnmarked();
             int sOff = tensor._storageOffset, dOff = result._storageOffset;
             int reluChunks = ElementwiseChunks(length);
@@ -13135,7 +13135,7 @@ public partial class CpuEngine : ITensorLevelEngine
         else if (typeof(T) == typeof(double))
         {
             // In-house ReLU(double) via SimdKernels.ReLUUnsafe(double*).
-            var srcArr = (double[])(object)tensor._storage.GetDataArrayUnmarked();
+            var srcArr = (double[])(object)tensor._storage.GetReadOnlyDataArrayUnmarked();
             var dstArr = (double[])(object)result._storage.GetDataArrayUnmarked();
             int sOff = tensor._storageOffset, dOff = result._storageOffset;
             fixed (double* pSrcFix = srcArr, pDstFix = dstArr)
@@ -13403,7 +13403,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 var ops = MathHelper.GetNumericOperations<T>();
                 var resultS = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
-                var srcRaw = tensor._storage.GetDataArray();
+                var srcRaw = tensor._storage.GetReadOnlyDataArray();
                 using var dstArrLease = resultS.LeaseArray();
                 var dstArr = dstArrLease.Array;
                 var idxBuf = new int[tensor.Length];
@@ -13502,7 +13502,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 var ops = MathHelper.GetNumericOperations<T>();
                 var resultS = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
-                var srcRaw = tensor._storage.GetDataArray();
+                var srcRaw = tensor._storage.GetReadOnlyDataArray();
                 using var dstArrLease = resultS.LeaseArray();
                 var dstArr = dstArrLease.Array;
                 var idxBuf = new int[tensor.Length];
@@ -13569,7 +13569,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 var ops2 = MathHelper.GetNumericOperations<T>();
                 var r = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
-                var src = tensor._storage.GetDataArray(); var dst = r.GetDataArrayUnmarked();
+                var src = tensor._storage.GetReadOnlyDataArray(); var dst = r.GetDataArrayUnmarked();
                 var idx = new int[tensor.Length]; tensor.FillStorageIndices(idx);
                 for (int i = 0; i < tensor.Length; i++) { T v = src[idx[i]]; T negV = ops2.Negate(v); T sig = ops2.Divide(ops2.One, ops2.Add(ops2.One, ops2.Exp(negV))); dst[i] = ops2.Multiply(v, sig); }
                 DifferentiableOps.RecordUnary("Swish", r, tensor, BackwardFunctions<T>.SwishBackward);
@@ -13638,7 +13638,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 var ops2 = MathHelper.GetNumericOperations<T>();
                 var r = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
-                var src = tensor._storage.GetDataArray(); var dst = r.GetDataArrayUnmarked();
+                var src = tensor._storage.GetReadOnlyDataArray(); var dst = r.GetDataArrayUnmarked();
                 var idx = new int[tensor.Length]; tensor.FillStorageIndices(idx);
                 T alphaT = ops2.FromDouble(alpha);
                 for (int i = 0; i < tensor.Length; i++)
@@ -13752,7 +13752,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 var ops2 = MathHelper.GetNumericOperations<T>();
                 var r = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
-                var src = tensor._storage.GetDataArray(); var dst = r.GetDataArrayUnmarked();
+                var src = tensor._storage.GetReadOnlyDataArray(); var dst = r.GetDataArrayUnmarked();
                 var idx = new int[tensor.Length]; tensor.FillStorageIndices(idx);
                 for (int i = 0; i < tensor.Length; i++)
                 {
@@ -14585,8 +14585,8 @@ public partial class CpuEngine : ITensorLevelEngine
             // (0, M*K) on a contiguous-but-offset tensor would index wrong.
             // The _storageOffset is 0 for non-view tensors but the explicit
             // pin keeps the contract clean for any future view caller.
-            var aRaw = (float[])(object)a._storage.GetDataArray();
-            var bRaw = (float[])(object)b._storage.GetDataArray();
+            var aRaw = (float[])(object)a._storage.GetReadOnlyDataArray();
+            var bRaw = (float[])(object)b._storage.GetReadOnlyDataArray();
             var rRaw = (float[])(object)result._storage.GetDataArray();
             int aOff = a._storageOffset, bOff = b._storageOffset, rOff = result._storageOffset;
             // Sgemm(a, lda, transA, b, ldb, transB, c, m, k, n).
@@ -14621,8 +14621,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // through MatMulTransposedBackward.
         if (typeof(T) == typeof(double) && a.Rank == 2 && b.Rank == 2 && a.IsContiguous && b.IsContiguous)
         {
-            var aRaw = (double[])(object)a._storage.GetDataArray();
-            var bRaw = (double[])(object)b._storage.GetDataArray();
+            var aRaw = (double[])(object)a._storage.GetReadOnlyDataArray();
+            var bRaw = (double[])(object)b._storage.GetReadOnlyDataArray();
             var result = AutoTensorCache.RentOrAllocate<T>(outShape);
             var rRaw = (double[])(object)result._storage.GetDataArray();
             int aOff = a._storageOffset, bOff = b._storageOffset, rOff = result._storageOffset;
@@ -14814,8 +14814,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // hidden alloc, so we read the backing storage directly and
         // thread the per-tensor storage offset into every BLAS / SIMD
         // GEMM call. Same pattern as TensorMatMulTransposed's BLAS path.
-        var aArr = a._storage.GetDataArray();
-        var bArr = b._storage.GetDataArray();
+        var aArr = a._storage.GetReadOnlyDataArray();
+        var bArr = b._storage.GetReadOnlyDataArray();
         var oArr = output._storage.GetDataArray();
         int aOff = a._storageOffset;
         int bOff = b._storageOffset;
@@ -17234,7 +17234,7 @@ public partial class CpuEngine : ITensorLevelEngine
                     // Rented, not allocated: at 512 channels the flipped 3x3 kernel is 9.4 MB, a large-object-heap
                     // allocation per backward call that cost more than the transposed conv itself.
                     var flippedKernel = Helpers.AutoTensorCache.RentOrAllocate<float>(new[] { inChannels, outChannels, kernelHeight, kernelWidth });
-                    var flippedF = (float[])(object)flippedKernel._storage.GetDataArray();
+                    var flippedF = (float[])(object)flippedKernel._storage.GetReadOnlyDataArray();
                     int flippedOff = flippedKernel._storageOffset;
                     var kernelFlip = (float[])(object)kernel.GetFlattenedData();
                     CpuParallelSettings.ParallelForOrSerial(0, inChannels, (long)inChannels * outChannels * kHWf, ic =>
@@ -35864,7 +35864,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var outShape = new List<int>();
             for (int d = 0; d < input.Rank; d++) { if (d == axis) { if (keepDims) outShape.Add(1); } else outShape.Add(input._shape[d]); }
             var result = AutoTensorCache.RentOrAllocate<T>(outShape.ToArray());
-            var rArr = result.GetDataArrayUnmarked(); var srcArr = input._storage.GetDataArray();
+            var rArr = result.GetDataArrayUnmarked(); var srcArr = input._storage.GetReadOnlyDataArray();
             maxIndices = new int[outerSize * innerSize];
             for (int o = 0; o < outerSize; o++)
                 for (int inner = 0; inner < innerSize; inner++)
@@ -36343,7 +36343,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var outShape = new List<int>();
             for (int d = 0; d < input.Rank; d++) { if (d == axis) { if (keepDims) outShape.Add(1); } else outShape.Add(input._shape[d]); }
             var earlyResult = AutoTensorCache.RentOrAllocate<T>(outShape.ToArray());
-            var rArr = earlyResult.GetDataArrayUnmarked(); var srcArr = input._storage.GetDataArray();
+            var rArr = earlyResult.GetDataArrayUnmarked(); var srcArr = input._storage.GetReadOnlyDataArray();
             T divisor = ops.FromDouble(axisSize);
             for (int o = 0; o < outerSize; o++)
                 for (int inner = 0; inner < innerSize; inner++)
@@ -36613,7 +36613,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var outShape = new List<int>();
             for (int d = 0; d < input.Rank; d++) { if (d == axis) { if (keepDims) outShape.Add(1); } else outShape.Add(input._shape[d]); }
             var result = AutoTensorCache.RentOrAllocate<T>(outShape.ToArray());
-            var rArr = result.GetDataArrayUnmarked(); var srcArr = input._storage.GetDataArray();
+            var rArr = result.GetDataArrayUnmarked(); var srcArr = input._storage.GetReadOnlyDataArray();
             T divisor = ops.FromDouble(axisSize);
             for (int o = 0; o < outerSize; o++)
                 for (int inner = 0; inner < innerSize; inner++)
@@ -40180,8 +40180,8 @@ public partial class CpuEngine : ITensorLevelEngine
         using var keepA = new KeepAliveScope(aContig);
         using var keepB = new KeepAliveScope(bContig);
         using var keepR = new KeepAliveScope(result);
-        var aArr = aContig._storage.GetDataArray();
-        var bArr = bContig._storage.GetDataArray();
+        var aArr = aContig._storage.GetReadOnlyDataArray();
+        var bArr = bContig._storage.GetReadOnlyDataArray();
         var rArr = result._storage.GetDataArray();
         int aBase = aContig._storageOffset;
         int bBase = bContig._storageOffset;
@@ -41773,7 +41773,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var tensorKeep28 = new KeepAliveScope(tensor);
         using var resultKeep43 = new KeepAliveScope(result);
         if (tensor.IsContiguous) { numOps.AddScalar(tensor.AsSpanUnmarked(), scalar, result.AsWritableSpanUnmarked()); }
-        else { var src = tensor._storage.GetDataArray(); var dst = result.GetDataArrayUnmarked(); for (int i = 0; i < tensor.Length; i++) dst[i] = numOps.Add(src[tensor.LogicalToStorageIndex(i)], scalar); }
+        else { var src = tensor._storage.GetReadOnlyDataArray(); var dst = result.GetDataArrayUnmarked(); for (int i = 0; i < tensor.Length; i++) dst[i] = numOps.Add(src[tensor.LogicalToStorageIndex(i)], scalar); }
 
         DifferentiableOps.RecordUnary("TensorAddScalar", result, tensor, BackwardFunctions<T>.AddScalarBackward);
         AutoTracer.RecordOp("TensorAddScalar", result, eng => eng.TensorAddScalar(tensor, scalar));
@@ -41805,7 +41805,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var tensorKeep29 = new KeepAliveScope(tensor);
         using var resultKeep44 = new KeepAliveScope(result);
         if (tensor.IsContiguous) { numOps.SubtractScalar(tensor.AsSpanUnmarked(), scalar, result.AsWritableSpanUnmarked()); }
-        else { var src = tensor._storage.GetDataArray(); var dst = result.GetDataArrayUnmarked(); for (int i = 0; i < tensor.Length; i++) dst[i] = numOps.Subtract(src[tensor.LogicalToStorageIndex(i)], scalar); }
+        else { var src = tensor._storage.GetReadOnlyDataArray(); var dst = result.GetDataArrayUnmarked(); for (int i = 0; i < tensor.Length; i++) dst[i] = numOps.Subtract(src[tensor.LogicalToStorageIndex(i)], scalar); }
 
         DifferentiableOps.RecordUnary("TensorSubtractScalar", result, tensor, BackwardFunctions<T>.SubtractScalarBackward);
         AutoTracer.RecordOp("TensorSubtractScalar", result, eng => eng.TensorSubtractScalar(tensor, scalar));
@@ -41837,7 +41837,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var tensorKeep30 = new KeepAliveScope(tensor);
         using var resultKeep45 = new KeepAliveScope(result);
         if (tensor.IsContiguous) { numOps.DivideScalar(tensor.AsSpanUnmarked(), scalar, result.AsWritableSpanUnmarked()); }
-        else { var src = tensor._storage.GetDataArray(); var dst = result.GetDataArrayUnmarked(); for (int i = 0; i < tensor.Length; i++) dst[i] = numOps.Divide(src[tensor.LogicalToStorageIndex(i)], scalar); }
+        else { var src = tensor._storage.GetReadOnlyDataArray(); var dst = result.GetDataArrayUnmarked(); for (int i = 0; i < tensor.Length; i++) dst[i] = numOps.Divide(src[tensor.LogicalToStorageIndex(i)], scalar); }
 
         if (scalar is not null)
             DifferentiableOps.RecordUnary("TensorDivideScalar", result, tensor, BackwardFunctions<T>.DivideScalarBackward, new object[] { scalar });
