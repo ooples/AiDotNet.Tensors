@@ -612,7 +612,7 @@ public static class CpuFusedOperations
 #endif
 
     [MethodImpl(Hot)]
-    internal static void ApplyBiasActivationInPlace(float[] output, float[]? bias, int M, int N, FusedActivationType activation, FusedActivationParams? activationParams = null)
+    internal static void ApplyBiasActivationInPlace(float[] output, [ReadOnlyOperand] float[]? bias, int M, int N, FusedActivationType activation, FusedActivationParams? activationParams = null)
     {
         bool hasBias = bias != null;
         bool hasActivation = activation != FusedActivationType.None;
@@ -759,7 +759,7 @@ public static class CpuFusedOperations
     /// written back in-place with bias added and GELU applied.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void ApplyBiasGeluRowSimd(float[] output, float[] bias, int row, int N)
+    private static unsafe void ApplyBiasGeluRowSimd(float[] output, [ReadOnlyOperand] float[] bias, int row, int N)
     {
         int rowOff = row * N;
         fixed (float* pOut = &output[rowOff])
@@ -849,7 +849,7 @@ public static class CpuFusedOperations
     /// on most CPUs — the compute is trivial relative to the read+write bandwidth.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void ApplyBiasReluRowSimd(float[] output, float[]? bias, int row, int N, bool applyRelu)
+    private static unsafe void ApplyBiasReluRowSimd(float[] output, [ReadOnlyOperand] float[]? bias, int row, int N, bool applyRelu)
     {
         int rowOff = row * N;
         fixed (float* pOut = &output[rowOff])
@@ -1571,7 +1571,7 @@ public static class CpuFusedOperations
     /// Applies bias addition and activation function in-place over the double GEMM output.
     /// </summary>
     [MethodImpl(Hot)]
-    internal static void ApplyBiasActivationInPlaceDouble(double[] output, double[]? bias, int M, int N, FusedActivationType activation, FusedActivationParams? activationParams = null)
+    internal static void ApplyBiasActivationInPlaceDouble(double[] output, [ReadOnlyOperand] double[]? bias, int M, int N, FusedActivationType activation, FusedActivationParams? activationParams = null)
     {
         bool hasBias = bias != null;
         bool hasActivation = activation != FusedActivationType.None;

@@ -286,7 +286,7 @@ public partial class CpuEngine
     /// <c>log(sum(exp(x)))</c> along the middle axis of an <c>[outer, axisSize, inner]</c> contiguous layout, max-shifted
     /// and summed in float32, one output per (outer, inner) pair rounded once.
     /// </summary>
-    internal static T[] LowPrecisionLogSumExp<T>(T[] data, int outerSize, int axisSize, int innerSize)
+    internal static T[] LowPrecisionLogSumExp<T>([ReadOnlyOperand] T[] data, int outerSize, int axisSize, int innerSize)
     {
         var x = WidenRun(data, 0, outerSize * axisSize * innerSize);
         var y = new float[outerSize * innerSize];
@@ -315,7 +315,7 @@ public partial class CpuEngine
     /// Inclusive prefix sum along the middle axis of an <c>[outer, axisSize, inner]</c> contiguous layout with a float32
     /// running sum; each prefix is rounded to T once, never fed back into the running sum.
     /// </summary>
-    internal static T[] LowPrecisionCumSum<T>(T[] data, int outerSize, int axisSize, int innerSize)
+    internal static T[] LowPrecisionCumSum<T>([ReadOnlyOperand] T[] data, int outerSize, int axisSize, int innerSize)
     {
         int length = outerSize * axisSize * innerSize;
         var x = WidenRun(data, 0, length);

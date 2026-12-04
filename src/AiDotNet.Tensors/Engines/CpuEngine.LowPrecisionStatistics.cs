@@ -280,7 +280,7 @@ public partial class CpuEngine
     /// ReduceMean backward in float32: every input position receives its reduced slot's gradient divided by the
     /// count (1/count is subnormal or zero in Half once the count passes 65,504).
     /// </summary>
-    internal static T[] LowPrecisionMeanBackward<T>(T[] gradOutput, int[] inputShape, int[] normalizedAxes)
+    internal static T[] LowPrecisionMeanBackward<T>([ReadOnlyOperand] T[] gradOutput, int[] inputShape, int[] normalizedAxes)
     {
         var strideForDim = ReducedSlotStrides(inputShape, normalizedAxes, out int reduceCount);
         int slots = 1;
@@ -311,7 +311,7 @@ public partial class CpuEngine
     /// input, as the forward computed it: the saved T-typed mean is rounded (BFloat16 [1, 1.0078125] has float32 mean
     /// 1.00390625 but a saved mean of 1), and centring on it skews every gradient.
     /// </summary>
-    internal static T[] LowPrecisionVarianceBackward<T>(T[] input, T[] gradOutput, int[] inputShape, int[] normalizedAxes)
+    internal static T[] LowPrecisionVarianceBackward<T>([ReadOnlyOperand] T[] input, [ReadOnlyOperand] T[] gradOutput, int[] inputShape, int[] normalizedAxes)
     {
         var strideForDim = ReducedSlotStrides(inputShape, normalizedAxes, out int reduceCount);
         int slots = 1;

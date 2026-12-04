@@ -9100,7 +9100,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// most <see cref="AxisAccumulateRange"/> elements: long contiguous reads instead of narrow strided ones (a
     /// 64-column block walked a new page per row), with the accumulator range kept in L1.
     /// </summary>
-    private static void AccumulateAxisRows(float[] src, int srcBase, int stride, int count, float[] dst, int dstBase, int length)
+    private static void AccumulateAxisRows([ReadOnlyOperand] float[] src, int srcBase, int stride, int count, float[] dst, int dstBase, int length)
     {
         for (int j0 = 0; j0 < length; j0 += AxisAccumulateRange)
         {
@@ -9152,7 +9152,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// most <see cref="AxisAccumulateRange"/> elements: long contiguous reads instead of narrow strided ones (a
     /// 64-column block walked a new page per row), with the accumulator range kept in L1.
     /// </summary>
-    private static void AccumulateAxisRows(double[] src, int srcBase, int stride, int count, double[] dst, int dstBase, int length)
+    private static void AccumulateAxisRows([ReadOnlyOperand] double[] src, int srcBase, int stride, int count, double[] dst, int dstBase, int length)
     {
         for (int j0 = 0; j0 < length; j0 += AxisAccumulateRange)
         {
@@ -33039,12 +33039,12 @@ public partial class CpuEngine : ITensorLevelEngine
         out Tensor<double> gradValue)
     {
         int bhCount = batch * heads;
-        var gradOutD = gradOutput.GetFlattenedData();
-        var qD = query.GetFlattenedData();
-        var kD = key.GetFlattenedData();
-        var vD = value.GetFlattenedData();
-        using var wDLease = attentionWeights.LeaseArray();
-        var wD = wDLease.Array;
+        var gradOutD = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        var qD = ReadOnlyKernelArray.Of(query.ReadFlattened());
+        var kD = ReadOnlyKernelArray.Of(key.ReadFlattened());
+        var vD = ReadOnlyKernelArray.Of(value.ReadFlattened());
+        using var wDLease = attentionWeights.LeaseReadMemory();
+        var wD = ReadOnlyKernelArray.Of(wDLease.Memory);
 
         var gradQData = new double[batch * heads * seqQ * d_k];
         var gradKData = new double[batch * heads * seqK * d_k];
@@ -33337,7 +33337,7 @@ public partial class CpuEngine : ITensorLevelEngine
         bool hasBias = false;
         if (attentionBias is not null)
         {
-            biasData = attentionBias.GetDataArray();
+            biasData = ReadOnlyKernelArray.Of(attentionBias.ReadFlattened());
             hasBias = true;
         }
 
@@ -33349,12 +33349,12 @@ public partial class CpuEngine : ITensorLevelEngine
         const int BLOCK_Q = 64;
         const int BLOCK_KV = 64;
 
-        using var queryDataLease = query.LeaseArray();
-        var queryData = queryDataLease.Array;
-        using var keyDataLease = key.LeaseArray();
-        var keyData = keyDataLease.Array;
-        using var valueDataLease = value.LeaseArray();
-        var valueData = valueDataLease.Array;
+        using var queryDataLease = query.LeaseReadMemory();
+        var queryData = ReadOnlyKernelArray.Of(queryDataLease.Memory);
+        using var keyDataLease = key.LeaseReadMemory();
+        var keyData = ReadOnlyKernelArray.Of(keyDataLease.Memory);
+        using var valueDataLease = value.LeaseReadMemory();
+        var valueData = ReadOnlyKernelArray.Of(valueDataLease.Memory);
 
         // Output and statistics
         var outputData = new T[batch * heads * seqQ * headDim];
@@ -34099,12 +34099,12 @@ public partial class CpuEngine : ITensorLevelEngine
         T scaleFactor = numOps.FromDouble(scaleValue);
         T negInf = numOps.FromDouble(double.NegativeInfinity);
 
-        using var queryDataLease = query.LeaseArray();
-        var queryData = queryDataLease.Array;
-        using var keyDataLease = key.LeaseArray();
-        var keyData = keyDataLease.Array;
-        using var valueDataLease = value.LeaseArray();
-        var valueData = valueDataLease.Array;
+        using var queryDataLease = query.LeaseReadMemory();
+        var queryData = ReadOnlyKernelArray.Of(queryDataLease.Memory);
+        using var keyDataLease = key.LeaseReadMemory();
+        var keyData = ReadOnlyKernelArray.Of(keyDataLease.Memory);
+        using var valueDataLease = value.LeaseReadMemory();
+        var valueData = ReadOnlyKernelArray.Of(valueDataLease.Memory);
 
         var outputData = new T[batch * numQHeads * seqQ * headDim];
         var weightsData = new T[batch * numQHeads * seqQ * seqK];
@@ -34237,16 +34237,16 @@ public partial class CpuEngine : ITensorLevelEngine
 
         T scaleFactor = numOps.FromDouble(scale);
 
-        using var queryDataLease = query.LeaseArray();
-        var queryData = queryDataLease.Array;
-        using var keyDataLease = key.LeaseArray();
-        var keyData = keyDataLease.Array;
-        using var valueDataLease = value.LeaseArray();
-        var valueData = valueDataLease.Array;
-        using var weightsDataLease = attentionWeights.LeaseArray();
-        var weightsData = weightsDataLease.Array;
-        using var gradOutDataLease = gradOutput.LeaseArray();
-        var gradOutData = gradOutDataLease.Array;
+        using var queryDataLease = query.LeaseReadMemory();
+        var queryData = ReadOnlyKernelArray.Of(queryDataLease.Memory);
+        using var keyDataLease = key.LeaseReadMemory();
+        var keyData = ReadOnlyKernelArray.Of(keyDataLease.Memory);
+        using var valueDataLease = value.LeaseReadMemory();
+        var valueData = ReadOnlyKernelArray.Of(valueDataLease.Memory);
+        using var weightsDataLease = attentionWeights.LeaseReadMemory();
+        var weightsData = ReadOnlyKernelArray.Of(weightsDataLease.Memory);
+        using var gradOutDataLease = gradOutput.LeaseReadMemory();
+        var gradOutData = ReadOnlyKernelArray.Of(gradOutDataLease.Memory);
 
         var gradQData = new T[batch * numQHeads * seqQ * headDim];
         var gradKData = new T[batch * numKVHeads * seqK * headDim];
@@ -34507,8 +34507,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // Tensor<T> — safe to share. leakyReluAlpha is a value type.
         if (DifferentiableOps.IsTapeActiveForThread<T>() || GraphMode.IsActive)
         {
-            var srcArr = edgeSourceIndices.GetFlattenedData();
-            var tgtArr = edgeTargetIndices.GetFlattenedData();
+            var srcArr = ReadOnlyKernelArray.Of(edgeSourceIndices.ReadFlattened());
+            var tgtArr = ReadOnlyKernelArray.Of(edgeTargetIndices.ReadFlattened());
             var srcSnap = new int[srcArr.Length];
             var tgtSnap = new int[tgtArr.Length];
             Array.Copy(srcArr, srcSnap, srcArr.Length);
@@ -34991,7 +34991,7 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentException($"Invalid dimension {dim} for tensor with rank {source.Rank}");
 
         // Determine output size along scatter dimension
-        var indicesData = indices.GetFlattenedData();
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
         int maxIndex = 0;
         for (int i = 0; i < indicesData.Length; i++)
         {
@@ -35003,7 +35003,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var outputShape = source.Shape.ToArray();
         outputShape[actualDim] = outDimSize;
 
-        var sourceData = source.GetFlattenedData();
+        var sourceData = ReadOnlyKernelArray.Of(source.ReadFlattened());
         var outputData = new T[outputShape.Aggregate(1, (a, b) => a * b)];
 
         // A fresh array is already zero when the type's zero is default(T) (every numeric T). The explicit loop is
@@ -35073,8 +35073,8 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int actualDim = dim < 0 ? sourceShape.Length + dim : dim;
 
-        var gradOutData = gradOutput.GetFlattenedData();
-        var indicesData = indices.GetFlattenedData();
+        var gradOutData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
         var gradInputData = new T[sourceShape.Aggregate(1, (a, b) => a * b)];
 
         int innerSize = 1;
@@ -35155,7 +35155,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int actualDim = dim < 0 ? source.Rank + dim : dim;
 
-        var indicesData = indices.GetFlattenedData();
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
         int maxIndex = 0;
         for (int i = 0; i < indicesData.Length; i++)
         {
@@ -35166,7 +35166,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var outputShape = source.Shape.ToArray();
         outputShape[actualDim] = outDimSize;
 
-        var sourceData = source.GetFlattenedData();
+        var sourceData = ReadOnlyKernelArray.Of(source.ReadFlattened());
         var outputData = new T[outputShape.Aggregate(1, (a, b) => a * b)];
         var countData = new int[outDimSize];
 
@@ -35316,9 +35316,9 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int actualDim = dim < 0 ? sourceShape.Length + dim : dim;
 
-        var gradOutData = gradOutput.GetFlattenedData();
-        var indicesData = indices.GetFlattenedData();
-        var countsData = counts.GetFlattenedData();
+        var gradOutData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        var countsData = ReadOnlyKernelArray.Of(counts.ReadFlattened());
         var gradInputData = new T[sourceShape.Aggregate(1, (a, b) => a * b)];
 
         int innerSize = 1;
@@ -35376,7 +35376,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int actualDim = dim < 0 ? source.Rank + dim : dim;
 
-        var indicesData = indices.GetFlattenedData();
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
         int maxIndex = 0;
         for (int i = 0; i < indicesData.Length; i++)
         {
@@ -35387,7 +35387,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var outputShape = source.Shape.ToArray();
         outputShape[actualDim] = outDimSize;
 
-        var sourceData = source.GetFlattenedData();
+        var sourceData = ReadOnlyKernelArray.Of(source.ReadFlattened());
         int outputLength = outputShape.Aggregate(1, (a, b) => a * b);
         var outputData = new T[outputLength];
         var argmaxData = new int[outputLength];
@@ -35453,8 +35453,8 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int actualDim = dim < 0 ? sourceShape.Length + dim : dim;
 
-        var gradOutData = gradOutput.GetFlattenedData();
-        var argmaxData = argmax.GetFlattenedData();
+        var gradOutData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        var argmaxData = ReadOnlyKernelArray.Of(argmax.ReadFlattened());
         var gradInputData = new T[sourceShape.Aggregate(1, (a, b) => a * b)];
 
         // Initialize to zero
@@ -35536,7 +35536,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int actualDim = dim < 0 ? source.Rank + dim : dim;
 
-        var indicesData = indices.GetFlattenedData();
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
         int maxIndex = 0;
         for (int i = 0; i < indicesData.Length; i++)
         {
@@ -35544,7 +35544,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         int numGroups = outputSize ?? (maxIndex + 1);
 
-        var sourceData = source.GetFlattenedData();
+        var sourceData = ReadOnlyKernelArray.Of(source.ReadFlattened());
         var outputData = new T[source.Length];
 
         int innerSize = 1;
@@ -35629,7 +35629,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int actualDim = dim < 0 ? output.Rank + dim : dim;
 
-        var indicesData = indices.GetFlattenedData();
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
         int maxIndex = 0;
         for (int i = 0; i < indicesData.Length; i++)
         {
@@ -35637,9 +35637,9 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         int numGroups = maxIndex + 1;
 
-        var gradOutData = gradOutput.GetFlattenedData();
-        using var outDataLease = output.LeaseArray();
-        var outData = outDataLease.Array;
+        var gradOutData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        using var outDataLease = output.LeaseReadMemory();
+        var outData = ReadOnlyKernelArray.Of(outDataLease.Memory);
         var gradInputData = new T[gradOutData.Length];
 
         int innerSize = 1;
@@ -35818,7 +35818,7 @@ public partial class CpuEngine : ITensorLevelEngine
                         // recorded/compiled path matches the eager result exactly.
                         var materializedInput = capturedInput.IsContiguous ? capturedInput : capturedInput.Contiguous();
                         var numOps = MathHelper.GetNumericOperations<T>();
-                        var inputData = materializedInput.GetFlattenedData();
+                        var inputData = ReadOnlyKernelArray.Of(materializedInput.ReadFlattened());
                         var inShape = materializedInput._shape;
                         var normAxes = ValidateAndNormalizeAxes(capturedEffectiveAxes, inShape.Length);
                         var outShapeLocal = output._shape;
@@ -35864,7 +35864,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var outShape = new List<int>();
             for (int d = 0; d < input.Rank; d++) { if (d == axis) { if (keepDims) outShape.Add(1); } else outShape.Add(input._shape[d]); }
             var result = AutoTensorCache.RentOrAllocate<T>(outShape.ToArray());
-            var rArr = result.GetDataArrayUnmarked(); var srcArr = input._storage.GetDataArray();
+            var rArr = result.GetDataArrayUnmarked(); var srcArr = ReadOnlyKernelArray.Of(input._storage.ReadMemory());
             maxIndices = new int[outerSize * innerSize];
             for (int o = 0; o < outerSize; o++)
                 for (int inner = 0; inner < innerSize; inner++)
@@ -35884,8 +35884,8 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             if (typeof(T) == typeof(float) && input.IsContiguous)
             {
-                using var fDataLease = input.LeaseArray();
-                var fData = (float[])(object)fDataLease.Array;
+                using var fDataLease = input.LeaseReadMemory();
+                var fData = (float[])(object)ReadOnlyKernelArray.Of(fDataLease.Memory);
                 float maxVal = float.NegativeInfinity;
                 int maxIdx = 0;
                 // A NaN anywhere is the result (NumPy, PyTorch, the device kernels): it is taken once, then kept.
@@ -35898,7 +35898,7 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
 
         // Validate and normalize axes
         var normalizedAxes = ValidateAndNormalizeAxes(axes, inputShape.Length);
@@ -36022,7 +36022,7 @@ public partial class CpuEngine : ITensorLevelEngine
         for (int i = 0; i < inputSize; i++)
             gradInputData[i] = numOps.Zero;
 
-        var gradOutputData = gradOutput.GetFlattenedData();
+        var gradOutputData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
 
         for (int i = 0; i < maxIndices.Length; i++)
         {
@@ -36072,9 +36072,9 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var numOps = MathHelper.GetNumericOperations<T>();
         var gradInput = new T[inputSize];
-        var gradOutputData = gradOutput.GetFlattenedData();
-        using var relativeIndicesLease = maxIndices.LeaseArray();
-        var relativeIndices = relativeIndicesLease.Array;
+        var gradOutputData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        using var relativeIndicesLease = maxIndices.LeaseReadMemory();
+        var relativeIndices = ReadOnlyKernelArray.Of(relativeIndicesLease.Memory);
         var coordinates = new int[inputShape.Length];
         for (int output = 0; output < gradOutput.Length; output++)
         {
@@ -36168,7 +36168,7 @@ public partial class CpuEngine : ITensorLevelEngine
     // Single-axis max over a dense row-major input (#653), fanned out over (outer, inner column block) units. Matches
     // the serial odometer exactly: each cell starts at ReduceMaxSeed with index -1, the axis is scanned in
     // increasing order and only a strictly greater value (never NaN) replaces it, recording the absolute flat index.
-    private static bool TryReduceMaxSingleAxisDense<T>(T[] data, T[] outData, int[] maxIndices, int[] shape, int axis, T minValue)
+    private static bool TryReduceMaxSingleAxisDense<T>([ReadOnlyOperand] T[] data, T[] outData, int[] maxIndices, int[] shape, int axis, T minValue)
     {
         if (typeof(T) != typeof(float) && typeof(T) != typeof(double)) return false;
         int outer = 1, inner = 1, axisSize = shape[axis];
@@ -36231,7 +36231,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// (#653: the odometer ran serially; an [8192, 1024] float mean over axis 0 took 17 ms at DOP 1 through 64).
     /// Returns false for other element types.
     /// </summary>
-    private static bool TryReduceMeanSingleAxisDense<T>(T[] data, T[] outData, int[] shape, int axis)
+    private static bool TryReduceMeanSingleAxisDense<T>([ReadOnlyOperand] T[] data, T[] outData, int[] shape, int axis)
     {
         if (typeof(T) != typeof(float) && typeof(T) != typeof(double)) return false;
         int outer = 1, inner = 1, axisSize = shape[axis];
@@ -36266,7 +36266,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
     // Mean over the axis for the (outer, block) units [u0, u1): per outer index, one contiguous inner range summed in
     // axis order and then scaled by 1 / axisSize, as the serial odometer does.
-    private static void MeanUnits(float[] src, float[] dst, int inner, int axisSize, int blocks, int block, long u0, long u1)
+    private static void MeanUnits([ReadOnlyOperand] float[] src, float[] dst, int inner, int axisSize, int blocks, int block, long u0, long u1)
     {
         float inv = 1.0f / axisSize;
         for (long u = u0; u < u1;)
@@ -36280,7 +36280,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }
     }
 
-    private static void MeanUnits(double[] src, double[] dst, int inner, int axisSize, int blocks, int block, long u0, long u1)
+    private static void MeanUnits([ReadOnlyOperand] double[] src, double[] dst, int inner, int axisSize, int blocks, int block, long u0, long u1)
     {
         double inv = 1.0 / axisSize;
         for (long u = u0; u < u1;)
@@ -36343,7 +36343,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var outShape = new List<int>();
             for (int d = 0; d < input.Rank; d++) { if (d == axis) { if (keepDims) outShape.Add(1); } else outShape.Add(input._shape[d]); }
             var earlyResult = AutoTensorCache.RentOrAllocate<T>(outShape.ToArray());
-            var rArr = earlyResult.GetDataArrayUnmarked(); var srcArr = input._storage.GetDataArray();
+            var rArr = earlyResult.GetDataArrayUnmarked(); var srcArr = ReadOnlyKernelArray.Of(input._storage.ReadMemory());
             T divisor = ops.FromDouble(axisSize);
             for (int o = 0; o < outerSize; o++)
                 for (int inner = 0; inner < innerSize; inner++)
@@ -36415,7 +36415,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var numOps = MathHelper.GetNumericOperations<T>();
         var inputShape = input._shape;
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
 
         // Validate and normalize axes (handle null = reduce all)
         var effectiveAxes = axes ?? Enumerable.Range(0, inputShape.Length).ToArray();
@@ -36555,7 +36555,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         T scale = numOps.Divide(numOps.One, numOps.FromDouble(reduceCount));
 
-        var gradOutputData = gradOutput.GetFlattenedData();
+        var gradOutputData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var gradOutputShape = gradOutput._shape;
 
         // Allocation-free odometer: walk gradInput (input-shaped) in row-major
@@ -36613,7 +36613,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var outShape = new List<int>();
             for (int d = 0; d < input.Rank; d++) { if (d == axis) { if (keepDims) outShape.Add(1); } else outShape.Add(input._shape[d]); }
             var result = AutoTensorCache.RentOrAllocate<T>(outShape.ToArray());
-            var rArr = result.GetDataArrayUnmarked(); var srcArr = input._storage.GetDataArray();
+            var rArr = result.GetDataArrayUnmarked(); var srcArr = ReadOnlyKernelArray.Of(input._storage.ReadMemory());
             T divisor = ops.FromDouble(axisSize);
             for (int o = 0; o < outerSize; o++)
                 for (int inner = 0; inner < innerSize; inner++)
@@ -36636,8 +36636,8 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(float) && input.IsContiguous && axes.Length == 1 && input.Rank == 2)
         {
             int axis = axes[0] < 0 ? input.Rank + axes[0] : axes[0];
-            using var fDataLease = input.LeaseArray();
-            var fData = (float[])(object)fDataLease.Array;
+            using var fDataLease = input.LeaseReadMemory();
+            var fData = (float[])(object)ReadOnlyKernelArray.Of(fDataLease.Memory);
             int rows = input._shape[0], cols = input._shape[1];
 
             if (axis == 1) // variance along columns (per-row)
@@ -36691,8 +36691,8 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(double) && input.IsContiguous && axes.Length == 1 && input.Rank == 2)
         {
             int axis = axes[0] < 0 ? input.Rank + axes[0] : axes[0];
-            using var dDataLease = input.LeaseArray();
-            var dData = (double[])(object)dDataLease.Array;
+            using var dDataLease = input.LeaseReadMemory();
+            var dData = (double[])(object)ReadOnlyKernelArray.Of(dDataLease.Memory);
             int rows = input._shape[0], cols = input._shape[1];
 
             if (axis == 1) // variance along columns (per-row)
@@ -36736,7 +36736,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         var numOps = MathHelper.GetNumericOperations<T>();
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         var inputShape = input._shape;
 
         if (IsLowPrecisionFloat<T>())
@@ -36751,8 +36751,8 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // First compute the mean
         var mean = ReduceMean(input, axes, keepDims: true);
-        using var meanDataLease = mean.LeaseArray();
-        var meanData = meanDataLease.Array;
+        using var meanDataLease = mean.LeaseReadMemory();
+        var meanData = ReadOnlyKernelArray.Of(meanDataLease.Memory);
         var meanShape = mean._shape;
 
         // Normalize axes
@@ -36880,12 +36880,12 @@ public partial class CpuEngine : ITensorLevelEngine
         var inputOrig = input;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!input.IsContiguous) input = input.Contiguous();
 
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         var inputShape = input._shape;
 
         var mean = ReduceMean(input, axes, keepDims: true);
-        using var meanDataLease = mean.LeaseArray();
-        var meanData = meanDataLease.Array;
+        using var meanDataLease = mean.LeaseReadMemory();
+        var meanData = ReadOnlyKernelArray.Of(meanDataLease.Memory);
         var meanShape = mean._shape;
         var normalizedAxes = ValidateAndNormalizeAxes(axes, inputShape.Length);
 
@@ -36950,12 +36950,12 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentNullException(nameof(mean));
 
         var numOps = MathHelper.GetNumericOperations<T>();
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         var inputShape = input._shape;
-        using var meanDataLease = mean.LeaseArray();
-        var meanData = meanDataLease.Array;
+        using var meanDataLease = mean.LeaseReadMemory();
+        var meanData = ReadOnlyKernelArray.Of(meanDataLease.Memory);
         var meanShape = mean._shape;
-        var gradOutputData = gradOutput.GetFlattenedData();
+        var gradOutputData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var gradOutputShape = gradOutput._shape;
 
         int inputSize = input.Length;
@@ -37019,8 +37019,8 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // Compute variance first
         var variance = ReduceVariance(input, effectiveAxes, keepDims);
-        using var varianceDataLease = variance.LeaseArray();
-        var varianceData = varianceDataLease.Array;
+        using var varianceDataLease = variance.LeaseReadMemory();
+        var varianceData = ReadOnlyKernelArray.Of(varianceDataLease.Memory);
 
         // Apply log(variance + epsilon) into SEPARATE buffers.
         //
@@ -37074,15 +37074,15 @@ public partial class CpuEngine : ITensorLevelEngine
         if (!input.IsContiguous) input = input.Contiguous();
 
         var numOps = MathHelper.GetNumericOperations<T>();
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         var inputShape = input._shape;
-        using var meanDataLease = mean.LeaseArray();
-        var meanData = meanDataLease.Array;
+        using var meanDataLease = mean.LeaseReadMemory();
+        var meanData = ReadOnlyKernelArray.Of(meanDataLease.Memory);
         var meanShape = mean._shape;
-        using var varianceDataLease = variance.LeaseArray();
-        var varianceData = varianceDataLease.Array;
+        using var varianceDataLease = variance.LeaseReadMemory();
+        var varianceData = ReadOnlyKernelArray.Of(varianceDataLease.Memory);
         var varianceShape = variance._shape;
-        var gradOutputData = gradOutput.GetFlattenedData();
+        var gradOutputData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var gradOutputShape = gradOutput._shape;
 
         int inputSize = input.Length;
@@ -37217,7 +37217,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var inputArrayKeep35163 = new KeepAliveScope(input);
         using var outputArrayKeep35164 = new KeepAliveScope(output);
         if (typeof(T) == typeof(float)
-            && input.GetDataArrayUnmarked() is float[] inArr
+            && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is float[] inArr
             && output.GetDataArrayUnmarked() is float[] outArr)
         {
             int h = height, w = width, sH = scaleH, sW = scaleW, nH = newHeight, nW = newWidth;
@@ -37244,7 +37244,7 @@ public partial class CpuEngine : ITensorLevelEngine
             return;
         }
 
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         using var outputDataLease = output.LeaseArray();
         var outputData = outputDataLease.Array;
         CpuParallelSettings.ParallelForOrSerial(0, flatBatch, output.Length, [MethodImpl(Hot)] (fb) =>
@@ -37309,7 +37309,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int newHeight = height * scaleH;
         int newWidth = width * scaleW;
 
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         var outputData = new T[flatBatch * newHeight * newWidth];
 
         // Primitive fast paths — avoid the generic T[] array covariance check
@@ -37414,7 +37414,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int newHeight = height * scaleH;
         int newWidth = width * scaleW;
 
-        var gradOutputData = gradOutput.GetFlattenedData();
+        var gradOutputData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var gradInputData = new T[totalInput];
 
         for (int i = 0; i < gradInputData.Length; i++)
@@ -37469,7 +37469,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var inputArrayKeep35413 = new KeepAliveScope(input);
         using var outputArrayKeep35414 = new KeepAliveScope(output);
         if (typeof(T) == typeof(float)
-            && input.GetDataArrayUnmarked() is float[] inArr
+            && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is float[] inArr
             && output.GetDataArrayUnmarked() is float[] outArr)
         {
             int totalBOC = batch * newChannels;
@@ -37507,7 +37507,7 @@ public partial class CpuEngine : ITensorLevelEngine
             return;
         }
 
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         using var outputDataLease = output.LeaseArray();
         var outputData = outputDataLease.Array;
         CpuParallelSettings.ParallelForOrSerial(0, batch * newChannels, output.Length, [MethodImpl(Hot)] (boc) =>
@@ -37603,7 +37603,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int newHeight = height * r;
         int newWidth = width * r;
 
-        var gradOutputData = gradOutput.GetFlattenedData();
+        var gradOutputData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var gradInputData = new T[batch * channels * height * width];
 
         CpuParallelSettings.ParallelForOrSerial(0, batch, gradInputData.Length, [MethodImpl(Hot)] (b) =>
@@ -37758,10 +37758,10 @@ public partial class CpuEngine : ITensorLevelEngine
         var gridOrig = grid;
         if (!input.IsContiguous) input = input.Contiguous();
         if (!grid.IsContiguous) grid = grid.Contiguous();
-        using var inDataLease = input.LeaseArray();
-        var inData = inDataLease.Array;
-        using var gridDataLease = grid.LeaseArray();
-        var gridData = gridDataLease.Array;
+        using var inDataLease = input.LeaseReadMemory();
+        var inData = ReadOnlyKernelArray.Of(inDataLease.Memory);
+        using var gridDataLease = grid.LeaseReadMemory();
+        var gridData = ReadOnlyKernelArray.Of(gridDataLease.Memory);
         using var outDataLease = output.LeaseArray();
         var outData = outDataLease.Array;
         // torchvision / PyTorch DEFAULT convention: align_corners=false, padding_mode='zeros'.
@@ -37956,8 +37956,8 @@ public partial class CpuEngine : ITensorLevelEngine
         int colChannels = channels * kH * kW;
 
         var result = TensorAllocator.Rent<T>(new[] { batch, colChannels, colLength });
-        using var inputDataLease = input.LeaseArray();
-        var inputData = inputDataLease.Array;
+        using var inputDataLease = input.LeaseReadMemory();
+        var inputData = ReadOnlyKernelArray.Of(inputDataLease.Memory);
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -38055,8 +38055,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentException($"Column length {colLength} doesn't match expected {expectedColLength} for output {outH}x{outW} with kernel {kH}x{kW}, stride {sH}x{sW}, pad {pH}x{pW}.");
 
         var result = TensorAllocator.Rent<T>(new[] { batch, channels, outH, outW });
-        using var inputDataLease = input.LeaseArray();
-        var inputData = inputDataLease.Array;
+        using var inputDataLease = input.LeaseReadMemory();
+        var inputData = ReadOnlyKernelArray.Of(inputDataLease.Memory);
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -38242,7 +38242,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var inputArrayKeep36152 = new KeepAliveScope(input);
         using var outputArrayKeep36153 = new KeepAliveScope(output);
         if (typeof(T) == typeof(float)
-            && input.GetDataArrayUnmarked() is float[] inArr
+            && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is float[] inArr
             && output.GetDataArrayUnmarked() is float[] outArr)
         {
             int totalBC = batch * channels;
@@ -38265,7 +38265,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var inputArrayKeep36173 = new KeepAliveScope(input);
         using var outputArrayKeep36174 = new KeepAliveScope(output);
         if (typeof(T) == typeof(double)
-            && input.GetDataArrayUnmarked() is double[] inArrD
+            && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is double[] inArrD
             && output.GetDataArrayUnmarked() is double[] outArrD)
         {
             int totalBC = batch * channels;
@@ -38286,7 +38286,7 @@ public partial class CpuEngine : ITensorLevelEngine
             return;
         }
 
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         using var outputDataLease = output.LeaseArray();
         var outputData = outputDataLease.Array;
         CpuParallelSettings.ParallelForOrSerial(0, batch * channels, output.Length, [MethodImpl(Hot)] (bc) =>
@@ -38358,7 +38358,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int cropHeight = gradOutputShape[2];
         int cropWidth = gradOutputShape[3];
 
-        var gradOutputData = gradOutput.GetFlattenedData();
+        var gradOutputData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var gradInputData = new T[batch * channels * inputHeight * inputWidth];
 
         for (int i = 0; i < gradInputData.Length; i++)
@@ -38415,7 +38415,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var inputArrayKeep36321 = new KeepAliveScope(input);
         using var outputArrayKeep36322 = new KeepAliveScope(output);
         if (typeof(T) == typeof(float)
-            && input.GetDataArrayUnmarked() is float[] inArr
+            && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is float[] inArr
             && output.GetDataArrayUnmarked() is float[] outArr)
         {
             float padF = padValue is float fv ? fv : 0f;
@@ -38447,7 +38447,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var inputArrayKeep36351 = new KeepAliveScope(input);
         using var outputArrayKeep36352 = new KeepAliveScope(output);
         if (typeof(T) == typeof(double)
-            && input.GetDataArrayUnmarked() is double[] inArrD
+            && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is double[] inArrD
             && output.GetDataArrayUnmarked() is double[] outArrD)
         {
             double padD = padValue is double dv ? dv : 0.0;
@@ -38476,7 +38476,7 @@ public partial class CpuEngine : ITensorLevelEngine
             return;
         }
 
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         using var outputDataLease = output.LeaseArray();
         var outputData = outputDataLease.Array;
         // Single fill of the whole output with padValue (Span<T>.Fill is
@@ -38563,7 +38563,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int paddedHeight = gradOutputShape[rank - 2];
         int paddedWidth = gradOutputShape[rank - 1];
 
-        var gradOutputData = gradOutput.GetFlattenedData();
+        var gradOutputData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var gradInputData = new T[batchSize * height * width];
 
         CpuParallelSettings.ParallelForOrSerial(0, batchSize, gradInputData.Length, [MethodImpl(Hot)] (b) =>
@@ -38664,8 +38664,8 @@ public partial class CpuEngine : ITensorLevelEngine
                 int cgIn = t._shape[1] / cb;
                 int inImageStride = cgIn * H * W * cb;
                 var srcF = (Tensor<float>)(object)t;
-                using var srcDataLease = srcF.LeaseArray();
-                var srcData = srcDataLease.Array;
+                using var srcDataLease = srcF.LeaseReadMemory();
+                var srcData = ReadOnlyKernelArray.Of(srcDataLease.Memory);
                 int copyPerImage = cgIn * H * W * cb;
                 for (int n = 0; n < N; n++)
                 {
@@ -38720,8 +38720,8 @@ public partial class CpuEngine : ITensorLevelEngine
         int axisOffset = 0;
         foreach (var tensor in tensors)
         {
-            using var tensorDataLease = tensor.LeaseArray();
-            var tensorData = tensorDataLease.Array;
+            using var tensorDataLease = tensor.LeaseReadMemory();
+            var tensorData = ReadOnlyKernelArray.Of(tensorDataLease.Memory);
             var tensorShape = tensor._shape;
 
             // Allocation-free odometer: output and input share rank; only the
@@ -38934,10 +38934,10 @@ public partial class CpuEngine : ITensorLevelEngine
                 return scope.RecordUnary(LazyNodeType.Custom, "SparseCEGatherTrueClass", logP, new[] { B },
                     [MethodImpl(Hot)] (eng, output) =>
                     {
-                        using var lpLease = capLogP.LeaseArray();
-                        var lp = lpLease.Array;
-                        using var tgLease = capTarget.LeaseArray();
-                        var tg = tgLease.Array;          // LIVE target — re-read each replay
+                        using var lpLease = capLogP.LeaseReadMemory();
+                        var lp = ReadOnlyKernelArray.Of(lpLease.Memory);
+                        using var tgLease = capTarget.LeaseReadMemory();
+                        var tg = ReadOnlyKernelArray.Of(tgLease.Memory);          // LIVE target — re-read each replay
                         using var oLease = output.LeaseArray();
                         var o = oLease.Array;
                         for (int i = 0; i < capB; i++)
@@ -38951,10 +38951,10 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        using var lpDLease = logP.LeaseArray();
-        var lpD = lpDLease.Array;
-        using var tgDLease = targetFloat.LeaseArray();
-        var tgD = tgDLease.Array;
+        using var lpDLease = logP.LeaseReadMemory();
+        var lpD = ReadOnlyKernelArray.Of(lpDLease.Memory);
+        using var tgDLease = targetFloat.LeaseReadMemory();
+        var tgD = ReadOnlyKernelArray.Of(tgDLease.Memory);
         var res = new Tensor<float>(new[] { B });
         using var rDLease = res.LeaseArray();
         var rD = rDLease.Array;
@@ -39040,7 +39040,7 @@ public partial class CpuEngine : ITensorLevelEngine
                                 // The backward scatters through idxSnap off the resident step: refresh it here too, or
                                 // the GPU gather read this step's tokens while the table gradient went to the trace
                                 // batch's rows (measured: a GPU-compiled int-id plan diverged from the CPU from step 2).
-                                var liveIds = capturedIndices.GetReadOnlyDataArray();
+                                var liveIds = ReadOnlyKernelArray.Of(capturedIndices.ReadRealized());
                                 for (int i = 0; i < n; i++) idxSnap[i] = EmbeddingIndexToInt64(liveIds[i]);
                                 return;
                             }
@@ -39053,7 +39053,7 @@ public partial class CpuEngine : ITensorLevelEngine
                         // held-out). Refresh the shared idxSnap from the live indices tensor so BOTH this
                         // forward gather AND the matching backward (which holds the same idxSnap array) use the
                         // current step's tokens. Covered by EmbeddingIndicesMustRefreshAcrossStep_NotFrozenAtCompileTime.
-                        var liveRaw = capturedIndices.GetReadOnlyDataArray();
+                        var liveRaw = ReadOnlyKernelArray.Of(capturedIndices.ReadRealized());
                         for (int i = 0; i < n; i++) idxSnap[i] = EmbeddingIndexToInt64(liveRaw[i]);
                         // Replay forward: re-execute the row-gather into
                         // the pre-allocated output buffer.
@@ -39061,7 +39061,7 @@ public partial class CpuEngine : ITensorLevelEngine
                         // quantized streaming store, whose writable accessors intentionally
                         // reject mutation; asking for write intent here made a pure gather fail
                         // after its first eviction. Keep only the destination writable.
-                        var embDataLocal = capturedEmb.GetReadOnlyDataArray();
+                        var embDataLocal = ReadOnlyKernelArray.Of(capturedEmb.ReadRealized());
                         // Gather into a host tensor and hand it over through CopyResultInto, which drops every device
                         // copy of the output first. Writing the output's host array in place left its device copy
                         // from the previous step looking current, so on a GPU engine every consumer kept reading the
@@ -39089,10 +39089,10 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         var result = new Tensor<TValue>(outputShape);
-        var embData = embeddings.GetReadOnlyDataArray();
+        var embData = ReadOnlyKernelArray.Of(embeddings.ReadRealized());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
-        var idxData = indices.GetReadOnlyDataArray();
+        var idxData = ReadOnlyKernelArray.Of(indices.ReadRealized());
 
         // For each index, copy the entire embedding row. Promote to long
         // for the bounds check so a TIndex=long input with an index that
@@ -39162,8 +39162,8 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         var numOps = MathHelper.GetNumericOperations<T>();
-        var valuesData = (values.IsContiguous ? values : values.Contiguous()).GetReadOnlyDataArray();
-        var classData = (classIndices.IsContiguous ? classIndices : classIndices.Contiguous()).GetReadOnlyDataArray();
+        var valuesData = ReadOnlyKernelArray.Of((values.IsContiguous ? values : values.Contiguous()).ReadRealized());
+        var classData = ReadOnlyKernelArray.Of((classIndices.IsContiguous ? classIndices : classIndices.Contiguous()).ReadRealized());
         var result = new Tensor<T>(outputShape);
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
@@ -39192,8 +39192,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // class entry set -- so the result does not depend on what the rented buffer held.
         var grad = Helpers.AutoTensorCache.RentOrAllocate<T>((int[])valuesShape.Clone());
         var gradData = grad.GetCpuBackingForContiguousWrite(out int gOff)!;
-        var upstream = (gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous()).GetReadOnlyDataArray();
-        var classData = (classIndices.IsContiguous ? classIndices : classIndices.Contiguous()).GetReadOnlyDataArray();
+        var upstream = ReadOnlyKernelArray.Of((gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous()).ReadRealized());
+        var classData = ReadOnlyKernelArray.Of((classIndices.IsContiguous ? classIndices : classIndices.Contiguous()).ReadRealized());
         Helpers.CpuParallelSettings.ParallelForOrSerial(0, classData.Length, (long)classData.Length * numClasses, r =>
         {
             var row = new Span<T>(gradData, gOff + r * numClasses, numClasses);
@@ -39277,8 +39277,8 @@ public partial class CpuEngine : ITensorLevelEngine
                         // via banker's rounding (matches Convert.ToInt32(double)
                         // semantics used by the eager path so any code that flips
                         // between fused and eager produces identical lookups).
-                        var idxData = capturedFloatIdx.GetReadOnlyDataArray();
-                        var embData = capturedEmb.GetReadOnlyDataArray();
+                        var idxData = ReadOnlyKernelArray.Of(capturedFloatIdx.ReadRealized());
+                        var embData = ReadOnlyKernelArray.Of(capturedEmb.ReadRealized());
                         using var outDataLease = output.LeaseArray();
                         var outData = outDataLease.Array;
                         for (int i = 0; i < n; i++)
@@ -39302,7 +39302,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // so eager-path callers transparently get all the work done by the
         // tape-registration + GPU paths in TensorEmbeddingLookup.
         var intIndices = new Tensor<int>(floatIndices._shape);
-        var floatData = floatIndices.GetReadOnlyDataArray();
+        var floatData = ReadOnlyKernelArray.Of(floatIndices.ReadRealized());
         using var intDataLease = intIndices.LeaseArray();
         var intData = intDataLease.Array;
         var nopsEager = MathHelper.GetNumericOperations<T>();
@@ -39327,7 +39327,7 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         int n = indices.Length;
         var snap = new long[n];
-        var raw = indices.GetReadOnlyDataArray();
+        var raw = ReadOnlyKernelArray.Of(indices.ReadRealized());
         for (int i = 0; i < n; i++) snap[i] = EmbeddingIndexToInt64(raw[i]);
         return snap;
     }
@@ -39358,8 +39358,8 @@ public partial class CpuEngine : ITensorLevelEngine
         using var gradEmbDataLease = gradEmbeddings.LeaseArray();
         var gradEmbData = gradEmbDataLease.Array;
 
-        var gradData = gradOutput.GetReadOnlyDataArray();
-        var idxData = indices.GetReadOnlyDataArray();
+        var gradData = ReadOnlyKernelArray.Of(gradOutput.ReadRealized());
+        var idxData = ReadOnlyKernelArray.Of(indices.ReadRealized());
         int numIndices = indices.Length;
 
         // Scatter-add: for each index, accumulate gradients to the embedding row.
@@ -39447,9 +39447,9 @@ public partial class CpuEngine : ITensorLevelEngine
         { var ac = AutoTracer.TryGetCompiledPlan<T>("RBFKernel", outputShape); if (ac is not null) return ac.Execute(); }
 
         var output = TensorAllocator.Rent<T>(outputShape);
-        var inputData = input.GetFlattenedData();
-        var centersData = centers.GetFlattenedData();
-        var epsilonsData = epsilons.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
+        var centersData = ReadOnlyKernelArray.Of(centers.ReadFlattened());
+        var epsilonsData = ReadOnlyKernelArray.Of(epsilons.ReadFlattened());
 
         // Compute exp(-epsilon * ||x - center||Ã‚Â²) for each (sample, center) pair
         for (int b = 0; b < batchSize; b++)
@@ -39522,13 +39522,13 @@ public partial class CpuEngine : ITensorLevelEngine
         gradCenters.AsWritableSpan().Clear();
         gradEpsilons.AsWritableSpan().Clear();
 
-        var inputData = input.GetFlattenedData();
-        var centersData = centers.GetFlattenedData();
-        var epsilonsData = epsilons.GetFlattenedData();
-        using var outputDataLease = output.LeaseArray();
-        var outputData = outputDataLease.Array;
-        using var gradOutputDataLease = gradOutput.LeaseArray();
-        var gradOutputData = gradOutputDataLease.Array;
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
+        var centersData = ReadOnlyKernelArray.Of(centers.ReadFlattened());
+        var epsilonsData = ReadOnlyKernelArray.Of(epsilons.ReadFlattened());
+        using var outputDataLease = output.LeaseReadMemory();
+        var outputData = ReadOnlyKernelArray.Of(outputDataLease.Memory);
+        using var gradOutputDataLease = gradOutput.LeaseReadMemory();
+        var gradOutputData = ReadOnlyKernelArray.Of(gradOutputDataLease.Memory);
         using var gradInputDataLease = gradInput.LeaseArray();
         var gradInputData = gradInputDataLease.Array;
         using var gradCentersDataLease = gradCenters.LeaseArray();
@@ -39616,7 +39616,7 @@ public partial class CpuEngine : ITensorLevelEngine
         for (int i = axis + 1; i < tensor._shape.Length; i++)
             innerSize *= tensor._shape[i];
 
-        var tensorData = tensor.GetFlattenedData();
+        var tensorData = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -39687,8 +39687,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var result = AutoTensorCache.RentOrAllocate<T>(outputShape);
         if (!TryCopyTileInto(tensor, result, outputShape))
         {
-            using var tensorDataLease = tensor.LeaseArray();
-            var tensorData = tensorDataLease.Array;
+            using var tensorDataLease = tensor.LeaseReadMemory();
+            var tensorData = ReadOnlyKernelArray.Of(tensorDataLease.Memory);
             using var resultDataLease = result.LeaseArray();
             var resultData = resultDataLease.Array;
             // General tiling via per-element index mapping
@@ -39781,7 +39781,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var result = AutoTensorCache.RentOrAllocate<T>(length);
         int totalElements = length.Aggregate(1, (a, b) => a * b);
-        var tensorData = tensor.GetFlattenedData();
+        var tensorData = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
         CopySliceRuns(tensorData, tensor._shape, start, length, resultData, totalElements);
@@ -39845,7 +39845,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// one block copy per run instead of a div/mod index walk per element (that walk was most of an LSTM's
     /// concatenate-backward on the CPU). Pure copies, so the result is bit-identical to the per-element walk.
     /// </summary>
-    internal static void CopySliceRuns<T>(T[] source, int[] shape, int[] start, int[] length, T[] destination, int totalElements)
+    internal static void CopySliceRuns<T>([ReadOnlyOperand] T[] source, int[] shape, int[] start, int[] length, T[] destination, int totalElements)
     {
         if (totalElements <= 0) return;
         int rank = shape.Length;
@@ -39942,14 +39942,14 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // Create a copy of destination to avoid modifying the original
         var result = AutoTensorCache.RentOrAllocate<T>(destination._shape);
-        using var destDataLease = destination.LeaseArray();
-        var destData = destDataLease.Array;
+        using var destDataLease = destination.LeaseReadMemory();
+        var destData = ReadOnlyKernelArray.Of(destDataLease.Memory);
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
         Array.Copy(destData, resultData, destination.Length);
 
         int sourceTotal = source._shape.Aggregate(1, (a, b) => a * b);
-        var sourceData = source.GetFlattenedData();
+        var sourceData = ReadOnlyKernelArray.Of(source.ReadFlattened());
 
         // Set the slice values
         CpuParallelSettings.ParallelForOrSerial(0, sourceTotal, sourceTotal, [MethodImpl(Hot)] (flatIdx) =>
@@ -40139,8 +40139,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var result = TensorAllocator.Rent<T>(outputShape);
         var numOps = MathHelper.GetNumericOperations<T>();
 
-        var aData = a.GetFlattenedData();
-        var bData = b.GetFlattenedData();
+        var aData = ReadOnlyKernelArray.Of(a.ReadFlattened());
+        var bData = ReadOnlyKernelArray.Of(b.ReadFlattened());
         using var rDataLease = result.LeaseArray();
         var rData = rDataLease.Array;
 
@@ -40180,8 +40180,8 @@ public partial class CpuEngine : ITensorLevelEngine
         using var keepA = new KeepAliveScope(aContig);
         using var keepB = new KeepAliveScope(bContig);
         using var keepR = new KeepAliveScope(result);
-        var aArr = aContig._storage.GetDataArray();
-        var bArr = bContig._storage.GetDataArray();
+        var aArr = ReadOnlyKernelArray.Of(aContig._storage.ReadMemory());
+        var bArr = ReadOnlyKernelArray.Of(bContig._storage.ReadMemory());
         var rArr = result._storage.GetDataArray();
         int aBase = aContig._storageOffset;
         int bBase = bContig._storageOffset;
@@ -40716,10 +40716,10 @@ public partial class CpuEngine : ITensorLevelEngine
         int dstAxisLen = destination._shape[axis];
         int srcAxisLen = indices.Length;
 
-        var indicesData = indices.GetFlattenedData();
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
-        var updatesData = updates.GetFlattenedData();
+        var updatesData = ReadOnlyKernelArray.Of(updates.ReadFlattened());
 
         for (int outer = 0; outer < outerSize; outer++)
         {
@@ -40793,14 +40793,14 @@ public partial class CpuEngine : ITensorLevelEngine
         T[]? srcBacking = null;
         int srcOff = 0;
         if (source.IsContiguous) srcBacking = source.GetCpuBackingForStridedRead(out srcOff);
-        var indicesData = indices.GetFlattenedData();
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
 
         // Fast path: axis=0, 2D source — embedding lookup
         if (normalizedAxis == 0 && source._shape.Length == 2)
         {
             int embeddingDim = source._shape[1];
             int numIndices = indices.Length;
-            var rowSource = srcBacking ?? source.GetFlattenedData();
+            var rowSource = srcBacking ?? ReadOnlyKernelArray.Of(source.ReadFlattened());
             int rowOff = srcBacking is null ? 0 : srcOff;
             var result = TensorAllocator.Rent<T>([numIndices, embeddingDim]);
             using var resultDataLease = result.LeaseArray();
@@ -40821,7 +40821,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // General path: gather along any axis for any-rank tensor
         {
-            var sourceData = srcBacking is not null && srcOff == 0 ? srcBacking : source.GetFlattenedData();
+            var sourceData = srcBacking is not null && srcOff == 0 ? srcBacking : ReadOnlyKernelArray.Of(source.ReadFlattened());
             // Output shape: for each dimension d, if d == axis then use indices shape, else source shape
             var outShape = ComputeGatherOutputShape(source._shape, indices._shape, normalizedAxis);
             int totalOutput = 1;
@@ -40907,7 +40907,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (IsLowPrecisionFloat<T>())
         {
             var lowResult = TensorAllocator.Rent<T>(tensor._shape,
-                LowPrecisionCumSum(tensor.GetFlattenedData(), outerSize, axisSize, innerSize));
+                LowPrecisionCumSum(ReadOnlyKernelArray.Of(tensor.ReadFlattened()), outerSize, axisSize, innerSize));
             DifferentiableOps.RecordUnary("TensorCumSum", lowResult, tensorOrig, BackwardFunctions<T>.CumSumBackward, new object[] { axis });
             if (AutoTracer.ShouldRecord) { var c = tensorOrig; var ca = axis; AutoTracer.RecordOp("TensorCumSum", lowResult, eng => eng.TensorCumSum(c, ca)); }
             return lowResult;
@@ -40918,8 +40918,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // scalar throughput on bandwidth-limited 1-D cumsum.
         if (typeof(T) == typeof(float) && tensor.Rank == 1)
         {
-            using var srcLease = tensor.LeaseArray();
-            var src = (float[])(object)srcLease.Array;
+            using var srcLease = tensor.LeaseReadMemory();
+            var src = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
             using var dstLease = result.LeaseArray();
             var dst = (float[])(object)dstLease.Array;
             Simd.ScanKernels.PrefixSumFloat(src, dst);
@@ -40931,8 +40931,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // Fp32 contiguous inner-most axis: run the SIMD scan per line.
         if (typeof(T) == typeof(float) && innerSize == 1)
         {
-            using var srcLease = tensor.LeaseArray();
-            var src = (float[])(object)srcLease.Array;
+            using var srcLease = tensor.LeaseReadMemory();
+            var src = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
             using var dstLease = result.LeaseArray();
             var dst = (float[])(object)dstLease.Array;
             for (int outer = 0; outer < outerSize; outer++)
@@ -40956,8 +40956,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // the add and saving the v-table indirection.
         if (typeof(T) == typeof(double) && tensor.Rank == 1)
         {
-            using var srcDLease = tensor.LeaseArray();
-            var srcD = (double[])(object)srcDLease.Array;
+            using var srcDLease = tensor.LeaseReadMemory();
+            var srcD = (double[])(object)ReadOnlyKernelArray.Of(srcDLease.Memory);
             using var dstDLease = result.LeaseArray();
             var dstD = (double[])(object)dstDLease.Array;
             double accD = 0.0;
@@ -40969,8 +40969,8 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         if (typeof(T) == typeof(double) && innerSize == 1)
         {
-            using var srcDLease = tensor.LeaseArray();
-            var srcD = (double[])(object)srcDLease.Array;
+            using var srcDLease = tensor.LeaseReadMemory();
+            var srcD = (double[])(object)ReadOnlyKernelArray.Of(srcDLease.Memory);
             using var dstDLease = result.LeaseArray();
             var dstD = (double[])(object)dstDLease.Array;
             for (int outer = 0; outer < outerSize; outer++)
@@ -40985,8 +40985,8 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         var numOps = MathHelper.GetNumericOperations<T>();
-        using var tensorDataLease = tensor.LeaseArray();
-        var tensorData = tensorDataLease.Array;
+        using var tensorDataLease = tensor.LeaseReadMemory();
+        var tensorData = ReadOnlyKernelArray.Of(tensorDataLease.Memory);
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -41066,7 +41066,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var keptShape = (int[])tensor._shape.Clone();
             keptShape[axis] = 1;
             var lse = TensorAllocator.Rent<T>(keptShape,
-                LowPrecisionLogSumExp(lowInput.GetFlattenedData(), lowOuter, tensor._shape[axis], lowInner));
+                LowPrecisionLogSumExp(ReadOnlyKernelArray.Of(lowInput.ReadFlattened()), lowOuter, tensor._shape[axis], lowInner));
             DifferentiableOps.RecordUnary("LogSumExp", lse, tensor, BackwardFunctions<T>.LogSumExpBackward, new object[] { axis });
             if (keepDims) return lse;
             var squeezed = new List<int>(tensor.Rank);
@@ -41618,7 +41618,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var result = TensorAllocator.Rent<T>([n, n]);
         result.Fill(numOps.Zero);
 
-        var diagData = diagonal.GetFlattenedData();
+        var diagData = ReadOnlyKernelArray.Of(diagonal.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -41773,7 +41773,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var tensorKeep28 = new KeepAliveScope(tensor);
         using var resultKeep43 = new KeepAliveScope(result);
         if (tensor.IsContiguous) { numOps.AddScalar(tensor.AsSpanUnmarked(), scalar, result.AsWritableSpanUnmarked()); }
-        else { var src = tensor._storage.GetDataArray(); var dst = result.GetDataArrayUnmarked(); for (int i = 0; i < tensor.Length; i++) dst[i] = numOps.Add(src[tensor.LogicalToStorageIndex(i)], scalar); }
+        else { var src = ReadOnlyKernelArray.Of(tensor._storage.ReadMemory()); var dst = result.GetDataArrayUnmarked(); for (int i = 0; i < tensor.Length; i++) dst[i] = numOps.Add(src[tensor.LogicalToStorageIndex(i)], scalar); }
 
         DifferentiableOps.RecordUnary("TensorAddScalar", result, tensor, BackwardFunctions<T>.AddScalarBackward);
         AutoTracer.RecordOp("TensorAddScalar", result, eng => eng.TensorAddScalar(tensor, scalar));
@@ -41805,7 +41805,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var tensorKeep29 = new KeepAliveScope(tensor);
         using var resultKeep44 = new KeepAliveScope(result);
         if (tensor.IsContiguous) { numOps.SubtractScalar(tensor.AsSpanUnmarked(), scalar, result.AsWritableSpanUnmarked()); }
-        else { var src = tensor._storage.GetDataArray(); var dst = result.GetDataArrayUnmarked(); for (int i = 0; i < tensor.Length; i++) dst[i] = numOps.Subtract(src[tensor.LogicalToStorageIndex(i)], scalar); }
+        else { var src = ReadOnlyKernelArray.Of(tensor._storage.ReadMemory()); var dst = result.GetDataArrayUnmarked(); for (int i = 0; i < tensor.Length; i++) dst[i] = numOps.Subtract(src[tensor.LogicalToStorageIndex(i)], scalar); }
 
         DifferentiableOps.RecordUnary("TensorSubtractScalar", result, tensor, BackwardFunctions<T>.SubtractScalarBackward);
         AutoTracer.RecordOp("TensorSubtractScalar", result, eng => eng.TensorSubtractScalar(tensor, scalar));
@@ -41837,7 +41837,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var tensorKeep30 = new KeepAliveScope(tensor);
         using var resultKeep45 = new KeepAliveScope(result);
         if (tensor.IsContiguous) { numOps.DivideScalar(tensor.AsSpanUnmarked(), scalar, result.AsWritableSpanUnmarked()); }
-        else { var src = tensor._storage.GetDataArray(); var dst = result.GetDataArrayUnmarked(); for (int i = 0; i < tensor.Length; i++) dst[i] = numOps.Divide(src[tensor.LogicalToStorageIndex(i)], scalar); }
+        else { var src = ReadOnlyKernelArray.Of(tensor._storage.ReadMemory()); var dst = result.GetDataArrayUnmarked(); for (int i = 0; i < tensor.Length; i++) dst[i] = numOps.Divide(src[tensor.LogicalToStorageIndex(i)], scalar); }
 
         if (scalar is not null)
             DifferentiableOps.RecordUnary("TensorDivideScalar", result, tensor, BackwardFunctions<T>.DivideScalarBackward, new object[] { scalar });
@@ -42051,7 +42051,7 @@ public partial class CpuEngine : ITensorLevelEngine
             int lowSize = 1;
             foreach (int dim in lowShape) lowSize *= dim;
             var normResult = TensorAllocator.Rent<T>(lowShape,
-                LowPrecisionAxisSum(tensor.GetFlattenedData(), tensor._shape, lowAxes, lowSize, squares: true, squareRoot: true));
+                LowPrecisionAxisSum(ReadOnlyKernelArray.Of(tensor.ReadFlattened()), tensor._shape, lowAxes, lowSize, squares: true, squareRoot: true));
             DifferentiableOps.RecordUnary("Norm", normResult, tensor, BackwardFunctions<T>.NormBackward, new object[] { lowAxis });
             if (AutoTracer.ShouldRecord) { var c = tensor; var ca = lowAxis; var ck = keepDims; AutoTracer.RecordOp("Norm", normResult, eng => eng.TensorNorm(c, ca, ck)); }
             return normResult;
@@ -42062,8 +42062,8 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             int normAxis = axis < 0 ? tensor.Rank + axis : axis;
             int rows = tensor._shape[0], cols = tensor._shape[1];
-            using var fSrcLease = tensor.LeaseArray();
-            var fSrc = (float[])(object)fSrcLease.Array;
+            using var fSrcLease = tensor.LeaseReadMemory();
+            var fSrc = (float[])(object)ReadOnlyKernelArray.Of(fSrcLease.Memory);
 
             if (normAxis == 1)
             {
@@ -42119,8 +42119,8 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             int normAxis = axis < 0 ? tensor.Rank + axis : axis;
             int rows = tensor._shape[0], cols = tensor._shape[1];
-            using var dSrcLease = tensor.LeaseArray();
-            var dSrc = (double[])(object)dSrcLease.Array;
+            using var dSrcLease = tensor.LeaseReadMemory();
+            var dSrc = (double[])(object)ReadOnlyKernelArray.Of(dSrcLease.Memory);
 
             if (normAxis == 1)
             {
@@ -42299,8 +42299,8 @@ public partial class CpuEngine : ITensorLevelEngine
             int offset = 0;
             foreach (var t in tensors)
             {
-                using var srcLease = t.LeaseArray();
-                var src = srcLease.Array;
+                using var srcLease = t.LeaseReadMemory();
+                var src = ReadOnlyKernelArray.Of(srcLease.Memory);
                 Array.Copy(src, 0, data, offset, t.Length);
                 offset += t.Length;
             }
@@ -42524,8 +42524,8 @@ public partial class CpuEngine : ITensorLevelEngine
             int outImageStride = cgPerSplit * H * W * cb;
             int copyPerImage = outImageStride;
             var srcF = (Tensor<float>)(object)tensor;
-            using var srcDataLease = srcF.LeaseArray();
-            var srcData = srcDataLease.Array;
+            using var srcDataLease = srcF.LeaseReadMemory();
+            var srcData = ReadOnlyKernelArray.Of(srcDataLease.Memory);
             var packedResults = new Tensor<T>[numSplits];
             for (int i = 0; i < numSplits; i++)
             {
@@ -42579,7 +42579,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var result = TensorAllocator.Rent<T>([numIndices, depth]);
         result.Fill(numOps.Zero);
 
-        var idxData = indices.GetFlattenedData();
+        var idxData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -42620,7 +42620,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int innerSize = 1;
         for (int i = axis + 1; i < tensor._shape.Length; i++) innerSize *= tensor._shape[i];
 
-        var tensorData = tensor.GetFlattenedData();
+        var tensorData = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -42676,7 +42676,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int innerSize = 1;
         for (int i = axis + 1; i < tensor._shape.Length; i++) innerSize *= tensor._shape[i];
 
-        var tensorData = tensor.GetFlattenedData();
+        var tensorData = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -42754,12 +42754,12 @@ public partial class CpuEngine : ITensorLevelEngine
         // Pattern-match the underlying T[] arrays (T isn't constrained
         // to struct on this method, so MemoryMarshal.Cast<T,double>
         // doesn't compile).
-        using var predArrLease = predictions.LeaseArray();
-        var predArr = predArrLease.Array;
-        using var targetArrLease = targets.LeaseArray();
-        var targetArr = targetArrLease.Array;
-        using var resultArrLease = result.LeaseArray();
-        var resultArr = resultArrLease.Array;
+        using var predArrLease = predictions.LeaseReadMemory();
+        var predArr = ReadOnlyKernelArray.Of(predArrLease.Memory);
+        using var targetArrLease = targets.LeaseReadMemory();
+        var targetArr = ReadOnlyKernelArray.Of(targetArrLease.Memory);
+        using var resultArrLease = result.LeaseReadMemory();
+        var resultArr = ReadOnlyKernelArray.Of(resultArrLease.Memory);
         if (predArr is double[] pD && targetArr is double[] tD && resultArr is double[] dD)
         {
             double eps = (double)(object)epsilon!;
@@ -42847,12 +42847,12 @@ public partial class CpuEngine : ITensorLevelEngine
         // arithmetic instead of routing every op through INumericOperations<T>.
         // Fast-path the float / double primitives via array
         // pattern-match (T isn't constrained struct on this method).
-        using var predArrLease = predictions.LeaseArray();
-        var predArr = predArrLease.Array;
-        using var targetArrLease = targets.LeaseArray();
-        var targetArr = targetArrLease.Array;
-        using var resultArrLease = result.LeaseArray();
-        var resultArr = resultArrLease.Array;
+        using var predArrLease = predictions.LeaseReadMemory();
+        var predArr = ReadOnlyKernelArray.Of(predArrLease.Memory);
+        using var targetArrLease = targets.LeaseReadMemory();
+        var targetArr = ReadOnlyKernelArray.Of(targetArrLease.Memory);
+        using var resultArrLease = result.LeaseReadMemory();
+        var resultArr = ReadOnlyKernelArray.Of(resultArrLease.Memory);
         if (predArr is double[] pD && targetArr is double[] tD && resultArr is double[] dD)
         {
             double eps = (double)(object)epsilon!;
@@ -42939,10 +42939,10 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var X = TensorAllocator.Rent<T>([height, width]);
         var Y = TensorAllocator.Rent<T>([height, width]);
-        using var xDataLease = x.LeaseArray();
-        var xData = xDataLease.Array;
-        using var yDataLease = y.LeaseArray();
-        var yData = yDataLease.Array;
+        using var xDataLease = x.LeaseReadMemory();
+        var xData = ReadOnlyKernelArray.Of(xDataLease.Memory);
+        using var yDataLease = y.LeaseReadMemory();
+        var yData = ReadOnlyKernelArray.Of(yDataLease.Memory);
         using var XDataLease = X.LeaseArray();
         var XData = XDataLease.Array;
         using var YDataLease = Y.LeaseArray();
@@ -43004,8 +43004,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var originalTensor = tensor;
         var tensorOrig = tensor;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
-        using var tensorDataLease = tensor.LeaseArray();
-        var tensorData = tensorDataLease.Array;
+        using var tensorDataLease = tensor.LeaseReadMemory();
+        var tensorData = ReadOnlyKernelArray.Of(tensorDataLease.Memory);
 
         // Generic N-D slice: select index along axis, producing rank-1 output.
         // stride = product(shape[axis+1:]) — contiguous elements per index along axis
@@ -43121,8 +43121,8 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var result = TensorAllocator.Rent<T>([batch, M, N]);
         // COW Stage 2 (#624): a/b are read-only operands — non-privatizing read keeps a clone O(1).
-        var aData = a.GetReadOnlyDataArray();
-        var bData = b.GetReadOnlyDataArray();
+        var aData = ReadOnlyKernelArray.Of(a.ReadRealized());
+        var bData = ReadOnlyKernelArray.Of(b.ReadRealized());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -43168,8 +43168,8 @@ public partial class CpuEngine : ITensorLevelEngine
 
         using var dstDataLease = destination.LeaseArray();
         var dstData = dstDataLease.Array;
-        using var srcDataLease = source.LeaseArray();
-        var srcData = srcDataLease.Array;
+        using var srcDataLease = source.LeaseReadMemory();
+        var srcData = ReadOnlyKernelArray.Of(srcDataLease.Memory);
 
         // Generic N-D set-slice: write source into destination at [... , index, ...] along axis.
         // Same stride/outerCount algorithm as TensorSliceAxis but reversed (src→dst).
@@ -43262,7 +43262,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (IsLowPrecisionFloat<T>())
         {
             var lowResult = TensorAllocator.Rent<T>(tensor._shape,
-                LowPrecisionSoftmax(tensor.GetFlattenedData(), outerSize, axisSize, innerSize, LowPrecisionSoftmaxForm.LogSoftmax));
+                LowPrecisionSoftmax(ReadOnlyKernelArray.Of(tensor.ReadFlattened()), outerSize, axisSize, innerSize, LowPrecisionSoftmaxForm.LogSoftmax));
             DifferentiableOps.RecordUnary("LogSoftmax", lowResult, tensorOrig,
                 BackwardFunctions<T>.LogSoftmaxBackward, new object[] { axis });
             if (AutoTracer.ShouldRecord) { var c = tensorOrig; var ca = axis; AutoTracer.RecordOp("LogSoftmax", lowResult, eng => eng.TensorLogSoftmax(c, ca)); }
@@ -43325,7 +43325,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // Generic scalar fallback
         var numOps = MathHelper.GetNumericOperations<T>();
-        var inputData = tensor.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
         var outputData = new T[tensor.Length];
 
         CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
@@ -43520,12 +43520,12 @@ public partial class CpuEngine : ITensorLevelEngine
         int outer = 1, inner = 1, dstAxis = result._shape[axis], idxAxis = indices._shape[axis];
         for (int d = 0; d < axis; d++) outer *= result._shape[d];
         for (int d = axis + 1; d < rank; d++) inner *= result._shape[d];
-        var indexData = indices.GetFlattenedData();
+        var indexData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
         // Only the logical elements: an offset-zero view of a larger array can hand back the whole backing array.
         for (int i = 0; i < indices.Length; i++)
             if ((uint)indexData[i] >= (uint)dstAxis)
                 throw new IndexOutOfRangeException($"Index {indexData[i]} is out of bounds for axis size {dstAxis}");
-        var sourceData = source.GetFlattenedData();
+        var sourceData = ReadOnlyKernelArray.Of(source.ReadFlattened());
         using (var lease = result.LeaseArray())
         {
             var dst = lease.Array;
@@ -43658,8 +43658,8 @@ public partial class CpuEngine : ITensorLevelEngine
             int cols = tensor._shape[1];
             var result = TensorAllocator.Rent<T>([numIndices, cols]);
 
-            var indicesData = indices.GetFlattenedData();
-            var tensorData = tensor.GetFlattenedData();
+            var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+            var tensorData = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
             using var resultDataLease = result.LeaseArray();
             var resultData = resultDataLease.Array;
             CpuParallelSettings.ParallelForOrSerial(0, numIndices, result.Length, i =>
@@ -43678,8 +43678,8 @@ public partial class CpuEngine : ITensorLevelEngine
             int rows = tensor._shape[0];
             int numIndices = indices.Length;
             var result = TensorAllocator.Rent<T>([rows, numIndices]);
-            var indicesData = indices.GetFlattenedData();
-            var tensorData = tensor.GetFlattenedData();
+            var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+            var tensorData = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
             using var resultDataLease = result.LeaseArray();
             var resultData = resultDataLease.Array;
 
@@ -43709,14 +43709,14 @@ public partial class CpuEngine : ITensorLevelEngine
             int outer = 1, inner = 1;
             for (int d = 0; d < axis; d++) outer *= tensor._shape[d];
             for (int d = axis + 1; d < tensor.Rank; d++) inner *= tensor._shape[d];
-            var indicesData = indices.GetFlattenedData();
+            var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
             for (int i = 0; i < numIndices; i++)
                 if ((uint)indicesData[i] >= (uint)axisSize)
                     throw new IndexOutOfRangeException($"Index {indicesData[i]} is out of bounds for axis size {axisSize}");
             var outShape = (int[])tensor._shape.Clone();
             outShape[axis] = numIndices;
             var result = TensorAllocator.Rent<T>(outShape);
-            var tensorData = tensor.GetFlattenedData();
+            var tensorData = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
             using var resultDataLease = result.LeaseArray();
             var resultData = resultDataLease.Array;
             CpuParallelSettings.ParallelForOrSerial(0, outer * numIndices, result.Length, b =>
@@ -43785,7 +43785,7 @@ public partial class CpuEngine : ITensorLevelEngine
             int elementsPerTensor = tensors[0].Length;
             for (int t = 0; t < numTensors; t++)
             {
-                var srcArr = tensors[t].GetDataArray();
+                var srcArr = ReadOnlyKernelArray.Of(tensors[t].ReadFlattened());
                 Array.Copy(srcArr, 0, resultData, t * elementsPerTensor, elementsPerTensor);
             }
             DifferentiableOps.RecordIfActive("TensorStack", result, (Tensor<T>[])tensors.Clone(),
@@ -43798,7 +43798,7 @@ public partial class CpuEngine : ITensorLevelEngine
         CpuParallelSettings.ParallelForOrSerial(0, numTensors, result.Length, [MethodImpl(Hot)] (t) =>
         {
             var tensor = tensors[t];
-            var tensorData = tensor.IsContiguous ? tensor.GetDataArray() : tensor.GetFlattenedData();
+            var tensorData = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
             int sliceSize = 1;
             for (int i = axis + 1; i < newShape.Length; i++) sliceSize *= newShape[i];
 
@@ -43856,7 +43856,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var result = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
         try
         {
-            var src = tensor.GetFlattenedData();
+            var src = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
             using var destLease = result.LeaseArray();
             var dest = destLease.Array;
 
@@ -44032,9 +44032,9 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentException("condition, x, and y must have the same shape.");
 
         var result = AutoTensorCache.RentOrAllocate<T>(x._shape);
-        var condData = condition.GetFlattenedData();
-        var xData = x.GetFlattenedData();
-        var yData = y.GetFlattenedData();
+        var condData = ReadOnlyKernelArray.Of(condition.ReadFlattened());
+        var xData = ReadOnlyKernelArray.Of(x.ReadFlattened());
+        var yData = ReadOnlyKernelArray.Of(y.ReadFlattened());
         using var rDataLease = result.LeaseArray();
         var rData = rDataLease.Array;
 
@@ -44075,9 +44075,9 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentException("condition, x, and y must have the same shape.");
 
         var result = AutoTensorCache.RentOrAllocate<T>(x._shape);
-        var condData = condition.GetFlattenedData();
-        var xData = x.GetFlattenedData();
-        var yData = y.GetFlattenedData();
+        var condData = ReadOnlyKernelArray.Of(condition.ReadFlattened());
+        var xData = ReadOnlyKernelArray.Of(x.ReadFlattened());
+        var yData = ReadOnlyKernelArray.Of(y.ReadFlattened());
         using var rDataLease = result.LeaseArray();
         var rData = rDataLease.Array;
 
@@ -44606,10 +44606,10 @@ public partial class CpuEngine : ITensorLevelEngine
         // Same ||x-y||^2 = ||x||^2 + ||y||^2 - 2 x·y identity and same accumulation order (bit-exact).
         var xc = x.IsContiguous ? x : x.Contiguous();
         var yc = y.IsContiguous ? y : y.Contiguous();
-        using var xDataLease = xc.LeaseArray();
-        var xData = xDataLease.Array;
-        using var yDataLease = yc.LeaseArray();
-        var yData = yDataLease.Array;
+        using var xDataLease = xc.LeaseReadMemory();
+        var xData = ReadOnlyKernelArray.Of(xDataLease.Memory);
+        using var yDataLease = yc.LeaseReadMemory();
+        var yData = ReadOnlyKernelArray.Of(yDataLease.Memory);
         using var resDataLease = result.LeaseArray();
         var resData = resDataLease.Array;
 
@@ -44732,8 +44732,8 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var values = AutoTensorCache.RentOrAllocate<T>(outputShape);
         var indices = new Tensor<int>(outputShape);
-        using var inputDataLease = input.LeaseArray();
-        var inputData = inputDataLease.Array;
+        using var inputDataLease = input.LeaseReadMemory();
+        var inputData = ReadOnlyKernelArray.Of(inputDataLease.Memory);
         var valuesData = values.GetDataArrayUnmarked();
         using var indicesDataLease = indices.LeaseArray();
         var indicesData = indicesDataLease.Array;
@@ -44877,8 +44877,8 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         var result = AutoTensorCache.RentOrAllocate<T>(outputShape);
-        var inputData = input.GetFlattenedData();
-        var indicesData = indices.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -44925,13 +44925,13 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // Create a copy of input
         var result = AutoTensorCache.RentOrAllocate<T>(input._shape);
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
         Array.Copy(inputData, resultData, input.Length);
 
-        var indicesData = indices.GetFlattenedData();
-        var valuesData = values.GetFlattenedData();
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        var valuesData = ReadOnlyKernelArray.Of(values.ReadFlattened());
 
         int outerSize = 1;
         for (int i = 0; i < axis; i++) outerSize *= input._shape[i];
@@ -44982,13 +44982,13 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // Create a copy of input
         var result = AutoTensorCache.RentOrAllocate<T>(input._shape);
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
         Array.Copy(inputData, resultData, input.Length);
 
-        var indicesData = indices.GetFlattenedData();
-        var valuesData = values.GetFlattenedData();
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        var valuesData = ReadOnlyKernelArray.Of(values.ReadFlattened());
 
         int outerSize = 1;
         for (int i = 0; i < axis; i++) outerSize *= input._shape[i];
@@ -45061,8 +45061,8 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         else if (typeof(T) == typeof(double))
         {
-            using var dSrcLease = tensor.LeaseArray();
-            var dSrc = (double[])(object)dSrcLease.Array;
+            using var dSrcLease = tensor.LeaseReadMemory();
+            var dSrc = (double[])(object)ReadOnlyKernelArray.Of(dSrcLease.Memory);
             using var dDstLease = result.LeaseArray();
             var dDst = (double[])(object)dDstLease.Array;
             for (int i = 0; i < length; i++)
@@ -45121,8 +45121,8 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         else if (typeof(T) == typeof(double))
         {
-            using var dSrcLease = tensor.LeaseArray();
-            var dSrc = (double[])(object)dSrcLease.Array;
+            using var dSrcLease = tensor.LeaseReadMemory();
+            var dSrc = (double[])(object)ReadOnlyKernelArray.Of(dSrcLease.Memory);
             using var dDstLease = result.LeaseArray();
             var dDst = (double[])(object)dDstLease.Array;
             for (int i = 0; i < length; i++)
@@ -45371,14 +45371,14 @@ public partial class CpuEngine : ITensorLevelEngine
                 if (q8 is not null && q8.Rows == N && q8.K == K)
                 {
                     var int8Result = AutoTensorCache.RentOrAllocate<T>(new[] { M, N });
-                    var inA = (float[])(object)input.GetReadOnlyDataArray();
+                    var inA = (float[])(object)ReadOnlyKernelArray.Of(input.ReadRealized());
                     using var outALease = int8Result.LeaseArray();
                     var outA = (float[])(object)outALease.Array;
                     Simd.SimdGemm.SgemmWithInt8RowScaledCachedB(
                         inA, q8.Data, q8.Scales, outA, M, K, N);
                     if (bias != null || activation != FusedActivationType.None)
                     {
-                        var bA = bias != null ? (float[])(object)bias.GetReadOnlyDataArray() : null;
+                        var bA = bias != null ? (float[])(object)ReadOnlyKernelArray.Of(bias.ReadRealized()) : null;
                         CpuFusedOperations.ApplyBiasActivationInPlace(outA, bA, M, N, activation, activationParams);
                     }
                     return int8Result;
@@ -45402,7 +45402,7 @@ public partial class CpuEngine : ITensorLevelEngine
                         inA, q4.Data, q4.GroupScales, q4.GroupSize, outA, M, K, N);
                     if (bias != null || activation != FusedActivationType.None)
                     {
-                        var bA = bias != null ? (float[])(object)bias.GetReadOnlyDataArray() : null;
+                        var bA = bias != null ? (float[])(object)ReadOnlyKernelArray.Of(bias.ReadRealized()) : null;
                         CpuFusedOperations.ApplyBiasActivationInPlace(outA, bA, M, N, activation, activationParams);
                     }
                     return int4Result;
@@ -45414,8 +45414,8 @@ public partial class CpuEngine : ITensorLevelEngine
             if (typeof(T) == typeof(float))
             {
                 var result = AutoTensorCache.RentOrAllocate<T>(new[] { M, N });
-                var inArr = (float[])(object)input.GetReadOnlyDataArray();
-                var wArr = (float[])(object)weights.GetReadOnlyDataArray();
+                var inArr = (float[])(object)ReadOnlyKernelArray.Of(input.ReadRealized());
+                var wArr = (float[])(object)ReadOnlyKernelArray.Of(weights.ReadRealized());
                 using var outArrLease = result.LeaseArray();
                 var outArr = (float[])(object)outArrLease.Array;
 
@@ -45472,7 +45472,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 if (bias != null || activation != FusedActivationType.None)
                 {
                     using var _ffnEpi = AiDotNet.Tensors.Engines.Profiling.Profiler.OpScope("FFN.Epilogue");
-                    var bArr = bias != null ? (float[])(object)bias.GetReadOnlyDataArray() : null;
+                    var bArr = bias != null ? (float[])(object)ReadOnlyKernelArray.Of(bias.ReadRealized()) : null;
                     CpuFusedOperations.ApplyBiasActivationInPlace(outArr, bArr, M, N, activation, activationParams);
                 }
 
@@ -45483,8 +45483,8 @@ public partial class CpuEngine : ITensorLevelEngine
             if (typeof(T) == typeof(double))
             {
                 var result = AutoTensorCache.RentOrAllocate<T>(new[] { M, N });
-                var inArr = (double[])(object)input.GetReadOnlyDataArray();
-                var wArr = (double[])(object)weights.GetReadOnlyDataArray();
+                var inArr = (double[])(object)ReadOnlyKernelArray.Of(input.ReadRealized());
+                var wArr = (double[])(object)ReadOnlyKernelArray.Of(weights.ReadRealized());
                 using var outArrLease = result.LeaseArray();
                 var outArr = (double[])(object)outArrLease.Array;
 
@@ -45492,7 +45492,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
                 if (bias != null || activation != FusedActivationType.None)
                 {
-                    var bArr = bias != null ? (double[])(object)bias.GetReadOnlyDataArray() : null;
+                    var bArr = bias != null ? (double[])(object)ReadOnlyKernelArray.Of(bias.ReadRealized()) : null;
                     CpuFusedOperations.ApplyBiasActivationInPlaceDouble(outArr, bArr, M, N, activation, activationParams);
                 }
 
@@ -45515,7 +45515,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 using var outArrLease = matMulResult.LeaseArray();
                 var outArr = (float[])(object)outArrLease.Array;
-                var bArr = bias != null ? (float[])(object)bias.GetReadOnlyDataArray() : null;
+                var bArr = bias != null ? (float[])(object)ReadOnlyKernelArray.Of(bias.ReadRealized()) : null;
                 // matMulResult shape: [..batchDims.., M_rows, N]
                 // Collapse batch dims to treat as a single [M_total, N] for the epilogue.
                 int N = matMulResult._shape[matMulResult._shape.Length - 1];
@@ -45602,14 +45602,14 @@ public partial class CpuEngine : ITensorLevelEngine
                 var q8 = weights.GetMaterializedStreamingInt8();
                 if (q8 is not null && q8.Rows == N && q8.K == K)
                 {
-                    var inA = (float[])(object)input.GetReadOnlyDataArray();
+                    var inA = (float[])(object)ReadOnlyKernelArray.Of(input.ReadRealized());
                     using var outALease = destination.LeaseArray();
                     var outA = (float[])(object)outALease.Array;
                     Simd.SimdGemm.SgemmWithInt8RowScaledCachedB(
                         inA, q8.Data, q8.Scales, outA, M, K, N);
                     if (bias != null || activation != FusedActivationType.None)
                     {
-                        var bA = bias != null ? (float[])(object)bias.GetReadOnlyDataArray() : null;
+                        var bA = bias != null ? (float[])(object)ReadOnlyKernelArray.Of(bias.ReadRealized()) : null;
                         CpuFusedOperations.ApplyBiasActivationInPlace(outA, bA, M, N, activation, activationParams);
                     }
                     return;
@@ -45629,7 +45629,7 @@ public partial class CpuEngine : ITensorLevelEngine
                         inA, q4.Data, q4.GroupScales, q4.GroupSize, outA, M, K, N);
                     if (bias != null || activation != FusedActivationType.None)
                     {
-                        var bA = bias != null ? (float[])(object)bias.GetReadOnlyDataArray() : null;
+                        var bA = bias != null ? (float[])(object)ReadOnlyKernelArray.Of(bias.ReadRealized()) : null;
                         CpuFusedOperations.ApplyBiasActivationInPlace(outA, bA, M, N, activation, activationParams);
                     }
                     return;
@@ -45639,8 +45639,8 @@ public partial class CpuEngine : ITensorLevelEngine
 
             if (typeof(T) == typeof(float))
             {
-                var inArr = (float[])(object)input.GetReadOnlyDataArray();
-                var wArr = (float[])(object)weights.GetReadOnlyDataArray();
+                var inArr = (float[])(object)ReadOnlyKernelArray.Of(input.ReadRealized());
+                var wArr = (float[])(object)ReadOnlyKernelArray.Of(weights.ReadRealized());
                 using var outArrLease = destination.LeaseArray();
                 var outArr = (float[])(object)outArrLease.Array;
 
@@ -45678,7 +45678,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 if (bias != null || activation != FusedActivationType.None)
                 {
                     using var _ffnEpi = AiDotNet.Tensors.Engines.Profiling.Profiler.OpScope("FFN.Epilogue");
-                    var bArr = bias != null ? (float[])(object)bias.GetReadOnlyDataArray() : null;
+                    var bArr = bias != null ? (float[])(object)ReadOnlyKernelArray.Of(bias.ReadRealized()) : null;
                     CpuFusedOperations.ApplyBiasActivationInPlace(outArr, bArr, M, N, activation, activationParams);
                 }
 
@@ -45687,8 +45687,8 @@ public partial class CpuEngine : ITensorLevelEngine
 
             // double
             {
-                var inArr = (double[])(object)input.GetReadOnlyDataArray();
-                var wArr = (double[])(object)weights.GetReadOnlyDataArray();
+                var inArr = (double[])(object)ReadOnlyKernelArray.Of(input.ReadRealized());
+                var wArr = (double[])(object)ReadOnlyKernelArray.Of(weights.ReadRealized());
                 using var outArrLease = destination.LeaseArray();
                 var outArr = (double[])(object)outArrLease.Array;
 
@@ -45696,7 +45696,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
                 if (bias != null || activation != FusedActivationType.None)
                 {
-                    var bArr = bias != null ? (double[])(object)bias.GetReadOnlyDataArray() : null;
+                    var bArr = bias != null ? (double[])(object)ReadOnlyKernelArray.Of(bias.ReadRealized()) : null;
                     CpuFusedOperations.ApplyBiasActivationInPlaceDouble(outArr, bArr, M, N, activation, activationParams);
                 }
 
@@ -45793,8 +45793,8 @@ public partial class CpuEngine : ITensorLevelEngine
         outShape[outShape.Length - 1] = units;
         var result = new Tensor<T>(outShape);
 
-        using var paLease = pre.LeaseArray();
-        var pa = paLease.Array;
+        using var paLease = pre.LeaseReadMemory();
+        var pa = ReadOnlyKernelArray.Of(paLease.Memory);
         using var oaLease = result.LeaseArray();
         var oa = oaLease.Array;
         var cmp = System.Collections.Generic.Comparer<T>.Default;
@@ -45877,10 +45877,10 @@ public partial class CpuEngine : ITensorLevelEngine
         var result = new Tensor<T>(outShape);
 
         var numOps = MathHelper.GetNumericOperations<T>();
-        using var xaLease = input.LeaseArray();
-        var xa = xaLease.Array;
-        using var waLease = nodeWeights.LeaseArray();
-        var wa = waLease.Array;
+        using var xaLease = input.LeaseReadMemory();
+        var xa = ReadOnlyKernelArray.Of(xaLease.Memory);
+        using var waLease = nodeWeights.LeaseReadMemory();
+        var wa = ReadOnlyKernelArray.Of(waLease.Memory);
         using var oaLease = result.LeaseArray();
         var oa = oaLease.Array;
         var one = numOps.One;
@@ -46044,7 +46044,7 @@ public partial class CpuEngine : ITensorLevelEngine
             int N = result._shape[0], C = result._shape[1], H = result._shape[2], W = result._shape[3];
             using var outArrLease = result.LeaseArray();
             var outArr = (float[])(object)outArrLease.Array;
-            var biasArr = bias != null ? (float[])(object)bias.GetReadOnlyDataArray() : null;
+            var biasArr = bias != null ? (float[])(object)ReadOnlyKernelArray.Of(bias.ReadRealized()) : null;
             CpuFusedOperations.ApplyBiasActivationNCHWInPlace(outArr, biasArr, N, C, H, W, activation);
             return result;
         }
@@ -46065,7 +46065,7 @@ public partial class CpuEngine : ITensorLevelEngine
             int N = result._shape[0], C = result._shape[1], H = result._shape[2], W = result._shape[3];
             using var outArrLease = result.LeaseArray();
             var outArr = (double[])(object)outArrLease.Array;
-            var biasArr = bias != null ? (double[])(object)bias.GetReadOnlyDataArray() : null;
+            var biasArr = bias != null ? (double[])(object)ReadOnlyKernelArray.Of(bias.ReadRealized()) : null;
             CpuFusedOperations.ApplyBiasActivationNCHWInPlace(outArr, biasArr, N, C, H, W, activation);
             return result;
         }
@@ -46442,7 +46442,7 @@ public partial class CpuEngine : ITensorLevelEngine
         componentShape[^1] = n;
         var real = new Tensor<float>(componentShape);
         var imaginary = new Tensor<float>(componentShape);
-        float[] source = input.GetFlattenedData();
+        float[] source = ReadOnlyKernelArray.Of(input.ReadFlattened());
         using var realDataLease = real.LeaseArray();
         float[] realData = realDataLease.Array;
         using var imaginaryDataLease = imaginary.LeaseArray();
@@ -46480,10 +46480,10 @@ public partial class CpuEngine : ITensorLevelEngine
         var result = new Tensor<float>((int[])input._shape.Clone());
         using var destinationLease = result.LeaseArray();
         float[] destination = destinationLease.Array;
-        using var outputRealDataLease = outputReal.LeaseArray();
-        float[] outputRealData = outputRealDataLease.Array;
-        using var outputImaginaryDataLease = outputImaginary.LeaseArray();
-        float[] outputImaginaryData = outputImaginaryDataLease.Array;
+        using var outputRealDataLease = outputReal.LeaseReadMemory();
+        float[] outputRealData = ReadOnlyKernelArray.Of(outputRealDataLease.Memory);
+        using var outputImaginaryDataLease = outputImaginary.LeaseReadMemory();
+        float[] outputImaginaryData = ReadOnlyKernelArray.Of(outputImaginaryDataLease.Memory);
         for (int i = 0; i < outputReal.Length; i++)
         {
             destination[2 * i] = outputRealData[i];
@@ -46557,7 +46557,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = AutoTensorCache.RentOrAllocate<T>(outputShape);
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -46667,7 +46667,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (nFft < 1) nFft = 1;
 
         var result = AutoTensorCache.RentOrAllocate<T>(outputShape);
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -46767,8 +46767,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // Create local variables to use in lambda (out params can't be captured)
         var outReal = AutoTensorCache.RentOrAllocate<T>(inputReal._shape);
         var outImag = AutoTensorCache.RentOrAllocate<T>(inputImag._shape);
-        var inputRealData = inputReal.GetFlattenedData();
-        var inputImagData = inputImag.GetFlattenedData();
+        var inputRealData = ReadOnlyKernelArray.Of(inputReal.ReadFlattened());
+        var inputImagData = ReadOnlyKernelArray.Of(inputImag.ReadFlattened());
         using var outRealDataLease = outReal.LeaseArray();
         var outRealData = outRealDataLease.Array;
         using var outImagDataLease = outImag.LeaseArray();
@@ -46846,8 +46846,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // Create local variables to use in lambda (out params can't be captured)
         var outReal = AutoTensorCache.RentOrAllocate<T>(inputReal._shape);
         var outImag = AutoTensorCache.RentOrAllocate<T>(inputImag._shape);
-        var inputRealData = inputReal.GetFlattenedData();
-        var inputImagData = inputImag.GetFlattenedData();
+        var inputRealData = ReadOnlyKernelArray.Of(inputReal.ReadFlattened());
+        var inputImagData = ReadOnlyKernelArray.Of(inputImag.ReadFlattened());
         using var outRealDataLease = outReal.LeaseArray();
         var outRealData = outRealDataLease.Array;
         using var outImagDataLease = outImag.LeaseArray();
@@ -46933,10 +46933,10 @@ public partial class CpuEngine : ITensorLevelEngine
         // Create local variables to use in lambda (out params can't be captured)
         var outReal = AutoTensorCache.RentOrAllocate<T>(inputReal._shape);
         var outImag = AutoTensorCache.RentOrAllocate<T>(inputImag._shape);
-        using var tempRealDataLease = tempReal.LeaseArray();
-        var tempRealData = tempRealDataLease.Array;
-        using var tempImagDataLease = tempImag.LeaseArray();
-        var tempImagData = tempImagDataLease.Array;
+        using var tempRealDataLease = tempReal.LeaseReadMemory();
+        var tempRealData = ReadOnlyKernelArray.Of(tempRealDataLease.Memory);
+        using var tempImagDataLease = tempImag.LeaseReadMemory();
+        var tempImagData = ReadOnlyKernelArray.Of(tempImagDataLease.Memory);
         using var outRealDataLease = outReal.LeaseArray();
         var outRealData = outRealDataLease.Array;
         using var outImagDataLease = outImag.LeaseArray();
@@ -47020,8 +47020,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // Create local variables to use in lambda (out params can't be captured)
         var outReal = AutoTensorCache.RentOrAllocate<T>(inputReal._shape);
         var outImag = AutoTensorCache.RentOrAllocate<T>(inputImag._shape);
-        var inputRealData = inputReal.GetFlattenedData();
-        var inputImagData = inputImag.GetFlattenedData();
+        var inputRealData = ReadOnlyKernelArray.Of(inputReal.ReadFlattened());
+        var inputImagData = ReadOnlyKernelArray.Of(inputImag.ReadFlattened());
         using var tempRealDataLease = tempReal.LeaseArray();
         var tempRealData = tempRealDataLease.Array;
         using var tempImagDataLease = tempImag.LeaseArray();
@@ -47195,8 +47195,8 @@ public partial class CpuEngine : ITensorLevelEngine
             var paddedShape = input.Shape.ToArray();
             paddedShape[^1] = signalLength + 2 * padAmount;
             paddedInput = AutoTensorCache.RentOrAllocate<T>(paddedShape);
-            using var inputDataLease = input.LeaseArray();
-            var inputData = inputDataLease.Array;
+            using var inputDataLease = input.LeaseReadMemory();
+            var inputData = ReadOnlyKernelArray.Of(inputDataLease.Memory);
             using var paddedDataLease = paddedInput.LeaseArray();
             var paddedData = paddedDataLease.Array;
 
@@ -47252,10 +47252,10 @@ public partial class CpuEngine : ITensorLevelEngine
         // Create local variables to use in lambda (out params can't be captured)
         var magOut = AutoTensorCache.RentOrAllocate<T>(newShape);
         var phOut = AutoTensorCache.RentOrAllocate<T>(newShape);
-        using var paddedInputDataLease = paddedInput.LeaseArray();
-        var paddedInputData = paddedInputDataLease.Array;
-        using var windowDataLease = window.LeaseArray();
-        var windowData = windowDataLease.Array;
+        using var paddedInputDataLease = paddedInput.LeaseReadMemory();
+        var paddedInputData = ReadOnlyKernelArray.Of(paddedInputDataLease.Memory);
+        using var windowDataLease = window.LeaseReadMemory();
+        var windowData = ReadOnlyKernelArray.Of(windowDataLease.Memory);
         using var magOutDataLease = magOut.LeaseArray();
         var magOutData = magOutDataLease.Array;
         using var phOutDataLease = phOut.LeaseArray();
@@ -47361,12 +47361,12 @@ public partial class CpuEngine : ITensorLevelEngine
         outputShape = outputShape.Length > 0 ? outputShape.Concat(new[] { outputLength }).ToArray() : new[] { outputLength };
         var result = AutoTensorCache.RentOrAllocate<T>(outputShape);
         var windowSum = AutoTensorCache.RentOrAllocate<T>(outputShape);
-        using var magDataLease = magnitude.LeaseArray();
-        var magData = magDataLease.Array;
-        using var phaseDataLease = phase.LeaseArray();
-        var phaseData = phaseDataLease.Array;
-        using var windowDataLease = window.LeaseArray();
-        var windowData = windowDataLease.Array;
+        using var magDataLease = magnitude.LeaseReadMemory();
+        var magData = ReadOnlyKernelArray.Of(magDataLease.Memory);
+        using var phaseDataLease = phase.LeaseReadMemory();
+        var phaseData = ReadOnlyKernelArray.Of(phaseDataLease.Memory);
+        using var windowDataLease = window.LeaseReadMemory();
+        var windowData = ReadOnlyKernelArray.Of(windowDataLease.Memory);
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
         using var windowSumDataLease = windowSum.LeaseArray();
@@ -47552,10 +47552,10 @@ public partial class CpuEngine : ITensorLevelEngine
         var melShape = magnitude.Shape.ToArray();
         melShape[^2] = nMels;
         var melSpec = AutoTensorCache.RentOrAllocate<T>(melShape);
-        using var melFilterDataLease = melFilterbank.LeaseArray();
-        var melFilterData = melFilterDataLease.Array;
-        using var powerSpecDataLease = powerSpec.LeaseArray();
-        var powerSpecData = powerSpecDataLease.Array;
+        using var melFilterDataLease = melFilterbank.LeaseReadMemory();
+        var melFilterData = ReadOnlyKernelArray.Of(melFilterDataLease.Memory);
+        using var powerSpecDataLease = powerSpec.LeaseReadMemory();
+        var powerSpecData = ReadOnlyKernelArray.Of(powerSpecDataLease.Memory);
         using var melSpecDataLease = melSpec.LeaseArray();
         var melSpecData = melSpecDataLease.Array;
 
@@ -47692,10 +47692,10 @@ public partial class CpuEngine : ITensorLevelEngine
             // Apply momentum for faster convergence
             if (previousPhase != null && momentum > 0)
             {
-                using var newPhaseDataLease = newPhase.LeaseArray();
-                var newPhaseData = newPhaseDataLease.Array;
-                using var prevPhaseDataLease = previousPhase.LeaseArray();
-                var prevPhaseData = prevPhaseDataLease.Array;
+                using var newPhaseDataLease = newPhase.LeaseReadMemory();
+                var newPhaseData = ReadOnlyKernelArray.Of(newPhaseDataLease.Memory);
+                using var prevPhaseDataLease = previousPhase.LeaseReadMemory();
+                var prevPhaseData = ReadOnlyKernelArray.Of(prevPhaseDataLease.Memory);
                 phaseData = phase.GetDataArrayUnmarked();
                 for (int i = 0; i < phase.Length; i++)
                 {
@@ -48258,10 +48258,10 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         else
         {
-            using var gradDataLease = gradOutput.LeaseArray();
-            var gradData = gradDataLease.Array;
-            using var inputDataLease = input.LeaseArray();
-            var inputData = inputDataLease.Array;
+            using var gradDataLease = gradOutput.LeaseReadMemory();
+            var gradData = ReadOnlyKernelArray.Of(gradDataLease.Memory);
+            using var inputDataLease = input.LeaseReadMemory();
+            var inputData = ReadOnlyKernelArray.Of(inputDataLease.Memory);
             using var resultDataLease = resultTensor2.LeaseArray();
             var resultData = resultDataLease.Array;
             for (int i = 0; i < length; i++)
@@ -48288,9 +48288,9 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         var numOps = MathHelper.GetNumericOperations<T>();
-        var gradData = gradOutput.GetFlattenedData();
-        using var outDataLease = output.LeaseArray();
-        var outData = outDataLease.Array;
+        var gradData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        using var outDataLease = output.LeaseReadMemory();
+        var outData = ReadOnlyKernelArray.Of(outDataLease.Memory);
         int length = gradOutput.Length;
         var gradOutputOrig = gradOutput;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!gradOutput.IsContiguous) gradOutput = gradOutput.Contiguous();
@@ -48314,9 +48314,9 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(double))
         {
             var resultTensor = AutoTensorCache.RentOrAllocate<T>(gradOutput._shape);
-            var gArr = (double[])(object)gradOutput.GetFlattenedData();
-            using var oArrLease = output.LeaseArray();
-            var oArr = (double[])(object)oArrLease.Array;
+            var gArr = (double[])(object)ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+            using var oArrLease = output.LeaseReadMemory();
+            var oArr = (double[])(object)ReadOnlyKernelArray.Of(oArrLease.Memory);
             using var rArrLease = resultTensor.LeaseArray();
             var rArr = (double[])(object)rArrLease.Array;
             unsafe
@@ -48483,9 +48483,9 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         var numOps = MathHelper.GetNumericOperations<T>();
-        var gradData = gradOutput.GetFlattenedData();
-        using var outDataLease = output.LeaseArray();
-        var outData = outDataLease.Array;
+        var gradData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        using var outDataLease = output.LeaseReadMemory();
+        var outData = ReadOnlyKernelArray.Of(outDataLease.Memory);
         int length = gradOutput.Length;
         var gradOutputOrig = gradOutput;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!gradOutput.IsContiguous) gradOutput = gradOutput.Contiguous();
@@ -48511,9 +48511,9 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(double))
         {
             var resultTensor = AutoTensorCache.RentOrAllocate<T>(gradOutput._shape);
-            var gArr = (double[])(object)gradOutput.GetFlattenedData();
-            using var oArrLease = output.LeaseArray();
-            var oArr = (double[])(object)oArrLease.Array;
+            var gArr = (double[])(object)ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+            using var oArrLease = output.LeaseReadMemory();
+            var oArr = (double[])(object)ReadOnlyKernelArray.Of(oArrLease.Memory);
             using var rArrLease = resultTensor.LeaseArray();
             var rArr = (double[])(object)rArrLease.Array;
             unsafe
@@ -48632,10 +48632,10 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             const double sqrtTwoPi = 0.7978845608028654;
             const double coeff = 0.044715;
-            using var gradDataLease = gradOutput.LeaseArray();
-            var gradData = gradDataLease.Array;
-            using var inputDataLease = input.LeaseArray();
-            var inputData = inputDataLease.Array;
+            using var gradDataLease = gradOutput.LeaseReadMemory();
+            var gradData = ReadOnlyKernelArray.Of(gradDataLease.Memory);
+            using var inputDataLease = input.LeaseReadMemory();
+            var inputData = ReadOnlyKernelArray.Of(inputDataLease.Memory);
             using var resultDataLease = resultTensor.LeaseArray();
             var resultData = resultDataLease.Array;
             for (int i = 0; i < length; i++)
@@ -48657,10 +48657,10 @@ public partial class CpuEngine : ITensorLevelEngine
     public virtual Tensor<T> LeakyReluBackward<T>(Tensor<T> gradOutput, Tensor<T> input, double negativeSlope)
     {
         var numOps = MathHelper.GetNumericOperations<T>();
-        using var gradDataLease = gradOutput.LeaseArray();
-        var gradData = gradDataLease.Array;
-        using var inputDataLease = input.LeaseArray();
-        var inputData = inputDataLease.Array;
+        using var gradDataLease = gradOutput.LeaseReadMemory();
+        var gradData = ReadOnlyKernelArray.Of(gradDataLease.Memory);
+        using var inputDataLease = input.LeaseReadMemory();
+        var inputData = ReadOnlyKernelArray.Of(inputDataLease.Memory);
         var result = new T[gradOutput.Length];
         int length = gradOutput.Length;
         var gradOutputOrig = gradOutput;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
@@ -48707,10 +48707,10 @@ public partial class CpuEngine : ITensorLevelEngine
         var resultTensor = TensorAllocator.RentUninitialized<T>(gradOutput.Shape.ToArray());
         using var resultLease = resultTensor.LeaseArray();
         var result = resultLease.Array;
-        using var gDataLease = gradOutput.LeaseArray();
-        var gData = gDataLease.Array;
-        using var iDataLease = input.LeaseArray();
-        var iData = iDataLease.Array;
+        using var gDataLease = gradOutput.LeaseReadMemory();
+        var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
+        using var iDataLease = input.LeaseReadMemory();
+        var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
 
         // #294 NumericFastPath: bypass per-element ToDouble/FromDouble
         // for the float / double primitives. Same audit-driven pattern
@@ -48775,10 +48775,10 @@ public partial class CpuEngine : ITensorLevelEngine
         ValidateElementwisePair("MishBackward", gradOutput, input);
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = new T[gradOutput.Length];
-        using var gDataLease = gradOutput.LeaseArray();
-        var gData = gDataLease.Array;
-        using var iDataLease = input.LeaseArray();
-        var iData = iDataLease.Array;
+        using var gDataLease = gradOutput.LeaseReadMemory();
+        var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
+        using var iDataLease = input.LeaseReadMemory();
+        var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
 
         // #294 NumericFastPath: float / double primitive fast paths.
         if (gData is float[] gF && iData is float[] iF && result is float[] rF)
@@ -48826,10 +48826,10 @@ public partial class CpuEngine : ITensorLevelEngine
         ValidateElementwisePair("SoftplusBackward", gradOutput, input);
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = new T[gradOutput.Length];
-        using var gDataLease = gradOutput.LeaseArray();
-        var gData = gDataLease.Array;
-        using var iDataLease = input.LeaseArray();
-        var iData = iDataLease.Array;
+        using var gDataLease = gradOutput.LeaseReadMemory();
+        var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
+        using var iDataLease = input.LeaseReadMemory();
+        var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
         // softplus' = sigmoid(x) = 1/(1+exp(-x)). Float path had no primitive fast path at all
         // (full per-element NumOps box/dispatch) — add float (vectorized, FastExp256 ~1e-6 rel
         // err) + double primitive paths.
@@ -48873,10 +48873,10 @@ public partial class CpuEngine : ITensorLevelEngine
         ValidateElementwisePair("HardswishBackward", gradOutput, input);
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = new T[gradOutput.Length];
-        using var gDataLease = gradOutput.LeaseArray();
-        var gData = gDataLease.Array;
-        using var iDataLease = input.LeaseArray();
-        var iData = iDataLease.Array;
+        using var gDataLease = gradOutput.LeaseReadMemory();
+        var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
+        using var iDataLease = input.LeaseReadMemory();
+        var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
         for (int i = 0; i < result.Length; i++)
         {
             double x = numOps.ToDouble(iData[i]);
@@ -48895,10 +48895,10 @@ public partial class CpuEngine : ITensorLevelEngine
         const double scale = 1.0507009873554805;
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = new T[gradOutput.Length];
-        using var gDataLease = gradOutput.LeaseArray();
-        var gData = gDataLease.Array;
-        using var iDataLease = input.LeaseArray();
-        var iData = iDataLease.Array;
+        using var gDataLease = gradOutput.LeaseReadMemory();
+        var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
+        using var iDataLease = input.LeaseReadMemory();
+        var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
         for (int i = 0; i < result.Length; i++)
         {
             double x = numOps.ToDouble(iData[i]);
@@ -48914,10 +48914,10 @@ public partial class CpuEngine : ITensorLevelEngine
         ValidateElementwisePair("HardsigmoidBackward", gradOutput, input);
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = new T[gradOutput.Length];
-        using var gDataLease = gradOutput.LeaseArray();
-        var gData = gDataLease.Array;
-        using var iDataLease = input.LeaseArray();
-        var iData = iDataLease.Array;
+        using var gDataLease = gradOutput.LeaseReadMemory();
+        var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
+        using var iDataLease = input.LeaseReadMemory();
+        var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
 
         if (typeof(T) == typeof(float))
         {
@@ -48948,10 +48948,10 @@ public partial class CpuEngine : ITensorLevelEngine
         ValidateElementwisePair("Relu6Backward", gradOutput, input);
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = new T[gradOutput.Length];
-        using var gDataLease = gradOutput.LeaseArray();
-        var gData = gDataLease.Array;
-        using var iDataLease = input.LeaseArray();
-        var iData = iDataLease.Array;
+        using var gDataLease = gradOutput.LeaseReadMemory();
+        var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
+        using var iDataLease = input.LeaseReadMemory();
+        var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
         for (int i = 0; i < result.Length; i++)
         {
             double x = numOps.ToDouble(iData[i]);
@@ -48969,12 +48969,12 @@ public partial class CpuEngine : ITensorLevelEngine
         var resultTensor = TensorAllocator.RentUninitialized<T>(gradOutput.Shape.ToArray());
         using var resultLease = resultTensor.LeaseArray();
         var result = resultLease.Array;
-        using var gDataLease = gradOutput.LeaseArray();
-        var gData = gDataLease.Array;
-        using var iDataLease = input.LeaseArray();
-        var iData = iDataLease.Array;
-        using var oDataLease = output.LeaseArray();
-        var oData = oDataLease.Array;
+        using var gDataLease = gradOutput.LeaseReadMemory();
+        var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
+        using var iDataLease = input.LeaseReadMemory();
+        var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
+        using var oDataLease = output.LeaseReadMemory();
+        var oData = ReadOnlyKernelArray.Of(oDataLease.Memory);
         for (int i = 0; i < result.Length; i++)
         {
             double x = numOps.ToDouble(iData[i]);
@@ -48991,10 +48991,10 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = new T[gradOutput.Length];
-        using var gDataLease = gradOutput.LeaseArray();
-        var gData = gDataLease.Array;
-        using var iDataLease = input.LeaseArray();
-        var iData = iDataLease.Array;
+        using var gDataLease = gradOutput.LeaseReadMemory();
+        var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
+        using var iDataLease = input.LeaseReadMemory();
+        var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
         for (int i = 0; i < result.Length; i++)
         {
             double x = numOps.ToDouble(iData[i]);
@@ -49010,10 +49010,10 @@ public partial class CpuEngine : ITensorLevelEngine
         // d/dx(1/x) = -1/x^2 = -(1/x)^2 = -output^2
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = new T[gradOutput.Length];
-        using var gDataLease = gradOutput.LeaseArray();
-        var gData = gDataLease.Array;
-        using var oDataLease = output.LeaseArray();
-        var oData = oDataLease.Array;
+        using var gDataLease = gradOutput.LeaseReadMemory();
+        var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
+        using var oDataLease = output.LeaseReadMemory();
+        var oData = ReadOnlyKernelArray.Of(oDataLease.Memory);
         for (int i = 0; i < result.Length; i++)
         {
             double o = numOps.ToDouble(oData[i]);
@@ -49028,12 +49028,12 @@ public partial class CpuEngine : ITensorLevelEngine
         var numOps = MathHelper.GetNumericOperations<T>();
         var xGrad = new T[input.Length];
         var aGrad = new T[alpha.Length];
-        using var gDataLease = gradOutput.LeaseArray();
-        var gData = gDataLease.Array;
-        using var xDataLease = input.LeaseArray();
-        var xData = xDataLease.Array;
-        using var aDataLease = alpha.LeaseArray();
-        var aData = aDataLease.Array;
+        using var gDataLease = gradOutput.LeaseReadMemory();
+        var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
+        using var xDataLease = input.LeaseReadMemory();
+        var xData = ReadOnlyKernelArray.Of(xDataLease.Memory);
+        using var aDataLease = alpha.LeaseReadMemory();
+        var aData = ReadOnlyKernelArray.Of(aDataLease.Memory);
         int alphaSize = alpha.Length;
         // For NCHW layout, alpha is per-channel: index = (i / spatialSize) % channels
         int spatialSize = input.Rank >= 4
@@ -49060,12 +49060,12 @@ public partial class CpuEngine : ITensorLevelEngine
         var numOps = MathHelper.GetNumericOperations<T>();
         int n = input.Length;
         var result = new T[n];
-        using var gDataLease = gradOutput.LeaseArray();
-        var gData = gDataLease.Array;
-        using var iDataLease = input.LeaseArray();
-        var iData = iDataLease.Array;
-        using var mDataLease = mean.LeaseArray();
-        var mData = mDataLease.Array;
+        using var gDataLease = gradOutput.LeaseReadMemory();
+        var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
+        using var iDataLease = input.LeaseReadMemory();
+        var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
+        using var mDataLease = mean.LeaseReadMemory();
+        var mData = ReadOnlyKernelArray.Of(mDataLease.Memory);
         double gOut = numOps.ToDouble(gData[0]);
         double m = numOps.ToDouble(mData[0]);
         for (int i = 0; i < n; i++)
@@ -49084,14 +49084,14 @@ public partial class CpuEngine : ITensorLevelEngine
         var numOps = MathHelper.GetNumericOperations<T>();
         int n = input.Length;
         var result = new T[n];
-        using var gDataLease = gradOutput.LeaseArray();
-        var gData = gDataLease.Array;
-        using var iDataLease = input.LeaseArray();
-        var iData = iDataLease.Array;
-        using var mDataLease = mean.LeaseArray();
-        var mData = mDataLease.Array;
-        using var sDataLease = std.LeaseArray();
-        var sData = sDataLease.Array;
+        using var gDataLease = gradOutput.LeaseReadMemory();
+        var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
+        using var iDataLease = input.LeaseReadMemory();
+        var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
+        using var mDataLease = mean.LeaseReadMemory();
+        var mData = ReadOnlyKernelArray.Of(mDataLease.Memory);
+        using var sDataLease = std.LeaseReadMemory();
+        var sData = ReadOnlyKernelArray.Of(sDataLease.Memory);
         double gOut = numOps.ToDouble(gData[0]);
         double m = numOps.ToDouble(mData[0]);
         double s = Math.Max(numOps.ToDouble(sData[0]), 1e-8);
@@ -49160,9 +49160,9 @@ public partial class CpuEngine : ITensorLevelEngine
         int spatialSize = 1;
         for (int i = 2; i < input.Rank; i++) spatialSize *= input._shape[i];
 
-        var inputData = input.GetFlattenedData();
-        var gammaData = gamma.GetReadOnlyDataArray();
-        var betaData = beta.GetReadOnlyDataArray();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
+        var gammaData = ReadOnlyKernelArray.Of(gamma.ReadRealized());
+        var betaData = ReadOnlyKernelArray.Of(beta.ReadRealized());
         var meanData = new T[batch * channels];
         var varData = new T[batch * channels];
         var resultData = new T[input.Length];
@@ -49253,14 +49253,14 @@ public partial class CpuEngine : ITensorLevelEngine
         int spatialSize = 1;
         for (int i = 2; i < input.Rank; i++) spatialSize *= input._shape[i];
 
-        using var gradOutDataLease = gradOutput.LeaseArray();
-        var gradOutData = gradOutDataLease.Array;
-        var inputData = input.GetFlattenedData();
-        var gammaData = gamma.GetReadOnlyDataArray();
-        using var meanDataLease = mean.LeaseArray();
-        var meanData = meanDataLease.Array;
-        using var varDataLease = variance.LeaseArray();
-        var varData = varDataLease.Array;
+        using var gradOutDataLease = gradOutput.LeaseReadMemory();
+        var gradOutData = ReadOnlyKernelArray.Of(gradOutDataLease.Memory);
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
+        var gammaData = ReadOnlyKernelArray.Of(gamma.ReadRealized());
+        using var meanDataLease = mean.LeaseReadMemory();
+        var meanData = ReadOnlyKernelArray.Of(meanDataLease.Memory);
+        using var varDataLease = variance.LeaseReadMemory();
+        var varData = ReadOnlyKernelArray.Of(varDataLease.Memory);
         var gradInputData = new T[input.Length];
         var gradGammaData = new T[channels];
         var gradBetaData = new T[channels];
@@ -49402,8 +49402,8 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             var rand = RandomHelper.CreateSeededRandom((int)(DateTime.UtcNow.Ticks % int.MaxValue));
             float fScale = (float)(1.0 / (1.0 - dropoutRate));
-            using var inArrLease = input.LeaseArray();
-            var inArr = (float[])(object)inArrLease.Array;
+            using var inArrLease = input.LeaseReadMemory();
+            var inArr = (float[])(object)ReadOnlyKernelArray.Of(inArrLease.Memory);
             using var outArrLease = dropResult.LeaseArray();
             var outArr = (float[])(object)outArrLease.Array;
             using var mArrLease = mask.LeaseArray();
@@ -49426,8 +49426,8 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             var rand = RandomHelper.CreateSeededRandom((int)(DateTime.UtcNow.Ticks % int.MaxValue));
             double dScale = 1.0 / (1.0 - dropoutRate);
-            using var inArrLease = input.LeaseArray();
-            var inArr = (double[])(object)inArrLease.Array;
+            using var inArrLease = input.LeaseReadMemory();
+            var inArr = (double[])(object)ReadOnlyKernelArray.Of(inArrLease.Memory);
             using var outArrLease = dropResult.LeaseArray();
             var outArr = (double[])(object)outArrLease.Array;
             using var mArrLease = mask.LeaseArray();
@@ -49496,9 +49496,9 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         var numOps = MathHelper.GetNumericOperations<T>();
-        var gradData = gradOutput.GetFlattenedData();
-        using var maskDataLease = mask.LeaseArray();
-        var maskData = maskDataLease.Array;
+        var gradData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        using var maskDataLease = mask.LeaseReadMemory();
+        var maskData = ReadOnlyKernelArray.Of(maskDataLease.Memory);
         var resultData = new T[gradOutput.Length];
 
         for (int i = 0; i < gradOutput.Length; i++)
@@ -49555,8 +49555,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var embResult = AutoTensorCache.RentOrAllocate<T>(outputShape);
         // COW Stage 2 (#624): the embedding table + indices are read-only inputs — read them
         // through the non-privatizing accessor so a cloned model's shared table stays O(1).
-        var tableData = embeddingTable.GetReadOnlyDataArray();
-        var indicesData = indices.GetReadOnlyDataArray();
+        var tableData = ReadOnlyKernelArray.Of(embeddingTable.ReadRealized());
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadRealized());
         using var resultDataLease = embResult.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -49585,8 +49585,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var indicesOrig = indices;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!indices.IsContiguous) indices = indices.Contiguous();
         var numOps = MathHelper.GetNumericOperations<T>();
-        var gradData = gradOutput.GetFlattenedData();
-        var indicesData = indices.GetFlattenedData();
+        var gradData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
         var resultData = new T[vocabSize * embeddingDim];
 
         for (int i = 0; i < indices.Length; i++)
@@ -49617,8 +49617,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var numOps = MathHelper.GetNumericOperations<T>();
         int rows = batchSize * inner;
 
-        var predData = predictions.GetFlattenedData();
-        var targetData = targets.GetFlattenedData();
+        var predData = ReadOnlyKernelArray.Of(predictions.ReadFlattened());
+        var targetData = ReadOnlyKernelArray.Of(targets.ReadFlattened());
 
         // Parallel batch processing with thread-local accumulators
         double totalLoss = 0;
@@ -49647,7 +49647,7 @@ public partial class CpuEngine : ITensorLevelEngine
         return numOps.FromDouble(rows == 0 ? 0 : totalLoss / rows);
     }
 
-    private static double ComputeCrossEntropyBatch<T>(INumericOperations<T> numOps, T[] predData, T[] targetData, int b, int numClasses, int inner, bool sparseTargets)
+    private static double ComputeCrossEntropyBatch<T>(INumericOperations<T> numOps, [ReadOnlyOperand] T[] predData, [ReadOnlyOperand] T[] targetData, int b, int numClasses, int inner, bool sparseTargets)
     {
         // Row b is the (n, i) position b = n*inner + i; class c sits at (n*C + c)*inner + i.
         int offset = (b / inner) * numClasses * inner + b % inner;
@@ -49698,8 +49698,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var targetsOrig = targets;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!targets.IsContiguous) targets = targets.Contiguous();
         var numOps = MathHelper.GetNumericOperations<T>();
-        var predData = predictions.GetFlattenedData();
-        var targetData = targets.GetFlattenedData();
+        var predData = ReadOnlyKernelArray.Of(predictions.ReadFlattened());
+        var targetData = ReadOnlyKernelArray.Of(targets.ReadFlattened());
         var gradData = new T[predictions.Length];
         int rows = batchSize * inner;
         // torch's mean reduction: over every (batch, d1..dk) position.
@@ -49846,7 +49846,7 @@ public partial class CpuEngine : ITensorLevelEngine
             return (Tensor<T>)(object)reshaped;
         }
 
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         var resultData = new T[batch * channels];
         int totalChannels = batch * channels;
 
@@ -49932,7 +49932,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int width = input._shape[3];
         int spatialSize = height * width;
 
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         var resultData = new T[batch * channels];
         int totalChannels = batch * channels;
 
@@ -50038,7 +50038,7 @@ public partial class CpuEngine : ITensorLevelEngine
             using var inputArrayKeep47152 = new KeepAliveScope(input);
             using var outputArrayKeep47153 = new KeepAliveScope(output);
             if (typeof(T) == typeof(float)
-                && input.GetDataArrayUnmarked() is float[] inArrG
+                && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is float[] inArrG
                 && output.GetDataArrayUnmarked() is float[] outArrG)
             {
                 int totalChannelsG = batch * channels;
@@ -50071,7 +50071,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         // Generic fallback.
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         using var outputDataLease = output.LeaseArray();
         var outputData = outputDataLease.Array;
         CpuParallelSettings.ParallelForOrSerial(0, batch * channels, output.Length, idx =>
@@ -50134,7 +50134,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int inHeight = input._shape[2];
         int inWidth = input._shape[3];
 
-        var inputData = input.GetFlattenedData();
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         var result = TensorAllocator.Rent<T>([batch, channels, outputHeight, outputWidth]);
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
@@ -50452,7 +50452,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var numOps = MathHelper.GetNumericOperations<T>();
         var stdAxes = ValidateAndNormalizeAxes(axes is null || axes.Length == 0 ? Enumerable.Range(0, input.Rank).ToArray() : axes, input.Rank);
         var dense = input.IsContiguous ? input : input.Contiguous();
-        var data = dense.GetFlattenedData();
+        var data = ReadOnlyKernelArray.Of(dense.ReadFlattened());
         var keptShape = LowPrecisionReducedShape(dense._shape, stdAxes, keepDims: true);
         int keptSize = 1;
         foreach (int dim in keptShape) keptSize *= dim;
@@ -50514,13 +50514,13 @@ public partial class CpuEngine : ITensorLevelEngine
             int lowSize = 1;
             foreach (int dim in lowShape) lowSize *= dim;
             return TensorAllocator.Rent<T>(lowShape,
-                LowPrecisionAxisStatistic(lowInput.GetFlattenedData(), lowInput._shape, lowAxes, lowSize, variance: true, correction: 0, squareRoot: true));
+                LowPrecisionAxisStatistic(ReadOnlyKernelArray.Of(lowInput.ReadFlattened()), lowInput._shape, lowAxes, lowSize, variance: true, correction: 0, squareRoot: true));
         }
 
         // std = sqrt(variance)
         var variance = ReduceVariance(input, axes, keepDims);
-        using var varianceDataLease = variance.LeaseArray();
-        var varianceData = varianceDataLease.Array;
+        using var varianceDataLease = variance.LeaseReadMemory();
+        var varianceData = ReadOnlyKernelArray.Of(varianceDataLease.Memory);
         var resultData = new T[variance.Length];
 
         for (int i = 0; i < variance.Length; i++)
@@ -50565,8 +50565,8 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         var result = AutoTensorCache.RentOrAllocate<T>(a._shape);
-        var aData = a.GetFlattenedData();
-        var bData = b.GetFlattenedData();
+        var aData = ReadOnlyKernelArray.Of(a.ReadFlattened());
+        var bData = ReadOnlyKernelArray.Of(b.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -50643,8 +50643,8 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         var result = AutoTensorCache.RentOrAllocate<T>(a._shape);
-        var aData = a.GetFlattenedData();
-        var bData = b.GetFlattenedData();
+        var aData = ReadOnlyKernelArray.Of(a.ReadFlattened());
+        var bData = ReadOnlyKernelArray.Of(b.ReadFlattened());
         using var rDataLease = result.LeaseArray();
         var rData = rDataLease.Array;
 
@@ -51047,10 +51047,10 @@ public partial class CpuEngine : ITensorLevelEngine
         // Float fast path: fused diff^2 sum in a single pass, no intermediate allocations
         if (typeof(T) == typeof(float) && predictions.IsContiguous && targets.IsContiguous)
         {
-            using var pArrLease = predictions.LeaseArray();
-            var pArr = (float[])(object)pArrLease.Array;
-            using var tArrLease = targets.LeaseArray();
-            var tArr = (float[])(object)tArrLease.Array;
+            using var pArrLease = predictions.LeaseReadMemory();
+            var pArr = (float[])(object)ReadOnlyKernelArray.Of(pArrLease.Memory);
+            using var tArrLease = targets.LeaseReadMemory();
+            var tArr = (float[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
             int len = predictions.Length;
             float sumSq = 0f;
             for (int i = 0; i < len; i++)
@@ -51067,10 +51067,10 @@ public partial class CpuEngine : ITensorLevelEngine
         // Double fast path: same fused single-pass diff² sum.
         if (typeof(T) == typeof(double) && predictions.IsContiguous && targets.IsContiguous)
         {
-            using var pArrLease = predictions.LeaseArray();
-            var pArr = (double[])(object)pArrLease.Array;
-            using var tArrLease = targets.LeaseArray();
-            var tArr = (double[])(object)tArrLease.Array;
+            using var pArrLease = predictions.LeaseReadMemory();
+            var pArr = (double[])(object)ReadOnlyKernelArray.Of(pArrLease.Memory);
+            using var tArrLease = targets.LeaseReadMemory();
+            var tArr = (double[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
             int len = predictions.Length;
             double sumSq = 0.0;
             for (int i = 0; i < len; i++)
@@ -51130,10 +51130,10 @@ public partial class CpuEngine : ITensorLevelEngine
         // Float fast path: fused single-pass sum(|p - t|) / n
         if (typeof(T) == typeof(float) && predictions.IsContiguous && targets.IsContiguous)
         {
-            using var pArrLease = predictions.LeaseArray();
-            var pArr = (float[])(object)pArrLease.Array;
-            using var tArrLease = targets.LeaseArray();
-            var tArr = (float[])(object)tArrLease.Array;
+            using var pArrLease = predictions.LeaseReadMemory();
+            var pArr = (float[])(object)ReadOnlyKernelArray.Of(pArrLease.Memory);
+            using var tArrLease = targets.LeaseReadMemory();
+            var tArr = (float[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
             int len = predictions.Length;
             float sumAbs = 0f;
             for (int i = 0; i < len; i++)
@@ -51147,10 +51147,10 @@ public partial class CpuEngine : ITensorLevelEngine
         // Double fast path
         if (typeof(T) == typeof(double) && predictions.IsContiguous && targets.IsContiguous)
         {
-            using var pArrLease = predictions.LeaseArray();
-            var pArr = (double[])(object)pArrLease.Array;
-            using var tArrLease = targets.LeaseArray();
-            var tArr = (double[])(object)tArrLease.Array;
+            using var pArrLease = predictions.LeaseReadMemory();
+            var pArr = (double[])(object)ReadOnlyKernelArray.Of(pArrLease.Memory);
+            using var tArrLease = targets.LeaseReadMemory();
+            var tArr = (double[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
             int len = predictions.Length;
             double sumAbs = 0.0;
             for (int i = 0; i < len; i++)
@@ -51208,10 +51208,10 @@ public partial class CpuEngine : ITensorLevelEngine
         // Float fast path: fused Huber loss over contiguous arrays.
         if (typeof(T) == typeof(float) && predictions.IsContiguous && targets.IsContiguous)
         {
-            using var pArrLease = predictions.LeaseArray();
-            var pArr = (float[])(object)pArrLease.Array;
-            using var tArrLease = targets.LeaseArray();
-            var tArr = (float[])(object)tArrLease.Array;
+            using var pArrLease = predictions.LeaseReadMemory();
+            var pArr = (float[])(object)ReadOnlyKernelArray.Of(pArrLease.Memory);
+            using var tArrLease = targets.LeaseReadMemory();
+            var tArr = (float[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
             int len = predictions.Length;
             float deltaF = (float)delta;
             float halfDelta = 0.5f * deltaF;
@@ -51232,10 +51232,10 @@ public partial class CpuEngine : ITensorLevelEngine
         // Double fast path
         if (typeof(T) == typeof(double) && predictions.IsContiguous && targets.IsContiguous)
         {
-            using var pArrLease = predictions.LeaseArray();
-            var pArr = (double[])(object)pArrLease.Array;
-            using var tArrLease = targets.LeaseArray();
-            var tArr = (double[])(object)tArrLease.Array;
+            using var pArrLease = predictions.LeaseReadMemory();
+            var pArr = (double[])(object)ReadOnlyKernelArray.Of(pArrLease.Memory);
+            using var tArrLease = targets.LeaseReadMemory();
+            var tArr = (double[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
             int len = predictions.Length;
             double halfDelta = 0.5 * delta;
             double sum = 0.0;
@@ -51306,10 +51306,10 @@ public partial class CpuEngine : ITensorLevelEngine
         // Float fast path: fused stable BCE.
         if (typeof(T) == typeof(float) && logits.IsContiguous && targets.IsContiguous)
         {
-            using var lArrLease = logits.LeaseArray();
-            var lArr = (float[])(object)lArrLease.Array;
-            using var tArrLease = targets.LeaseArray();
-            var tArr = (float[])(object)tArrLease.Array;
+            using var lArrLease = logits.LeaseReadMemory();
+            var lArr = (float[])(object)ReadOnlyKernelArray.Of(lArrLease.Memory);
+            using var tArrLease = targets.LeaseReadMemory();
+            var tArr = (float[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
             int len = logits.Length;
             float sumF = 0f;
             for (int i = 0; i < len; i++)
@@ -51329,10 +51329,10 @@ public partial class CpuEngine : ITensorLevelEngine
         // Double fast path: same numerically stable form, inline arithmetic.
         if (typeof(T) == typeof(double) && logits.IsContiguous && targets.IsContiguous)
         {
-            using var lArrLease = logits.LeaseArray();
-            var lArr = (double[])(object)lArrLease.Array;
-            using var tArrLease = targets.LeaseArray();
-            var tArr = (double[])(object)tArrLease.Array;
+            using var lArrLease = logits.LeaseReadMemory();
+            var lArr = (double[])(object)ReadOnlyKernelArray.Of(lArrLease.Memory);
+            using var tArrLease = targets.LeaseReadMemory();
+            var tArr = (double[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
             int len = logits.Length;
             double sumD = 0.0;
             for (int i = 0; i < len; i++)
@@ -51411,10 +51411,10 @@ public partial class CpuEngine : ITensorLevelEngine
         if (!logits.IsContiguous) logits = logits.Contiguous();
         var targetsOrig = targets;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!targets.IsContiguous) targets = targets.Contiguous();
-        using var logitDataLease = logits.LeaseArray();
-        var logitData = logitDataLease.Array;
-        using var targetDataLease = targets.LeaseArray();
-        var targetData = targetDataLease.Array;
+        using var logitDataLease = logits.LeaseReadMemory();
+        var logitData = ReadOnlyKernelArray.Of(logitDataLease.Memory);
+        using var targetDataLease = targets.LeaseReadMemory();
+        var targetData = ReadOnlyKernelArray.Of(targetDataLease.Memory);
 
         for (int b = 0; b < batchSize; b++)
         {
@@ -51455,8 +51455,8 @@ public partial class CpuEngine : ITensorLevelEngine
         int batchSize = logProbs._shape[0];
         int numClasses = logProbs._shape[1];
         T totalLoss = numOps.Zero;
-        var lpData = logProbs.GetFlattenedData();
-        var tData = targets.GetFlattenedData();
+        var lpData = ReadOnlyKernelArray.Of(logProbs.ReadFlattened());
+        var tData = ReadOnlyKernelArray.Of(targets.ReadFlattened());
 
         for (int b = 0; b < batchSize; b++)
         {
@@ -51583,8 +51583,8 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             const double alpha = 1.6732632423543772;
             const double scale = 1.0507009873554805;
-            using var dSrcLease = tensor.LeaseArray();
-            var dSrc = (double[])(object)dSrcLease.Array;
+            using var dSrcLease = tensor.LeaseReadMemory();
+            var dSrc = (double[])(object)ReadOnlyKernelArray.Of(dSrcLease.Memory);
             using var dDstLease = result.LeaseArray();
             var dDst = (double[])(object)dDstLease.Array;
             for (int i = 0; i < tensor.Length; i++)
@@ -51652,8 +51652,8 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         if (typeof(T) == typeof(double))
         {
-            using var dSrcLease = tensor.LeaseArray();
-            var dSrc = (double[])(object)dSrcLease.Array;
+            using var dSrcLease = tensor.LeaseReadMemory();
+            var dSrc = (double[])(object)ReadOnlyKernelArray.Of(dSrcLease.Memory);
             using var dDstLease = result.LeaseArray();
             var dDst = (double[])(object)dDstLease.Array;
             for (int i = 0; i < tensor.Length; i++)
@@ -51722,8 +51722,8 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         else if (typeof(T) == typeof(double))
         {
-            using var dSrcLease = tensor.LeaseArray();
-            var dSrc = (double[])(object)dSrcLease.Array;
+            using var dSrcLease = tensor.LeaseReadMemory();
+            var dSrc = (double[])(object)ReadOnlyKernelArray.Of(dSrcLease.Memory);
             using var dDstLease = result.LeaseArray();
             var dDst = (double[])(object)dDstLease.Array;
             for (int i = 0; i < length; i++)
@@ -51777,10 +51777,10 @@ public partial class CpuEngine : ITensorLevelEngine
 
         if (typeof(T) == typeof(float))
         {
-            using var fSrcLease = tensor.LeaseArray();
-            var fSrc = (float[])(object)fSrcLease.Array;
-            using var fAlphaLease = alpha.LeaseArray();
-            var fAlpha = (float[])(object)fAlphaLease.Array;
+            using var fSrcLease = tensor.LeaseReadMemory();
+            var fSrc = (float[])(object)ReadOnlyKernelArray.Of(fSrcLease.Memory);
+            using var fAlphaLease = alpha.LeaseReadMemory();
+            var fAlpha = (float[])(object)ReadOnlyKernelArray.Of(fAlphaLease.Memory);
             using var fDstLease = result.LeaseArray();
             var fDst = (float[])(object)fDstLease.Array;
             if (channels == tensor.Length)
@@ -51800,10 +51800,10 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         else if (typeof(T) == typeof(double))
         {
-            using var dSrcLease = tensor.LeaseArray();
-            var dSrc = (double[])(object)dSrcLease.Array;
-            using var dAlphaLease = alpha.LeaseArray();
-            var dAlpha = (double[])(object)dAlphaLease.Array;
+            using var dSrcLease = tensor.LeaseReadMemory();
+            var dSrc = (double[])(object)ReadOnlyKernelArray.Of(dSrcLease.Memory);
+            using var dAlphaLease = alpha.LeaseReadMemory();
+            var dAlpha = (double[])(object)ReadOnlyKernelArray.Of(dAlphaLease.Memory);
             using var dDstLease = result.LeaseArray();
             var dDst = (double[])(object)dDstLease.Array;
             if (channels == tensor.Length)
@@ -52233,8 +52233,8 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(float) && rank == 2 && padding.Length >= 4 && tensor.IsContiguous)
         {
             float fVal = value is not null ? (float)(object)value : 0f;
-            using var srcArrLease = tensor.LeaseArray();
-            var srcArr = (float[])(object)srcArrLease.Array;
+            using var srcArrLease = tensor.LeaseReadMemory();
+            var srcArr = (float[])(object)ReadOnlyKernelArray.Of(srcArrLease.Memory);
             using var dstArrLease = result.LeaseArray();
             var dstArr = (float[])(object)dstArrLease.Array;
             int srcRows = tensor._shape[0], srcCols = tensor._shape[1];
@@ -52255,8 +52255,8 @@ public partial class CpuEngine : ITensorLevelEngine
         else if (typeof(T) == typeof(double) && rank == 2 && padding.Length >= 4 && tensor.IsContiguous)
         {
             double dVal = value is not null ? (double)(object)value : 0.0;
-            using var srcArrLease = tensor.LeaseArray();
-            var srcArr = (double[])(object)srcArrLease.Array;
+            using var srcArrLease = tensor.LeaseReadMemory();
+            var srcArr = (double[])(object)ReadOnlyKernelArray.Of(srcArrLease.Memory);
             using var dstArrLease = result.LeaseArray();
             var dstArr = (double[])(object)dstArrLease.Array;
             int srcRows = tensor._shape[0], srcCols = tensor._shape[1];
@@ -52332,7 +52332,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var inputArrayKeep49045 = new KeepAliveScope(input);
         using var outputArrayKeep49046 = new KeepAliveScope(output);
         if (typeof(T) == typeof(float)
-            && input.GetDataArrayUnmarked() is float[] inArr
+            && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is float[] inArr
             && output.GetDataArrayUnmarked() is float[] outArr)
         {
             int total = n * c;
@@ -52374,7 +52374,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var inputArrayKeep49085 = new KeepAliveScope(input);
         using var outputArrayKeep49086 = new KeepAliveScope(output);
         if (typeof(T) == typeof(double)
-            && input.GetDataArrayUnmarked() is double[] inArrD
+            && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is double[] inArrD
             && output.GetDataArrayUnmarked() is double[] outArrD)
         {
             int total = n * c;
@@ -52414,7 +52414,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         var numOps = MathHelper.GetNumericOperations<T>();
-        var inData = input.GetFlattenedData();
+        var inData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         using var outDataLease = output.LeaseArray();
         var outData = outDataLease.Array;
         int totalBC = n * c;
@@ -52505,7 +52505,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int batch = input._shape[0], channels = input._shape[1], width = input._shape[2];
         int outW = (width - kernelSize) / stride + 1;
         var result = TensorAllocator.Rent<T>([batch, channels, outW]);
-        var inData = input.GetFlattenedData();
+        var inData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         using var outDataLease = result.LeaseArray();
         var outData = outDataLease.Array;
 
@@ -52576,7 +52576,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int outW = (width - kernelSize) / stride + 1;
         var result = TensorAllocator.Rent<T>([batch, channels, outW]);
         var indices = new int[batch * channels * outW];
-        var inData = input.GetFlattenedData();
+        var inData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         using var outDataLease = result.LeaseArray();
         var outData = outDataLease.Array;
 
@@ -52628,7 +52628,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var numOps = MathHelper.GetNumericOperations<T>();
         T mean = IsLowPrecisionFloat<T>()
-            ? LowPrecisionMean(tensor.GetFlattenedData(), tensor.Length)
+            ? LowPrecisionMean(ReadOnlyKernelArray.Of(tensor.ReadFlattened()), tensor.Length)
             : numOps.Divide(TensorSum(tensor), numOps.FromDouble(tensor.Length));
         var result = new Tensor<T>(new[] { mean }, [1]);
         DifferentiableOps.RecordUnary("Mean", result, tensor, BackwardFunctions<T>.MeanBackward);
@@ -52810,7 +52810,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int outH = outputSize[0], outW = outputSize[1];
         var result = TensorAllocator.Rent<T>([n, c, outH, outW]);
         var argmax = new int[n * c * outH * outW];
-        var inData = input.GetFlattenedData();
+        var inData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         // The rented tensor's own storage at its offset; GetDataArray copies a pool-padded one, losing the writes.
         var outData = result.GetCpuBackingForContiguousWrite(out int outOff)
             ?? throw new InvalidOperationException("A freshly rented CPU tensor has no contiguous host storage.");
@@ -52931,7 +52931,7 @@ public partial class CpuEngine : ITensorLevelEngine
     [MethodImpl(Hot)]
     private static void CopyTensorRegion<T>(Tensor<T> src, Tensor<T> dst, int[] padding, int rank)
     {
-        var srcData = src.GetFlattenedData();
+        var srcData = ReadOnlyKernelArray.Of(src.ReadFlattened());
         using var dstDataLease = dst.LeaseArray();
         var dstData = dstDataLease.Array;
         var srcShape = src._shape;
@@ -55545,7 +55545,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             var lowInput = input.IsContiguous ? input : input.Contiguous();
             return TensorAllocator.Rent<T>(input._shape,
-                LowPrecisionSoftmax(lowInput.GetFlattenedData(), rows, cols, 1, LowPrecisionSoftmaxForm.Softmax));
+                LowPrecisionSoftmax(ReadOnlyKernelArray.Of(lowInput.ReadFlattened()), rows, cols, 1, LowPrecisionSoftmaxForm.Softmax));
         }
 
         for (int r = 0; r < rows; r++)
@@ -56547,10 +56547,10 @@ public partial class CpuEngine : ITensorLevelEngine
         int outer = input.Length / sliceSize;
 
         var result = new Tensor<T>(input._shape);
-        using var inDataLease = input.LeaseArray();
-        var inData = inDataLease.Array;
-        using var filtDataLease = filter.LeaseArray();
-        var filtData = filtDataLease.Array;
+        using var inDataLease = input.LeaseReadMemory();
+        var inData = ReadOnlyKernelArray.Of(inDataLease.Memory);
+        using var filtDataLease = filter.LeaseReadMemory();
+        var filtData = ReadOnlyKernelArray.Of(filtDataLease.Memory);
         using var outDataLease = result.LeaseArray();
         var outData = outDataLease.Array;
 
@@ -56701,8 +56701,8 @@ public partial class CpuEngine : ITensorLevelEngine
         newShape[rank - 1] = h;
 
         var result = new Tensor<Complex<T>>(newShape);
-        using var srcArrLease = input.LeaseArray();
-        var srcArr = srcArrLease.Array;
+        using var srcArrLease = input.LeaseReadMemory();
+        var srcArr = ReadOnlyKernelArray.Of(srcArrLease.Memory);
         using var dstArrLease = result.LeaseArray();
         var dstArr = dstArrLease.Array;
 
@@ -56829,8 +56829,8 @@ public partial class CpuEngine : ITensorLevelEngine
             newShape[i] = input._shape[perm[i]];
 
         var result = new Tensor<T>(newShape);
-        using var srcArrLease = input.LeaseArray();
-        var srcArr = srcArrLease.Array;
+        using var srcArrLease = input.LeaseReadMemory();
+        var srcArr = ReadOnlyKernelArray.Of(srcArrLease.Memory);
         using var dstArrLease = result.LeaseArray();
         var dstArr = dstArrLease.Array;
 
@@ -56874,8 +56874,8 @@ public partial class CpuEngine : ITensorLevelEngine
             newShape[i] = input._shape[perm[i]];
 
         var result = new Tensor<Complex<T>>(newShape);
-        using var srcArrLease = input.LeaseArray();
-        var srcArr = srcArrLease.Array;
+        using var srcArrLease = input.LeaseReadMemory();
+        var srcArr = ReadOnlyKernelArray.Of(srcArrLease.Memory);
         using var dstArrLease = result.LeaseArray();
         var dstArr = dstArrLease.Array;
 
