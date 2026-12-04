@@ -13,7 +13,7 @@ using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Tests.Engines.OpParity;
 
-public static class OpParityRegistry
+public static partial class OpParityRegistry
 {
     /// <summary>Every registered parity case (the ViT-path localization set + the broad
     /// elementwise/reduction batch). Tests and the coverage audit run over this.</summary>
@@ -43,7 +43,8 @@ public static class OpParityRegistry
         .Concat(WithGraphExpectation(TensorPredicatePending(), GraphCaptureExpectation.MixedElementTypes))
         .Concat(WithGraphExpectation(IntegerIndexPending(), GraphCaptureExpectation.MixedElementTypes))
         .Concat(WithGraphExpectation(DeterministicDiscretePending(), GraphCaptureExpectation.MixedElementTypes))
-        .Concat(RandomAndHostContractPending()).Concat(OutputContractCases()).Concat(TorchModelOps());
+        .Concat(RandomAndHostContractPending()).Concat(OutputContractCases()).Concat(TorchModelOps())
+        .Concat(CoverageBatchA()).Concat(CoverageBatchB()).Concat(CoverageBatchC()).Concat(CoverageBatchD());
 
     private static IEnumerable<OpCase> WithGraphExpectation(
         IEnumerable<OpCase> cases,
