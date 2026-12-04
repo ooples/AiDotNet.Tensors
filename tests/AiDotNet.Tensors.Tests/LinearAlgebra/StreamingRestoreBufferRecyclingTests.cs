@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Simd;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -290,7 +291,7 @@ public class StreamingRestoreBufferRecyclingTests
             // restore of this length receives exactly it.
             var target = weights.First(w => w.DataVector.Length == 0);
             WeightRegistry.Materialize(target);
-            var installed = target.GetReadOnlyDataArray();
+            var installed = ReadOnlyKernelArray.Of(target.ReadRealized());
             Assert.Same(pooled, installed);
             Assert.True(SimdGemm.WeightArrayVersionOf(installed) > versionBefore,
                 "A recycled array was installed without bumping its cache version.");
@@ -327,7 +328,7 @@ public class StreamingRestoreBufferRecyclingTests
 
             var target = weights.First(w => w.DataVector.Length == 0);
             WeightRegistry.Materialize(target);
-            Assert.Same(pooled, target.GetReadOnlyDataArray());
+            Assert.Same(pooled, ReadOnlyKernelArray.Of(target.ReadRealized()));
             Assert.NotEqual(uploadedAt, target.GpuCacheVersion);
         }
         finally

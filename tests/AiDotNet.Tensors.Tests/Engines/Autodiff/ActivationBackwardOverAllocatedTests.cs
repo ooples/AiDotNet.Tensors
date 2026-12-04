@@ -3,7 +3,7 @@
 // backing-array length) while writing into a result buffer sized to the tensor's LOGICAL length.
 // Under a GradientTape the activation's forward output is POOL-allocated, and the pool hands back a
 // backing array rounded UP to a bucket size — physically longer than the logical Length, yet with
-// _storage.Length == Length so GetFlattenedData returns that oversized array. The unchecked AVX
+// _storage.Length == Length so the flattened read hands the kernel that oversized array. The unchecked AVX
 // store in the backward kernel then wrote PAST the logical-sized result buffer -> AccessViolation.
 //
 // Discovered via a downstream standard-transformer block (attention intermediates cycle the pool, then

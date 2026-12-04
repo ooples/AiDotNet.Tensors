@@ -1,5 +1,6 @@
 using System;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
 
@@ -78,10 +79,10 @@ internal static class LinalgScalars
         var signData = signDataLease.Array;
         using var laDataLease = logAbs.LeaseArray();
         var laData = laDataLease.Array;
-        using var luDataLease = lu.LeaseArray();
-        var luData = luDataLease.Array;
-        using var pivDataLease = pivots.LeaseArray();
-        var pivData = pivDataLease.Array;
+        using var luDataLease = lu.LeaseReadMemory();
+        var luData = ReadOnlyKernelArray.Of(luDataLease.Memory);
+        using var pivDataLease = pivots.LeaseReadMemory();
+        var pivData = ReadOnlyKernelArray.Of(pivDataLease.Memory);
 
         int batch = 1;
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
@@ -136,8 +137,8 @@ internal static class LinalgScalars
         var result = new Tensor<int>(outShape);
         using var rDataLease = result.LeaseArray();
         var rData = rDataLease.Array;
-        using var sDataLease = svd.S.LeaseArray();
-        var sData = sDataLease.Array;
+        using var sDataLease = svd.S.LeaseReadMemory();
+        var sData = ReadOnlyKernelArray.Of(sDataLease.Memory);
 
         int batch = 1;
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
@@ -180,8 +181,8 @@ internal static class LinalgScalars
             int m = input.Shape[rank - 2];
             int n = input.Shape[rank - 1];
             int k = Math.Min(m, n);
-            using var sDataLease = svd.S.LeaseArray();
-            var sData = sDataLease.Array;
+            using var sDataLease = svd.S.LeaseReadMemory();
+            var sData = ReadOnlyKernelArray.Of(sDataLease.Memory);
             int batch = 1;
             for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
 
@@ -250,10 +251,10 @@ internal static class LinalgScalars
             var inv = LinalgInverses.Inv(input);
             var aNorm = LinalgNorms.MatrixNorm(input, pOrd, null!, false);
             var iNorm = LinalgNorms.MatrixNorm(inv, pOrd, null!, false);
-            using var anDataLease = aNorm.LeaseArray();
-            var anData = anDataLease.Array;
-            using var inDataLease = iNorm.LeaseArray();
-            var inData = inDataLease.Array;
+            using var anDataLease = aNorm.LeaseReadMemory();
+            var anData = ReadOnlyKernelArray.Of(anDataLease.Memory);
+            using var inDataLease = iNorm.LeaseReadMemory();
+            var inData = ReadOnlyKernelArray.Of(inDataLease.Memory);
             for (int b = 0; b < rData.Length; b++)
                 rData[b] = FromDouble<T>(ToDouble(anData[b]) * ToDouble(inData[b]));
         }

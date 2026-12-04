@@ -52,7 +52,7 @@ public class GeometryCompiledTrainingGradientTests
             {
                 var loss = forward(AiDotNetEngine.Current);
                 var grads = tape.ComputeGradients(loss, parameters);
-                for (int i = 0; i < parameters.Length; i++) expected[i] = grads[parameters[i]].GetFlattenedData();
+                for (int i = 0; i < parameters.Length; i++) expected[i] = grads[parameters[i]].ReadFlattened().ToArray();
             }
 
             ICompiledTrainingPlan<float> plan;

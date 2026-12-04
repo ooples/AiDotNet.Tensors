@@ -242,7 +242,7 @@ internal static class StreamingStoreCodec
     /// and are quantized in parallel for paper-scale weights.
     /// </summary>
     internal static void EncodeInt8TransposedFloat(
-        float[] src, byte[] dst, int sourceRows, int sourceColumns)
+        ReadOnlyMemory<float> src, byte[] dst, int sourceRows, int sourceColumns)
     {
         if (sourceRows <= 0 || sourceColumns <= 0 || (long)sourceRows * sourceColumns != src.Length)
             throw new ArgumentException("int8 transposed encode dimensions must match src.Length.", nameof(src));
@@ -257,6 +257,7 @@ internal static class StreamingStoreCodec
         int blockCount = (sourceColumns + columnBlock - 1) / columnBlock;
         Helpers.CpuParallelSettings.LightweightParallel(blockCount, src.Length, block =>
         {
+            var values = src.Span;
             int columnStart = block * columnBlock;
             int width = Math.Min(columnBlock, sourceColumns - columnStart);
             var maxima = new float[width];
@@ -267,7 +268,7 @@ internal static class StreamingStoreCodec
                 for (int column = 0; column < width; column++)
                 {
                     int sourceIndex = sourceBase + column;
-                    float value = src[sourceIndex];
+                    float value = values[sourceIndex];
                     if (float.IsNaN(value) || float.IsInfinity(value))
                         throw new ArgumentException(
                             $"int8 streaming-store encoder cannot encode non-finite value at index {sourceIndex} (got {value}).",
@@ -292,7 +293,7 @@ internal static class StreamingStoreCodec
                 {
                     int outputRow = columnStart + column;
                     dst[dataOff + outputRow * sourceRows + inputRow]
-                        = QuantOne(src[sourceBase + column], inverses[column]);
+                        = QuantOne(values[sourceBase + column], inverses[column]);
                 }
             }
         });
@@ -300,7 +301,7 @@ internal static class StreamingStoreCodec
 
     /// <summary>fp64 counterpart of <see cref="EncodeInt8TransposedFloat"/>.</summary>
     internal static void EncodeInt8TransposedDouble(
-        double[] src, byte[] dst, int sourceRows, int sourceColumns)
+        ReadOnlyMemory<double> src, byte[] dst, int sourceRows, int sourceColumns)
     {
         if (sourceRows <= 0 || sourceColumns <= 0 || (long)sourceRows * sourceColumns != src.Length)
             throw new ArgumentException("int8 transposed encode dimensions must match src.Length.", nameof(src));
@@ -311,6 +312,7 @@ internal static class StreamingStoreCodec
         int blockCount = (sourceColumns + columnBlock - 1) / columnBlock;
         Helpers.CpuParallelSettings.LightweightParallel(blockCount, src.Length, block =>
         {
+            var values = src.Span;
             int columnStart = block * columnBlock;
             int width = Math.Min(columnBlock, sourceColumns - columnStart);
             var maxima = new double[width];
@@ -321,7 +323,7 @@ internal static class StreamingStoreCodec
                 for (int column = 0; column < width; column++)
                 {
                     int sourceIndex = sourceBase + column;
-                    double value = src[sourceIndex];
+                    double value = values[sourceIndex];
                     if (double.IsNaN(value) || double.IsInfinity(value))
                         throw new ArgumentException(
                             $"int8 streaming-store encoder cannot encode non-finite value at index {sourceIndex} (got {value}).",
@@ -346,7 +348,7 @@ internal static class StreamingStoreCodec
                 {
                     int outputRow = columnStart + column;
                     dst[dataOff + outputRow * sourceRows + inputRow]
-                        = QuantOne(src[sourceBase + column], inverses[column]);
+                        = QuantOne(values[sourceBase + column], inverses[column]);
                 }
             }
         });
@@ -525,7 +527,7 @@ internal static class StreamingStoreCodec
     /// bytes and can therefore be encoded independently in parallel.
     /// </summary>
     internal static void EncodeInt4TransposedFloat(
-        float[] src, byte[] dst, int sourceRows, int sourceColumns, int groupSize)
+        ReadOnlyMemory<float> src, byte[] dst, int sourceRows, int sourceColumns, int groupSize)
     {
         if (sourceRows <= 0 || sourceColumns <= 0 || (long)sourceRows * sourceColumns != src.Length)
             throw new ArgumentException("int4 transposed encode dimensions must match src.Length.", nameof(src));
@@ -551,6 +553,7 @@ internal static class StreamingStoreCodec
             int blockCount = (sourceColumns + columnBlock - 1) / columnBlock;
             Helpers.CpuParallelSettings.LightweightParallel(blockCount, count, block =>
             {
+                var values = src.Span;
                 int columnStart = block * columnBlock;
                 int width = Math.Min(columnBlock, sourceColumns - columnStart);
                 var maxima = new float[width];
@@ -565,7 +568,7 @@ internal static class StreamingStoreCodec
                         for (int column = 0; column < width; column++)
                         {
                             int sourceIndex = sourceBase + column;
-                            float value = src[sourceIndex];
+                            float value = values[sourceIndex];
                             if (float.IsNaN(value) || float.IsInfinity(value))
                                 throw new ArgumentException(
                                     $"int4 streaming-store encoder cannot encode non-finite value at index {sourceIndex} (got {value}).",
@@ -590,7 +593,7 @@ internal static class StreamingStoreCodec
                         {
                             int transposedIndex = (columnStart + column) * sourceRows + inputRow;
                             PackNibble(dst, dataOff, transposedIndex,
-                                QuantOneInt4(src[sourceBase + column], inverses[column]));
+                                QuantOneInt4(values[sourceBase + column], inverses[column]));
                         }
                     }
                 }
@@ -600,6 +603,7 @@ internal static class StreamingStoreCodec
 
         void EncodeGroup(int group)
         {
+            var values = src.Span;
             int baseI = group * groupSize;
             int len = Math.Min(groupSize, count - baseI);
             float amax = 0f;
@@ -608,7 +612,7 @@ internal static class StreamingStoreCodec
                 int transposedIndex = baseI + j;
                 int sourceIndex = (transposedIndex % sourceRows) * sourceColumns
                     + transposedIndex / sourceRows;
-                float value = src[sourceIndex];
+                float value = values[sourceIndex];
                 if (float.IsNaN(value) || float.IsInfinity(value))
                     throw new ArgumentException(
                         $"int4 streaming-store encoder cannot encode non-finite value at index {sourceIndex} (got {value}).",
@@ -625,7 +629,7 @@ internal static class StreamingStoreCodec
                 int transposedIndex = baseI + j;
                 int sourceIndex = (transposedIndex % sourceRows) * sourceColumns
                     + transposedIndex / sourceRows;
-                PackNibble(dst, dataOff, transposedIndex, QuantOneInt4(src[sourceIndex], inv));
+                PackNibble(dst, dataOff, transposedIndex, QuantOneInt4(values[sourceIndex], inv));
             }
         }
 
@@ -637,7 +641,7 @@ internal static class StreamingStoreCodec
 
     /// <summary>fp64 counterpart of <see cref="EncodeInt4TransposedFloat"/>.</summary>
     internal static void EncodeInt4TransposedDouble(
-        double[] src, byte[] dst, int sourceRows, int sourceColumns, int groupSize)
+        ReadOnlyMemory<double> src, byte[] dst, int sourceRows, int sourceColumns, int groupSize)
     {
         if (sourceRows <= 0 || sourceColumns <= 0 || (long)sourceRows * sourceColumns != src.Length)
             throw new ArgumentException("int4 transposed encode dimensions must match src.Length.", nameof(src));
@@ -660,6 +664,7 @@ internal static class StreamingStoreCodec
             int blockCount = (sourceColumns + columnBlock - 1) / columnBlock;
             Helpers.CpuParallelSettings.LightweightParallel(blockCount, count, block =>
             {
+                var values = src.Span;
                 int columnStart = block * columnBlock;
                 int width = Math.Min(columnBlock, sourceColumns - columnStart);
                 var maxima = new double[width];
@@ -674,7 +679,7 @@ internal static class StreamingStoreCodec
                         for (int column = 0; column < width; column++)
                         {
                             int sourceIndex = sourceBase + column;
-                            double value = src[sourceIndex];
+                            double value = values[sourceIndex];
                             if (double.IsNaN(value) || double.IsInfinity(value))
                                 throw new ArgumentException(
                                     $"int4 streaming-store encoder cannot encode non-finite value at index {sourceIndex} (got {value}).",
@@ -699,7 +704,7 @@ internal static class StreamingStoreCodec
                         {
                             int transposedIndex = (columnStart + column) * sourceRows + inputRow;
                             PackNibble(dst, dataOff, transposedIndex,
-                                QuantOneInt4(src[sourceBase + column], inverses[column]));
+                                QuantOneInt4(values[sourceBase + column], inverses[column]));
                         }
                     }
                 }
@@ -709,6 +714,7 @@ internal static class StreamingStoreCodec
 
         void EncodeGroup(int group)
         {
+            var values = src.Span;
             int baseI = group * groupSize;
             int len = Math.Min(groupSize, count - baseI);
             double amax = 0.0;
@@ -717,7 +723,7 @@ internal static class StreamingStoreCodec
                 int transposedIndex = baseI + j;
                 int sourceIndex = (transposedIndex % sourceRows) * sourceColumns
                     + transposedIndex / sourceRows;
-                double value = src[sourceIndex];
+                double value = values[sourceIndex];
                 if (double.IsNaN(value) || double.IsInfinity(value))
                     throw new ArgumentException(
                         $"int4 streaming-store encoder cannot encode non-finite value at index {sourceIndex} (got {value}).",
@@ -734,7 +740,7 @@ internal static class StreamingStoreCodec
                 int transposedIndex = baseI + j;
                 int sourceIndex = (transposedIndex % sourceRows) * sourceColumns
                     + transposedIndex / sourceRows;
-                PackNibble(dst, dataOff, transposedIndex, QuantOneInt4(src[sourceIndex], inv));
+                PackNibble(dst, dataOff, transposedIndex, QuantOneInt4(values[sourceIndex], inv));
             }
         }
 

@@ -1,4 +1,5 @@
 using System;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Solvers;
 
@@ -24,8 +25,8 @@ internal static class IterativeSolvers
 
         using var aDLease = a.LeaseArray();
         var aD = aDLease.Array;
-        using var bDLease = b.LeaseArray();
-        var bD = bDLease.Array;
+        using var bDLease = b.LeaseReadMemory();
+        var bD = ReadOnlyKernelArray.Of(bDLease.Memory);
 
         // Start at x = 0.
         var x = new double[n];
@@ -142,8 +143,8 @@ internal static class IterativeSolvers
         int n = a.Shape[0];
         using var aDLease = a.LeaseArray();
         var aD = aDLease.Array;
-        using var bDLease = b.LeaseArray();
-        var bD = bDLease.Array;
+        using var bDLease = b.LeaseReadMemory();
+        var bD = ReadOnlyKernelArray.Of(bDLease.Memory);
 
         var x = new double[n];
         var r = new double[n];
@@ -285,8 +286,8 @@ internal static class IterativeSolvers
         var id = idLease.Array;
         for (int i = 0; i < v.Length; i++) id[i] = FromDouble<T>(v[i]);
         var result = precond(input);
-        using var rdLease = result.LeaseArray();
-        var rd = rdLease.Array;
+        using var rdLease = result.LeaseReadMemory();
+        var rd = ReadOnlyKernelArray.Of(rdLease.Memory);
         var o = new double[v.Length];
         for (int i = 0; i < v.Length; i++) o[i] = ToDouble(rd[i]);
         return o;

@@ -1,4 +1,5 @@
 using System;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 
@@ -101,12 +102,12 @@ internal static class SvdWrapper
         int m = input.Shape[inputRank - 2];
         int n = input.Shape[inputRank - 1];
 
-        using var uFLease = full.U.LeaseArray();
-        var uF = uFLease.Array;
-        using var sFLease = full.S.LeaseArray();
-        var sF = sFLease.Array;
-        using var vhFLease = full.Vh.LeaseArray();
-        var vhF = vhFLease.Array;
+        using var uFLease = full.U.LeaseReadMemory();
+        var uF = ReadOnlyKernelArray.Of(uFLease.Memory);
+        using var sFLease = full.S.LeaseReadMemory();
+        var sF = ReadOnlyKernelArray.Of(sFLease.Memory);
+        using var vhFLease = full.Vh.LeaseReadMemory();
+        var vhF = ReadOnlyKernelArray.Of(vhFLease.Memory);
         using var uDLease = U.LeaseArray();
         var uD = uDLease.Array;
         using var sDLease = S.LeaseArray();

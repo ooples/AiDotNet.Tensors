@@ -1,6 +1,7 @@
 using System;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
 using AiDotNet.Tensors.LinearAlgebra.Solvers;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
 
@@ -105,8 +106,8 @@ public static class LinalgMixedPrecision
     private static Tensor<float> CastDoubleToFloat(Tensor<double> src)
     {
         var dst = new Tensor<float>((int[])src._shape.Clone());
-        using var sdLease = src.LeaseArray();
-        var sd = sdLease.Array;
+        using var sdLease = src.LeaseReadMemory();
+        var sd = ReadOnlyKernelArray.Of(sdLease.Memory);
         using var ddLease = dst.LeaseArray();
         var dd = ddLease.Array;
         for (int i = 0; i < src.Length; i++) dd[i] = (float)sd[i];
@@ -116,8 +117,8 @@ public static class LinalgMixedPrecision
     private static Tensor<double> CastFloatToDouble(Tensor<float> src)
     {
         var dst = new Tensor<double>((int[])src._shape.Clone());
-        using var sdLease = src.LeaseArray();
-        var sd = sdLease.Array;
+        using var sdLease = src.LeaseReadMemory();
+        var sd = ReadOnlyKernelArray.Of(sdLease.Memory);
         using var ddLease = dst.LeaseArray();
         var dd = ddLease.Array;
         for (int i = 0; i < src.Length; i++) dd[i] = sd[i];
@@ -130,12 +131,12 @@ public static class LinalgMixedPrecision
     {
         // r = b - A·x, all at FP64. Supports vector and matrix b.
         var result = new Tensor<double>((int[])b._shape.Clone());
-        using var aDLease = a.LeaseArray();
-        var aD = aDLease.Array;
-        using var xDLease = x.LeaseArray();
-        var xD = xDLease.Array;
-        using var bDLease = b.LeaseArray();
-        var bD = bDLease.Array;
+        using var aDLease = a.LeaseReadMemory();
+        var aD = ReadOnlyKernelArray.Of(aDLease.Memory);
+        using var xDLease = x.LeaseReadMemory();
+        var xD = ReadOnlyKernelArray.Of(xDLease.Memory);
+        using var bDLease = b.LeaseReadMemory();
+        var bD = ReadOnlyKernelArray.Of(bDLease.Memory);
         using var rDLease = result.LeaseArray();
         var rD = rDLease.Array;
 
@@ -176,8 +177,8 @@ public static class LinalgMixedPrecision
     private static double NormF64(Tensor<double> t)
     {
         double s = 0;
-        using var dLease = t.LeaseArray();
-        var d = dLease.Array;
+        using var dLease = t.LeaseReadMemory();
+        var d = ReadOnlyKernelArray.Of(dLease.Memory);
         for (int i = 0; i < t.Length; i++) s += d[i] * d[i];
         return Math.Sqrt(s);
     }
@@ -186,8 +187,8 @@ public static class LinalgMixedPrecision
     {
         using var aDLease = a.LeaseArray();
         var aD = aDLease.Array;
-        using var bDLease = b.LeaseArray();
-        var bD = bDLease.Array;
+        using var bDLease = b.LeaseReadMemory();
+        var bD = ReadOnlyKernelArray.Of(bDLease.Memory);
         for (int i = 0; i < a.Length; i++) aD[i] += bD[i];
     }
 }

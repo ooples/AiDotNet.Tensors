@@ -135,7 +135,7 @@ public sealed class CompiledDevicePassThroughGradientTests
                 plan.Step();
                 for (int i = 0; i < parameters.Length; i++)
                 {
-                    var compiled = plan.Gradients[i].GetFlattenedData().ToArray();
+                    var compiled = plan.Gradients[i].ReadFlattened().ToArray();
                     for (int j = 0; j < compiled.Length; j++)
                         Assert.True(Math.Abs(compiled[j] - tape[i][j]) <= 1e-5f * Math.Max(1f, Math.Abs(tape[i][j])),
                             $"{name} step {step} input {i}[{j}]: tape {tape[i][j]} compiled {compiled[j]}");

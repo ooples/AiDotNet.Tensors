@@ -304,8 +304,8 @@ public class GradientTapeBenchmarks
         // 4. Measure raw SIMD kernel only (pointer-based, no Tensor overhead)
         unsafe
         {
-            var gArr = gradOutput.GetFlattenedData();
-            var iArr = input.GetFlattenedData();
+            var gArr = gradOutput.ReadFlattened().ToArray();
+            var iArr = input.ReadFlattened().ToArray();
             var oArr = new float[size];
             // Warmup
             fixed (float* gp = gArr, ip = iArr, op = oArr)

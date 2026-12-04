@@ -56,10 +56,10 @@ public class CompiledAddSubtractBackwardShapeTests
             using (var tape = new GradientTape<float>())
             {
                 var loss = Forward();
-                eagerLoss = loss.GetFlattenedData()[0];
+                eagerLoss = loss.ReadFlattened().ToArray()[0];
                 var grads = tape.ComputeGradients(loss, new[] { a, b });
-                eagerA = (float[])grads[a].GetFlattenedData().Clone();
-                eagerB = (float[])grads[b].GetFlattenedData().Clone();
+                eagerA = grads[a].ReadFlattened().ToArray();
+                eagerB = grads[b].ReadFlattened().ToArray();
             }
 
             ICompiledTrainingPlan<float> plan;
@@ -75,12 +75,12 @@ public class CompiledAddSubtractBackwardShapeTests
                 Assert.Equal(eagerLoss, loss[0], 3);
                 Assert.Equal(aShape, plan.Gradients[0].Shape.ToArray());
                 Assert.Equal(bShape, plan.Gradients[1].Shape.ToArray());
-                AssertClose(eagerA, plan.Gradients[0].GetFlattenedData(), "a");
-                AssertClose(eagerB, plan.Gradients[1].GetFlattenedData(), "b");
+                AssertClose(eagerA, plan.Gradients[0].ReadFlattened().ToArray(), "a");
+                AssertClose(eagerB, plan.Gradients[1].ReadFlattened().ToArray(), "b");
 
                 // A second step must not stack on the first step's gradient.
                 plan.Step();
-                AssertClose(eagerB, plan.Gradients[1].GetFlattenedData(), "b (second step)");
+                AssertClose(eagerB, plan.Gradients[1].ReadFlattened().ToArray(), "b (second step)");
             }
             finally
             {
@@ -123,8 +123,8 @@ public class CompiledAddSubtractBackwardShapeTests
             {
                 var loss = Forward();
                 var grads = tape.ComputeGradients(loss, new[] { a, b });
-                eagerA = (float[])grads[a].GetFlattenedData().Clone();
-                eagerB = (float[])grads[b].GetFlattenedData().Clone();
+                eagerA = grads[a].ReadFlattened().ToArray();
+                eagerB = grads[b].ReadFlattened().ToArray();
             }
 
             ICompiledTrainingPlan<float> plan;
@@ -139,8 +139,8 @@ public class CompiledAddSubtractBackwardShapeTests
                 plan.Step();
                 Assert.Equal(a.Shape.ToArray(), plan.Gradients[0].Shape.ToArray());
                 Assert.Equal(b.Shape.ToArray(), plan.Gradients[1].Shape.ToArray());
-                AssertClose(eagerA, plan.Gradients[0].GetFlattenedData(), "a");
-                AssertClose(eagerB, plan.Gradients[1].GetFlattenedData(), "b");
+                AssertClose(eagerA, plan.Gradients[0].ReadFlattened().ToArray(), "a");
+                AssertClose(eagerB, plan.Gradients[1].ReadFlattened().ToArray(), "b");
             }
             finally
             {
@@ -184,8 +184,8 @@ public class CompiledAddSubtractBackwardShapeTests
             {
                 var loss = Forward();
                 var grads = tape.ComputeGradients(loss, new[] { v, c });
-                eagerV = (float[])grads[v].GetFlattenedData().Clone();
-                eagerC = (float[])grads[c].GetFlattenedData().Clone();
+                eagerV = grads[v].ReadFlattened().ToArray();
+                eagerC = grads[c].ReadFlattened().ToArray();
             }
 
             ICompiledTrainingPlan<float> plan;
@@ -200,8 +200,8 @@ public class CompiledAddSubtractBackwardShapeTests
                 plan.Step();
                 Assert.Equal(vShape, plan.Gradients[0].Shape.ToArray());
                 Assert.Equal(new[] { 1 }, plan.Gradients[1].Shape.ToArray());
-                AssertClose(eagerV, plan.Gradients[0].GetFlattenedData(), "v");
-                AssertClose(eagerC, plan.Gradients[1].GetFlattenedData(), "c");
+                AssertClose(eagerV, plan.Gradients[0].ReadFlattened().ToArray(), "v");
+                AssertClose(eagerC, plan.Gradients[1].ReadFlattened().ToArray(), "c");
             }
             finally
             {
@@ -244,8 +244,8 @@ public class CompiledAddSubtractBackwardShapeTests
             {
                 var loss = Forward();
                 var grads = tape.ComputeGradients(loss, new[] { a, b });
-                eagerA = (float[])grads[a].GetFlattenedData().Clone();
-                eagerB = (float[])grads[b].GetFlattenedData().Clone();
+                eagerA = grads[a].ReadFlattened().ToArray();
+                eagerB = grads[b].ReadFlattened().ToArray();
             }
 
             ICompiledTrainingPlan<float> plan;
@@ -260,10 +260,10 @@ public class CompiledAddSubtractBackwardShapeTests
                 plan.Step();
                 Assert.Equal(aShape, plan.Gradients[0].Shape.ToArray());
                 Assert.Equal(bShape, plan.Gradients[1].Shape.ToArray());
-                AssertClose(eagerA, plan.Gradients[0].GetFlattenedData(), "a");
-                AssertClose(eagerB, plan.Gradients[1].GetFlattenedData(), "b");
+                AssertClose(eagerA, plan.Gradients[0].ReadFlattened().ToArray(), "a");
+                AssertClose(eagerB, plan.Gradients[1].ReadFlattened().ToArray(), "b");
                 plan.Step();
-                AssertClose(eagerB, plan.Gradients[1].GetFlattenedData(), "b (second step)");
+                AssertClose(eagerB, plan.Gradients[1].ReadFlattened().ToArray(), "b (second step)");
             }
             finally
             {

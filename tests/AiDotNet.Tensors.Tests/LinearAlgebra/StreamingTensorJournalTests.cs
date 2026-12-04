@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -218,7 +219,7 @@ public sealed class StreamingTensorJournalTests
             Assert.Equal(new float[] { 1, 2, 3, 4 }, destination.ToArray());
             // Primed: a device copy exists, keyed by the host array (a registered parameter or an activation-cache
             // entry) or owned by the tensor's storage (an op result).
-            Assert.True(gpu.IsDeviceResidentArray(destination.GetReadOnlyDataArray()) || destination.TryGetGpuBuffer() is not null);
+            Assert.True(gpu.IsDeviceResidentArray(ReadOnlyKernelArray.Of(destination.ReadRealized())) || destination.TryGetGpuBuffer() is not null);
             int autogradVersion = destination.Version;
 
             using var journal = new StreamingTensorJournal<float>(16);

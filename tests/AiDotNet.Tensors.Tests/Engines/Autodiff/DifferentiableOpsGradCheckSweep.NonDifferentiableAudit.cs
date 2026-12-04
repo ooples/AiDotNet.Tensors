@@ -481,14 +481,14 @@ public partial class DifferentiableOpsGradCheckSweep
     {
         // What the op writes in place goes back after the call, so every call sees the arguments it was given.
         var written = InPlaceArguments.TryGetValue(m.Name, out var positions)
-            ? positions.Select(index => (Tensor: (Tensor<double>)args[index], Saved: ((Tensor<double>)args[index]).GetFlattenedData().ToArray())).ToArray()
+            ? positions.Select(index => (Tensor: (Tensor<double>)args[index], Saved: ((Tensor<double>)args[index]).ReadFlattened().ToArray())).ToArray()
             : [];
         try
         {
             using var _ = new NoGradScope<double>();
             var output = InvokeOutput<double>(_engine, m, args);
             double sum = 0;
-            var flat = output.GetFlattenedData();
+            var flat = output.ReadFlattened().ToArray();
             for (int i = 0; i < flat.Length; i++)
                 sum += flat[i] * (1.0 + 0.371293 * Math.Sin(1.7320508 * (i + 1)));
             return sum;

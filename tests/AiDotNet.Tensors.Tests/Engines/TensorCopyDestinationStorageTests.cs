@@ -119,7 +119,7 @@ public class TensorCopyAliasCompiledPlanTests
                 var alias = w1.Reshape(new[] { 12 });         // same storage, a different tensor object
                 engine.TensorCopy(TensorCopyDestinationStorageTests.Filled(new[] { 12 }, -1f), alias);
 
-                float expected = Loss().GetFlattenedData()[0];
+                float expected = Loss().ReadFlattened().ToArray()[0];
                 float compiled = plan.Step()[0];
                 Assert.True(Math.Abs(expected - compiled) <= 1e-3f * Math.Max(1f, Math.Abs(expected)),
                     $"compiled loss {compiled} after overwriting W1 through an alias; the eager loss is {expected}");
