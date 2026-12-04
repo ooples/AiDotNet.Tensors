@@ -2363,6 +2363,8 @@ static AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.ResidentParamet
 static AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.ResidentParameters.set -> void
 static AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.ShareStepScratch.get -> bool
 static AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.ShareStepScratch.set -> void
+static AiDotNet.Tensors.Engines.EngineOptions.AutoDetectGpu.get -> bool
+static AiDotNet.Tensors.Engines.EngineOptions.AutoDetectGpu.set -> void
 static AiDotNet.Tensors.Engines.EngineOptions.DisableGpu.get -> bool
 static AiDotNet.Tensors.Engines.EngineOptions.DisableGpu.set -> void
 static AiDotNet.Tensors.Engines.EngineOptions.Quiet.get -> bool

@@ -164,6 +164,19 @@ public static class AiDotNetEngine
         Volatile.Write(ref _deferredDetection, 1);
     }
 
+    /// <summary>
+    /// Withdraws a detection that is owed and has not run, unless a required backend still has to be checked. A GPU
+    /// engine already adopted stays.
+    /// </summary>
+    internal static void CancelDeferredGpuAutoDetection()
+    {
+        lock (_deferredLock)
+        {
+            if (global::AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend != GpuBackendType.None) return;
+            Volatile.Write(ref _deferredDetection, 0);
+        }
+    }
+
     /// <summary>Whether the module initializer's GPU detection has been requested and has not run yet.</summary>
     internal static bool IsGpuAutoDetectionDeferred => Volatile.Read(ref _deferredDetection) != 0;
 
@@ -182,6 +195,15 @@ public static class AiDotNetEngine
             if (Volatile.Read(ref _deferredDetection) == 0) return;
             if (_requiredDetectionFailure is { } failed && failed.Required == global::AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend)
                 failed.Failure.Throw();
+            // The GPU is an opt-in (EngineOptions.AutoDetectGpu, or a required backend, which names the GPU the caller
+            // wants). Without one the process stays on the CPU engine and loads no GPU runtime: picking whichever
+            // backend a machine happens to have changed results from one machine to the next.
+            if (!EngineOptions.AutoDetectGpu
+                && global::AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend == GpuBackendType.None)
+            {
+                Volatile.Write(ref _deferredDetection, 0);
+                return;
+            }
             t_completingDeferred = true;
             try
             {
@@ -250,9 +272,13 @@ public static class AiDotNetEngine
     /// // Use GPU (faster for float, fallback to CPU for other types)
     /// AiDotNetEngine.Current = new GpuEngine();
     ///
-    /// // Auto-detect (recommended)
+    /// // Auto-detect now
     /// AiDotNetEngine.AutoDetectAndConfigureGpu();
+    ///
+    /// // Or opt in once at startup: the first read of Current then detects the GPU
+    /// EngineOptions.AutoDetectGpu = true;
     /// </code>
+    /// The default is the CPU engine on every machine; a GPU is used only after one of the opt-ins above.
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException">Thrown when attempting to set to null.</exception>
