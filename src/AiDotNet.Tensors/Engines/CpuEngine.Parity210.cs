@@ -3846,7 +3846,7 @@ public partial class CpuEngine
 
     // The rank-one search's comparisons: right = false splits at x <= seq, right = true at x < seq. Both are false for
     // NaN, so a NaN value lands after every element, as it does at rank one.
-    private static void SearchSortedRows(float[] seq, float[] vals, int[] dst, int rows, int s, int v, bool right)
+    private static void SearchSortedRows([ReadOnlyOperand] float[] seq, [ReadOnlyOperand] float[] vals, int[] dst, int rows, int s, int v, bool right)
     {
         for (int r = 0; r < rows; r++)
             for (int j = 0; j < v; j++)
@@ -3863,7 +3863,7 @@ public partial class CpuEngine
             }
     }
 
-    private static void SearchSortedRows(double[] seq, double[] vals, int[] dst, int rows, int s, int v, bool right)
+    private static void SearchSortedRows([ReadOnlyOperand] double[] seq, [ReadOnlyOperand] double[] vals, int[] dst, int rows, int s, int v, bool right)
     {
         for (int r = 0; r < rows; r++)
             for (int j = 0; j < v; j++)

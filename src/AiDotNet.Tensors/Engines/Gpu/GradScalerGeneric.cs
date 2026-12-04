@@ -194,8 +194,8 @@ public sealed class GradScaler<T>
     public bool DetectOverflow(Tensor<T> grad)
     {
         if (grad is null) return false;
-        using var dataLease = grad.LeaseArray();
-        var data = dataLease.Array;
+        using var dataLease = grad.LeaseReadMemory();
+        var data = dataLease.Memory.Span;
         for (int i = 0; i < grad.Length; i++)
             if (HasOverflow(data[i])) return true;
         return false;
