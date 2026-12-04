@@ -52,7 +52,9 @@ public sealed class CompiledModelCache<T> : IDisposable
         }
 
         internal IEnumerable<TValue> Values => _entries.Values.Select(entry => entry.Value);
-        internal int Count => _entries.Count;
+        // Public on this private type (no API surface): diagnostics and consumers' tests count the cached plans
+        // through reflection by the plain property name, as they did when the caches were ConcurrentDictionary fields.
+        public int Count => _entries.Count;
         internal void Clear() => _entries.Clear();
     }
 

@@ -457,6 +457,17 @@ internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage
         return _data.GetDataArray();
     }
 
+    /// <summary>
+    /// The backing array for an operand the caller only READS (see <see cref="VectorBase{T}.GetReadOnlyDataArray"/>):
+    /// a copy-on-write peer or a read-only mapped weight may be read without detaching or throwing. Never write through it.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal T[] GetReadOnlyDataArray() => _data.GetReadOnlyDataArray();
+
+    /// <summary><see cref="GetReadOnlyDataArray"/> without the escape mark; see <see cref="VectorBase{T}.GetReadOnlyDataArrayUnmarked"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal T[] GetReadOnlyDataArrayUnmarked() => _data.GetReadOnlyDataArrayUnmarked();
+
     /// <summary><see cref="GetDataArray"/> without the escape mark; see <see cref="VectorBase{T}.GetDataArrayUnmarked"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal T[] GetDataArrayUnmarked()
