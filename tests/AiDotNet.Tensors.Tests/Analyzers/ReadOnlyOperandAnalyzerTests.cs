@@ -94,6 +94,8 @@ namespace Probe
     [InlineData("var v = Vector256.LoadUnsafe(ref x[0]); y[0] = v.GetElement(0);")]
     [InlineData("Kernels.Leaf(x, y, n); System.Threading.Tasks.Parallel.For(0, n, i => y[i] = x[i]);")]
     [InlineData("if (x == null || x is null || n > x.Length) return; y[0] = x[0];")]
+    [InlineData("if (x is null) throw new ArgumentNullException(nameof(x)); y[0] = x[0];")]
+    [InlineData("if (x is float[] f) y[0] = f[1];")]
     public void Reads_AreAllowed(string leaf) => Assert.True(Analyze(leaf: leaf).IsEmpty, Ids(Analyze(leaf: leaf)));
 
     [Theory]
@@ -122,6 +124,8 @@ namespace Probe
     [InlineData("System.Threading.Interlocked.Exchange(ref x[0], 1f);", "not [ReadOnlyOperand]")]
     [InlineData("Unsafe.AsRef(in x[0]) = 1f;", "made writable")]
     [InlineData("s_keep = x;", "stored outside")]
+    [InlineData("if (x is float[] f) f[0] = 2f;", "element store")]
+    [InlineData("object o = x; if (o is float[] { Length: > 0 } g) g[0] = 2f;", "element store")]
     public void Writes_AreErrors(string leaf, string misuse)
     {
         var hit = Analyze(leaf: leaf.Replace("s_keep", "Probe.Holder.Keep"), extra: "namespace Probe { internal static class Holder { internal static float[] Keep; } }");

@@ -324,6 +324,7 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
         // A tracked array, pointer or reference value: follow it to the place it is used.
         private void Classify(ExpressionSyntax start, string name, string origin)
         {
+            if (IsInsideNameof(start)) return;   // nameof(x) names the parameter; it does not touch the value
             _uses++;
             ExpressionSyntax node = start;
             while (true)
@@ -346,7 +347,11 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                         if (IsPointer(node)) { node = b; continue; }   // pointer arithmetic stays tracked
                         Deny(b, name, origin, "used in arithmetic"); return;
                     case BinaryExpressionSyntax cmp when IsComparison(cmp): return;
-                    case IsPatternExpressionSyntax: return;
+                    case IsPatternExpressionSyntax isPattern:
+                        // `x is float[] f` binds the same array to f: follow every variable the pattern declares.
+                        foreach (var designation in isPattern.Pattern.DescendantNodesAndSelf().OfType<SingleVariableDesignationSyntax>())
+                            if (_a.Model.GetDeclaredSymbol(designation, _a.Cancel) is ILocalSymbol bound) Track(bound, origin);
+                        return;
                     case ElementAccessExpressionSyntax ea when ea.Expression == node: ClassifyElement(ea, name, origin); return;
                     case PrefixUnaryExpressionSyntax deref when deref.IsKind(SyntaxKind.PointerIndirectionExpression): ClassifyElement(deref, name, origin); return;
                     case MemberAccessExpressionSyntax arrow when arrow.IsKind(SyntaxKind.PointerMemberAccessExpression): ClassifyElement(arrow, name, origin); return;
@@ -513,6 +518,16 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
         }
 
         private bool IsPointer(ExpressionSyntax e) => _a.Model.GetTypeInfo(e, _a.Cancel).Type is IPointerTypeSymbol or IFunctionPointerTypeSymbol;
+
+        private static bool IsInsideNameof(SyntaxNode node)
+        {
+            for (var n = node.Parent; n is not null and not StatementSyntax; n = n.Parent)
+            {
+                if (n is InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.Text: "nameof" } })
+                    return true;
+            }
+            return false;
+        }
 
         private static bool IsIncrementOrDecrement(SyntaxNode n) =>
             n.IsKind(SyntaxKind.PreIncrementExpression) || n.IsKind(SyntaxKind.PreDecrementExpression)
