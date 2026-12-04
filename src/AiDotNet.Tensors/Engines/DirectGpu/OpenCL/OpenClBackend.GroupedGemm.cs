@@ -5,7 +5,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 {
     // The jagged-rows grouped GEMM (IGroupedGemmBackend) on OpenCL, through PortableGroupedGemm and
     // GroupedGemmKernelTemplate's kernels, compiled on first need.
-    public sealed partial class OpenClBackend : IGroupedGemmBackend
+    public sealed partial class OpenClBackend : IGroupedGemmBackend, IDeviceOffsetsGroupedGemmBackend
     {
         // 0 not yet asked, 1 ready, 2 declined.
         private int _groupedGemmReady;
@@ -84,5 +84,13 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
         bool IGroupedGemmBackend.TryGroupedRowsWeightGrad(IGpuBuffer a, IGpuBuffer c, IGpuBuffer w, int[] ends, int m, int k, int n)
             => GroupedGemmReady && PortableGroupedGemm.TryWeightGrad(this, LaunchGroupedGemm, a, c, w, ends, m, k, n);
+
+        bool IDeviceOffsetsGroupedGemmBackend.TryGroupedRowsGemmFloatEnds(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, IGpuBuffer floatEnds,
+            int groups, int m, int n, int k, bool transposeB)
+            => GroupedGemmReady && PortableGroupedGemm.TryForwardFloatEnds(LaunchGroupedGemm, a, b, y, floatEnds, groups, m, n, k, transposeB);
+
+        bool IDeviceOffsetsGroupedGemmBackend.TryGroupedRowsWeightGradFloatEnds(IGpuBuffer a, IGpuBuffer c, IGpuBuffer w, IGpuBuffer floatEnds,
+            int groups, int m, int k, int n)
+            => GroupedGemmReady && PortableGroupedGemm.TryWeightGradFloatEnds(LaunchGroupedGemm, a, c, w, floatEnds, groups, m, k, n);
     }
 }

@@ -151,10 +151,12 @@ fn NAME(@builtin(local_invocation_index) lidx: u32, @builtin(workgroup_id) wid: 
     let tc = tid - tr * 16;
     var acc: array<f32, 16>;
     if (tid == 0) {
+        // Clamped to [0, M]: offsets read on the device (a plan input) are never validated on the host.
         var s = 0;
         if (g > 0) { s = i32(ends[g - 1]); }
+        s = clamp(s, 0, pm.M);
         wgStart = s;
-        wgEnd = i32(ends[g]);
+        wgEnd = clamp(i32(ends[g]), s, pm.M);
     }
     let gs = workgroupUniformLoad(&wgStart);
     let ge = workgroupUniformLoad(&wgEnd);

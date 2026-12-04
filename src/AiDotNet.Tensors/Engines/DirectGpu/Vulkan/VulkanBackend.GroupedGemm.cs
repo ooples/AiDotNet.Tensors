@@ -7,7 +7,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
 
 // The jagged-rows grouped GEMM (IGroupedGemmBackend) on Vulkan, through PortableGroupedGemm and GroupedGemmKernelTemplate's
 // kernels as GLSL compute shaders, built on first need.
-public sealed unsafe partial class VulkanBackend : IGroupedGemmBackend
+public sealed unsafe partial class VulkanBackend : IGroupedGemmBackend, IDeviceOffsetsGroupedGemmBackend
 {
     private static readonly Dictionary<string, string> s_groupedGemmShaders = BuildGroupedGemmShaders();
 
@@ -68,4 +68,12 @@ public sealed unsafe partial class VulkanBackend : IGroupedGemmBackend
 
     bool IGroupedGemmBackend.TryGroupedRowsWeightGrad(IGpuBuffer a, IGpuBuffer c, IGpuBuffer w, int[] ends, int m, int k, int n)
         => GroupedGemmReady && PortableGroupedGemm.TryWeightGrad(this, LaunchGroupedGemm, a, c, w, ends, m, k, n);
+
+    bool IDeviceOffsetsGroupedGemmBackend.TryGroupedRowsGemmFloatEnds(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, IGpuBuffer floatEnds,
+        int groups, int m, int n, int k, bool transposeB)
+        => GroupedGemmReady && PortableGroupedGemm.TryForwardFloatEnds(LaunchGroupedGemm, a, b, y, floatEnds, groups, m, n, k, transposeB);
+
+    bool IDeviceOffsetsGroupedGemmBackend.TryGroupedRowsWeightGradFloatEnds(IGpuBuffer a, IGpuBuffer c, IGpuBuffer w, IGpuBuffer floatEnds,
+        int groups, int m, int k, int n)
+        => GroupedGemmReady && PortableGroupedGemm.TryWeightGradFloatEnds(LaunchGroupedGemm, a, c, w, floatEnds, groups, m, k, n);
 }

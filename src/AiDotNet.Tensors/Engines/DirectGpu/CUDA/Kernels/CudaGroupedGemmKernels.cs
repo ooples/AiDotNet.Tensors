@@ -15,6 +15,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels;
 /// zero, as torch defines them). Each block finds its tile from the offsets alone.</para>
 /// <para><c>grouped_gemm_wgrad_f32</c>: <c>w[g] = a_g^T · c_g</c> ([G, K, N]), the rows of group g reduced in chunks
 /// of 16; an empty group's block writes zeros.</para>
+/// <para>Offsets are read as ints, or (<c>endsFloat</c>) as floats holding integers, and are clamped on the device to a
+/// non-decreasing range within [0, M], so malformed offsets never read or write out of bounds.</para>
 /// <para>Both use 64 x 64 output tiles, 256 threads, 4 x 4 accumulators per thread and IEEE fp32 FMAs (no TF32), with
 /// the operands staged through shared memory.</para>
 /// </remarks>
@@ -35,13 +37,21 @@ internal static class CudaGroupedGemmKernels
 #define GG_T 64
 #define GG_KC 16
 
+// Offset g, read as an int or (endsFloat) as a float holding an integer, clamped to a non-decreasing [prev, M] so
+// malformed offsets can never index out of bounds.
+__device__ __forceinline__ int gg_end(const int* __restrict__ ends, int endsFloat, int g, int prev, int M)
+{
+    int e = endsFloat ? (int)__int_as_float(ends[g]) : ends[g];
+    return e < prev ? prev : (e > M ? M : e);
+}
+
 // The tile owned by slot t: its group (or -1 for a tail tile that zeroes rows past the last offset) and first row.
-__device__ __forceinline__ void gg_find_tile(const int* __restrict__ ends, int G, int M, int t, int* group, int* row0)
+__device__ __forceinline__ void gg_find_tile(const int* __restrict__ ends, int endsFloat, int G, int M, int t, int* group, int* row0)
 {
     int start = 0, seen = 0;
     for (int g = 0; g < G; g++)
     {
-        int e = ends[g];
+        int e = gg_end(ends, endsFloat, g, start, M);
         int nt = (e - start + GG_T - 1) / GG_T;
         if (t < seen + nt) { *group = g; *row0 = start + (t - seen) * GG_T; return; }
         seen += nt;
@@ -54,18 +64,24 @@ __device__ __forceinline__ void gg_find_tile(const int* __restrict__ ends, int G
 
 extern ""C"" __global__ __launch_bounds__(256)
 void grouped_gemm_rows_f32(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y,
-    const int* __restrict__ ends, const float* __restrict__ bias, int M, int N, int K, int G, int transB, int biasMode)
+    const int* __restrict__ ends, const float* __restrict__ bias, int M, int N, int K, int G, int transB, int biasMode,
+    int endsFloat)
 {
     __shared__ float sa[GG_KC][GG_T + 4];
     __shared__ float sb[GG_KC][GG_T + 4];
-    __shared__ int s_group, s_row0;
+    __shared__ int s_group, s_row0, s_end;
     const int tid = threadIdx.x;
     if (tid == 0)
     {
         int g, r0;
-        gg_find_tile(ends, G, M, blockIdx.x, &g, &r0);
+        gg_find_tile(ends, endsFloat, G, M, blockIdx.x, &g, &r0);
         s_group = g;
         s_row0 = r0;
+        // The group's clamped end, recomputed in order so it matches gg_find_tile's view of the offsets.
+        int e = 0, prev = 0;
+        if (g >= 0)
+            for (int i = 0; i <= g; i++) { e = gg_end(ends, endsFloat, i, prev, M); prev = e; }
+        s_end = e;
     }
     __syncthreads();
     const int g = s_group, row0 = s_row0;
@@ -87,7 +103,7 @@ void grouped_gemm_rows_f32(const float* __restrict__ a, const float* __restrict_
         }
         return;
     }
-    const int gEnd = ends[g];
+    const int gEnd = s_end;
     const float* bg = b + (long)g * K * N;
     float acc[4][4];
 #pragma unroll
@@ -157,7 +173,7 @@ void grouped_gemm_rows_f32(const float* __restrict__ a, const float* __restrict_
 
 extern ""C"" __global__ __launch_bounds__(256)
 void grouped_gemm_wgrad_f32(const float* __restrict__ a, const float* __restrict__ c, float* __restrict__ w,
-    const int* __restrict__ ends, int M, int K, int N, int G)
+    const int* __restrict__ ends, int M, int K, int N, int G, int endsFloat)
 {
     __shared__ float sa[GG_KC][GG_T + 4];
     __shared__ float sc[GG_KC][GG_T + 4];
@@ -165,8 +181,8 @@ void grouped_gemm_wgrad_f32(const float* __restrict__ a, const float* __restrict
     const int k0 = blockIdx.y * GG_T, n0 = blockIdx.z * GG_T;
     const int tid = threadIdx.x;
     const int tr = tid / 16, tc = tid % 16;
-    const int gs = g == 0 ? 0 : ends[g - 1];
-    const int ge = ends[g];
+    int gs = 0, ge = 0;
+    for (int i = 0; i <= g; i++) { gs = ge; ge = gg_end(ends, endsFloat, i, ge, M); }
     float acc[4][4];
 #pragma unroll
     for (int i = 0; i < 4; i++)

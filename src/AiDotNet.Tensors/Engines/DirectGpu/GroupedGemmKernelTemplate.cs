@@ -138,8 +138,11 @@ internal static class GroupedGemmKernelTemplate
     int kt = rem / tilesN;
     int nt = rem - kt * tilesN;
     int k0 = kt * 64, n0 = nt * 64;
+    // Clamped to [0, M]: offsets read on the device (a plan input) are never validated on the host.
     int gs = g == 0 ? 0 : TOINT(ends[g - 1]);
     int ge = TOINT(ends[g]);
+    gs = gs < 0 ? 0 : (gs > M ? M : gs);
+    ge = ge < gs ? gs : (ge > M ? M : ge);
     int tr = tid / 16, tc = tid - (tid / 16) * 16;
     float acc[16];
     for (int i = 0; i < 16; i++) acc[i] = 0.0f;

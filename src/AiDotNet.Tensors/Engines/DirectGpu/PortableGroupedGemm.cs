@@ -118,4 +118,35 @@ internal static class PortableGroupedGemm
         }
         return true;
     }
+    /// <summary>
+    /// The forward with the offsets already on the device as floats (a plan input): nothing is read back, and the
+    /// kernel clamps the offsets to [0, m]. False if the shape is refused.
+    /// </summary>
+    internal static bool TryForwardFloatEnds(Launcher launch, IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, IGpuBuffer floatEnds,
+        int g, int m, int n, int k, bool transposeB)
+    {
+        if (g <= 0 || m <= 0 || n <= 0 || k <= 0 || m >= MaxExactRows
+            || (long)m * Tiles(n) > int.MaxValue / 2 || (long)m * k > int.MaxValue || (long)m * n > int.MaxValue
+            || (long)g * k * n > int.MaxValue)
+            return false;
+        long tiles = (long)Tiles(m) * Tiles(n);
+        LaunchTiled(launch, GroupedGemmKernelTemplate.Forward, tiles,
+            new[] { a, y, b, floatEnds, floatEnds },
+            new[] { m, n, k, g, Tiles(n), transposeB ? 1 : 0, 0, 0 });
+        return true;
+    }
+
+    /// <summary>The per-group weight gradient with the offsets already on the device as floats; false if refused.</summary>
+    internal static bool TryWeightGradFloatEnds(Launcher launch, IGpuBuffer a, IGpuBuffer c, IGpuBuffer w, IGpuBuffer floatEnds,
+        int g, int m, int k, int n)
+    {
+        if (g <= 0 || k <= 0 || n <= 0 || m < 0 || m >= MaxExactRows || (long)g * k * n > int.MaxValue
+            || (long)m * k > int.MaxValue || (long)m * n > int.MaxValue)
+            return false;
+        long tiles = (long)g * Tiles(k) * Tiles(n);
+        LaunchTiled(launch, GroupedGemmKernelTemplate.WeightGrad, tiles,
+            new[] { a, w, c, floatEnds },
+            new[] { m, k, n, g, Tiles(k), Tiles(n), 0 });
+        return true;
+    }
 }
