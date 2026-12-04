@@ -11,7 +11,7 @@ namespace AiDotNet.Tensors.Engines;
 public partial class DirectGpuTensorEngine
 {
     private static readonly ConditionalWeakTable<int[], ConcurrentDictionary<IDirectGpuBackend, IGpuBuffer>> s_cachedPackedCsrBuffers = new();
-    private static readonly ConditionalWeakTable<IDirectGpuBackend, StrongBox<IGpuBuffer?>> s_cachedZeroBiasBuffers = new();
+    private static readonly ConditionalWeakTable<IDirectGpuBackend, StrongBox<IGpuBuffer?>> s_cachedZeroScalarBuffers = new();
 
     private static IGpuBuffer GetOrCreatePackedCsrBuffer(
         IDirectGpuBackend backend,
@@ -32,9 +32,10 @@ public partial class DirectGpuTensorEngine
         return created;
     }
 
-    private static IGpuBuffer GetOrCreateZeroBiasBuffer(IDirectGpuBackend backend)
+    // A one-element zero buffer per backend: the bias of a bias-free call and the values of an empty CSR.
+    private static IGpuBuffer GetOrCreateZeroScalarBuffer(IDirectGpuBackend backend)
     {
-        var box = s_cachedZeroBiasBuffers.GetValue(backend, static _ => new StrongBox<IGpuBuffer?>(null));
+        var box = s_cachedZeroScalarBuffers.GetValue(backend, static _ => new StrongBox<IGpuBuffer?>(null));
         lock (box)
         {
             if (box.Value is { } existing && IsLiveDeviceBuffer(existing))
@@ -207,16 +208,24 @@ public partial class DirectGpuTensorEngine
                 using var gi = ResidentStepActive
                     ? GetResidentOrPersistentInputBuffer(backend, input)
                     : GetOrAllocateContiguousInputBuffer(backend, input);
-                using var gv = GetWeightBufferPreferResident(backend, sparseValues, PersistentTensorRole.Weights);
+                // A CSR with no non-zeros (a weight that is all zeros, e.g. a zero-initialized projection traced
+                // into a compiled plan) has an empty values tensor. An empty upload always throws and can never be
+                // cached, so every call fell back to the host kernel, whose host read of a device-resident input
+                // also aborts CUDA graph capture. The kernel reads no values when nnz == 0: bind the shared
+                // one-element zero buffer instead.
+                using var gv = nnz > 0
+                    ? GetWeightBufferPreferResident(backend, sparseValues, PersistentTensorRole.Weights)
+                    : default;
+                var valuesBuf = nnz > 0 ? gv.Buffer : GetOrCreateZeroScalarBuffer(backend);
                 var csrBuf = GetOrCreatePackedCsrBuffer(backend, sparseRowOffsets, sparseColIndices, nnz);
                 using var biasHandle = bias is not null
                     ? GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases)
                     : default;
-                var gb = bias is not null ? biasHandle.Buffer : GetOrCreateZeroBiasBuffer(backend);
+                var gb = bias is not null ? biasHandle.Buffer : GetOrCreateZeroScalarBuffer(backend);
                 var go = GetOrCreateResidentBuffer(backend, output, batch * outFeat, fullyWritten: true);
 
                 fusedBackend.FusedSparseLinear(
-                    gi.Buffer, csrBuf, gv.Buffer, gb, go,
+                    gi.Buffer, csrBuf, valuesBuf, gb, go,
                     batch, inFeat, outFeat, nnz, bias is null ? 0 : 1, (int)activation);
 
                 ResidentSyncCheck("FusedSparseLinearInto");
@@ -237,9 +246,12 @@ public partial class DirectGpuTensorEngine
 
     private static void LogGpuFallback(string opName, Exception ex)
     {
-        // Diagnostic-only — kept lightweight so the hot fallback path
-        // doesn't drag in a logger dependency.
-        System.Diagnostics.Debug.WriteLine(
+        // Recorded through the shared fallback channel (GpuLaunchProbe.Fallbacks and the
+        // AIDOTNET_GPU_FALLBACK_LOG file) so a swallowed device failure is observable in Release builds too:
+        // Debug.WriteLine alone is compiled out there, which left a sparse-linear step silently on the host
+        // kernel (and its host read silently aborting CUDA graph capture).
+        GpuLaunchProbe.OnFallback(opName, ex);
+        System.Diagnostics.Trace.TraceWarning(
             $"[DirectGpuTensorEngine.{opName}] GPU dispatch failed, falling back to CPU: {ex.GetType().Name}: {ex.Message}");
     }
 
