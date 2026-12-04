@@ -217,7 +217,7 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                     tracked[ps] = "a [ReadOnlyOperand] parameter";
                 else if (node is InvocationExpressionSyntax inv && TargetName(inv) is { } name)
                 {
-                    if (name == "Of" && IsMethodOf(inv, _kernelArray)) unwraps.Add(inv);
+                    if (name is "Of" or "OfExact" && IsMethodOf(inv, _kernelArray)) unwraps.Add(inv);
                     else if (WritableArrayAccessors.Contains(name)) accessors.Add(inv);
                 }
             }
@@ -227,6 +227,11 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                 foreach (var parameter in method.Parameters)
                     if (HasReadOnlyAttribute(parameter)) tracked[parameter] = "a [ReadOnlyOperand] parameter";
             }
+
+            // A [ReadOnlyOperand] field holds what such a parameter held (a pin, a deferred upload's host data): every read
+            // of it is tracked, and storing tracked values into it is allowed (StoreInto).
+            foreach (var (_, symbol) in Variables)
+                if (symbol is IFieldSymbol field) tracked[field] = "a [ReadOnlyOperand] field";
 
             if (tracked.Count > 0 || unwraps.Count > 0)
             {
@@ -289,8 +294,8 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
             _ => null,
         };
 
-        internal bool HasReadOnlyAttribute(IParameterSymbol parameter) =>
-            parameter.GetAttributes().Any(a => SymbolEqualityComparer.Default.Equals(a.AttributeClass, _attribute));
+        internal bool HasReadOnlyAttribute(ISymbol symbol) =>
+            symbol.GetAttributes().Any(a => SymbolEqualityComparer.Default.Equals(a.AttributeClass, _attribute));
 
         private List<(IdentifierNameSyntax, ISymbol)>? _variables;
 
@@ -304,7 +309,8 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                 foreach (var id in _body.DescendantNodes().OfType<IdentifierNameSyntax>())
                 {
                     if (id.Parent is NameColonSyntax or NameEqualsSyntax) continue;
-                    if (_model.GetSymbolInfo(id, _cancel).Symbol is ISymbol s && s is ILocalSymbol or IParameterSymbol)
+                    if (_model.GetSymbolInfo(id, _cancel).Symbol is ISymbol s
+                        && (s is ILocalSymbol or IParameterSymbol || s is IFieldSymbol f && HasReadOnlyAttribute(f)))
                         list.Add((id, s));
                 }
                 return _variables = list;
@@ -347,8 +353,10 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                 foreach (var (id, symbol) in _a.Variables)
                 {
                     if (!_tracked.TryGetValue(symbol, out var origin)) continue;
-                    if (IsRefVariable(symbol)) ClassifyElement(id, symbol.Name, origin);
-                    else Classify(id, symbol.Name, origin);
+                    // A field read through an instance (transfer.Pinned) is the member access, not the bare name.
+                    ExpressionSyntax use = id.Parent is MemberAccessExpressionSyntax ma && ma.Name == id ? ma : id;
+                    if (IsRefVariable(symbol)) ClassifyElement(use, symbol.Name, origin);
+                    else Classify(use, symbol.Name, origin);
                 }
                 if (_tracked.Count == before) return;
             }
@@ -477,7 +485,17 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
             if (ma.Parent is not InvocationExpressionSyntax invocation)
             {
                 if (member is "Length" or "LongLength" or "Rank") return;
+                if (member == "IsAllocated"
+                    && _a.Model.GetTypeInfo(ma.Expression, _a.Cancel).Type?.ToDisplayString() == "System.Runtime.InteropServices.GCHandle")
+                    return;
                 Deny(ma, name, origin, "accessed through '." + member + "'"); return;
+            }
+            if (_a.Model.GetTypeInfo(ma.Expression, _a.Cancel).Type?.ToDisplayString() == "System.Runtime.InteropServices.GCHandle")
+            {
+                // A pinning handle of a tracked array: its address stays tracked; freeing it touches no element.
+                if (member == "AddrOfPinnedObject") { Classify(invocation, name, origin); return; }
+                if (member == "Free") return;
+                Deny(invocation, name, origin, "the receiver of '." + member + "()'"); return;
             }
             if (IsNativeInt(_a.Model.GetTypeInfo(ma.Expression, _a.Cancel).Type))
             {
@@ -526,6 +544,9 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
             if (Bind(argument, out var call) is not { } parameter)
             { Deny(argument, name, origin, "passed to a call that does not resolve"); return; }
             if (_a.HasReadOnlyAttribute(parameter)) return;
+            if (parameter.ContainingSymbol is IPropertySymbol { IsIndexer: true } indexer && parameter.Name == "key"
+                && IsObjectKeyedDictionary(indexer.ContainingType))
+                return;   // dict[array] = value: an identity key, see IsAllowlistedRead
             if (parameter.ContainingSymbol is not IMethodSymbol method)
             { Deny(argument, name, origin, "passed to '" + parameter.Name + "'"); return; }
 
@@ -552,6 +573,8 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                     if (IsReadOnlyView(local.Type)) return;   // the compiler enforces it from here
                     if (IsWritableView(local.Type)) { Deny(at, name, origin, "stored in a writable " + local.Type.Name); return; }
                     Track(local, origin); return;
+                case IFieldSymbol field when _a.HasReadOnlyAttribute(field):
+                    return;   // tracked wherever it is read
                 default:
                     Deny(at, name, origin, "stored outside the method (" + (target?.Kind.ToString() ?? "unknown") + ")"); return;
             }
@@ -564,6 +587,9 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                 return method.Name is "As" or "Add" or "Subtract" or "AddByteOffset" or "SubtractByteOffset" or "AsPointer";
             if (type == "System.Runtime.InteropServices.MemoryMarshal")
                 return method.Name is "GetArrayDataReference";
+            // A pinning handle stands for the array: AddrOfPinnedObject() gives a tracked address (ClassifyMember).
+            if (type == "System.Runtime.InteropServices.GCHandle")
+                return method.Name is "Alloc";
             return false;
         }
 
@@ -584,6 +610,7 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                     return (m is "Read" or "ReadUnaligned" && p == "source") || (m is "CopyBlock" or "CopyBlockUnaligned" && p == "source");
                 case "System.Runtime.InteropServices.MemoryMarshal": return m is "CreateReadOnlySpan";
                 case "System.GC": return m == "KeepAlive";
+                case "System.Runtime.InteropServices.Marshal": return m == "Copy" && p == "source";
                 case "System.Runtime.CompilerServices.RuntimeHelpers": return m == "GetHashCode";
                 // An array as an identity key (a per-array cache): the table holds the reference and compares it by
                 // identity; it never writes the elements. Lookups only for ordinary dictionaries, which hand their keys
@@ -596,7 +623,11 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                 case "System.Collections.Generic.IDictionary<TKey, TValue>":
                 case "System.Collections.Generic.IReadOnlyDictionary<TKey, TValue>":
                 case "System.Collections.Concurrent.ConcurrentDictionary<TKey, TValue>":
-                    return p == "key" && m is "TryGetValue" or "ContainsKey" or "Remove" or "TryRemove" or "GetValueOrDefault";
+                    if (p != "key") return false;
+                    // A table keyed on object holds the array only as an identity: what it hands back through
+                    // enumeration is an object, and turning that into a writable array takes an explicit cast.
+                    if (method.ContainingType is { } dict && IsObjectKeyedDictionary(dict)) return true;
+                    return m is "TryGetValue" or "ContainsKey" or "Remove" or "TryRemove" or "GetValueOrDefault";
                 case "object": return m == "ReferenceEquals";
                 case "System.Numerics.Vector":
                     return m.StartsWith("Load", StringComparison.Ordinal);
@@ -609,6 +640,12 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                        || m == "MaskLoad" || m.StartsWith("Prefetch", StringComparison.Ordinal);
             return false;
         }
+
+        private static bool IsObjectKeyedDictionary(INamedTypeSymbol type) =>
+            type.OriginalDefinition.ToDisplayString() is "System.Collections.Generic.Dictionary<TKey, TValue>"
+                or "System.Collections.Generic.IDictionary<TKey, TValue>"
+                or "System.Collections.Concurrent.ConcurrentDictionary<TKey, TValue>"
+            && type.TypeArguments.Length == 2 && type.TypeArguments[0].SpecialType == SpecialType.System_Object;
 
         private static bool IsNativeInt(ITypeSymbol? t) => t?.SpecialType is SpecialType.System_IntPtr or SpecialType.System_UIntPtr;
 

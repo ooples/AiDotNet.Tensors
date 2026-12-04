@@ -2,6 +2,7 @@
 // HIP backend for AMD GPU with real MFMA (Matrix Fused Multiply-Add) support.
 // Target: 25,000+ GFLOPS on MI200, 15,000+ GFLOPS on RX 7900.
 
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -1577,11 +1578,13 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         return rounded;
     }
 
-    public unsafe IGpuBuffer AllocateBuffer(float[] data)
+    public unsafe IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
-            return BufferAllocationDiagnostics.Observe("HIP", BufferAllocationDiagnostics.Primitive32Bytes(data), (this, data),
-                static state => state.Item1.AllocateBuffer(state.Item2));
+        {
+            using var request = BufferAllocationDiagnostics.Begin("HIP", BufferAllocationDiagnostics.Primitive32Bytes(data));
+            return request.Complete(AllocateBuffer(data));
+        }
         IntPtr devicePtr = IntPtr.Zero;
         var size = (UIntPtr)((ulong)data.Length * sizeof(float));
         // Issue #285: per-allocation cap check before hipMalloc.
@@ -3808,7 +3811,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         Synchronize();
     }
 
-    private void UploadToBuffer(IGpuBuffer buffer, float[] data)
+    private void UploadToBuffer(IGpuBuffer buffer, [ReadOnlyOperand] float[] data)
     {
         var hipBuffer = (HipGpuBuffer)buffer;
         var size = (UIntPtr)(data.Length * sizeof(float));
@@ -6077,7 +6080,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
     }
 
     /// <inheritdoc/>
-    public unsafe void UploadBufferInPlace(float[] data, IGpuBuffer buffer)
+    public unsafe void UploadBufferInPlace([ReadOnlyOperand] float[] data, IGpuBuffer buffer)
     {
         if (data is null) throw new ArgumentNullException(nameof(data));
         if (buffer is null) throw new ArgumentNullException(nameof(buffer));
@@ -10457,7 +10460,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
     }
 
     /// <inheritdoc/>
-    public unsafe void UploadBufferAsync(float[] data, IGpuBuffer buffer, IGpuStream stream)
+    public unsafe void UploadBufferAsync([ReadOnlyOperand] float[] data, IGpuBuffer buffer, IGpuStream stream)
     {
         int byteSize = data.Length * sizeof(float);
         var pinnedPtr = _pinnedPool.Rent(byteSize);

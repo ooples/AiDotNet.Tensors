@@ -5437,7 +5437,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// (<see cref="Engines.DirectGpu.IOverlappedUploadBackend"/>), else in place on the compute stream. Queued in
     /// stream order before the replay either way. On the parity Transformer (CUDA) the in-stream copy of each step's
     /// batch left the device idle ~135 us between replays.</summary>
-    private static void UploadForReplay(Engines.DirectGpu.IGpuGraphCapture cb, float[] data, Engines.DirectGpu.IGpuBuffer buffer)
+    private static void UploadForReplay(Engines.DirectGpu.IGpuGraphCapture cb, [ReadOnlyOperand] float[] data, Engines.DirectGpu.IGpuBuffer buffer)
     {
         if (cb is Engines.DirectGpu.IOverlappedUploadBackend overlapped && overlapped.TryUploadOverlapped(data, buffer))
             return;

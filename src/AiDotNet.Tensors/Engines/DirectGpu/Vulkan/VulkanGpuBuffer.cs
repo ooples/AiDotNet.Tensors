@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 // IGpuBuffer wrapper for Vulkan storage and staging buffer pairs.
 
+using AiDotNet.Tensors.Helpers;
 using System;
 using AiDotNet.Tensors.Engines.DevicePrimitives;
 
@@ -289,10 +290,10 @@ public sealed class VulkanGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBuffer
     /// If upload fails or the staging buffer is not writable, the buffer is
     /// disposed to prevent resource leaks and an exception is thrown.
     /// </remarks>
-    internal static VulkanGpuBuffer Create(float[] data, VulkanBufferTransfer transfer)
+    internal static VulkanGpuBuffer Create([ReadOnlyOperand] float[] data, VulkanBufferTransfer transfer)
         => Create(data, transfer, owner: null);
 
-    internal static VulkanGpuBuffer Create(float[] data, VulkanBufferTransfer transfer, IDirectGpuBackend? owner)
+    internal static VulkanGpuBuffer Create([ReadOnlyOperand] float[] data, VulkanBufferTransfer transfer, IDirectGpuBackend? owner)
     {
         if (data is null) throw new ArgumentNullException(nameof(data));
         return Create((ReadOnlySpan<float>)data, transfer, owner);

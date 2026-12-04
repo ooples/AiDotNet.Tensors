@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 namespace AiDotNet.Tensors.Engines.DirectGpu;
 
 /// <summary>
@@ -1327,7 +1328,7 @@ public interface IDirectGpuBackend : IGpuDevice
     /// reallocation), as <see cref="UploadIntBufferInPlace"/> does for int data. A captured graph or a resident binding
     /// that recorded the address reads the fresh values.
     /// </summary>
-    void UploadBufferInPlace(float[] data, IGpuBuffer buffer);
+    void UploadBufferInPlace([ReadOnlyOperand] float[] data, IGpuBuffer buffer);
 
     #endregion
 

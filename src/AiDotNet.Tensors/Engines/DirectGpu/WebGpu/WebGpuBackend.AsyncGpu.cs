@@ -1,6 +1,7 @@
 #if NET7_0_OR_GREATER
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 // IAsyncGpuBackend over this backend's single in-order queue (#1142).
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines.Gpu;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
@@ -27,7 +28,7 @@ public sealed partial class WebGpuBackend : IAsyncGpuBackend
     public GpuSyncPoint CreateSyncPoint(IGpuStream stream) => InOrderAsyncGpu.CreateSyncPoint(stream);
     public GpuSyncPoint CreateSyncPoint() => InOrderAsyncGpu.CreateSyncPoint(DefaultStream);
 
-    public void UploadBufferAsync(float[] data, IGpuBuffer buffer, IGpuStream stream)
+    public void UploadBufferAsync([ReadOnlyOperand] float[] data, IGpuBuffer buffer, IGpuStream stream)
         => InOrderAsyncGpu.UploadBufferAsync(this, data, buffer, stream);
     // Written straight into the destination: the bytes cross to the device queue before this returns (see
     // WebGpuNativeBindings.WriteBufferBytes), ordered after every dispatch submitted so far and before every later one,

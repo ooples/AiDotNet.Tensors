@@ -31,4 +31,17 @@ internal static class ReadOnlyKernelArray
             return array;
         return memory.ToArray();
     }
+
+    /// <summary>
+    /// The array behind <paramref name="memory"/> for reading when it is exactly that long, or a copy of exactly its
+    /// length. For consumers that take the array's length as the element count (a device upload sizes its buffer by it).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static T[] OfExact<T>(ReadOnlyMemory<T> memory)
+    {
+        if (MemoryMarshal.TryGetArray(memory, out var segment) && segment.Array is { } array && segment.Offset == 0
+            && segment.Count == array.Length)
+            return array;
+        return memory.ToArray();
+    }
 }

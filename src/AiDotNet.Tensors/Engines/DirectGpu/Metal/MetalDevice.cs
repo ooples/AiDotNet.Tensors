@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 // Metal device wrapper for Apple Silicon GPU management.
 
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.DevicePrimitives;
@@ -352,7 +353,7 @@ public sealed class MetalDevice : IDisposable
     /// <param name="sizeInBytes">Size of the data in bytes.</param>
     /// <param name="options">Resource options for the buffer.</param>
     /// <returns>Handle to the new buffer.</returns>
-    public IntPtr CreateBufferWithData(IntPtr data, ulong sizeInBytes, MTLResourceOptions options = MTLResourceOptions.StorageModeShared)
+    public IntPtr CreateBufferWithData([ReadOnlyOperand] IntPtr data, ulong sizeInBytes, MTLResourceOptions options = MTLResourceOptions.StorageModeShared)
     {
         ThrowIfDisposed();
 
@@ -368,7 +369,7 @@ public sealed class MetalDevice : IDisposable
 
         IntPtr buffer;
         using (AutoreleasePool.Enter())
-            buffer = SendMessagePtr(_device, Selectors.NewBufferWithBytes, data, sizeInBytes, (ulong)options);
+            buffer = SendNewBufferWithBytes(_device, Selectors.NewBufferWithBytes, data, sizeInBytes, (ulong)options);
         if (buffer == IntPtr.Zero)
         {
             throw new InvalidOperationException($"Metal failed to create buffer with {sizeInBytes} bytes");

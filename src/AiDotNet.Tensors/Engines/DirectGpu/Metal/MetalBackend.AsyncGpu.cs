@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 // IAsyncGpuBackend over this backend's single in-order queue (#1142).
+using AiDotNet.Tensors.Helpers;
 using System;
 using AiDotNet.Tensors.Engines.Gpu;
 
@@ -27,7 +28,7 @@ public sealed partial class MetalBackend : IAsyncGpuBackend
     public GpuSyncPoint CreateSyncPoint(IGpuStream stream) => InOrderAsyncGpu.CreateSyncPoint(stream);
     public GpuSyncPoint CreateSyncPoint() => InOrderAsyncGpu.CreateSyncPoint(DefaultStream);
 
-    public void UploadBufferAsync(float[] data, IGpuBuffer buffer, IGpuStream stream)
+    public void UploadBufferAsync([ReadOnlyOperand] float[] data, IGpuBuffer buffer, IGpuStream stream)
         => InOrderAsyncGpu.UploadBufferAsync(this, data, buffer, stream);
     // The span is written straight into a staging buffer's unified memory and copied in queue order: no array copy of
     // it (a bf16 weight re-uploaded under a device budget allocated its whole size each time).

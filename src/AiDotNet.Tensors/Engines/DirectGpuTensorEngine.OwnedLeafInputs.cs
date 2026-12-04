@@ -19,8 +19,8 @@ public partial class DirectGpuTensorEngine
         // Mirror EnsureResidentInput's host-authoritative input contract. A pending download on a host array
         // can describe an earlier device-side view; it must not overwrite the batch the caller just wrote.
         if (input.GetBackingArrayForCacheLookupUnsafe() is { } host) Helpers.HostSync.Remove(host);
-        using var values = input.LeaseArray();
-        backend.UploadBufferInPlace((float[])(object)values.Array, owned);
+        using var values = input.LeaseReadMemory();
+        backend.UploadBufferInPlace((float[])(object)Helpers.ReadOnlyKernelArray.Of(values.Memory), owned);
         input._gpuBuffer = owned;
         input._gpuBackend = backend;
         input._gpuBufferVersion = input.GpuCacheVersion;

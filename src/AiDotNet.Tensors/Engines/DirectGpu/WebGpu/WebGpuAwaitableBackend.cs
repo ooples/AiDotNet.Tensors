@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 #if NET7_0_OR_GREATER
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Threading.Tasks;
 
@@ -53,7 +54,7 @@ public sealed partial class WebGpuAwaitableBackend : IAwaitableGpuBackend
     public double TheoreticalGflops => _core.TheoreticalGflops;
 
     /// <inheritdoc/>
-    public IGpuBuffer AllocateBuffer(float[] data) => _core.AllocateBuffer(data);
+    public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data) => _core.AllocateBuffer(data);
 
     /// <inheritdoc/>
     public IGpuBuffer AllocateBuffer(int size) => _core.AllocateBuffer(size);

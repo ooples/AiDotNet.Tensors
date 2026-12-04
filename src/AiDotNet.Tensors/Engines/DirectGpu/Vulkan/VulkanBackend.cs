@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 // Complete Vulkan GPU compute backend for tensor operations.
 
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Buffers;
 using System.Collections.Concurrent;
@@ -1199,7 +1200,7 @@ public sealed unsafe partial class VulkanBackend : IDirectGpuBackend, IGpuBatchE
     }
 
     /// <inheritdoc/>
-    public void UploadBufferInPlace(float[] data, IGpuBuffer buffer)
+    public void UploadBufferInPlace([ReadOnlyOperand] float[] data, IGpuBuffer buffer)
     {
         EnsureInitialized();
         if (data is null) throw new ArgumentNullException(nameof(data));

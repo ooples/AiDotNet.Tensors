@@ -749,19 +749,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         _stagedUploadTracker?.Drain(blockAll);
     }
 
-    private unsafe bool TryStageUpload(IntPtr destination, float[] data, ulong byteSize)
+    private unsafe bool TryStageUpload(IntPtr destination, [ReadOnlyOperand] float[] data, ulong byteSize)
     {
         fixed (float* src = data)
             return TryStageUploadBytes(destination, src, byteSize);
     }
 
-    private unsafe bool TryStageUpload(IntPtr destination, int[] data, ulong byteSize)
+    private unsafe bool TryStageUpload(IntPtr destination, [ReadOnlyOperand] int[] data, ulong byteSize)
     {
         fixed (int* src = data)
             return TryStageUploadBytes(destination, src, byteSize);
     }
 
-    private unsafe bool TryStageUploadBytes(IntPtr destination, void* src, ulong byteSize)
+    private unsafe bool TryStageUploadBytes(IntPtr destination, [ReadOnlyOperand] void* src, ulong byteSize)
     {
         if (byteSize == 0 || _backendStreamCaptureActive || _defaultStream is null || (long)byteSize > MaxStagedUploadSingleBytes)
             return false;
@@ -2265,12 +2265,14 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         catch { }
     }
 
-    public IGpuBuffer AllocateBuffer(float[] data)
+    public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
         CountHostTransferIfCapturing();
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
-            return BufferAllocationDiagnostics.Observe("CUDA", BufferAllocationDiagnostics.Primitive32Bytes(data), (this, data),
-                static state => state.Item1.AllocateBuffer(state.Item2));
+        {
+            using var request = BufferAllocationDiagnostics.Begin("CUDA", BufferAllocationDiagnostics.Primitive32Bytes(data));
+            return request.Complete(AllocateBuffer(data));
+        }
         if (!IsAvailable)
             throw new GpuCapabilityUnavailableException("CUDA backend is not available.");
         if (Volatile.Read(ref _cublasWarmStarted) == 0) StartCublasWarmup();
@@ -6673,7 +6675,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     }
 
     /// <inheritdoc/>
-    public unsafe void UploadBufferAsync(float[] data, IGpuBuffer buffer, IGpuStream stream)
+    public unsafe void UploadBufferAsync([ReadOnlyOperand] float[] data, IGpuBuffer buffer, IGpuStream stream)
     {
         CountHostTransferIfCapturing();
         OrderAfterStagedUploads(stream);
@@ -6727,7 +6729,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// realloc). Used to refresh the persistent CUDA-graph input each step OUTSIDE capture so the
     /// captured forward reads fresh data without a re-upload INSIDE capture (which is CUDA 906
     /// STREAM_CAPTURE_UNSUPPORTED). Keeping the pointer stable preserves the captured graph's validity.</summary>
-    public unsafe void UploadBufferInPlace(float[] data, IGpuBuffer buffer)
+    public unsafe void UploadBufferInPlace([ReadOnlyOperand] float[] data, IGpuBuffer buffer)
     {
         CountHostTransferIfCapturing();
         if (data == null) throw new ArgumentNullException(nameof(data));

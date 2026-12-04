@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Collections.Generic;
 
@@ -30,7 +31,7 @@ public sealed partial class CudaBackend : IOverlappedUploadBackend
     private readonly Dictionary<IntPtr, UploadTarget> _uploadTargets = new Dictionary<IntPtr, UploadTarget>();
     private IntPtr _uploadStream;
 
-    bool IOverlappedUploadBackend.TryUploadOverlapped(float[] data, IGpuBuffer destination)
+    bool IOverlappedUploadBackend.TryUploadOverlapped([ReadOnlyOperand] float[] data, IGpuBuffer destination)
     {
         CountHostTransferIfCapturing();
         if (data is null || destination is null || !IsAvailable || _backendStreamCaptureActive || IsStreamCapturing())

@@ -1497,7 +1497,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 throw new InvalidOperationException("A tensor the captured graph writes cannot be refreshed in place.");
             if (!changed) Interlocked.Increment(ref _writtenTargetCompares);
             if (!changed && gte.DownloadCapturedBuffer(buffer, host.Length) is { } device
-                && System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(host.AsSpan())
+                && System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(new ReadOnlySpan<float>(host))
                     .SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(device.AsSpan())))
                 continue;
             Interlocked.Increment(ref _writtenTargetUploads);
@@ -1649,7 +1649,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 _slotDefinitelyChanged[i] = false;
             }
             else if (_uploadedInputs[i] is { } last && _uploadedInputHandles[i] == buf.Handle && _uploadedInputVersions[i] == version
-                && System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(host.AsSpan())
+                && System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(new ReadOnlySpan<float>(host))
                     .SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(last.AsSpan())))
             {
                 Interlocked.Increment(ref _inputUploadsSkipped);
@@ -1658,7 +1658,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             cb.UploadBufferInPlace(host, buf);
             inT._gpuBufferVersion = version;
             if (_uploadedInputs[i] is not { } copy || copy.Length != host.Length) _uploadedInputs[i] = copy = new float[host.Length];
-            host.AsSpan().CopyTo(copy);
+            new ReadOnlySpan<float>(host).CopyTo(copy);
             _uploadedInputHandles[i] = buf.Handle;
             _uploadedInputVersions[i] = version;
         }

@@ -29,7 +29,7 @@ using AiDotNet.Tensors.Helpers;
 /*TOP*/
 namespace AiDotNet.Tensors.Helpers
 {
-    [AttributeUsage(AttributeTargets.Parameter)] internal sealed class ReadOnlyOperandAttribute : Attribute { }
+    [AttributeUsage(AttributeTargets.Parameter | AttributeTargets.Field)] internal sealed class ReadOnlyOperandAttribute : Attribute { }
     internal static class ReadOnlyKernelArray { internal static T[] Of<T>(ReadOnlyMemory<T> m) => m.ToArray(); }
 }
 namespace AiDotNet.Tensors.LinearAlgebra
@@ -96,6 +96,20 @@ namespace Probe
         Assert.Equal(reported, hit.Any(d => d.Id == "TENS0053"));
     }
 
+    [Theory]
+    [InlineData("internal void Keep([ReadOnlyOperand] float[] x) { _held = x; } internal float First() => _held is { } h ? h[0] : 0f;", null)]
+    [InlineData("internal void Keep([ReadOnlyOperand] float[] x) { _held = x; } internal void Poke() { if (_held is { } h) h[0] = 1f; }", "element store")]
+    [InlineData("internal void Keep([ReadOnlyOperand] float[] x) { _held = x; } internal void Leak(Holder other) { other._plain = _held; }", "stored outside")]
+    [InlineData("internal void Keep([ReadOnlyOperand] float[] x) { _plain = x; }", "stored outside")]
+    [InlineData("internal float Peek(Holder other) => other._held is { } h ? h[0] : 0f; internal void Poke(Holder other) { if (other._held is { } h) h[1] = 2f; }", "element store")]
+    public void ReadOnlyField_IsTrackedWhereverRead(string members, string? misuse)
+    {
+        var hit = Analyze(extra: "namespace Probe { internal sealed class Holder { [ReadOnlyOperand] internal float[]? _held; internal float[]? _plain; "
+                                 + members + " } }");
+        if (misuse is null) Assert.DoesNotContain(hit, d => d.Id.StartsWith("TENS005", StringComparison.Ordinal));
+        else Assert.Contains(hit, d => d.Id == "TENS0050" && d.GetMessage().Contains(misuse, StringComparison.Ordinal));
+    }
+
     private static string Ids(ImmutableArray<Diagnostic> d) =>
         string.Join("; ", d.Select(x => x.Id + " " + x.GetMessage()));
 
@@ -122,6 +136,9 @@ namespace Probe
     [InlineData("fixed (float* p = x) { IntPtr a = (IntPtr)p; float* q = (float*)a.ToPointer(); y[0] = q[0]; }")]
     [InlineData("var t = new System.Runtime.CompilerServices.ConditionalWeakTable<float[], object>(); t.Remove(x); t.Add(x, new object()); t.TryGetValue(x, out _);")]
     [InlineData("var w = new WeakReference<float[]>(x); w.SetTarget(x); if (w.TryGetTarget(out var k) && ReferenceEquals(k, x)) y[0] = 1f;")]
+    [InlineData("var d = new System.Collections.Concurrent.ConcurrentDictionary<object, int>(); d.TryAdd(x, 1); d[x] = 2; d.AddOrUpdate(x, 3, (_, v) => v);")]
+    [InlineData("var h = GCHandle.Alloc(x, GCHandleType.Pinned); try { float* p = (float*)h.AddrOfPinnedObject(); y[0] = p[0]; } finally { if (h.IsAllocated) h.Free(); }")]
+    [InlineData("IntPtr dst = Marshal.AllocHGlobal(4 * n); Marshal.Copy(x, 0, dst, n); Marshal.FreeHGlobal(dst);")]
     [InlineData("var d = new System.Collections.Generic.Dictionary<float[], int>(); if (d.TryGetValue(x, out var v) || d.ContainsKey(x)) d.Remove(x); y[0] = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(x);")]
     [InlineData("if (x == null || x is null || n > x.Length) return; y[0] = x[0];")]
     [InlineData("if (x is null) throw new ArgumentNullException(nameof(x)); y[0] = x[0];")]
@@ -154,10 +171,14 @@ namespace Probe
     [InlineData("System.Threading.Interlocked.Exchange(ref x[0], 1f);", "not [ReadOnlyOperand]")]
     [InlineData("Unsafe.AsRef(in x[0]) = 1f;", "made writable")]
     [InlineData("s_keep = x;", "stored outside")]
+    [InlineData("var h = GCHandle.Alloc(x, GCHandleType.Pinned); float* p = (float*)h.AddrOfPinnedObject(); p[0] = 1f; h.Free();", "element store")]
+    [InlineData("var h = GCHandle.Alloc(x, GCHandleType.Pinned); object o = h.Target; h.Free();", "Target")]
+    [InlineData("var buf = new float[n]; fixed (float* p = x) Marshal.Copy((IntPtr)p, buf, 0, n); Marshal.Copy(buf, 0, (IntPtr)0, n); fixed (float* q = x) Marshal.Copy(buf, 0, (IntPtr)q, n);", "not [ReadOnlyOperand]")]
     [InlineData("fixed (float* p = x) { nint a = (nint)p; *(float*)(a + 4) = 1f; }", "element store")]
     [InlineData("fixed (float* p = x) { long a = (long)p; }", "integer address")]
     [InlineData("fixed (float* p = x) { nint a = (nint)p; long b = a.ToInt64(); }", "ToInt64")]
     [InlineData("var d = new System.Collections.Generic.Dictionary<float[], int>(); d.Add(x, 1);", "not [ReadOnlyOperand]")]
+    [InlineData("var d = new System.Collections.Generic.Dictionary<float[], int>(); d[x] = 1;", "passed to 'key'")]
     [InlineData("if (x is float[] f) f[0] = 2f;", "element store")]
     [InlineData("object o = x; if (o is float[] { Length: > 0 } g) g[0] = 2f;", "element store")]
     public void Writes_AreErrors(string leaf, string misuse)

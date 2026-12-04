@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines.DirectGpu;
 
 namespace AiDotNet.Tensors.Engines.Gpu.Graph;
@@ -10,7 +11,8 @@ public sealed class TransferNode : ExecutionNode
 {
     private readonly IGpuBuffer? _sourceBuffer;
     private readonly IGpuBuffer? _destinationBuffer;
-    private readonly float[]? _sourceData;
+    // Host data an upload node reads when the graph runs: possibly a copy-on-write peer's live storage, so held read-only.
+    private readonly ReadOnlyMemory<float>? _sourceData;
     private float[]? _destinationData;
     private readonly int _size;
 
@@ -65,8 +67,9 @@ public sealed class TransferNode : ExecutionNode
     /// </summary>
     /// <param name="sourceData">Source data on host.</param>
     /// <param name="destinationBuffer">Destination buffer on device.</param>
-    public static TransferNode CreateH2D(float[] sourceData, IGpuBuffer destinationBuffer)
+    public static TransferNode CreateH2D([ReadOnlyOperand] float[] sourceData, IGpuBuffer destinationBuffer)
     {
+        if (sourceData is null) throw new ArgumentNullException(nameof(sourceData));
         return new TransferNode(TransferDirection.HostToDevice, sourceData, destinationBuffer);
     }
 
@@ -91,10 +94,10 @@ public sealed class TransferNode : ExecutionNode
         return new TransferNode(TransferDirection.DeviceToDevice, sourceBuffer, destinationBuffer, size);
     }
 
-    private TransferNode(TransferDirection direction, float[] sourceData, IGpuBuffer destinationBuffer)
+    private TransferNode(TransferDirection direction, ReadOnlyMemory<float> sourceData, IGpuBuffer destinationBuffer)
     {
         TransferType = direction;
-        _sourceData = sourceData ?? throw new ArgumentNullException(nameof(sourceData));
+        _sourceData = sourceData;
         _destinationBuffer = destinationBuffer ?? throw new ArgumentNullException(nameof(destinationBuffer));
         _size = sourceData.Length;
     }
@@ -121,10 +124,10 @@ public sealed class TransferNode : ExecutionNode
         switch (TransferType)
         {
             case TransferDirection.HostToDevice:
-                if (_sourceData != null && _destinationBuffer != null)
+                if (_sourceData is { } hostData && _destinationBuffer != null)
                 {
                     // Use a temporary buffer to upload and copy
-                    using var tempBuffer = backend.AllocateBuffer(_sourceData);
+                    using var tempBuffer = backend.AllocateBuffer(ReadOnlyKernelArray.OfExact(hostData));
                     backend.Copy(tempBuffer, _destinationBuffer, _size);
                 }
                 break;
@@ -183,9 +186,9 @@ public sealed class TransferNode : ExecutionNode
         switch (TransferType)
         {
             case TransferDirection.HostToDevice:
-                if (_sourceData != null && _destinationBuffer != null)
+                if (_sourceData is { } hostData && _destinationBuffer != null)
                 {
-                    backend.UploadBufferAsync(_sourceData, _destinationBuffer, stream);
+                    backend.UploadBufferAsync(ReadOnlyKernelArray.OfExact(hostData), _destinationBuffer, stream);
                 }
                 break;
 
@@ -210,8 +213,8 @@ public sealed class TransferNode : ExecutionNode
     {
         return TransferType switch
         {
-            TransferDirection.HostToDevice when _sourceData != null && _destinationBuffer != null
-                => CreateH2D(_sourceData, _destinationBuffer),
+            TransferDirection.HostToDevice when _sourceData is { } hostData && _destinationBuffer != null
+                => new TransferNode(TransferDirection.HostToDevice, hostData, _destinationBuffer),
             TransferDirection.DeviceToHost when _sourceBuffer != null
                 => CreateD2H(_sourceBuffer, _size),
             TransferDirection.DeviceToDevice when _sourceBuffer != null && _destinationBuffer != null

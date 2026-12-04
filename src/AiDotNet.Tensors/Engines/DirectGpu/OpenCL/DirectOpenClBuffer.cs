@@ -2,6 +2,7 @@
 // Pure P/Invoke OpenCL buffer - no managed GPU runtime dependency.
 // Works on ALL .NET versions including .NET Framework 4.6.2.
 
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.InteropServices;
 
@@ -96,7 +97,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         /// <summary>
         /// Creates a buffer and uploads data from host.
         /// </summary>
-        public DirectOpenClBuffer(DirectOpenClContext context, float[] data)
+        public DirectOpenClBuffer(DirectOpenClContext context, [ReadOnlyOperand] float[] data)
         {
             _context = context;
             _length = data.Length;
@@ -277,7 +278,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         /// <summary>
         /// Uploads data to buffer.
         /// </summary>
-        public void CopyFromHost(float[] source)
+        public void CopyFromHost([ReadOnlyOperand] float[] source)
         {
             if (source.Length > _length)
                 throw new ArgumentException("Source array too large");

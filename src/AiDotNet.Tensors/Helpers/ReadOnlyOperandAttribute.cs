@@ -19,7 +19,7 @@ namespace AiDotNet.Tensors.Helpers;
 /// stores through a pointer pinned from it, and passing it on to a parameter that does not carry the attribute.
 /// </para>
 /// </remarks>
-[AttributeUsage(AttributeTargets.Parameter, Inherited = false)]
+[AttributeUsage(AttributeTargets.Parameter | AttributeTargets.Field, Inherited = false)]
 internal sealed class ReadOnlyOperandAttribute : Attribute
 {
 }

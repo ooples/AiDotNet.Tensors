@@ -2,6 +2,7 @@
 // Metal native bindings using Objective-C runtime interop.
 // Provides P/Invoke declarations for Metal framework on macOS/iOS.
 
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.InteropServices;
 
@@ -172,6 +173,13 @@ public static class MetalNativeBindings
     /// </summary>
     [DllImport(LibObjc, EntryPoint = "objc_msgSend")]
     public static extern IntPtr SendMessagePtr(IntPtr receiver, IntPtr selector, IntPtr pointer, ulong length, ulong options);
+
+    /// <summary>
+    /// <c>[device newBufferWithBytes:length:options:]</c>: a new buffer holding a copy of the bytes. Metal only reads
+    /// <paramref name="bytes"/>, which is why it may be read-only host storage.
+    /// </summary>
+    [DllImport(LibObjc, EntryPoint = "objc_msgSend")]
+    internal static extern IntPtr SendNewBufferWithBytes(IntPtr device, IntPtr selector, [ReadOnlyOperand] IntPtr bytes, ulong length, ulong options);
 
     /// <summary>
     /// Sends a message that returns void.

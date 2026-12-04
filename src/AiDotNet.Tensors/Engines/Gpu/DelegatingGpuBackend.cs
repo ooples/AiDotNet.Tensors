@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.DirectGpu;
 
@@ -71,7 +72,7 @@ public class DelegatingGpuBackend : IDirectGpuBackend, IIndexConversionBackend, 
     #region Memory Management
 
     /// <inheritdoc/>
-    public virtual IGpuBuffer AllocateBuffer(float[] data) => Inner.AllocateBuffer(data);
+    public virtual IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data) => Inner.AllocateBuffer(data);
 
     /// <inheritdoc/>
     public virtual IGpuBuffer AllocateBuffer(int size) => Inner.AllocateBuffer(size);
@@ -877,7 +878,7 @@ public class DelegatingGpuBackend : IDirectGpuBackend, IIndexConversionBackend, 
 
     /// <inheritdoc/>
     public virtual void UploadIntBufferInPlace(int[] data, IGpuBuffer buffer) => Inner.UploadIntBufferInPlace(data, buffer);
-    public virtual void UploadBufferInPlace(float[] data, IGpuBuffer buffer) => Inner.UploadBufferInPlace(data, buffer);
+    public virtual void UploadBufferInPlace([ReadOnlyOperand] float[] data, IGpuBuffer buffer) => Inner.UploadBufferInPlace(data, buffer);
 
     #endregion
 

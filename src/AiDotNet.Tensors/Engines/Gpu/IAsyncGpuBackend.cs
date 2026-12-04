@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines.DirectGpu;
 
 // Use the existing FusedActivationType from AiDotNet.Tensors.Engines
@@ -138,7 +139,7 @@ public interface IAsyncGpuBackend : IDirectGpuBackend
     /// <param name="data">Source CPU data.</param>
     /// <param name="buffer">Destination GPU buffer.</param>
     /// <param name="stream">Stream to execute the transfer on.</param>
-    void UploadBufferAsync(float[] data, IGpuBuffer buffer, IGpuStream stream);
+    void UploadBufferAsync([ReadOnlyOperand] float[] data, IGpuBuffer buffer, IGpuStream stream);
 
     /// <summary>
     /// Asynchronously uploads data from a span to GPU.

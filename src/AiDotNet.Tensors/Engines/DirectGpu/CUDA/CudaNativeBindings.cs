@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 // CUDA Driver API bindings for direct kernel execution.
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Threading;
 using System.Runtime.InteropServices;
@@ -404,10 +405,10 @@ internal static class CudaNativeBindings
 
     // Async memory transfer APIs
     [DllImport(CudaLibrary, EntryPoint = "cuMemcpyHtoDAsync_v2")]
-    internal static extern CudaResult cuMemcpyHtoDAsyncNative(IntPtr dstDevice, IntPtr srcHost, ulong byteCount, IntPtr stream);
+    internal static extern CudaResult cuMemcpyHtoDAsyncNative(IntPtr dstDevice, [ReadOnlyOperand] IntPtr srcHost, ulong byteCount, IntPtr stream);
 
     /// <summary>Host-to-device copy; counted by <see cref="AiDotNet.Tensors.Engines.DirectGpu.GpuLaunchProbe.OnUpload"/> (every upload goes through here).</summary>
-    public static CudaResult cuMemcpyHtoDAsync(IntPtr dstDevice, IntPtr srcHost, ulong byteCount, IntPtr stream)
+    public static CudaResult cuMemcpyHtoDAsync(IntPtr dstDevice, [ReadOnlyOperand] IntPtr srcHost, ulong byteCount, IntPtr stream)
     {
         AiDotNet.Tensors.Engines.DirectGpu.GpuLaunchProbe.OnUpload((long)byteCount);
         AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();
@@ -677,10 +678,10 @@ internal static class CudaNativeBindings
 
     /// <summary>Synchronous host-to-device copy.</summary>
     [DllImport(CudaLibrary, EntryPoint = "cuMemcpyHtoD_v2")]
-    private static extern CudaResult cuMemcpyHtoDNative(IntPtr dstDevice, IntPtr srcHost, ulong byteCount);
+    private static extern CudaResult cuMemcpyHtoDNative(IntPtr dstDevice, [ReadOnlyOperand] IntPtr srcHost, ulong byteCount);
 
     /// <summary>Host-to-device copy; counted by <see cref="AiDotNet.Tensors.Engines.DirectGpu.GpuLaunchProbe.OnUpload"/> (every upload goes through here).</summary>
-    public static CudaResult cuMemcpyHtoD(IntPtr dstDevice, IntPtr srcHost, ulong byteCount)
+    public static CudaResult cuMemcpyHtoD(IntPtr dstDevice, [ReadOnlyOperand] IntPtr srcHost, ulong byteCount)
     {
         AiDotNet.Tensors.Engines.DirectGpu.GpuLaunchProbe.OnUpload((long)byteCount);
         AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();
