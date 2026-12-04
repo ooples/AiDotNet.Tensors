@@ -7813,7 +7813,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             // In-house: pin raw storage + storageOffset and call our
             // SimdKernels.AbsUnsafe via ParallelComputeBound.
-            var srcRaw = (float[])(object)tensor._storage.GetReadOnlyDataArray();
+            var srcRaw = Unsafe.As<float[]>(tensor._storage.GetReadOnlyDataArray());
             var dstRaw = (float[])(object)result._storage.GetDataArray();
             int sOff = tensor._storageOffset, dOff = result._storageOffset;
             fixed (float* pSrcFix = srcRaw, pDstFix = dstRaw)
@@ -7828,7 +7828,7 @@ public partial class CpuEngine : ITensorLevelEngine
             // In-house double Abs: bit-clear sign bit via Vector256<long>
             // mask. SimdKernels.AbsUnsafe(double*) is the same kernel
             // family that beat TensorPrimitives on every measured shape.
-            var srcRaw = (double[])(object)tensor._storage.GetReadOnlyDataArray();
+            var srcRaw = Unsafe.As<double[]>(tensor._storage.GetReadOnlyDataArray());
             var dstRaw = (double[])(object)result._storage.GetDataArray();
             int sOff = tensor._storageOffset, dOff = result._storageOffset;
             fixed (double* pSrcFix = srcRaw, pDstFix = dstRaw)
@@ -9414,7 +9414,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             // In-house: ParallelReduceFloat over SimdKernels.MaxUnsafe.
             // Storage + offset slice avoids GetDataArray() view-copy.
-            var fArr = (float[])(object)tensor._storage.GetReadOnlyDataArray();
+            var fArr = Unsafe.As<float[]>(tensor._storage.GetReadOnlyDataArray());
             int length = tensor.Length;
             int sOff = tensor._storageOffset;
             fixed (float* basePtr = fArr)
@@ -9428,7 +9428,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(double) && tensor.IsContiguous)
         {
             // In-house double Max via SimdKernels.MaxUnsafe(double*).
-            var dArr = (double[])(object)tensor._storage.GetReadOnlyDataArray();
+            var dArr = Unsafe.As<double[]>(tensor._storage.GetReadOnlyDataArray());
             int length = tensor.Length;
             int sOff = tensor._storageOffset;
             fixed (double* basePtr = dArr)
