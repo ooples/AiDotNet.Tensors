@@ -349,4 +349,38 @@ public class TensorCowCloneTests
         Assert.Equal(123f, source[sourceFlatIndex]);
         Assert.Equal(Original[sourceFlatIndex], peer[sourceFlatIndex]);
     }
+
+    // ---------- flattened reads of a COW peer whose DataVector was read ----------
+
+    [Fact]
+    public void GetFlattenedData_AfterDataVectorRead_OnCowPeer_ReadsWithoutPrivatizing()
+    {
+        var src = MakeTensor();
+        _ = src.DataVector; // engine code reads DataVector; it arms the backing vector's write guard
+        var clone = (Tensor<float>)src.CloneShared();
+
+        Assert.Equal(Original, src.GetFlattenedData());
+        Assert.Equal(Original, clone.GetFlattenedData());
+        Assert.True(src.IsCowShared, "a flattened read must not privatize the source");
+        Assert.True(clone.IsCowShared, "a flattened read must not privatize the clone");
+
+        src[new[] { 0, 1 }] = 99f; // a real write still isolates
+        Assert.Equal(Original, clone.ToArray());
+        Assert.Equal(99f, src.ToArray()[1]);
+    }
+
+    [Fact]
+    public void CpuDepthwiseConv2D_ReadsCowSharedKernel_AfterDataVectorRead()
+    {
+        var engine = new AiDotNet.Tensors.Engines.CpuEngine();
+        var input = new Tensor<float>(new float[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 0, 1, 0, 1, 0, 1, 0, 1 }, new[] { 1, 2, 3, 3 });
+        var kernel = new Tensor<float>(new float[] { 1, 0, 0, -1, 0.5f, 0.5f, 0.5f, 0.5f }, new[] { 2, 1, 2, 2 });
+        var expected = engine.DepthwiseConv2D(input, (Tensor<float>)kernel.CloneDeepCopy(), new[] { 1, 1 }, new[] { 0, 0 }).ToArray();
+
+        _ = kernel.DataVector;
+        var peer = (Tensor<float>)kernel.CloneShared(); // a DeepCopy'd network's weight shares this storage
+
+        Assert.Equal(expected, engine.DepthwiseConv2D(input, kernel, new[] { 1, 1 }, new[] { 0, 0 }).ToArray());
+        Assert.Equal(expected, engine.DepthwiseConv2D(input, peer, new[] { 1, 1 }, new[] { 0, 0 }).ToArray());
+    }
 }

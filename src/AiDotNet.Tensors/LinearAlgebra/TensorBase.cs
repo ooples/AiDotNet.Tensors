@@ -4792,6 +4792,13 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         // through these accessors and must not force a Realize.
         EnsureStorageResident();
 
+        // COW: engine ops read their operands through this accessor, and a read must neither privatize a shared
+        // clone (#624 Stage 2) nor trip the write guard that DataVector arms on the backing vector, which made a
+        // CpuEngine op reading a DeepCopy'd weight throw "Cannot mutate a copy-on-write tensor through DataVector".
+        // While a peer shares the storage, read it the way GetReadOnlyDataArray does.
+        if (HasPendingCopyOnWritePeer)
+            return GetReadOnlyDataArray();
+
         if (IsContiguous && _storageOffset == 0 && _storage.Length == Length)
             return _storage.GetDataArray();
 
