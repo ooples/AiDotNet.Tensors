@@ -44,9 +44,17 @@ public partial class CpuEngine
         var next = TensorAdd(TensorMultiply(state, a),
             BatchMatMul(delta, Reshape(scaledKey, new[] { rows, 1, dk })));                      // alpha S + delta k'^T
         var o = Reshape(BatchMatMul(next, Reshape(query, new[] { rows, dk, 1 })), new[] { rows, dv });
-        ((Compilation.ISignatureTensor)state).CopyLeafFrom(next);
+        WriteStepStateInPlace(state, next);
         return o;
     }
+
+    /// <summary>
+    /// Writes a decode step's new state into <paramref name="state"/>'s own storage (the in-place contract of the step
+    /// ops). The host engine copies the values; a device engine overrides it to copy on the device, so a state computed
+    /// there is never downloaded just to be written back.
+    /// </summary>
+    private protected virtual void WriteStepStateInPlace<T>(Tensor<T> state, Tensor<T> next)
+        => ((Compilation.ISignatureTensor)state).CopyLeafFrom(next);
 
     private protected static (int Rows, int Dv, int Dk) ValidateGatedDeltaNetStep<T>(Tensor<T> state, Tensor<T> query,
         Tensor<T> key, Tensor<T> value, Tensor<T> alpha, Tensor<T> beta, GatedDeltaRule rule)

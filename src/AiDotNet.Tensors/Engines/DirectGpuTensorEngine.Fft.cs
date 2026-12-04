@@ -32,6 +32,10 @@ public partial class DirectGpuTensorEngine
     {
         using var __gpuOp = EnterGpuOp();
         ValidateGenericFftInput(input);
+        // Under graph capture the device transform is recorded as one node, re-run on live inputs at every replay.
+        if (TryRecordCompiledOp("FftGeneric", new Tensor<float>?[] { input }, e => e.FftGeneric(input, inverse, elementType),
+                out var compiledNode, inInferenceTrace: true))
+            return compiledNode;
         _ = elementType.ByteSize();
 
         if (!TryGetBackend(out var backend) || backend is not IGenericFftBackend generic)
