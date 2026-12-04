@@ -3409,7 +3409,7 @@ internal static partial class SimdGemm
     /// [blockStart, blockEnd). Any n (the column tail is masked); overwrites C.</summary>
     [MethodImpl(Hot)]
     private static unsafe void DgemmDirectBlockRange(
-        double* A, double* B, double* C, int blockStart, int blockEnd, int k, int n)
+        [ReadOnlyOperand] double* A, [ReadOnlyOperand] double* B, double* C, int blockStart, int blockEnd, int k, int n)
     {
         const int MRd = 4;
 
@@ -3529,7 +3529,7 @@ internal static partial class SimdGemm
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void DgemmTransABlock(double* A, double* B, double* C, int blockStart, int blockEnd, int k, int n, int m)
+    private static unsafe void DgemmTransABlock([ReadOnlyOperand] double* A, [ReadOnlyOperand] double* B, double* C, int blockStart, int blockEnd, int k, int n, int m)
     {
         const int MRd = 4;
 
@@ -3646,7 +3646,7 @@ internal static partial class SimdGemm
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void DgemmTransBBlock(double* A, double* B, double* C, int blockStart, int blockEnd, int k, int n)
+    private static unsafe void DgemmTransBBlock([ReadOnlyOperand] double* A, [ReadOnlyOperand] double* B, double* C, int blockStart, int blockEnd, int k, int n)
     {
         const int MRd = 4, NRd = 2;
         int kVec = (k / 4) * 4;
@@ -3783,7 +3783,7 @@ internal static partial class SimdGemm
     /// </para>
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void SgemmTransABlock(float* A, float* B, float* C, int blockStart, int blockEnd, int k, int n, int m, int mFull)
+    private static unsafe void SgemmTransABlock([ReadOnlyOperand] float* A, [ReadOnlyOperand] float* B, float* C, int blockStart, int blockEnd, int k, int n, int m, int mFull)
     {
         int nFull = (n / 16) * 16;
         int nTail = n - nFull;
@@ -3886,7 +3886,7 @@ internal static partial class SimdGemm
     /// <summary>Six rows x sixteen columns of C = At*B, overwriting C; pA points at row i0 of At (A + i0), lda = m,
     /// and C's row stride equals B's (n).</summary>
     [MethodImpl(HotInline)]
-    private static unsafe void TransAKernel6x16(float* pA, int lda, float* pB, int ldb, float* pC, int k)
+    private static unsafe void TransAKernel6x16([ReadOnlyOperand] float* pA, int lda, [ReadOnlyOperand] float* pB, int ldb, float* pC, int k)
     {
         var c00 = Vector256<float>.Zero; var c01 = Vector256<float>.Zero;
         var c10 = Vector256<float>.Zero; var c11 = Vector256<float>.Zero;
@@ -3926,7 +3926,7 @@ internal static partial class SimdGemm
     /// <paramref name="masked"/>, a column tail selected by <paramref name="mask0"/> / <paramref name="mask1"/>
     /// (loads and stores both masked, so lanes outside the mask are never read or written).
     /// </summary>
-    private static unsafe void TransAKernelRows(float* pA, int lda, float* pB, int ldb, float* pC, int k, int mc,
+    private static unsafe void TransAKernelRows([ReadOnlyOperand] float* pA, int lda, [ReadOnlyOperand] float* pB, int ldb, float* pC, int k, int mc,
         Vector256<float> mask0, Vector256<float> mask1, bool lane1Any, bool masked)
     {
         var c00 = Vector256<float>.Zero; var c01 = Vector256<float>.Zero;
@@ -4044,7 +4044,7 @@ internal static partial class SimdGemm
     /// the two-column group's 6 per 8), then two, then one, so an odd n writes its last column too.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void SgemmTransBBlock(float* A, float* B, float* C, int blockStart, int blockEnd, int k, int n)
+    private static unsafe void SgemmTransBBlock([ReadOnlyOperand] float* A, [ReadOnlyOperand] float* B, float* C, int blockStart, int blockEnd, int k, int n)
     {
         const int MRf = 4;
         int kVec = (k / 8) * 8;
@@ -4304,8 +4304,8 @@ internal static partial class SimdGemm
 
     [MethodImpl(HotInline)]
     private static unsafe void DirectKernelMxNarrow(
-        float* pA, int lda,
-        float* pB, int ldb,
+        [ReadOnlyOperand] float* pA, int lda,
+        [ReadOnlyOperand] float* pB, int ldb,
         float* pC, int ldc,
         int k, int mcActual, int ncActual,
         bool clearedOutput)

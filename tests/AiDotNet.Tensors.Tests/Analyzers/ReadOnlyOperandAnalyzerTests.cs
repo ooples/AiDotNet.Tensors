@@ -110,6 +110,46 @@ namespace Probe
         else Assert.Contains(hit, d => d.Id == "TENS0050" && d.GetMessage().Contains(misuse, StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("static void Call(delegate* unmanaged<float*, float*, void> f, [ReadOnlyOperand] float* a, float* c) => f(a, c); static void Use(float[] x, float[] c) { fixed (float* pa = x) fixed (float* pc = c) Call(null, pa, pc); }", null)]
+    [InlineData("static void Call(delegate* unmanaged<float*, float*, void> f, [ReadOnlyOperand] float* a, float* c) { f(a, c); }", null)]
+    [InlineData("static void Call(delegate* unmanaged<float*, float*, void> f, [ReadOnlyOperand] float* a, float* c) { f(a + 1, c); }", "function pointer")]
+    [InlineData("static void Call(delegate* unmanaged<float*, float*, void> f, [ReadOnlyOperand] float* a, float* c) { c[0] = 0; f(a, c); }", "function pointer")]
+    [InlineData("static long Dist([ReadOnlyOperand] float* a, float* b) => a - b;", null)]
+    [InlineData("static float Rd([ReadOnlyOperand] float* a) => Unsafe.ReadUnaligned<float>(ref Unsafe.AsRef<byte>(a));", null)]
+    [InlineData("static void Wr([ReadOnlyOperand] float* a) { Unsafe.AsRef<float>(a) = 1f; }", "written")]
+    [InlineData("static string S([ReadOnlyOperand] byte* a, int n) => System.Text.Encoding.UTF8.GetString(a, n);", null)]
+    [InlineData("static int U([ReadOnlyOperand] byte* a, int n) { using var s = new System.IO.UnmanagedMemoryStream(a, n); return s.ReadByte(); }", null)]
+    [InlineData("static void U([ReadOnlyOperand] byte* a, int n) { using var s = new System.IO.UnmanagedMemoryStream(a, n, n, System.IO.FileAccess.ReadWrite); }", "not [ReadOnlyOperand]")]
+    public void NativeAndPointerCases(string member, string? misuse)
+    {
+        var hit = Analyze(extra: "namespace Probe { internal static unsafe class Native { " + member + " } }");
+        if (misuse is null) Assert.DoesNotContain(hit, d => d.Id.StartsWith("TENS005", StringComparison.Ordinal));
+        else Assert.Contains(hit, d => d.Id == "TENS0050" && d.GetMessage().Contains(misuse, StringComparison.Ordinal));
+    }
+
+    // A ReadOnlySpan/ReadOnlyMemory is compiler-enforced except through the escape hatches that hand back writable
+    // access; each is followed (or, for an unwrap to an array, refused) like an unwrapped tensor array.
+    [Theory]
+    [InlineData("float s = 0; ref float r = ref MemoryMarshal.GetReference(ro); for (int i = 0; i < ro.Length; i++) s += Unsafe.Add(ref r, i); y[0] = s;", null)]
+    [InlineData("y[0] = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(ro)).GetElement(0);", null)]
+    [InlineData("fixed (float* p = ro) { y[0] = p[0]; Kernels.PtrLeaf(p, ro.Length); }", null)]
+    [InlineData("using (var h = rm.Pin()) { float* p = (float*)h.Pointer; y[0] = p[0]; }", null)]
+    [InlineData("MemoryMarshal.GetReference(ro) = 1f;", "written")]
+    [InlineData("Unsafe.Add(ref MemoryMarshal.GetReference(ro), 1) = 1f;", "written")]
+    [InlineData("fixed (float* p = ro) { p[0] = 1f; }", "element store")]
+    [InlineData("fixed (float* p = ro) { Kernels.Unmarked(null, y, (int)(long)p); }", "integer address")]
+    [InlineData("using (var h = rm.Pin()) { ((float*)h.Pointer)[0] = 1f; }", "element store")]
+    [InlineData("if (MemoryMarshal.TryGetArray(rm, out var seg)) y[0] = seg.Array is { } a ? a[0] : 0f;", "TryGetArray")]
+    [InlineData("var w = MemoryMarshal.AsMemory(rm); y[0] = w.Span[0];", "AsMemory")]
+    public void ReadOnlyViewEscapes_AreFollowed(string body, string? misuse)
+    {
+        var hit = Analyze(extra: "namespace Probe { internal static unsafe class Views { internal static void Run(ReadOnlySpan<float> ro, ReadOnlyMemory<float> rm, float[] y) { "
+                                 + body + " } } }");
+        if (misuse is null) Assert.DoesNotContain(hit, d => d.Id.StartsWith("TENS005", StringComparison.Ordinal));
+        else Assert.Contains(hit, d => d.Id == "TENS0050" && d.GetMessage().Contains(misuse, StringComparison.Ordinal));
+    }
+
     private static string Ids(ImmutableArray<Diagnostic> d) =>
         string.Join("; ", d.Select(x => x.Id + " " + x.GetMessage()));
 

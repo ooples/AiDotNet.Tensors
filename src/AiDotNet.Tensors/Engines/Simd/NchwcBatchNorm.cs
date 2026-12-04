@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.CompilerServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
@@ -215,7 +216,7 @@ internal static class NchwcBatchNorm
 
     // One NCHW channel plane: out[i] = clamp(in[i] * s + b).
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
-    private static unsafe void ScaleBiasClamp(float* input, float* output, int count, float s, float b,
+    private static unsafe void ScaleBiasClamp([ReadOnlyOperand] float* input, float* output, int count, float s, float b,
         float low, float high)
     {
         int i = 0;
@@ -254,7 +255,7 @@ internal static class NchwcBatchNorm
 
     // One NCHWc8 channel group: every spatial cell holds CBlock lanes with per-lane scale and bias.
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
-    private static unsafe void ScaleBiasClampPacked(float* input, float* output, int spatial, float* scale, float* bias,
+    private static unsafe void ScaleBiasClampPacked([ReadOnlyOperand] float* input, float* output, int spatial, float* scale, float* bias,
         float low, float high)
     {
 #if NET5_0_OR_GREATER

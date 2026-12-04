@@ -88,7 +88,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Caller must ensure pointers are valid and length is correct.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void VectorAddUnsafe(float* a, float* b, float* result, int length)
+        public static unsafe void VectorAddUnsafe([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* result, int length)
         {
             int i = 0;
 #if NET8_0_OR_GREATER
@@ -149,7 +149,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Pointer-based VectorMultiply — zero bounds-checking overhead for hot paths.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void VectorMultiplyUnsafe(float* a, float* b, float* result, int length)
+        public static unsafe void VectorMultiplyUnsafe([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* result, int length)
         {
             int i = 0;
 #if NET8_0_OR_GREATER
@@ -220,7 +220,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// when IEEE 754 NaN propagation / signed-zero ordering is required.</para>
         /// </remarks>
         [MethodImpl(HotInline)]
-        public static unsafe void VectorMaxUnsafe(float* a, float* b, float* result, int length)
+        public static unsafe void VectorMaxUnsafe([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* result, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -263,7 +263,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// operand on collision). PyTorch parity, not IEEE 754.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void VectorMaxUnsafe(double* a, double* b, double* result, int length)
+        public static unsafe void VectorMaxUnsafe([ReadOnlyOperand] double* a, [ReadOnlyOperand] double* b, double* result, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -301,7 +301,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// operand wins on either NaN-present or both-zero inputs.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void VectorMinUnsafe(float* a, float* b, float* result, int length)
+        public static unsafe void VectorMinUnsafe([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* result, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -337,7 +337,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Same hardware NaN + signed-zero semantics as the float Max/Min overloads.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void VectorMinUnsafe(double* a, double* b, double* result, int length)
+        public static unsafe void VectorMinUnsafe([ReadOnlyOperand] double* a, [ReadOnlyOperand] double* b, double* result, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -372,7 +372,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Pointer-based VectorSubtract — zero bounds-checking overhead for hot paths.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void VectorSubtractUnsafe(float* a, float* b, float* result, int length)
+        public static unsafe void VectorSubtractUnsafe([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* result, int length)
         {
             int i = 0;
 #if NET8_0_OR_GREATER
@@ -458,7 +458,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Pointer-based ReLU — zero bounds-checking overhead for hot paths.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void ReLUUnsafe(float* input, float* output, int length)
+        public static unsafe void ReLUUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET8_0_OR_GREATER
@@ -548,7 +548,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Pointer-based Sigmoid — zero bounds-checking overhead for hot paths.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void SigmoidUnsafe(float* input, float* output, int length)
+        public static unsafe void SigmoidUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -589,7 +589,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Pointer-based VectorDivide — zero bounds-checking overhead for hot paths.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void VectorDivideUnsafe(float* a, float* b, float* result, int length)
+        public static unsafe void VectorDivideUnsafe([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* result, int length)
         {
             int i = 0;
 #if NET8_0_OR_GREATER
@@ -859,7 +859,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD Cosh: (exp(x) + exp(-x)) / 2 using FastExp256.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void CoshUnsafe(float* input, float* output, int length)
+        public static unsafe void CoshUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -901,7 +901,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD Sinh: (exp(x) - exp(-x)) / 2 using FastExp256.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void SinhUnsafe(float* input, float* output, int length)
+        public static unsafe void SinhUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -942,7 +942,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// vector body while the scalar tail kept it NaN, so the result depended on the element's position.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void ClampUnsafe(float* input, float* output, int length, float lo, float hi)
+        public static unsafe void ClampUnsafe([ReadOnlyOperand] float* input, float* output, int length, float lo, float hi)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -983,7 +983,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Soft shrinkage in one pass: <c>x - clamp(x, -lambda, lambda)</c>, which is <c>x - lambda</c> above
         /// <c>lambda</c>, <c>x + lambda</c> below <c>-lambda</c> and exactly +0 between (PyTorch's softshrink). NaN stays NaN.
         /// </summary>
-        public static unsafe void SoftShrinkUnsafe(float* input, float* output, int length, float lambda)
+        public static unsafe void SoftShrinkUnsafe([ReadOnlyOperand] float* input, float* output, int length, float lambda)
         {
             float lo = -lambda, hi = lambda;
             int i = 0;
@@ -1011,7 +1011,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         }
 
         /// <summary>Soft shrinkage in one pass for doubles; see the float overload.</summary>
-        public static unsafe void SoftShrinkUnsafe(double* input, double* output, int length, double lambda)
+        public static unsafe void SoftShrinkUnsafe([ReadOnlyOperand] double* input, double* output, int length, double lambda)
         {
             double lo = -lambda, hi = lambda;
             int i = 0;
@@ -1040,7 +1040,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD Round using AVX RoundToNearestInteger.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void RoundUnsafe(float* input, float* output, int length)
+        public static unsafe void RoundUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1070,7 +1070,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD Floor using AVX Floor.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void FloorUnsafe(float* input, float* output, int length)
+        public static unsafe void FloorUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1131,7 +1131,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD Ceiling using AVX Ceiling.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void CeilingUnsafe(float* input, float* output, int length)
+        public static unsafe void CeilingUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1190,7 +1190,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD Round (double) using AVX RoundToNearestInteger on 4-lane Vector256.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void RoundUnsafe(double* input, double* output, int length)
+        public static unsafe void RoundUnsafe([ReadOnlyOperand] double* input, double* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1220,7 +1220,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD Floor (double) using AVX Floor on 4-lane Vector256.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void FloorUnsafe(double* input, double* output, int length)
+        public static unsafe void FloorUnsafe([ReadOnlyOperand] double* input, double* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1278,7 +1278,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD Ceiling (double) using AVX Ceiling on 4-lane Vector256.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void CeilingUnsafe(double* input, double* output, int length)
+        public static unsafe void CeilingUnsafe([ReadOnlyOperand] double* input, double* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1335,7 +1335,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD Reciprocal: 1/x using AVX exact division (Avx.Divide).
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void ReciprocalUnsafe(float* input, float* output, int length)
+        public static unsafe void ReciprocalUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1367,7 +1367,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD HardSigmoid: clamp(x/6 + 0.5, 0, 1) using AVX.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void HardSigmoidUnsafe(float* input, float* output, int length)
+        public static unsafe void HardSigmoidUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1394,7 +1394,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD ELU: x > 0 ? x : alpha * (exp(x) - 1) using AVX + FastExp256.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void ELUUnsafe(float* input, float* output, int length, float alpha = 1.0f)
+        public static unsafe void ELUUnsafe([ReadOnlyOperand] float* input, float* output, int length, float alpha = 1.0f)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1425,7 +1425,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD Sign: returns -1, 0, or 1 per element using AVX compare+blend.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void SignUnsafe(float* input, float* output, int length)
+        public static unsafe void SignUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1462,7 +1462,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Uses FastExp256 SIMD polynomial for the exp part.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void SoftplusUnsafe(float* input, float* output, int length)
+        public static unsafe void SoftplusUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1496,7 +1496,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD HardSwish: x * clamp(x+3, 0, 6) / 6 using AVX min/max/mul.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void HardSwishUnsafe(float* input, float* output, int length)
+        public static unsafe void HardSwishUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1546,7 +1546,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD SELU: scale * (x > 0 ? x : alpha * (exp(x) - 1)) using AVX + FastExp256.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void SELUUnsafe(float* input, float* output, int length)
+        public static unsafe void SELUUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1582,7 +1582,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// normalization layers after the per-group / per-row statistics are folded into one scale and bias.
         /// </summary>
         [MethodImpl(HotInline)]
-        internal static unsafe void AffineUnsafe(float* input, float* output, int length, float scale, float bias)
+        internal static unsafe void AffineUnsafe([ReadOnlyOperand] float* input, float* output, int length, float scale, float bias)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1711,7 +1711,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Pointer-based LeakyReLU — max(alpha*x, x) with zero bounds-checking.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void LeakyReLUUnsafe(float* input, float* output, int length, float alpha = 0.01f)
+        public static unsafe void LeakyReLUUnsafe([ReadOnlyOperand] float* input, float* output, int length, float alpha = 0.01f)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -1820,7 +1820,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         [ThreadStatic] private static float[]? _sumPartials;
 
         [MethodImpl(HotInline)]
-        public static unsafe float SumUnsafe(float* data, int length)
+        public static unsafe float SumUnsafe([ReadOnlyOperand] float* data, int length)
         {
             // For large arrays, use PersistentParallelExecutor to saturate memory bandwidth
             // across all CPU cores — matching PyTorch's OpenMP approach with near-zero
@@ -1851,7 +1851,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Core single-threaded SIMD sum with 8-way accumulation.
         /// </summary>
         [MethodImpl(HotInline)]
-        internal static unsafe float SumUnsafeCore(float* data, int length)
+        internal static unsafe float SumUnsafeCore([ReadOnlyOperand] float* data, int length)
         {
             int i = 0;
             float sum = 0f;
@@ -1906,7 +1906,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Used for variance computation in GroupNorm/LayerNorm.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe float SumSquaredDiffUnsafe(float* data, float mean, int length)
+        public static unsafe float SumSquaredDiffUnsafe([ReadOnlyOperand] float* data, float mean, int length)
         {
             int i = 0;
             float sum = 0f;
@@ -1958,7 +1958,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Unsafe pointer-based Max with 4-way accumulation. Eliminates Span bounds-checking.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe float MaxUnsafe(float* data, int length)
+        public static unsafe float MaxUnsafe([ReadOnlyOperand] float* data, int length)
         {
             // A NaN anywhere is the result, as it is for NumPy and PyTorch, for the double kernels, for the .NET
             // Framework build's SystemNumericsVectorBridge and for the device kernels. The accumulator alone does not
@@ -2070,7 +2070,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Unsafe pointer-based Min with 4-way accumulation. Eliminates Span bounds-checking.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe float MinUnsafe(float* data, int length)
+        public static unsafe float MinUnsafe([ReadOnlyOperand] float* data, int length)
         {
             // A NaN anywhere is the result, as it is for NumPy and PyTorch, for the double kernels, for the .NET
             // Framework build's SystemNumericsVectorBridge and for the device kernels. The accumulator alone does not
@@ -2868,7 +2868,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Pointer-based double Sigmoid — 4x unrolled AVX2+FMA with FastExpDouble256.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void SigmoidUnsafe(double* input, double* output, int length)
+        public static unsafe void SigmoidUnsafe([ReadOnlyOperand] double* input, double* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -5535,7 +5535,7 @@ namespace AiDotNet.Tensors.Engines.Simd
 
         /// <summary>Pointer-based MultiplyScalar for float — AVX 8-wide with 4x unroll.</summary>
         [MethodImpl(HotInline)]
-        public static unsafe void MultiplyScalarUnsafe(float* a, float scalar, float* result, int length)
+        public static unsafe void MultiplyScalarUnsafe([ReadOnlyOperand] float* a, float scalar, float* result, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -5569,7 +5569,7 @@ namespace AiDotNet.Tensors.Engines.Simd
 
         /// <summary>Pointer-based MultiplyScalar for double — zero bounds-checking overhead.</summary>
         [MethodImpl(HotInline)]
-        public static unsafe void MultiplyScalarUnsafe(double* a, double scalar, double* result, int length)
+        public static unsafe void MultiplyScalarUnsafe([ReadOnlyOperand] double* a, double scalar, double* result, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -5603,7 +5603,7 @@ namespace AiDotNet.Tensors.Engines.Simd
 
         /// <summary>Pointer-based VectorAdd for double — zero bounds-checking overhead.</summary>
         [MethodImpl(HotInline)]
-        public static unsafe void VectorAddUnsafe(double* a, double* b, double* result, int length)
+        public static unsafe void VectorAddUnsafe([ReadOnlyOperand] double* a, [ReadOnlyOperand] double* b, double* result, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -5795,7 +5795,7 @@ namespace AiDotNet.Tensors.Engines.Simd
 
         /// <summary>Pointer-based VectorSubtract for double — zero bounds-checking overhead.</summary>
         [MethodImpl(HotInline)]
-        public static unsafe void VectorSubtractUnsafe(double* a, double* b, double* result, int length)
+        public static unsafe void VectorSubtractUnsafe([ReadOnlyOperand] double* a, [ReadOnlyOperand] double* b, double* result, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -5827,7 +5827,7 @@ namespace AiDotNet.Tensors.Engines.Simd
 
         /// <summary>Pointer-based VectorMultiply for double — zero bounds-checking overhead.</summary>
         [MethodImpl(HotInline)]
-        public static unsafe void VectorMultiplyUnsafe(double* a, double* b, double* result, int length)
+        public static unsafe void VectorMultiplyUnsafe([ReadOnlyOperand] double* a, [ReadOnlyOperand] double* b, double* result, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -5863,7 +5863,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// double Divide contract.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe void VectorDivideUnsafe(double* a, double* b, double* result, int length)
+        public static unsafe void VectorDivideUnsafe([ReadOnlyOperand] double* a, [ReadOnlyOperand] double* b, double* result, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
@@ -6756,7 +6756,7 @@ namespace AiDotNet.Tensors.Engines.Simd
     /// the float quiet bit, which this path reproduces).
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void HalfToSingleRange(Half* src, float* dst, int start, int end)
+    private static unsafe void HalfToSingleRange([ReadOnlyOperand] Half* src, float* dst, int start, int end)
     {
         int j = start;
 #if NET8_0_OR_GREATER
@@ -6819,7 +6819,7 @@ namespace AiDotNet.Tensors.Engines.Simd
     /// Caller must ensure AVX2 (<see cref="Fp16Vec8Supported"/>) and 8 readable/writable lanes.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static unsafe void Fp16To32Vec8(ushort* us, float* dst)
+    internal static unsafe void Fp16To32Vec8([ReadOnlyOperand] ushort* us, float* dst)
     {
         var h = Avx2.ConvertToVector256Int32(Sse2.LoadVector128(us)).AsUInt32();
         var sign = Avx2.ShiftLeftLogical(Avx2.And(h, Vector256.Create(0x8000u)), 16);
@@ -6913,7 +6913,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Computes softmax for a single contiguous row using unsafe pointers.
         /// </summary>
         [MethodImpl(HotInline)]
-        internal static unsafe void SoftmaxRowUnsafe(float* input, float* output, int length)
+        internal static unsafe void SoftmaxRowUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             // Tiled softmax: process in L1-cache-sized tiles to maximize data reuse.
             // Tile size = 2048 floats = 8KB (fits in 32KB L1 with room for input+output).
@@ -6976,7 +6976,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// </summary>
 
         [MethodImpl(Hot)]
-        private static unsafe void SoftmaxRowSmall(float* input, float* output, int length)
+        private static unsafe void SoftmaxRowSmall([ReadOnlyOperand] float* input, float* output, int length)
         {
 
             int i = 0;
@@ -7110,7 +7110,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Closes the 18× Softmax_Double gap to libtorch's MKL-routed kernel.
         /// </summary>
         [MethodImpl(HotInline)]
-        internal static unsafe void SoftmaxRowDoubleUnsafe(double* input, double* output, int length)
+        internal static unsafe void SoftmaxRowDoubleUnsafe([ReadOnlyOperand] double* input, double* output, int length)
         {
             int j;
 #if NET5_0_OR_GREATER
@@ -7307,7 +7307,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Uses inline FastExp256 to avoid per-call overhead.
         /// </summary>
         [MethodImpl(HotInline)]
-        internal static unsafe void LogSoftmaxRowUnsafe(float* input, float* output, int length)
+        internal static unsafe void LogSoftmaxRowUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
 
             int i = 0;
@@ -7681,7 +7681,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// where k = sqrt(2/pi)*(x + 0.044715*x^3)
         /// </summary>
         [MethodImpl(Hot)]
-        public static unsafe void GeluBackwardUnsafe(float* grad, float* input, float* output, int length)
+        public static unsafe void GeluBackwardUnsafe([ReadOnlyOperand] float* grad, [ReadOnlyOperand] float* input, float* output, int length)
         {
             const float sqrtTwoPi = 0.7978845608028654f;
             const float coeff = 0.044715f;
@@ -8130,7 +8130,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// SIMD-accelerated ReLU backward for double: result[i] = input[i] > 0 ? grad[i] : 0
         /// </summary>
         [MethodImpl(Hot)]
-        public static unsafe void ReluBackwardDouble(double* grad, double* input, double* output, int length)
+        public static unsafe void ReluBackwardDouble([ReadOnlyOperand] double* grad, [ReadOnlyOperand] double* input, double* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER

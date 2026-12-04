@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
@@ -89,8 +90,8 @@ internal static class FusedConvHelper
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void TiledGemmFusedIm2Col(
-        float* A,      // Kernel: [outChannels, K]
-        float* input,  // Input: [inChannels, height, width]
+        [ReadOnlyOperand] float* A,      // Kernel: [outChannels, K]
+        [ReadOnlyOperand] float* input,  // Input: [inChannels, height, width]
         float* C,      // Output: [outChannels, outputSize]
         int M,         // outChannels
         int N,         // outputSize
@@ -145,7 +146,7 @@ internal static class FusedConvHelper
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void ProcessMcNcTile(
-        float* A, float* input, float* C,
+        [ReadOnlyOperand] float* A, [ReadOnlyOperand] float* input, float* C,
         int mc, int mcEnd, int ncStart, int ncEnd, int N, int K,
         int height, int width, int outHeight, int outWidth,
         int kernelH, int kernelW, int kernelSize,
@@ -183,7 +184,7 @@ internal static class FusedConvHelper
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void ComputeMicroTileFused(
-        float* A, float* input, float* C,
+        [ReadOnlyOperand] float* A, [ReadOnlyOperand] float* input, float* C,
         int mStart, int mEnd, int nStart, int nEnd, int kStart, int kEnd, int K, int N,
         int height, int width, int outHeight, int outWidth,
         int kernelH, int kernelW, int kernelSize,
@@ -213,7 +214,7 @@ internal static class FusedConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void ComputeMicroTileFusedFma(
-        float* A, float* input, float* C,
+        [ReadOnlyOperand] float* A, [ReadOnlyOperand] float* input, float* C,
         int mStart, int mEnd, int nStart, int nEnd, int kStart, int kEnd, int K, int N,
         int height, int width, int outHeight, int outWidth,
         int kernelH, int kernelW, int kernelSize,
@@ -280,7 +281,7 @@ internal static class FusedConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void ComputeMicroTileFusedScalar(
-        float* A, float* input, float* C,
+        [ReadOnlyOperand] float* A, [ReadOnlyOperand] float* input, float* C,
         int mStart, int mEnd, int nStart, int nEnd, int kStart, int kEnd, int K, int N,
         int height, int width, int outHeight, int outWidth,
         int kernelH, int kernelW, int kernelSize,
@@ -321,7 +322,7 @@ internal static class FusedConvHelper
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe Vector256<float> GatherIm2ColValues(
-        float* inputChannel, int nBase, int outWidth,
+        [ReadOnlyOperand] float* inputChannel, int nBase, int outWidth,
         int kh, int kw, int strideH, int strideW, int padH, int padW,
         int dilationH, int dilationW, int height, int width, float* buffer)
     {
@@ -341,7 +342,7 @@ internal static class FusedConvHelper
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe float GetIm2ColValue(
-        float* inputChannel, int n, int outWidth,
+        [ReadOnlyOperand] float* inputChannel, int n, int outWidth,
         int kh, int kw, int strideH, int strideW, int padH, int padW,
         int dilationH, int dilationW, int height, int width)
     {

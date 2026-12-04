@@ -273,7 +273,7 @@ internal static class GotoGemmFp32
     /// </summary>
     [MethodImpl(Hot)]
     internal static unsafe void RunSingle(
-        float* a, int lda, float* b, int ldb, float* c, int ldc,
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc,
         int m, int n, int k, int mc, int nc, int kc)
     {
         if (k <= 0) { ZeroCBlock(c, ldc, 0, 0, m, n); return; } // C = A·B with K=0 is the zero matrix
@@ -373,7 +373,7 @@ internal static class GotoGemmFp32
     /// <param name="maxWorkers">0: the pool's full budget. Otherwise at most this many tiles run at once (1: on the
     /// calling thread). Every tile is the same RunTile whichever worker runs it, so the result does not change.</param>
     internal static unsafe void RunParallel(
-        float* a, int lda, float* b, int ldb, float* c, int ldc,
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc,
         int m, int n, int k, int mc, int nc, int kc, int maxWorkers = 0)
     {
         if (k <= 0) { ZeroCBlock(c, ldc, 0, 0, m, n); return; } // C = A·B with K=0 is the zero matrix
@@ -577,7 +577,7 @@ internal static class GotoGemmFp32
 
     [MethodImpl(Hot)]
     private static unsafe void RunTileWithWorkspace(
-        float* a, int lda, float* b, int ldb, float* c, int ldc,
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc,
         int ic, int jc, int effMc, int effNc, int k, int kc, float[] paArr, float[] pbArr)
     {
         int nFull = effNc - (effNc % Nr); int nTiles = nFull / Nr;
@@ -985,7 +985,7 @@ internal static class GotoGemmFp32
     /// next column/chunk — the caller MUST pad the pa buffer by 8. Scalar K-tail + scalar fallback (non-AVX).
     /// Shared by RunTile and RunTilePackedB.</summary>
     [MethodImpl(Hot)]
-    private static unsafe void PackA6(float* a, int lda, float* pa, int ic, int pc, int effKc, int mTiles)
+    private static unsafe void PackA6([ReadOnlyOperand] float* a, int lda, float* pa, int ic, int pc, int effKc, int mTiles)
     {
         for (int mt = 0; mt < mTiles; mt++)
         {
@@ -1040,7 +1040,7 @@ internal static class GotoGemmFp32
     /// <summary>bf16-B tile: like RunTile but B is packed as bf16 (half the bytes → 2× bandwidth headroom),
     /// A stays fp32, fp32 accumulate. Precision opt-in (bf16 ~3 sig digits). Tails are exact fp32 (small).</summary>
     [MethodImpl(Hot)]
-    internal static unsafe void RunTileBf16(float* a, int lda, float* b, int ldb, float* c, int ldc,
+    internal static unsafe void RunTileBf16([ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc,
         int ic, int jc, int effMc, int effNc, int k, int mc, int nc, int kc)
     {
         int nFull = effNc - (effNc % Nr); int nTiles = nFull / Nr;
@@ -1102,7 +1102,7 @@ internal static class GotoGemmFp32
     }
 
     /// <summary>Parallel bf16-B GEMM (per-tile, B bf16) — the #19 bandwidth-doubler measurement path.</summary>
-    internal static unsafe void RunParallelBf16(float* a, int lda, float* b, int ldb, float* c, int ldc,
+    internal static unsafe void RunParallelBf16([ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc,
         int m, int n, int k, int mc, int nc, int kc)
     {
         int numIc = (m + mc - 1) / mc, numJc = (n + nc - 1) / nc, totalTiles = numIc * numJc;
@@ -1133,7 +1133,7 @@ internal static class GotoGemmFp32
     /// sub-panel in the <see cref="PackA6"/> layout ([k][row]), so the tail rows run on the microkernel.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void PackATail(float* a, int lda, float* dst, int row0, int pc, int effKc, int mTail)
+    private static unsafe void PackATail([ReadOnlyOperand] float* a, int lda, float* dst, int row0, int pc, int effKc, int mTail)
     {
         for (int kk = 0; kk < effKc; kk++)
         {
@@ -1174,7 +1174,7 @@ internal static class GotoGemmFp32
     // the N-tail cols). Correct but slow — tails are a small fraction of a well-blocked GEMM.
     [MethodImpl(Hot)]
     private static unsafe void ScalarTails(
-        float* a, int lda, float* b, int ldb, float* c, int ldc,
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc,
         int ic, int jc, int effMc, int effNc, int mFull, int nFull, int pc, int effKc, bool mTailRowsDone = false)
     {
         // N-tail columns [jc+nFull, jc+effNc) for ALL rows [ic, ic+effMc).

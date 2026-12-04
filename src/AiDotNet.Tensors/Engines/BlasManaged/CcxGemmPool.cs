@@ -233,7 +233,7 @@ internal static unsafe class CcxGemmPool
     /// <summary>Run C := A·B through the CCX pool, or return false if the caller should use the per-tile
     /// path (pool busy / nested / thread-budget restricted / shape outside the proven win regime).</summary>
     [MethodImpl(Hot)]
-    internal static bool TryRun(float* a, int lda, float* b, int ldb, float* c, int ldc, int m, int n, int k)
+    internal static bool TryRun([ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc, int m, int n, int k)
     {
         if (s_disable) return false;
         // Win regime (measured): large + BALANCED squares (CCX 1.12-1.19x on sq2048 = ~46% MKL). Below

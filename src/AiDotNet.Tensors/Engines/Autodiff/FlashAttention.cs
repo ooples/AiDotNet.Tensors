@@ -747,7 +747,7 @@ public static class FlashAttention<T> where T : unmanaged
     /// </summary>
     private static unsafe void ApplyScaleBiasMaskFloat(
         float* sTile, int qLen, int kLen, float scale,
-        float* biasRowBase, int biasRowStride, int kStart,
+        [ReadOnlyOperand] float* biasRowBase, int biasRowStride, int kStart,
         bool isCausal, int queryOffset, int qStart)
     {
         // Scale + optional bias in one pass.

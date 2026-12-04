@@ -509,7 +509,7 @@ internal static class MachineKernelGemm
     }
 
     // Packs rows [row0, row0 + rows) (rows < mr) of A[:, pc:pc+kc] as one stripe, zero-padding rows rows..mr-1.
-    private static unsafe void PackPartialStripe<T>(T* a, int lda, int pc, int row0, int rows, T* packed, int kc, int mr)
+    private static unsafe void PackPartialStripe<T>([ReadOnlyOperand] T* a, int lda, int pc, int row0, int rows, T* packed, int kc, int mr)
         where T : unmanaged
     {
         for (int kk = 0; kk < kc; kk++)

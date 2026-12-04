@@ -34,7 +34,7 @@ internal sealed class ConvGemmPacking<T> : IDisposable where T : unmanaged
         _slots = new WorkerSlot[workers];
     }
 
-    internal unsafe T[]? ForRows(T* source, int length, int lda, int rows, int k, int mc, int mr, out int firstRow)
+    internal unsafe T[]? ForRows([ReadOnlyOperand] T* source, int length, int lda, int rows, int k, int mc, int mr, out int firstRow)
     {
         firstRow = 0;
         if (lda != _reduction || k != _reduction || rows < mr || (long)rows * k > length

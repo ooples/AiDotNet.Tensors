@@ -236,9 +236,12 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
             if (tracked.Count > 0 || unwraps.Count > 0)
             {
                 var flow = new Flow(this, tracked, unwraps.Cast<ExpressionSyntax>().ToList(), "ReadOnlyKernelArray.Of");
-                foreach (var (node, symbol, origin, misuse) in flow.Denials())
-                    _report(Diagnostic.Create(ReadOnlyWritten, node.GetLocation(), symbol, origin, misuse));
+                foreach (var (node, symbol, origin, misuse, related) in flow.Denials())
+                    _report(Diagnostic.Create(ReadOnlyWritten, node.GetLocation(), related is null ? null : new[] { related },
+                        symbol, origin, misuse));
             }
+
+            ReadOnlyViewEscapes();
 
             foreach (var accessor in accessors)
             {
@@ -254,6 +257,65 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                     _report(Diagnostic.Create(WritableAccessorOnlyRead, accessor.GetLocation(), accessor.ToString()));
             }
         }
+
+        // ReadOnlySpan/ReadOnlyMemory are enforced by the compiler except through their escape hatches, each of which hands
+        // back writable access to the same memory. Followed like an unwrapped array: a reference from GetReference, a
+        // pointer from `fixed` over a read-only span, a pin from ReadOnlyMemory.Pin(); an unwrap to an array
+        // (TryGetArray, AsMemory) is refused outright outside ReadOnlyKernelArray, the one sanctioned unwrap.
+        private void ReadOnlyViewEscapes()
+        {
+            var references = new List<ExpressionSyntax>();
+            var pins = new List<ExpressionSyntax>();
+            var pinned = new Dictionary<ISymbol, string>(SymbolEqualityComparer.Default);
+            bool sanctioned = _model.GetEnclosingSymbol(_body.SpanStart, _cancel)?.ContainingType is { } owner
+                              && SymbolEqualityComparer.Default.Equals(owner, _kernelArray);
+            foreach (var node in _body.DescendantNodesAndSelf())
+            {
+                if (node is InvocationExpressionSyntax inv && TargetName(inv) is { } name)
+                {
+                    var target = _model.GetSymbolInfo(inv, _cancel).Symbol as IMethodSymbol;
+                    var type = target?.ContainingType?.ToDisplayString();
+                    var first = inv.ArgumentList.Arguments.FirstOrDefault()?.Expression;
+                    bool readOnlyArgument = first is not null && IsReadOnlyViewType(_model.GetTypeInfo(first, _cancel).Type);
+                    if (type == "System.Runtime.InteropServices.MemoryMarshal" && readOnlyArgument)
+                    {
+                        if (name == "GetReference") references.Add(inv);
+                        else if (name is "TryGetArray" or "AsMemory" && !sanctioned && first is not null)
+                            _report(Diagnostic.Create(ReadOnlyWritten, inv.GetLocation(), first.ToString(), "a read-only span or memory",
+                                "made writable by 'MemoryMarshal." + name + "'; unwrap with ReadOnlyKernelArray.Of"));
+                    }
+                    else if (name == "Pin" && inv.Expression is MemberAccessExpressionSyntax pinOf
+                             && IsReadOnlyViewType(_model.GetTypeInfo(pinOf.Expression, _cancel).Type))
+                        pins.Add(inv);
+                    else if (name == "GetPinnableReference" && inv.Expression is MemberAccessExpressionSyntax pinnable
+                             && IsReadOnlyViewType(_model.GetTypeInfo(pinnable.Expression, _cancel).Type))
+                        references.Add(inv);
+                }
+                else if (node is FixedStatementSyntax fixedStatement)
+                {
+                    foreach (var declarator in fixedStatement.Declaration.Variables)
+                    {
+                        if (declarator.Initializer?.Value is { } init && IsReadOnlyViewType(_model.GetTypeInfo(init, _cancel).Type)
+                            && _model.GetDeclaredSymbol(declarator, _cancel) is ILocalSymbol pointer)
+                            pinned[pointer] = "a pinned read-only span";
+                    }
+                }
+            }
+            void Report(Flow flow)
+            {
+                foreach (var (node, symbol, origin, misuse, related) in flow.Denials())
+                    _report(Diagnostic.Create(ReadOnlyWritten, node.GetLocation(), related is null ? null : new[] { related },
+                        symbol, origin, misuse));
+            }
+            if (references.Count > 0)
+                Report(new Flow(this, new Dictionary<ISymbol, string>(SymbolEqualityComparer.Default), references,
+                    "a read-only span's reference", seedsAreReferences: true));
+            if (pins.Count > 0 || pinned.Count > 0)
+                Report(new Flow(this, pinned, pins, "a pinned read-only memory"));
+        }
+
+        private static bool IsReadOnlyViewType(ITypeSymbol? type) =>
+            type?.OriginalDefinition.ToDisplayString() is "System.ReadOnlySpan<T>" or "System.ReadOnlyMemory<T>";
 
         // using var lease = t.LeaseArray();  ...lease.Array...   or   t.LeaseArray().Array
         private bool LeaseArraySeeds(InvocationExpressionSyntax accessor, List<ExpressionSyntax> seeds)
@@ -328,18 +390,21 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
         private readonly Dictionary<ISymbol, string> _tracked;
         private readonly List<ExpressionSyntax> _seeds;
         private readonly string _seedOrigin;
-        private readonly List<(SyntaxNode Node, string Symbol, string Origin, string Misuse)> _denials = new();
+        private readonly List<(SyntaxNode Node, string Symbol, string Origin, string Misuse, Location? Related)> _denials = new();
         private int _uses;
 
-        public Flow(BodyAnalysis analysis, Dictionary<ISymbol, string> tracked, List<ExpressionSyntax> seeds, string seedOrigin)
+        private readonly bool _seedsAreReferences;
+
+        public Flow(BodyAnalysis analysis, Dictionary<ISymbol, string> tracked, List<ExpressionSyntax> seeds, string seedOrigin,
+            bool seedsAreReferences = false)
         {
-            _a = analysis; _tracked = tracked; _seeds = seeds; _seedOrigin = seedOrigin;
+            _a = analysis; _tracked = tracked; _seeds = seeds; _seedOrigin = seedOrigin; _seedsAreReferences = seedsAreReferences;
             Solve();
         }
 
         public bool HasUses => _uses > 0;
 
-        public IEnumerable<(SyntaxNode Node, string Symbol, string Origin, string Misuse)> Denials() => _denials;
+        public IEnumerable<(SyntaxNode Node, string Symbol, string Origin, string Misuse, Location? Related)> Denials() => _denials;
 
         private void Solve()
         {
@@ -349,7 +414,11 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                 int before = _tracked.Count;
                 _denials.Clear();
                 _uses = 0;
-                foreach (var seed in _seeds) Classify(seed, seed.ToString(), _seedOrigin);
+                foreach (var seed in _seeds)
+                {
+                    if (_seedsAreReferences) ClassifyElement(seed, seed.ToString(), _seedOrigin);
+                    else Classify(seed, seed.ToString(), _seedOrigin);
+                }
                 foreach (var (id, symbol) in _a.Variables)
                 {
                     if (!_tracked.TryGetValue(symbol, out var origin)) continue;
@@ -372,8 +441,10 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
             _ => false,
         };
 
-        private void Deny(SyntaxNode node, string symbol, string origin, string misuse) =>
-            _denials.Add((node, symbol, origin, misuse));
+        // Related: the parameter the value was passed to, when it is in source (an additional location in the error log,
+        // so the annotation it asks for can be placed on exactly that overload).
+        private void Deny(SyntaxNode node, string symbol, string origin, string misuse, Location? related = null) =>
+            _denials.Add((node, symbol, origin, misuse, related));
 
         private void Track(ISymbol symbol, string origin)
         {
@@ -404,6 +475,8 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                     case ConditionalExpressionSyntax c when c.Condition != node: node = c; continue;
                     case BinaryExpressionSyntax coalesce when coalesce.IsKind(SyntaxKind.CoalesceExpression): node = coalesce; continue;
                     case BinaryExpressionSyntax b when b.IsKind(SyntaxKind.AddExpression) || b.IsKind(SyntaxKind.SubtractExpression):
+                        if (IsPointer(node) && b.IsKind(SyntaxKind.SubtractExpression) && IsPointer(b.Left) && IsPointer(b.Right))
+                            return;   // p - q: a distance in elements, not an address
                         if (IsPointer(node) || IsNativeInt(_a.Model.GetTypeInfo(node, _a.Cancel).Type)) { node = b; continue; }   // address arithmetic stays tracked
                         Deny(b, name, origin, "used in arithmetic"); return;
                     case BinaryExpressionSyntax cmp when IsComparison(cmp): return;
@@ -488,6 +561,9 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                 if (member == "IsAllocated"
                     && _a.Model.GetTypeInfo(ma.Expression, _a.Cancel).Type?.ToDisplayString() == "System.Runtime.InteropServices.GCHandle")
                     return;
+                if (member == "Pointer"
+                    && _a.Model.GetTypeInfo(ma.Expression, _a.Cancel).Type?.ToDisplayString() == "System.Buffers.MemoryHandle")
+                { Classify(ma, name, origin); return; }
                 Deny(ma, name, origin, "accessed through '." + member + "'"); return;
             }
             if (_a.Model.GetTypeInfo(ma.Expression, _a.Cancel).Type?.ToDisplayString() == "System.Runtime.InteropServices.GCHandle")
@@ -503,6 +579,9 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                 if (member == "ToPointer") { Classify(invocation, name, origin); return; }
                 Deny(invocation, name, origin, "the receiver of '." + member + "()'"); return;
             }
+            if (member == "Dispose"
+                && _a.Model.GetTypeInfo(ma.Expression, _a.Cancel).Type?.ToDisplayString() == "System.Buffers.MemoryHandle")
+                return;
             switch (member)
             {
                 case "GetLength" or "GetLongLength" or "GetLowerBound" or "GetUpperBound" or "Clone" or "GetHashCode":
@@ -549,6 +628,16 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                 return;   // dict[array] = value: an identity key, see IsAllowlistedRead
             if (parameter.ContainingSymbol is not IMethodSymbol method)
             { Deny(argument, name, origin, "passed to '" + parameter.Name + "'"); return; }
+            if (method.MethodKind == MethodKind.FunctionPointerSignature)
+            {
+                // Native code behind a function pointer (a JIT-emitted kernel) has no parameters to annotate. As for an
+                // extern, the contract is stated by a declaration: a thunk whose only statement is this call, passing its
+                // own [ReadOnlyOperand] parameters unchanged.
+                if (IsThunkForwarding(argument)) return;
+                Deny(argument, name, origin, "passed through a function pointer; call it from a thunk (a method whose only "
+                    + "statement forwards its [ReadOnlyOperand] parameters to the pointer) to state the native contract");
+                return;
+            }
 
             if (IsDerivation(method) && call is { } result)
             {
@@ -561,7 +650,27 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
             if (argument.RefKindKeyword.IsKind(SyntaxKind.None) && IsReadOnlyView(parameter.Type)) return;   // implicit read-only span
             if (IsAllowlistedRead(method, parameter)) return;
             Deny(argument, name, origin, "passed to '" + method.ContainingType?.Name + "." + method.Name + "' parameter '"
-                + parameter.Name + "', which is not [ReadOnlyOperand]");
+                + parameter.Name + "', which is not [ReadOnlyOperand]", parameter.Locations.FirstOrDefault(l => l.IsInSource));
+        }
+
+        private bool IsThunkForwarding(ArgumentSyntax argument)
+        {
+            if (argument.Expression is not IdentifierNameSyntax id
+                || _a.Model.GetSymbolInfo(id, _a.Cancel).Symbol is not IParameterSymbol forwarded
+                || !_a.HasReadOnlyAttribute(forwarded)
+                || argument.Parent?.Parent is not InvocationExpressionSyntax call)
+                return false;
+            ExpressionSyntax whole = call;
+            while (whole.Parent is ParenthesizedExpressionSyntax p) whole = p;
+            var member = forwarded.ContainingSymbol.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax(_a.Cancel);
+            return member switch
+            {
+                BaseMethodDeclarationSyntax m when m.ExpressionBody?.Expression == whole => true,
+                LocalFunctionStatementSyntax f when f.ExpressionBody?.Expression == whole => true,
+                BaseMethodDeclarationSyntax { Body.Statements: { Count: 1 } one } when one[0] is ExpressionStatementSyntax e && e.Expression == whole => true,
+                LocalFunctionStatementSyntax { Body.Statements: { Count: 1 } one } when one[0] is ExpressionStatementSyntax e && e.Expression == whole => true,
+                _ => false,
+            };
         }
 
         private void StoreInto(ISymbol? target, SyntaxNode at, string name, string origin)
@@ -584,7 +693,8 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
         {
             var type = method.ContainingType?.ToDisplayString();
             if (type == "System.Runtime.CompilerServices.Unsafe")
-                return method.Name is "As" or "Add" or "Subtract" or "AddByteOffset" or "SubtractByteOffset" or "AsPointer";
+                return method.Name is "As" or "Add" or "Subtract" or "AddByteOffset" or "SubtractByteOffset" or "AsPointer"
+                       || method.Name == "AsRef" && method.Parameters.Length == 1 && method.Parameters[0].Type is IPointerTypeSymbol;
             if (type == "System.Runtime.InteropServices.MemoryMarshal")
                 return method.Name is "GetArrayDataReference";
             // A pinning handle stands for the array: AddrOfPinnedObject() gives a tracked address (ClassifyMember).
@@ -607,7 +717,11 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                            || (m is "IndexOf" or "LastIndexOf" or "BinarySearch" or "Exists" or "TrueForAll" && p == "array");
                 case "System.Buffer": return (m == "BlockCopy" && p == "src") || (m == "MemoryCopy" && p == "source");
                 case "System.Runtime.CompilerServices.Unsafe":
-                    return (m is "Read" or "ReadUnaligned" && p == "source") || (m is "CopyBlock" or "CopyBlockUnaligned" && p == "source");
+                    return (m is "Read" or "ReadUnaligned" && p == "source") || (m is "CopyBlock" or "CopyBlockUnaligned" && p == "source")
+                           || m is "AreSame" or "ByteOffset" or "IsAddressLessThan" or "IsAddressGreaterThan";
+                case "System.Text.Encoding": return m is "GetString" or "GetCharCount" or "GetChars" && p == "bytes";
+                // The (byte*, long) constructor opens the memory read-only (FileAccess.Read); the others can write.
+                case "System.IO.UnmanagedMemoryStream": return method.MethodKind == MethodKind.Constructor && method.Parameters.Length == 2;
                 case "System.Runtime.InteropServices.MemoryMarshal": return m is "CreateReadOnlySpan";
                 case "System.GC": return m == "KeepAlive";
                 case "System.Runtime.InteropServices.Marshal": return m == "Copy" && p == "source";

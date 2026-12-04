@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
@@ -58,8 +59,8 @@ internal static class JitGemmGenerator
     /// </summary>
     [MethodImpl(Hot)]
     internal static unsafe bool TryRunFp32(
-        float* a, int lda, float* b, int ldb, float* c, int ldc, int m, int n, int k,
-        float* bias = null, bool relu = false)
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc, int m, int n, int k,
+        [ReadOnlyOperand] float* bias = null, bool relu = false)
     {
         if (!IsSupported || m <= 0 || n <= 0 || k <= 0) return false;
         if ((n & 7) != 0) return false; // AVX2 has no mask; partial-8 columns fall back to the caller
@@ -92,7 +93,7 @@ internal static class JitGemmGenerator
     /// No fused epilogue (FP64 callers apply it managed).</summary>
     [MethodImpl(Hot)]
     internal static unsafe bool TryRunFp64(
-        double* a, int lda, double* b, int ldb, double* c, int ldc, int m, int n, int k)
+        [ReadOnlyOperand] double* a, int lda, [ReadOnlyOperand] double* b, int ldb, double* c, int ldc, int m, int n, int k)
     {
         if (!IsSupported || m <= 0 || n <= 0 || k <= 0) return false;
         if ((n & 3) != 0) return false; // YMM holds 4 doubles; partial-4 columns fall back

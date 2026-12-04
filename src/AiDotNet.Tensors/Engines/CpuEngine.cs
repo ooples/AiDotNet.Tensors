@@ -3550,7 +3550,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(float))
         {
             using var aDataKeep3 = new KeepAliveScope(a);
-            var aMem = AsFloatReadOnlyMemory(a.ReadOnlyDataUnmarked);
+            var aMem = AsFloatMemory(a.DataUnmarked);
             using var bDataKeep3 = new KeepAliveScope(b);
             var bMem = AsFloatReadOnlyMemory(b.ReadOnlyDataUnmarked);
             using var pinA = aMem.Pin();
@@ -3579,7 +3579,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(double))
         {
             using var aDataKeep4 = new KeepAliveScope(a);
-            var aMem = AsDoubleReadOnlyMemory(a.ReadOnlyDataUnmarked);
+            var aMem = AsDoubleMemory(a.DataUnmarked);
             using var bDataKeep4 = new KeepAliveScope(b);
             var bMem = AsDoubleReadOnlyMemory(b.ReadOnlyDataUnmarked);
             using var pinA = aMem.Pin();
@@ -6708,7 +6708,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(float))
         {
             using var aDataKeep15 = new KeepAliveScope(a);
-            var aMem = AsFloatReadOnlyMemory(a.ReadOnlyDataUnmarked);
+            var aMem = AsFloatMemory(a.DataUnmarked);
             using var bDataKeep16 = new KeepAliveScope(b);
             var bMem = AsFloatReadOnlyMemory(b.ReadOnlyDataUnmarked);
             using var pinA = aMem.Pin();
@@ -6734,7 +6734,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(double))
         {
             using var aDataKeep16 = new KeepAliveScope(a);
-            var aMem = AsDoubleReadOnlyMemory(a.ReadOnlyDataUnmarked);
+            var aMem = AsDoubleMemory(a.DataUnmarked);
             using var bDataKeep17 = new KeepAliveScope(b);
             var bMem = AsDoubleReadOnlyMemory(b.ReadOnlyDataUnmarked);
             using var pinA = aMem.Pin();
@@ -9520,7 +9520,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// 1M elements 85 → 9.7 µs; 30K elements is faster serial.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe double ParallelReduceDouble(double* data, int length,
+    private static unsafe double ParallelReduceDouble([ReadOnlyOperand] double* data, int length,
         DoubleSpanReductionKernel kernel, Func<double, double, double> combine)
     {
         // The single-chunk shortcut depends on length alone. A thread-count condition here would
@@ -12936,7 +12936,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(float))
         {
             using var tensorDataKeep24 = new KeepAliveScope(tensor);
-            var mem = AsFloatReadOnlyMemory(tensor.ReadOnlyDataUnmarked);
+            var mem = AsFloatMemory(tensor.DataUnmarked);
             using var pin = mem.Pin();
             float* p = (float*)pin.Pointer;
 
@@ -12948,7 +12948,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(double))
         {
             using var tensorDataKeep25 = new KeepAliveScope(tensor);
-            var mem = AsDoubleReadOnlyMemory(tensor.ReadOnlyDataUnmarked);
+            var mem = AsDoubleMemory(tensor.DataUnmarked);
             using var pin = mem.Pin();
             double* p = (double*)pin.Pointer;
 
@@ -13255,7 +13255,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(float))
         {
             using var tensorDataKeep26 = new KeepAliveScope(tensor);
-            var mem = AsFloatReadOnlyMemory(tensor.ReadOnlyDataUnmarked);
+            var mem = AsFloatMemory(tensor.DataUnmarked);
             using var pin = mem.Pin();
             float* p = (float*)pin.Pointer;
 
@@ -13270,7 +13270,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(double))
         {
             using var tensorDataKeep27 = new KeepAliveScope(tensor);
-            var mem = AsDoubleReadOnlyMemory(tensor.ReadOnlyDataUnmarked);
+            var mem = AsDoubleMemory(tensor.DataUnmarked);
             using var pin = mem.Pin();
             double* p = (double*)pin.Pointer;
 
@@ -25864,8 +25864,8 @@ public partial class CpuEngine : ITensorLevelEngine
     /// </summary>
     [MethodImpl(Hot)]
     private unsafe void GroupNormFloatPtr(
-        float* inputData, float* outputData,
-        float* gammaData, float* betaData,
+        [ReadOnlyOperand] float* inputData, float* outputData,
+        [ReadOnlyOperand] float* gammaData, [ReadOnlyOperand] float* betaData,
         int batch, int channels, int spatialSize, int numGroups, int channelsPerGroup,
         float eps, out float[] meanArr, out float[] varArr)
     {
@@ -26005,7 +26005,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
     /// <summary>Pointer-based softmax — works with both managed arrays and NativeMemory.</summary>
     [MethodImpl(Hot)]
-    private static unsafe void SoftmaxFloatFastPtr(float* pIn, float* pOut, int outerSize, int axisSize)
+    private static unsafe void SoftmaxFloatFastPtr([ReadOnlyOperand] float* pIn, float* pOut, int outerSize, int axisSize)
     {
         {
 #if NET5_0_OR_GREATER
@@ -40105,7 +40105,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// pool. The generic gradient accumulator's first write (CopyFirstWrite) copies whole activation-sized gradients:
     /// one serial memcpy each was 2.7% of DenseNet-121's training step on the main thread.
     /// </summary>
-    private static unsafe void ParallelCopyBytes(nint source, nint destination, long length)
+    private static unsafe void ParallelCopyBytes([ReadOnlyOperand] nint source, nint destination, long length)
     {
         int chunks = (int)((length + ParallelCopyChunkBytes - 1) / ParallelCopyChunkBytes);
         CpuParallelSettings.ParallelForOrSerial(0, chunks, length / sizeof(float), c =>
@@ -43374,7 +43374,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// </summary>
     /// <summary>Pointer-based log-softmax — works with both managed and NativeMemory.</summary>
     [MethodImpl(Hot)]
-    private static unsafe void LogSoftmaxFloatFastPtr(float* pIn, float* pOut, int outerSize, int axisSize)
+    private static unsafe void LogSoftmaxFloatFastPtr([ReadOnlyOperand] float* pIn, float* pOut, int outerSize, int axisSize)
     {
         int maxThreads = CpuParallelSettings.MaxDegreeOfParallelism;
         bool useParallel = outerSize >= 4 && outerSize * axisSize >= 32768;
@@ -48340,7 +48340,7 @@ public partial class CpuEngine : ITensorLevelEngine
         return TensorAllocator.Rent<T>(gradOutput._shape, result);
     }
 
-    private unsafe delegate void FloatBinaryKernel(float* a, float* b, float* result, int count);
+    private unsafe delegate void FloatBinaryKernel([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* result, int count);
 
     /// <summary>
     /// Runs a float binary elementwise kernel into a pooled result of <paramref name="a"/>'s shape, split
@@ -50199,7 +50199,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// a 1M-element float subtract in 30 chunks: the JIT kernel 602 µs in parallel and 155 µs serial,
     /// <see cref="SimdKernels"/> 25.5 µs in parallel and 124 µs serial (libtorch: 32 µs).
     /// </remarks>
-    private static unsafe void JitBinaryDispatch(float* pA, float* pB, float* pR, int length, JitBinaryOp op)
+    private static unsafe void JitBinaryDispatch([ReadOnlyOperand] float* pA, [ReadOnlyOperand] float* pB, float* pR, int length, JitBinaryOp op)
     {
         int numChunks = ElementwiseChunks(length);
         if (numChunks < 2)
@@ -50221,7 +50221,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }, deterministicSafe: true);
     }
 
-    private static unsafe void RunBinary(float* a, float* b, float* r, int count, JitBinaryOp op)
+    private static unsafe void RunBinary([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* r, int count, JitBinaryOp op)
     {
         if (ReferenceEquals(op, JitBinaryOp.Add)) SimdKernels.VectorAddUnsafe(a, b, r, count);
         else if (ReferenceEquals(op, JitBinaryOp.Subtract)) SimdKernels.VectorSubtractUnsafe(a, b, r, count);
@@ -50236,7 +50236,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// </summary>
     // Float ELU split across threads in elementwise-grain chunks (#653), as JitUnaryDispatch does for ReLU.
     // Float LeakyReLU split across threads in elementwise-grain chunks, as ELUDispatch does for ELU.
-    private static unsafe void LeakyReLUDispatch(float* pSrc, float* pDst, int length, float alpha)
+    private static unsafe void LeakyReLUDispatch([ReadOnlyOperand] float* pSrc, float* pDst, int length, float alpha)
     {
         int numChunks = ElementwiseChunks(length);
         if (numChunks < 2)
@@ -50257,7 +50257,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     // Float x + scalar split across threads in elementwise-grain chunks, with the same SIMD kernel per chunk.
-    private static unsafe void AddScalarDispatch(float* pSrc, float* pDst, int length, float scalar)
+    private static unsafe void AddScalarDispatch([ReadOnlyOperand] float* pSrc, float* pDst, int length, float scalar)
     {
         int numChunks = ElementwiseChunks(length);
         if (numChunks < 2)
@@ -50289,7 +50289,7 @@ public partial class CpuEngine : ITensorLevelEngine
         for (int i = 0; i < length; i++) output[i] = MathF.Cos(input[i]);
     }
 
-    private static unsafe void ELUDispatch(float* pSrc, float* pDst, int length, float alpha)
+    private static unsafe void ELUDispatch([ReadOnlyOperand] float* pSrc, float* pDst, int length, float alpha)
     {
         int numChunks = ElementwiseChunks(length);
         if (numChunks < 2)
@@ -50309,7 +50309,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }, deterministicSafe: true);
     }
 
-    private static unsafe void JitUnaryDispatch(float* pSrc, float* pDst, int length)
+    private static unsafe void JitUnaryDispatch([ReadOnlyOperand] float* pSrc, float* pDst, int length)
     {
         int numChunks = ElementwiseChunks(length);
         if (numChunks < 2)
@@ -50729,9 +50729,9 @@ public partial class CpuEngine : ITensorLevelEngine
     /// even at smaller sizes because the bottleneck is ALU, not memory bandwidth.
     /// Threshold: 256K elements (~1MB of floats).
     /// </summary>
-    private unsafe delegate void UnsafeUnaryKernel(float* input, float* output, int length);
+    private unsafe delegate void UnsafeUnaryKernel([ReadOnlyOperand] float* input, float* output, int length);
 
-    private static unsafe void ParallelComputeBound(float* input, float* output, int length, UnsafeUnaryKernel kernel)
+    private static unsafe void ParallelComputeBound([ReadOnlyOperand] float* input, float* output, int length, UnsafeUnaryKernel kernel)
     {
         // Use PersistentParallelExecutor for near-zero dispatch overhead
         // (pre-spawned threads, ManualResetEventSlim) vs Parallel.For (~50us per call)
@@ -50768,7 +50768,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// single-threaded, leaving 15 cores idle. With persistent-pool dispatch the 1M-element
     /// double Exp/Tanh run at the same fraction of memory bandwidth as the float paths.
     /// </summary>
-    private unsafe delegate void UnsafeUnaryKernelDouble(double* input, double* output, int length);
+    private unsafe delegate void UnsafeUnaryKernelDouble([ReadOnlyOperand] double* input, double* output, int length);
 
     // Span-only double SIMD kernels in the pointer form ParallelComputeBound splits; one chunk computes exactly what the
     // whole-array call computed for those elements.
@@ -50789,7 +50789,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// Runs a double binary elementwise op (Add / Subtract / Multiply / Divide) split across threads at the shared
     /// elementwise grain, as <see cref="JitBinaryDispatch"/> does for float, with the same per-element SIMD kernel.
     /// </summary>
-    private static unsafe void DoubleBinaryDispatch(double* pA, double* pB, double* pR, int length, JitBinaryOp op)
+    private static unsafe void DoubleBinaryDispatch([ReadOnlyOperand] double* pA, [ReadOnlyOperand] double* pB, double* pR, int length, JitBinaryOp op)
     {
         int numChunks = ElementwiseChunks(length);
         if (numChunks < 2)
@@ -50803,7 +50803,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     // The split itself, apart from the serial path above so a serial call does not allocate the closure.
-    private static unsafe void DoubleBinaryChunks(double* pA, double* pB, double* pR, int length, int numChunks, JitBinaryOp op)
+    private static unsafe void DoubleBinaryChunks([ReadOnlyOperand] double* pA, [ReadOnlyOperand] double* pB, double* pR, int length, int numChunks, JitBinaryOp op)
     {
         int chunkSize = AlignDoubleChunk((length + numChunks - 1) / numChunks);
         CpuParallelSettings.ParallelForOrSerial(0, numChunks, length, chunk =>
@@ -50815,7 +50815,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }, deterministicSafe: true);
     }
 
-    private static unsafe void RunBinaryDouble(double* a, double* b, double* r, int count, JitBinaryOp op)
+    private static unsafe void RunBinaryDouble([ReadOnlyOperand] double* a, [ReadOnlyOperand] double* b, double* r, int count, JitBinaryOp op)
     {
         if (ReferenceEquals(op, JitBinaryOp.Add)) SimdKernels.VectorAddUnsafe(a, b, r, count);
         else if (ReferenceEquals(op, JitBinaryOp.Subtract)) SimdKernels.VectorSubtractUnsafe(a, b, r, count);
@@ -50825,7 +50825,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     // Double x + scalar split across threads in elementwise-grain chunks, with the same SIMD kernel per chunk.
-    private static unsafe void AddScalarDispatch(double* pSrc, double* pDst, int length, double scalar)
+    private static unsafe void AddScalarDispatch([ReadOnlyOperand] double* pSrc, double* pDst, int length, double scalar)
     {
         int numChunks = ElementwiseChunks(length);
         if (numChunks < 2)
@@ -50838,7 +50838,7 @@ public partial class CpuEngine : ITensorLevelEngine
         AddScalarDoubleChunks(pSrc, pDst, length, numChunks, scalar);
     }
 
-    private static unsafe void AddScalarDoubleChunks(double* pSrc, double* pDst, int length, int numChunks, double scalar)
+    private static unsafe void AddScalarDoubleChunks([ReadOnlyOperand] double* pSrc, double* pDst, int length, int numChunks, double scalar)
     {
         int chunkSize = AlignDoubleChunk((length + numChunks - 1) / numChunks);
         CpuParallelSettings.ParallelForOrSerial(0, numChunks, length, chunk =>
@@ -50851,7 +50851,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     // Double LeakyReLU split across threads in elementwise-grain chunks, with the same SIMD kernel per chunk.
-    private static unsafe void LeakyReLUDispatch(double* pSrc, double* pDst, int length, double alpha)
+    private static unsafe void LeakyReLUDispatch([ReadOnlyOperand] double* pSrc, double* pDst, int length, double alpha)
     {
         int numChunks = ElementwiseChunks(length);
         if (numChunks < 2)
@@ -50864,7 +50864,7 @@ public partial class CpuEngine : ITensorLevelEngine
         LeakyReLUDoubleChunks(pSrc, pDst, length, numChunks, alpha);
     }
 
-    private static unsafe void LeakyReLUDoubleChunks(double* pSrc, double* pDst, int length, int numChunks, double alpha)
+    private static unsafe void LeakyReLUDoubleChunks([ReadOnlyOperand] double* pSrc, double* pDst, int length, int numChunks, double alpha)
     {
         int chunkSize = AlignDoubleChunk((length + numChunks - 1) / numChunks);
         CpuParallelSettings.ParallelForOrSerial(0, numChunks, length, chunk =>
@@ -50876,7 +50876,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }, deterministicSafe: true);
     }
 
-    private static unsafe void ParallelComputeBound(double* input, double* output, int length, UnsafeUnaryKernelDouble kernel)
+    private static unsafe void ParallelComputeBound([ReadOnlyOperand] double* input, double* output, int length, UnsafeUnaryKernelDouble kernel)
     {
         // 256K doubles = 2 MB. Same threshold rationale as the float variant —
         // below this size, persistent-pool dispatch is overhead-dominated.
@@ -50898,7 +50898,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     // The pool dispatch, apart from the serial path above so a serial call does not allocate the closure.
-    private static unsafe void ParallelComputeBoundChunks(IntPtr pIn, IntPtr pOut, int totalLength, int nChunks, int chunkSize,
+    private static unsafe void ParallelComputeBoundChunks([ReadOnlyOperand] IntPtr pIn, IntPtr pOut, int totalLength, int nChunks, int chunkSize,
         UnsafeUnaryKernelDouble kernel)
     {
         Helpers.PersistentParallelExecutor.Instance.Execute(nChunks, chunk =>
@@ -50935,7 +50935,7 @@ public partial class CpuEngine : ITensorLevelEngine
     // sigmoid(x)^2. Staging sigmoid in a private block makes the kernel alias-safe.
     private const int SwishBlock = 1024;
 
-    private static unsafe void SwishBlocked(float* src, float* dst, int length)
+    private static unsafe void SwishBlocked([ReadOnlyOperand] float* src, float* dst, int length)
     {
         float* sig = stackalloc float[SwishBlock];
         for (int offset = 0; offset < length; offset += SwishBlock)
@@ -50946,7 +50946,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }
     }
 
-    private static unsafe void SwishBlocked(double* src, double* dst, int length)
+    private static unsafe void SwishBlocked([ReadOnlyOperand] double* src, double* dst, int length)
     {
         double* sig = stackalloc double[SwishBlock];
         for (int offset = 0; offset < length; offset += SwishBlock)
@@ -50956,7 +50956,7 @@ public partial class CpuEngine : ITensorLevelEngine
             Simd.SimdKernels.VectorMultiplyUnsafe(src + offset, sig, dst + offset, n);
         }
     }
-    private static unsafe void ParallelSwish(float* src, float* dst, int length)
+    private static unsafe void ParallelSwish([ReadOnlyOperand] float* src, float* dst, int length)
     {
         // Shared elementwise grain, as ParallelComputeBound.
         int nChunks = CpuParallelSettings.ElementwiseChunkCount(length);
@@ -50989,7 +50989,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
     // #653: double overload — mirrors ParallelSwish(float*) so the double activation path also fans
     // across cores instead of being a serial straggler (parity with GELU/Tanh/Sigmoid double paths).
-    private static unsafe void ParallelSwish(double* src, double* dst, int length)
+    private static unsafe void ParallelSwish([ReadOnlyOperand] double* src, double* dst, int length)
     {
         // Shared elementwise grain, as ParallelComputeBound.
         int nChunks = CpuParallelSettings.ElementwiseChunkCount(length);

@@ -1,4 +1,5 @@
 ﻿using System;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines;
 using System.Buffers;
 using System.Runtime.CompilerServices;
@@ -431,7 +432,7 @@ internal static class Im2ColHelper
     /// </summary>
     [MethodImpl(Hot)]
     private static unsafe void Im2ColRowGeneral(
-        float* input,
+        [ReadOnlyOperand] float* input,
         float* outRow,
         int channelOffset,
         int height,
@@ -1674,7 +1675,7 @@ internal static class Im2ColHelper
     /// </summary>
     [MethodImpl(Hot)]
     private static unsafe void MultiplyPackedTilePtr(
-        double* a, double* packedB, double* c,
+        [ReadOnlyOperand] double* a, double* packedB, double* c,
         int ii, int iEnd, int jj, int jEnd, int kk, int kEnd,
         int k, int n)
     {

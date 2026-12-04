@@ -91,7 +91,7 @@ public partial class CpuEngine
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe Vector256<float> PaddedWaveformLoad(float* x, int pos, int width)
+    private static unsafe Vector256<float> PaddedWaveformLoad([ReadOnlyOperand] float* x, int pos, int width)
     {
         if (pos >= 0 && pos <= width - 8) return Avx.LoadVector256(x + pos);
         if (pos <= -8 || pos >= width) return Vector256<float>.Zero;
