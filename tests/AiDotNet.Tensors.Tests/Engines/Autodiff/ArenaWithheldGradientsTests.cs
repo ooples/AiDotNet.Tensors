@@ -218,8 +218,10 @@ public class ArenaWithheldGradientsTests
         // reported as growth. A tape-owned arena's steady count is 7 on this model: the step's own pooled forward
         // buffers (3 x 131072 + 2 x 65536 floats), quarantined until their readers are collected, plus the previous
         // step's two gradients (2 x 131072), which the caller still referenced at the last sweep and which leave at the
-        // next. So the test checks growth: from the fourth step on, the count stays flat and never exceeds the fourth
-        // step's.
+        // next. So the test checks growth: from the fourth step on, the count never exceeds the fourth step's, and the
+        // last four steps stay within one array of each other. A step can retain one buffer fewer than the steady state
+        // when a quarantined forward buffer's readers are collected before its sweep (CI measured [5, 7, 7, 7, 7, 7, 6, 7]);
+        // the guarded leak adds two arrays every step, a spread of at least six over the last four steps.
         Assert.NotNull(counts);
         if (counts is null) return;
         string seen = $"Retained arrays per step: [{string.Join(", ", counts)}]";
@@ -238,6 +240,6 @@ public class ArenaWithheldGradientsTests
             lastMin = Math.Min(lastMin, counts[step]);
             lastMax = Math.Max(lastMax, counts[step]);
         }
-        Assert.True(lastMin == lastMax, $"{seen}; the last four steps are not flat.");
+        Assert.True(lastMax - lastMin <= 1, $"{seen}; the last four steps vary by more than one array.");
     }
 }

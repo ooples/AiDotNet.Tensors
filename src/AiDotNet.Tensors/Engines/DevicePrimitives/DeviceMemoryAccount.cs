@@ -33,6 +33,21 @@ internal sealed class DeviceMemoryAccount
     {
         Device = device;
         _isTotal = isTotal;
+        AllocatorLabel = LabelFor(device);
+    }
+
+    /// <summary>
+    /// The <see cref="GpuMemoryStats"/> allocator label this device's buffers are counted under: <c>cuda_caching</c>
+    /// and <c>hip_caching</c> for the caching allocators, <c>backend_device</c> (such as <c>vulkan_device</c>) for the
+    /// rest. Devices of one backend share a label, as PyTorch's per-pool entries do.
+    /// </summary>
+    internal string AllocatorLabel { get; }
+
+    internal static string LabelFor(string device)
+    {
+        int colon = device.IndexOf(':');
+        string backend = colon < 0 ? device : device.Substring(0, colon);
+        return backend is "cuda" or "hip" ? backend + "_caching" : backend + "_device";
     }
 
     /// <summary>The device name, <c>backend:index</c> in lower case, such as <c>cuda:0</c>.</summary>
@@ -317,14 +332,22 @@ internal sealed class DeviceMemoryAccount
     internal void Acquire(long bytes)
     {
         Add(ref _allocated, ref _peakAllocated, bytes);
-        if (!_isTotal) Total.Acquire(bytes);
+        if (!_isTotal)
+        {
+            Total.Acquire(bytes);
+            GpuMemoryStats.RecordDeviceAcquire(AllocatorLabel, bytes);
+        }
     }
 
     /// <summary>A buffer given back by its caller, to a pool or to the driver.</summary>
     internal void Relinquish(long bytes)
     {
         Interlocked.Add(ref _allocated, -bytes);
-        if (!_isTotal) Total.Relinquish(bytes);
+        if (!_isTotal)
+        {
+            Total.Relinquish(bytes);
+            GpuMemoryStats.RecordDeviceRelinquish(AllocatorLabel, bytes);
+        }
     }
 
     private static void Add(ref long current, ref long peak, long bytes)
