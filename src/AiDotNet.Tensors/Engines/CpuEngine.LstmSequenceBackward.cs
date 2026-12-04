@@ -131,13 +131,13 @@ public partial class CpuEngine
         // A fused op may receive stride-only views from a preceding permute.
         // GetFlattenedData is zero-copy for packed tensors and materializes only
         // a view, while the tape continues to record the original tensor identity.
-        var inArr = input.GetFlattenedData(); // [batch, seqLen, inFeatures]
-        var wIhArr = wIh.GetFlattenedData();  // [G, inFeatures]
-        var wHhArr = wHh.GetFlattenedData();  // [G, hidden]
-        float[]? bIhArr = bIh?.GetFlattenedData();
-        float[]? bHhArr = bHh?.GetFlattenedData();
-        float[]? h0Arr = h0?.GetFlattenedData();
-        float[]? c0Arr = c0?.GetFlattenedData();
+        var inArr = ReadOnlyKernelArray.Of(input.ReadFlattened()); // [batch, seqLen, inFeatures]
+        var wIhArr = ReadOnlyKernelArray.Of(wIh.ReadFlattened());  // [G, inFeatures]
+        var wHhArr = ReadOnlyKernelArray.Of(wHh.ReadFlattened());  // [G, hidden]
+        float[]? bIhArr = (bIh is null ? null : ReadOnlyKernelArray.Of(bIh.ReadFlattened()));
+        float[]? bHhArr = (bHh is null ? null : ReadOnlyKernelArray.Of(bHh.ReadFlattened()));
+        float[]? h0Arr = (h0 is null ? null : ReadOnlyKernelArray.Of(h0.ReadFlattened()));
+        float[]? c0Arr = (c0 is null ? null : ReadOnlyKernelArray.Of(c0.ReadFlattened()));
 
         // Saved state + scratch (the saved arrays are captured by the backward closure and persist past this call);
         // layouts on LstmTrainWorkspace.
@@ -236,8 +236,8 @@ public partial class CpuEngine
     /// </summary>
     [MethodImpl(Hot)]
     internal static unsafe void LstmTrainForwardCoreFloat(
-        float[] inArr, float[] wIhArr, float[] wHhArr,
-        float[]? bIhArr, float[]? bHhArr, float[]? h0Arr, float[]? c0Arr,
+        [ReadOnlyOperand] float[] inArr, [ReadOnlyOperand] float[] wIhArr, [ReadOnlyOperand] float[] wHhArr,
+        [ReadOnlyOperand] float[]? bIhArr, [ReadOnlyOperand] float[]? bHhArr, [ReadOnlyOperand] float[]? h0Arr, [ReadOnlyOperand] float[]? c0Arr,
         bool returnSequences, LstmTrainWorkspace ws, Span<float> outSpan)
     {
         ws.BeginForward();
@@ -256,8 +256,8 @@ public partial class CpuEngine
 
     [MethodImpl(Hot)]
     private static unsafe void LstmTrainForwardCoreFloatUnguarded(
-        float[] inArr, float[] wIhArr, float[] wHhArr,
-        float[]? bIhArr, float[]? bHhArr, float[]? h0Arr, float[]? c0Arr,
+        [ReadOnlyOperand] float[] inArr, [ReadOnlyOperand] float[] wIhArr, [ReadOnlyOperand] float[] wHhArr,
+        [ReadOnlyOperand] float[]? bIhArr, [ReadOnlyOperand] float[]? bHhArr, [ReadOnlyOperand] float[]? h0Arr, [ReadOnlyOperand] float[]? c0Arr,
         bool returnSequences, LstmTrainWorkspace ws, Span<float> outSpan)
     {
         int batch = ws.Batch, seqLen = ws.SeqLen, inFeatures = ws.InFeatures, hidden = ws.Hidden;
@@ -309,7 +309,7 @@ public partial class CpuEngine
     /// activations and the cell, and writes c_t, tanh(c_t), h_t and the output rows.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void LstmForwardChunk(int c, float[] inArr, float[]? h0Arr, float[]? c0Arr,
+    private static unsafe void LstmForwardChunk(int c, [ReadOnlyOperand] float[] inArr, [ReadOnlyOperand] float[]? h0Arr, [ReadOnlyOperand] float[]? c0Arr,
         bool returnSequences, LstmTrainWorkspace ws, IntPtr outPtr, int outLen)
     {
         int batch = ws.Batch, seqLen = ws.SeqLen, inFeatures = ws.InFeatures, hidden = ws.Hidden;
@@ -447,7 +447,7 @@ public partial class CpuEngine
     /// </summary>
     [MethodImpl(Hot)]
     private static void BpttCellRow(float[] gates, int gateRow, float[] cells, int cPrevRow, float[] tanhC, int tcRow,
-        float[] dhNext, float[] dcNext, int carryRow, float[]? gradOut, int goRow,
+        float[] dhNext, float[] dcNext, int carryRow, [ReadOnlyOperand] float[]? gradOut, int goRow,
         float[] dgatesT, int dgtRow, float[] dgatesAll, int dgaRow, int hidden)
     {
         int h = 0;
@@ -718,13 +718,13 @@ public partial class CpuEngine
         return scope.RecordVariadic(Compilation.LazyNodeType.Custom, "LstmSequenceTrain", inputsArr, outputShape,
             (eng, output) =>
             {
-                var inArr = input.GetFlattenedData();
-                var wIhArr = wIh.GetFlattenedData();
-                var wHhArr = wHh.GetFlattenedData();
-                float[]? bIhArr = bIh?.GetFlattenedData();
-                float[]? bHhArr = bHh?.GetFlattenedData();
-                float[]? h0Arr = h0?.GetFlattenedData();
-                float[]? c0Arr = c0?.GetFlattenedData();
+                var inArr = ReadOnlyKernelArray.Of(input.ReadFlattened());
+                var wIhArr = ReadOnlyKernelArray.Of(wIh.ReadFlattened());
+                var wHhArr = ReadOnlyKernelArray.Of(wHh.ReadFlattened());
+                float[]? bIhArr = (bIh is null ? null : ReadOnlyKernelArray.Of(bIh.ReadFlattened()));
+                float[]? bHhArr = (bHh is null ? null : ReadOnlyKernelArray.Of(bHh.ReadFlattened()));
+                float[]? h0Arr = (h0 is null ? null : ReadOnlyKernelArray.Of(h0.ReadFlattened()));
+                float[]? c0Arr = (c0 is null ? null : ReadOnlyKernelArray.Of(c0.ReadFlattened()));
                 if (output.IsContiguous && output._gpuBuffer is null && !output.HasPendingGpuData)
                 {
                     // The core writes every output position, so the uninitialized plan buffer needs no clear.
@@ -794,10 +794,10 @@ public partial class CpuEngine
         bool needC0 = idxC0 >= 0 && DifferentiableOps.IsGradientRequired(inp[idxC0]);
         bool needBias = needBIh || needBHh;
 
-        var wHhArr = wHh.GetFlattenedData();                         // [G, hidden]
-        float[]? wIhArr = needInput ? wIh.GetFlattenedData() : null; // [G, inFeatures]
-        float[]? inputArr = needWIh ? input.GetFlattenedData() : null;
-        var gradOutArr = gradOutput.GetFlattenedData();
+        var wHhArr = ReadOnlyKernelArray.Of(wHh.ReadFlattened());                         // [G, hidden]
+        float[]? wIhArr = needInput ? ReadOnlyKernelArray.Of(wIh.ReadFlattened()) : null; // [G, inFeatures]
+        float[]? inputArr = needWIh ? ReadOnlyKernelArray.Of(input.ReadFlattened()) : null;
+        var gradOutArr = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
 
         var scratch = ws.GetBackwardScratch();
         var gradInput = needInput ? new Tensor<float>(new[] { batch, seqLen, inFeatures }) : null;
@@ -919,8 +919,8 @@ public partial class CpuEngine
     /// (xᵀ·dgates, h_{t-1}ᵀ·dgates, Σ dgates). Leaves dh/dc after t = 0 in the chunk's carries for gradH0/gradC0.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void LstmBackwardChunk(int c, LstmTrainWorkspace ws, LstmBackwardScratch scratch, float[] gradOutArr, bool returnSequences, bool withFinalStates,
-        float[] wHhArr, float[]? wIhArr, float[]? inputArr, IntPtr gradInputPtr, bool needWHh, bool needBias, bool needH0)
+    private static unsafe void LstmBackwardChunk(int c, LstmTrainWorkspace ws, LstmBackwardScratch scratch, [ReadOnlyOperand] float[] gradOutArr, bool returnSequences, bool withFinalStates,
+        [ReadOnlyOperand] float[] wHhArr, [ReadOnlyOperand] float[]? wIhArr, [ReadOnlyOperand] float[]? inputArr, IntPtr gradInputPtr, bool needWHh, bool needBias, bool needH0)
     {
         int batch = ws.Batch, seqLen = ws.SeqLen, inFeatures = ws.InFeatures, hidden = ws.Hidden;
         int G = 4 * hidden;
@@ -1144,10 +1144,10 @@ public partial class CpuEngine
         int G = gateRows;
         int totalRows = batch * seqLen;
 
-        double[]? bIhArr = bIh?.GetFlattenedData();
-        double[]? bHhArr = bHh?.GetFlattenedData();
-        double[]? h0Arr = h0?.GetFlattenedData();
-        double[]? c0Arr = c0?.GetFlattenedData();
+        double[]? bIhArr = (bIh is null ? null : ReadOnlyKernelArray.Of(bIh.ReadFlattened()));
+        double[]? bHhArr = (bHh is null ? null : ReadOnlyKernelArray.Of(bHh.ReadFlattened()));
+        double[]? h0Arr = (h0 is null ? null : ReadOnlyKernelArray.Of(h0.ReadFlattened()));
+        double[]? c0Arr = (c0 is null ? null : ReadOnlyKernelArray.Of(c0.ReadFlattened()));
 
         // Saved state (captured by the backward closure). Layout matches the float path. With no tape recording nothing
         // keeps it, so it is pooled scratch: inference used to allocate the gates, cells and hiddens every call.
@@ -1160,7 +1160,7 @@ public partial class CpuEngine
         var output = new Tensor<double>(LstmTrainingOutputShape(batch, seqLen, hidden, returnSequences, wantState));
         using var outSpanLease = output.LeaseWritable();
         var outSpan = outSpanLease.Span;
-        LstmTrainForwardCoreDouble(input.GetFlattenedData(), wIh.GetFlattenedData(), wHh.GetFlattenedData(),
+        LstmTrainForwardCoreDouble(ReadOnlyKernelArray.Of(input.ReadFlattened()), ReadOnlyKernelArray.Of(wIh.ReadFlattened()), ReadOnlyKernelArray.Of(wHh.ReadFlattened()),
             bIhArr, bHhArr, h0Arr, c0Arr, batch, seqLen, inFeatures, hidden,
             returnSequences, gates, cells, hiddens, outSpan);
         if (wantState) WriteLstmFinalStates(outSpan, hiddens, cells, batch, seqLen, hidden, returnSequences);
@@ -1198,12 +1198,12 @@ public partial class CpuEngine
     }
 
     private static void LstmTrainForwardCoreDouble(
-        double[] input, double[] wIh, double[] wHh, double[]? bIhArr, double[]? bHhArr,
-        double[]? h0Arr, double[]? c0Arr, int batch, int seqLen, int inFeatures, int hidden,
+        [ReadOnlyOperand] double[] input, [ReadOnlyOperand] double[] wIh, [ReadOnlyOperand] double[] wHh, [ReadOnlyOperand] double[]? bIhArr, [ReadOnlyOperand] double[]? bHhArr,
+        [ReadOnlyOperand] double[]? h0Arr, [ReadOnlyOperand] double[]? c0Arr, int batch, int seqLen, int inFeatures, int hidden,
         bool returnSequences, double[] gates, double[] cells, double[] hiddens, Span<double> outSpan)
     {
         int G = 4 * hidden, totalRows = batch * seqLen;
-        var inSpan = input.AsSpan(); var wIhSpan = wIh.AsSpan(); var wHhSpan = wHh.AsSpan();
+        ReadOnlySpan<double> inSpan = input; ReadOnlySpan<double> wIhSpan = wIh; ReadOnlySpan<double> wHhSpan = wHh;
         for (int b = 0; b < batch; b++)
         {
             int baseTc = b * (seqLen + 1) * hidden;
@@ -1341,10 +1341,10 @@ public partial class CpuEngine
         var input = inp[0];
         var wIh = inp[1];
         var wHh = inp[2];
-        var wHhSpan = wHh.GetFlattenedData().AsSpan();
-        var wIhSpan = wIh.GetFlattenedData().AsSpan();
-        var inputSpan = input.GetFlattenedData().AsSpan();
-        var gradOutSpan = gradOutput.GetFlattenedData().AsSpan();
+        var wHhSpan = wHh.ReadFlattened().Span;
+        var wIhSpan = wIh.ReadFlattened().Span;
+        var inputSpan = input.ReadFlattened().Span;
+        var gradOutSpan = gradOutput.ReadFlattened().Span;
 
         var pool = System.Buffers.ArrayPool<double>.Shared;
         var dgatesAll = CpuStorageAllocationDiagnostics.RentWorkspace<double>(totalRows * G, "workspace.lstm_backward_pool");

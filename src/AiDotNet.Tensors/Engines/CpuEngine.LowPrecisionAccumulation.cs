@@ -64,7 +64,7 @@ public partial class CpuEngine
     }
 
     /// <summary>Widens <paramref name="length"/> elements of <paramref name="source"/> from <paramref name="sourceOffset"/>.</summary>
-    internal static void WidenInto<T>(T[] source, int sourceOffset, float[] destination, int destinationOffset, int length)
+    internal static void WidenInto<T>([ReadOnlyOperand] T[] source, int sourceOffset, float[] destination, int destinationOffset, int length)
     {
         if (typeof(T) == typeof(Half))
         {
@@ -102,7 +102,7 @@ public partial class CpuEngine
     }
 
     /// <summary>Widens a whole contiguous run into a new float32 array.</summary>
-    private static float[] WidenRun<T>(T[] source, int offset, int length)
+    private static float[] WidenRun<T>([ReadOnlyOperand] T[] source, int offset, int length)
     {
         var result = new float[length];
         WidenInto(source, offset, result, 0, length);
@@ -127,7 +127,7 @@ public partial class CpuEngine
     /// Dot product of <paramref name="length"/> elements of two runs, products and sums in float32 blocks. Passing the
     /// same array and offset twice gives the sum of squares.
     /// </summary>
-    internal static float LowPrecisionDot<T>(T[] a, int aOffset, T[] b, int bOffset, int length)
+    internal static float LowPrecisionDot<T>([ReadOnlyOperand] T[] a, int aOffset, [ReadOnlyOperand] T[] b, int bOffset, int length)
     {
         int blockLength = Math.Min(length, AccumulationBlock);
         var aBlock = new float[blockLength];
@@ -190,7 +190,7 @@ public partial class CpuEngine
     /// the count in Half overflows past 65,504 (70,000 Half ones gave +Inf / +Inf = NaN). A slot with no non-NaN
     /// element is 0 / 0 = NaN, as in PyTorch.
     /// </summary>
-    internal static T[] LowPrecisionNanMean<T>(T[] data, int[] shape, int[] normalizedAxes, int outputSize)
+    internal static T[] LowPrecisionNanMean<T>([ReadOnlyOperand] T[] data, int[] shape, int[] normalizedAxes, int outputSize)
     {
         int length = 1;
         foreach (int dim in shape) length *= dim;

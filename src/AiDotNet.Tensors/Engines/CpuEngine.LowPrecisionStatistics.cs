@@ -27,7 +27,7 @@ public partial class CpuEngine
     internal static bool IsLowPrecisionFloat<T>() => typeof(T) == typeof(Half) || typeof(T) == typeof(BFloat16);
 
     /// <summary>Widens the first <paramref name="length"/> Half or BFloat16 elements to float32.</summary>
-    internal static float[] WidenToFloat<T>(T[] data, int length)
+    internal static float[] WidenToFloat<T>([ReadOnlyOperand] T[] data, int length)
     {
         var result = new float[length];
         if (typeof(T) == typeof(Half))
@@ -49,7 +49,7 @@ public partial class CpuEngine
 
     /// <summary>Widens element <paramref name="index"/> of a Half or BFloat16 array to float32.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float WidenElement<T>(T[] data, int index)
+    private static float WidenElement<T>([ReadOnlyOperand] T[] data, int index)
     {
         if (typeof(T) == typeof(Half)) return (float)Unsafe.As<T[], Half[]>(ref data)[index];
         if (typeof(T) == typeof(BFloat16)) return BFloat16.ToFloat(Unsafe.As<T[], BFloat16[]>(ref data)[index]);
@@ -171,8 +171,8 @@ public partial class CpuEngine
     internal static T LowPrecisionPairMean<T>(Tensor<T> a, Tensor<T> b, Func<float, float, float> term)
     {
         int length = a.Length;
-        var x = a.GetFlattenedData();
-        var y = b.GetFlattenedData();
+        var x = ReadOnlyKernelArray.Of(a.ReadFlattened());
+        var y = ReadOnlyKernelArray.Of(b.ReadFlattened());
         // One streaming pass: each pair is widened, its term added to a compensated float32 sum, and nothing of the
         // input's size is allocated in float32.
         float sum = 0f, compensation = 0f;
@@ -253,7 +253,7 @@ public partial class CpuEngine
     /// a logical row-major array, in the reduced shape's row-major order, computed in float32 and rounded to T once.
     /// Variance divides the float32 sum of squared deviations by <c>count - correction</c> in float32.
     /// </summary>
-    internal static T[] LowPrecisionAxisStatistic<T>(T[] data, int[] shape, int[] normalizedAxes, int outputSize,
+    internal static T[] LowPrecisionAxisStatistic<T>([ReadOnlyOperand] T[] data, int[] shape, int[] normalizedAxes, int outputSize,
         bool variance, int correction, bool squareRoot)
     {
         int length = 1;

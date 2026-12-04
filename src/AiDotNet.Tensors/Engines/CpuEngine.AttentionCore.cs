@@ -502,7 +502,9 @@ public partial class CpuEngine
             if (arr is not null) return arr;
         }
         offset = 0;
-        return tensor.Contiguous().GetFlattenedData();
+        // Fallback: Contiguous() hands back a fresh row-major tensor for a strided view (or this tensor when it has no
+        // CPU array, e.g. device-resident); the writable accessor returns its array without a copy.
+        return tensor.Contiguous().GetDataArray();
     }
 
     // ---- small vector helpers (System.Numerics.Vector<float>: AVX2 on x64, every target framework) ----

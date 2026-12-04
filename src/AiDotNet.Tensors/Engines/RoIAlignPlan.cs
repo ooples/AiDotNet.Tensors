@@ -103,7 +103,7 @@ internal sealed class RoIAlignPlan
             var output = new float[outputLength];
             using (new KeepAliveScope(floats))
                 Forward<float, FloatElement>(boxValues, images, height, width, outputHeight, outputWidth, spatialScale,
-                    samplingRatio, aligned, floats.GetReadOnlyDataArray(), channels, output, TapBudget);
+                    samplingRatio, aligned, ReadOnlyKernelArray.Of(floats.ReadRealized()), channels, output, TapBudget);
             return (Tensor<T>)(object)Tensor<float>.FromMemory(new Memory<float>(output), shape);
         }
 
@@ -112,7 +112,7 @@ internal sealed class RoIAlignPlan
             var output = new double[outputLength];
             using (new KeepAliveScope(doubles))
                 Forward<double, DoubleElement>(boxValues, images, height, width, outputHeight, outputWidth, spatialScale,
-                    samplingRatio, aligned, doubles.GetReadOnlyDataArray(), channels, output, TapBudget);
+                    samplingRatio, aligned, ReadOnlyKernelArray.Of(doubles.ReadRealized()), channels, output, TapBudget);
             return (Tensor<T>)(object)Tensor<double>.FromMemory(new Memory<double>(output), shape);
         }
 
@@ -133,7 +133,7 @@ internal sealed class RoIAlignPlan
             var gradInput = new float[inputLength];
             using (new KeepAliveScope(floats))
                 Backward<float, FloatElement>(boxValues, images, height, width, outputHeight, outputWidth, spatialScale,
-                    samplingRatio, aligned, floats.GetReadOnlyDataArray(), channels, gradInput, TapBudget);
+                    samplingRatio, aligned, ReadOnlyKernelArray.Of(floats.ReadRealized()), channels, gradInput, TapBudget);
             return (Tensor<T>)(object)Tensor<float>.FromMemory(new Memory<float>(gradInput), (int[])inputShape.Clone());
         }
 
@@ -142,7 +142,7 @@ internal sealed class RoIAlignPlan
             var gradInput = new double[inputLength];
             using (new KeepAliveScope(doubles))
                 Backward<double, DoubleElement>(boxValues, images, height, width, outputHeight, outputWidth,
-                    spatialScale, samplingRatio, aligned, doubles.GetReadOnlyDataArray(), channels, gradInput, TapBudget);
+                    spatialScale, samplingRatio, aligned, ReadOnlyKernelArray.Of(doubles.ReadRealized()), channels, gradInput, TapBudget);
             return (Tensor<T>)(object)Tensor<double>.FromMemory(new Memory<double>(gradInput), (int[])inputShape.Clone());
         }
 
@@ -172,7 +172,7 @@ internal sealed class RoIAlignPlan
     }
 
     private static void Forward<TNum, TElement>(double[] boxes, int images, int height, int width, int outputHeight,
-        int outputWidth, float spatialScale, int samplingRatio, bool aligned, TNum[] input, int channels, TNum[] output,
+        int outputWidth, float spatialScale, int samplingRatio, bool aligned, [ReadOnlyOperand] TNum[] input, int channels, TNum[] output,
         long tapBudget)
         where TElement : struct, IRoiElement<TNum>
     {
@@ -183,7 +183,7 @@ internal sealed class RoIAlignPlan
 
     // gradInput must start zeroed: each plan adds its RoIs' contributions.
     private static void Backward<TNum, TElement>(double[] boxes, int images, int height, int width, int outputHeight,
-        int outputWidth, float spatialScale, int samplingRatio, bool aligned, TNum[] gradOutput, int channels,
+        int outputWidth, float spatialScale, int samplingRatio, bool aligned, [ReadOnlyOperand] TNum[] gradOutput, int channels,
         TNum[] gradInput, long tapBudget)
         where TElement : struct, IRoiElement<TNum>
     {
@@ -372,7 +372,7 @@ internal sealed class RoIAlignPlan
     }
 
     /// <summary>output[FirstRoi + r, c, bin] = sum of weight * input[batch[r], c, offset] over the bin's taps.</summary>
-    private void Gather<TNum, TElement>(TNum[] input, int channels, int plane, TNum[] output)
+    private void Gather<TNum, TElement>([ReadOnlyOperand] TNum[] input, int channels, int plane, TNum[] output)
         where TElement : struct, IRoiElement<TNum>
     {
         var element = default(TElement);
@@ -419,7 +419,7 @@ internal sealed class RoIAlignPlan
     /// gradInput[batch[r], c, offset] += weight * gradOutput[FirstRoi + r, c, bin]: one channel per worker, summed in a
     /// double plane per image the plan reads, then added to gradInput once.
     /// </summary>
-    private void Scatter<TNum, TElement>(TNum[] gradOutput, int channels, int plane, TNum[] gradInput)
+    private void Scatter<TNum, TElement>([ReadOnlyOperand] TNum[] gradOutput, int channels, int plane, TNum[] gradInput)
         where TElement : struct, IRoiElement<TNum>
     {
         var element = default(TElement);

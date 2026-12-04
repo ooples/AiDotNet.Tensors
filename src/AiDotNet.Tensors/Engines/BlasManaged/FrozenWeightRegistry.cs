@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.LinearAlgebra;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.Engines.BlasManaged;
 
@@ -69,7 +70,7 @@ public static class FrozenWeightRegistry
         {
             // Pre-packing only reads the weight. A writable accessor would detach
             // a COW clone merely because the inference compiler registered it.
-            var data = (float[])(object)weight.GetReadOnlyDataArray();
+            var data = (float[])(object)ReadOnlyKernelArray.Of(weight.ReadRealized());
             var handle = BlasManaged.PrePackB<float>(data, n, transB: false, k: k, n: n);
             var floatWeight = (Tensor<float>)(object)weight;
             // CWT.AddOrUpdate is .NET 6+; for compat AddBefore pattern.
@@ -85,7 +86,7 @@ public static class FrozenWeightRegistry
         }
         if (typeof(T) == typeof(double))
         {
-            var data = (double[])(object)weight.GetReadOnlyDataArray();
+            var data = (double[])(object)ReadOnlyKernelArray.Of(weight.ReadRealized());
             var handle = BlasManaged.PrePackB<double>(data, n, transB: false, k: k, n: n);
             var doubleWeight = (Tensor<double>)(object)weight;
             lock (_doubleTableLock)

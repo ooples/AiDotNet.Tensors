@@ -68,10 +68,10 @@ public static class Losses
         // measured 4× speedup on this exact loop shape (per-element
         // ToDouble + scalar arithmetic + FromDouble). T is unconstrained
         // here so we pattern-match on the concrete data array.
-        using var inArrLease = input.LeaseArray();
-        var inArr = inArrLease.Array;
-        using var tgtArrLease = target.LeaseArray();
-        var tgtArr = tgtArrLease.Array;
+        using var inArrLease = input.LeaseReadMemory();
+        var inArr = ReadOnlyKernelArray.Of(inArrLease.Memory);
+        using var tgtArrLease = target.LeaseReadMemory();
+        var tgtArr = ReadOnlyKernelArray.Of(tgtArrLease.Memory);
         using var outArrLease = output.LeaseArray();
         var outArr = outArrLease.Array;
         if (inArr is double[] iD && tgtArr is double[] tD && outArr is double[] oD)
@@ -199,12 +199,12 @@ public static class Losses
         // #294 NumericFastPath: float / double primitive fast paths
         // bypass INumericOperations<T>'s per-element virtual dispatch
         // via concrete-array pattern match.
-        using var inArrLease = input.LeaseArray();
-        var inArr = inArrLease.Array;
-        using var tgtArrLease = target.LeaseArray();
-        var tgtArr = tgtArrLease.Array;
-        using var varArrLease = variance.LeaseArray();
-        var varArr = varArrLease.Array;
+        using var inArrLease = input.LeaseReadMemory();
+        var inArr = ReadOnlyKernelArray.Of(inArrLease.Memory);
+        using var tgtArrLease = target.LeaseReadMemory();
+        var tgtArr = ReadOnlyKernelArray.Of(tgtArrLease.Memory);
+        using var varArrLease = variance.LeaseReadMemory();
+        var varArr = ReadOnlyKernelArray.Of(varArrLease.Memory);
         using var outArrLease = output.LeaseArray();
         var outArr = outArrLease.Array;
         if (inArr is double[] iD && tgtArr is double[] tD && varArr is double[] vD && outArr is double[] oD)

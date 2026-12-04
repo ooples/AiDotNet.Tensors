@@ -124,7 +124,7 @@ internal static partial class SimdGemm
     /// shared BLAS provider directly while wide matrices stay in the no-upcast managed kernel.
     /// </summary>
     public static void SgemmWithInt8RowScaledCachedB(
-        float[] a,
+        [ReadOnlyOperand] float[] a,
         sbyte[] bInt8,
         ReadOnlySpan<float> rowScales,
         float[] c,
@@ -209,7 +209,7 @@ internal static partial class SimdGemm
     /// FP32 scratch is bounded by Nc·k floats however wide N is. Each slab writes its own columns of C (ldc = n).
     /// </summary>
     private static void SgemmInt8RowScaledDequantSlabs(
-        float[] a, sbyte[] bInt8, ReadOnlySpan<float> rowScales, float[] c, int m, int k, int n)
+        [ReadOnlyOperand] float[] a, sbyte[] bInt8, ReadOnlySpan<float> rowScales, float[] c, int m, int k, int n)
     {
         int slabRows = Math.Min(n, Nc);
         var slab = System.Buffers.ArrayPool<float>.Shared.Rent(checked(slabRows * k));
