@@ -780,7 +780,7 @@ internal static class OneDnnProvider
     private static extern unsafe int dnnl_sgemm(
         byte transa, byte transb,
         long M, long N, long K, float alpha,
-        float* A, long lda, float* B, long ldb,
+        [ReadOnlyOperand] float* A, long lda, [ReadOnlyOperand] float* B, long ldb,
         float beta, float* C, long ldc);
 
     // Pooling algorithm constants
@@ -990,7 +990,7 @@ internal static class OneDnnProvider
     /// the exact shape/ISA — the head-to-head reference for "can a shape-
     /// specialized kernel close the managed-AVX2 GFLOP/s gap on small-K/N?".
     /// </summary>
-    internal static unsafe bool TrySgemm(float* a, float* b, float* c, int m, int k, int n)
+    internal static unsafe bool TrySgemm([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* c, int m, int k, int n)
     {
         if (!EnsureInitialized())
             return false;

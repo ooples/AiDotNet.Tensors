@@ -53,7 +53,7 @@ internal static unsafe partial class WinogradF23
     // output channels: the panel's weights a slab of FewSlabChannels input channels at a time (staged by transposes,
     // transformed into slab [16][cb][kb]), each slab multiplied into the job's M [16][patches][kb], then the output
     // transform.
-    private static void RunFewPatches(float[] x, int xOff, float[] w, int wOff, float[] y, int yOff, bool accumulate,
+    private static void RunFewPatches([ReadOnlyOperand] float[] x, int xOff, [ReadOnlyOperand] float[] w, int wOff, float[] y, int yOff, bool accumulate,
         int batch, int cIn, int height, int width, int cOut, bool inputGradient, int kb)
     {
         int tilesH = (height + Tile - 1) / Tile, tilesW = (width + Tile - 1) / Tile, tiles = tilesH * tilesW;
@@ -161,7 +161,7 @@ internal static unsafe partial class WinogradF23
     // k0..k0+8 groups, eight output channels per vector. Forward w is [cOut][cIn][3][3]: an output channel's taps for the
     // slab are 9 cCount consecutive floats, so 8x8 transposes move them. Input gradient: w is [cIn][cOut][3][3], read
     // turned 180 degrees (tap e of the staged row is the stored tap 8 - e).
-    private static void StageWeights(float* w, float* stage, int k0, int groups, int c0, int cCount, int cb, int cIn,
+    private static void StageWeights([ReadOnlyOperand] float* w, float* stage, int k0, int groups, int c0, int cCount, int cb, int cIn,
         int cOut, bool inputGradient)
     {
         for (int grp = 0; grp < groups; grp++)
@@ -322,7 +322,7 @@ internal static unsafe partial class WinogradF23
     // eight broadcasts per depth step), then a 16-column tail, then the 256-bit tile for an 8-column tail. The same
     // DepthChunk runs added in the same order as BlockGemm256, so the same bits.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void BlockGemm512(float* a, int aRow, int aStep, float* b, int ldb, float* c, int ldc, int rows,
+    private static void BlockGemm512([ReadOnlyOperand] float* a, int aRow, int aStep, float* b, int ldb, float* c, int ldc, int rows,
         int depth, int cols, bool accumulate)
     {
         int j = 0;

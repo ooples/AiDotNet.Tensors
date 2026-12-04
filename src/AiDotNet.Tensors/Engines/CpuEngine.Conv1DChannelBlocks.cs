@@ -12,7 +12,7 @@ public partial class CpuEngine
     // A fixed channel-block/tap/channel reduction order exposes adjacent input channels to the
     // GEMM packer. Scratch is independent of waveform length and batch: one shared <=16MiB
     // filter tile, and <=2MiB column/product panels per joined worker. No activation is retained.
-    internal static bool TryConv1DChannelBlocks(float[] input, int inputOffset, float[] kernel, int kernelOffset,
+    internal static bool TryConv1DChannelBlocks([ReadOnlyOperand] float[] input, int inputOffset, [ReadOnlyOperand] float[] kernel, int kernelOffset,
         float[] output, int outputOffset, int batch, int inChannels, int width, int outChannels,
         int kernelWidth, int stride, int padding, int dilation, int outputWidth, bool splitChannels = true)
     {
@@ -26,8 +26,8 @@ public partial class CpuEngine
         int kernelCount = checked(outChannels * reduction);
         int outputCount = checked(batch * outChannels * outputWidth);
         var destination = output.AsSpan(outputOffset, outputCount);
-        if ((ReferenceEquals(input, output) && input.AsSpan(inputOffset, inputCount).Overlaps(destination))
-            || (ReferenceEquals(kernel, output) && kernel.AsSpan(kernelOffset, kernelCount).Overlaps(destination)))
+        if ((ReferenceEquals(input, output) && new ReadOnlySpan<float>(input, inputOffset, inputCount).Overlaps(destination))
+            || (ReferenceEquals(kernel, output) && new ReadOnlySpan<float>(kernel, kernelOffset, kernelCount).Overlaps(destination)))
             return false;
 #if NET5_0_OR_GREATER
         if (splitChannels && TryConv1DPackedWaveform(input, inputOffset, kernel, kernelOffset, output, outputOffset,
@@ -163,7 +163,7 @@ public partial class CpuEngine
 
     // Each batch segment has a single contiguous valid interval. Divide only at batch/padding
     // boundaries; the stride-one body copies the input plane without per-element index arithmetic.
-    private static void FillConv1DChannelBlockRow(float[] input, int inputOffset, Span<float> destination,
+    private static void FillConv1DChannelBlockRow([ReadOnlyOperand] float[] input, int inputOffset, Span<float> destination,
         int from, int outputWidth, int inChannels, int channel, int width, int tap, int stride, int padding, int dilation)
     {
         for (int column = 0; column < destination.Length;)
@@ -180,7 +180,7 @@ public partial class CpuEngine
             {
                 int source = inputOffset + (image * inChannels + channel) * width + (int)(first + (long)left * stride);
                 var valid = destination.Slice(column + left, right - left);
-                if (stride == 1) input.AsSpan(source, valid.Length).CopyTo(valid);
+                if (stride == 1) new ReadOnlySpan<float>(input, source, valid.Length).CopyTo(valid);
                 else
                     for (int index = 0; index < valid.Length; index++, source += stride)
                         valid[index] = input[source];

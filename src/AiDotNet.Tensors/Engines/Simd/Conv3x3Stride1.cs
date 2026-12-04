@@ -3,6 +3,8 @@
 using System;
 using System.Runtime.Intrinsics.X86;
 
+using AiDotNet.Tensors.Helpers;
+
 namespace AiDotNet.Tensors.Engines.Simd;
 
 /// <summary>
@@ -78,7 +80,7 @@ internal static class Conv3x3Stride1
 
     // Both kernels read their inputs after writing some of the output (column jobs run in parallel), so an input that
     // shares storage with the output is read from a copy.
-    private static void Detach(ref float[] source, ref int offset, long length, float[] output, int outputOffset,
+    private static void Detach([ReadOnlyOperand] ref float[] source, ref int offset, long length, float[] output, int outputOffset,
         long outputLength)
     {
         if (!ReferenceEquals(source, output)) return;
@@ -89,7 +91,7 @@ internal static class Conv3x3Stride1
 
     /// <summary>y [N, K, H, W] (=, or += when accumulate) from x [N, C, H, W] and w [K, C, 3, 3]; run on the kernel
     /// <see cref="TryChoose"/> picked for the shape.</summary>
-    internal static void Forward(Kernel kernel, float[] x, int xOff, float[] w, int wOff, float[] y, int yOff,
+    internal static void Forward(Kernel kernel, [ReadOnlyOperand] float[] x, int xOff, [ReadOnlyOperand] float[] w, int wOff, float[] y, int yOff,
         bool accumulate,
         int batch, int inChannels, int height, int width, int outChannels)
     {
