@@ -2313,6 +2313,24 @@ public partial class DirectGpuTensorEngine
     }
 
     /// <inheritdoc/>
+    public override Tensor<T> TensorDiagonal<T>(Tensor<T> tensor)
+    {
+        if (tensor is null) throw new ArgumentNullException(nameof(tensor));
+        // A graph records the base op's node, whose replay comes back here once capture has ended. The base op reads
+        // each element through the host indexer, a full readback of a resident matrix (TensorCorrcoef's covariance).
+        if (GraphMode.IsActive || tensor.Rank != 2 || typeof(T) != typeof(float) || !TryGetBackend(out _))
+            return base.TensorDiagonal(tensor);
+        int rows = tensor._shape[0], columns = tensor._shape[1], n = Math.Min(rows, columns);
+        if (n == 0) return base.TensorDiagonal(tensor);
+        // The diagonal of a row-major [rows, columns] matrix is its flat elements i * (columns + 1): a device gather,
+        // whose recorded backward scatters the gradient back onto the diagonal.
+        var positions = new int[n];
+        for (int i = 0; i < n; i++) positions[i] = i * (columns + 1);
+        var flat = Reshape(tensor, new[] { rows * columns });
+        return TensorTake(flat, new Tensor<int>(positions, new[] { n }));
+    }
+
+    /// <inheritdoc/>
     public override Tensor<T> TensorScatterAdd<T>(Tensor<T> destination, Tensor<int> indices, Tensor<T> updates, int axis = 0)
     {
         if (destination is null) throw new ArgumentNullException(nameof(destination));
