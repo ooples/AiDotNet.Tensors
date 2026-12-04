@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines;
@@ -40,6 +41,15 @@ public partial class CpuEngine
         var x = input;
         if (transposed)
         {
+            // The input spread below is a host index map that reads the input's values eagerly, so a graph trace would
+            // bake them into the plan as a constant. As the other index-map ops: a training trace records the whole op as
+            // one replayed node, and an inference trace fails closed instead of replaying stale values.
+            var (capturedInput, capturedWeight, capturedBias) = (input, weight, bias);
+            if (TryRecordCompiledOp("TensorConvolution", new Tensor<T>?[] { capturedInput, capturedWeight, capturedBias },
+                    e => e.TensorConvolution(capturedInput, capturedWeight, capturedBias, stride, padding, dilation, true, outputPadding, groups),
+                    out var compiledNode))
+                return compiledNode;
+            GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
             // A transposed convolution is a stride-1 convolution of the input spread out by the stride, padded by
             // d(k-1)-p on each side (plus the output padding on the far side), with the kernel flipped and its
             // channel axes swapped.
