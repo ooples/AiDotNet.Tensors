@@ -41632,7 +41632,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
     /// <inheritdoc/>
     [MethodImpl(Hot)]
-    public Tensor<T> TensorDiagonal<T>(Tensor<T> tensor)
+    public virtual Tensor<T> TensorDiagonal<T>(Tensor<T> tensor)
     {
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (tensor._shape.Length != 2)
