@@ -1,4 +1,5 @@
 ﻿using AiDotNet.Tensors.Engines.DirectGpu;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines.Gpu;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -295,8 +296,8 @@ public partial class DirectGpuTensorEngine
             throw new ArgumentException($"Input dim mismatch: input has {inputDim}, weights has {weightsInputDim}");
 
         // Upload weights to GPU
-        using var weightsArrayLease = weights.LeaseArray();
-        var weightsArray = weightsArrayLease.Array;
+        using var weightsArrayLease = weights.LeaseReadMemory();
+        var weightsArray = ReadOnlyKernelArray.Of(weightsArrayLease.Memory);
         var weightsData = new float[weights.Length];
         for (int i = 0; i < weights.Length; i++)
             weightsData[i] = Convert.ToSingle(weightsArray[i]);
@@ -392,8 +393,8 @@ public partial class DirectGpuTensorEngine
             throw new ArgumentException($"Input dim mismatch: input has {inputDim}, weights has {weightsInputDim}");
 
         // Upload weights to GPU
-        using var weightsArrayLease = weights.LeaseArray();
-        var weightsArray = weightsArrayLease.Array;
+        using var weightsArrayLease = weights.LeaseReadMemory();
+        var weightsArray = ReadOnlyKernelArray.Of(weightsArrayLease.Memory);
         var weightsData = new float[weights.Length];
         for (int i = 0; i < weights.Length; i++)
             weightsData[i] = Convert.ToSingle(weightsArray[i]);

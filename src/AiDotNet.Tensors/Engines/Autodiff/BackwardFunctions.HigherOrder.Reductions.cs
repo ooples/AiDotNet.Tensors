@@ -61,7 +61,7 @@ internal static partial class BackwardFunctions<T>
     internal static Tensor<T> GatherGradRecorded(Tensor<T> gradOutput, Tensor<int> indices, int axis, int[] sourceShape)
     {
         int ax = axis < 0 ? axis + sourceShape.Length : axis;
-        var idx = indices.GetFlattenedData();
+        var idx = indices.ReadFlattened().Span;
         int count = idx.Length, rows = sourceShape[ax];
         int outer = 1, inner = 1;
         for (int d = 0; d < ax; d++) outer *= sourceShape[d];

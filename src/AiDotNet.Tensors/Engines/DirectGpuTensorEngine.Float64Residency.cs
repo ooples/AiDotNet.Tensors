@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.Gpu;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -503,7 +504,7 @@ public partial class DirectGpuTensorEngine
 
         var contiguous = !tensor.IsContiguous || tensor._storageOffset != 0 ? tensor.Contiguous() : tensor;
         // The read-only accessor brings a pending device result down first, so the upload sees current values.
-        var host = contiguous.GetReadOnlyDataArray();
+        var host = ReadOnlyKernelArray.Of(contiguous.ReadRealized());
         bool keep = ReferenceEquals(contiguous, tensor) && IsPersistentResident(tensor) && !_typedByVector.TryGetValue(tensor.DataVector, out _);
         var upload = keep
             ? RentResidentBuffer(backend, type, contiguous.Length, tensor.DataVector, alsoKeep ?? tensor.DataVector)

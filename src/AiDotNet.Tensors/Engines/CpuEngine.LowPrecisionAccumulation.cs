@@ -219,7 +219,7 @@ public partial class CpuEngine
     /// The nanmean backward for Half/BFloat16: each non-NaN input receives its slot's upstream gradient divided by the
     /// slot's int count in float32, NaN inputs receive 0, and each gradient is rounded once.
     /// </summary>
-    internal static T[] LowPrecisionNanMeanBackward<T>(T[] input, T[] gradOutput, int[] shape, int[] normalizedAxes)
+    internal static T[] LowPrecisionNanMeanBackward<T>([ReadOnlyOperand] T[] input, [ReadOnlyOperand] T[] gradOutput, int[] shape, int[] normalizedAxes)
     {
         int length = 1;
         foreach (int dim in shape) length *= dim;
