@@ -4206,6 +4206,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     {
         var family = new CowAliasFamily();
         family.Add(this);
+        if (CopyOnWriteGuard.Enabled) _storage.SealForCopyOnWrite();
     }
 
     /// <summary>True when view construction must coordinate with a pending COW detach.</summary>
@@ -4355,6 +4356,8 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
                 }
 
                 requester.EnsureMaterialized();
+                // Test-only: the shared elements must be exactly what they were when the sharing began.
+                if (CopyOnWriteGuard.Enabled) requester._storage.VerifyCopyOnWriteSeal("at a detaching write");
                 var liveMembers = new System.Collections.Generic.List<TensorBase<T>>(_members.Count);
                 for (int i = 0; i < _members.Count; i++)
                 {
@@ -4374,6 +4377,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
                 // copying, matching the former sole-owner fast path.
                 if (requester._storage.RefCount == liveMembers.Count)
                 {
+                    if (CopyOnWriteGuard.Enabled) requester._storage.UnsealForCopyOnWrite("at a detaching write");
                     for (int i = 0; i < liveMembers.Count; i++)
                         liveMembers[i]._cowFamily = null;
                     Volatile.Write(ref _requiresDetach, 0);
