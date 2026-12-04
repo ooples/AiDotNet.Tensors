@@ -126,7 +126,7 @@ public partial class CpuEngine
                 }
     }
 
-    private static unsafe void PackWaveformInput(float* input, float* panel, int[] offsets, int reduction,
+    private static unsafe void PackWaveformInput([ReadOnlyOperand] float* input, float* panel, int[] offsets, int reduction,
         int width, int padding, int first)
     {
         for (int column = 0; column < WaveformTileColumns; column += WaveformMicroColumns)

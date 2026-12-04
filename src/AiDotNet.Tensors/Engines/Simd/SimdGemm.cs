@@ -15,7 +15,6 @@ using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 #endif
 
-using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.Engines.Simd;
 
@@ -429,7 +428,7 @@ internal static partial class SimdGemm
 
     /// <summary>Current mutation version of <paramref name="weights"/>;
     /// 0 until the first <see cref="MarkWeightDirty"/>.</summary>
-    internal static long WeightArrayVersionOf(System.Array weights)
+    internal static long WeightArrayVersionOf([ReadOnlyOperand] System.Array weights)
         => _weightArrayVersions.TryGetValue(weights, out var v)
             ? System.Threading.Interlocked.Read(ref v.Version)
             : 0L;
@@ -595,7 +594,7 @@ internal static partial class SimdGemm
     /// full set of per-(pcIter, csIdx) packed buffers. Called on cache miss.
     /// </summary>
     [MethodImpl(Hot)]
-    private static PrePackedB BuildPrePackedB(float[] b, int k, int n, int m)
+    private static PrePackedB BuildPrePackedB([ReadOnlyOperand] float[] b, int k, int n, int m)
     {
         // Capture the mutation version BEFORE reading any of b's contents.
         // Stamping at the end would race MarkWeightDirty: a mutation landing
@@ -689,7 +688,7 @@ internal static partial class SimdGemm
     /// </summary>
     public static void SgemmWithCachedB(
         System.ReadOnlySpan<float> a,
-        float[] b,
+        [ReadOnlyOperand] float[] b,
         System.Span<float> c,
         int m, int k, int n)
     {
@@ -795,7 +794,7 @@ internal static partial class SimdGemm
     internal static long PackedWeightCacheBytes => System.Threading.Interlocked.Read(ref s_packedWeightCacheBytes);
 
     /// <summary>True when <paramref name="b"/> already has a cached pack or the cache can admit one.</summary>
-    private static bool PackedCacheHoldsOrAdmits(float[] b, int k, int n, int m)
+    private static bool PackedCacheHoldsOrAdmits([ReadOnlyOperand] float[] b, int k, int n, int m)
     {
         if (_prePackedBCache.TryGetValue(b, out _)) return true;
         long estimate = PrePackedBBytes(k, n, m);
@@ -806,7 +805,7 @@ internal static partial class SimdGemm
     /// <summary>How many SgemmWithCachedB calls on this thread reached the prepacked-B tiled path (tests: which route ran).</summary>
     internal static int CachedBTiledCallsOnThisThread => t_cachedBTiledCalls;
 
-    private static PrePackedB GetOrBuildPrePackedB(float[] b, int k, int n, int m, int expectedMc)
+    private static PrePackedB GetOrBuildPrePackedB([ReadOnlyOperand] float[] b, int k, int n, int m, int expectedMc)
     {
         // Content fingerprint of the live weight — re-validated against the
         // cached entry so an in-place mutation that bypassed MarkWeightDirty
@@ -863,7 +862,7 @@ internal static partial class SimdGemm
     }
 
     private static bool TryGetThreadPrePackedB(
-        float[] b, int k, int n, int expectedMc, ulong fingerprint, out PrePackedB? cached)
+        [ReadOnlyOperand] float[] b, int k, int n, int expectedMc, ulong fingerprint, out PrePackedB? cached)
     {
         if (TryGetThreadPrePackedBSlot(_threadPrePackedBKey0, _threadPrePackedBValue0,
                 b, k, n, expectedMc, fingerprint, out cached))
@@ -884,7 +883,7 @@ internal static partial class SimdGemm
     private static bool TryGetThreadPrePackedBSlot(
         WeakReference<float[]>? keyRef,
         WeakReference<PrePackedB>? valueRef,
-        float[] b, int k, int n, int expectedMc, ulong fingerprint,
+        [ReadOnlyOperand] float[] b, int k, int n, int expectedMc, ulong fingerprint,
         out PrePackedB? cached)
     {
         if (valueRef is not null
@@ -912,7 +911,7 @@ internal static partial class SimdGemm
         return false;
     }
 
-    private static void RememberThreadPrePackedB(float[] b, PrePackedB cached)
+    private static void RememberThreadPrePackedB([ReadOnlyOperand] float[] b, PrePackedB cached)
     {
         if (_threadPrePackedBKey0 is not null
             && _threadPrePackedBKey0.TryGetTarget(out var key0)
@@ -1520,7 +1519,7 @@ internal static partial class SimdGemm
 #else
     // net471 fallback: no cache, just call the uncached path.
     public static void SgemmWithCachedB(
-        System.ReadOnlySpan<float> a, float[] b, System.Span<float> c,
+        System.ReadOnlySpan<float> a, [ReadOnlyOperand] float[] b, System.Span<float> c,
         int m, int k, int n)
     {
         // The SAME precondition as the net5+ definition above. This overload has a twin, and

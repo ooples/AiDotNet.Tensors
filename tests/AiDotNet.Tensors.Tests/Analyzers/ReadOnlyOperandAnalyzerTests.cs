@@ -72,6 +72,30 @@ namespace Probe
             .GetAnalyzerDiagnosticsAsync().GetAwaiter().GetResult();
     }
 
+    [Theory]
+    [InlineData("if (ReferenceEquals(s, y)) s = new ReadOnlySpan<float>(s, 0, 1).ToArray(); y[0] = s[0];", null)]
+    [InlineData("s[0] = 1f;", "element store")]
+    [InlineData("Kernels.Sink(s);", "not [ReadOnlyOperand]")]
+    public void RefArrayParameter_IsTheArray(string body, string? misuse)
+    {
+        var hit = Analyze(extra: "namespace Probe { internal static class RefKernels { internal static void Detach([ReadOnlyOperand] ref float[] s, float[] y) { "
+                                 + body + " } } }");
+        if (misuse is null) Assert.DoesNotContain(hit, d => d.Id.StartsWith("TENS005", StringComparison.Ordinal));
+        else Assert.Contains(hit, d => d.Id == "TENS0050" && d.GetMessage().Contains(misuse, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("interface IUp { void Up([ReadOnlyOperand] float[] d); } class Uploader : IUp { public void Up(float[] d) { } }", true)]
+    [InlineData("interface IUp { void Up([ReadOnlyOperand] float[] d); } class Uploader : IUp { void IUp.Up(float[] d) { } }", true)]
+    [InlineData("abstract class B { public abstract void Up([ReadOnlyOperand] float[] d); } class D : B { public override void Up(float[] d) { } }", true)]
+    [InlineData("interface IUp { void Up([ReadOnlyOperand] float[] d); } class Uploader : IUp { public void Up([ReadOnlyOperand] float[] d) { } }", false)]
+    [InlineData("interface IUp { void Up(float[] d); } class Uploader : IUp { public void Up([ReadOnlyOperand] float[] d) { } }", false)]
+    public void Implementation_MustRepeatTheAnnotation(string types, bool reported)
+    {
+        var hit = Analyze(extra: "namespace Probe { " + types + " }");
+        Assert.Equal(reported, hit.Any(d => d.Id == "TENS0053"));
+    }
+
     private static string Ids(ImmutableArray<Diagnostic> d) =>
         string.Join("; ", d.Select(x => x.Id + " " + x.GetMessage()));
 
@@ -93,9 +117,11 @@ namespace Probe
     [InlineData("ref float r0 = ref MemoryMarshal.GetArrayDataReference(x); var v = Unsafe.ReadUnaligned<Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref r0, 8))); y[0] = v[0] + Unsafe.Add(ref r0, 1);")]
     [InlineData("var v = Vector256.LoadUnsafe(ref x[0]); y[0] = v.GetElement(0);")]
     [InlineData("Kernels.Leaf(x, y, n); System.Threading.Tasks.Parallel.For(0, n, i => y[i] = x[i]);")]
+    [InlineData("for (int i = 0; i < n; i++) Kernels.Leaf(x!, y, i); System.Threading.Tasks.Parallel.For(0, n, i => Kernels.Leaf(x!, y, i));")]
     [InlineData("fixed (float* p = x) { nint a = (nint)p; System.Threading.Tasks.Parallel.For(0, n, i => { float* q = (float*)(a + i * 4); y[i] = *q; }); }")]
     [InlineData("fixed (float* p = x) { IntPtr a = (IntPtr)p; float* q = (float*)a.ToPointer(); y[0] = q[0]; }")]
     [InlineData("var t = new System.Runtime.CompilerServices.ConditionalWeakTable<float[], object>(); t.Remove(x); t.Add(x, new object()); t.TryGetValue(x, out _);")]
+    [InlineData("var w = new WeakReference<float[]>(x); w.SetTarget(x); if (w.TryGetTarget(out var k) && ReferenceEquals(k, x)) y[0] = 1f;")]
     [InlineData("var d = new System.Collections.Generic.Dictionary<float[], int>(); if (d.TryGetValue(x, out var v) || d.ContainsKey(x)) d.Remove(x); y[0] = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(x);")]
     [InlineData("if (x == null || x is null || n > x.Length) return; y[0] = x[0];")]
     [InlineData("if (x is null) throw new ArgumentNullException(nameof(x)); y[0] = x[0];")]

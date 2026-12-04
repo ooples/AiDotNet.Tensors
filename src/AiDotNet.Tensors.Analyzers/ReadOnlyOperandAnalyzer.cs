@@ -63,14 +63,23 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
         "ReadOnlyOperand", DiagnosticSeverity.Error, isEnabledByDefault: true,
         customTags: Locked);
 
-    private static readonly string[] RuleIds = { "TENS0050", "TENS0051", "TENS0052" };
+    internal static readonly DiagnosticDescriptor AnnotationNotRepeated = new(
+        "TENS0053", "Implementation drops [ReadOnlyOperand]",
+        "Parameter '{0}' of '{1}' must repeat [ReadOnlyOperand] from '{2}': a caller through the base passes read-only "
+        + "storage here, and only an annotated parameter has its body checked.",
+        "ReadOnlyOperand", DiagnosticSeverity.Error, isEnabledByDefault: true,
+        description: "An override or interface implementation receives what callers of the base member pass, so it must "
+                     + "carry the same read-only contract.",
+        customTags: Locked);
+
+    private static readonly string[] RuleIds = { "TENS0050", "TENS0051", "TENS0052", "TENS0053" };
 
     private static readonly ImmutableHashSet<string> WritableArrayAccessors = ImmutableHashSet.Create(StringComparer.Ordinal,
         "GetDataArray", "GetDataArrayUnmarked", "LeaseArray");
 
     /// <inheritdoc/>
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics =>
-        ImmutableArray.Create(ReadOnlyWritten, WritableAccessorOnlyRead, RuleSuppressed);
+        ImmutableArray.Create(ReadOnlyWritten, WritableAccessorOnlyRead, RuleSuppressed, AnnotationNotRepeated);
 
     /// <inheritdoc/>
     public override void Initialize(AnalysisContext context)
@@ -85,10 +94,49 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
 
             start.RegisterSyntaxTreeAction(tree => ReportSuppressions(tree));
             start.RegisterSyntaxNodeAction(node => ReportSuppressionAttribute(node), SyntaxKind.Attribute);
+            start.RegisterSymbolAction(symbol => ReportDroppedAnnotation(symbol, attribute), SymbolKind.Method);
             start.RegisterCodeBlockAction(block =>
                 new BodyAnalysis(block.SemanticModel, attribute, kernelArray, block.CodeBlock, block.ReportDiagnostic,
                     block.CancellationToken).Run());
         });
+    }
+
+    // ---- TENS0053 --------------------------------------------------------------------------------------------------
+
+    private static void ReportDroppedAnnotation(SymbolAnalysisContext context, INamedTypeSymbol attribute)
+    {
+        var method = (IMethodSymbol)context.Symbol;
+        if (method.Parameters.Length == 0 || method.Locations.All(l => !l.IsInSource)) return;
+        bool Annotated(IParameterSymbol p) =>
+            p.GetAttributes().Any(a => SymbolEqualityComparer.Default.Equals(a.AttributeClass, attribute));
+        foreach (var baseMethod in BaseDeclarations(method))
+        {
+            if (baseMethod.Parameters.Length != method.Parameters.Length) continue;
+            for (int i = 0; i < method.Parameters.Length; i++)
+            {
+                var own = method.Parameters[i];
+                if (Annotated(own) || !Annotated(baseMethod.Parameters[i])) continue;
+                var at = own.Locations.FirstOrDefault(l => l.IsInSource) ?? method.Locations[0];
+                context.ReportDiagnostic(Diagnostic.Create(AnnotationNotRepeated, at, own.Name, method.Name,
+                    baseMethod.ContainingType.Name + "." + baseMethod.Name));
+            }
+        }
+    }
+
+    // Every member this method overrides or implements, explicitly or implicitly.
+    private static IEnumerable<IMethodSymbol> BaseDeclarations(IMethodSymbol method)
+    {
+        for (var o = method.OverriddenMethod; o is not null; o = o.OverriddenMethod) yield return o;
+        foreach (var e in method.ExplicitInterfaceImplementations) yield return e;
+        if (method.MethodKind != MethodKind.Ordinary || method.IsStatic) yield break;
+        foreach (var iface in method.ContainingType.AllInterfaces)
+        {
+            foreach (var member in iface.GetMembers(method.Name).OfType<IMethodSymbol>())
+            {
+                if (SymbolEqualityComparer.Default.Equals(method.ContainingType.FindImplementationForInterfaceMember(member), method))
+                    yield return member;
+            }
+        }
     }
 
     // ---- TENS0052 --------------------------------------------------------------------------------------------------
@@ -306,10 +354,13 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
             }
         }
 
+        // A ref local aliases an element of a tracked array, so it is followed as an element. A [ReadOnlyOperand] ref
+        // parameter of array or pointer type instead holds the caller's read-only array: re-pointing it at a copy
+        // changes no element, so it is followed as the array itself.
         private static bool IsRefVariable(ISymbol symbol) => symbol switch
         {
             ILocalSymbol l => l.RefKind != RefKind.None,
-            IParameterSymbol p => p.RefKind != RefKind.None,
+            IParameterSymbol p => p.RefKind != RefKind.None && p.Type is not (IArrayTypeSymbol or IPointerTypeSymbol),
             _ => false,
         };
 
@@ -405,7 +456,7 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                     ClassifyArgument(arg, name, origin); return;   // ref arr[i] into Unsafe.As/Add/ReadUnaligned...
                 case ArgumentSyntax inArg when inArg.RefKindKeyword.IsKind(SyntaxKind.InKeyword):
                     // A readonly reference is safe unless the callee turns it writable (Unsafe.AsRef, MemoryMarshal.CreateSpan).
-                    if (_a.Model.GetOperation(inArg, _a.Cancel) is IArgumentOperation { Parameter.ContainingSymbol: IMethodSymbol callee }
+                    if (Bind(inArg, out _) is { ContainingSymbol: IMethodSymbol callee }
                         && callee.ContainingType?.ToDisplayString() is "System.Runtime.CompilerServices.Unsafe" or "System.Runtime.InteropServices.MemoryMarshal")
                     { Deny(inArg, name, origin, "made writable by '" + callee.ContainingType.Name + "." + callee.Name + "'"); return; }
                     return;
@@ -448,15 +499,37 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
             }
         }
 
+        // The parameter an argument binds to, and the call's syntax. Roslyn binds no operation for an argument written
+        // `x!`, so that one is resolved from the called symbol: by name when the argument is named, else by position.
+        private IParameterSymbol? Bind(ArgumentSyntax argument, out ExpressionSyntax? call)
+        {
+            if (_a.Model.GetOperation(argument, _a.Cancel) is IArgumentOperation { Parameter: { } p } op)
+            {
+                call = op.Parent?.Syntax as ExpressionSyntax;
+                return p;
+            }
+            call = argument.Parent?.Parent as ExpressionSyntax;
+            if (call is null || argument.Parent is not BaseArgumentListSyntax list
+                || _a.Model.GetSymbolInfo(call, _a.Cancel).Symbol is not IMethodSymbol callee || callee.Parameters.Length == 0)
+                return null;
+            if (argument.NameColon is { } named)
+            {
+                return callee.Parameters.FirstOrDefault(x => x.Name == named.Name.Identifier.ValueText);
+            }
+            int index = list.Arguments.IndexOf(argument);
+            if (index >= callee.Parameters.Length && !callee.Parameters[callee.Parameters.Length - 1].IsParams) return null;
+            return callee.Parameters[Math.Min(index, callee.Parameters.Length - 1)];
+        }
+
         private void ClassifyArgument(ArgumentSyntax argument, string name, string origin)
         {
-            if (_a.Model.GetOperation(argument, _a.Cancel) is not IArgumentOperation { Parameter: { } parameter } op)
+            if (Bind(argument, out var call) is not { } parameter)
             { Deny(argument, name, origin, "passed to a call that does not resolve"); return; }
             if (_a.HasReadOnlyAttribute(parameter)) return;
             if (parameter.ContainingSymbol is not IMethodSymbol method)
             { Deny(argument, name, origin, "passed to '" + parameter.Name + "'"); return; }
 
-            if (IsDerivation(method) && op.Parent is IOperation call && call.Syntax is ExpressionSyntax result)
+            if (IsDerivation(method) && call is { } result)
             {
                 // Unsafe.As/Add/... yields another tracked reference: a ref result behaves as an element (read it, or
                 // derive again), a pointer or array result as a tracked value.
@@ -514,8 +587,11 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                 case "System.Runtime.CompilerServices.RuntimeHelpers": return m == "GetHashCode";
                 // An array as an identity key (a per-array cache): the table holds the reference and compares it by
                 // identity; it never writes the elements. Lookups only for ordinary dictionaries, which hand their keys
-                // back through enumeration; a ConditionalWeakTable keyed on the array may also store it.
+                // back through enumeration; a ConditionalWeakTable keyed on the array, or a weak reference to it (a
+                // most-recently-used slot compared with ReferenceEquals), may also store it.
                 case "System.Runtime.CompilerServices.ConditionalWeakTable<TKey, TValue>": return p == "key";
+                case "System.WeakReference<T>":
+                    return (method.MethodKind == MethodKind.Constructor || m == "SetTarget") && p == "target";
                 case "System.Collections.Generic.Dictionary<TKey, TValue>":
                 case "System.Collections.Generic.IDictionary<TKey, TValue>":
                 case "System.Collections.Generic.IReadOnlyDictionary<TKey, TValue>":

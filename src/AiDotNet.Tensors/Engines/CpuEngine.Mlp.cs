@@ -292,7 +292,7 @@ public partial class CpuEngine
                         var act = i == last ? outputActivation : hiddenActivation;
                         var ap = i == last ? outputActivationParams : hiddenActivationParams;
                         var bi = biases[i];
-                        var bArr = bi is null ? null : (float[])(object)bi.GetDataArray();
+                        var bArr = bi is null ? null : (float[])(object)ReadOnlyKernelArray.Of(bi.ReadFlattened());
                         if (bArr is not null || act != FusedActivationType.None)
                             CpuFusedOperations.ApplyBiasActivationInPlace(dst, bArr, M, n, act, ap);
 

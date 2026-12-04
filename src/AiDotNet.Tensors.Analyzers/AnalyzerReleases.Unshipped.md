@@ -23,3 +23,4 @@ TENS0041 | GraphSafety | Error | EngineGraphSafetyAnalyzer
 TENS0050 | ReadOnlyOperand | Error | ReadOnlyOperandAnalyzer
 TENS0051 | ReadOnlyOperand | Error | ReadOnlyOperandAnalyzer
 TENS0052 | ReadOnlyOperand | Error | ReadOnlyOperandAnalyzer
+TENS0053 | ReadOnlyOperand | Error | ReadOnlyOperandAnalyzer

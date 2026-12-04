@@ -85,7 +85,7 @@ internal static class Conv3x3Stride1
     {
         if (!ReferenceEquals(source, output)) return;
         if (offset + length <= outputOffset || outputOffset + outputLength <= offset) return;
-        source = source.AsSpan(offset, checked((int)length)).ToArray();
+        source = new ReadOnlySpan<float>(source, offset, checked((int)length)).ToArray();
         offset = 0;
     }
 

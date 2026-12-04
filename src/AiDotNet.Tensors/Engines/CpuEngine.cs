@@ -451,9 +451,9 @@ public partial class CpuEngine : ITensorLevelEngine
 
         if (IsLowPrecisionFloat<T>())
         {
-            using var aLowLease = a.LeaseArray();
-            using var bLowLease = b.LeaseArray();
-            return LowPrecisionFromFloat<T>(LowPrecisionDot(aLowLease.Array, 0, bLowLease.Array, 0, a.Length));
+            using var aLowLease = a.LeaseReadMemory();
+            using var bLowLease = b.LeaseReadMemory();
+            return LowPrecisionFromFloat<T>(LowPrecisionDot(ReadOnlyKernelArray.Of(aLowLease.Memory), 0, ReadOnlyKernelArray.Of(bLowLease.Memory), 0, a.Length));
         }
 
         var numOps = MathHelper.GetNumericOperations<T>();
@@ -790,8 +790,8 @@ public partial class CpuEngine : ITensorLevelEngine
         if (vector == null) throw new ArgumentNullException(nameof(vector));
         if (IsLowPrecisionFloat<T>())
         {
-            using var lowLease = vector.LeaseArray();
-            var lowData = lowLease.Array;
+            using var lowLease = vector.LeaseReadMemory();
+            var lowData = ReadOnlyKernelArray.Of(lowLease.Memory);
             return LowPrecisionFromFloat<T>((float)Math.Sqrt(LowPrecisionDot(lowData, 0, lowData, 0, vector.Length)));
         }
         var numOps = MathHelper.GetNumericOperations<T>();
@@ -1803,10 +1803,10 @@ public partial class CpuEngine : ITensorLevelEngine
             // Float32 products and sums, each output rounded once.
             int rows = matrix.Rows, columns = matrix.Columns;
             var matrixData = matrix.AsMemory().ToArray();
-            using var vectorLease = vector.LeaseArray();
+            using var vectorLease = vector.LeaseReadMemory();
             var lowOut = new T[rows];
             for (int i = 0; i < rows; i++)
-                lowOut[i] = LowPrecisionFromFloat<T>(LowPrecisionDot(matrixData, i * columns, vectorLease.Array, 0, columns));
+                lowOut[i] = LowPrecisionFromFloat<T>(LowPrecisionDot(matrixData, i * columns, ReadOnlyKernelArray.Of(vectorLease.Memory), 0, columns));
             return new Vector<T>(lowOut);
         }
 
@@ -9662,7 +9662,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
     /// <inheritdoc/>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
-    private static unsafe float MaxPool3x3Padded(float* data, int h, int w, int ihStart, int iwStart)
+    private static unsafe float MaxPool3x3Padded([ReadOnlyOperand] float* data, int h, int w, int ihStart, int iwStart)
     {
         int khStart = ihStart < 0 ? -ihStart : 0;
         int kwStart = iwStart < 0 ? -iwStart : 0;
@@ -9685,7 +9685,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void MaxPool2DFloat3x3NoPad(float[] inArr, float[] outArr, int bc, int h, int w, int oH, int oW, int st)
+    private static unsafe void MaxPool2DFloat3x3NoPad([ReadOnlyOperand] float[] inArr, float[] outArr, int bc, int h, int w, int oH, int oW, int st)
     {
         fixed (float* pIn = inArr)
         fixed (float* pOut = outArr)
@@ -9768,7 +9768,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void MaxPool2DFloat2x2NoPad(float[] inArr, float[] outArr, int bc, int h, int w, int oH, int oW, int st)
+    private static unsafe void MaxPool2DFloat2x2NoPad([ReadOnlyOperand] float[] inArr, float[] outArr, int bc, int h, int w, int oH, int oW, int st)
     {
         fixed (float* pIn = inArr)
         fixed (float* pOut = outArr)
@@ -9851,7 +9851,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void MaxPool2DFloat3x3Padded(float[] inArr, float[] outArr, int bc, int h, int w, int oH, int oW, int st, int pd)
+    private static unsafe void MaxPool2DFloat3x3Padded([ReadOnlyOperand] float[] inArr, float[] outArr, int bc, int h, int w, int oH, int oW, int st, int pd)
     {
         // Compute interior bounds where all 9 kernel elements are valid
         int ohInteriorStart = (pd + st - 1) / st;
@@ -9933,7 +9933,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void MaxPool2DFloatGeneric(float[] inArr, float[] outArr, int bc, int h, int w, int oH, int oW, int ps, int st, int pd)
+    private static unsafe void MaxPool2DFloatGeneric([ReadOnlyOperand] float[] inArr, float[] outArr, int bc, int h, int w, int oH, int oW, int ps, int st, int pd)
     {
         fixed (float* pIn = inArr)
         fixed (float* pOut = outArr)
@@ -9944,7 +9944,7 @@ public partial class CpuEngine : ITensorLevelEngine
             int ohow = oH * oW;
 
             [MethodImpl(Hot)]
-            void ProcessChannel(float* inBase, float* outBase)
+            void ProcessChannel([ReadOnlyOperand] float* inBase, float* outBase)
             {
                 for (int oh = 0; oh < oH; oh++)
                 {
@@ -10120,7 +10120,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // The arrays feed only the synchronous kernels below; the scopes keep input and result alive while they do.
         using var maxPoolInputKeep = new KeepAliveScope(input);
         using var maxPoolResultKeep = new KeepAliveScope(result);
-        if (typeof(T) == typeof(float) && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is float[] inArr && ReadOnlyKernelArray.Of(result.ReadFlattenedUnmarked()) is float[] outArr)
+        if (typeof(T) == typeof(float) && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is float[] inArr && result.GetDataArrayUnmarked() is float[] outArr)
         {
             int bc = batch * channels;
             int h = height, w = width, oH = outputHeight, oW = outputWidth;
@@ -10154,7 +10154,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // 3x3 maxpool over 1×64×112×112 hits this op once per train iter
         // backward + forward; the generic numOps path was paying ~9
         // GreaterThan + 9 ToDouble / output cell.
-        if (typeof(T) == typeof(double) && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is double[] inArrD && ReadOnlyKernelArray.Of(result.ReadFlattenedUnmarked()) is double[] outArrD)
+        if (typeof(T) == typeof(double) && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is double[] inArrD && result.GetDataArrayUnmarked() is double[] outArrD)
         {
             int hD = height, wD = width, oHD = outputHeight, oWD = outputWidth;
             int psD = poolSize, stD = stride, pdD = padding;
@@ -10279,7 +10279,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // Float fast paths
         using var inputArrayKeep9706 = new KeepAliveScope(input);
         using var outputArrayKeep9706 = new KeepAliveScope(output);
-        if (typeof(T) == typeof(float) && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is float[] inArr && ReadOnlyKernelArray.Of(output.ReadFlattenedUnmarked()) is float[] outArr)
+        if (typeof(T) == typeof(float) && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is float[] inArr && output.GetDataArrayUnmarked() is float[] outArr)
         {
             int bc = batch * channels;
             int ps = poolSize, st = stride, pd = padding;
@@ -10295,7 +10295,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // MaxPool2D's double path that VGG / ResNet / DenseNet hit on every pool layer.
         using var inputArrayKeep9720 = new KeepAliveScope(input);
         using var outputArrayKeep9720 = new KeepAliveScope(output);
-        if (typeof(T) == typeof(double) && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is double[] inArrD && ReadOnlyKernelArray.Of(output.ReadFlattenedUnmarked()) is double[] outArrD)
+        if (typeof(T) == typeof(double) && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is double[] inArrD && output.GetDataArrayUnmarked() is double[] outArrD)
         {
             int hD = height, wD = width, oHD = outputHeight, oWD = outputWidth;
             int psD = poolSize, stD = stride, pdD = padding;
@@ -10404,7 +10404,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // Float fast path
         using var inputArrayKeep9826 = new KeepAliveScope(input);
         using var outputArrayKeep9826 = new KeepAliveScope(output);
-        if (typeof(T) == typeof(float) && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is float[] inArr && ReadOnlyKernelArray.Of(output.ReadFlattenedUnmarked()) is float[] outArr)
+        if (typeof(T) == typeof(float) && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is float[] inArr && output.GetDataArrayUnmarked() is float[] outArr)
         {
             int bc = batch * channels;
             int h = height, w = width, oH = outputHeight, oW = outputWidth;
@@ -10455,7 +10455,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // various CV architectures running fp64.
         using var inputArrayKeep9875 = new KeepAliveScope(input);
         using var outputArrayKeep9875 = new KeepAliveScope(output);
-        if (typeof(T) == typeof(double) && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is double[] inArrD && ReadOnlyKernelArray.Of(output.ReadFlattenedUnmarked()) is double[] outArrD)
+        if (typeof(T) == typeof(double) && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is double[] inArrD && output.GetDataArrayUnmarked() is double[] outArrD)
         {
             int bc = batch * channels;
             int h = height, w = width, oH = outputHeight, oW = outputWidth;
@@ -26146,7 +26146,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// Per row: dotProduct = sum(gradOut * output), gradIn = output * (gradOut - dotProduct).
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void SoftmaxBackwardFloat(float[] gradOut, float[] output, float[] gradIn,
+    private static unsafe void SoftmaxBackwardFloat([ReadOnlyOperand] float[] gradOut, [ReadOnlyOperand] float[] output, float[] gradIn,
         int outerSize, int axisSize)
     {
         bool useParallel = outerSize >= 4 && outerSize * axisSize >= 32768;
@@ -26166,7 +26166,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void SoftmaxBackwardFloatRow(float[] gradOut, float[] output, float[] gradIn,
+    private static unsafe void SoftmaxBackwardFloatRow([ReadOnlyOperand] float[] gradOut, [ReadOnlyOperand] float[] output, float[] gradIn,
         int row, int axisSize)
     {
         int baseIdx = row * axisSize;
@@ -26249,7 +26249,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// AVX/FMA aren't available.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void SoftmaxBackwardDoubleRow(double[] gradOut, double[] output, double[] gradIn,
+    private static unsafe void SoftmaxBackwardDoubleRow([ReadOnlyOperand] double[] gradOut, [ReadOnlyOperand] double[] output, double[] gradIn,
         int row, int axisSize)
     {
         int baseIdx = row * axisSize;
@@ -26327,7 +26327,7 @@ public partial class CpuEngine : ITensorLevelEngine
 #if !NET5_0_OR_GREATER
     // Scalar fallback for non-x86 / net471 — keeps the dispatcher call valid.
     [MethodImpl(Hot)]
-    private static void SoftmaxBackwardDoubleRow(double[] gradOut, double[] output, double[] gradIn,
+    private static void SoftmaxBackwardDoubleRow([ReadOnlyOperand] double[] gradOut, [ReadOnlyOperand] double[] output, double[] gradIn,
         int row, int axisSize)
     {
         int baseIdx = row * axisSize;
@@ -27461,7 +27461,7 @@ public partial class CpuEngine : ITensorLevelEngine
         return true;
     }
 
-    private static unsafe void BatchNorm4DFloat(float[] input, float[] gamma, float[] beta, float eps,
+    private static unsafe void BatchNorm4DFloat([ReadOnlyOperand] float[] input, [ReadOnlyOperand] float[] gamma, [ReadOnlyOperand] float[] beta, float eps,
         int batch, int channels, int spatialSize, float[] meanOut, float[] varOut, float[] output)
     {
         int elementsPerChannel = batch * spatialSize;
@@ -27483,7 +27483,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void BatchNorm4DFloatChannel(float[] input, float[] gamma, float[] beta, float eps,
+    private static unsafe void BatchNorm4DFloatChannel([ReadOnlyOperand] float[] input, [ReadOnlyOperand] float[] gamma, [ReadOnlyOperand] float[] beta, float eps,
         int batch, int channels, int spatialSize, float invCount, int c,
         float[] meanOut, float[] varOut, float[] output)
     {
@@ -27552,7 +27552,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// values, <paramref name="rowStride"/> apart; every term is exact.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void ShiftedSumsAsDouble(float[] data, int offset, int rowStride, int rows, int length,
+    private static unsafe void ShiftedSumsAsDouble([ReadOnlyOperand] float[] data, int offset, int rowStride, int rows, int length,
         double shiftValue, out double sum, out double squares)
     {
         sum = 0;
@@ -27639,7 +27639,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// across channels via PersistentParallelExecutor — same dispatch path
     /// the float kernel uses.
     /// </summary>
-    private static unsafe void BatchNorm4DDouble(double[] input, double[] gamma, double[] beta, double eps,
+    private static unsafe void BatchNorm4DDouble([ReadOnlyOperand] double[] input, [ReadOnlyOperand] double[] gamma, [ReadOnlyOperand] double[] beta, double eps,
         int batch, int channels, int spatialSize, double[] meanOut, double[] varOut, double[] output)
     {
         int elementsPerChannel = batch * spatialSize;
@@ -27659,7 +27659,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void BatchNorm4DDoubleChannel(double[] input, double[] gamma, double[] beta, double eps,
+    private static unsafe void BatchNorm4DDoubleChannel([ReadOnlyOperand] double[] input, [ReadOnlyOperand] double[] gamma, [ReadOnlyOperand] double[] beta, double eps,
         int batch, int channels, int spatialSize, double invCount, int c,
         double[] meanOut, double[] varOut, double[] output)
     {
@@ -28152,11 +28152,11 @@ public partial class CpuEngine : ITensorLevelEngine
     /// at any thread count). Each destination is overwritten, or added to when its accumulate flag is set, in the same
     /// pass, so a caller with its own buffers needs no temporary and no copy.
     /// </summary>
-    private static void BatchNormBackward4DFloat(float[] goF, float[] inF, float[] gaF, float[] meF, float[] vaF,
+    private static void BatchNormBackward4DFloat([ReadOnlyOperand] float[] goF, [ReadOnlyOperand] float[] inF, [ReadOnlyOperand] float[] gaF, [ReadOnlyOperand] float[] meF, [ReadOnlyOperand] float[] vaF,
         float epsF, int batch, int channels, int spatialSize,
         float[] giF, int giOff, bool accumulateInput,
         float[] ggF, int ggOff, bool accumulateGamma, float[] gbF, int gbOff, bool accumulateBeta,
-        float[]? reluOutput = null)
+        [ReadOnlyOperand] float[]? reluOutput = null)
     {
         // With reluOutput (a fused BatchNorm+ReLU), the incoming gradient is the ReLU's: lanes whose ReLU output is not
         // positive contribute +0, exactly as the separate ReLU backward (ReluBackwardUnsafe) wrote them.
@@ -28258,7 +28258,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// in double.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void BatchNormBackwardSumsFma(float[] goF, float[] inF, int offset, int rowStride, int rows,
+    private static unsafe void BatchNormBackwardSumsFma([ReadOnlyOperand] float[] goF, [ReadOnlyOperand] float[] inF, int offset, int rowStride, int rows,
         int length, float mean, out double sumGrad, out double sumGradX)
     {
         sumGrad = 0;
@@ -28452,7 +28452,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// Falls back to a scalar inner loop when AVX/FMA aren't available.
     /// </summary>
     private static unsafe void BatchNormBackward4DDouble(
-        double[] gradOutput, double[] input, double[] gamma, double[] mean, double[] variance,
+        [ReadOnlyOperand] double[] gradOutput, [ReadOnlyOperand] double[] input, [ReadOnlyOperand] double[] gamma, [ReadOnlyOperand] double[] mean, [ReadOnlyOperand] double[] variance,
         double eps,
         int batch, int channels, int spatialSize, double elemN,
         double[] gradGammaOut, double[] gradBetaOut, double[] gradInputOut)
@@ -28467,7 +28467,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
     [MethodImpl(Hot)]
     private static unsafe void BatchNormBackward4DDoubleChannel(
-        double[] gradOutput, double[] input, double[] gamma, double[] mean, double[] variance,
+        [ReadOnlyOperand] double[] gradOutput, [ReadOnlyOperand] double[] input, [ReadOnlyOperand] double[] gamma, [ReadOnlyOperand] double[] mean, [ReadOnlyOperand] double[] variance,
         double eps,
         int batch, int channels, int spatialSize, double elemN, int c,
         double[] gradGammaOut, double[] gradBetaOut, double[] gradInputOut)
@@ -42758,8 +42758,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var predArr = ReadOnlyKernelArray.Of(predArrLease.Memory);
         using var targetArrLease = targets.LeaseReadMemory();
         var targetArr = ReadOnlyKernelArray.Of(targetArrLease.Memory);
-        using var resultArrLease = result.LeaseReadMemory();
-        var resultArr = ReadOnlyKernelArray.Of(resultArrLease.Memory);
+        using var resultArrLease = result.LeaseArray();
+        var resultArr = resultArrLease.Array;
         if (predArr is double[] pD && targetArr is double[] tD && resultArr is double[] dD)
         {
             double eps = (double)(object)epsilon!;
@@ -42851,8 +42851,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var predArr = ReadOnlyKernelArray.Of(predArrLease.Memory);
         using var targetArrLease = targets.LeaseReadMemory();
         var targetArr = ReadOnlyKernelArray.Of(targetArrLease.Memory);
-        using var resultArrLease = result.LeaseReadMemory();
-        var resultArr = ReadOnlyKernelArray.Of(resultArrLease.Memory);
+        using var resultArrLease = result.LeaseArray();
+        var resultArr = resultArrLease.Array;
         if (predArr is double[] pD && targetArr is double[] tD && resultArr is double[] dD)
         {
             double eps = (double)(object)epsilon!;
@@ -45394,8 +45394,8 @@ public partial class CpuEngine : ITensorLevelEngine
                 if (q4 is not null && q4.Rows == N && q4.K == K)
                 {
                     var int4Result = AutoTensorCache.RentOrAllocate<T>(new[] { M, N });
-                    using var inALease = input.LeaseArray();
-                    var inA = (float[])(object)inALease.Array;
+                    using var inALease = input.LeaseReadMemory();
+                    var inA = (float[])(object)ReadOnlyKernelArray.Of(inALease.Memory);
                     using var outALease = int4Result.LeaseArray();
                     var outA = (float[])(object)outALease.Array;
                     Simd.SimdGemm.SgemmWithInt4GroupScaledDispatch(
@@ -45621,8 +45621,8 @@ public partial class CpuEngine : ITensorLevelEngine
                 var q4 = weights.GetMaterializedStreamingInt4();
                 if (q4 is not null && q4.Rows == N && q4.K == K)
                 {
-                    using var inALease = input.LeaseArray();
-                    var inA = (float[])(object)inALease.Array;
+                    using var inALease = input.LeaseReadMemory();
+                    var inA = (float[])(object)ReadOnlyKernelArray.Of(inALease.Memory);
                     using var outALease = destination.LeaseArray();
                     var outA = (float[])(object)outALease.Array;
                     Simd.SimdGemm.SgemmWithInt4GroupScaledDispatch(
@@ -48429,7 +48429,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void SigmoidBackwardFloat(float[] grad, float[] sigmoid, float[] result, int length)
+    private static unsafe void SigmoidBackwardFloat([ReadOnlyOperand] float[] grad, [ReadOnlyOperand] float[] sigmoid, float[] result, int length)
     {
         // Clamp to the shortest array — grad/sigmoid may be pool-over-allocated (longer than `length`);
         // result is sized to the logical length. Never read/write past any buffer.
@@ -48538,7 +48538,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void TanhBackwardFloat(float[] grad, float[] tanh, float[] result, int length)
+    private static unsafe void TanhBackwardFloat([ReadOnlyOperand] float[] grad, [ReadOnlyOperand] float[] tanh, float[] result, int length)
     {
         // Clamp to the shortest array so no read/write can exceed any buffer, even if a caller
         // passes a `length` larger than one of the arrays (over-allocated pool backings mean
