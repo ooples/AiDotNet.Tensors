@@ -126,4 +126,37 @@ public sealed class CuBlasLtTuningClassTests : IClassFixture<DirectGpuTensorEngi
             Assert.Equal(first[t], Run(backend, again, rowCounts[t], ha, hb));
         Assert.Equal(0, again.MeasuredClassCount);
     }
+
+    [SkippableFact]
+    public void ClassIsTimedAtItsGridPoint_WhicheverProblemArrivesFirst()
+    {
+        var backend = Backend();
+        Skip.If(backend is null, "No CUDA backend with cuBLASLt.");
+        if (backend is null) return;
+        var ha = Data(M * K, 0.37, 0.1);
+        var hb = Data(K * 20, 0.53, 0.7);
+        // 17 and 19 rows share the class whose grid point is 20 rows; m = 66 rounds up to 80, k = 256 is on the grid.
+        var expected = (CuBlasLtMatmul.TuningBucket(M), CuBlasLtMatmul.TuningBucket(17), CuBlasLtMatmul.TuningBucket(K));
+        Assert.Equal((80, 20, 256), expected);
+        foreach (var order in new[] { new[] { 17, 19 }, new[] { 19, 17 } })
+        {
+            using var scope = new TunedScope();
+            using var lt = new CuBlasLtMatmul { DeviceIdentity = "test-" + Guid.NewGuid().ToString("N") };
+            Run(backend, lt, order[0], ha, hb);
+            Assert.Equal(expected, lt.LastTimedShape);
+            Run(backend, lt, order[1], ha, hb);
+            Assert.Equal(1, lt.MeasuredClassCount);
+            Assert.Equal(1, scope.Records);
+        }
+    }
+
+    [Theory]
+    [InlineData(68, 80, 80)]    // aligned, rounded up to the grid
+    [InlineData(66, 80, 81)]    // unaligned stays unaligned
+    [InlineData(12, 12, 12)]    // exact below 16
+    [InlineData(13, 13, 13)]
+    [InlineData(68, 96, 96)]    // never below the grid problem's rows
+    [InlineData(65, 96, 97)]
+    public void GridLeadingDimension_RoundsUpAndKeepsAlignment(int ld, int gridRows, int expected)
+        => Assert.Equal(expected, CuBlasLtMatmul.GridLeadingDimension(ld, gridRows));
 }
