@@ -10,6 +10,7 @@
 // split across threads.
 
 using System;
+using AiDotNet.Tensors.Helpers;
 using System.Runtime.CompilerServices;
 #if NET5_0_OR_GREATER
 using System.Runtime.Intrinsics;
@@ -36,7 +37,8 @@ internal static partial class SimdGemm
     /// </summary>
     [MethodImpl(Hot)]
     internal static unsafe void RowStripeGemmBiasAct(
-        float* a, int lda, float* b, int ldb, float* c, int ldc, int m, int k, int n, float* bias, bool relu)
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc, int m, int k, int n,
+        [ReadOnlyOperand] float* bias, bool relu)
     {
 #if NET5_0_OR_GREATER
         int r = 0;
@@ -52,7 +54,8 @@ internal static partial class SimdGemm
 #if NET5_0_OR_GREATER
     [MethodImpl(Hot)]
     private static unsafe void RowStripeRows4(
-        float* a, int lda, float* b, int ldb, float* c, int ldc, int k, int n, float* bias, bool relu)
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc, int k, int n,
+        [ReadOnlyOperand] float* bias, bool relu)
     {
         float* a0 = a, a1 = a + lda, a2 = a + 2 * lda, a3 = a + 3 * lda;
         var zero = Vector256<float>.Zero;
@@ -125,7 +128,8 @@ internal static partial class SimdGemm
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void RowStripeRow1(float* a, float* b, int ldb, float* c, int k, int n, float* bias, bool relu)
+    private static unsafe void RowStripeRow1(
+        [ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, int ldb, float* c, int k, int n, [ReadOnlyOperand] float* bias, bool relu)
     {
         var zero = Vector256<float>.Zero;
         int j = 0;
@@ -165,7 +169,8 @@ internal static partial class SimdGemm
     // Columns [j0, n) of one row, scalar: the same k-order sum as the vector lanes.
     [MethodImpl(Hot)]
     private static unsafe void RowStripeScalarTail(
-        float* a, float* b, int ldb, float* c, int k, int j0, int n, float* bias, bool relu)
+        [ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, int ldb, float* c, int k, int j0, int n,
+        [ReadOnlyOperand] float* bias, bool relu)
     {
         for (int j = j0; j < n; j++)
         {

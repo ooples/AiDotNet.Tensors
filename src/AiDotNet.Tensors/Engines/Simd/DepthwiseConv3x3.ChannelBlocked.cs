@@ -194,7 +194,7 @@ internal static unsafe partial class DepthwiseConv3x3
     }
 
     /// <summary>Eight planes [hw] (plane stride hw) into d [hw, 8].</summary>
-    private static void Pack(float* s, int hw, float* d)
+    private static void Pack([ReadOnlyOperand] float* s, int hw, float* d)
     {
         int q = 0;
         for (; q + 8 <= hw; q += 8) Transpose8x8(s + q, hw, d + q * 8, 8);
@@ -285,7 +285,7 @@ internal static unsafe partial class DepthwiseConv3x3
 
     // d[j * dStride + c] = s[c * sStride + j] for an 8x8 block.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Transpose8x8(float* s, long sStride, float* d, long dStride)
+    private static void Transpose8x8([ReadOnlyOperand] float* s, long sStride, float* d, long dStride)
     {
         var r0 = Avx.LoadVector256(s); var r1 = Avx.LoadVector256(s + sStride);
         var r2 = Avx.LoadVector256(s + 2 * sStride); var r3 = Avx.LoadVector256(s + 3 * sStride);

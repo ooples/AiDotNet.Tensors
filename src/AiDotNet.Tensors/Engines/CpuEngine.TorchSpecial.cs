@@ -281,7 +281,7 @@ public partial class CpuEngine
             var lowShape = LowPrecisionReducedShape(tensor._shape, lowAxes, keepDims);
             int lowSize = 1;
             foreach (int dim in lowShape) lowSize *= dim;
-            var lowResult = new Tensor<T>(LowPrecisionNanMean(tensor.GetFlattenedData(), tensor._shape, lowAxes, lowSize), lowShape);
+            var lowResult = new Tensor<T>(LowPrecisionNanMean(ReadOnlyKernelArray.Of(tensor.ReadFlattened()), tensor._shape, lowAxes, lowSize), lowShape);
             DifferentiableOps.RecordUnary("TensorNanMean", lowResult, tensor, LowPrecisionGradients.NanMeanBackward,
                 new object[] { lowAxes, keepDims });
             return lowResult;

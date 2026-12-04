@@ -507,7 +507,7 @@ public partial class CpuEngine
             // Half/BFloat16: mean and variance accumulated and divided in float32, rounded once. The count and
             // 1/(count - correction) do not survive conversion to Half above 65,504 elements.
             var distinct = reduce.Distinct().ToArray();
-            var data = tensor.GetFlattenedData();
+            var data = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
             var varShape = LowPrecisionReducedShape(tensor._shape, distinct, keepDims);
             int outSize = varShape.Aggregate(1, (a, k) => a * k);
             var lowVar = TensorAllocator.Rent<T>(varShape, LowPrecisionAxisStatistic(data, tensor._shape, distinct, outSize, variance: true, correction: correction, squareRoot: false));

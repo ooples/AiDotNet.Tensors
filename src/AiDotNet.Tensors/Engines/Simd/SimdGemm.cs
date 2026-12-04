@@ -1,4 +1,5 @@
 using System;
+using AiDotNet.Tensors.Helpers;
 using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -3241,14 +3242,14 @@ internal static partial class SimdGemm
     /// parallelize at a coarser grain (the row-block conv) and need one cache-local GEMM per task.
     /// </summary>
     internal static unsafe void SgemmDirectSerialStrided(
-        float* a, int lda, float* b, int ldb, float* c, int ldc, int m, int k, int n)
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc, int m, int k, int n)
         => DirectPanel(a, lda, b, ldb, c, ldc, m, k, n, clearedOutput: true);
 
     /// <summary>One column panel of <see cref="SgemmDirectParallelN"/>: C[:, 0..panelN) of a row-major C
     /// with row stride <paramref name="ldc"/>, using the direct 6×16 kernels and masked edges.</summary>
     [MethodImpl(Hot)]
     private static unsafe void DirectPanel(
-        float* pA, int lda, float* pB, int ldb, float* pC, int ldc,
+        [ReadOnlyOperand] float* pA, int lda, [ReadOnlyOperand] float* pB, int ldb, float* pC, int ldc,
         int m, int k, int panelN, bool clearedOutput)
     {
         int mFull = (m / Mr) * Mr;
@@ -4410,8 +4411,8 @@ internal static partial class SimdGemm
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void DirectKernel6x16(
-        float* pA, int lda,
-        float* pB, int ldb,
+        [ReadOnlyOperand] float* pA, int lda,
+        [ReadOnlyOperand] float* pB, int ldb,
         float* pC, int ldc,
         int k)
     {
@@ -4505,8 +4506,8 @@ internal static partial class SimdGemm
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void DirectKernelMxNMasked(
-        float* pA, int lda,
-        float* pB, int ldb,
+        [ReadOnlyOperand] float* pA, int lda,
+        [ReadOnlyOperand] float* pB, int ldb,
         float* pC, int ldc,
         int k, int mcActual, int ncActual)
     {
@@ -4631,8 +4632,8 @@ internal static partial class SimdGemm
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void DirectKernel6x16Store(
-        float* pA, int lda,
-        float* pB, int ldb,
+        [ReadOnlyOperand] float* pA, int lda,
+        [ReadOnlyOperand] float* pB, int ldb,
         float* pC, int ldc,
         int k)
     {
@@ -4692,8 +4693,8 @@ internal static partial class SimdGemm
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void DirectKernelMxNMaskedStore(
-        float* pA, int lda,
-        float* pB, int ldb,
+        [ReadOnlyOperand] float* pA, int lda,
+        [ReadOnlyOperand] float* pB, int ldb,
         float* pC, int ldc,
         int k, int mcActual, int ncActual)
     {

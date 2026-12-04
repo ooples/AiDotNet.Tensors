@@ -52,7 +52,7 @@ public static class EinsumExecutor
             for (int i = 0; i < operands.Length; i++)
             {
                 var operand = operands[i];
-                widened[i] = new Tensor<float>(CpuEngine.WidenToFloat(operand.GetFlattenedData(), operand.Length),
+                widened[i] = new Tensor<float>(CpuEngine.WidenToFloat(ReadOnlyKernelArray.Of(operand.ReadFlattened()), operand.Length),
                     (int[])operand._shape.Clone());
             }
             var contracted = Execute(binding, path, widened);

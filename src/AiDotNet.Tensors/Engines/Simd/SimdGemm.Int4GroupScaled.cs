@@ -39,7 +39,7 @@ internal static partial class SimdGemm
     /// <param name="c">Output <c>C[m,n]</c> row-major (ldc = n); fully overwritten.</param>
     [MethodImpl(Hot)]
     internal static void SgemmWithInt4GroupScaled(
-        float[] a,
+        [ReadOnlyOperand] float[] a,
         sbyte[] wData, float[] groupScales, int groupSize,
         float[] c,
         int m, int k, int n)
@@ -96,7 +96,7 @@ internal static partial class SimdGemm
 
     // fp32 dot of a[aOff .. aOff+len) and w[0 .. len), SIMD-accelerated via System.Numerics.Vector.
     [MethodImpl(Hot)]
-    private static float Dot(float[] a, long aOff, float[] w, int len)
+    private static float Dot([ReadOnlyOperand] float[] a, long aOff, float[] w, int len)
     {
         int vw = Vector<float>.Count;
         int p = 0;
