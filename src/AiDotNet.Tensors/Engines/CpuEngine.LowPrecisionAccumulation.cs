@@ -64,7 +64,7 @@ public partial class CpuEngine
     }
 
     /// <summary>Widens <paramref name="length"/> elements of <paramref name="source"/> from <paramref name="sourceOffset"/>.</summary>
-    internal static void WidenInto<T>(T[] source, int sourceOffset, float[] destination, int destinationOffset, int length)
+    internal static void WidenInto<T>([ReadOnlyOperand] T[] source, int sourceOffset, float[] destination, int destinationOffset, int length)
     {
         if (typeof(T) == typeof(Half))
         {
@@ -102,7 +102,7 @@ public partial class CpuEngine
     }
 
     /// <summary>Widens a whole contiguous run into a new float32 array.</summary>
-    private static float[] WidenRun<T>(T[] source, int offset, int length)
+    private static float[] WidenRun<T>([ReadOnlyOperand] T[] source, int offset, int length)
     {
         var result = new float[length];
         WidenInto(source, offset, result, 0, length);
@@ -219,7 +219,7 @@ public partial class CpuEngine
     /// The nanmean backward for Half/BFloat16: each non-NaN input receives its slot's upstream gradient divided by the
     /// slot's int count in float32, NaN inputs receive 0, and each gradient is rounded once.
     /// </summary>
-    internal static T[] LowPrecisionNanMeanBackward<T>(T[] input, T[] gradOutput, int[] shape, int[] normalizedAxes)
+    internal static T[] LowPrecisionNanMeanBackward<T>([ReadOnlyOperand] T[] input, [ReadOnlyOperand] T[] gradOutput, int[] shape, int[] normalizedAxes)
     {
         int length = 1;
         foreach (int dim in shape) length *= dim;

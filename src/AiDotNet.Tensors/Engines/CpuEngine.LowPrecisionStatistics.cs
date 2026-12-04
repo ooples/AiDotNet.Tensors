@@ -27,7 +27,7 @@ public partial class CpuEngine
     internal static bool IsLowPrecisionFloat<T>() => typeof(T) == typeof(Half) || typeof(T) == typeof(BFloat16);
 
     /// <summary>Widens the first <paramref name="length"/> Half or BFloat16 elements to float32.</summary>
-    internal static float[] WidenToFloat<T>(T[] data, int length)
+    internal static float[] WidenToFloat<T>([ReadOnlyOperand] T[] data, int length)
     {
         var result = new float[length];
         if (typeof(T) == typeof(Half))

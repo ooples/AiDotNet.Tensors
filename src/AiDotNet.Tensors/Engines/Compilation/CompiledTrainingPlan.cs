@@ -1544,8 +1544,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 continue;
             }
             copiedVersion[i] = version;
-            using var lease = leaf.LeaseArray();
-            var data = new ReadOnlySpan<float>((float[])(object)lease.Array, 0, io.InputLength(i));
+            using var lease = leaf.LeaseReadMemory();
+            var data = new ReadOnlySpan<float>((float[])(object)ReadOnlyKernelArray.Of(lease.Memory), 0, io.InputLength(i));
             int last = copiedSlot[i];
             bool unchanged = last >= 0
                 && System.Runtime.InteropServices.MemoryMarshal.AsBytes(data).SequenceEqual(
@@ -5386,8 +5386,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 leaf._gpuBufferVersion = leaf.GpuCacheVersion;
                 continue;
             }
-            using var leafDataLease = leaf.LeaseArray();
-            var leafData = leafDataLease.Array;
+            using var leafDataLease = leaf.LeaseReadMemory();
+            var leafData = ReadOnlyKernelArray.Of(leafDataLease.Memory);
             if (leafBuffer.Size < leaf.Length) continue;
             if (leafData is float[] floatLeafData)
                 UploadForReplay(cb, floatLeafData, leafBuffer);
@@ -5424,8 +5424,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             inT._gpuBufferVersion = inT.GpuCacheVersion;
             return allLive;
         }
-        using var dataLease = inT.LeaseArray();
-        var data = dataLease.Array;                 // host backing (T==float on the graph path)
+        using var dataLease = inT.LeaseReadMemory();
+        var data = ReadOnlyKernelArray.Of(dataLease.Memory);                 // host backing (T==float on the graph path)
         if (buf.Size < inT.Length) return allLive;
         if (data is float[] floatData)
             UploadForReplay(cb, floatData, buf);
@@ -17090,7 +17090,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     }
                     else if (typeof(T) == typeof(double))
                     {
-                        var srcArrT = gradOut.GetLiveBackingArrayAllowingPaddingOrNull() ?? gradOut.GetDataArray();
+                        var srcArrT = gradOut.GetLiveBackingArrayAllowingPaddingOrNull() ?? ReadOnlyKernelArray.Of(gradOut.ReadFlattened());
                         var src = System.Runtime.CompilerServices.Unsafe.As<T[], double[]>(ref srcArrT);
                         var dst = System.Runtime.CompilerServices.Unsafe.As<T[], double[]>(ref dstLiveT);
                         for (int c = 0; c < C; c++)
@@ -17108,7 +17108,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     }
                     else if (typeof(T) == typeof(float))
                     {
-                        var srcArrT = gradOut.GetLiveBackingArrayAllowingPaddingOrNull() ?? gradOut.GetDataArray();
+                        var srcArrT = gradOut.GetLiveBackingArrayAllowingPaddingOrNull() ?? ReadOnlyKernelArray.Of(gradOut.ReadFlattened());
                         var src = System.Runtime.CompilerServices.Unsafe.As<T[], float[]>(ref srcArrT);
                         var dst = System.Runtime.CompilerServices.Unsafe.As<T[], float[]>(ref dstLiveT);
                         for (int c = 0; c < C; c++)

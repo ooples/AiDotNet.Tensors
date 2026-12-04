@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Compilation;
@@ -272,8 +273,8 @@ internal sealed class GradientExchange<T>
             Backend.DownloadBuffer(buffer, host);
             return (T)(object)host[0];
         }
-        using var lease = _loss.LeaseArray();
-        return lease.Array[0];
+        using var lease = _loss.LeaseReadMemory();
+        return ReadOnlyKernelArray.Of(lease.Memory)[0];
     }
 
     /// <summary>Copies every gradient into <paramref name="destination"/> (length <see cref="TotalLength"/>).</summary>
@@ -348,8 +349,8 @@ internal sealed class GradientExchange<T>
         }
         if (_deviceLoss is null)
         {
-            using var lease = _loss.LeaseArray();
-            loss = ((float[])(object)lease.Array)[0];
+            using var lease = _loss.LeaseReadMemory();
+            loss = ((float[])(object)ReadOnlyKernelArray.Of(lease.Memory))[0];
         }
         else
         {

@@ -1,4 +1,5 @@
 using System;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Autodiff;
@@ -199,8 +200,8 @@ public readonly struct SparseEmbeddingGradient<T>
         }
         else
         {
-            using var srcLease = indices.LeaseArray();
-            var src = srcLease.Array;
+            using var srcLease = indices.LeaseReadMemory();
+            var src = ReadOnlyKernelArray.Of(srcLease.Memory);
             var dst = new long[totalIndices];
             for (int i = 0; i < totalIndices; i++) dst[i] = Convert.ToInt64(src[i]);
             longIndices = new Tensor<long>(dst, new[] { totalIndices });

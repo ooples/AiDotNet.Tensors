@@ -11,6 +11,7 @@
 // (typically n ≤ 256 on Vulkan/WebGPU/OpenCL, ≤ 1024 on CUDA/HIP/Metal).
 // Beyond that we transparently route through the managed tier.
 
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -363,7 +364,7 @@ public partial class DirectGpuTensorEngine
         using var luBuf = GetOrAllocateBuffer(backend, lu);
         using var rhsBuf = GetOrAllocateBuffer(backend, rhs);
         float[] pivotBits = new float[pivots.Length];
-        Buffer.BlockCopy(pivots.GetDataArray(), 0, pivotBits, 0, pivots.Length * sizeof(int));
+        Buffer.BlockCopy(ReadOnlyKernelArray.Of(pivots.ReadFlattened()), 0, pivotBits, 0, pivots.Length * sizeof(int));
         using var pivBuf = new OwnedBuffer(backend.AllocateBuffer(pivotBits), ownsBuffer: true);
         var outBuf = AllocateOutputBuffer(backend, rhs.Length);
         float[] result;
@@ -606,7 +607,7 @@ public partial class DirectGpuTensorEngine
     private static OwnedBuffer UploadInt32(IDirectGpuBackend backend, Tensor<int> values)
     {
         float[] bits = new float[values.Length];
-        Buffer.BlockCopy(values.GetDataArray(), 0, bits, 0, values.Length * sizeof(int));
+        Buffer.BlockCopy(ReadOnlyKernelArray.Of(values.ReadFlattened()), 0, bits, 0, values.Length * sizeof(int));
         return new OwnedBuffer(backend.AllocateBuffer(bits), ownsBuffer: true);
     }
 

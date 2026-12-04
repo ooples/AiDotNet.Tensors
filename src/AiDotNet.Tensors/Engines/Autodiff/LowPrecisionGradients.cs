@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Autodiff;
@@ -21,7 +22,7 @@ internal static class LowPrecisionGradients
     internal static float[] Widen<T>(Tensor<T> tensor)
     {
         var contiguous = tensor.IsContiguous ? tensor : tensor.Contiguous();
-        return CpuEngine.WidenToFloat(contiguous.GetFlattenedData(), contiguous.Length);
+        return CpuEngine.WidenToFloat(ReadOnlyKernelArray.Of(contiguous.ReadFlattened()), contiguous.Length);
     }
 
     internal static Tensor<T> Narrow<T>(float[] values, int[] shape)
@@ -91,8 +92,8 @@ internal static class LowPrecisionGradients
         var axes = (int[])savedState[0];
         var input = inputs[0].IsContiguous ? inputs[0] : inputs[0].Contiguous();
         var upstream = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
-        var grad = new Tensor<T>(CpuEngine.LowPrecisionNanMeanBackward(input.GetFlattenedData(),
-            upstream.GetFlattenedData(), input._shape, axes), (int[])input._shape.Clone());
+        var grad = new Tensor<T>(CpuEngine.LowPrecisionNanMeanBackward(ReadOnlyKernelArray.Of(input.ReadFlattened()),
+            ReadOnlyKernelArray.Of(upstream.ReadFlattened()), input._shape, axes), (int[])input._shape.Clone());
         DifferentiableOps.AccumulateGrad(grads, inputs[0], grad, engine);
     }
 }
