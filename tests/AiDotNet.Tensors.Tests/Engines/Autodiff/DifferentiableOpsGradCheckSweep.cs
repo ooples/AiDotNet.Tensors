@@ -1134,7 +1134,7 @@ public partial class DifferentiableOpsGradCheckSweep
                     var outT = InvokeOutput<double>(_engine, m, args);
                     var grads = tape.ComputeGradients(_engine.ReduceSum(outT, null), inputs);
                     expected = inputs.Where(x => grads.TryGetValue(x, out var g) && g is not null)
-                        .ToDictionary(x => x, x => grads[x].GetFlattenedData().Select(v => v).ToArray());
+                        .ToDictionary(x => x, x => grads[x].ReadFlattened().ToArray().Select(v => v).ToArray());
                 }
                 catch (Exception ex) { failures.Add($"{name}: tape backward threw {Inner(ex).GetType().Name}: {Inner(ex).Message}"); continue; }
 

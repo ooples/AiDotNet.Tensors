@@ -529,8 +529,8 @@ public class CudaFftGenericKernelTests
             new float[] { 1, 0, 2, -1, -3, 0.5f, 4, 2, -2, -0.25f },
             new[] { 10 });
         Tensor<float> output = ((IEngine)engine).FftGeneric(input);
-        Complex[] expected = Dft(ToComplex(input.GetFlattenedData()), inverse: false);
-        Complex[] actual = ToComplex(output.GetFlattenedData());
+        Complex[] expected = Dft(ToComplex(input.ReadFlattened().ToArray()), inverse: false);
+        Complex[] actual = ToComplex(output.ReadFlattened().ToArray());
         Assert.True(RelErr(actual, expected) < 2e-5, $"IEngine CUDA path rel-err {RelErr(actual, expected):E3}");
     }
 

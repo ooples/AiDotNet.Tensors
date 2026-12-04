@@ -26,7 +26,7 @@ public class CompiledReplayStateTests
         {
             using var tape = new GradientTape<float>();
             var grads = tape.ComputeGradients(loss(engine), new[] { parameter });
-            return grads[parameter].GetFlattenedData();
+            return grads[parameter].ReadFlattened().ToArray();
         }
         finally
         {

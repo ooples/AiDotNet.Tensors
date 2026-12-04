@@ -258,7 +258,7 @@ public class ConvBiasActivationFusionTests
             {
                 var loss = Forward(new CpuEngine());
                 var g = t.ComputeGradients(loss, parameters);
-                tape = Array.ConvertAll(parameters, p => g[p].GetFlattenedData());
+                tape = Array.ConvertAll(parameters, p => g[p].ReadFlattened().ToArray());
             }
             var firstStep = Run(fusePool: true, steps: 1);
             for (int p = 0; p < tape.Length; p++)
@@ -464,7 +464,7 @@ public class ConvBiasActivationFusionTests
             using (var t = new GradientTape<float>())
             {
                 var loss = Forward(engine);
-                tapeDx = t.ComputeGradients(loss, new[] { net.X })[net.X].GetFlattenedData();
+                tapeDx = t.ComputeGradients(loss, new[] { net.X })[net.X].ReadFlattened().ToArray();
             }
             ICompiledTrainingPlan<float> plan;
             using (var scope = GraphMode.Enable())
@@ -565,7 +565,7 @@ public class ConvBiasActivationFusionTests
                 var logits = engine.TensorMatMul(engine.Reshape(h, new[] { 3, 64 }), net.W);
                 var loss = engine.ReduceSum(engine.TensorMultiply(logits, net.Coef), null);
                 var g = t.ComputeGradients(loss, net.Parameters);
-                tape = Array.ConvertAll(net.Parameters, p => g[p].GetFlattenedData());
+                tape = Array.ConvertAll(net.Parameters, p => g[p].ReadFlattened().ToArray());
             }
             var fused = RunPlan(net, fusion: true, sharedBias: false, secondRelu: true, steps: 1);
             for (int p = 0; p < tape.Length; p++)

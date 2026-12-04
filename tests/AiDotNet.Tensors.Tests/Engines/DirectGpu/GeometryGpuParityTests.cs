@@ -199,7 +199,7 @@ public class GeometryGpuParityTests : IClassFixture<DirectGpuTensorEngineTestFix
         var loss = forward(engine);
         var grads = tape.ComputeGradients(loss, new[] { source });
         Assert.True(grads.ContainsKey(source), "The tape found no gradient path to the source.");
-        return grads[source].GetFlattenedData();
+        return grads[source].ReadFlattened().ToArray();
     }
 
     private static void AssertGradientsClose(float[] gpu, float[] cpu, string what)
@@ -215,7 +215,7 @@ public class GeometryGpuParityTests : IClassFixture<DirectGpuTensorEngineTestFix
     {
         SkipIfUnavailable();
         var input = Rand4D(21, 2, 3, 8, 8);
-        var grid = new Tensor<float>(Rand4D(22, 2, 6, 6, 2, 0.8f).GetFlattenedData(), new[] { 2, 6, 6, 2 });
+        var grid = new Tensor<float>(Rand4D(22, 2, 6, 6, 2, 0.8f).ReadFlattened().ToArray(), new[] { 2, 6, 6, 2 });
         var weights = Rand4D(23, 2, 3, 6, 6);
         Tensor<float> Loss(IEngine e, Tensor<float> x, Tensor<float> g) => e.ReduceSum(
             e.TensorMultiply(e.GridSample(x, g, GridSampleMode.Bilinear, GridSamplePadding.Zeros, false), weights), null);

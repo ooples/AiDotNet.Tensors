@@ -81,8 +81,8 @@ public class GpuIntegerResidencyTests
                 cpu.TensorMin(cpu.TensorMax(cpu.TensorSubtract(cpu.TensorMultiply(cpu.TensorAdd(hostX, hostY), hostX), hostY), hostX),
                     cpu.TensorAdd(hostX, hostY))), scalar), scalar), scalar);
             Assert.Equal(cpu.TensorSum(expected), total);
-            var actualValues = lowered.GetReadOnlyDataArray();
-            var expectedValues = expected.GetReadOnlyDataArray();
+            var actualValues = lowered.ReadRealized().ToArray();
+            var expectedValues = expected.ReadRealized().ToArray();
             for (int i = 0; i < Large; i++)
                 Assert.True(expectedValues[i].Equals(actualValues[i]), $"{type} chain at {i}: CPU {expectedValues[i]}, device {actualValues[i]}.");
 
@@ -104,8 +104,8 @@ public class GpuIntegerResidencyTests
             foreach (var (name, onDevice, onHost) in others)
             {
                 Assert.True(gpu.IsTypedResident(onDevice), $"The {type} {name} was not left on the device.");
-                var deviceValues = onDevice.GetReadOnlyDataArray();
-                var hostValues = onHost.GetReadOnlyDataArray();
+                var deviceValues = onDevice.ReadRealized().ToArray();
+                var hostValues = onHost.ReadRealized().ToArray();
                 for (int i = 0; i < Large; i++)
                     Assert.True(hostValues[i].Equals(deviceValues[i]), $"{type} {name} at {i} ({xValues[i]}, {yValues[i]}): CPU {hostValues[i]}, device {deviceValues[i]}.");
             }
@@ -157,8 +157,8 @@ public class GpuIntegerResidencyTests
                 foreach (var (name, onDevice, onHost) in guarded)
                 {
                     Assert.True(gpu.IsTypedResident(onDevice), $"The {type} {name} was not left on the device.");
-                    var deviceValues = onDevice.GetReadOnlyDataArray();
-                    var hostValues = onHost.GetReadOnlyDataArray();
+                    var deviceValues = onDevice.ReadRealized().ToArray();
+                    var hostValues = onHost.ReadRealized().ToArray();
                     for (int i = 0; i < Large; i++)
                         Assert.True(hostValues[i].Equals(deviceValues[i]), $"{type} {name} at {i} ({safeValues[i]}, {divisorValues[i]}): CPU {hostValues[i]}, device {deviceValues[i]}.");
                 }
@@ -188,7 +188,7 @@ public class GpuIntegerResidencyTests
                     // The narrower types divide in 32 bits and wrap: no exception on either engine, and the same values.
                     var wrapped = engine.TensorDivide(withLowest, withMinusOne);
                     Assert.True(gpu.IsTypedResident(wrapped), $"The {type} divide of the most negative value was not left on the device.");
-                    Assert.Equal(cpu.TensorDivide(Resident(lowestValues), Resident(minusOneValues)).GetReadOnlyDataArray(), wrapped.GetReadOnlyDataArray());
+                    Assert.Equal(cpu.TensorDivide(Resident(lowestValues), Resident(minusOneValues)).ReadRealized().ToArray(), wrapped.ReadRealized().ToArray());
                 }
             }
             finally
@@ -348,7 +348,7 @@ public class GpuIntegerResidencyTests
             foreach (var (name, result, function) in byScalar)
             {
                 Assert.True(gpu.IsTypedResident(result), $"The {Type} {name} was not left on the device.");
-                var values = result.GetReadOnlyDataArray();
+                var values = result.ReadRealized().ToArray();
                 for (int i = 0; i < Large; i++)
                     Assert.True(narrowTo(function(widen(xValues[i]))).Equals(values[i]),
                         $"{Type} {name} at {i} of {widen(xValues[i]):R}: expected {function(widen(xValues[i])):R}, device {widen(values[i]):R}.");
@@ -384,7 +384,7 @@ public class GpuIntegerResidencyTests
             foreach (var (name, result, function, exact) in results)
             {
                 Assert.True(gpu.IsTypedResident(result), $"The {Type} {name} was not left on the device.");
-                var values = result.GetReadOnlyDataArray();
+                var values = result.ReadRealized().ToArray();
                 for (int i = 0; i < Large; i++)
                 {
                     float expected = (float)function(widen(xValues[i]), widen(yValues[i]));
@@ -445,11 +445,11 @@ public class GpuIntegerResidencyTests
             Assert.True(gpu.IsTypedResident(smooth), "The BFloat16 GELU was not left on the device.");
 
             var hostNegated = cpu.TensorNegate(cpu.TensorSubtract(cpu.TensorMultiply(cpu.TensorAdd(hostX, hostY), hostX), hostY));
-            var exact = negated.GetReadOnlyDataArray();
-            var exactHost = hostNegated.GetReadOnlyDataArray();
-            var relu = rectified.GetReadOnlyDataArray();
-            var reluHost = cpu.TensorReLU(hostNegated).GetReadOnlyDataArray();
-            var gelu = smooth.GetReadOnlyDataArray();
+            var exact = negated.ReadRealized().ToArray();
+            var exactHost = hostNegated.ReadRealized().ToArray();
+            var relu = rectified.ReadRealized().ToArray();
+            var reluHost = cpu.TensorReLU(hostNegated).ReadRealized().ToArray();
+            var gelu = smooth.ReadRealized().ToArray();
             for (int i = 0; i < Large; i++)
             {
                 Assert.True(exactHost[i].RawValue == exact[i].RawValue, $"Arithmetic at {i}: CPU {(float)exactHost[i]:R}, device {(float)exact[i]:R}.");

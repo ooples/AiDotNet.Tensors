@@ -116,7 +116,7 @@ public class TapeBailAuditTests
         // Recomputes the resolved flat destination positions host-side. The kernel derives them on the
         // DEVICE, and the backward wants them as an int[], so they are rebuilt only when taping.
         "TensorIndexPut",
-        // Both save the flattened indices for their backward, and GetFlattenedData FORCES A DOWNLOAD of
+        // Both save the flattened indices for their backward, and ReadFlattened FORCES A DOWNLOAD of
         // device-resident indices. Reading them unconditionally cost a device-to-host round trip on every
         // call and broke ResidentIndices_WriteOperationsStayOnDeviceAndPreserveOrdering.
         "TensorPut",

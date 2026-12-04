@@ -71,7 +71,7 @@ public class EmptySliceTests
 
         Assert.True(grads.ContainsKey(x), "the empty slice was not recorded, so its input has no gradient");
         Assert.Equal(new[] { 2, 3 }, grads[x]._shape);
-        Assert.All(grads[x].GetFlattenedData(), g => Assert.Equal(0f, g));
+        Assert.All(grads[x].ReadFlattened().ToArray(), g => Assert.Equal(0f, g));
     }
 
     [Fact]
@@ -94,7 +94,7 @@ public class EmptySliceTests
             }
             float[] tape;
             using (var t = new GradientTape<float>())
-                tape = t.ComputeGradients(Forward(new CpuEngine()), new[] { a })[a].GetFlattenedData();
+                tape = t.ComputeGradients(Forward(new CpuEngine()), new[] { a })[a].ReadFlattened().ToArray();
 
             ICompiledTrainingPlan<float> plan;
             using (var scope = GraphMode.Enable())
