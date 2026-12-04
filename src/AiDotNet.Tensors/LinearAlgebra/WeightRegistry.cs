@@ -841,15 +841,32 @@ public static partial class WeightRegistry
         if (typeof(T) == typeof(float))
         {
             return StreamingStoreCodec.EncodeLosslessToStream(System.Runtime.InteropServices.MemoryMarshal.AsBytes(
-                new ReadOnlySpan<float>((float[])(object)tensor.GetReadOnlyDataArray())), sizeof(float), out rawShuffled);
+                ReadRealizedAs<T, float>(tensor)), sizeof(float), out rawShuffled);
         }
         if (typeof(T) == typeof(double))
         {
             return StreamingStoreCodec.EncodeLosslessToStream(System.Runtime.InteropServices.MemoryMarshal.AsBytes(
-                new ReadOnlySpan<double>((double[])(object)tensor.GetReadOnlyDataArray())), sizeof(double), out rawShuffled);
+                ReadRealizedAs<T, double>(tensor)), sizeof(double), out rawShuffled);
         }
         throw new NotSupportedException(
             $"Lossless streaming store is only supported for float/double, not {typeof(T).Name}.");
+    }
+
+    /// <summary>
+    /// The tensor's realized elements (<see cref="TensorBase{T}.ReadRealized"/>) as a read-only span of
+    /// <typeparamref name="TElement"/>, which must be <typeparamref name="T"/> itself: the runtime type check at
+    /// each call site names the element type the unconstrained <typeparamref name="T"/> cannot.
+    /// </summary>
+    private static ReadOnlySpan<TElement> ReadRealizedAs<T, TElement>(Tensor<T> tensor) =>
+        ReadRealizedMemoryAs<T, TElement>(tensor).Span;
+
+    /// <summary><see cref="ReadRealizedAs{T, TElement}"/> as memory, for an encoder that reads it across threads.</summary>
+    private static ReadOnlyMemory<TElement> ReadRealizedMemoryAs<T, TElement>(Tensor<T> tensor)
+    {
+        if (typeof(TElement) != typeof(T))
+            throw new InvalidOperationException($"Cannot read a {typeof(T).Name} tensor as {typeof(TElement).Name}.");
+        var memory = tensor.ReadRealized();
+        return System.Runtime.CompilerServices.Unsafe.As<ReadOnlyMemory<T>, ReadOnlyMemory<TElement>>(ref memory);
     }
 
     /// <summary>Lossless (byte-shuffle + LZ4) serialization — variable size.</summary>
@@ -858,12 +875,12 @@ public static partial class WeightRegistry
     /// Reads the live backing array when there is one, instead of copying the tensor first. The
     /// encoders take a <see cref="ReadOnlySpan{T}"/>, so the copy bought nothing: it existed only
     /// because <c>T</c> is unconstrained here (this library uses <c>INumericOperations</c> rather
-    /// than a <c>where T : unmanaged</c> constraint), and materializing a <c>T[]</c> is what lets
-    /// the runtime type pivot through <c>object</c>. <c>GetReadOnlyDataArray</c> pivots the same way
-    /// with no allocation on a plain CPU-resident tensor, and still falls back to a snapshot for
-    /// exactly the cases that need one — views, non-zero storage offsets, and GPU-resident tensors
-    /// whose CPU buffer may be stale. It also materializes deferred data first, which a hand-rolled
-    /// live-array read would skip, and unlike <c>GetDataArray</c> it does not privatize a
+    /// than a <c>where T : unmanaged</c> constraint). <see cref="ReadRealizedAs{T, TElement}"/>
+    /// reinterprets the tensor's read-only memory as the concrete element type with no allocation on
+    /// a contiguous CPU-resident tensor, and still falls back to a snapshot for a strided view; a
+    /// GPU-resident tensor's pending download completes first. It also materializes deferred data
+    /// first, which a hand-rolled live-array read would skip, and unlike <c>GetDataArray</c> it does
+    /// not privatize a
     /// copy-on-write clone, so inference on a cloned model never copies its shared weights.
     /// </para>
     /// <para>
@@ -880,12 +897,12 @@ public static partial class WeightRegistry
         if (typeof(T) == typeof(float))
         {
             return StreamingStoreCodec.EncodeLosslessFloat(
-                (float[])(object)tensor.GetReadOnlyDataArray());
+                ReadRealizedAs<T, float>(tensor));
         }
         if (typeof(T) == typeof(double))
         {
             return StreamingStoreCodec.EncodeLosslessDouble(
-                (double[])(object)tensor.GetReadOnlyDataArray());
+                ReadRealizedAs<T, double>(tensor));
         }
         throw new NotSupportedException(
             $"Lossless streaming store is only supported for float/double, not {typeof(T).Name}.");
@@ -1016,13 +1033,13 @@ public static partial class WeightRegistry
         {
             if (typeof(T) == typeof(float))
             {
-                var srcF = (float[])(object)tensor.GetReadOnlyDataArray();
+                var srcF = ReadRealizedAs<T, float>(tensor);
                 StreamingStoreCodec.EncodeFloat(srcF, dst, stochastic);
                 return;
             }
             if (typeof(T) == typeof(double))
             {
-                var srcD = (double[])(object)tensor.GetReadOnlyDataArray();
+                var srcD = ReadRealizedAs<T, double>(tensor);
                 StreamingStoreCodec.EncodeDouble(srcD, dst, stochastic);
                 return;
             }
@@ -1039,20 +1056,18 @@ public static partial class WeightRegistry
             int rows = tensor.Int8QuantRows;
             if (typeof(T) == typeof(float))
             {
-                var srcF = (float[])(object)tensor.GetReadOnlyDataArray();
                 if (tensor.Int8StoreTransposed)
-                    StreamingStoreCodec.EncodeInt8TransposedFloat(srcF, dst, tensor._shape[0], tensor._shape[1]);
+                    StreamingStoreCodec.EncodeInt8TransposedFloat(ReadRealizedMemoryAs<T, float>(tensor), dst, tensor._shape[0], tensor._shape[1]);
                 else
-                    StreamingStoreCodec.EncodeInt8Float(srcF, dst, rows);
+                    StreamingStoreCodec.EncodeInt8Float(ReadRealizedAs<T, float>(tensor), dst, rows);
                 return;
             }
             if (typeof(T) == typeof(double))
             {
-                var srcD = (double[])(object)tensor.GetReadOnlyDataArray();
                 if (tensor.Int8StoreTransposed)
-                    StreamingStoreCodec.EncodeInt8TransposedDouble(srcD, dst, tensor._shape[0], tensor._shape[1]);
+                    StreamingStoreCodec.EncodeInt8TransposedDouble(ReadRealizedMemoryAs<T, double>(tensor), dst, tensor._shape[0], tensor._shape[1]);
                 else
-                    StreamingStoreCodec.EncodeInt8Double(srcD, dst, rows);
+                    StreamingStoreCodec.EncodeInt8Double(ReadRealizedAs<T, double>(tensor), dst, rows);
                 return;
             }
             throw new NotSupportedException(
@@ -1071,20 +1086,18 @@ public static partial class WeightRegistry
             int gs = StreamingStoreCodec.DefaultInt4GroupSize;
             if (typeof(T) == typeof(float))
             {
-                var srcF = (float[])(object)tensor.GetReadOnlyDataArray();
                 if (tensor.Int8StoreTransposed)
-                    StreamingStoreCodec.EncodeInt4TransposedFloat(srcF, dst, tensor._shape[0], tensor._shape[1], gs);
+                    StreamingStoreCodec.EncodeInt4TransposedFloat(ReadRealizedMemoryAs<T, float>(tensor), dst, tensor._shape[0], tensor._shape[1], gs);
                 else
-                    StreamingStoreCodec.EncodeInt4Float(srcF, dst, gs);
+                    StreamingStoreCodec.EncodeInt4Float(ReadRealizedAs<T, float>(tensor), dst, gs);
                 return;
             }
             if (typeof(T) == typeof(double))
             {
-                var srcD = (double[])(object)tensor.GetReadOnlyDataArray();
                 if (tensor.Int8StoreTransposed)
-                    StreamingStoreCodec.EncodeInt4TransposedDouble(srcD, dst, tensor._shape[0], tensor._shape[1], gs);
+                    StreamingStoreCodec.EncodeInt4TransposedDouble(ReadRealizedMemoryAs<T, double>(tensor), dst, tensor._shape[0], tensor._shape[1], gs);
                 else
-                    StreamingStoreCodec.EncodeInt4Double(srcD, dst, gs);
+                    StreamingStoreCodec.EncodeInt4Double(ReadRealizedAs<T, double>(tensor), dst, gs);
                 return;
             }
             throw new NotSupportedException(
@@ -1092,31 +1105,31 @@ public static partial class WeightRegistry
         }
         if (typeof(T) == typeof(float))
         {
-            var src = (float[])(object)tensor.GetReadOnlyDataArray();
-            Buffer.BlockCopy(src, 0, dst, 0, dst.Length);
+            var src = ReadRealizedAs<T, float>(tensor);
+            System.Runtime.InteropServices.MemoryMarshal.AsBytes(src).Slice(0, dst.Length).CopyTo(dst);
             return;
         }
         if (typeof(T) == typeof(double))
         {
-            var src = (double[])(object)tensor.GetReadOnlyDataArray();
-            Buffer.BlockCopy(src, 0, dst, 0, dst.Length);
+            var src = ReadRealizedAs<T, double>(tensor);
+            System.Runtime.InteropServices.MemoryMarshal.AsBytes(src).Slice(0, dst.Length).CopyTo(dst);
             return;
         }
         if (typeof(T) == typeof(int))
         {
-            var src = (int[])(object)tensor.GetReadOnlyDataArray();
-            Buffer.BlockCopy(src, 0, dst, 0, dst.Length);
+            var src = ReadRealizedAs<T, int>(tensor);
+            System.Runtime.InteropServices.MemoryMarshal.AsBytes(src).Slice(0, dst.Length).CopyTo(dst);
             return;
         }
         if (typeof(T) == typeof(long))
         {
-            var src = (long[])(object)tensor.GetReadOnlyDataArray();
-            Buffer.BlockCopy(src, 0, dst, 0, dst.Length);
+            var src = ReadRealizedAs<T, long>(tensor);
+            System.Runtime.InteropServices.MemoryMarshal.AsBytes(src).Slice(0, dst.Length).CopyTo(dst);
             return;
         }
         if (typeof(T) == typeof(Half))
         {
-            var arr = (Half[])(object)tensor.GetReadOnlyDataArray();
+            var arr = ReadRealizedAs<T, Half>(tensor);
             for (int i = 0; i < arr.Length; i++)
             {
                 ushort raw = AiDotNet.Tensors.NumericOperations.HalfBits.GetBits(arr[i]);
@@ -1127,7 +1140,7 @@ public static partial class WeightRegistry
         }
         if (typeof(T) == typeof(AiDotNet.Tensors.NumericOperations.BFloat16))
         {
-            var arr = (AiDotNet.Tensors.NumericOperations.BFloat16[])(object)tensor.GetReadOnlyDataArray();
+            var arr = ReadRealizedAs<T, AiDotNet.Tensors.NumericOperations.BFloat16>(tensor);
             for (int i = 0; i < arr.Length; i++)
             {
                 ushort raw = arr[i].RawValue;

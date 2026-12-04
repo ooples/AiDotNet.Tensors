@@ -2147,14 +2147,14 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
         {
             if (typeof(T) == typeof(float))
             {
-                var s = (float[])(object)GetDataArray();
+                var s = (float[])(object)ReadOnlyKernelArray.Of(ReadFlattened());
                 float acc = 0f;
                 for (int i = 0, n = Length; i < n; i++) acc += s[i];
                 ((float[])(object)result.GetDataArray())[0] = acc;
             }
             else
             {
-                var s = (double[])(object)GetDataArray();
+                var s = (double[])(object)ReadOnlyKernelArray.Of(ReadFlattened());
                 double acc = 0d;
                 for (int i = 0, n = Length; i < n; i++) acc += s[i];
                 ((double[])(object)result.GetDataArray())[0] = acc;
@@ -2198,7 +2198,7 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
                 for (int d = keep + 1; d < rank; d++) inner *= _shape[d];
                 if (typeof(T) == typeof(float))
                 {
-                    var s = (float[])(object)GetDataArray();
+                    var s = (float[])(object)ReadOnlyKernelArray.Of(ReadFlattened());
                     using var rLease = result.LeaseArray();
                     var r = (float[])(object)rLease.Array;
                     CpuParallelSettings.ParallelForOrSerial(0, kept, len, c =>
@@ -2214,7 +2214,7 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
                 }
                 else
                 {
-                    var s = (double[])(object)GetDataArray();
+                    var s = (double[])(object)ReadOnlyKernelArray.Of(ReadFlattened());
                     using var rLease = result.LeaseArray();
                     var r = (double[])(object)rLease.Array;
                     CpuParallelSettings.ParallelForOrSerial(0, kept, len, c =>
@@ -2236,7 +2236,7 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
             // dispatch. float/double cover the overwhelmingly common training dtypes.
             if (typeof(T) == typeof(float))
             {
-                var s = (float[])(object)GetDataArray();
+                var s = (float[])(object)ReadOnlyKernelArray.Of(ReadFlattened());
                 using var rLease = result.LeaseArray();
                 var r = (float[])(object)rLease.Array;
                 for (int i = 0; i < len; i++)
@@ -2253,7 +2253,7 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
             }
             if (typeof(T) == typeof(double))
             {
-                var s = (double[])(object)GetDataArray();
+                var s = (double[])(object)ReadOnlyKernelArray.Of(ReadFlattened());
                 using var rLease = result.LeaseArray();
                 var r = (double[])(object)rLease.Array;
                 for (int i = 0; i < len; i++)
@@ -2500,7 +2500,7 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
             var contiguous = Contiguous();
             _numOps.MultiplyScalar(contiguous._data.AsSpan(), scalar, contiguous._data.AsWritableSpan());
             // Copy contiguous result back into this view's storage positions
-            var src = contiguous._data.GetDataArray();
+            var src = contiguous._data.ReadMemory().Span;
             for (int i = 0; i < Length; i++)
             {
                 SetFlat(i, src[i]);
@@ -3984,12 +3984,12 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
             IsDirty = false;
             return IsContiguous && _storageOffset == 0 && _storage.Length == Length
                 ? _data.GetDataArray()
-                : GetFlattenedData();
+                : ReadFlattened().ToArray();
         }
         // For CPU tensors, respect view logic (sliced/transposed/offset tensors)
         if (IsContiguous && _storageOffset == 0)
             return _data.GetDataArray();
-        return GetFlattenedData();
+        return ReadFlattened().ToArray();
     }
 
     /// <summary>
@@ -5248,8 +5248,11 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
                 $"Requested device type {deviceInfo.Type} but the placement backend is {actualType}. " +
                 $"Use To(DeviceInfo.{actualType}({deviceInfo.Index})) instead.");
 
-        var logicalData = IsContiguous ? GetDataArray() : GetFlattenedData();
-        var floatData = Engines.DirectGpu.DirectGpuEngine.ToFloatArray(logicalData);
+        var floatData = Engines.DirectGpu.DirectGpuEngine.ToFloatArray(ReadFlattened());
+        // The float overload hands back the whole backing array of a memory that starts it, which outruns a
+        // leading view (contiguous at offset 0 over longer storage): upload exactly this tensor's elements.
+        if (floatData.Length != Length)
+            floatData = floatData.AsSpan(0, Length).ToArray();
         _gpuBuffer = backend.AllocateBuffer(floatData);
         _gpuBackend = backend;
         // Both layout markers describe the buffer being ATTACHED, so state them rather than letting
@@ -5322,8 +5325,11 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
     /// </summary>
     internal Tensor<T> PlaceOn(Engines.DirectGpu.IDirectGpuBackend backend)
     {
-        var logicalData = IsContiguous ? GetDataArray() : GetFlattenedData();
-        var floatData = Engines.DirectGpu.DirectGpuEngine.ToFloatArray(logicalData);
+        var floatData = Engines.DirectGpu.DirectGpuEngine.ToFloatArray(ReadFlattened());
+        // The float overload hands back the whole backing array of a memory that starts it, which outruns a
+        // leading view (contiguous at offset 0 over longer storage): upload exactly this tensor's elements.
+        if (floatData.Length != Length)
+            floatData = floatData.AsSpan(0, Length).ToArray();
         _gpuBuffer = backend.AllocateBuffer(floatData);
         _gpuBackend = backend;
         // Both layout markers describe the buffer being ATTACHED, so state them rather than letting
@@ -5475,7 +5481,7 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
         // the returned snapshot is intentionally discarded — for a GPU-resident
         // tensor it is a copy, so the actual download below targets the backing
         // storage directly).
-        _ = GetDataArray();
+        _ = ReadRealized();
 
         // If the backing array still has a deferred download pending, force it
         var backingArray = _data.GetBackingArrayUnsafe();

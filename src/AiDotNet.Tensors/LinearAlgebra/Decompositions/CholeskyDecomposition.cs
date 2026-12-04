@@ -27,7 +27,7 @@ internal static class CholeskyDecomposition
             throw new ArgumentException("Cholesky requires a square matrix.", nameof(input));
 
         var factor = new Tensor<T>((int[])input._shape.Clone());
-        Array.Copy(input.GetDataArray(), factor.GetDataArray(), input.Length);
+        Array.Copy(ReadOnlyKernelArray.Of(input.ReadFlattened()), factor.GetDataArray(), input.Length);
 
         var infoShape = new int[Math.Max(rank - 2, 1)];
         if (rank > 2)

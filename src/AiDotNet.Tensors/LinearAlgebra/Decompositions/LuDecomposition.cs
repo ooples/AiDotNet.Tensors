@@ -79,7 +79,7 @@ internal static class LuDecomposition
         var lu = input.Contiguous();
         // Clone so we don't clobber caller's data when the source was a view.
         var luCopy = new Tensor<T>((int[])lu._shape.Clone());
-        Array.Copy(lu.GetDataArray(), luCopy.GetDataArray(), lu.Length);
+        Array.Copy(ReadOnlyKernelArray.Of(lu.ReadFlattened()), luCopy.GetDataArray(), lu.Length);
 
         var pivotShape = new int[rank - 1];
         for (int i = 0; i < rank - 2; i++) pivotShape[i] = input._shape[i];
@@ -121,7 +121,7 @@ internal static class LuDecomposition
 
         var xShape = (int[])b._shape.Clone();
         var x = new Tensor<T>(xShape);
-        Array.Copy(b.GetDataArray(), x.GetDataArray(), b.Length);
+        Array.Copy(ReadOnlyKernelArray.Of(b.ReadFlattened()), x.GetDataArray(), b.Length);
 
         int batch = BatchSize(lu._shape, rank);
         using var luDataLease = lu.LeaseArray();
@@ -282,10 +282,10 @@ internal static class LuDecomposition
         int batchIdx, int m, int n, int k)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        using var luDataLease = luPacked.LeaseArray();
-        var luData = luDataLease.Array;
-        using var pivDataLease = pivots.LeaseArray();
-        var pivData = pivDataLease.Array;
+        using var luDataLease = luPacked.LeaseReadMemory();
+        var luData = ReadOnlyKernelArray.Of(luDataLease.Memory);
+        using var pivDataLease = pivots.LeaseReadMemory();
+        var pivData = ReadOnlyKernelArray.Of(pivDataLease.Memory);
         using var lDataLease = L.LeaseArray();
         var lData = lDataLease.Array;
         using var uDataLease = U.LeaseArray();
