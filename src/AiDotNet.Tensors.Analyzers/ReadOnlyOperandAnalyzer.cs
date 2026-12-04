@@ -337,14 +337,15 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                     case CastExpressionSyntax cast when cast.Expression == node:
                         var castTo = _a.Model.GetTypeInfo(cast, _a.Cancel).Type;
                         if (IsWritableView(castTo)) { Deny(cast, name, origin, "cast to a writable view"); return; }
-                        if (IsPointer(node) && castTo is not (IPointerTypeSymbol or IFunctionPointerTypeSymbol))
+                        // A pointer carried as nint/IntPtr (to reach a parallel lambda) stays tracked; any other integer loses it.
+                        if (IsPointer(node) && castTo is not (IPointerTypeSymbol or IFunctionPointerTypeSymbol) && !IsNativeInt(castTo))
                         { Deny(cast, name, origin, "stored as an integer address, which this rule cannot follow"); return; }
                         node = cast; continue;
                     case BinaryExpressionSyntax asExpr when asExpr.IsKind(SyntaxKind.AsExpression) && asExpr.Left == node: node = asExpr; continue;
                     case ConditionalExpressionSyntax c when c.Condition != node: node = c; continue;
                     case BinaryExpressionSyntax coalesce when coalesce.IsKind(SyntaxKind.CoalesceExpression): node = coalesce; continue;
                     case BinaryExpressionSyntax b when b.IsKind(SyntaxKind.AddExpression) || b.IsKind(SyntaxKind.SubtractExpression):
-                        if (IsPointer(node)) { node = b; continue; }   // pointer arithmetic stays tracked
+                        if (IsPointer(node) || IsNativeInt(_a.Model.GetTypeInfo(node, _a.Cancel).Type)) { node = b; continue; }   // address arithmetic stays tracked
                         Deny(b, name, origin, "used in arithmetic"); return;
                     case BinaryExpressionSyntax cmp when IsComparison(cmp): return;
                     case IsPatternExpressionSyntax isPattern:
@@ -427,6 +428,12 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                 if (member is "Length" or "LongLength" or "Rank") return;
                 Deny(ma, name, origin, "accessed through '." + member + "'"); return;
             }
+            if (IsNativeInt(_a.Model.GetTypeInfo(ma.Expression, _a.Cancel).Type))
+            {
+                // A tracked address: ToPointer() gives the pointer back, still tracked; nothing else is followed.
+                if (member == "ToPointer") { Classify(invocation, name, origin); return; }
+                Deny(invocation, name, origin, "the receiver of '." + member + "()'"); return;
+            }
             switch (member)
             {
                 case "GetLength" or "GetLongLength" or "GetLowerBound" or "GetUpperBound" or "Clone" or "GetHashCode":
@@ -504,6 +511,16 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                     return (m is "Read" or "ReadUnaligned" && p == "source") || (m is "CopyBlock" or "CopyBlockUnaligned" && p == "source");
                 case "System.Runtime.InteropServices.MemoryMarshal": return m is "CreateReadOnlySpan";
                 case "System.GC": return m == "KeepAlive";
+                case "System.Runtime.CompilerServices.RuntimeHelpers": return m == "GetHashCode";
+                // An array as an identity key (a per-array cache): the table holds the reference and compares it by
+                // identity; it never writes the elements. Lookups only for ordinary dictionaries, which hand their keys
+                // back through enumeration; a ConditionalWeakTable keyed on the array may also store it.
+                case "System.Runtime.CompilerServices.ConditionalWeakTable<TKey, TValue>": return p == "key";
+                case "System.Collections.Generic.Dictionary<TKey, TValue>":
+                case "System.Collections.Generic.IDictionary<TKey, TValue>":
+                case "System.Collections.Generic.IReadOnlyDictionary<TKey, TValue>":
+                case "System.Collections.Concurrent.ConcurrentDictionary<TKey, TValue>":
+                    return p == "key" && m is "TryGetValue" or "ContainsKey" or "Remove" or "TryRemove" or "GetValueOrDefault";
                 case "object": return m == "ReferenceEquals";
                 case "System.Numerics.Vector":
                     return m.StartsWith("Load", StringComparison.Ordinal);
@@ -516,6 +533,8 @@ public sealed class ReadOnlyOperandAnalyzer : DiagnosticAnalyzer
                        || m == "MaskLoad" || m.StartsWith("Prefetch", StringComparison.Ordinal);
             return false;
         }
+
+        private static bool IsNativeInt(ITypeSymbol? t) => t?.SpecialType is SpecialType.System_IntPtr or SpecialType.System_UIntPtr;
 
         private bool IsPointer(ExpressionSyntax e) => _a.Model.GetTypeInfo(e, _a.Cancel).Type is IPointerTypeSymbol or IFunctionPointerTypeSymbol;
 
