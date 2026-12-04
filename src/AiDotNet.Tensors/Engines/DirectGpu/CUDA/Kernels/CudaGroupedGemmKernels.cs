@@ -17,6 +17,9 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels;
 /// of 16; an empty group's block writes zeros.</para>
 /// <para>Offsets are read as ints, or (<c>endsFloat</c>) as floats holding integers, and are clamped on the device to a
 /// non-decreasing range within [0, M], so malformed offsets never read or write out of bounds.</para>
+/// <para>Fusion hooks (the compiled-plan gather / activation fusion): <c>gidx</c>, when not null, gathers the rows of a
+/// (output row r reads a[gidx[r]], a float index clamped to a's <c>aRows</c> rows) in both kernels, so a gather
+/// feeding the GEMM is never materialized; <c>act</c> = 1 applies ReLU to the forward's output.</para>
 /// <para>Both use 64 x 64 output tiles, 256 threads, 4 x 4 accumulators per thread and IEEE fp32 FMAs (no TF32), with
 /// the operands staged through shared memory.</para>
 /// </remarks>
@@ -45,6 +48,14 @@ __device__ __forceinline__ int gg_end(const int* __restrict__ ends, int endsFloa
     return e < prev ? prev : (e > M ? M : e);
 }
 
+// The row of a that output row r reads: r itself, or (gather prologue) the float index gidx[r], clamped to a's rows.
+__device__ __forceinline__ long gg_src(const float* __restrict__ gidx, int r, int aRows)
+{
+    if (gidx == 0) return r;
+    int s = __float2int_rn(gidx[r]);
+    return s < 0 ? 0 : (s >= aRows ? aRows - 1 : s);
+}
+
 // The tile owned by slot t: its group (or -1 for a tail tile that zeroes rows past the last offset) and first row.
 __device__ __forceinline__ void gg_find_tile(const int* __restrict__ ends, int endsFloat, int G, int M, int t, int* group, int* row0)
 {
@@ -65,7 +76,7 @@ __device__ __forceinline__ void gg_find_tile(const int* __restrict__ ends, int e
 extern ""C"" __global__ __launch_bounds__(256)
 void grouped_gemm_rows_f32(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y,
     const int* __restrict__ ends, const float* __restrict__ bias, int M, int N, int K, int G, int transB, int biasMode,
-    int endsFloat)
+    int endsFloat, const float* __restrict__ gidx, int aRows, int act)
 {
     __shared__ float sa[GG_KC][GG_T + 4];
     __shared__ float sb[GG_KC][GG_T + 4];
@@ -120,7 +131,7 @@ void grouped_gemm_rows_f32(const float* __restrict__ a, const float* __restrict_
             int idx = tid + q * 256;
             int r = idx / GG_KC, kk = idx % GG_KC;
             int row = row0 + r, kcol = k0 + kk;
-            sa[kk][r] = (row < gEnd && kcol < K) ? a[(long)row * K + kcol] : 0.0f;
+            sa[kk][r] = (row < gEnd && kcol < K) ? a[gg_src(gidx, row, aRows) * K + kcol] : 0.0f;
             float bv = 0.0f;
             if (transB)
             {
@@ -166,6 +177,7 @@ void grouped_gemm_rows_f32(const float* __restrict__ a, const float* __restrict_
             float v = acc[i][j];
             if (biasMode == 1) v += bias[col];
             else if (biasMode == 2) v += bias[(long)g * N + col];
+            if (act == 1) v = v > 0.0f ? v : 0.0f;
             y[(long)row * N + col] = v;
         }
     }
@@ -173,7 +185,7 @@ void grouped_gemm_rows_f32(const float* __restrict__ a, const float* __restrict_
 
 extern ""C"" __global__ __launch_bounds__(256)
 void grouped_gemm_wgrad_f32(const float* __restrict__ a, const float* __restrict__ c, float* __restrict__ w,
-    const int* __restrict__ ends, int M, int K, int N, int G, int endsFloat)
+    const int* __restrict__ ends, int M, int K, int N, int G, int endsFloat, const float* __restrict__ gidx, int aRows)
 {
     __shared__ float sa[GG_KC][GG_T + 4];
     __shared__ float sc[GG_KC][GG_T + 4];
@@ -196,7 +208,7 @@ void grouped_gemm_wgrad_f32(const float* __restrict__ a, const float* __restrict
             int idx = tid + q * 256;
             int rr = idx / GG_T, cc = idx % GG_T;
             int row = r0 + rr;
-            sa[rr][cc] = (row < ge && k0 + cc < K) ? a[(long)row * K + k0 + cc] : 0.0f;
+            sa[rr][cc] = (row < ge && k0 + cc < K) ? a[gg_src(gidx, row, aRows) * K + k0 + cc] : 0.0f;
             sc[rr][cc] = (row < ge && n0 + cc < N) ? c[(long)row * N + n0 + cc] : 0.0f;
         }
         __syncthreads();

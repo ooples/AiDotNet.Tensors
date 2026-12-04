@@ -117,4 +117,22 @@ public partial class CpuEngine : IGroupedMatMulFloatOffsetsEngine
         }
         return output;
     }
+
+    /// <summary>
+    /// The compiled-plan fusion of gather -> float-offsets grouped matmul -> ReLU (GatherGroupedMatMulFusionPattern),
+    /// without recording: <c>act(table[idx] · b[g])</c>, or <c>act(table · b[g])</c> when <paramref name="gatherIndices"/>
+    /// is null. The host composes the unfused ops; a device engine runs it as one kernel where it can.
+    /// </summary>
+    internal virtual Tensor<T> GroupedRowsMatMulGatherActFloatOffsets<T>(Tensor<T> table, Tensor<T>? gatherIndices, Tensor<T> b,
+        Tensor<T> offsets, bool relu)
+    {
+        var a = gatherIndices is null ? table : TensorEmbeddingLookupFromFloatIndices(table, gatherIndices);
+        var y = GroupedRowsMatMulFloatOffsets(a, b, offsets, false);
+        return relu ? ReLU(y) : y;
+    }
+
+    /// <summary>The per-group weight gradient <c>w[g] = table[idx]_g^T · c_g</c>, without recording.</summary>
+    internal virtual Tensor<T> GroupedRowsWeightGradGatherFloatOffsets<T>(Tensor<T> table, Tensor<T> gatherIndices, Tensor<T> c,
+        Tensor<T> offsets)
+        => GroupedRowsWeightGradFloatOffsets(TensorEmbeddingLookupFromFloatIndices(table, gatherIndices), c, offsets);
 }

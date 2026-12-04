@@ -153,4 +153,99 @@ public sealed class GroupedMatMulFloatOffsetsTests
             if (engine is IDisposable d && engineName != "cpu") d.Dispose();
         }
     }
+    // The MoE expert chain gather -> grouped matmul -> ReLU (-> grouped matmul): the training fusion pass replaces the
+    // first three ops with one node, and the second grouped matmul (not followed by an activation) is left alone.
+    [Fact]
+    public void FusionPass_FusesGatherGroupedMatMulReLU()
+    {
+        var engine = new CpuEngine();
+        var x = Ref.Random(21, 12, 6);
+        var w1 = Ref.Random(22, 3, 6, 5);
+        var w2 = Ref.Random(23, 3, 5, 4);
+        var idx = new Tensor<float>(new float[] { 3, 0, 7, 7, 11, 2, 5, 9 }, new[] { 8 });
+        var offsets = Floats(new[] { 3, 3, 8 });
+        var parameters = new[] { w1, w2 };
+        using var scope = GraphMode.EnableTraining(parameters);
+        var h = engine.ReLU(engine.TensorGroupedMatMulFromFloatOffsets(engine.TensorEmbeddingLookupFromFloatIndices(x, idx), w1, offsets));
+        engine.ReduceSum(engine.TensorGroupedMatMulFromFloatOffsets(h, w2, offsets), null);
+        var fused = new CpuFusionPass(forTraining: true).Run(scope.Nodes.ToList());
+        var names = fused.Select(n => n.OpName).ToList();
+        Assert.Contains("GatherGroupedMatMulFloatOffsetsReLU", names);
+        Assert.DoesNotContain("TensorEmbeddingLookupFromFloatIndices", names);
+        Assert.Single(names, n => n == "GroupedMatMulFloatOffsets");
+    }
+
+    // The fused node trains like the unfused ops: a compiled plan over gather -> grouped matmul -> ReLU -> grouped
+    // matmul matches eager loss and every gradient - the table's (scattered back through the gather), w1's (from the
+    // gathered rows in place) and w2's - for three routings through one plan.
+    [SkippableTheory]
+    [InlineData("cpu")]
+    [InlineData("gpu")]
+    public void CompiledTrainingPlan_FusedGatherGroupedMatMulReLU_MatchesEager(string engineName)
+    {
+        var engine = TryEngine(engineName, out var skip);
+        Skip.If(engine is null, skip);
+        var previous = AiDotNetEngine.Current;
+        AiDotNetEngine.Current = engine;
+        try
+        {
+            const int rows = 24, d = 70, f = 66, g = 4, m = 48;
+            var x = Ref.Random(31, rows, d);
+            var w1 = Ref.Random(32, g, d, f);
+            var w2 = Ref.Random(33, g, f, d);
+            var idx = new Tensor<float>(new[] { m });
+            var offsets = new Tensor<float>(new[] { g });
+            var parameters = new[] { x, w1, w2 };
+            var routings = new[] { new[] { 12, 24, 36, 48 }, new[] { 0, 40, 40, 44 }, new[] { 5, 6, 30, 47 } };
+            void Route(int r)
+            {
+                var rng = new Random(100 + r);
+                var span = idx.AsWritableSpan();
+                for (int i = 0; i < m; i++) span[i] = rng.Next(rows);
+                var o = offsets.AsWritableSpan();
+                for (int i = 0; i < g; i++) o[i] = routings[r][i];
+                idx.MarkModified(); offsets.MarkModified();
+            }
+            Tensor<float> Loss()
+            {
+                var h = engine.ReLU(engine.TensorGroupedMatMulFromFloatOffsets(engine.TensorEmbeddingLookupFromFloatIndices(x, idx), w1, offsets));
+                var y = engine.TensorGroupedMatMulFromFloatOffsets(h, w2, offsets);
+                return engine.Reshape(engine.ReduceSum(engine.TensorMultiply(y, y), null), new[] { 1 });
+            }
+            (double Loss, float[][] Grads) Eager(int r)
+            {
+                Route(r);
+                using var tape = new GradientTape<float>();
+                var loss = Loss();
+                var grads = tape.ComputeGradients(loss, parameters);
+                return (loss[0], parameters.Select(p => grads[p].ToArray()).ToArray());
+            }
+            var expected = Enumerable.Range(0, routings.Length).Select(Eager).ToArray();
+
+            Route(0);
+            using var cache = new CompiledModelCache<float>();
+            var plan = cache.GetOrCompileTraining(new[] { rows, d, f, g, m }, Loss, parameters);
+            for (int step = 0; step < routings.Length; step++)
+            {
+                Route(step);
+                double loss = plan.Step()[0];
+                Assert.True(Math.Abs(loss - expected[step].Loss) <= 1e-3 * Math.Max(1, Math.Abs(expected[step].Loss)),
+                    $"step {step}: plan loss {loss}, eager {expected[step].Loss}");
+                for (int p = 0; p < parameters.Length; p++)
+                {
+                    var grad = plan.Gradients[p].ToArray();
+                    double scale = expected[step].Grads[p].Max(v => Math.Abs(v));
+                    for (int i = 0; i < grad.Length; i++)
+                        Assert.True(Math.Abs(grad[i] - expected[step].Grads[p][i]) <= 1e-3 * Math.Max(1, scale),
+                            $"step {step}: grad {p}[{i}] plan {grad[i]}, eager {expected[step].Grads[p][i]}");
+                }
+            }
+            Assert.DoesNotContain(GpuLaunchProbe.Fallbacks, fb => fb.Contains("GatherAct") || fb.Contains("GatherFloatOffsets"));
+        }
+        finally
+        {
+            AiDotNetEngine.Current = previous;
+            if (engine is IDisposable disposable && engineName != "cpu") disposable.Dispose();
+        }
+    }
 }

@@ -86,8 +86,8 @@ internal static class PortableGroupedGemm
         {
             int biasMode = bias is null ? 0 : biasPerGroup ? 2 : 1;
             LaunchTiled(launch, GroupedGemmKernelTemplate.Forward, tiles,
-                new[] { a, y, b, endsBuffer, bias ?? endsBuffer },
-                new[] { m, n, k, g, Tiles(n), transposeB ? 1 : 0, biasMode, 0 });
+                new[] { a, y, b, endsBuffer, bias ?? endsBuffer, endsBuffer },
+                new[] { m, n, k, g, Tiles(n), transposeB ? 1 : 0, biasMode, m, 0, 0, 0 });
         }
         finally
         {
@@ -109,8 +109,8 @@ internal static class PortableGroupedGemm
         try
         {
             LaunchTiled(launch, GroupedGemmKernelTemplate.WeightGrad, tiles,
-                new[] { a, w, c, endsBuffer },
-                new[] { m, k, n, g, Tiles(k), Tiles(n), 0 });
+                new[] { a, w, c, endsBuffer, endsBuffer },
+                new[] { m, k, n, g, Tiles(k), Tiles(n), m, 0, 0 });
         }
         finally
         {
@@ -123,30 +123,34 @@ internal static class PortableGroupedGemm
     /// kernel clamps the offsets to [0, m]. False if the shape is refused.
     /// </summary>
     internal static bool TryForwardFloatEnds(Launcher launch, IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, IGpuBuffer floatEnds,
-        int g, int m, int n, int k, bool transposeB)
+        int g, int m, int n, int k, bool transposeB, IGpuBuffer? gatherIndices = null, int aRows = 0, bool relu = false)
     {
+        if (gatherIndices is not null && (aRows <= 0 || aRows >= MaxExactRows || (long)aRows * k > int.MaxValue))
+            return false;
         if (g <= 0 || m <= 0 || n <= 0 || k <= 0 || m >= MaxExactRows
             || (long)m * Tiles(n) > int.MaxValue / 2 || (long)m * k > int.MaxValue || (long)m * n > int.MaxValue
             || (long)g * k * n > int.MaxValue)
             return false;
         long tiles = (long)Tiles(m) * Tiles(n);
         LaunchTiled(launch, GroupedGemmKernelTemplate.Forward, tiles,
-            new[] { a, y, b, floatEnds, floatEnds },
-            new[] { m, n, k, g, Tiles(n), transposeB ? 1 : 0, 0, 0 });
+            new[] { a, y, b, floatEnds, floatEnds, gatherIndices ?? floatEnds },
+            new[] { m, n, k, g, Tiles(n), transposeB ? 1 : 0, 0, gatherIndices is null ? m : aRows, gatherIndices is null ? 0 : 1, relu ? 1 : 0, 0 });
         return true;
     }
 
     /// <summary>The per-group weight gradient with the offsets already on the device as floats; false if refused.</summary>
     internal static bool TryWeightGradFloatEnds(Launcher launch, IGpuBuffer a, IGpuBuffer c, IGpuBuffer w, IGpuBuffer floatEnds,
-        int g, int m, int k, int n)
+        int g, int m, int k, int n, IGpuBuffer? gatherIndices = null, int aRows = 0)
     {
+        if (gatherIndices is not null && (aRows <= 0 || aRows >= MaxExactRows || (long)aRows * k > int.MaxValue))
+            return false;
         if (g <= 0 || k <= 0 || n <= 0 || m < 0 || m >= MaxExactRows || (long)g * k * n > int.MaxValue
             || (long)m * k > int.MaxValue || (long)m * n > int.MaxValue)
             return false;
         long tiles = (long)g * Tiles(k) * Tiles(n);
         LaunchTiled(launch, GroupedGemmKernelTemplate.WeightGrad, tiles,
-            new[] { a, w, c, floatEnds },
-            new[] { m, k, n, g, Tiles(k), Tiles(n), 0 });
+            new[] { a, w, c, floatEnds, gatherIndices ?? floatEnds },
+            new[] { m, k, n, g, Tiles(k), Tiles(n), gatherIndices is null ? m : aRows, gatherIndices is null ? 0 : 1, 0 });
         return true;
     }
 }

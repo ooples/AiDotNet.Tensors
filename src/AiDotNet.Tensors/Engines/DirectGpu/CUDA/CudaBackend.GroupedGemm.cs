@@ -67,12 +67,15 @@ public sealed partial class CudaBackend : IGroupedGemmBackend, IDeviceOffsetsGro
     }
 
     private unsafe bool LaunchGroupedRows(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, IGpuBuffer ends, bool endsAreFloat, int g,
-        int m, int n, int k, bool transposeB, IGpuBuffer? bias, bool biasPerGroup)
+        int m, int n, int k, bool transposeB, IGpuBuffer? bias, bool biasPerGroup,
+        IGpuBuffer? gatherIndices = null, int aRows = 0, bool relu = false)
     {
         if (g <= 0 || m <= 0 || n <= 0 || k <= 0 || !EnsureGroupedGemmKernelsLoaded()
             || !_kernelCache.TryGetValue(CudaGroupedGemmKernels.ForwardName, out IntPtr kernel))
             return false;
-        GpuBufferCapacity.Require(a, (long)m * k, nameof(a));
+        if (gatherIndices is not null && aRows <= 0) return false;
+        GpuBufferCapacity.Require(a, (long)(gatherIndices is null ? m : aRows) * k, nameof(a));
+        if (gatherIndices is not null) GpuBufferCapacity.Require(gatherIndices, m, nameof(gatherIndices));
         GpuBufferCapacity.Require(b, (long)g * k * n, nameof(b));
         GpuBufferCapacity.Require(y, (long)m * n, nameof(y));
         GpuBufferCapacity.Require(ends, g, nameof(ends));
@@ -83,9 +86,12 @@ public sealed partial class CudaBackend : IGroupedGemmBackend, IDeviceOffsetsGro
         IntPtr pbias = bias?.Handle ?? IntPtr.Zero;
         int mm = m, nn = n, kk = k, gg = g, tb = transposeB ? 1 : 0;
         int biasMode = bias is null ? 0 : biasPerGroup ? 2 : 1, endsFloat = endsAreFloat ? 1 : 0;
-        void** args = stackalloc void*[12];
+        IntPtr pidx = gatherIndices?.Handle ?? IntPtr.Zero;
+        int rowsA = gatherIndices is null ? m : aRows, act = relu ? 1 : 0;
+        void** args = stackalloc void*[15];
         args[0] = &pa; args[1] = &pb; args[2] = &py; args[3] = &pe; args[4] = &pbias;
         args[5] = &mm; args[6] = &nn; args[7] = &kk; args[8] = &gg; args[9] = &tb; args[10] = &biasMode; args[11] = &endsFloat;
+        args[12] = &pidx; args[13] = &rowsA; args[14] = &act;
         const int t = CudaGroupedGemmKernels.Tile;
         uint slots = (uint)((m + t - 1) / t + g);
         uint colTiles = (uint)((n + t - 1) / t);
@@ -94,12 +100,14 @@ public sealed partial class CudaBackend : IGroupedGemmBackend, IDeviceOffsetsGro
     }
 
     private unsafe bool LaunchGroupedWeightGrad(IGpuBuffer a, IGpuBuffer c, IGpuBuffer w, IGpuBuffer ends, bool endsAreFloat, int g,
-        int m, int k, int n)
+        int m, int k, int n, IGpuBuffer? gatherIndices = null, int aRows = 0)
     {
         if (g <= 0 || m < 0 || n <= 0 || k <= 0 || !EnsureGroupedGemmKernelsLoaded()
             || !_kernelCache.TryGetValue(CudaGroupedGemmKernels.WeightGradName, out IntPtr kernel))
             return false;
-        GpuBufferCapacity.Require(a, (long)m * k, nameof(a));
+        if (gatherIndices is not null && aRows <= 0) return false;
+        GpuBufferCapacity.Require(a, (long)(gatherIndices is null ? m : aRows) * k, nameof(a));
+        if (gatherIndices is not null) GpuBufferCapacity.Require(gatherIndices, m, nameof(gatherIndices));
         GpuBufferCapacity.Require(c, (long)m * n, nameof(c));
         GpuBufferCapacity.Require(w, (long)g * k * n, nameof(w));
         GpuBufferCapacity.Require(ends, g, nameof(ends));
@@ -107,9 +115,11 @@ public sealed partial class CudaBackend : IGroupedGemmBackend, IDeviceOffsetsGro
         using var _ = PushContext();
         IntPtr pa = a.Handle, pc = c.Handle, pw = w.Handle, pe = ends.Handle;
         int mm = m, kk = k, nn = n, gg = g, endsFloat = endsAreFloat ? 1 : 0;
-        void** args = stackalloc void*[9];
+        IntPtr pidx = gatherIndices?.Handle ?? IntPtr.Zero;
+        int rowsA = gatherIndices is null ? m : aRows;
+        void** args = stackalloc void*[11];
         args[0] = &pa; args[1] = &pc; args[2] = &pw; args[3] = &pe;
-        args[4] = &mm; args[5] = &kk; args[6] = &nn; args[7] = &gg; args[8] = &endsFloat;
+        args[4] = &mm; args[5] = &kk; args[6] = &nn; args[7] = &gg; args[8] = &endsFloat; args[9] = &pidx; args[10] = &rowsA;
         const int t = CudaGroupedGemmKernels.Tile;
         LaunchKernel3D(kernel, (uint)g, (uint)((k + t - 1) / t), (uint)((n + t - 1) / t), CudaGroupedGemmKernels.Threads, 1, 1, args);
         return true;
@@ -139,10 +149,10 @@ public sealed partial class CudaBackend : IGroupedGemmBackend, IDeviceOffsetsGro
     }
 
     bool IDeviceOffsetsGroupedGemmBackend.TryGroupedRowsGemmFloatEnds(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, IGpuBuffer floatEnds,
-        int groups, int m, int n, int k, bool transposeB)
-        => LaunchGroupedRows(a, b, y, floatEnds, true, groups, m, n, k, transposeB, null, false);
+        int groups, int m, int n, int k, bool transposeB, IGpuBuffer? gatherIndices, int aRows, bool relu)
+        => LaunchGroupedRows(a, b, y, floatEnds, true, groups, m, n, k, transposeB, null, false, gatherIndices, aRows, relu);
 
     bool IDeviceOffsetsGroupedGemmBackend.TryGroupedRowsWeightGradFloatEnds(IGpuBuffer a, IGpuBuffer c, IGpuBuffer w, IGpuBuffer floatEnds,
-        int groups, int m, int k, int n)
-        => LaunchGroupedWeightGrad(a, c, w, floatEnds, true, groups, m, k, n);
+        int groups, int m, int k, int n, IGpuBuffer? gatherIndices, int aRows)
+        => LaunchGroupedWeightGrad(a, c, w, floatEnds, true, groups, m, k, n, gatherIndices, aRows);
 }

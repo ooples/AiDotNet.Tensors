@@ -52,6 +52,7 @@ internal static class FusionPatternRegistry
         Register(new NormResidualRopeFusionPattern());
         Register(new RmsNormResidualFusionPattern());
         Register(new LayerNormResidualFusionPattern());
+        Register(new GatherGroupedMatMulFusionPattern());
         Register(new SwiGluFusionPattern());
         Register(new BroadcastAddActivationFusionPattern());
         Register(new ElementwiseChainFusionPattern());

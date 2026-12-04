@@ -7,20 +7,27 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
 // storage buffer as non-uniform, so the group offsets that bound the barrier loops pass through workgroupUniformLoad.
 internal static class WebGpuGroupedGemmKernels
 {
-    /// <summary>Words of the uniform struct (eight ints; the weight gradient's seven leave one as padding).</summary>
-    internal const int UniformWords = 8;
+    /// <summary>Words of the uniform struct (twelve ints; the forward's eleven and the weight gradient's nine pad the rest).</summary>
+    internal const int UniformWords = 12;
 
     private const string ForwardSource = @"
-struct Params { M: i32, N: i32, K: i32, G: i32, tilesN: i32, transB: i32, biasMode: i32, tileBase: i32, }
+struct Params { M: i32, N: i32, K: i32, G: i32, tilesN: i32, transB: i32, biasMode: i32, aRows: i32, gather: i32, act: i32, tileBase: i32, pad0: i32, }
 @group(0) @binding(0) var<storage, read> xa: array<f32>;
 @group(0) @binding(1) var<storage, read_write> yc: array<f32>;
 @group(0) @binding(2) var<storage, read> wb: array<f32>;
 @group(0) @binding(3) var<storage, read> ends: array<f32>;
 @group(0) @binding(4) var<storage, read> bias: array<f32>;
-@group(0) @binding(5) var<uniform> pm: Params;
+@group(0) @binding(5) var<storage, read> gidx: array<f32>;
+@group(0) @binding(6) var<uniform> pm: Params;
 var<workgroup> sm: array<f32, 2048>;
 var<workgroup> wgStart: i32;
 var<workgroup> wgEnd: i32;
+
+// The row of a that row r reads: r, or (gather = 1) the float index gidx[r] clamped to aRows rows.
+fn gsrc(r: i32) -> i32 {
+    if (pm.gather == 0) { return r; }
+    return clamp(i32(gidx[r]), 0, pm.aRows - 1);
+}
 
 // The first group whose rows reach past `row` (G when none does).
 fn first_group_past(row: i32) -> i32 {
@@ -71,7 +78,7 @@ fn NAME(@builtin(local_invocation_index) lidx: u32, @builtin(workgroup_id) wid: 
                     let arow = row0 + ar;
                     let acol = k0 + ak;
                     var av = 0.0;
-                    if (arow >= r0 && arow < r1 && acol < pm.K) { av = xa[arow * pm.K + acol]; }
+                    if (arow >= r0 && arow < r1 && acol < pm.K) { av = xa[gsrc(arow) * pm.K + acol]; }
                     sm[idx] = av;
                     var bc = 0;
                     var bk = 0;
@@ -117,6 +124,7 @@ fn NAME(@builtin(local_invocation_index) lidx: u32, @builtin(workgroup_id) wid: 
                     var v = acc[i * 4 + j];
                     if (pm.biasMode == 1 && row < last) { v = v + bias[col]; }
                     if (pm.biasMode == 2 && row < last) { v = v + bias[rg * pm.N + col]; }
+                    if (pm.act == 1) { v = max(v, 0.0); }
                     yc[row * pm.N + col] = v;
                 }
             }
@@ -126,15 +134,22 @@ fn NAME(@builtin(local_invocation_index) lidx: u32, @builtin(workgroup_id) wid: 
 ";
 
     private const string WeightGradSource = @"
-struct Params { M: i32, K: i32, N: i32, G: i32, tilesK: i32, tilesN: i32, tileBase: i32, pad0: i32, }
+struct Params { M: i32, K: i32, N: i32, G: i32, tilesK: i32, tilesN: i32, aRows: i32, gather: i32, tileBase: i32, pad0: i32, pad1: i32, pad2: i32, }
 @group(0) @binding(0) var<storage, read> xa: array<f32>;
 @group(0) @binding(1) var<storage, read_write> wout: array<f32>;
 @group(0) @binding(2) var<storage, read> cg: array<f32>;
 @group(0) @binding(3) var<storage, read> ends: array<f32>;
-@group(0) @binding(4) var<uniform> pm: Params;
+@group(0) @binding(4) var<storage, read> gidx: array<f32>;
+@group(0) @binding(5) var<uniform> pm: Params;
 var<workgroup> sm: array<f32, 2048>;
 var<workgroup> wgStart: i32;
 var<workgroup> wgEnd: i32;
+
+// The row of a that row r reads: r, or (gather = 1) the float index gidx[r] clamped to aRows rows.
+fn gsrc(r: i32) -> i32 {
+    if (pm.gather == 0) { return r; }
+    return clamp(i32(gidx[r]), 0, pm.aRows - 1);
+}
 
 @compute @workgroup_size(256)
 fn NAME(@builtin(local_invocation_index) lidx: u32, @builtin(workgroup_id) wid: vec3<u32>) {
@@ -167,7 +182,7 @@ fn NAME(@builtin(local_invocation_index) lidx: u32, @builtin(workgroup_id) wid: 
             let cc = idx - rr * 64;
             let row = r0 + rr;
             var av = 0.0;
-            if (row < ge && k0 + cc < pm.K) { av = xa[row * pm.K + k0 + cc]; }
+            if (row < ge && k0 + cc < pm.K) { av = xa[gsrc(row) * pm.K + k0 + cc]; }
             sm[idx] = av;
             var cv = 0.0;
             if (row < ge && n0 + cc < pm.N) { cv = cg[row * pm.N + n0 + cc]; }

@@ -25,7 +25,7 @@ public partial class DirectGpuTensorEngine
         if (backend is IDeviceOffsetsGroupedGemmBackend device)
         {
             using var oB = GetOrAllocateBuffer(backend, offsets);
-            ran = device.TryGroupedRowsGemmFloatEnds(aB.Buffer, bB.Buffer, yB.Buffer, oB.Buffer, g, m, n, k, transposeB);
+            ran = device.TryGroupedRowsGemmFloatEnds(aB.Buffer, bB.Buffer, yB.Buffer, oB.Buffer, g, m, n, k, transposeB, null, 0, false);
         }
         else
         {
@@ -57,7 +57,7 @@ public partial class DirectGpuTensorEngine
         if (backend is IDeviceOffsetsGroupedGemmBackend device)
         {
             using var oB = GetOrAllocateBuffer(backend, offsets);
-            ran = device.TryGroupedRowsWeightGradFloatEnds(aB.Buffer, cB.Buffer, wB.Buffer, oB.Buffer, g, m, k, n);
+            ran = device.TryGroupedRowsWeightGradFloatEnds(aB.Buffer, cB.Buffer, wB.Buffer, oB.Buffer, g, m, k, n, null, 0);
         }
         else
         {
@@ -68,6 +68,68 @@ public partial class DirectGpuTensorEngine
         {
             GpuLaunchProbe.OnFallback("GroupedRowsWeightGradFloatOffsets", null);
             return base.GroupedRowsWeightGradFloatOffsets(a, c, offsets);
+        }
+        var result = DeferTensorResult<T>(backend, wB.Buffer, g * k * n, new[] { g, k, n });
+        wB.RelinquishOwnership();
+        return result;
+    }
+
+    /// <summary>
+    /// Gather -> float-offsets grouped matmul -> ReLU as one launch: the gathered rows are read in the GEMM's
+    /// prologue and the ReLU applied in its epilogue, so neither intermediate is written. Other backends compose.
+    /// </summary>
+    internal override Tensor<T> GroupedRowsMatMulGatherActFloatOffsets<T>(Tensor<T> table, Tensor<T>? gatherIndices, Tensor<T> b,
+        Tensor<T> offsets, bool relu)
+    {
+        using var __gpuOp = EnterGpuOp();
+        int m = gatherIndices is null ? table._shape[0] : gatherIndices.Length;
+        int k = table._shape[1], g = b._shape[0], n = b._shape[2];
+        if (typeof(T) != typeof(float) || !TryGetBackend(out var backend) || backend is not IDeviceOffsetsGroupedGemmBackend device
+            || table.Rank != 2 || b.Rank != 3 || b._shape[1] != k || offsets.Length != g
+            || (gatherIndices is not null && gatherIndices.Rank != 1) || m == 0 || n == 0 || k == 0)
+            return base.GroupedRowsMatMulGatherActFloatOffsets(table, gatherIndices, b, offsets, relu);
+
+        using var aB = GetOrAllocateBuffer(backend, table);
+        using var bB = GetWeightBufferPreferResident(backend, b, PersistentTensorRole.Weights);
+        using var oB = GetOrAllocateBuffer(backend, offsets);
+        using var yB = AllocateFullyWrittenOutputBuffer(backend, m * n);
+        bool ran;
+        if (gatherIndices is null)
+            ran = device.TryGroupedRowsGemmFloatEnds(aB.Buffer, bB.Buffer, yB.Buffer, oB.Buffer, g, m, n, k, false, null, 0, relu);
+        else
+        {
+            using var iB = GetOrAllocateBuffer(backend, gatherIndices);
+            ran = device.TryGroupedRowsGemmFloatEnds(aB.Buffer, bB.Buffer, yB.Buffer, oB.Buffer, g, m, n, k, false, iB.Buffer, table._shape[0], relu);
+        }
+        if (!ran)
+        {
+            GpuLaunchProbe.OnFallback("GroupedRowsMatMulGatherActFloatOffsets", null);
+            return base.GroupedRowsMatMulGatherActFloatOffsets(table, gatherIndices, b, offsets, relu);
+        }
+        var result = DeferTensorResult<T>(backend, yB.Buffer, m * n, new[] { m, n });
+        yB.RelinquishOwnership();
+        return result;
+    }
+
+    /// <summary>The gathered-rows per-group weight gradient as one launch (the gathered rows are never written).</summary>
+    internal override Tensor<T> GroupedRowsWeightGradGatherFloatOffsets<T>(Tensor<T> table, Tensor<T> gatherIndices, Tensor<T> c,
+        Tensor<T> offsets)
+    {
+        using var __gpuOp = EnterGpuOp();
+        int g = offsets.Length, m = gatherIndices.Length, k = table._shape[1], n = c._shape[1];
+        if (typeof(T) != typeof(float) || !TryGetBackend(out var backend) || backend is not IDeviceOffsetsGroupedGemmBackend device
+            || table.Rank != 2 || gatherIndices.Rank != 1 || c.Rank != 2 || c._shape[0] != m || g == 0 || m == 0 || k == 0 || n == 0)
+            return base.GroupedRowsWeightGradGatherFloatOffsets(table, gatherIndices, c, offsets);
+
+        using var aB = GetOrAllocateBuffer(backend, table);
+        using var iB = GetOrAllocateBuffer(backend, gatherIndices);
+        using var cB = GetOrAllocateBuffer(backend, c);
+        using var oB = GetOrAllocateBuffer(backend, offsets);
+        using var wB = AllocateFullyWrittenOutputBuffer(backend, g * k * n);
+        if (!device.TryGroupedRowsWeightGradFloatEnds(aB.Buffer, cB.Buffer, wB.Buffer, oB.Buffer, g, m, k, n, iB.Buffer, table._shape[0]))
+        {
+            GpuLaunchProbe.OnFallback("GroupedRowsWeightGradGatherFloatOffsets", null);
+            return base.GroupedRowsWeightGradGatherFloatOffsets(table, gatherIndices, c, offsets);
         }
         var result = DeferTensorResult<T>(backend, wB.Buffer, g * k * n, new[] { g, k, n });
         wB.RelinquishOwnership();
