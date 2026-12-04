@@ -46418,6 +46418,11 @@ public partial class CpuEngine : ITensorLevelEngine
         FftElementType elementType = FftElementType.Float32)
     {
         if (input is null) throw new ArgumentNullException(nameof(input));
+        // The transform below is a host loop: record it as one node under graph capture (inference included) so a
+        // compiled plan re-runs it on live inputs instead of replaying the trace-time result.
+        if (TryRecordCompiledOp("FftGeneric", new Tensor<float>?[] { input }, e => e.FftGeneric(input, inverse, elementType),
+                out var compiledNode, inInferenceTrace: true))
+            return compiledNode;
         _ = elementType.ByteSize();
         if (!SupportsFftElementType(elementType))
         {

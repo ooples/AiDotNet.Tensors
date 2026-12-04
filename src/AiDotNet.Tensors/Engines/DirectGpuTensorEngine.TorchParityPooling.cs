@@ -84,7 +84,7 @@ public partial class DirectGpuTensorEngine
     {
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (input is null || IsTapeActive<T>(opName) || outputSize.Any(o => o <= 0) || input.Rank < outputSize.Length + 1) return null;
-        return DeviceWindowMax(input, AdaptivePoolPlan(input, outputSize), opName)?.Output;
+        return DeviceWindowMaxValues(input, AdaptivePoolPlan(input, outputSize), opName);
     }
 
     private Tensor<T>? AdaptiveAverageOnDevice<T>(Tensor<T> input, int[] outputSize, string opName)
@@ -124,10 +124,10 @@ public partial class DirectGpuTensorEngine
             }
             var padded = TensorConcatenate(new[] { Reshape(x, new[] { x.Length }), new Tensor<T>(new[] { 1 }) }, 0);
             var gathered = Reshape(TensorTake(padded, new Tensor<int>(flat, new[] { n * width })), new[] { n, width });
-            if (power is double p) gathered = TensorPow(gathered, ops.FromDouble(p));
+            if (power is double p) gathered = ((IEngine)this).TensorPow(gathered, ops.FromDouble(p));
             var sums = ReduceSum(gathered, new[] { 1 }, keepDims: false);
             var reduced = power is double q
-                ? TensorPow(sums, ops.FromDouble(1.0 / q))
+                ? ((IEngine)this).TensorPow(sums, ops.FromDouble(1.0 / q))
                 : TensorMultiply(sums, new Tensor<T>(inverseCount, new[] { n }));
             var outShape = x._shape.Take(x.Rank - dims).Concat(plan.OutputSize).ToArray();
             return Reshape(reduced, outShape);

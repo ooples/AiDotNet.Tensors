@@ -33667,7 +33667,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     Tensor<T> IEngine.TensorPow<T>(Tensor<T> input, T exponent)
     {
         using var __gpuOp = EnterGpuOp();
-        if (IsTapeActive<T>()) return base.TensorPow(input, exponent);
+        // The base records the node under graph capture (the device path below would hand back an eager result).
+        if (IsTapeActive<T>() || Compilation.GraphMode.IsActive) return base.TensorPow(input, exponent);
         if (TryGetBackend(out var b))
         {
             try

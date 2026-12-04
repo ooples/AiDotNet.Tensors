@@ -371,7 +371,7 @@ public partial class CpuEngine
         var cs = TensorCumSum(padded, 1);
         var window = TensorSubtract(TensorNarrow(cs, 1, size, c), TensorNarrow(cs, 1, 0, c));
         var denominator = TensorAddScalar(TensorMultiplyScalar(window, ops.FromDouble(alpha / size)), ops.FromDouble(k));
-        var scaled = TensorPow(denominator, ops.FromDouble(beta));
+        var scaled = ((IEngine)this).TensorPow(denominator, ops.FromDouble(beta));
         return Reshape(TensorDivide(x, scaled), (int[])tensor._shape.Clone());
     }
 
@@ -398,10 +398,10 @@ public partial class CpuEngine
     {
         var ops = MathHelper.GetNumericOperations<T>();
         if (p == 1) return ReduceSum(TensorAbs(x), axes, keepDims);
-        var sum = ReduceSum(p == 2 ? TensorSquare(x) : TensorPow(TensorAbs(x), ops.FromDouble(p)), axes, keepDims);
+        var sum = ReduceSum(p == 2 ? TensorSquare(x) : ((IEngine)this).TensorPow(TensorAbs(x), ops.FromDouble(p)), axes, keepDims);
         var zeroMask = ScalarMinusTensor(ops.One, TensorSign(sum));
         var shifted = TensorAdd(sum, zeroMask);
-        var root = p == 2 ? TensorSqrt(shifted) : TensorPow(shifted, ops.FromDouble(1 / p));
+        var root = p == 2 ? TensorSqrt(shifted) : ((IEngine)this).TensorPow(shifted, ops.FromDouble(1 / p));
         return TensorSubtract(root, zeroMask);
     }
 

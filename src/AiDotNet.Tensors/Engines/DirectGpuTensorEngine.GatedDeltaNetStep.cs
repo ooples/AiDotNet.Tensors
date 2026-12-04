@@ -34,4 +34,17 @@ public partial class DirectGpuTensorEngine
         BindResidentBuffer(state, stateBuffer, backend);
         return DeferTensorResult<T>(backend, output.Buffer, rows * dv, new[] { rows, dv });
     }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// The composed step (backends without the fused kernel) computes the new state with device ops; it is copied into
+    /// the state's own device buffer on the device instead of being downloaded into the host copy.
+    /// </remarks>
+    private protected override void WriteStepStateInPlace<T>(Tensor<T> state, Tensor<T> next)
+    {
+        if (typeof(T) == typeof(float) && state.IsContiguous && !IsPartialView(state) && next.Length == state.Length)
+            AssignStateInPlace(state, next);
+        else
+            base.WriteStepStateInPlace(state, next);
+    }
 }

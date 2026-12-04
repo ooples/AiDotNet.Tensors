@@ -101,6 +101,16 @@ public partial class DirectGpuTensorEngine
     // to a common width by repeating a tap, which cannot change a maximum) are gathered into an [outputs, width]
     // matrix and max-reduced along its rows. Returns null to fall back when no backend or an unsupported precision.
     private (Tensor<T> Output, Tensor<int> Indices)? DeviceWindowMax<T>(Tensor<T> x, PoolPlan plan, string opName)
+        => DeviceWindowMaxCore(x, plan, opName, withIndices: true) is { Indices: { } indices } pooled
+            ? (pooled.Output, indices)
+            : null;
+
+    // The values alone of DeviceWindowMax: the row maxima stay resident (the host int indices need the argmax downloaded).
+    private Tensor<T>? DeviceWindowMaxValues<T>(Tensor<T> x, PoolPlan plan, string opName)
+        => DeviceWindowMaxCore(x, plan, opName, withIndices: false)?.Output;
+
+    private (Tensor<T> Output, Tensor<int>? Indices)? DeviceWindowMaxCore<T>(Tensor<T> x, PoolPlan plan, string opName,
+        bool withIndices)
     {
         using var __gpuOp = EnterGpuOp();
         if (x.Length == 0 || !TryGetBackend(out _) || DirectGpuEngine.ShouldFallbackForPrecision<T>()) return null;
@@ -122,6 +132,8 @@ public partial class DirectGpuTensorEngine
                 for (int j = 0; j < width; j++) flat[o * width + j] = planeBase + taps[Math.Min(j, taps.Count - 1)];
             }
             var gathered = Reshape(TensorTake(Reshape(x, new[] { x.Length }), new Tensor<int>(flat, new[] { n * width })), new[] { n, width });
+            var outShape = x._shape.Take(x.Rank - dims).Concat(plan.OutputSize).ToArray();
+            if (!withIndices) return (Reshape(ReduceMax(gathered, new[] { 1 }, false), outShape), null);
             var values = ReduceMax(gathered, new[] { 1 }, false, out int[] arg);
             var indices = new int[n];
             for (int o = 0; o < n; o++)
@@ -130,7 +142,6 @@ public partial class DirectGpuTensorEngine
                 int j = arg[o] >= width ? arg[o] - o * width : arg[o];
                 indices[o] = flat[o * width + j] - o / outPlane * planeSize;
             }
-            var outShape = x._shape.Take(x.Rank - dims).Concat(plan.OutputSize).ToArray();
             return (Reshape(values, outShape), new Tensor<int>(indices, outShape));
         }
         catch (NotSupportedException ex) {
