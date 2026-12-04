@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.156.0](https://github.com/ooples/AiDotNet.Tensors/compare/v0.155.0...v0.156.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **engine:** a process that relied on the GPU being picked automatically must set EngineOptions.AutoDetectGpu = true or call AiDotNetEngine.AutoDetectAndConfigureGpu().
+
+### Features
+
+* **engine:** gpu auto-detection is an opt-in, the cpu engine is the default ([#1930](https://github.com/ooples/AiDotNet.Tensors/issues/1930)) ([5bc4709](https://github.com/ooples/AiDotNet.Tensors/commit/5bc4709a7e55561409a85ec766201a2100b9996b))
+
+
+### Bug Fixes
+
+* **compilation:** rearm host gradient readback after a CUDA step-graph replay ([#1925](https://github.com/ooples/AiDotNet.Tensors/issues/1925)) ([24b8ff4](https://github.com/ooples/AiDotNet.Tensors/commit/24b8ff4524508aa57ea14ff7a1fe82c26d8d3c3f))
+* **cow:** flattened reads of a copy-on-write peer skip the DataVector write guard ([#1929](https://github.com/ooples/AiDotNet.Tensors/issues/1929)) ([4d0d0d1](https://github.com/ooples/AiDotNet.Tensors/commit/4d0d0d12036375b8090daf033c59c8a94adf348b))
+* **memory-stats:** device buffers of every backend feed the GpuMemoryStats aggregate ([#1926](https://github.com/ooples/AiDotNet.Tensors/issues/1926)) ([a688c4b](https://github.com/ooples/AiDotNet.Tensors/commit/a688c4bb6e317a17d775b36609784292fde20582))
+
 ## [0.155.0](https://github.com/ooples/AiDotNet.Tensors/compare/v0.154.0...v0.155.0) (2026-12-02)
 
 
