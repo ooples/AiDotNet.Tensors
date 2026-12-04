@@ -74,7 +74,7 @@ internal static unsafe partial class DepthwiseConv3x3
     /// dx[2a+1][2b] = G[a+1][b] w01 + G[a][b] w21; dx[2a+1][2b+1] = G[a+1][b+1] w00 + G[a+1][b] w02 + G[a][b+1] w20
     /// + G[a][b] w22. Nine FMAs per four outputs (spreading dy onto the input grid took 36).
     /// </summary>
-    private static void BackwardInputStride2ChannelBlocks(float[] dy, float[] w, float[] dx, int batch, int channels,
+    private static void BackwardInputStride2ChannelBlocks([ReadOnlyOperand] float[] dy, [ReadOnlyOperand] float[] w, float[] dx, int batch, int channels,
         int h, int wd)
     {
         int oH = (h - 1) / 2 + 1, oW = (wd - 1) / 2 + 1;
@@ -134,7 +134,7 @@ internal static unsafe partial class DepthwiseConv3x3
     }
 
     /// <summary>The weight gradient on blocks of eight channels, nine vector accumulators per block over the batch.</summary>
-    private static void BackwardKernelChannelBlocks(float[] dy, float[] x, float[] dw, int batch, int channels, int h,
+    private static void BackwardKernelChannelBlocks([ReadOnlyOperand] float[] dy, [ReadOnlyOperand] float[] x, float[] dw, int batch, int channels, int h,
         int wd, int stride)
     {
         int oH = (h - 1) / stride + 1, oW = (wd - 1) / stride + 1;
@@ -194,7 +194,7 @@ internal static unsafe partial class DepthwiseConv3x3
     }
 
     /// <summary>Eight planes [hw] (plane stride hw) into d [hw, 8].</summary>
-    private static void Pack(float* s, int hw, float* d)
+    private static void Pack([ReadOnlyOperand] float* s, int hw, float* d)
     {
         int q = 0;
         for (; q + 8 <= hw; q += 8) Transpose8x8(s + q, hw, d + q * 8, 8);
@@ -285,7 +285,7 @@ internal static unsafe partial class DepthwiseConv3x3
 
     // d[j * dStride + c] = s[c * sStride + j] for an 8x8 block.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Transpose8x8(float* s, long sStride, float* d, long dStride)
+    private static void Transpose8x8([ReadOnlyOperand] float* s, long sStride, float* d, long dStride)
     {
         var r0 = Avx.LoadVector256(s); var r1 = Avx.LoadVector256(s + sStride);
         var r2 = Avx.LoadVector256(s + 2 * sStride); var r3 = Avx.LoadVector256(s + 3 * sStride);

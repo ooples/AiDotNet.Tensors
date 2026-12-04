@@ -112,7 +112,7 @@ internal static unsafe partial class DepthwiseConv3x3
     }
 
     /// <summary>dx [B, C, H, W] from dy [B, C, oH, oW] and w [C, 1, 3, 3]; every element written.</summary>
-    internal static void BackwardInput(float[] dy, float[] w, float[] dx, int batch, int channels, int h, int wd, int stride)
+    internal static void BackwardInput([ReadOnlyOperand] float[] dy, [ReadOnlyOperand] float[] w, float[] dx, int batch, int channels, int h, int wd, int stride)
     {
 #if NET5_0_OR_GREATER
         if (stride == 1 && UseChannelBlocksStride1Product(channels, wd))
@@ -180,7 +180,7 @@ internal static unsafe partial class DepthwiseConv3x3
     /// row and column past its end. Nine products per four inputs, against thirty-six for the stride-1 product over the
     /// output gradient spread with zeros. Even and odd columns are vectors over D's rows, interleaved on store.
     /// </summary>
-    private static void BackwardInputStride2Parity(float[] dy, float[] w, float[] dx, int batch, int channels, int h, int wd)
+    private static void BackwardInputStride2Parity([ReadOnlyOperand] float[] dy, [ReadOnlyOperand] float[] w, float[] dx, int batch, int channels, int h, int wd)
     {
         int oH = (h - 1) / 2 + 1, oW = (wd - 1) / 2 + 1;
         int planes = batch * channels;
@@ -258,7 +258,7 @@ internal static unsafe partial class DepthwiseConv3x3
     private static int PaddedRowLength(int oW, int stride) => stride == 1 ? RoundUp(oW) + 2 : RoundUp(oW) + 1;
 
     /// <summary>dw [C, 1, 3, 3] from dy [B, C, oH, oW] and x [B, C, H, W]; summed over the batch per channel.</summary>
-    internal static void BackwardKernel(float[] dy, float[] x, float[] dw, int batch, int channels, int h, int wd, int stride)
+    internal static void BackwardKernel([ReadOnlyOperand] float[] dy, [ReadOnlyOperand] float[] x, float[] dw, int batch, int channels, int h, int wd, int stride)
     {
 #if NET9_0_OR_GREATER
         if (UseAvx512Blocks(channels, wd))

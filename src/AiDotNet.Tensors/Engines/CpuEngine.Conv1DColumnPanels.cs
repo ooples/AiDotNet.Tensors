@@ -22,7 +22,7 @@ public partial class CpuEngine
     // A waveform has only one output row, so row-blocked im2col cannot bound its scratch or distribute its columns.
     // Split its time axis instead. At most one panel per worker is live, independently of waveform length and batch.
     private static bool TryConv1DColumnPanels(
-        float[] input, float[] kernel, float[] output,
+        [ReadOnlyOperand] float[] input, [ReadOnlyOperand] float[] kernel, float[] output,
         int batch, int inChannels, int height, int width, int outChannels, int kernelHeight, int kernelWidth,
         int strideH, int strideW, int padH, int padW, int dilationH, int dilationW,
         int outputHeight, int outputWidth, bool accumulate = false, int inputStorageOffset = 0, int outputStorageOffset = 0,
@@ -32,7 +32,7 @@ public partial class CpuEngine
             || kernelWidth <= 1 || (long)inChannels * kernelWidth * outputWidth < Conv1DPanelMinimumWork)
             return false;
 
-        if (ReferenceEquals(input, output) && input.AsSpan(inputStorageOffset, checked(batch * inChannels * width))
+        if (ReferenceEquals(input, output) && new ReadOnlySpan<float>(input, inputStorageOffset, checked(batch * inChannels * width))
             .Overlaps(output.AsSpan(outputStorageOffset, checked(batch * outChannels * outputWidth)))) return false;
         int k = checked(inChannels * kernelWidth);
         // About 1 MiB per panel, rounded to a GEMM column tile. A 32-column floor keeps wide kernels useful.
@@ -46,7 +46,7 @@ public partial class CpuEngine
         // An immutable shared pack cannot serve an output that writes the kernel itself. Disjoint arena slices
         // commonly share one array, so test the actual spans rather than rejecting the whole backing array.
         bool kernelOverlapsOutput = ReferenceEquals(kernel, output)
-            && kernel.AsSpan(kernelStorageOffset, checked(outChannels * k)).Overlaps(
+            && new ReadOnlySpan<float>(kernel, kernelStorageOffset, checked(outChannels * k)).Overlaps(
                 output.AsSpan(outputStorageOffset, checked(batch * outChannels * outputWidth)));
         using var sharedKernel = kernelOverlapsOutput ? null
             : BlasManaged.Conv1DColumnPanelKernel.TryCreate(kernel, kernelStorageOffset, outChannels, k, columns);
@@ -86,7 +86,7 @@ public partial class CpuEngine
                                 int right = Math.Max(left, Math.Min(count, width - first));
                                 target.Slice(0, left).Clear();
                                 if (right > left)
-                                    input.AsSpan(inputRow + first + left, right - left).CopyTo(target.Slice(left));
+                                    new ReadOnlySpan<float>(input, inputRow + first + left, right - left).CopyTo(target.Slice(left));
                                 target.Slice(right).Clear();
                             }
                             else

@@ -16,7 +16,7 @@ public partial class CpuEngine
     private const int WaveformMicroColumns = 16;
     private const int WaveformTileColumns = 128;
 
-    private static unsafe bool TryConv1DPackedWaveform(float[] input, int inputOffset, float[] kernel,
+    private static unsafe bool TryConv1DPackedWaveform([ReadOnlyOperand] float[] input, int inputOffset, [ReadOnlyOperand] float[] kernel,
         int kernelOffset, float[] output, int outputOffset, int batch, int channels, int width, int outChannels,
         int taps, int stride, int padding, int dilation, int outputWidth)
     {
@@ -98,7 +98,7 @@ public partial class CpuEngine
         return true;
     }
 
-    private static void PackWaveformFilter(float[] kernel, int kernelOffset, float[] weights, int[] offsets,
+    private static void PackWaveformFilter([ReadOnlyOperand] float[] kernel, int kernelOffset, float[] weights, int[] offsets,
         int channels, int width, int taps, int padding, int dilation, int fullRows)
     {
         int reduction = channels * taps;

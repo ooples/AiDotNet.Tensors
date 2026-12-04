@@ -47,7 +47,7 @@ internal sealed class Conv1DColumnPanelKernel : IDisposable
         }
     }
 
-    internal static Conv1DColumnPanelKernel? TryCreate(float[] kernel, int offset, int m, int k, int columns)
+    internal static Conv1DColumnPanelKernel? TryCreate([ReadOnlyOperand] float[] kernel, int offset, int m, int k, int columns)
     {
         // The existing macro kernel consumes exactly the AVX2 6x16 pack. Other ISAs retain the general GEMM.
         var tile = BlasManaged.GetEvolutionTuningTile<float>(PackingMode.ForcePackBoth, BlasProvider.IsDeterministicMode);

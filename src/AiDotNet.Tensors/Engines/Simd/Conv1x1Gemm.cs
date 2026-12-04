@@ -45,7 +45,7 @@ internal static class Conv1x1Gemm
 
     /// <summary>y = conv1x1(x, w) at the stride (overwrites y).</summary>
     [MethodImpl(Hot)]
-    public static void Forward(float[] x, int xOffset, float[] w, int wOffset, float[] y, int yOffset,
+    public static void Forward([ReadOnlyOperand] float[] x, int xOffset, [ReadOnlyOperand] float[] w, int wOffset, float[] y, int yOffset,
         int batch, int inChannels, int height, int width, int outChannels, int strideH, int strideW, int outputHeight, int outputWidth)
     {
         t_runs++;
@@ -133,7 +133,7 @@ internal static class Conv1x1Gemm
 
     // C[n] (m x pixels) = A (m x k) . B[n] (k x pixels) for each of the batch's images: the per-image GEMM route of the
     // stride-1 1x1 forward (CpuEngine.TryConv1x1PerImageGemm), with the same shape choice.
-    private static void SharedWeightGemm(float[] a, int aOffset, float[] b, int bOffset, float[] c, int cOffset,
+    private static void SharedWeightGemm([ReadOnlyOperand] float[] a, int aOffset, [ReadOnlyOperand] float[] b, int bOffset, float[] c, int cOffset,
         int batch, int k, int pixels, int m)
     {
         int bStride = k * pixels, cStride = m * pixels;
@@ -160,7 +160,7 @@ internal static class Conv1x1Gemm
 
     // xs[plane, oy, ox] = x[plane, oy*strideH, ox*strideW] for every (image, channel) plane.
     [MethodImpl(Hot)]
-    private static unsafe void Subsample(float[] x, int xOffset, float[] sampled, int planes, int height, int width,
+    private static unsafe void Subsample([ReadOnlyOperand] float[] x, int xOffset, float[] sampled, int planes, int height, int width,
         int strideH, int strideW, int outputHeight, int outputWidth)
     {
         int pixels = outputHeight * outputWidth;
@@ -179,7 +179,7 @@ internal static class Conv1x1Gemm
 
     // d[i] = s[i * stride] for i < count; stride 2 (every ResNet shortcut) picks the even lanes of 16-float loads.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void SampleRow(float* s, float* d, int count, int stride)
+    private static unsafe void SampleRow([ReadOnlyOperand] float* s, float* d, int count, int stride)
     {
         int i = 0;
         if (stride == 1)

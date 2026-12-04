@@ -387,7 +387,7 @@ internal static class SimdConvHelper
     /// detour that was the cause of the 3.8× gap to libtorch on Conv2D_Double.
     /// </summary>
     public static unsafe void Conv3x3Stride1Double(
-        double* input, double* kernel, double* output,
+        [ReadOnlyOperand] double* input, double* kernel, double* output,
         int batch, int inChannels, int height, int width,
         int outChannels, int padH, int padW, int dilationH, int dilationW)
     {
@@ -535,7 +535,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3Stride1SingleChannelDouble(
-        double* input, double* kernelOc, double* outputChannel,
+        [ReadOnlyOperand] double* input, double* kernelOc, double* outputChannel,
         int inChannels, int height, int width, int outHeight, int outWidth,
         int padH, int padW, int dilationH, int dilationW)
     {
@@ -683,7 +683,7 @@ internal static class SimdConvHelper
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3SingleChannelFmaDouble(
-        double* input, double* kernel, double* output,
+        [ReadOnlyOperand] double* input, double* kernel, double* output,
         int height, int width, int outHeight, int outWidth,
         int padH, int padW, int dilationH, int dilationW)
     {
@@ -775,7 +775,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe double ScalarConv3x3Double(
-        double* input, double* kernel,
+        [ReadOnlyOperand] double* input, double* kernel,
         int height, int width, int oh, int ow, int padH, int padW)
     {
         double sum = 0;
@@ -797,7 +797,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe double ScalarConv3x3DoubleDilated(
-        double* input, double* kernel,
+        [ReadOnlyOperand] double* input, double* kernel,
         int height, int width, int oh, int ow, int padH, int padW, int dilationH, int dilationW)
     {
         double sum = 0;
@@ -819,7 +819,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void ProcessBoundaryRowDouble(
-        double* input, double* kernel, double* outputRow,
+        [ReadOnlyOperand] double* input, double* kernel, double* outputRow,
         int height, int width, int outWidth, int oh, int padH, int padW)
     {
         for (int ow = 0; ow < outWidth; ow++)
@@ -846,7 +846,7 @@ internal static class SimdConvHelper
     /// </para>
     /// </summary>
     public static unsafe void Conv3x3Stride1BackwardKernelDouble(
-        double[] gradOutput, double[] input, double[] gradKernel,
+        [ReadOnlyOperand] double[] gradOutput, [ReadOnlyOperand] double[] input, double[] gradKernel,
         int batch, int inChannels, int outChannels,
         int height, int width, int outHeight, int outWidth,
         int padH, int padW)
@@ -930,7 +930,7 @@ internal static class SimdConvHelper
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3BackwardKernelOneOcDouble(
-        double* gradOutput, double* input, double* gradKernel,
+        [ReadOnlyOperand] double* gradOutput, [ReadOnlyOperand] double* input, double* gradKernel,
         int oc, int batch, int inChannels, int outChannels,
         int height, int width, int outHeight, int outWidth,
         int gradOutBatchStride, int inputBatchStride, int outputSize)
@@ -1375,7 +1375,7 @@ internal static class SimdConvHelper
     /// not depend on the thread count and is identical from run to run.
     /// </remarks>
     internal static unsafe void Conv3x3KernelGradStride1(
-        float* input, float* gradOutput, float* gradKernel,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* gradOutput, float* gradKernel,
         int batch, int inChannels, int height, int width,
         int outChannels, int padH, int padW, int outHeight, int outWidth, bool accumulate)
     {
@@ -1550,7 +1550,7 @@ internal static class SimdConvHelper
     /// <summary>Copies one [channels, height, width] image into a zero-bordered [channels, paddedH, paddedW] plane set.</summary>
     [MethodImpl(Hot)]
     private static unsafe void PadImageForConv3x3(
-        float* src, float* dst, int channels, int height, int width,
+        [ReadOnlyOperand] float* src, float* dst, int channels, int height, int width,
         int padH, int padW, int paddedH, int paddedW)
     {
         int right = paddedW - padW - width;

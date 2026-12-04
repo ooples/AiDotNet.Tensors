@@ -14,7 +14,7 @@ internal static class CpuIm2Col3DHelper
     /// is cleared first so padded positions remain numeric zero.
     /// </summary>
     internal static void BuildColumns<T>(
-        T[] input,
+        [ReadOnlyOperand] T[] input,
         T[] columns,
         int batch,
         int channels,
@@ -65,7 +65,7 @@ internal static class CpuIm2Col3DHelper
     /// [B*OD*OH*OW, C*KD*KH*KW] matrix at once.
     /// </summary>
     internal static void BuildColumnsRange<T>(
-        T[] input,
+        [ReadOnlyOperand] T[] input,
         T[] columns,
         int rowStart,
         int rowCount,

@@ -48,7 +48,7 @@ internal static partial class SimdGemm
     /// the aggressive activation quant is already opted into.
     /// </summary>
     internal static void SgemmWithInt4GroupScaledDispatch(
-        float[] a, sbyte[] wData, float[] groupScales, int groupSize, float[] c, int m, int k, int n)
+        [ReadOnlyOperand] float[] a, sbyte[] wData, float[] groupScales, int groupSize, float[] c, int m, int k, int n)
     {
         if (Int4VnniAvailable)
             SgemmWithInt4GroupScaledVnni(a, wData, groupScales, groupSize, c, m, k, n);
@@ -65,7 +65,7 @@ internal static partial class SimdGemm
     /// </summary>
     [MethodImpl(Hot)]
     internal static void SgemmWithInt4GroupScaledVnni(
-        float[] a,
+        [ReadOnlyOperand] float[] a,
         sbyte[] wData, float[] groupScales, int groupSize,
         float[] c,
         int m, int k, int n)

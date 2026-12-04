@@ -27,7 +27,7 @@ public partial class CpuEngine
     internal static bool IsLowPrecisionFloat<T>() => typeof(T) == typeof(Half) || typeof(T) == typeof(BFloat16);
 
     /// <summary>Widens the first <paramref name="length"/> Half or BFloat16 elements to float32.</summary>
-    internal static float[] WidenToFloat<T>(T[] data, int length)
+    internal static float[] WidenToFloat<T>([ReadOnlyOperand] T[] data, int length)
     {
         var result = new float[length];
         if (typeof(T) == typeof(Half))
@@ -116,7 +116,7 @@ public partial class CpuEngine
     /// The float32 values of a statistic: the forward's exact values when <paramref name="statistic"/> is the tensor a
     /// low-precision norm forward returned and each value still rounds to its current element, else its elements widened.
     /// </summary>
-    internal static float[] LowPrecisionStatisticValues<T>(Tensor<T> statistic, T[] data, int length)
+    internal static float[] LowPrecisionStatisticValues<T>(Tensor<T> statistic, [ReadOnlyOperand] T[] data, int length)
     {
         if (s_float32Statistics.TryGetValue(statistic, out var exact) && exact.Length == length)
         {
@@ -144,7 +144,7 @@ public partial class CpuEngine
     }
 
     /// <summary>Mean of the first <paramref name="length"/> elements: float32 sum / count, rounded to T once.</summary>
-    internal static T LowPrecisionMean<T>(T[] data, int length)
+    internal static T LowPrecisionMean<T>([ReadOnlyOperand] T[] data, int length)
         => NarrowFromFloat<T>(CompensatedSum(WidenToFloat(data, length)) / length);
 
     /// <summary>Two-pass float32 mean and sum of squared deviations of the first <paramref name="length"/> elements.</summary>

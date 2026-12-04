@@ -14,6 +14,8 @@ using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 #endif
 
+using AiDotNet.Tensors.Helpers;
+
 namespace AiDotNet.Tensors.Engines.Simd;
 
 /// <summary>
@@ -1743,7 +1745,7 @@ internal static partial class SimdGemm
     /// result does not depend on the thread count.
     /// </summary>
     internal static void SgemmSharedAColumns(
-        float[] a, int aOffset, float[] x, int xOffset, int xImageStride, float[] c, int cOffset, int cImageStride,
+        [ReadOnlyOperand] float[] a, int aOffset, [ReadOnlyOperand] float[] x, int xOffset, int xImageStride, float[] c, int cOffset, int cImageStride,
         int m, int k, int hw, int count)
     {
         if (!PackedKernelsSupported)
@@ -1822,7 +1824,7 @@ internal static partial class SimdGemm
     /// every stride-1 1x1 convolution on a small map threw under DOTNET_EnableAVX2=0 (ooples/AiDotNet#2388). Each
     /// pair is still written by one sequential GEMM, so the result does not depend on the thread count.
     /// </summary>
-    private static void SharedAPerPair(float[] a, int aOffset, float[] b, int bOffset, int bStride, float[] c,
+    private static void SharedAPerPair([ReadOnlyOperand] float[] a, int aOffset, [ReadOnlyOperand] float[] b, int bOffset, int bStride, float[] c,
         int cOffset, int cStride, int m, int k, int n, int count)
     {
         Helpers.CpuParallelSettings.ParallelForOrSerial(0, count, 2L * count * m * k * n, pair =>
@@ -1838,7 +1840,7 @@ internal static partial class SimdGemm
     /// Packs input rows [pc, pc + kc) of columns [col0, col0 + cols) of the batch-as-columns view (column = image * hw +
     /// pixel) into the micro-kernel's B layout: Nr-wide panels, each kc x Nr, columns past the end zero.
     /// </summary>
-    private static void PackColumnTile(float[] x, int xOffset, int xImageStride, int hw, int pc, int kc, int col0,
+    private static void PackColumnTile([ReadOnlyOperand] float[] x, int xOffset, int xImageStride, int hw, int pc, int kc, int col0,
         int cols, float[] packed)
     {
         Span<int> source = stackalloc int[Nr];
@@ -1872,7 +1874,7 @@ internal static partial class SimdGemm
     /// count and matches <see cref="SgemmSequential"/> on each pair.
     /// </summary>
     internal static void SgemmSharedA(
-        float[] a, int aOffset, float[] b, int bOffset, int bStride, float[] c, int cOffset, int cStride,
+        [ReadOnlyOperand] float[] a, int aOffset, [ReadOnlyOperand] float[] b, int bOffset, int bStride, float[] c, int cOffset, int cStride,
         int m, int k, int n, int count)
     {
         if (n > Nc) throw new ArgumentOutOfRangeException(nameof(n), $"n must be at most {Nc}.");
