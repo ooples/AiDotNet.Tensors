@@ -8978,9 +8978,11 @@ public partial class CpuEngine : ITensorLevelEngine
         // Float fast path: bypass generic dispatch + Span overhead
         if (typeof(T) == typeof(float))
         {
-            using var arrLease = tensor.LeaseArray();
-            T[] arr = arrLease.Array;
+            // Read the storage through its read-only accessor (a copy-on-write shared tensor stays shared) at the
+            // view's offset, as the double path does.
+            T[] arr = tensor._storage.GetReadOnlyDataArray();
             float[] fArr = Unsafe.As<T[], float[]>(ref arr);
+            int baseOffset = tensor._storageOffset;
             int length = tensor.Length;
             float result;
 
@@ -8994,7 +8996,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 var handle = System.Runtime.InteropServices.GCHandle.Alloc(fArr, System.Runtime.InteropServices.GCHandleType.Pinned);
                 try
                 {
-                    float* p = (float*)handle.AddrOfPinnedObject();
+                    float* p = (float*)handle.AddrOfPinnedObject() + baseOffset;
                     int chunkSize = (length + numChunks - 1) / numChunks;
                     chunkSize = (chunkSize + 31) & ~31; // Align to 32 floats for AVX
                     float[] partials = new float[numChunks];
@@ -9022,7 +9024,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 fixed (float* ptr = fArr)
                 {
-                    result = SimdKernels.SumUnsafe(ptr, length);
+                    result = SimdKernels.SumUnsafe(ptr + baseOffset, length);
                 }
             }
             return Unsafe.As<float, T>(ref result);
@@ -13101,7 +13103,7 @@ public partial class CpuEngine : ITensorLevelEngine
             // offset so views don't copy. JIT path stays for the small
             // cases that already hit it; large cases use the Vector256
             // 4× unrolled max(0, x) implementation.
-            var srcArr = (float[])(object)tensor._storage.GetReadOnlyDataArrayUnmarked();
+            var srcArr = Unsafe.As<float[]>(tensor._storage.GetReadOnlyDataArrayUnmarked());
             var dstArr = (float[])(object)result._storage.GetDataArrayUnmarked();
             int sOff = tensor._storageOffset, dOff = result._storageOffset;
             int reluChunks = ElementwiseChunks(length);
@@ -13135,7 +13137,7 @@ public partial class CpuEngine : ITensorLevelEngine
         else if (typeof(T) == typeof(double))
         {
             // In-house ReLU(double) via SimdKernels.ReLUUnsafe(double*).
-            var srcArr = (double[])(object)tensor._storage.GetReadOnlyDataArrayUnmarked();
+            var srcArr = Unsafe.As<double[]>(tensor._storage.GetReadOnlyDataArrayUnmarked());
             var dstArr = (double[])(object)result._storage.GetDataArrayUnmarked();
             int sOff = tensor._storageOffset, dOff = result._storageOffset;
             fixed (double* pSrcFix = srcArr, pDstFix = dstArr)
@@ -14585,8 +14587,8 @@ public partial class CpuEngine : ITensorLevelEngine
             // (0, M*K) on a contiguous-but-offset tensor would index wrong.
             // The _storageOffset is 0 for non-view tensors but the explicit
             // pin keeps the contract clean for any future view caller.
-            var aRaw = (float[])(object)a._storage.GetReadOnlyDataArray();
-            var bRaw = (float[])(object)b._storage.GetReadOnlyDataArray();
+            var aRaw = Unsafe.As<float[]>(a._storage.GetReadOnlyDataArray());
+            var bRaw = Unsafe.As<float[]>(b._storage.GetReadOnlyDataArray());
             var rRaw = (float[])(object)result._storage.GetDataArray();
             int aOff = a._storageOffset, bOff = b._storageOffset, rOff = result._storageOffset;
             // Sgemm(a, lda, transA, b, ldb, transB, c, m, k, n).
@@ -14621,8 +14623,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // through MatMulTransposedBackward.
         if (typeof(T) == typeof(double) && a.Rank == 2 && b.Rank == 2 && a.IsContiguous && b.IsContiguous)
         {
-            var aRaw = (double[])(object)a._storage.GetReadOnlyDataArray();
-            var bRaw = (double[])(object)b._storage.GetReadOnlyDataArray();
+            var aRaw = Unsafe.As<double[]>(a._storage.GetReadOnlyDataArray());
+            var bRaw = Unsafe.As<double[]>(b._storage.GetReadOnlyDataArray());
             var result = AutoTensorCache.RentOrAllocate<T>(outShape);
             var rRaw = (double[])(object)result._storage.GetDataArray();
             int aOff = a._storageOffset, bOff = b._storageOffset, rOff = result._storageOffset;
@@ -17234,7 +17236,7 @@ public partial class CpuEngine : ITensorLevelEngine
                     // Rented, not allocated: at 512 channels the flipped 3x3 kernel is 9.4 MB, a large-object-heap
                     // allocation per backward call that cost more than the transposed conv itself.
                     var flippedKernel = Helpers.AutoTensorCache.RentOrAllocate<float>(new[] { inChannels, outChannels, kernelHeight, kernelWidth });
-                    var flippedF = (float[])(object)flippedKernel._storage.GetReadOnlyDataArray();
+                    var flippedF = flippedKernel._storage.GetReadOnlyDataArray();
                     int flippedOff = flippedKernel._storageOffset;
                     var kernelFlip = (float[])(object)kernel.GetFlattenedData();
                     CpuParallelSettings.ParallelForOrSerial(0, inChannels, (long)inChannels * outChannels * kHWf, ic =>
