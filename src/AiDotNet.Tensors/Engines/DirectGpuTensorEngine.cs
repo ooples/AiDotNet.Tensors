@@ -2379,6 +2379,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         var backingArray = view.GetBackingArrayForCacheLookupUnsafe();
         if (backingArray is null) return null;
+        // An empty array has nothing to read: the shared zero buffer (the size checks below would reject it).
+        if (backingArray.Length == 0) return GetOrCreateZeroScalarBuffer(backend);
         int hostVersion = view.GpuCacheVersion;
         lock (_persistentBufferLock)
         {
@@ -4234,6 +4236,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // re-upload is correct. This is the read/write split GetDataArray's own remarks call
         // "Stage 2"; weights are an input operand the GPU only reads.
     {
+        if (weights.Length == 0) return EmptyWeightBuffer(backend);
         if (TryBf16StreamingWeight(backend, weights, out var bf16Weight)) return bf16Weight;
         // Look up by the backing array WITHOUT materializing it first. GetReadOnlyDataArray fires a pending
         // device-to-host download, so a weight whose current value lives on the device (a parameter the optimizer
@@ -4270,6 +4273,15 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
         return GetOrCacheWeightBuffer(backend, readOnlyArray, role, hostVersion);
     }
+
+    /// <summary>
+    /// The buffer for an empty weight (an all-zero sparse weight's values, a zero-width projection): the backend's
+    /// shared one-element zero buffer, not owned. A zero-byte upload always throws and can never be cached, so every
+    /// call would otherwise fall back to the host kernel, whose host read also aborts CUDA graph capture. A kernel
+    /// given an empty operand reads none of it.
+    /// </summary>
+    private static OwnedBuffer EmptyWeightBuffer(IDirectGpuBackend backend)
+        => new(GetOrCreateZeroScalarBuffer(backend), ownsBuffer: false);
 
     /// <summary>The persistent-cache buffer for <paramref name="key"/> if it was uploaded at <paramref name="hostVersion"/>.</summary>
     private bool TryGetVersionedPersistentBuffer(
@@ -4308,6 +4320,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     private OwnedBuffer GetOrCacheWeightBuffer<T>(IDirectGpuBackend backend, T[] data, PersistentTensorRole role, int hostVersion)
     {
+        if (data.Length == 0) return EmptyWeightBuffer(backend);
         // A synchronize is illegal inside CUDA graph capture (it aborts the capture, CUDA-900). This path is
         // reachable during capture via TryAliasResidentOutput on a nonresident source under ResidentStepActive,
         // so gate every backend.Synchronize() below on this (mirrors the FP16 / ones-buffer capture fail-fast).
@@ -5537,7 +5550,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         if (param is null || typeof(T) != typeof(float) || !TryGetBackend(out var backend)) return;
         var arr = param.GetBackingArrayForCacheLookupUnsafe();
-        if (arr is not float[] farr) return;
+        // An empty parameter has no device state to keep; it is never bound to the shared zero buffer.
+        if (arr is not float[] farr || farr.Length == 0) return;
         // A view (a ParameterBuffer parameter, a tensor at an offset into its array, or a strided one): the buffer
         // cached for the array starts at element 0, not at the view, so binding it made every reader of the binding
         // (the resident forward, GetWeightBufferPreferResident, the compiled step's optimizer) use another parameter's
