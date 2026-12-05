@@ -35,19 +35,31 @@ public class CudaNativeLifetimeTests
         int baselineHolders = CudaBackend.PrimaryContextHolderCount;
         Assert.True(pressure.TryGetDeviceMemory(out ulong freeBefore, out _), "device memory query failed");
 
+        // Free memory is a device-wide figure, so another process on the card moves it too. Each backend's loss is
+        // measured on its own and the median is checked: a leak loses about 4 MB (its modules) on every iteration,
+        // while another process's allocation lands in a few iterations only.
+        var lostKb = new long[Abandoned];
+        ulong previous = freeBefore;
         for (int i = 0; i < Abandoned; i++)
         {
             Assert.True(CreateUseAndAbandon(i, out string? error), $"backend {i}: {error}");
             Settle(anchor);
+            Assert.True(pressure.TryGetDeviceMemory(out ulong free, out _), "device memory query failed");
+            lostKb[i] = ((long)previous - (long)free) >> 10;
+            previous = free;
         }
 
-        Assert.True(pressure.TryGetDeviceMemory(out ulong freeAfter, out _), "device memory query failed");
         int holders = CudaBackend.PrimaryContextHolderCount - baselineHolders;
-        long lostMb = ((long)freeBefore - (long)freeAfter) >> 20;
-        _out.WriteLine($"{Abandoned} backends abandoned: {holders} still hold the context; device memory lost {lostMb} MB");
+        long totalLostMb = ((long)freeBefore - (long)previous) >> 20;
+        var sorted = (long[])lostKb.Clone();
+        Array.Sort(sorted);
+        long medianKb = sorted[Abandoned / 2];
+        _out.WriteLine($"{Abandoned} backends abandoned: {holders} still hold the context; device free memory fell {totalLostMb} MB " +
+            $"(median per backend {medianKb} KB, largest {sorted[Abandoned - 1] >> 10} MB)");
         Assert.True(holders <= 1, $"{holders} abandoned backends still hold the primary context.");
-        // A few MB of allocator slack is fine; a leaked backend's modules alone are about 4 MB each (480 MB here).
-        Assert.True(lostMb < 64, $"{lostMb} MB of device memory was not returned by {Abandoned} abandoned backends.");
+        // Allocator slack shows up as an occasional MB-sized step; a leaked backend loses about 4 MB every time.
+        Assert.True(medianKb < 1024,
+            $"Each abandoned backend kept a median {medianKb} KB of device memory (device free memory fell {totalLostMb} MB over {Abandoned}).");
     }
 
     // Collect, then let the anchor's next operation run the deferred releases (as any op thread does).

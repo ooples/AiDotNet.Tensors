@@ -8962,6 +8962,9 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         BeginHostScalarRead(tensor);
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
+        // Every path below reads _storage directly: a deferred (or paged-out) tensor fills it first. Residency does
+        // not write the storage, so a copy-on-write peer stays shared.
+        tensor.EnsureHostStorageResident();
 
         // Stride-aware: sum via stride indices for non-contiguous views
         if (!tensor.IsContiguous)
@@ -17236,7 +17239,8 @@ public partial class CpuEngine : ITensorLevelEngine
                     // Rented, not allocated: at 512 channels the flipped 3x3 kernel is 9.4 MB, a large-object-heap
                     // allocation per backward call that cost more than the transposed conv itself.
                     var flippedKernel = Helpers.AutoTensorCache.RentOrAllocate<float>(new[] { inChannels, outChannels, kernelHeight, kernelWidth });
-                    var flippedF = flippedKernel._storage.GetReadOnlyDataArray();
+                    // Written below: the guarded accessor, so a rental whose storage a clone still shares is privatized first.
+                    var flippedF = flippedKernel._storage.GetDataArray();
                     int flippedOff = flippedKernel._storageOffset;
                     var kernelFlip = (float[])(object)kernel.GetFlattenedData();
                     CpuParallelSettings.ParallelForOrSerial(0, inChannels, (long)inChannels * outChannels * kHWf, ic =>

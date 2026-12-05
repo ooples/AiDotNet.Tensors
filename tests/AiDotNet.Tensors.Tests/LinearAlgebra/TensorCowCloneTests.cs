@@ -438,6 +438,17 @@ public class TensorCowCloneTests
     }
 
     [Fact]
+    public void CpuTensorSum_OfADeferredTensor_RunsItsInitializerFirst()
+    {
+        var engine = new AiDotNet.Tensors.Engines.CpuEngine();
+        var floats = Tensor<float>.CreateDeferred(new[] { 3 }, t => t.CopyFromArray(new float[] { 10, 20, 30 }));
+        var doubles = Tensor<double>.CreateDeferred(new[] { 3 }, t => t.CopyFromArray(new double[] { 1, 2, 4 }));
+
+        Assert.Equal(60f, engine.TensorSum(floats));
+        Assert.Equal(7d, engine.TensorSum(doubles));
+    }
+
+    [Fact]
     public void CpuElementwiseAndReductionFastPaths_ReadCowSharedOperands()
     {
         var engine = new AiDotNet.Tensors.Engines.CpuEngine();
