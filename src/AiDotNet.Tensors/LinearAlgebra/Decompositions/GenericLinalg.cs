@@ -157,7 +157,7 @@ internal static class GenericLinalg<T>
         return e;
     }
 
-    private static Real<T>[] Load(T[] src, int off, int count)
+    private static Real<T>[] Load([ReadOnlyOperand] T[] src, int off, int count)
     {
         var r = new Real<T>[count];
         for (int i = 0; i < count; i++) r[i] = src[off + i];
@@ -318,7 +318,7 @@ internal static class GenericLinalg<T>
     // ── QR ─────────────────────────────────────────────────────────────────
 
     /// <summary>Householder QR of one m×n block into Q (m×qCols) and R (qCols×n).</summary>
-    internal static void Qr(T[] a, int offA, T[] q, int offQ, T[] r, int offR, int m, int n, int qCols, bool computeQ)
+    internal static void Qr([ReadOnlyOperand] T[] a, int offA, T[] q, int offQ, T[] r, int offR, int m, int n, int qCols, bool computeQ)
     {
         EnsureSupported("QR");
         int k = Math.Min(m, n);
@@ -408,7 +408,7 @@ internal static class GenericLinalg<T>
     }
 
     /// <summary>Eigenvalues (ascending) and eigenvectors (columns) of one symmetric n×n block.</summary>
-    internal static void Eigh(T[] src, int offSrc, T[] w, int offW, T[] v, int offV, int n, bool upper)
+    internal static void Eigh([ReadOnlyOperand] T[] src, int offSrc, T[] w, int offW, T[] v, int offV, int n, bool upper)
     {
         EnsureSupported("Eigh");
         var a = new Real<T>[n * n];
@@ -525,7 +525,7 @@ internal static class GenericLinalg<T>
         /// <paramref name="v"/> the right eigenvectors as (re, im) columns — the layout of
         /// <see cref="EigDecomposition"/>.
         /// </summary>
-        internal void Solve(T[] src, int offSrc, T[] w, int offW, T[] v, int offV)
+        internal void Solve([ReadOnlyOperand] T[] src, int offSrc, T[] w, int offW, T[] v, int offV)
         {
             int n = _n;
             if (n == 0) return;
@@ -1102,7 +1102,7 @@ internal static class GenericLinalg<T>
     /// <summary>
     /// SVD of one m×n block: U (m×uCols), S (min(m,n), descending), Vᵀ (vRows×n).
     /// </summary>
-    internal static void Svd(T[] src, int offSrc, T[] u, int offU, T[] s, int offS, T[] vh, int offVh,
+    internal static void Svd([ReadOnlyOperand] T[] src, int offSrc, T[] u, int offU, T[] s, int offS, T[] vh, int offVh,
         int m, int n, int uCols, int vRows)
     {
         EnsureSupported("SVD");

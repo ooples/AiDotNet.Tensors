@@ -44,7 +44,7 @@ internal static class SvdWrapper
         int batch = 1;
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
 
-        var inData = input.Contiguous().GetDataArray();
+        var inData = ReadOnlyKernelArray.Of(input.Contiguous().ReadFlattened());
         using var uDataLease = U.LeaseArray();
         var uData = uDataLease.Array;
         using var sDataLease = S.LeaseArray();
@@ -131,7 +131,7 @@ internal static class SvdWrapper
     }
 
     private static void FullSingle<T>(
-        T[] src, int offSrc,
+        [ReadOnlyOperand] T[] src, int offSrc,
         T[] u, int offU, T[] s, int offS, T[] vh, int offVh,
         int m, int n, int uCols, int vRows)
         where T : unmanaged, IEquatable<T>, IComparable<T>

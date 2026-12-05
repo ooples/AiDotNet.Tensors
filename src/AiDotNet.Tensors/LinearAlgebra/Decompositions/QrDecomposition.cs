@@ -1,4 +1,5 @@
 using System;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 
@@ -37,7 +38,7 @@ internal static class QrDecomposition
         var R = new Tensor<T>(rShape);
         int batch = BatchSize(input._shape, rank);
 
-        var inData = input.Contiguous().GetDataArray();
+        var inData = ReadOnlyKernelArray.Of(input.Contiguous().ReadFlattened());
         using var qDataLease = Q.LeaseArray();
         var qData = qDataLease.Array;
         using var rDataLease = R.LeaseArray();
@@ -56,7 +57,7 @@ internal static class QrDecomposition
     }
 
     private static void ComputeSingle<T>(
-        T[] a, int offA, T[] q, int offQ, T[] r, int offR,
+        [ReadOnlyOperand] T[] a, int offA, T[] q, int offQ, T[] r, int offR,
         int m, int n, int qCols, bool computeQ)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
