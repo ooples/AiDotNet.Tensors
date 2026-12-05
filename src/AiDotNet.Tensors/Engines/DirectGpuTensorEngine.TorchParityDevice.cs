@@ -101,39 +101,13 @@ public partial class DirectGpuTensorEngine
     // to a common width by repeating a tap, which cannot change a maximum) are gathered into an [outputs, width]
     // matrix and max-reduced along its rows. Returns null to fall back when no backend or an unsupported precision.
     private (Tensor<T> Output, Tensor<int> Indices)? DeviceWindowMax<T>(Tensor<T> x, PoolPlan plan, string opName)
-        => DeviceWindowMaxCore(x, plan, opName, withIndices: true) is { Indices: { } indices } pooled
-            ? (pooled.Output, indices)
-            : null;
-
-    // The values alone of DeviceWindowMax: the row maxima stay resident (the host int indices need the argmax downloaded).
-    private Tensor<T>? DeviceWindowMaxValues<T>(Tensor<T> x, PoolPlan plan, string opName)
-        => DeviceWindowMaxCore(x, plan, opName, withIndices: false)?.Output;
-
-    private (Tensor<T> Output, Tensor<int>? Indices)? DeviceWindowMaxCore<T>(Tensor<T> x, PoolPlan plan, string opName,
-        bool withIndices)
     {
         using var __gpuOp = EnterGpuOp();
-        if (x.Length == 0 || !TryGetBackend(out _) || DirectGpuEngine.ShouldFallbackForPrecision<T>()) return null;
         try
         {
-            var table = WindowTapTable(x, plan, out int planeSize);
-            int dims = plan.OutputSize.Length, n = table.Length, width = 0;
-            int outPlane = plan.OutputSize.Aggregate(1, (a, b) => a * b);
-            foreach (var taps in table)
-            {
-                if (taps.Count == 0) return null;
-                width = Math.Max(width, taps.Count);
-            }
-            var flat = new int[n * width];
-            for (int o = 0; o < n; o++)
-            {
-                int planeBase = o / outPlane * planeSize;
-                var taps = table[o];
-                for (int j = 0; j < width; j++) flat[o * width + j] = planeBase + taps[Math.Min(j, taps.Count - 1)];
-            }
-            var gathered = Reshape(TensorTake(Reshape(x, new[] { x.Length }), new Tensor<int>(flat, new[] { n * width })), new[] { n, width });
-            var outShape = x._shape.Take(x.Rank - dims).Concat(plan.OutputSize).ToArray();
-            if (!withIndices) return (Reshape(ReduceMax(gathered, new[] { 1 }, false), outShape), null);
+            if (GatherPoolWindows(x, plan) is not { } windows) return null;
+            var (gathered, flat, width, outPlane, planeSize, outShape) = windows;
+            int n = gathered._shape[0];
             var values = ReduceMax(gathered, new[] { 1 }, false, out int[] arg);
             var indices = new int[n];
             for (int o = 0; o < n; o++)
@@ -148,6 +122,49 @@ public partial class DirectGpuTensorEngine
             GpuLaunchProbe.OnFallback(opName, ex);
             return null;
         }
+    }
+
+    // The values of DeviceWindowMax alone: a max-reduction with no argmax, so nothing leaves the device (the indexed
+    // form downloads the argmax to build its host-owned int indices).
+    private Tensor<T>? DeviceWindowMaxValues<T>(Tensor<T> x, PoolPlan plan, string opName)
+    {
+        using var __gpuOp = EnterGpuOp();
+        try
+        {
+            if (GatherPoolWindows(x, plan) is not { } windows) return null;
+            return Reshape(ReduceMax(windows.Gathered, new[] { 1 }, false), windows.OutShape);
+        }
+        catch (NotSupportedException ex) {
+            GpuLaunchProbe.OnFallback(opName, ex);
+            return null;
+        }
+    }
+
+    // The taps of every window of a pooling plan (built from shapes alone, padded to a common width by repeating a tap,
+    // which cannot change a maximum) gathered on the device into an [outputs, width] matrix. Null to fall back when no
+    // backend, an unsupported precision or an empty window.
+    private (Tensor<T> Gathered, int[] Flat, int Width, int OutPlane, int PlaneSize, int[] OutShape)? GatherPoolWindows<T>(
+        Tensor<T> x, PoolPlan plan)
+    {
+        if (x.Length == 0 || !TryGetBackend(out _) || DirectGpuEngine.ShouldFallbackForPrecision<T>()) return null;
+        var table = WindowTapTable(x, plan, out int planeSize);
+        int dims = plan.OutputSize.Length, n = table.Length, width = 0;
+        int outPlane = plan.OutputSize.Aggregate(1, (a, b) => a * b);
+        foreach (var taps in table)
+        {
+            if (taps.Count == 0) return null;
+            width = Math.Max(width, taps.Count);
+        }
+        var flat = new int[n * width];
+        for (int o = 0; o < n; o++)
+        {
+            int planeBase = o / outPlane * planeSize;
+            var taps = table[o];
+            for (int j = 0; j < width; j++) flat[o * width + j] = planeBase + taps[Math.Min(j, taps.Count - 1)];
+        }
+        var gathered = Reshape(TensorTake(Reshape(x, new[] { x.Length }), new Tensor<int>(flat, new[] { n * width })), new[] { n, width });
+        var outShape = x._shape.Take(x.Rank - dims).Concat(plan.OutputSize).ToArray();
+        return (gathered, flat, width, outPlane, planeSize, outShape);
     }
 
     /// <inheritdoc/>

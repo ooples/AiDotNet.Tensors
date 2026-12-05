@@ -542,7 +542,6 @@
 1	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.MuLawDecoding<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<int>, int)
 1	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.MuLawEncoding<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>, int)
 4	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.MultiHeadGraphAttention<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>, AiDotNet.Tensors.LinearAlgebra.Tensor<int>, AiDotNet.Tensors.LinearAlgebra.Tensor<int>, AiDotNet.Tensors.LinearAlgebra.Tensor<T>, AiDotNet.Tensors.LinearAlgebra.Tensor<T>, AiDotNet.Tensors.LinearAlgebra.Tensor<T>, double, bool, out AiDotNet.Tensors.LinearAlgebra.Tensor<T>)
-1	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.NanPresenceMask<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>)
 6	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.NativeAnalyticSignal<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>, double, double, double)
 3	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.NativeAtan2<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>, AiDotNet.Tensors.LinearAlgebra.Tensor<T>)
 10	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.NativeBatchedCavityForward<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>, AiDotNet.Tensors.LinearAlgebra.Tensor<AiDotNet.Tensors.LinearAlgebra.Complex<T>>, int)

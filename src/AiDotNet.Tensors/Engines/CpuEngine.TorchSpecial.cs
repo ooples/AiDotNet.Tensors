@@ -295,26 +295,11 @@ public partial class CpuEngine
     // (x with NaN replaced by 0 through a recorded where, 1/0 indicator of the non-NaN elements).
     private (Tensor<T> Kept, Tensor<T> Present) NonNanParts<T>(Tensor<T> tensor)
     {
-        // A graph records the mask as a node recomputed on every replay: built once while tracing, it froze the
-        // trace-time NaN positions into the plan, and a replay whose input had NaNs elsewhere summed them.
-        var present = GraphMode.IsActive
-            ? CaptureComparisonKernel(tensor, _ => NanPresenceMask(tensor), "NanPresenceMask")
-            : NanPresenceMask(tensor);
+        // x == x is false exactly for NaN. A recorded comparison, through IEngine so a device engine runs its kernel:
+        // the mask was built on the host from the values, so a compiled graph replayed the trace's NaN pattern as a
+        // constant (a live NaN then poisoned the sum) and a device engine downloaded the input to build it.
+        var present = ((IEngine)this).TensorEquals(tensor, tensor);
         return (TensorWhere(present, tensor, new Tensor<T>((int[])tensor._shape.Clone())), present);
-    }
-
-    // 1 where the element is a number, 0 where it is NaN.
-    private static Tensor<T> NanPresenceMask<T>(Tensor<T> tensor)
-    {
-        var ops = MathHelper.GetNumericOperations<T>();
-        var source = tensor.IsContiguous ? tensor : tensor.Contiguous();
-        var present = new Tensor<T>((int[])source._shape.Clone());
-        using var spanLease = source.Lease();
-        var span = spanLease.Span;
-        using var maskLease = present.LeaseWritable();
-        var mask = maskLease.Span;
-        for (int i = 0; i < span.Length; i++) mask[i] = double.IsNaN(ops.ToDouble(span[i])) ? ops.Zero : ops.One;
-        return present;
     }
 
     /// <inheritdoc/>

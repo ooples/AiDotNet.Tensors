@@ -233,9 +233,10 @@ public partial class DirectGpuTensorEngine
         var weights = GridSampleBackwardInput(
             ones, grid, ones.Shape.ToArray(),
             GridSampleMode.Bilinear, GridSamplePadding.Zeros, alignCorners: false);
-        // Splat weights are never negative, so their sign is the 1/0 "received any weight" mask. The scalar
-        // TensorGreaterThan has no device kernel and copied the whole weight field back to the host.
-        return TensorWhere(TensorSign(weights), weights, ones);
+        var ops = MathHelper.GetNumericOperations<T>();
+        // Through IEngine: the device comparison is an explicit interface member; the class-level overload is the host
+        // CpuEngine loop, which downloaded the accumulated weights.
+        return TensorWhere(((IEngine)this).TensorGreaterThan(weights, ops.Zero), weights, ones);
     }
 
     private Tensor<T> BuildForwardSplatGrid<T>(Tensor<T> flow)

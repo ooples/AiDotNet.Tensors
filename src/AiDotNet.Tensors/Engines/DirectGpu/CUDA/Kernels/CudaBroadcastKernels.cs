@@ -127,7 +127,20 @@ extern ""C"" __global__ __launch_bounds__(256) void pow_scalar(
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
-    output[idx] = powf(input[idx], exponent);
+    float x = input[idx];
+    // Under --use_fast_math powf is exp2(y * log2|x|): a negative base came back as |x|^y (no sign for an odd exponent,
+    // no NaN for a fractional one). C's pow: |x|^y with the sign restored for an odd integral exponent, NaN otherwise.
+    if (x < 0.0f) {
+        if (exponent == truncf(exponent)) {
+            float magnitude = powf(-x, exponent);
+            float half_exponent = fabsf(exponent) * 0.5f;
+            output[idx] = (half_exponent != floorf(half_exponent)) ? -magnitude : magnitude;
+        } else {
+            output[idx] = __int_as_float(0x7fc00000);
+        }
+    } else {
+        output[idx] = powf(x, exponent);
+    }
 }
 
 // ============================================================================
