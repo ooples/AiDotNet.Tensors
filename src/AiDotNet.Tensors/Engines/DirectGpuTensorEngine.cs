@@ -2379,6 +2379,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         var backingArray = view.GetBackingArrayForCacheLookupUnsafe();
         if (backingArray is null) return null;
+        // An empty array has nothing to read: the shared zero buffer (the size checks below would reject it).
+        if (backingArray.Length == 0) return GetOrCreateZeroScalarBuffer(backend);
         int hostVersion = view.GpuCacheVersion;
         lock (_persistentBufferLock)
         {
@@ -5548,7 +5550,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         if (param is null || typeof(T) != typeof(float) || !TryGetBackend(out var backend)) return;
         var arr = param.GetBackingArrayForCacheLookupUnsafe();
-        if (arr is not float[] farr) return;
+        // An empty parameter has no device state to keep; it is never bound to the shared zero buffer.
+        if (arr is not float[] farr || farr.Length == 0) return;
         // A view (a ParameterBuffer parameter, a tensor at an offset into its array, or a strided one): the buffer
         // cached for the array starts at element 0, not at the view, so binding it made every reader of the binding
         // (the resident forward, GetWeightBufferPreferResident, the compiled step's optimizer) use another parameter's

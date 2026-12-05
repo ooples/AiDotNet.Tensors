@@ -12,6 +12,7 @@ public partial class DirectGpuTensorEngine
 {
     private static readonly ConditionalWeakTable<int[], ConcurrentDictionary<IDirectGpuBackend, IGpuBuffer>> s_cachedPackedCsrBuffers = new();
     private static readonly ConditionalWeakTable<IDirectGpuBackend, StrongBox<IGpuBuffer?>> s_cachedZeroScalarBuffers = new();
+    private static readonly ConcurrentDictionary<(string Op, Type Exception), byte> s_loggedGpuFallbacks = new();
 
     private static IGpuBuffer GetOrCreatePackedCsrBuffer(
         IDirectGpuBackend backend,
@@ -245,8 +246,11 @@ public partial class DirectGpuTensorEngine
         // Debug.WriteLine alone is compiled out there, which left a sparse-linear step silently on the host
         // kernel (and its host read silently aborting CUDA graph capture).
         GpuLaunchProbe.OnFallback(opName, ex);
-        System.Diagnostics.Trace.TraceWarning(
-            $"[DirectGpuTensorEngine.{opName}] GPU dispatch failed, falling back to CPU: {ex.GetType().Name}: {ex.Message}");
+        // A backend that cannot run an op fails the same way on every call: the warning is written once per op and
+        // exception type (the probe above counts every occurrence).
+        if (s_loggedGpuFallbacks.TryAdd((opName, ex.GetType()), 0))
+            System.Diagnostics.Trace.TraceWarning(
+                $"[DirectGpuTensorEngine.{opName}] GPU dispatch failed, falling back to CPU: {ex.GetType().Name}: {ex.Message}");
     }
 
     private static void ValidateLoRA(
