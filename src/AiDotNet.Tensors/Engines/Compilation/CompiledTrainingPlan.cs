@@ -14163,13 +14163,14 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // tensor alloc compounds × 10 sampling steps per Predict.
         //
         // SavedState layout for ConvTranspose2D (set at CpuEngine.ConvTranspose2D
-        // record-site): [int[] stride, int[] padding]. Output-padding defaults to
-        // {0,0} since the compiled plan only replays the exact traced graph; if
-        // the trace ever runs with non-zero outputPadding the GraphMode recording
-        // captures it in a different SavedState layout that this case won't match,
-        // and we fall through to the generic recorded closure.
+        // record-site): [int[] stride, int[] padding]. The output padding is not
+        // saved, so it is recovered from the traced output's shape: it is the
+        // amount by which the output exceeds (in - 1) * stride - 2 * padding + k.
+        // (Replaying with {0,0} wrote a [.., H - op, W - op] result into the larger
+        // traced buffer: TensorConvTranspose1D with outputPadding 1 failed every replay.)
         if (step.OpType == OpType.ConvTranspose2D && step.Inputs.Length == 2
             && step.Inputs[0].IsContiguous && step.Inputs[1].IsContiguous
+            && step.Inputs[0].Rank == 4 && step.Inputs[1].Rank == 4 && step.OutputBuffer.Rank == 4
             && step.SavedState is { Length: >= 2 }
             && step.SavedState[0] is int[] convTStride
             && step.SavedState[1] is int[] convTPadding)
@@ -14179,7 +14180,11 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var o = step.OutputBuffer;
             var capStride = convTStride;
             var capPadding = convTPadding;
-            var capOutPad = new[] { 0, 0 };
+            var capOutPad = new[]
+            {
+                o._shape[2] - ((inp._shape[2] - 1) * convTStride[0] - 2 * convTPadding[0] + kernel._shape[2]),
+                o._shape[3] - ((inp._shape[3] - 1) * convTStride[1] - 2 * convTPadding[1] + kernel._shape[3]),
+            };
             return eng =>
             {
                 if (eng.TryGet<CpuEngine>(out var cpuEng) && !eng.SupportsGpu)

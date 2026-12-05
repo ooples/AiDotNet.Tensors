@@ -28991,6 +28991,18 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int ea = axis < 0 ? rank + axis : axis;
         if (ea != rank - 1)
         {
+            // Any other axis: move it last on the device, run the row kernel, move it back, and record one node on the
+            // input (its backward reduces along the saved axis). This used to fall to the CPU, a host round trip for
+            // e.g. softmin over the batch axis. Graph capture keeps the base path, which records the softmax node.
+            if (ea >= 0 && input.Length > 0 && !Compilation.GraphMode.IsActive)
+            {
+                Tensor<T> moved;
+                using (new Autodiff.NoGradScope<T>())
+                    moved = AlongLastAxis(input, ea, t => Softmax(t, -1));
+                Autodiff.DifferentiableOps.RecordUnary("Softmax", moved, input,
+                    Autodiff.BackwardFunctions<T>.SoftmaxBackward, new object[] { axis });
+                return moved;
+            }
             if (ThrowOnGpuKernelFallback)
                 throw new NotSupportedException("The direct GPU softmax route supports only the last axis.");
             return base.Softmax(input, axis);

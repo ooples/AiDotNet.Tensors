@@ -580,7 +580,6 @@
 9	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.NativeWidebandFeatures<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>, int, int)
 1	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.Negate<T>(AiDotNet.Tensors.LinearAlgebra.Vector<T>)
 13	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.Nms<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>, AiDotNet.Tensors.LinearAlgebra.Tensor<T>, double)
-1	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.NonNanParts<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>)
 2	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.Norm<T>(AiDotNet.Tensors.LinearAlgebra.Vector<T>)
 1	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.OctonionMatMulTensor<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>, AiDotNet.Tensors.LinearAlgebra.Tensor<T>)
 3	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.OctonionMultiplyInPlace<T>(T[], T[], T[], AiDotNet.Tensors.Interfaces.INumericOperations<T>)

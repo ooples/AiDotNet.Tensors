@@ -571,7 +571,21 @@ kernel void pow_scalar(
     constant uint& size [[buffer(3)]],
     uint gid [[thread_position_in_grid]])
 {
-    if (gid < size) output[gid] = pow(input[gid], exponent);
+    if (gid >= size) return;
+    float x = input[gid];
+    // MSL pow is undefined for a negative base. An integral exponent is valid there (C's pow): evaluate |x|^exponent
+    // and restore the sign for an odd one; a fractional exponent of a negative base is NaN.
+    if (x < 0.0f) {
+        if (exponent == trunc(exponent)) {
+            float magnitude = pow(-x, exponent);
+            float half_exponent = fabs(exponent) * 0.5f;
+            output[gid] = (half_exponent != floor(half_exponent)) ? -magnitude : magnitude;
+        } else {
+            output[gid] = NAN;
+        }
+    } else {
+        output[gid] = pow(x, exponent);
+    }
 }
 
 kernel void sub_scalar(

@@ -397,11 +397,14 @@ public partial class CpuEngine
     private Tensor<T> PNorm<T>(Tensor<T> x, double p, int[] axes, bool keepDims)
     {
         var ops = MathHelper.GetNumericOperations<T>();
+        // Square, pow and scalar-minus through IEngine: a device engine implements them as explicit interface members,
+        // and the class-level overloads are the host loops, which downloaded the device sum.
+        IEngine engine = this;
         if (p == 1) return ReduceSum(TensorAbs(x), axes, keepDims);
-        var sum = ReduceSum(p == 2 ? TensorSquare(x) : TensorPow(TensorAbs(x), ops.FromDouble(p)), axes, keepDims);
-        var zeroMask = ScalarMinusTensor(ops.One, TensorSign(sum));
+        var sum = ReduceSum(p == 2 ? engine.TensorSquare(x) : engine.TensorPow(TensorAbs(x), ops.FromDouble(p)), axes, keepDims);
+        var zeroMask = engine.ScalarMinusTensor(ops.One, TensorSign(sum));
         var shifted = TensorAdd(sum, zeroMask);
-        var root = p == 2 ? TensorSqrt(shifted) : TensorPow(shifted, ops.FromDouble(1 / p));
+        var root = p == 2 ? TensorSqrt(shifted) : engine.TensorPow(shifted, ops.FromDouble(1 / p));
         return TensorSubtract(root, zeroMask);
     }
 
@@ -414,10 +417,10 @@ public partial class CpuEngine
         var ops = MathHelper.GetNumericOperations<T>();
         var others = Enumerable.Range(0, tensor.Rank).Where(k => k != d).ToArray();
         var norm = others.Length == 0 ? TensorAbs(tensor) : PNorm(tensor, p, others, keepDims: true);
-        // Slices over maxNorm are scaled by maxNorm / (norm + 1e-7) (PyTorch's epsilon), the rest by 1.
-        using var normKeep1 = new KeepAliveScope(norm);
-        var normValues = norm.AsSpanUnmarked().ToArray();
-        var over = FromDoubles<T>((int[])norm._shape.Clone(), i => ops.ToDouble(normValues[i]) > maxNorm ? 1 : 0);
+        // Slices over maxNorm are scaled by maxNorm / (norm + 1e-7) (PyTorch's epsilon), the rest by 1. The mask is a
+        // recorded comparison, through IEngine so a device engine runs its kernel: reading the norm back to build it was
+        // a host copy of a device result, and under graph capture it read the lazy placeholder (a stale constant).
+        var over = ((IEngine)this).TensorGreaterThan(norm, ops.FromDouble(maxNorm));
         var limited = TensorDivide(TensorFullLike(norm, ops.FromDouble(maxNorm)), TensorAddScalar(norm, ops.FromDouble(1e-7)));
         var factor = TensorWhere(over, limited, TensorOnesLike(norm));
         return TensorMultiply(tensor, TensorBroadcastTo(factor, (int[])tensor._shape.Clone()));
