@@ -158,6 +158,9 @@ public sealed unsafe partial class VulkanBackend : IMoeKernelBackend
 
     bool IMoeKernelBackend.MoeKernelsReady => MoeKernelsBuilt(ref _moeReady, bf16Weights: false, "Vulkan fused MoE kernels");
 
+    // The fused MoE GEMMs run the portable kernels here.
+    bool IMoeKernelBackend.TryLaunchMoeGemm(string gemm, in MoeShape s, IGpuBuffer[] buffers) => false;
+
     void IMoeKernelBackend.LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints)
     {
         var push = new uint[ints.Length];

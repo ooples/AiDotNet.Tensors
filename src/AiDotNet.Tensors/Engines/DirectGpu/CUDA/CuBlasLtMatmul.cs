@@ -208,6 +208,40 @@ public sealed class CuBlasLtMatmul : IDisposable
     // per problem is what keeps a process's results reproducible.
     private readonly Dictionary<LtProblem, CublasLtMatmulHeuristicResult> _algoCache = new();
 
+    // The recorded rank of each tuning class (TuningClass), so a new problem in a class already chosen costs only the
+    // heuristic call: no disk lookup, no timing. Guarded by _algoCache's lock.
+    private readonly Dictionary<LtProblem, int> _classRank = new();
+
+    private int _measuredClasses;
+
+    /// <summary>How many tuning classes this wrapper has timed (for tests).</summary>
+    internal int MeasuredClassCount => System.Threading.Volatile.Read(ref _measuredClasses);
+
+    /// <summary>
+    /// The tuning class of a problem: its sizes and leading dimensions rounded up to a quarter-octave grid (exact up
+    /// to 16), plus whether each leading dimension is a multiple of four floats. Problems whose sizes vary from call to
+    /// call -- a grouped GEMM's per-group rows, a variable batch -- would otherwise each be timed and recorded as a new
+    /// problem (thousands of them, each with a disk lookup, eight timed candidates and a file write); one class
+    /// covers sizes within about 19% of each other. A class is timed once, at its grid point (TimeGridProblem), and that
+    /// rank is the one every problem of the class runs.
+    /// </summary>
+    internal static int TuningBucket(int x)
+    {
+        if (x <= 16) return x;
+        int e = 0;
+        for (int v = x; v > 1; v >>= 1) e++;          // floor(log2 x)
+        int step = 1 << (e - 2);                       // four grid points per octave
+        return checked((x + step - 1) / step * step);
+    }
+
+    private static LtProblem TuningClass(in LtProblem p)
+    {
+        int align = (p.Lda % 4 == 0 ? 1 : 0) | (p.Ldb % 4 == 0 ? 2 : 0) | (p.Ldd % 4 == 0 ? 4 : 0);
+        return new LtProblem(p.TransA, p.TransB, TuningBucket(p.M), TuningBucket(p.N), TuningBucket(p.K),
+            TuningBucket(p.Lda), TuningBucket(p.Ldb), TuningBucket(p.Ldd) * 8 + align, p.ComputeType, p.WorkspaceBytes,
+            p.Deterministic);
+    }
+
     /// <summary>The operands of the call that first meets a problem, for timing the heuristic's candidates on it.</summary>
     private readonly record struct MeasuredProblem(IntPtr A, IntPtr B, int Ldd, int N, float Alpha, float Beta,
         IntPtr Workspace, IntPtr Stream);
@@ -240,7 +274,8 @@ public sealed class CuBlasLtMatmul : IDisposable
     private (Helpers.Autotune.KernelId Id, Helpers.Autotune.ShapeProfile Shape) AutotuneKey(in LtProblem p)
     {
         ulong version = CuBlasLtNative.cublasLtGetVersion().ToUInt64();
-        var id = new Helpers.Autotune.KernelId("cublaslt-sgemm", $"{DeviceIdentity}-lt{version}-{p.ComputeType}");
+        // "-class": the record is a tuning class's (TuningClass), not one exact problem's as before.
+        var id = new Helpers.Autotune.KernelId("cublaslt-sgemm-class", $"{DeviceIdentity}-lt{version}-{p.ComputeType}");
         var shape = new Helpers.Autotune.ShapeProfile(p.TransA ? 1 : 0, p.TransB ? 1 : 0, p.M, p.N, p.K, p.Lda, p.Ldb, p.Ldd,
             checked((int)(p.WorkspaceBytes >> 10)));
         return (id, shape);
@@ -273,22 +308,45 @@ public sealed class CuBlasLtMatmul : IDisposable
             chosen = results[0];
             if (!tune || found < 2) return CublasStatus.Success;
 
-            var (id, shape) = AutotuneKey(key);
-            if (Helpers.Autotune.AutotuneCache.Lookup(id, shape) is { } recorded
+            // The choice is made once per tuning class: in this process (_classRank), from the record of an earlier
+            // process, or by timing this problem's candidates and recording the winner's rank for the class.
+            var cls = TuningClass(key);
+            bool known;
+            int rank;
+            lock (_algoCache) known = _classRank.TryGetValue(cls, out rank);
+            var (id, shape) = AutotuneKey(cls);
+            if (!known
+                && Helpers.Autotune.AutotuneCache.Lookup(id, shape) is { } recorded
                 && recorded.Variant.StartsWith("rank:", StringComparison.Ordinal)
                 && int.TryParse(recorded.Variant.Substring(5), System.Globalization.NumberStyles.None,
-                    System.Globalization.CultureInfo.InvariantCulture, out int rank)
-                && rank < found && results[rank].State == CublasStatus.Success)
+                    System.Globalization.CultureInfo.InvariantCulture, out rank))
             {
-                chosen = results[rank];
+                known = true;
+                lock (_algoCache) _classRank[cls] = rank;
+            }
+            if (known)
+            {
+                // A class's rank this problem's heuristic list cannot run keeps the heuristic's first choice; the class
+                // is not re-timed, which would change the record every other problem of the class reads.
+                if (rank < found && results[rank].State == CublasStatus.Success) chosen = results[rank];
                 return CublasStatus.Success;
             }
 
             // A capture cannot time; the heuristic's first choice runs and nothing is recorded, so the next
-            // uncaptured call of this problem in a later process still measures.
+            // uncaptured call of this class still measures.
             if (IsCapturing(problem.Stream)) return CublasStatus.Success;
-            int best = Fastest(opDesc, aDesc, bDesc, dDesc, results, found, problem, workspaceSizeInBytes, out float bestMs);
-            chosen = results[best];
+            // The class is timed at its grid point (TimeGridProblem), so its record does not depend on which of its
+            // problems a process met first. Only when the grid problem cannot be timed is this problem timed instead.
+            if (!TimeGridProblem(opDesc, preference, key, requested, problem, workspaceSizeInBytes, out int best,
+                    out float bestMs))
+            {
+                best = Fastest(opDesc, aDesc, bDesc, dDesc, results, found, problem, workspaceSizeInBytes, out bestMs);
+                LastTimedShape = (key.M, key.N, key.K);
+            }
+            System.Threading.Interlocked.Increment(ref _measuredClasses);
+            // As for a known class, a winning rank this problem's list cannot run keeps the heuristic's first choice for
+            // this problem; the class's record is still the grid point's winner.
+            chosen = best < found && results[best].State == CublasStatus.Success ? results[best] : results[0];
             bool stored = bestMs < float.MaxValue
                 && Helpers.Autotune.AutotuneCache.TryStore(id, shape,
                     new Helpers.Autotune.KernelChoice { Variant = "rank:" + best.ToString(System.Globalization.CultureInfo.InvariantCulture), MeasuredTimeMs = bestMs });
@@ -297,11 +355,90 @@ public sealed class CuBlasLtMatmul : IDisposable
             // by the next process, so under GpuDeterminism the heuristic's fixed first choice runs instead. Tuning is
             // not simply disabled under determinism: determinism is on by default, so that would disable it for all.
             if (!stored && key.Deterministic) chosen = results[0];
+            else
+            {
+                // Two threads that time the same new class keep the first rank recorded here.
+                lock (_algoCache)
+                {
+                    if (_classRank.TryGetValue(cls, out int first)) { if (first < found && results[first].State == CublasStatus.Success) chosen = results[first]; }
+                    else _classRank[cls] = best;
+                }
+            }
             return CublasStatus.Success;
         }
         finally
         {
             CuBlasLtNative.cublasLtMatmulPreferenceDestroy(preference);
+        }
+    }
+
+    /// <summary>The (m, n, k) of the problem this wrapper last timed (for tests).</summary>
+    internal (int M, int N, int K) LastTimedShape { get; private set; }
+
+    /// <summary>
+    /// A leading dimension of a class's grid problem: the class's rounded-up value, at least the grid problem's rows,
+    /// with the source problem's four-float alignment kept (the heuristic's candidates depend on it).
+    /// </summary>
+    internal static int GridLeadingDimension(int ld, int gridRows)
+    {
+        int g = Math.Max(TuningBucket(ld), gridRows);
+        if (ld % 4 == 0) g = checked((g + 3) / 4 * 4);
+        else if (g % 4 == 0) g = checked(g + 1);
+        return g;
+    }
+
+    /// <summary>
+    /// Times the heuristic's candidates on a tuning class's grid problem: the class's sizes (each rounded up to its
+    /// grid point, so the class's largest problem) on zeroed scratch operands, with the source problem's
+    /// transposes, compute type, workspace and alignment. The winner's rank in the grid problem's heuristic list is
+    /// the class's choice, whichever of its problems a process meets first. Returns false (nothing timed) when the
+    /// grid problem cannot be set up, so the caller times its own problem instead.
+    /// </summary>
+    private unsafe bool TimeGridProblem(IntPtr opDesc, IntPtr preference, in LtProblem p, int requested,
+        MeasuredProblem source, ulong workspaceSizeInBytes, out int best, out float bestMs)
+    {
+        best = 0;
+        bestMs = float.MaxValue;
+        int m = TuningBucket(p.M), n = TuningBucket(p.N), k = TuningBucket(p.K);
+        int rowsA = p.TransA ? k : m, colsA = p.TransA ? m : k;
+        int rowsB = p.TransB ? n : k, colsB = p.TransB ? k : n;
+        int lda = GridLeadingDimension(p.Lda, rowsA), ldb = GridLeadingDimension(p.Ldb, rowsB);
+        int ldd = GridLeadingDimension(p.Ldd, m);
+        ulong bytesA = (ulong)lda * (ulong)colsA * sizeof(float), bytesB = (ulong)ldb * (ulong)colsB * sizeof(float);
+        IntPtr aDesc = IntPtr.Zero, bDesc = IntPtr.Zero, dDesc = IntPtr.Zero, a = IntPtr.Zero, b = IntPtr.Zero;
+        try
+        {
+            if (CuBlasLtNative.cublasLtMatrixLayoutCreate(out aDesc, CublasDataType.Float32, (ulong)rowsA, (ulong)colsA, lda)
+                    != CublasStatus.Success
+                || CuBlasLtNative.cublasLtMatrixLayoutCreate(out bDesc, CublasDataType.Float32, (ulong)rowsB, (ulong)colsB, ldb)
+                    != CublasStatus.Success
+                || CuBlasLtNative.cublasLtMatrixLayoutCreate(out dDesc, CublasDataType.Float32, (ulong)m, (ulong)n, ldd)
+                    != CublasStatus.Success)
+                return false;
+            var results = stackalloc CublasLtMatmulHeuristicResult[requested];
+            if (CuBlasLtNative.cublasLtMatmulAlgoGetHeuristic(_handle, opDesc, aDesc, bDesc, dDesc, dDesc,
+                    preference, requested, results, out int found) != CublasStatus.Success
+                || found < 1 || results[0].State != CublasStatus.Success)
+                return false;
+            if (CudaAccountedMemory.Alloc(out a, bytesA) != CudaResult.Success
+                || CudaAccountedMemory.Alloc(out b, bytesB) != CudaResult.Success
+                || CudaNativeBindings.cuMemsetD8Async(a, 0, bytesA, source.Stream) != CudaResult.Success
+                || CudaNativeBindings.cuMemsetD8Async(b, 0, bytesB, source.Stream) != CudaResult.Success)
+                return false;
+            var grid = new MeasuredProblem(a, b, ldd, n, source.Alpha, 0f, source.Workspace, source.Stream);
+            best = Fastest(opDesc, aDesc, bDesc, dDesc, results, found, grid, workspaceSizeInBytes, out bestMs);
+            LastTimedShape = (m, n, k);
+            return true;
+        }
+        finally
+        {
+            // Fastest waits for its timed calls before returning; the memsets are on the same stream, before them.
+            if (a != IntPtr.Zero || b != IntPtr.Zero) CudaNativeBindings.cuStreamSynchronize(source.Stream);
+            if (b != IntPtr.Zero) CudaAccountedMemory.Free(b);
+            if (a != IntPtr.Zero) CudaAccountedMemory.Free(a);
+            if (dDesc != IntPtr.Zero) CuBlasLtNative.cublasLtMatrixLayoutDestroy(dDesc);
+            if (bDesc != IntPtr.Zero) CuBlasLtNative.cublasLtMatrixLayoutDestroy(bDesc);
+            if (aDesc != IntPtr.Zero) CuBlasLtNative.cublasLtMatrixLayoutDestroy(aDesc);
         }
     }
 

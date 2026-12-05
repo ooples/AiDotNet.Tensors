@@ -80,6 +80,86 @@ public sealed class GroupedRowsMatMulGpuTests : IClassFixture<GpuCpuCorrectnessF
         Assert.All(w.ToArray(), x => Assert.Equal(0f, x));
     }
 
+    // CUDA runs a grouped GEMM as one kernel launch that reads the offsets on the device, so its launch count does not
+    // grow with the number of groups (the per-group vendor-BLAS path issued one GEMM per non-empty group). Sizes are
+    // off the 64-wide tile grid, groups are unbalanced with empty ones, and rows past the last offset must be zero.
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Cuda_GroupedGemm_IsOneLaunchWhateverTheGroupCount_AndMatchesReference(bool transposeB)
+    {
+        Skip.IfNot(_fixture.IsGpuReady, "No DirectGpu backend available on this system.");
+        Skip.IfNot(_fixture.Gpu.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend, "CUDA-only kernel path.");
+        int k = 66, n = 70;
+        long LaunchesFor(int groups, out double maxErr)
+        {
+            var ends = new int[groups];
+            int rows = 0;
+            for (int i = 0; i < groups; i++) { rows += (i * 37) % 7 == 3 ? 0 : (i * 53) % 90; ends[i] = rows; }
+            int m = rows + 5;
+            var a = Ref.Random(31 + groups, m, k);
+            var b = transposeB ? Ref.Random(32 + groups, groups, n, k) : Ref.Random(32 + groups, groups, k, n);
+            _fixture.Gpu.GroupedRowsMatMul(a, b, ends, transposeB).ToArray(); // compile and warm
+            long before = GpuLaunchProbe.Count;
+            var y = _fixture.Gpu.GroupedRowsMatMul(a, b, ends, transposeB);
+            long launches = GpuLaunchProbe.Count - before;
+            var expected = Ref.Reference(a, b, ends, transposeB);
+            var got = y.ToArray();
+            maxErr = 0;
+            for (int i = 0; i < expected.Length; i++) maxErr = System.Math.Max(maxErr, System.Math.Abs(expected[i] - got[i]));
+            return launches;
+        }
+        long few = LaunchesFor(4, out double errFew);
+        long many = LaunchesFor(64, out double errMany);
+        Assert.True(errFew < 1e-3 && errMany < 1e-3, $"max abs error {errFew} (4 groups), {errMany} (64 groups)");
+        Assert.True(few >= 1 && many == few, $"{few} launches for 4 groups but {many} for 64.");
+        AssertNoHostFallback();
+    }
+
+    // Every tile shape the autotuner can pick accumulates in the same order, so each gives the same bits as the default
+    // (and matches the reference) - forward with and without transB, and the weight gradient, at ragged sizes.
+    [SkippableFact]
+    public void Cuda_GroupedGemm_EveryTileShape_IsBitIdenticalToTheDefault()
+    {
+        Skip.IfNot(_fixture.IsGpuReady, "No DirectGpu backend available on this system.");
+        Skip.IfNot(_fixture.Gpu.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend, "CUDA-only kernel path.");
+        var ends = new[] { 0, 37, 37, 160, 291, 300 };
+        int m = 305, k = 66, n = 70;
+        var a = Ref.Random(41, m, k);
+        var b = Ref.Random(42, ends.Length, k, n);
+        var bt = Ref.Random(43, ends.Length, n, k);
+        var c = Ref.Random(44, m, n);
+        var previous = AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.GroupedGemmForcedTile;
+        try
+        {
+            float[][] Run(int tile)
+            {
+                AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.GroupedGemmForcedTile = tile;
+                return new[]
+                {
+                    _fixture.Gpu.GroupedRowsMatMul(a, b, ends, false).ToArray(),
+                    _fixture.Gpu.GroupedRowsMatMul(a, bt, ends, true).ToArray(),
+                    _fixture.Gpu.GroupedRowsWeightGrad(a, c, ends).ToArray(),
+                };
+            }
+            var baseline = Run(0);
+            Ref.AssertClose(Ref.Reference(a, b, ends, false), new Tensor<float>(baseline[0], new[] { m, n }), 1e-4, "y");
+            int shapes = System.Math.Max(AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels.CudaGroupedGemmKernels.ForwardTiles.Length,
+                AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels.CudaGroupedGemmKernels.WeightGradTiles.Length);
+            for (int tile = 1; tile < shapes; tile++)
+            {
+                var got = Run(tile);
+                for (int o = 0; o < got.Length; o++)
+                    Assert.True(baseline[o].SequenceEqual(got[o]), $"tile {tile}: output {o} differs from the default tile");
+            }
+        }
+        finally
+        {
+            AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.GroupedGemmForcedTile = previous;
+        }
+        AssertNoHostFallback();
+    }
+
     [SkippableTheory]
     [InlineData(0)]
     [InlineData(1)]

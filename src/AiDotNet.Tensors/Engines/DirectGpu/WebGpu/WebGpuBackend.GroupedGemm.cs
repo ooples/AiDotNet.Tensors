@@ -6,7 +6,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
 
 // The jagged-rows grouped GEMM (IGroupedGemmBackend) on WebGPU, through PortableGroupedGemm and the WGSL restatement of
 // GroupedGemmKernelTemplate (WebGpuGroupedGemmKernels), built on first need.
-public sealed partial class WebGpuBackend : IGroupedGemmBackend
+public sealed partial class WebGpuBackend : IGroupedGemmBackend, IDeviceOffsetsGroupedGemmBackend
 {
     private const string GroupedGemmModulePrefix = "GroupedGemm_";
     // 0 not yet asked, 1 ready, 2 declined.
@@ -61,5 +61,15 @@ public sealed partial class WebGpuBackend : IGroupedGemmBackend
 
     bool IGroupedGemmBackend.TryGroupedRowsWeightGrad(IGpuBuffer a, IGpuBuffer c, IGpuBuffer w, int[] ends, int m, int k, int n)
         => GroupedGemmReady && PortableGroupedGemm.TryWeightGrad(this, LaunchGroupedGemm, a, c, w, ends, m, k, n);
+
+    bool IDeviceOffsetsGroupedGemmBackend.TryGroupedRowsGemmFloatEnds(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, IGpuBuffer floatEnds,
+        int groups, int m, int n, int k, bool transposeB, IGpuBuffer? gatherIndices, int aRows, bool relu)
+        => GroupedGemmReady && PortableGroupedGemm.TryForwardFloatEnds(LaunchGroupedGemm, a, b, y, floatEnds, groups, m, n, k, transposeB,
+            gatherIndices, aRows, relu);
+
+    bool IDeviceOffsetsGroupedGemmBackend.TryGroupedRowsWeightGradFloatEnds(IGpuBuffer a, IGpuBuffer c, IGpuBuffer w, IGpuBuffer floatEnds,
+        int groups, int m, int k, int n, IGpuBuffer? gatherIndices, int aRows)
+        => GroupedGemmReady && PortableGroupedGemm.TryWeightGradFloatEnds(LaunchGroupedGemm, a, c, w, floatEnds, groups, m, k, n,
+            gatherIndices, aRows);
 }
 #endif
