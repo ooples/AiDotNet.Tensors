@@ -63,12 +63,14 @@ internal static class MoeKernelTemplate
         "UFLOAT(((UBITS(" + buffer + "[(" + index + ") >> 1]) >> (((" + index + ") & 1) * 16)) & 0xFFFFu) << 16)";
 
     /// <summary>Shared floats of a tensor-core GEMM group: A 64 x (16 + 4) and B 16 x (64 + 8).</summary>
-    private const int TensorCoreSharedFloats = 64 * 20 + 16 * 72;
+    // One staged slice of the tensor-core GEMM: A 64 x 16 (rows padded to 20) and B 16 x 64 (rows padded to 72).
+    private const int TensorCoreStageFloats = 64 * 20 + 16 * 72;
+
 
     // GEMM over expert-grouped rows: rows [0, M), columns [0, N), reduction [0, Kd). loadA(arow, acol), loadB(brow, bcol)
     // (b's expert is g) and store(row, col, v) are expressions/statements in the body conventions; transposedB stages b
     // so that consecutive threads read consecutive reduction indices (b stored [.., n, k]).
-    private static string GroupedRowsBody(string loadA, string loadB, string store, bool transposedB) => @"
+    private static string GroupedRowsBody(string loadA, string loadB, string store, bool transposedB, bool prefetch) => @"
     int tid = lid;
     int t = grp + tileBase;
     int rt = t / tilesN;
@@ -94,6 +96,79 @@ internal static class MoeKernelTemplate
         int r1 = ge < rowHi ? ge : rowHi;
         if (r1 > r0)
         {
+" + (prefetch ? @"
+            // Register-prefetched double buffering (one barrier per slice); same operands and k order as single buffering.
+            float va[4], vb[4];
+            {
+                int k0 = 0;
+                for (int q = 0; q < 4; q++)
+                {
+                    int idx = tid + q * 256;
+                    int ar = idx / 16;
+                    int ak = idx - ar * 16;
+                    int arow = row0 + ar, acol = k0 + ak;
+                    va[q] = (arow >= r0 && arow < r1 && acol < Kd) ? (" + loadA + @") : 0.0f;
+                    int bc = 0, bk = 0;
+                    " + (transposedB ? "bc = idx / 16; bk = idx - bc * 16;" : "bk = idx / 64; bc = idx - bk * 64;") + @"
+                    int bcol = col0 + bc, brow = k0 + bk;
+                    vb[q] = (bcol < N && brow < Kd) ? (" + loadB + @") : 0.0f;
+                }
+                for (int q = 0; q < 4; q++)
+                {
+                    int idx = tid + q * 256;
+                    int bc = 0, bk = 0;
+                    " + (transposedB ? "bc = idx / 16; bk = idx - bc * 16;" : "bk = idx / 64; bc = idx - bk * 64;") + @"
+                    sm[0 + idx] = va[q];
+                    sm[0 + 1024 + bk * 64 + bc] = vb[q];
+                }
+            }
+            BARRIER();
+            int sb = 0;
+            for (int k0 = 0; k0 < Kd; k0 += 16)
+            {
+                bool more = k0 + 16 < Kd;
+                if (more)
+                {
+                    for (int q = 0; q < 4; q++)
+                    {
+                        int idx = tid + q * 256;
+                        int ar = idx / 16;
+                        int ak = idx - ar * 16;
+                        int arow = row0 + ar, acol = (k0 + 16) + ak;
+                        va[q] = (arow >= r0 && arow < r1 && acol < Kd) ? (" + loadA + @") : 0.0f;
+                        int bc = 0, bk = 0;
+                        " + (transposedB ? "bc = idx / 16; bk = idx - bc * 16;" : "bk = idx / 64; bc = idx - bk * 64;") + @"
+                        int bcol = col0 + bc, brow = (k0 + 16) + bk;
+                        vb[q] = (bcol < N && brow < Kd) ? (" + loadB + @") : 0.0f;
+                    }
+                }
+                for (int kk = 0; kk < 16; kk++)
+                {
+                    for (int i = 0; i < 4; i++)
+                    {
+                        int orow = row0 + tr * 4 + i;
+                        if (orow < r0 || orow >= r1) continue;
+                        float av = sm[sb + (tr * 4 + i) * 16 + kk];
+                        for (int j = 0; j < 4; j++)
+                            acc[i * 4 + j] = FMA(av, sm[sb + 1024 + kk * 64 + tc * 4 + j], acc[i * 4 + j]);
+                    }
+                }
+                if (more)
+                {
+                    for (int q = 0; q < 4; q++)
+                    {
+                        int idx = tid + q * 256;
+                        int bc = 0, bk = 0;
+                        " + (transposedB ? "bc = idx / 16; bk = idx - bc * 16;" : "bk = idx / 64; bc = idx - bk * 64;") + @"
+                        sm[(2048 - sb) + idx] = va[q];
+                        sm[(2048 - sb) + 1024 + bk * 64 + bc] = vb[q];
+                    }
+                }
+                BARRIER();
+                sb = 2048 - sb;
+            }
+        }
+" : @"
             for (int k0 = 0; k0 < Kd; k0 += 16)
             {
                 for (int q = 0; q < 4; q++)
@@ -123,6 +198,7 @@ internal static class MoeKernelTemplate
                 BARRIER();
             }
         }
+") + @"
         g++;
     }
     for (int i = 0; i < 4; i++)
@@ -145,7 +221,7 @@ internal static class MoeKernelTemplate
     // mma.sync products (fp32 accumulate). Rows of other experts are staged as zeros; each pass starts from a zero
     // accumulator and stores only its own expert's rows, so a non-finite weight of one expert (0 * Inf is NaN) never
     // reaches another expert's rows, as in GroupedRowsBody. Shared rows are padded (A by 4, B by 8) so the fragment reads hit 32 distinct banks.
-    private static string GroupedRowsTensorCoreBody(string loadA, string loadB, string store, bool transposedB) => @"
+    private static string GroupedRowsTensorCoreBody(string loadA, string loadB, string store, bool transposedB, bool prefetch) => @"
     int tid = lid;
     int t = grp + tileBase;
     int rt = t / tilesN;
@@ -173,6 +249,95 @@ internal static class MoeKernelTemplate
         if (r1 > r0)
         {
             for (int i = 0; i < 16; i++) acc[i] = 0.0f;
+" + (prefetch ? @"
+            // Register-prefetched double buffering: the next slice's global loads are in flight while the tensor cores
+            // run on the current one, with one barrier per slice. Same operands and k order as single buffering.
+            float pa[4], pb[4];
+            {
+                int k0 = 0;
+                    for (int q = 0; q < 4; q++)
+                    {
+                        int idx = tid + q * 256;
+                        int ar = idx / 16;
+                        int ak = idx - ar * 16;
+                        int arow = row0 + ar, acol = k0 + ak;
+                        pa[q] = (arow >= r0 && arow < r1 && acol < Kd) ? (" + loadA + @") : 0.0f;
+                        int bc = 0, bk = 0;
+                        " + (transposedB ? "bc = idx / 16; bk = idx - bc * 16;" : "bk = idx / 64; bc = idx - bk * 64;") + @"
+                        int bcol = col0 + bc, brow = k0 + bk;
+                        pb[q] = (bcol < N && brow < Kd) ? (" + loadB + @") : 0.0f;
+                    }
+                    for (int q = 0; q < 4; q++)
+                    {
+                        int idx = tid + q * 256;
+                        int ar = idx / 16;
+                        int ak = idx - ar * 16;
+                        int bc = 0, bk = 0;
+                        " + (transposedB ? "bc = idx / 16; bk = idx - bc * 16;" : "bk = idx / 64; bc = idx - bk * 64;") + @"
+                        sm[0 + ar * 20 + ak] = pa[q];
+                        sm[0 + 1280 + bk * 72 + bc] = pb[q];
+                    }
+            }
+            BARRIER();
+            int sb = 0;
+            for (int k0 = 0; k0 < Kd; k0 += 16)
+            {
+                bool more = k0 + 16 < Kd;
+                if (more)
+                {
+                    for (int q = 0; q < 4; q++)
+                    {
+                        int idx = tid + q * 256;
+                        int ar = idx / 16;
+                        int ak = idx - ar * 16;
+                        int arow = row0 + ar, acol = (k0 + 16) + ak;
+                        pa[q] = (arow >= r0 && arow < r1 && acol < Kd) ? (" + loadA + @") : 0.0f;
+                        int bc = 0, bk = 0;
+                        " + (transposedB ? "bc = idx / 16; bk = idx - bc * 16;" : "bk = idx / 64; bc = idx - bk * 64;") + @"
+                        int bcol = col0 + bc, brow = (k0 + 16) + bk;
+                        pb[q] = (bcol < N && brow < Kd) ? (" + loadB + @") : 0.0f;
+                    }
+                }
+                for (int ks = 0; ks < 16; ks += 8)
+                {
+                    for (int mi = 0; mi < 2; mi++)
+                    {
+                        int ra = (wr * 32 + mi * 16 + fg) * 20 + ks + ft;
+                        unsigned int a0, a1, a2, a3;
+                        asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a0) : ""f""(sm[sb + ra]));
+                        asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a1) : ""f""(sm[sb + ra + 160]));
+                        asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a2) : ""f""(sm[sb + ra + 4]));
+                        asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(a3) : ""f""(sm[sb + ra + 164]));
+                        for (int ni = 0; ni < 2; ni++)
+                        {
+                            int rb = 1280 + (ks + ft) * 72 + wc * 16 + ni * 8 + fg;
+                            unsigned int b0, b1;
+                            asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(b0) : ""f""(sm[sb + rb]));
+                            asm(""cvt.rna.tf32.f32 %0, %1;"" : ""=r""(b1) : ""f""(sm[sb + rb + 288]));
+                            float* d = acc + (mi * 2 + ni) * 4;
+                            asm volatile(""mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};""
+                                : ""+f""(d[0]), ""+f""(d[1]), ""+f""(d[2]), ""+f""(d[3])
+                                : ""r""(a0), ""r""(a1), ""r""(a2), ""r""(a3), ""r""(b0), ""r""(b1));
+                        }
+                    }
+                }
+                if (more)
+                {
+                    for (int q = 0; q < 4; q++)
+                    {
+                        int idx = tid + q * 256;
+                        int ar = idx / 16;
+                        int ak = idx - ar * 16;
+                        int bc = 0, bk = 0;
+                        " + (transposedB ? "bc = idx / 16; bk = idx - bc * 16;" : "bk = idx / 64; bc = idx - bk * 64;") + @"
+                        sm[(" + TensorCoreStageFloats + @" - sb) + ar * 20 + ak] = pa[q];
+                        sm[(" + TensorCoreStageFloats + @" - sb) + 1280 + bk * 72 + bc] = pb[q];
+                    }
+                }
+                BARRIER();
+                sb = " + TensorCoreStageFloats + @" - sb;
+            }
+" : @"
             for (int k0 = 0; k0 < Kd; k0 += 16)
             {
                 for (int q = 0; q < 4; q++)
@@ -213,6 +378,7 @@ internal static class MoeKernelTemplate
                 }
                 BARRIER();
             }
+") + @"
             // This expert's rows only: the mma ran over the whole tile, so the other rows hold 0 * this expert's
             // weights, which is NaN where a weight is not finite.
             for (int mi = 0; mi < 2; mi++)
@@ -431,7 +597,7 @@ internal static class MoeKernelTemplate
         AsyncStagingEnabled && kd % 16 == 0 && n % 8 == 0 && f % 32 == 0;
 
     // Per-expert weight gradient W[g][p][n] = sum over g's rows of A(row, p) C(row, n): P x Nn per expert, tiles of 64.
-    private static string WeightGradBody(string loadA, string loadC, string store) => @"
+    private static string WeightGradBody(string loadA, string loadC, string store, bool prefetch) => @"
     int tid = lid;
     int t = grp + tileBase;
     int per = tilesP * tilesN;
@@ -445,6 +611,69 @@ internal static class MoeKernelTemplate
     int tr = tid / 16, tc = tid - (tid / 16) * 16;
     float acc[16];
     for (int i = 0; i < 16; i++) acc[i] = 0.0f;
+" + (prefetch ? @"
+    // Register-prefetched double buffering: the next 16 rows' global loads are in flight while this chunk's FMAs run,
+    // with one barrier per chunk. Same operands and row order as single buffering, so the sums are unchanged.
+    float va[4], vc[4];
+    if (gs < ge)
+    {
+            for (int q = 0; q < 4; q++)
+            {
+                int idx = tid + q * 256;
+                int rr = idx / 64;
+                int cc = idx - rr * 64;
+                int row = gs + rr;
+                int pa = p0 + cc, nc = n0 + cc;
+                va[q] = (row < ge && pa < P) ? (" + loadA + @") : 0.0f;
+                vc[q] = (row < ge && nc < Nn) ? (" + loadC + @") : 0.0f;
+            }
+            for (int q = 0; q < 4; q++)
+            {
+                int idx = tid + q * 256;
+                sm[0 + idx] = va[q];
+                sm[0 + 1024 + idx] = vc[q];
+            }
+    }
+    BARRIER();
+    int sb = 0;
+    for (int r0 = gs; r0 < ge; r0 += 16)
+    {
+        bool more = r0 + 16 < ge;
+        if (more)
+        {
+            for (int q = 0; q < 4; q++)
+            {
+                int idx = tid + q * 256;
+                int rr = idx / 64;
+                int cc = idx - rr * 64;
+                int row = (r0 + 16) + rr;
+                int pa = p0 + cc, nc = n0 + cc;
+                va[q] = (row < ge && pa < P) ? (" + loadA + @") : 0.0f;
+                vc[q] = (row < ge && nc < Nn) ? (" + loadC + @") : 0.0f;
+            }
+        }
+        for (int rr = 0; rr < 16; rr++)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                float av = sm[sb + rr * 64 + tr * 4 + i];
+                for (int j = 0; j < 4; j++)
+                    acc[i * 4 + j] = FMA(av, sm[sb + 1024 + rr * 64 + tc * 4 + j], acc[i * 4 + j]);
+            }
+        }
+        if (more)
+        {
+            for (int q = 0; q < 4; q++)
+            {
+                int idx = tid + q * 256;
+                sm[(2048 - sb) + idx] = va[q];
+                sm[(2048 - sb) + 1024 + idx] = vc[q];
+            }
+        }
+        BARRIER();
+        sb = 2048 - sb;
+    }
+" : @"
     for (int r0 = gs; r0 < ge; r0 += 16)
     {
         for (int q = 0; q < 4; q++)
@@ -469,6 +698,7 @@ internal static class MoeKernelTemplate
         }
         BARRIER();
     }
+") + @"
     for (int i = 0; i < 4; i++)
     {
         int p = p0 + tr * 4 + i;
@@ -802,11 +1032,14 @@ internal static class MoeKernelTemplate
     {
         var ops = Operands(name, bf16Weights);
         string kernel = name + (tensorCores ? TensorCoreSuffix : "") + (bf16Weights ? Bf16WeightSuffix : "");
+        // Double buffering pays where the A operand is a plain (or gathered) load; the down-projection and the
+        // activation gradient compute theirs (SwiGLU, gated dy), and the extra registers cost them more than it hides.
+        bool prefetch = name == Up || name == DX;
         return tensorCores
-            ? new(kernel, ops.Buffers, GemmInts, WithF2(GroupedRowsTensorCoreBody(ops.LoadA, ops.LoadB, ops.Store, ops.TransposedB)),
-                TensorCoreSharedFloats, ops.Written)
-            : new(kernel, ops.Buffers, GemmInts, WithF2(GroupedRowsBody(ops.LoadA, ops.LoadB, ops.Store, ops.TransposedB)), 2048,
-                ops.Written);
+            ? new(kernel, ops.Buffers, GemmInts, WithF2(GroupedRowsTensorCoreBody(ops.LoadA, ops.LoadB, ops.Store, ops.TransposedB,
+                    prefetch)), prefetch ? 2 * TensorCoreStageFloats : TensorCoreStageFloats, ops.Written)
+            : new(kernel, ops.Buffers, GemmInts, WithF2(GroupedRowsBody(ops.LoadA, ops.LoadB, ops.Store, ops.TransposedB,
+                    prefetch)), prefetch ? 4096 : 2048, ops.Written);
     }
 
     /// <summary>
@@ -866,11 +1099,11 @@ internal static class MoeKernelTemplate
         new(WUp, new[] { "xin", "perm", "dh13", "ends", "dw1", "dw3" }, WgradInts, WithF2(WeightGradBody(
             "xin[(TOINT(perm[row]) / TOPK) * P + pa]",
             "dh13[row * Nn + nc]",
-            "if (n < F) dw1[(g * P + p) * F + n] = v; else dw3[(g * P + p) * F + n - F] = v;")), 2048, new[] { 4, 5 }),
+            "if (n < F) dw1[(g * P + p) * F + n] = v; else dw3[(g * P + p) * F + n - F] = v;", prefetch: true)), 4096, new[] { 4, 5 }),
         new(WDown, new[] { "h13", "perm", "gates", "dy", "ends", "dw2" }, WgradInts, WithF2(WeightGradBody(
             "(h13[row * F2 + pa] / (1.0f + EXP(-h13[row * F2 + pa]))) * h13[row * F2 + F + pa]",
             "gates[TOINT(perm[row])] * dy[(TOINT(perm[row]) / TOPK) * Nn + nc]",
-            "dw2[(g * P + p) * Nn + n] = v;")), 2048, new[] { 5 }),
+            "dw2[(g * P + p) * Nn + n] = v;", prefetch: false)), 2048, new[] { 5 }),
     };
 
     internal static string[] GetKernelNames()
