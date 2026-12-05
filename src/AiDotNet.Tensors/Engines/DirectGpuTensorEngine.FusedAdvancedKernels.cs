@@ -32,7 +32,7 @@ public partial class DirectGpuTensorEngine
         return created;
     }
 
-    // A one-element zero buffer per backend: the bias of a bias-free call and the values of an empty CSR.
+    // A one-element zero buffer per backend: the bias of a bias-free call and the buffer of any empty weight.
     private static IGpuBuffer GetOrCreateZeroScalarBuffer(IDirectGpuBackend backend)
     {
         var box = s_cachedZeroScalarBuffers.GetValue(backend, static _ => new StrongBox<IGpuBuffer?>(null));
@@ -208,15 +208,9 @@ public partial class DirectGpuTensorEngine
                 using var gi = ResidentStepActive
                     ? GetResidentOrPersistentInputBuffer(backend, input)
                     : GetOrAllocateContiguousInputBuffer(backend, input);
-                // A CSR with no non-zeros (a weight that is all zeros, e.g. a zero-initialized projection traced
-                // into a compiled plan) has an empty values tensor. An empty upload always throws and can never be
-                // cached, so every call fell back to the host kernel, whose host read of a device-resident input
-                // also aborts CUDA graph capture. The kernel reads no values when nnz == 0: bind the shared
-                // one-element zero buffer instead.
-                using var gv = nnz > 0
-                    ? GetWeightBufferPreferResident(backend, sparseValues, PersistentTensorRole.Weights)
-                    : default;
-                var valuesBuf = nnz > 0 ? gv.Buffer : GetOrCreateZeroScalarBuffer(backend);
+                // A CSR with no non-zeros (an all-zero weight, e.g. a zero-initialized projection traced into a
+                // compiled plan) has an empty values tensor: the weight cache binds the shared zero buffer for it.
+                using var gv = GetWeightBufferPreferResident(backend, sparseValues, PersistentTensorRole.Weights);
                 var csrBuf = GetOrCreatePackedCsrBuffer(backend, sparseRowOffsets, sparseColIndices, nnz);
                 using var biasHandle = bias is not null
                     ? GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases)
@@ -225,7 +219,7 @@ public partial class DirectGpuTensorEngine
                 var go = GetOrCreateResidentBuffer(backend, output, batch * outFeat, fullyWritten: true);
 
                 fusedBackend.FusedSparseLinear(
-                    gi.Buffer, csrBuf, valuesBuf, gb, go,
+                    gi.Buffer, csrBuf, gv.Buffer, gb, go,
                     batch, inFeat, outFeat, nnz, bias is null ? 0 : 1, (int)activation);
 
                 ResidentSyncCheck("FusedSparseLinearInto");
