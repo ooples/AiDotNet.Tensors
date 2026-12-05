@@ -97,7 +97,13 @@ void {WeightGradName(s)}(const float* __restrict__ a, const float* __restrict__ 
         return sb.ToString();
     }
 
-    private const string Body = @"
+    /// <summary>
+    /// The shared device code: offsets, tile lookup, and the two GEMM cores templated on a tile shape and an operand
+    /// policy P (how A, B or C elements are read and how an output is stored). The plain grouped GEMM above is
+    /// <c>gg_rows</c> / <c>gg_wgrad</c> over the plain policies; <see cref="CudaMoeGemmKernels"/> instantiates the cores
+    /// over the fused MoE layer's policies.
+    /// </summary>
+    internal const string Body = @"
 
 // Offset g, read as an int or (endsFloat) as a float holding an integer, clamped to a non-decreasing [prev, M] so
 // malformed offsets can never index out of bounds.
@@ -135,10 +141,11 @@ __device__ __forceinline__ void gg_find_tile(const int* __restrict__ ends, int e
     *end = M;
 }
 
-template <int BM, int BN, int TM, int TN, int GG_KC>
-__device__ __forceinline__ void gg_rows(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y,
-    const int* __restrict__ ends, const float* __restrict__ bias, int M, int N, int K, int G, int transB, int biasMode,
-    int endsFloat, const float* __restrict__ gidx, int aRows, int act)
+// y[r, n] = sum_k A(r, k) B(g(r), k, n), stored through the policy. P supplies: Row row(r) (per-row state read once
+// per tile), float a(Row, k), float b(g, k, n), int transB (whether b is read k-fastest), store(g, r, n, v), zero(r, n).
+template <int BM, int BN, int TM, int TN, int GG_KC, class P>
+__device__ __forceinline__ void gg_rows_core(const P& p, const int* __restrict__ ends, int endsFloat, int M, int N,
+    int K, int G)
 {
     constexpr int TX = BN / TN;
     constexpr int LA = BM * GG_KC / 256;
@@ -163,11 +170,10 @@ __device__ __forceinline__ void gg_rows(const float* __restrict__ a, const float
         for (int e = tid; e < BM * BN; e += 256)
         {
             int row = row0 + e / BN, col = col0 + e % BN;
-            if (row < M && col < N) y[(long)row * N + col] = 0.0f;
+            if (row < M && col < N) p.zero(row, col);
         }
         return;
     }
-    const float* bg = b + (long)g * K * N;
     const int tr = tid / TX, tc = tid % TX;
     float acc[TM][TN];
 #pragma unroll
@@ -175,12 +181,14 @@ __device__ __forceinline__ void gg_rows(const float* __restrict__ a, const float
 #pragma unroll
         for (int j = 0; j < TN; j++) acc[i][j] = 0.0f;
     float ra[LA], rb[LB];
-    long srcRow[LA];
+    typename P::Row src[LA];
+    bool live[LA];
 #pragma unroll
     for (int q = 0; q < LA; q++)
     {
         int row = row0 + (tid + q * 256) / GG_KC;
-        srcRow[q] = row < gEnd ? gg_src(gidx, row, aRows) * K : -1;
+        live[q] = row < gEnd;
+        src[q] = live[q] ? p.row(row) : typename P::Row();
     }
     const int nk = (K + GG_KC - 1) / GG_KC;
     for (int c = -1; c < nk; c++)
@@ -193,22 +201,22 @@ __device__ __forceinline__ void gg_rows(const float* __restrict__ a, const float
             for (int q = 0; q < LA; q++)
             {
                 int kcol = k0 + (tid + q * 256) % GG_KC;
-                ra[q] = (srcRow[q] >= 0 && kcol < K) ? a[srcRow[q] + kcol] : 0.0f;
+                ra[q] = (live[q] && kcol < K) ? p.a(src[q], kcol) : 0.0f;
             }
 #pragma unroll
             for (int q = 0; q < LB; q++)
             {
                 int idx = tid + q * 256;
                 float bv = 0.0f;
-                if (transB)
+                if (p.transB)
                 {
                     int n = col0 + idx / GG_KC, kb = k0 + idx % GG_KC;
-                    if (n < N && kb < K) bv = bg[(long)n * K + kb];
+                    if (n < N && kb < K) bv = p.b(g, kb, n);
                 }
                 else
                 {
                     int kb = k0 + idx / BN, n = col0 + idx % BN;
-                    if (n < N && kb < K) bv = bg[(long)kb * N + n];
+                    if (n < N && kb < K) bv = p.b(g, kb, n);
                 }
                 rb[q] = bv;
             }
@@ -244,7 +252,7 @@ __device__ __forceinline__ void gg_rows(const float* __restrict__ a, const float
             for (int q = 0; q < LB; q++)
             {
                 int idx = tid + q * 256;
-                if (transB) sb[nxt][idx % GG_KC][idx / GG_KC] = rb[q];
+                if (p.transB) sb[nxt][idx % GG_KC][idx / GG_KC] = rb[q];
                 else sb[nxt][idx / BN][idx % BN] = rb[q];
             }
         }
@@ -259,19 +267,16 @@ __device__ __forceinline__ void gg_rows(const float* __restrict__ a, const float
         for (int j = 0; j < TN; j++)
         {
             int col = col0 + tc * TN + j;
-            if (col >= N) continue;
-            float v = acc[i][j];
-            if (biasMode == 1) v += bias[col];
-            else if (biasMode == 2) v += bias[(long)g * N + col];
-            if (act == 1) v = v > 0.0f ? v : 0.0f;
-            y[(long)row * N + col] = v;
+            if (col < N) p.store(g, row, col, acc[i][j]);
         }
     }
 }
 
-template <int BK, int BN, int TK, int TN, int GG_KC>
-__device__ __forceinline__ void gg_wgrad(const float* __restrict__ a, const float* __restrict__ c, float* __restrict__ w,
-    const int* __restrict__ ends, int M, int K, int N, int G, int endsFloat, const float* __restrict__ gidx, int aRows)
+// w[g, k, n] = sum over g's rows r of A(r, k) C(r, n), stored through the policy. P supplies: float a(r, k),
+// float c(r, n), store(g, k, n, v).
+template <int BK, int BN, int TK, int TN, int GG_KC, class P>
+__device__ __forceinline__ void gg_wgrad_core(const P& p, const int* __restrict__ ends, int endsFloat, int M, int K,
+    int N, int G)
 {
     constexpr int TX = BN / TN;
     constexpr int LA = GG_KC * BK / 256;
@@ -301,14 +306,14 @@ __device__ __forceinline__ void gg_wgrad(const float* __restrict__ a, const floa
             {
                 int idx = tid + q * 256;
                 int row = r0 + idx / BK, kc = k0 + idx % BK;
-                ra[q] = (row < ge && kc < K) ? a[gg_src(gidx, row, aRows) * K + kc] : 0.0f;
+                ra[q] = (row < ge && kc < K) ? p.a(row, kc) : 0.0f;
             }
 #pragma unroll
             for (int q = 0; q < LC; q++)
             {
                 int idx = tid + q * 256;
                 int row = r0 + idx / BN, nc = n0 + idx % BN;
-                rc[q] = (row < ge && nc < N) ? c[(long)row * N + nc] : 0.0f;
+                rc[q] = (row < ge && nc < N) ? p.c(row, nc) : 0.0f;
             }
         }
         if (s >= 0)
@@ -355,9 +360,56 @@ __device__ __forceinline__ void gg_wgrad(const float* __restrict__ a, const floa
         for (int j = 0; j < TN; j++)
         {
             int n = n0 + tc * TN + j;
-            if (n < N) w[((long)g * K + k) * N + n] = acc[i][j];
+            if (n < N) p.store(g, k, n, acc[i][j]);
         }
     }
+}
+
+// The plain grouped GEMM's policies: a (optionally gathered by gidx), b ([G, K, N] or transB [G, N, K]), bias, ReLU.
+struct GgPlainRows
+{
+    typedef long Row;
+    const float* __restrict__ A; const float* __restrict__ B; float* __restrict__ Y; const float* __restrict__ bias;
+    const float* __restrict__ gidx;
+    int N, K, aRows, transB, biasMode, act;
+    __device__ __forceinline__ Row row(int r) const { return gg_src(gidx, r, aRows) * K; }
+    __device__ __forceinline__ float a(Row s, int k) const { return A[s + k]; }
+    __device__ __forceinline__ float b(int g, int k, int n) const
+    { return transB ? B[((long)g * N + n) * K + k] : B[((long)g * K + k) * N + n]; }
+    __device__ __forceinline__ void store(int g, int r, int n, float v) const
+    {
+        if (biasMode == 1) v += bias[n];
+        else if (biasMode == 2) v += bias[(long)g * N + n];
+        if (act == 1) v = v > 0.0f ? v : 0.0f;
+        Y[(long)r * N + n] = v;
+    }
+    __device__ __forceinline__ void zero(int r, int n) const { Y[(long)r * N + n] = 0.0f; }
+};
+
+struct GgPlainWgrad
+{
+    const float* __restrict__ A; const float* __restrict__ C; float* __restrict__ W; const float* __restrict__ gidx;
+    int K, N, aRows;
+    __device__ __forceinline__ float a(int r, int k) const { return A[gg_src(gidx, r, aRows) * K + k]; }
+    __device__ __forceinline__ float c(int r, int n) const { return C[(long)r * N + n]; }
+    __device__ __forceinline__ void store(int g, int k, int n, float v) const { W[((long)g * K + k) * N + n] = v; }
+};
+
+template <int BM, int BN, int TM, int TN, int GG_KC>
+__device__ __forceinline__ void gg_rows(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y,
+    const int* __restrict__ ends, const float* __restrict__ bias, int M, int N, int K, int G, int transB, int biasMode,
+    int endsFloat, const float* __restrict__ gidx, int aRows, int act)
+{
+    GgPlainRows p{a, b, y, bias, gidx, N, K, aRows, transB, biasMode, act};
+    gg_rows_core<BM, BN, TM, TN, GG_KC>(p, ends, endsFloat, M, N, K, G);
+}
+
+template <int BK, int BN, int TK, int TN, int GG_KC>
+__device__ __forceinline__ void gg_wgrad(const float* __restrict__ a, const float* __restrict__ c, float* __restrict__ w,
+    const int* __restrict__ ends, int M, int K, int N, int G, int endsFloat, const float* __restrict__ gidx, int aRows)
+{
+    GgPlainWgrad p{a, c, w, gidx, K, N, aRows};
+    gg_wgrad_core<BK, BN, TK, TN, GG_KC>(p, ends, endsFloat, M, K, N, G);
 }
 ";
 }

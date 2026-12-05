@@ -425,6 +425,9 @@ var<workgroup> wgEnd: i32;
         }
     }
 
+    // The workgroup floats the WGSL GEMM and weight-gradient bodies stage.
+    private const int WgslGemmSharedFloats = 2048;
+
     private static readonly Dictionary<string, string> Sources = Build();
 
     private static Dictionary<string, string> Build()
@@ -435,7 +438,9 @@ var<workgroup> wgEnd: i32;
             foreach (var spec in MoeKernelTemplate.Kernels)
                 if (spec.Name == name)
                 {
-                    int shared = spec.SharedFloats;
+                    // These WGSL bodies stage single-buffered 64 x 16 tiles (2048 floats); the template's double-buffered
+                    // GEMMs declare twice that, which would exceed WebGPU's default 16 KB of workgroup storage.
+                    int shared = System.Math.Min(spec.SharedFloats, WgslGemmSharedFloats);
                     d[name] = Header(spec.Buffers, spec.Written, spec.Ints, shared) + body.Replace("fn NAME", "fn " + name);
                     return;
                 }

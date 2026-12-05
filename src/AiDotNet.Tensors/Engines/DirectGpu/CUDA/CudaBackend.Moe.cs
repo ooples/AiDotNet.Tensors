@@ -42,6 +42,7 @@ public sealed partial class CudaBackend : IMoeKernelBackend
                         ok = _moeModule != IntPtr.Zero;
                         foreach (var name in MoeKernelTemplate.GetKernelNames()) ok &= _kernelCache.ContainsKey(name);
                         if (ok && _ccMajor >= 8) _moeTensorCoresBuilt = TryBuildMoeTensorCoreKernels();
+                        if (ok) _moeGemmBuilt = TryBuildMoeGemmKernels();
                     }
                     catch (Exception ex) when (PortableGroupedGemm.IsBuildFailure(ex))
                     {
