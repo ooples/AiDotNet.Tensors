@@ -4,27 +4,21 @@ using System.Runtime.CompilerServices;
 namespace AiDotNet.Tensors.Engines;
 
 /// <summary>
-/// Module-load-time request for GPU auto-detection. On .NET 6+ this fires the moment
-/// the AiDotNet.Tensors assembly is loaded and records that detection is owed; the
-/// detection runs on the first read of <see cref="AiDotNetEngine.Current"/> — before any
-/// model construction or tensor op uses an engine — so consumers get GPU acceleration
-/// without an explicit <see cref="AiDotNetEngine.AutoDetectAndConfigureGpu"/> call, and a
-/// process that never asks for an engine never probes for a GPU.
+/// Module-load-time bookkeeping for GPU detection. On .NET 6+ this fires the moment the AiDotNet.Tensors assembly is
+/// loaded and records that the startup check is owed; the check runs on the first read of
+/// <see cref="AiDotNetEngine.Current"/>, so a process that never asks for an engine never probes for a GPU.
 /// </summary>
 /// <remarks>
 /// <para>
-/// Defaults are "always on, opt-out via environment variable" so paper-canonical
-/// performance is the out-of-the-box behaviour. Previously
-/// <see cref="AiDotNetEngine.Current"/> defaulted to <see cref="CpuEngine"/>
-/// and nothing in the consumer code, test base, or model classes called
-/// <see cref="AiDotNetEngine.AutoDetectAndConfigureGpu"/>, so every
-/// <c>TryForwardGpuOptimized(...)</c> in the model layer was effectively
-/// dead code on the default path.
+/// <b>The GPU is an opt-in.</b> The startup check adopts a GPU only when the process asked for one:
+/// <see cref="EngineOptions.AutoDetectGpu"/> is set, or <see cref="DirectGpu.GpuBackendOptions.RequiredBackend"/>
+/// names a backend. Otherwise <see cref="AiDotNetEngine.Current"/> stays the <see cref="CpuEngine"/> and no GPU
+/// runtime is loaded. Adopting whichever backend a machine happened to have (CUDA on one, OpenCL or Vulkan on the
+/// next) made the same program compute different results, or fail, from machine to machine.
 /// </para>
 /// <para>
-/// <b>Opt-out:</b> set <c>AIDOTNET_DISABLE_GPU</c> to any non-empty value
-/// before the process starts (it's checked at module-init time, BEFORE
-/// the AiDotNet.Tensors assembly's static state is touched).
+/// <b>Opt-out:</b> <see cref="EngineOptions.DisableGpu"/> (the deprecated <c>AIDOTNET_DISABLE_GPU</c>) still wins
+/// over every opt-in.
 /// </para>
 /// <para>
 /// <b>Failure modes:</b> if <see cref="DirectGpuTensorEngine"/>'s ctor
