@@ -33,7 +33,10 @@ public sealed class CuBlasLtTuningClassTests : IClassFixture<DirectGpuTensorEngi
     private sealed class TunedScope : IDisposable
     {
         private readonly bool _autotune = CudaBackendOptions.CublasLtAutotune;
-        private readonly string? _path = AutotuneCache.CachePath;
+        // The option's own state, not CachePath's effective value: restoring that value with the setter would pin it (or
+        // null, the default root) over AIDOTNET_AUTOTUNE_CACHE_PATH for every later test in the process.
+        private readonly bool _pathWasSet = AutotuneCache.CachePathOption.IsSet;
+        private readonly string? _path = AutotuneCache.CachePathOption.IsSet ? AutotuneCache.CachePath : null;
         public string Root { get; } = Path.Combine(Path.GetTempPath(), "lt-class-" + Guid.NewGuid().ToString("N"));
 
         public TunedScope()
@@ -48,7 +51,8 @@ public sealed class CuBlasLtTuningClassTests : IClassFixture<DirectGpuTensorEngi
         public void Dispose()
         {
             CudaBackendOptions.CublasLtAutotune = _autotune;
-            AutotuneCache.CachePath = _path;
+            if (_pathWasSet) AutotuneCache.CachePath = _path;
+            else AutotuneCache.CachePathOption.Clear();
             try { Directory.Delete(Root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
     }
