@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 using System;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines.DevicePrimitives;
 using AiDotNet.Tensors.Engines.DirectGpu;
@@ -152,6 +153,137 @@ public class GpuDeviceMemoryStatsTests
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void AllocateAndDrop(IDirectGpuBackend backend, int elements) => _ = backend.AllocateBuffer(elements);
+
+    [Fact]
+    public void Ledger_DeviceBuffersFeedTheAllocatorAggregate()
+    {
+        // A device account counts its buffers in the static aggregate under the backend's label, so CurrentBytes,
+        // StatsByAllocator and Stats() see device memory, as torch.cuda.memory_stats() does.
+        // Each ledger test uses its own backend name: devices of one backend share a label, so a shared name would let
+        // one test's allocations show up in another's label (peak included).
+        var account = DeviceMemoryAccount.For("unittestledgera", 0);
+        Assert.Equal("unittestledgera_device", account.AllocatorLabel);
+        long total0 = GpuMemoryStats.TotalAllocatedBytes;
+
+        var a = default(DeviceMemoryHold);
+        var b = default(DeviceMemoryHold);
+        a.OnAllocated(account, 3000);
+        b.OnAllocated(account, 5000);
+        AssertLabel(account.AllocatorLabel, current: 8000, active: 2);
+        Assert.True(GpuMemoryStats.TotalAllocatedBytes - total0 >= 8000);
+
+        var lease = a.TransferToLease();   // back in the pool: reserved, not allocated
+        a.OnFreed();
+        AssertLabel(account.AllocatorLabel, current: 5000, active: 1);
+        lease.OnRented();
+        AssertLabel(account.AllocatorLabel, current: 8000, active: 2);
+        lease.OnFreed();
+        b.OnFreed();
+        b.OnFreed();   // a finalizer after a dispose counts once
+        AssertLabel(account.AllocatorLabel, current: 0, active: 0);
+        Assert.Equal(8000, Label(account.AllocatorLabel)["allocated_bytes.peak"]);
+    }
+
+    [Fact]
+    public void Ledger_StaticAggregateMatchesTheDeviceAccountAfterAllocFreeCycles()
+    {
+        // The two ledgers must not drift: the account's allocated bytes and the label's current bytes move together.
+        var account = DeviceMemoryAccount.For("unittestledgerb", 0);
+        var rng = new Random(17);
+        var holds = new DeviceMemoryHold[16];
+        var live = new bool[holds.Length];
+        for (int cycle = 0; cycle < 400; cycle++)
+        {
+            int i = rng.Next(holds.Length);
+            if (live[i])
+            {
+                holds[i].OnFreed();
+                holds[i] = default;
+                live[i] = false;
+            }
+            else
+            {
+                holds[i].OnAllocated(account, 1 + rng.Next(1 << 20), countReserved: rng.Next(2) == 0);
+                live[i] = true;
+            }
+            Assert.Equal(account.Snapshot().AllocatedBytes, Label(account.AllocatorLabel)["allocated_bytes.current"]);
+        }
+        for (int i = 0; i < holds.Length; i++)
+            if (live[i]) holds[i].OnFreed();
+        Assert.Equal(0, account.Snapshot().AllocatedBytes);
+        AssertLabel(account.AllocatorLabel, current: 0, active: 0);
+    }
+
+    [Fact]
+    public void Ledger_DeviceFreeAfterResetDoesNotThrowOrGoNegative()
+    {
+        // Reset() zeroes the labels while device buffers are live; their later release must not throw from a
+        // dispose or finalizer, and must not drive the label below zero.
+        var account = DeviceMemoryAccount.For("unittestledgerc", 0);
+        var hold = default(DeviceMemoryHold);
+        hold.OnAllocated(account, 4096);
+        GpuMemoryStats.RecordDeviceRelinquish(account.AllocatorLabel, 4096);   // stands in for the zeroed label
+        hold.OnFreed();
+        AssertLabel(account.AllocatorLabel, current: 0, active: 0);
+    }
+
+    [Theory]
+    [InlineData("cuda:0", "cuda_caching")]
+    [InlineData("hip:0", "hip_caching")]
+    [InlineData("opencl:1", "opencl_device")]
+    [InlineData("metal:0", "metal_device")]
+    [InlineData("vulkan:0", "vulkan_device")]
+    [InlineData("webgpu:0", "webgpu_device")]
+    public void Ledger_EachBackendHasItsOwnLabel(string device, string label)
+        => Assert.Equal(label, DeviceMemoryAccount.LabelFor(device));
+
+    [SkippableTheory]
+    [MemberData(nameof(Backends))]
+    public void Backend_StaticAggregateMatchesSnapshotAfterAllocFreeCycles(string name)
+    {
+        using var owned = Create(name, out var backend);
+        Skip.If(backend is null, $"{name} is not available on this machine");
+        var gpu = backend ?? throw new InvalidOperationException("skipped above");
+        var account = ((IDeviceMemoryAccounted)gpu).MemoryAccount;
+
+        var buffers = new IGpuBuffer[8];
+        for (int cycle = 0; cycle < 3; cycle++)
+        {
+            for (int i = 0; i < buffers.Length; i++) buffers[i] = gpu.AllocateBuffer(4099 + 977 * i);
+            Assert.True(Label(account.AllocatorLabel)["allocated_bytes.current"] >= 8L * 4099 * sizeof(float));
+            AssertLedgersAgree(account.AllocatorLabel);
+            for (int i = 0; i < buffers.Length; i++) buffers[i].Dispose();
+            AssertLedgersAgree(account.AllocatorLabel);
+        }
+    }
+
+    // Other test collections may allocate on the same device while this runs, so the two reads are compared when the
+    // label did not move between them. A real drift never closes, so it fails every attempt.
+    private static void AssertLedgersAgree(string label)
+    {
+        long labelBytes = 0, deviceBytes = 0;
+        for (int attempt = 0; attempt < 200; attempt++)
+        {
+            long first = Label(label)["allocated_bytes.current"];
+            deviceBytes = DeviceMemoryAccount.Devices
+                .Where(d => d.AllocatorLabel == label).Sum(d => d.Snapshot().AllocatedBytes);
+            labelBytes = Label(label)["allocated_bytes.current"];
+            if (first == labelBytes && labelBytes == deviceBytes) return;
+        }
+        Assert.Equal(deviceBytes, labelBytes);
+    }
+
+    private static System.Collections.Generic.IReadOnlyDictionary<string, long> Label(string label)
+        => GpuMemoryStats.StatsByAllocator().TryGetValue(label, out var stats)
+            ? stats
+            : throw new Xunit.Sdk.XunitException($"no '{label}' allocator in GpuMemoryStats.StatsByAllocator()");
+
+    private static void AssertLabel(string label, long current, long active)
+    {
+        var stats = Label(label);
+        Assert.Equal(current, stats["allocated_bytes.current"]);
+        Assert.Equal(active, stats["active.current"]);
+    }
 
     // The backend, or null when unavailable; the returned disposable disposes a backend the test created.
     private static IDisposable? Create(string name, out IDirectGpuBackend? backend)
