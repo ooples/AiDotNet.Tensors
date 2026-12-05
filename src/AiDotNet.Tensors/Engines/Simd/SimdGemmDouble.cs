@@ -23,6 +23,7 @@
 //   - Masked edge kernels (DirectKernelMxNMasked equivalent)
 //   - AVX-512 8×16 microkernel companion (Stage 7)
 
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.CompilerServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
@@ -667,8 +668,8 @@ internal static partial class SimdGemm
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     private static unsafe void DgemmDirectKernel4x8(
-        double* pA, int lda,
-        double* pB, int ldb,
+        [ReadOnlyOperand] double* pA, int lda,
+        [ReadOnlyOperand] double* pB, int ldb,
         double* pC, int ldc,
         int k)
     {

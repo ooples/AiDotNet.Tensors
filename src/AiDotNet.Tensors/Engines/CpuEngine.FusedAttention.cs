@@ -148,13 +148,13 @@ public partial class CpuEngine
     /// <summary>Broadcast-aware reads of a boolean attention mask (stride 0 on broadcast axes).</summary>
     internal readonly struct MaskAccessor
     {
-        private readonly bool[] _data;
+        private readonly ReadOnlyMemory<bool> _data;
         private readonly int _offset, _sb, _sh, _si, _sj;
 
         public MaskAccessor(Tensor<bool> mask)
         {
             // Row-major view of the mask's own extents (a copy only when it is a strided or offset view).
-            _data = (mask.IsContiguous ? mask : mask.Contiguous()).GetFlattenedData();
+            _data = (mask.IsContiguous ? mask : mask.Contiguous()).ReadFlattened();
             _offset = 0;
             var strides = new int[4];
             int stride = 1;
@@ -167,7 +167,7 @@ public partial class CpuEngine
             _sb = strides[0]; _sh = strides[1]; _si = strides[2]; _sj = strides[3];
         }
 
-        public bool Allowed(int b, int h, int i, int j) => _data[_offset + b * _sb + h * _sh + i * _si + j * _sj];
+        public bool Allowed(int b, int h, int i, int j) => _data.Span[_offset + b * _sb + h * _sh + i * _si + j * _sj];
     }
 
     /// <summary>Shape and options of one fused attention call, kept with its tape / graph node.</summary>
@@ -213,7 +213,7 @@ public partial class CpuEngine
             if (data is null)
             {
                 t = t.Contiguous();
-                data = t.GetFlattenedData();
+                data = t.GetDataArray();   // a fresh row-major copy (or a device tensor's download): no copy here
                 offset = 0;
             }
             Data = data; Offset = offset;

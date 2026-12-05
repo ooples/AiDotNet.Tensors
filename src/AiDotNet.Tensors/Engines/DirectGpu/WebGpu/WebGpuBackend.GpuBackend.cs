@@ -3,6 +3,7 @@
 // element-wise, capsule, trig, hyperbolic, unary, sparse, reduction, sync, transpose, random.
 
 #if NET7_0_OR_GREATER
+using AiDotNet.Tensors.Helpers;
 using System;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
@@ -24,7 +25,7 @@ public sealed partial class WebGpuBackend
             throw new GpuCapabilityUnavailableException("WebGPU backend not initialized.");
     }
 
-    private void UploadToBuffer(float[] data, IGpuBuffer buffer)
+    private void UploadToBuffer([ReadOnlyOperand] float[] data, IGpuBuffer buffer)
     {
         var wb = AsWebGpu(buffer);
         wb.CopyFrom(data);

@@ -98,8 +98,8 @@ public class ConvBatchedTests
         // Accumulating adds onto what is there.
         var dxAcc = Rand(x._shape, 6);
         var dwAcc = Rand(kernel._shape, 7);
-        var dxBase = (float[])dxAcc.GetFlattenedData().Clone();
-        var dwBase = (float[])dwAcc.GetFlattenedData().Clone();
+        var dxBase = dxAcc.ReadFlattened().ToArray();
+        var dwBase = dwAcc.ReadFlattened().ToArray();
         engine.Conv2DBackwardInputInto(dxAcc, dy, kernel, x._shape, st, pd, dl, accumulate: true);
         engine.Conv2DBackwardKernelInto(dwAcc, dy, x, kernel._shape, st, pd, dl, accumulate: true);
         for (int i = 0; i < refDx.Length; i++) refDx[i] += dxBase[i];

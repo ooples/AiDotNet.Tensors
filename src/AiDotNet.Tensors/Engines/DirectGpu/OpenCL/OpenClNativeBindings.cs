@@ -2,6 +2,7 @@
 // Pure P/Invoke OpenCL bindings - no managed GPU runtime dependency.
 // Works on ALL .NET versions including .NET Framework 4.6.2.
 
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -341,7 +342,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             IntPtr context,
             ulong flags,
             UIntPtr size,
-            IntPtr hostPtr,
+            [ReadOnlyOperand] IntPtr hostPtr,
             out int errcode);
 
         [DllImport(OpenClLibrary, EntryPoint = "clReleaseMemObject")]
@@ -441,7 +442,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             uint blockingWrite,
             UIntPtr offset,
             UIntPtr size,
-            IntPtr ptr,
+            [ReadOnlyOperand] IntPtr ptr,
             uint numEventsInWaitList,
             IntPtr eventWaitList,
             out IntPtr eventOut);
@@ -452,7 +453,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             uint blockingWrite,
             UIntPtr offset,
             UIntPtr size,
-            IntPtr ptr,
+            [ReadOnlyOperand] IntPtr ptr,
             uint numEventsInWaitList,
             IntPtr eventWaitList,
             out IntPtr eventOut)

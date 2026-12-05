@@ -37,7 +37,7 @@ internal sealed class DeviceEntryRegistry
         => sync?.DeviceEntry is ActivationCacheEntry entry && ReferenceEquals(entry.Owner, this) ? entry : null;
 
     /// <summary>This engine's entry for <paramref name="key"/> (a host array, vector or matrix).</summary>
-    public bool TryGetValue(object key, out ActivationCacheEntry entry)
+    public bool TryGetValue([ReadOnlyOperand] object key, out ActivationCacheEntry entry)
     {
         var found = OwnEntry(HostSync.Find(key));
         entry = found!;
@@ -69,7 +69,7 @@ internal sealed class DeviceEntryRegistry
     /// Replaces <paramref name="key"/>'s entry in place (an FP16/FP32 re-encode of the same data). The replacement keeps
     /// the original timestamp, so the flow ledger's item for it stays valid.
     /// </summary>
-    public ActivationCacheEntry this[object key]
+    public ActivationCacheEntry this[[ReadOnlyOperand] object key]
     {
         set
         {
@@ -83,7 +83,7 @@ internal sealed class DeviceEntryRegistry
     }
 
     /// <summary>Unbinds this engine's entry for <paramref name="key"/> (the caller disposes it).</summary>
-    public bool TryRemove(object key, out ActivationCacheEntry entry)
+    public bool TryRemove([ReadOnlyOperand] object key, out ActivationCacheEntry entry)
     {
         entry = null!;
         var sync = HostSync.Find(key);

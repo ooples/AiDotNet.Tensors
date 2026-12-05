@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using AiDotNet.Tensors.LinearAlgebra.Solvers;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
 
@@ -51,8 +52,8 @@ internal static class LinalgStructural
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
 
         var result = new Tensor<T>((int[])input._shape.Clone());
-        using var srcLease = input.LeaseArray();
-        var src = srcLease.Array;
+        using var srcLease = input.LeaseReadMemory();
+        var src = ReadOnlyKernelArray.Of(srcLease.Memory);
         using var dstLease = result.LeaseArray();
         var dst = dstLease.Array;
 
@@ -194,10 +195,10 @@ internal static class LinalgStructural
         // positions > d form the "inner" stride; the 3 components at axis d
         // are combined per (outer, inner) slot.
         var result = new Tensor<T>((int[])a._shape.Clone());
-        using var aDLease = a.LeaseArray();
-        var aD = aDLease.Array;
-        using var bDLease = b.LeaseArray();
-        var bD = bDLease.Array;
+        using var aDLease = a.LeaseReadMemory();
+        var aD = ReadOnlyKernelArray.Of(aDLease.Memory);
+        using var bDLease = b.LeaseReadMemory();
+        var bD = ReadOnlyKernelArray.Of(bDLease.Memory);
         using var rDLease = result.LeaseArray();
         var rD = rDLease.Array;
 
@@ -237,8 +238,8 @@ internal static class LinalgStructural
         int cols = n ?? m;
 
         var result = new Tensor<T>(new[] { m, cols });
-        using var xDLease = x.LeaseArray();
-        var xD = xDLease.Array;
+        using var xDLease = x.LeaseReadMemory();
+        var xD = ReadOnlyKernelArray.Of(xDLease.Memory);
         using var rDLease = result.LeaseArray();
         var rD = rDLease.Array;
 
@@ -273,10 +274,10 @@ internal static class LinalgStructural
         outShape[rank - 1] = m;
         var result = new Tensor<T>(outShape);
 
-        using var refDLease = reflectors.LeaseArray();
-        var refD = refDLease.Array;
-        using var tauDLease = tau.LeaseArray();
-        var tauD = tauDLease.Array;
+        using var refDLease = reflectors.LeaseReadMemory();
+        var refD = ReadOnlyKernelArray.Of(refDLease.Memory);
+        using var tauDLease = tau.LeaseReadMemory();
+        var tauD = ReadOnlyKernelArray.Of(tauDLease.Memory);
         using var rDLease = result.LeaseArray();
         var rD = rDLease.Array;
 
@@ -332,8 +333,8 @@ internal static class LinalgStructural
         outShape[oi] = dLen;
 
         var result = new Tensor<T>(outShape);
-        using var inDLease = input.LeaseArray();
-        var inD = inDLease.Array;
+        using var inDLease = input.LeaseReadMemory();
+        var inD = ReadOnlyKernelArray.Of(inDLease.Memory);
         using var rDLease = result.LeaseArray();
         var rD = rDLease.Array;
 
@@ -395,10 +396,10 @@ internal static class LinalgStructural
         if (outShape.Length == 0) outShape = new[] { 1 };
 
         var result = new Tensor<T>(outShape);
-        using var aDLease = a.LeaseArray();
-        var aD = aDLease.Array;
-        using var bDLease = b.LeaseArray();
-        var bD = bDLease.Array;
+        using var aDLease = a.LeaseReadMemory();
+        var aD = ReadOnlyKernelArray.Of(aDLease.Memory);
+        using var bDLease = b.LeaseReadMemory();
+        var bD = ReadOnlyKernelArray.Of(bDLease.Memory);
         using var rDLease = result.LeaseArray();
         var rD = rDLease.Array;
 
@@ -494,7 +495,7 @@ internal static class LinalgStructural
     private static Tensor<T> Clone<T>(Tensor<T> t) where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         var copy = new Tensor<T>((int[])t._shape.Clone());
-        Array.Copy(t.GetDataArray(), copy.GetDataArray(), t.Length);
+        Array.Copy(ReadOnlyKernelArray.Of(t.ReadFlattened()), copy.GetDataArray(), t.Length);
         return copy;
     }
 
@@ -511,10 +512,10 @@ internal static class LinalgStructural
         var outShape = (int[])a._shape.Clone();
         outShape[rA - 1] = n;
         var result = new Tensor<T>(outShape);
-        using var aDLease = a.LeaseArray();
-        var aD = aDLease.Array;
-        using var bDLease = b.LeaseArray();
-        var bD = bDLease.Array;
+        using var aDLease = a.LeaseReadMemory();
+        var aD = ReadOnlyKernelArray.Of(aDLease.Memory);
+        using var bDLease = b.LeaseReadMemory();
+        var bD = ReadOnlyKernelArray.Of(bDLease.Memory);
         using var rDLease = result.LeaseArray();
         var rD = rDLease.Array;
 

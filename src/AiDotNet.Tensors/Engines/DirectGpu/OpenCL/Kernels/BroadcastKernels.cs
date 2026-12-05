@@ -51,7 +51,20 @@ __kernel void div_scalar(__global const float* input, __global float* output, fl
 }
 __kernel void pow_scalar(__global const float* input, __global float* output, float exponent, int size) {
     int idx = get_global_id(0); if (idx >= size) return;
-    output[idx] = pow(input[idx], exponent);
+    float x = input[idx];
+    // A relaxed-math pow may evaluate exp2(y * log2|x|), returning |x|^y for a negative base. C's pow: the sign restored
+    // for an odd integral exponent, NaN for a fractional one.
+    if (x < 0.0f) {
+        if (exponent == trunc(exponent)) {
+            float magnitude = pow(-x, exponent);
+            float half_exponent = fabs(exponent) * 0.5f;
+            output[idx] = (half_exponent != floor(half_exponent)) ? -magnitude : magnitude;
+        } else {
+            output[idx] = as_float(0x7fc00000u);
+        }
+    } else {
+        output[idx] = pow(x, exponent);
+    }
 }
 // #775: frac_kernel is dispatched via ExecuteActivation, which launches (size+3)/4 work items
 // because it assumes FLOAT4-VECTORIZED kernels (each work item handles 4 elements). The old scalar

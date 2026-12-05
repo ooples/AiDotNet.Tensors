@@ -1,5 +1,6 @@
 using System;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Solvers;
 
@@ -29,7 +30,7 @@ internal static class LinearSolvers
                 var (factor, info) = Decompositions.CholeskyDecomposition.Compute(a, upper: false);
                 // All info entries must be 0 for Cholesky path; otherwise fall through to LU.
                 bool cholOk = true;
-                var iData = info.GetDataArray();
+                var iData = ReadOnlyKernelArray.Of(info.ReadFlattened());
                 for (int i = 0; i < info.Length; i++) if (iData[i] != 0) { cholOk = false; break; }
                 if (cholOk)
                     return Decompositions.CholeskyDecomposition.Solve(factor, b, upper: false);
@@ -198,7 +199,7 @@ internal static class LinearSolvers
         int nrhs = bIsVector ? 1 : b.Shape[b.Rank - 1];
 
         var x = new Tensor<T>((int[])b._shape.Clone());
-        Array.Copy(b.GetDataArray(), x.GetDataArray(), b.Length);
+        Array.Copy(ReadOnlyKernelArray.Of(b.ReadFlattened()), x.GetDataArray(), b.Length);
 
         int batch = 1;
         for (int i = 0; i < rank - 2; i++) batch *= a.Shape[i];
@@ -302,8 +303,8 @@ internal static class LinearSolvers
             var axMinusB = MatMulMinusB(a, sol, b, bIsVector);
             using var resDLease = residuals.LeaseArray();
             var resD = resDLease.Array;
-            using var rbDLease = axMinusB.LeaseArray();
-            var rbD = rbDLease.Array;
+            using var rbDLease = axMinusB.LeaseReadMemory();
+            var rbD = ReadOnlyKernelArray.Of(rbDLease.Memory);
             for (int c = 0; c < nrhs; c++)
             {
                 double s = 0.0;
@@ -322,8 +323,8 @@ internal static class LinearSolvers
         // Approximate SVs via R's diagonal magnitudes — not exact singular
         // values but adequate for callers that use SV magnitudes as a
         // conditioning sanity-check. A full SVD-backed driver lands separately.
-        using var rDataLease = R.LeaseArray();
-        var rData = rDataLease.Array;
+        using var rDataLease = R.LeaseReadMemory();
+        var rData = ReadOnlyKernelArray.Of(rDataLease.Memory);
         using var svDataLease = sv.LeaseArray();
         var svData = svDataLease.Array;
         int rCols = R.Shape[R.Rank - 1];
@@ -346,8 +347,8 @@ internal static class LinearSolvers
         int n = t._shape[rank - 1];
         int batch = 1;
         for (int i = 0; i < rank - 2; i++) batch *= t._shape[i];
-        using var sDLease = t.LeaseArray();
-        var sD = sDLease.Array;
+        using var sDLease = t.LeaseReadMemory();
+        var sD = ReadOnlyKernelArray.Of(sDLease.Memory);
         using var rDLease = res.LeaseArray();
         var rD = rDLease.Array;
         for (int b = 0; b < batch; b++)
@@ -367,10 +368,10 @@ internal static class LinearSolvers
         int nrhs = bIsVector ? 1 : y.Shape[y.Rank - 1];
         var outShape = bIsVector ? new[] { n } : new[] { n, nrhs };
         var res = new Tensor<T>(outShape);
-        using var qDLease = Q.LeaseArray();
-        var qD = qDLease.Array;
-        using var yDLease = y.LeaseArray();
-        var yD = yDLease.Array;
+        using var qDLease = Q.LeaseReadMemory();
+        var qD = ReadOnlyKernelArray.Of(qDLease.Memory);
+        using var yDLease = y.LeaseReadMemory();
+        var yD = ReadOnlyKernelArray.Of(yDLease.Memory);
         using var rDLease = res.LeaseArray();
         var rD = rDLease.Array;
         for (int i = 0; i < n; i++)
@@ -400,12 +401,12 @@ internal static class LinearSolvers
         int nrhs = bIsVector ? 1 : x.Shape[x.Rank - 1];
         var outShape = bIsVector ? new[] { m } : new[] { m, nrhs };
         var res = new Tensor<T>(outShape);
-        using var aDLease = A.LeaseArray();
-        var aD = aDLease.Array;
-        using var xDLease = x.LeaseArray();
-        var xD = xDLease.Array;
-        using var bDLease = b.LeaseArray();
-        var bD = bDLease.Array;
+        using var aDLease = A.LeaseReadMemory();
+        var aD = ReadOnlyKernelArray.Of(aDLease.Memory);
+        using var xDLease = x.LeaseReadMemory();
+        var xD = ReadOnlyKernelArray.Of(xDLease.Memory);
+        using var bDLease = b.LeaseReadMemory();
+        var bD = ReadOnlyKernelArray.Of(bDLease.Memory);
         using var rDLease = res.LeaseArray();
         var rD = rDLease.Array;
         for (int i = 0; i < m; i++)
@@ -544,10 +545,10 @@ internal static class LinearSolvers
         int prefRank = bIsVector ? rank - 1 : rank - 2;
         for (int i = 0; i < prefRank; i++) batch *= b._shape[i];
 
-        using var qDataLease = q.LeaseArray();
-        var qData = qDataLease.Array;
-        using var bDataLease = b.LeaseArray();
-        var bData = bDataLease.Array;
+        using var qDataLease = q.LeaseReadMemory();
+        var qData = ReadOnlyKernelArray.Of(qDataLease.Memory);
+        using var bDataLease = b.LeaseReadMemory();
+        var bData = ReadOnlyKernelArray.Of(bDataLease.Memory);
         using var rDataLease = result.LeaseArray();
         var rData = rDataLease.Array;
         int qStride = m * k;

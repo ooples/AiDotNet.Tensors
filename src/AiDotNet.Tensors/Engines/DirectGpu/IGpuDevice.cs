@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
+using AiDotNet.Tensors.Helpers;
 using System;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu;
@@ -95,7 +96,7 @@ public interface IGpuDevice : IDisposable
     /// </summary>
     /// <param name="data">CPU data to upload.</param>
     /// <returns>Handle to the GPU buffer.</returns>
-    IGpuBuffer AllocateBuffer(float[] data);
+    IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data);
 
     /// <summary>
     /// Allocates an empty GPU buffer.

@@ -1,4 +1,5 @@
 ﻿using AiDotNet.Tensors.Engines.DirectGpu;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines.Gpu.Graph;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -715,7 +716,7 @@ public class RecordingGpuBackend : DelegatingGpuBackend, ISparseRoutingBackend
     #region Memory Operations (Override to Record Transfers)
 
     /// <inheritdoc/>
-    public override IGpuBuffer AllocateBuffer(float[] data)
+    public override IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
         var buffer = Inner.AllocateBuffer(data);
 

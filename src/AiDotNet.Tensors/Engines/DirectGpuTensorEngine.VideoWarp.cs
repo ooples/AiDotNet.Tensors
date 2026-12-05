@@ -234,7 +234,9 @@ public partial class DirectGpuTensorEngine
             ones, grid, ones.Shape.ToArray(),
             GridSampleMode.Bilinear, GridSamplePadding.Zeros, alignCorners: false);
         var ops = MathHelper.GetNumericOperations<T>();
-        return TensorWhere(TensorGreaterThan(weights, ops.Zero), weights, ones);
+        // Through IEngine: the device comparison is an explicit interface member; the class-level overload is the host
+        // CpuEngine loop, which downloaded the accumulated weights.
+        return TensorWhere(((IEngine)this).TensorGreaterThan(weights, ops.Zero), weights, ones);
     }
 
     private Tensor<T> BuildForwardSplatGrid<T>(Tensor<T> flow)

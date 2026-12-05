@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Threading.Tasks;
 using System.Runtime.CompilerServices;
@@ -78,7 +79,7 @@ internal static class Avx512Sgemm
     [MethodImpl(Hot)]
     private static unsafe void Run16x16Tile(
         float* aPtr, int lda,
-        float* bPtr, int ldb,
+        [ReadOnlyOperand] float* bPtr, int ldb,
         float* cPtr, int ldc,
         int k)
     {
@@ -219,7 +220,7 @@ internal static class Avx512Sgemm
     /// at stride <c>k</c> with perfect prefetch behaviour.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void PackARowMajor16(float* src, int lda, float* dst, int k)
+    private static unsafe void PackARowMajor16([ReadOnlyOperand] float* src, int lda, float* dst, int k)
     {
         for (int i = 0; i < 16; i++)
         {

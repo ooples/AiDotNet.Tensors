@@ -90,7 +90,7 @@ internal static partial class SimdGemm
         }
     }
 
-    private static unsafe float Dot(float* x, float* y, int length)
+    private static unsafe float Dot([ReadOnlyOperand] float* x, [ReadOnlyOperand] float* y, int length)
     {
         int width = Vector<float>.Count;
         var sum0 = Vector<float>.Zero;

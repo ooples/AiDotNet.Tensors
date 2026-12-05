@@ -98,11 +98,11 @@ internal static class MachineKernelGemm
         ReadOnlySpan<float> packedA, ReadOnlySpan<float> packedB,
         Span<float> c, int ldc, int kc, int njr)
     {
-        var kern = (delegate* unmanaged<float*, float*, float*, long, long, long, void>)_kernPanel32;
+        nint kern = _kernPanel32;
         fixed (float* pa = packedA)
         fixed (float* pb = packedB)
         fixed (float* pc = c)
-            kern(pa, pb, pc, ldc, kc, njr);
+            Helpers.JitKernelCalls.Panel(kern, pa, pb, pc, ldc, kc, njr);
     }
 
     /// <summary>True when the FP32 6×16 MACRO kernel (whole Mr-sweep in asm) is usable.</summary>
@@ -509,7 +509,7 @@ internal static class MachineKernelGemm
     }
 
     // Packs rows [row0, row0 + rows) (rows < mr) of A[:, pc:pc+kc] as one stripe, zero-padding rows rows..mr-1.
-    private static unsafe void PackPartialStripe<T>(T* a, int lda, int pc, int row0, int rows, T* packed, int kc, int mr)
+    private static unsafe void PackPartialStripe<T>([ReadOnlyOperand] T* a, int lda, int pc, int row0, int rows, T* packed, int kc, int mr)
         where T : unmanaged
     {
         for (int kk = 0; kk < kc; kk++)

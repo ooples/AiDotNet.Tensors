@@ -46,7 +46,7 @@ internal static unsafe class SmallOutConv
     /// <summary>y [N, K, oH, oW] = the stride-1 convolution of x [N, C, H, W] with w [K, C, kH, kW], three output
     /// channels per pass over a run of positions.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static void Forward(float[] x, int xOff, float[] w, int wOff, float[] y, int yOff, int batch, int inChannels,
+    internal static void Forward([ReadOnlyOperand] float[] x, int xOff, [ReadOnlyOperand] float[] w, int wOff, float[] y, int yOff, int batch, int inChannels,
         int height, int width, int outChannels, int kernelH, int kernelW, int padH, int padW)
     {
         int hp = height + 2 * padH, wp = width + 2 * padW;

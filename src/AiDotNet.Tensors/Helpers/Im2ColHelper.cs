@@ -1,4 +1,5 @@
 ﻿using System;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines;
 using System.Buffers;
 using System.Runtime.CompilerServices;
@@ -431,7 +432,7 @@ internal static class Im2ColHelper
     /// </summary>
     [MethodImpl(Hot)]
     private static unsafe void Im2ColRowGeneral(
-        float* input,
+        [ReadOnlyOperand] float* input,
         float* outRow,
         int channelOffset,
         int height,
@@ -1674,7 +1675,7 @@ internal static class Im2ColHelper
     /// </summary>
     [MethodImpl(Hot)]
     private static unsafe void MultiplyPackedTilePtr(
-        double* a, double* packedB, double* c,
+        [ReadOnlyOperand] double* a, double* packedB, double* c,
         int ii, int iEnd, int jj, int jEnd, int kk, int kEnd,
         int k, int n)
     {
@@ -1777,7 +1778,7 @@ internal static class Im2ColHelper
     /// far too narrow to fill the micro-kernel) and a scatter per sample.
     /// </summary>
     private static void ConvTranspose2DBatchedGemm(
-        float[] input, float[] kernel, float[] output,
+        [ReadOnlyOperand] float[] input, [ReadOnlyOperand] float[] kernel, float[] output,
         int batch, int inChannels, int inputHeight, int inputWidth, int outChannels,
         int kernelH, int kernelW, int strideH, int strideW, int padH, int padW, int outputHeight, int outputWidth)
     {
@@ -1891,7 +1892,7 @@ internal static class Im2ColHelper
     // at the given offsets; with accumulate the gather adds to the output instead of overwriting it. A conv's input
     // gradient is this with x = dy and the conv's [outC, inC, kH, kW] weight (the transposed conv's [in, out, kH, kW]).
     internal static void ConvTranspose2DPerImageGemm(
-        float[] input, float[] kernel, float[] output,
+        [ReadOnlyOperand] float[] input, [ReadOnlyOperand] float[] kernel, float[] output,
         int batch, int inChannels, int inputHeight, int inputWidth, int outChannels,
         int kernelH, int kernelW, int strideH, int strideW, int padH, int padW, int outputHeight, int outputWidth,
         int inputOffset = 0, int kernelOffset = 0, int outputOffset = 0, bool accumulate = false)
@@ -1953,8 +1954,8 @@ internal static class Im2ColHelper
     /// <returns>True on success; false if BLAS is unavailable (caller falls back to naive).</returns>
     [MethodImpl(Hot)]
     public static bool TryConvTranspose2DWithGemm(
-        float[] input,
-        float[] kernel,
+        [ReadOnlyOperand] float[] input,
+        [ReadOnlyOperand] float[] kernel,
         float[] output,
         int batch,
         int inChannels,
@@ -2070,8 +2071,8 @@ internal static class Im2ColHelper
     /// </summary>
     [MethodImpl(Hot)]
     public static bool TryConvTranspose2DWithGemm(
-        double[] input,
-        double[] kernel,
+        [ReadOnlyOperand] double[] input,
+        [ReadOnlyOperand] double[] kernel,
         double[] output,
         int batch,
         int inChannels,
@@ -2248,8 +2249,8 @@ internal static class Im2ColHelper
 
     [MethodImpl(Hot)]
     internal static void DgemmTransA_N16_FatA(
-        double[] a, int kernelOffset, int lda,
-        double[] b, int bOffset, int ldb,
+        [ReadOnlyOperand] double[] a, int kernelOffset, int lda,
+        [ReadOnlyOperand] double[] b, int bOffset, int ldb,
         double[] c, int cOffset, int ldc,
         int m, int k)
     {
@@ -2390,7 +2391,7 @@ internal static class Im2ColHelper
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     private static unsafe void PackAPanel_TransA_N16_Mr2(
-        double[] a, int aOffset, int lda,
+        [ReadOnlyOperand] double[] a, int aOffset, int lda,
         double[] packed, int mcStart, int mc, int k)
     {
         const int Mr = DgemmFatAMr;
@@ -2425,7 +2426,7 @@ internal static class Im2ColHelper
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     private static unsafe void Microkernel_TransA_N16_Mr2(
         double[] packedA, int packedOffset,
-        double[] b, int bOffset, int ldb,
+        [ReadOnlyOperand] double[] b, int bOffset, int ldb,
         double[] c, int cOffset, int ldc,
         int k)
     {
@@ -2511,8 +2512,8 @@ internal static class Im2ColHelper
     /// </summary>
     [MethodImpl(Hot)]
     private static void DgemmTransA_N16_FatA_Avx512(
-        double[] a, int kernelOffset, int lda,
-        double[] b, int bOffset, int ldb,
+        [ReadOnlyOperand] double[] a, int kernelOffset, int lda,
+        [ReadOnlyOperand] double[] b, int bOffset, int ldb,
         double[] c, int cOffset, int ldc,
         int m, int k)
     {
@@ -2600,7 +2601,7 @@ internal static class Im2ColHelper
     /// <summary>Mr=8 BLIS pack: packed[mrOuter, kk, ri] for ri in 0..7.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     private static unsafe void PackAPanel_TransA_N16_Mr8(
-        double[] a, int aOffset, int lda,
+        [ReadOnlyOperand] double[] a, int aOffset, int lda,
         double[] packed, int mcStart, int mc, int k)
     {
         const int Mr = DgemmFatAMr8;
@@ -2632,7 +2633,7 @@ internal static class Im2ColHelper
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     private static unsafe void Microkernel_TransA_N16_Mr8(
         double[] packedA, int packedOffset,
-        double[] b, int bOffset, int ldb,
+        [ReadOnlyOperand] double[] b, int bOffset, int ldb,
         double[] c, int cOffset, int ldc,
         int k)
     {

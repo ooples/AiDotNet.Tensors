@@ -328,7 +328,7 @@ internal static partial class BackwardFunctions<T>
         int outPlane = 1, planeSize = 1;
         for (int d = outputShape.Length - spatialRank; d < outputShape.Length; d++) outPlane *= outputShape[d];
         for (int d = inputShape.Length - spatialRank; d < inputShape.Length; d++) planeSize *= inputShape[d];
-        return PlaneIndicesToGlobal(perPlane.GetFlattenedData(), outPlane, planeSize);
+        return PlaneIndicesToGlobal(perPlane.ReadFlattened().Span, outPlane, planeSize);
     }
 
     /// <summary>
@@ -429,7 +429,7 @@ internal static partial class BackwardFunctions<T>
 
 
     /// <summary>Global flat input indices from per-plane flat indices (one plane per leading (batch, channel) pair).</summary>
-    internal static int[] PlaneIndicesToGlobal(int[] perPlane, int outPlane, int planeSize)
+    internal static int[] PlaneIndicesToGlobal(ReadOnlySpan<int> perPlane, int outPlane, int planeSize)
     {
         var global = new int[perPlane.Length];
         for (int k = 0; k < perPlane.Length; k++)

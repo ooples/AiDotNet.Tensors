@@ -325,7 +325,7 @@ public partial class CpuEngine
         // the host. A device-resident upstream is applied on the engine, never read back.
         var numOps = MathHelper.GetNumericOperations<T>();
         bool hostUpstream = !gradOutput.IsGpuResident;
-        T upstream = hostUpstream ? gradOutput.GetDataArray()[0] : numOps.One;
+        T upstream = hostUpstream ? gradOutput.ReadFlattened().Span[0] : numOps.One;
         bool unit = hostUpstream && numOps.Equals(upstream, numOps.One);
         Tensor<T> Scale(Tensor<T> grad)
         {

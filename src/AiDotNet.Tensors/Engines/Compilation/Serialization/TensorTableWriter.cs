@@ -1,5 +1,6 @@
 using System.IO;
 using System.Runtime.InteropServices;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -189,8 +190,8 @@ internal static class TensorTableWriter
             ? tensor
             : tensor.Contiguous();
 
-        using var dataLease = contiguous.LeaseArray();
-        var data = dataLease.Array;
+        using var dataLease = contiguous.LeaseReadMemory();
+        var data = ReadOnlyKernelArray.Of(dataLease.Memory);
         int byteCount = contiguous.Length * Marshal.SizeOf<T>();
         var bytes = new byte[byteCount];
         Buffer.BlockCopy(data, 0, bytes, 0, byteCount);

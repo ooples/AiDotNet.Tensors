@@ -96,9 +96,9 @@ public class DepthwiseConv2DBackwardTypedParityTests
         var stride = new[] { sH, sW };
         var padding = new[] { pH, pW };
 
-        var go = gradOut.GetFlattenedData();
-        var k = kernel.GetFlattenedData();
-        var inp = input.GetFlattenedData();
+        var go = gradOut.ReadFlattened().ToArray();
+        var k = kernel.ReadFlattened().ToArray();
+        var inp = input.ReadFlattened().ToArray();
 
         var gi = _engine.DepthwiseConv2DBackwardInput(gradOut, kernel, new[] { batch, inC, H, W }, stride, padding);
         var gk = _engine.DepthwiseConv2DBackwardKernel(gradOut, input, new[] { inC, mult, kH, kW }, stride, padding);
@@ -106,8 +106,8 @@ public class DepthwiseConv2DBackwardTypedParityTests
         var refGi = RefInput(go, k, batch, inC, mult, H, W, kH, kW, sH, sW, pH, pW, oH, oW);
         var refGk = RefKernel(go, inp, batch, inC, mult, H, W, kH, kW, sH, sW, pH, pW, oH, oW);
 
-        var giData = gi.GetFlattenedData();
-        var gkData = gk.GetFlattenedData();
+        var giData = gi.ReadFlattened().ToArray();
+        var gkData = gk.ReadFlattened().ToArray();
         Assert.Equal(refGi.Length, giData.Length);
         Assert.Equal(refGk.Length, gkData.Length);
         for (int i = 0; i < refGi.Length; i++)

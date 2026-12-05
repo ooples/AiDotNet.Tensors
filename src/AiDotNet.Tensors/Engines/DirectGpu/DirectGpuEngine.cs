@@ -535,6 +535,18 @@ public sealed class DirectGpuEngine : IDisposable
     }
 
     /// <summary>
+    /// Converts host values to a NEW float array, also when <typeparamref name="T"/> is float. For read-only host data:
+    /// an upload of float data passes the array itself, and only a conversion comes here, so nothing the caller may not
+    /// write is ever handed back.
+    /// </summary>
+    internal static float[] ConvertToFloat<T>(ReadOnlySpan<T> data)
+    {
+        var result = new float[data.Length];
+        MathHelper.GetNumericOperations<T>().ToFloatSpan(data, new Span<float>(result));
+        return result;
+    }
+
+    /// <summary>
     /// Converts a Memory&lt;T&gt; to a float array for GPU operations.
     /// </summary>
     public static float[] ToFloatArray<T>(Memory<T> data)
@@ -566,14 +578,7 @@ public sealed class DirectGpuEngine : IDisposable
         if (typeof(T) == typeof(float))
         {
             // Try to get underlying array without copying using MemoryMarshal
-            var floatMemory = Unsafe.As<ReadOnlyMemory<T>, ReadOnlyMemory<float>>(ref data);
-            if (MemoryMarshal.TryGetArray(floatMemory, out var segment)
-                && segment.Offset == 0
-                && segment.Array != null)
-            {
-                return segment.Array;
-            }
-            return floatMemory.ToArray();
+            return Unsafe.As<ReadOnlyMemory<T>, ReadOnlyMemory<float>>(ref data).ToArray();
         }
 
         var numOps = MathHelper.GetNumericOperations<T>();

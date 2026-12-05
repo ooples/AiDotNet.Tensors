@@ -186,11 +186,18 @@ public static partial class WebGpuNativeBindings
     {
         if (bytes.IsEmpty) return;
         if (Host is { } host) host.WriteBuffer(bufferId, bytes, offsetBytes);
-        // The import marshals a Span (a MemoryView needs one); the module only reads it.
-        else JsWriteBufferBytes(bufferId,
-            System.Runtime.InteropServices.MemoryMarshal.CreateSpan(
-                ref System.Runtime.InteropServices.MemoryMarshal.GetReference(bytes), bytes.Length),
-            offsetBytes);
+        else
+        {
+            // The import marshals a writable Span (a MemoryView needs one), and bytes may be copy-on-write shared host
+            // storage: stage it. The JS boundary copies the bytes anyway; this is the browser path only.
+            var staged = System.Buffers.ArrayPool<byte>.Shared.Rent(bytes.Length);
+            try
+            {
+                bytes.CopyTo(staged);
+                JsWriteBufferBytes(bufferId, new Span<byte>(staged, 0, bytes.Length), offsetBytes);
+            }
+            finally { System.Buffers.ArrayPool<byte>.Shared.Return(staged); }
+        }
     }
 
     [JSImport("writeBufferBytes", ModuleName)]

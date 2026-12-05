@@ -13,14 +13,14 @@ internal sealed class Conv1DColumnPanelKernel : IDisposable
     internal const int MaxSharedBytes = 16 * 1024 * 1024;
     private const int Mr = 6;
     private const int Nr = 16;
-    private readonly float[] _kernel;
+    private readonly ReadOnlyMemory<float> _kernel;
     private readonly int _offset, _m, _k, _alignedM, _panelStride;
     private float[]? _packed;
 
     internal int RequestedPackedFloats { get; }
     internal int WorkerScratchFloats { get; }
 
-    private Conv1DColumnPanelKernel(float[] kernel, int offset, int m, int k, int columns, int requested)
+    private Conv1DColumnPanelKernel(ReadOnlyMemory<float> kernel, int offset, int m, int k, int columns, int requested)
     {
         _kernel = kernel;
         _offset = offset;
@@ -36,7 +36,7 @@ internal sealed class Conv1DColumnPanelKernel : IDisposable
             for (int pc = 0, panel = 0; pc < k; pc += Kc, panel++)
             {
                 int count = Math.Min(Kc, k - pc);
-                Avx2Pack.PackA<float>(kernel.AsSpan(offset + pc), k, false,
+                Avx2Pack.PackA<float>(kernel.Span.Slice(offset + pc), k, false,
                     _packed.AsSpan(panel * _panelStride, _alignedM * count), _alignedM, count, Mr);
             }
         }
@@ -47,7 +47,7 @@ internal sealed class Conv1DColumnPanelKernel : IDisposable
         }
     }
 
-    internal static Conv1DColumnPanelKernel? TryCreate(float[] kernel, int offset, int m, int k, int columns)
+    internal static Conv1DColumnPanelKernel? TryCreate([ReadOnlyOperand] float[] kernel, int offset, int m, int k, int columns)
     {
         // The existing macro kernel consumes exactly the AVX2 6x16 pack. Other ISAs retain the general GEMM.
         var tile = BlasManaged.GetEvolutionTuningTile<float>(PackingMode.ForcePackBoth, BlasProvider.IsDeterministicMode);
@@ -88,10 +88,10 @@ internal sealed class Conv1DColumnPanelKernel : IDisposable
         // and the inner operations stay serial because the convolution already owns the worker budget.
         var options = new BlasOptions<float> { NumThreads = 1, PackingMode = PackingMode.ForcePackBoth };
         if (_alignedM != _m)
-            StreamingStrategy.Run<float>(_kernel.AsSpan(_offset + _alignedM * _k), _k, false,
+            StreamingStrategy.Run<float>(_kernel.Span.Slice(_offset + _alignedM * _k), _k, false,
                 b, n, false, output.Slice(_alignedM * ldc), ldc, _m - _alignedM, n, _k, in options);
         if (fullN != n)
-            StreamingStrategy.Run<float>(_kernel.AsSpan(_offset), _k, false,
+            StreamingStrategy.Run<float>(_kernel.Span.Slice(_offset), _k, false,
                 b.Slice(fullN), n, false, output.Slice(fullN), ldc, _alignedM, n - fullN, _k, in options);
     }
 

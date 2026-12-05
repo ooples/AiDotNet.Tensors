@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Collections.Concurrent;
 using System.IO;
@@ -649,13 +650,13 @@ internal static class OneDnnProvider
         out IntPtr memory,
         IntPtr memoryDesc,
         IntPtr engine,
-        IntPtr handle);
+        [ReadOnlyOperand] IntPtr handle);
 
     [DllImport("dnnl", CallingConvention = CallingConvention.Cdecl)]
     private static extern int dnnl_memory_destroy(IntPtr memory);
 
     [DllImport("dnnl", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int dnnl_memory_set_data_handle(IntPtr memory, IntPtr handle);
+    private static extern int dnnl_memory_set_data_handle(IntPtr memory, [ReadOnlyOperand] IntPtr handle);
 
     [DllImport("dnnl", CallingConvention = CallingConvention.Cdecl)]
     private static extern unsafe int dnnl_convolution_forward_primitive_desc_create(
@@ -780,7 +781,7 @@ internal static class OneDnnProvider
     private static extern unsafe int dnnl_sgemm(
         byte transa, byte transb,
         long M, long N, long K, float alpha,
-        float* A, long lda, float* B, long ldb,
+        [ReadOnlyOperand] float* A, long lda, [ReadOnlyOperand] float* B, long ldb,
         float beta, float* C, long ldc);
 
     // Pooling algorithm constants
@@ -815,8 +816,8 @@ internal static class OneDnnProvider
     /// Performs Conv2D using oneDNN with cached primitives and pinned memory for maximum performance.
     /// </summary>
     internal static unsafe bool TryConv2D(
-        float* input, int batch, int inChannels, int height, int width,
-        float* kernel, int outChannels, int kernelH, int kernelW,
+        [ReadOnlyOperand] float* input, int batch, int inChannels, int height, int width,
+        [ReadOnlyOperand] float* kernel, int outChannels, int kernelH, int kernelW,
         float* output, int outHeight, int outWidth,
         int strideH, int strideW, int padH, int padW, int dilationH, int dilationW)
     {
@@ -990,7 +991,7 @@ internal static class OneDnnProvider
     /// the exact shape/ISA — the head-to-head reference for "can a shape-
     /// specialized kernel close the managed-AVX2 GFLOP/s gap on small-K/N?".
     /// </summary>
-    internal static unsafe bool TrySgemm(float* a, float* b, float* c, int m, int k, int n)
+    internal static unsafe bool TrySgemm([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* c, int m, int k, int n)
     {
         if (!EnsureInitialized())
             return false;
@@ -1196,7 +1197,7 @@ internal static class OneDnnProvider
     /// <summary>
     /// Performs element-wise addition using oneDNN's optimized binary primitive with caching.
     /// </summary>
-    internal static unsafe bool TryAdd(float* src0, float* src1, float* dst, int length)
+    internal static unsafe bool TryAdd([ReadOnlyOperand] float* src0, [ReadOnlyOperand] float* src1, float* dst, int length)
     {
         return TryBinary(src0, src1, dst, length, DnnlBinaryAdd);
     }
@@ -1204,7 +1205,7 @@ internal static class OneDnnProvider
     /// <summary>
     /// Performs element-wise multiplication using oneDNN's optimized binary primitive with caching.
     /// </summary>
-    internal static unsafe bool TryMultiply(float* src0, float* src1, float* dst, int length)
+    internal static unsafe bool TryMultiply([ReadOnlyOperand] float* src0, [ReadOnlyOperand] float* src1, float* dst, int length)
     {
         return TryBinary(src0, src1, dst, length, DnnlBinaryMul);
     }
@@ -1219,7 +1220,7 @@ internal static class OneDnnProvider
     /// <param name="output">Destination data pointer (receives softmax output).</param>
     /// <param name="outerSize">Number of independent softmax rows (batch * spatial).</param>
     /// <param name="axisSize">Size of the softmax axis (number of classes).</param>
-    internal static unsafe bool TrySoftmax(float* input, float* output, int outerSize, int axisSize)
+    internal static unsafe bool TrySoftmax([ReadOnlyOperand] float* input, float* output, int outerSize, int axisSize)
     {
         // Deterministic mode: skip oneDNN before any cache lookup or primitive creation.
         if (BlasProvider.IsDeterministicMode) return false;
@@ -1277,7 +1278,7 @@ internal static class OneDnnProvider
         }
     }
 
-    private static unsafe bool ExecuteSoftmaxOperation(CachedSoftmax cached, float* src, float* dst)
+    private static unsafe bool ExecuteSoftmaxOperation(CachedSoftmax cached, [ReadOnlyOperand] float* src, float* dst)
     {
         // True-parallel: per-thread stream + per-call memory objects (see ExecuteBinaryOperation).
         if (!TryEnterExecute()) return false;   // opportunistic — see _executeLock
@@ -1374,7 +1375,7 @@ internal static class OneDnnProvider
     /// Performs binary operation using cached oneDNN primitives.
     /// Uses a reader-writer lock to prevent use-after-free during cache eviction.
     /// </summary>
-    private static unsafe bool TryBinary(float* src0, float* src1, float* dst, int length, int algorithm)
+    private static unsafe bool TryBinary([ReadOnlyOperand] float* src0, [ReadOnlyOperand] float* src1, float* dst, int length, int algorithm)
     {
         // Deterministic mode: skip oneDNN before any cache lookup or primitive creation.
         if (BlasProvider.IsDeterministicMode) return false;
@@ -1447,7 +1448,7 @@ internal static class OneDnnProvider
     /// Executes the binary operation on the given data using the cached primitive.
     /// Must be called while holding either a read or write lock on _binaryCacheLock.
     /// </summary>
-    private static unsafe bool ExecuteBinaryOperation(CachedBinary cached, float* src0, float* src1, float* dst)
+    private static unsafe bool ExecuteBinaryOperation(CachedBinary cached, [ReadOnlyOperand] float* src0, [ReadOnlyOperand] float* src1, float* dst)
     {
         // TRUE-PARALLEL execution (no global lock). The cached PRIMITIVE and memory
         // DESCRIPTORS are immutable and oneDNN primitives are stateless/thread-safe, so they

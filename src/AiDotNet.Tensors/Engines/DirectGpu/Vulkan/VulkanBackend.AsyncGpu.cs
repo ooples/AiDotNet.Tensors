@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 // IAsyncGpuBackend over this backend's single in-order queue (#1142).
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines.Gpu;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
@@ -26,7 +27,7 @@ public sealed partial class VulkanBackend : IAsyncGpuBackend
     public GpuSyncPoint CreateSyncPoint(IGpuStream stream) => InOrderAsyncGpu.CreateSyncPoint(stream);
     public GpuSyncPoint CreateSyncPoint() => InOrderAsyncGpu.CreateSyncPoint(DefaultStream);
 
-    public void UploadBufferAsync(float[] data, IGpuBuffer buffer, IGpuStream stream)
+    public void UploadBufferAsync([ReadOnlyOperand] float[] data, IGpuBuffer buffer, IGpuStream stream)
         => InOrderAsyncGpu.UploadBufferAsync(this, data, buffer, stream);
     // No array copy of the span (a bf16 weight re-uploaded under a device budget allocated its whole size each time).
     public void UploadBufferAsync(ReadOnlySpan<float> data, IGpuBuffer buffer, IGpuStream stream)

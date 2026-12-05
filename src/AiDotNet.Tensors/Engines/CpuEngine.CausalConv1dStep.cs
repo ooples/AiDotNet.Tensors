@@ -46,7 +46,7 @@ public partial class CpuEngine
                 ? Reshape(x, new[] { 1, batch, channels })
                 : TensorConcatenate(new[] { Reshape(x, new[] { 1, batch, channels }),
                     TensorSlice(history, new[] { 0, 0, 0 }, new[] { taps - 1, batch, channels }) }, 0);
-            ((Compilation.ISignatureTensor)history).CopyLeafFrom(shifted);
+            WriteStepStateInPlace(history, shifted);   // on a device engine, a device-to-device copy
         }
         return y;
     }

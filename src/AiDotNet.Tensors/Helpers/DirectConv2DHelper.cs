@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.CompilerServices;
 #if NET8_0_OR_GREATER
@@ -160,7 +161,7 @@ internal static class DirectConv2DHelper
 
     [MethodImpl(Hot)]
     private static unsafe void Conv2D3x3SingleChannelAvx2Ptr(
-        float* input,
+        [ReadOnlyOperand] float* input,
         float* output,
         int inputH,
         int inputW,
@@ -289,7 +290,7 @@ internal static class DirectConv2DHelper
     [MethodImpl(HotInline)]
     private static unsafe Vector256<float> AddRow3x3Boundary(
         Vector256<float> acc,
-        float* row,
+        [ReadOnlyOperand] float* row,
         int rowWidth,
         int iw,
         Vector256<float> k0,
@@ -329,7 +330,7 @@ internal static class DirectConv2DHelper
     }
 
     [MethodImpl(HotInline)]
-    private static unsafe float GetSafe(float* row, int width, int idx)
+    private static unsafe float GetSafe([ReadOnlyOperand] float* row, int width, int idx)
     {
         if (row == null || idx < 0 || idx >= width) return 0f;
         return row[idx];

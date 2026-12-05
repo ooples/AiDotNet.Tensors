@@ -3,6 +3,7 @@
 // Only available in .NET 7+ with Blazor WebAssembly.
 
 #if NET7_0_OR_GREATER
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Collections.Concurrent;
 using System.Threading.Tasks;
@@ -206,7 +207,7 @@ public sealed partial class WebGpuBackend : IDirectGpuBackend, IDisposable, IFus
     }
 
     /// <inheritdoc/>
-    public void UploadBufferInPlace(float[] data, IGpuBuffer buffer)
+    public void UploadBufferInPlace([ReadOnlyOperand] float[] data, IGpuBuffer buffer)
     {
         ThrowIfNotInitialized();
         if (data is null) throw new ArgumentNullException(nameof(data));
@@ -261,11 +262,13 @@ public sealed partial class WebGpuBackend : IDirectGpuBackend, IDisposable, IFus
     /// </summary>
     /// <param name="data">Data to upload.</param>
     /// <returns>A new GPU buffer containing the data.</returns>
-    public IGpuBuffer AllocateBuffer(float[] data)
+    public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
-            return BufferAllocationDiagnostics.Observe("WebGPU", (long)data.Length * sizeof(float), (this, data),
-                static state => state.Item1.AllocateBuffer(state.Item2));
+        {
+            using var request = BufferAllocationDiagnostics.Begin("WebGPU", (long)data.Length * sizeof(float));
+            return request.Complete(AllocateBuffer(data));
+        }
         ThrowIfNotInitialized();
         if (data is null) throw new ArgumentNullException(nameof(data));
         // Issue #285: per-allocation cap check.

@@ -50,7 +50,7 @@ public partial class CpuEngine
             return (Tensor<T>)(object)RunLstmGatePacketFloat((Tensor<float>)(object)gates, (Tensor<float>)(object)previousCell);
         var ops = MathHelper.GetNumericOperations<T>();
         int count = previousCell.Length, hidden = previousCell.Shape[previousCell.Rank - 1];
-        var pre = gates.GetFlattenedData(); var old = previousCell.GetFlattenedData();
+        var pre = ReadOnlyKernelArray.Of(gates.ReadFlattened()); var old = ReadOnlyKernelArray.Of(previousCell.ReadFlattened());
         var result = new Tensor<T>(new[] { checked(2 * count) });
         using var write = result.LeaseWritable();
         for (int k = 0; k < count; k++)
@@ -85,8 +85,8 @@ public partial class CpuEngine
         }
         var ops = MathHelper.GetNumericOperations<T>();
         int count = inputs[1].Length, hidden = inputs[1].Shape[inputs[1].Rank - 1];
-        var pre = inputs[0].GetFlattenedData(); var old = inputs[1].GetFlattenedData();
-        var dy = gradient.GetFlattenedData(); var y = output.GetFlattenedData();
+        var pre = ReadOnlyKernelArray.Of(inputs[0].ReadFlattened()); var old = ReadOnlyKernelArray.Of(inputs[1].ReadFlattened());
+        var dy = ReadOnlyKernelArray.Of(gradient.ReadFlattened()); var y = ReadOnlyKernelArray.Of(output.ReadFlattened());
         var dg = new Tensor<T>(inputs[0].Shape.ToArray()); var dc = new Tensor<T>(inputs[1].Shape.ToArray());
         using (var gw = dg.LeaseWritable())
         using (var cw = dc.LeaseWritable())
@@ -127,14 +127,14 @@ public partial class CpuEngine
 
     private static float[] ActivateLstmGatesFloat(Tensor<float> gates, int hidden)
     {
-        var pre = gates.GetFlattenedData();
+        var pre = gates.ReadFlattened().Span;
         var activated = new float[gates.Length];
         int count = gates.Length / 4;
         // Gate-major scratch lets each activation process one long SIMD span instead
         // of restarting its dispatch and vector tail for every spatial position.
         for (int row = 0; row < count / hidden; row++)
             for (int gate = 0; gate < 4; gate++)
-                pre.AsSpan(row * 4 * hidden + gate * hidden, hidden)
+                pre.Slice(row * 4 * hidden + gate * hidden, hidden)
                     .CopyTo(activated.AsSpan(gate * count + row * hidden, hidden));
         Simd.SimdKernels.Sigmoid(activated.AsSpan(0, count), activated.AsSpan(0, count));
         Simd.SimdKernels.Sigmoid(activated.AsSpan(count, count), activated.AsSpan(count, count));
@@ -146,7 +146,7 @@ public partial class CpuEngine
     private static Tensor<float> RunLstmGatePacketFloat(Tensor<float> gates, Tensor<float> previousCell)
     {
         int count = previousCell.Length, hidden = previousCell.Shape[previousCell.Rank - 1];
-        var act = ActivateLstmGatesFloat(gates, hidden); var old = previousCell.GetFlattenedData();
+        var act = ActivateLstmGatesFloat(gates, hidden); var old = ReadOnlyKernelArray.Of(previousCell.ReadFlattened());
         var result = new Tensor<float>(new[] { checked(2 * count) });
         using var write = result.LeaseWritable();
         var cell = write.Span.Slice(count, count); var hiddenOut = write.Span.Slice(0, count);
@@ -175,8 +175,8 @@ public partial class CpuEngine
         Tensor<float> gradient, Tensor<float> gates, Tensor<float> previousCell, Tensor<float> output)
     {
         int count = previousCell.Length, hidden = previousCell.Shape[previousCell.Rank - 1];
-        var act = ActivateLstmGatesFloat(gates, hidden); var old = previousCell.GetFlattenedData();
-        var dy = gradient.GetFlattenedData(); var y = output.GetFlattenedData();
+        var act = ActivateLstmGatesFloat(gates, hidden); var old = ReadOnlyKernelArray.Of(previousCell.ReadFlattened());
+        var dy = ReadOnlyKernelArray.Of(gradient.ReadFlattened()); var y = ReadOnlyKernelArray.Of(output.ReadFlattened());
         var tc = new float[count]; Simd.SimdKernels.Tanh(y.AsSpan(count, count), tc.AsSpan());
         var dg = new Tensor<float>(gates.Shape.ToArray()); var dc = new Tensor<float>(previousCell.Shape.ToArray());
         using var gw = dg.LeaseWritable(); using var cw = dc.LeaseWritable();

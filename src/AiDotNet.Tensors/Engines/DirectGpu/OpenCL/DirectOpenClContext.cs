@@ -2,6 +2,7 @@
 // Pure P/Invoke OpenCL context - no managed GPU runtime dependency.
 // Works on ALL .NET versions including .NET Framework 4.6.2.
 
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -119,11 +120,12 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         private readonly struct PendingHostTransfer
         {
             internal readonly IntPtr CompletionEvent;
-            internal readonly GCHandle PinnedMemory;
+            // The pin of an upload's host array until the copy completes: the array may be read-only host storage.
+            [ReadOnlyOperand] internal readonly GCHandle PinnedMemory;
             // Staging rented from ArrayPool<float>.Shared, returned once the transfer completes (null: not pooled).
             internal readonly float[]? PooledStaging;
 
-            internal PendingHostTransfer(IntPtr completionEvent, GCHandle pinnedMemory, float[]? pooledStaging)
+            internal PendingHostTransfer(IntPtr completionEvent, [ReadOnlyOperand] GCHandle pinnedMemory, float[]? pooledStaging)
             {
                 CompletionEvent = completionEvent;
                 PinnedMemory = pinnedMemory;
@@ -201,14 +203,14 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         /// <c>fixed</c> statement that ends immediately after <c>clEnqueueRead/WriteBuffer</c> is not a valid
         /// asynchronous lifetime: the GC may move that array while the device still owns its pointer.
         /// </summary>
-        internal void TrackHostTransfer(IntPtr completionEvent, GCHandle pinnedMemory) =>
+        internal void TrackHostTransfer(IntPtr completionEvent, [ReadOnlyOperand] GCHandle pinnedMemory) =>
             TrackHostTransfer(completionEvent, pinnedMemory, pooledStaging: null);
 
         /// <summary>
         /// <see cref="TrackHostTransfer(IntPtr, GCHandle)"/> for a transfer whose host side is an array rented from
         /// <c>ArrayPool&lt;float&gt;.Shared</c>: it is returned to the pool, after the pin is freed, once the transfer completes.
         /// </summary>
-        internal void TrackHostTransfer(IntPtr completionEvent, GCHandle pinnedMemory, float[]? pooledStaging)
+        internal void TrackHostTransfer(IntPtr completionEvent, [ReadOnlyOperand] GCHandle pinnedMemory, float[]? pooledStaging)
         {
             var transfer = new PendingHostTransfer(completionEvent, pinnedMemory, pooledStaging);
             if (completionEvent == IntPtr.Zero)

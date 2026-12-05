@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System.Diagnostics;
 using System.Threading;
 
@@ -147,7 +148,7 @@ internal static class GpuLaunchProbe
 
     /// <summary>A host-to-device copy of <paramref name="data"/>. Takes the array rather than its length so a
     /// caller's null check after this call still sees the parameter as non-null.</summary>
-    public static void OnUpload(System.Array? data, int elementSize, GpuBackendType backend)
+    public static void OnUpload([ReadOnlyOperand] System.Array? data, int elementSize, GpuBackendType backend)
         => OnUpload(data is null ? 0 : (long)data.Length * elementSize, backend);
 
     /// <summary>The host blocked until the device drained its queue.</summary>

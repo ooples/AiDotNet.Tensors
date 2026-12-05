@@ -109,8 +109,8 @@ internal sealed class SpectralDecompositionPass : ICpuOptimizationPass
                 var fftWeight = (Tensor<float>)(object)capturedWeight;
                 var fftBias = capturedBias is null ? null : (Tensor<float>)(object)capturedBias;
                 var fftOut = FftConv.Conv2DSame(fftInput, fftWeight, fftBias);
-                using var fftDataLease = fftOut.LeaseArray();
-                var fftData = fftDataLease.Array;
+                using var fftDataLease = fftOut.LeaseReadMemory();
+                var fftData = ReadOnlyKernelArray.Of(fftDataLease.Memory);
                 using var outArrLease = output.LeaseArray();
                 var outArr = (float[])(object)outArrLease.Array;
                 System.Array.Copy(fftData, outArr, fftOut.Length);

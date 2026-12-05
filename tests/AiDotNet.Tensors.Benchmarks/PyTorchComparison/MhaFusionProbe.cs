@@ -118,7 +118,7 @@ internal static class MhaFusionProbe
             System.Buffers.ArrayPool<float>.Shared.Return(p1);
             System.Buffers.ArrayPool<float>.Shared.Return(p2);
         }));
-        configs.Add(("input.GetReadOnlyDataArray", () => { x.GetReadOnlyDataArray(); }));
+        configs.Add(("input.ReadRealized", () => { ReadOnlyKernelArray.Of(x.ReadRealized()); }));
         configs.Add(("batch-fused dop=32 + Dispose", () =>
         {
             CpuParallelSettings.MaxDegreeOfParallelism = 32;

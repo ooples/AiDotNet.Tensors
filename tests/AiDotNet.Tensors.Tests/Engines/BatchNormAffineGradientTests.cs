@@ -43,8 +43,8 @@ public class BatchNormAffineGradientTests
         var variance = PosRnd(new[] { C }, 5);
         double eps = 1e-3;
 
-        var a = _engine.BatchNormAffine(x, gamma, beta, mean, variance, eps).GetFlattenedData();
-        var b = _engine.BatchNormInference(x, gamma, beta, mean, variance, eps).GetFlattenedData();
+        var a = _engine.BatchNormAffine(x, gamma, beta, mean, variance, eps).ReadFlattened().ToArray();
+        var b = _engine.BatchNormInference(x, gamma, beta, mean, variance, eps).ReadFlattened().ToArray();
         Assert.Equal(b.Length, a.Length);
         for (int i = 0; i < a.Length; i++) Assert.Equal(b[i], a[i], 5);
     }
@@ -67,17 +67,17 @@ public class BatchNormAffineGradientTests
             var y = _engine.BatchNormAffine(x, gamma, beta, mean, variance, eps);
             var loss = _engine.ReduceSum(_engine.TensorMultiply(y, w), null);
             var grads = tape.ComputeGradients(loss, new[] { x, gamma, beta });
-            gx = (float[])grads[x].GetFlattenedData().Clone();
-            gg = (float[])grads[gamma].GetFlattenedData().Clone();
-            gb = (float[])grads[beta].GetFlattenedData().Clone();
+            gx = grads[x].ReadFlattened().ToArray();
+            gg = grads[gamma].ReadFlattened().ToArray();
+            gb = grads[beta].ReadFlattened().ToArray();
         }
 
         // Closed-form reference for L = Σ_{n,c,i} w·y, y = gamma·(x-mean)·inv + beta:
         //   dL/dx[n,c,i] = w · gamma[c]·inv[c]
         //   dL/dgamma[c] = Σ_{n,i} w · (x-mean[c])·inv[c]
         //   dL/dbeta[c]  = Σ_{n,i} w
-        var xs = x.GetFlattenedData(); var ws = w.GetFlattenedData();
-        var gm = gamma.GetFlattenedData(); var mn = mean.GetFlattenedData(); var vr = variance.GetFlattenedData();
+        var xs = x.ReadFlattened().ToArray(); var ws = w.ReadFlattened().ToArray();
+        var gm = gamma.ReadFlattened().ToArray(); var mn = mean.ReadFlattened().ToArray(); var vr = variance.ReadFlattened().ToArray();
         int hw = H * W, chw = C * hw;
         var refDx = new float[N * chw]; var refDg = new float[C]; var refDb = new float[C];
         for (int c = 0; c < C; c++)
@@ -133,10 +133,10 @@ public class BatchNormAffineGradientTests
             {
                 var y = engine.BatchNormAffine(x, gamma, beta, mean, variance, eps);
                 var loss = engine.ReduceSum(y, null);
-                eagerLoss = loss.GetFlattenedData()[0];
+                eagerLoss = loss.ReadFlattened().ToArray()[0];
                 var grads = tape.ComputeGradients(loss, new[] { gamma, beta });
-                eagerDg = (float[])grads[gamma].GetFlattenedData().Clone();
-                eagerDb = (float[])grads[beta].GetFlattenedData().Clone();
+                eagerDg = grads[gamma].ReadFlattened().ToArray();
+                eagerDb = grads[beta].ReadFlattened().ToArray();
             }
 
             // Compiled-plan replay of the same graph.

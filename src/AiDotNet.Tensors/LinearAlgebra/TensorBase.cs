@@ -3482,44 +3482,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         return ToArray();
     }
 
-    /// <summary>
-    /// COW Stage 2 (issue #624): a READ-ONLY view of the live backing array that does
-    /// <b>not</b> privatize a copy-on-write clone. A full contiguous CPU view can also
-    /// return its shared backing array: reading it neither transfers ownership nor
-    /// grants a retained writable pin. Offset, strided, lazy, and GPU layouts return
-    /// a realized <see cref="ToArray"/> snapshot. The caller contract is
-    /// <b>read-only</b>: engine ops use this for INPUT operands they only read (matmul
-    /// operands, conv filters, norm gamma/beta, broadcast bias). Routing a genuine
-    /// in-place write through this would corrupt a COW peer — those must keep using
-    /// <see cref="AsWritableSpan"/> or the COW-aware <see cref="GetDataArray"/>.
-    /// Full-view reads remain zero-copy and cloned-model reads retain shared storage.
-    /// </summary>
-    internal T[] GetReadOnlyDataArray()
-    {
-        var live = LazySource is null ? GetLiveBackingArrayOrNull() : null;
-        if (live is not null)
-        {
-            // Same pending-GPU-download trigger as GetDataArray above — a read-only accessor still
-            // has to see materialised data.
-            Helpers.HostSync.TryMaterialize(live);
-            return live;
-        }
-        return ToArray();
-    }
 
-    /// <summary><see cref="GetReadOnlyDataArray"/> without the escape mark, for a caller holding this tensor with a <see cref="KeepAliveScope"/>.</summary>
-    internal T[] GetReadOnlyDataArrayUnmarked()
-    {
-        var live = LazySource is null ? GetLiveBackingArrayIdentityOrNull() : null;
-        if (live is not null)
-        {
-            // Same pending-GPU-download trigger as GetDataArray above — a read-only accessor still
-            // has to see materialised data.
-            Helpers.HostSync.TryMaterialize(live);
-            return live;
-        }
-        return ToArray();
-    }
 
     /// <summary>
     /// Gets the BACKING storage array without triggering lazy realization
@@ -3685,7 +3648,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         if (_storage.TryGetBackingArraySegmentForReadOnlyAccess(out var array, out int baseOffset))
         {
             // The caller reads the array directly: run a pending device download first (a no-op field read when
-            // nothing is pending), as GetReadOnlyDataArray does.
+            // nothing is pending), as the read accessors do.
             _storage.GetVector().SyncHostFromDevice();
             storageOffset = checked(baseOffset + _storageOffset);
             return array;
@@ -4243,6 +4206,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     {
         var family = new CowAliasFamily();
         family.Add(this);
+        if (CopyOnWriteGuard.Enabled) _storage.SealForCopyOnWrite();
     }
 
     /// <summary>True when view construction must coordinate with a pending COW detach.</summary>
@@ -4392,6 +4356,8 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
                 }
 
                 requester.EnsureMaterialized();
+                // Test-only: the shared elements must be exactly what they were when the sharing began.
+                if (CopyOnWriteGuard.Enabled) requester._storage.VerifyCopyOnWriteSeal("at a detaching write");
                 var liveMembers = new System.Collections.Generic.List<TensorBase<T>>(_members.Count);
                 for (int i = 0; i < _members.Count; i++)
                 {
@@ -4411,6 +4377,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
                 // copying, matching the former sole-owner fast path.
                 if (requester._storage.RefCount == liveMembers.Count)
                 {
+                    if (CopyOnWriteGuard.Enabled) requester._storage.UnsealForCopyOnWrite("at a detaching write");
                     for (int i = 0; i < liveMembers.Count; i++)
                         liveMembers[i]._cowFamily = null;
                     Volatile.Write(ref _requiresDetach, 0);
@@ -4772,52 +4739,68 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     }
 
     /// <summary>
-    /// Returns the tensor's elements as a flat row-major T[] array.
-    /// For contiguous tensors with zero offset: returns the actual backing array (zero-copy).
-    /// For contiguous with offset: returns a slice copy.
-    /// For non-contiguous views: creates a new array via stride iteration.
-    /// This is the stride-aware replacement for GetDataArray() in engine code.
-    /// Unlike Contiguous(), this returns T[] not Tensor&lt;T&gt;, avoiding tensor allocation.
+    /// The tensor's elements in row-major order, for reading: the read side of the raw-storage split.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Contiguous layouts (at any storage offset) are a zero-copy window on the live storage; a strided view is
+    /// gathered into a new array. Unlike the writable accessors it never trips the copy-on-write guard:
+    /// a model cloned with copy-on-write storage reads its shared weights without detaching or throwing, which is
+    /// what keeps a clone O(1) until something actually writes. The read-only type makes a write through it a
+    /// compile error, so a kernel cannot reach a peer's storage by accident.
+    /// </para>
+    /// <para>
+    /// Paged-out streaming storage is brought back first and a pending device download completes, as for
+    /// GetFlattenedData. A lazy node is not realized (compile-time specializations read placeholders).
+    /// </para>
+    /// </remarks>
     [MethodImpl(Hot)]
-    internal T[] GetFlattenedData()
+    internal ReadOnlyMemory<T> ReadFlattened()
+    {
+        // Raw access: nothing guarantees this tensor outlives the caller's use of the memory.
+        _storage.GetVector().ResultOwner?.MarkEscaped();
+        return ReadFlattenedUnmarked();
+    }
+
+    /// <summary>
+    /// The read form of <see cref="LeaseArray"/>: <see cref="ReadFlattened"/> with this tensor kept alive until the lease
+    /// is disposed. Hand <see cref="ReadMemoryLease{T}.Memory"/> to an array kernel with ReadOnlyKernelArray.Of.
+    /// </summary>
+    internal ReadMemoryLease<T> LeaseReadMemory() => new(this, ReadFlattenedUnmarked());
+
+    /// <summary>
+    /// <see cref="ReadFlattened"/> after computing a pending lazy node: the read for an eager op consuming a value. The
+    /// plain read leaves a lazy node unrealized so a compile-time specialization can pin its placeholder storage.
+    /// </summary>
+    internal ReadOnlyMemory<T> ReadRealized()
+    {
+        RealizeLazySource();
+        return ReadFlattened();
+    }
+
+    /// <summary><see cref="LeaseReadMemory"/> after computing a pending lazy node; see <see cref="ReadRealized"/>.</summary>
+    internal ReadMemoryLease<T> LeaseReadRealized()
+    {
+        RealizeLazySource();
+        return LeaseReadMemory();
+    }
+
+    /// <summary><see cref="ReadFlattened"/> without the escape mark, for a caller that keeps this tensor alive.</summary>
+    [MethodImpl(Hot)]
+    internal ReadOnlyMemory<T> ReadFlattenedUnmarked()
     {
         using var keepThis = new KeepAliveScope(this);   // holds this while its storage is in use
-        // Bring this tensor's own storage into residence before reading it: a deferred buffer is
-        // created and a paged-out streaming weight is rehydrated. Without it a dropped weight (empty
-        // storage, logical Length unchanged) fell through to the slice copy below and threw "Source
-        // array was not long enough" -- LayerNormBackward reading a streamed LayerNorm gamma during
-        // eager training of a 661M-parameter model (AiDotNet#1767). A lazy node is deliberately NOT
-        // realized here, matching GetDataArray: compile-time specializations read placeholders
-        // through these accessors and must not force a Realize.
         EnsureStorageResident();
-
-        // COW: engine ops read their operands through this accessor, and a read must neither privatize a shared
-        // clone (#624 Stage 2) nor trip the write guard that DataVector arms on the backing vector, which made a
-        // CpuEngine op reading a DeepCopy'd weight throw "Cannot mutate a copy-on-write tensor through DataVector".
-        // While a peer shares the storage, read it the way GetReadOnlyDataArray does.
-        if (HasPendingCopyOnWritePeer)
-            return GetReadOnlyDataArray();
-
-        if (IsContiguous && _storageOffset == 0 && _storage.Length == Length)
-            return _storage.GetDataArray();
-
-        // Must create a flat copy — either offset or non-contiguous
-        var result = new T[Length];
+        var data = _storage.GetVector().ReadMemoryUnmarked();
         if (IsContiguous)
-        {
-            // Contiguous with offset — slice copy
-            Array.Copy(_storage.GetDataArray(), _storageOffset, result, 0, Length);
-        }
-        else
-        {
-            // Non-contiguous — stride iteration
-            var src = _storage.GetDataArray();
-            var indices = new int[Length];
-            FillStorageIndices(indices);
-            for (int i = 0; i < Length; i++)
-                result[i] = src[indices[i]];
-        }
+            return _storageOffset == 0 && data.Length == Length ? data : data.Slice(_storageOffset, Length);
+
+        var result = new T[Length];
+        var src = data.Span;
+        var indices = new int[Length];
+        FillStorageIndices(indices);
+        for (int i = 0; i < Length; i++)
+            result[i] = src[indices[i]];
         return result;
     }
 

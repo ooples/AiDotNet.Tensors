@@ -1893,7 +1893,20 @@ layout(push_constant) uniform Params { float exponent; uint size; };
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= size) return;
-    b[idx] = pow(a[idx], exponent);
+    float x = a[idx];
+    // GLSL pow is undefined for a negative base. An integral exponent is valid there (C's pow): evaluate |x|^exponent
+    // and restore the sign for an odd one; a fractional exponent of a negative base is NaN.
+    if (x < 0.0) {
+        if (exponent == trunc(exponent)) {
+            float magnitude = pow(-x, exponent);
+            float halfExponent = abs(exponent) * 0.5;
+            b[idx] = (halfExponent != floor(halfExponent)) ? -magnitude : magnitude;
+        } else {
+            b[idx] = uintBitsToFloat(0x7fc00000u);
+        }
+    } else {
+        b[idx] = pow(x, exponent);
+    }
 }";
 
     public static string FracKernel => Header + TwoBufferLayout + @"

@@ -450,8 +450,8 @@ public static class Fft
 
         int batch = 1;
         for (int i = 0; i < rank - 1; i++) batch *= input._shape[i];
-        using var inDLease = input.LeaseArray();
-        var inD = inDLease.Array;
+        using var inDLease = input.LeaseReadMemory();
+        var inD = ReadOnlyKernelArray.Of(inDLease.Memory);
         using var rDLease = result.LeaseArray();
         var rD = rDLease.Array;
         int inStride = last;
@@ -586,8 +586,8 @@ public static class Fft
         var outShape = (int[])prm._shape.Clone();
         outShape[prmRank - 2] = n; // crop/pad
         var outTensor = new Tensor<T>(outShape);
-        using var inDLease = prm.LeaseArray();
-        var inD = inDLease.Array;
+        using var inDLease = prm.LeaseReadMemory();
+        var inD = ReadOnlyKernelArray.Of(inDLease.Memory);
         using var outDLease = outTensor.LeaseArray();
         var outD = outDLease.Array;
         int inRowStride = 2 * innerComplex;
@@ -775,8 +775,8 @@ public static class Fft
 
         var src = input.Contiguous();
         var result = new Tensor<T>((int[])src._shape.Clone());
-        using var srcDataLease = src.LeaseArray();
-        var srcData = srcDataLease.Array;
+        using var srcDataLease = src.LeaseReadMemory();
+        var srcData = ReadOnlyKernelArray.Of(srcDataLease.Memory);
         using var dstDataLease = result.LeaseArray();
         var dstData = dstDataLease.Array;
 
@@ -802,8 +802,8 @@ public static class Fft
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         var result = new Tensor<T>((int[])input._shape.Clone());
-        using var srcLease = input.LeaseArray();
-        var src = srcLease.Array;
+        using var srcLease = input.LeaseReadMemory();
+        var src = ReadOnlyKernelArray.Of(srcLease.Memory);
         using var dstLease = result.LeaseArray();
         var dst = dstLease.Array;
         var ops = MathHelper.GetNumericOperations<T>();

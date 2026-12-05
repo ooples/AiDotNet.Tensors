@@ -68,7 +68,7 @@ internal static class SimdTranspose
     }
 
     /// <summary>The float transpose on the calling thread only, for callers that are already parallel tasks.</summary>
-    internal static unsafe void TransposeSerial(float* src, float* dst, int rows, int cols)
+    internal static unsafe void TransposeSerial([ReadOnlyOperand] float* src, float* dst, int rows, int cols)
     {
         int dstRowTiles = (cols + Tile - 1) / Tile;
         for (int t = 0; t < dstRowTiles; t++)
@@ -88,7 +88,7 @@ internal static class SimdTranspose
     /// freshly allocated result are taken on disjoint pages rather than by every worker on every page.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void TransposeDstRowTile(double* src, double* dst, int rows, int cols, int j0)
+    private static unsafe void TransposeDstRowTile([ReadOnlyOperand] double* src, double* dst, int rows, int cols, int j0)
     {
         int jEnd = Math.Min(j0 + Tile, cols);
         for (int i0 = 0; i0 < rows; i0 += Tile)
@@ -120,7 +120,7 @@ internal static class SimdTranspose
     /// freshly allocated result are taken on disjoint pages rather than by every worker on every page.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void TransposeDstRowTile(float* src, float* dst, int rows, int cols, int j0)
+    private static unsafe void TransposeDstRowTile([ReadOnlyOperand] float* src, float* dst, int rows, int cols, int j0)
     {
         int jEnd = Math.Min(j0 + Tile, cols);
         for (int i0 = 0; i0 < rows; i0 += Tile)
@@ -147,7 +147,7 @@ internal static class SimdTranspose
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void Transpose4x4(double* s, int sStride, double* d, int dStride)
+    private static unsafe void Transpose4x4([ReadOnlyOperand] double* s, int sStride, double* d, int dStride)
     {
         var r0 = Avx.LoadVector256(s);
         var r1 = Avx.LoadVector256(s + sStride);
@@ -168,7 +168,7 @@ internal static class SimdTranspose
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void Transpose8x8(float* s, int sStride, float* d, int dStride)
+    private static unsafe void Transpose8x8([ReadOnlyOperand] float* s, int sStride, float* d, int dStride)
     {
         var r0 = Avx.LoadVector256(s);
         var r1 = Avx.LoadVector256(s + sStride);

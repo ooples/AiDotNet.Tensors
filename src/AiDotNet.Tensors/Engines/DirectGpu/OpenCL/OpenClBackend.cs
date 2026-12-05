@@ -1493,11 +1493,13 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             return rounded;
         }
 
-        public IGpuBuffer AllocateBuffer(float[] data)
+        public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
         {
             if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
-                return BufferAllocationDiagnostics.Observe("OpenCL", BufferAllocationDiagnostics.Primitive32Bytes(data), (this, data),
-                    static state => state.Item1.AllocateBuffer(state.Item2));
+            {
+                using var request = BufferAllocationDiagnostics.Begin("OpenCL", BufferAllocationDiagnostics.Primitive32Bytes(data));
+                return request.Complete(AllocateBuffer(data));
+            }
             if (_context == null)
                 throw new GpuCapabilityUnavailableException("OpenCL context not available");
             GpuLaunchProbe.OnUpload(data, sizeof(float), GpuBackendType.OpenCl);
@@ -5159,15 +5161,16 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         }
 
         /// <inheritdoc/>
-        public void UploadBufferAsync(float[] data, IGpuBuffer buffer, IGpuStream stream)
+        public void UploadBufferAsync([ReadOnlyOperand] float[] data, IGpuBuffer buffer, IGpuStream stream)
         {
             if (data == null) throw new ArgumentNullException(nameof(data));
-            UploadBufferAsync(data, data.Length, buffer, stream, pooled: false);
+            UploadBufferAsync(data, data.Length, buffer, stream, pooledStaging: null);
         }
 
-        // Writes data[0 .. count) into buffer on stream; the pin (and, when pooled, the array, rented from
-        // ArrayPool<float>.Shared) is released once the copy completes.
-        private void UploadBufferAsync(float[] data, int count, IGpuBuffer buffer, IGpuStream stream, bool pooled)
+        // Writes data[0 .. count) into buffer on stream; the pin (and pooledStaging, when the data is a staging array
+        // rented from ArrayPool<float>.Shared) is released once the copy completes. data is only read; the staging array
+        // is passed separately because this method owns it, and returning it to the pool is not a read.
+        private void UploadBufferAsync([ReadOnlyOperand] float[] data, int count, IGpuBuffer buffer, IGpuStream stream, float[]? pooledStaging)
         {
             if (_context == null)
                 throw new GpuCapabilityUnavailableException("OpenCL context not available");
@@ -5201,7 +5204,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
                 OpenClNativeBindings.Flush(stream.Handle);
                 ownershipTransferred = true;
-                _context.TrackHostTransfer(transferEvent, pinned, pooled ? data : null);
+                _context.TrackHostTransfer(transferEvent, pinned, pooledStaging);
             }
             finally
             {
@@ -5214,7 +5217,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                         OpenClNativeBindings.ReleaseEvent(transferEvent);
                     }
                     if (pinned.IsAllocated) pinned.Free();
-                    if (pooled) System.Buffers.ArrayPool<float>.Shared.Return(data);
+                    if (pooledStaging is not null) System.Buffers.ArrayPool<float>.Shared.Return(pooledStaging);
                 }
             }
         }
@@ -5246,7 +5249,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 System.Buffers.ArrayPool<float>.Shared.Return(staging);
                 throw;
             }
-            UploadBufferAsync(staging, data.Length, buffer, stream, pooled: true);
+            UploadBufferAsync(staging, data.Length, buffer, stream, pooledStaging: staging);
         }
 
         /// <inheritdoc/>
@@ -9273,7 +9276,7 @@ KERNEL VARIANTS (A/B testing):
         }
 
         /// <inheritdoc/>
-        public void UploadBufferInPlace(float[] data, IGpuBuffer buffer)
+        public void UploadBufferInPlace([ReadOnlyOperand] float[] data, IGpuBuffer buffer)
         {
             if (data is null) throw new ArgumentNullException(nameof(data));
             if (buffer is null) throw new ArgumentNullException(nameof(buffer));

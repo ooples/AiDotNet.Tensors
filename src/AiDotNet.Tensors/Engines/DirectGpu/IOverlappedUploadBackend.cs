@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 namespace AiDotNet.Tensors.Engines.DirectGpu;
 
 /// <summary>
@@ -15,5 +16,5 @@ internal interface IOverlappedUploadBackend
     /// after this call, exactly as <see cref="IDirectGpuBackend.UploadBufferInPlace"/> would. False -- nothing done --
     /// when the backend cannot overlap the copy now (e.g. during stream capture); the caller then uploads in place.
     /// </summary>
-    bool TryUploadOverlapped(float[] data, IGpuBuffer destination);
+    bool TryUploadOverlapped([ReadOnlyOperand] float[] data, IGpuBuffer destination);
 }

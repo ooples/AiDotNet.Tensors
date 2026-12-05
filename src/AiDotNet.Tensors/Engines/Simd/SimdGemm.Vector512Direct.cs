@@ -9,6 +9,7 @@
 // width.
 
 #if NET9_0_OR_GREATER
+using AiDotNet.Tensors.Helpers;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
@@ -43,7 +44,7 @@ internal static partial class SimdGemm
 
     /// <summary><c>C[6,32] = A[6,k] · B[k,32]</c> (row-major, C overwritten): the 6x16 direct kernel at twice the width.</summary>
     [MethodImpl(HotInline)]
-    internal static unsafe void DirectKernel6x32Store(float* pA, int lda, float* pB, int ldb, float* pC, int ldc, int k)
+    internal static unsafe void DirectKernel6x32Store([ReadOnlyOperand] float* pA, int lda, [ReadOnlyOperand] float* pB, int ldb, float* pC, int ldc, int k)
     {
         var c00 = Vector512<float>.Zero; var c01 = Vector512<float>.Zero;
         var c10 = Vector512<float>.Zero; var c11 = Vector512<float>.Zero;
@@ -99,7 +100,7 @@ internal static partial class SimdGemm
     /// chain the unsplit kernel runs, bit for bit.
     /// </summary>
     [MethodImpl(HotInline)]
-    internal static unsafe void DirectKernel6x32Resume(float* pA, int lda, float* pB, int ldb, float* pC, int ldc, int k)
+    internal static unsafe void DirectKernel6x32Resume([ReadOnlyOperand] float* pA, int lda, float* pB, int ldb, float* pC, int ldc, int k)
     {
         float* r0 = pC, r1 = pC + ldc, r2 = pC + 2 * ldc, r3 = pC + 3 * ldc, r4 = pC + 4 * ldc, r5 = pC + 5 * ldc;
         var c00 = Vector512.Load(r0); var c01 = Vector512.Load(r0 + 16);
@@ -160,7 +161,7 @@ internal static partial class SimdGemm
     /// <summary>The 512-bit <see cref="TransAKernel6x16"/>: six rows x 32 columns of C = At*B, overwriting C; pA points at
     /// row i0 of At (A + i0), lda = m; C's rows are <paramref name="ldc"/> apart (B may be a packed strip, ldb = 32).</summary>
     [MethodImpl(HotInline)]
-    internal static unsafe void TransAKernel6x32(float* pA, int lda, float* pB, int ldb, float* pC, int ldc, int k)
+    internal static unsafe void TransAKernel6x32([ReadOnlyOperand] float* pA, int lda, [ReadOnlyOperand] float* pB, int ldb, float* pC, int ldc, int k)
     {
         var c00 = Vector512<float>.Zero; var c01 = Vector512<float>.Zero;
         var c10 = Vector512<float>.Zero; var c11 = Vector512<float>.Zero;
@@ -222,7 +223,7 @@ internal static partial class SimdGemm
 
     /// <summary>Copies B's columns [0, 32) of rows [0, k) (rows ldb apart) to <paramref name="dst"/>, 32 floats a row.</summary>
     [MethodImpl(HotInline)]
-    internal static unsafe void PackStrip32(float* src, int ldb, float* dst, int k)
+    internal static unsafe void PackStrip32([ReadOnlyOperand] float* src, int ldb, float* dst, int k)
     {
         for (int p = 0; p < k; p++, src += ldb, dst += Nr512)
         {

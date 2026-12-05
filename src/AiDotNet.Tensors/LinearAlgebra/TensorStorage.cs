@@ -16,7 +16,7 @@ namespace AiDotNet.Tensors.LinearAlgebra;
 /// reaches zero the storage is eligible for GC (future: pool return).</para>
 /// </remarks>
 /// <typeparam name="T">The numeric type of the stored elements.</typeparam>
-internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage
+internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage, CopyOnWriteGuard.IGuardedStorage
 {
     private readonly Vector<T> _data;
 
@@ -27,6 +27,9 @@ internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage
     /// </summary>
     internal bool IsParameterBuffer;
     private int _refCount;
+    // CopyOnWriteGuard (test-only): set while shared with a copy-on-write clone, with the elements' hash at that time.
+    private int _cowSealed;
+    private ulong _cowSealHash;
     private int _gpuCacheVersion;
     private bool _trackGpuCacheVersion;
     private ExternalArrayGpuCacheEpoch? _externalArrayGpuCacheEpoch;
@@ -165,6 +168,17 @@ internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage
     // Only READ-ONLY aliases gate the write paths (AsWritableSpan / AsWritableMemory / GetDataArray) —
     // a writable alias (#1715) exists to be written, its mutations persist via MAP_SHARED.
     internal bool IsReadOnlyMapped => Volatile.Read(ref _mmapOwner) is { Writable: false };
+
+    /// <summary>
+    /// Pins a read-only memory mapping for an export flagged read-only (DLPack). The pages are mapped without write
+    /// access, so the hardware keeps the consumer from writing them; storage that is not a read-only mapping throws.
+    /// </summary>
+    internal System.Buffers.MemoryHandle PinReadOnlyMapping()
+    {
+        if (Volatile.Read(ref _mmapOwner) is { Writable: false, Owner: System.Buffers.MemoryManager<T> mapping })
+            return mapping.Pin();
+        throw new InvalidOperationException("Only storage that aliases a read-only memory mapping can be pinned this way.");
+    }
 
     /// <summary>True when this storage aliases a WRITABLE memory-mapped slice (#1715 param-IO): the
     /// mapped file is the weight's canonical storage (mutations persist via MAP_SHARED), so the registry
@@ -324,6 +338,13 @@ internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage
             Interlocked.Increment(ref _refCount);
             throw new InvalidOperationException("TensorStorage released more times than it was acquired.");
         }
+        if (Volatile.Read(ref _cowSealed) != 0)
+        {
+            // A dispose must not throw: record what the check finds for CopyOnWriteGuard.VerifyAll.
+            try { VerifyCopyOnWriteSeal("when a sharer released it"); }
+            catch (InvalidOperationException) { CopyOnWriteGuard.Record("when a sharer released it"); }
+            if (newCount == 0) Volatile.Write(ref _cowSealed, 0);
+        }
         if (newCount == 0)
         {
             // Last ref out — dispose the streaming-pool mmap owner (if any) so
@@ -446,6 +467,41 @@ internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage
         ThrowIfReadOnlyMapped();
         return _data.AsWritableMemoryUnmarked();
     }
+
+    /// <summary>Records the elements' hash when this storage becomes copy-on-write shared; see <see cref="CopyOnWriteGuard"/>.</summary>
+    internal void SealForCopyOnWrite()
+    {
+        if (Interlocked.CompareExchange(ref _cowSealed, 1, 0) != 0) return;
+        _cowSealHash = CopyOnWriteGuard.Hash(_data.ReadMemoryUnmarked().Span);
+        CopyOnWriteGuard.Track(this);
+    }
+
+    /// <summary>Verifies the seal, then ends it: the storage is no longer shared.</summary>
+    internal void UnsealForCopyOnWrite(string when)
+    {
+        VerifyCopyOnWriteSeal(when);
+        Volatile.Write(ref _cowSealed, 0);
+    }
+
+    /// <inheritdoc/>
+    public void VerifyCopyOnWriteSeal(string when)
+    {
+        if (Volatile.Read(ref _cowSealed) == 0) return;
+        if (CopyOnWriteGuard.Hash(_data.ReadMemoryUnmarked().Span) != _cowSealHash)
+        {
+            Volatile.Write(ref _cowSealed, 0);   // report one corruption once
+            throw new InvalidOperationException(CopyOnWriteGuard.Describe(when));
+        }
+    }
+
+    /// <summary>
+    /// The whole storage for reading, current on the host, without the copy-on-write write guard: the read side of
+    /// <see cref="GetDataArray"/>. Index it with the owning tensor's storage offset.
+    /// </summary>
+    internal ReadOnlyMemory<T> ReadMemory() => _data.ReadMemory();
+
+    /// <summary><see cref="ReadMemory"/> without the escape mark, for a caller holding the owner with a <see cref="KeepAliveScope"/>.</summary>
+    internal ReadOnlyMemory<T> ReadMemoryUnmarked() => _data.ReadMemoryUnmarked();
 
     /// <summary>
     /// Gets the raw backing array. Use with care — bypasses safety checks.

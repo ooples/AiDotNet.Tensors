@@ -79,8 +79,8 @@ public static class Stft
             if (window.Rank != 1 || window.Shape[0] != win)
                 throw new ArgumentException($"window must be 1D with length {win}.", nameof(window));
             int pad = (nFft - win) / 2;
-            using var wSrcLease = window.LeaseArray();
-            var wSrc = wSrcLease.Array;
+            using var wSrcLease = window.LeaseReadMemory();
+            var wSrc = ReadOnlyKernelArray.Of(wSrcLease.Memory);
             for (int i = 0; i < win; i++) winPadded[pad + i] = ops.ToDouble(wSrc[i]);
         }
         else
@@ -108,8 +108,8 @@ public static class Stft
         outShape[rank - 1] = nFreqs;
         outShape[rank] = 2 * nFrames;
         var output = new Tensor<T>(outShape);
-        using var inDLease = input.LeaseArray();
-        var inD = inDLease.Array;
+        using var inDLease = input.LeaseReadMemory();
+        var inD = ReadOnlyKernelArray.Of(inDLease.Memory);
         using var outDLease = output.LeaseArray();
         var outD = outDLease.Array;
 
@@ -168,8 +168,8 @@ public static class Stft
             reshapedShape[outShape.Length - 1] = nFrames;
             reshapedShape[outShape.Length] = 2;
             var reshaped = new Tensor<T>(reshapedShape);
-            using var srcDLease = output.LeaseArray();
-            var srcD = srcDLease.Array;
+            using var srcDLease = output.LeaseReadMemory();
+            var srcD = ReadOnlyKernelArray.Of(srcDLease.Memory);
             using var dstDLease = reshaped.LeaseArray();
             var dstD = dstDLease.Array;
             int outerCount = batch * nFreqs;
@@ -216,8 +216,8 @@ public static class Stft
         if (window is not null)
         {
             int pad = (nFft - win) / 2;
-            using var wSrcLease = window.LeaseArray();
-            var wSrc = wSrcLease.Array;
+            using var wSrcLease = window.LeaseReadMemory();
+            var wSrc = ReadOnlyKernelArray.Of(wSrcLease.Memory);
             for (int i = 0; i < win; i++) winPadded[pad + i] = ops.ToDouble(wSrc[i]);
         }
         else
@@ -249,8 +249,8 @@ public static class Stft
         for (int i = 0; i < rank - 2; i++) outShape[i] = input._shape[i];
         outShape[rank - 2] = outLen;
         var output = new Tensor<T>(outShape);
-        using var inDLease = input.LeaseArray();
-        var inD = inDLease.Array;
+        using var inDLease = input.LeaseReadMemory();
+        var inD = ReadOnlyKernelArray.Of(inDLease.Memory);
         using var outDLease = output.LeaseArray();
         var outD = outDLease.Array;
 

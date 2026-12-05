@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.CompilerServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
@@ -183,7 +184,7 @@ internal static class Avx2Fp32_6x16
         // accumulators. Inlined (no call/closure overhead — static, no captures); the unrolled
         // caller above just issues four of these in k-order per prefetch group.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        static void Step(float* aPtr, float* bPtr, int kk,
+        static void Step([ReadOnlyOperand] float* aPtr, [ReadOnlyOperand] float* bPtr, int kk,
             ref Vector256<float> c0L, ref Vector256<float> c0H,
             ref Vector256<float> c1L, ref Vector256<float> c1H,
             ref Vector256<float> c2L, ref Vector256<float> c2H,

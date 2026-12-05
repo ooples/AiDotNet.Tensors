@@ -120,7 +120,7 @@ internal static partial class SimdGemm
     /// of B (stored [n, k]) as a [k][32] strip, 8x8 tiles through AVX shuffles. Columns at and past width are zeroed, so
     /// a masked tile reading them never sees stale data.
     /// </summary>
-    internal static unsafe void PackStrip32Transposed(float* src, int ldb, float* dst, int k, int width)
+    internal static unsafe void PackStrip32Transposed([ReadOnlyOperand] float* src, int ldb, float* dst, int k, int width)
     {
         int w8 = width & ~7, k8 = k & ~7;
         for (int j = 0; j < w8; j += 8)

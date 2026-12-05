@@ -218,8 +218,8 @@ public sealed class AutocastScope : IDisposable
         _fp32Cache[name] = fp32;
         if (_fp16Cache.TryGetValue(name, out var existing)) return existing;
 
-        using var fp32DataLease = fp32.LeaseArray();
-        var fp32Data = fp32DataLease.Array;
+        using var fp32DataLease = fp32.LeaseReadMemory();
+        var fp32Data = fp32DataLease.Memory.Span;
         var fp16Tensor = new LinearAlgebra.Tensor<Half>(fp32._shape);
         using var fp16SpanLease = fp16Tensor.LeaseWritable();
         var fp16Span = fp16SpanLease.Span;

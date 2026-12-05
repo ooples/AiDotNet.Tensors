@@ -161,7 +161,7 @@ public partial class CpuEngine
     /// first tap stays and a later NaN never replaces), so the output is bit-identical.
     /// </summary>
     [MethodImpl(Compatibility.MethodImplHelper.Hot)]
-    internal static unsafe void MaxPool2x2Stride2Row(float* r0, float* r1, float* dst, int outW)
+    internal static unsafe void MaxPool2x2Stride2Row([ReadOnlyOperand] float* r0, [ReadOnlyOperand] float* r1, float* dst, int outW)
     {
         int ow = 0;
 #if NET5_0_OR_GREATER
@@ -192,7 +192,7 @@ public partial class CpuEngine
 #if NET5_0_OR_GREATER
     /// <summary>Eight windows (output columns <paramref name="ow"/>..+7) of <see cref="MaxPool2x2Stride2Row"/>.</summary>
     [MethodImpl(Compatibility.MethodImplHelper.HotInline)]
-    private static unsafe void MaxPoolForward8(float* r0, float* r1, float* dst, int ow)
+    private static unsafe void MaxPoolForward8([ReadOnlyOperand] float* r0, [ReadOnlyOperand] float* r1, float* dst, int ow)
     {
             {
                 int c = 2 * ow;
@@ -213,7 +213,7 @@ public partial class CpuEngine
 
     /// <summary>Four windows of <see cref="MaxPool2x2Stride2Row"/> on 128-bit vectors, the same rule.</summary>
     [MethodImpl(Compatibility.MethodImplHelper.HotInline)]
-    private static unsafe void MaxPoolForward4(float* r0, float* r1, float* dst, int ow)
+    private static unsafe void MaxPoolForward4([ReadOnlyOperand] float* r0, [ReadOnlyOperand] float* r1, float* dst, int ow)
     {
         int c = 2 * ow;
         var r0lo = Sse.LoadVector128(r0 + c); var r0hi = Sse.LoadVector128(r0 + c + 4);

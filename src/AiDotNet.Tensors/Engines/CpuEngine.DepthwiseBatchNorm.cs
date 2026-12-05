@@ -65,7 +65,7 @@ public partial class CpuEngine
             using var inputKeep = new KeepAliveScope(input);
             using var kernelKeep = new KeepAliveScope(kernel);
             using var resultKeep = new KeepAliveScope(result);
-            Simd.DepthwiseConv3x3.Forward(input.GetFlattenedData(), kernel.GetFlattenedData(), result.GetDataArray(),
+            Simd.DepthwiseConv3x3.Forward(ReadOnlyKernelArray.Of(input.ReadFlattened()), ReadOnlyKernelArray.Of(kernel.ReadFlattened()), result.GetDataArray(),
                 batch, channels, h, w, stride, scale, shift, 0f, high);
         }
         finally

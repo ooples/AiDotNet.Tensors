@@ -125,7 +125,7 @@ public partial class CpuEngine
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int SetInteger(IntPtr descriptor, int parameter, int value);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int SetStrides(IntPtr descriptor, int parameter, int* value);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int CommitDescriptor(IntPtr descriptor);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int Compute(IntPtr descriptor, IntPtr input, IntPtr output);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int Compute(IntPtr descriptor, [ReadOnlyOperand] IntPtr input, IntPtr output);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int FreeDescriptor(ref IntPtr descriptor);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr ErrorMessage(int status);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void GetVersion(IntPtr buffer, int length);

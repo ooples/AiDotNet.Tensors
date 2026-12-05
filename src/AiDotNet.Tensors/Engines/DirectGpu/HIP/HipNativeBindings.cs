@@ -2,6 +2,7 @@
 // HIP Runtime P/Invoke bindings for AMD GPU access.
 // Provides direct access to HIP for MFMA kernel execution.
 
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -466,7 +467,7 @@ internal static class HipNativeBindings
     [DllImport(HipLibrary, CallingConvention = CallingConvention.Cdecl)]
     public static extern HipError hipMemcpy(
         IntPtr dst,
-        IntPtr src,
+        [ReadOnlyOperand] IntPtr src,
         UIntPtr sizeBytes,
         HipMemcpyKind kind);
 

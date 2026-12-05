@@ -166,7 +166,7 @@ public class MaxPoolRecomputeBackwardTests
             {
                 var y = engine.MaxPool2DWithTensorIndices(p, new[] { pool, pool }, new[] { stride, stride }, out _);
                 var loss = engine.ReduceSum(engine.TensorMultiply(y, coef), null);
-                tapeGrad = (float[])tape.ComputeGradients(loss, new[] { p })[p].GetFlattenedData().Clone();
+                tapeGrad = tape.ComputeGradients(loss, new[] { p })[p].ReadFlattened().ToArray();
             }
 
             ICompiledTrainingPlan<float> plan;

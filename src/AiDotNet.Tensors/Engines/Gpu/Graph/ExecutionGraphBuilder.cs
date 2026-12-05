@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 using AiDotNet.Tensors.Engines.DirectGpu;
 
@@ -112,7 +113,7 @@ public sealed class ExecutionGraphBuilder : IDisposable
     /// <summary>
     /// Adds a host-to-device transfer.
     /// </summary>
-    public ExecutionGraphBuilder AddUpload(float[] sourceData, IGpuBuffer destinationBuffer)
+    public ExecutionGraphBuilder AddUpload([ReadOnlyOperand] float[] sourceData, IGpuBuffer destinationBuffer)
     {
         var node = TransferNode.CreateH2D(sourceData, destinationBuffer);
         return AddNode(node);

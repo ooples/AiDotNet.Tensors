@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 // Metal GPU backend for Apple Silicon - IDirectGpuBackend implementation.
 
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
@@ -532,11 +533,13 @@ public sealed partial class MetalBackend : IDirectGpuBackend, IFusedAdvancedKern
     /// <summary>
     /// Allocates a GPU buffer and uploads data.
     /// </summary>
-    public IGpuBuffer AllocateBuffer(float[] data)
+    public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
-            return BufferAllocationDiagnostics.Observe("Metal", (long)data.Length * sizeof(float), (this, data),
-                static state => state.Item1.AllocateBuffer(state.Item2));
+        {
+            using var request = BufferAllocationDiagnostics.Begin("Metal", (long)data.Length * sizeof(float));
+            return request.Complete(AllocateBuffer(data));
+        }
         ThrowIfDisposed();
 
         if (data is null || data.Length == 0)
@@ -828,7 +831,7 @@ public sealed partial class MetalBackend : IDirectGpuBackend, IFusedAdvancedKern
     }
 
     /// <inheritdoc/>
-    public void UploadBufferInPlace(float[] data, IGpuBuffer buffer)
+    public void UploadBufferInPlace([ReadOnlyOperand] float[] data, IGpuBuffer buffer)
     {
         ThrowIfDisposed();
         if (data is null) throw new ArgumentNullException(nameof(data));

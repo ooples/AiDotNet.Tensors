@@ -109,7 +109,7 @@ public partial class CpuEngine
                     new[] { 1 },
                     (eng, output) =>
                     {
-                        compiledSavedState[0] = (int[])capturedTargetIds.GetDataArray().Clone();
+                        compiledSavedState[0] = (int[])ReadOnlyKernelArray.Of(capturedTargetIds.ReadFlattened()).Clone();
                         readoutGuard.Refresh(capturedWeight, capturedBias);
                         var result = eng.FusedLinearCrossEntropyWithLogits(
                             capturedHidden, capturedWeight, capturedBias, capturedTargetIds, computeReadoutGrads: false);
@@ -135,7 +135,7 @@ public partial class CpuEngine
                 {
                     // Labels are not differentiable graph inputs, but they are live training data.
                     // Refresh the backward state on every replay instead of freezing the trace batch.
-                    compiledSavedState[0] = (int[])capturedTargetIds.GetDataArray().Clone();
+                    compiledSavedState[0] = (int[])ReadOnlyKernelArray.Of(capturedTargetIds.ReadFlattened()).Clone();
                     readoutGuard.Refresh(capturedWeight, capturedBias);
                     var result = eng.FusedLinearCrossEntropyWithLogits(
                         capturedHidden, capturedWeight, capturedBias, capturedTargetIds, computeReadoutGrads: true);
@@ -444,7 +444,7 @@ public partial class CpuEngine
 
         int n = hidden.Shape[0];
         var ops = MathHelper.GetNumericOperations<T>();
-        double g = ops.ToDouble(gradOutput.GetDataArray()[0]);
+        double g = ops.ToDouble(gradOutput.ReadFlattened().Span[0]);
 
         var dLogits = new Tensor<T>(new[] { n, vocab });
         using (new NoGradScope<T>())
@@ -560,7 +560,7 @@ public partial class CpuEngine
             }
             else
             {
-                var hData = h.IsContiguous ? h.GetDataArray() : h.Contiguous().GetDataArray();
+                var hData = ReadOnlyKernelArray.Of(h.ReadFlattened());
                 var dHiddenData = new float[(long)n * d];
                 // The first chunk's product becomes dWeight; later chunks write into one scratch and add it in.
                 Tensor<float>? dwcScratch = null;
@@ -574,7 +574,7 @@ public partial class CpuEngine
                     MatMulInto(dLogits, hc, w);
                     CrossEntropyGradRowsFloat(data, biasData, ids, start, rows, vocab, scale, rowLoss);
                     var dhc = DLogitsTimesWeightTransposed(data, w, rows, d, vocab);
-                    Array.Copy(dhc.GetDataArray(), 0, dHiddenData, (long)start * d, (long)rows * d);
+                    Array.Copy(ReadOnlyKernelArray.Of(dhc.ReadFlattened()), 0, dHiddenData, (long)start * d, (long)rows * d);
                     if (computeReadoutGrads)
                     {
                         if (dWeight is null)
@@ -735,7 +735,7 @@ public partial class CpuEngine
             return;
         }
 
-        float g = (float)MathHelper.GetNumericOperations<T>().ToDouble(gradOutput.GetDataArray()[0]);
+        float g = (float)MathHelper.GetNumericOperations<T>().ToDouble(gradOutput.ReadFlattened().Span[0]);
         if (g != 1f)
         {
             ScaleInPlaceFloat(dHidden.GetDataArray(), g);
@@ -798,7 +798,7 @@ public partial class CpuEngine
     /// </remarks>
     private static unsafe Tensor<float> DLogitsTimesWeightTransposed(float[] dLogits, Tensor<float> w, int rows, int d, int vocab)
     {
-        var wData = w.IsContiguous ? w.GetDataArray() : w.Contiguous().GetDataArray();
+        var wData = ReadOnlyKernelArray.Of(w.ReadFlattened());
         var result = new float[(long)rows * d];
         int slices = Math.Min(FusedCeSplitKMaxSlices, vocab / FusedCeSplitKSlice);
         if (slices < 2)
@@ -1085,7 +1085,7 @@ public partial class CpuEngine
 
         // Upstream scalar grad (∂L_outer/∂loss). dlogits = g·(softmax(logits) - target)/N.
         var ops = MathHelper.GetNumericOperations<T>();
-        double g = ops.ToDouble(gradOutput.GetDataArray()[0]);
+        double g = ops.ToDouble(gradOutput.ReadFlattened().Span[0]);
 
         // Recompute logits → softmax → dlogits, all off-tape.
         var dLogits = new Tensor<T>(new[] { n, vocab });

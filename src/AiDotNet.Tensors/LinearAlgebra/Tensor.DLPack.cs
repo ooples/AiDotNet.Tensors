@@ -90,10 +90,9 @@ public partial class Tensor<T>
         MemoryHandle pin = default;
         try
         {
-            Memory<T> memory = readOnly
-                ? MemoryMarshal.AsMemory(view._storage.AsReadOnlyMemory())   // mapped pages: nothing to escape
-                : view._storage.AsMemory();   // marks the array escaped: the result recycler never reuses it
-            pin = memory.Pin();
+            // A read-only mapping is exported flagged read-only, pinned through the mapping itself; AsMemory marks a
+            // writable array escaped, so the result recycler never reuses it.
+            pin = readOnly ? view._storage.PinReadOnlyMapping() : view._storage.AsMemory().Pin();
             var data = (IntPtr)((byte*)pin.Pointer + (long)_storageOffset * Unsafe.SizeOf<T>());
             return DLPack.CreateExport(
                 versioned, data, DLPackNative.DeviceCpu, 0, dtype, view._shape, view._strides, readOnly, pin, view);
