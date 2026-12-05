@@ -347,7 +347,7 @@ public sealed class CuBlasLtMatmul : IDisposable
                     LastTimedShape = (key.M, key.N, key.K);
                 }
                 System.Threading.Interlocked.Increment(ref _measuredClasses);
-                if (bestMs == float.MaxValue) return CublasStatus.Success; // nothing measured: first choice, class stays open
+                if (!(bestMs < float.MaxValue)) return CublasStatus.Success; // nothing measured: first choice, class stays open
                 bool stored = Helpers.Autotune.AutotuneCache.TryStore(id, shape,
                     new Helpers.Autotune.KernelChoice { Variant = "rank:" + best.ToString(System.Globalization.CultureInfo.InvariantCulture), MeasuredTimeMs = bestMs });
                 // Determinism holds because the measured rank is RECORDED and every later process runs it. A rank that
@@ -450,7 +450,7 @@ public sealed class CuBlasLtMatmul : IDisposable
             best = Fastest(opDesc, aDesc, bDesc, dDesc, results, found, grid, workspaceSizeInBytes, out bestMs);
             // A grid problem that measured no candidate (its scratch output could not be allocated) leaves the class to
             // the arriving problem, whose output is no larger.
-            if (bestMs == float.MaxValue) return false;
+            if (!(bestMs < float.MaxValue)) return false;
             LastTimedShape = (m, n, k);
             return true;
         }
