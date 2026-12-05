@@ -239,6 +239,65 @@ public partial class DirectGpuTensorEngine
             input, sparseRowOffsets, sparseColIndices, sparseValues, bias, activation, output);
     }
 
+    /// <summary>
+    /// output = activation(input @ weights + bias) into <paramref name="output"/>'s device buffer, for a compiled
+    /// sparse-linear step whose weight was rewritten dense: the GEMM, bias and activation run on the device with no
+    /// per-call allocation or host read, so the step stays capturable. A failure falls back to the host GEMM.
+    /// </summary>
+    internal void FusedDenseLinearInto(
+        Tensor<float> output, Tensor<float> input, Tensor<float> weights, Tensor<float>? bias, FusedActivationType activation)
+    {
+        using var __gpuOp = EnterGpuOp();
+        int inFeat = weights.Shape[0], outFeat = weights.Shape[1], batch = input.Shape[0];
+        if (inFeat > 0 && outFeat > 0 && input.Length == (long)batch * inFeat && output.Length == (long)batch * outFeat
+            && TryGetBackend(out var backend) && backend is IGpuBatchExecution cb)
+        {
+            try
+            {
+                output.EnsureOwnedForDeviceWrite();
+                using var gi = ResidentStepActive
+                    ? GetResidentOrPersistentInputBuffer(backend, input)
+                    : GetOrAllocateContiguousInputBuffer(backend, input);
+                using var gw = GetWeightBufferPreferResident(backend, weights, PersistentTensorRole.Weights);
+                using var biasHandle = bias is not null
+                    ? GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases)
+                    : default;
+                var go = GetOrCreateResidentBuffer(backend, output, batch * outFeat, fullyWritten: true);
+                if (bias is null)
+                {
+                    cb.Gemm(gi.Buffer, gw.Buffer, go, batch, outFeat, inFeat, 1.0f, 0.0f);
+                    if (activation != FusedActivationType.None) ApplyGpuActivation(backend, go, batch * outFeat, activation);
+                }
+                else if (!(backend is IGemmBiasActivationBackend oneKernel
+                    && oneKernel.TryGemmBiasActivation(gi.Buffer, gw.Buffer, biasHandle.Buffer, go, batch, outFeat, inFeat, activation)))
+                {
+                    cb.Gemm(gi.Buffer, gw.Buffer, go, batch, outFeat, inFeat, 1.0f, 0.0f);
+                    if (!(activation != FusedActivationType.None && backend is IBiasActivationBackend fusedBias
+                        && fusedBias.TryBiasAddActivation(go, biasHandle.Buffer, go, batch, outFeat, activation)))
+                    {
+                        cb.BiasAdd(go, biasHandle.Buffer, go, batch, outFeat);
+                        if (activation != FusedActivationType.None) ApplyGpuActivation(backend, go, batch * outFeat, activation);
+                    }
+                }
+
+                ResidentSyncCheck("FusedDenseLinearInto");
+                output.IncrementVersion();
+                BindResidentBuffer(output, go, backend);
+                return;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                if (ThrowOnGpuKernelFallback) throw;
+                LogGpuFallback(nameof(FusedDenseLinearInto), ex);
+            }
+        }
+
+        var outArr = output.GetDataArray();
+        CpuFusedOperations.FusedGemmBiasActivationUnchecked(
+            input.ToArray(), weights.ToArray(), bias?.ToArray(), outArr, batch, outFeat, inFeat, activation, allowCachedB: false);
+        output.IncrementVersion();
+    }
+
     private static void LogGpuFallback(string opName, Exception ex)
     {
         // Recorded through the shared fallback channel (GpuLaunchProbe.Fallbacks and the

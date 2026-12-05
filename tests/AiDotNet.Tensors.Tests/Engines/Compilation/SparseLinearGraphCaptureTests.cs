@@ -149,6 +149,73 @@ public class SparseLinearGraphCaptureTests
         }
     }
 
+    // A weight rewritten dense after compile (a checkpoint loaded into the traced weight) switches the step to its
+    // dense GEMM. On the GPU engine that GEMM runs on the device: the host GEMM read the device-produced input back,
+    // so the plan never captured and every call synchronized.
+    [SkippableFact]
+    public void A_weight_rewritten_dense_after_compile_keeps_the_step_on_the_device()
+    {
+        DirectGpuTensorEngine? gpu = null;
+        try { gpu = new DirectGpuTensorEngine(); }
+        catch (Exception ex) when (ex is PlatformNotSupportedException or DllNotFoundException) { }
+        Skip.If(gpu is null || !gpu.IsGpuAvailable, "GPU backend did not resolve.");
+        using (gpu)
+        {
+            Skip.IfNot(gpu.GetBackend() is CudaBackend, "CUDA graph capture needs the CUDA backend.");
+            Assert.IsType<DirectGpuTensorEngine>(gpu);
+            var prior = CompiledInferencePlan<float>.InferenceCudaGraphOverride;
+            CompiledInferencePlan<float>.InferenceCudaGraphOverride = true;
+            try
+            {
+                var w = SparseWeight();
+                var bData = Data(Out, 7, 0.1f);
+                var weight = new Tensor<float>((float[])w.Clone(), new[] { In, Out });
+                var bias = new Tensor<float>(bData, new[] { Out });
+                var x = new Tensor<float>(new[] { Batch, In });
+                CompiledInferencePlan<float> plan;
+                using (new EngineScope(gpu))
+                using (var scope = GraphMode.EnableInference())
+                {
+                    var mm = gpu.TensorMatMul(gpu.TensorMultiplyScalar(x, 0.5f), weight);
+                    plan = scope.CompileInference(gpu.Swish(gpu.TensorAdd(mm, bias)), new[] { x }, Array.Empty<(Tensor<float>, Tensor<float>)>());
+                }
+                using (plan)
+                {
+                    Assert.Contains("FusedSparseLinear", StepNames(plan));
+                    var dense = Data(In * Out, 11, 0.5f); // every entry non-zero: no longer sparse
+                    GpuLaunchProbe.Reset();
+                    long replayReadbacks = 0;
+                    for (int call = 0; call < 6; call++)
+                    {
+                        if (call == 0)
+                        {
+                            weight.CopyFromArray(dense);
+                            w = dense;
+                        }
+                        var xs = Data(Batch * In, 200 + call, 1f);
+                        plan.SetInputs(new[] { new Tensor<float>(xs, new[] { Batch, In }) });
+                        long readbacksBefore = GpuLaunchProbe.Readbacks;
+                        var result = plan.Execute();
+                        // Device-to-host reads inside the plan itself (the caller's ToArray below is not counted).
+                        long planReadbacks = GpuLaunchProbe.Readbacks - readbacksBefore;
+                        var got = result.ToArray();
+                        _output.WriteLine($"call {call}: plan readbacks {planReadbacks}");
+                        if (call >= 2) replayReadbacks += planReadbacks;
+                        var want = Reference(xs.Select(v => v * 0.5f).ToArray(), w, bData);
+                        for (int i = 0; i < want.Length; i++)
+                            Assert.True(Math.Abs(got[i] - want[i]) < 1e-4f, $"call {call} [{i}]: {got[i]} vs {want[i]}");
+                    }
+
+                    Assert.DoesNotContain(GpuLaunchProbe.Fallbacks, f => f.Contains("FusedDenseLinear") || f.Contains("FusedSparseLinear"));
+                    var exec = typeof(CompiledInferencePlan<float>).GetField("_graphExec", BindingFlags.NonPublic | BindingFlags.Instance);
+                    Assert.True(exec?.GetValue(plan) is IntPtr h && h != IntPtr.Zero, "the plan is not replaying a captured graph");
+                    Assert.Equal(0, replayReadbacks);
+                }
+            }
+            finally { CompiledInferencePlan<float>.InferenceCudaGraphOverride = prior; }
+        }
+    }
+
     // The engine entry point itself, eagerly: a CSR with no non-zeros (output = activation(bias)) runs the device
     // kernel instead of failing the empty values upload and falling back to the host kernel.
     [SkippableFact]
