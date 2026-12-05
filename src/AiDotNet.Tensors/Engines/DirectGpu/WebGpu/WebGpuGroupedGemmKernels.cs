@@ -26,7 +26,7 @@ var<workgroup> wgEnd: i32;
 // The row of a that row r reads: r, or (gather = 1) the float index gidx[r] clamped to aRows rows.
 fn gsrc(r: i32) -> i32 {
     if (pm.gather == 0) { return r; }
-    return clamp(i32(gidx[r]), 0, pm.aRows - 1);
+    return clamp(i32(round(gidx[r])), 0, pm.aRows - 1); // round half to even, as CUDA and the eager path
 }
 
 // The first group whose rows reach past `row` (G when none does).
@@ -124,7 +124,7 @@ fn NAME(@builtin(local_invocation_index) lidx: u32, @builtin(workgroup_id) wid: 
                     var v = acc[i * 4 + j];
                     if (pm.biasMode == 1 && row < last) { v = v + bias[col]; }
                     if (pm.biasMode == 2 && row < last) { v = v + bias[rg * pm.N + col]; }
-                    if (pm.act == 1) { v = max(v, 0.0); }
+                    if (pm.act == 1 && v < 0.0) { v = 0.0; } // NaN passes through
                     yc[row * pm.N + col] = v;
                 }
             }
@@ -148,7 +148,7 @@ var<workgroup> wgEnd: i32;
 // The row of a that row r reads: r, or (gather = 1) the float index gidx[r] clamped to aRows rows.
 fn gsrc(r: i32) -> i32 {
     if (pm.gather == 0) { return r; }
-    return clamp(i32(gidx[r]), 0, pm.aRows - 1);
+    return clamp(i32(round(gidx[r])), 0, pm.aRows - 1); // round half to even, as CUDA and the eager path
 }
 
 @compute @workgroup_size(256)

@@ -74,7 +74,7 @@ internal static class GroupedGemmKernelTemplate
                         int src = arow;
                         if (gather != 0)
                         {
-                            src = TOINT(gidx[arow]);
+                            src = TOINT(RINT(gidx[arow]));
                             src = src < 0 ? 0 : (src >= aRows ? aRows - 1 : src);
                         }
                         av = xa[src * K + acol];
@@ -172,7 +172,7 @@ internal static class GroupedGemmKernelTemplate
                 int src = row;
                 if (gather != 0)
                 {
-                    src = TOINT(gidx[row]);
+                    src = TOINT(RINT(gidx[row]));
                     src = src < 0 ? 0 : (src >= aRows ? aRows - 1 : src);
                 }
                 av = xa[src * K + k0 + cc];

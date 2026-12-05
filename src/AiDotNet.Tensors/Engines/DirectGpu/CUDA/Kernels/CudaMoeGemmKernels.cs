@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels;
@@ -99,12 +100,9 @@ internal static class CudaMoeGemmKernels
     private static void Append(StringBuilder sb, string gemm, CudaGroupedGemmKernels.TileShape[] tiles)
     {
         var (buffers, policy, rows) = s_kernels[gemm];
-        var parameters = new List<string>();
-        foreach (var raw in buffers.Split(','))
-        {
-            string b = raw.Trim();
-            parameters.Add(s_written.Contains(b) ? $"float* __restrict__ {b}" : $"const float* __restrict__ {b}");
-        }
+        var parameters = buffers.Split(',').Select(raw => raw.Trim())
+            .Select(b => s_written.Contains(b) ? $"float* __restrict__ {b}" : $"const float* __restrict__ {b}")
+            .ToList();
         string extents = s_extents[gemm];
         foreach (var s in tiles)
         {

@@ -27,6 +27,9 @@ public sealed partial class CudaBackend : IGroupedGemmBackend, IDeviceOffsetsGro
     /// <summary>Test hook: when set, every launch uses this tile index (clamped to the kernel's shape list).</summary>
     internal static int? GroupedGemmForcedTile { get; set; }
 
+    /// <summary>The grouped GEMM kernel this backend launched last (tests: which tile shape actually ran).</summary>
+    internal string? LastGroupedGemmKernel { get; private set; }
+
     // The tuned tile shape per (weight gradient?, N, K, transB): an index into CudaGroupedGemmKernels.ForwardTiles or
     // WeightGradTiles, timed on the first call outside a stream capture (a capture uses the default until then). Every
     // shape produces bit-identical results, so the choice changes speed only.
@@ -38,38 +41,63 @@ public sealed partial class CudaBackend : IGroupedGemmBackend, IDeviceOffsetsGro
 
     private const int TuneWarmup = 1, TuneBatches = 2, TuneCallsPerBatch = 3;
 
-    // Times each tile shape on the call's own arguments (the kernels only write their output, which the final launch
-    // rewrites) and returns the fastest; 0 when timing is unavailable.
-    private unsafe int TimeTileShapes(string[] names, Func<int, (uint X, uint Y, uint Z)> grid, void** args)
+    // A grid the driver accepts: gridDim.y and gridDim.z are at most 65535 (gridDim.x is 2^31 - 1, far past any slot count).
+    private static bool Launchable((uint X, uint Y, uint Z) grid) => grid.Y <= MaxGridDimY && grid.Z <= MaxGridDimY;
+
+    private static (uint X, uint Y, uint Z) TileGrid(bool wgrad, int tile, int mOrK, int n, int g)
+        => wgrad ? WeightGradGrid(tile, mOrK, n, g) : ForwardGrid(tile, mOrK, n, g);
+
+    // The tile to launch: the requested one when its grid fits, else the first launchable one; -1 when none fits (the
+    // caller declines, so the shape takes the unsupported-shape path). mOrK is the forward's rows or the weight
+    // gradient's K.
+    private int LaunchableTile(bool wgrad, int mOrK, int n, int g, int requested)
+    {
+        var names = wgrad ? s_weightGradNames : s_forwardNames;
+        if (requested >= 0 && requested < names.Length && Launchable(TileGrid(wgrad, requested, mOrK, n, g))) return requested;
+        for (int i = 0; i < names.Length; i++)
+            if (_kernelCache.ContainsKey(names[i]) && Launchable(TileGrid(wgrad, i, mOrK, n, g))) return i;
+        return -1;
+    }
+
+    // Times each launchable tile shape on the call's own arguments (the kernels only write their output, which the final
+    // launch rewrites). Returns the fastest, or -1 when no shape fits the grid; completed is false when timing failed
+    // (an event could not be created or recorded), and the caller then runs a valid tile without caching it.
+    private unsafe int TimeTileShapes(string[] names, Func<int, (uint X, uint Y, uint Z)> grid, void** args, out bool completed)
     {
         IntPtr start = IntPtr.Zero, stop = IntPtr.Zero;
-        int best = 0;
+        int best = -1;
+        for (int i = 0; i < names.Length && best < 0; i++)
+            if (_kernelCache.ContainsKey(names[i]) && Launchable(grid(i))) best = i;
         float bestMs = float.MaxValue;
+        completed = false;
+        if (best < 0) return -1;
         try
         {
             if (CudaNativeBindings.cuEventCreate(out start, 0) != CudaResult.Success
                 || CudaNativeBindings.cuEventCreate(out stop, 0) != CudaResult.Success)
-                return 0;
+                return best;
             for (int i = 0; i < names.Length; i++)
             {
                 if (!_kernelCache.TryGetValue(names[i], out IntPtr kernel)) continue;
                 var (gx, gy, gz) = grid(i);
+                if (!Launchable((gx, gy, gz))) continue;
                 for (int w = 0; w < TuneWarmup; w++)
                     LaunchKernel3D(kernel, gx, gy, gz, CudaGroupedGemmKernels.Threads, 1, 1, args);
                 float ms = float.MaxValue;
                 for (int batch = 0; batch < TuneBatches; batch++)
                 {
-                    CudaNativeBindings.cuEventRecord(start, _stream);
+                    if (CudaNativeBindings.cuEventRecord(start, _stream) != CudaResult.Success) return best;
                     for (int c = 0; c < TuneCallsPerBatch; c++)
                         LaunchKernel3D(kernel, gx, gy, gz, CudaGroupedGemmKernels.Threads, 1, 1, args);
-                    CudaNativeBindings.cuEventRecord(stop, _stream);
-                    if (CudaNativeBindings.cuEventSynchronize(stop) != CudaResult.Success
+                    if (CudaNativeBindings.cuEventRecord(stop, _stream) != CudaResult.Success
+                        || CudaNativeBindings.cuEventSynchronize(stop) != CudaResult.Success
                         || CudaNativeBindings.cuEventElapsedTime(out float batchMs, start, stop) != CudaResult.Success)
                         return best;
                     ms = Math.Min(ms, batchMs);
                 }
                 if (ms < bestMs) { bestMs = ms; best = i; }
             }
+            completed = bestMs < float.MaxValue;
             return best;
         }
         finally
@@ -101,18 +129,19 @@ public sealed partial class CudaBackend : IGroupedGemmBackend, IDeviceOffsetsGro
         return ((uint)g, (uint)((k + s.BM - 1) / s.BM), (uint)((n + s.BN - 1) / s.BN));
     }
 
-    // Separate methods so the grid closure is allocated only when a class is tuned, not on every launch.
+    // Separate methods so the grid closure is allocated only when a class is tuned, not on every launch. A class is
+    // cached only when every launchable shape was timed; otherwise the next call times it again.
     private unsafe int TuneForward(int m, int n, int k, int g, bool transB, void** args)
     {
-        int best = TimeTileShapes(s_forwardNames, i => ForwardGrid(i, m, n, g), args);
-        _groupedGemmTile[(false, n, k, transB)] = best;
+        int best = TimeTileShapes(s_forwardNames, i => ForwardGrid(i, m, n, g), args, out bool completed);
+        if (completed) _groupedGemmTile[(false, n, k, transB)] = best;
         return best;
     }
 
     private unsafe int TuneWeightGrad(int k, int n, int g, void** args)
     {
-        int best = TimeTileShapes(s_weightGradNames, i => WeightGradGrid(i, k, n, g), args);
-        _groupedGemmTile[(true, n, k, false)] = best;
+        int best = TimeTileShapes(s_weightGradNames, i => WeightGradGrid(i, k, n, g), args, out bool completed);
+        if (completed) _groupedGemmTile[(true, n, k, false)] = best;
         return best;
     }
 
@@ -181,11 +210,22 @@ public sealed partial class CudaBackend : IGroupedGemmBackend, IDeviceOffsetsGro
         return prev <= m;
     }
 
+    // Device offsets have no host copy the caller's fallback could read without a sync: inside a stream capture, a
+    // decline would run the host op outside the graph, so each replay would reuse a stale output. Fail loudly instead.
+    private bool DeviceOffsetKernelsReady(bool endsAreFloat)
+    {
+        if (EnsureGroupedGemmKernelsLoaded() || !endsAreFloat || !IsStreamCapturing()) return Volatile.Read(ref _groupedGemmState) > 0;
+        throw new InvalidOperationException(
+            "A CUDA grouped GEMM with device offsets ran inside a stream capture before its kernels were loaded, so it " +
+            "cannot be captured. Run one grouped forward eagerly before capturing (CompilationOptions warm-up iterations " +
+            "do this), or capture after the grouped GEMM kernels compiled.");
+    }
+
     private unsafe bool LaunchGroupedRows(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, IGpuBuffer ends, bool endsAreFloat, int g,
         int m, int n, int k, bool transposeB, IGpuBuffer? bias, bool biasPerGroup,
         IGpuBuffer? gatherIndices = null, int aRows = 0, bool relu = false)
     {
-        if (g <= 0 || m <= 0 || n <= 0 || k <= 0 || !EnsureGroupedGemmKernelsLoaded()
+        if (g <= 0 || m <= 0 || n <= 0 || k <= 0 || !DeviceOffsetKernelsReady(endsAreFloat)
             || !_kernelCache.ContainsKey(s_forwardNames[0]))
             return false;
         if (gatherIndices is not null && aRows <= 0) return false;
@@ -209,16 +249,19 @@ public sealed partial class CudaBackend : IGroupedGemmBackend, IDeviceOffsetsGro
         args[12] = &pidx; args[13] = &rowsA; args[14] = &act;
         int tile = TunedTile(false, n, k, transposeB);
         if (tile < 0) tile = TuneForward(m, n, k, g, transposeB, args);
-        if (!_kernelCache.TryGetValue(s_forwardNames[tile], out IntPtr kernel)) return false;
+        // A forced, cached or default tile whose grid does not fit this shape gives way to one that does.
+        tile = LaunchableTile(false, m, n, g, tile);
+        if (tile < 0 || !_kernelCache.TryGetValue(s_forwardNames[tile], out IntPtr kernel)) return false;
         var (gx, gy, gz) = ForwardGrid(tile, m, n, g);
         LaunchKernel3D(kernel, gx, gy, gz, CudaGroupedGemmKernels.Threads, 1, 1, args);
+        LastGroupedGemmKernel = s_forwardNames[tile];
         return true;
     }
 
     private unsafe bool LaunchGroupedWeightGrad(IGpuBuffer a, IGpuBuffer c, IGpuBuffer w, IGpuBuffer ends, bool endsAreFloat, int g,
         int m, int k, int n, IGpuBuffer? gatherIndices = null, int aRows = 0)
     {
-        if (g <= 0 || m < 0 || n <= 0 || k <= 0 || !EnsureGroupedGemmKernelsLoaded()
+        if (g <= 0 || m < 0 || n <= 0 || k <= 0 || !DeviceOffsetKernelsReady(endsAreFloat)
             || !_kernelCache.ContainsKey(s_weightGradNames[0]))
             return false;
         if (gatherIndices is not null && aRows <= 0) return false;
@@ -238,9 +281,11 @@ public sealed partial class CudaBackend : IGroupedGemmBackend, IDeviceOffsetsGro
         args[4] = &mm; args[5] = &kk; args[6] = &nn; args[7] = &gg; args[8] = &endsFloat; args[9] = &pidx; args[10] = &rowsA;
         int tile = TunedTile(true, n, k, false);
         if (tile < 0) tile = TuneWeightGrad(k, n, g, args);
-        if (!_kernelCache.TryGetValue(s_weightGradNames[tile], out IntPtr kernel)) return false;
+        tile = LaunchableTile(true, k, n, g, tile);
+        if (tile < 0 || !_kernelCache.TryGetValue(s_weightGradNames[tile], out IntPtr kernel)) return false;
         var (gx, gy, gz) = WeightGradGrid(tile, k, n, g);
         LaunchKernel3D(kernel, gx, gy, gz, CudaGroupedGemmKernels.Threads, 1, 1, args);
+        LastGroupedGemmKernel = s_weightGradNames[tile];
         return true;
     }
 

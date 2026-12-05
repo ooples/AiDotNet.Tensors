@@ -212,6 +212,10 @@ public sealed class CuBlasLtMatmul : IDisposable
     // heuristic call: no disk lookup, no timing. Guarded by _algoCache's lock.
     private readonly Dictionary<LtProblem, int> _classRank = new();
 
+    // Held while a new class is looked up, timed and recorded, so one thread decides each class and the rank this
+    // process runs is the rank it recorded (two threads timing the same class could each store a different winner).
+    private readonly object _classTuning = new();
+
     private int _measuredClasses;
 
     /// <summary>How many tuning classes this wrapper has timed (for tests).</summary>
@@ -231,14 +235,16 @@ public sealed class CuBlasLtMatmul : IDisposable
         int e = 0;
         for (int v = x; v > 1; v >>= 1) e++;          // floor(log2 x)
         int step = 1 << (e - 2);                       // four grid points per octave
-        return checked((x + step - 1) / step * step);
+        // Above 1,879,048,192 the grid point passes int.MaxValue; such a class is capped there (its grid problem
+        // cannot be set up, so TimeGridProblem declines and the arriving problem is timed instead).
+        return (int)Math.Min(int.MaxValue, ((long)x + step - 1) / step * step);
     }
 
     private static LtProblem TuningClass(in LtProblem p)
     {
         int align = (p.Lda % 4 == 0 ? 1 : 0) | (p.Ldb % 4 == 0 ? 2 : 0) | (p.Ldd % 4 == 0 ? 4 : 0);
         return new LtProblem(p.TransA, p.TransB, TuningBucket(p.M), TuningBucket(p.N), TuningBucket(p.K),
-            TuningBucket(p.Lda), TuningBucket(p.Ldb), TuningBucket(p.Ldd) * 8 + align, p.ComputeType, p.WorkspaceBytes,
+            TuningBucket(p.Lda), TuningBucket(p.Ldb), unchecked(TuningBucket(p.Ldd) * 8 + align), p.ComputeType, p.WorkspaceBytes,
             p.Deterministic);
     }
 
@@ -311,58 +317,59 @@ public sealed class CuBlasLtMatmul : IDisposable
             // The choice is made once per tuning class: in this process (_classRank), from the record of an earlier
             // process, or by timing this problem's candidates and recording the winner's rank for the class.
             var cls = TuningClass(key);
-            bool known;
             int rank;
-            lock (_algoCache) known = _classRank.TryGetValue(cls, out rank);
+            lock (_algoCache)
+                if (_classRank.TryGetValue(cls, out rank)) { chosen = RankOrFirst(results, found, rank); return CublasStatus.Success; }
             var (id, shape) = AutotuneKey(cls);
-            if (!known
-                && Helpers.Autotune.AutotuneCache.Lookup(id, shape) is { } recorded
-                && recorded.Variant.StartsWith("rank:", StringComparison.Ordinal)
-                && int.TryParse(recorded.Variant.Substring(5), System.Globalization.NumberStyles.None,
-                    System.Globalization.CultureInfo.InvariantCulture, out rank))
+            lock (_classTuning)
             {
-                known = true;
-                lock (_algoCache) _classRank[cls] = rank;
-            }
-            if (known)
-            {
-                // A class's rank this problem's heuristic list cannot run keeps the heuristic's first choice; the class
-                // is not re-timed, which would change the record every other problem of the class reads.
-                if (rank < found && results[rank].State == CublasStatus.Success) chosen = results[rank];
-                return CublasStatus.Success;
-            }
-
-            // A capture cannot time; the heuristic's first choice runs and nothing is recorded, so the next
-            // uncaptured call of this class still measures.
-            if (IsCapturing(problem.Stream)) return CublasStatus.Success;
-            // The class is timed at its grid point (TimeGridProblem), so its record does not depend on which of its
-            // problems a process met first. Only when the grid problem cannot be timed is this problem timed instead.
-            if (!TimeGridProblem(opDesc, preference, key, requested, problem, workspaceSizeInBytes, out int best,
-                    out float bestMs))
-            {
-                best = Fastest(opDesc, aDesc, bDesc, dDesc, results, found, problem, workspaceSizeInBytes, out bestMs);
-                LastTimedShape = (key.M, key.N, key.K);
-            }
-            System.Threading.Interlocked.Increment(ref _measuredClasses);
-            // As for a known class, a winning rank this problem's list cannot run keeps the heuristic's first choice for
-            // this problem; the class's record is still the grid point's winner.
-            chosen = best < found && results[best].State == CublasStatus.Success ? results[best] : results[0];
-            bool stored = bestMs < float.MaxValue
-                && Helpers.Autotune.AutotuneCache.TryStore(id, shape,
-                    new Helpers.Autotune.KernelChoice { Variant = "rank:" + best.ToString(System.Globalization.CultureInfo.InvariantCulture), MeasuredTimeMs = bestMs });
-            // Determinism holds because the measured rank is RECORDED and every later process runs it. A rank that
-            // could not be recorded (an unwritable cache) would be re-measured -- and perhaps chosen differently --
-            // by the next process, so under GpuDeterminism the heuristic's fixed first choice runs instead. Tuning is
-            // not simply disabled under determinism: determinism is on by default, so that would disable it for all.
-            if (!stored && key.Deterministic) chosen = results[0];
-            else
-            {
-                // Two threads that time the same new class keep the first rank recorded here.
+                // Another thread may have decided the class while this one waited.
                 lock (_algoCache)
+                    if (_classRank.TryGetValue(cls, out rank)) { chosen = RankOrFirst(results, found, rank); return CublasStatus.Success; }
+                if (RecordedRank(id, shape) is int recordedRank)
                 {
-                    if (_classRank.TryGetValue(cls, out int first)) { if (first < found && results[first].State == CublasStatus.Success) chosen = results[first]; }
-                    else _classRank[cls] = best;
+                    lock (_algoCache) _classRank[cls] = recordedRank;
+                    // A class's rank this problem's heuristic list cannot run keeps the heuristic's first choice; the
+                    // class is not re-timed, which would change the record every other problem of the class reads.
+                    chosen = RankOrFirst(results, found, recordedRank);
+                    return CublasStatus.Success;
                 }
+
+                // A capture cannot time; the heuristic's first choice runs and nothing is recorded, so the next
+                // uncaptured call of this class still measures.
+                if (IsCapturing(problem.Stream)) return CublasStatus.Success;
+                // The class is timed at its grid point (TimeGridProblem), so its record does not depend on which of its
+                // problems a process met first. Only when the grid problem cannot be timed is this problem timed instead.
+                if (!TimeGridProblem(opDesc, preference, key, requested, problem, workspaceSizeInBytes, out int best,
+                        out float bestMs))
+                {
+                    best = Fastest(opDesc, aDesc, bDesc, dDesc, results, found, problem, workspaceSizeInBytes, out bestMs);
+                    LastTimedShape = (key.M, key.N, key.K);
+                }
+                System.Threading.Interlocked.Increment(ref _measuredClasses);
+                if (bestMs == float.MaxValue) return CublasStatus.Success; // nothing measured: first choice, class stays open
+                bool stored = Helpers.Autotune.AutotuneCache.TryStore(id, shape,
+                    new Helpers.Autotune.KernelChoice { Variant = "rank:" + best.ToString(System.Globalization.CultureInfo.InvariantCulture), MeasuredTimeMs = bestMs });
+                // Determinism holds because the measured rank is RECORDED and every later process runs it. A rank that
+                // could not be recorded (an unwritable cache) would be re-measured -- and perhaps chosen differently --
+                // by the next process, so under GpuDeterminism the heuristic's fixed first choice runs instead. Tuning
+                // is not simply disabled under determinism: determinism is on by default, so that would disable it.
+                if (!stored)
+                {
+                    if (!key.Deterministic)
+                    {
+                        lock (_algoCache) _classRank[cls] = best;
+                        chosen = RankOrFirst(results, found, best);
+                    }
+                    return CublasStatus.Success;
+                }
+                // Another process may have recorded the class at the same time; the record on disk is the class's
+                // winner, so this process runs what every later process will read.
+                int winner = RecordedRank(id, shape) ?? best;
+                lock (_algoCache) _classRank[cls] = winner;
+                // As for a known class, a winning rank this problem's list cannot run keeps the heuristic's first choice
+                // for this problem; the class's record is still the grid point's winner.
+                chosen = RankOrFirst(results, found, winner);
             }
             return CublasStatus.Success;
         }
@@ -371,6 +378,17 @@ public sealed class CuBlasLtMatmul : IDisposable
             CuBlasLtNative.cublasLtMatmulPreferenceDestroy(preference);
         }
     }
+
+    private static unsafe CublasLtMatmulHeuristicResult RankOrFirst(CublasLtMatmulHeuristicResult* results, int found, int rank)
+        => rank >= 0 && rank < found && results[rank].State == CublasStatus.Success ? results[rank] : results[0];
+
+    private static int? RecordedRank(Helpers.Autotune.KernelId id, Helpers.Autotune.ShapeProfile shape)
+        => Helpers.Autotune.AutotuneCache.Lookup(id, shape) is { } recorded
+            && recorded.Variant.StartsWith("rank:", StringComparison.Ordinal)
+            && int.TryParse(recorded.Variant.Substring(5), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out int rank)
+            ? rank
+            : null;
 
     /// <summary>The (m, n, k) of the problem this wrapper last timed (for tests).</summary>
     internal (int M, int N, int K) LastTimedShape { get; private set; }
@@ -381,10 +399,12 @@ public sealed class CuBlasLtMatmul : IDisposable
     /// </summary>
     internal static int GridLeadingDimension(int ld, int gridRows)
     {
-        int g = Math.Max(TuningBucket(ld), gridRows);
-        if (ld % 4 == 0) g = checked((g + 3) / 4 * 4);
-        else if (g % 4 == 0) g = checked(g + 1);
-        return g;
+        // In long so a capped class (TuningBucket) cannot overflow; a result past int.MaxValue is returned as -1, which
+        // TimeGridProblem treats as a grid problem it cannot set up.
+        long g = Math.Max(TuningBucket(ld), gridRows);
+        if (ld % 4 == 0) g = (g + 3) / 4 * 4;
+        else if (g % 4 == 0) g++;
+        return g > int.MaxValue ? -1 : (int)g;
     }
 
     /// <summary>
@@ -404,6 +424,7 @@ public sealed class CuBlasLtMatmul : IDisposable
         int rowsB = p.TransB ? n : k, colsB = p.TransB ? k : n;
         int lda = GridLeadingDimension(p.Lda, rowsA), ldb = GridLeadingDimension(p.Ldb, rowsB);
         int ldd = GridLeadingDimension(p.Ldd, m);
+        if (lda < 0 || ldb < 0 || ldd < 0) return false;
         ulong bytesA = (ulong)lda * (ulong)colsA * sizeof(float), bytesB = (ulong)ldb * (ulong)colsB * sizeof(float);
         IntPtr aDesc = IntPtr.Zero, bDesc = IntPtr.Zero, dDesc = IntPtr.Zero, a = IntPtr.Zero, b = IntPtr.Zero;
         try
@@ -427,6 +448,9 @@ public sealed class CuBlasLtMatmul : IDisposable
                 return false;
             var grid = new MeasuredProblem(a, b, ldd, n, source.Alpha, 0f, source.Workspace, source.Stream);
             best = Fastest(opDesc, aDesc, bDesc, dDesc, results, found, grid, workspaceSizeInBytes, out bestMs);
+            // A grid problem that measured no candidate (its scratch output could not be allocated) leaves the class to
+            // the arriving problem, whose output is no larger.
+            if (bestMs == float.MaxValue) return false;
             LastTimedShape = (m, n, k);
             return true;
         }

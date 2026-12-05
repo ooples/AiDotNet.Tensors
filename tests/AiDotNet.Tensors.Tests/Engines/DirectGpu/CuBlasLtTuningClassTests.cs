@@ -163,4 +163,20 @@ public sealed class CuBlasLtTuningClassTests : IClassFixture<DirectGpuTensorEngi
     [InlineData(65, 96, 97)]
     public void GridLeadingDimension_RoundsUpAndKeepsAlignment(int ld, int gridRows, int expected)
         => Assert.Equal(expected, CuBlasLtMatmul.GridLeadingDimension(ld, gridRows));
+
+    [Theory]
+    [InlineData(1_879_048_193)] // the first size whose grid point passes int.MaxValue
+    [InlineData(int.MaxValue)]
+    public void HugeDimensions_CapTheClassInsteadOfThrowing(int size)
+    {
+        Assert.Equal(int.MaxValue, CuBlasLtMatmul.TuningBucket(size));
+    }
+
+    [Fact]
+    public void AnAlignedLeadingDimensionPastIntMaxValue_IsAGridProblemThatCannotBeSetUp()
+    {
+        // Rounding int.MaxValue rows up to a multiple of four passes int.MaxValue: -1, so the arriving problem is timed.
+        Assert.Equal(-1, CuBlasLtMatmul.GridLeadingDimension(int.MaxValue - 3, int.MaxValue));
+        Assert.Equal(int.MaxValue, CuBlasLtMatmul.GridLeadingDimension(5, int.MaxValue));
+    }
 }

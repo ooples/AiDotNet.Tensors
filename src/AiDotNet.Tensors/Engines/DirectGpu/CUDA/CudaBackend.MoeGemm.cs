@@ -82,7 +82,15 @@ public sealed partial class CudaBackend
         args[n0] = &m; args[n0 + 1] = &d; args[n0 + 2] = &f; args[n0 + 3] = &g; args[n0 + 4] = &topk;
 
         int tile = MoeGemmTile(gemm, d, f, names, rows, tiles, s.NK, s.G, first, second, args);
-        if (!_kernelCache.TryGetValue(names[tile], out IntPtr kernel)) return false;
+        // A forced, cached or default tile whose grid does not fit this shape gives way to one that does; none fits
+        // declines (the caller's portable path runs).
+        if (tile < 0 || !Launchable(MoeGemmGrid(rows, tiles[tile], s.NK, s.G, first, second)))
+        {
+            tile = -1;
+            for (int i = 0; i < names.Length && tile < 0; i++)
+                if (_kernelCache.ContainsKey(names[i]) && Launchable(MoeGemmGrid(rows, tiles[i], s.NK, s.G, first, second))) tile = i;
+        }
+        if (tile < 0 || !_kernelCache.TryGetValue(names[tile], out IntPtr kernel)) return false;
         var (gx, gy, gz) = MoeGemmGrid(rows, tiles[tile], s.NK, s.G, first, second);
         LaunchKernel3D(kernel, gx, gy, gz, CudaGroupedGemmKernels.Threads, 1, 1, args);
         return true;
@@ -104,8 +112,9 @@ public sealed partial class CudaBackend
         if (_moeGemmTile.TryGetValue(key, out int tuned)) return tuned;
         if (!GroupedGemmAutotuneEnabled || IsStreamCapturing()) return 0;
         // The closure is built only here, on the first call of a class.
-        int best = TimeTileShapes(names, i => MoeGemmGrid(rows, tiles[i], m, g, first, second), args);
-        _moeGemmTile[key] = best;
+        int best = TimeTileShapes(names, i => MoeGemmGrid(rows, tiles[i], m, g, first, second), args, out bool completed);
+        // A class whose timing did not complete is timed again on its next call.
+        if (completed) _moeGemmTile[key] = best;
         return best;
     }
 }

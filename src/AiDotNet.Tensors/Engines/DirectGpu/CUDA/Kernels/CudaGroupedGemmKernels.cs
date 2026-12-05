@@ -224,9 +224,13 @@ __device__ __forceinline__ void gg_rows_core(const P& p, const int* __restrict__
         if (c >= 0)
         {
             const int cur = c & 1;
+            // The last slice stops at K: a padded (zero) term would turn a -0 sum into +0, so the result would depend
+            // on the slice width (every tile shape must produce the same bits).
+            const int kEnd = min(GG_KC, K - c * GG_KC);
 #pragma unroll
             for (int kk = 0; kk < GG_KC; kk++)
             {
+                if (kk >= kEnd) break;
                 float av[TM], bw[TN];
 #pragma unroll
                 for (int i = 0; i < TM; i++) av[i] = sa[cur][kk][tr * TM + i];
@@ -319,9 +323,12 @@ __device__ __forceinline__ void gg_wgrad_core(const P& p, const int* __restrict_
         if (s >= 0)
         {
             const int cur = s & 1;
+            // The group's last slice stops at its last row (see the forward's kEnd).
+            const int rEnd = min(GG_KC, ge - gs - s * GG_KC);
 #pragma unroll
             for (int rr = 0; rr < GG_KC; rr++)
             {
+                if (rr >= rEnd) break;
                 float av[TK], cv[TN];
 #pragma unroll
                 for (int i = 0; i < TK; i++) av[i] = sa[cur][rr][tr * TK + i];
@@ -380,7 +387,7 @@ struct GgPlainRows
     {
         if (biasMode == 1) v += bias[n];
         else if (biasMode == 2) v += bias[(long)g * N + n];
-        if (act == 1) v = v > 0.0f ? v : 0.0f;
+        if (act == 1 && v < 0.0f) v = 0.0f; // NaN passes through, as in the portable epilogue
         Y[(long)r * N + n] = v;
     }
     __device__ __forceinline__ void zero(int r, int n) const { Y[(long)r * N + n] = 0.0f; }
