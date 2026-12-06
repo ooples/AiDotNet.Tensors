@@ -8958,13 +8958,24 @@ public partial class CpuEngine : ITensorLevelEngine
     #if NETCOREAPP
     [MethodImpl(AiDotNet.Tensors.Compatibility.MethodImplHelper.Hot)]
 #endif
-    public unsafe T TensorSum<T>(Tensor<T> tensor)
+    public T TensorSum<T>(Tensor<T> tensor)
     {
         BeginHostScalarRead(tensor);
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
-        // Every path below reads _storage directly: a deferred (or paged-out) tensor fills it first. Residency does
-        // not write the storage, so a copy-on-write peer stays shared.
-        tensor.EnsureHostStorageResident();
+        // The sum reads _storage directly: a deferred (or paged-out) tensor fills it first, and a streaming weight stays
+        // marked in use from its page-in through the read, so an eviction cannot empty the storage in between.
+        // Residency does not write the storage, so a copy-on-write peer stays shared.
+        long ownerUse = WeightRegistry.BeginOwnerUse(tensor);
+        try
+        {
+            tensor.EnsureHostStorageResident();
+            return TensorSumOfResidentStorage(tensor);
+        }
+        finally { WeightRegistry.EndOwnerUse(ownerUse, shed: true); }
+    }
+
+    private unsafe T TensorSumOfResidentStorage<T>(Tensor<T> tensor)
+    {
 
         // Stride-aware: sum via stride indices for non-contiguous views
         if (!tensor.IsContiguous)
