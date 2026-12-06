@@ -78,7 +78,8 @@ public class GroupedGemmPortTests
     }
 #endif
 
-    // HipBackend runs ViewGroupedGemm (rocBLAS per group), but the template's HIP dialect must still compile as C++.
+    // HipBackend runs host offsets through ViewGroupedGemm (rocBLAS per group) and device offsets through the template's
+    // HIP dialect, which must compile as C++.
     [SkippableFact]
     public void Hip_module_compiles_as_cuda_cxx()
     {
@@ -223,6 +224,50 @@ public class GroupedGemmPortTests
         backend.Synchronize();
         Compare($"wgrad {label}", WeightGradReference(a, c, ends, m, k, n), backend.DownloadBuffer(bw), 1e-4);
         CheckNaNStaysInItsGroup(backend, gg);
+        CheckDeviceOffsets(backend, m, k, n, ends);
+    }
+
+    // IDeviceOffsetsGroupedGemmBackend: the offsets read on the device as floats, alone and with the fusion hooks - a
+    // gather of a's rows (from a larger table) in the prologue of both kernels and ReLU in the forward's epilogue.
+    private static void CheckDeviceOffsets(IDirectGpuBackend backend, int m, int k, int n, int[] ends)
+    {
+        var device = Assert.IsAssignableFrom<IDeviceOffsetsGroupedGemmBackend>(backend);
+        int g = ends.Length, tableRows = m + 5;
+        string label = $"M{m} K{k} N{n} G{g}";
+        var table = Random(tableRows * k, 11);
+        var b = Random(g * k * n, 12);
+        var c = Random(m * n, 13);
+        var rng = new Random(14);
+        var idx = Enumerable.Range(0, m).Select(_ => rng.Next(tableRows)).ToArray();
+        var gathered = new float[m * k];
+        for (int r = 0; r < m; r++) Array.Copy(table, idx[r] * k, gathered, r * k, k);
+        using var bTable = backend.AllocateBuffer(table);
+        using var bIdx = backend.AllocateBuffer(idx.Select(v => (float)v).ToArray());
+        using var bEnds = backend.AllocateBuffer(ends.Select(v => (float)v).ToArray());
+        using var bb = backend.AllocateBuffer(b);
+        using var bc = backend.AllocateBuffer(c);
+        using var by = backend.AllocateBuffer(m * n);
+        using var bw = backend.AllocateBuffer(g * k * n);
+        foreach (bool gather in new[] { false, true })
+            foreach (bool relu in new[] { false, true })
+            {
+                backend.Fill(by, float.NaN, m * n);
+                Assert.True(device.TryGroupedRowsGemmFloatEnds(bTable, bb, by, bEnds, g, m, n, k, false,
+                    gather ? bIdx : null, gather ? tableRows : 0, relu), $"the device-offsets forward refused {label}");
+                backend.Synchronize();
+                var expected = ForwardReference(gather ? gathered : table, b, ends, m, k, n, false, null, false);
+                if (relu) for (int i = 0; i < expected.Length; i++) expected[i] = Math.Max(0, expected[i]);
+                Compare($"device fwd gather={gather} relu={relu} {label}", expected, backend.DownloadBuffer(by), 1e-4);
+            }
+        foreach (bool gather in new[] { false, true })
+        {
+            backend.Fill(bw, float.NaN, g * k * n);
+            Assert.True(device.TryGroupedRowsWeightGradFloatEnds(bTable, bc, bw, bEnds, g, m, k, n,
+                gather ? bIdx : null, gather ? tableRows : 0), $"the device-offsets weight gradient refused {label}");
+            backend.Synchronize();
+            Compare($"device wgrad gather={gather} {label}", WeightGradReference(gather ? gathered : table, c, ends, m, k, n),
+                backend.DownloadBuffer(bw), 1e-4);
+        }
     }
 
     // A non-finite weight in one group must not reach another group's rows or the unrouted tail (rows share a tile).
