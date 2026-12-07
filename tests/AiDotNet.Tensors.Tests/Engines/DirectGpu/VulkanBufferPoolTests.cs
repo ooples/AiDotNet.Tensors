@@ -291,11 +291,15 @@ public class VulkanBufferPoolTests
     public void DrainAll_FreesParkedBuffers_AndAllocationStillWorks()
     {
         var backend = BackendOrSkip();
-        const int size = OddSize + 67;
+        const int size = OddSize + 67, otherSize = OddSize + 89;
+        // Two buckets, so a drain that empties only the last-used one fails.
         backend.AllocateBuffer(size).Dispose();
+        backend.AllocateBuffer(otherSize).Dispose();
         Assert.True(VulkanGpuBuffer.Pool.PooledCountFor(size) >= 1);
+        Assert.True(VulkanGpuBuffer.Pool.PooledCountFor(otherSize) >= 1);
         VulkanGpuBuffer.Pool.DrainAll();
         Assert.Equal(0, VulkanGpuBuffer.Pool.PooledCountFor(size));
+        Assert.Equal(0, VulkanGpuBuffer.Pool.PooledCountFor(otherSize));
         using var fresh = backend.AllocateBuffer(size);
         backend.Fill(fresh, 3f, size);
         Assert.Equal(3f, backend.DownloadBuffer(fresh)[size - 1]);
@@ -314,9 +318,14 @@ public class VulkanBufferPoolTests
         VulkanGpuBuffer.ReleaseAndDrain();
         late.Dispose();
         Assert.Equal(1, VulkanGpuBuffer.Pool.PooledCountFor(size));
+        // A second bucket, so a drain that empties only the released buffer's bucket fails.
+        const int otherSize = OddSize + 91;
+        backend.AllocateBuffer(otherSize).Dispose();
+        Assert.Equal(1, VulkanGpuBuffer.Pool.PooledCountFor(otherSize));
 
         var last = backend.AllocateBuffer(size);   // rents the parked buffer back
         VulkanGpuBuffer.ReleaseAndDrain(last);
         Assert.Equal(0, VulkanGpuBuffer.Pool.PooledCountFor(size));
+        Assert.Equal(0, VulkanGpuBuffer.Pool.PooledCountFor(otherSize));
     }
 }

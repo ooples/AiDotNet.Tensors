@@ -6572,7 +6572,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         // memory, so the reserve did not fall by what was returned. Trim here, which both returns the free blocks for
         // certain and measures that estimate afresh.
         if (_asyncMemPool != IntPtr.Zero && EffectivePoolReleaseThreshold(_defaultPoolReleaseThreshold) == 0)
-            TrimPool(_asyncMemPool);
+        {
+            var trimStatus = TrimPool(_asyncMemPool);
+            if (trimStatus != CudaResult.Success)
+                System.Diagnostics.Trace.TraceWarning(
+                    $"[CudaBackend] cuMemPoolTrimTo failed at a sync under a zero release threshold: {trimStatus}.");
+        }
     }
 
     /// <inheritdoc/>

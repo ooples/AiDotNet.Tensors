@@ -6821,7 +6821,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         if (!TryGetBackend(out var backend))
             return null;
-        if (left.Length != right.Length)
+        // An empty result has nothing to compute and no output buffer to allocate (no backend allocates zero
+        // elements): the caller's host path returns it.
+        if (left.Length != right.Length || left.Length == 0)
             return null;
 
         var precisionOperation = PrecisionOperationForBinary(callerName);
@@ -7055,7 +7057,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         if (!TryGetBackend(out var backend))
             return null;
-        if (left.Length != right.Length)
+        // Empty: nothing to compute, and no backend allocates a zero-element output (see the tensor overload).
+        if (left.Length != right.Length || left.Length == 0)
             return null;
 
         var precisionOperation = PrecisionOperationForBinary(callerName);

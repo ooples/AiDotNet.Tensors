@@ -70,6 +70,14 @@ public class EmptyResidentTensorTests
 
             var sliced = gpu.TensorSlice(gpu.GetOrCacheWeightsGpu(new Tensor<float>(new[] { 3, 0 })), new[] { 1, 0 }, new[] { 2, 0 });
             Assert.Empty(gpu.TensorAdd(sliced, sliced).ToArray());
+            // Subtract, Multiply and Divide catch only NotSupportedException around their upload path (Add catches
+            // everything), so an empty operand there must not reach a zero-element allocation.
+            Assert.Empty(gpu.TensorSubtract(sliced, sliced).ToArray());
+            Assert.Empty(gpu.TensorMultiply(sliced, sliced).ToArray());
+            Assert.Empty(gpu.TensorDivide(sliced, sliced).ToArray());
+            var empty = new Tensor<float>(new[] { 2, 0 });
+            Assert.Empty(gpu.TensorSubtract(empty, empty).ToArray());
+            Assert.Empty(gpu.TensorDivide(empty, empty).ToArray());
         }
     }
 
