@@ -216,6 +216,67 @@ public class SparseLinearGraphCaptureTests
         }
     }
 
+    // A weight rewritten after the plan captured its graph (a checkpoint loaded mid-serving, a sparse weight made dense):
+    // the graph froze the old weight's buffer and the step's kernel choice, so a replay would keep serving the old
+    // weight. The plan drops the graph, runs that call eagerly and captures the steps as they now run.
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_weight_rewritten_after_capture_is_not_replayed_stale(bool sparseAtTrace)
+    {
+        DirectGpuTensorEngine? gpu = null;
+        try { gpu = new DirectGpuTensorEngine(); }
+        catch (Exception ex) when (ex is PlatformNotSupportedException or DllNotFoundException) { }
+        Skip.If(gpu is null || !gpu.IsGpuAvailable, "GPU backend did not resolve.");
+        using (gpu)
+        {
+            Skip.IfNot(gpu.GetBackend() is CudaBackend, "CUDA graph capture needs the CUDA backend.");
+            Assert.IsType<DirectGpuTensorEngine>(gpu);
+            var prior = CompiledInferencePlan<float>.InferenceCudaGraphOverride;
+            CompiledInferencePlan<float>.InferenceCudaGraphOverride = true;
+            try
+            {
+                var w = sparseAtTrace ? SparseWeight() : Data(In * Out, 5, 0.5f);
+                var bData = Data(Out, 7, 0.1f);
+                var weight = new Tensor<float>((float[])w.Clone(), new[] { In, Out });
+                var bias = new Tensor<float>(bData, new[] { Out });
+                var x = new Tensor<float>(new[] { Batch, In });
+                CompiledInferencePlan<float> plan;
+                using (new EngineScope(gpu))
+                using (var scope = GraphMode.EnableInference())
+                {
+                    var mm = gpu.TensorMatMul(gpu.TensorMultiplyScalar(x, 0.5f), weight);
+                    plan = scope.CompileInference(gpu.Swish(gpu.TensorAdd(mm, bias)), new[] { x }, Array.Empty<(Tensor<float>, Tensor<float>)>());
+                }
+                using (plan)
+                {
+                    var exec = typeof(CompiledInferencePlan<float>).GetField("_graphExec", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    bool Replaying() => exec.GetValue(plan) is IntPtr h && h != IntPtr.Zero;
+                    const int rewriteAt = 5, calls = 10;
+                    for (int call = 0; call < calls; call++)
+                    {
+                        if (call == rewriteAt)
+                        {
+                            Assert.True(Replaying(), "the plan should be replaying a captured graph before the rewrite");
+                            w = Data(In * Out, 11, 0.5f);
+                            weight.CopyFromArray(w);
+                        }
+                        var xs = Data(Batch * In, 300 + call, 1f);
+                        plan.SetInputs(new[] { new Tensor<float>(xs, new[] { Batch, In }) });
+                        var got = plan.Execute().ToArray();
+                        var want = Reference(xs.Select(v => v * 0.5f).ToArray(), w, bData);
+                        for (int i = 0; i < want.Length; i++)
+                            Assert.True(Math.Abs(got[i] - want[i]) < 1e-4f, $"call {call} [{i}]: {got[i]} vs {want[i]}");
+                    }
+
+                    Assert.Equal(1, plan.LeafRewriteRecaptures);
+                    Assert.True(Replaying(), "the plan should capture again after the rewrite");
+                }
+            }
+            finally { CompiledInferencePlan<float>.InferenceCudaGraphOverride = prior; }
+        }
+    }
+
     // The engine entry point itself, eagerly: a CSR with no non-zeros (output = activation(bias)) runs the device
     // kernel instead of failing the empty values upload and falling back to the host kernel.
     [SkippableFact]

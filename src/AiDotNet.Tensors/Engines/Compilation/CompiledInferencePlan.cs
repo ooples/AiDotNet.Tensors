@@ -48,6 +48,13 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     // as an input), and the states. Each keeps the device buffer the capture recorded it at and the version the last
     // launch left it at; a replay first re-uploads any the caller changed in between (a cache reset between sequences).
     private Tensor<T>[] _writtenTargets = Array.Empty<Tensor<T>>();
+    // Every other leaf the captured graph reads (weights, constants), the device buffer the capture recorded it at and
+    // its version after the last launch. The capture froze each step's view of them (its kernel choice, the buffer it
+    // reads), so one the caller rewrote since (a checkpoint loaded into a traced weight) is not replayed: the graph is
+    // dropped, that call runs eagerly and the plan captures again after its warmup.
+    private Tensor<T>[] _readLeaves = Array.Empty<Tensor<T>>();
+    private Engines.DirectGpu.IGpuBuffer?[] _readLeafBuffers = Array.Empty<Engines.DirectGpu.IGpuBuffer?>();
+    private int[] _readLeafVersions = Array.Empty<int>();
     private Engines.DirectGpu.IGpuBuffer[] _writtenTargetBuffers = Array.Empty<Engines.DirectGpu.IGpuBuffer>();
     private int[] _writtenTargetVersions = Array.Empty<int>();
     // Per input slot: an in-place step writes it, so the graph, not the caller's host copy, holds its current value.
@@ -80,6 +87,9 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     internal long WrittenTargetCompares => Interlocked.Read(ref _writtenTargetCompares);
     /// <summary>Pre-replay uploads of written targets the caller changed, for tests.</summary>
     internal long WrittenTargetUploads => Interlocked.Read(ref _writtenTargetUploads);
+    private long _leafRewriteRecaptures;
+    /// <summary>Captured graphs dropped because a leaf they read was rewritten after capture, for tests.</summary>
+    internal long LeafRewriteRecaptures => Interlocked.Read(ref _leafRewriteRecaptures);
     // The stable buffers the pre-residency pass and the capture draw each step's outputs and temporaries from, keyed by
     // step (see Engines.StepScratchPool): a capture may not allocate, so an op needing scratch (a two-sided broadcast,
     // say) otherwise declined to the CPU engine and abandoned the capture. Lives as long as the captured graph.
@@ -1111,19 +1121,24 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             {
                 bool replayed = false;
                 bool stateLaunchAttempted = false;
+                bool leafRewritten = ReadLeafRewritten();
                 InvalidOperationException? replayError = null;
-                try
+                if (!leafRewritten)
                 {
-                    // A state, cache or position the caller changed since the last launch (a reset between sequences,
-                    // by an engine op or a host write) goes into the buffer the graph reads before it runs.
-                    RefreshWrittenTargets(cb);
-                    RefreshInferenceInputsInPlace(cb);
-                    stateLaunchAttempted = _writtenTargets.Length != 0;
-                    cb.LaunchCapturedGraph(_graphExec);
-                    RearmStates();
-                    replayed = RefreshFinalOutputFromResident(); // fresh DtoH into _finalOutput's host storage
+                    try
+                    {
+                        // A state, cache or position the caller changed since the last launch (a reset between sequences,
+                        // by an engine op or a host write) goes into the buffer the graph reads before it runs.
+                        RefreshWrittenTargets(cb);
+                        RefreshInferenceInputsInPlace(cb);
+                        stateLaunchAttempted = _writtenTargets.Length != 0;
+                        cb.LaunchCapturedGraph(_graphExec);
+                        RearmStates();
+                        RecordReadLeafVersions();
+                        replayed = RefreshFinalOutputFromResident(); // fresh DtoH into _finalOutput's host storage
+                    }
+                    catch (InvalidOperationException ex) { replayError = ex; }
                 }
-                catch (InvalidOperationException ex) { replayError = ex; }
                 if (replayed)
                 {
                     // A captured cache append that met a bad position wrote nothing and left a fault record; raised
@@ -1136,7 +1151,11 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 // â€” discard the captured graph and run this call eagerly so we never serve a result computed
                 // from stale device inputs or read from a stale host buffer. The next call captures again; only a
                 // replay that keeps failing leaves the plan eager for good.
-                if (replayError is not null)
+                // A rewritten leaf is no failure: the graph is dropped the same way, but the plan warms up again and
+                // captures the steps as they now run.
+                if (leafRewritten)
+                    Interlocked.Increment(ref _leafRewriteRecaptures);
+                else if (replayError is not null)
                     TraceGraphTeardownFailure(++_graphReplayFailures >= MaxGraphReplayFailures
                         ? "replay the captured inference graph; this plan now runs eagerly"
                         : "replay the captured inference graph; it is captured again on the next call", replayError);
@@ -1144,7 +1163,8 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                     ++_graphReplayFailures;
                 if (_graphExec != IntPtr.Zero) { var failedExec = _graphExec; BestEffortTeardown(() => cb.DestroyCapturedGraph(failedExec), "destroy the captured graph after a failed replay"); _graphExec = IntPtr.Zero; }
                 _graphBackend = null;
-                if (_graphReplayFailures >= MaxGraphReplayFailures) _graphCaptureDisabled = true;
+                if (leafRewritten) _graphWarmupCalls = 0;
+                else if (_graphReplayFailures >= MaxGraphReplayFailures) _graphCaptureDisabled = true;
                 else _graphWarmupCalls = InferenceGraphWarmup - 1;
                 if (_graphEngine is { } failedEngine)
                 {
@@ -1211,9 +1231,18 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                             _inPlaceInputs = _compiledInputTensors.Select(input => input is not null && Array.IndexOf(writtenInPlace, input) >= 0).ToArray();
                             _capturedInPlaceBuffers = _inPlaceLeaves.Select(t => gte.PinInputResident(t)
                                 ?? throw new InvalidOperationException("A tensor written in place could not be made device-resident.")).ToArray();
-                            foreach (var leaf in steps.SelectMany(step => step.Inputs).Where(leaf => !producedHere.Contains(leaf)
-                                         && Array.IndexOf(_compiledInputTensors, leaf) < 0 && Array.IndexOf(_stateTensors, leaf) < 0))
-                                gte.PinLeafResident(leaf);
+                            var readLeaves = steps.SelectMany(step => step.Inputs).Where(leaf => !producedHere.Contains(leaf)
+                                    && Array.IndexOf(_compiledInputTensors, leaf) < 0 && Array.IndexOf(_stateTensors, leaf) < 0)
+                                .Distinct(ReferenceEqualityComparer<Tensor<T>>.Instance).ToArray();
+                            var readLeafBuffers = new Engines.DirectGpu.IGpuBuffer?[readLeaves.Length];
+                            for (int i = 0; i < readLeaves.Length; i++)
+                                readLeafBuffers[i] = gte.PinLeafResident(readLeaves[i]);
+                            // The leaves the graph only reads; one it writes in place is refreshed as a written target.
+                            var keep = Enumerable.Range(0, readLeaves.Length)
+                                .Where(i => Array.IndexOf(writtenInPlace, readLeaves[i]) < 0).ToArray();
+                            _readLeaves = keep.Select(i => readLeaves[i]).ToArray();
+                            _readLeafBuffers = keep.Select(i => readLeafBuffers[i]).ToArray();
+                            _readLeafVersions = new int[_readLeaves.Length];
                             // Each state too (a host read since the last eager write may have moved its binding):
                             // the capture records its state write into exactly this buffer.
                             var stateBuffers = new Engines.DirectGpu.IGpuBuffer[_stateTensors.Length];
@@ -1309,6 +1338,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                                 stateLaunchAttempted = _writtenTargets.Length != 0;
                                 cb.LaunchCapturedGraph(exec);
                                 RearmStates();
+                                RecordReadLeafVersions();
                                 // Force a fresh DtoH into _finalOutput's host storage (else the returned tensor
                                 // exposes capture-time host data). If the output is not resident-downloadable,
                                 // treat capture as failed â€” the outer catch disables it and falls back to eager.
@@ -1475,6 +1505,26 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         for (int i = 0; i < _capturedRetainedBuffers.Length; i++)
             if (_capturedRetainedBuffers[i] is { } retainedBuffer)
                 gte.RearmStateAfterReplay(_retainedOutputs[i], retainedBuffer);
+    }
+
+    // After a launch: the version and binding each read-only leaf had when the graph last read it.
+    private void RecordReadLeafVersions()
+    {
+        for (int i = 0; i < _readLeaves.Length; i++)
+            _readLeafVersions[i] = _readLeaves[i].GpuCacheVersion;
+    }
+
+    // Before a replay: a read-only leaf whose version moved (a host write such as CopyFromArray, an engine op) or whose
+    // binding left the buffer the capture recorded no longer matches what the graph reads.
+    private bool ReadLeafRewritten()
+    {
+        for (int i = 0; i < _readLeaves.Length; i++)
+        {
+            var leaf = _readLeaves[i];
+            if (leaf.GpuCacheVersion != _readLeafVersions[i]) return true;
+            if (_readLeafBuffers[i] is { } captured && !ReferenceEquals(leaf._gpuBuffer, captured)) return true;
+        }
+        return false;
     }
 
     // Before a replay: each tensor the graph writes holds the last launch's value in its captured buffer. One the caller
