@@ -163,6 +163,7 @@ jobs:
         FullyQualifiedName~Engines.Codegen.|
         FullyQualifiedName~Engines.DevicePrimitives.|
         FullyQualifiedName~.DeferredScopeReproTests.|
+        FullyQualifiedName~.DeferredGpuDetectionTests.|
         FullyQualifiedName~.CpuResidentDoublePrecisionTests.|
         FullyQualifiedName~.GroupNormIntoTests.|
         FullyQualifiedName~.LstmFinalStateGradientTests.|
