@@ -99,6 +99,13 @@ internal sealed partial class GpuBufferPool<TBuffer> : IDisposable where TBuffer
         }
     }
 
+    /// <summary>
+    /// Buffers parked in the bucket a <paramref name="size"/>-element request rents from. The pool is shared by the
+    /// whole process, so a check of one size is not moved by other work parking or renting other sizes meanwhile.
+    /// </summary>
+    internal int PooledCountFor(int size)
+        => _buckets.TryGetValue(BucketKey(size), out var bucket) ? Volatile.Read(ref bucket.Count) : 0;
+
     // With exact sizes a bucket holds one capacity only, so a rent never passes over a candidate.
     private readonly bool _exactSizes;
 

@@ -6566,6 +6566,13 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             {
                 try { created.Synchronize(); } catch (ObjectDisposedException) { }
             }
+        // A zero release threshold asks the pool to keep nothing unused, but the driver only attempts that release at
+        // a sync, and the budget's estimate of the backing memory the pool's counter does not report only ever rises
+        // between trims (SamplePool): a release that lowers the counter while use stays put reads as more unreported
+        // memory, so the reserve did not fall by what was returned. Trim here, which both returns the free blocks for
+        // certain and measures that estimate afresh.
+        if (_asyncMemPool != IntPtr.Zero && EffectivePoolReleaseThreshold(_defaultPoolReleaseThreshold) == 0)
+            TrimPool(_asyncMemPool);
     }
 
     /// <inheritdoc/>
