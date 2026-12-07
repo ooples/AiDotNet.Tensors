@@ -11,7 +11,8 @@ namespace AiDotNet.Tensors.Engines;
 public partial class DirectGpuTensorEngine
 {
     private static readonly ConditionalWeakTable<int[], ConcurrentDictionary<IDirectGpuBackend, IGpuBuffer>> s_cachedPackedCsrBuffers = new();
-    private static readonly ConditionalWeakTable<IDirectGpuBackend, StrongBox<IGpuBuffer?>> s_cachedZeroBiasBuffers = new();
+    private static readonly ConditionalWeakTable<IDirectGpuBackend, StrongBox<IGpuBuffer?>> s_cachedZeroScalarBuffers = new();
+    private static readonly ConcurrentDictionary<(string Op, Type Exception), byte> s_loggedGpuFallbacks = new();
 
     private static IGpuBuffer GetOrCreatePackedCsrBuffer(
         IDirectGpuBackend backend,
@@ -32,9 +33,10 @@ public partial class DirectGpuTensorEngine
         return created;
     }
 
-    private static IGpuBuffer GetOrCreateZeroBiasBuffer(IDirectGpuBackend backend)
+    // A one-element zero buffer per backend: the bias of a bias-free call and the buffer of any empty weight.
+    private static IGpuBuffer GetOrCreateZeroScalarBuffer(IDirectGpuBackend backend)
     {
-        var box = s_cachedZeroBiasBuffers.GetValue(backend, static _ => new StrongBox<IGpuBuffer?>(null));
+        var box = s_cachedZeroScalarBuffers.GetValue(backend, static _ => new StrongBox<IGpuBuffer?>(null));
         lock (box)
         {
             if (box.Value is { } existing && IsLiveDeviceBuffer(existing))
@@ -207,12 +209,14 @@ public partial class DirectGpuTensorEngine
                 using var gi = ResidentStepActive
                     ? GetResidentOrPersistentInputBuffer(backend, input)
                     : GetOrAllocateContiguousInputBuffer(backend, input);
+                // A CSR with no non-zeros (an all-zero weight, e.g. a zero-initialized projection traced into a
+                // compiled plan) has an empty values tensor: the weight cache binds the shared zero buffer for it.
                 using var gv = GetWeightBufferPreferResident(backend, sparseValues, PersistentTensorRole.Weights);
                 var csrBuf = GetOrCreatePackedCsrBuffer(backend, sparseRowOffsets, sparseColIndices, nnz);
                 using var biasHandle = bias is not null
                     ? GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases)
                     : default;
-                var gb = bias is not null ? biasHandle.Buffer : GetOrCreateZeroBiasBuffer(backend);
+                var gb = bias is not null ? biasHandle.Buffer : GetOrCreateZeroScalarBuffer(backend);
                 var go = GetOrCreateResidentBuffer(backend, output, batch * outFeat, fullyWritten: true);
 
                 fusedBackend.FusedSparseLinear(
@@ -235,12 +239,77 @@ public partial class DirectGpuTensorEngine
             input, sparseRowOffsets, sparseColIndices, sparseValues, bias, activation, output);
     }
 
+    /// <summary>
+    /// output = activation(input @ weights + bias) into <paramref name="output"/>'s device buffer, for a compiled
+    /// sparse-linear step whose weight was rewritten dense: the GEMM, bias and activation run on the device with no
+    /// per-call allocation or host read, so the step stays capturable. A failure falls back to the host GEMM.
+    /// </summary>
+    internal void FusedDenseLinearInto(
+        Tensor<float> output, Tensor<float> input, Tensor<float> weights, Tensor<float>? bias, FusedActivationType activation)
+    {
+        using var __gpuOp = EnterGpuOp();
+        int inFeat = weights.Shape[0], outFeat = weights.Shape[1], batch = input.Shape[0];
+        if (inFeat > 0 && outFeat > 0 && input.Length == (long)batch * inFeat && output.Length == (long)batch * outFeat
+            && TryGetBackend(out var backend) && backend is IGpuBatchExecution cb)
+        {
+            try
+            {
+                output.EnsureOwnedForDeviceWrite();
+                using var gi = ResidentStepActive
+                    ? GetResidentOrPersistentInputBuffer(backend, input)
+                    : GetOrAllocateContiguousInputBuffer(backend, input);
+                using var gw = GetWeightBufferPreferResident(backend, weights, PersistentTensorRole.Weights);
+                using var biasHandle = bias is not null
+                    ? GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases)
+                    : default;
+                var go = GetOrCreateResidentBuffer(backend, output, batch * outFeat, fullyWritten: true);
+                if (bias is null)
+                {
+                    cb.Gemm(gi.Buffer, gw.Buffer, go, batch, outFeat, inFeat, 1.0f, 0.0f);
+                    if (activation != FusedActivationType.None) ApplyGpuActivation(backend, go, batch * outFeat, activation);
+                }
+                else if (!(backend is IGemmBiasActivationBackend oneKernel
+                    && oneKernel.TryGemmBiasActivation(gi.Buffer, gw.Buffer, biasHandle.Buffer, go, batch, outFeat, inFeat, activation)))
+                {
+                    cb.Gemm(gi.Buffer, gw.Buffer, go, batch, outFeat, inFeat, 1.0f, 0.0f);
+                    if (!(activation != FusedActivationType.None && backend is IBiasActivationBackend fusedBias
+                        && fusedBias.TryBiasAddActivation(go, biasHandle.Buffer, go, batch, outFeat, activation)))
+                    {
+                        cb.BiasAdd(go, biasHandle.Buffer, go, batch, outFeat);
+                        if (activation != FusedActivationType.None) ApplyGpuActivation(backend, go, batch * outFeat, activation);
+                    }
+                }
+
+                ResidentSyncCheck("FusedDenseLinearInto");
+                output.IncrementVersion();
+                BindResidentBuffer(output, go, backend);
+                return;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                if (ThrowOnGpuKernelFallback) throw;
+                LogGpuFallback(nameof(FusedDenseLinearInto), ex);
+            }
+        }
+
+        var outArr = output.GetDataArray();
+        CpuFusedOperations.FusedGemmBiasActivationUnchecked(
+            input.ToArray(), weights.ToArray(), bias?.ToArray(), outArr, batch, outFeat, inFeat, activation, allowCachedB: false);
+        output.IncrementVersion();
+    }
+
     private static void LogGpuFallback(string opName, Exception ex)
     {
-        // Diagnostic-only — kept lightweight so the hot fallback path
-        // doesn't drag in a logger dependency.
-        System.Diagnostics.Debug.WriteLine(
-            $"[DirectGpuTensorEngine.{opName}] GPU dispatch failed, falling back to CPU: {ex.GetType().Name}: {ex.Message}");
+        // Recorded through the shared fallback channel (GpuLaunchProbe.Fallbacks and the
+        // AIDOTNET_GPU_FALLBACK_LOG file) so a swallowed device failure is observable in Release builds too:
+        // Debug.WriteLine alone is compiled out there, which left a sparse-linear step silently on the host
+        // kernel (and its host read silently aborting CUDA graph capture).
+        GpuLaunchProbe.OnFallback(opName, ex);
+        // A backend that cannot run an op fails the same way on every call: the warning is written once per op and
+        // exception type (the probe above counts every occurrence).
+        if (s_loggedGpuFallbacks.TryAdd((opName, ex.GetType()), 0))
+            System.Diagnostics.Trace.TraceWarning(
+                $"[DirectGpuTensorEngine.{opName}] GPU dispatch failed, falling back to CPU: {ex.GetType().Name}: {ex.Message}");
     }
 
     private static void ValidateLoRA(

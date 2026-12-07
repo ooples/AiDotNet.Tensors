@@ -1156,6 +1156,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         var buf = t._gpuBuffer;
         if (buf is null || t._gpuBackend is not { } boundBackend
             || !CrossBackendTensors.SameAddressSpace(boundBackend, cb) || buf.Handle == System.IntPtr.Zero) return null;
+        // An empty tensor reads back as nothing (it may be bound to the shared one-element zero buffer, and no backend
+        // allocates the zero-element buffer the exact copy below would need).
+        if (t.Length == 0) return System.Array.Empty<float>();
         // A buffer can be larger than the tensor (a pooled or padded allocation: a scalar loss has been seen bound to
         // 256 floats). Read only the tensor's elements, through a device copy into an exactly sized buffer.
         if (buf.Size <= t.Length) return cb.DownloadBuffer(buf);
@@ -2379,6 +2382,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         var backingArray = view.GetBackingArrayForCacheLookupUnsafe();
         if (backingArray is null) return null;
+        // An empty array has nothing to read: the shared zero buffer (the size checks below would reject it).
+        if (backingArray.Length == 0) return GetOrCreateZeroScalarBuffer(backend);
         int hostVersion = view.GpuCacheVersion;
         lock (_persistentBufferLock)
         {
@@ -2475,7 +2480,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     private bool TrySliceViewOnDevice<T>(IDirectGpuBackend backend, Tensor<T> view, IGpuBuffer? baseBuffer, out OwnedBuffer result)
     {
         result = default;
-        if (typeof(T) != typeof(float)) return false;
+        // An empty view takes the host path: its base may be the shared zero buffer, and no output can be allocated.
+        if (typeof(T) != typeof(float) || view.Length == 0) return false;
         if (!view.IsContiguous)
         {
             if (baseBuffer is null || backend is not IFusedLstmSequenceTraining fused) return false;
@@ -2530,7 +2536,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     private bool TryPermuteViewOnDevice<T>(IDirectGpuBackend backend, Tensor<T> view, IGpuBuffer? baseBuffer, bool lookUpBase, out OwnedBuffer result)
     {
         result = default;
-        if (typeof(T) != typeof(float) || view._storageOffset != 0) return false;
+        // An empty view takes the host path: its base may be the shared zero buffer, and no output can be allocated.
+        if (typeof(T) != typeof(float) || view._storageOffset != 0 || view.Length == 0) return false;
         int rank = view._shape.Length;
         var dims = view._shape;
         var strides = view._strides;
@@ -2811,6 +2818,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // tensor accessor. GetDataArray() is a writable escape and therefore detaches a
         // copy-on-write clone even though an upload only reads the operand.
         float[] floatData = DirectGpuEngine.ToFloatArray(tensor.GetReadOnlyDataArray());
+        // An empty operand (an empty view materialized above) reads as the shared zero buffer: no backend uploads zero
+        // bytes, and a kernel given an empty operand reads none of it.
+        if (floatData.Length == 0) return EmptyWeightBuffer(backend);
         return new OwnedBuffer(backend.AllocateBuffer(floatData), ownsBuffer: true);
     }
 
@@ -4234,6 +4244,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // re-upload is correct. This is the read/write split GetDataArray's own remarks call
         // "Stage 2"; weights are an input operand the GPU only reads.
     {
+        if (weights.Length == 0) return EmptyWeightBuffer(backend);
         if (TryBf16StreamingWeight(backend, weights, out var bf16Weight)) return bf16Weight;
         // Look up by the backing array WITHOUT materializing it first. GetReadOnlyDataArray fires a pending
         // device-to-host download, so a weight whose current value lives on the device (a parameter the optimizer
@@ -4270,6 +4281,15 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
         return GetOrCacheWeightBuffer(backend, readOnlyArray, role, hostVersion);
     }
+
+    /// <summary>
+    /// The buffer for an empty weight (an all-zero sparse weight's values, a zero-width projection): the backend's
+    /// shared one-element zero buffer, not owned. A zero-byte upload always throws and can never be cached, so every
+    /// call would otherwise fall back to the host kernel, whose host read also aborts CUDA graph capture. A kernel
+    /// given an empty operand reads none of it.
+    /// </summary>
+    private static OwnedBuffer EmptyWeightBuffer(IDirectGpuBackend backend)
+        => new(GetOrCreateZeroScalarBuffer(backend), ownsBuffer: false);
 
     /// <summary>The persistent-cache buffer for <paramref name="key"/> if it was uploaded at <paramref name="hostVersion"/>.</summary>
     private bool TryGetVersionedPersistentBuffer(
@@ -4308,6 +4328,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     private OwnedBuffer GetOrCacheWeightBuffer<T>(IDirectGpuBackend backend, T[] data, PersistentTensorRole role, int hostVersion)
     {
+        if (data.Length == 0) return EmptyWeightBuffer(backend);
         // A synchronize is illegal inside CUDA graph capture (it aborts the capture, CUDA-900). This path is
         // reachable during capture via TryAliasResidentOutput on a nonresident source under ResidentStepActive,
         // so gate every backend.Synchronize() below on this (mirrors the FP16 / ones-buffer capture fail-fast).
@@ -5537,7 +5558,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         if (param is null || typeof(T) != typeof(float) || !TryGetBackend(out var backend)) return;
         var arr = param.GetBackingArrayForCacheLookupUnsafe();
-        if (arr is not float[] farr) return;
+        // An empty parameter has no device state to keep; it is never bound to the shared zero buffer.
+        if (arr is not float[] farr || farr.Length == 0) return;
         // A view (a ParameterBuffer parameter, a tensor at an offset into its array, or a strided one): the buffer
         // cached for the array starts at element 0, not at the view, so binding it made every reader of the binding
         // (the resident forward, GetWeightBufferPreferResident, the compiled step's optimizer) use another parameter's
@@ -6799,7 +6821,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         if (!TryGetBackend(out var backend))
             return null;
-        if (left.Length != right.Length)
+        // An empty result has nothing to compute and no output buffer to allocate (no backend allocates zero
+        // elements): the caller's host path returns it.
+        if (left.Length != right.Length || left.Length == 0)
             return null;
 
         var precisionOperation = PrecisionOperationForBinary(callerName);
@@ -7033,7 +7057,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         if (!TryGetBackend(out var backend))
             return null;
-        if (left.Length != right.Length)
+        // Empty: nothing to compute, and no backend allocates a zero-element output (see the tensor overload).
+        if (left.Length != right.Length || left.Length == 0)
             return null;
 
         var precisionOperation = PrecisionOperationForBinary(callerName);
@@ -20566,6 +20591,15 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 $"{normalizedSize} (gamma.Length); the input's trailing dimension(s) must match gamma.",
                 nameof(input));
         }
+        // The kernel reads normalizedSize elements of gamma and of beta. An empty one resolves to the shared
+        // one-element zero buffer, so a short one would be read past its end.
+        if (gamma.Length != normalizedSize)
+            throw new ArgumentException(
+                $"LayerNormGpu: gamma length {gamma.Length} must equal the normalized size {normalizedSize}.", nameof(gamma));
+        if (beta.Length != normalizedSize)
+            throw new ArgumentException(
+                $"LayerNormGpu: beta length {beta.Length} must equal the normalized size {normalizedSize} (gamma.Length); " +
+                "pass normalizedSize zeros for no bias.", nameof(beta));
         int batchSize = input.Length / normalizedSize;
 
         using var inputBuffer = GetOrAllocateBuffer(backend, input);
@@ -25390,7 +25424,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (ShapesMatch(a.Shape._dims, b.Shape._dims) && TryBinaryNarrowFloatAny(a, b, callerName) is { } narrowResult)
             return narrowResult;
         if (AutocastUsesTypedElementwise || typeof(T) != typeof(float)) return null;
-        if (!ShapesMatch(a.Shape._dims, b.Shape._dims) || a.Length != b.Length) return null;
+        // An empty result has nothing to compute and no output buffer to allocate: the host path returns it.
+        if (!ShapesMatch(a.Shape._dims, b.Shape._dims) || a.Length != b.Length || a.Length == 0) return null;
         if (!TryGetBackend(out var backend)) return null;
 
         // Compiled execution needs a stable, capture-safe scratch address. Keep the existing
@@ -28145,7 +28180,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // through the host — a download, a CPU copy and a re-upload per call.
         if (!TryGetBackend(out var backend))
             return base.TensorTranspose(tensor);
-        if (tensor.Rank != 2)
+        // An empty matrix has nothing to move, and no backend allocates the zero-element output buffer.
+        if (tensor.Rank != 2 || tensor.Length == 0)
             return base.TensorTranspose(tensor);
         // The GPU transpose_2d kernel is FLOAT-typed (4-byte elements, no element-size parameter). For a
         // non-float tensor — notably a Half-resident activation (2-byte elements), which is exactly the

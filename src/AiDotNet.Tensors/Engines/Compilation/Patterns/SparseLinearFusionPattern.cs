@@ -152,7 +152,13 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
             (eng, output) =>
             {
                 var csr = state.Current();
-                if (csr is null)
+                if (csr is null && eng.TryGet<DirectGpuTensorEngine>(out var denseGpu))
+                {
+                    // On the device, as the sparse kernel runs: the host GEMM below would read a device-resident
+                    // input back (aborting CUDA graph capture, and synchronizing every call).
+                    denseGpu.FusedDenseLinearInto(output, capturedInput, state.DenseWeight!, capturedBias, capturedActivation);
+                }
+                else if (csr is null)
                 {
                     // The weight was rewritten and is no longer sparse: dense GEMM on its current values, without the
                     // packed-B cache (that would be another snapshot of a tensor that changes).
@@ -200,6 +206,8 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
         private CsrWeights? _csr;
         private int _rewrites;
         internal float[]? Dense;
+        /// <summary><see cref="Dense"/> as an [in, out] tensor: the weight itself when there is one source.</summary>
+        internal Tensor<float>? DenseWeight;
 
         internal SnapshotState(CsrWeights initial)
         {
@@ -227,6 +235,7 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
             {
                 _csr = null;
                 Dense = DenseArray(_shape.Sources[0]);
+                DenseWeight = _shape.Sources[0];
                 return null;
             }
             float[] denseInOut = _shape.Sources.Length == 1
@@ -236,11 +245,15 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
             {
                 _csr = rebuilt;
                 Dense = null;
+                DenseWeight = null;
             }
             else
             {
                 _csr = null;
                 Dense = denseInOut; // a single weight's live array: dense reads its current values every call
+                DenseWeight = _shape.Sources.Length == 1
+                    ? _shape.Sources[0]
+                    : new Tensor<float>(denseInOut, new[] { _shape.InputFeatures, _shape.OutputFeatures });
             }
             return _csr;
         }
