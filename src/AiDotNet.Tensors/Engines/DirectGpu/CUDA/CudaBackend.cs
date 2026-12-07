@@ -6572,14 +6572,43 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// Waits for this backend's own work: its compute stream and every stream it created. The replacement for a
     /// context-wide sync now that the context is shared.
     /// </summary>
+    // The streams this backend created that are still alive.
+    private IEnumerable<CudaStream> LiveCreatedStreams()
+    {
+        foreach (var weak in _createdStreams)
+        {
+            if (weak.TryGetTarget(out var created))
+                yield return created;
+        }
+    }
+
     internal void SynchronizeOwnStreams(string what)
     {
         CuBlasNative.CheckCudaResult(CudaNativeBindings.cuStreamSynchronize(_stream), what);
-        foreach (var weak in _createdStreams)
-            if (weak.TryGetTarget(out var created))
+        foreach (var created in LiveCreatedStreams())
+        {
+            try
             {
-                try { created.Synchronize(); } catch (ObjectDisposedException) { }
+                created.Synchronize();
             }
+            catch (ObjectDisposedException)
+            {
+                // Disposed on another thread after the snapshot: a disposed stream has no work left to wait for.
+                System.Diagnostics.Debug.WriteLine("[CudaBackend] skipped a stream disposed during SynchronizeOwnStreams.");
+            }
+        }
+        // A zero release threshold asks the pool to keep nothing unused, but the driver only attempts that release at
+        // a sync, and the budget's estimate of the backing memory the pool's counter does not report only ever rises
+        // between trims (SamplePool): a release that lowers the counter while use stays put reads as more unreported
+        // memory, so the reserve did not fall by what was returned. Trim here, which both returns the free blocks for
+        // certain and measures that estimate afresh.
+        if (_asyncMemPool != IntPtr.Zero && EffectivePoolReleaseThreshold(_defaultPoolReleaseThreshold) == 0)
+        {
+            var trimStatus = TrimPool(_asyncMemPool);
+            if (trimStatus != CudaResult.Success)
+                System.Diagnostics.Trace.TraceWarning(
+                    $"[CudaBackend] cuMemPoolTrimTo failed at a sync under a zero release threshold: {trimStatus}.");
+        }
     }
 
     /// <inheritdoc/>

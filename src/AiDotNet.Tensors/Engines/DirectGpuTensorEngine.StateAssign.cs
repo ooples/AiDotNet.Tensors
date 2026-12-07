@@ -164,6 +164,17 @@ public partial class DirectGpuTensorEngine
         if (!TryGetBackend(out var backend)) return null;
         if (tensor._gpuBuffer is { } bound && bound.Handle != IntPtr.Zero && bound.Size >= tensor.Length
             && ReferenceEquals(tensor._gpuBackend, backend) && tensor._gpuBufferVersion == tensor.GpuCacheVersion) return bound;
+        // A leaf whose host copy was written since its buffer was bound (a weight rewritten with CopyFromArray after a
+        // plan captured it). Inside a compiled step the engine takes a bound buffer whatever its version, so the
+        // recapture would record the old weight: bring the host write into that buffer here.
+        if (!deviceAuthoritative && tensor._gpuBuffer is { } stale && stale.Handle != IntPtr.Zero
+            && ReferenceEquals(tensor._gpuBackend, backend) && tensor.Length > 0 && stale.Size >= tensor.Length
+            && AiDotNet.Tensors.Helpers.ReadOnlyKernelArray.Of(tensor.ReadRealized()) is float[] host && host.Length == tensor.Length)
+        {
+            backend.UploadBufferInPlace(host, stale);
+            BindResidentBuffer(tensor, stale, backend, isDeviceModified: false);
+            return stale;
+        }
         var buffer = PersistentBufferFor(backend, tensor);
         BindResidentBuffer(tensor, buffer, backend, isDeviceModified: deviceAuthoritative);
         return buffer;
