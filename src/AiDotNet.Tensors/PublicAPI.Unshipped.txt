@@ -2523,3 +2523,8 @@ override AiDotNet.Tensors.Engines.DirectGpuTensorEngine.FusedLinearSparseTopKTai
 *REMOVED*AiDotNet.Tensors.Engines.CpuEngine.TensorDiagonal<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! tensor) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!
 virtual AiDotNet.Tensors.Engines.CpuEngine.TensorDiagonal<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! tensor) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!
 override AiDotNet.Tensors.Engines.DirectGpuTensorEngine.TensorDiagonal<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! tensor) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!
+AiDotNet.Tensors.Engines.IGroupedMatMulFloatOffsetsEngine
+AiDotNet.Tensors.Engines.IGroupedMatMulFloatOffsetsEngine.TensorGroupedMatMulFromFloatOffsets<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! a, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! b, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! floatOffsets) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!
+AiDotNet.Tensors.Engines.GroupedMatMulFloatOffsetsEngineExtensions
+static AiDotNet.Tensors.Engines.GroupedMatMulFloatOffsetsEngineExtensions.TensorGroupedMatMulFromFloatOffsets<T>(this AiDotNet.Tensors.Engines.IEngine! engine, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! a, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! b, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! floatOffsets) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!
+virtual AiDotNet.Tensors.Engines.CpuEngine.TensorGroupedMatMulFromFloatOffsets<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! a, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! b, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! floatOffsets) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!

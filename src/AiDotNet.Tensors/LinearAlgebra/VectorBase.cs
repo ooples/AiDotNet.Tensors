@@ -768,6 +768,35 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     }
 
     /// <summary>
+    /// <see cref="GetDataArray"/> for a caller that only READS the array: the same array (or copy), without the
+    /// <c>DataVector</c> write guard. A copy-on-write peer shares this storage, and reading it must not throw or detach;
+    /// only a write has to. The caller must never write through, or retain, the returned array.
+    /// </summary>
+    internal T[] GetReadOnlyDataArray()
+    {
+        ResultOwner?.MarkEscaped(); // raw access: see GetDataArray
+        return GetReadOnlyDataArrayUnmarked();
+    }
+
+    /// <summary><see cref="GetReadOnlyDataArray"/> without the escape mark, for a caller keeping this vector alive while it reads.</summary>
+    internal T[] GetReadOnlyDataArrayUnmarked()
+    {
+        using var keepThis = new KeepAliveScope(this);   // holds this while its storage is in use
+        EnsureMaterialized();
+        SyncHostFromDevice();
+        if (_cachedArray is not null)
+            return _cachedArray;
+
+        if (MemoryMarshal.TryGetArray((ReadOnlyMemory<T>)_memory, out var segment) && segment.Array is not null
+            && segment.Offset == 0)
+        {
+            return segment.Array;
+        }
+
+        return _memory.ToArray();
+    }
+
+    /// <summary>
     /// Gets a read-only memory view of the vector's data without copying.
     /// </summary>
     /// <returns>A read-only memory over the vector's elements.</returns>

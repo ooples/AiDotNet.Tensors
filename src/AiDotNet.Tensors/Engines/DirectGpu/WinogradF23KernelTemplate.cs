@@ -626,6 +626,13 @@ internal static class WinogradF23KernelTemplate
         .Replace("PRECISE ", dialect == WinogradKernelDialect.Glsl ? "precise " : "")
         .Replace("TOINT(", dialect == WinogradKernelDialect.Glsl ? "int(" : "(int)(")
         .Replace("TOFLOAT(", dialect == WinogradKernelDialect.Glsl ? "float(" : "(float)(")
+        // RINT: round to the nearest integer, ties to even (a float index rounds as Convert.ToInt64 does on the host).
+        .Replace("RINT(", dialect switch
+        {
+            WinogradKernelDialect.Glsl => "roundEven(",
+            WinogradKernelDialect.Hip => "rintf(",
+            _ => "rint(",
+        })
         .Replace("EXP(", dialect == WinogradKernelDialect.Hip ? "expf(" : "exp(")
         .Replace("IBITS(", dialect switch
         {

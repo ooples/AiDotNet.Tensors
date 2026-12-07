@@ -3188,6 +3188,16 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     internal void EnsureHostStorageResident() => EnsureStorageResident();
 
     /// <summary>
+    /// <see cref="EnsureHostStorageResident()"/>, reporting whether a dropped streaming weight was paged in (a use that
+    /// paged a copy in ends with the owner-budget shed pass; a use of a resident copy added nothing to shed).
+    /// </summary>
+    internal void EnsureHostStorageResident(out bool pagedIn)
+    {
+        pagedIn = Lifetime == WeightLifetime.Streaming && _data.Length != Length;
+        EnsureStorageResident();
+    }
+
+    /// <summary>
     /// Builds a view of this tensor's raw storage once that storage is resident; <paramref name="pagedIn"/> reports
     /// whether this call paged it in. A streaming weight pages in outside its transition gate (the page-in takes the
     /// weight registry's lock) and <paramref name="build"/> then runs under the gate, which every streaming drop holds.

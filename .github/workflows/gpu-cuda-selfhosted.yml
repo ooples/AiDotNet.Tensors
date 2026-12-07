@@ -155,6 +155,8 @@ jobs:
         FullyQualifiedName~Engines.Autodiff|
         FullyQualifiedName~Engines.Compilation|
         FullyQualifiedName~.BatchNormAffineFoldTests.|
+        FullyQualifiedName~.GroupedMatMulFloatOffsetsTests.|
+        FullyQualifiedName~.DeferredGpuDetectionTests.|
           FullyQualifiedName~.ConvTransposeOutputPaddingBackwardTests.|
         FullyQualifiedName~Parity|
         FullyQualifiedName~GruSequence|
@@ -195,6 +197,7 @@ jobs:
         FullyQualifiedName~.TensorGpuCachePhysicalTests.|
         FullyQualifiedName~.KnowledgeDistillationFusedKernelTests.|
         FullyQualifiedName~.LegacyEnvironmentSwitchTests.|
+        FullyQualifiedName~.DeferredGpuDetectionTests.|
         FullyQualifiedName~.EngineWrapperExtensionsTests.)&Category!=Benchmark&Category!=Performance&Category!=RequiresOpenCL&
         FullyQualifiedName!~.HeadToHeadGpuNetworkTests.
     defaults:

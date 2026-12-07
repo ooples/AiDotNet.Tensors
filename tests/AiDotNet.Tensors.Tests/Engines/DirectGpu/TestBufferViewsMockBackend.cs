@@ -732,6 +732,8 @@ public class TestBufferViewsMockBackend : DispatchProxy
                 ExecuteMoeKernel(kernelName, bufs, ints);
                 return null;
             }
+            case "TryLaunchMoeGemm":
+                return false; // No backend-specific GEMMs: the portable kernels run through LaunchMoeKernel.
         }
 
         throw new NotSupportedException($"TestBufferViewsMockBackend does not implement {targetMethod.Name}.");

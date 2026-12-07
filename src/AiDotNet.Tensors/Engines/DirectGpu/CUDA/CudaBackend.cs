@@ -4189,6 +4189,18 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             workspace.Handle, (ulong)CublasWorkspaceFloats * sizeof(float), _stream) == CublasStatus.Success;
     }
 
+    /// <summary>One FP32 cuBLASLt GEMM (D = op(A) op(B), column-major) through <paramref name="lt"/>, for tests.</summary>
+    internal CublasStatus RunLtMatmulForTest(CuBlasLtMatmul lt, bool transA, bool transB, int m, int n, int k,
+        IGpuBuffer a, int lda, IGpuBuffer b, int ldb, IGpuBuffer d, int ldd)
+    {
+        using var _ = PushContext();
+        using var workspace = AllocateBuffer(CublasWorkspaceFloats);
+        var status = lt.TryMatmulColumnMajor(transA, transB, m, n, k, a.Handle, lda, b.Handle, ldb, d.Handle, ldd, 1f, 0f,
+            CublasComputeType.Float32, workspace.Handle, (ulong)CublasWorkspaceFloats * sizeof(float), _stream);
+        Synchronize();
+        return status;
+    }
+
     /// <summary>Lazily creates the cuBLASLt fused-epilogue wrapper, or returns null if unavailable.</summary>
     private CuBlasLtMatmul? TryGetCuBlasLt()
     {
