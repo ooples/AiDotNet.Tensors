@@ -305,17 +305,19 @@ public static partial class OpParityRegistry
         double expectedMean, double meanTolerance)
     {
         var ops = AiDotNet.Tensors.Helpers.MathHelper.GetNumericOperations<T>();
-        using (values)
-        using (var below = engine.TensorLessThan(values, ops.FromDouble(lo)))
-        using (var above = engine.TensorGreaterThan(values, ops.FromDouble(hi)))
-        using (var outside = engine.TensorAdd(below, above))
-        using (var fraction = engine.TensorAbs(engine.TensorFrac(values)))
-        using (var integrality = engine.TensorMultiplyScalar(fraction, integral ? ops.One : ops.Zero))
-        using (var support = engine.TensorAdd(outside, integrality))
-        using (var mean = engine.ReduceMean(values, new[] { 0 }, true))
-        using (var deviation = engine.TensorAbs(engine.TensorAddScalar(mean, ops.FromDouble(-expectedMean))))
-        using (var meanOff = engine.TensorGreaterThan(deviation, ops.FromDouble(meanTolerance)))
-            return engine.TensorConcatenate(new[] { support, meanOff }, 0);
+        // Nothing here is disposed: under a recording tape (the tape-gradient run) the samples and these intermediates
+        // are the tape's inputs and saved state, which the harness reads and releases after the backward. A device
+        // engine frees a disposed tensor's buffer at once, so disposing them here broke that read on the GPU only.
+        var below = engine.TensorLessThan(values, ops.FromDouble(lo));
+        var above = engine.TensorGreaterThan(values, ops.FromDouble(hi));
+        var outside = engine.TensorAdd(below, above);
+        var fraction = engine.TensorAbs(engine.TensorFrac(values));
+        var integrality = engine.TensorMultiplyScalar(fraction, integral ? ops.One : ops.Zero);
+        var support = engine.TensorAdd(outside, integrality);
+        var mean = engine.ReduceMean(values, new[] { 0 }, true);
+        var deviation = engine.TensorAbs(engine.TensorAddScalar(mean, ops.FromDouble(-expectedMean)));
+        var meanOff = engine.TensorGreaterThan(deviation, ops.FromDouble(meanTolerance));
+        return engine.TensorConcatenate(new[] { support, meanOff }, 0);
     }
 
     /// <summary>Double oracle of <see cref="IEngine.FftGeneric"/>: split [.., 2n] into components, transform, re-interleave.</summary>

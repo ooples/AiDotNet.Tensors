@@ -193,7 +193,11 @@ public partial class DirectGpuTensorEngine
             // ForwardSplat's public flow contract is NCHW, so restore that layout before
             // returning the gradient to the tape. Keeping NHWC here silently attached the
             // wrong shape to every GPU-trained flow tensor.
-            return TensorPermute(scaledGradient, [0, 3, 1, 2]).Contiguous();
+            // Permuted on the device: Contiguous() on the permuted view would download it to reorder it on the host.
+            var nchw = new Tensor<T>(
+                [scaledGradient.Shape[0], scaledGradient.Shape[3], scaledGradient.Shape[1], scaledGradient.Shape[2]]);
+            TensorPermuteInto(nchw, scaledGradient, [0, 3, 1, 2]);
+            return nchw;
         }
     }
 

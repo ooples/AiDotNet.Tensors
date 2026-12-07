@@ -144,10 +144,12 @@ public sealed class GpuMatMulSingleGradientBackwardTests : IClassFixture<DirectG
             var theta = thetaHost.Clone().Gpu();
             var w = wHost.Clone().Gpu();
             ICompiledTrainingPlan<float> plan;
-            using (var scope = GraphMode.Enable())
+            var trainedParameters = new[] { theta, w };
+            // A training trace enters through EnableTraining, which privatizes the copy-on-write parameters first.
+            using (var scope = GraphMode.EnableTraining(trainedParameters))
             {
                 Loss(gpu, basis, theta, w, x);
-                plan = scope.CompileTraining(new[] { theta, w });
+                plan = scope.CompileTraining(trainedParameters);
             }
             using (plan)
             {

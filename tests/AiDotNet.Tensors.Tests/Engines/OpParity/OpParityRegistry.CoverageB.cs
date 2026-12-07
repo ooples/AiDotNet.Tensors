@@ -387,12 +387,11 @@ public static partial class OpParityRegistry
     // Values sorted ascending along the last axis.
     private static Tensor<T> GapBSorted<T>(IEngine engine, Tensor<T> values)
     {
-        using (values)
-        {
-            var (sorted, indices) = engine.TensorSort(values, -1, false);
-            indices.Dispose();
-            return sorted;
-        }
+        // Nothing is disposed here: under a recording tape (the tape-gradient run) these tensors are the tape's inputs and
+        // saved state, read and released by the harness after the backward. A device engine frees a disposed tensor's
+        // buffer at once, so disposing them broke that read on the GPU only.
+        var (sorted, _) = engine.TensorSort(values, -1, false);
+        return sorted;
     }
 
     // How many elements of a length-n vector equal each of 0..n-1 (a 0/1 comparison matrix summed per value).
@@ -401,33 +400,33 @@ public static partial class OpParityRegistry
         var ops = AiDotNet.Tensors.Helpers.MathHelper.GetNumericOperations<T>();
         int n = values.Length;
         var targets = Enumerable.Range(0, n).Select(i => ops.FromDouble(i)).ToArray();
-        using (values)
-        using (var column = engine.Reshape(values, new[] { n, 1 }))
-        using (var columns = engine.TensorBroadcastTo(column, new[] { n, n }))
-        using (var row = new Tensor<T>(targets, new[] { 1, n }))
-        using (var rows = engine.TensorBroadcastTo(row, new[] { n, n }))
-        using (var difference = engine.TensorSubtract(columns, rows))
-        using (var distance = engine.TensorAbs(difference))
-        using (var hits = engine.TensorLessThan(distance, ops.FromDouble(0.5)))
-            return engine.ReduceSum(hits, new[] { 0 });
+        // Nothing is disposed here: under a recording tape (the tape-gradient run) these tensors are the tape's inputs and
+        // saved state, read and released by the harness after the backward. A device engine frees a disposed tensor's
+        // buffer at once, so disposing them broke that read on the GPU only.
+        var column = engine.Reshape(values, new[] { n, 1 });
+        var columns = engine.TensorBroadcastTo(column, new[] { n, n });
+        var row = new Tensor<T>(targets, new[] { 1, n });
+        var rows = engine.TensorBroadcastTo(row, new[] { n, n });
+        var difference = engine.TensorSubtract(columns, rows);
+        var distance = engine.TensorAbs(difference);
+        var hits = engine.TensorLessThan(distance, ops.FromDouble(0.5));
+        return engine.ReduceSum(hits, new[] { 0 });
     }
 
     // 0 where a draw is a non-negative whole number (no more than its count when one is given), positive otherwise.
     private static Tensor<T> GapBValidateCounts<T>(IEngine engine, Tensor<T> draws, Tensor<T>? counts)
     {
         var ops = AiDotNet.Tensors.Helpers.MathHelper.GetNumericOperations<T>();
-        using (draws)
-        using (var negative = engine.TensorLessThan(draws, ops.Zero))
-        using (var floor = engine.TensorFloor(draws))
-        using (var fraction = engine.TensorSubtract(draws, floor))
-        {
-            var invalid = engine.TensorAdd(negative, fraction);
-            if (counts is null) return invalid;
-            using (counts)
-            using (invalid)
-            using (var above = engine.TensorGreaterThan(draws, counts))
-                return engine.TensorAdd(invalid, above);
-        }
+        // Nothing is disposed here: under a recording tape (the tape-gradient run) these tensors are the tape's inputs and
+        // saved state, read and released by the harness after the backward. A device engine frees a disposed tensor's
+        // buffer at once, so disposing them broke that read on the GPU only.
+        var negative = engine.TensorLessThan(draws, ops.Zero);
+        var floor = engine.TensorFloor(draws);
+        var fraction = engine.TensorSubtract(draws, floor);
+        var invalid = engine.TensorAdd(negative, fraction);
+        if (counts is null) return invalid;
+        var above = engine.TensorGreaterThan(draws, counts);
+        return engine.TensorAdd(invalid, above);
     }
 }
 #endif

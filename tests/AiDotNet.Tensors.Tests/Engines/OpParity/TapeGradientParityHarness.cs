@@ -224,9 +224,11 @@ public static class TapeGradientParityHarness
         public int ContractIndex { get; }
         public int[] Shape { get; }
         public float[] Key { get; }
-        public float[] Grad { get; }
+        /// <summary>The leaf's gradient, or null when the tape gave it none (an input the op does not differentiate
+        /// with respect to: an index count, a discrete parameter, a state written in place).</summary>
+        public float[]? Grad { get; }
 
-        public LeafGradientSnapshot(int contractIndex, int[] shape, float[] key, float[] grad)
+        public LeafGradientSnapshot(int contractIndex, int[] shape, float[] key, float[]? grad)
         {
             ContractIndex = contractIndex;
             Shape = shape;
@@ -302,6 +304,9 @@ public static class TapeGradientParityHarness
         var prior = AiDotNetEngine.Current;
         AiDotNetEngine.Current = engine;
         var capturedInputs = new List<Tensor<float>>();
+        // Each contract input's values as created, in capture order: an op that writes an input in place (a recurrent
+        // step's state) leaves the tensor holding its own rounding of the update, which differs between engines.
+        var capturedSnapshots = new List<FloatInputSnapshot>();
         var sources = new List<Tensor<float>>();
         Dictionary<Tensor<float>, Tensor<float>>? grads = null;
         Tensor<float>? output = null;
@@ -318,6 +323,7 @@ public static class TapeGradientParityHarness
             try
             {
                 using (OpInput.CaptureFloatInputs(capturedInputs))
+                using (OpInput.CaptureFloatInputSnapshots(capturedSnapshots))
                 {
                     if (op.TensorOutputContract == TensorOutputContract.HomogeneousMultiple
                         && op.RunFloatOutputs is not null)
@@ -367,8 +373,12 @@ public static class TapeGradientParityHarness
 
                 var capturedOrdinals = new Dictionary<Tensor<float>, int>(
                     ReferenceEqualityComparer<Tensor<float>>.Instance);
+                if (capturedSnapshots.Count != capturedInputs.Count)
+                    throw new InvalidOperationException("OpInput captured a different number of tensors and snapshots.");
                 for (int i = 0; i < capturedInputs.Count; i++)
                 {
+                    if (!ReferenceEquals(capturedSnapshots[i].Tensor, capturedInputs[i]))
+                        throw new InvalidOperationException("OpInput captured its tensors and snapshots in different orders.");
                     if (capturedOrdinals.ContainsKey(capturedInputs[i]))
                         throw new InvalidOperationException("The same OpInput tensor was captured more than once in one parity run.");
                     capturedOrdinals.Add(capturedInputs[i], i);
@@ -381,15 +391,28 @@ public static class TapeGradientParityHarness
                     if (usesContractIdentity && !capturedOrdinals.TryGetValue(src, out contractIndex))
                         continue; // An implementation-only temporary, not an OpCase input contract.
 
-                    if (!grads.TryGetValue(src, out var gradient) || gradient is null)
-                        throw new InvalidOperationException(
-                            $"GradientTape omitted an expected contract-leaf gradient with shape "
-                            + $"[{string.Join(",", src.Shape._dims)}].");
+                    // A leaf the loss does not reach through a differentiable path gets no gradient. That is recorded
+                    // (null), not thrown: the comparison then requires both engines to agree on exactly which inputs
+                    // are differentiable, and compares the gradients of those.
+                    grads.TryGetValue(src, out var gradient);
 
-                    var key = new float[src.Length];
-                    for (int i = 0; i < src.Length; i++) key[i] = src[i];
-                    var gradientValues = new float[gradient.Length];
-                    for (int i = 0; i < gradient.Length; i++) gradientValues[i] = gradient[i];
+                    float[] key;
+                    if (contractIndex >= 0)
+                    {
+                        // The input the contract gave both engines, compared before the op ran.
+                        key = (float[])capturedSnapshots[contractIndex].InitialValues.Clone();
+                    }
+                    else
+                    {
+                        key = new float[src.Length];
+                        for (int i = 0; i < src.Length; i++) key[i] = src[i];
+                    }
+                    float[]? gradientValues = null;
+                    if (gradient is not null)
+                    {
+                        gradientValues = new float[gradient.Length];
+                        for (int i = 0; i < gradient.Length; i++) gradientValues[i] = gradient[i];
+                    }
                     leaves.Add(new LeafGradientSnapshot(
                         contractIndex, src.Shape.ToArray(), key, gradientValues));
                 }
@@ -512,7 +535,10 @@ public static class TapeGradientParityHarness
                     $"{opName} tapegrad: contract input #{contractIndex} has different CPU/GPU shapes.");
                 Assert.True(cpuLeaf.Key.AsSpan().SequenceEqual(gpuLeaf.Key),
                     $"{opName} tapegrad: contract input #{contractIndex} has different CPU/GPU values.");
-                pairs.Add((cpuLeaf.Grad, gpuLeaf.Grad));
+                Assert.True((cpuLeaf.Grad is null) == (gpuLeaf.Grad is null),
+                    $"{opName} tapegrad: contract input #{contractIndex} has a gradient on "
+                    + (cpuLeaf.Grad is null ? "GPU only" : "CPU only") + ".");
+                if (cpuLeaf.Grad is not null) pairs.Add((cpuLeaf.Grad, gpuLeaf.Grad!));
             }
 
             Assert.True(gpuByIndex.Keys.All(cpuByIndex.ContainsKey),
@@ -528,29 +554,55 @@ public static class TapeGradientParityHarness
 
             static void RequireUniqueKeys(List<LeafGradientSnapshot> leaves, string side, string name)
             {
+                // Equal-valued leaves are interchangeable when their gradients are equal too (two all-zero comparison
+                // masks feeding one sum): any pairing compares the same values. Different gradients would make the
+                // pairing decide the result, which fails closed.
                 for (int i = 0; i < leaves.Count; i++)
                     for (int j = i + 1; j < leaves.Count; j++)
-                        Assert.False(SameKey(leaves[i], leaves[j]),
-                            $"{name} tapegrad: {side} has duplicate-valued leaves, so content pairing is ambiguous.");
+                        Assert.False(SameKey(leaves[i], leaves[j])
+                                && !leaves[i].Grad.AsSpan().SequenceEqual(leaves[j].Grad),
+                            $"{name} tapegrad: {side} has equal-valued leaves with different gradients, so content "
+                            + "pairing is ambiguous.");
             }
 
-            RequireUniqueKeys(cpuLeafList, "CPU", opName);
-            RequireUniqueKeys(gpuLeafList, "GPU", opName);
             Assert.True(cpuLeafList.Count == gpuLeafList.Count,
                 $"{opName} tapegrad: untracked leaf count differs "
                 + $"(CPU={cpuLeafList.Count}, GPU={gpuLeafList.Count}).");
+            // Only a leaf with a gradient is paired, so only those need unique keys: two equal constants without
+            // gradients (a pair of zero scalars) are not ambiguous. The gradient-free leaves must agree in number.
+            var cpuWithGrad = cpuLeafList.Where(leaf => leaf.Grad is not null).ToList();
+            var gpuWithGrad = gpuLeafList.Where(leaf => leaf.Grad is not null).ToList();
+            Assert.True(cpuWithGrad.Count == gpuWithGrad.Count,
+                $"{opName} tapegrad: leaves with a gradient differ in number "
+                + $"(CPU={cpuWithGrad.Count}, GPU={gpuWithGrad.Count}).");
+            RequireUniqueKeys(cpuWithGrad, "CPU", opName);
+            RequireUniqueKeys(gpuWithGrad, "GPU", opName);
 
-            var unmatchedGpu = new List<LeafGradientSnapshot>(gpuLeafList);
-            foreach (var cpuLeaf in cpuLeafList)
+            var unmatchedGpu = new List<LeafGradientSnapshot>(gpuWithGrad);
+            foreach (var cpuLeaf in cpuWithGrad)
             {
                 int hit = unmatchedGpu.FindIndex(gpuLeaf => SameKey(cpuLeaf, gpuLeaf));
                 Assert.True(hit >= 0,
                     $"{opName} tapegrad: GPU omitted a CPU leaf with shape [{string.Join(",", cpuLeaf.Shape)}].");
-                pairs.Add((cpuLeaf.Grad, unmatchedGpu[hit].Grad));
+                var gpuMatch = unmatchedGpu[hit];
+                Assert.True((cpuLeaf.Grad is null) == (gpuMatch.Grad is null),
+                    $"{opName} tapegrad: a leaf with shape [{string.Join(",", cpuLeaf.Shape)}] has a gradient on "
+                    + (cpuLeaf.Grad is null ? "GPU only" : "CPU only") + ".");
+                if (cpuLeaf.Grad is not null) pairs.Add((cpuLeaf.Grad, gpuMatch.Grad!));
                 unmatchedGpu.RemoveAt(hit);
             }
             Assert.True(unmatchedGpu.Count == 0,
                 $"{opName} tapegrad: GPU had {unmatchedGpu.Count} unmatched leaf gradients.");
+        }
+
+        if (pairs.Count == 0 && cpuLeafList.Count > 0 && cpuLeafList.All(leaf => leaf.Grad is null))
+        {
+            // Both engines recorded the op's inputs, agree leaf by leaf (checked above), and give none of them a
+            // gradient: the op is not differentiable with respect to its inputs (a discrete result, a state written in
+            // place). The same outcome as recording no leaf at all, reported the same way.
+            fx.Record($"{opName}:tapegrad	{category}	NO-LEAF	-	-	-");
+            Skip.If(true, $"{opName}: no input of the op has a gradient on either engine.");
+            return;
         }
 
         Assert.True(pairs.Count > 0,

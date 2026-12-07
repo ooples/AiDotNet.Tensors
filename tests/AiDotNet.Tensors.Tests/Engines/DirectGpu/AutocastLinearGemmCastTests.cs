@@ -220,12 +220,14 @@ public sealed class AutocastLinearGemmCastTests : IDisposable
         var b2 = b2h.Clone().Gpu();
         using var scope16 = new AutocastScope(PrecisionMode.Float16);
         AiDotNet.Tensors.Engines.Compilation.ICompiledTrainingPlan<float> plan;
-        using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.Enable())
+        var trainedParameters = new[] { w1, b1, w2, b2 };
+        // A training trace enters through EnableTraining, which privatizes the copy-on-write parameters first.
+        using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.EnableTraining(trainedParameters))
         {
             var h = engine.FusedLinear(x, w1, b1, FusedActivationType.ReLU);
             var o = engine.FusedLinear(h, w2, b2, FusedActivationType.None);
             engine.ReduceSum(engine.TensorMultiply(o, o), new[] { 0, 1 }, keepDims: false);
-            plan = scope.CompileTraining(new[] { w1, b1, w2, b2 });
+            plan = scope.CompileTraining(trainedParameters);
         }
         plan.ConfigureOptimizer(AiDotNet.Tensors.Engines.Compilation.OptimizerType.SGD, 0.0);
         using (plan)

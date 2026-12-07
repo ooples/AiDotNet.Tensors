@@ -298,9 +298,11 @@ public static partial class OpParityRegistry
     private static Tensor<T> ValidateBoundedNormal<T>(IEngine engine, Tensor<T> values)
     {
         var ops = AiDotNet.Tensors.Helpers.MathHelper.GetNumericOperations<T>();
-        using (values)
-        using (var magnitude = engine.TensorAbs(values))
-            return engine.TensorLessThan(magnitude, ops.FromDouble(8.0));
+        // Nothing is disposed here: under a recording tape (the tape-gradient run) these tensors are the tape's inputs and
+        // saved state, read and released by the harness after the backward. A device engine frees a disposed tensor's
+        // buffer at once, so disposing them broke that read on the GPU only.
+        var magnitude = engine.TensorAbs(values);
+        return engine.TensorLessThan(magnitude, ops.FromDouble(8.0));
     }
 }
 #endif

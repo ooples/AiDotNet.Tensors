@@ -92,6 +92,15 @@ public sealed partial class CudaBackend : IGeometryBackend, IGeometryBackwardBac
     {
         int total = N * outH * outW;
         if (total <= 0) return;
+        // Bilinear with zero padding takes the atomic-free route, so the gradient is the same on every run: the
+        // kernel below adds each sampling point's four corners with atomics, whose order (and so whose float rounding)
+        // changes from run to run. The two agree on this case's taps: out-of-range corners contribute nothing to either.
+        if (mode == (int)GridSampleMode.Bilinear && padding == (int)GridSamplePadding.Zeros)
+        {
+            GridSampleGradInputDeterministic(gradOutput, grid, gradInput, N, C, H, W, outH, outW, paddingMode: 0,
+                alignCorners);
+            return;
+        }
         var kernel = ResolveGeometryKernel("geometry_grid_sample_2d_backward_input");
         using var _ = PushContext();
         uint gridLaunch = (uint)((total + DefaultBlockSize - 1) / DefaultBlockSize);

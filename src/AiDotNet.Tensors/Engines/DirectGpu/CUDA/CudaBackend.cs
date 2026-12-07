@@ -10184,6 +10184,44 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         LaunchKernel2D(kernel, gridX, gridY, gridZ, (uint)blockSize, (uint)blockSize, args);
     }
 
+    /// <summary>
+    /// grid_sample's bilinear input gradient without atomics, so it is bit-identical run to run (issue #382): the sorted
+    /// scatter (#890 phase 4e), else the scanning kernel it is bit-identical to (each input cell sums its contributions
+    /// in output order). Accumulates into <paramref name="gradInput"/>, which the caller zeroes. paddingMode 0 is
+    /// zeros, 1 border (corner clamping).
+    /// </summary>
+    internal unsafe void GridSampleGradInputDeterministic(IGpuBuffer gradOutput, IGpuBuffer grid, IGpuBuffer gradInput,
+        int batch, int channels, int inHeight, int inWidth, int outHeight, int outWidth, int paddingMode,
+        bool alignCorners)
+    {
+        if (TrySortedGridSampleGradInput(gradOutput, grid, gradInput, batch, channels, inHeight, inWidth, outHeight,
+                outWidth, paddingMode, alignCorners))
+            return;
+        if (!_kernelCache.TryGetValue("grid_sample_backward_grad_input_deterministic", out var krnlIn))
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: grid_sample_backward_grad_input_deterministic");
+
+        using var _ = PushContext();
+        const int blockSize = 16;
+        IntPtr gradOutputPtr = gradOutput.Handle, gridPtr = grid.Handle, gradInputPtr = gradInput.Handle;
+        int alignCornersInt = alignCorners ? 1 : 0;
+        void** argsI = stackalloc void*[11];
+        argsI[0] = &gradOutputPtr;
+        argsI[1] = &gridPtr;
+        argsI[2] = &gradInputPtr;
+        argsI[3] = &batch;
+        argsI[4] = &channels;
+        argsI[5] = &inHeight;
+        argsI[6] = &inWidth;
+        argsI[7] = &outHeight;
+        argsI[8] = &outWidth;
+        argsI[9] = &paddingMode;
+        argsI[10] = &alignCornersInt;
+        uint gridIX = (uint)((inWidth + blockSize - 1) / blockSize);
+        uint gridIY = (uint)((inHeight + blockSize - 1) / blockSize);
+        uint gridIZ = (uint)Math.Min((long)batch * channels, MaxGridDimY);
+        LaunchKernel2D(krnlIn, gridIX, gridIY, gridIZ, (uint)blockSize, (uint)blockSize, argsI);
+    }
+
     public unsafe void GridSampleBackward(IGpuBuffer gradOutput, IGpuBuffer input, IGpuBuffer grid,
         IGpuBuffer gradInput, IGpuBuffer gradGrid,
         int batch, int channels, int inHeight, int inWidth, int outHeight, int outWidth,
@@ -10223,29 +10261,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             uint gridGZ = (uint)Math.Min((long)batch, MaxGridDimY);
             LaunchKernel2D(krnlGrid, gridGX, gridGY, gridGZ, (uint)blockSize, (uint)blockSize, argsG);
 
-            // #890 phase 4e: the input gradient through the sorted scatter, bit-identical to the scanning kernel.
-            if (TrySortedGridSampleGradInput(gradOutput, grid, gradInput, batch, channels, inHeight, inWidth, outHeight,
-                    outWidth, paddingMode, alignCorners))
-                return;
-            if (!_kernelCache.TryGetValue("grid_sample_backward_grad_input_deterministic", out var krnlIn))
-                throw new GpuCapabilityUnavailableException("CUDA kernel not found: grid_sample_backward_grad_input_deterministic");
-
-            void** argsI = stackalloc void*[11];
-            argsI[0] = &gradOutputPtr;
-            argsI[1] = &gridPtr;
-            argsI[2] = &gradInputPtr;
-            argsI[3] = &batch;
-            argsI[4] = &channels;
-            argsI[5] = &inHeight;
-            argsI[6] = &inWidth;
-            argsI[7] = &outHeight;
-            argsI[8] = &outWidth;
-            argsI[9] = &paddingMode;
-            argsI[10] = &alignCornersInt;
-            uint gridIX = (uint)((inWidth + blockSize - 1) / blockSize);
-            uint gridIY = (uint)((inHeight + blockSize - 1) / blockSize);
-            uint gridIZ = (uint)Math.Min((long)(batch * channels), MaxGridDimY);
-            LaunchKernel2D(krnlIn, gridIX, gridIY, gridIZ, (uint)blockSize, (uint)blockSize, argsI);
+            GridSampleGradInputDeterministic(gradOutput, grid, gradInput, batch, channels, inHeight, inWidth,
+                outHeight, outWidth, paddingMode, alignCorners);
             return;
         }
 

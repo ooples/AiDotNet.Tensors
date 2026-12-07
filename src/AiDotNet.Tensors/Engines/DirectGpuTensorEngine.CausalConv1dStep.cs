@@ -12,7 +12,8 @@ public partial class DirectGpuTensorEngine
     /// PyTorch/HF conv1d and <see cref="IEngine.DepthwiseConv1D{T}"/>; to use their weights, reverse the tap axis.</remarks>
     public override Tensor<T> CausalConv1dStep<T>(Tensor<T> history, Tensor<T> input, Tensor<T> weight, Tensor<T>? bias, bool silu)
     {
-        if (GraphMode.IsActive) return base.CausalConv1dStep(history, input, weight, bias, silu);
+        // The fused kernel records no tape node: a recorded (differentiable) step runs the composed ops.
+        if (GraphMode.IsActive || Autodiff.DifferentiableOps.IsRecording<T>()) return base.CausalConv1dStep(history, input, weight, bias, silu);
         var (taps, batch, channels) = ValidateCausalConv1dStep(history, input, weight, bias);
         if (typeof(T) != typeof(float) || taps == 0 || taps > ICausalConv1dStepBackend.Limits.MaxTaps || IsPartialView(history))
             return base.CausalConv1dStep(history, input, weight, bias, silu);
