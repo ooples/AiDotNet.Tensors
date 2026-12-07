@@ -41,6 +41,9 @@ public sealed partial class HipBackend : IMoeKernelBackend
         }
     }
 
+    // The fused MoE GEMMs run the portable kernels here.
+    bool IMoeKernelBackend.TryLaunchMoeGemm(string gemm, in MoeShape s, IGpuBuffer[] buffers) => false;
+
     unsafe void IMoeKernelBackend.LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints)
     {
         IntPtr* handles = stackalloc IntPtr[buffers.Length];
