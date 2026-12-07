@@ -8965,13 +8965,17 @@ public partial class CpuEngine : ITensorLevelEngine
         // The sum reads _storage directly: a deferred (or paged-out) tensor fills it first, and a streaming weight stays
         // marked in use from its page-in through the read, so an eviction cannot empty the storage in between.
         // Residency does not write the storage, so a copy-on-write peer stays shared.
+        // The shed pass runs only when this call paged the weight in, as a view's construction does: a sum of a
+        // resident weight added nothing to shed, and a pass per sum would retry the write-back of a cold owner a live
+        // view pins.
         long ownerUse = WeightRegistry.BeginOwnerUse(tensor);
+        bool pagedIn = false;
         try
         {
-            tensor.EnsureHostStorageResident();
+            tensor.EnsureHostStorageResident(out pagedIn);
             return TensorSumOfResidentStorage(tensor);
         }
-        finally { WeightRegistry.EndOwnerUse(ownerUse, shed: true); }
+        finally { WeightRegistry.EndOwnerUse(ownerUse, shed: pagedIn); }
     }
 
     private unsafe T TensorSumOfResidentStorage<T>(Tensor<T> tensor)
