@@ -7828,7 +7828,7 @@ public partial class CpuEngine : ITensorLevelEngine
             // In-house double Abs: bit-clear sign bit via Vector256<long>
             // mask. SimdKernels.AbsUnsafe(double*) is the same kernel
             // family that beat TensorPrimitives on every measured shape.
-            var srcRaw = (double[])(object)tensor._storage.GetDataArray();
+            var srcRaw = Unsafe.As<double[]>(tensor._storage.GetReadOnlyDataArray());
             var dstRaw = (double[])(object)result._storage.GetDataArray();
             int sOff = tensor._storageOffset, dOff = result._storageOffset;
             fixed (double* pSrcFix = srcRaw, pDstFix = dstRaw)
@@ -8958,10 +8958,28 @@ public partial class CpuEngine : ITensorLevelEngine
     #if NETCOREAPP
     [MethodImpl(AiDotNet.Tensors.Compatibility.MethodImplHelper.Hot)]
 #endif
-    public unsafe T TensorSum<T>(Tensor<T> tensor)
+    public T TensorSum<T>(Tensor<T> tensor)
     {
         BeginHostScalarRead(tensor);
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
+        // The sum reads _storage directly: a deferred (or paged-out) tensor fills it first, and a streaming weight stays
+        // marked in use from its page-in through the read, so an eviction cannot empty the storage in between.
+        // Residency does not write the storage, so a copy-on-write peer stays shared.
+        // The shed pass runs only when this call paged the weight in, as a view's construction does: a sum of a
+        // resident weight added nothing to shed, and a pass per sum would retry the write-back of a cold owner a live
+        // view pins.
+        long ownerUse = WeightRegistry.BeginOwnerUse(tensor);
+        bool pagedIn = false;
+        try
+        {
+            tensor.EnsureHostStorageResident(out pagedIn);
+            return TensorSumOfResidentStorage(tensor);
+        }
+        finally { WeightRegistry.EndOwnerUse(ownerUse, shed: pagedIn); }
+    }
+
+    private unsafe T TensorSumOfResidentStorage<T>(Tensor<T> tensor)
+    {
 
         // Stride-aware: sum via stride indices for non-contiguous views
         if (!tensor.IsContiguous)
@@ -8978,9 +8996,11 @@ public partial class CpuEngine : ITensorLevelEngine
         // Float fast path: bypass generic dispatch + Span overhead
         if (typeof(T) == typeof(float))
         {
-            using var arrLease = tensor.LeaseReadMemory();
-            T[] arr = ReadOnlyKernelArray.Of(arrLease.Memory);
+            // Read the whole storage through its read-only accessor (a copy-on-write shared tensor stays shared) at the
+            // view's offset, as the double path does.
+            T[] arr = ReadOnlyKernelArray.Of(tensor._storage.ReadMemory());
             float[] fArr = Unsafe.As<T[], float[]>(ref arr);
+            int baseOffset = tensor._storageOffset;
             int length = tensor.Length;
             float result;
 
@@ -8994,7 +9014,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 var handle = System.Runtime.InteropServices.GCHandle.Alloc(fArr, System.Runtime.InteropServices.GCHandleType.Pinned);
                 try
                 {
-                    float* p = (float*)handle.AddrOfPinnedObject();
+                    float* p = (float*)handle.AddrOfPinnedObject() + baseOffset;
                     int chunkSize = (length + numChunks - 1) / numChunks;
                     chunkSize = (chunkSize + 31) & ~31; // Align to 32 floats for AVX
                     float[] partials = new float[numChunks];
@@ -9022,7 +9042,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 fixed (float* ptr = fArr)
                 {
-                    result = SimdKernels.SumUnsafe(ptr, length);
+                    result = SimdKernels.SumUnsafe(ptr + baseOffset, length);
                 }
             }
             return Unsafe.As<float, T>(ref result);
@@ -9414,7 +9434,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             // In-house: ParallelReduceFloat over SimdKernels.MaxUnsafe.
             // Storage + offset slice avoids GetDataArray() view-copy.
-            var fArr = (float[])(object)tensor._storage.GetDataArray();
+            var fArr = Unsafe.As<float[]>(tensor._storage.GetReadOnlyDataArray());
             int length = tensor.Length;
             int sOff = tensor._storageOffset;
             fixed (float* basePtr = fArr)
@@ -13135,7 +13155,7 @@ public partial class CpuEngine : ITensorLevelEngine
         else if (typeof(T) == typeof(double))
         {
             // In-house ReLU(double) via SimdKernels.ReLUUnsafe(double*).
-            var srcArr = (double[])(object)tensor._storage.GetDataArrayUnmarked();
+            var srcArr = Unsafe.As<double[]>(tensor._storage.GetReadOnlyDataArrayUnmarked());
             var dstArr = (double[])(object)result._storage.GetDataArrayUnmarked();
             int sOff = tensor._storageOffset, dOff = result._storageOffset;
             fixed (double* pSrcFix = srcArr, pDstFix = dstArr)
@@ -17234,7 +17254,8 @@ public partial class CpuEngine : ITensorLevelEngine
                     // Rented, not allocated: at 512 channels the flipped 3x3 kernel is 9.4 MB, a large-object-heap
                     // allocation per backward call that cost more than the transposed conv itself.
                     var flippedKernel = Helpers.AutoTensorCache.RentOrAllocate<float>(new[] { inChannels, outChannels, kernelHeight, kernelWidth });
-                    var flippedF = (float[])(object)flippedKernel._storage.GetDataArray();
+                    // Written below: the guarded accessor, so a rental whose storage a clone still shares is privatized first.
+                    var flippedF = flippedKernel._storage.GetDataArray();
                     int flippedOff = flippedKernel._storageOffset;
                     var kernelFlip = (float[])(object)ReadOnlyKernelArray.Of(kernel.ReadFlattened());
                     CpuParallelSettings.ParallelForOrSerial(0, inChannels, (long)inChannels * outChannels * kHWf, ic =>

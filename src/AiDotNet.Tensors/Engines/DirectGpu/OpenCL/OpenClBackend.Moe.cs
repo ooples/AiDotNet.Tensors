@@ -199,6 +199,9 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             }
         }
 
+        // The fused MoE GEMMs run the portable kernels here.
+        bool IMoeKernelBackend.TryLaunchMoeGemm(string gemm, in MoeShape s, IGpuBuffer[] buffers) => false;
+
         void IMoeKernelBackend.LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints)
         {
             var kernel = _kernelCache[MatrixCoreMoeKernels.ResolveLaunch(kernelName, MoeMatrixCorePrecision)];

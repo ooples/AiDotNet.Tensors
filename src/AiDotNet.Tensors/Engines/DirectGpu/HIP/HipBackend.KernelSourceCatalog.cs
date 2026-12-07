@@ -148,6 +148,8 @@ public sealed partial class HipBackend
             DataDecodeKernelTemplate.GetKernelNames(), fastMath: false);
         Add("data_transform", DataTransformKernelTemplate.GetModuleSource(WinogradKernelDialect.Hip),
             DataTransformKernelTemplate.GetKernelNames(), fastMath: false);
+        Add("grouped_gemm_kernels", GroupedGemmKernelTemplate.GetModuleSource(WinogradKernelDialect.Hip),
+            GroupedGemmKernelTemplate.GetKernelNames(), fastMath: false);
         Add("moe_kernels", MoeKernelTemplate.GetModuleSource(WinogradKernelDialect.Hip), MoeKernelTemplate.GetKernelNames(),
             fastMath: false);
         Add("numeric_recurrence", NumericRecurrenceKernelTemplate.GetModuleSource(WinogradKernelDialect.Hip),

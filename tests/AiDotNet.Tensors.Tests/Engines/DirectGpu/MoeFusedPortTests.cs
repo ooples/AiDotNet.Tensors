@@ -3,6 +3,7 @@ using System.Linq;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
+using AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels;
 using AiDotNet.Tensors.Engines.DirectGpu.Metal;
 using AiDotNet.Tensors.Engines.DirectGpu.OpenCL;
 using AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
@@ -90,6 +91,45 @@ public class MoeFusedPortTests
         }
     }
 
+    /// <summary>
+    /// With TF32 off, CUDA runs all six expert GEMMs on its autotuned grouped-GEMM kernels (CudaMoeGemmKernels), never
+    /// the portable ones, and every tile shape matches the reference at fp32 tolerance.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(Shapes))]
+    public void Cuda_grouped_gemm_moe_runs_every_gemm_and_every_tile_matches_the_reference(int n, int d, int g, int k,
+        int f, int b, int empty)
+    {
+        Skip.IfNot(CudaBackend.IsCudaAvailable, "CUDA is not available.");
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA backend did not initialize.");
+        var previous = CudaBackend.GroupedGemmForcedTile;
+        using (Fp32Gemms())
+        {
+            try
+            {
+                var recording = new RecordingMoeBackend(backend);
+                Check(backend, n, d, g, k, f, b, empty, recording);
+                foreach (var gemm in new[] { MoeKernelTemplate.Up, MoeKernelTemplate.Down, MoeKernelTemplate.DAct,
+                             MoeKernelTemplate.DX, MoeKernelTemplate.WUp, MoeKernelTemplate.WDown })
+                {
+                    Assert.Contains(gemm + CudaMoeGemmSuffix, recording.Launched);
+                    Assert.DoesNotContain(gemm, recording.Launched);
+                }
+                int shapes = System.Math.Max(CudaMoeGemmKernels.RowTiles.Length, CudaMoeGemmKernels.WeightGradTiles.Length);
+                for (int tile = 0; tile < shapes; tile++)
+                {
+                    CudaBackend.GroupedGemmForcedTile = tile;
+                    Check(backend, n, d, g, k, f, b, empty);
+                }
+            }
+            finally
+            {
+                CudaBackend.GroupedGemmForcedTile = previous;
+            }
+        }
+    }
+
     // With TF32 disabled (AIDOTNET_DISABLE_TF32, or AllowTF32 = false) the expert GEMMs stay fp32 FMA.
     [SkippableFact]
     public void Cuda_moe_gemms_stay_fp32_when_tf32_is_disabled()
@@ -109,6 +149,9 @@ public class MoeFusedPortTests
         }
     }
 
+    /// <summary>The suffix <see cref="RecordingMoeBackend"/> records for a GEMM the backend ran with its own kernel.</summary>
+    internal const string CudaMoeGemmSuffix = "_gg";
+
     internal sealed class RecordingMoeBackend : IMoeKernelBackend
     {
         private readonly IMoeKernelBackend _inner;
@@ -123,6 +166,13 @@ public class MoeFusedPortTests
         {
             Launched.Add(kernelName);
             _inner.LaunchMoeKernel(kernelName, groups, buffers, ints);
+        }
+
+        public bool TryLaunchMoeGemm(string gemm, in MoeShape s, IGpuBuffer[] buffers)
+        {
+            bool launched = _inner.TryLaunchMoeGemm(gemm, in s, buffers);
+            if (launched) Launched.Add(gemm + CudaMoeGemmSuffix);
+            return launched;
         }
     }
 
@@ -230,6 +280,9 @@ public class MoeFusedPortTests
         private readonly IMoeKernelBackend _inner;
         public int MaxObservedGroups { get; private set; }
         public MaxWorkgroupAssertingMoeBackend(IMoeKernelBackend inner) => _inner = inner;
+
+        // The portable kernels' launch chunking is what this checks, so the CUDA grouped-GEMM kernels are not used.
+        public bool TryLaunchMoeGemm(string gemm, in MoeShape s, IGpuBuffer[] buffers) => false;
         public bool MoeKernelsReady => _inner.MoeKernelsReady;
         public bool MoeTensorCoreGemm => _inner.MoeTensorCoreGemm;
         public bool MoeAsyncStagedGemm => _inner.MoeAsyncStagedGemm;
@@ -709,6 +762,7 @@ public class MoeFusedPortTests
         public bool MoeAsyncStagedGemm => true;
         public bool MoeBf16WeightGemm => true;
         public void LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints) => Launched.Add(kernelName);
+        public bool TryLaunchMoeGemm(string gemm, in MoeShape s, IGpuBuffer[] buffers) => false;
     }
 
     // A device address and nothing else: PortableMoe reads only the handle of a buffer it does not launch on a device.

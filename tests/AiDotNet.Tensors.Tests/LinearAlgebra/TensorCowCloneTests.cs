@@ -383,4 +383,106 @@ public class TensorCowCloneTests
         Assert.Equal(expected, engine.DepthwiseConv2D(input, kernel, new[] { 1, 1 }, new[] { 0, 0 }).ToArray());
         Assert.Equal(expected, engine.DepthwiseConv2D(input, peer, new[] { 1, 1 }, new[] { 0, 0 }).ToArray());
     }
+
+    // ---------- engine fast paths read a COW-shared operand through its storage ----------
+
+    private static Tensor<float> ArmedCowPair(float[] data, int[] shape, out Tensor<float> peer)
+    {
+        var source = new Tensor<float>((float[])data.Clone(), shape);
+        _ = source.DataVector; // engine code reads DataVector; it arms the backing vector's write guard
+        peer = (Tensor<float>)source.CloneShared(); // a DeepCopy'd network's weight shares this storage
+        return source;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CpuMatMulTransposed_ReadsCowSharedOperands_AndAWriteStillIsolates(bool readPeer)
+    {
+        var engine = new AiDotNet.Tensors.Engines.CpuEngine();
+        var activations = new Tensor<float>(new float[] { 1, 2, 3, 4, 5, 6 }, new[] { 2, 3 });
+        float[] weightData = { 0.5f, -1, 2, 1, 0, -0.5f };
+        var expected = engine.TensorMatMulTransposed(activations, new Tensor<float>((float[])weightData.Clone(), new[] { 2, 3 })).ToArray();
+
+        var weight = ArmedCowPair(weightData, new[] { 2, 3 }, out var peer);
+        var operand = readPeer ? peer : weight;
+        Assert.Equal(expected, engine.TensorMatMulTransposed(activations, operand).ToArray());
+        Assert.True(weight.IsCowShared, "reading an operand must not privatize the source");
+        Assert.True(peer.IsCowShared, "reading an operand must not privatize the peer");
+
+        weight[new[] { 0, 0 }] = 99f; // a real write still detaches
+        Assert.Equal(weightData, peer.ToArray());
+        Assert.Equal(99f, weight.ToArray()[0]);
+    }
+
+    [Theory]
+    [InlineData(8)]
+    [InlineData(250_000)] // past the parallel-chunk threshold
+    public void CpuTensorSum_OfARowView_SumsOnlyThatRow_AndKeepsACowSourceShared(int columns)
+    {
+        var engine = new AiDotNet.Tensors.Engines.CpuEngine();
+        var data = new float[2 * columns];
+        double expected = 0;
+        for (int i = 0; i < data.Length; i++)
+        {
+            data[i] = i < columns ? 1000f : (i % 7) - 3;
+            if (i >= columns) expected += data[i];
+        }
+        var source = ArmedCowPair(data, new[] { 2, columns }, out var peer);
+
+        var row = source.Slice(1);
+
+        Assert.Equal(expected, engine.TensorSum(row), 1);
+        Assert.True(source.IsCowShared, "summing a view must not privatize the source");
+        Assert.True(peer.IsCowShared, "summing a view must not privatize the peer");
+    }
+
+    [Fact]
+    public void CpuTensorSum_OfADeferredTensor_RunsItsInitializerFirst()
+    {
+        var engine = new AiDotNet.Tensors.Engines.CpuEngine();
+        var floats = Tensor<float>.CreateDeferred(new[] { 3 }, t => t.CopyFromArray(new float[] { 10, 20, 30 }));
+        var doubles = Tensor<double>.CreateDeferred(new[] { 3 }, t => t.CopyFromArray(new double[] { 1, 2, 4 }));
+
+        Assert.Equal(60f, engine.TensorSum(floats));
+        Assert.Equal(7d, engine.TensorSum(doubles));
+    }
+
+    [Fact]
+    public void CpuElementwiseAndReductionFastPaths_ReadCowSharedOperands()
+    {
+        var engine = new AiDotNet.Tensors.Engines.CpuEngine();
+        float[] data = { -1.5f, 2, -0.25f, 4, 0.5f, -3 };
+        var plain = new Tensor<float>((float[])data.Clone(), new[] { 2, 3 });
+        var source = ArmedCowPair(data, new[] { 2, 3 }, out var peer);
+
+        void StillShared(string op)
+        {
+            Assert.True(source.IsCowShared, $"{op} privatized the source");
+            Assert.True(peer.IsCowShared, $"{op} privatized the peer");
+        }
+
+        foreach (var operand in new[] { source, peer })
+        {
+            Assert.Equal(engine.ReLU(plain).ToArray(), engine.ReLU(operand).ToArray());
+            StillShared("ReLU");
+            Assert.Equal(engine.Sigmoid(plain).ToArray(), engine.Sigmoid(operand).ToArray());
+            StillShared("Sigmoid");
+            Assert.Equal(engine.TensorAbs(plain).ToArray(), engine.TensorAbs(operand).ToArray());
+            StillShared("TensorAbs");
+            Assert.Equal(engine.TensorMultiplyScalar(plain, 2f).ToArray(), engine.TensorMultiplyScalar(operand, 2f).ToArray());
+            StillShared("TensorMultiplyScalar");
+            Assert.Equal(engine.TensorSum(plain), engine.TensorSum(operand));
+            StillShared("TensorSum");
+            Assert.Equal(engine.ReduceMean(plain, new[] { 1 }, false).ToArray(), engine.ReduceMean(operand, new[] { 1 }, false).ToArray());
+            StillShared("ReduceMean");
+            Assert.Equal(engine.BatchMatMul(plain.Reshape(new[] { 1, 2, 3 }), plain.Reshape(new[] { 1, 3, 2 })).ToArray(),
+                engine.BatchMatMul(operand.Reshape(new[] { 1, 2, 3 }), operand.Reshape(new[] { 1, 3, 2 })).ToArray());
+            StillShared("BatchMatMul");
+        }
+
+        source[new[] { 0, 0 }] = 99f; // a write after the reads still leaves the peer unchanged
+        Assert.Equal(data, peer.ToArray());
+        Assert.Equal(99f, source.ToArray()[0]);
+    }
 }

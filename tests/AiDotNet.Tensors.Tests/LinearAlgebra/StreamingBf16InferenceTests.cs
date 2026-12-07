@@ -816,6 +816,36 @@ public class StreamingBf16InferenceTests
     }
 
     /// <summary>
+    /// TensorSum holds a streaming weight in use from its page-in through the read, and like a view runs the
+    /// owner-budget shed pass only when it paged the weight in: a sum of a resident weight runs none.
+    /// </summary>
+    [Fact]
+    public void A_sum_of_a_streaming_weight_sheds_only_after_paging_it_in()
+    {
+        var dir = Configure();
+        try
+        {
+            var cpu = new CpuEngine();
+            var values = Filled(new[] { K, N }, 2, v => v);
+            float expected = cpu.TensorSum(values);
+            var w = Stream(Filled(new[] { K, N }, 2, v => v));
+            WeightRegistry.Materialize(w);
+            Assert.True(w.DataVector.Length == w.Length);
+            long before = WeightRegistry.OwnerShedPassesOnThisThread;
+            for (int i = 0; i < 20; i++) Assert.Equal(expected, cpu.TensorSum(w));
+            Assert.Equal(before, WeightRegistry.OwnerShedPassesOnThisThread);
+
+            var cold = Stream(Filled(new[] { K, N }, 2, v => v));
+            Assert.True(cold.DataVector.Length != cold.Length);
+            long beforePageIn = WeightRegistry.OwnerShedPassesOnThisThread;
+            Assert.Equal(expected, cpu.TensorSum(cold));
+            // Two passes: the page-in's own (Materialize), and the sum's when it ends its use.
+            Assert.True(WeightRegistry.OwnerShedPassesOnThisThread >= beforePageIn + 2, "a sum that paged the weight in ran no shed pass");
+        }
+        finally { Cleanup(dir); }
+    }
+
+    /// <summary>
     /// Views of a streaming weight that another thread keeps releasing to the pool. Each view either pages the weight
     /// in and holds its storage before a drop can empty it, or the drop lands first and the view pages in again. A
     /// release that had already claimed the owner used to drop the storage between a view's residency check and its
