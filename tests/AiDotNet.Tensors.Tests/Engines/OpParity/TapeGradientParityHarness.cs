@@ -601,7 +601,7 @@ public static class TapeGradientParityHarness
             // gradient: the op is not differentiable with respect to its inputs (a discrete result, a state written in
             // place). The same outcome as recording no leaf at all, reported the same way.
             fx.Record($"{opName}:tapegrad	{category}	NO-LEAF	-	-	-");
-            Skip.If(true, $"{opName}: no input of the op has a gradient on either engine.");
+            Skip.If(true, $"{opName}: forward recorded no differentiable leaf (no input has a gradient on either engine).");
             return;
         }
 
