@@ -16,15 +16,14 @@ namespace AiDotNet.Tensors.LinearAlgebra;
 /// if the elements changed while they were shared, which means some write reached a copy-on-write peer.
 /// </para>
 /// <para>
-/// Off unless the process sets <c>AIDOTNET_COW_GUARD=1</c> (or a test sets <see cref="Enabled"/>): hashing a model's
+/// Off unless a test sets <see cref="Enabled"/>: hashing a model's
 /// weights on every share is a test cost, never a production one. When off, each hook is one static field read.
 /// </para>
 /// </remarks>
 internal static class CopyOnWriteGuard
 {
-    /// <summary>Whether shared storage is hashed and verified. Initialized from <c>AIDOTNET_COW_GUARD</c>.</summary>
-    internal static volatile bool Enabled =
-        string.Equals(Environment.GetEnvironmentVariable("AIDOTNET_COW_GUARD"), "1", StringComparison.Ordinal);
+    /// <summary>Whether shared storage is hashed and verified (off by default; tests turn it on).</summary>
+    internal static volatile bool Enabled;
 
     private static readonly object Sync = new object();
     private static readonly List<WeakReference<IGuardedStorage>> Sealed = new List<WeakReference<IGuardedStorage>>();

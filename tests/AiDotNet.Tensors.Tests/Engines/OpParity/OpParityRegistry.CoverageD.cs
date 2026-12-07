@@ -38,9 +38,11 @@ public static partial class OpParityRegistry
         }, new[] { 2, 8 });
         yield return U("TensorSignbit", "comparison", (e, t) => e.TensorSignbit(t), (e, t) => e.TensorSignbit(t),
             ParityTol.Exact, specials);
+        // The largest finite value of the float run (double.MaxValue rounds to +inf in float, so the float and double
+        // runs would see different inputs): finite in both precisions, so not +inf.
         var infinities = OpInput.From(new[]
         {
-            double.PositiveInfinity, double.NegativeInfinity, double.NaN, 0.0, -0.0, 1.0, double.MaxValue, -3.0,
+            double.PositiveInfinity, double.NegativeInfinity, double.NaN, 0.0, -0.0, 1.0, (double)float.MaxValue, -3.0,
             5.0, double.PositiveInfinity, -2.0, double.NaN, 7.0, double.NegativeInfinity, 8.0, double.PositiveInfinity,
         }, new[] { 2, 8 });
         yield return U("TensorIsPosInf", "comparison", (e, t) => e.TensorIsPosInf(t), (e, t) => e.TensorIsPosInf(t),

@@ -19519,7 +19519,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         var outputData = CpuStorageAllocationDiagnostics.NewNumericArray<T>(batch * channels * outputHeight * outputWidth, "numeric.conv_output_or_scratch");
-        T poolArea = numOps.FromDouble(poolH * poolW);
+        T poolArea = numOps.FromDouble((double)poolH * poolW);
 
         CpuParallelSettings.ParallelForOrSerial(0, batch * channels, outputData.Length, idx =>
         {
@@ -21257,8 +21257,8 @@ public partial class CpuEngine : ITensorLevelEngine
                                 double offsetX = numOps.ToDouble(offsetData[offsetXIdx]);
 
                                 // Base sampling position + learned offset
-                                double sampledH = oh * strideH - padH + kh * dilationH + offsetY;
-                                double sampledW = ow * strideW - padW + kw * dilationW + offsetX;
+                                double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + offsetY;
+                                double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + offsetX;
 
                                 // Bilinear interpolation
                                 T sampledValue = BilinearSample(inputData, b, ic, inChannels, height, width, sampledH, sampledW, numOps);
@@ -21484,8 +21484,8 @@ public partial class CpuEngine : ITensorLevelEngine
                                 int offXIdx = ((b * offChans + offBlock + numKernelPositions + kp) * outputHeight + oh) * outputWidth + ow;
                                 double offsetY = numOps.ToDouble(offsetData[offYIdx]);
                                 double offsetX = numOps.ToDouble(offsetData[offXIdx]);
-                                double sampledH = oh * strideH - padH + kh * dilationH + offsetY;
-                                double sampledW = ow * strideW - padW + kw * dilationW + offsetX;
+                                double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + offsetY;
+                                double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + offsetX;
                                 T sampledValue = BilinearSample(inputData, b, icGlobal, inChannels, height, width, sampledH, sampledW, numOps);
                                 if (maskData != null)
                                 {
@@ -21704,8 +21704,8 @@ public partial class CpuEngine : ITensorLevelEngine
                         int offXIdx = ((b * offChans + offBlock + numKernelPositions + kp) * outputHeight + oh) * outputWidth + ow;
                         double offsetY = numOps.ToDouble(offsetData[offYIdx]);
                         double offsetX = numOps.ToDouble(offsetData[offXIdx]);
-                        double sampledH = oh * strideH - padH + kh * dilationH + offsetY;
-                        double sampledW = ow * strideW - padW + kw * dilationW + offsetX;
+                        double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + offsetY;
+                        double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + offsetX;
                         T modulation = numOps.One;
                         if (maskData != null)
                         {
@@ -21778,8 +21778,8 @@ public partial class CpuEngine : ITensorLevelEngine
                         int offXIdx = ((b * offChans + offBlock + numKernelPositions + kp) * outputHeight + oh) * outputWidth + ow;
                         double offsetY = numOps.ToDouble(offsetData[offYIdx]);
                         double offsetX = numOps.ToDouble(offsetData[offXIdx]);
-                        double sampledH = oh * strideH - padH + kh * dilationH + offsetY;
-                        double sampledW = ow * strideW - padW + kw * dilationW + offsetX;
+                        double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + offsetY;
+                        double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + offsetX;
                         T sampledValue = BilinearSample(inputData, b, icGlobal, inChannels, height, width, sampledH, sampledW, numOps);
                         if (maskData != null)
                         {
@@ -21856,8 +21856,8 @@ public partial class CpuEngine : ITensorLevelEngine
                 int offXIdx = ((b * offChans + offBlock + numKernelPositions + kp) * outputHeight + oh) * outputWidth + ow;
                 double offsetY = numOps.ToDouble(offsetData[offYIdx]);
                 double offsetX = numOps.ToDouble(offsetData[offXIdx]);
-                double sampledH = oh * strideH - padH + kh * dilationH + offsetY;
-                double sampledW = ow * strideW - padW + kw * dilationW + offsetX;
+                double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + offsetY;
+                double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + offsetX;
                 T modulation = numOps.One;
                 if (maskData != null)
                 {
@@ -21951,8 +21951,8 @@ public partial class CpuEngine : ITensorLevelEngine
                 int offXIdx = ((b * offChans + offBlock + numKernelPositions + kp) * outputHeight + oh) * outputWidth + ow;
                 double offsetY = numOps.ToDouble(offsetData[offYIdx]);
                 double offsetX = numOps.ToDouble(offsetData[offXIdx]);
-                double sampledH = oh * strideH - padH + kh * dilationH + offsetY;
-                double sampledW = ow * strideW - padW + kw * dilationW + offsetX;
+                double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + offsetY;
+                double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + offsetX;
 
                 T gradMaskVal = numOps.Zero;
                 for (int icGlobal = icDgStart; icGlobal < icDgEnd; icGlobal++)
@@ -22190,8 +22190,8 @@ public partial class CpuEngine : ITensorLevelEngine
                                 double offsetY = numOps.ToDouble(offsetData[offsetYIdx]);
                                 double offsetX = numOps.ToDouble(offsetData[offsetXIdx]);
 
-                                double sampledH = oh * strideH - padH + kh * dilationH + offsetY;
-                                double sampledW = ow * strideW - padW + kw * dilationW + offsetX;
+                                double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + offsetY;
+                                double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + offsetX;
 
                                 // Get modulation mask
                                 T modulation = numOps.One;
@@ -22477,8 +22477,8 @@ public partial class CpuEngine : ITensorLevelEngine
                                     double offsetY = numOps.ToDouble(offsetData[offsetYIdx]);
                                     double offsetX = numOps.ToDouble(offsetData[offsetXIdx]);
 
-                                    double sampledH = oh * strideH - padH + kh * dilationH + offsetY;
-                                    double sampledW = ow * strideW - padW + kw * dilationW + offsetX;
+                                    double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + offsetY;
+                                    double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + offsetX;
 
                                     // Sample input with bilinear interpolation
                                     T sampledValue = BilinearSample(inputData, b, ic, inChannels, height, width, sampledH, sampledW, numOps);
@@ -22606,8 +22606,8 @@ public partial class CpuEngine : ITensorLevelEngine
                             double offsetY = numOps.ToDouble(offsetData[offsetYIdx]);
                             double offsetX = numOps.ToDouble(offsetData[offsetXIdx]);
 
-                            double sampledH = oh * strideH - padH + kh * dilationH + offsetY;
-                            double sampledW = ow * strideW - padW + kw * dilationW + offsetX;
+                            double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + offsetY;
+                            double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + offsetX;
 
                             // Get modulation mask
                             T modulation = numOps.One;
@@ -23051,8 +23051,8 @@ public partial class CpuEngine : ITensorLevelEngine
                             double offsetY = numOps.ToDouble(offsetData[offsetYIdx]);
                             double offsetX = numOps.ToDouble(offsetData[offsetXIdx]);
 
-                            double sampledH = oh * strideH - padH + kh * dilationH + offsetY;
-                            double sampledW = ow * strideW - padW + kw * dilationW + offsetX;
+                            double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + offsetY;
+                            double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + offsetX;
 
                             // d(output)/d(mask[b,k,oh,ow]) = sum over (oc, ic) of gradOutput * kernel * sampledValue
                             T gradMaskVal = numOps.Zero;
@@ -47037,7 +47037,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var outImagData = outImagDataLease.Array;
 
         int batchSize = inputReal.Length / (height * width);
-        T scale = numOps.FromDouble(1.0 / (height * width));
+        T scale = numOps.FromDouble(1.0 / ((double)height * width));
 
         CpuParallelSettings.ParallelForOrSerial(0, batchSize, inputReal.Length, batchIdx =>
         {
@@ -55316,7 +55316,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             for (int n = 0; n < numInputs; n++)
             {
-                double val = norm * Math.Cos(Math.PI * k * (2 * n + 1) / (2 * numInputs));
+                double val = norm * Math.Cos(Math.PI * k * (2.0 * n + 1) / (2.0 * numInputs));
                 result[k * numInputs + n] = ops.FromDouble(val);
             }
         }
