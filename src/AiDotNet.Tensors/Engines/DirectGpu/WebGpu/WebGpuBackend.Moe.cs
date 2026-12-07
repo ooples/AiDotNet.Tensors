@@ -186,6 +186,9 @@ public sealed partial class WebGpuBackend : IMoeKernelBackend
         }
     }
 
+    // The fused MoE GEMMs run the portable kernels here.
+    bool IMoeKernelBackend.TryLaunchMoeGemm(string gemm, in MoeShape s, IGpuBuffer[] buffers) => false;
+
     void IMoeKernelBackend.LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints)
     {
         var uniforms = new float[WebGpuMoeKernels.UniformWords];

@@ -31,6 +31,14 @@ internal interface IMoeKernelBackend
     bool MoeBf16WeightGemm { get; }
 
     void LaunchMoeKernel(string kernelName, int groups, IGpuBuffer[] buffers, int[] ints);
+
+    /// <summary>
+    /// Runs the expert-grouped GEMM <paramref name="gemm"/> (<see cref="MoeKernelTemplate.Up"/>, <c>Down</c>, <c>DAct</c>,
+    /// <c>DX</c>, <c>WUp</c> or <c>WDown</c>) over <paramref name="buffers"/> (the portable kernel's buffers, in its
+    /// binding order) with a backend-specific kernel that computes the same fp32 result, and returns true; or returns
+    /// false, launching nothing, so the portable kernel runs. Only CUDA has such kernels (autotuned grouped-GEMM tiles).
+    /// </summary>
+    bool TryLaunchMoeGemm(string gemm, in MoeShape s, IGpuBuffer[] buffers);
 }
 
 /// <summary>Shapes of one fused MoE call: N tokens of width D, G experts, top-K, expert hidden width F, B sequences.</summary>
@@ -73,6 +81,10 @@ internal static class PortableMoe
     [ThreadStatic] internal static Action<string>? ForwardGemmObserver;
 
     private static int Tiles(int extent) => (extent + T - 1) / T;
+
+    /// <summary>The suffix <see cref="ForwardGemmObserver"/> reports for a GEMM the backend ran with its own kernel
+    /// (<see cref="IMoeKernelBackend.TryLaunchMoeGemm"/>).</summary>
+    internal const string BackendGemmSuffix = "_gg";
 
     private static int Groups(long threads) => (int)((threads + MoeKernelTemplate.GroupSize - 1) / MoeKernelTemplate.GroupSize);
 
@@ -210,9 +222,13 @@ internal static class PortableMoe
         LaunchRoute(be, s.N, s.G, s.K, scores, bias, ids, gates, ssum);
         LaunchSort(be, s, ids, perm, pos, ends, loads);
         var (up, down) = ForwardGemmKernels(be, bf16Weights, s, x, w1, w3, h13, w2);
-        Tiled(be, up, (long)Tiles(s.NK) * Tiles(2 * s.F), new[] { x, perm, w1, w3, ends, h13 }, Gemm(s.NK, 2 * s.F, s.D, s));
+        var upBuffers = new[] { x, perm, w1, w3, ends, h13 };
+        if (!bf16Weights && be.TryLaunchMoeGemm(MoeKernelTemplate.Up, s, upBuffers)) up = MoeKernelTemplate.Up + BackendGemmSuffix;
+        else Tiled(be, up, (long)Tiles(s.NK) * Tiles(2 * s.F), upBuffers, Gemm(s.NK, 2 * s.F, s.D, s));
         ForwardGemmObserver?.Invoke(up);
-        Tiled(be, down, (long)Tiles(s.NK) * Tiles(s.D), new[] { h13, w2, ends, o }, Gemm(s.NK, s.D, s.F, s));
+        var downBuffers = new[] { h13, w2, ends, o };
+        if (!bf16Weights && be.TryLaunchMoeGemm(MoeKernelTemplate.Down, s, downBuffers)) down = MoeKernelTemplate.Down + BackendGemmSuffix;
+        else Tiled(be, down, (long)Tiles(s.NK) * Tiles(s.D), downBuffers, Gemm(s.NK, s.D, s.F, s));
         ForwardGemmObserver?.Invoke(down);
         Elementwise(be, MoeKernelTemplate.Combine, s.N * s.D, new[] { o, pos, gates, y },
             new[] { s.N, s.D, s.K, 1, 0 });
@@ -228,15 +244,19 @@ internal static class PortableMoe
         IGpuBuffer dw1, IGpuBuffer dw3, IGpuBuffer dw2)
     {
         LaunchDScores(be, s.N, s.D, s.G, s.K, o, dy, pos, gates, ssum, ids, ds);
-        Tiled(be, GemmKernel(be, MoeKernelTemplate.DAct), (long)Tiles(s.NK) * Tiles(s.F), new[] { dy, perm, gates, w2, ends, h13, dh13 },
-            Gemm(s.NK, s.F, s.D, s));
-        Tiled(be, GemmKernel(be, MoeKernelTemplate.DX), (long)Tiles(s.NK) * Tiles(s.D), new[] { dh13, w1, w3, ends, dxs },
-            Gemm(s.NK, s.D, 2 * s.F, s));
+        var dactBuffers = new[] { dy, perm, gates, w2, ends, h13, dh13 };
+        if (!be.TryLaunchMoeGemm(MoeKernelTemplate.DAct, s, dactBuffers))
+            Tiled(be, GemmKernel(be, MoeKernelTemplate.DAct), (long)Tiles(s.NK) * Tiles(s.F), dactBuffers, Gemm(s.NK, s.F, s.D, s));
+        var dxBuffers = new[] { dh13, w1, w3, ends, dxs };
+        if (!be.TryLaunchMoeGemm(MoeKernelTemplate.DX, s, dxBuffers))
+            Tiled(be, GemmKernel(be, MoeKernelTemplate.DX), (long)Tiles(s.NK) * Tiles(s.D), dxBuffers, Gemm(s.NK, s.D, 2 * s.F, s));
         Elementwise(be, MoeKernelTemplate.Combine, s.N * s.D, new[] { dxs, pos, gates, dx },
             new[] { s.N, s.D, s.K, 0, 0 });
-        Tiled(be, MoeKernelTemplate.WUp, (long)s.G * Tiles(s.D) * Tiles(2 * s.F), new[] { x, perm, dh13, ends, dw1, dw3 },
-            Wgrad(s.D, 2 * s.F, s));
-        Tiled(be, MoeKernelTemplate.WDown, (long)s.G * Tiles(s.F) * Tiles(s.D), new[] { h13, perm, gates, dy, ends, dw2 },
-            Wgrad(s.F, s.D, s));
+        var wupBuffers = new[] { x, perm, dh13, ends, dw1, dw3 };
+        if (!be.TryLaunchMoeGemm(MoeKernelTemplate.WUp, s, wupBuffers))
+            Tiled(be, MoeKernelTemplate.WUp, (long)s.G * Tiles(s.D) * Tiles(2 * s.F), wupBuffers, Wgrad(s.D, 2 * s.F, s));
+        var wdownBuffers = new[] { h13, perm, gates, dy, ends, dw2 };
+        if (!be.TryLaunchMoeGemm(MoeKernelTemplate.WDown, s, wdownBuffers))
+            Tiled(be, MoeKernelTemplate.WDown, (long)s.G * Tiles(s.F) * Tiles(s.D), wdownBuffers, Wgrad(s.F, s.D, s));
     }
 }

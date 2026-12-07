@@ -30,8 +30,8 @@ internal static class GroupedGemmKernelTemplate
     internal const string Forward = "grouped_rows_gemm";
     internal const string WeightGrad = "grouped_rows_wgrad";
 
-    private static readonly string[] ForwardInts = { "M", "N", "K", "G", "tilesN", "transB", "biasMode", "tileBase" };
-    private static readonly string[] WeightGradInts = { "M", "K", "N", "G", "tilesK", "tilesN", "tileBase" };
+    private static readonly string[] ForwardInts = { "M", "N", "K", "G", "tilesN", "transB", "biasMode", "aRows", "gather", "act", "tileBase" };
+    private static readonly string[] WeightGradInts = { "M", "K", "N", "G", "tilesK", "tilesN", "aRows", "gather", "tileBase" };
 
     // Shared memory: the a tile [64 rows][16] at 0, the b tile [16][64 cols] at 1024.
     private const string ForwardBody = @"
@@ -68,7 +68,18 @@ internal static class GroupedGemmKernelTemplate
                     int ar = idx / 16;
                     int ak = idx - ar * 16;
                     int arow = row0 + ar, acol = k0 + ak;
-                    sm[idx] = (arow >= r0 && arow < r1 && acol < K) ? xa[arow * K + acol] : 0.0f;
+                    float av = 0.0f;
+                    if (arow >= r0 && arow < r1 && acol < K)
+                    {
+                        int src = arow;
+                        if (gather != 0)
+                        {
+                            src = TOINT(RINT(gidx[arow]));
+                            src = src < 0 ? 0 : (src >= aRows ? aRows - 1 : src);
+                        }
+                        av = xa[src * K + acol];
+                    }
+                    sm[idx] = av;
                     int bc = 0, bk = 0;
                     if (transB != 0) { bc = idx / 16; bk = idx - bc * 16; }
                     else { bk = idx / 64; bc = idx - bk * 64; }
@@ -121,6 +132,7 @@ internal static class GroupedGemmKernelTemplate
                     float v = acc[i * 4 + j];
                     if (biasMode == 1 && row < last) v += bias[col];
                     if (biasMode == 2 && row < last) v += bias[rg * N + col];
+                    if (act == 1 && v < 0.0f) v = 0.0f;
                     yc[row * N + col] = v;
                 }
             }
@@ -138,8 +150,11 @@ internal static class GroupedGemmKernelTemplate
     int kt = rem / tilesN;
     int nt = rem - kt * tilesN;
     int k0 = kt * 64, n0 = nt * 64;
+    // Clamped to [0, M]: offsets read on the device (a plan input) are never validated on the host.
     int gs = g == 0 ? 0 : TOINT(ends[g - 1]);
     int ge = TOINT(ends[g]);
+    gs = gs < 0 ? 0 : (gs > M ? M : gs);
+    ge = ge < gs ? gs : (ge > M ? M : ge);
     int tr = tid / 16, tc = tid - (tid / 16) * 16;
     float acc[16];
     for (int i = 0; i < 16; i++) acc[i] = 0.0f;
@@ -151,7 +166,18 @@ internal static class GroupedGemmKernelTemplate
             int rr = idx / 64;
             int cc = idx - rr * 64;
             int row = r0 + rr;
-            sm[idx] = (row < ge && k0 + cc < K) ? xa[row * K + k0 + cc] : 0.0f;
+            float av = 0.0f;
+            if (row < ge && k0 + cc < K)
+            {
+                int src = row;
+                if (gather != 0)
+                {
+                    src = TOINT(RINT(gidx[row]));
+                    src = src < 0 ? 0 : (src >= aRows ? aRows - 1 : src);
+                }
+                av = xa[src * K + k0 + cc];
+            }
+            sm[idx] = av;
             sm[1024 + idx] = (row < ge && n0 + cc < N) ? cg[row * N + n0 + cc] : 0.0f;
         }
         BARRIER();
@@ -180,12 +206,14 @@ internal static class GroupedGemmKernelTemplate
     /// <summary>
     /// Forward buffers: a [M, K], y [M, N] (written), b ([G, K, N], or [G, N, K] with transB), ends [G] (floats), bias
     /// ([N] with biasMode 1, [G, N] with biasMode 2; any buffer with 0). Weight-gradient buffers: a [M, K], w [G, K, N]
-    /// (written), c [M, N], ends [G].
+    /// (written), c [M, N], ends [G]. Both take gidx last: with gather = 1, row r of a is read from xa[gidx[r]] (a float
+    /// index clamped to aRows rows), so a gather feeding the GEMM is fused into its prologue; any buffer with gather = 0.
+    /// The forward's act = 1 applies ReLU in its epilogue.
     /// </summary>
     internal static readonly WinogradF23KernelTemplate.Spec[] Kernels =
     {
-        new(Forward, new[] { "xa", "yc", "wb", "ends", "bias" }, ForwardInts, ForwardBody, 2048, new[] { 1 }),
-        new(WeightGrad, new[] { "xa", "wout", "cg", "ends" }, WeightGradInts, WeightGradBody, 2048, new[] { 1 }),
+        new(Forward, new[] { "xa", "yc", "wb", "ends", "bias", "gidx" }, ForwardInts, ForwardBody, 2048, new[] { 1 }),
+        new(WeightGrad, new[] { "xa", "wout", "cg", "ends", "gidx" }, WeightGradInts, WeightGradBody, 2048, new[] { 1 }),
     };
 
     /// <summary>The kernel names: the forward and the weight gradient.</summary>
