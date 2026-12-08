@@ -2556,3 +2556,4 @@ AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.Feeder.get -> AiDotNe
 AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.LayerStatisticsCapture(double sampleFraction, int minimumRows, int seed) -> void
 AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.SampleFraction.get -> double?
 AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.CaptureCount.get -> int
+static AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.RegisterAlias(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! copy, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! original) -> void

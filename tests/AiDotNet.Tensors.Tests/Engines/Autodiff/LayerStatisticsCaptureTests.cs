@@ -181,6 +181,38 @@ public class LayerStatisticsCaptureTests
         cap.EndStep();
     }
 
+    [Fact]
+    public void SeparateActivationOp_PairsThroughTheActivation()
+    {
+        var engine = new CpuEngine();
+        var x = Rnd(new[] { Rows, In }, 41);
+        var w1 = Rnd(new[] { In, Out }, 42);
+        var w2 = Rnd(new[] { Out, 3 }, 43);
+        var r = Rnd(new[] { Rows, 3 }, 44);
+        using var cap = new LayerStatisticsCapture<float>(Sample, 5);
+        cap.Watch(w1);
+        cap.Watch(w2);
+        cap.BeginStep();
+        using (var tape = new GradientTape<float>())
+        {
+            var z = engine.FusedLinear(x, w1, null, FusedActivationType.None);
+            var h = engine.Tanh(z);
+            var y = engine.TensorMatMul(h, w2);
+            tape.ComputeGradients(engine.ReduceSum(engine.TensorMultiply(y, r), null), new[] { w1, w2 });
+        }
+        var s1 = cap.Statistics[w1];
+        Assert.Same(w1, cap.Statistics[w2].Feeder);
+        Assert.Equal(FusedActivationType.Tanh, s1.Activation);
+        var zs = Arr(s1.PreActivationRows);
+        var ds = Arr(s1.ActivationDerivativeRows);
+        for (int i = 0; i < zs.Length; i++)
+        {
+            double t = Math.Tanh(zs[i]);
+            Assert.Equal(1 - t * t, ds[i], 4);
+        }
+        cap.EndStep();
+    }
+
     private static double GeluAt(double z) => 0.5 * z * (1 + Tanh(Math.Sqrt(2 / Math.PI) * (z + 0.044715 * z * z * z)));
     private static double Tanh(double v) => Math.Tanh(v);
 

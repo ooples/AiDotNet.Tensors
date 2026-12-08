@@ -54,7 +54,8 @@ public sealed class LinearLayerStatistics<T>
     /// tensors hold the last use only and do not describe the whole gradient.</summary>
     public int CaptureCount { get; internal set; }
 
-    /// <summary>The activation fused into this layer's op (<see cref="FusedActivationType.None"/> for a plain linear map).</summary>
+    /// <summary>The activation applied to this layer's pre-activation, fused into its op or as the next op when that
+    /// op's output feeds another watched layer (<see cref="FusedActivationType.None"/> for a plain linear map).</summary>
     public FusedActivationType Activation { get; internal set; }
 
     /// <summary>Sampled rows of the activation derivative at the pre-activation, shape <c>[SampledRows, out]</c>; null for
@@ -92,6 +93,9 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     private readonly Dictionary<int, Tensor<int>> _rowIndex = new();
     private readonly Dictionary<BufferKey, Tensor<T>> _outputOwner = new();
     private readonly Dictionary<BufferKey, Tensor<T>> _inputOwner = new();
+    private readonly Dictionary<BufferKey, (BufferKey Output, FusedActivationType Kind)> _activationOf = new();
+    private readonly Dictionary<BufferKey, BufferKey> _alias = new();
+    private static readonly List<WeakReference<LayerStatisticsCapture<T>>> s_live = new();
     private readonly Random _rng;
     private readonly object _gate = new();
     private bool _disposed;
@@ -146,6 +150,8 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
                 throw new InvalidOperationException("The weight is already watched by another LayerStatisticsCapture.");
             s_owner.Remove(weight);
             s_owner.Add(weight, this);
+            if (_stats.Count == 0)
+                lock (s_live) s_live.Add(new WeakReference<LayerStatisticsCapture<T>>(this));
             _stats[weight] = new LinearLayerStatistics<T>(weight);
             Interlocked.Increment(ref s_watchedCount);
         }
@@ -165,6 +171,8 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
             StepIndex++;
             _outputOwner.Clear();
             _inputOwner.Clear();
+            _activationOf.Clear();
+            _alias.Clear();
             foreach (var kv in _rowIndex)
                 Resample(kv.Key, kv.Value);
         }
@@ -178,6 +186,8 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
             _gramRequested.Clear();
             _outputOwner.Clear(); // release the activation buffers the pairing keys reference
             _inputOwner.Clear();
+            _activationOf.Clear();
+            _alias.Clear();
         }
     }
 
@@ -224,6 +234,60 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
         capture.Capture(weight, input, preActivation, preActivationGradient, engine, bias, output, activation);
     }
 
+    /// <summary>
+    /// Backward hook of the standalone elementwise activations: remembers that <paramref name="output"/> is
+    /// <paramref name="kind"/> applied to <paramref name="input"/>, so a linear layer whose input is that output can be
+    /// paired with the linear layer that produced the activation's input (a layer followed by its own activation op).
+    /// </summary>
+    internal static void OnActivationBackward(Tensor<T> input, Tensor<T> output, FusedActivationType kind)
+    {
+        if (Volatile.Read(ref s_watchedCount) == 0) return;
+        foreach (var c in Live())
+            lock (c._gate)
+            {
+                var outKey = c.Canonical(BufferKey.Of(output));
+                if (c._inputOwner.ContainsKey(outKey)) c._activationOf[c.Canonical(BufferKey.Of(input))] = (outKey, kind);
+            }
+    }
+
+    /// <summary>
+    /// Declares that <paramref name="copy"/> holds the values of <paramref name="original"/> on this step (a detached
+    /// segment input or a recomputed segment output under gradient checkpointing), so layers on either side of the copy
+    /// are still paired through <see cref="LinearLayerStatistics{T}.Feeder"/>. No-op when nothing is watched.
+    /// </summary>
+    /// <param name="copy">The tensor that holds a copy of the values.</param>
+    /// <param name="original">The tensor whose values it copies.</param>
+    public static void RegisterAlias(Tensor<T> copy, Tensor<T> original)
+    {
+        if (Volatile.Read(ref s_watchedCount) == 0 || copy is null || original is null || ReferenceEquals(copy, original)) return;
+        foreach (var c in Live())
+            lock (c._gate)
+            {
+                var from = BufferKey.Of(copy);
+                var to = c.Canonical(BufferKey.Of(original));
+                if (!from.Equals(to)) c._alias[from] = to;
+            }
+    }
+
+    private static List<LayerStatisticsCapture<T>> Live()
+    {
+        var live = new List<LayerStatisticsCapture<T>>();
+        lock (s_live)
+        {
+            s_live.RemoveAll(w => !w.TryGetTarget(out var c) || c._disposed);
+            foreach (var w in s_live)
+                if (w.TryGetTarget(out var c)) live.Add(c);
+        }
+        return live;
+    }
+
+    // Follows alias links to the buffer the values were first produced in (bounded: links only point to older keys).
+    private BufferKey Canonical(BufferKey key)
+    {
+        for (int hop = 0; hop < 64 && _alias.TryGetValue(key, out var next); hop++) key = next;
+        return key;
+    }
+
     /// <summary>True when <paramref name="weight"/> is watched by some capture (cheap; for paths that must
     /// materialize the pre-activation gradient only when it is needed).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -249,15 +313,22 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
             st.Feeder = null;
             // Pair layers whose input is the (activated) output of another watched layer's op on this step. Backward
             // visits the upper layer first, so the link is made from whichever side is captured second.
-            var inKey = BufferKey.Of(input);
+            var inKey = Canonical(BufferKey.Of(input));
             if (_outputOwner.TryGetValue(inKey, out var below)) st.Feeder = below;
             _inputOwner[inKey] = weight;
             if (output is not null)
             {
-                var outKey = BufferKey.Of(output);
+                var outKey = Canonical(BufferKey.Of(output));
                 _outputOwner[outKey] = weight;
                 if (_inputOwner.TryGetValue(outKey, out var above) && _stats.TryGetValue(above, out var aboveSt))
                     aboveSt.Feeder = weight;
+                // Linear op followed by its own activation op: the layer above reads the activation's output.
+                if (activation == FusedActivationType.None && _activationOf.TryGetValue(outKey, out var act)
+                    && _inputOwner.TryGetValue(act.Output, out var aboveAct) && _stats.TryGetValue(aboveAct, out var aboveActSt))
+                {
+                    aboveActSt.Feeder = weight;
+                    activation = act.Kind;
+                }
             }
         }
         using (new NoGradScope<T>())

@@ -751,6 +751,7 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
+        LayerStatisticsCapture<T>.OnActivationBackward(inputs[0], output, FusedActivationType.ReLU);
         // In a resident step a first contribution is written straight into the input's gradient accumulator.
         if (engine.TryGet<DirectGpuTensorEngine>(out var gpu) && !DifferentiableOps.IsRecording<T>() && !Compilation.GraphMode.IsActive
             && DifferentiableOps.PeekDirectDeviceGradTarget(grads, inputs[0], engine, out bool add) is { } into && !add
@@ -775,6 +776,7 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
+        LayerStatisticsCapture<T>.OnActivationBackward(inputs[0], output, FusedActivationType.Sigmoid);
         // Under create-graph: g·y·(1 - y) from recorded ops, differentiable in g and (through y) in x.
         var grad = CreatesGraph
             ? engine.TensorMultiply(gradOutput, engine.TensorMultiply(output, OneMinus(engine, output)))
@@ -787,6 +789,7 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
+        LayerStatisticsCapture<T>.OnActivationBackward(inputs[0], output, FusedActivationType.Tanh);
         // Under create-graph: g·(1 - y²) from recorded ops, differentiable in g and (through y) in x.
         var grad = CreatesGraph
             ? engine.TensorMultiply(gradOutput, OneMinus(engine, engine.TensorMultiply(output, output)))
@@ -799,6 +802,7 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
+        LayerStatisticsCapture<T>.OnActivationBackward(inputs[0], output, FusedActivationType.GELU);
         var grad = CreatesGraph
             ? engine.TensorMultiply(gradOutput, GeluTanhDerivativeRecorded(engine, inputs[0]))
             : engine.GeluBackward(gradOutput, inputs[0]);
@@ -829,6 +833,7 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
+        LayerStatisticsCapture<T>.OnActivationBackward(inputs[0], output, FusedActivationType.Swish);
         if (!DifferentiableOps._isBackwardCreateGraph)
         {
             // One fused kernel (IEngine.SwishBackward) instead of 6 element-wise ops and their temporaries. A create-graph
