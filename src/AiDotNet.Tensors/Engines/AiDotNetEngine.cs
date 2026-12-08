@@ -106,8 +106,16 @@ public static class AiDotNetEngine
     // The module initializer's GPU detection, owed until something first asks for the engine. Detecting at assembly
     // load made every consumer pay for it (an OpenCL/CUDA probe, about two seconds and a page of driver log), also
     // the ones that only call the SIMD kernels or the helpers and never touch an engine. 1 while it is still owed.
+#if NET6_0_OR_GREATER
     private static int _deferredDetection;
-    private static bool _deferredVerbose;
+#else
+    // These targets have no module initializer to record the owed detection, so it is owed from the start: the first
+    // read of Current then honors the opt-ins (and refuses an unmet required backend) exactly as on .NET 6+.
+    private static int _deferredDetection = 1;
+#endif
+    // The verbosity the owed detection runs with; null until something records it (the module initializer, or an
+    // opt-in), when the detection reads DirectGpuEngineOptions.VerboseInitialization itself.
+    private static bool? _deferredVerbose;
     private static readonly object _deferredLock = new object();
 
     // Set on the thread that is running the owed detection, whose own reads of Current must not start it again.
@@ -165,6 +173,20 @@ public static class AiDotNetEngine
     }
 
     /// <summary>
+    /// A backend became required (<see cref="DirectGpu.GpuBackendOptions.RequiredBackend"/>): owes the detection again,
+    /// so the next read of <see cref="Current"/> enforces the requirement even when an earlier read, made before any
+    /// opt-in, already settled on the CPU engine. An engine the caller assigned stands.
+    /// </summary>
+    internal static void OweDetectionForRequiredBackend()
+    {
+        lock (_deferredLock)
+        {
+            if (CallerAssignedNow) return;
+            Volatile.Write(ref _deferredDetection, 1);
+        }
+    }
+
+    /// <summary>
     /// Withdraws a detection that is owed and has not run, unless a required backend still has to be checked. A GPU
     /// engine already adopted stays.
     /// </summary>
@@ -211,7 +233,8 @@ public static class AiDotNetEngine
                 // the GPU, which loads no runtime (and whose child processes would inherit them).
                 if (!EngineOptions.DisableGpu)
                     DirectGpu.OpenCL.OpenClRuntimeDefaults.Apply();
-                AutoDetectAndConfigureGpu(_deferredVerbose);
+                AutoDetectAndConfigureGpu(
+                    _deferredVerbose ?? DirectGpu.DirectGpuEngineOptions.VerboseInitialization);
             }
 #pragma warning disable CA1031 // A failed probe leaves the CPU engine in place, as it did at module load.
             catch (Exception) when (global::AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend == GpuBackendType.None)

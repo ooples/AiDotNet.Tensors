@@ -59,6 +59,9 @@ public static class GpuBackendOptions
                 throw new ArgumentOutOfRangeException(nameof(value), value,
                     "A GPU engine can be required to run on CUDA, OpenCL, HIP or Vulkan.");
             System.Threading.Volatile.Write(ref _requiredBackend, (int)value);
+            // A requirement is an opt-in to the GPU: the next read of AiDotNetEngine.Current checks it, also when an
+            // earlier read already settled on the CPU engine.
+            if (value != GpuBackendType.None) AiDotNetEngine.OweDetectionForRequiredBackend();
         }
     }
 
