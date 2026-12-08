@@ -151,7 +151,10 @@ public class DeferredGpuDetectionTests
     [Fact]
     public void A_backend_required_after_the_first_read_owes_the_check_again()
     {
-        var saved = AiDotNetEngine.Current;
+        // The whole slot, caller-assigned flag included: restoring through Current would mark the library's own engine
+        // as the caller's choice, which changes what a later required backend does.
+        var savedSlot = AiDotNetEngine.SnapshotCurrentForTests();
+        bool savedDeferred = AiDotNetEngine.IsGpuAutoDetectionDeferred;
         bool savedOptIn = EngineOptions.AutoDetectGpu;
         var savedRequired = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend;
         try
@@ -171,7 +174,7 @@ public class DeferredGpuDetectionTests
         {
             AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend = savedRequired;
             EngineOptions.AutoDetectGpu = savedOptIn;
-            AiDotNetEngine.Current = saved;
+            RestoreSlotAndOwedDetection(savedSlot, savedDeferred);
         }
     }
 
@@ -179,7 +182,8 @@ public class DeferredGpuDetectionTests
     [Fact]
     public void A_backend_required_after_the_caller_assigned_an_engine_leaves_that_engine()
     {
-        var saved = AiDotNetEngine.Current;
+        var savedSlot = AiDotNetEngine.SnapshotCurrentForTests();
+        bool savedDeferred = AiDotNetEngine.IsGpuAutoDetectionDeferred;
         var savedRequired = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend;
         try
         {
@@ -194,8 +198,17 @@ public class DeferredGpuDetectionTests
         finally
         {
             AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend = savedRequired;
-            AiDotNetEngine.Current = saved;
+            RestoreSlotAndOwedDetection(savedSlot, savedDeferred);
         }
+    }
+
+    // RestoreCurrentForTests puts back the slot only; the owed detection is restored here, so a detection a test
+    // owed does not run on the next test's first read.
+    private static void RestoreSlotAndOwedDetection((IEngine Engine, bool CallerAssigned) slot, bool deferred)
+    {
+        AiDotNetEngine.RestoreCurrentForTests(slot);
+        if (deferred) AiDotNetEngine.DeferGpuAutoDetection(verbose: false);
+        else AiDotNetEngine.CancelDeferredGpuAutoDetection();
     }
 
     /// <summary>A required backend is its own opt-in: withdrawing the switch must not cancel the check it is owed.</summary>
