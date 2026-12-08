@@ -1,0 +1,238 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using AiDotNet.Tensors.LinearAlgebra;
+
+namespace AiDotNet.Tensors.Engines.Autodiff;
+
+/// <summary>
+/// Per-step statistics of one linear map <c>Z = X·W (+ b)</c> captured during backward: a uniform row sample of
+/// the layer input, of the pre-activation output and of the loss gradient with respect to the pre-activation.
+/// </summary>
+/// <typeparam name="T">The numeric type of tensor elements.</typeparam>
+/// <remarks>
+/// <para>Kronecker-factored optimizers need more than the weight gradient: they need second moments of the
+/// layer input (<c>XᵀX</c>) and of the pre-activation gradient (<c>GᵀG</c>). Storing whole activations would keep
+/// them alive past backward, so only <see cref="SampledRows"/> rows are gathered (an unbiased estimate of the
+/// full-batch moments after scaling by <see cref="RowScale"/>).</para>
+/// </remarks>
+public sealed class LinearLayerStatistics<T>
+{
+    internal LinearLayerStatistics(Tensor<T> weight)
+    {
+        Weight = weight;
+    }
+
+    /// <summary>The watched weight tensor (shape <c>[in, out]</c>).</summary>
+    public Tensor<T> Weight { get; }
+
+    /// <summary>Sampled rows of the layer input, shape <c>[SampledRows, in]</c>.</summary>
+    public Tensor<T>? InputRows { get; internal set; }
+
+    /// <summary>Sampled rows of the pre-activation output, shape <c>[SampledRows, out]</c>.</summary>
+    public Tensor<T>? PreActivationRows { get; internal set; }
+
+    /// <summary>Sampled rows of dLoss/dPre-activation, shape <c>[SampledRows, out]</c>.</summary>
+    public Tensor<T>? PreActivationGradientRows { get; internal set; }
+
+    /// <summary>Full-batch <c>GᵀG</c> of the pre-activation gradient (shape <c>[out, out]</c>) when requested for this
+    /// step through <see cref="LayerStatisticsCapture{T}.RequestOutputGram"/>; otherwise null.</summary>
+    public Tensor<T>? OutputGradientGram { get; internal set; }
+
+    /// <summary>Number of rows (tokens) the layer processed this step.</summary>
+    public int TotalRows { get; internal set; }
+
+    /// <summary>Number of sampled rows.</summary>
+    public int SampledRows { get; internal set; }
+
+    /// <summary><see cref="TotalRows"/> / <see cref="SampledRows"/>: scales sampled moments to full-batch moments.</summary>
+    public double RowScale => SampledRows == 0 ? 0.0 : (double)TotalRows / SampledRows;
+
+    /// <summary>The step (see <see cref="LayerStatisticsCapture{T}.StepIndex"/>) these statistics belong to.</summary>
+    public long Step { get; internal set; } = -1;
+}
+
+/// <summary>
+/// Opt-in capture of per-layer statistics for Kronecker-factored optimizers. Watch the weights of the linear maps
+/// you need, call <see cref="BeginStep"/> before each forward pass, run forward and backward on any tape path
+/// (eager, compiled or graph-replayed), then read <see cref="Statistics"/>.
+/// </summary>
+/// <typeparam name="T">The numeric type of tensor elements.</typeparam>
+/// <remarks>
+/// <para>Capture happens inside the backward functions of the linear op family (<c>TensorMatMul</c> with a watched
+/// right operand, <c>FusedLinear</c> with or without a fused activation, and the fused linear cross-entropy readout),
+/// so every backward walker sees it. Nothing is recorded when no weight is watched: the hook is a single static
+/// counter check.</para>
+/// </remarks>
+public sealed class LayerStatisticsCapture<T> : IDisposable
+{
+    private static readonly ConditionalWeakTable<Tensor<T>, LayerStatisticsCapture<T>> s_owner = new();
+    private static int s_watchedCount;
+
+    private readonly Dictionary<Tensor<T>, LinearLayerStatistics<T>> _stats = new(ReferenceEqualityComparer<Tensor<T>>.Instance);
+    private readonly HashSet<Tensor<T>> _gramRequested = new(ReferenceEqualityComparer<Tensor<T>>.Instance);
+    private readonly Dictionary<int, Tensor<int>> _rowIndex = new();
+    private readonly Random _rng;
+    private readonly object _gate = new();
+    private bool _disposed;
+
+    /// <summary>Creates a capture that samples <paramref name="sampledRows"/> rows per layer and step.</summary>
+    /// <param name="sampledRows">Rows sampled per layer and step (clamped to the rows available).</param>
+    /// <param name="seed">Seed of the row sampler.</param>
+    public LayerStatisticsCapture(int sampledRows, int seed = 12345)
+    {
+        if (sampledRows < 1) throw new ArgumentOutOfRangeException(nameof(sampledRows), "Must be at least 1.");
+        SampledRowsPerLayer = sampledRows;
+        _rng = new Random(seed);
+    }
+
+    /// <summary>Rows sampled per layer and step.</summary>
+    public int SampledRowsPerLayer { get; }
+
+    /// <summary>Index of the current step (incremented by <see cref="BeginStep"/>).</summary>
+    public long StepIndex { get; private set; } = -1;
+
+    /// <summary>Statistics captured so far, keyed by watched weight.</summary>
+    public IReadOnlyDictionary<Tensor<T>, LinearLayerStatistics<T>> Statistics => _stats;
+
+    /// <summary>Starts capturing statistics for the linear map whose weight is <paramref name="weight"/>.</summary>
+    public void Watch(Tensor<T> weight)
+    {
+        if (weight is null) throw new ArgumentNullException(nameof(weight));
+        lock (_gate)
+        {
+            if (_stats.ContainsKey(weight)) return;
+            if (s_owner.TryGetValue(weight, out var other) && !ReferenceEquals(other, this))
+                throw new InvalidOperationException("The weight is already watched by another LayerStatisticsCapture.");
+            s_owner.Remove(weight);
+            s_owner.Add(weight, this);
+            _stats[weight] = new LinearLayerStatistics<T>(weight);
+            Interlocked.Increment(ref s_watchedCount);
+        }
+    }
+
+    /// <summary>Requests the full-batch <c>GᵀG</c> for <paramref name="weight"/> on the current step only.</summary>
+    public void RequestOutputGram(Tensor<T> weight)
+    {
+        lock (_gate) _gramRequested.Add(weight);
+    }
+
+    /// <summary>Begins a new step: draws fresh row samples (written in place, so replayed graphs see them).</summary>
+    public void BeginStep()
+    {
+        lock (_gate)
+        {
+            StepIndex++;
+            foreach (var kv in _rowIndex)
+                Resample(kv.Key, kv.Value);
+        }
+    }
+
+    /// <summary>Clears the per-step <see cref="RequestOutputGram"/> requests (call after the optimizer step).</summary>
+    public void EndStep()
+    {
+        lock (_gate) _gramRequested.Clear();
+    }
+
+    private void Resample(int totalRows, Tensor<int> index)
+    {
+        int k = index.Length;
+        // partial Fisher-Yates over [0, totalRows): k distinct rows, uniform
+        var pool = new int[totalRows];
+        for (int i = 0; i < totalRows; i++) pool[i] = i;
+        var pick = new int[k];
+        for (int i = 0; i < k; i++)
+        {
+            int j = i + _rng.Next(totalRows - i);
+            (pool[i], pool[j]) = (pool[j], pool[i]);
+            pick[i] = pool[i];
+        }
+        pick.AsSpan().CopyTo(index.AsWritableSpan());
+        index.MarkModified(); // host write: invalidate any device copy so replays read the new sample
+    }
+
+    private Tensor<int> RowIndexFor(int totalRows)
+    {
+        if (!_rowIndex.TryGetValue(totalRows, out var idx))
+        {
+            int k = Math.Min(SampledRowsPerLayer, totalRows);
+            idx = new Tensor<int>(new[] { k });
+            Resample(totalRows, idx);
+            _rowIndex[totalRows] = idx;
+        }
+        return idx;
+    }
+
+    /// <summary>Backward hook of the linear op family. No-op unless <paramref name="weight"/> is watched.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void OnLinearBackward(Tensor<T> weight, Tensor<T> input, Tensor<T>? preActivation,
+        Tensor<T> preActivationGradient, IEngine engine, Tensor<T>? bias = null)
+    {
+        if (Volatile.Read(ref s_watchedCount) == 0) return;
+        if (!s_owner.TryGetValue(weight, out var capture)) return;
+        capture.Capture(weight, input, preActivation, preActivationGradient, engine, bias);
+    }
+
+    /// <summary>True when <paramref name="weight"/> is watched by some capture (cheap; for paths that must
+    /// materialize the pre-activation gradient only when it is needed).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsWatched(Tensor<T> weight)
+        => Volatile.Read(ref s_watchedCount) != 0 && s_owner.TryGetValue(weight, out _);
+
+    private void Capture(Tensor<T> weight, Tensor<T> input, Tensor<T>? pre, Tensor<T> grad, IEngine engine, Tensor<T>? bias)
+    {
+        if (_disposed || weight.Rank != 2) return;
+        int inF = weight._shape[0], outF = weight._shape[1];
+        if (input.Length % inF != 0 || grad.Length % outF != 0) return;
+        int rows = input.Length / inF;
+        if (grad.Length / outF != rows || (pre is not null && pre.Length / outF != rows)) return;
+        LinearLayerStatistics<T> st;
+        Tensor<int> idx;
+        bool gram;
+        lock (_gate)
+        {
+            st = _stats[weight];
+            idx = RowIndexFor(rows);
+            gram = _gramRequested.Contains(weight);
+        }
+        using (new NoGradScope<T>())
+        {
+            var x2 = engine.Reshape(input.IsContiguous ? input : input.Contiguous(), new[] { rows, inF });
+            var g2 = engine.Reshape(grad.IsContiguous ? grad : grad.Contiguous(), new[] { rows, outF });
+            var xs = engine.TensorIndexSelect(x2, idx, 0);
+            st.InputRows = xs;
+            if (pre is not null)
+            {
+                var z2 = engine.Reshape(pre.IsContiguous ? pre : pre.Contiguous(), new[] { rows, outF });
+                st.PreActivationRows = engine.TensorIndexSelect(z2, idx, 0);
+            }
+            else
+            {
+                // pre-activation not kept by this op: recompute only the sampled rows, Xs·W (+ b)
+                var zs = engine.TensorMatMul(xs, weight);
+                st.PreActivationRows = bias is null ? zs : engine.TensorAdd(zs, bias);
+            }
+            st.PreActivationGradientRows = engine.TensorIndexSelect(g2, idx, 0);
+            st.OutputGradientGram = gram ? engine.TensorMatMul(engine.TensorTranspose(g2), g2) : null;
+        }
+        st.TotalRows = rows;
+        st.SampledRows = idx.Length;
+        st.Step = StepIndex;
+    }
+
+    /// <summary>Stops watching every weight of this capture.</summary>
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            foreach (var w in _stats.Keys)
+            {
+                s_owner.Remove(w);
+                Interlocked.Decrement(ref s_watchedCount);
+            }
+        }
+    }
+}
