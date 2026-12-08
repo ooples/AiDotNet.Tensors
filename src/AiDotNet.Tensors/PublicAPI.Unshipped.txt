@@ -2528,3 +2528,6 @@ AiDotNet.Tensors.Engines.IGroupedMatMulFloatOffsetsEngine.TensorGroupedMatMulFro
 AiDotNet.Tensors.Engines.GroupedMatMulFloatOffsetsEngineExtensions
 static AiDotNet.Tensors.Engines.GroupedMatMulFloatOffsetsEngineExtensions.TensorGroupedMatMulFromFloatOffsets<T>(this AiDotNet.Tensors.Engines.IEngine! engine, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! a, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! b, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! floatOffsets) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!
 virtual AiDotNet.Tensors.Engines.CpuEngine.TensorGroupedMatMulFromFloatOffsets<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! a, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! b, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! floatOffsets) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!
+AiDotNet.Tensors.Engines.IEngine.TensorFastWalshHadamard<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! input, int blockSize = 64, int axis = -1) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!
+virtual AiDotNet.Tensors.Engines.CpuEngine.TensorFastWalshHadamard<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! input, int blockSize = 64, int axis = -1) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!
+override AiDotNet.Tensors.Engines.DirectGpuTensorEngine.TensorFastWalshHadamard<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! input, int blockSize = 64, int axis = -1) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!

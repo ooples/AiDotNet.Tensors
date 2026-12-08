@@ -1,0 +1,295 @@
+using AiDotNet.Tensors.Engines.Autodiff;
+using AiDotNet.Tensors.Engines.Compilation;
+using AiDotNet.Tensors.Helpers;
+using AiDotNet.Tensors.LinearAlgebra;
+
+namespace AiDotNet.Tensors.Engines;
+
+public partial class CpuEngine
+{
+    /// <inheritdoc/>
+    public virtual Tensor<T> TensorFastWalshHadamard<T>(Tensor<T> input, int blockSize = 64, int axis = -1)
+    {
+        if (input is null)
+            throw new ArgumentNullException(nameof(input));
+
+        if (TryRecordCompiledOp(
+                "TensorFastWalshHadamard",
+                new Tensor<T>?[] { input },
+                e => e.TensorFastWalshHadamard(input, blockSize, axis),
+                out var compiledNode))
+        {
+            return compiledNode;
+        }
+
+        GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
+
+        if (input.Rank == 0)
+            throw new ArgumentException("Input tensor must have rank >= 1.", nameof(input));
+
+        int d = axis < 0 ? axis + input.Rank : axis;
+        if (d < 0 || d >= input.Rank)
+            throw new ArgumentOutOfRangeException(nameof(axis), axis, $"Axis {axis} is out of bounds for rank {input.Rank}.");
+
+        if (blockSize < 2 || (blockSize & (blockSize - 1)) != 0)
+            throw new ArgumentOutOfRangeException(nameof(blockSize), blockSize, "blockSize must be a power of 2 >= 2.");
+
+        int axisLen = input._shape[d];
+        if (axisLen <= 0 || axisLen % blockSize != 0)
+            throw new ArgumentException($"Axis {d} length ({axisLen}) must be a positive multiple of blockSize ({blockSize}).", nameof(blockSize));
+
+        var outShape = (int[])input._shape.Clone();
+        var output = new Tensor<T>(outShape);
+
+        if (input.Length > 0)
+        {
+            var source = input.IsContiguous ? input : input.Contiguous();
+            int outer = 1;
+            for (int i = 0; i < d; i++)
+                outer *= source._shape[i];
+            int inner = 1;
+            for (int i = d + 1; i < source.Rank; i++)
+                inner *= source._shape[i];
+
+            int numBlocks = axisLen / blockSize;
+
+            using var srcLease = source.Lease();
+            var srcSpan = srcLease.Span;
+            var dstArr = output.GetDataArray();
+            var dstSpan = dstArr.AsSpan();
+            srcSpan.CopyTo(dstSpan);
+
+            if (dstArr is float[] dstFloat)
+            {
+                FastWalshHadamardInPlaceFloat(dstFloat.AsSpan(), outer, axisLen, inner, blockSize, numBlocks);
+            }
+            else if (dstArr is double[] dstDouble)
+            {
+                FastWalshHadamardInPlaceDouble(dstDouble.AsSpan(), outer, axisLen, inner, blockSize, numBlocks);
+            }
+            else
+            {
+                FastWalshHadamardInPlaceGeneric(dstSpan, outer, axisLen, inner, blockSize, numBlocks);
+            }
+        }
+
+        DifferentiableOps.RecordUnary(
+            "TensorFastWalshHadamard",
+            output,
+            input,
+            FastWalshHadamardBackward<T>,
+            new object[] { blockSize, d });
+
+        return output;
+    }
+
+    private static void FastWalshHadamardInPlaceFloat(
+        Span<float> data,
+        int outer,
+        int axisLen,
+        int inner,
+        int blockSize,
+        int numBlocks)
+    {
+        float scale = (float)(1.0 / Math.Sqrt(blockSize));
+        int blockElements = blockSize * inner;
+
+        if (inner == 1)
+        {
+            int totalBlocks = outer * numBlocks;
+            for (int blk = 0; blk < totalBlocks; blk++)
+            {
+                int baseOff = blk * blockSize;
+                for (int h = 1; h < blockSize; h <<= 1)
+                {
+                    int step = h << 1;
+                    for (int i = 0; i < blockSize; i += step)
+                    {
+                        int offA = baseOff + i;
+                        int offB = offA + h;
+                        for (int j = 0; j < h; j++)
+                        {
+                            float u = data[offA + j];
+                            float v = data[offB + j];
+                            data[offA + j] = u + v;
+                            data[offB + j] = u - v;
+                        }
+                    }
+                }
+
+                for (int k = 0; k < blockSize; k++)
+                    data[baseOff + k] *= scale;
+            }
+            return;
+        }
+
+        for (int o = 0; o < outer; o++)
+        {
+            int outerBase = o * axisLen * inner;
+            for (int b = 0; b < numBlocks; b++)
+            {
+                int baseOff = outerBase + b * blockElements;
+                for (int h = 1; h < blockSize; h <<= 1)
+                {
+                    int step = h << 1;
+                    int hStride = h * inner;
+                    for (int i = 0; i < blockSize; i += step)
+                    {
+                        for (int j = 0; j < h; j++)
+                        {
+                            int offA = baseOff + (i + j) * inner;
+                            int offB = offA + hStride;
+                            for (int s = 0; s < inner; s++)
+                            {
+                                float u = data[offA + s];
+                                float v = data[offB + s];
+                                data[offA + s] = u + v;
+                                data[offB + s] = u - v;
+                            }
+                        }
+                    }
+                }
+
+                for (int k = 0; k < blockElements; k++)
+                    data[baseOff + k] *= scale;
+            }
+        }
+    }
+
+    private static void FastWalshHadamardInPlaceDouble(
+        Span<double> data,
+        int outer,
+        int axisLen,
+        int inner,
+        int blockSize,
+        int numBlocks)
+    {
+        double scale = 1.0 / Math.Sqrt(blockSize);
+        int blockElements = blockSize * inner;
+
+        if (inner == 1)
+        {
+            int totalBlocks = outer * numBlocks;
+            for (int blk = 0; blk < totalBlocks; blk++)
+            {
+                int baseOff = blk * blockSize;
+                for (int h = 1; h < blockSize; h <<= 1)
+                {
+                    int step = h << 1;
+                    for (int i = 0; i < blockSize; i += step)
+                    {
+                        int offA = baseOff + i;
+                        int offB = offA + h;
+                        for (int j = 0; j < h; j++)
+                        {
+                            double u = data[offA + j];
+                            double v = data[offB + j];
+                            data[offA + j] = u + v;
+                            data[offB + j] = u - v;
+                        }
+                    }
+                }
+
+                for (int k = 0; k < blockSize; k++)
+                    data[baseOff + k] *= scale;
+            }
+            return;
+        }
+
+        for (int o = 0; o < outer; o++)
+        {
+            int outerBase = o * axisLen * inner;
+            for (int b = 0; b < numBlocks; b++)
+            {
+                int baseOff = outerBase + b * blockElements;
+                for (int h = 1; h < blockSize; h <<= 1)
+                {
+                    int step = h << 1;
+                    int hStride = h * inner;
+                    for (int i = 0; i < blockSize; i += step)
+                    {
+                        for (int j = 0; j < h; j++)
+                        {
+                            int offA = baseOff + (i + j) * inner;
+                            int offB = offA + hStride;
+                            for (int s = 0; s < inner; s++)
+                            {
+                                double u = data[offA + s];
+                                double v = data[offB + s];
+                                data[offA + s] = u + v;
+                                data[offB + s] = u - v;
+                            }
+                        }
+                    }
+                }
+
+                for (int k = 0; k < blockElements; k++)
+                    data[baseOff + k] *= scale;
+            }
+        }
+    }
+
+    [ScalarKernel("Generic fallback for non-float/double T; float and double use specialized span loops.")]
+    private static void FastWalshHadamardInPlaceGeneric<T>(
+        Span<T> data,
+        int outer,
+        int axisLen,
+        int inner,
+        int blockSize,
+        int numBlocks)
+    {
+        var ops = MathHelper.GetNumericOperations<T>();
+        T scale = ops.FromDouble(1.0 / Math.Sqrt(blockSize));
+        int blockElements = blockSize * inner;
+
+        for (int o = 0; o < outer; o++)
+        {
+            int outerBase = o * axisLen * inner;
+            for (int b = 0; b < numBlocks; b++)
+            {
+                int baseOff = outerBase + b * blockElements;
+                for (int h = 1; h < blockSize; h <<= 1)
+                {
+                    int step = h << 1;
+                    int hStride = h * inner;
+                    for (int i = 0; i < blockSize; i += step)
+                    {
+                        for (int j = 0; j < h; j++)
+                        {
+                            int offA = baseOff + (i + j) * inner;
+                            int offB = offA + hStride;
+                            for (int s = 0; s < inner; s++)
+                            {
+                                T u = data[offA + s];
+                                T v = data[offB + s];
+                                data[offA + s] = ops.Add(u, v);
+                                data[offB + s] = ops.Subtract(u, v);
+                            }
+                        }
+                    }
+                }
+
+                for (int k = 0; k < blockElements; k++)
+                    data[baseOff + k] = ops.Multiply(data[baseOff + k], scale);
+            }
+        }
+    }
+
+    // Normalized FWHT is symmetric and orthogonal (H^T = H, H^2 = I), so the VJP is FWHT itself.
+    private static void FastWalshHadamardBackward<T>(
+        Tensor<T> gradOutput,
+        Tensor<T>[] inputs,
+        Tensor<T> output,
+        object[] savedState,
+        IEngine engine,
+        Dictionary<Tensor<T>, Tensor<T>> grads)
+    {
+        if (!DifferentiableOps.IsGradientRequired(inputs[0]))
+            return;
+
+        int blockSize = (int)savedState[0];
+        int axis = (int)savedState[1];
+        var gradInput = engine.TensorFastWalshHadamard(gradOutput, blockSize, axis);
+        DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+    }
+}

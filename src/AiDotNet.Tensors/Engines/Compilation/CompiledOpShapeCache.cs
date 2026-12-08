@@ -42,7 +42,7 @@ internal sealed class CompiledOpShapeCache
         "MaxPool2DWithTensorIndices" or "MaxPool3DWithTensorIndices" or "ReduceMaxWithTensorIndices" or "TensorTopK" or
         "TensorFakeQuantize" or "TensorTopKSoftmax" or "TensorSinusoidalTimeEmbedding" or "TensorCrfForward" or
         "TensorMsort" or "TensorDiagflat" or "TensorDiagonalScatter" or "TensorGridSample3D" or
-        "TensorQuantile" or "TensorNanQuantile" or "RoIAlign" or "RoIPool" or "PsRoIAlign" or "PsRoIPool" or
+        "TensorQuantile" or "TensorNanQuantile" or "TensorFastWalshHadamard" or "RoIAlign" or "RoIPool" or "PsRoIAlign" or "PsRoIPool" or
         "TensorDot" or "TensorCosineSimilarity" or "TensorPDist" or "TensorCDist" or "TensorKron" or "TensorInner" or
         "TensorCartesianProd" or "TensorLogCumSumExp" or "TensorClampTensor" or "TensorSelectScatter" or
         "TensorIndexPut" or "TensorBlockDiag" or "TensorSliceScatter" or "TensorIndexFill" or "TensorScatterReduce" or
