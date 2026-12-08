@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Autodiff;
@@ -49,6 +50,22 @@ public sealed class LinearLayerStatistics<T>
     /// <summary><see cref="TotalRows"/> / <see cref="SampledRows"/>: scales sampled moments to full-batch moments.</summary>
     public double RowScale => SampledRows == 0 ? 0.0 : (double)TotalRows / SampledRows;
 
+    /// <summary>How many linear ops used the weight on <see cref="Step"/>. Above 1 (a tied or recurrent weight) the row
+    /// tensors hold the last use only and do not describe the whole gradient.</summary>
+    public int CaptureCount { get; internal set; }
+
+    /// <summary>The activation fused into this layer's op (<see cref="FusedActivationType.None"/> for a plain linear map).</summary>
+    public FusedActivationType Activation { get; internal set; }
+
+    /// <summary>Sampled rows of the activation derivative at the pre-activation, shape <c>[SampledRows, out]</c>; null for
+    /// <see cref="FusedActivationType.None"/> (derivative 1) or an activation without a closed-form derivative here.</summary>
+    public Tensor<T>? ActivationDerivativeRows { get; internal set; }
+
+    /// <summary>The watched weight of the layer whose op output is exactly this layer's input on this step (for example the
+    /// first projection of a two-layer MLP block), or null. Rows of both layers share one sample index, so cross moments
+    /// <c>X_belowᵀ X_this</c> are consistent.</summary>
+    public Tensor<T>? Feeder { get; internal set; }
+
     /// <summary>The step (see <see cref="LayerStatisticsCapture{T}.StepIndex"/>) these statistics belong to.</summary>
     public long Step { get; internal set; } = -1;
 }
@@ -73,6 +90,8 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     private readonly Dictionary<Tensor<T>, LinearLayerStatistics<T>> _stats = new(ReferenceEqualityComparer<Tensor<T>>.Instance);
     private readonly HashSet<Tensor<T>> _gramRequested = new(ReferenceEqualityComparer<Tensor<T>>.Instance);
     private readonly Dictionary<int, Tensor<int>> _rowIndex = new();
+    private readonly Dictionary<BufferKey, Tensor<T>> _outputOwner = new();
+    private readonly Dictionary<BufferKey, Tensor<T>> _inputOwner = new();
     private readonly Random _rng;
     private readonly object _gate = new();
     private bool _disposed;
@@ -80,15 +99,35 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     /// <summary>Creates a capture that samples <paramref name="sampledRows"/> rows per layer and step.</summary>
     /// <param name="sampledRows">Rows sampled per layer and step (clamped to the rows available).</param>
     /// <param name="seed">Seed of the row sampler.</param>
-    public LayerStatisticsCapture(int sampledRows, int seed = 12345)
+    public LayerStatisticsCapture(int sampledRows, int seed)
     {
         if (sampledRows < 1) throw new ArgumentOutOfRangeException(nameof(sampledRows), "Must be at least 1.");
         SampledRowsPerLayer = sampledRows;
         _rng = new Random(seed);
     }
 
-    /// <summary>Rows sampled per layer and step.</summary>
+    /// <summary>
+    /// Creates a capture that samples a fraction of each layer's rows per step: <c>max(minimumRows, round(fraction * rows))</c>,
+    /// clamped to the rows available.
+    /// </summary>
+    /// <param name="sampleFraction">Fraction of rows sampled, in (0, 1].</param>
+    /// <param name="minimumRows">Lower bound on the rows sampled.</param>
+    /// <param name="seed">Seed of the row sampler.</param>
+    public LayerStatisticsCapture(double sampleFraction, int minimumRows, int seed)
+    {
+        if (!(sampleFraction > 0.0) || sampleFraction > 1.0)
+            throw new ArgumentOutOfRangeException(nameof(sampleFraction), "Must be in (0, 1].");
+        if (minimumRows < 1) throw new ArgumentOutOfRangeException(nameof(minimumRows), "Must be at least 1.");
+        SampleFraction = sampleFraction;
+        SampledRowsPerLayer = minimumRows;
+        _rng = new Random(seed);
+    }
+
+    /// <summary>Rows sampled per layer and step (the minimum when <see cref="SampleFraction"/> is set).</summary>
     public int SampledRowsPerLayer { get; }
+
+    /// <summary>Fraction of rows sampled per layer and step, or null for a fixed row count.</summary>
+    public double? SampleFraction { get; }
 
     /// <summary>Index of the current step (incremented by <see cref="BeginStep"/>).</summary>
     public long StepIndex { get; private set; } = -1;
@@ -124,6 +163,8 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
         lock (_gate)
         {
             StepIndex++;
+            _outputOwner.Clear();
+            _inputOwner.Clear();
             foreach (var kv in _rowIndex)
                 Resample(kv.Key, kv.Value);
         }
@@ -132,7 +173,12 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     /// <summary>Clears the per-step <see cref="RequestOutputGram"/> requests (call after the optimizer step).</summary>
     public void EndStep()
     {
-        lock (_gate) _gramRequested.Clear();
+        lock (_gate)
+        {
+            _gramRequested.Clear();
+            _outputOwner.Clear(); // release the activation buffers the pairing keys reference
+            _inputOwner.Clear();
+        }
     }
 
     private void Resample(int totalRows, Tensor<int> index)
@@ -156,7 +202,10 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     {
         if (!_rowIndex.TryGetValue(totalRows, out var idx))
         {
-            int k = Math.Min(SampledRowsPerLayer, totalRows);
+            int k = SampleFraction is double f
+                ? Math.Max(SampledRowsPerLayer, (int)Math.Round(f * totalRows))
+                : SampledRowsPerLayer;
+            k = Math.Min(k, totalRows);
             idx = new Tensor<int>(new[] { k });
             Resample(totalRows, idx);
             _rowIndex[totalRows] = idx;
@@ -167,11 +216,12 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     /// <summary>Backward hook of the linear op family. No-op unless <paramref name="weight"/> is watched.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void OnLinearBackward(Tensor<T> weight, Tensor<T> input, Tensor<T>? preActivation,
-        Tensor<T> preActivationGradient, IEngine engine, Tensor<T>? bias = null)
+        Tensor<T> preActivationGradient, IEngine engine, Tensor<T>? bias = null, Tensor<T>? output = null,
+        FusedActivationType activation = FusedActivationType.None)
     {
         if (Volatile.Read(ref s_watchedCount) == 0) return;
         if (!s_owner.TryGetValue(weight, out var capture)) return;
-        capture.Capture(weight, input, preActivation, preActivationGradient, engine, bias);
+        capture.Capture(weight, input, preActivation, preActivationGradient, engine, bias, output, activation);
     }
 
     /// <summary>True when <paramref name="weight"/> is watched by some capture (cheap; for paths that must
@@ -180,7 +230,8 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     internal static bool IsWatched(Tensor<T> weight)
         => Volatile.Read(ref s_watchedCount) != 0 && s_owner.TryGetValue(weight, out _);
 
-    private void Capture(Tensor<T> weight, Tensor<T> input, Tensor<T>? pre, Tensor<T> grad, IEngine engine, Tensor<T>? bias)
+    private void Capture(Tensor<T> weight, Tensor<T> input, Tensor<T>? pre, Tensor<T> grad, IEngine engine, Tensor<T>? bias,
+        Tensor<T>? output, FusedActivationType activation)
     {
         if (_disposed || weight.Rank != 2) return;
         int inF = weight._shape[0], outF = weight._shape[1];
@@ -195,30 +246,90 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
             st = _stats[weight];
             idx = RowIndexFor(rows);
             gram = _gramRequested.Contains(weight);
+            st.Feeder = null;
+            // Pair layers whose input is the (activated) output of another watched layer's op on this step. Backward
+            // visits the upper layer first, so the link is made from whichever side is captured second.
+            var inKey = BufferKey.Of(input);
+            if (_outputOwner.TryGetValue(inKey, out var below)) st.Feeder = below;
+            _inputOwner[inKey] = weight;
+            if (output is not null)
+            {
+                var outKey = BufferKey.Of(output);
+                _outputOwner[outKey] = weight;
+                if (_inputOwner.TryGetValue(outKey, out var above) && _stats.TryGetValue(above, out var aboveSt))
+                    aboveSt.Feeder = weight;
+            }
         }
         using (new NoGradScope<T>())
         {
             var x2 = engine.Reshape(input.IsContiguous ? input : input.Contiguous(), new[] { rows, inF });
             var g2 = engine.Reshape(grad.IsContiguous ? grad : grad.Contiguous(), new[] { rows, outF });
             var xs = engine.TensorIndexSelect(x2, idx, 0);
-            st.InputRows = xs;
+            st.InputRows = Store(st.InputRows, xs, engine);
             if (pre is not null)
             {
                 var z2 = engine.Reshape(pre.IsContiguous ? pre : pre.Contiguous(), new[] { rows, outF });
-                st.PreActivationRows = engine.TensorIndexSelect(z2, idx, 0);
+                st.PreActivationRows = Store(st.PreActivationRows, engine.TensorIndexSelect(z2, idx, 0), engine);
             }
             else
             {
                 // pre-activation not kept by this op: recompute only the sampled rows, Xs·W (+ b)
                 var zs = engine.TensorMatMul(xs, weight);
-                st.PreActivationRows = bias is null ? zs : engine.TensorAdd(zs, bias);
+                st.PreActivationRows = Store(st.PreActivationRows, bias is null ? zs : engine.TensorAdd(zs, bias), engine);
             }
-            st.PreActivationGradientRows = engine.TensorIndexSelect(g2, idx, 0);
-            st.OutputGradientGram = gram ? engine.TensorMatMul(engine.TensorTranspose(g2), g2) : null;
+            st.PreActivationGradientRows = Store(st.PreActivationGradientRows, engine.TensorIndexSelect(g2, idx, 0), engine);
+            st.Activation = activation;
+            var dz = ActivationDerivative(st.PreActivationRows, activation, engine);
+            st.ActivationDerivativeRows = dz is null ? null : Store(st.ActivationDerivativeRows, dz, engine);
+            st.OutputGradientGram = gram ? Store(st.OutputGradientGram, engine.TensorMatMul(engine.TensorTranspose(g2), g2), engine) : null;
         }
+        st.CaptureCount = st.Step == StepIndex ? st.CaptureCount + 1 : 1;
         st.TotalRows = rows;
         st.SampledRows = idx.Length;
         st.Step = StepIndex;
+    }
+
+    // Captured statistics are read by the optimizer after backward, but the gathers above are backward temporaries
+    // whose pooled buffers are recycled within the same backward pass. Copy them into buffers the capture owns,
+    // allocated outside any arena or scope and reused across steps (stable addresses for replayed graphs).
+    private static Tensor<T> Store(Tensor<T>? slot, Tensor<T> src, IEngine engine)
+    {
+        if (slot is null || !slot._shape.AsSpan().SequenceEqual(src._shape))
+        {
+            using (TensorArena.Suspend())
+            using (TensorScope.Suspend())
+                slot = new Tensor<T>((int[])src._shape.Clone());
+        }
+        engine.TensorCopy(src, slot);
+        return slot;
+    }
+
+    private static Tensor<T>? ActivationDerivative(Tensor<T>? z, FusedActivationType activation, IEngine engine)
+    {
+        if (z is null || activation == FusedActivationType.None) return null;
+        var ones = engine.TensorAddScalar(engine.TensorMultiplyScalar(z, MathHelper.GetNumericOperations<T>().Zero),
+            MathHelper.GetNumericOperations<T>().One);
+        switch (activation)
+        {
+            case FusedActivationType.ReLU: return engine.ReluBackward(ones, z);
+            case FusedActivationType.Sigmoid: return engine.SigmoidBackward(ones, engine.Sigmoid(z));
+            case FusedActivationType.Tanh: return engine.TanhBackward(ones, engine.Tanh(z));
+            case FusedActivationType.GELU: return engine.GeluBackward(ones, z);
+            case FusedActivationType.Swish: return engine.SwishBackward(ones, z);
+            default: return null;
+        }
+    }
+
+    /// <summary>Identity of the buffer a tensor reads (views of one buffer compare equal).</summary>
+    private readonly struct BufferKey : IEquatable<BufferKey>
+    {
+        private readonly object _storage;
+        private readonly int _offset, _length;
+        private BufferKey(object storage, int offset, int length) { _storage = storage; _offset = offset; _length = length; }
+        internal static BufferKey Of(Tensor<T> t) => new(t.StorageIdentity, t._storageOffset, t.Length);
+        public bool Equals(BufferKey o) => ReferenceEquals(_storage, o._storage) && _offset == o._offset && _length == o._length;
+        public override bool Equals(object? obj) => obj is BufferKey o && Equals(o);
+        public override int GetHashCode() => RuntimeHelpers.GetHashCode(_storage) * 31 + _offset * 7 + _length;
     }
 
     /// <summary>Stops watching every weight of this capture.</summary>

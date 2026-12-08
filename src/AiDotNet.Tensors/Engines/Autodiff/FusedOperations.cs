@@ -41,7 +41,7 @@ public static class FusedOperations<T>
             {
                 var x = inp[0];
                 var w = inp[1];
-                LayerStatisticsCapture<T>.OnLinearBackward(w, x, outp, gradOutput, eng);
+                LayerStatisticsCapture<T>.OnLinearBackward(w, x, outp, gradOutput, eng, null, outp, FusedActivationType.None);
 
                 // dWeight = input^T @ gradOutput
                 var inputT = eng.TensorTranspose(x);
@@ -92,7 +92,7 @@ public static class FusedOperations<T>
 
                 var x = inp[0];
                 var w = inp[1];
-                LayerStatisticsCapture<T>.OnLinearBackward(w, x, (Tensor<T>)savedState![0], reluGrad, eng);
+                LayerStatisticsCapture<T>.OnLinearBackward(w, x, (Tensor<T>)savedState![0], reluGrad, eng, null, outp, FusedActivationType.ReLU);
 
                 var inputT = eng.TensorTranspose(x);
                 var gradWeight = eng.TensorMatMul(inputT, reluGrad);

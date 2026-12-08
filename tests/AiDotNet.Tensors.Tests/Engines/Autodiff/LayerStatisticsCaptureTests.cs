@@ -85,7 +85,7 @@ public class LayerStatisticsCaptureTests
         var x = Rnd(new[] { Rows, In }, 11);
         var w = Rnd(new[] { In, Out }, 12);
         var r = Rnd(new[] { Rows, Out }, 13);
-        using var cap = new LayerStatisticsCapture<float>(Sample);
+        using var cap = new LayerStatisticsCapture<float>(Sample, 12345);
         cap.Watch(w);
         for (int step = 0; step < 2; step++)
         {
@@ -121,7 +121,7 @@ public class LayerStatisticsCaptureTests
         var x = Rnd(new[] { Rows, In }, 21);
         var w = Rnd(new[] { In, Out }, 22);
         var other = Rnd(new[] { In, Out }, 23);
-        var cap = new LayerStatisticsCapture<float>(Sample);
+        var cap = new LayerStatisticsCapture<float>(Sample, 12345);
         cap.Watch(other);
         cap.BeginStep();
         using (var tape = new GradientTape<float>())
@@ -129,10 +129,60 @@ public class LayerStatisticsCaptureTests
         Assert.False(cap.Statistics.ContainsKey(w));
         Assert.Null(cap.Statistics[other].InputRows);
         cap.Dispose();
-        using var cap2 = new LayerStatisticsCapture<float>(Sample);
+        using var cap2 = new LayerStatisticsCapture<float>(Sample, 12345);
         cap2.Watch(other); // a disposed capture releases its weights
-        Assert.Throws<InvalidOperationException>(() => new LayerStatisticsCapture<float>(Sample).Watch(other));
+        Assert.Throws<InvalidOperationException>(() => new LayerStatisticsCapture<float>(Sample, 12345).Watch(other));
     }
+
+    [Theory]
+    [InlineData(FusedActivationType.Sigmoid)]
+    [InlineData(FusedActivationType.ReLU)]
+    [InlineData(FusedActivationType.GELU)]
+    public void TwoLayerBlock_PairsFeeder_AndRecordsActivationDerivative(FusedActivationType act)
+    {
+        var engine = new CpuEngine();
+        var x = Rnd(new[] { Rows, In }, 31);
+        var w1 = Rnd(new[] { In, Out }, 32);
+        var b1 = Rnd(new[] { Out }, 33);
+        var w2 = Rnd(new[] { Out, 3 }, 34);
+        var r = Rnd(new[] { Rows, 3 }, 35);
+        using var cap = new LayerStatisticsCapture<float>(Sample, seed: 3);
+        cap.Watch(w1);
+        cap.Watch(w2);
+        cap.BeginStep();
+        using (var tape = new GradientTape<float>())
+        {
+            var h = engine.FusedLinear(x, w1, b1, act);
+            var y = engine.TensorMatMul(h, w2);
+            tape.ComputeGradients(engine.ReduceSum(engine.TensorMultiply(y, r), null), new[] { w1, w2 });
+        }
+        var s1 = cap.Statistics[w1];
+        var s2 = cap.Statistics[w2];
+        Assert.Same(w1, s2.Feeder);
+        Assert.Null(s1.Feeder);
+        Assert.Equal(act, s1.Activation);
+        var zs = Arr(s1.PreActivationRows);
+        var ds = Arr(s1.ActivationDerivativeRows);
+        for (int i = 0; i < zs.Length; i++)
+        {
+            double z = zs[i];
+            double e = act switch
+            {
+                FusedActivationType.Sigmoid => Sig(z) * (1 - Sig(z)),
+                FusedActivationType.ReLU => z > 0 ? 1.0 : 0.0,
+                _ => (GeluAt(z + 1e-3) - GeluAt(z - 1e-3)) / 2e-3,
+            };
+            Assert.Equal(e, ds[i], 2);
+        }
+        // shared sample index: the upper layer's input rows are the activated lower-layer rows
+        var xs2 = Arr(s2.InputRows);
+        var hs = engine.FusedLinear(s1.InputRows ?? x, w1, b1, act).ToArray();
+        for (int i = 0; i < xs2.Length; i++) Assert.Equal(hs[i], xs2[i], 4);
+        cap.EndStep();
+    }
+
+    private static double GeluAt(double z) => 0.5 * z * (1 + Tanh(Math.Sqrt(2 / Math.PI) * (z + 0.044715 * z * z * z)));
+    private static double Tanh(double v) => Math.Tanh(v);
 
     private static double Sig(double z) => 1.0 / (1.0 + Math.Exp(-z));
 

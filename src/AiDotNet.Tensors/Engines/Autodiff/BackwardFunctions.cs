@@ -1193,7 +1193,7 @@ internal static partial class BackwardFunctions<T>
         bool needsInputGradient = DifferentiableOps.IsGradientRequired(inputs[0]);
         bool needsWeightGradient = DifferentiableOps.IsGradientRequired(inputs[1]);
         if (!needsInputGradient && !needsWeightGradient) return;
-        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], output, gradOutput, engine);
+        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], output, gradOutput, engine, null, output, FusedActivationType.None);
 
         // Requested-source training commonly crosses a frozen linear projection to reach an
         // earlier activation. The historical kernels still formed BOTH full GEMMs and merely let
@@ -7034,7 +7034,7 @@ internal static partial class BackwardFunctions<T>
         if (TrySecondOrderFusedLinear(gradOutput, inputs, engine, grads, FusedLinearActivation.ReLU)) return;
         var preActivation = (Tensor<T>)savedState[0];
         if (LayerStatisticsCapture<T>.IsWatched(inputs[1]))
-            LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], preActivation, engine.ReluBackward(gradOutput, preActivation), engine);
+            LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], preActivation, engine.ReluBackward(gradOutput, preActivation), engine, null, output, FusedActivationType.ReLU);
 
         // Fused fast path: ReLU mask + transposed GEMM in minimal allocations.
         // Same parallel-SimdGemm preference as the other fused-linear backward
@@ -7201,7 +7201,7 @@ internal static partial class BackwardFunctions<T>
     {
         if (TrySecondOrderFusedLinear(gradOutput, inputs, engine, grads, FusedLinearActivation.Sigmoid)) return;
         var maskedGrad = engine.SigmoidBackward(gradOutput, output);
-        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], null, maskedGrad, engine, inputs.Length > 2 ? inputs[2] : null);
+        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], null, maskedGrad, engine, inputs.Length > 2 ? inputs[2] : null, output, FusedActivationType.Sigmoid);
         if (typeof(T) == typeof(float) && inputs[0].Rank == 2 && GradientTape<T>.Current is null
             // PR #638: skip the GetDataArray()-downloading fast path during CUDA-graph capture (route to the
             // resident engine fallback) — capture-safety for Sigmoid/Tanh/GELU/Swish FFN backward, not just ReLU.
@@ -7223,7 +7223,7 @@ internal static partial class BackwardFunctions<T>
     {
         if (TrySecondOrderFusedLinear(gradOutput, inputs, engine, grads, FusedLinearActivation.Tanh)) return;
         var maskedGrad = engine.TanhBackward(gradOutput, output);
-        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], null, maskedGrad, engine, inputs.Length > 2 ? inputs[2] : null);
+        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], null, maskedGrad, engine, inputs.Length > 2 ? inputs[2] : null, output, FusedActivationType.Tanh);
         if (typeof(T) == typeof(float) && inputs[0].Rank == 2 && GradientTape<T>.Current is null
             // PR #638: skip the GetDataArray()-downloading fast path during CUDA-graph capture (route to the
             // resident engine fallback) — capture-safety for Sigmoid/Tanh/GELU/Swish FFN backward, not just ReLU.
@@ -7246,7 +7246,7 @@ internal static partial class BackwardFunctions<T>
         if (TrySecondOrderFusedLinear(gradOutput, inputs, engine, grads, FusedLinearActivation.GELU)) return;
         var preActivation = (Tensor<T>)savedState[0];
         var maskedGrad = engine.GeluBackward(gradOutput, preActivation);
-        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], preActivation, maskedGrad, engine);
+        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], preActivation, maskedGrad, engine, null, output, FusedActivationType.GELU);
         if (typeof(T) == typeof(float) && inputs[0].Rank == 2 && GradientTape<T>.Current is null
             // PR #638: skip the GetDataArray()-downloading fast path during CUDA-graph capture (route to the
             // resident engine fallback) — capture-safety for Sigmoid/Tanh/GELU/Swish FFN backward, not just ReLU.
@@ -7269,7 +7269,7 @@ internal static partial class BackwardFunctions<T>
         if (TrySecondOrderFusedLinear(gradOutput, inputs, engine, grads, FusedLinearActivation.Swish)) return;
         var preActivation = (Tensor<T>)savedState[0];
         var maskedGrad = engine.SwishBackward(gradOutput, preActivation);
-        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], preActivation, maskedGrad, engine);
+        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], preActivation, maskedGrad, engine, null, output, FusedActivationType.Swish);
         if (typeof(T) == typeof(float) && inputs[0].Rank == 2 && GradientTape<T>.Current is null
             // PR #638: skip the GetDataArray()-downloading fast path during CUDA-graph capture (route to the
             // resident engine fallback) — capture-safety for Sigmoid/Tanh/GELU/Swish FFN backward, not just ReLU.
@@ -9277,7 +9277,7 @@ internal static partial class BackwardFunctions<T>
             capturePre = activation == FusedActivationType.ReLU ? null : preActivation;
         }
 
-        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], capturePre, gradOutput, engine, inputs.Length > 2 ? inputs[2] : null);
+        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], capturePre, gradOutput, engine, inputs.Length > 2 ? inputs[2] : null, output, savedState is { Length: >= 1 } ? (FusedActivationType)savedState[0] : FusedActivationType.None);
         FusedLinearBackwardCore(gradOutput, inputs, output, savedState ?? Array.Empty<object>(), engine, grads);
     }
 
