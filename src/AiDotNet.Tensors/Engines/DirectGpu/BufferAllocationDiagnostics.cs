@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -20,13 +21,20 @@ internal static class BufferAllocationDiagnostics
     internal static bool IsInsideRequest => RequestRecorder.IsInside;
 
     // Keep diagnostics from changing a backend's existing null-validation order or exception type.
-    internal static long Primitive32Bytes(Array? data) => data is null ? 0 : (long)data.Length * sizeof(float);
+    internal static long Primitive32Bytes([ReadOnlyOperand] Array? data) => data is null ? 0 : (long)data.Length * sizeof(float);
 
     internal static T Observe<T>(string backend, long bytes, Func<T> allocate)
         => Recorder.Observe(backend, bytes, allocate);
 
     internal static TResult Observe<TState, TResult>(string backend, long bytes, TState state, Func<TState, TResult> allocate)
         => Recorder.Observe(backend, bytes, state, allocate);
+
+    /// <summary>
+    /// The scope form of <see cref="Observe{TState, TResult}"/>, for a request whose arguments must stay in the calling
+    /// method (read-only host data the analyzer follows there, and no closure on the allocation path):
+    /// <c>using var request = Begin(...); return request.Complete(Allocate(...));</c>.
+    /// </summary>
+    internal static RequestRecorder.Request Begin(string backend, long bytes) => Recorder.Begin(backend, bytes);
 
     internal static void RecordCudaNativeApiRequest(long bytes)
     {
@@ -170,6 +178,36 @@ internal static class BufferAllocationDiagnostics
                 return result;
             }
             finally { t_depth--; }
+        }
+
+        internal Request Begin(string backend, long bytes)
+        {
+            bool outermost = t_depth++ == 0;
+            return new Request(this, backend, bytes, outermost);
+        }
+
+        /// <summary>One request in progress; counted by <see cref="Complete{T}"/>, closed by Dispose.</summary>
+        internal readonly struct Request : IDisposable
+        {
+            private readonly RequestRecorder _owner;
+            private readonly string _backend;
+            private readonly long _bytes;
+            private readonly bool _outermost;
+
+            internal Request(RequestRecorder owner, string backend, long bytes, bool outermost)
+            {
+                _owner = owner; _backend = backend; _bytes = bytes; _outermost = outermost;
+            }
+
+            /// <summary>Counts the successful request and passes its result through.</summary>
+            internal T Complete<T>(T result)
+            {
+                // Only successful, positive-size requests count. An OOM/invalid argument leaves no allocation.
+                if (_outermost && _bytes > 0) _owner._totals.GetOrAdd(_backend, _ => new Totals()).Add(_bytes);
+                return result;
+            }
+
+            public void Dispose() => t_depth--;
         }
 
         internal Dictionary<string, Totals> Snapshot() => new(_totals);

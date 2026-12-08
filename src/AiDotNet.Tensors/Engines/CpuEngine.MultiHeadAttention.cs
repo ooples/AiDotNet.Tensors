@@ -123,10 +123,12 @@ public partial class CpuEngine
             var capturedMask = mask;
             var savedState = new object[PlanFormatConstants.MultiHeadAttentionSavedStateCount];
             savedState[PlanFormatConstants.MultiHeadAttentionNumHeadsStateIndex] = numHeads;
-            savedState[PlanFormatConstants.MultiHeadAttentionMaskDataStateIndex] =
-                mask is null ? null! : mask.GetFlattenedData();
-            savedState[PlanFormatConstants.MultiHeadAttentionMaskShapeStateIndex] =
-                mask is null ? null! : (int[])mask._shape.Clone();
+            if (mask is not null)
+            {
+                // A snapshot: the saved state is serialized with the plan and rebuilt into a tensor of its own.
+                savedState[PlanFormatConstants.MultiHeadAttentionMaskDataStateIndex] = mask.ReadFlattened().ToArray();
+                savedState[PlanFormatConstants.MultiHeadAttentionMaskShapeStateIndex] = (int[])mask._shape.Clone();
+            }
             return scope.RecordVariadic(
                 LazyNodeType.MultiHeadAttentionForward,
                 "MultiHeadAttentionForward",
@@ -284,8 +286,8 @@ public partial class CpuEngine
             // weight once (cheap: dModel*3*dModel = ~48 KB at the AIsEval shape),
             // then ONE GEMM input[B*seq, dModel] @ fusedW[dModel, 3*dModel] ->
             // qkvFlat[B*seq, 3*dModel]. Each output row is [q|k|v].
-            var inputArray = input.GetReadOnlyDataArray();
-            var inputSpan = inputArray.AsSpan(0, totalRows * dModel);
+            var inputArray = ReadOnlyKernelArray.Of(input.ReadRealized());
+            ReadOnlySpan<float> inputSpan = inputArray.AsSpan(0, totalRows * dModel);
             int batchSeqRows = totalRows;
             if (hasQuantizedProjection)
             {
@@ -379,7 +381,7 @@ public partial class CpuEngine
 
     /// <summary>Projects one MHA matrix without dequantizing a streamed weight.</summary>
     private static void ProjectMhaFloat(
-        float[] input,
+        [ReadOnlyOperand] float[] input,
         Tensor<float> weight,
         StreamingInt8Weight? q8,
         StreamingInt4Weight? q4,
@@ -655,7 +657,7 @@ public partial class CpuEngine
 
     [MethodImpl(Hot)]
     internal static void MultiHeadAttentionBatchFused(
-        float[] input, float[] fusedW, Tensor<float> outWeight, Tensor<bool>? mask, float[] output,
+        [ReadOnlyOperand] float[] input, float[] fusedW, Tensor<float> outWeight, Tensor<bool>? mask, float[] output,
         int batch, int seq, int dModel, int heads, int dHead)
     {
         int dModel3 = 3 * dModel;
@@ -754,16 +756,16 @@ public partial class CpuEngine
         var output = AutoTensorCache.RentOrAllocate<double>(new[] { batch, seqLen, dModel });
         try
         {
-            var inArr = input.GetFlattenedData();
-            var qW = qWeight.GetFlattenedData();
-            var kW = kWeight.GetFlattenedData();
-            var vW = vWeight.GetFlattenedData();
-            var oW = outWeight.GetFlattenedData();
+            var inArr = ReadOnlyKernelArray.Of(input.ReadFlattened());
+            var qW = ReadOnlyKernelArray.Of(qWeight.ReadFlattened());
+            var kW = ReadOnlyKernelArray.Of(kWeight.ReadFlattened());
+            var vW = ReadOnlyKernelArray.Of(vWeight.ReadFlattened());
+            var oW = ReadOnlyKernelArray.Of(outWeight.ReadFlattened());
             var inMem = new ReadOnlyMemory<double>(inArr, 0, proj);
 
             // Q/K/V = input[totalRows, dModel] @ W[dModel, dModel]. MultiplyBlocked accumulates into C,
             // so the (un-zeroed) pooled destination must be cleared first.
-            void Project(double[] w, double[] dst)
+            void Project([ReadOnlyOperand] double[] w, double[] dst)
             {
                 Array.Clear(dst, 0, proj);
                 MatrixMultiplyHelper.MultiplyBlocked(ops, inMem,

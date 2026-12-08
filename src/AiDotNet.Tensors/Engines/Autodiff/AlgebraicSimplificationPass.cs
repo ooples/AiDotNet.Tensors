@@ -49,8 +49,8 @@ internal static class AlgebraicSimplificationPass
             int m = gradOutput._shape[0];
             int n = gradOutput._shape[1];
             var biasGradArr = new float[n];
-            using var gArrLease = gradOutput.LeaseArray();
-            var gArr = (float[])(object)gArrLease.Array;
+            using var gArrLease = gradOutput.LeaseReadMemory();
+            var gArr = (float[])(object)ReadOnlyKernelArray.Of(gArrLease.Memory);
             fixed (float* pG = gArr, pB = biasGradArr)
             {
                 for (int row = 0; row < m; row++)

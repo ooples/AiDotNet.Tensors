@@ -145,7 +145,7 @@ internal static class FloatGradientSweep
                     plan.Step();
                     var compiled = new Dictionary<Tensor<float>, float[]>();
                     for (int i = 0; i < parameters.Length; i++)
-                        compiled[parameters[i]] = plan.Gradients[i].GetFlattenedData().ToArray();
+                        compiled[parameters[i]] = plan.Gradients[i].ReadFlattened().ToArray();
                     var bad = Compare(parameters, tapeGrads, p => compiled[p], "tape", "compiled");
                     if (bad is null) r.CompiledOk++;
                     else r.CompiledFailures.Add($"{id}: {bad}");
@@ -185,7 +185,7 @@ internal static class FloatGradientSweep
             var output = DifferentiableOpsGradCheckSweep.InvokeOutput<float>(engine, m, args);
             var grads = tape.ComputeGradients(engine.ReduceSum(output, null), inputs);
             return inputs.Where(x => grads.TryGetValue(x, out var g) && g is not null)
-                .ToDictionary(x => x, x => grads[x].GetFlattenedData().ToArray());
+                .ToDictionary(x => x, x => grads[x].ReadFlattened().ToArray());
         }
         finally
         {
@@ -213,7 +213,7 @@ internal static class FloatGradientSweep
             var result = new Dictionary<Tensor<float>, float[]>();
             for (int i = 0; i < floatInputs.Length; i++)
                 if (grads.TryGetValue(doubleInputs[i], out var g) && g is not null)
-                    result[floatInputs[i]] = g.GetFlattenedData().Select(v => (float)v).ToArray();
+                    result[floatInputs[i]] = g.ReadFlattened().ToArray().Select(v => (float)v).ToArray();
             return parameters.All(result.ContainsKey) ? result : null;
         }
         catch
@@ -272,7 +272,7 @@ internal static class FloatGradientSweep
         Tensor<float> Convert(Tensor<double> t)
         {
             if (!map.TryGetValue(t, out var f))
-                map[t] = f = new Tensor<float>(t.GetFlattenedData().Select(v => (float)v).ToArray(), t.Shape.ToArray());
+                map[t] = f = new Tensor<float>(t.ReadFlattened().ToArray().Select(v => (float)v).ToArray(), t.Shape.ToArray());
             return f;
         }
 

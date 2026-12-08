@@ -61,7 +61,7 @@ public class CompiledMixedPlanGradientZeroingTests
             {
                 var loss = Forward(engine, x, k1, b1, k2, b2, w, coef, graph: false);
                 var g = t.ComputeGradients(loss, parameters);
-                tape = Array.ConvertAll(parameters, p => (float[])g[p].GetFlattenedData().Clone());
+                tape = Array.ConvertAll(parameters, p => g[p].ReadFlattened().ToArray());
             }
 
             ICompiledTrainingPlan<float> plan;

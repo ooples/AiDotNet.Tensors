@@ -1153,10 +1153,10 @@ internal static partial class BackwardFunctions<T>
         if (typeof(T) == typeof(float))
         {
             var gradA = AutoTensorCache.RentOrAllocate<T>(new[] { M, K });
-            using var dCLease = gradOutput.LeaseArray();
-            var dC = (float[])(object)dCLease.Array;
-            using var bTLease = bTransposed.LeaseArray();
-            var bT = (float[])(object)bTLease.Array;
+            using var dCLease = gradOutput.LeaseReadMemory();
+            var dC = (float[])(object)ReadOnlyKernelArray.Of(dCLease.Memory);
+            using var bTLease = bTransposed.LeaseReadMemory();
+            var bT = (float[])(object)ReadOnlyKernelArray.Of(bTLease.Memory);
             using var gALease = gradA.LeaseArray();
             var gA = (float[])(object)gALease.Array;
             // gradA[M,K] = dC[M,N] · Bᵀ[N,K]. Bᵀ pre-packed as the "B" of this GEMM,
@@ -1169,10 +1169,10 @@ internal static partial class BackwardFunctions<T>
         if (typeof(T) == typeof(double))
         {
             var gradA = AutoTensorCache.RentOrAllocate<T>(new[] { M, K });
-            using var dCLease = gradOutput.LeaseArray();
-            var dC = (double[])(object)dCLease.Array;
-            using var bTLease = bTransposed.LeaseArray();
-            var bT = (double[])(object)bTLease.Array;
+            using var dCLease = gradOutput.LeaseReadMemory();
+            var dC = (double[])(object)ReadOnlyKernelArray.Of(dCLease.Memory);
+            using var bTLease = bTransposed.LeaseReadMemory();
+            var bT = (double[])(object)ReadOnlyKernelArray.Of(bTLease.Memory);
             using var gALease = gradA.LeaseArray();
             var gA = (double[])(object)gALease.Array;
             var opts = new Engines.BlasManaged.BlasOptions<double> { PackedB = prePackedBT };
@@ -3029,8 +3029,8 @@ internal static partial class BackwardFunctions<T>
         // whole reason this op exists — so the int[] we build here MUST
         // mirror exactly what the forward Custom op read on the same Step.
         int n = capturedFloatIdx.Length;
-        using var floatDataLease = capturedFloatIdx.LeaseArray();
-        var floatData = floatDataLease.Array;
+        using var floatDataLease = capturedFloatIdx.LeaseReadMemory();
+        var floatData = ReadOnlyKernelArray.Of(floatDataLease.Memory);
         var nops = MathHelper.GetNumericOperations<T>();
         var idxLong = new long[n];
         for (int i = 0; i < n; i++)
@@ -3070,10 +3070,10 @@ internal static partial class BackwardFunctions<T>
         var logP = inputs[0];                            // [B, V]
         int B = capturedTarget.Length;
         var nops = MathHelper.GetNumericOperations<T>();
-        using var goLease = gradOutput.LeaseArray();
-        var go = goLease.Array;              // [B]
-        using var tgLease = capturedTarget.LeaseArray();
-        var tg = tgLease.Array;          // [B] live
+        using var goLease = gradOutput.LeaseReadMemory();
+        var go = ReadOnlyKernelArray.Of(goLease.Memory);              // [B]
+        using var tgLease = capturedTarget.LeaseReadMemory();
+        var tg = ReadOnlyKernelArray.Of(tgLease.Memory);          // [B] live
         var gradLogP = new Tensor<T>(logP._shape);       // zeros [B,V]
         using var glLease = gradLogP.LeaseArray();
         var gl = glLease.Array;
@@ -3845,7 +3845,7 @@ internal static partial class BackwardFunctions<T>
         for (int i = 0; i < inputShape.Length; i++) total *= inputShape[i];
         var data = new T[total];
         var grad = new Tensor<T>(data, inputShape);
-        var goutData = gradOutput.GetFlattenedData();
+        var goutData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var goutShape = gradOutput._shape;
         int sourceTotal = gradOutput.Length;
 
@@ -4051,7 +4051,7 @@ internal static partial class BackwardFunctions<T>
             int slices = inputs[0]._shape[ax];
             if (indices.Rank != 1 || indices.Length != slices)
             {
-                var idx = indices.GetFlattenedData();
+                var idx = indices.ReadFlattened().Span;
                 var perSlice = new int[slices];
                 for (int d = 0; d < slices; d++) perSlice[d] = idx[d % idx.Length];
                 indices = new Tensor<int>(perSlice, new[] { slices });
@@ -4104,7 +4104,7 @@ internal static partial class BackwardFunctions<T>
         int count = shape[axis], outer = 1, inner = 1;
         for (int d = 0; d < axis; d++) outer *= shape[d];
         for (int d = axis + 1; d < shape.Length; d++) inner *= shape[d];
-        var overwritten = FindOverwrittenWrites(indices.GetFlattenedData(), indices.Length, outer, count, inner);
+        var overwritten = FindOverwrittenWrites(indices.ReadFlattened().Span, indices.Length, outer, count, inner);
         if (overwritten is null) return null;
         var ops = MathHelper.GetNumericOperations<T>();
         var mask = new T[overwritten.Length];
@@ -4116,7 +4116,7 @@ internal static partial class BackwardFunctions<T>
     /// Marks each index entry that a later entry of its fibre overwrites (walking each fibre from its last write back);
     /// null when no fibre repeats an index.
     /// </summary>
-    private static bool[]? FindOverwrittenWrites(int[] index, int length, int outer, int count, int inner)
+    private static bool[]? FindOverwrittenWrites(ReadOnlySpan<int> index, int length, int outer, int count, int inner)
     {
         bool[]? overwritten = null;
         var seen = new HashSet<int>();
@@ -6371,10 +6371,10 @@ internal static partial class BackwardFunctions<T>
         CpuEngine.CDistBatchLayout(x1._shape, x2._shape, out var base1, out var base2);
         var gradX1 = TensorPool<T>.RentZeroed(x1._shape);
         var gradX2 = TensorPool<T>.RentZeroed(x2._shape);
-        var a = x1.GetFlattenedData();
-        var b = x2.GetFlattenedData();
-        var dist = output.GetFlattenedData();
-        var go = gradOutput.GetFlattenedData();
+        var a = x1.ReadFlattened().Span;
+        var b = x2.ReadFlattened().Span;
+        var dist = output.ReadFlattened().Span;
+        var go = gradOutput.ReadFlattened().Span;
 
         // A broadcast batch maps several output matrices to one input matrix, whose gradient sums over them.
         for (int bi = 0; bi < base1.Length; bi++)
@@ -6712,8 +6712,8 @@ internal static partial class BackwardFunctions<T>
             return;
         }
         var inputGrad = TensorPool<T>.RentZeroed(inputs[0]._shape);
-        using var gradDataLease = gradOutput.LeaseArray();
-        var gradData = gradDataLease.Array;
+        using var gradDataLease = gradOutput.LeaseReadMemory();
+        var gradData = ReadOnlyKernelArray.Of(gradDataLease.Memory);
         using var resultDataLease = inputGrad.LeaseArray();
         var resultData = resultDataLease.Array;
         for (int i = 0; i < argmax.Length; i++)
@@ -8601,7 +8601,7 @@ internal static partial class BackwardFunctions<T>
         if (CreatesGraph)
         {
             // Each source row reads its group's gradient divided by the group size: a recorded sparse map.
-            var countData = counts.GetFlattenedData();
+            var countData = counts.ReadFlattened().Span;
             var (to, from, groups) = ScatterRows(indices, sourceShape, gradOutput._shape[scatterDim], scatterDim);
             var coef = new double[to.Length];
             for (int k = 0; k < coef.Length; k++)
@@ -8623,7 +8623,7 @@ internal static partial class BackwardFunctions<T>
     // the wrong elements (and out of range).
     private static (int[] Source, int[] Output, int[] Group) ScatterRows(Tensor<int> indices, int[] sourceShape, int outputDimSize, int dim = 0)
     {
-        var idx = indices.GetFlattenedData();
+        var idx = indices.ReadFlattened().Span;
         int rows = sourceShape[dim];
         int inner = 1;
         for (int d = dim + 1; d < sourceShape.Length; d++) inner *= sourceShape[d];
@@ -8715,7 +8715,7 @@ internal static partial class BackwardFunctions<T>
         => TryCompositeBackward(gradOutput, inputs, engine, grads, e =>
             {
                 var shape = softmaxSource._shape;
-                var idx = indices.GetFlattenedData();
+                var idx = indices.ReadFlattened().Span;
                 int groupCount = 0;
                 for (int i = 0; i < idx.Length; i++) groupCount = Math.Max(groupCount, idx[i] + 1);
                 var (src, dst, _) = ScatterRows(indices, shape, groupCount, scatterDim);
@@ -8742,11 +8742,11 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
-        var indices = savedState[0] is Tensor<int> idxTensor
-            ? idxTensor.GetFlattenedData()
+        ReadOnlySpan<int> indices = savedState[0] is Tensor<int> idxTensor
+            ? idxTensor.ReadFlattened().Span
             : (int[])savedState[0];
         var axis = (int)savedState[1];
-        var scatterIndices = savedState[0] as Tensor<int> ?? new Tensor<int>((int[])indices.Clone(), new[] { indices.Length });
+        var scatterIndices = savedState[0] as Tensor<int> ?? new Tensor<int>(indices.ToArray(), new[] { indices.Length });
         if (inputs.Length >= 2
             && CreatesGraph && ScatterBackwardCreateGraph(gradOutput, inputs, output, savedState, engine, grads, scatterIndices, axis))
             return;
@@ -8800,7 +8800,7 @@ internal static partial class BackwardFunctions<T>
         if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
 
         // dL/dvalues = gather from gradOutput at indices
-        var gradValues = engine.Gather(gradOutput, new Tensor<int>(new[] { indices.Length }, new Vector<int>(indices)), axis);
+        var gradValues = engine.Gather(gradOutput, new Tensor<int>(new[] { indices.Length }, new Vector<int>(indices.ToArray())), axis);
         var overwritten = OverwrittenIndexPositions(indices);
         if (overwritten.Length > 0)
         {
@@ -8837,7 +8837,7 @@ internal static partial class BackwardFunctions<T>
     /// j' &gt; j). The forward is last-write-wins, so those source entries never reach the output and their gradient is
     /// zero. Empty when the indices are distinct, which is the common case.
     /// </summary>
-    internal static int[] OverwrittenIndexPositions(int[] indices)
+    internal static int[] OverwrittenIndexPositions(ReadOnlySpan<int> indices)
     {
         var seen = new HashSet<int>();
         var overwritten = new List<int>();
@@ -9068,7 +9068,7 @@ internal static partial class BackwardFunctions<T>
             return;
         // Sum every `repeats` consecutive elements along axis
         var grad = new Tensor<T>(inputShape);
-        var gradData = gradOutput.GetFlattenedData();
+        var gradData = gradOutput.ReadFlattened().Span;
         using var resultDataLease = grad.LeaseArray();
         var resultData = resultDataLease.Array;
 
@@ -9399,9 +9399,9 @@ internal static partial class BackwardFunctions<T>
             int K = inputs[0]._shape[1]; // in_features
             int N = inputs[1]._shape[1]; // out_features
 
-            var gArr = (double[])(object)gradOutput.GetDataArray();
-            var inArr = (double[])(object)inputs[0].GetDataArray();
-            var wArr = (double[])(object)inputs[1].GetDataArray();
+            var gArr = (double[])(object)ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+            var inArr = (double[])(object)ReadOnlyKernelArray.Of(inputs[0].ReadFlattened());
+            var wArr = (double[])(object)ReadOnlyKernelArray.Of(inputs[1].ReadFlattened());
 
             var inputGrad = Helpers.AutoTensorCache.RentOrAllocate<T>(inputs[0]._shape);
             var weightGrad = Helpers.AutoTensorCache.RentOrAllocate<T>(inputs[1]._shape);
@@ -9728,10 +9728,10 @@ internal static partial class BackwardFunctions<T>
 
         if (typeof(T) == typeof(double))
         {
-            using var gradLease = gradOutput.LeaseArray();
-            var grad = (double[])(object)gradLease.Array;
-            var input = (double[])(object)inputs[0].GetDataArray();
-            var weight = (double[])(object)inputs[1].GetDataArray();
+            using var gradLease = gradOutput.LeaseReadMemory();
+            var grad = (double[])(object)ReadOnlyKernelArray.Of(gradLease.Memory);
+            var input = (double[])(object)ReadOnlyKernelArray.Of(inputs[0].ReadFlattened());
+            var weight = (double[])(object)ReadOnlyKernelArray.Of(inputs[1].ReadFlattened());
             var options = new Engines.BlasManaged.BlasOptions<double>
             {
                 PackingMode = Engines.BlasManaged.PackingMode.DisableAutotune
@@ -10951,7 +10951,7 @@ internal static partial class BackwardFunctions<T>
             }
             // Source gradient on the device too, or fall through so the host computes both consistently.
             if (gpu.TryIndexCopySourceGradOnDevice(gradOutput, axis, indices,
-                    OverwrittenIndexPositions(indices.GetFlattenedData())) is { } deviceSourceGrad)
+                    OverwrittenIndexPositions(indices.ReadFlattened().Span)) is { } deviceSourceGrad)
             {
                 if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, deviceInputGrad, engine);
                 if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], deviceSourceGrad, engine);
@@ -12936,8 +12936,8 @@ internal static partial class BackwardFunctions<T>
             return;
 
         var numOps = MathHelper.GetNumericOperations<T>();
-        using var gradDataLease = gradOutput.LeaseArray();
-        var gradData = gradDataLease.Array;
+        using var gradDataLease = gradOutput.LeaseReadMemory();
+        var gradData = ReadOnlyKernelArray.Of(gradDataLease.Memory);
         int batchSize = gradOutput.Length / (numFreqs * 2);
 
         var result = new Tensor<T>(input._shape);
@@ -13032,8 +13032,8 @@ internal static partial class BackwardFunctions<T>
             return;
 
         var numOps = MathHelper.GetNumericOperations<T>();
-        using var gradDataLease = gradOutput.LeaseArray();
-        var gradData = gradDataLease.Array;
+        using var gradDataLease = gradOutput.LeaseReadMemory();
+        var gradData = ReadOnlyKernelArray.Of(gradDataLease.Memory);
         int batchSize = gradOutput.Length / outputLength;
 
         var result = new Tensor<T>(input._shape);
@@ -13303,14 +13303,14 @@ internal static partial class BackwardFunctions<T>
         int numFrames = magnitude._shape[^1];
         int batchSize = magnitude.Length / (numFreqs * numFrames);
 
-        using var gradDataLease = gradOutput.LeaseArray();
-        var gradData = gradDataLease.Array;
-        using var magDataLease = magnitude.LeaseArray();
-        var magData = magDataLease.Array;
-        using var phaseDataLease = phase.LeaseArray();
-        var phaseData = phaseDataLease.Array;
-        using var windowDataLease = window.LeaseArray();
-        var windowData = windowDataLease.Array;
+        using var gradDataLease = gradOutput.LeaseReadMemory();
+        var gradData = ReadOnlyKernelArray.Of(gradDataLease.Memory);
+        using var magDataLease = magnitude.LeaseReadMemory();
+        var magData = ReadOnlyKernelArray.Of(magDataLease.Memory);
+        using var phaseDataLease = phase.LeaseReadMemory();
+        var phaseData = ReadOnlyKernelArray.Of(phaseDataLease.Memory);
+        using var windowDataLease = window.LeaseReadMemory();
+        var windowData = ReadOnlyKernelArray.Of(windowDataLease.Memory);
 
         var gradMagnitude = new Tensor<T>(magnitude._shape);
         var gradPhase = new Tensor<T>(magnitude._shape);
@@ -13505,12 +13505,12 @@ internal static partial class BackwardFunctions<T>
         int paddedLength = origLength + 2 * padAmount;
         int batchSize = gradMagnitude.Length / (numFreqs * numFrames);
 
-        using var gradDataLease = gradMagnitude.LeaseArray();
-        var gradData = gradDataLease.Array;
-        using var phaseDataLease = phase.LeaseArray();
-        var phaseData = phaseDataLease.Array;
-        using var windowDataLease = window.LeaseArray();
-        var windowData = windowDataLease.Array;
+        using var gradDataLease = gradMagnitude.LeaseReadMemory();
+        var gradData = ReadOnlyKernelArray.Of(gradDataLease.Memory);
+        using var phaseDataLease = phase.LeaseReadMemory();
+        var phaseData = ReadOnlyKernelArray.Of(phaseDataLease.Memory);
+        using var windowDataLease = window.LeaseReadMemory();
+        var windowData = ReadOnlyKernelArray.Of(windowDataLease.Memory);
         // Bound once, non-nullable, so the inner loop needs no null handling and no suppression.
         // Empty for the magnitude target, which never indexes it.
         var magnitudeData = Array.Empty<T>();
@@ -13523,7 +13523,7 @@ internal static partial class BackwardFunctions<T>
                     "StftAnalysisAdjoint: the phase adjoint needs the magnitudes, whose reciprocal scales every bin.");
             }
 
-            magnitudeData = magnitude.GetDataArray();
+            magnitudeData = ReadOnlyKernelArray.Of(magnitude.ReadFlattened());
         }
 
         var result = new Tensor<T>(waveformShape);
@@ -13674,14 +13674,14 @@ internal static partial class BackwardFunctions<T>
         int numFrames = magnitude._shape[^1];
         int batchSize = magnitude.Length / (numFreqs * numFrames);
 
-        using var gradDataLease = gradOutput.LeaseArray();
-        var gradData = gradDataLease.Array;
-        using var magDataLease = magnitude.LeaseArray();
-        var magData = magDataLease.Array;
-        using var filterDataLease = melFilterbank.LeaseArray();
-        var filterData = filterDataLease.Array;
-        using var linearMelDataLease = linearMel.LeaseArray();
-        var linearMelData = linearMelDataLease.Array;
+        using var gradDataLease = gradOutput.LeaseReadMemory();
+        var gradData = ReadOnlyKernelArray.Of(gradDataLease.Memory);
+        using var magDataLease = magnitude.LeaseReadMemory();
+        var magData = ReadOnlyKernelArray.Of(magDataLease.Memory);
+        using var filterDataLease = melFilterbank.LeaseReadMemory();
+        var filterData = ReadOnlyKernelArray.Of(filterDataLease.Memory);
+        using var linearMelDataLease = linearMel.LeaseReadMemory();
+        var linearMelData = ReadOnlyKernelArray.Of(linearMelDataLease.Memory);
 
         // Stage 1: undo the dB conversion, in place on a copy of the incoming gradient.
         var gMel = new double[gradOutput.Length];

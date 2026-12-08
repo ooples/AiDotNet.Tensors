@@ -1,4 +1,5 @@
 using System;
+using AiDotNet.Tensors.Helpers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -280,8 +281,8 @@ internal sealed class PointwiseFusedActivationHandler : ActivationHandler
         if (typeof(T) == typeof(float))
         {
             var f = Helpers.CpuFusedOperations.GetFloatActivation(_type, p);
-            using var xiLease = input.LeaseArray();
-            var xi = (float[])(object)xiLease.Array;
+            using var xiLease = input.LeaseReadMemory();
+            var xi = (float[])(object)ReadOnlyKernelArray.Of(xiLease.Memory);
             using var roLease = result.LeaseArray();
             var ro = (float[])(object)roLease.Array;
             for (int i = 0; i < n; i++) ro[i] = f(xi[i]);
@@ -289,8 +290,8 @@ internal sealed class PointwiseFusedActivationHandler : ActivationHandler
         else if (typeof(T) == typeof(double))
         {
             var f = Helpers.CpuFusedOperations.GetDoubleActivation(_type, p);
-            using var xiLease = input.LeaseArray();
-            var xi = (double[])(object)xiLease.Array;
+            using var xiLease = input.LeaseReadMemory();
+            var xi = (double[])(object)ReadOnlyKernelArray.Of(xiLease.Memory);
             using var roLease = result.LeaseArray();
             var ro = (double[])(object)roLease.Array;
             for (int i = 0; i < n; i++) ro[i] = f(xi[i]);
@@ -311,10 +312,10 @@ internal sealed class PointwiseFusedActivationHandler : ActivationHandler
         if (typeof(T) == typeof(float))
         {
             var d = Helpers.CpuFusedOperations.GetFloatActivationDerivative(_type, p);
-            using var xiLease = input.LeaseArray();
-            var xi = (float[])(object)xiLease.Array;
-            using var giLease = gradOutput.LeaseArray();
-            var gi = (float[])(object)giLease.Array;
+            using var xiLease = input.LeaseReadMemory();
+            var xi = (float[])(object)ReadOnlyKernelArray.Of(xiLease.Memory);
+            using var giLease = gradOutput.LeaseReadMemory();
+            var gi = (float[])(object)ReadOnlyKernelArray.Of(giLease.Memory);
             using var roLease = result.LeaseArray();
             var ro = (float[])(object)roLease.Array;
             for (int i = 0; i < n; i++) ro[i] = gi[i] * d(xi[i]);
@@ -322,10 +323,10 @@ internal sealed class PointwiseFusedActivationHandler : ActivationHandler
         else if (typeof(T) == typeof(double))
         {
             var d = Helpers.CpuFusedOperations.GetDoubleActivationDerivative(_type, p);
-            using var xiLease = input.LeaseArray();
-            var xi = (double[])(object)xiLease.Array;
-            using var giLease = gradOutput.LeaseArray();
-            var gi = (double[])(object)giLease.Array;
+            using var xiLease = input.LeaseReadMemory();
+            var xi = (double[])(object)ReadOnlyKernelArray.Of(xiLease.Memory);
+            using var giLease = gradOutput.LeaseReadMemory();
+            var gi = (double[])(object)ReadOnlyKernelArray.Of(giLease.Memory);
             using var roLease = result.LeaseArray();
             var ro = (double[])(object)roLease.Array;
             for (int i = 0; i < n; i++) ro[i] = gi[i] * d(xi[i]);

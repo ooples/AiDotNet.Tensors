@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 // IDirectGpuBackend implementation for VulkanBackend using GPU-accelerated and CPU-fallback operations.
 
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.CompilerServices;
 
@@ -169,7 +170,7 @@ public sealed unsafe partial class VulkanBackend
             throw new GpuCapabilityUnavailableException("Vulkan backend not initialized.");
     }
 
-    private void UploadToBuffer(float[] data, IGpuBuffer buffer)
+    private void UploadToBuffer([ReadOnlyOperand] float[] data, IGpuBuffer buffer)
     {
         var vb = AsVulkan(buffer);
         if (_transfer is null)
@@ -263,11 +264,13 @@ public sealed unsafe partial class VulkanBackend
 
     #region Memory Management
 
-    public IGpuBuffer AllocateBuffer(float[] data)
+    public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
-            return BufferAllocationDiagnostics.Observe("Vulkan", (long)data.Length * sizeof(float), (this, data),
-                static state => state.Item1.AllocateBuffer(state.Item2));
+        {
+            using var request = BufferAllocationDiagnostics.Begin("Vulkan", (long)data.Length * sizeof(float));
+            return request.Complete(AllocateBuffer(data));
+        }
         EnsureInitialized();
         if (data is null)
             throw new ArgumentNullException(nameof(data));

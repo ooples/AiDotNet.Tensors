@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
@@ -811,7 +812,7 @@ public partial class DirectGpuTensorEngine
         int seqK, ref FusedAttentionParams p)
     {
         TryMaskStrides(mask, batch, heads, seqQ, seqK, out var s);
-        var flat = (mask.IsContiguous ? mask : mask.Contiguous()).GetFlattenedData();
+        var flat = (mask.IsContiguous ? mask : mask.Contiguous()).ReadFlattened().Span;
         var words = new int[flat.Length];
         for (int i = 0; i < flat.Length; i++) words[i] = flat[i] ? 1 : 0;
         var buffer = backend.AllocateIntBuffer(words);

@@ -29,7 +29,7 @@ public partial class CpuEngine
 
     private static decimal[] ToDecimals<T>(Tensor<T> cost)
     {
-        var values = cost.GetFlattenedData();
+        var values = ReadOnlyKernelArray.Of(cost.ReadFlattened());
         var result = new decimal[cost.Length];
         if (values is long[] longs)
             for (int i = 0; i < result.Length; i++) result[i] = longs[i];

@@ -1,4 +1,5 @@
 using System;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 
@@ -57,7 +58,7 @@ internal static class EigDecomposition
         int batch = 1;
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
 
-        var inData = input.Contiguous().GetDataArray();
+        var inData = ReadOnlyKernelArray.Of(input.Contiguous().ReadFlattened());
         using var valDataLease = eigvals.LeaseArray();
         var valData = valDataLease.Array;
         using var vecDataLease = eigvecs.LeaseArray();

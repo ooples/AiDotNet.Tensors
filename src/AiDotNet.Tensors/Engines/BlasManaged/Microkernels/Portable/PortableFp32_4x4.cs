@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -96,7 +97,7 @@ internal static class PortableFp32_4x4
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void Accumulate(float* aBase, float* bBase, int ldb, float* cBase, int ldc, int kc)
+    private static unsafe void Accumulate([ReadOnlyOperand] float* aBase, [ReadOnlyOperand] float* bBase, int ldb, float* cBase, int ldc, int kc)
     {
         // Each C row widened to two double halves: the scalar kernel's double accumulators, four lanes at a time.
         var r0 = Vector128.Load(cBase);

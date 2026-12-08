@@ -1,6 +1,7 @@
 using System;
 using System.Threading.Tasks;
 using System.Runtime.CompilerServices;
+using AiDotNet.Tensors.Helpers;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 #if NET8_0_OR_GREATER
 using System.Runtime.Intrinsics;
@@ -27,7 +28,7 @@ internal static class NchwcConv2D16
 
     [MethodImpl(Hot)]
     public static void Run(
-        float[] input,                       // [N, cgIn, H, W, 16]
+        [ReadOnlyOperand] float[] input,                       // [N, cgIn, H, W, 16]
         float[] kernel,                      // [cgOut, cgIn, kH, kW, 16_in, 16_out]
         float[] output,                      // [N, cgOut, oH, oW, 16]
         int N, int inC, int H, int W,

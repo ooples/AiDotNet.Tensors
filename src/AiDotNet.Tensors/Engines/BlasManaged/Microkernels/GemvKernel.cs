@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
@@ -192,7 +193,7 @@ internal static class GemvKernel
     private const int RowBlockFloat = 64, RowBlockDouble = 32;
     private const long RowTimesMatrixParallelWork = 1L << 20;
 
-    private static unsafe void RowTimesMatrixAvx2(float* a, int aStride, float* b, int ldb, float* c, int n, int k)
+    private static unsafe void RowTimesMatrixAvx2([ReadOnlyOperand] float* a, int aStride, [ReadOnlyOperand] float* b, int ldb, float* c, int n, int k)
     {
         int blocks = (n + RowBlockFloat - 1) / RowBlockFloat;
         if ((long)n * k < RowTimesMatrixParallelWork || blocks == 1)
@@ -209,7 +210,7 @@ internal static class GemvKernel
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void RowTimesMatrixColumns(float* a, int aStride, float* b, int ldb, float* c, int j0, int j1, int k)
+    private static unsafe void RowTimesMatrixColumns([ReadOnlyOperand] float* a, int aStride, [ReadOnlyOperand] float* b, int ldb, float* c, int j0, int j1, int k)
     {
         int j = j0;
         for (; j + RowBlockFloat <= j1; j += RowBlockFloat)
@@ -249,7 +250,7 @@ internal static class GemvKernel
         }
     }
 
-    private static unsafe void RowTimesMatrixAvx2(double* a, int aStride, double* b, int ldb, double* c, int n, int k)
+    private static unsafe void RowTimesMatrixAvx2([ReadOnlyOperand] double* a, int aStride, [ReadOnlyOperand] double* b, int ldb, double* c, int n, int k)
     {
         int blocks = (n + RowBlockDouble - 1) / RowBlockDouble;
         if ((long)n * k < RowTimesMatrixParallelWork || blocks == 1)
@@ -266,7 +267,7 @@ internal static class GemvKernel
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void RowTimesMatrixColumns(double* a, int aStride, double* b, int ldb, double* c, int j0, int j1, int k)
+    private static unsafe void RowTimesMatrixColumns([ReadOnlyOperand] double* a, int aStride, [ReadOnlyOperand] double* b, int ldb, double* c, int j0, int j1, int k)
     {
         int j = j0;
         for (; j + RowBlockDouble <= j1; j += RowBlockDouble)

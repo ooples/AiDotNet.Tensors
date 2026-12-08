@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Autodiff;
@@ -64,12 +65,12 @@ public static class FlashAttention2
         double scaleVal = scale ?? 1.0 / Math.Sqrt(headDim);
         float scaleF = (float)scaleVal;
 
-        using var qLease = query.LeaseArray();
-        var q = qLease.Array;
-        using var kLease = key.LeaseArray();
-        var k = kLease.Array;
-        using var vLease = value.LeaseArray();
-        var v = vLease.Array;
+        using var qLease = query.LeaseReadMemory();
+        var q = ReadOnlyKernelArray.Of(qLease.Memory);
+        using var kLease = key.LeaseReadMemory();
+        var k = ReadOnlyKernelArray.Of(kLease.Memory);
+        using var vLease = value.LeaseReadMemory();
+        var v = ReadOnlyKernelArray.Of(vLease.Memory);
         var bias = attentionBias?.GetDataArray();
         int biasStrideB = 0, biasStrideH = 0;
         if (bias is not null)
@@ -266,16 +267,16 @@ public static class FlashAttention2
         double scaleVal = scale ?? 1.0 / Math.Sqrt(headDim);
         float scaleF = (float)scaleVal;
 
-        using var qLease = query.LeaseArray();
-        var q = qLease.Array;
-        using var kLease = key.LeaseArray();
-        var k = kLease.Array;
-        using var vLease = value.LeaseArray();
-        var v = vLease.Array;
-        using var oLease = output.LeaseArray();
-        var o = oLease.Array;
-        using var dOLease = gradOutput.LeaseArray();
-        var dO = dOLease.Array;
+        using var qLease = query.LeaseReadMemory();
+        var q = ReadOnlyKernelArray.Of(qLease.Memory);
+        using var kLease = key.LeaseReadMemory();
+        var k = ReadOnlyKernelArray.Of(kLease.Memory);
+        using var vLease = value.LeaseReadMemory();
+        var v = ReadOnlyKernelArray.Of(vLease.Memory);
+        using var oLease = output.LeaseReadMemory();
+        var o = ReadOnlyKernelArray.Of(oLease.Memory);
+        using var dOLease = gradOutput.LeaseReadMemory();
+        var dO = ReadOnlyKernelArray.Of(dOLease.Memory);
         var bias = attentionBias?.GetDataArray();
         int biasStrideB = 0, biasStrideH = 0;
         if (bias is not null)

@@ -1,6 +1,7 @@
 using System;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
 using AiDotNet.Tensors.LinearAlgebra.Solvers;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
 
@@ -43,12 +44,12 @@ internal static class LinalgInverses
         double eps = typeof(T) == typeof(float) ? 1.19e-7 : 2.22e-16;
         double cutoff = rcond ?? (Math.Max(m, n) * eps);
 
-        using var sDataLease = S.LeaseArray();
-        var sData = sDataLease.Array;
-        using var uDataLease = U.LeaseArray();
-        var uData = uDataLease.Array;
-        using var vhDataLease = Vh.LeaseArray();
-        var vhData = vhDataLease.Array;
+        using var sDataLease = S.LeaseReadMemory();
+        var sData = ReadOnlyKernelArray.Of(sDataLease.Memory);
+        using var uDataLease = U.LeaseReadMemory();
+        var uData = ReadOnlyKernelArray.Of(uDataLease.Memory);
+        using var vhDataLease = Vh.LeaseReadMemory();
+        var vhData = ReadOnlyKernelArray.Of(vhDataLease.Memory);
 
         // Result shape: (..., N, M).
         var pShape = (int[])input._shape.Clone();

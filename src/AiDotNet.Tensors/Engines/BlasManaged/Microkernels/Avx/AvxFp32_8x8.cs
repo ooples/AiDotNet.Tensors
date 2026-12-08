@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.CompilerServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
@@ -98,7 +99,7 @@ internal static class AvxFp32_8x8
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void Accumulate(float* aPtr, float* bPtr, int ldb, float* cPtr, int ldc, int kc)
+    private static unsafe void Accumulate([ReadOnlyOperand] float* aPtr, [ReadOnlyOperand] float* bPtr, int ldb, float* cPtr, int ldc, int kc)
     {
         Vector256<float> acc0 = Avx.LoadVector256(cPtr + (0 * ldc));
         Vector256<float> acc1 = Avx.LoadVector256(cPtr + (1 * ldc));

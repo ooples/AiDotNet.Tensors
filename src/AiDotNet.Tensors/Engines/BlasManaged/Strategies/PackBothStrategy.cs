@@ -530,8 +530,8 @@ internal static partial class PackBothStrategy
     /// </summary>
     [MethodImpl(Hot)]
     private static unsafe void RunParallelUnsafe<T>(
-        T* aPtr, int aLen, int lda, bool transA,
-        T* bPtr, int bLen, int ldb, bool transB,
+        [ReadOnlyOperand] T* aPtr, int aLen, int lda, bool transA,
+        [ReadOnlyOperand] T* bPtr, int bLen, int ldb, bool transB,
         T* cPtr, int cLen, int ldc,
         int m, int n, int k,
         int mc, int nc, int kc,
@@ -907,8 +907,8 @@ internal static partial class PackBothStrategy
     /// </summary>
     [MethodImpl(Hot)]
     private static unsafe void RunNAxisParallelUnsafe(
-        float* aPtr, int aLen, int lda,
-        float* bPtr, int bLen, int ldb,
+        [ReadOnlyOperand] float* aPtr, int aLen, int lda,
+        [ReadOnlyOperand] float* bPtr, int bLen, int ldb,
         float* cPtr, int cLen, int ldc,
         int m, int n, int k, int mc, int nc, int kc, int mr, int nr,
         int maximumDop)
@@ -1090,8 +1090,8 @@ internal static partial class PackBothStrategy
     /// </summary>
     [MethodImpl(Hot)]
     internal static unsafe void RunParallelSingleRegionJoinedUnsafe<T>(
-        T* aPtr, int aLen, int lda,
-        T* bPtr, int bLen, int ldb,
+        [ReadOnlyOperand] T* aPtr, int aLen, int lda,
+        [ReadOnlyOperand] T* bPtr, int bLen, int ldb,
         T* cPtr, int cLen, int ldc,
         int m, int n, int k,
         int mc, int kc, int mr, int nr,
@@ -1231,8 +1231,8 @@ internal static partial class PackBothStrategy
     /// </summary>
     [MethodImpl(Hot)]
     private static unsafe void Run2DParallelUnsafe<T>(
-        T* aPtrInt, int aLen, int lda, bool transA,
-        T* bPtrInt, int bLen, int ldb, bool transB,
+        [ReadOnlyOperand] T* aPtrInt, int aLen, int lda, bool transA,
+        [ReadOnlyOperand] T* bPtrInt, int bLen, int ldb, bool transB,
         T* cPtrInt, int cLen, int ldc,
         int m, int n, int k,
         int mc, int nc, int kc,

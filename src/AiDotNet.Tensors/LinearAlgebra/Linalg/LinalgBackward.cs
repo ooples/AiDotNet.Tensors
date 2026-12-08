@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
 
@@ -119,10 +120,10 @@ internal static class LinalgBackward
                 // Vector case: outer product of gradB (n,) and X (n,).
                 int n = A.Shape[A.Rank - 1];
                 gradA = new Tensor<T>((int[])A._shape.Clone());
-                using var gbDataLease = gradB.LeaseArray();
-                var gbData = gbDataLease.Array;
-                using var xDataLease = X.LeaseArray();
-                var xData = xDataLease.Array;
+                using var gbDataLease = gradB.LeaseReadMemory();
+                var gbData = ReadOnlyKernelArray.Of(gbDataLease.Memory);
+                using var xDataLease = X.LeaseReadMemory();
+                var xData = ReadOnlyKernelArray.Of(xDataLease.Memory);
                 using var gaDataLease = gradA.LeaseArray();
                 var gaData = gaDataLease.Array;
                 int batch = 1;
@@ -230,14 +231,14 @@ internal static class LinalgBackward
             var gradA = new Tensor<T>((int[])V._shape.Clone());
             using var gradADataLease = gradA.LeaseArray();
             var gradAData = gradADataLease.Array;
-            using var VDataLease = V.LeaseArray();
-            var VData = VDataLease.Array;
-            using var wDataLease = w.LeaseArray();
-            var wData = wDataLease.Array;
-            using var gradWDataLease = gradW.LeaseArray();
-            var gradWData = gradWDataLease.Array;
-            using var gradVDataLease = gradOutput.LeaseArray();
-            var gradVData = gradVDataLease.Array;
+            using var VDataLease = V.LeaseReadMemory();
+            var VData = ReadOnlyKernelArray.Of(VDataLease.Memory);
+            using var wDataLease = w.LeaseReadMemory();
+            var wData = ReadOnlyKernelArray.Of(wDataLease.Memory);
+            using var gradWDataLease = gradW.LeaseReadMemory();
+            var gradWData = ReadOnlyKernelArray.Of(gradWDataLease.Memory);
+            using var gradVDataLease = gradOutput.LeaseReadMemory();
+            var gradVData = ReadOnlyKernelArray.Of(gradVDataLease.Memory);
 
             const double eps = 1e-12;
 
@@ -349,12 +350,12 @@ internal static class LinalgBackward
             int k = Math.Min(m, n);
 
             var gradA = new Tensor<T>((int[])A._shape.Clone());
-            using var uDataLease = U.LeaseArray();
-            var uData = uDataLease.Array;
-            using var vhDataLease = Vh.LeaseArray();
-            var vhData = vhDataLease.Array;
-            using var gradSDataLease = gradOutput.LeaseArray();
-            var gradSData = gradSDataLease.Array;
+            using var uDataLease = U.LeaseReadMemory();
+            var uData = ReadOnlyKernelArray.Of(uDataLease.Memory);
+            using var vhDataLease = Vh.LeaseReadMemory();
+            var vhData = ReadOnlyKernelArray.Of(vhDataLease.Memory);
+            using var gradSDataLease = gradOutput.LeaseReadMemory();
+            var gradSData = ReadOnlyKernelArray.Of(gradSDataLease.Memory);
             using var gradADataLease = gradA.LeaseArray();
             var gradAData = gradADataLease.Array;
 
@@ -457,14 +458,14 @@ internal static class LinalgBackward
         {
             var a = inputs[0];
             var norm = output; // scalar tensor
-            double normVal = ToD(norm.GetDataArray()[0]);
+            double normVal = ToD(ReadOnlyKernelArray.Of(norm.ReadFlattened())[0]);
             if (normVal == 0) return;
-            double gradVal = ToD(gradOutput.GetDataArray()[0]);
+            double gradVal = ToD(ReadOnlyKernelArray.Of(gradOutput.ReadFlattened())[0]);
             double scale = gradVal / normVal;
 
             var gradA = new Tensor<T>((int[])a._shape.Clone());
-            using var aDataLease = a.LeaseArray();
-            var aData = aDataLease.Array;
+            using var aDataLease = a.LeaseReadMemory();
+            var aData = ReadOnlyKernelArray.Of(aDataLease.Memory);
             using var gDataLease = gradA.LeaseArray();
             var gData = gDataLease.Array;
             for (int i = 0; i < a.Length; i++) gData[i] = FromD<T>(scale * ToD(aData[i]));
@@ -506,8 +507,8 @@ internal static class LinalgBackward
         shape[rank - 2] = n;
         shape[rank - 1] = m;
         var result = new Tensor<T>(shape);
-        using var srcLease = t.LeaseArray();
-        var src = srcLease.Array;
+        using var srcLease = t.LeaseReadMemory();
+        var src = ReadOnlyKernelArray.Of(srcLease.Memory);
         using var dstLease = result.LeaseArray();
         var dst = dstLease.Array;
         int batch = 1;
@@ -529,7 +530,7 @@ internal static class LinalgBackward
         var result = new Tensor<T>(shape);
         int batch = 1;
         for (int i = 0; i < ra - 2; i++) batch *= a._shape[i];
-        var aD = a.GetDataArray(); var bD = b.GetDataArray(); var rD = result.GetDataArray();
+        var aD = ReadOnlyKernelArray.Of(a.ReadFlattened()); var bD = ReadOnlyKernelArray.Of(b.ReadFlattened()); var rD = result.GetDataArray();
         for (int bi = 0; bi < batch; bi++)
             for (int i = 0; i < m; i++)
                 for (int j = 0; j < n; j++)
@@ -544,7 +545,7 @@ internal static class LinalgBackward
     private static Tensor<T> ElementwiseAdd<T>(Tensor<T> a, Tensor<T> b) where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         var r = new Tensor<T>((int[])a._shape.Clone());
-        var aD = a.GetDataArray(); var bD = b.GetDataArray(); var rD = r.GetDataArray();
+        var aD = ReadOnlyKernelArray.Of(a.ReadFlattened()); var bD = ReadOnlyKernelArray.Of(b.ReadFlattened()); var rD = r.GetDataArray();
         for (int i = 0; i < a.Length; i++) rD[i] = FromD<T>(ToD(aD[i]) + ToD(bD[i]));
         return r;
     }
@@ -552,7 +553,7 @@ internal static class LinalgBackward
     private static Tensor<T> ElementwiseProduct<T>(Tensor<T> a, Tensor<T> b) where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         var r = new Tensor<T>((int[])a._shape.Clone());
-        var aD = a.GetDataArray(); var bD = b.GetDataArray(); var rD = r.GetDataArray();
+        var aD = ReadOnlyKernelArray.Of(a.ReadFlattened()); var bD = ReadOnlyKernelArray.Of(b.ReadFlattened()); var rD = r.GetDataArray();
         for (int i = 0; i < a.Length; i++) rD[i] = FromD<T>(ToD(aD[i]) * ToD(bD[i]));
         return r;
     }
@@ -575,8 +576,8 @@ internal static class LinalgBackward
     {
         // For det/slogdet gradients: scalar (shape [batch]) broadcasts to (..., M, N) by repeating.
         var r = new Tensor<T>((int[])matShape.Clone());
-        using var sDLease = scalar.LeaseArray();
-        var sD = sDLease.Array;
+        using var sDLease = scalar.LeaseReadMemory();
+        var sD = ReadOnlyKernelArray.Of(sDLease.Memory);
         using var rDLease = r.LeaseArray();
         var rD = rDLease.Array;
         int rank = matShape.Length;

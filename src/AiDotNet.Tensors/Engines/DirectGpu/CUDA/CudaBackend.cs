@@ -749,19 +749,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         _stagedUploadTracker?.Drain(blockAll);
     }
 
-    private unsafe bool TryStageUpload(IntPtr destination, float[] data, ulong byteSize)
+    private unsafe bool TryStageUpload(IntPtr destination, [ReadOnlyOperand] float[] data, ulong byteSize)
     {
         fixed (float* src = data)
             return TryStageUploadBytes(destination, src, byteSize);
     }
 
-    private unsafe bool TryStageUpload(IntPtr destination, int[] data, ulong byteSize)
+    private unsafe bool TryStageUpload(IntPtr destination, [ReadOnlyOperand] int[] data, ulong byteSize)
     {
         fixed (int* src = data)
             return TryStageUploadBytes(destination, src, byteSize);
     }
 
-    private unsafe bool TryStageUploadBytes(IntPtr destination, void* src, ulong byteSize)
+    private unsafe bool TryStageUploadBytes(IntPtr destination, [ReadOnlyOperand] void* src, ulong byteSize)
     {
         if (byteSize == 0 || _backendStreamCaptureActive || _defaultStream is null || (long)byteSize > MaxStagedUploadSingleBytes)
             return false;
@@ -2265,12 +2265,14 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         catch { }
     }
 
-    public IGpuBuffer AllocateBuffer(float[] data)
+    public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
         CountHostTransferIfCapturing();
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
-            return BufferAllocationDiagnostics.Observe("CUDA", BufferAllocationDiagnostics.Primitive32Bytes(data), (this, data),
-                static state => state.Item1.AllocateBuffer(state.Item2));
+        {
+            using var request = BufferAllocationDiagnostics.Begin("CUDA", BufferAllocationDiagnostics.Primitive32Bytes(data));
+            return request.Complete(AllocateBuffer(data));
+        }
         if (!IsAvailable)
             throw new GpuCapabilityUnavailableException("CUDA backend is not available.");
         if (Volatile.Read(ref _cublasWarmStarted) == 0) StartCublasWarmup();
@@ -6714,7 +6716,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     }
 
     /// <inheritdoc/>
-    public unsafe void UploadBufferAsync(float[] data, IGpuBuffer buffer, IGpuStream stream)
+    public unsafe void UploadBufferAsync([ReadOnlyOperand] float[] data, IGpuBuffer buffer, IGpuStream stream)
     {
         CountHostTransferIfCapturing();
         OrderAfterStagedUploads(stream);
@@ -6768,7 +6770,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// realloc). Used to refresh the persistent CUDA-graph input each step OUTSIDE capture so the
     /// captured forward reads fresh data without a re-upload INSIDE capture (which is CUDA 906
     /// STREAM_CAPTURE_UNSUPPORTED). Keeping the pointer stable preserves the captured graph's validity.</summary>
-    public unsafe void UploadBufferInPlace(float[] data, IGpuBuffer buffer)
+    public unsafe void UploadBufferInPlace([ReadOnlyOperand] float[] data, IGpuBuffer buffer)
     {
         CountHostTransferIfCapturing();
         if (data == null) throw new ArgumentNullException(nameof(data));
@@ -10182,6 +10184,44 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         LaunchKernel2D(kernel, gridX, gridY, gridZ, (uint)blockSize, (uint)blockSize, args);
     }
 
+    /// <summary>
+    /// grid_sample's bilinear input gradient without atomics, so it is bit-identical run to run (issue #382): the sorted
+    /// scatter (#890 phase 4e), else the scanning kernel it is bit-identical to (each input cell sums its contributions
+    /// in output order). Accumulates into <paramref name="gradInput"/>, which the caller zeroes. paddingMode 0 is
+    /// zeros, 1 border (corner clamping).
+    /// </summary>
+    internal unsafe void GridSampleGradInputDeterministic(IGpuBuffer gradOutput, IGpuBuffer grid, IGpuBuffer gradInput,
+        int batch, int channels, int inHeight, int inWidth, int outHeight, int outWidth, int paddingMode,
+        bool alignCorners)
+    {
+        if (TrySortedGridSampleGradInput(gradOutput, grid, gradInput, batch, channels, inHeight, inWidth, outHeight,
+                outWidth, paddingMode, alignCorners))
+            return;
+        if (!_kernelCache.TryGetValue("grid_sample_backward_grad_input_deterministic", out var krnlIn))
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: grid_sample_backward_grad_input_deterministic");
+
+        using var _ = PushContext();
+        const int blockSize = 16;
+        IntPtr gradOutputPtr = gradOutput.Handle, gridPtr = grid.Handle, gradInputPtr = gradInput.Handle;
+        int alignCornersInt = alignCorners ? 1 : 0;
+        void** argsI = stackalloc void*[11];
+        argsI[0] = &gradOutputPtr;
+        argsI[1] = &gridPtr;
+        argsI[2] = &gradInputPtr;
+        argsI[3] = &batch;
+        argsI[4] = &channels;
+        argsI[5] = &inHeight;
+        argsI[6] = &inWidth;
+        argsI[7] = &outHeight;
+        argsI[8] = &outWidth;
+        argsI[9] = &paddingMode;
+        argsI[10] = &alignCornersInt;
+        uint gridIX = (uint)((inWidth + blockSize - 1) / blockSize);
+        uint gridIY = (uint)((inHeight + blockSize - 1) / blockSize);
+        uint gridIZ = (uint)Math.Min((long)batch * channels, MaxGridDimY);
+        LaunchKernel2D(krnlIn, gridIX, gridIY, gridIZ, (uint)blockSize, (uint)blockSize, argsI);
+    }
+
     public unsafe void GridSampleBackward(IGpuBuffer gradOutput, IGpuBuffer input, IGpuBuffer grid,
         IGpuBuffer gradInput, IGpuBuffer gradGrid,
         int batch, int channels, int inHeight, int inWidth, int outHeight, int outWidth,
@@ -10221,29 +10261,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             uint gridGZ = (uint)Math.Min((long)batch, MaxGridDimY);
             LaunchKernel2D(krnlGrid, gridGX, gridGY, gridGZ, (uint)blockSize, (uint)blockSize, argsG);
 
-            // #890 phase 4e: the input gradient through the sorted scatter, bit-identical to the scanning kernel.
-            if (TrySortedGridSampleGradInput(gradOutput, grid, gradInput, batch, channels, inHeight, inWidth, outHeight,
-                    outWidth, paddingMode, alignCorners))
-                return;
-            if (!_kernelCache.TryGetValue("grid_sample_backward_grad_input_deterministic", out var krnlIn))
-                throw new GpuCapabilityUnavailableException("CUDA kernel not found: grid_sample_backward_grad_input_deterministic");
-
-            void** argsI = stackalloc void*[11];
-            argsI[0] = &gradOutputPtr;
-            argsI[1] = &gridPtr;
-            argsI[2] = &gradInputPtr;
-            argsI[3] = &batch;
-            argsI[4] = &channels;
-            argsI[5] = &inHeight;
-            argsI[6] = &inWidth;
-            argsI[7] = &outHeight;
-            argsI[8] = &outWidth;
-            argsI[9] = &paddingMode;
-            argsI[10] = &alignCornersInt;
-            uint gridIX = (uint)((inWidth + blockSize - 1) / blockSize);
-            uint gridIY = (uint)((inHeight + blockSize - 1) / blockSize);
-            uint gridIZ = (uint)Math.Min((long)(batch * channels), MaxGridDimY);
-            LaunchKernel2D(krnlIn, gridIX, gridIY, gridIZ, (uint)blockSize, (uint)blockSize, argsI);
+            GridSampleGradInputDeterministic(gradOutput, grid, gradInput, batch, channels, inHeight, inWidth,
+                outHeight, outWidth, paddingMode, alignCorners);
             return;
         }
 

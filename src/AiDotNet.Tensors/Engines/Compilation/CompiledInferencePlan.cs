@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines.Compilation.Serialization;
 using AiDotNet.Tensors.Engines.Execution;
 using AiDotNet.Tensors.Engines.Optimization;
@@ -1450,7 +1451,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             if (_compiledInputTensors[i] is not { } input) continue;
             // A slot an in-place step writes holds its current value on the device only: bring it to the host before
             // its binding is dropped, or the eager path would read the stale host copy.
-            if (i < _inPlaceInputs.Length && _inPlaceInputs[i]) input.GetReadOnlyDataArray();
+            if (i < _inPlaceInputs.Length && _inPlaceInputs[i]) _ = input.ReadRealized();
             gte.UnpinInput(input);
         }
     }
@@ -1542,11 +1543,11 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             var buffer = _writtenTargetBuffers[i];
             bool changed = target.GpuCacheVersion != _writtenTargetVersions[i] || !ReferenceEquals(target._gpuBuffer, buffer);
             if (!changed && !DirectGpuTensorEngine.HostMayDifferFromDevice(target)) continue;
-            if (target.GetReadOnlyDataArray() is not float[] host || host.Length != target.Length || buffer.Size < host.Length)
+            if (ReadOnlyKernelArray.Of(target.ReadRealized()) is not float[] host || host.Length != target.Length || buffer.Size < host.Length)
                 throw new InvalidOperationException("A tensor the captured graph writes cannot be refreshed in place.");
             if (!changed) Interlocked.Increment(ref _writtenTargetCompares);
             if (!changed && gte.DownloadCapturedBuffer(buffer, host.Length) is { } device
-                && System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(host.AsSpan())
+                && System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(new ReadOnlySpan<float>(host))
                     .SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(device.AsSpan())))
                 continue;
             Interlocked.Increment(ref _writtenTargetUploads);
@@ -1669,7 +1670,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 _uploadedInputVersions[i] = inT.GpuCacheVersion;
                 continue;
             }
-            var data = inT.GetReadOnlyDataArray();
+            var data = ReadOnlyKernelArray.Of(inT.ReadRealized());
             if (buf.Size < data.Length)
                 throw new InvalidOperationException(
                     $"Captured-graph input {i} resident buffer (size {buf.Size}) is smaller than its host data " +
@@ -1698,7 +1699,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 _slotDefinitelyChanged[i] = false;
             }
             else if (_uploadedInputs[i] is { } last && _uploadedInputHandles[i] == buf.Handle && _uploadedInputVersions[i] == version
-                && System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(host.AsSpan())
+                && System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(new ReadOnlySpan<float>(host))
                     .SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(last.AsSpan())))
             {
                 Interlocked.Increment(ref _inputUploadsSkipped);
@@ -1707,7 +1708,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             cb.UploadBufferInPlace(host, buf);
             inT._gpuBufferVersion = version;
             if (_uploadedInputs[i] is not { } copy || copy.Length != host.Length) _uploadedInputs[i] = copy = new float[host.Length];
-            host.AsSpan().CopyTo(copy);
+            new ReadOnlySpan<float>(host).CopyTo(copy);
             _uploadedInputHandles[i] = buf.Handle;
             _uploadedInputVersions[i] = version;
         }

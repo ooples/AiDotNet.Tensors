@@ -28,7 +28,7 @@ internal static unsafe partial class DepthwiseConv3x3
 
     /// <summary>Sixteen planes [hw] (plane stride hw) into d [hw, 16].</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void Pack16(float* s, int hw, float* d)
+    private static void Pack16([ReadOnlyOperand] float* s, int hw, float* d)
     {
         int q = 0;
         for (; q + 8 <= hw; q += 8)
@@ -42,7 +42,7 @@ internal static unsafe partial class DepthwiseConv3x3
 
     /// <summary>Sixteen planes [h, wd] into the interior of the zero-bordered tile [(h + 2), (wd + 2), 16], row by row.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void PackPadded16(float* s, int h, int wd, float* tile)
+    private static void PackPadded16([ReadOnlyOperand] float* s, int h, int wd, float* tile)
     {
         int hw = h * wd, tw = wd + 2;
         for (int i = 0; i < h; i++)
@@ -60,7 +60,7 @@ internal static unsafe partial class DepthwiseConv3x3
     }
 
     /// <summary>dw for channels multiple of sixteen on planes the channel blocks take; see the eight-channel form.</summary>
-    private static void BackwardKernelChannelBlocks16(float[] dy, float[] x, float[] dw, int batch, int channels, int h,
+    private static void BackwardKernelChannelBlocks16([ReadOnlyOperand] float[] dy, [ReadOnlyOperand] float[] x, float[] dw, int batch, int channels, int h,
         int wd, int stride)
     {
         int oH = (h - 1) / stride + 1, oW = (wd - 1) / stride + 1;

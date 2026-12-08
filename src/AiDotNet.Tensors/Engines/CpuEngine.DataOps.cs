@@ -60,7 +60,7 @@ public partial class CpuEngine
         return count;
     }
 
-    private static unsafe void DecodeBytesInto<T>(T[] destination, IntPtr source, int count, NumericStorageType type,
+    private static unsafe void DecodeBytesInto<T>(T[] destination, [ReadOnlyOperand] IntPtr source, int count, NumericStorageType type,
         bool littleEndian)
     {
         int width = type.GetByteWidth();
@@ -106,7 +106,7 @@ public partial class CpuEngine
     }
 
     // The element's bits, as an unsigned integer of its width, in the buffer's byte order.
-    private static unsafe ulong ReadRaw(byte* p, int width, bool littleEndian)
+    private static unsafe ulong ReadRaw([ReadOnlyOperand] byte* p, int width, bool littleEndian)
     {
         var span = new ReadOnlySpan<byte>(p, width);
         return width switch
@@ -118,7 +118,7 @@ public partial class CpuEngine
         };
     }
 
-    private static unsafe float DecodeAsSingle(byte* p, NumericStorageType type, bool littleEndian)
+    private static unsafe float DecodeAsSingle([ReadOnlyOperand] byte* p, NumericStorageType type, bool littleEndian)
     {
         ulong raw = ReadRaw(p, type.GetByteWidth(), littleEndian);
         switch (type)
@@ -132,7 +132,7 @@ public partial class CpuEngine
         }
     }
 
-    private static unsafe double DecodeAsDouble(byte* p, NumericStorageType type, bool littleEndian)
+    private static unsafe double DecodeAsDouble([ReadOnlyOperand] byte* p, NumericStorageType type, bool littleEndian)
     {
         ulong raw = ReadRaw(p, type.GetByteWidth(), littleEndian);
         switch (type)
@@ -144,7 +144,7 @@ public partial class CpuEngine
         }
     }
 
-    private static unsafe long DecodeAsInt64(byte* p, NumericStorageType type, bool littleEndian)
+    private static unsafe long DecodeAsInt64([ReadOnlyOperand] byte* p, NumericStorageType type, bool littleEndian)
     {
         ulong raw = ReadRaw(p, type.GetByteWidth(), littleEndian);
         switch (type)
@@ -160,7 +160,7 @@ public partial class CpuEngine
 
     // An integer source narrows by two's-complement wrap (as torch's integer .to(int32) does); a floating source truncates
     // toward zero and saturates, with NaN as 0.
-    private static unsafe int DecodeAsInt32(byte* p, NumericStorageType type, bool littleEndian)
+    private static unsafe int DecodeAsInt32([ReadOnlyOperand] byte* p, NumericStorageType type, bool littleEndian)
     {
         switch (type)
         {
@@ -341,7 +341,7 @@ public partial class CpuEngine
         return bounds;
     }
 
-    private static unsafe T ParseUtf8Field<T>(byte* field, int length, NumberStyles styles, IFormatProvider provider,
+    private static unsafe T ParseUtf8Field<T>([ReadOnlyOperand] byte* field, int length, NumberStyles styles, IFormatProvider provider,
         T missingValue, int fastMask)
     {
         var span = new ReadOnlySpan<byte>(field, length);

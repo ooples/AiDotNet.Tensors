@@ -1544,8 +1544,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 continue;
             }
             copiedVersion[i] = version;
-            using var lease = leaf.LeaseArray();
-            var data = new ReadOnlySpan<float>((float[])(object)lease.Array, 0, io.InputLength(i));
+            using var lease = leaf.LeaseReadMemory();
+            var data = new ReadOnlySpan<float>((float[])(object)ReadOnlyKernelArray.Of(lease.Memory), 0, io.InputLength(i));
             int last = copiedSlot[i];
             bool unchanged = last >= 0
                 && System.Runtime.InteropServices.MemoryMarshal.AsBytes(data).SequenceEqual(
@@ -5386,8 +5386,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 leaf._gpuBufferVersion = leaf.GpuCacheVersion;
                 continue;
             }
-            using var leafDataLease = leaf.LeaseArray();
-            var leafData = leafDataLease.Array;
+            using var leafDataLease = leaf.LeaseReadMemory();
+            var leafData = ReadOnlyKernelArray.Of(leafDataLease.Memory);
             if (leafBuffer.Size < leaf.Length) continue;
             if (leafData is float[] floatLeafData)
                 UploadForReplay(cb, floatLeafData, leafBuffer);
@@ -5424,8 +5424,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             inT._gpuBufferVersion = inT.GpuCacheVersion;
             return allLive;
         }
-        using var dataLease = inT.LeaseArray();
-        var data = dataLease.Array;                 // host backing (T==float on the graph path)
+        using var dataLease = inT.LeaseReadMemory();
+        var data = ReadOnlyKernelArray.Of(dataLease.Memory);                 // host backing (T==float on the graph path)
         if (buf.Size < inT.Length) return allLive;
         if (data is float[] floatData)
             UploadForReplay(cb, floatData, buf);
@@ -5437,7 +5437,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// (<see cref="Engines.DirectGpu.IOverlappedUploadBackend"/>), else in place on the compute stream. Queued in
     /// stream order before the replay either way. On the parity Transformer (CUDA) the in-stream copy of each step's
     /// batch left the device idle ~135 us between replays.</summary>
-    private static void UploadForReplay(Engines.DirectGpu.IGpuGraphCapture cb, float[] data, Engines.DirectGpu.IGpuBuffer buffer)
+    private static void UploadForReplay(Engines.DirectGpu.IGpuGraphCapture cb, [ReadOnlyOperand] float[] data, Engines.DirectGpu.IGpuBuffer buffer)
     {
         if (cb is Engines.DirectGpu.IOverlappedUploadBackend overlapped && overlapped.TryUploadOverlapped(data, buffer))
             return;
@@ -14163,13 +14163,14 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // tensor alloc compounds × 10 sampling steps per Predict.
         //
         // SavedState layout for ConvTranspose2D (set at CpuEngine.ConvTranspose2D
-        // record-site): [int[] stride, int[] padding]. Output-padding defaults to
-        // {0,0} since the compiled plan only replays the exact traced graph; if
-        // the trace ever runs with non-zero outputPadding the GraphMode recording
-        // captures it in a different SavedState layout that this case won't match,
-        // and we fall through to the generic recorded closure.
+        // record-site): [int[] stride, int[] padding]. The output padding is not
+        // saved, so it is recovered from the traced output's shape: it is the
+        // amount by which the output exceeds (in - 1) * stride - 2 * padding + k.
+        // (Replaying with {0,0} wrote a [.., H - op, W - op] result into the larger
+        // traced buffer: TensorConvTranspose1D with outputPadding 1 failed every replay.)
         if (step.OpType == OpType.ConvTranspose2D && step.Inputs.Length == 2
             && step.Inputs[0].IsContiguous && step.Inputs[1].IsContiguous
+            && step.Inputs[0].Rank == 4 && step.Inputs[1].Rank == 4 && step.OutputBuffer.Rank == 4
             && step.SavedState is { Length: >= 2 }
             && step.SavedState[0] is int[] convTStride
             && step.SavedState[1] is int[] convTPadding)
@@ -14179,7 +14180,11 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var o = step.OutputBuffer;
             var capStride = convTStride;
             var capPadding = convTPadding;
-            var capOutPad = new[] { 0, 0 };
+            var capOutPad = new[]
+            {
+                o._shape[2] - ((inp._shape[2] - 1) * convTStride[0] - 2 * convTPadding[0] + kernel._shape[2]),
+                o._shape[3] - ((inp._shape[3] - 1) * convTStride[1] - 2 * convTPadding[1] + kernel._shape[3]),
+            };
             return eng =>
             {
                 if (eng.TryGet<CpuEngine>(out var cpuEng) && !eng.SupportsGpu)
@@ -17090,7 +17095,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     }
                     else if (typeof(T) == typeof(double))
                     {
-                        var srcArrT = gradOut.GetLiveBackingArrayAllowingPaddingOrNull() ?? gradOut.GetDataArray();
+                        var srcArrT = gradOut.GetLiveBackingArrayAllowingPaddingOrNull() ?? ReadOnlyKernelArray.Of(gradOut.ReadFlattened());
                         var src = System.Runtime.CompilerServices.Unsafe.As<T[], double[]>(ref srcArrT);
                         var dst = System.Runtime.CompilerServices.Unsafe.As<T[], double[]>(ref dstLiveT);
                         for (int c = 0; c < C; c++)
@@ -17108,7 +17113,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     }
                     else if (typeof(T) == typeof(float))
                     {
-                        var srcArrT = gradOut.GetLiveBackingArrayAllowingPaddingOrNull() ?? gradOut.GetDataArray();
+                        var srcArrT = gradOut.GetLiveBackingArrayAllowingPaddingOrNull() ?? ReadOnlyKernelArray.Of(gradOut.ReadFlattened());
                         var src = System.Runtime.CompilerServices.Unsafe.As<T[], float[]>(ref srcArrT);
                         var dst = System.Runtime.CompilerServices.Unsafe.As<T[], float[]>(ref dstLiveT);
                         for (int c = 0; c < C; c++)

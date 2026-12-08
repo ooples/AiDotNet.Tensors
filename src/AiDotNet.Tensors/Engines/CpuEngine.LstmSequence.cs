@@ -550,9 +550,9 @@ public partial class CpuEngine
             // Demucs feeds a [B, seq, channels] view).  Keep the zero-copy hot path
             // for ordinary tensors while materializing only operands whose logical
             // row-major order is not represented by one contiguous span.
-            var inputData = input.GetFlattenedData();
-            var wIhData = wIh.GetFlattenedData();
-            float[]? bIhFlat = perChunkProjection ? bIh?.GetFlattenedData() : null;
+            var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
+            var wIhData = ReadOnlyKernelArray.Of(wIh.ReadFlattened());
+            float[]? bIhFlat = perChunkProjection ? (bIh is null ? null : ReadOnlyKernelArray.Of(bIh.ReadFlattened())) : null;
 
             // Wx = input @ wIh^T using SimdGemm with transB=true.
             // input rows = totalRows, K = inFeatures, wIh rows = gateRows, ldb = inFeatures.
@@ -574,7 +574,7 @@ public partial class CpuEngine
             // Fold bIh into Wx (broadcast add) — SIMD-friendly contiguous loop.
             if (bIh is not null && !perChunkProjection)
             {
-                var bIhArr = bIh.GetFlattenedData().AsSpan();
+                var bIhArr = bIh.ReadFlattened().Span;
                 for (int r = 0; r < totalRows; r++)
                 {
                     int off = r * gateRows;
@@ -583,10 +583,10 @@ public partial class CpuEngine
                 }
             }
 
-            var wHhData = wHh.GetFlattenedData();
-            float[]? bHhArr = bHh?.GetFlattenedData();
-            float[]? h0Arr = h0?.GetFlattenedData();
-            float[]? c0Arr = c0?.GetFlattenedData();
+            var wHhData = ReadOnlyKernelArray.Of(wHh.ReadFlattened());
+            float[]? bHhArr = (bHh is null ? null : ReadOnlyKernelArray.Of(bHh.ReadFlattened()));
+            float[]? h0Arr = (h0 is null ? null : ReadOnlyKernelArray.Of(h0.ReadFlattened()));
+            float[]? c0Arr = (c0 is null ? null : ReadOnlyKernelArray.Of(c0.ReadFlattened()));
 
             // #477: the recurrent GEMM h_prev @ wHh^T runs once per timestep. The old
             // transB=true Sgemm re-transposed wHh on EVERY step. Pre-transpose wHh
@@ -696,7 +696,7 @@ public partial class CpuEngine
     /// </summary>
     [MethodImpl(Hot)]
     private static unsafe void RunLstmRecurrenceRange(
-        float[] wxBuf, int wxRowBase, float[] wHhT, float[]? bHhArr, float[]? h0Arr, float[]? c0Arr,
+        float[] wxBuf, int wxRowBase, float[] wHhT, [ReadOnlyOperand] float[]? bHhArr, [ReadOnlyOperand] float[]? h0Arr, [ReadOnlyOperand] float[]? c0Arr,
         float[] hPrev, float[] hCurr, float[] cPrev, float[] cCurr, float[] hh,
         float[] outArr, bool returnSequences, float[]? fhArr, float[]? fcArr,
         int r0, int rows, int seqLen, int hidden, int gateRows)
@@ -877,7 +877,7 @@ public partial class CpuEngine
         var wIhT = CpuStorageAllocationDiagnostics.RentWorkspace<T>(inFeatures * gateRows, "workspace.lstm_forward_pool");
         var wxBuf = CpuStorageAllocationDiagnostics.RentWorkspace<T>(wxRows * gateRows, "workspace.lstm_forward_pool");
         {
-            var wIhSrc = wIh.GetFlattenedData().AsSpan();
+            var wIhSrc = wIh.ReadFlattened().Span;
             for (int g = 0; g < gateRows; g++)
                 for (int fcol = 0; fcol < inFeatures; fcol++)
                     wIhT[fcol * gateRows + g] = wIhSrc[g * inFeatures + fcol];
@@ -885,7 +885,7 @@ public partial class CpuEngine
         var wxMem = new Memory<T>(wxBuf, 0, wxRows * gateRows);
         wxMem.Span.Clear();
         MatrixMultiplyHelper.MultiplyBlocked(MathHelper.GetNumericOperations<T>(),
-            new ReadOnlyMemory<T>(input.GetFlattenedData(), 0, wxRows * inFeatures),
+            input.ReadFlattened().Slice(0, wxRows * inFeatures),
             new ReadOnlyMemory<T>(wIhT, 0, inFeatures * gateRows),
             wxMem, wxRows, inFeatures, gateRows, inFeatures, gateRows, gateRows, allowParallel: true);
         lstmPool.Return(wIhT);
@@ -893,7 +893,7 @@ public partial class CpuEngine
         if (bIh is not null)
         {
             var ops = MathHelper.GetNumericOperations<T>();
-            var bIhSpan = bIh.GetFlattenedData().AsSpan();
+            var bIhSpan = bIh.ReadFlattened().Span;
             for (int r = 0; r < wxRows; r++)
             {
                 int off = r * gateRows;
@@ -922,7 +922,7 @@ public partial class CpuEngine
 
         var opsT = MathHelper.GetNumericOperations<T>();
         var wxSpanRO = new ReadOnlySpan<T>(wxBuf, 0, wxRows * gateRows);
-        var bHhData = bHh?.GetFlattenedData();
+        var bHhData = (bHh is null ? null : ReadOnlyKernelArray.Of(bHh.ReadFlattened()));
 
         // #478: pool the per-timestep hidden GEMM. The old TensorMatMulTransposed(hPrev, wHh) allocated
         // a fresh [batch, 4*hidden] output (plus the GEMM's packing scratch) EVERY step. Pre-transpose
@@ -932,7 +932,7 @@ public partial class CpuEngine
         var wHhT = CpuStorageAllocationDiagnostics.RentWorkspace<T>(hidden * gateRows, "workspace.lstm_forward_pool");
         var hhBuf = CpuStorageAllocationDiagnostics.RentWorkspace<T>(batch * gateRows, "workspace.lstm_forward_pool");
         {
-            var wHhSrc = wHh.GetFlattenedData().AsSpan();
+            var wHhSrc = wHh.ReadFlattened().Span;
             for (int g = 0; g < gateRows; g++)
                 for (int hcol = 0; hcol < hidden; hcol++)
                     wHhT[hcol * gateRows + g] = wHhSrc[g * hidden + hcol];
@@ -947,7 +947,7 @@ public partial class CpuEngine
             var hhMem = new Memory<T>(hhBuf, 0, batch * gateRows);
             hhMem.Span.Clear();
             MatrixMultiplyHelper.MultiplyBlocked(opsT,
-                new ReadOnlyMemory<T>(hbufs[cur].GetDataArray(), 0, stateLen),
+                hbufs[cur].ReadFlattened().Slice(0, stateLen),
                 new ReadOnlyMemory<T>(wHhT, 0, hidden * gateRows),
                 hhMem,
                 batch, hidden, gateRows, hidden, gateRows, gateRows, allowParallel: true);
@@ -960,7 +960,7 @@ public partial class CpuEngine
             var cCurrSpan = cCurrSpanLease.Span;
             var cPrevSpan = cbufs[cur].AsSpan();
             bool hasBhh = bHhData is not null;
-            ReadOnlySpan<T> bHhSpan = hasBhh ? bHhData.AsSpan() : default;
+            ReadOnlySpan<T> bHhSpan = hasBhh ? new ReadOnlySpan<T>(bHhData) : default;
 
             for (int b = 0; b < batch; b++)
             {
@@ -1069,7 +1069,7 @@ public partial class CpuEngine
         if (source is null)
             dst.Slice(0, n).Clear();
         else
-            source.GetFlattenedData().AsSpan(0, n).CopyTo(dst.Slice(0, n));
+            source.ReadFlattened().Span.Slice(0, n).CopyTo(dst.Slice(0, n));
     }
 
     /// <summary>Logistic sigmoid over the generic numeric abstraction: 1 / (1 + e^-x).</summary>

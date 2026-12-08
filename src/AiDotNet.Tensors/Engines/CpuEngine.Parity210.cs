@@ -1536,7 +1536,7 @@ public partial class CpuEngine
         if (IsLowPrecisionFloat<T>())
         {
             // Float32 products and sums, rounded once (a Half running sum stops growing at 2048).
-            return LowPrecisionFromFloat<T>(LowPrecisionDot(a.GetFlattenedData(), 0, b.GetFlattenedData(), 0, a.Length));
+            return LowPrecisionFromFloat<T>(LowPrecisionDot(ReadOnlyKernelArray.Of(a.ReadFlattened()), 0, ReadOnlyKernelArray.Of(b.ReadFlattened()), 0, a.Length));
         }
         using var avLease = a.Lease();
         var av = avLease.Span;
@@ -1593,8 +1593,8 @@ public partial class CpuEngine
             if (ax == r - 1 && tensor.IsContiguous)
             {
                 var result = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
-                using var srcLease = tensor.LeaseArray();
-                var src = (float[])(object)srcLease.Array;
+                using var srcLease = tensor.LeaseReadMemory();
+                var src = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
                 using var dstLease = result.LeaseArray();
                 var dst = (float[])(object)dstLease.Array;
                 int axisLen = tensor._shape[ax];
@@ -1642,8 +1642,8 @@ public partial class CpuEngine
             if (ax == r - 1 && tensor.IsContiguous)
             {
                 var result = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
-                using var srcLease = tensor.LeaseArray();
-                var src = (float[])(object)srcLease.Array;
+                using var srcLease = tensor.LeaseReadMemory();
+                var src = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
                 using var dstLease = result.LeaseArray();
                 var dst = (float[])(object)dstLease.Array;
                 int axisLen = tensor._shape[ax];
@@ -3032,7 +3032,7 @@ public partial class CpuEngine
         DifferentiableOps.RecordBinary(
             "TensorScatterReduce", result, scatterTensorOrig, scatterSourceOrig,
             BackwardFunctions<T>.ScatterReduceBackward,
-            savedState: new object[] { dim, indices.GetFlattenedData(), (int)mode, includeSelf });
+            savedState: new object[] { dim, indices.ReadFlattened().ToArray(), (int)mode, includeSelf });
         return result;
     }
 
@@ -3833,8 +3833,8 @@ public partial class CpuEngine
             if (values._shape[d] != sortedSequence._shape[d])
                 throw new ArgumentException($"SearchSorted: leading dim {d} is {values._shape[d]} vs {sortedSequence._shape[d]}.");
         int s = sortedSequence._shape[rank - 1], v = values._shape[rank - 1], rows = values.Length / Math.Max(1, v);
-        var seq = sortedSequence.GetFlattenedData();
-        var vals = values.GetFlattenedData();
+        var seq = ReadOnlyKernelArray.Of(sortedSequence.ReadFlattened());
+        var vals = ReadOnlyKernelArray.Of(values.ReadFlattened());
         var result = new Tensor<int>(values._shape);
         var dst = result.GetDataArrayUnmarked();
         // torch's comparisons on every row (the count kernels disagree with them when a NaN is involved).
@@ -3846,7 +3846,7 @@ public partial class CpuEngine
 
     // The rank-one search's comparisons: right = false splits at x <= seq, right = true at x < seq. Both are false for
     // NaN, so a NaN value lands after every element, as it does at rank one.
-    private static void SearchSortedRows(float[] seq, float[] vals, int[] dst, int rows, int s, int v, bool right)
+    private static void SearchSortedRows([ReadOnlyOperand] float[] seq, [ReadOnlyOperand] float[] vals, int[] dst, int rows, int s, int v, bool right)
     {
         for (int r = 0; r < rows; r++)
             for (int j = 0; j < v; j++)
@@ -3863,7 +3863,7 @@ public partial class CpuEngine
             }
     }
 
-    private static void SearchSortedRows(double[] seq, double[] vals, int[] dst, int rows, int s, int v, bool right)
+    private static void SearchSortedRows([ReadOnlyOperand] double[] seq, [ReadOnlyOperand] double[] vals, int[] dst, int rows, int s, int v, bool right)
     {
         for (int r = 0; r < rows; r++)
             for (int j = 0; j < v; j++)
@@ -3881,7 +3881,7 @@ public partial class CpuEngine
     }
 
     [ScalarKernel("A binary search compares one element per step; element types other than float and double have no typed comparison.")]
-    private static void SearchSortedRowsGeneric<T>(T[] seq, T[] vals, int[] dst, int rows, int s, int v, bool right)
+    private static void SearchSortedRowsGeneric<T>([ReadOnlyOperand] T[] seq, [ReadOnlyOperand] T[] vals, int[] dst, int rows, int s, int v, bool right)
     {
         var numOps = MathHelper.GetNumericOperations<T>();
         for (int r = 0; r < rows; r++)
@@ -3933,9 +3933,9 @@ public partial class CpuEngine
         // torch's binary search moves right past a NaN element, so such a sequence takes the search loop below.
         if (typeof(T) == typeof(float) && !SequenceHasNaN(((Tensor<float>)(object)sortedSequence).AsSpan()))
         {
-            using var seqArrLease = sortedSequence.LeaseArray();
-            float[] seqArr = (float[])(object)seqArrLease.Array;
-            float[] vsArr = (float[])(object)values.GetDataArray();
+            using var seqArrLease = sortedSequence.LeaseReadMemory();
+            float[] seqArr = (float[])(object)ReadOnlyKernelArray.Of(seqArrLease.Memory);
+            float[] vsArr = (float[])(object)ReadOnlyKernelArray.Of(values.ReadFlattened());
             ReadOnlySpan<float> seqSpan = seqArr;
             // A NaN value lands after every element (torch.searchsorted, and the search loop below); the kernels'
             // comparisons are all false for NaN and would place it first.
@@ -4498,7 +4498,7 @@ public partial class CpuEngine
         DifferentiableOps.RecordBinary(
             "TensorPut", result, putTensorOrig, source,
             BackwardFunctions<T>.PutBackward,
-            savedState: new object[] { indices.GetFlattenedData() });
+            savedState: new object[] { indices.ReadFlattened().ToArray() });
         return result;
     }
 

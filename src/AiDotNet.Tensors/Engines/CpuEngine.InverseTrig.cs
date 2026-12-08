@@ -120,20 +120,20 @@ public partial class CpuEngine
 
         if (typeof(T) == typeof(double))
         {
-            using var dyLease = y.LeaseArray();
-            var dy = (double[])(object)dyLease.Array;
-            using var dxLease = x.LeaseArray();
-            var dx = (double[])(object)dxLease.Array;
+            using var dyLease = y.LeaseReadMemory();
+            var dy = (double[])(object)ReadOnlyKernelArray.Of(dyLease.Memory);
+            using var dxLease = x.LeaseReadMemory();
+            var dx = (double[])(object)ReadOnlyKernelArray.Of(dxLease.Memory);
             using var dstLease = result.LeaseArray();
             var dst = (double[])(object)dstLease.Array;
             for (int i = 0; i < length; i++) dst[i] = Math.Atan2(dy[i], dx[i]);
         }
         else if (typeof(T) == typeof(float))
         {
-            using var fyLease = y.LeaseArray();
-            var fy = (float[])(object)fyLease.Array;
-            using var fxLease = x.LeaseArray();
-            var fx = (float[])(object)fxLease.Array;
+            using var fyLease = y.LeaseReadMemory();
+            var fy = (float[])(object)ReadOnlyKernelArray.Of(fyLease.Memory);
+            using var fxLease = x.LeaseReadMemory();
+            var fx = (float[])(object)ReadOnlyKernelArray.Of(fxLease.Memory);
             using var dstLease = result.LeaseArray();
             var dst = (float[])(object)dstLease.Array;
             for (int i = 0; i < length; i++) dst[i] = MathF.Atan2(fy[i], fx[i]);
@@ -205,16 +205,16 @@ public partial class CpuEngine
 
         if (typeof(T) == typeof(double))
         {
-            using var srcLease = tensor.LeaseArray();
-            var src = (double[])(object)srcLease.Array;
+            using var srcLease = tensor.LeaseReadMemory();
+            var src = (double[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
             using var dstLease = result.LeaseArray();
             var dst = (double[])(object)dstLease.Array;
             for (int i = 0; i < length; i++) dst[i] = scalar(src[i]);
         }
         else if (typeof(T) == typeof(float))
         {
-            using var srcLease = tensor.LeaseArray();
-            var src = (float[])(object)srcLease.Array;
+            using var srcLease = tensor.LeaseReadMemory();
+            var src = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
             using var dstLease = result.LeaseArray();
             var dst = (float[])(object)dstLease.Array;
             for (int i = 0; i < length; i++) dst[i] = (float)scalar(src[i]);

@@ -660,8 +660,8 @@ public partial class DirectGpuTensorEngine
             var contiguousFaces = faces.IsContiguous ? faces : faces.Contiguous();
             if (!HasResidentIndexStorage(contiguousFaces))
             {
-                using var faceDataLease = contiguousFaces.LeaseArray();
-                var faceData = faceDataLease.Array;
+                using var faceDataLease = contiguousFaces.LeaseReadMemory();
+                var faceData = ReadOnlyKernelArray.Of(faceDataLease.Memory);
                 for (int i = 0; i < contiguousFaces.Length; i++)
                     if (faceData[i] < 0 || faceData[i] >= numVertices)
                         throw new ArgumentOutOfRangeException(nameof(faces),
@@ -2313,6 +2313,24 @@ public partial class DirectGpuTensorEngine
     }
 
     /// <inheritdoc/>
+    public override Tensor<T> TensorDiagonal<T>(Tensor<T> tensor)
+    {
+        if (tensor is null) throw new ArgumentNullException(nameof(tensor));
+        // A graph records the base op's node, whose replay comes back here once capture has ended. The base op reads
+        // each element through the host indexer, a full readback of a resident matrix (TensorCorrcoef's covariance).
+        if (GraphMode.IsActive || tensor.Rank != 2 || typeof(T) != typeof(float) || !TryGetBackend(out _))
+            return base.TensorDiagonal(tensor);
+        int rows = tensor._shape[0], columns = tensor._shape[1], n = Math.Min(rows, columns);
+        if (n == 0) return base.TensorDiagonal(tensor);
+        // The diagonal of a row-major [rows, columns] matrix is its flat elements i * (columns + 1): a device gather,
+        // whose recorded backward scatters the gradient back onto the diagonal.
+        var positions = new int[n];
+        for (int i = 0; i < n; i++) positions[i] = i * (columns + 1);
+        var flat = Reshape(tensor, new[] { rows * columns });
+        return TensorTake(flat, new Tensor<int>(positions, new[] { n }));
+    }
+
+    /// <inheritdoc/>
     public override Tensor<T> TensorScatterAdd<T>(Tensor<T> destination, Tensor<int> indices, Tensor<T> updates, int axis = 0)
     {
         if (destination is null) throw new ArgumentNullException(nameof(destination));
@@ -2413,8 +2431,8 @@ public partial class DirectGpuTensorEngine
         var contiguousIndices = indices.IsContiguous ? indices : indices.Contiguous();
         if (!HasResidentIndexStorage(contiguousIndices))
         {
-            using var indexDataLease = contiguousIndices.LeaseArray();
-            var indexData = indexDataLease.Array;
+            using var indexDataLease = contiguousIndices.LeaseReadMemory();
+            var indexData = ReadOnlyKernelArray.Of(indexDataLease.Memory);
             for (int i = 0; i < contiguousIndices.Length; i++)
                 if ((uint)indexData[i] >= (uint)destinationAxis)
                     throw new ArgumentOutOfRangeException(nameof(indices),
@@ -2459,8 +2477,8 @@ public partial class DirectGpuTensorEngine
         var contiguousIndices = indices.IsContiguous ? indices : indices.Contiguous();
         if (!HasResidentIndexStorage(contiguousIndices))
         {
-            using var indexDataLease = contiguousIndices.LeaseArray();
-            var indexData = indexDataLease.Array;
+            using var indexDataLease = contiguousIndices.LeaseReadMemory();
+            var indexData = ReadOnlyKernelArray.Of(indexDataLease.Memory);
             for (int i = 0; i < contiguousIndices.Length; i++)
                 if ((uint)indexData[i] >= (uint)destinationAxis)
                     throw new ArgumentOutOfRangeException(nameof(indices),
@@ -2947,7 +2965,7 @@ public partial class DirectGpuTensorEngine
     private static void ValidateHostFloatIds<T>(Tensor<T> ids, int vocabSize)
     {
         if (ids.HasPendingGpuData || ids.IsGpuResident) return;
-        var values = (float[])(object)ids.GetReadOnlyDataArray();
+        var values = (float[])(object)ReadOnlyKernelArray.Of(ids.ReadRealized());
         for (int i = 0; i < ids.Length; i++)
         {
             double rounded = Math.Round((double)values[i]);
@@ -5973,8 +5991,8 @@ public partial class DirectGpuTensorEngine
             int n = tensor.Length, count = indices.Length;
             if (!HasResidentIndexStorage(ci))
             {
-                using var indexDataLease = ci.LeaseArray();
-                var indexData = indexDataLease.Array;
+                using var indexDataLease = ci.LeaseReadMemory();
+                var indexData = ReadOnlyKernelArray.Of(indexDataLease.Memory);
                 for (int i = 0; i < count; i++)
                     if (indexData[i] < 0 || indexData[i] >= n)
                         throw new IndexOutOfRangeException(
@@ -6001,7 +6019,7 @@ public partial class DirectGpuTensorEngine
                 DifferentiableOps.RecordBinary(
                     "TensorPut", putResult, tensor, source,
                     BackwardFunctions<T>.PutBackward,
-                    savedState: new object[] { ci.GetFlattenedData() });
+                    savedState: new object[] { ci.ReadFlattened().ToArray() });
             }
             return putResult;
         }
@@ -6180,7 +6198,7 @@ public partial class DirectGpuTensorEngine
                 DifferentiableOps.RecordBinary(
                     "TensorScatterReduce", scatterResult, tensor, source,
                     BackwardFunctions<T>.ScatterReduceBackward,
-                    savedState: new object[] { d, ci.GetFlattenedData(), (int)mode, includeSelf });
+                    savedState: new object[] { d, ci.ReadFlattened().ToArray(), (int)mode, includeSelf });
             }
             return scatterResult;
         }
@@ -6222,7 +6240,7 @@ public partial class DirectGpuTensorEngine
             for (int axis = 0; axis < rank; axis++)
             {
                 if (HasResidentIndexStorage(contiguousIndices[axis])) continue;
-                var indexData = contiguousIndices[axis].GetDataArray();
+                var indexData = ReadOnlyKernelArray.Of(contiguousIndices[axis].ReadFlattened());
                 for (int i = 0; i < count; i++)
                 {
                     int index = indexData[i];
@@ -6258,7 +6276,7 @@ public partial class DirectGpuTensorEngine
                 var positions = new int[count];
                 for (int axis = 0; axis < rank; axis++)
                 {
-                    var axisData = contiguousIndices[axis].GetDataArray();
+                    var axisData = ReadOnlyKernelArray.Of(contiguousIndices[axis].ReadFlattened());
                     for (int i = 0; i < count; i++) positions[i] += axisData[i] * strides[axis];
                 }
                 return positions;
@@ -7513,8 +7531,8 @@ public partial class DirectGpuTensorEngine
 
             if (!HasResidentIndexStorage(ci))
             {
-                using var indexDataLease = ci.LeaseArray();
-                var indexData = indexDataLease.Array;
+                using var indexDataLease = ci.LeaseReadMemory();
+                var indexData = ReadOnlyKernelArray.Of(indexDataLease.Memory);
                 for (int i = 0; i < idxAxis; i++)
                     if (indexData[i] < 0 || indexData[i] >= dstAxis)
                         throw new IndexOutOfRangeException(
@@ -7522,7 +7540,7 @@ public partial class DirectGpuTensorEngine
             }
             // Duplicate indices: the CPU writes them in order (last wins); the device kernel's order is unspecified.
             // Keep the result, and the gradient that assumes last-write-wins, defined by taking the CPU path.
-            if (!HasResidentIndexStorage(ci) && Autodiff.BackwardFunctions<T>.OverwrittenIndexPositions(ci.GetDataArray()).Length > 0)
+            if (!HasResidentIndexStorage(ci) && Autodiff.BackwardFunctions<T>.OverwrittenIndexPositions(ci.ReadFlattened().Span).Length > 0)
                 return base.TensorIndexCopy(tensor, axis, indices, source);
             using var bufIn = GetOrAllocateBuffer(backend, ct);
             using var bufSrc = GetOrAllocateBuffer(backend, cs);
@@ -7569,8 +7587,8 @@ public partial class DirectGpuTensorEngine
 
             if (!HasResidentIndexStorage(ci))
             {
-                using var indexDataLease = ci.LeaseArray();
-                var indexData = indexDataLease.Array;
+                using var indexDataLease = ci.LeaseReadMemory();
+                var indexData = ReadOnlyKernelArray.Of(indexDataLease.Memory);
                 for (int i = 0; i < idxAxis; i++)
                     if (indexData[i] < 0 || indexData[i] >= dstAxis)
                         throw new IndexOutOfRangeException(
@@ -7815,7 +7833,7 @@ public partial class DirectGpuTensorEngine
 
         if (!HasResidentIndexStorage(contiguousInput))
         {
-            var hostData = contiguousInput.GetDataArray();
+            var hostData = contiguousInput.ReadFlattened().Span;
             int hostMin = hostData[0], hostMax = hostData[0];
             for (int i = 1; i < hostData.Length; i++)
             {
@@ -10341,8 +10359,8 @@ public partial class DirectGpuTensorEngine
             for (int i = normalizedAxis + 1; i < input.Rank; i++) innerSize *= input.Shape._dims[i];
             if (!HasResidentIndexStorage(contiguousIndices))
             {
-                using var indexDataLease = contiguousIndices.LeaseArray();
-                var indexData = indexDataLease.Array;
+                using var indexDataLease = contiguousIndices.LeaseReadMemory();
+                var indexData = ReadOnlyKernelArray.Of(indexDataLease.Memory);
                 for (int i = 0; i < contiguousIndices.Length; i++)
                     if (indexData[i] < 0 || indexData[i] >= axisSize)
                         throw new ArgumentException(
@@ -10395,12 +10413,12 @@ public partial class DirectGpuTensorEngine
                 return base.Scatter(input, indices, values, axis);
             var contiguousIndices = indices.IsContiguous ? indices : indices.Contiguous();
             if (!HasResidentIndexStorage(contiguousIndices)
-                && Autodiff.BackwardFunctions<T>.OverwrittenIndexPositions(contiguousIndices.GetDataArray()).Length > 0)
+                && Autodiff.BackwardFunctions<T>.OverwrittenIndexPositions(contiguousIndices.ReadFlattened().Span).Length > 0)
                 return base.Scatter(input, indices, values, axis);   // duplicates: see TensorIndexCopy
             if (!HasResidentIndexStorage(contiguousIndices))
             {
-                using var indexDataLease = contiguousIndices.LeaseArray();
-                var indexData = indexDataLease.Array;
+                using var indexDataLease = contiguousIndices.LeaseReadMemory();
+                var indexData = ReadOnlyKernelArray.Of(indexDataLease.Memory);
                 for (int i = 0; i < contiguousIndices.Length; i++)
                     if (indexData[i] < 0 || indexData[i] >= axisSize)
                         throw new ArgumentException(
@@ -10457,8 +10475,8 @@ public partial class DirectGpuTensorEngine
         {
             // Host indices are validated here, as the host implementation does; device-resident ones are not read
             // back, and the kernels skip an out-of-range entry.
-            using var indexLease = ci.LeaseArray();
-            var indexData = indexLease.Array;
+            using var indexLease = ci.LeaseReadMemory();
+            var indexData = ReadOnlyKernelArray.Of(indexLease.Memory);
             for (int i = 0; i < m; i++)
                 if ((uint)indexData[i] >= (uint)dstDim)
                     throw new IndexOutOfRangeException($"Index {indexData[i]} is out of bounds for axis size {dstDim}");
@@ -10651,8 +10669,8 @@ public partial class DirectGpuTensorEngine
             int sourceAxis = packed.Shape._dims[normalizedAxis];
             if (!HasResidentIndexStorage(contiguousIndices))
             {
-                using var indexDataLease = contiguousIndices.LeaseArray();
-                int[] indexData = indexDataLease.Array;
+                using var indexDataLease = contiguousIndices.LeaseReadMemory();
+                int[] indexData = ReadOnlyKernelArray.Of(indexDataLease.Memory);
                 for (int i = 0; i < contiguousIndices.Length; i++)
                     if (indexData[i] < 0 || indexData[i] >= sourceAxis)
                         throw new IndexOutOfRangeException(
@@ -10714,8 +10732,8 @@ public partial class DirectGpuTensorEngine
                         nameof(source));
             if (!HasResidentIndexStorage(contiguousIndices))
             {
-                using var indexDataLease = contiguousIndices.LeaseArray();
-                int[] indexData = indexDataLease.Array;
+                using var indexDataLease = contiguousIndices.LeaseReadMemory();
+                int[] indexData = ReadOnlyKernelArray.Of(indexDataLease.Memory);
                 for (int i = 0; i < contiguousIndices.Length; i++)
                     if (indexData[i] < 0 || indexData[i] >= destinationAxis)
                         throw new IndexOutOfRangeException(
@@ -10889,8 +10907,8 @@ public partial class DirectGpuTensorEngine
                 bool resident = HasResidentTensorStorage(contiguousIndices);
                 if (!resident)
                 {
-                    using var valuesLease = contiguousIndices.LeaseArray();
-                    byte[] values = valuesLease.Array;
+                    using var valuesLease = contiguousIndices.LeaseReadMemory();
+                    byte[] values = ReadOnlyKernelArray.Of(valuesLease.Memory);
                     var nativeValues = new int[contiguousIndices.Length];
                     for (int i = 0; i < contiguousIndices.Length; i++)
                     {
@@ -10952,7 +10970,7 @@ public partial class DirectGpuTensorEngine
 
     private static Tensor<int> NarrowIndices(Tensor<long> indices, int vocabSize)
     {
-        var wide = indices.IsContiguous ? indices.GetDataArray() : indices.Contiguous().GetDataArray();
+        var wide = indices.ReadFlattened().Span;
         var narrow = new int[indices.Length];
         for (int i = 0; i < narrow.Length; i++)
         {
@@ -10992,8 +11010,8 @@ public partial class DirectGpuTensorEngine
                 : (Tensor<int>)intIndices.Contiguous();
             if (!HasResidentIndexStorage(contiguousIndices))
             {
-                using var indexValuesLease = contiguousIndices.LeaseArray();
-                var indexValues = indexValuesLease.Array;
+                using var indexValuesLease = contiguousIndices.LeaseReadMemory();
+                var indexValues = ReadOnlyKernelArray.Of(indexValuesLease.Memory);
                 for (int i = 0; i < numIndices; i++)
                     if (indexValues[i] < 0 || indexValues[i] >= vocabSize)
                         throw new ArgumentOutOfRangeException(nameof(indices),

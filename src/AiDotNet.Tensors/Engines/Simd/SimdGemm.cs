@@ -1,4 +1,5 @@
 using System;
+using AiDotNet.Tensors.Helpers;
 using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -13,6 +14,7 @@ using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 #endif
+
 
 namespace AiDotNet.Tensors.Engines.Simd;
 
@@ -426,7 +428,7 @@ internal static partial class SimdGemm
 
     /// <summary>Current mutation version of <paramref name="weights"/>;
     /// 0 until the first <see cref="MarkWeightDirty"/>.</summary>
-    internal static long WeightArrayVersionOf(System.Array weights)
+    internal static long WeightArrayVersionOf([ReadOnlyOperand] System.Array weights)
         => _weightArrayVersions.TryGetValue(weights, out var v)
             ? System.Threading.Interlocked.Read(ref v.Version)
             : 0L;
@@ -592,7 +594,7 @@ internal static partial class SimdGemm
     /// full set of per-(pcIter, csIdx) packed buffers. Called on cache miss.
     /// </summary>
     [MethodImpl(Hot)]
-    private static PrePackedB BuildPrePackedB(float[] b, int k, int n, int m)
+    private static PrePackedB BuildPrePackedB([ReadOnlyOperand] float[] b, int k, int n, int m)
     {
         // Capture the mutation version BEFORE reading any of b's contents.
         // Stamping at the end would race MarkWeightDirty: a mutation landing
@@ -686,7 +688,7 @@ internal static partial class SimdGemm
     /// </summary>
     public static void SgemmWithCachedB(
         System.ReadOnlySpan<float> a,
-        float[] b,
+        [ReadOnlyOperand] float[] b,
         System.Span<float> c,
         int m, int k, int n)
     {
@@ -792,7 +794,7 @@ internal static partial class SimdGemm
     internal static long PackedWeightCacheBytes => System.Threading.Interlocked.Read(ref s_packedWeightCacheBytes);
 
     /// <summary>True when <paramref name="b"/> already has a cached pack or the cache can admit one.</summary>
-    private static bool PackedCacheHoldsOrAdmits(float[] b, int k, int n, int m)
+    private static bool PackedCacheHoldsOrAdmits([ReadOnlyOperand] float[] b, int k, int n, int m)
     {
         if (_prePackedBCache.TryGetValue(b, out _)) return true;
         long estimate = PrePackedBBytes(k, n, m);
@@ -803,7 +805,7 @@ internal static partial class SimdGemm
     /// <summary>How many SgemmWithCachedB calls on this thread reached the prepacked-B tiled path (tests: which route ran).</summary>
     internal static int CachedBTiledCallsOnThisThread => t_cachedBTiledCalls;
 
-    private static PrePackedB GetOrBuildPrePackedB(float[] b, int k, int n, int m, int expectedMc)
+    private static PrePackedB GetOrBuildPrePackedB([ReadOnlyOperand] float[] b, int k, int n, int m, int expectedMc)
     {
         // Content fingerprint of the live weight — re-validated against the
         // cached entry so an in-place mutation that bypassed MarkWeightDirty
@@ -860,7 +862,7 @@ internal static partial class SimdGemm
     }
 
     private static bool TryGetThreadPrePackedB(
-        float[] b, int k, int n, int expectedMc, ulong fingerprint, out PrePackedB? cached)
+        [ReadOnlyOperand] float[] b, int k, int n, int expectedMc, ulong fingerprint, out PrePackedB? cached)
     {
         if (TryGetThreadPrePackedBSlot(_threadPrePackedBKey0, _threadPrePackedBValue0,
                 b, k, n, expectedMc, fingerprint, out cached))
@@ -881,7 +883,7 @@ internal static partial class SimdGemm
     private static bool TryGetThreadPrePackedBSlot(
         WeakReference<float[]>? keyRef,
         WeakReference<PrePackedB>? valueRef,
-        float[] b, int k, int n, int expectedMc, ulong fingerprint,
+        [ReadOnlyOperand] float[] b, int k, int n, int expectedMc, ulong fingerprint,
         out PrePackedB? cached)
     {
         if (valueRef is not null
@@ -909,7 +911,7 @@ internal static partial class SimdGemm
         return false;
     }
 
-    private static void RememberThreadPrePackedB(float[] b, PrePackedB cached)
+    private static void RememberThreadPrePackedB([ReadOnlyOperand] float[] b, PrePackedB cached)
     {
         if (_threadPrePackedBKey0 is not null
             && _threadPrePackedBKey0.TryGetTarget(out var key0)
@@ -1517,7 +1519,7 @@ internal static partial class SimdGemm
 #else
     // net471 fallback: no cache, just call the uncached path.
     public static void SgemmWithCachedB(
-        System.ReadOnlySpan<float> a, float[] b, System.Span<float> c,
+        System.ReadOnlySpan<float> a, [ReadOnlyOperand] float[] b, System.Span<float> c,
         int m, int k, int n)
     {
         // The SAME precondition as the net5+ definition above. This overload has a twin, and
@@ -1743,7 +1745,7 @@ internal static partial class SimdGemm
     /// result does not depend on the thread count.
     /// </summary>
     internal static void SgemmSharedAColumns(
-        float[] a, int aOffset, float[] x, int xOffset, int xImageStride, float[] c, int cOffset, int cImageStride,
+        [ReadOnlyOperand] float[] a, int aOffset, [ReadOnlyOperand] float[] x, int xOffset, int xImageStride, float[] c, int cOffset, int cImageStride,
         int m, int k, int hw, int count)
     {
         if (!PackedKernelsSupported)
@@ -1822,7 +1824,7 @@ internal static partial class SimdGemm
     /// every stride-1 1x1 convolution on a small map threw under DOTNET_EnableAVX2=0 (ooples/AiDotNet#2388). Each
     /// pair is still written by one sequential GEMM, so the result does not depend on the thread count.
     /// </summary>
-    private static void SharedAPerPair(float[] a, int aOffset, float[] b, int bOffset, int bStride, float[] c,
+    private static void SharedAPerPair([ReadOnlyOperand] float[] a, int aOffset, [ReadOnlyOperand] float[] b, int bOffset, int bStride, float[] c,
         int cOffset, int cStride, int m, int k, int n, int count)
     {
         Helpers.CpuParallelSettings.ParallelForOrSerial(0, count, 2L * count * m * k * n, pair =>
@@ -1838,7 +1840,7 @@ internal static partial class SimdGemm
     /// Packs input rows [pc, pc + kc) of columns [col0, col0 + cols) of the batch-as-columns view (column = image * hw +
     /// pixel) into the micro-kernel's B layout: Nr-wide panels, each kc x Nr, columns past the end zero.
     /// </summary>
-    private static void PackColumnTile(float[] x, int xOffset, int xImageStride, int hw, int pc, int kc, int col0,
+    private static void PackColumnTile([ReadOnlyOperand] float[] x, int xOffset, int xImageStride, int hw, int pc, int kc, int col0,
         int cols, float[] packed)
     {
         Span<int> source = stackalloc int[Nr];
@@ -1872,7 +1874,7 @@ internal static partial class SimdGemm
     /// count and matches <see cref="SgemmSequential"/> on each pair.
     /// </summary>
     internal static void SgemmSharedA(
-        float[] a, int aOffset, float[] b, int bOffset, int bStride, float[] c, int cOffset, int cStride,
+        [ReadOnlyOperand] float[] a, int aOffset, [ReadOnlyOperand] float[] b, int bOffset, int bStride, float[] c, int cOffset, int cStride,
         int m, int k, int n, int count)
     {
         if (n > Nc) throw new ArgumentOutOfRangeException(nameof(n), $"n must be at most {Nc}.");
@@ -2978,8 +2980,7 @@ internal static partial class SimdGemm
             {
                 // Iter 42: ONE JIT dispatch does the entire [mFullIter42, n]
                 // output region. Outer M and N loops are in machine code.
-                var fn = (delegate* unmanaged[Stdcall]<float*, float*, float*, void>)fatFn;
-                fn(pAroot, pBroot, pCroot);
+                Helpers.JitKernelCalls.Fat(fatFn, pAroot, pBroot, pCroot);
 
                 // Handle M-edge in C# (≤ Mr-1 rows, at most one per matmul).
                 int mcTail42 = m - mFullIter42;
@@ -3241,14 +3242,14 @@ internal static partial class SimdGemm
     /// parallelize at a coarser grain (the row-block conv) and need one cache-local GEMM per task.
     /// </summary>
     internal static unsafe void SgemmDirectSerialStrided(
-        float* a, int lda, float* b, int ldb, float* c, int ldc, int m, int k, int n)
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc, int m, int k, int n)
         => DirectPanel(a, lda, b, ldb, c, ldc, m, k, n, clearedOutput: true);
 
     /// <summary>One column panel of <see cref="SgemmDirectParallelN"/>: C[:, 0..panelN) of a row-major C
     /// with row stride <paramref name="ldc"/>, using the direct 6×16 kernels and masked edges.</summary>
     [MethodImpl(Hot)]
     private static unsafe void DirectPanel(
-        float* pA, int lda, float* pB, int ldb, float* pC, int ldc,
+        [ReadOnlyOperand] float* pA, int lda, [ReadOnlyOperand] float* pB, int ldb, float* pC, int ldc,
         int m, int k, int panelN, bool clearedOutput)
     {
         int mFull = (m / Mr) * Mr;
@@ -3407,7 +3408,7 @@ internal static partial class SimdGemm
     /// [blockStart, blockEnd). Any n (the column tail is masked); overwrites C.</summary>
     [MethodImpl(Hot)]
     private static unsafe void DgemmDirectBlockRange(
-        double* A, double* B, double* C, int blockStart, int blockEnd, int k, int n)
+        [ReadOnlyOperand] double* A, [ReadOnlyOperand] double* B, double* C, int blockStart, int blockEnd, int k, int n)
     {
         const int MRd = 4;
 
@@ -3527,7 +3528,7 @@ internal static partial class SimdGemm
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void DgemmTransABlock(double* A, double* B, double* C, int blockStart, int blockEnd, int k, int n, int m)
+    private static unsafe void DgemmTransABlock([ReadOnlyOperand] double* A, [ReadOnlyOperand] double* B, double* C, int blockStart, int blockEnd, int k, int n, int m)
     {
         const int MRd = 4;
 
@@ -3644,7 +3645,7 @@ internal static partial class SimdGemm
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void DgemmTransBBlock(double* A, double* B, double* C, int blockStart, int blockEnd, int k, int n)
+    private static unsafe void DgemmTransBBlock([ReadOnlyOperand] double* A, [ReadOnlyOperand] double* B, double* C, int blockStart, int blockEnd, int k, int n)
     {
         const int MRd = 4, NRd = 2;
         int kVec = (k / 4) * 4;
@@ -3781,7 +3782,7 @@ internal static partial class SimdGemm
     /// </para>
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void SgemmTransABlock(float* A, float* B, float* C, int blockStart, int blockEnd, int k, int n, int m, int mFull)
+    private static unsafe void SgemmTransABlock([ReadOnlyOperand] float* A, [ReadOnlyOperand] float* B, float* C, int blockStart, int blockEnd, int k, int n, int m, int mFull)
     {
         int nFull = (n / 16) * 16;
         int nTail = n - nFull;
@@ -3884,7 +3885,7 @@ internal static partial class SimdGemm
     /// <summary>Six rows x sixteen columns of C = At*B, overwriting C; pA points at row i0 of At (A + i0), lda = m,
     /// and C's row stride equals B's (n).</summary>
     [MethodImpl(HotInline)]
-    private static unsafe void TransAKernel6x16(float* pA, int lda, float* pB, int ldb, float* pC, int k)
+    private static unsafe void TransAKernel6x16([ReadOnlyOperand] float* pA, int lda, [ReadOnlyOperand] float* pB, int ldb, float* pC, int k)
     {
         var c00 = Vector256<float>.Zero; var c01 = Vector256<float>.Zero;
         var c10 = Vector256<float>.Zero; var c11 = Vector256<float>.Zero;
@@ -3924,7 +3925,7 @@ internal static partial class SimdGemm
     /// <paramref name="masked"/>, a column tail selected by <paramref name="mask0"/> / <paramref name="mask1"/>
     /// (loads and stores both masked, so lanes outside the mask are never read or written).
     /// </summary>
-    private static unsafe void TransAKernelRows(float* pA, int lda, float* pB, int ldb, float* pC, int k, int mc,
+    private static unsafe void TransAKernelRows([ReadOnlyOperand] float* pA, int lda, [ReadOnlyOperand] float* pB, int ldb, float* pC, int k, int mc,
         Vector256<float> mask0, Vector256<float> mask1, bool lane1Any, bool masked)
     {
         var c00 = Vector256<float>.Zero; var c01 = Vector256<float>.Zero;
@@ -4042,7 +4043,7 @@ internal static partial class SimdGemm
     /// the two-column group's 6 per 8), then two, then one, so an odd n writes its last column too.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void SgemmTransBBlock(float* A, float* B, float* C, int blockStart, int blockEnd, int k, int n)
+    private static unsafe void SgemmTransBBlock([ReadOnlyOperand] float* A, [ReadOnlyOperand] float* B, float* C, int blockStart, int blockEnd, int k, int n)
     {
         const int MRf = 4;
         int kVec = (k / 8) * 8;
@@ -4302,8 +4303,8 @@ internal static partial class SimdGemm
 
     [MethodImpl(HotInline)]
     private static unsafe void DirectKernelMxNarrow(
-        float* pA, int lda,
-        float* pB, int ldb,
+        [ReadOnlyOperand] float* pA, int lda,
+        [ReadOnlyOperand] float* pB, int ldb,
         float* pC, int ldc,
         int k, int mcActual, int ncActual,
         bool clearedOutput)
@@ -4410,8 +4411,8 @@ internal static partial class SimdGemm
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void DirectKernel6x16(
-        float* pA, int lda,
-        float* pB, int ldb,
+        [ReadOnlyOperand] float* pA, int lda,
+        [ReadOnlyOperand] float* pB, int ldb,
         float* pC, int ldc,
         int k)
     {
@@ -4505,8 +4506,8 @@ internal static partial class SimdGemm
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void DirectKernelMxNMasked(
-        float* pA, int lda,
-        float* pB, int ldb,
+        [ReadOnlyOperand] float* pA, int lda,
+        [ReadOnlyOperand] float* pB, int ldb,
         float* pC, int ldc,
         int k, int mcActual, int ncActual)
     {
@@ -4631,8 +4632,8 @@ internal static partial class SimdGemm
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void DirectKernel6x16Store(
-        float* pA, int lda,
-        float* pB, int ldb,
+        [ReadOnlyOperand] float* pA, int lda,
+        [ReadOnlyOperand] float* pB, int ldb,
         float* pC, int ldc,
         int k)
     {
@@ -4692,8 +4693,8 @@ internal static partial class SimdGemm
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void DirectKernelMxNMaskedStore(
-        float* pA, int lda,
-        float* pB, int ldb,
+        [ReadOnlyOperand] float* pA, int lda,
+        [ReadOnlyOperand] float* pB, int ldb,
         float* pC, int ldc,
         int k, int mcActual, int ncActual)
     {

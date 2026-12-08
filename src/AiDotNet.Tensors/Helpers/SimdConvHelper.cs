@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines;
 using System;
 using System.Runtime.CompilerServices;
@@ -88,7 +89,7 @@ internal static class SimdConvHelper
     /// using <see cref="System.Runtime.Intrinsics.Vector256{T}"/>.
     /// </summary>
     public static unsafe void Conv2DDirectDouble(
-        double* input, double* kernel, double* output,
+        [ReadOnlyOperand] double* input, [ReadOnlyOperand] double* kernel, double* output,
         int batch, int inChannels, int height, int width,
         int outChannels, int kernelH, int kernelW, int strideH, int strideW,
         int padH, int padW, int dilationH, int dilationW)
@@ -131,7 +132,7 @@ internal static class SimdConvHelper
     /// blocked on.
     /// </summary>
     public static unsafe void Conv1x1Stride1Double(
-        double* input, double* kernel, double* output,
+        [ReadOnlyOperand] double* input, [ReadOnlyOperand] double* kernel, double* output,
         int batch, int inChannels, int height, int width, int outChannels)
     {
         int spatial = height * width;
@@ -165,7 +166,7 @@ internal static class SimdConvHelper
     /// transitions (5 layers per ResNet50 forward step).
     /// </summary>
     public static unsafe void Conv3x3Stride2Double(
-        double* input, double* kernel, double* output,
+        [ReadOnlyOperand] double* input, [ReadOnlyOperand] double* kernel, double* output,
         int batch, int inChannels, int height, int width,
         int outChannels, int padH, int padW)
     {
@@ -198,7 +199,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3Stride2SingleOcDouble(
-        double* input, double* kernelOc, double* outputChannel,
+        [ReadOnlyOperand] double* input, [ReadOnlyOperand] double* kernelOc, double* outputChannel,
         int inChannels, int height, int width, int outHeight, int outWidth,
         int padH, int padW)
     {
@@ -281,7 +282,7 @@ internal static class SimdConvHelper
     /// im2col-then-Dgemm path that allocates a 49× scratch.
     /// </summary>
     public static unsafe void Conv7x7Stride2Double(
-        double* input, double* kernel, double* output,
+        [ReadOnlyOperand] double* input, [ReadOnlyOperand] double* kernel, double* output,
         int batch, int inChannels, int height, int width,
         int outChannels, int padH, int padW)
     {
@@ -314,7 +315,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void Conv7x7Stride2SingleOcDouble(
-        double* input, double* kernelOc, double* outputChannel,
+        [ReadOnlyOperand] double* input, [ReadOnlyOperand] double* kernelOc, double* outputChannel,
         int inChannels, int height, int width, int outHeight, int outWidth,
         int padH, int padW)
     {
@@ -387,7 +388,7 @@ internal static class SimdConvHelper
     /// detour that was the cause of the 3.8× gap to libtorch on Conv2D_Double.
     /// </summary>
     public static unsafe void Conv3x3Stride1Double(
-        double* input, double* kernel, double* output,
+        [ReadOnlyOperand] double* input, [ReadOnlyOperand] double* kernel, double* output,
         int batch, int inChannels, int height, int width,
         int outChannels, int padH, int padW, int dilationH, int dilationW)
     {
@@ -535,7 +536,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3Stride1SingleChannelDouble(
-        double* input, double* kernelOc, double* outputChannel,
+        [ReadOnlyOperand] double* input, [ReadOnlyOperand] double* kernelOc, double* outputChannel,
         int inChannels, int height, int width, int outHeight, int outWidth,
         int padH, int padW, int dilationH, int dilationW)
     {
@@ -561,7 +562,7 @@ internal static class SimdConvHelper
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3Stride1SingleChannelDoublePrepadded(
         double* paddedInput, int paddedH, int paddedW,
-        double* kernelOc,
+        [ReadOnlyOperand] double* kernelOc,
         double* outputChannel,
         int inChannels, int outHeight, int outWidth)
     {
@@ -590,7 +591,7 @@ internal static class SimdConvHelper
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3SingleChannelFmaDoublePrepadded(
         double* paddedInput, int paddedW,
-        double* kernel,
+        [ReadOnlyOperand] double* kernel,
         double* output,
         int outHeight, int outWidth)
     {
@@ -683,7 +684,7 @@ internal static class SimdConvHelper
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3SingleChannelFmaDouble(
-        double* input, double* kernel, double* output,
+        [ReadOnlyOperand] double* input, [ReadOnlyOperand] double* kernel, double* output,
         int height, int width, int outHeight, int outWidth,
         int padH, int padW, int dilationH, int dilationW)
     {
@@ -775,7 +776,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe double ScalarConv3x3Double(
-        double* input, double* kernel,
+        [ReadOnlyOperand] double* input, [ReadOnlyOperand] double* kernel,
         int height, int width, int oh, int ow, int padH, int padW)
     {
         double sum = 0;
@@ -797,7 +798,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe double ScalarConv3x3DoubleDilated(
-        double* input, double* kernel,
+        [ReadOnlyOperand] double* input, [ReadOnlyOperand] double* kernel,
         int height, int width, int oh, int ow, int padH, int padW, int dilationH, int dilationW)
     {
         double sum = 0;
@@ -819,7 +820,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void ProcessBoundaryRowDouble(
-        double* input, double* kernel, double* outputRow,
+        [ReadOnlyOperand] double* input, [ReadOnlyOperand] double* kernel, double* outputRow,
         int height, int width, int outWidth, int oh, int padH, int padW)
     {
         for (int ow = 0; ow < outWidth; ow++)
@@ -846,7 +847,7 @@ internal static class SimdConvHelper
     /// </para>
     /// </summary>
     public static unsafe void Conv3x3Stride1BackwardKernelDouble(
-        double[] gradOutput, double[] input, double[] gradKernel,
+        [ReadOnlyOperand] double[] gradOutput, [ReadOnlyOperand] double[] input, double[] gradKernel,
         int batch, int inChannels, int outChannels,
         int height, int width, int outHeight, int outWidth,
         int padH, int padW)
@@ -930,7 +931,7 @@ internal static class SimdConvHelper
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3BackwardKernelOneOcDouble(
-        double* gradOutput, double* input, double* gradKernel,
+        [ReadOnlyOperand] double* gradOutput, [ReadOnlyOperand] double* input, double* gradKernel,
         int oc, int batch, int inChannels, int outChannels,
         int height, int width, int outHeight, int outWidth,
         int gradOutBatchStride, int inputBatchStride, int outputSize)
@@ -1135,7 +1136,7 @@ internal static class SimdConvHelper
     /// Performs 3x3 convolution with stride=1 using AVX2 intrinsics.
     /// </summary>
     public static unsafe void Conv3x3Stride1(
-        float* input, float* kernel, float* output,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernel, float* output,
         int batch, int inChannels, int height, int width,
         int outChannels, int padH, int padW, int dilationH, int dilationW)
     {
@@ -1256,7 +1257,7 @@ internal static class SimdConvHelper
     /// epilogue computes them, so a NaN or -0 sum becomes +0 under ReLU.
     /// </remarks>
     internal static unsafe bool TryConv3x3Stride1BiasActivation(
-        float* input, float* kernel, float* bias, float* output,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernel, [ReadOnlyOperand] float* bias, float* output,
         int batch, int inChannels, int height, int width,
         int outChannels, int padH, int padW, int dilationH, int dilationW, bool relu)
     {
@@ -1285,10 +1286,10 @@ internal static class SimdConvHelper
     /// output element is written by exactly one task, so the result does not depend on the thread count.
     /// </remarks>
     private static unsafe void Conv3x3Stride1PaddedTiled(
-        float* input, float* kernel, float* output,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernel, float* output,
         int batch, int inChannels, int height, int width,
         int outChannels, int padH, int padW, int outHeight, int outWidth,
-        float* bias = null, bool relu = false)
+        [ReadOnlyOperand] float* bias = null, bool relu = false)
     {
         int colChunks = (outWidth + 7) >> 3;
         int paddedW = colChunks * 8 + 2;
@@ -1375,7 +1376,7 @@ internal static class SimdConvHelper
     /// not depend on the thread count and is identical from run to run.
     /// </remarks>
     internal static unsafe void Conv3x3KernelGradStride1(
-        float* input, float* gradOutput, float* gradKernel,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* gradOutput, float* gradKernel,
         int batch, int inChannels, int height, int width,
         int outChannels, int padH, int padW, int outHeight, int outWidth, bool accumulate)
     {
@@ -1550,7 +1551,7 @@ internal static class SimdConvHelper
     /// <summary>Copies one [channels, height, width] image into a zero-bordered [channels, paddedH, paddedW] plane set.</summary>
     [MethodImpl(Hot)]
     private static unsafe void PadImageForConv3x3(
-        float* src, float* dst, int channels, int height, int width,
+        [ReadOnlyOperand] float* src, float* dst, int channels, int height, int width,
         int padH, int padW, int paddedH, int paddedW)
     {
         int right = paddedW - padW - width;
@@ -1582,7 +1583,7 @@ internal static class SimdConvHelper
     /// </summary>
     [MethodImpl(Hot)]
     private static unsafe void Conv3x3PairPlane(
-        float* padded, int plane, int paddedW, float* k0, float* k1, int inChannels,
+        float* padded, int plane, int paddedW, [ReadOnlyOperand] float* k0, [ReadOnlyOperand] float* k1, int inChannels,
         float* out0, float* out1, int outHeight, int outWidth, int colChunks, ConvStoreEpilogue epilogue)
     {
         int tailValid = outWidth - (colChunks - 1) * 8;
@@ -1621,7 +1622,7 @@ internal static class SimdConvHelper
     /// <summary>Two output channels x four output rows x one 8-wide column chunk.</summary>
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3PairRows4(
-        float* src, int plane, int paddedW, float* k0, float* k1, int inChannels,
+        float* src, int plane, int paddedW, [ReadOnlyOperand] float* k0, [ReadOnlyOperand] float* k1, int inChannels,
         float* dst0, float* dst1, int outWidth, bool full, Vector256<float> mask, in ConvStoreEpilogue epilogue)
     {
         var a0 = Vector256<float>.Zero; var a1 = Vector256<float>.Zero;
@@ -1676,7 +1677,7 @@ internal static class SimdConvHelper
     /// <summary>Two output channels x one output row x one 8-wide column chunk (the row remainder).</summary>
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3PairRow1(
-        float* src, int plane, int paddedW, float* k0, float* k1, int inChannels,
+        float* src, int plane, int paddedW, [ReadOnlyOperand] float* k0, [ReadOnlyOperand] float* k1, int inChannels,
         float* dst0, float* dst1, bool full, Vector256<float> mask, in ConvStoreEpilogue epilogue)
     {
         var a = Vector256<float>.Zero;
@@ -1712,8 +1713,8 @@ internal static class SimdConvHelper
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3Stride1Pad1_OcBlock2(
-        float* input,
-        float* kBlock,   // [2, inChannels, 9]
+        [ReadOnlyOperand] float* input,
+        [ReadOnlyOperand] float* kBlock,   // [2, inChannels, 9]
         float* outBlock, // [2, outHeight, outWidth]
         int inChannels, int height, int width,
         int outHeight, int outWidth)
@@ -1837,8 +1838,8 @@ internal static class SimdConvHelper
     /// </summary>
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3Stride1Pad1_OcBlock4(
-        float* input,    // [inChannels, height, width]
-        float* kBlock,   // [4, inChannels, 9] — 4 output channels' kernels (3×3 each)
+        [ReadOnlyOperand] float* input,    // [inChannels, height, width]
+        [ReadOnlyOperand] float* kBlock,   // [4, inChannels, 9] — 4 output channels' kernels (3×3 each)
         float* outBlock, // [4, outHeight, outWidth] — 4 output channels' outputs
         int inChannels, int height, int width,
         int outHeight, int outWidth)
@@ -2001,7 +2002,7 @@ internal static class SimdConvHelper
     /// <summary>Scalar 3×3 conv at one output position with full boundary handling.</summary>
     [MethodImpl(HotInline)]
     private static unsafe float ScalarConv3x3At(
-        float* input, float* kernelOc,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernelOc,
         int inChannels, int icSpatialStride, int height, int width,
         int oh, int ow, int padH, int padW)
     {
@@ -2030,7 +2031,7 @@ internal static class SimdConvHelper
     /// <summary>Process a full boundary row (oh = 0 or oh = outHeight-1) for one output channel.</summary>
     [MethodImpl(HotInline)]
     private static unsafe void ProcessConv3x3BoundaryRowAllIc(
-        float* input, float* kernelOc, float* outChan,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernelOc, float* outChan,
         int inChannels, int icSpatialStride,
         int height, int width, int outWidth, int oh)
     {
@@ -2045,7 +2046,7 @@ internal static class SimdConvHelper
     /// Performs 1x1 convolution (pointwise) using AVX2 intrinsics.
     /// </summary>
     public static unsafe void Conv1x1(
-        float* input, float* kernel, float* output,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernel, float* output,
         int batch, int inChannels, int height, int width, int outChannels)
     {
         int spatialSize = height * width;
@@ -2063,7 +2064,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3Stride1SingleChannel(
-        float* input, float* kernelOc, float* outputChannel,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernelOc, float* outputChannel,
         int inChannels, int height, int width, int outHeight, int outWidth,
         int padH, int padW, int dilationH, int dilationW)
     {
@@ -2093,7 +2094,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3SingleChannelFma(
-        float* input, float* kernel, float* output,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernel, float* output,
         int height, int width, int outHeight, int outWidth,
         int padH, int padW, int dilationH, int dilationW)
     {
@@ -2283,7 +2284,7 @@ internal static class SimdConvHelper
     }
 
     [MethodImpl(HotInline)]
-    private static unsafe float ComputeScalarConv3x3(float* input, float* kernel,
+    private static unsafe float ComputeScalarConv3x3([ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernel,
         int height, int width, int oh, int ow, int padH, int padW)
     {
         float sum = 0f;
@@ -2314,7 +2315,7 @@ internal static class SimdConvHelper
     }
 
     [MethodImpl(HotInline)]
-    private static unsafe void ProcessBoundaryRow(float* input, float* kernel, float* outputRow,
+    private static unsafe void ProcessBoundaryRow([ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernel, float* outputRow,
         int height, int width, int outWidth, int oh, int padH, int padW, float* boundaryBuffer)
     {
         for (int ow = 0; ow < outWidth; ow++)
@@ -2325,7 +2326,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3SingleChannelFmaWithDilation(
-        float* input, float* kernel, float* output,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernel, float* output,
         int height, int width, int outHeight, int outWidth,
         int padH, int padW, int dilationH, int dilationW, float* boundaryBuffer)
     {
@@ -2387,7 +2388,7 @@ internal static class SimdConvHelper
     }
 
     [MethodImpl(HotInline)]
-    private static unsafe float ComputeScalarConv3x3WithDilation(float* input, float* kernel,
+    private static unsafe float ComputeScalarConv3x3WithDilation([ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernel,
         int height, int width, int oh, int ow, int padH, int padW, int dilationH, int dilationW)
     {
         float sum = 0f;
@@ -2419,7 +2420,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3SingleChannelAvx2(
-        float* input, float* kernel, float* output,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernel, float* output,
         int height, int width, int outHeight, int outWidth,
         int padH, int padW, int dilationH, int dilationW)
     {
@@ -2526,7 +2527,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void Conv3x3SingleChannelAvx2WithDilation(
-        float* input, float* kernel, float* output,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernel, float* output,
         int height, int width, int outHeight, int outWidth,
         int padH, int padW, int dilationH, int dilationW, float* boundaryBuffer)
     {
@@ -2589,7 +2590,7 @@ internal static class SimdConvHelper
 
     [MethodImpl(HotInline)]
     private static unsafe void Conv1x1Gemm(
-        float* input, float* kernel, float* output,
+        [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* kernel, float* output,
         int outChannels, int inChannels, int spatialSize)
     {
         // 1x1 conv is GEMM: output[oc, spatial] = sum_ic(kernel[oc, ic] * input[ic, spatial])

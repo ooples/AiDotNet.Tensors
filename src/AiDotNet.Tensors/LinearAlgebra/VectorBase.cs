@@ -819,6 +819,38 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
         return _memory;
     }
 
+    /// <summary>
+    /// The read side of raw storage access: the elements, current on the host, with no copy-on-write check.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="GetDataArrayUnmarked"/> hands out a writable <c>T[]</c>, so it must refuse while a copy-on-write peer
+    /// shares the storage: a write through it would reach the peer. Reads cannot harm a peer, and the read-only type
+    /// makes a write through this accessor a compile error rather than a convention. Like GetDataArrayUnmarked it
+    /// materializes deferred storage and completes a pending device download first.
+    /// </remarks>
+    internal ReadOnlyMemory<T> ReadMemory()
+    {
+        // Raw access: nothing guarantees this vector outlives the caller's use of the memory, so a tracked result
+        // buffer must not be recycled under it.
+        ResultOwner?.MarkEscaped();
+        return ReadMemoryUnmarked();
+    }
+
+    /// <summary><see cref="ReadMemory"/> without the escape mark, for a caller that keeps this vector alive (a lease).</summary>
+    internal ReadOnlyMemory<T> ReadMemoryUnmarked()
+    {
+        using var keepThis = new KeepAliveScope(this);   // holds this while its storage is in use
+        EnsureMaterialized();
+        SyncHostFromDevice();
+        return _memory;
+    }
+
+    /// <summary>
+    /// The read form of <see cref="LeaseArray"/>: the elements as read-only memory, with this vector kept alive until the
+    /// lease is disposed. Never trips the copy-on-write guard; hand it to an array kernel with ReadOnlyKernelArray.Of.
+    /// </summary>
+    internal ReadMemoryLease<T> LeaseReadMemory() => new(this, ReadMemoryUnmarked());
+
     /// <summary><see cref="AsMemory"/> without the escape mark; see <see cref="AsWritableMemoryUnmarked"/>.</summary>
     internal ReadOnlyMemory<T> AsMemoryUnmarked()
     {

@@ -50,7 +50,7 @@ internal static unsafe class SmallPlaneConv3x3
         => (q / width - p / width + 1) * 3 + (q % width - p % width + 1);
 
     /// <summary>y [N, K, H, W] (=, or += when accumulate) = the convolution of x [N, C, H, W] with w [K, C, 3, 3].</summary>
-    internal static void Forward(float[] x, int xOff, float[] w, int wOff, float[] y, int yOff, bool accumulate,
+    internal static void Forward([ReadOnlyOperand] float[] x, int xOff, [ReadOnlyOperand] float[] w, int wOff, float[] y, int yOff, bool accumulate,
         int batch, int inChannels, int height, int width, int outChannels)
         => Run(x, xOff, w, wOff, y, yOff, accumulate, batch, inChannels, height, width, outChannels, inputGradient: false);
 
@@ -62,7 +62,7 @@ internal static unsafe class SmallPlaneConv3x3
     // out[., ., p] = sum over q of in_q [N x cIn] B_tap(p, q) [cIn x cOut], B packed from w: the forward's
     // w[cOut][cIn][tap] (inputGradient false), or the input gradient's w[cIn][cOut][tap] (its forward weights) with the
     // pair's tap taken from q to p.
-    private static void Run(float[] input, int inOff, float[] w, int wOff, float[] output, int outOff, bool accumulate,
+    private static void Run([ReadOnlyOperand] float[] input, int inOff, [ReadOnlyOperand] float[] w, int wOff, float[] output, int outOff, bool accumulate,
         int batch, int cIn, int height, int width, int cOut, bool inputGradient)
     {
         int hw = height * width;
@@ -117,7 +117,7 @@ internal static unsafe class SmallPlaneConv3x3
 
     // b[tap][cIn][cOut] (centreOnly: the centre tap alone, at tap 0) from the forward weights: w[cOut][cIn][3][3] for the
     // forward, w[cIn][cOut][3][3] for the input gradient (this pass's inputs are the forward's outputs).
-    private static void PackWeights(float[] w, int wOff, float[] b, int cIn, int cOut, bool centreOnly, bool inputGradient)
+    private static void PackWeights([ReadOnlyOperand] float[] w, int wOff, float[] b, int cIn, int cOut, bool centreOnly, bool inputGradient)
     {
         int outBlocks = cOut / 8;
         // Lane l reads output column 8 ob + l: forward w[o][i] at o * cIn * 9 + i * 9; input gradient w[i][o] at

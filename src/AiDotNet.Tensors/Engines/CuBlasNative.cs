@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Linq;
 using System.Reflection;
@@ -477,10 +478,10 @@ public static class CuBlasNative
     /// Copies memory from host to device.
     /// </summary>
     [DllImport(CudaLibrary, EntryPoint = "cuMemcpyHtoD_v2")]
-    private static extern CudaResult cuMemcpyHtoDNative(IntPtr dstDevice, IntPtr srcHost, ulong byteCount);
+    private static extern CudaResult cuMemcpyHtoDNative(IntPtr dstDevice, [ReadOnlyOperand] IntPtr srcHost, ulong byteCount);
 
     /// <summary>Host-to-device copy; counted by <see cref="AiDotNet.Tensors.Engines.DirectGpu.GpuLaunchProbe.OnUpload"/> (every upload goes through here).</summary>
-    public static CudaResult cuMemcpyHtoD(IntPtr dstDevice, IntPtr srcHost, ulong byteCount)
+    public static CudaResult cuMemcpyHtoD(IntPtr dstDevice, [ReadOnlyOperand] IntPtr srcHost, ulong byteCount)
     {
         AiDotNet.Tensors.Engines.DirectGpu.GpuLaunchProbe.OnUpload((long)byteCount);
         AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.CountRawHostTransferIfCapturing();

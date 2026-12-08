@@ -202,7 +202,7 @@ internal static partial class DirectConvAvx2
     /// <summary>output[n, oc, oh, ow] (=, or += when <paramref name="accumulate"/>) conv(input, kernel), NCHW / OIHW.</summary>
     [MethodImpl(Hot)]
     public static void Forward(
-        float[] input, int inputOffset, float[] kernel, int kernelOffset, float[] output, int outputOffset, bool accumulate,
+        [ReadOnlyOperand] float[] input, int inputOffset, [ReadOnlyOperand] float[] kernel, int kernelOffset, float[] output, int outputOffset, bool accumulate,
         int batch, int inChannels, int height, int width, int outChannels, int kernelHeight, int kernelWidth,
         int strideH, int strideW, int padH, int padW, int dilationH, int dilationW, int outputHeight, int outputWidth,
         int targetTasks = 0)
@@ -586,7 +586,7 @@ internal static partial class DirectConvAvx2
 
     /// <summary>NCHW -> zero-padded [N][ceil(C/8)][H+2pH][W+2pW][8]; channels past C are zero.</summary>
     [MethodImpl(Hot)]
-    private static unsafe void PackInput(float[] source, int sourceOffset, float[] packed,
+    private static unsafe void PackInput([ReadOnlyOperand] float[] source, int sourceOffset, float[] packed,
         int batch, int channels, int height, int width, int padH, int padW, int paddedH, int paddedW)
     {
         int blocks = (channels + Block - 1) / Block;
@@ -749,7 +749,7 @@ internal static partial class DirectConvAvx2
     /// kernel of the transposed conv: its outputs are the original inputs, and the taps are reversed.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void PackKernel(float[] source, int sourceOffset, float[] packed,
+    private static unsafe void PackKernel([ReadOnlyOperand] float[] source, int sourceOffset, float[] packed,
         int outChannels, int inChannels, int kernelHeight, int kernelWidth, bool transposeAndFlip, bool interleave = false)
     {
         int taps = kernelHeight * kernelWidth;
@@ -1682,7 +1682,7 @@ internal static partial class DirectConvAvx2
     /// column r of the destination, stored over (or added to) the destination rows.
     /// </summary>
     [MethodImpl(HotInline)]
-    private static unsafe void Transpose8(float* s, long sStride, float* d, long dStride, bool accumulate)
+    private static unsafe void Transpose8([ReadOnlyOperand] float* s, long sStride, float* d, long dStride, bool accumulate)
     {
         var r0 = Avx.LoadVector256(s); var r1 = Avx.LoadVector256(s + sStride);
         var r2 = Avx.LoadVector256(s + 2 * sStride); var r3 = Avx.LoadVector256(s + 3 * sStride);
@@ -1709,7 +1709,7 @@ internal static partial class DirectConvAvx2
     // Transposes the 8x8 block at s (rows sStride apart); column c0 + j's 8 values go to the packed forward kernel's
     // (tap, input lane) slot d[(tap * 8 + il) * 8], where c0 + j = il * taps + tap.
     [MethodImpl(HotInline)]
-    private static unsafe void TransposeScatter(float* s, long sStride, float* d, int c0, int taps, int vecStride)
+    private static unsafe void TransposeScatter([ReadOnlyOperand] float* s, long sStride, float* d, int c0, int taps, int vecStride)
     {
         var r0 = Avx.LoadVector256(s); var r1 = Avx.LoadVector256(s + sStride);
         var r2 = Avx.LoadVector256(s + 2 * sStride); var r3 = Avx.LoadVector256(s + 3 * sStride);

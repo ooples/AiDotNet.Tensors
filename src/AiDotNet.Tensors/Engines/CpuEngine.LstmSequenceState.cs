@@ -1,5 +1,6 @@
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.LinearAlgebra;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.Engines;
 
@@ -69,8 +70,12 @@ public partial class CpuEngine
                 // alive while borrowing its storage, and rewrite saved state on every replay.
                 using var keep = new KeepAliveScope(output);
                 var span = output.AsWritableSpanUnmarked();
-                LstmTrainForwardCoreDouble(input.GetFlattenedData(), wIh.GetFlattenedData(), wHh.GetFlattenedData(),
-                    bIh?.GetFlattenedData(), bHh?.GetFlattenedData(), h0?.GetFlattenedData(), c0?.GetFlattenedData(),
+                double[]? bIhArr = bIh is null ? null : ReadOnlyKernelArray.Of(bIh.ReadFlattened());
+                double[]? bHhArr = bHh is null ? null : ReadOnlyKernelArray.Of(bHh.ReadFlattened());
+                double[]? h0Arr = h0 is null ? null : ReadOnlyKernelArray.Of(h0.ReadFlattened());
+                double[]? c0Arr = c0 is null ? null : ReadOnlyKernelArray.Of(c0.ReadFlattened());
+                LstmTrainForwardCoreDouble(ReadOnlyKernelArray.Of(input.ReadFlattened()), ReadOnlyKernelArray.Of(wIh.ReadFlattened()), ReadOnlyKernelArray.Of(wHh.ReadFlattened()),
+                    bIhArr, bHhArr, h0Arr, c0Arr,
                     batch, steps, inFeatures, hidden, sequence, gates, cells, hiddens, span);
                 if (states) WriteLstmFinalStates(span, hiddens, cells, batch, steps, hidden, sequence);
                 output.IncrementVersion();

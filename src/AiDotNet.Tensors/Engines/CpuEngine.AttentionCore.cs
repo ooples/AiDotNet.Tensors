@@ -502,7 +502,9 @@ public partial class CpuEngine
             if (arr is not null) return arr;
         }
         offset = 0;
-        return tensor.Contiguous().GetFlattenedData();
+        // Fallback: Contiguous() hands back a fresh row-major tensor for a strided view (or this tensor when it has no
+        // CPU array, e.g. device-resident); the writable accessor returns its array without a copy.
+        return tensor.Contiguous().GetDataArray();
     }
 
     // ---- small vector helpers (System.Numerics.Vector<float>: AVX2 on x64, every target framework) ----
@@ -556,7 +558,7 @@ public partial class CpuEngine
     /// reads A transposed in place (the backward's P^T dO and dS^T Q), so no transposed copy of the tile is made.
     /// </summary>
     private static unsafe void TileGemm(
-        float[] a, int aOff, int lda, float[] b, int bOff, int ldb, float[] c, int cOff, int ldc,
+        [ReadOnlyOperand] float[] a, int aOff, int lda, [ReadOnlyOperand] float[] b, int bOff, int ldb, float[] c, int cOff, int ldc,
         int M, int N, int K, bool accumulate, int aStep = 1)
     {
         if (M <= 0 || N <= 0) return;
@@ -597,7 +599,7 @@ public partial class CpuEngine
     }
 
 #if NET5_0_OR_GREATER
-    private static unsafe void TileRows4Avx(float* a, int lda, int aStep, float* b, int ldb, float* c, int ldc, int N, int K, bool accumulate)
+    private static unsafe void TileRows4Avx([ReadOnlyOperand] float* a, int lda, int aStep, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc, int N, int K, bool accumulate)
     {
         float* a1 = a + lda, a2 = a1 + lda, a3 = a2 + lda;
         float* c1 = c + ldc, c2 = c1 + ldc, c3 = c2 + ldc;
@@ -668,7 +670,7 @@ public partial class CpuEngine
         }
     }
 
-    private static unsafe void TileRows1Avx(float* a, int aStep, float* b, int ldb, float* c, int N, int K, bool accumulate)
+    private static unsafe void TileRows1Avx([ReadOnlyOperand] float* a, int aStep, [ReadOnlyOperand] float* b, int ldb, float* c, int N, int K, bool accumulate)
     {
         int j = 0;
         for (; j + 8 <= N; j += 8)

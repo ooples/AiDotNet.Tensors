@@ -46,7 +46,10 @@ internal static unsafe class CcxGemmPool
     private static readonly object _initGate = new();
     private static readonly object _runGate = new();
 
-    private static float* _a, _b, _c;
+    // The operands of the GEMM in flight: A and B are only loaded (possibly copy-on-write shared storage), C is written.
+    [ReadOnlyOperand] private static float* _a;
+    [ReadOnlyOperand] private static float* _b;
+    private static float* _c;
     private static int _m, _n, _k, _mc, _nc, _kc, _lda, _ldb, _ldc;
     private static bool _use2D;       // 2D-NUMA grid (huge squares) vs 1D-N thin strips
     private static volatile bool _faulted; // a lane's compute threw → TryRun returns false (caller falls back)
@@ -233,7 +236,7 @@ internal static unsafe class CcxGemmPool
     /// <summary>Run C := A·B through the CCX pool, or return false if the caller should use the per-tile
     /// path (pool busy / nested / thread-budget restricted / shape outside the proven win regime).</summary>
     [MethodImpl(Hot)]
-    internal static bool TryRun(float* a, int lda, float* b, int ldb, float* c, int ldc, int m, int n, int k)
+    internal static bool TryRun([ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc, int m, int n, int k)
     {
         if (s_disable) return false;
         // Win regime (measured): large + BALANCED squares (CCX 1.12-1.19x on sq2048 = ~46% MKL). Below

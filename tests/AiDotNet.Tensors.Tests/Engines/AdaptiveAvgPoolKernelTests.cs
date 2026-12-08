@@ -196,7 +196,7 @@ public class AdaptiveAvgPoolKernelTests
             using (var t = new GradientTape<float>())
             {
                 var loss = Forward(new CpuEngine());
-                tape = t.ComputeGradients(loss, new[] { p })[p].GetFlattenedData();
+                tape = t.ComputeGradients(loss, new[] { p })[p].ReadFlattened().ToArray();
             }
             ICompiledTrainingPlan<float> plan;
             using (var scope = GraphMode.Enable())

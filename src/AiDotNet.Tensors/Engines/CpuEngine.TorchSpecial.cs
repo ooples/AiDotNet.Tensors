@@ -281,7 +281,7 @@ public partial class CpuEngine
             var lowShape = LowPrecisionReducedShape(tensor._shape, lowAxes, keepDims);
             int lowSize = 1;
             foreach (int dim in lowShape) lowSize *= dim;
-            var lowResult = new Tensor<T>(LowPrecisionNanMean(tensor.GetFlattenedData(), tensor._shape, lowAxes, lowSize), lowShape);
+            var lowResult = new Tensor<T>(LowPrecisionNanMean(ReadOnlyKernelArray.Of(tensor.ReadFlattened()), tensor._shape, lowAxes, lowSize), lowShape);
             DifferentiableOps.RecordUnary("TensorNanMean", lowResult, tensor, LowPrecisionGradients.NanMeanBackward,
                 new object[] { lowAxes, keepDims });
             return lowResult;
@@ -295,15 +295,11 @@ public partial class CpuEngine
     // (x with NaN replaced by 0 through a recorded where, 1/0 indicator of the non-NaN elements).
     private (Tensor<T> Kept, Tensor<T> Present) NonNanParts<T>(Tensor<T> tensor)
     {
-        var ops = MathHelper.GetNumericOperations<T>();
-        var source = tensor.IsContiguous ? tensor : tensor.Contiguous();
-        var present = new Tensor<T>(source._shape);
-        using var spanLease = source.Lease();
-        var span = spanLease.Span;
-        using var maskLease = present.LeaseWritable();
-        var mask = maskLease.Span;
-        for (int i = 0; i < span.Length; i++) mask[i] = double.IsNaN(ops.ToDouble(span[i])) ? ops.Zero : ops.One;
-        return (TensorWhere(present, tensor, new Tensor<T>(source._shape)), present);
+        // x == x is false exactly for NaN. A recorded comparison, through IEngine so a device engine runs its kernel:
+        // the mask was built on the host from the values, so a compiled graph replayed the trace's NaN pattern as a
+        // constant (a live NaN then poisoned the sum) and a device engine downloaded the input to build it.
+        var present = ((IEngine)this).TensorEquals(tensor, tensor);
+        return (TensorWhere(present, tensor, new Tensor<T>((int[])tensor._shape.Clone())), present);
     }
 
     /// <inheritdoc/>

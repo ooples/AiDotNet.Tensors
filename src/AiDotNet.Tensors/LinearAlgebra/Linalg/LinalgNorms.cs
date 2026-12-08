@@ -1,5 +1,6 @@
 using System;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
 
@@ -43,8 +44,8 @@ internal static class LinalgNorms
             double acc = 0;
             double maxAbs = 0;
             double minAbs = double.PositiveInfinity;
-            using var dataLease = input.LeaseArray();
-            var data = dataLease.Array;
+            using var dataLease = input.LeaseReadMemory();
+            var data = ReadOnlyKernelArray.Of(dataLease.Memory);
             for (int i = 0; i < input.Length; i++)
             {
                 double av = Math.Abs(ToDouble(data[i]));
@@ -134,8 +135,8 @@ internal static class LinalgNorms
                     var slice = SliceBatch(input, b, m, n);
                     var sv = SvdWrapper.ValuesOnly(slice);
                     double sum = 0;
-                    using var svDLease = sv.LeaseArray();
-                    var svD = svDLease.Array;
+                    using var svDLease = sv.LeaseReadMemory();
+                    var svD = ReadOnlyKernelArray.Of(svDLease.Memory);
                     for (int i = 0; i < sv.Length; i++) sum += ToDouble(svD[i]);
                     val = sum;
                 }
@@ -218,8 +219,8 @@ internal static class LinalgNorms
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         var slice = new Tensor<T>(new[] { m, n });
-        using var srcLease = input.LeaseArray();
-        var src = srcLease.Array;
+        using var srcLease = input.LeaseReadMemory();
+        var src = ReadOnlyKernelArray.Of(srcLease.Memory);
         using var dstLease = slice.LeaseArray();
         var dst = dstLease.Array;
         int off = batchIdx * m * n;
@@ -265,8 +266,8 @@ internal static class LinalgNorms
 
         using var outDataLease = result.LeaseArray();
         var outData = outDataLease.Array;
-        using var inDataLease = input.LeaseArray();
-        var inData = inDataLease.Array;
+        using var inDataLease = input.LeaseReadMemory();
+        var inData = ReadOnlyKernelArray.Of(inDataLease.Memory);
         var outShape = result._shape;
         var inShape = input._shape;
         var inStrides = input._strides;

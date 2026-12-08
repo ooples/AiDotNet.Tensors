@@ -36,7 +36,7 @@ internal static class EighDecomposition
         int batch = 1;
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
 
-        var inData = input.Contiguous().GetDataArray();
+        var inData = ReadOnlyKernelArray.Of(input.Contiguous().ReadFlattened());
         using var valDataLease = eigvals.LeaseArray();
         var valData = valDataLease.Array;
         using var vecDataLease = eigvecs.LeaseArray();
@@ -51,7 +51,7 @@ internal static class EighDecomposition
     }
 
     private static void ComputeSingle<T>(
-        T[] src, int offSrc, T[] w, int offW, T[] v, int offV, int n, bool upper)
+        [ReadOnlyOperand] T[] src, int offSrc, T[] w, int offW, T[] v, int offV, int n, bool upper)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // decimal / Half / BFloat16: cyclic Jacobi carried out in T with an epsilon-relative stop.

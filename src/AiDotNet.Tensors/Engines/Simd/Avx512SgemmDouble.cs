@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Threading.Tasks;
 using System.Runtime.CompilerServices;
@@ -93,7 +94,7 @@ internal static class Avx512SgemmDouble
     [MethodImpl(Hot)]
     private static unsafe void Run8x16Tile(
         double* aPtr, int lda,
-        double* bPtr, int ldb,
+        [ReadOnlyOperand] double* bPtr, int ldb,
         double* cPtr, int ldc,
         int k)
     {
@@ -201,7 +202,7 @@ internal static class Avx512SgemmDouble
     /// scalar pack; OK because PackA cost amortises over 16 N-tiles.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void PackARowMajor8(double* aPtr, int lda, double* panel, int k)
+    private static unsafe void PackARowMajor8([ReadOnlyOperand] double* aPtr, int lda, double* panel, int k)
     {
         for (int r = 0; r < 8; r++)
         {

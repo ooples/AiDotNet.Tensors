@@ -69,7 +69,7 @@ public partial class CpuEngine
         try
         {
             FuseQkvWeights(qWeight, kWeight, vWeight, dModel, fusedW);
-            var inputArr = input.GetFlattenedData();
+            var inputArr = ReadOnlyKernelArray.Of(input.ReadFlattened());
             SimdGemm.Sgemm(inputArr.AsSpan(0, rows * dModel), dModel, false, fusedW.AsSpan(0, dModel * d3), d3, false,
                 qkv, rows, dModel, d3);
         }
@@ -142,7 +142,7 @@ public partial class CpuEngine
         bool needQkvWeights = DifferentiableOps.IsGradientRequired(qWeight) || DifferentiableOps.IsGradientRequired(kWeight)
             || DifferentiableOps.IsGradientRequired(vWeight);
         bool needOutWeight = DifferentiableOps.IsGradientRequired(outWeight);
-        var gradY = gradOutput.GetFlattenedData().AsSpan(0, rows * dModel);
+        var gradY = gradOutput.ReadFlattened().Span.Slice(0, rows * dModel);
 
         if (needOutWeight)
         {
@@ -242,7 +242,7 @@ public partial class CpuEngine
                 var dW = pool.Rent(dModel * d3);
                 try
                 {
-                    var inputArr = input.GetFlattenedData();
+                    var inputArr = ReadOnlyKernelArray.Of(input.ReadFlattened());
                     SimdGemm.Sgemm(inputArr.AsSpan(0, rows * dModel), dModel, true, dQkv.AsSpan(0, rows * d3), d3, false,
                         dW.AsSpan(0, dModel * d3), dModel, rows, d3);
                     if (DifferentiableOps.IsGradientRequired(qWeight))
@@ -295,9 +295,9 @@ public partial class CpuEngine
         float[] fused)
     {
         int d3 = 3 * dModel;
-        var qw = qWeight.GetFlattenedData();
-        var kw = kWeight.GetFlattenedData();
-        var vw = vWeight.GetFlattenedData();
+        var qw = ReadOnlyKernelArray.Of(qWeight.ReadFlattened());
+        var kw = ReadOnlyKernelArray.Of(kWeight.ReadFlattened());
+        var vw = ReadOnlyKernelArray.Of(vWeight.ReadFlattened());
         for (int r = 0; r < dModel; r++)
         {
             Array.Copy(qw, r * dModel, fused, r * d3, dModel);

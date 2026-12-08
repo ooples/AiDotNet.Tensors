@@ -605,11 +605,27 @@ public partial class DirectGpuTensorEngine
 
     /// <inheritdoc/>
     public override Tensor<T> TensorChannelShuffle<T>(Tensor<T> tensor, int groups)
-        => base.TensorChannelShuffle<T>(tensor, groups);
+    {
+        MakeOperandResidentForPermute(tensor);
+        return base.TensorChannelShuffle<T>(tensor, groups);
+    }
 
     /// <inheritdoc/>
     public override Tensor<T> TensorPixelUnshuffle<T>(Tensor<T> tensor, int downscaleFactor)
-        => base.TensorPixelUnshuffle<T>(tensor, downscaleFactor);
+    {
+        MakeOperandResidentForPermute(tensor);
+        return base.TensorPixelUnshuffle<T>(tensor, downscaleFactor);
+    }
+
+    // The shuffle compositions (reshape, permute, reshape) end in a Reshape that materializes a permuted view. With the
+    // operand's current value on the device that permute runs there (TryPermuteViewOnDevice); a host-only operand would
+    // be permuted on the host. The operand stays host-authoritative: nothing is downloaded or written.
+    private void MakeOperandResidentForPermute<T>(Tensor<T> tensor)
+    {
+        if (tensor is null || typeof(T) != typeof(float) || tensor.Length == 0 || !tensor.IsContiguous || IsPartialView(tensor))
+            return;
+        PinLeafResident(tensor);
+    }
 
     /// <inheritdoc/>
     public override Tensor<T> TensorLocalResponseNorm<T>(Tensor<T> tensor, int size, double alpha = 1e-4, double beta = 0.75, double k = 1)

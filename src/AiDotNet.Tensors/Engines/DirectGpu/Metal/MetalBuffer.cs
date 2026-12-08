@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 // Metal GPU buffer implementation for Apple Silicon.
 
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.DevicePrimitives;
@@ -299,10 +300,10 @@ public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
     /// Rents a pooled StorageModeShared Metal buffer and copies <paramref name="data"/> into unified memory,
     /// or allocates a new buffer initialized with <paramref name="data"/>.
     /// </summary>
-    internal static MetalGpuBuffer Create(MetalDevice device, float[] data)
+    internal static MetalGpuBuffer Create(MetalDevice device, [ReadOnlyOperand] float[] data)
         => Create(device, data, owner: null);
 
-    internal static MetalGpuBuffer Create(MetalDevice device, float[] data, IDirectGpuBackend? owner)
+    internal static MetalGpuBuffer Create(MetalDevice device, [ReadOnlyOperand] float[] data, IDirectGpuBackend? owner)
     {
         if (device is null || !device.IsAvailable)
             throw new ArgumentException("Invalid Metal device", nameof(device));
@@ -356,7 +357,7 @@ public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
     /// <param name="device">The Metal device.</param>
     /// <param name="data">Initial data to copy to the buffer.</param>
     /// <param name="options">Resource options for the buffer.</param>
-    internal MetalGpuBuffer(MetalDevice device, float[] data, MTLResourceOptions options = MTLResourceOptions.StorageModeShared)
+    internal MetalGpuBuffer(MetalDevice device, [ReadOnlyOperand] float[] data, MTLResourceOptions options = MTLResourceOptions.StorageModeShared)
     {
         if (device is null || !device.IsAvailable)
         {
@@ -507,7 +508,7 @@ public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
     /// <param name="source">Source array.</param>
     /// <param name="offset">Offset in the buffer (in elements).</param>
     /// <param name="count">Number of elements to copy.</param>
-    public void CopyFrom(float[] source, int offset = 0, int count = -1)
+    public void CopyFrom([ReadOnlyOperand] float[] source, int offset = 0, int count = -1)
     {
         ThrowIfDisposed();
 

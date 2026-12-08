@@ -74,7 +74,7 @@ public partial class CpuEngine
     /// <summary><c>r[i] = relu(a[i] + b[i])</c> with the ReLU kernel's NaN contract: a NaN sum stays NaN (it read +0
     /// here while every GPU backend propagated it), a -0 sum becomes +0.</summary>
     [MethodImpl(Compatibility.MethodImplHelper.Hot)]
-    private static unsafe void AddReluSpan(float* a, float* b, float* r, int count)
+    private static unsafe void AddReluSpan([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* r, int count)
     {
         int i = 0;
 #if NET5_0_OR_GREATER

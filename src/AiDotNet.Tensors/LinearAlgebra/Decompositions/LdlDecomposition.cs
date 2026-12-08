@@ -1,4 +1,5 @@
 using System;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 
@@ -28,7 +29,7 @@ internal static class LdlDecomposition
         if (input.Shape[rank - 2] != n) throw new ArgumentException("LDL requires a square matrix.");
 
         var ld = new Tensor<T>((int[])input._shape.Clone());
-        Array.Copy(input.GetDataArray(), ld.GetDataArray(), input.Length);
+        Array.Copy(ReadOnlyKernelArray.Of(input.ReadFlattened()), ld.GetDataArray(), input.Length);
 
         var pivotShape = new int[rank - 1];
         for (int i = 0; i < rank - 2; i++) pivotShape[i] = input._shape[i];

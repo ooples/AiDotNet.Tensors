@@ -105,7 +105,7 @@ internal static class RecordedOps<T>
     [ScalarKernel("Builds a constant branch mask from a few host values; nothing here is recorded or differentiated.")]
     internal static Tensor<T> Constant(Tensor<T> x, Func<double, double> f)
     {
-        var src = x.GetFlattenedData();
+        var src = x.ReadFlattened().Span;
         var dst = new T[src.Length];
         for (int i = 0; i < src.Length; i++) dst[i] = Ops.FromDouble(f(Ops.ToDouble(src[i])));
         return new Tensor<T>(dst, (int[])x._shape.Clone());
@@ -162,8 +162,8 @@ internal static partial class BackwardFunctions<T>
     private static Tensor<T> PolarPart(Tensor<T> magnitude, Tensor<T> phase, bool imaginary)
     {
         var ops = MathHelper.GetNumericOperations<T>();
-        var m = magnitude.GetFlattenedData();
-        var p = phase.GetFlattenedData();
+        var m = magnitude.ReadFlattened().Span;
+        var p = phase.ReadFlattened().Span;
         var result = new T[m.Length];
         for (int i = 0; i < m.Length; i++)
         {
@@ -219,7 +219,7 @@ internal static partial class BackwardFunctions<T>
     private static (Tensor<T> Live, Tensor<T> Clipped, Tensor<T> Peak) AmplitudeToDBMasks(Tensor<T> input, double minAmp, float? topDb)
     {
         var ops = MathHelper.GetNumericOperations<T>();
-        var src = input.GetFlattenedData();
+        var src = input.ReadFlattened().Span;
         int n = src.Length;
         var live = new T[n];
         var clipped = new T[n];

@@ -46,44 +46,6 @@ public class FloatOperations : INumericOperations<float>
     private const int MinChunkSize = 8192;
 
     /// <summary>
-    /// Tries to get the underlying array and offset from a Memory{T} without copying.
-    /// Returns false if the memory is not backed by an array.
-    /// </summary>
-    private static bool TryGetArraySegment(Memory<float> memory, out float[] array, out int offset, out int length)
-    {
-        if (MemoryMarshal.TryGetArray<float>(memory, out var segment) && segment.Array is not null)
-        {
-            array = segment.Array;
-            offset = segment.Offset;
-            length = segment.Count;
-            return true;
-        }
-        array = Array.Empty<float>();
-        offset = 0;
-        length = 0;
-        return false;
-    }
-
-    /// <summary>
-    /// Tries to get the underlying array and offset from a ReadOnlyMemory{T} without copying.
-    /// Returns false if the memory is not backed by an array.
-    /// </summary>
-    private static bool TryGetArraySegment(ReadOnlyMemory<float> memory, out float[] array, out int offset, out int length)
-    {
-        if (MemoryMarshal.TryGetArray(memory, out var segment) && segment.Array is not null)
-        {
-            array = segment.Array;
-            offset = segment.Offset;
-            length = segment.Count;
-            return true;
-        }
-        array = Array.Empty<float>();
-        offset = 0;
-        length = 0;
-        return false;
-    }
-
-    /// <summary>
     /// Adds two floating-point numbers.
     /// </summary>
     /// <param name="a">The first number.</param>

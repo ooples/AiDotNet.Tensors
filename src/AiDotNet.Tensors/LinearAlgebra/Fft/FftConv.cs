@@ -45,8 +45,8 @@ public static class FftConv
         var xPadShape = (int[])input._shape.Clone();
         xPadShape[^1] = L;
         var xPad = new Tensor<T>(xPadShape);
-        using var xInSrcLease = input.LeaseArray();
-        var xInSrc = xInSrcLease.Array;
+        using var xInSrcLease = input.LeaseReadMemory();
+        var xInSrc = ReadOnlyKernelArray.Of(xInSrcLease.Memory);
         using var xInDstLease = xPad.LeaseArray();
         var xInDst = xInDstLease.Array;
         int leading = 1;
@@ -58,8 +58,8 @@ public static class FftConv
         // corresponds to cross-correlation (ML convention), not pure math
         // convolution.
         var kPad = new Tensor<T>(new[] { L });
-        using var kSrcLease = kernel.LeaseArray();
-        var kSrc = kSrcLease.Array;
+        using var kSrcLease = kernel.LeaseReadMemory();
+        var kSrc = ReadOnlyKernelArray.Of(kSrcLease.Memory);
         using var kDstLease = kPad.LeaseArray();
         var kDst = kDstLease.Array;
         for (int i = 0; i < K; i++) kDst[i] = kSrc[K - 1 - i];
@@ -69,10 +69,10 @@ public static class FftConv
 
         // Broadcast multiply: X has shape [..., 2·(L/2+1)], KSpec has shape [2·(L/2+1)].
         var ops = MathHelper.GetNumericOperations<T>();
-        using var XDatLease = X.LeaseArray();
-        var XDat = XDatLease.Array;
-        using var KDatLease = KSpec.LeaseArray();
-        var KDat = KDatLease.Array;
+        using var XDatLease = X.LeaseReadMemory();
+        var XDat = ReadOnlyKernelArray.Of(XDatLease.Memory);
+        using var KDatLease = KSpec.LeaseReadMemory();
+        var KDat = ReadOnlyKernelArray.Of(KDatLease.Memory);
         int freq = L / 2 + 1;
         var prodT = new Tensor<T>((int[])X._shape.Clone());
         using var prodDLease = prodT.LeaseArray();
@@ -96,8 +96,8 @@ public static class FftConv
         int startOffset = K / 2; // floor division: matches PyTorch conv1d with padding=(K-1)/2 floor
         var outShape = (int[])input._shape.Clone();
         var output = new Tensor<T>(outShape);
-        using var fullDLease = full.LeaseArray();
-        var fullD = fullDLease.Array;
+        using var fullDLease = full.LeaseReadMemory();
+        var fullD = ReadOnlyKernelArray.Of(fullDLease.Memory);
         using var outDLease = output.LeaseArray();
         var outD = outDLease.Array;
         for (int b = 0; b < leading; b++)
@@ -146,8 +146,8 @@ public static class FftConv
         var output = new Tensor<T>(new[] { N, Cout, H, W });
         using var outDLease = output.LeaseArray();
         var outD = outDLease.Array;
-        using var inDLease = input.LeaseArray();
-        var inD = inDLease.Array;
+        using var inDLease = input.LeaseReadMemory();
+        var inD = ReadOnlyKernelArray.Of(inDLease.Memory);
 
         double[]? biasD = null;
         if (bias is not null)
@@ -155,8 +155,8 @@ public static class FftConv
             if (bias.Rank != 1 || bias.Shape[0] != Cout)
                 throw new ArgumentException($"bias must be 1D with length {Cout}.", nameof(bias));
             biasD = new double[Cout];
-            using var bLease = bias.LeaseArray();
-            var b = bLease.Array;
+            using var bLease = bias.LeaseReadMemory();
+            var b = ReadOnlyKernelArray.Of(bLease.Memory);
             for (int i = 0; i < Cout; i++) biasD[i] = ops.ToDouble(b[i]);
         }
 
@@ -226,8 +226,8 @@ public static class FftConv
         int Kh = weight.Shape[2];
         int Kw = weight.Shape[3];
         var ops = MathHelper.GetNumericOperations<T>();
-        using var wDLease = weight.LeaseArray();
-        var wD = wDLease.Array;
+        using var wDLease = weight.LeaseReadMemory();
+        var wD = ReadOnlyKernelArray.Of(wDLease.Memory);
         var result = new double[Cout * Cin * Lh * 2 * freqW];
         AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, Cout * Cin, result.Length, idx =>
         {

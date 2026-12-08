@@ -3,6 +3,7 @@
 // Only available in .NET 7+ with Blazor WebAssembly.
 
 #if NET7_0_OR_GREATER
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Threading.Tasks;
 
@@ -352,7 +353,7 @@ public sealed class WebGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IDisposable, 
         WebGpuNativeBindings.ClearBuffer(_bufferId, _offsetBytes, count * sizeof(float));
     }
 
-    public void CopyFrom(float[] data)
+    public void CopyFrom([ReadOnlyOperand] float[] data)
     {
         ThrowIfDisposed();
 

@@ -169,7 +169,7 @@ public partial class DirectGpuTensorEngine
         // recapture would record the old weight: bring the host write into that buffer here.
         if (!deviceAuthoritative && tensor._gpuBuffer is { } stale && stale.Handle != IntPtr.Zero
             && ReferenceEquals(tensor._gpuBackend, backend) && tensor.Length > 0 && stale.Size >= tensor.Length
-            && tensor.GetReadOnlyDataArray() is float[] host && host.Length == tensor.Length)
+            && AiDotNet.Tensors.Helpers.ReadOnlyKernelArray.Of(tensor.ReadRealized()) is float[] host && host.Length == tensor.Length)
         {
             backend.UploadBufferInPlace(host, stale);
             BindResidentBuffer(tensor, stale, backend, isDeviceModified: false);

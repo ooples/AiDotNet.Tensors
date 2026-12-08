@@ -11,7 +11,8 @@ public partial class DirectGpuTensorEngine
     public override Tensor<T> GatedDeltaNetStep<T>(Tensor<T> state, Tensor<T> query, Tensor<T> key, Tensor<T> value,
         Tensor<T> alpha, Tensor<T> beta, GatedDeltaRule rule)
     {
-        if (GraphMode.IsActive) return base.GatedDeltaNetStep(state, query, key, value, alpha, beta, rule);
+        // The fused kernel records no tape node: a recorded (differentiable) step runs the composed ops.
+        if (GraphMode.IsActive || Autodiff.DifferentiableOps.IsRecording<T>()) return base.GatedDeltaNetStep(state, query, key, value, alpha, beta, rule);
         var (rows, dv, dk) = ValidateGatedDeltaNetStep(state, query, key, value, alpha, beta, rule);
         if (typeof(T) != typeof(float) || IsPartialView(state))
             return base.GatedDeltaNetStep(state, query, key, value, alpha, beta, rule);
@@ -33,5 +34,20 @@ public partial class DirectGpuTensorEngine
         state.IncrementVersion();
         BindResidentBuffer(state, stateBuffer, backend);
         return DeferTensorResult<T>(backend, output.Buffer, rows * dv, new[] { rows, dv });
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// The composed step (backends without the fused kernel) computes the new state with device ops; it is copied into
+    /// the state's own device buffer on the device instead of being downloaded into the host copy.
+    /// </remarks>
+    private protected override void WriteStepStateInPlace<T>(Tensor<T> state, Tensor<T> next)
+    {
+        // A recorded step writes through the host contract (CopyLeafFrom), which keeps the tape link to the new state.
+        if (typeof(T) == typeof(float) && !Autodiff.DifferentiableOps.IsRecording<T>() && state.IsContiguous && !IsPartialView(state)
+            && next.Length == state.Length)
+            AssignStateInPlace(state, next);
+        else
+            base.WriteStepStateInPlace(state, next);
     }
 }

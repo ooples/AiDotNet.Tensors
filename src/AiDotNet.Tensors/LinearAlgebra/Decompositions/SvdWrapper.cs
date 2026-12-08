@@ -1,4 +1,5 @@
 using System;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 
@@ -43,7 +44,7 @@ internal static class SvdWrapper
         int batch = 1;
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
 
-        var inData = input.Contiguous().GetDataArray();
+        var inData = ReadOnlyKernelArray.Of(input.Contiguous().ReadFlattened());
         using var uDataLease = U.LeaseArray();
         var uData = uDataLease.Array;
         using var sDataLease = S.LeaseArray();
@@ -101,12 +102,12 @@ internal static class SvdWrapper
         int m = input.Shape[inputRank - 2];
         int n = input.Shape[inputRank - 1];
 
-        using var uFLease = full.U.LeaseArray();
-        var uF = uFLease.Array;
-        using var sFLease = full.S.LeaseArray();
-        var sF = sFLease.Array;
-        using var vhFLease = full.Vh.LeaseArray();
-        var vhF = vhFLease.Array;
+        using var uFLease = full.U.LeaseReadMemory();
+        var uF = ReadOnlyKernelArray.Of(uFLease.Memory);
+        using var sFLease = full.S.LeaseReadMemory();
+        var sF = ReadOnlyKernelArray.Of(sFLease.Memory);
+        using var vhFLease = full.Vh.LeaseReadMemory();
+        var vhF = ReadOnlyKernelArray.Of(vhFLease.Memory);
         using var uDLease = U.LeaseArray();
         var uD = uDLease.Array;
         using var sDLease = S.LeaseArray();
@@ -130,7 +131,7 @@ internal static class SvdWrapper
     }
 
     private static void FullSingle<T>(
-        T[] src, int offSrc,
+        [ReadOnlyOperand] T[] src, int offSrc,
         T[] u, int offU, T[] s, int offS, T[] vh, int offVh,
         int m, int n, int uCols, int vRows)
         where T : unmanaged, IEquatable<T>, IComparable<T>

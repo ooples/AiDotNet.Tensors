@@ -1,4 +1,5 @@
 #pragma warning disable CS0618 // SimdGemm.Sgemm/Dgemm (no-trans shims) are [Obsolete] — pending migration to BlasManaged.Gemm<T> in a later K task.
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
@@ -77,9 +78,10 @@ internal static class MatrixMultiplyHelper
 
         T[] aArray;
         int aStart;
-        if (TryGetArraySegment(a, out var aSegment, out var aBaseOffset))
+        var aBacking = ReadOnlyKernelArray.Backing(a, out var aBaseOffset);
+        if (aBacking is not null)
         {
-            aArray = aSegment;
+            aArray = aBacking;
             aStart = aBaseOffset + aOffset;
         }
         else
@@ -90,9 +92,10 @@ internal static class MatrixMultiplyHelper
 
         T[] bArray;
         int bStart;
-        if (TryGetArraySegment(b, out var bSegment, out var bBaseOffset))
+        var bBacking = ReadOnlyKernelArray.Backing(b, out var bBaseOffset);
+        if (bBacking is not null)
         {
-            bArray = bSegment;
+            bArray = bBacking;
             bStart = bBaseOffset + bOffset;
         }
         else
@@ -250,9 +253,9 @@ internal static class MatrixMultiplyHelper
             multiplyTile(iiBlock, jjBlock);
     }
 
-    private static bool TryGetArraySegment<T>(ReadOnlyMemory<T> memory, out T[] array, out int offset)
+    private static bool TryGetArraySegment<T>(Memory<T> memory, out T[] array, out int offset)
     {
-        if (MemoryMarshal.TryGetArray(memory, out var segment) && segment.Array != null)
+        if (MemoryMarshal.TryGetArray((ReadOnlyMemory<T>)memory, out var segment) && segment.Array != null)
         {
             array = segment.Array;
             offset = segment.Offset;
@@ -264,10 +267,8 @@ internal static class MatrixMultiplyHelper
         return false;
     }
 
-    private static bool TryGetArraySegment<T>(Memory<T> memory, out T[] array, out int offset)
-        => TryGetArraySegment((ReadOnlyMemory<T>)memory, out array, out offset);
 
-    private static bool TryGemmFromArray<T>(T[] a, int aOffset, T[] b, int bOffset, T[] c, int cOffset, int m, int k, int n)
+    private static bool TryGemmFromArray<T>([ReadOnlyOperand] T[] a, int aOffset, [ReadOnlyOperand] T[] b, int bOffset, T[] c, int cOffset, int m, int k, int n)
     {
         if (typeof(T) == typeof(float) && a is float[] af && b is float[] bf && c is float[] cf)
         {
@@ -326,8 +327,8 @@ internal static class MatrixMultiplyHelper
     /// with float32 accumulation (cuBLAS <c>CUBLAS_COMPUTE_32F</c>, the CPU <c>opmath_type</c> GEMM).
     /// </summary>
     internal static void LowPrecisionGemm<T>(
-        T[] a, int aOffset, int aStride,
-        T[] b, int bOffset, int bStride,
+        [ReadOnlyOperand] T[] a, int aOffset, int aStride,
+        [ReadOnlyOperand] T[] b, int bOffset, int bStride,
         T[] c, int cOffset, int cStride,
         int m, int k, int n, bool accumulate)
     {
@@ -358,10 +359,12 @@ internal static class MatrixMultiplyHelper
         ReadOnlyMemory<T> a, ReadOnlyMemory<T> b, Memory<T> c,
         int m, int k, int n, int aStride, int bStride, int cStride, int aOffset, int bOffset, int cOffset)
     {
-        T[] aArray = TryGetArraySegment(a, out var aSeg, out var aBase) ? aSeg : a.ToArray();
-        int aStart = ReferenceEquals(aArray, aSeg) ? aBase + aOffset : aOffset;
-        T[] bArray = TryGetArraySegment(b, out var bSeg, out var bBase) ? bSeg : b.ToArray();
-        int bStart = ReferenceEquals(bArray, bSeg) ? bBase + bOffset : bOffset;
+        var aSeg = ReadOnlyKernelArray.Backing(a, out var aBase);
+        T[] aArray = aSeg ?? a.ToArray();
+        int aStart = aSeg is not null ? aBase + aOffset : aOffset;
+        var bSeg = ReadOnlyKernelArray.Backing(b, out var bBase);
+        T[] bArray = bSeg ?? b.ToArray();
+        int bStart = bSeg is not null ? bBase + bOffset : bOffset;
         if (TryGetArraySegment(c, out var cSeg, out var cBase))
         {
             LowPrecisionGemm(aArray, aStart, aStride, bArray, bStart, bStride, cSeg, cBase + cOffset, cStride, m, k, n, accumulate: true);

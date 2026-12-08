@@ -29,6 +29,7 @@
 
 using System;
 using AiDotNet.Tensors.Engines.Autodiff;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Fft;
 
@@ -125,8 +126,8 @@ internal static class FftAutograd
         int K = n / 2 + 1;
         // Copy so we don't mutate the gradient tensor in place.
         var result = new Tensor<T>((int[])packed._shape.Clone());
-        using var srcLease = packed.LeaseArray();
-        var src = srcLease.Array;
+        using var srcLease = packed.LeaseReadMemory();
+        var src = ReadOnlyKernelArray.Of(srcLease.Memory);
         using var dstLease = result.LeaseArray();
         var dst = dstLease.Array;
         int last = packed.Shape[packed.Rank - 1];
@@ -321,8 +322,8 @@ internal static class FftAutograd
     {
         var ops = AiDotNet.Tensors.Helpers.MathHelper.GetNumericOperations<T>();
         var result = new Tensor<T>((int[])packed._shape.Clone());
-        using var srcLease = packed.LeaseArray();
-        var src = srcLease.Array;
+        using var srcLease = packed.LeaseReadMemory();
+        var src = ReadOnlyKernelArray.Of(srcLease.Memory);
         using var dstLease = result.LeaseArray();
         var dst = dstLease.Array;
         int last = packed.Shape[packed.Rank - 1];

@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
@@ -50,7 +51,7 @@ internal static class CpuJitKernels
     // Delegate types for JIT-compiled kernels
     // These match the pointer signatures: (float* src0, float* src1, float* dst, int length)
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    internal unsafe delegate void BinaryKernel(float* src0, float* src1, float* dst, int length);
+    internal unsafe delegate void BinaryKernel([ReadOnlyOperand] float* src0, [ReadOnlyOperand] float* src1, float* dst, int length);
 
     // Unary: (float* src, float* dst, int length)
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]

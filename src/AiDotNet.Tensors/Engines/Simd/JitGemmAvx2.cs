@@ -195,7 +195,7 @@ internal static unsafe class JitGemmAvx2
                             float* aRow = aP + (long)(rb * 6) * kk;
                             float* cRow = cP + (long)(rb * 6) * nn;
                             // One call does all ncb column-blocks for this row-block.
-                            pk(aRow, bP, cRow, kk, kk, nn, nn, ncb);
+                            Helpers.JitKernelCalls.RowBlock(pk, aRow, bP, cRow, kk, kk, nn, nn, ncb);
                         }
                     });
                 }
@@ -207,7 +207,7 @@ internal static unsafe class JitGemmAvx2
                     {
                         float* aRow = aP + (long)(rb * 6) * kk;
                         float* cRow = cP + (long)(rb * 6) * nn;
-                        pk(aRow, bP, cRow, kk, kk, nn, nn, ncb);
+                        Helpers.JitKernelCalls.RowBlock(pk, aRow, bP, cRow, kk, kk, nn, nn, ncb);
                     }
                 }
             }

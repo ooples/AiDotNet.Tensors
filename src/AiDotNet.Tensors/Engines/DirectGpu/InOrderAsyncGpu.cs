@@ -1,4 +1,5 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
+using AiDotNet.Tensors.Helpers;
 using System.Diagnostics;
 using AiDotNet.Tensors.Engines.Gpu;
 
@@ -39,7 +40,7 @@ internal static class InOrderAsyncGpu
         return new InOrderSyncPoint(stream, stream.RecordEvent());
     }
 
-    public static void UploadBufferAsync(IDirectGpuBackend backend, float[] data, IGpuBuffer buffer, IGpuStream stream)
+    public static void UploadBufferAsync(IDirectGpuBackend backend, [ReadOnlyOperand] float[] data, IGpuBuffer buffer, IGpuStream stream)
     {
         if (data is null) throw new ArgumentNullException(nameof(data));
         if (buffer is null) throw new ArgumentNullException(nameof(buffer));

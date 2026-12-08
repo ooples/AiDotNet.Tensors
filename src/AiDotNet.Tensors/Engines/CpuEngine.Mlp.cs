@@ -292,7 +292,7 @@ public partial class CpuEngine
                         var act = i == last ? outputActivation : hiddenActivation;
                         var ap = i == last ? outputActivationParams : hiddenActivationParams;
                         var bi = biases[i];
-                        var bArr = bi is null ? null : (float[])(object)bi.GetDataArray();
+                        var bArr = bi is null ? null : (float[])(object)ReadOnlyKernelArray.Of(bi.ReadFlattened());
                         if (bArr is not null || act != FusedActivationType.None)
                             CpuFusedOperations.ApplyBiasActivationInPlace(dst, bArr, M, n, act, ap);
 
@@ -377,13 +377,20 @@ public partial class CpuEngine
         stripes = (m + rowsPer - 1) / rowsPer;
 
         // Read-only arrays without the escape mark: these tensors are kept alive below until the dispatch is done.
-        var x = ((Tensor<float>)(object)input).GetReadOnlyDataArrayUnmarked();
-        var wArr = new float[layers][];
-        var bArr = new float[]?[layers];
+        // Each memory is wrapped over the array ReadOnlyKernelArray.Of hands out (a one-time copy only for an offset
+        // view), so the per-stripe Of below returns that array without copying.
+        var x = ReadOnlyKernelArray.Of(((Tensor<float>)(object)input).ReadRealized());
+        var wMem = new ReadOnlyMemory<float>[layers];
+        var bMem = new ReadOnlyMemory<float>[layers];
+        var hasBias = new bool[layers];
         for (int i = 0; i < layers; i++)
         {
-            wArr[i] = ((Tensor<float>)(object)weights[i]).GetReadOnlyDataArrayUnmarked();
-            bArr[i] = biases[i] is { } b ? ((Tensor<float>)(object)b).GetReadOnlyDataArrayUnmarked() : null;
+            wMem[i] = new ReadOnlyMemory<float>(ReadOnlyKernelArray.Of(((Tensor<float>)(object)weights[i]).ReadRealized()));
+            if (biases[i] is { } b)
+            {
+                bMem[i] = new ReadOnlyMemory<float>(ReadOnlyKernelArray.Of(((Tensor<float>)(object)b).ReadRealized()));
+                hasBias[i] = true;
+            }
         }
 
         var output = AutoTensorCache.RentOrAllocate<float>(new[] { m, dims[layers] });
@@ -410,9 +417,11 @@ public partial class CpuEngine
                         bool last = i == layers - 1;
                         float[] dst = last ? outArr : (i % 2 == 0 ? ping : pong);
                         int dstOffset = last ? r0 * n : 0;
+                        float[] w = ReadOnlyKernelArray.Of(wMem[i]);
+                        float[]? bias = hasBias[i] ? ReadOnlyKernelArray.Of(bMem[i]) : null;
                         fixed (float* ps = src)
-                        fixed (float* pw = wArr[i])
-                        fixed (float* pb = bArr[i])
+                        fixed (float* pw = w)
+                        fixed (float* pb = bias)
                         fixed (float* pd = dst)
                             Simd.SimdGemm.RowStripeGemmBiasAct(ps + srcOffset, k, pw, n, pd + dstOffset, n,
                                 rows, k, n, pb, last ? outputRelu : hiddenRelu);

@@ -6,6 +6,7 @@
 // B (B transposed once), every lane busy, nine loads per twenty FMAs.
 
 #if NET9_0_OR_GREATER
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
@@ -44,7 +45,7 @@ internal static partial class SimdGemm
     /// threads). False (nothing touched) where the host does not run the 512-bit tile or the shape does not fit.
     /// </summary>
     private static unsafe bool TrySgemmNarrowN512(
-        float* pA, int lda, float* pB, int ldb, float* pC, int ldc, int m, int k, int n, bool clearedOutput)
+        [ReadOnlyOperand] float* pA, int lda, [ReadOnlyOperand] float* pB, int ldb, float* pC, int ldc, int m, int k, int n, bool clearedOutput)
     {
         if (!s_narrow512 || !UseVector512Direct || n <= 0 || n > 16 || m <= 0 || k < NarrowDotMinK) return false;
         int kVec = k & ~15;
@@ -82,8 +83,8 @@ internal static partial class SimdGemm
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void NarrowDot4x5(float* a, int lda, float* b0, float* b1, float* b2, float* b3, float* b4,
-        float* bTail, int ldb, float* c, int ldc, int k, int kVec, int cols, bool clearedOutput)
+    private static unsafe void NarrowDot4x5([ReadOnlyOperand] float* a, int lda, float* b0, float* b1, float* b2, float* b3, float* b4,
+        [ReadOnlyOperand] float* bTail, int ldb, float* c, int ldc, int k, int kVec, int cols, bool clearedOutput)
     {
         float* a0 = a, a1 = a + lda, a2 = a + 2L * lda, a3 = a + 3L * lda;
         Vector512<float> s00 = default, s01 = default, s02 = default, s03 = default, s04 = default;
@@ -117,8 +118,8 @@ internal static partial class SimdGemm
     }
 
     [MethodImpl(Hot)]
-    private static unsafe void NarrowDot1x5(float* a, float* b0, float* b1, float* b2, float* b3, float* b4,
-        float* bTail, int ldb, float* c, int k, int kVec, int cols, bool clearedOutput)
+    private static unsafe void NarrowDot1x5([ReadOnlyOperand] float* a, float* b0, float* b1, float* b2, float* b3, float* b4,
+        [ReadOnlyOperand] float* bTail, int ldb, float* c, int k, int kVec, int cols, bool clearedOutput)
     {
         Vector512<float> s0 = default, s1 = default, s2 = default, s3 = default, s4 = default;
         for (int p = 0; p < kVec; p += 16)
@@ -135,9 +136,9 @@ internal static partial class SimdGemm
 
     /// <summary>One row's <paramref name="cols"/> outputs: each lane sum, then k's tail terms in order, stored or added.</summary>
     [MethodImpl(HotInline)]
-    private static unsafe void NarrowDotStore(float* aRow, float* cRow,
+    private static unsafe void NarrowDotStore([ReadOnlyOperand] float* aRow, float* cRow,
         Vector512<float> s0, Vector512<float> s1, Vector512<float> s2, Vector512<float> s3, Vector512<float> s4,
-        float* bTail, int ldb, int k, int kVec, int cols, bool clearedOutput)
+        [ReadOnlyOperand] float* bTail, int ldb, int k, int kVec, int cols, bool clearedOutput)
     {
         NarrowDotStoreOne(aRow, cRow, Vector512.Sum(s0), bTail, ldb, k, kVec, clearedOutput);
         if (cols > 1) NarrowDotStoreOne(aRow, cRow + 1, Vector512.Sum(s1), bTail + 1, ldb, k, kVec, clearedOutput);
@@ -147,7 +148,7 @@ internal static partial class SimdGemm
     }
 
     [MethodImpl(HotInline)]
-    private static unsafe void NarrowDotStoreOne(float* aRow, float* c, float sum, float* bColumn, int ldb, int k, int kVec,
+    private static unsafe void NarrowDotStoreOne([ReadOnlyOperand] float* aRow, float* c, float sum, [ReadOnlyOperand] float* bColumn, int ldb, int k, int kVec,
         bool clearedOutput)
     {
         for (int p = kVec; p < k; p++) sum = MathF.FusedMultiplyAdd(aRow[p], bColumn[(long)p * ldb], sum);

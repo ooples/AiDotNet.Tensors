@@ -11,7 +11,7 @@ internal static partial class PackBothStrategy
     // dispatcher for each inner GEMM created participant objects and closures even
     // though both dispatches ran serially. Keep their exact packing and K-panel order.
     private static unsafe void RunParallelSingleRegionUnsafe<T>(
-        T* a, int aLen, int lda, T* b, int bLen, int ldb, T* c, int cLen, int ldc,
+        [ReadOnlyOperand] T* a, int aLen, int lda, [ReadOnlyOperand] T* b, int bLen, int ldb, T* c, int cLen, int ldc,
         int m, int n, int k, int mc, int kc, int mr, int nr,
         in BlasOptions<T> options, int elemSize) where T : unmanaged
     {
@@ -28,7 +28,7 @@ internal static partial class PackBothStrategy
     }
 
     internal static unsafe void RunSingleRegionSerialUnsafe<T>(
-        T* a, int aLen, int lda, T* b, int bLen, int ldb, T* c, int cLen, int ldc,
+        [ReadOnlyOperand] T* a, int aLen, int lda, [ReadOnlyOperand] T* b, int bLen, int ldb, T* c, int cLen, int ldc,
         int m, int n, int k, int mc, int kc, int mr, int nr, int elemSize,
         ConvGemmPacking<T>.Worker? packing = null) where T : unmanaged
     {

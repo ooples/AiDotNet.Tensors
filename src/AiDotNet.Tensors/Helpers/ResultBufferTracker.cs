@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
@@ -287,11 +288,12 @@ internal static class ResultBufferTracker
     internal static ResultBufferOwner? Find<T>(ReadOnlyMemory<T> memory)
     {
         if (!s_privateOwnershipSeen && Volatile.Read(ref s_count) == 0) return null;
-        return MemoryMarshal.TryGetArray(memory, out var segment) && segment.Array is { } array ? Find(array) : null;
+        var array = ReadOnlyKernelArray.Backing(memory, out _);
+        return array is null ? null : Find(array);
     }
 
     /// <summary>The owner of a tracked <paramref name="array"/>; null when untracked.</summary>
-    internal static ResultBufferOwner? Find(Array array)
+    internal static ResultBufferOwner? Find([ReadOnlyOperand] Array array)
     {
         if (s_privateOwnershipSeen && s_privateOwners.TryGetValue(array, out var privateEntry)
             && privateEntry.TryGetTarget(out var privateOwner))

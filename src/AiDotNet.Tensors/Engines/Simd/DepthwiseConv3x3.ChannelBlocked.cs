@@ -40,8 +40,8 @@ internal static unsafe partial class DepthwiseConv3x3
     }
 
     /// <summary>Forward, or (flip) the stride-1 input gradient over dy, on blocks of eight channels.</summary>
-    private static void ForwardChannelBlocks(float[] x, float[] w, float[] y, int batch, int channels, int h, int wd,
-        int stride, bool flip, float[]? scale = null, float[]? bias = null, float low = 0f, float high = 0f)
+    private static void ForwardChannelBlocks([ReadOnlyOperand] float[] x, [ReadOnlyOperand] float[] w, float[] y, int batch, int channels, int h, int wd,
+        int stride, bool flip, [ReadOnlyOperand] float[]? scale = null, [ReadOnlyOperand] float[]? bias = null, float low = 0f, float high = 0f)
     {
         int oH = (h - 1) / stride + 1, oW = (wd - 1) / stride + 1;
         int blocks = channels / 8, units = batch * blocks;
@@ -74,7 +74,7 @@ internal static unsafe partial class DepthwiseConv3x3
     /// dx[2a+1][2b] = G[a+1][b] w01 + G[a][b] w21; dx[2a+1][2b+1] = G[a+1][b+1] w00 + G[a+1][b] w02 + G[a][b+1] w20
     /// + G[a][b] w22. Nine FMAs per four outputs (spreading dy onto the input grid took 36).
     /// </summary>
-    private static void BackwardInputStride2ChannelBlocks(float[] dy, float[] w, float[] dx, int batch, int channels,
+    private static void BackwardInputStride2ChannelBlocks([ReadOnlyOperand] float[] dy, [ReadOnlyOperand] float[] w, float[] dx, int batch, int channels,
         int h, int wd)
     {
         int oH = (h - 1) / 2 + 1, oW = (wd - 1) / 2 + 1;
@@ -134,7 +134,7 @@ internal static unsafe partial class DepthwiseConv3x3
     }
 
     /// <summary>The weight gradient on blocks of eight channels, nine vector accumulators per block over the batch.</summary>
-    private static void BackwardKernelChannelBlocks(float[] dy, float[] x, float[] dw, int batch, int channels, int h,
+    private static void BackwardKernelChannelBlocks([ReadOnlyOperand] float[] dy, [ReadOnlyOperand] float[] x, float[] dw, int batch, int channels, int h,
         int wd, int stride)
     {
         int oH = (h - 1) / stride + 1, oW = (wd - 1) / stride + 1;
@@ -186,7 +186,7 @@ internal static unsafe partial class DepthwiseConv3x3
     }
 
     // k[tap * 8 + l] = w[(c0 + l) * 9 + tap], the taps turned 180 degrees when flip.
-    private static void LoadWeights(float* w, float* k, bool flip)
+    private static void LoadWeights([ReadOnlyOperand] float* w, float* k, bool flip)
     {
         for (int l = 0; l < 8; l++)
             for (int tap = 0; tap < 9; tap++)
@@ -194,7 +194,7 @@ internal static unsafe partial class DepthwiseConv3x3
     }
 
     /// <summary>Eight planes [hw] (plane stride hw) into d [hw, 8].</summary>
-    private static void Pack(float* s, int hw, float* d)
+    private static void Pack([ReadOnlyOperand] float* s, int hw, float* d)
     {
         int q = 0;
         for (; q + 8 <= hw; q += 8) Transpose8x8(s + q, hw, d + q * 8, 8);
@@ -204,7 +204,7 @@ internal static unsafe partial class DepthwiseConv3x3
 
     /// <summary>Eight planes [h, wd] into the interior of the zero-bordered tile [(h + 2), (wd + 2), 8], through
     /// scratch [h * wd, 8].</summary>
-    private static void PackPadded(float* s, int h, int wd, float* tile, float* scratch)
+    private static void PackPadded([ReadOnlyOperand] float* s, int h, int wd, float* tile, float* scratch)
     {
         Pack(s, h * wd, scratch);
         int tw = wd + 2;
@@ -255,7 +255,7 @@ internal static unsafe partial class DepthwiseConv3x3
     /// <summary><see cref="ConvTile"/> with the eight channels' batch-norm epilogue, clamp(acc * scale + bias), applied as
     /// <see cref="NchwcBatchNorm"/> applies it (FMA, then max with the low bound first and min with the high one).</summary>
     private static void ConvTileEpilogue(float* tile, int tw, int stride, float* k, float* o, int oH, int oW,
-        float* scale, float* bias, float low, float high)
+        [ReadOnlyOperand] float* scale, [ReadOnlyOperand] float* bias, float low, float high)
     {
         var k0 = Avx.LoadVector256(k); var k1 = Avx.LoadVector256(k + 8); var k2 = Avx.LoadVector256(k + 16);
         var k3 = Avx.LoadVector256(k + 24); var k4 = Avx.LoadVector256(k + 32); var k5 = Avx.LoadVector256(k + 40);
@@ -285,7 +285,7 @@ internal static unsafe partial class DepthwiseConv3x3
 
     // d[j * dStride + c] = s[c * sStride + j] for an 8x8 block.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Transpose8x8(float* s, long sStride, float* d, long dStride)
+    private static void Transpose8x8([ReadOnlyOperand] float* s, long sStride, float* d, long dStride)
     {
         var r0 = Avx.LoadVector256(s); var r1 = Avx.LoadVector256(s + sStride);
         var r2 = Avx.LoadVector256(s + 2 * sStride); var r3 = Avx.LoadVector256(s + 3 * sStride);

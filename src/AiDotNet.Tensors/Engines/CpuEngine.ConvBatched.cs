@@ -45,7 +45,7 @@ public partial class CpuEngine
            && (long)outChannels * batch * colW <= ConvBackwardBatchedMaxColumnElements;
 
     /// <summary>Repacks a [batch, outChannels, colW] gradient as [outChannels, batch * colW].</summary>
-    private static void PackConvGradOutputByChannel(float[] gradOutput, float[] packed, int batch, int outChannels, int colW)
+    private static void PackConvGradOutputByChannel([ReadOnlyOperand] float[] gradOutput, float[] packed, int batch, int outChannels, int colW)
     {
         int colWAll = batch * colW;
         CpuParallelSettings.ParallelForOrSerial(0, outChannels, (long)outChannels * colWAll, oc =>
@@ -56,7 +56,7 @@ public partial class CpuEngine
     }
 
     private static void Conv2DBackwardKernelBatchedFloat(
-        float[] destF, int destOff, bool accumulate, float[] gradOutputF, float[] inputF,
+        float[] destF, int destOff, bool accumulate, [ReadOnlyOperand] float[] gradOutputF, [ReadOnlyOperand] float[] inputF,
         int batch, int inChannels, int height, int width,
         int outChannels, int kernelHeight, int kernelWidth,
         int strideH, int strideW, int padH, int padW, int dilationH, int dilationW,
@@ -129,7 +129,7 @@ public partial class CpuEngine
     /// Repacks a [batch, outChannels, colW] gradient as G^T, [batch * colW, outChannels]: each image's [outChannels, colW]
     /// block transposed into its rows, in tiles so both sides stay in cache.
     /// </summary>
-    private static void PackConvGradOutputTransposed(float[] gradOutput, float[] packedT, int batch, int outChannels, int colW)
+    private static void PackConvGradOutputTransposed([ReadOnlyOperand] float[] gradOutput, float[] packedT, int batch, int outChannels, int colW)
     {
         const int Tile = 32;
         int pTiles = (colW + Tile - 1) / Tile;
@@ -155,7 +155,7 @@ public partial class CpuEngine
     /// overwrites instead, so the caller need not clear.
     /// </summary>
     private static void Conv2DBackwardInputBatchedFloat(
-        float[] destF, int destOff, float[] gradOutputF, float[] kernelF,
+        float[] destF, int destOff, [ReadOnlyOperand] float[] gradOutputF, [ReadOnlyOperand] float[] kernelF,
         int batch, int inChannels, int height, int width,
         int outChannels, int kernelHeight, int kernelWidth,
         int strideH, int strideW, int padH, int padW, int dilationH, int dilationW,
@@ -224,7 +224,7 @@ public partial class CpuEngine
     /// Overwrites <paramref name="gradKernelT"/>[0, colH * outChannels).
     /// </summary>
     private static unsafe void ConvWeightGradientChunked(
-        float[] inputF, float[] gradOutputF, float[] gradKernelT,
+        [ReadOnlyOperand] float[] inputF, [ReadOnlyOperand] float[] gradOutputF, float[] gradKernelT,
         int batch, int inChannels, int height, int width, int outChannels,
         int kernelHeight, int kernelWidth, int strideH, int strideW, int padH, int padW, int dilationH, int dilationW,
         int outputHeight, int outputWidth)
@@ -323,7 +323,7 @@ public partial class CpuEngine
     /// unpacked to [batch, outC, colW]. Overwrites every element of <paramref name="outputF"/>.
     /// </summary>
     private static void Conv2DForwardBatchedFloat(
-        float[] inputF, float[] kernelF, float[] outputF,
+        [ReadOnlyOperand] float[] inputF, [ReadOnlyOperand] float[] kernelF, float[] outputF,
         int batch, int inChannels, int height, int width,
         int outChannels, int kernelHeight, int kernelWidth,
         int strideH, int strideW, int padH, int padW, int dilationH, int dilationW,

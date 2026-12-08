@@ -239,8 +239,8 @@ internal static partial class BackwardFunctions<T>
     private static PolarValues PolarOfCartesian(Tensor<T> re, Tensor<T> im, double floor)
     {
         var ops = MathHelper.GetNumericOperations<T>();
-        var r = re.GetFlattenedData();
-        var i = im.GetFlattenedData();
+        var r = re.ReadFlattened().Span;
+        var i = im.ReadFlattened().Span;
         var values = new PolarValues(r.Length, (int[])re._shape.Clone());
         int maxShift = MaxPolarScaleExponent;
         for (int k = 0; k < r.Length; k++)
@@ -363,7 +363,7 @@ internal static partial class BackwardFunctions<T>
     private static double[] SignalAsDoubles(Tensor<T> waveform)
     {
         var ops = MathHelper.GetNumericOperations<T>();
-        var data = waveform.GetFlattenedData();
+        var data = waveform.ReadFlattened().Span;
         var result = new double[data.Length];
         for (int i = 0; i < data.Length; i++) result[i] = ops.ToDouble(data[i]);
         return result;

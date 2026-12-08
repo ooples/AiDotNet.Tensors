@@ -353,14 +353,14 @@ public class TensorCowCloneTests
     // ---------- flattened reads of a COW peer whose DataVector was read ----------
 
     [Fact]
-    public void GetFlattenedData_AfterDataVectorRead_OnCowPeer_ReadsWithoutPrivatizing()
+    public void ReadFlattened_AfterDataVectorRead_OnCowPeer_ReadsWithoutPrivatizing()
     {
         var src = MakeTensor();
         _ = src.DataVector; // engine code reads DataVector; it arms the backing vector's write guard
         var clone = (Tensor<float>)src.CloneShared();
 
-        Assert.Equal(Original, src.GetFlattenedData());
-        Assert.Equal(Original, clone.GetFlattenedData());
+        Assert.Equal(Original, src.ReadFlattened().ToArray());
+        Assert.Equal(Original, clone.ReadFlattened().ToArray());
         Assert.True(src.IsCowShared, "a flattened read must not privatize the source");
         Assert.True(clone.IsCowShared, "a flattened read must not privatize the clone");
 

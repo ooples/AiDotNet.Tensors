@@ -1,4 +1,5 @@
 using System;
+using AiDotNet.Tensors.Helpers;
 #if NET5_0_OR_GREATER
 using System.Runtime.Intrinsics.X86;
 #endif
@@ -15,7 +16,7 @@ internal static partial class SimdGemm
     /// strided copies those were ~30% of the serial attention forward at head dim 16 (Ryzen 7 4800H).
     /// </summary>
     internal static void Transpose(
-        float[] src, int sOff, int srcStride, float[] dst, int dOff, int dstStride, int rows, int cols) =>
+        [ReadOnlyOperand] float[] src, int sOff, int srcStride, float[] dst, int dOff, int dstStride, int rows, int cols) =>
         Transpose(src, sOff, srcStride, dst, dOff, dstStride, rows, cols, scale: 1f, scaled: false);
 
     /// <summary>
@@ -24,11 +25,11 @@ internal static partial class SimdGemm
     /// the softmax scale into the key tile they transpose anyway, instead of a separate scaled copy of the query rows.
     /// </summary>
     internal static void TransposeScaled(
-        float[] src, int sOff, int srcStride, float[] dst, int dOff, int dstStride, int rows, int cols, float scale) =>
+        [ReadOnlyOperand] float[] src, int sOff, int srcStride, float[] dst, int dOff, int dstStride, int rows, int cols, float scale) =>
         Transpose(src, sOff, srcStride, dst, dOff, dstStride, rows, cols, scale, scaled: true);
 
     private static unsafe void Transpose(
-        float[] src, int sOff, int srcStride, float[] dst, int dOff, int dstStride, int rows, int cols,
+        [ReadOnlyOperand] float[] src, int sOff, int srcStride, float[] dst, int dOff, int dstStride, int rows, int cols,
         float scale, bool scaled)
     {
         if (rows <= 0 || cols <= 0) return;
@@ -68,7 +69,7 @@ internal static partial class SimdGemm
 #if NET5_0_OR_GREATER
     /// <summary>dst[k * dstStride + i] = src[i * srcStride + k] (times <paramref name="scale"/> when
     /// <paramref name="scaled"/>) for an 8x8 tile (unpack / shuffle / lane permute).</summary>
-    private static unsafe void Transpose8x8Avx(float* src, int srcStride, float* dst, int dstStride, float scale, bool scaled)
+    private static unsafe void Transpose8x8Avx([ReadOnlyOperand] float* src, int srcStride, float* dst, int dstStride, float scale, bool scaled)
     {
         var r0 = Avx.LoadVector256(src); var r1 = Avx.LoadVector256(src + srcStride);
         var r2 = Avx.LoadVector256(src + 2 * srcStride); var r3 = Avx.LoadVector256(src + 3 * srcStride);

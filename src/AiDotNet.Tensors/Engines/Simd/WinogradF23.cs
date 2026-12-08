@@ -113,7 +113,7 @@ internal static unsafe partial class WinogradF23
     }
 
     /// <summary>y [N, K, H, W] (=, or += when accumulate) = the 3x3 padding-1 convolution of x [N, C, H, W] with w [K, C, 3, 3].</summary>
-    internal static void Forward(float[] x, int xOff, float[] w, int wOff, float[] y, int yOff, bool accumulate,
+    internal static void Forward([ReadOnlyOperand] float[] x, int xOff, [ReadOnlyOperand] float[] w, int wOff, float[] y, int yOff, bool accumulate,
         int batch, int inChannels, int height, int width, int outChannels)
         => Run(x, xOff, w, wOff, y, yOff, accumulate, batch, inChannels, height, width, outChannels, inputGradient: false);
 
@@ -159,7 +159,7 @@ internal static unsafe partial class WinogradF23
 
     // A convolution with cIn input and cOut output channels. inputGradient: w is [cIn][cOut][3][3] (the forward weights,
     // whose output channels are this pass's inputs) and is read turned 180 degrees; otherwise [cOut][cIn][3][3].
-    private static void Run(float[] x, int xOff, float[] w, int wOff, float[] y, int yOff, bool accumulate,
+    private static void Run([ReadOnlyOperand] float[] x, int xOff, [ReadOnlyOperand] float[] w, int wOff, float[] y, int yOff, bool accumulate,
         int batch, int cIn, int height, int width, int cOut, bool inputGradient)
     {
         int panelColumns = PanelColumns;
@@ -359,7 +359,7 @@ internal static unsafe partial class WinogradF23
     // vector. One job per panel, its input channels in order, so each point's panel rows fill whole cache lines in
     // sequence; the taps are staged by 8x8 transposes (StageWeights) a slab of input channels at a time rather than
     // gathered one channel at a time across eight weight rows.
-    private static void TransformWeights(float[] w, int wOff, float[] u, long uStride, int cIn, int cOut, bool inputGradient,
+    private static void TransformWeights([ReadOnlyOperand] float[] w, int wOff, float[] u, long uStride, int cIn, int cOut, bool inputGradient,
         int panelColumns)
     {
         int panels = (cOut + panelColumns - 1) / panelColumns;
@@ -404,7 +404,7 @@ internal static unsafe partial class WinogradF23
     // a time through a padded band of the image (tp holds (r1 - r0) * 2 + 2 rows of tilesW * 2 + 2 eight-channel
     // columns). Each point's block is stored in panels of panelColumns channels, [panel][patches][panel width]; a
     // panelColumns of cIn or more is the plain [patches][cIn].
-    private static void TransformInputBand(float* x, float* v, long vStride, int firstPatch, int patches, int panelColumns,
+    private static void TransformInputBand([ReadOnlyOperand] float* x, float* v, long vStride, int firstPatch, int patches, int panelColumns,
         int n, int r0, int r1, int tilesW, int cIn, int height, int width, float* tp, Vector256<float>* d,
         Vector256<float>* t)
     {
@@ -574,7 +574,7 @@ internal static unsafe partial class WinogradF23
     // accumulators, two loads and six broadcasts per depth step: fifteen of the sixteen AVX registers), one 16-column
     // panel of b at a time across every row so the panel stays in L1. The registers sum DepthChunk steps at a time and
     // each run is added to c in order. Rows past the last multiple of six alias row 0 and are never stored.
-    internal static void BlockGemm(float* a, int aRow, int aStep, float* b, int ldb, float* c, int ldc, int rows,
+    internal static void BlockGemm([ReadOnlyOperand] float* a, int aRow, int aStep, float* b, int ldb, float* c, int ldc, int rows,
         int depth, int cols, bool accumulate)
     {
 #if NET9_0_OR_GREATER
@@ -589,7 +589,7 @@ internal static unsafe partial class WinogradF23
 
     // BlockGemm on the 256-bit registers.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void BlockGemm256(float* a, int aRow, int aStep, float* b, int ldb, float* c, int ldc, int rows,
+    private static void BlockGemm256([ReadOnlyOperand] float* a, int aRow, int aStep, float* b, int ldb, float* c, int ldc, int rows,
         int depth, int cols, bool accumulate)
     {
         int wide = cols & ~15;
@@ -671,7 +671,7 @@ internal static unsafe partial class WinogradF23
 
     // One row of eight planes (hw floats apart) to [width][8] at dst.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void ToBlocked(float* src, int hw, int width, float* dst)
+    private static void ToBlocked([ReadOnlyOperand] float* src, int hw, int width, float* dst)
     {
         int q = 0;
         for (; q + 8 <= width; q += 8) Transpose8x8(src + q, hw, dst + q * 8, 8);
@@ -714,7 +714,7 @@ internal static unsafe partial class WinogradF23
 
     // d[j * dStride + c] = s[c * sStride + j] for an 8x8 block.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Transpose8x8(float* s, long sStride, float* d, long dStride)
+    private static void Transpose8x8([ReadOnlyOperand] float* s, long sStride, float* d, long dStride)
     {
         var r0 = Avx.LoadVector256(s); var r1 = Avx.LoadVector256(s + sStride);
         var r2 = Avx.LoadVector256(s + 2 * sStride); var r3 = Avx.LoadVector256(s + 3 * sStride);

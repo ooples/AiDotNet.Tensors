@@ -1,3 +1,4 @@
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Runtime.CompilerServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
@@ -341,7 +342,7 @@ internal static class Avx2Streaming
     /// result does not depend on how M or N is partitioned.
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void RemainderColumnsFp32(float* aPtr, int lda, bool transA, float* bPtr, int ldb, float* cPtr,
+    private static unsafe void RemainderColumnsFp32([ReadOnlyOperand] float* aPtr, int lda, bool transA, [ReadOnlyOperand] float* bPtr, int ldb, float* cPtr,
         int ldc, int m, int j0, int n, int k)
     {
         // Row step of A along K and between rows.

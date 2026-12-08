@@ -447,7 +447,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     private bool TryPromoteKeyFromActivationToPersistent(
         IDirectGpuBackend backend,
-        object cacheKey,
+        [ReadOnlyOperand] object cacheKey,
         object? secondaryActivationKey,
         PersistentTensorRole role,
         int hostVersion,
@@ -1088,8 +1088,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (!TryGetBackend(out var cb)) return;
         if (t._gpuBuffer is not { } buf || t._gpuBackend is not { } boundBackend
             || !CrossBackendTensors.SameAddressSpace(boundBackend, cb) || buf.Handle == System.IntPtr.Zero) return;
-        using var dataLease = t.LeaseArray();
-        var data = dataLease.Array;
+        using var dataLease = t.LeaseReadMemory();
+        var data = Helpers.ReadOnlyKernelArray.Of(dataLease.Memory);
         if (buf.Size < t.Length) return;
         cb.UploadBufferInPlace((float[])(object)data, buf);
         t._gpuBufferVersion = t.GpuCacheVersion;
@@ -1121,8 +1121,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // policy before the host is treated as authoritative (the branch below would free it unread).
         CrossBackendTensors.ResolveIfForeign(t, cb, hostAuthoritative: true);
         if (t.GetBackingArrayForCacheLookupUnsafe() is { } hostArray) Helpers.HostSync.Remove(hostArray);
-        using var dataLease = t.LeaseArray();
-        var data = dataLease.Array;
+        using var dataLease = t.LeaseReadMemory();
+        var data = ReadOnlyKernelArray.OfExact(dataLease.Memory);
         // The same backend seen through a wrapper (a deferred scope's recording backend) reuses the binding too.
         if (t._gpuBuffer is { } existing && t._gpuBackend is { } bound && CrossBackendTensors.SameAddressSpace(bound, cb)
             && existing.Handle != System.IntPtr.Zero && existing.Size >= t.Length)
@@ -2791,7 +2791,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 if (TryPromoteKeyFromActivationToPersistent(backend, vector, null, vecPendingRole.Role,
                         hostVersion, tensor.Length, out var promotedVec))
                     return new OwnedBuffer(promotedVec, ownsBuffer: false);
-                var hostArr = tensor.GetReadOnlyDataArray();
+                var hostArr = ReadOnlyKernelArray.Of(tensor.ReadRealized());
                 if (tensor.CoversWholeVector && ReferenceEquals(hostArr, tensor.GetBackingArrayForCacheLookupUnsafe()))
                 {
                     _pendingPersistentRoles.Remove(hostArr);
@@ -2817,11 +2817,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // Not in any cache — materialize the CPU value for upload through the read-only
         // tensor accessor. GetDataArray() is a writable escape and therefore detaches a
         // copy-on-write clone even though an upload only reads the operand.
-        float[] floatData = DirectGpuEngine.ToFloatArray(tensor.GetReadOnlyDataArray());
+        var hostValues = ReadOnlyKernelArray.OfExact(tensor.ReadRealized());
         // An empty operand (an empty view materialized above) reads as the shared zero buffer: no backend uploads zero
         // bytes, and a kernel given an empty operand reads none of it.
-        if (floatData.Length == 0) return EmptyWeightBuffer(backend);
-        return new OwnedBuffer(backend.AllocateBuffer(floatData), ownsBuffer: true);
+        if (hostValues.Length == 0) return EmptyWeightBuffer(backend);
+        return new OwnedBuffer(backend.AllocateBuffer(hostValues is float[] floatValues ? floatValues : DirectGpuEngine.ConvertToFloat<T>(hostValues)),
+            ownsBuffer: true);
     }
 
     /// <summary>
@@ -3084,7 +3085,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <summary>Test-only: the fully-initialized GPU backend (kernels compiled). Not part of the public API.</summary>
     internal IDirectGpuBackend? TestBackend => _directGpu?.Backend;
 
-    private OwnedBuffer GetOrAllocateBuffer<T>(IDirectGpuBackend backend, T[] data)
+    private OwnedBuffer GetOrAllocateBuffer<T>(IDirectGpuBackend backend, [ReadOnlyOperand] T[] data)
     {
         ThrowIfNarrowingDouble<T>();
         // First check persistent tensor cache (for weights/biases)
@@ -3133,27 +3134,22 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             MaterializeIfDeferred(data);
         }
 
-        float[] floatData = DirectGpuEngine.ToFloatArray(data);
+        float[] floatData = data is float[] f ? f : DirectGpuEngine.ConvertToFloat<T>(data);
         return new OwnedBuffer(backend.AllocateBuffer(floatData), ownsBuffer: true);
     }
 
     /// <summary>
     /// Gets a GPU buffer for Memory&lt;T&gt; data, using cache if available.
-    /// Uses MemoryMarshal.TryGetArray to extract underlying array for cache lookup and efficient upload.
+    /// Memory that is exactly its backing array goes through the array-keyed cache; anything else is uploaded directly.
     /// </summary>
     private OwnedBuffer GetOrAllocateBuffer<T>(IDirectGpuBackend backend, ReadOnlyMemory<T> memory)
     {
         ThrowIfNarrowingDouble<T>();
-        // Try to get the underlying array for cache lookup
-        if (MemoryMarshal.TryGetArray(memory, out ArraySegment<T> segment) &&
-            segment.Offset == 0 && segment.Count == segment.Array!.Length)
-        {
-            // Memory is backed by a full array - use the array-based overload for caching
-            return GetOrAllocateBuffer(backend, segment.Array);
-        }
+        if (ReadOnlyKernelArray.IsExact(memory))
+            return GetOrAllocateBuffer(backend, ReadOnlyKernelArray.OfExact(memory));
 
         // Memory is a slice or not array-backed - must upload directly (no caching)
-        float[] floatData = DirectGpuEngine.ToFloatArray(memory.ToArray());
+        float[] floatData = DirectGpuEngine.ConvertToFloat<T>(memory.Span);
         return new OwnedBuffer(backend.AllocateBuffer(floatData), ownsBuffer: true);
     }
 
@@ -3284,7 +3280,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 if (TryPromoteKeyFromActivationToPersistent(backend, vector, null, vecPendingRole.Role,
                         hostVersion, tensor.Length, out var promotedVec))
                     return new OwnedBuffer(promotedVec, ownsBuffer: false);
-                var hostArr = tensor.GetReadOnlyDataArray();
+                var hostArr = ReadOnlyKernelArray.Of(tensor.ReadRealized());
                 if (tensor.CoversWholeVector && ReferenceEquals(hostArr, tensor.GetBackingArrayForCacheLookupUnsafe()))
                 {
                     _pendingPersistentRoles.Remove(hostArr);
@@ -3550,7 +3546,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// FP32 forever — which is what made every layer + the whole backward re-inflate the activations and negate
     /// the storage win). The activation stays half-resident; only a throwaway float copy lives during the op.
     /// </summary>
-    private bool TryTransientUpcastFp16(object key, IDirectGpuBackend backend, out OwnedBuffer transient)
+    private bool TryTransientUpcastFp16([ReadOnlyOperand] object key, IDirectGpuBackend backend, out OwnedBuffer transient)
     {
         transient = default;
         if (backend is not IFp16ActivationBackend { SupportsFp16ActivationStorage: true } cuda) return false;
@@ -3572,7 +3568,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryTransientUpcastFp16", capabilityGap); return false; }
     }
 
-    private bool TryUpcastActivationFp32ByKey(object key)
+    private bool TryUpcastActivationFp32ByKey([ReadOnlyOperand] object key)
     {
         ActivationCacheEntry? old = null;
         lock (_activationCacheLock)
@@ -4272,7 +4268,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int minElems = key is not null ? key.Length : weights.Length;
         if (TryPromoteKeyFromActivationToPersistent(backend, pendingKey, secondaryKey, role, hostVersion, minElems, out var promotedWeight))
             return new OwnedBuffer(promotedWeight, ownsBuffer: false);
-        var readOnlyArray = weights.GetReadOnlyDataArray();
+        var readOnlyArray = ReadOnlyKernelArray.Of(weights.ReadRealized());
         if (key is null && weights.CoversWholeVector && _pendingPersistentRoles.TryGetValue(dataVec, out var vecRoleBox)
             && ReferenceEquals(readOnlyArray, weights.GetBackingArrayForCacheLookupUnsafe()))
         {
@@ -4326,7 +4322,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// GpuCacheVersion. Persistent buffers are never published without a storage epoch.
     /// </para>
     /// </summary>
-    private OwnedBuffer GetOrCacheWeightBuffer<T>(IDirectGpuBackend backend, T[] data, PersistentTensorRole role, int hostVersion)
+    private OwnedBuffer GetOrCacheWeightBuffer<T>(IDirectGpuBackend backend, [ReadOnlyOperand] T[] data, PersistentTensorRole role, int hostVersion)
     {
         if (data.Length == 0) return EmptyWeightBuffer(backend);
         // A synchronize is illegal inside CUDA graph capture (it aborts the capture, CUDA-900). This path is
@@ -4374,7 +4370,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                             "A weight held by a configured device optimizer cannot be refreshed in its device buffer ("
                             + (!live ? "the buffer was released" : $"the buffer holds {existing.Buffer.Size} "
                                 + $"elements, the weight {data.Length}") + "); reconfigure the optimizer (ConfigureOptimizer).");
-                    backend.UploadBufferInPlace(DirectGpuEngine.ToFloatArray(data), existing.Buffer);
+                    backend.UploadBufferInPlace(data is float[] existingFloats ? existingFloats : DirectGpuEngine.ConvertToFloat<T>(data), existing.Buffer);
                     RefreshFp16CopiesAfterInPlaceUpload(backend, existing.Buffer, data.Length);
                     _persistentWeightHostVersion[data] = hostVersion;
                     return new OwnedBuffer(existing.Buffer, ownsBuffer: false);
@@ -4389,7 +4385,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             }
 
             // Not cached (or just invalidated) - upload and cache for future use.
-            float[] floatData = DirectGpuEngine.ToFloatArray(data);
+            float[] floatData = data is float[] dataFloats ? dataFloats : DirectGpuEngine.ConvertToFloat<T>(data);
             IGpuBuffer gpuBuffer = backend.AllocateBuffer(floatData);
             if (!capturing)
                 backend.Synchronize();
@@ -5175,21 +5171,22 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             || backend is IGpuGraphCapture capture && capture.IsStreamCapturing())
             return false;
 
-        using var saved = snapshot.LeaseArray();
+        using var saved = snapshot.LeaseReadMemory();
+        var savedArray = Helpers.ReadOnlyKernelArray.Of(saved.Memory);
         target.PrepareForInPlaceWrite();
-        if (!ReferenceEquals(target._gpuBuffer, buffer) || saved.Array.Length != target.Length
+        if (!ReferenceEquals(target._gpuBuffer, buffer) || savedArray.Length != target.Length
             || target.GetBackingArrayForCacheLookupUnsafe() is not T[] host || host.Length < target.Length)
             return false;
 
         // The snapshot owns the complete logical value. Update both copies, including the host array a
         // caller may already hold. BindResidentBuffer removes any pending download of the speculative write.
-        try { backend.UploadBufferInPlace((float[])(object)saved.Array, buffer); }
+        try { backend.UploadBufferInPlace((float[])(object)savedArray, buffer); }
         catch (NotSupportedException unavailable)
         {
             GpuLaunchProbe.OnFallback(nameof(TryRestoreResidentState), unavailable);
             return false;
         }
-        Array.Copy(saved.Array, host, target.Length);
+        Array.Copy(savedArray, host, target.Length);
         target.IncrementVersion();
         BindResidentBuffer(target, buffer, backend, isDeviceModified: false);
         base.InvalidatePersistentTensor(target);
@@ -6011,7 +6008,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             var cArr = src.GetBackingArrayForCacheLookupUnsafe();
             if (cArr is not null && src.IsContiguous && !Helpers.HostSync.IsPending(cArr))
             {
-                try { srcBuf = GetOrCacheWeightBuffer(backend, src.GetDataArray(), PersistentTensorRole.Weights, src.GpuCacheVersion).Buffer; }
+                try { srcBuf = GetOrCacheWeightBuffer(backend, ReadOnlyKernelArray.OfExact(src.ReadFlattened()), PersistentTensorRole.Weights, src.GpuCacheVersion).Buffer; }
                 catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryAliasResidentOutput", capabilityGap); srcBuf = null; }
             }
         }
@@ -6398,7 +6395,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// registered callback closes over its own buffer + backend + type conversion,
     /// so there is no engine-local metadata to consult.
     /// </remarks>
-    private void MaterializeIfDeferred<T>(T[] data)
+    private void MaterializeIfDeferred<T>([ReadOnlyOperand] T[] data)
     {
         Helpers.HostSync.TryMaterialize(data);
     }
@@ -6664,8 +6661,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return null;
         }
 
-        using var inputArrayLease = input.LeaseArray();
-        var inputArray = inputArrayLease.Array;
+        using var inputArrayLease = input.LeaseReadMemory();
+        var inputArray = ReadOnlyKernelArray.Of(inputArrayLease.Memory);
         if (inputArray is not float[] inputFloat) return null; // only float supported by this path
 
         var resultFloat = new float[totalElements];
@@ -6938,8 +6935,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         // Chunking stages input values only; do not request writable array escapes and
         // accidentally privatize copy-on-write operands before the GPU upload.
-        var leftArr = left.GetReadOnlyDataArray();
-        var rightArr = right.GetReadOnlyDataArray();
+        var leftArr = ReadOnlyKernelArray.Of(left.ReadRealized());
+        var rightArr = ReadOnlyKernelArray.Of(right.ReadRealized());
         if (leftArr is not float[] leftFloat || rightArr is not float[] rightFloat) return null;
 
         var resultFloat = new float[totalElements];
@@ -9243,8 +9240,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // buffer, GetOrAllocateBuffer falls through to MaterializeIfDeferred
             // + a fresh upload, which is the correct behavior for the
             // GPU-input + host-resident-A pattern.
-            var aBacking = a.GetBackingArrayUnsafe() ?? a.GetDataArray();
-            var bBacking = b.GetBackingArrayUnsafe() ?? b.GetDataArray();
+            var aBacking = a.GetBackingArrayUnsafe() ?? ReadOnlyKernelArray.Of(a.AsMemory());
+            var bBacking = b.GetBackingArrayUnsafe() ?? ReadOnlyKernelArray.Of(b.AsMemory());
             using var bufA = GetOrAllocateBuffer(backend, aBacking);
             using var bufB = GetOrAllocateBuffer(backend, bBacking);
 
@@ -9929,8 +9926,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 int outChannels = kernel.Shape._dims[0], kH = kernel.Shape._dims[2], kW = kernel.Shape._dims[3];
                 int outH = output.Shape._dims[2], outW = output.Shape._dims[3];
 
-                using var gpuIn = gpuBackend.AllocateBuffer(floatInput.GetDataArray());
-                using var gpuK = gpuBackend.AllocateBuffer(floatKernel.GetDataArray());
+                using var gpuIn = gpuBackend.AllocateBuffer(ReadOnlyKernelArray.OfExact(floatInput.ReadFlattened()));
+                using var gpuK = gpuBackend.AllocateBuffer(ReadOnlyKernelArray.OfExact(floatKernel.ReadFlattened()));
                 using var gpuOut = gpuBackend.AllocateBuffer(output.Length);
 
                 if (!TryAutocastConv2DForward(gpuBackend, gpuIn, gpuK, gpuOut,
@@ -10095,8 +10092,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             {
                 var floatInput = (Tensor<float>)(object)input;
                 var floatDest = (Tensor<float>)(object)destination;
-                using var inputDataLease = floatInput.LeaseArray();
-                var inputData = inputDataLease.Array;
+                using var inputDataLease = floatInput.LeaseReadMemory();
+                var inputData = ReadOnlyKernelArray.OfExact(inputDataLease.Memory);
 
                 var gpuIn = gpuBackend.AllocateBuffer(inputData);
                 var gpuOut = gpuBackend.AllocateBuffer(input.Length);
@@ -10143,7 +10140,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     int features = input.Shape._dims[rank - 1];
                     int outerSize = input.Length / features;
 
-                    using var gpuIn = gpuBackend.AllocateBuffer(floatInput.GetDataArray());
+                    using var gpuIn = gpuBackend.AllocateBuffer(ReadOnlyKernelArray.OfExact(floatInput.ReadFlattened()));
                     using var gpuSoftmax = gpuBackend.AllocateBuffer(input.Length);
                     using var gpuOut = gpuBackend.AllocateBuffer(input.Length);
 
@@ -10172,8 +10169,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             {
                 var floatInput = (Tensor<float>)(object)input;
                 var floatDest = (Tensor<float>)(object)dest;
-                using var inputDataLease = floatInput.LeaseArray();
-                var inputData = inputDataLease.Array;
+                using var inputDataLease = floatInput.LeaseReadMemory();
+                var inputData = ReadOnlyKernelArray.OfExact(inputDataLease.Memory);
                 int size = input.Length;
 
                 var gpuIn = gpuBackend.AllocateBuffer(inputData);
@@ -10210,8 +10207,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             {
                 var floatInput = (Tensor<float>)(object)input;
                 var floatDest = (Tensor<float>)(object)dest;
-                using var inputDataLease = floatInput.LeaseArray();
-                var inputData = inputDataLease.Array;
+                using var inputDataLease = floatInput.LeaseReadMemory();
+                var inputData = ReadOnlyKernelArray.OfExact(inputDataLease.Memory);
                 int size = input.Length;
 
                 var gpuIn = gpuBackend.AllocateBuffer(inputData);
@@ -10245,8 +10242,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             {
                 var floatInput = (Tensor<float>)(object)input;
                 var floatDest = (Tensor<float>)(object)dest;
-                using var inputDataLease = floatInput.LeaseArray();
-                var inputData = inputDataLease.Array;
+                using var inputDataLease = floatInput.LeaseReadMemory();
+                var inputData = ReadOnlyKernelArray.OfExact(inputDataLease.Memory);
                 int size = input.Length;
 
                 var gpuIn = gpuBackend.AllocateBuffer(inputData);
@@ -10282,7 +10279,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 var floatDest = (Tensor<float>)(object)dest;
                 int size = input.Length;
 
-                using var gpuIn = gpuBackend.AllocateBuffer(floatInput.GetDataArray());
+                using var gpuIn = gpuBackend.AllocateBuffer(ReadOnlyKernelArray.OfExact(floatInput.ReadFlattened()));
                 using var gpuOut = gpuBackend.AllocateBuffer(size);
                 gpuBackend.Mish(gpuIn, gpuOut, size);
                 DownloadIntoTensor(gpuBackend, gpuOut, floatDest);
@@ -10309,7 +10306,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 var floatDest = (Tensor<float>)(object)dest;
                 int size = input.Length;
 
-                using var gpuIn = gpuBackend.AllocateBuffer(floatInput.GetDataArray());
+                using var gpuIn = gpuBackend.AllocateBuffer(ReadOnlyKernelArray.OfExact(floatInput.ReadFlattened()));
                 using var gpuOut = gpuBackend.AllocateBuffer(size);
                 gpuBackend.LeakyRelu(gpuIn, gpuOut, alphaF, size);
                 DownloadIntoTensor(gpuBackend, gpuOut, floatDest);
@@ -10344,8 +10341,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 var t1 = (Tensor<float>)(object)tensors[1];
                 var dstF = (Tensor<float>)(object)dest;
 
-                using var gpu0 = gpuBackend.AllocateBuffer(t0.GetDataArray());
-                using var gpu1 = gpuBackend.AllocateBuffer(t1.GetDataArray());
+                using var gpu0 = gpuBackend.AllocateBuffer(ReadOnlyKernelArray.OfExact(t0.ReadFlattened()));
+                using var gpu1 = gpuBackend.AllocateBuffer(ReadOnlyKernelArray.OfExact(t1.ReadFlattened()));
                 using var gpuOut = gpuBackend.AllocateBuffer(dest.Length);
 
                 // Copy t0 data to start of output, t1 data to offset
@@ -10374,7 +10371,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 var floatDest = (Tensor<float>)(object)dest;
                 int rows = input.Shape._dims[0], cols = input.Shape._dims[1];
 
-                using var gpuIn = gpuBackend.AllocateBuffer(floatInput.GetDataArray());
+                using var gpuIn = gpuBackend.AllocateBuffer(ReadOnlyKernelArray.OfExact(floatInput.ReadFlattened()));
                 using var gpuOut = gpuBackend.AllocateBuffer(dest.Length);
                 gpuBackend.Transpose(gpuIn, gpuOut, rows, cols);
                 DownloadIntoTensor(gpuBackend, gpuOut, floatDest);
@@ -10611,7 +10608,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         using var aDataLease = a.LeaseArray();
         var aData = aDataLease.Array;
-        var bData = b.GetReadOnlyDataArray();
+        var bData = ReadOnlyKernelArray.Of(b.ReadRealized());
         // Compared against bData, not b.Length, on purpose: the device op reads bData from index 0, so bData must
         // be exactly b's elements. A padded backing array or a view's shared source is longer than b and would
         // be read at the wrong offset; rejecting it costs only a fall back to the correct CPU path.
@@ -11604,7 +11601,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 $"Got: {role}. Use UploadToGpu for other tensor types.", nameof(role))
         };
         // Persistent-weight read: pass the host Version so an in-place weight load re-uploads (shared gate).
-        var ownedBuffer = GetOrCacheWeightBuffer(backend, tensor.GetDataArray(), persistentRole, tensor.GpuCacheVersion);
+        var ownedBuffer = GetOrCacheWeightBuffer(backend, ReadOnlyKernelArray.OfExact(tensor.ReadFlattened()), persistentRole, tensor.GpuCacheVersion);
 
         // Propagate ownership: if cache owns buffer, GpuTensor shouldn't dispose;
         // if we own buffer (race condition fallback), GpuTensor should take ownership
@@ -11789,7 +11786,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         while (_queuedDeviceOptimizerWeightReleases.TryDequeue(out var token)) EndDeviceOptimizerWeightHoldLocked(token);
     }
 
-    private bool IsDeviceOptimizerWeightLocked(object key)
+    private bool IsDeviceOptimizerWeightLocked([ReadOnlyOperand] object key)
     {
         DrainQueuedDeviceOptimizerWeightReleasesLocked();
         return _deviceOptimizerWeights.ContainsKey(key);
@@ -16352,8 +16349,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // resident ids are the caller's to keep in range.
             if (!capturing)
             {
-                using var idsLease = targetIds.LeaseArray();
-                var ids = idsLease.Array;
+                using var idsLease = targetIds.LeaseReadMemory();
+                var ids = ReadOnlyKernelArray.Of(idsLease.Memory);
                 for (int i = 0; i < n; i++)
                     if (ids[i] < 0 || ids[i] >= vocab)
                         throw new ArgumentOutOfRangeException(nameof(targetIds),
@@ -16415,7 +16412,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     CpuEngine.FusedLinearCrossEntropyIndexBackward<T>,
                     savedState: new object[]
                     {
-                        (int[])targetIds.GetDataArray().Clone(), vocab, weight, bias, computeReadoutGrads,
+                        targetIds.ReadFlattened().ToArray(), vocab, weight, bias, computeReadoutGrads,
                         new CpuEngine.ReadoutMutationGuard<T>(weight, bias)
                     });
             }
@@ -17763,7 +17760,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
             // Materialize deferred input while the old buffer is still live. Cache
             // maintenance must never detach a COW alias just to read its value.
-            T[] hostData = tensor.GetReadOnlyDataArray();
+            T[] hostData = ReadOnlyKernelArray.OfExact(tensor.ReadRealized());
             if (IsDeviceOptimizerWeightLocked(key))
             {
                 if (backend is IGpuGraphCapture heldCapture && heldCapture.IsStreamCapturing())
@@ -17780,7 +17777,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 {
                     try
                     {
-                        backend.UploadBufferInPlace(DirectGpuEngine.ToFloatArray(hostData), held.Buffer);
+                        backend.UploadBufferInPlace(hostData is float[] heldFloats ? heldFloats : DirectGpuEngine.ConvertToFloat<T>(hostData), held.Buffer);
                         _persistentWeightHostVersion[key] = tensor.GpuCacheVersion;
                     }
                     catch (Exception reuploadFailure) { GpuLaunchProbe.OnFallback("InvalidatePersistentTensor", reuploadFailure); }
@@ -17790,7 +17787,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             IGpuBuffer? replacement = null;
             try
             {
-                replacement = backend.AllocateBuffer(DirectGpuEngine.ToFloatArray(hostData));
+                replacement = backend.AllocateBuffer(hostData is float[] replacementFloats ? replacementFloats : DirectGpuEngine.ConvertToFloat<T>(hostData));
                 backend.Synchronize();
                 if (!TryReplacePersistentBuffer(key, replacement, tensor.GpuCacheVersion))
                     throw new InvalidOperationException("The persistent cache entry disappeared during replacement.");
@@ -17838,7 +17835,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return _activationCache.ContainsKey(arr);
     }
 
-    internal IGpuBuffer? TryGetCachedBuffer<T>(T[] tensorData)
+    internal IGpuBuffer? TryGetCachedBuffer<T>([ReadOnlyOperand] T[] tensorData)
     {
         if (_persistentBufferCache.TryGetValue(tensorData, out var entry))
         {
@@ -18427,7 +18424,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     var linearFramesMajor = DeferTensorResult<T>(
                         backend, melBuffer.Buffer, melLength, (int[])framesMajorShape.Clone());
                     linearMel = PermuteResidentGpu(backend, linearFramesMajor, swapLastTwo);
-                    _ = linearMel.GetDataArray();
+                    _ = linearMel.ReadFlattened();
                 }
                 using var dbBuffer = AllocateOutputBuffer(backend, melLength);
                 backend.PowerToDb(melBuffer.Buffer, dbBuffer.Buffer, melLength, 1f, -80f);
@@ -21539,10 +21536,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         var numOps = MathHelper.GetNumericOperations<T>();
         int lastDim = input.Shape._dims[^1];
-        using var inputDataLease = input.LeaseArray();
-        var inputData = inputDataLease.Array;
-        using var biasDataLease = bias.LeaseArray();
-        var biasData = biasDataLease.Array;
+        using var inputDataLease = input.LeaseReadMemory();
+        var inputData = ReadOnlyKernelArray.Of(inputDataLease.Memory);
+        using var biasDataLease = bias.LeaseReadMemory();
+        var biasData = ReadOnlyKernelArray.Of(biasDataLease.Memory);
         var result = new T[input.Length];
 
         // Add bias (broadcast along last dimension)
@@ -21581,8 +21578,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 : (Tensor<int>)indices.Contiguous();
             if (!HasResidentIndexStorage(contiguousIndices))
             {
-                using var indexValuesLease = contiguousIndices.LeaseArray();
-                var indexValues = indexValuesLease.Array;
+                using var indexValuesLease = contiguousIndices.LeaseReadMemory();
+                var indexValues = ReadOnlyKernelArray.Of(indexValuesLease.Memory);
                 for (int i = 0; i < contiguousIndices.Length; i++)
                     if (indexValues[i] < 0 || indexValues[i] >= vocabSize)
                         throw new ArgumentOutOfRangeException(nameof(indices),
@@ -21640,8 +21637,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 : (Tensor<int>)indices.Contiguous();
             if (!HasResidentIndexStorage(contiguousIndices))
             {
-                using var indexValuesLease = contiguousIndices.LeaseArray();
-                var indexValues = indexValuesLease.Array;
+                using var indexValuesLease = contiguousIndices.LeaseReadMemory();
+                var indexValues = ReadOnlyKernelArray.Of(indexValuesLease.Memory);
                 for (int i = 0; i < contiguousIndices.Length; i++)
                     if (indexValues[i] < 0 || indexValues[i] >= vocabSize)
                         throw new ArgumentOutOfRangeException(nameof(indices),
@@ -21892,8 +21889,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             target = EnsureEmbeddingIndexSlotBuffer(backend, lookupKey, n, slot.Refresh);
             host = slot.Host;
         }
-        using var rawLease = indices.LeaseArray();
-        var raw = rawLease.Array;
+        using var rawLease = indices.LeaseReadMemory();
+        var raw = ReadOnlyKernelArray.Of(rawLease.Memory);
         // Typed fast paths avoid boxing every token each step (Convert.ToInt32((object)x) on ~B*ctx elements
         // per step is heavy GC pressure). Token indices are int or long in practice.
         if (raw is int[] ir) System.Array.Copy(ir, host, n);
@@ -23374,8 +23371,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             outputStrides[i] = outputStrides[i + 1] * outputShape[i + 1];
         }
 
-        using var inputDataLease = input.LeaseArray();
-        var inputData = inputDataLease.Array;
+        using var inputDataLease = input.LeaseReadMemory();
+        var inputData = ReadOnlyKernelArray.Of(inputDataLease.Memory);
         var outputData = new T[input.Length];
 
         // Permute data
@@ -29030,6 +29027,18 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int ea = axis < 0 ? rank + axis : axis;
         if (ea != rank - 1)
         {
+            // Any other axis: move it last on the device, run the row kernel, move it back, and record one node on the
+            // input (its backward reduces along the saved axis). This used to fall to the CPU, a host round trip for
+            // e.g. softmin over the batch axis. Graph capture keeps the base path, which records the softmax node.
+            if (ea >= 0 && input.Length > 0 && !Compilation.GraphMode.IsActive)
+            {
+                Tensor<T> moved;
+                using (new Autodiff.NoGradScope<T>())
+                    moved = AlongLastAxis(input, ea, t => Softmax(t, -1));
+                Autodiff.DifferentiableOps.RecordUnary("Softmax", moved, input,
+                    Autodiff.BackwardFunctions<T>.SoftmaxBackward, new object[] { axis });
+                return moved;
+            }
             if (ThrowOnGpuKernelFallback)
                 throw new NotSupportedException("The direct GPU softmax route supports only the last axis.");
             return base.Softmax(input, axis);
@@ -29134,8 +29143,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 : (Tensor<int>)indices.Contiguous();
             if (!HasResidentIndexStorage(contiguousIndices))
             {
-                using var indexValuesLease = contiguousIndices.LeaseArray();
-                var indexValues = indexValuesLease.Array;
+                using var indexValuesLease = contiguousIndices.LeaseReadMemory();
+                var indexValues = ReadOnlyKernelArray.Of(indexValuesLease.Memory);
                 for (int i = 0; i < contiguousIndices.Length; i++)
                     if (indexValues[i] < 0 || indexValues[i] >= sourceRows)
                         throw new ArgumentOutOfRangeException(nameof(indices),
@@ -29189,8 +29198,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 : (Tensor<int>)indices.Contiguous();
             if (!HasResidentIndexStorage(contiguousIndices))
             {
-                using var indexValuesLease = contiguousIndices.LeaseArray();
-                var indexValues = indexValuesLease.Array;
+                using var indexValuesLease = contiguousIndices.LeaseReadMemory();
+                var indexValues = ReadOnlyKernelArray.Of(indexValuesLease.Memory);
                 for (int i = 0; i < contiguousIndices.Length; i++)
                     if (indexValues[i] < 0 || indexValues[i] >= vocabSize)
                         throw new ArgumentOutOfRangeException(nameof(indices),
@@ -31125,8 +31134,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             bool hostChecked = !HasResidentIndexStorage(contiguousIndices);
             if (hostChecked)
             {
-                using var indexDataLease = contiguousIndices.LeaseArray();
-                var indexData = indexDataLease.Array;
+                using var indexDataLease = contiguousIndices.LeaseReadMemory();
+                var indexData = ReadOnlyKernelArray.Of(indexDataLease.Memory);
                 for (int i = 0; i < contiguousIndices.Length; i++)
                     if (indexData[i] < 0 || indexData[i] >= axisSize)
                         throw new IndexOutOfRangeException(
@@ -33706,7 +33715,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     Tensor<T> IEngine.TensorPow<T>(Tensor<T> input, T exponent)
     {
         using var __gpuOp = EnterGpuOp();
-        if (IsTapeActive<T>()) return base.TensorPow(input, exponent);
+        // The base records the node under graph capture (the device path below would hand back an eager result).
+        if (IsTapeActive<T>() || Compilation.GraphMode.IsActive) return base.TensorPow(input, exponent);
         if (TryGetBackend(out var b))
         {
             try
@@ -35191,7 +35201,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     private static float[] InterleaveComplexHost<T>(Tensor<Complex<T>> tensor)
     {
         var ops = MathHelper.GetNumericOperations<T>();
-        var source = tensor.GetFlattenedData();
+        var source = tensor.ReadFlattened().Span;
         int n = tensor.Length;
         var interleaved = new float[2 * n];
         for (int i = 0; i < n; i++)

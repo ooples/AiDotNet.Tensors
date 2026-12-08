@@ -113,17 +113,17 @@ internal sealed class ConvBnFusionPass : ICpuOptimizationPass
 
         // Compute fused weights and bias at compile time
         int outChannels = gamma.Length;
-        using var gammaDataLease = gamma.LeaseArray();
-        var gammaData = (float[])(object)gammaDataLease.Array;
-        using var betaDataLease = beta.LeaseArray();
-        var betaData = (float[])(object)betaDataLease.Array;
-        using var meanDataLease = runningMean.LeaseArray();
-        var meanData = (float[])(object)meanDataLease.Array;
-        using var varDataLease = runningVar.LeaseArray();
-        var varData = (float[])(object)varDataLease.Array;
-        using var weightsDataLease = convWeights.LeaseArray();
-        var weightsData = (float[])(object)weightsDataLease.Array;
-        float[]? biasData = convBias is not null ? (float[])(object)convBias.GetDataArray() : null;
+        using var gammaDataLease = gamma.LeaseReadMemory();
+        var gammaData = (float[])(object)ReadOnlyKernelArray.Of(gammaDataLease.Memory);
+        using var betaDataLease = beta.LeaseReadMemory();
+        var betaData = (float[])(object)ReadOnlyKernelArray.Of(betaDataLease.Memory);
+        using var meanDataLease = runningMean.LeaseReadMemory();
+        var meanData = (float[])(object)ReadOnlyKernelArray.Of(meanDataLease.Memory);
+        using var varDataLease = runningVar.LeaseReadMemory();
+        var varData = (float[])(object)ReadOnlyKernelArray.Of(varDataLease.Memory);
+        using var weightsDataLease = convWeights.LeaseReadMemory();
+        var weightsData = (float[])(object)ReadOnlyKernelArray.Of(weightsDataLease.Memory);
+        float[]? biasData = convBias is not null ? (float[])(object)ReadOnlyKernelArray.Of(convBias.ReadFlattened()) : null;
 
         // Compute scale factors: scale[oc] = gamma[oc] / sqrt(var[oc] + eps)
         var scale = new float[outChannels];
@@ -213,8 +213,8 @@ internal sealed class ConvBnFusionPass : ICpuOptimizationPass
                         int N = output._shape[0], C = output._shape[1], H = output._shape[2], W = output._shape[3];
                         using var outArrLease = output.LeaseArray();
                         var outArr = (float[])(object)outArrLease.Array;
-                        using var biasArrLease = ((Tensor<T>)(object)capturedFusedBias).LeaseArray();
-                        var biasArr = (float[])(object)biasArrLease.Array;
+                        using var biasArrLease = ((Tensor<T>)(object)capturedFusedBias).LeaseReadMemory();
+                        var biasArr = (float[])(object)ReadOnlyKernelArray.Of(biasArrLease.Memory);
                         if (capturedActivation == FusedActivationType.None
                             || capturedActivation == FusedActivationType.ReLU)
                         {
@@ -247,8 +247,8 @@ internal sealed class ConvBnFusionPass : ICpuOptimizationPass
                     int N = output._shape[0], C = output._shape[1], H = output._shape[2], W = output._shape[3];
                     using var outArrLease = output.LeaseArray();
                     var outArr = (float[])(object)outArrLease.Array;
-                    using var biasArrLease = ((Tensor<T>)(object)capturedFusedBias).LeaseArray();
-                    var biasArr = (float[])(object)biasArrLease.Array;
+                    using var biasArrLease = ((Tensor<T>)(object)capturedFusedBias).LeaseReadMemory();
+                    var biasArr = (float[])(object)ReadOnlyKernelArray.Of(biasArrLease.Memory);
                     var act = capturedActivation == FusedActivationType.None
                         || capturedActivation == FusedActivationType.ReLU
                         ? capturedActivation
@@ -293,9 +293,9 @@ internal sealed class ConvBnFusionPass : ICpuOptimizationPass
 
     private static bool SharesStorage<T>(Tensor<T> a, Tensor<T> b)
     {
-        using var la = a.LeaseArray();
-        using var lb = b.LeaseArray();
-        return ReferenceEquals(la.Array, lb.Array);
+        using var la = a.LeaseReadMemory();
+        using var lb = b.LeaseReadMemory();
+        return ReferenceEquals(ReadOnlyKernelArray.Of(la.Memory), ReadOnlyKernelArray.Of(lb.Memory));
     }
 
     private static bool IsPointwiseActivation(string opName)

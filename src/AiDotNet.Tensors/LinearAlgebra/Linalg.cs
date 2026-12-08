@@ -4,6 +4,7 @@ using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
 using AiDotNet.Tensors.LinearAlgebra.Solvers;
+using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
 
@@ -266,8 +267,8 @@ public static partial class Linalg
         var u = new Tensor<float>(uShape);
         var s = new Tensor<float>(sShape);
         var vh = new Tensor<float>(vhShape);
-        float[] sourceU = fullU.GetDataArray(), sourceS = fullS.GetDataArray(),
-            sourceVh = fullVh.GetDataArray();
+        float[] sourceU = ReadOnlyKernelArray.Of(fullU.ReadFlattened()), sourceS = ReadOnlyKernelArray.Of(fullS.ReadFlattened()),
+            sourceVh = ReadOnlyKernelArray.Of(fullVh.ReadFlattened());
         float[] targetU = u.GetDataArray(), targetS = s.GetDataArray(),
             targetVh = vh.GetDataArray();
         for (int b = 0; b < batch; b++)
@@ -341,7 +342,7 @@ public static partial class Linalg
             var (solution, info) = gpu.TryGpuSolveVector(
                 (Tensor<float>)(object)a, (Tensor<float>)(object)b);
             if (solution is not null && info is not null &&
-                Array.TrueForAll(info.GetDataArray(), value => value == 0))
+                Array.TrueForAll(ReadOnlyKernelArray.Of(info.ReadFlattened()), value => value == 0))
             {
                 var (_, r) = gpu.TryGpuQrReduced((Tensor<float>)(object)a, directOnly: true);
                 if (r is not null)
@@ -350,7 +351,7 @@ public static partial class Linalg
                     var rankResult = new Tensor<int>(new[] { 1 });
                     rankResult.GetDataArray()[0] = 4;
                     var singularValues = new Tensor<float>(new[] { 4 });
-                    float[] rData = r.GetDataArray(), sData = singularValues.GetDataArray();
+                    float[] rData = ReadOnlyKernelArray.Of(r.ReadFlattened()), sData = singularValues.GetDataArray();
                     for (int i = 0; i < 4; i++) sData[i] = Math.Abs(rData[i * 5]);
                     return ((Tensor<T>)(object)solution, (Tensor<T>)(object)residuals,
                         rankResult, (Tensor<T>)(object)singularValues);

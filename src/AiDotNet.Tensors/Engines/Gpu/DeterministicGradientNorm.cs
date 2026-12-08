@@ -1,4 +1,5 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
+using AiDotNet.Tensors.Helpers;
 using System;
 using System.Collections.Generic;
 
@@ -89,7 +90,7 @@ internal static class DeterministicGradientNorm
 
     /// <summary>The partials of one host tensor's chunks into <paramref name="dest"/> from <paramref name="offset"/>,
     /// over the thread pool when the tensor is large (chunks are independent; their order changes no bit).</summary>
-    public static unsafe void ChunkPartials(float* data, int length, uint tensor, Partial[] dest, int offset)
+    public static unsafe void ChunkPartials([ReadOnlyOperand] float* data, int length, uint tensor, Partial[] dest, int offset)
     {
         int chunks = ChunkCount(length);
         if (chunks <= 8)

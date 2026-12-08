@@ -59,7 +59,7 @@ public static class CpuVsaOperations
         var identity = identityLease.Span;
         using var dstLease = output.LeaseWritable();
         var dst = dstLease.Span;
-        if (ReferenceEquals(input.GetDataArray(), output.GetDataArray()))
+        if (ReferenceEquals(ReadOnlyKernelArray.Of(input.ReadFlattened()), ReadOnlyKernelArray.Of(output.ReadFlattened())))
         {
             var tmp = new T[dst.Length];
             ShiftSlotsCore(src, slotShift, identity, tmp, slotCount, slotWidth);
@@ -92,8 +92,8 @@ public static class CpuVsaOperations
         var b = bLease.Span;
         using var dstLease = output.LeaseWritable();
         var dst = dstLease.Span;
-        if (ReferenceEquals(seqA.GetDataArray(), output.GetDataArray())
-            || ReferenceEquals(seqB.GetDataArray(), output.GetDataArray()))
+        if (ReferenceEquals(ReadOnlyKernelArray.Of(seqA.ReadFlattened()), ReadOnlyKernelArray.Of(output.ReadFlattened()))
+            || ReferenceEquals(ReadOnlyKernelArray.Of(seqB.ReadFlattened()), ReadOnlyKernelArray.Of(output.ReadFlattened())))
         {
             var tmp = new double[dst.Length];
             HrrBindShiftedCoreDouble(a, b, slotOffset, tmp, slotCount, codeDim);
@@ -121,8 +121,8 @@ public static class CpuVsaOperations
         var b = bLease.Span;
         using var dstLease = output.LeaseWritable();
         var dst = dstLease.Span;
-        if (ReferenceEquals(seqA.GetDataArray(), output.GetDataArray())
-            || ReferenceEquals(seqB.GetDataArray(), output.GetDataArray()))
+        if (ReferenceEquals(ReadOnlyKernelArray.Of(seqA.ReadFlattened()), ReadOnlyKernelArray.Of(output.ReadFlattened()))
+            || ReferenceEquals(ReadOnlyKernelArray.Of(seqB.ReadFlattened()), ReadOnlyKernelArray.Of(output.ReadFlattened())))
         {
             var tmp = new float[dst.Length];
             HrrBindShiftedCoreFloat(a, b, slotOffset, tmp, slotCount, codeDim);
@@ -415,7 +415,7 @@ public static class CpuVsaOperations
 
         var storeArr = store.GetDataArray() as float[]
             ?? throw new InvalidOperationException("store data array missing — non-blittable storage.");
-        var queryArr = query.GetDataArray() as float[]
+        var queryArr = ReadOnlyKernelArray.Of(query.ReadFlattened()) as float[]
             ?? throw new InvalidOperationException("query data array missing.");
         var alphaArr = alphasOut.GetDataArray() as float[]
             ?? throw new InvalidOperationException("alphasOut data array missing.");
