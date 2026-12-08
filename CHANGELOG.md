@@ -1,5 +1,62 @@
 # Changelog
 
+## [0.156.0](https://github.com/ooples/AiDotNet.Tensors/compare/v0.155.0...v0.156.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **engine:** a process that relied on the GPU being picked automatically must set EngineOptions.AutoDetectGpu = true or call AiDotNetEngine.AutoDetectAndConfigureGpu(); a process that sets DirectGpu.GpuBackendOptions.RequiredBackend already opts in and needs neither.
+* **cow:** GetFlattenedData, GetReadOnlyDataArray and GetReadOnlyDataArrayUnmarked are removed. This commit does not build: call-site migration follows.
+
+### Features
+
+* **cow:** read-only GPU uploads across every backend ([cabc40c](https://github.com/ooples/AiDotNet.Tensors/commit/cabc40c7fe4736e8618905433f121b9971f884a1))
+* **cow:** split raw storage access into read and write, enforced by an analyzer ([e90e759](https://github.com/ooples/AiDotNet.Tensors/commit/e90e7597fb08f200710fd14962c9cbb00d77c30d))
+* **cow:** test-time hash guard on copy-on-write shared storage ([89e3270](https://github.com/ooples/AiDotNet.Tensors/commit/89e32708c965ba7c75a9cfcd60f5211ea0734894))
+* **engine:** gpu auto-detection is an opt-in, the cpu engine is the default ([#1930](https://github.com/ooples/AiDotNet.Tensors/issues/1930)) ([5bc4709](https://github.com/ooples/AiDotNet.Tensors/commit/5bc4709a7e55561409a85ec766201a2100b9996b))
+
+
+### Bug Fixes
+
+* **analyzers:** follow is-pattern variables, ignore nameof in the read-only rule ([7db17c5](https://github.com/ooples/AiDotNet.Tensors/commit/7db17c5454c88bd0c555877bcf44eedad7f22a44))
+* **analyzers:** follow pointers carried as nint, allow arrays as identity keys ([87260c3](https://github.com/ooples/AiDotNet.Tensors/commit/87260c3d9804467a4cf299ab0ec6746967febba5))
+* **compilation:** rearm host gradient readback after a CUDA step-graph replay ([#1925](https://github.com/ooples/AiDotNet.Tensors/issues/1925)) ([24b8ff4](https://github.com/ooples/AiDotNet.Tensors/commit/24b8ff4524508aa57ea14ff7a1fe82c26d8d3c3f))
+* **compile:** drop a captured inference graph when a leaf it reads is rewritten ([74d47ba](https://github.com/ooples/AiDotNet.Tensors/commit/74d47baaa512a31071159335f7a2029afa86d065))
+* **cow:** close the last read-only escapes; every target builds clean ([4dddb16](https://github.com/ooples/AiDotNet.Tensors/commit/4dddb16e3ae353860c589a9988c002dfa5f8259a))
+* **cow:** engine fast paths read copy-on-write operands without the write guard; plan caches expose a public Count ([#1932](https://github.com/ooples/AiDotNet.Tensors/issues/1932)) ([f2f51f9](https://github.com/ooples/AiDotNet.Tensors/commit/f2f51f9b97180659e26cb331256661c6de32c106))
+* **cow:** finish the read/write split's ci: ratchet, guard switch, isposinf input, int-to-double math ([15f3850](https://github.com/ooples/AiDotNet.Tensors/commit/15f3850e271bdf554b8c430c2140a7983b39da43))
+* **cow:** flattened reads of a copy-on-write peer skip the DataVector write guard ([#1929](https://github.com/ooples/AiDotNet.Tensors/issues/1929)) ([4d0d0d1](https://github.com/ooples/AiDotNet.Tensors/commit/4d0d0d12036375b8090daf033c59c8a94adf348b))
+* **cow:** in-place ops wrote a clone's shared storage; follow read-only views' escape hatches ([9b1c34f](https://github.com/ooples/AiDotNet.Tensors/commit/9b1c34f91574f8bd5aeabcacd2a59328171be0ba))
+* **cow:** writes the migration turned into reads; finish the CPU read paths ([9c7da2a](https://github.com/ooples/AiDotNet.Tensors/commit/9c7da2aeac91eec23aa657fba05128a92a8cb3bf))
+* **engine:** a required backend is enforced whenever it is set, on every target ([b80c5a3](https://github.com/ooples/AiDotNet.Tensors/commit/b80c5a31d85cebe93c49aefb9094e7abd1ab1258))
+* **engine:** a required backend is enforced whenever it is set, on every target ([a377ff9](https://github.com/ooples/AiDotNet.Tensors/commit/a377ff965d6e26d9270deac2cb487b76203a940e))
+* **gpu:** bind the shared zero buffer for any empty weight in the weight cache ([9e9dd6f](https://github.com/ooples/AiDotNet.Tensors/commit/9e9dd6fd5e6057c66b30cc37dd2c5bb514ab3c6b))
+* **gpu:** decline empty operands in the binary upload path, log a failed zero-threshold trim ([c5af645](https://github.com/ooples/AiDotNet.Tensors/commit/c5af645401c03b756ebe080d072a804e62e348c9))
+* **gpu:** fix cuda lane failures on the cow branch ([0dc51b4](https://github.com/ooples/AiDotNet.Tensors/commit/0dc51b4ee858fa84640268f3f5959c07b445b325))
+* **gpu:** handle empty arrays in the synced view and resident-param paths, log each fallback once ([7027663](https://github.com/ooples/AiDotNet.Tensors/commit/7027663af17ed2c338c46737af7931ece505be9e))
+* **gpu:** read back, view and compute empty resident tensors; check layernorm gamma and beta ([a91a16e](https://github.com/ooples/AiDotNet.Tensors/commit/a91a16e2fe91f5b7f9a3e16da6ad1ab3b528abab))
+* **gpu:** run a sparse-linear step whose weight was rewritten dense on the device ([99a961c](https://github.com/ooples/AiDotNet.Tensors/commit/99a961cfc90ff4cf0b255c9e2e632c84bac3b602))
+* **gpu:** run an empty-CSR fused sparse linear on the device so its plan captures ([68e8e89](https://github.com/ooples/AiDotNet.Tensors/commit/68e8e89c9b356b260fd55fe4339bd714b4f3e845))
+* **gpu:** run an empty-CSR fused sparse linear on the device so its plan captures ([b0fe0e5](https://github.com/ooples/AiDotNet.Tensors/commit/b0fe0e5b23a66d835abcc2b92f261d464b30744a))
+* **memory-stats:** device buffers of every backend feed the GpuMemoryStats aggregate ([#1926](https://github.com/ooples/AiDotNet.Tensors/issues/1926)) ([a688c4b](https://github.com/ooples/AiDotNet.Tensors/commit/a688c4bb6e317a17d775b36609784292fde20582))
+
+
+### Performance
+
+* **cuda:** cuBLASLt tuning classes, single-launch grouped GEMM with device offsets, float-offsets grouped matmul ([#1928](https://github.com/ooples/AiDotNet.Tensors/issues/1928)) ([553d29d](https://github.com/ooples/AiDotNet.Tensors/commit/553d29d3ff45df1cc4ac733abf07d47312b4853a))
+
+
+### Refactoring
+
+* **cow:** migrate Autodiff, Compilation and DirectGpuTensorEngine to read accessors ([ce1fcf0](https://github.com/ooples/AiDotNet.Tensors/commit/ce1fcf0a23524201a77683d58c8136427ec97f67))
+* **cow:** migrate CpuEngine (members before ScaledDotProductAttentionBackwardDouble) to read accessors ([39172d4](https://github.com/ooples/AiDotNet.Tensors/commit/39172d4e8bcd6ee00404b4ea7688d0727dd34c38))
+* **cow:** migrate CpuEngine (ScaledDotProductAttentionBackwardDouble to end) to read accessors ([9aa73da](https://github.com/ooples/AiDotNet.Tensors/commit/9aa73daafa883f9df257c1ac760e4b2fbd6441b9))
+* **cow:** migrate CpuEngine partials, Helpers, NN, Simd and engine helpers to read accessors ([536f28a](https://github.com/ooples/AiDotNet.Tensors/commit/536f28aca06f1ddc6f51b40df01cadc88369bbda))
+* **cow:** migrate LinearAlgebra to read accessors ([79c0079](https://github.com/ooples/AiDotNet.Tensors/commit/79c007925e2cc66548d4167e17b14931963c5d53))
+* **cow:** migrate tests to read accessors ([9fd92ee](https://github.com/ooples/AiDotNet.Tensors/commit/9fd92ee1f6db9e1200614b418eecdcbddc6777b0))
+* **cow:** migrate the GradScaler/Autocast reads and SearchSortedRows to read accessors ([971d50a](https://github.com/ooples/AiDotNet.Tensors/commit/971d50a3b042f11da2001e8ef4ca9ef11440950f))
+* **cuda:** filter live streams explicitly and document the disposed-stream catch ([42ebadb](https://github.com/ooples/AiDotNet.Tensors/commit/42ebadbb8189be441aef6a71b76e0af7f6dc3cab))
+
 ## [0.155.0](https://github.com/ooples/AiDotNet.Tensors/compare/v0.154.0...v0.155.0) (2026-12-02)
 
 
