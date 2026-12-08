@@ -144,6 +144,73 @@ public class DeferredGpuDetectionTests
         }
     }
 
+    /// <summary>
+    /// A backend required after a read of Current settled on the CPU engine (no opt-in then) owes the check again, so
+    /// the next read enforces the requirement instead of keeping the CPU engine the requirement rules out.
+    /// </summary>
+    [Fact]
+    public void A_backend_required_after_the_first_read_owes_the_check_again()
+    {
+        // The whole slot, caller-assigned flag included: restoring through Current would mark the library's own engine
+        // as the caller's choice, which changes what a later required backend does.
+        var savedSlot = AiDotNetEngine.SnapshotCurrentForTests();
+        bool savedDeferred = AiDotNetEngine.IsGpuAutoDetectionDeferred;
+        bool savedOptIn = EngineOptions.AutoDetectGpu;
+        var savedRequired = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend;
+        try
+        {
+            EngineOptions.AutoDetectGpu = false;
+            AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend = GpuBackendType.None;
+            AiDotNetEngine.ResetToCpu();
+            AiDotNetEngine.DeferGpuAutoDetection(verbose: false);
+            Assert.False(AiDotNetEngine.Current.Is<DirectGpuTensorEngine>());
+            Assert.False(AiDotNetEngine.IsGpuAutoDetectionDeferred);
+
+            AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend = GpuBackendType.Hip;
+
+            Assert.True(AiDotNetEngine.IsGpuAutoDetectionDeferred);
+        }
+        finally
+        {
+            AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend = savedRequired;
+            EngineOptions.AutoDetectGpu = savedOptIn;
+            RestoreSlotAndOwedDetection(savedSlot, savedDeferred);
+        }
+    }
+
+    /// <summary>An engine the caller assigned stands: requiring a backend afterwards does not owe a detection that would replace it.</summary>
+    [Fact]
+    public void A_backend_required_after_the_caller_assigned_an_engine_leaves_that_engine()
+    {
+        var savedSlot = AiDotNetEngine.SnapshotCurrentForTests();
+        bool savedDeferred = AiDotNetEngine.IsGpuAutoDetectionDeferred;
+        var savedRequired = AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend;
+        try
+        {
+            var cpu = new CpuEngine();
+            AiDotNetEngine.Current = cpu;
+
+            AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend = GpuBackendType.Hip;
+
+            Assert.False(AiDotNetEngine.IsGpuAutoDetectionDeferred);
+            Assert.Same(cpu, AiDotNetEngine.Current);
+        }
+        finally
+        {
+            AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend = savedRequired;
+            RestoreSlotAndOwedDetection(savedSlot, savedDeferred);
+        }
+    }
+
+    // RestoreCurrentForTests puts back the slot only; the owed detection is restored here, so a detection a test
+    // owed does not run on the next test's first read.
+    private static void RestoreSlotAndOwedDetection((IEngine Engine, bool CallerAssigned) slot, bool deferred)
+    {
+        AiDotNetEngine.RestoreCurrentForTests(slot);
+        if (deferred) AiDotNetEngine.DeferGpuAutoDetection(verbose: false);
+        else AiDotNetEngine.CancelDeferredGpuAutoDetection();
+    }
+
     /// <summary>A required backend is its own opt-in: withdrawing the switch must not cancel the check it is owed.</summary>
     [Fact]
     public void Withdrawing_the_opt_in_keeps_the_check_a_required_backend_is_owed()
