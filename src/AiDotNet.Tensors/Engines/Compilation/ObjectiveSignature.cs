@@ -46,6 +46,18 @@ internal interface ISignatureTensor
 }
 
 /// <summary>
+/// A node's saved state that mixes configuration with working buffers (a fused loss's temperature and weight next to
+/// its per-row statistics). A signature compares the type and the values <see cref="SignatureConfiguration"/> lists,
+/// by the same rules as closure fields (tensors by reference class, scratch by size), and nothing else, so the
+/// buffers the node rewrites on every step do not make the objective unsignable.
+/// </summary>
+internal interface ISignatureConfiguredState
+{
+    /// <summary>Everything about the state a compiled plan freezes; mutable working buffers are left out.</summary>
+    object?[] SignatureConfiguration { get; }
+}
+
+/// <summary>
 /// A node's own working buffer kept in its closure or saved state (statistics its Execute writes and its Backward
 /// reads, such as LayerNorm's per-row mean and variance). Its contents are this step's results, not configuration, so
 /// a signature compares only its type and size.
@@ -459,6 +471,8 @@ internal sealed class ObjectiveSignature : IEquatable<ObjectiveSignature>
                     return null;
                 case Array a:
                     return AddArray(a, opName, where, depth);
+                case ISignatureConfiguredState configured:
+                    return AddConfiguredState(configured, opName, where, depth);
                 case ISignatureScratch scratch:
                     Tokens.Add(value.GetType());
                     Tokens.Add(scratch.SignatureLength);
@@ -479,6 +493,22 @@ internal sealed class ObjectiveSignature : IEquatable<ObjectiveSignature>
                 return AddObjectFields(value, type, opName, where, depth);
 
             return $"op '{opName}' field '{where}' holds a {type.FullName}, whose value cannot be compared";
+        }
+
+        private string? AddConfiguredState(ISignatureConfiguredState state, string opName, string where, int depth)
+        {
+            if (depth >= MaxFieldDepth)
+                return $"op '{opName}' {where} nests captured state deeper than {MaxFieldDepth}";
+            Tokens.Add(state.GetType());
+            var configuration = state.SignatureConfiguration;
+            Tokens.Add(configuration.Length);
+            for (int i = 0; i < configuration.Length; i++)
+            {
+                string? r = AddValue(configuration[i], opName, $"{where}.configuration[{i}]", depth + 1);
+                if (r is not null) return r;
+            }
+
+            return null;
         }
 
         private string? AddArray(Array a, string opName, string where, int depth)
