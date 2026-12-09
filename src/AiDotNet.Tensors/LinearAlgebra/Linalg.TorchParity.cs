@@ -36,6 +36,9 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (factor == null) throw new ArgumentNullException(nameof(factor));
+        if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu)
+            && gpu.TryGpuCholeskyInverse((Tensor<float>)(object)factor, upper) is { } onDevice)
+            return (Tensor<T>)(object)onDevice;
         if ((typeof(T) == typeof(float) || typeof(T) == typeof(double)) && factor.Rank >= 2
             && factor.Shape[factor.Rank - 1] == factor.Shape[factor.Rank - 2])
             return CholeskyInverseBlas(factor, upper);

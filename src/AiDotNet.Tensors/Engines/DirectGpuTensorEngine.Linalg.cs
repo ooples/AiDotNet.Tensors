@@ -24,6 +24,10 @@ public partial class DirectGpuTensorEngine
     // (CUDA/HIP up to 1024); this cap is the common-denominator safety net.
     private const int GpuLinalgMaxN = 256;
 
+    // Every backend's Cholesky kernel strides its loops over the workgroup and keeps the matrix in device memory (no
+    // per-n workgroup arrays), so it takes larger matrices than the common cap; past this one block per matrix gets slow.
+    private const int GpuCholeskyMaxN = 1024;
+
     /// <summary>
     /// True when the backend's linalg kernels built; false sends the caller to
     /// the CPU fallback (every <see cref="ILinalgBackend"/> reports it).
@@ -45,7 +49,7 @@ public partial class DirectGpuTensorEngine
     /// oversized matrices so callers fall back to the CPU path.
     /// </summary>
     internal (Tensor<float>? Factor, Tensor<int>? Info) TryGpuCholesky(
-        Tensor<float> input, bool upper)
+        Tensor<float> input, bool upper, bool readInfo = true)
     {
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend)) return (null, null);
@@ -57,7 +61,21 @@ public partial class DirectGpuTensorEngine
         int n = input.Shape[rank - 1];
         if (input.Shape[rank - 2] != n) return (null, null);
         if (n == 0) return (null, null); // Empty matrix — fall back to CPU.
-        if (n > GpuLinalgMaxN) return (null, null);
+        // Without an info read a 2-D matrix past one leaf factors blockwise (GEMM-dominated, any size); the one-block
+        // kernel reports the failing minor, so a caller that reads info keeps it.
+        if (!readInfo && rank == 2 && n > GpuBlockedLinalgLeaf)
+        {
+            // True-fp32 Schur-complement GEMMs, as in CholeskyInverse.
+            var previous = Helpers.BlasProvider.GetThreadLocalDeterministicMode();
+            Helpers.BlasProvider.SetThreadLocalDeterministicMode(true);
+            try
+            {
+                if (BlockedCholeskyLower(input, n) is { } blocked)
+                    return (upper ? TensorTranspose(blocked).Contiguous() : blocked, new Tensor<int>(new[] { 0 }));
+            }
+            finally { Helpers.BlasProvider.SetThreadLocalDeterministicMode(previous); }
+        }
+        if (n > GpuCholeskyMaxN) return (null, null);
 
         int batch = 1;
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
@@ -84,13 +102,132 @@ public partial class DirectGpuTensorEngine
         }
         try
         {
-            var infoArr = DownloadInt32(backend, infoBuf.Buffer, batch);
             var factor = new Tensor<float>(factorArr, (int[])input._shape.Clone());
+            if (!readInfo) return (factor, new Tensor<int>(new[] { 0 }));
+            var infoArr = DownloadInt32(backend, infoBuf.Buffer, batch);
             var infoTensor = BuildInfoTensor(input._shape, infoArr);
             return (factor, infoTensor);
         }
         catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap);
             return (null, null); // outBuf already owned by caches; don't touch it.
+        }
+    }
+
+    /// <summary>
+    /// A⁻¹ from A's Cholesky factor on the device: M = L⁻¹ by a column-parallel triangular inverse, then A⁻¹ = Mᵀ·M by
+    /// the engine's GEMM (an upper factor U is transposed to L = Uᵀ first). The factor stays resident, so there is no
+    /// host round trip. Null when the backend has no such kernel.
+    /// </summary>
+    internal Tensor<float>? TryGpuCholeskyInverse(Tensor<float> factor, bool upper)
+    {
+        // The GEMMs run in true fp32 (as torch's cuSOLVER path does): TF32's 10-bit mantissa would cost an inverse
+        // of a badly conditioned matrix most of its accuracy.
+        var previous = Helpers.BlasProvider.GetThreadLocalDeterministicMode();
+        Helpers.BlasProvider.SetThreadLocalDeterministicMode(true);
+        try { return CholeskyInverseCore(factor, upper); }
+        finally { Helpers.BlasProvider.SetThreadLocalDeterministicMode(previous); }
+    }
+
+    private Tensor<float>? CholeskyInverseCore(Tensor<float> factor, bool upper)
+    {
+        int rank = factor.Rank;
+        if (rank < 2) return null;
+        int n = factor.Shape[rank - 1];
+        if (factor.Shape[rank - 2] != n || n == 0) return null;
+        if (rank == 2 && n > GpuBlockedLinalgLeaf)
+        {
+            var lowerFactor = upper ? TensorTranspose(factor).Contiguous() : factor;
+            if (BlockedLowerInverse(lowerFactor, n) is not { } m) return null;
+            return TensorMatMul(TensorTranspose(m).Contiguous(), m);
+        }
+        if (n > GpuCholeskyMaxN) return null;
+        int batch = 1;
+        for (int i = 0; i < rank - 2; i++) batch *= factor._shape[i];
+        if (batch == 0) return null;
+        var swap = new int[rank];
+        for (int i = 0; i < rank; i++) swap[i] = i;
+        swap[rank - 2] = rank - 1;
+        swap[rank - 1] = rank - 2;
+        var lower = upper ? TensorPermute(factor, swap) : factor;
+        if (LowerInverseLeaf(lower, batch, n, factor._shape) is not { } inverse) return null;
+        // A⁻¹ = Mᵀ·M.
+        return TensorMatMul(TensorPermute(inverse, swap).Contiguous(), inverse);
+    }
+
+    // Leaf size of the blocked device factorization and triangular inverse: leaves run the one-block kernels, everything
+    // above them is GEMMs.
+    private const int GpuBlockedLinalgLeaf = 128;
+
+    private static int BlockedSplit(int n)
+        => (n / 2 + GpuBlockedLinalgLeaf - 1) / GpuBlockedLinalgLeaf * GpuBlockedLinalgLeaf;
+
+    /// <summary>
+    /// Lower Cholesky factor of an n×n SPD matrix on the device. See <see cref="BlockedCholeskyAndInverse"/>.
+    /// </summary>
+    private Tensor<float>? BlockedCholeskyLower(Tensor<float> a, int n) => BlockedCholeskyAndInverse(a, n)?.L;
+
+    /// <summary>
+    /// The lower Cholesky factor L of an n×n SPD matrix and M = L⁻¹, recursively and GEMM-dominated:
+    /// (L11, M11) of A11; L21 = A21·M11ᵀ; (L22, M22) of A22 − L21·L21ᵀ; M21 = −M22·L21·M11. Carrying M up the recursion
+    /// gives each level the inverse of its leading block for one GEMM pair instead of a fresh inverse per level. A failed
+    /// leaf leaves a zero pivot, so the factor and anything derived from it turn non-finite. Null when a leaf cannot run
+    /// on the device.
+    /// </summary>
+    private (Tensor<float> L, Tensor<float> M)? BlockedCholeskyAndInverse(Tensor<float> a, int n)
+    {
+        if (n <= GpuBlockedLinalgLeaf)
+        {
+            if (TryGpuCholesky(a, upper: false, readInfo: false).Factor is not { } leaf
+                || LowerInverseLeaf(leaf, 1, n, leaf._shape) is not { } leafInverse) return null;
+            return (leaf, leafInverse);
+        }
+        int n1 = BlockedSplit(n), n2 = n - n1;
+        if (BlockedCholeskyAndInverse(TensorSlice(a, new[] { 0, 0 }, new[] { n1, n1 }), n1) is not { } top) return null;
+        var l21 = TensorMatMul(TensorSlice(a, new[] { n1, 0 }, new[] { n2, n1 }), TensorTranspose(top.M).Contiguous());
+        var schur = TensorSubtract(TensorSlice(a, new[] { n1, n1 }, new[] { n2, n2 }),
+            TensorMatMul(l21, TensorTranspose(l21).Contiguous()));
+        if (BlockedCholeskyAndInverse(schur, n2) is not { } bottom) return null;
+        var m21 = TensorMultiplyScalar(TensorMatMul(bottom.M, TensorMatMul(l21, top.M)), -1f);
+        return (AssembleLower(top.L, l21, bottom.L, n1, n2), AssembleLower(top.M, m21, bottom.M, n1, n2));
+    }
+
+    /// <summary>
+    /// M = L⁻¹ for an n×n lower-triangular L on the device: [L11 0; L21 L22]⁻¹ = [M11 0; −M22·L21·M11 M22], leaves by
+    /// the column-parallel kernel. Null when a leaf cannot run on the device.
+    /// </summary>
+    private Tensor<float>? BlockedLowerInverse(Tensor<float> l, int n)
+    {
+        if (n <= GpuBlockedLinalgLeaf) return LowerInverseLeaf(l, 1, n, l._shape);
+        int n1 = BlockedSplit(n), n2 = n - n1;
+        var m11 = BlockedLowerInverse(TensorSlice(l, new[] { 0, 0 }, new[] { n1, n1 }), n1);
+        var m22 = BlockedLowerInverse(TensorSlice(l, new[] { n1, n1 }, new[] { n2, n2 }), n2);
+        if (m11 is null || m22 is null) return null;
+        var m21 = TensorMultiplyScalar(TensorMatMul(m22, TensorMatMul(TensorSlice(l, new[] { n1, 0 }, new[] { n2, n1 }), m11)), -1f);
+        return AssembleLower(m11, m21, m22, n1, n2);
+    }
+
+    // [x11 0; x21 x22] from its blocks; the zero block is filled on the device.
+    private Tensor<float> AssembleLower(Tensor<float> x11, Tensor<float> x21, Tensor<float> x22, int n1, int n2)
+        => TensorConcatenate(new[]
+        {
+            TensorConcatenate(new[] { x11.Contiguous(), TensorZerosLike(TensorTranspose(x21)) }, 1),
+            TensorConcatenate(new[] { x21.Contiguous(), x22.Contiguous() }, 1),
+        }, 0);
+
+    // The column-parallel triangular-inverse kernel over batch slices of size n×n; null when the backend has no kernel.
+    private Tensor<float>? LowerInverseLeaf(Tensor<float> lower, int batch, int n, int[] shape)
+    {
+        if (!TryGetBackend(out var backend) || backend is not DirectGpu.ITriangularInverseBackend triangular) return null;
+        if (!lower.IsContiguous) lower = lower.Contiguous();
+        using (EnterGpuOp())
+        {
+            using var inBuf = GetOrAllocateBuffer(backend, lower);
+            var outBuf = AllocateOutputBuffer(backend, batch * n * n);
+            bool launched;
+            try { launched = triangular.TryLinalgLowerTriangularInverse(inBuf.Buffer, outBuf.Buffer, batch, n); }
+            catch { outBuf.Dispose(); throw; }
+            if (!launched) { outBuf.Dispose(); return null; }
+            return new Tensor<float>(FinishGpuOp<float>(backend, outBuf, batch * n * n), (int[])shape.Clone());
         }
     }
 
