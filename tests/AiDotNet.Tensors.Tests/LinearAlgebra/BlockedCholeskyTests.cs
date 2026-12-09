@@ -144,7 +144,7 @@ public class BlockedCholeskyTests
         a[64 * n + 64] = 0.64000005f;
         var (factor, info) = Linalg.CholeskyEx(new Tensor<float>(a, new[] { n, n }), upper);
         Assert.Equal(0, info.ToArray()[0]);
-        foreach (var v in factor.ToArray()) Assert.True(float.IsFinite(v));
+        foreach (var v in factor.ToArray()) Assert.False(float.IsNaN(v) || float.IsInfinity(v));
     }
     // d/dL sum(CholeskyInverse(L)) at L = diag(2, 3): the diagonal is -1/4 and -2/27 (torch's cholesky_inverse_backward).
     [Fact]
