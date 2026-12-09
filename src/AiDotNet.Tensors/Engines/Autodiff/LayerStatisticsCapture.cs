@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -298,8 +299,11 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
         lock (s_live)
         {
             s_live.RemoveAll(w => !w.TryGetTarget(out var c) || c._disposed);
-            foreach (var w in s_live)
-                if (w.TryGetTarget(out var c)) live.Add(c);
+            // A target can still be collected after RemoveAll, so each one is resolved again here.
+            live.AddRange(s_live
+                .Select(w => w.TryGetTarget(out var c) ? c : null)
+                .Where(c => c is not null)
+                .Select(c => c!));
         }
         return live;
     }
@@ -474,8 +478,8 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
             {
                 foreach (var e in Entries)
                     foreach (var t in new[] { e.InputRows, e.PreActivationRows, e.PreActivationGradientRows,
-                                 e.ActivationDerivativeRows, e.OutputGradientGram })
-                        if (t is not null) yield return t;
+                                 e.ActivationDerivativeRows, e.OutputGradientGram }.Where(t => t is not null))
+                        yield return t!;
             }
         }
 
