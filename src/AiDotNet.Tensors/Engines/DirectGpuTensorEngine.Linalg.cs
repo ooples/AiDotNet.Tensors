@@ -223,11 +223,18 @@ public partial class DirectGpuTensorEngine
         {
             using var inBuf = GetOrAllocateBuffer(backend, lower);
             var outBuf = AllocateOutputBuffer(backend, batch * n * n);
-            bool launched;
-            try { launched = triangular.TryLinalgLowerTriangularInverse(inBuf.Buffer, outBuf.Buffer, batch, n); }
-            catch { outBuf.Dispose(); throw; }
-            if (!launched) { outBuf.Dispose(); return null; }
-            return new Tensor<float>(FinishGpuOp<float>(backend, outBuf, batch * n * n), (int[])shape.Clone());
+            float[]? data = null;
+            try
+            {
+                if (!triangular.TryLinalgLowerTriangularInverse(inBuf.Buffer, outBuf.Buffer, batch, n)) return null;
+                // FinishGpuOp takes ownership of the buffer: it backs the result's deferred download from here on.
+                data = FinishGpuOp<float>(backend, outBuf, batch * n * n);
+            }
+            finally
+            {
+                if (data is null) outBuf.Dispose();
+            }
+            return new Tensor<float>(data, (int[])shape.Clone());
         }
     }
 
