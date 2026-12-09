@@ -11504,11 +11504,15 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && (engine.SupportsGpu ? typeof(T) == typeof(float) : typeof(T) == typeof(float) || typeof(T) == typeof(double))
             && CompiledTrainingOptions.GradientViews;
         HashSet<Tensor<T>>? gradPlaceholders = null;
+        // A live LayerStatisticsCapture watching one of these parameters keeps the linear and activation ops generic
+        // (see below). Decided once, here: the pooled-gradient pass must predict the same fusion and analytic choices.
+        bool recordsLayerStatistics = Autodiff.LayerStatisticsCapture<T>.WatchesAny(parameters);
         if (useGradPool)
         {
             gradPoolReZeroByPosition = BuildPooledGradMap(allTensors, forwardSteps, parameters,
                 fusionConsumerCount, engine, gradMap, allGrads,
-                out decidedFusedSteps, out decidedSkippableReduceSum, allowProjectedFusion: dataReplay is null);
+                out decidedFusedSteps, out decidedSkippableReduceSum,
+                allowProjectedFusion: dataReplay is null && !recordsLayerStatistics);
         }
         else
         {
@@ -11564,7 +11568,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // the linear and activation ops (their input rows, output gradients and pairing). The CPU dataflow fusion, the
         // analytic loss-MatMul backward and the specialized backwards bypass those functions, so a plan compiled under
         // a capture keeps the ops it observes generic.
-        bool recordsLayerStatistics = Autodiff.LayerStatisticsCapture<T>.WatchesAny(parameters);
+        // (recordsLayerStatistics is decided before the pooled-gradient pass, which must make the same choice.)
         // Set when a lowering taken because nothing was watched skips those hooks: a capture that starts watching one of
         // these parameters later would silently get no statistics, so the step then rejects it (see ExecuteStepLocked).
         bool bypassesLayerStatistics = false;

@@ -558,6 +558,45 @@ public class LayerStatisticsCaptureTests
         }
     }
 
+    [Fact]
+    public void CompiledTrainingPlan_WithGradientPooling_CompilesAWatchedLossMatMul()
+    {
+        var previous = AiDotNetEngine.Current;
+        AiDotNetEngine.Current = new CpuEngine();
+        try
+        {
+            using var options = AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.Push(
+                new AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions { EnableBackwardGradientPooling = true });
+            var x = Rnd(new[] { Rows, In }, 103);
+            var w = Rnd(new[] { In, Out }, 104);
+            using var cap = new LayerStatisticsCapture<float>(Sample, 8);
+            cap.Watch(w);
+            AiDotNet.Tensors.Engines.Compilation.ICompiledTrainingPlan<float> plan;
+            // MatMul -> ReduceSum-all loss: the pooled-gradient pass must also keep the watched MatMul generic, or its
+            // decisions differ from the real pass's and compilation fails.
+            using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.Enable())
+            {
+                AiDotNetEngine.Current.ReduceSum(AiDotNetEngine.Current.TensorMatMul(x, w), null);
+                plan = scope.CompileTraining(new[] { w });
+            }
+            try
+            {
+                cap.BeginStep();
+                plan.Step();
+                Assert.Equal(cap.StepIndex, cap.Statistics[w].Step);
+                cap.EndStep();
+            }
+            finally
+            {
+                plan.Dispose();
+            }
+        }
+        finally
+        {
+            AiDotNetEngine.Current = previous;
+        }
+    }
+
     private static double GeluAt(double z) => 0.5 * z * (1 + Tanh(Math.Sqrt(2 / Math.PI) * (z + 0.044715 * z * z * z)));
     private static double Tanh(double v) => Math.Tanh(v);
 
