@@ -25,6 +25,10 @@ public sealed class LinearLayerStatistics<T>
         Weight = weight;
     }
 
+    // Owned result buffers, one per (field, shape). A slot is never dropped while the statistics live: a captured step
+    // graph writes into the slot it recorded, so a step with another row count must use another slot, not reallocate it.
+    internal readonly Dictionary<(int Field, int Rows, int Cols), Tensor<T>> Slots = new();
+
     /// <summary>The watched weight tensor (shape <c>[in, out]</c>).</summary>
     public Tensor<T> Weight { get; }
 
@@ -235,6 +239,25 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     }
 
     /// <summary>
+    /// The linear hook for a backward that has only the gradient AFTER the layer's fused activation (a compiled plan's
+    /// specialized backward, which applies the activation derivative inside its kernel): the pre-activation and its
+    /// derivative are recomputed on the sampled rows only, so the full-size masked gradient is never formed.
+    /// </summary>
+    internal static void OnLinearBackwardAfterActivation(Tensor<T> weight, Tensor<T> input, Tensor<T> outputGradient,
+        IEngine engine, Tensor<T>? bias, Tensor<T> output, FusedActivationType activation)
+    {
+        if (Volatile.Read(ref s_watchedCount) == 0) return;
+        if (!s_owner.TryGetValue(weight, out var capture)) return;
+        capture.Capture(weight, input, null, outputGradient, engine, bias, output, activation, gradientIsAfterActivation: true);
+    }
+
+    /// <summary>Whether <see cref="OnLinearBackwardAfterActivation"/> can apply <paramref name="activation"/>'s
+    /// derivative (default parameters only).</summary>
+    internal static bool DerivesAfterActivation(FusedActivationType activation)
+        => activation is FusedActivationType.None or FusedActivationType.ReLU or FusedActivationType.Sigmoid
+            or FusedActivationType.Tanh or FusedActivationType.GELU or FusedActivationType.Swish;
+
+    /// <summary>
     /// Backward hook of the standalone elementwise activations: remembers that <paramref name="output"/> is
     /// <paramref name="kind"/> applied to <paramref name="input"/>, so a linear layer whose input is that output can be
     /// paired with the linear layer that produced the activation's input (a layer followed by its own activation op).
@@ -294,10 +317,23 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     internal static bool IsWatched(Tensor<T> weight)
         => Volatile.Read(ref s_watchedCount) != 0 && s_owner.TryGetValue(weight, out _);
 
+    /// <summary>Whether a live capture watches any of <paramref name="parameters"/>: a training plan compiled now must
+    /// keep the backward functions that report to it.</summary>
+    internal static bool WatchesAny(IEnumerable<Tensor<T>> parameters)
+    {
+        if (Volatile.Read(ref s_watchedCount) == 0) return false;
+        foreach (var parameter in parameters)
+            if (s_owner.TryGetValue(parameter, out _)) return true;
+        return false;
+    }
+
     private void Capture(Tensor<T> weight, Tensor<T> input, Tensor<T>? pre, Tensor<T> grad, IEngine engine, Tensor<T>? bias,
-        Tensor<T>? output, FusedActivationType activation)
+        Tensor<T>? output, FusedActivationType activation, bool gradientIsAfterActivation = false)
     {
         if (_disposed || weight.Rank != 2) return;
+        // Only the op's own fused activation turns a gradient after it into dL/dZ; one paired from a separate activation op
+        // below already had its derivative applied by that op's backward.
+        bool applyDerivative = gradientIsAfterActivation && activation != FusedActivationType.None;
         int inF = weight._shape[0], outF = weight._shape[1];
         if (input.Length % inF != 0 || grad.Length % outF != 0) return;
         int rows = input.Length / inF;
@@ -336,23 +372,26 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
             var x2 = engine.Reshape(input.IsContiguous ? input : input.Contiguous(), new[] { rows, inF });
             var g2 = engine.Reshape(grad.IsContiguous ? grad : grad.Contiguous(), new[] { rows, outF });
             var xs = engine.TensorIndexSelect(x2, idx, 0);
-            st.InputRows = Store(st.InputRows, xs, engine);
+            st.InputRows = Store(st, SlotInput, xs, engine);
             if (pre is not null)
             {
                 var z2 = engine.Reshape(pre.IsContiguous ? pre : pre.Contiguous(), new[] { rows, outF });
-                st.PreActivationRows = Store(st.PreActivationRows, engine.TensorIndexSelect(z2, idx, 0), engine);
+                st.PreActivationRows = Store(st, SlotPre, engine.TensorIndexSelect(z2, idx, 0), engine);
             }
             else
             {
                 // pre-activation not kept by this op: recompute only the sampled rows, Xs·W (+ b)
                 var zs = engine.TensorMatMul(xs, weight);
-                st.PreActivationRows = Store(st.PreActivationRows, bias is null ? zs : engine.TensorAdd(zs, bias), engine);
+                st.PreActivationRows = Store(st, SlotPre, bias is null ? zs : engine.TensorAdd(zs, bias), engine);
             }
-            st.PreActivationGradientRows = Store(st.PreActivationGradientRows, engine.TensorIndexSelect(g2, idx, 0), engine);
             st.Activation = activation;
             var dz = ActivationDerivative(st.PreActivationRows, activation, engine);
-            st.ActivationDerivativeRows = dz is null ? null : Store(st.ActivationDerivativeRows, dz, engine);
-            st.OutputGradientGram = gram ? Store(st.OutputGradientGram, engine.TensorMatMul(engine.TensorTranspose(g2), g2), engine) : null;
+            var gs = engine.TensorIndexSelect(g2, idx, 0);
+            // dL/dZ on the sampled rows: the activation derivative times the gradient after the activation.
+            if (applyDerivative && dz is not null) gs = engine.TensorMultiply(gs, dz);
+            st.PreActivationGradientRows = Store(st, SlotGradient, gs, engine);
+            st.ActivationDerivativeRows = dz is null ? null : Store(st, SlotDerivative, dz, engine);
+            st.OutputGradientGram = gram ? Store(st, SlotGram, engine.TensorMatMul(engine.TensorTranspose(g2), g2), engine) : null;
         }
         st.CaptureCount = st.Step == StepIndex ? st.CaptureCount + 1 : 1;
         st.TotalRows = rows;
@@ -363,15 +402,30 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     // Captured statistics are read by the optimizer after backward, but the gathers above are backward temporaries
     // whose pooled buffers are recycled within the same backward pass. Copy them into buffers the capture owns,
     // allocated outside any arena or scope and reused across steps (stable addresses for replayed graphs).
-    private static Tensor<T> Store(Tensor<T>? slot, Tensor<T> src, IEngine engine)
+    private const int SlotInput = 0, SlotPre = 1, SlotGradient = 2, SlotDerivative = 3, SlotGram = 4;
+
+    private static Tensor<T> Store(LinearLayerStatistics<T> st, int field, Tensor<T> src, IEngine engine)
     {
-        if (slot is null || !slot._shape.AsSpan().SequenceEqual(src._shape))
+        var key = (field, src.Rank > 0 ? src._shape[0] : 1, src.Rank > 1 ? src._shape[1] : 1);
+        if (!st.Slots.TryGetValue(key, out var slot) || !slot._shape.AsSpan().SequenceEqual(src._shape))
         {
             using (TensorArena.Suspend())
             using (TensorScope.Suspend())
                 slot = new Tensor<T>((int[])src._shape.Clone());
+            st.Slots[key] = slot;
         }
-        engine.TensorCopy(src, slot);
+        // Outside a compiled plan's action scratch: a scratch slot is handed to the same op position on the next step,
+        // so a statistics buffer leased from it was overwritten before the optimizer read it. The slot's own device
+        // buffer is made on the first (uncaptured) step and written in place from then on, also under graph capture.
+        var previousPool = DirectGpuTensorEngine.EnterScratchPool(null);
+        try
+        {
+            engine.TensorCopy(src, slot);
+        }
+        finally
+        {
+            DirectGpuTensorEngine.RestoreScratchPool(previousPool);
+        }
         return slot;
     }
 
@@ -401,6 +455,142 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
         public bool Equals(BufferKey o) => ReferenceEquals(_storage, o._storage) && _offset == o._offset && _length == o._length;
         public override bool Equals(object? obj) => obj is BufferKey o && Equals(o);
         public override int GetHashCode() => RuntimeHelpers.GetHashCode(_storage) * 31 + _offset * 7 + _length;
+    }
+
+    /// <summary>
+    /// What one step's backward recorded for the watched weights of a step graph: a replay of the graph writes the same
+    /// buffers and leaves the host-side bookkeeping (<see cref="LinearLayerStatistics{T}.Step"/>, pairing, counts) to
+    /// <see cref="ApplyReplay"/>.
+    /// </summary>
+    internal sealed class StepRecord
+    {
+        internal StepRecord(Entry[] entries) { Entries = entries; }
+        internal Entry[] Entries { get; }
+
+        /// <summary>Every buffer the recorded step writes (a replay leaves their host copies stale).</summary>
+        internal IEnumerable<Tensor<T>> Buffers
+        {
+            get
+            {
+                foreach (var e in Entries)
+                    foreach (var t in new[] { e.InputRows, e.PreActivationRows, e.PreActivationGradientRows,
+                                 e.ActivationDerivativeRows, e.OutputGradientGram })
+                        if (t is not null) yield return t;
+            }
+        }
+
+        internal readonly struct Entry
+        {
+            internal Entry(LayerStatisticsCapture<T> capture, LinearLayerStatistics<T> stats)
+            {
+                Capture = capture;
+                Stats = stats;
+                CaptureCount = stats.CaptureCount;
+                Feeder = stats.Feeder;
+                Activation = stats.Activation;
+                TotalRows = stats.TotalRows;
+                SampledRows = stats.SampledRows;
+                InputRows = stats.InputRows;
+                PreActivationRows = stats.PreActivationRows;
+                PreActivationGradientRows = stats.PreActivationGradientRows;
+                ActivationDerivativeRows = stats.ActivationDerivativeRows;
+                OutputGradientGram = stats.OutputGradientGram;
+            }
+            internal LayerStatisticsCapture<T> Capture { get; }
+            internal LinearLayerStatistics<T> Stats { get; }
+            internal int CaptureCount { get; }
+            internal Tensor<T>? Feeder { get; }
+            internal FusedActivationType Activation { get; }
+            internal int TotalRows { get; }
+            internal int SampledRows { get; }
+            internal Tensor<T>? InputRows { get; }
+            internal Tensor<T>? PreActivationRows { get; }
+            internal Tensor<T>? PreActivationGradientRows { get; }
+            internal Tensor<T>? ActivationDerivativeRows { get; }
+            internal Tensor<T>? OutputGradientGram { get; }
+        }
+    }
+
+    /// <summary>How a recorded step graph matches the current step's output Gram requests.</summary>
+    internal enum ReplayFit
+    {
+        /// <summary>The graph computes exactly the Grams requested now.</summary>
+        Exact,
+        /// <summary>A Gram is requested that the graph does not compute: run this step without the graph.</summary>
+        MissingGram,
+        /// <summary>The graph computes a Gram no longer requested: record the graph again.</summary>
+        ExtraGram,
+    }
+
+    /// <summary>
+    /// Forgets what the current step captured for <paramref name="parameters"/>, before the step's body runs again within
+    /// the same step (a graph capture after its pre-pass): the second run replaces the first instead of counting as a
+    /// second use of each weight.
+    /// </summary>
+    internal static void RewindStep(IReadOnlyList<Tensor<T>> parameters)
+    {
+        if (Volatile.Read(ref s_watchedCount) == 0) return;
+        foreach (var parameter in parameters)
+        {
+            if (!s_owner.TryGetValue(parameter, out var capture)) continue;
+            lock (capture._gate)
+                if (capture._stats.TryGetValue(parameter, out var st) && st.Step == capture.StepIndex) st.CaptureCount = 0;
+        }
+    }
+
+    /// <summary>What the step just run recorded for <paramref name="parameters"/>, or null when nothing is watched.</summary>
+    internal static StepRecord? RecordStep(IReadOnlyList<Tensor<T>> parameters)
+    {
+        if (Volatile.Read(ref s_watchedCount) == 0) return null;
+        List<StepRecord.Entry>? entries = null;
+        foreach (var parameter in parameters)
+        {
+            if (!s_owner.TryGetValue(parameter, out var capture)) continue;
+            lock (capture._gate)
+                if (capture._stats.TryGetValue(parameter, out var st) && st.Step == capture.StepIndex)
+                    (entries ??= new List<StepRecord.Entry>()).Add(new StepRecord.Entry(capture, st));
+        }
+        return entries is null ? null : new StepRecord(entries.ToArray());
+    }
+
+    /// <summary>Whether a graph recorded as <paramref name="record"/> computes the output Grams requested on this step.</summary>
+    internal static ReplayFit FitReplay(StepRecord record)
+    {
+        bool missing = false;
+        foreach (var e in record.Entries)
+        {
+            bool requested;
+            lock (e.Capture._gate) requested = e.Capture._gramRequested.Contains(e.Stats.Weight);
+            bool computed = e.OutputGradientGram is not null;
+            if (computed && !requested) return ReplayFit.ExtraGram;
+            if (requested && !computed) missing = true;
+        }
+        return missing ? ReplayFit.MissingGram : ReplayFit.Exact;
+    }
+
+    /// <summary>
+    /// The host side of a replayed step: the graph rewrote the recorded buffers (on this step's row sample, which
+    /// <see cref="BeginStep"/> refreshed in place), so the statistics describe the current step again.
+    /// </summary>
+    internal static void ApplyReplay(StepRecord record)
+    {
+        foreach (var e in record.Entries)
+            lock (e.Capture._gate)
+            {
+                if (e.Capture._disposed) continue;
+                var st = e.Stats;
+                st.InputRows = e.InputRows;
+                st.PreActivationRows = e.PreActivationRows;
+                st.PreActivationGradientRows = e.PreActivationGradientRows;
+                st.ActivationDerivativeRows = e.ActivationDerivativeRows;
+                st.OutputGradientGram = e.OutputGradientGram;
+                st.Activation = e.Activation;
+                st.Feeder = e.Feeder;
+                st.TotalRows = e.TotalRows;
+                st.SampledRows = e.SampledRows;
+                st.CaptureCount = e.CaptureCount;
+                st.Step = e.Capture.StepIndex;
+            }
     }
 
     /// <summary>Stops watching every weight of this capture.</summary>

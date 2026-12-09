@@ -213,6 +213,150 @@ public class LayerStatisticsCaptureTests
         cap.EndStep();
     }
 
+
+    [Fact]
+    public void CompiledTrainingPlan_FusedReluLayer_RecordsTheEagerStatistics()
+    {
+        var previous = AiDotNetEngine.Current;
+        AiDotNetEngine.Current = new CpuEngine();
+        try
+        {
+            var x = Rnd(new[] { Rows, In }, 71);
+            var w1 = Rnd(new[] { In, Out }, 72);
+            var b1 = Rnd(new[] { Out }, 73);
+            var w2 = Rnd(new[] { Out, 3 }, 74);
+            var r = Rnd(new[] { Rows, 3 }, 75);
+            Tensor<float> Loss(IEngine e)
+                => e.ReduceSum(e.TensorMultiply(e.TensorMatMul(e.FusedLinear(x, w1, b1, FusedActivationType.ReLU), w2), r), null);
+
+            float[][] Record(LayerStatisticsCapture<float> c) => new[]
+            {
+                Arr(c.Statistics[w1].InputRows), Arr(c.Statistics[w1].PreActivationRows),
+                Arr(c.Statistics[w1].PreActivationGradientRows), Arr(c.Statistics[w2].InputRows),
+                Arr(c.Statistics[w2].PreActivationGradientRows),
+            };
+            float[][] expected;
+            using (var eager = new LayerStatisticsCapture<float>(Sample, 9))
+            {
+                eager.Watch(w1);
+                eager.Watch(w2);
+                eager.BeginStep();
+                using (var tape = new GradientTape<float>())
+                    tape.ComputeGradients(Loss(new CpuEngine()), new[] { w1, w2 });
+                expected = Record(eager);
+                eager.EndStep();
+            }
+
+            using var cap = new LayerStatisticsCapture<float>(Sample, 9);
+            cap.Watch(w1);
+            cap.Watch(w2);
+            AiDotNet.Tensors.Engines.Compilation.ICompiledTrainingPlan<float> plan;
+            using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.Enable())
+            {
+                Loss(AiDotNetEngine.Current);
+                plan = scope.CompileTraining(new[] { w1, b1, w2 });
+            }
+            try
+            {
+                cap.BeginStep();
+                plan.Step();
+                Assert.Same(w1, cap.Statistics[w2].Feeder);
+                Assert.Equal(FusedActivationType.ReLU, cap.Statistics[w1].Activation);
+                var actual = Record(cap);
+                for (int k = 0; k < expected.Length; k++) AssertClose(expected[k], actual[k]);
+                cap.EndStep();
+            }
+            finally
+            {
+                plan.Dispose();
+            }
+        }
+        finally
+        {
+            AiDotNetEngine.Current = previous;
+        }
+    }
+
+    private static void AssertClose(float[] expected, float[] actual)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        for (int i = 0; i < expected.Length; i++)
+            Assert.True(Math.Abs(expected[i] - actual[i]) <= 1e-5f * (1 + Math.Abs(expected[i])), $"[{i}]: {expected[i]} vs {actual[i]}");
+    }
+    [Fact]
+    public void CompiledTrainingPlan_Step_RecordsTheEagerStatistics()
+    {
+        var previous = AiDotNetEngine.Current;
+        AiDotNetEngine.Current = new CpuEngine();
+        try
+        {
+            var x = Rnd(new[] { Rows, In }, 51);
+            var w1 = Rnd(new[] { In, Out }, 52);
+            var w2 = Rnd(new[] { Out, 3 }, 53);
+            var r = Rnd(new[] { Rows, 3 }, 54);
+            Tensor<float> Loss(IEngine e)
+            {
+                var h = e.Tanh(e.FusedLinear(x, w1, null, FusedActivationType.None));
+                return e.ReduceSum(e.TensorMultiply(e.TensorMatMul(h, w2), r), null);
+            }
+
+            // The rows an eager tape step records with the same sampling seed.
+            var expected = new float[4][];
+            using (var eager = new LayerStatisticsCapture<float>(Sample, 5))
+            {
+                eager.Watch(w1);
+                eager.Watch(w2);
+                eager.BeginStep();
+                using (var tape = new GradientTape<float>())
+                    tape.ComputeGradients(Loss(new CpuEngine()), new[] { w1, w2 });
+                expected[0] = Arr(eager.Statistics[w1].InputRows);
+                expected[1] = Arr(eager.Statistics[w1].PreActivationGradientRows);
+                expected[2] = Arr(eager.Statistics[w2].InputRows);
+                expected[3] = Arr(eager.Statistics[w2].PreActivationGradientRows);
+                eager.EndStep();
+            }
+
+            // Watched before compiling, as a training loop attaches its capture.
+            using var cap = new LayerStatisticsCapture<float>(Sample, 5);
+            cap.Watch(w1);
+            cap.Watch(w2);
+            AiDotNet.Tensors.Engines.Compilation.ICompiledTrainingPlan<float> plan;
+            using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.Enable())
+            {
+                Loss(AiDotNetEngine.Current);
+                plan = scope.CompileTraining(new[] { w1, w2 });
+            }
+            try
+            {
+                for (int step = 0; step < 2; step++)
+                {
+                    cap.BeginStep();
+                    plan.Step();
+                    Assert.Same(w1, cap.Statistics[w2].Feeder);
+                    Assert.Equal(FusedActivationType.Tanh, cap.Statistics[w1].Activation);
+                    if (step == 0)
+                    {
+                        // The plan's specialized backwards accumulate in another order than the eager ones: equal to
+                        // rounding, not bit for bit.
+                        AssertClose(expected[0], Arr(cap.Statistics[w1].InputRows));
+                        AssertClose(expected[1], Arr(cap.Statistics[w1].PreActivationGradientRows));
+                        AssertClose(expected[2], Arr(cap.Statistics[w2].InputRows));
+                        AssertClose(expected[3], Arr(cap.Statistics[w2].PreActivationGradientRows));
+                    }
+                    cap.EndStep();
+                }
+            }
+            finally
+            {
+                plan.Dispose();
+            }
+        }
+        finally
+        {
+            AiDotNetEngine.Current = previous;
+        }
+    }
+
     private static double GeluAt(double z) => 0.5 * z * (1 + Tanh(Math.Sqrt(2 / Math.PI) * (z + 0.044715 * z * z * z)));
     private static double Tanh(double v) => Math.Tanh(v);
 
