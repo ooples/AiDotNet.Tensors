@@ -66,7 +66,9 @@ public sealed class CholeskyInverseGpuTests
             if (factorOnTheGpu)
             {
                 var resident = gpu.TensorAdd(new Tensor<float>(a, shape), new Tensor<float>(new float[a.Length], shape));
-                // Cholesky (no info read) on the device, compared with the host factor first.
+                // Cholesky (no info read) on the device, compared with the host factor first. The device path must take
+                // it: a fallback to the host would pass the comparison without testing the device factor.
+                Assert.NotNull(gpu.TryGpuCholesky(resident, upper, readInfo: false).Factor);
                 factor = Linalg.Cholesky(resident, upper);
                 var onDevice = factor.Contiguous().AsSpan().ToArray();
                 var expected = hostFactor.Contiguous().AsSpan().ToArray();
@@ -105,7 +107,13 @@ public sealed class CholeskyInverseGpuTests
         AiDotNetEngine.Current = gpu;
         try
         {
-            var (_, info) = Linalg.CholeskyEx(gpu.TensorAdd(new Tensor<float>(a, new[] { n, n }), new Tensor<float>(new float[n * n], new[] { n, n })));
+            var resident = gpu.TensorAdd(new Tensor<float>(a, new[] { n, n }), new Tensor<float>(new float[n * n], new[] { n, n }));
+            // The device factorization itself reports the minor (a host fallback would too, and prove nothing).
+            var (deviceFactor, deviceInfo) = gpu.TryGpuCholesky(resident, upper: false, readInfo: true);
+            Assert.NotNull(deviceFactor);
+            Assert.NotNull(deviceInfo);
+            Assert.Equal(301, deviceInfo!.ToArray()[0]);
+            var (_, info) = Linalg.CholeskyEx(resident);
             Assert.Equal(301, info.ToArray()[0]);
         }
         finally

@@ -262,8 +262,25 @@ public partial class CpuEngine
         int numBlocks)
     {
         var ops = MathHelper.GetNumericOperations<T>();
-        T scale = ops.FromDouble(1.0 / Math.Sqrt(blockSize));
         int blockElements = blockSize * inner;
+        if (typeof(T) != typeof(decimal))
+        {
+            // Half, BFloat16, the 8-bit floats: the unnormalized butterflies grow by sqrt(blockSize) past the input
+            // (64 values of 8 sum to 512, past Float8E4M3's 448) and the scale itself can underflow the type (1/sqrt(8192)
+            // in Float8E4M3), so each block is transformed in double and rounded to T once, as the result.
+            var block = new double[blockElements];
+            for (int o = 0; o < outer; o++)
+                for (int b = 0; b < numBlocks; b++)
+                {
+                    int baseOff = o * axisLen * inner + b * blockElements;
+                    for (int k = 0; k < blockElements; k++) block[k] = ops.ToDouble(data[baseOff + k]);
+                    FastWalshHadamardInPlaceDouble(block, 1, blockSize, inner, blockSize, 1);
+                    for (int k = 0; k < blockElements; k++) data[baseOff + k] = ops.FromDouble(block[k]);
+                }
+            return;
+        }
+        // decimal: its own arithmetic is wider than double's, and its range holds the unnormalized sums.
+        T scale = ops.FromDouble(1.0 / Math.Sqrt(blockSize));
 
         for (int o = 0; o < outer; o++)
         {

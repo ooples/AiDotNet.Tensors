@@ -283,7 +283,7 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
             lock (c._gate)
             {
                 var outKey = c.Canonical(BufferKey.Of(output));
-                if (output.IsContiguous && c._inputOwner.ContainsKey(outKey)) c._activationOf[c.Canonical(BufferKey.Of(input))] = (outKey, kind);
+                if (input.IsContiguous && output.IsContiguous && c._inputOwner.ContainsKey(outKey)) c._activationOf[c.Canonical(BufferKey.Of(input))] = (outKey, kind);
             }
     }
 
@@ -405,7 +405,7 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
                 var zs = engine.TensorMatMul(xs, weight);
                 // Broadcast explicitly: a strict shape policy rejects [sample, out] + [out].
                 st.PreActivationRows = Store(st, SlotPre,
-                    bias is null ? zs : engine.TensorAdd(zs, engine.TensorBroadcastTo(bias, (int[])zs._shape.Clone())), engine);
+                    bias is null ? zs : engine.TensorAdd(zs, engine.TensorBroadcastTo(FeatureBias(bias, outF, engine), (int[])zs._shape.Clone())), engine);
             }
             st.Activation = activation;
             var dz = ActivationDerivative(st.PreActivationRows, activation, engine);
@@ -425,7 +425,7 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
                         ? engine.Reshape(pre.IsContiguous ? pre : pre.Contiguous(), new[] { rows, outF })
                         : engine.TensorMatMul(x2, weight);
                     if (pre is null && bias is not null)
-                        zFull = engine.TensorAdd(zFull, engine.TensorBroadcastTo(bias, new[] { rows, outF }));
+                        zFull = engine.TensorAdd(zFull, engine.TensorBroadcastTo(FeatureBias(bias, outF, engine), new[] { rows, outF }));
                     if (ActivationDerivative(zFull, activation, engine) is { } dzFull) gz = engine.TensorMultiply(g2, dzFull);
                 }
                 st.OutputGradientGram = Store(st, SlotGram, engine.TensorMatMul(engine.TensorTranspose(gz), gz), engine);
@@ -440,6 +440,11 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
         st.SampledRows = idx.Length;
         st.Step = StepIndex;
     }
+
+    // A bias over the output features alone ([outF], or [1, 1, outF] for a rank-3 input) as [outF]: the sampled rows are
+    // rank 2, so a rank-3 bias would not broadcast to them.
+    private static Tensor<T> FeatureBias(Tensor<T> bias, int outF, IEngine engine)
+        => bias.Rank > 1 && bias.Length == outF ? engine.Reshape(bias.IsContiguous ? bias : bias.Contiguous(), new[] { outF }) : bias;
 
     // Marks every watched layer that read <paramref name="key"/> as fed by <paramref name="weight"/>. Caller holds _gate.
     private bool SetFeeder(BufferKey key, Tensor<T> weight)

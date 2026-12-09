@@ -3,6 +3,7 @@ using System.Linq;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.LinearAlgebra;
+using AiDotNet.Tensors.NumericOperations;
 using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Engines;
@@ -186,6 +187,25 @@ public sealed class FastWalshHadamardTests
         var x = new Tensor<int>(new[] { 1, 2, 3, 4 }, new[] { 4 });
         var error = Assert.Throws<NotSupportedException>(() => _engine.TensorFastWalshHadamard(x, blockSize: 4));
         Assert.Contains("Int32", error.Message);
+    }
+
+    [Fact]
+    public void Fwht_Float8_DoesNotSaturateTheUnnormalizedSums()
+    {
+        // 64 values of 8: the unnormalized first coefficient is 512, past Float8E4M3's 448; normalized it is 64.
+        var x = new Tensor<Float8E4M3>(Enumerable.Repeat(Float8E4M3.FromFloat(8f), 64).ToArray(), new[] { 64 });
+        var y = _engine.TensorFastWalshHadamard(x, blockSize: 64).ToArray();
+        Assert.Equal(64f, y[0].ToFloat());
+        for (int i = 1; i < y.Length; i++) Assert.Equal(0f, y[i].ToFloat());
+    }
+
+    [Fact]
+    public void Fwht_Float8_LargeBlockKeepsAScaleTheTypeCannotHold()
+    {
+        // 1/sqrt(8192) underflows Float8E4M3; 8192 values of 1/64 still transform to sqrt(8192)/64 ~ 1.414 first.
+        var x = new Tensor<Float8E4M3>(Enumerable.Repeat(Float8E4M3.FromFloat(0.015625f), 8192).ToArray(), new[] { 8192 });
+        var y = _engine.TensorFastWalshHadamard(x, blockSize: 8192).ToArray();
+        Assert.Equal(Float8E4M3.FromFloat((float)(Math.Sqrt(8192) / 64)).ToFloat(), y[0].ToFloat());
     }
 
     [Theory]

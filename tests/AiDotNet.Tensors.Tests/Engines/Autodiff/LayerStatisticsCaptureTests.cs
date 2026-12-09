@@ -411,25 +411,59 @@ public class LayerStatisticsCaptureTests
     }
 
     [Fact]
-    public void TransposedOutput_IsNotPairedWithItsProducer()
+    public void TransposedView_IsNotPairedWithItsProducer()
     {
         var engine = new CpuEngine();
-        var x = Rnd(new[] { Rows, In }, 88);
+        // Square output: the transposed view has the producer's width, its storage, offset and length, only other strides.
+        var x = Rnd(new[] { Out, In }, 88);
         var w1 = Rnd(new[] { In, Out }, 89);
-        var w2 = Rnd(new[] { Rows, 3 }, 90);
-        var r = Rnd(new[] { Out, 3 }, 91);
+        var w2 = Rnd(new[] { Out, 3 }, 90);
+        var w3 = Rnd(new[] { Out, 2 }, 105);
+        var r2 = Rnd(new[] { Out, 3 }, 91);
+        var r3 = Rnd(new[] { Out, 2 }, 106);
         using var cap = new LayerStatisticsCapture<float>(Sample, 6);
         cap.Watch(w1);
         cap.Watch(w2);
+        cap.Watch(w3);
         cap.BeginStep();
         using (var tape = new GradientTape<float>())
         {
             var z = engine.TensorMatMul(x, w1);
-            // [Out, Rows]: its rows are z's columns, so z's sampled rows do not line up with this layer's.
-            var y = engine.TensorMatMul(engine.TensorTranspose(z), w2);
-            tape.ComputeGradients(engine.ReduceSum(engine.TensorMultiply(y, r), null), new[] { w1, w2 });
+            var view = z.Transpose();
+            Assert.False(view.IsContiguous);
+            // Directly, and through an activation whose output is contiguous again.
+            var y2 = engine.TensorMatMul(view, w2);
+            var y3 = engine.TensorMatMul(engine.Tanh(view), w3);
+            var loss = engine.TensorAdd(engine.ReduceSum(engine.TensorMultiply(y2, r2), null),
+                engine.ReduceSum(engine.TensorMultiply(y3, r3), null));
+            tape.ComputeGradients(loss, new[] { w1, w2, w3 });
         }
+        Assert.Equal(cap.StepIndex, cap.Statistics[w1].Step);
         Assert.Null(cap.Statistics[w2].Feeder);
+        Assert.Null(cap.Statistics[w3].Feeder);
+        cap.EndStep();
+    }
+
+    [Fact]
+    public void FeatureOnlyRank3Bias_RecomputesThePreActivation()
+    {
+        var engine = new CpuEngine();
+        var x = Rnd(new[] { 2, 32, In }, 107);
+        var w = Rnd(new[] { In, Out }, 108);
+        var b = Rnd(new[] { 1, 1, Out }, 109);
+        var r = Rnd(new[] { 2, 32, Out }, 110);
+        using var cap = new LayerStatisticsCapture<float>(Sample, 9);
+        cap.Watch(w);
+        cap.BeginStep();
+        cap.RequestOutputGram(w);
+        using (var tape = new GradientTape<float>())
+        {
+            var y = engine.FusedLinear(x, w, b, FusedActivationType.Sigmoid);
+            tape.ComputeGradients(engine.ReduceSum(engine.TensorMultiply(y, r), null), new[] { w });
+        }
+        var st = cap.Statistics[w];
+        Assert.Equal(cap.StepIndex, st.Step);
+        Assert.NotNull(st.OutputGradientGram);
         cap.EndStep();
     }
 
