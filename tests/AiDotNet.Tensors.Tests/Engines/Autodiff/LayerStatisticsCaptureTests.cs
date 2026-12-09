@@ -11,6 +11,8 @@ namespace AiDotNet.Tensors.Tests.Engines.Autodiff;
 /// pre-activation and of dLoss/dPre-activation, on every linear op of the family. Each sampled row is checked
 /// against the analytic values for loss = sum(act(X·W + b) ⊙ R): pre-activation X·W + b, gradient R ⊙ act'(Z).
 /// </summary>
+// Several tests swap the process-wide AiDotNetEngine.Current.
+[Collection("EngineCurrentGlobalState")]
 public class LayerStatisticsCaptureTests
 {
     private const int Rows = 64, In = 8, Out = 5, Sample = 16;

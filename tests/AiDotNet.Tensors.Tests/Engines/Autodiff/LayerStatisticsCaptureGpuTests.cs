@@ -54,6 +54,7 @@ public sealed class LayerStatisticsCaptureGpuTests
                     if (GramStep(step)) eager.RequestOutputGram(w2);
                     using (var tape = new GradientTape<float>())
                         tape.ComputeGradients(Loss(gpu), new[] { w1, w2 });
+                    AssertGramPresence(eager, w2, step, "eager");
                     expected.Add(Rows(eager, w1, w2));
                     eager.EndStep();
                 }
@@ -84,15 +85,20 @@ public sealed class LayerStatisticsCaptureGpuTests
                     }
                     Assert.Same(w1, cap.Statistics[w2].Feeder);
                     Assert.Equal(FusedActivationType.Tanh, cap.Statistics[w1].Activation);
+                    AssertGramPresence(cap, w2, step, "compiled");
                     var actual = Rows(cap, w1, w2);
                     for (int k = 0; k < actual.Length; k++)
                         AssertClose(expected[step][k], actual[k], $"step {step} field {k}");
                     cap.EndStep();
                 }
-                // Where whole-step capture engages, the later steps were replays: their statistics came from the graph.
-                if (plan is CompiledTrainingPlan<float> { GraphCaptureFailureReason: null }
-                    && gpu.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.IGpuGraphCapture { SupportsGraphCapture: true })
+                // On a backend with whole-step graph capture the capture must succeed and the later steps be replays, so
+                // their statistics came from the graph (a capture failure would pass the comparisons above eagerly).
+                if (gpu.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.IGpuGraphCapture { SupportsGraphCapture: true })
+                {
+                    var compiled = Assert.IsType<CompiledTrainingPlan<float>>(plan);
+                    Assert.Null(compiled.GraphCaptureFailureReason);
                     Assert.True(CompiledTrainingPlan<float>.GraphReplayCount > replaysBefore, "the plan never replayed its step graph");
+                }
             }
             finally
             {
@@ -117,6 +123,11 @@ public sealed class LayerStatisticsCaptureGpuTests
     // A Gram on the capture step (the graph computes one the next step no longer wants) and on a replayed step (one the
     // graph does not compute).
     private static bool GramStep(int step) => step == 3 || step == 11;
+
+    // The Gram is there exactly on the steps that request it: an empty-array comparison would hide a missing or stale one.
+    private static void AssertGramPresence(LayerStatisticsCapture<float> capture, Tensor<float> w, int step, string path)
+        => Assert.True((capture.Statistics[w].OutputGradientGram is not null) == GramStep(step),
+            $"{path} step {step}: Gram {(GramStep(step) ? "missing" : "present but not requested")}");
 
     private static void AssertClose(float[] expected, float[] actual, string what)
     {

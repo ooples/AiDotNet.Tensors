@@ -99,10 +99,16 @@ internal static class CholeskyDecomposition
         // Large matrices: blocked right-looking factorization, so the O(n^3) work runs in the GEMM core.
         if (n >= 2 * FactorBlock)
         {
+            // float: the blocked Schur updates round in float, so a pivot that is positive only by less than a float
+            // ulp of the diagonal can come out zero. Keep the input to retry such a failure with the loop below, which
+            // accumulates in double; a genuinely indefinite matrix fails there too and reports the same minor.
+            T[]? original = typeof(T) == typeof(float) ? new T[n * n] : null;
+            if (original is not null) Array.Copy(a, off, original, 0, n * n);
             if (upper) TransposeInPlace(a, off, n);
             int blockedStatus = FactorBlockedLower(a, off, n);
             if (upper) TransposeInPlace(a, off, n);
-            return blockedStatus;
+            if (blockedStatus == 0 || original is null) return blockedStatus;
+            Array.Copy(original, 0, a, off, n * n);
         }
 
         // Managed right-looking Cholesky. Fails gracefully: returns k+1 when the

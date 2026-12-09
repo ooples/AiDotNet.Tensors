@@ -201,6 +201,24 @@ internal static class LinalgBackward
     }
 
     // ═══════════════════════════════════════════════════════════════════════
+    // CholeskyInverse — X = (L·Lᵀ)⁻¹ from the lower factor L (or U = Lᵀ), as torch's cholesky_inverse_backward:
+    //   C = X·(G + Gᵀ)·X;  gradL = −C·L;  gradU = −U·C.
+    // ═══════════════════════════════════════════════════════════════════════
+
+    internal static BackwardFunction<T> CholeskyInverseBackward<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        return (gradOutput, inputs, output, savedState, engine, grads) =>
+        {
+            bool upper = savedState is { Length: > 0 } && savedState[0] is bool b && b;
+            var factor = inputs[0];
+            var common = MatMul(MatMul(output, ElementwiseAdd(gradOutput, Transpose(gradOutput))), output);
+            var gradFactor = upper ? MatMul(factor, common) : MatMul(common, factor);
+            Negate(gradFactor);
+            Accumulate(grads, factor, gradFactor);
+        };
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
     // Eigh — Giles (2008):
     //   For A = Q · diag(w) · Qᵀ (symmetric), gradA = Q · (gradW_diag + F ⊙ (Qᵀ·gradQ - gradQᵀ·Q)) · Qᵀ
     //   where F[i,j] = 1 / (w[j] - w[i]) for i ≠ j, 0 on diagonal.

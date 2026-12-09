@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines;
+using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
@@ -36,6 +37,19 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (factor == null) throw new ArgumentNullException(nameof(factor));
+        Tensor<T> inverse;
+        // One tape entry for the whole op, whichever path computes it: the device and BLAS paths produce a fresh tensor
+        // with no edge to the factor, and the fallback's own ops must not add a second gradient.
+        using (new NoGradScope<T>())
+            inverse = CholeskyInverseUnrecorded(factor, upper);
+        DifferentiableOps.RecordUnary("Linalg.CholeskyInverse", inverse, factor, LinalgBackward.CholeskyInverseBackward<T>(),
+            savedState: new object[] { upper });
+        return inverse;
+    }
+
+    private static Tensor<T> CholeskyInverseUnrecorded<T>(Tensor<T> factor, bool upper)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
         if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu)
             && gpu.TryGpuCholeskyInverse((Tensor<float>)(object)factor, upper) is { } onDevice)
             return (Tensor<T>)(object)onDevice;

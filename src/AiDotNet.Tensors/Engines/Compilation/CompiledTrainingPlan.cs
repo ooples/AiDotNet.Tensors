@@ -5197,13 +5197,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     Autodiff.LayerStatisticsCapture<T>.ApplyReplay(statisticsReplay);
                     // The graph rewrote them on the device without their bind actions: rearm the readback, as for the
                     // gradients, or a host read returns the values downloaded on an earlier step.
-                    foreach (var written in statisticsReplay.Buffers)
-                        if (written._gpuBuffer is { } writtenBuffer && writtenBuffer.Handle != IntPtr.Zero
-                            && written._gpuBackend is { } writtenBackend)
-                        {
-                            written.IncrementVersion();
-                            gte.BindResidentBuffer(written, writtenBuffer, writtenBackend);
-                        }
+                    foreach (var written in statisticsReplay.Buffers.Where(t =>
+                                 t._gpuBuffer is { Handle: var handle } && handle != IntPtr.Zero && t._gpuBackend is not null))
+                    {
+                        written.IncrementVersion();
+                        gte.BindResidentBuffer(written, written._gpuBuffer!, written._gpuBackend!);
+                    }
                 }
 
                 RefreshCapturedStateAndLoss(gte);

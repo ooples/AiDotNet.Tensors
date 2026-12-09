@@ -70,8 +70,15 @@ public partial class DirectGpuTensorEngine
             Helpers.BlasProvider.SetThreadLocalDeterministicMode(true);
             try
             {
-                if (BlockedCholeskyLower(input, n) is { } blocked)
-                    return (upper ? TensorTranspose(blocked).Contiguous() : blocked, new Tensor<int>(new[] { 0 }));
+                // The caller records the whole factorization as one Linalg.Cholesky entry: the blocked GEMMs, slices and
+                // concatenations must not record their own, or a tape walking its entries sends a second gradient.
+                using (new Autodiff.NoGradScope<float>())
+                {
+                    // An upper factor reads A's upper triangle: factor Aᵀ (whose lower triangle it is) and transpose back.
+                    var lowerSource = upper ? TensorTranspose(input).Contiguous() : input;
+                    if (BlockedCholeskyAndInverse(lowerSource, n, needInverse: false) is { } blocked)
+                        return (upper ? TensorTranspose(blocked.L).Contiguous() : blocked.L, new Tensor<int>(new[] { 0 }));
+                }
             }
             finally { Helpers.BlasProvider.SetThreadLocalDeterministicMode(previous); }
         }
@@ -89,6 +96,21 @@ public partial class DirectGpuTensorEngine
         using var infoBuf = AllocateInt32Buffer(backend, batch);
         var outBuf = AllocateOutputBuffer(backend, batch * n * n);
         float[] factorArr;
+        try
+        {
+            return CholeskyLaunched();
+        }
+        finally
+        {
+            // Without the info read nothing waits for the kernel: release the input copy and the status buffer only
+            // after it (CUDA's legacy allocator can free a buffer the queued kernel still reads). After the info read
+            // the kernel is done and this is a plain release.
+            inBuf.DisposeAfterQueuedUse(backend);
+            infoBuf.DisposeAfterQueuedUse(backend);
+        }
+
+        (Tensor<float>? Factor, Tensor<int>? Info) CholeskyLaunched()
+        {
         try
         {
             lin.LinalgCholesky(inBuf.Buffer, outBuf.Buffer, infoBuf.Buffer, batch, n, upper);
@@ -110,6 +132,7 @@ public partial class DirectGpuTensorEngine
         }
         catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap);
             return (null, null); // outBuf already owned by caches; don't touch it.
+        }
         }
     }
 
@@ -162,33 +185,32 @@ public partial class DirectGpuTensorEngine
         => (n / 2 + GpuBlockedLinalgLeaf - 1) / GpuBlockedLinalgLeaf * GpuBlockedLinalgLeaf;
 
     /// <summary>
-    /// Lower Cholesky factor of an n×n SPD matrix on the device. See <see cref="BlockedCholeskyAndInverse"/>.
-    /// </summary>
-    private Tensor<float>? BlockedCholeskyLower(Tensor<float> a, int n) => BlockedCholeskyAndInverse(a, n)?.L;
-
-    /// <summary>
     /// The lower Cholesky factor L of an n×n SPD matrix and M = L⁻¹, recursively and GEMM-dominated:
     /// (L11, M11) of A11; L21 = A21·M11ᵀ; (L22, M22) of A22 − L21·L21ᵀ; M21 = −M22·L21·M11. Carrying M up the recursion
     /// gives each level the inverse of its leading block for one GEMM pair instead of a fresh inverse per level. A failed
     /// leaf leaves a zero pivot, so the factor and anything derived from it turn non-finite. Null when a leaf cannot run
-    /// on the device.
+    /// on the device. With <paramref name="needInverse"/> false (a caller that wants only the factor) M is null, and
+    /// only the leading blocks the panel solves read are inverted.
     /// </summary>
-    private (Tensor<float> L, Tensor<float> M)? BlockedCholeskyAndInverse(Tensor<float> a, int n)
+    private (Tensor<float> L, Tensor<float>? M)? BlockedCholeskyAndInverse(Tensor<float> a, int n, bool needInverse = true)
     {
         if (n <= GpuBlockedLinalgLeaf)
         {
-            if (TryGpuCholesky(a, upper: false, readInfo: false).Factor is not { } leaf
-                || LowerInverseLeaf(leaf, 1, n, leaf._shape) is not { } leafInverse) return null;
+            if (TryGpuCholesky(a, upper: false, readInfo: false).Factor is not { } leaf) return null;
+            if (!needInverse) return (leaf, null);
+            if (LowerInverseLeaf(leaf, 1, n, leaf._shape) is not { } leafInverse) return null;
             return (leaf, leafInverse);
         }
         int n1 = BlockedSplit(n), n2 = n - n1;
-        if (BlockedCholeskyAndInverse(TensorSlice(a, new[] { 0, 0 }, new[] { n1, n1 }), n1) is not { } top) return null;
-        var l21 = TensorMatMul(TensorSlice(a, new[] { n1, 0 }, new[] { n2, n1 }), TensorTranspose(top.M).Contiguous());
+        if (BlockedCholeskyAndInverse(TensorSlice(a, new[] { 0, 0 }, new[] { n1, n1 }), n1) is not { M: { } m11 } top) return null;
+        var l21 = TensorMatMul(TensorSlice(a, new[] { n1, 0 }, new[] { n2, n1 }), TensorTranspose(m11).Contiguous());
         var schur = TensorSubtract(TensorSlice(a, new[] { n1, n1 }, new[] { n2, n2 }),
             TensorMatMul(l21, TensorTranspose(l21).Contiguous()));
-        if (BlockedCholeskyAndInverse(schur, n2) is not { } bottom) return null;
-        var m21 = TensorMultiplyScalar(TensorMatMul(bottom.M, TensorMatMul(l21, top.M)), -1f);
-        return (AssembleLower(top.L, l21, bottom.L, n1, n2), AssembleLower(top.M, m21, bottom.M, n1, n2));
+        if (BlockedCholeskyAndInverse(schur, n2, needInverse) is not { } bottom) return null;
+        var factor = AssembleLower(top.L, l21, bottom.L, n1, n2);
+        if (!needInverse || bottom.M is not { } m22) return (factor, null);
+        var m21 = TensorMultiplyScalar(TensorMatMul(m22, TensorMatMul(l21, m11)), -1f);
+        return (factor, AssembleLower(m11, m21, m22, n1, n2));
     }
 
     /// <summary>
@@ -217,25 +239,34 @@ public partial class DirectGpuTensorEngine
     // The column-parallel triangular-inverse kernel over batch slices of size n×n; null when the backend has no kernel.
     private Tensor<float>? LowerInverseLeaf(Tensor<float> lower, int batch, int n, int[] shape)
     {
-        if (!TryGetBackend(out var backend) || backend is not DirectGpu.ITriangularInverseBackend triangular) return null;
         if (!lower.IsContiguous) lower = lower.Contiguous();
-        using (EnterGpuOp())
+        // The lease first: the backend lookup needs it (strict leases), and it keeps the engine open through the launch.
+        using var lease = EnterGpuOp();
+        if (!lease.Held) return null;
+        if (!TryGetBackend(out var backend) || backend is not DirectGpu.ITriangularInverseBackend triangular) return null;
+        var inBuf = GetOrAllocateBuffer(backend, lower);
+        var outBuf = AllocateOutputBuffer(backend, batch * n * n);
+        float[]? data = null;
+        try
         {
-            using var inBuf = GetOrAllocateBuffer(backend, lower);
-            var outBuf = AllocateOutputBuffer(backend, batch * n * n);
-            float[]? data = null;
-            try
-            {
-                if (!triangular.TryLinalgLowerTriangularInverse(inBuf.Buffer, outBuf.Buffer, batch, n)) return null;
-                // FinishGpuOp takes ownership of the buffer: it backs the result's deferred download from here on.
-                data = FinishGpuOp<float>(backend, outBuf, batch * n * n);
-            }
-            finally
-            {
-                if (data is null) outBuf.Dispose();
-            }
-            return new Tensor<float>(data, (int[])shape.Clone());
+            if (!triangular.TryLinalgLowerTriangularInverse(inBuf.Buffer, outBuf.Buffer, batch, n)) return null;
+            // FinishGpuOp takes ownership of the buffer: it backs the result's deferred download from here on.
+            data = FinishGpuOp<float>(backend, outBuf, batch * n * n);
         }
+        catch (NotSupportedException capabilityGap)
+        {
+            // A kernel the device cannot build or bind: the caller takes its CPU path.
+            GpuLaunchProbe.OnFallback("LinalgLowerTriangularInverse", capabilityGap);
+            return null;
+        }
+        finally
+        {
+            if (data is null) outBuf.Dispose();
+            // The result's readback is deferred, so nothing has waited for the kernel: an owned input copy is released
+            // only after it has run.
+            inBuf.DisposeAfterQueuedUse(backend);
+        }
+        return new Tensor<float>(data, (int[])shape.Clone());
     }
 
     /// <summary>GPU-accelerated LU factor. See <see cref="TryGpuCholesky"/> for semantics.</summary>

@@ -125,7 +125,7 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     /// <param name="seed">Seed of the row sampler.</param>
     public LayerStatisticsCapture(double sampleFraction, int minimumRows, int seed)
     {
-        if (!(sampleFraction > 0.0) || sampleFraction > 1.0)
+        if (double.IsNaN(sampleFraction) || sampleFraction <= 0.0 || sampleFraction > 1.0)
             throw new ArgumentOutOfRangeException(nameof(sampleFraction), "Must be in (0, 1].");
         if (minimumRows < 1) throw new ArgumentOutOfRangeException(nameof(minimumRows), "Must be at least 1.");
         SampleFraction = sampleFraction;

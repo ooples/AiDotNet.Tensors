@@ -43,8 +43,13 @@ public sealed class CompiledGradientsExternalUpdateGpuTests
             for (int i = 0; i < eager.Length; i++)
                 Assert.True(Math.Abs(eager[i] - compiled[i]) <= 1e-5f * (1 + Math.Abs(eager[i])),
                     $"weight[{i}]: eager {eager[i]} vs compiled {compiled[i]}");
-            if (captureFailure is null && gpu.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.IGpuGraphCapture { SupportsGraphCapture: true })
+            // On a backend with whole-step graph capture the replays are what this test is about: a capture failure would
+            // let the eager fallback match the tape without exercising the weight buffers the graph reads.
+            if (gpu.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.IGpuGraphCapture { SupportsGraphCapture: true })
+            {
+                Assert.Null(captureFailure);
                 Assert.True(CompiledTrainingPlan<float>.GraphReplayCount > replaysBefore, "the plan never replayed its step graph");
+            }
         }
         finally
         {

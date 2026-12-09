@@ -35,13 +35,18 @@ public sealed class FastWalshHadamardBackendParityTests
         return values;
     }
 
-    private static void Check(IDirectGpuBackend backend)
+    // subnormals: also check values below 2^-126 in and out, which a kernel compiled with fast math flushes to zero.
+    // Only for the backends whose kernels are built to keep them (CUDA's precise module, HIP); the other APIs leave
+    // float32 denormal support to the device.
+    private static void Check(IDirectGpuBackend backend, bool subnormals = false)
     {
         var fwht = Assert.IsAssignableFrom<IFastWalshHadamardBackend>(backend);
         var cpu = new CpuEngine();
         foreach (var (outer, axisLen, inner, blockSize) in Shapes)
         {
             var values = Values(outer * axisLen * inner, outer * 1000 + axisLen + inner + blockSize);
+            if (subnormals)
+                for (int i = 0; i < values.Length; i++) values[i] *= 1e-39f;
             var expected = cpu.TensorFastWalshHadamard(
                 new Tensor<float>((float[])values.Clone(), new[] { outer, axisLen, inner }), blockSize, axis: 1).ToArray();
 
@@ -76,6 +81,7 @@ public sealed class FastWalshHadamardBackendParityTests
         using var backend = new CudaBackend();
         Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
         Check(backend);
+        Check(backend, subnormals: true);
     }
 
     [SkippableFact]
@@ -84,6 +90,7 @@ public sealed class FastWalshHadamardBackendParityTests
         using var backend = new HipBackend();
         Skip.IfNot(backend.IsAvailable, "HIP is not available.");
         Check(backend);
+        Check(backend, subnormals: true);
     }
 
     [SkippableFact]

@@ -126,5 +126,74 @@ public class BlockedCholeskyTests
         a[bad * n + bad] = -1;
         var (_, info) = Linalg.CholeskyEx(FromDouble<double>(a, n, n), upper);
         Assert.Equal(bad + 1, info.ToArray()[0]);
+        var (_, floatInfo) = Linalg.CholeskyEx(FromDouble<float>(a, n, n), upper);
+        Assert.Equal(bad + 1, floatInfo.ToArray()[0]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Float_PivotPositiveOnlyBelowAFloatUlp_StillFactors(bool upper)
+    {
+        // A[64,64] exceeds A[64,0]^2 by ~2.6e-8: the blocked float update rounds 0.8f^2 to the stored diagonal and
+        // would report minor 65; the double-accumulating retry keeps the positive residual.
+        const int n = 128;
+        var a = new float[n * n];
+        for (int i = 0; i < n; i++) a[i * n + i] = 1f;
+        a[64 * n] = a[64] = 0.8f;
+        a[64 * n + 64] = 0.64000005f;
+        var (factor, info) = Linalg.CholeskyEx(new Tensor<float>(a, new[] { n, n }), upper);
+        Assert.Equal(0, info.ToArray()[0]);
+        foreach (var v in factor.ToArray()) Assert.True(float.IsFinite(v));
+    }
+    // d/dL sum(CholeskyInverse(L)) at L = diag(2, 3): the diagonal is -1/4 and -2/27 (torch's cholesky_inverse_backward).
+    [Fact]
+    public void CholeskyInverse_RecordsItsGradient()
+    {
+        var l = new Tensor<float>(new[] { 2f, 0f, 0f, 3f }, new[] { 2, 2 });
+        using var tape = new AiDotNet.Tensors.Engines.Autodiff.GradientTape<float>();
+        var loss = new AiDotNet.Tensors.Engines.CpuEngine().ReduceSum(Linalg.CholeskyInverse(l), null);
+        var g = tape.ComputeGradients(loss, new[] { l })[l].ToArray();
+        Assert.Equal(-0.25f, g[0], 5);
+        Assert.Equal(-2f / 27f, g[3], 5);
+    }
+
+    // Against central differences on a general lower and upper factor (double).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CholeskyInverse_GradientMatchesFiniteDifferences(bool upper)
+    {
+        const int n = 4;
+        var random = new Random(3);
+        var f = new double[n * n];
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+                if (upper ? j >= i : j <= i) f[i * n + j] = i == j ? 2 + random.NextDouble() : random.NextDouble() - 0.5;
+        var r = new double[n * n];
+        for (int i = 0; i < r.Length; i++) r[i] = random.NextDouble() * 2 - 1;
+        var engine = new AiDotNet.Tensors.Engines.CpuEngine();
+        double Loss(double[] values)
+        {
+            var x = Linalg.CholeskyInverse(new Tensor<double>(values, new[] { n, n }), upper).ToArray();
+            double s = 0;
+            for (int i = 0; i < x.Length; i++) s += x[i] * r[i];
+            return s;
+        }
+        var factor = new Tensor<double>((double[])f.Clone(), new[] { n, n });
+        double[] analytic;
+        using (var tape = new AiDotNet.Tensors.Engines.Autodiff.GradientTape<double>())
+        {
+            var loss = engine.ReduceSum(engine.TensorMultiply(Linalg.CholeskyInverse(factor, upper), new Tensor<double>(r, new[] { n, n })), null);
+            analytic = tape.ComputeGradients(loss, new[] { factor })[factor].ToArray();
+        }
+        for (int k = 0; k < f.Length; k++)
+        {
+            if (f[k] == 0) continue;   // entries outside the factor's triangle
+            var plus = (double[])f.Clone(); plus[k] += 1e-6;
+            var minus = (double[])f.Clone(); minus[k] -= 1e-6;
+            double numeric = (Loss(plus) - Loss(minus)) / 2e-6;
+            Assert.True(Math.Abs(numeric - analytic[k]) <= 1e-5 * (1 + Math.Abs(numeric)), $"[{k}]: {numeric} vs {analytic[k]}");
+        }
     }
 }
