@@ -392,15 +392,8 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
                 if (activation == FusedActivationType.None && _activationOf.TryGetValue(outKey, out var links))
                 {
                     // Every branch's layer is fed by this one; the layer's activation is known only when they agree.
-                    FusedActivationType? kind = null;
-                    bool agree = true;
-                    foreach (var link in links)
-                        if (SetFeeder(link.Output, weight))
-                        {
-                            if (kind is null) kind = link.Kind;
-                            else if (kind != link.Kind) agree = false;
-                        }
-                    if (kind is { } k && agree) activation = k;
+                    var fedKinds = links.Where(link => SetFeeder(link.Output, weight)).Select(link => link.Kind).ToList();
+                    if (fedKinds.Count > 0 && fedKinds.All(kind => kind == fedKinds[0])) activation = fedKinds[0];
                 }
             }
         }
@@ -467,13 +460,16 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     {
         if (!_inputOwner.TryGetValue(key, out var readers)) return false;
         bool any = false;
-        foreach (var above in readers)
-            // Rows line up only when the upper layer reads exactly the lower layer's output width.
-            if (above._shape[0] == weight._shape[1] && _stats.TryGetValue(above, out var aboveSt))
-            {
-                aboveSt.Feeder = weight;
-                any = true;
-            }
+        // Rows line up only when the upper layer reads exactly the lower layer's output width.
+        var fed = readers
+            .Where(above => above._shape[0] == weight._shape[1])
+            .Select(above => _stats.TryGetValue(above, out var aboveSt) ? aboveSt : null)
+            .Where(aboveSt => aboveSt is not null);
+        foreach (var aboveSt in fed)
+        {
+            aboveSt!.Feeder = weight;
+            any = true;
+        }
         return any;
     }
 
