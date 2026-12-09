@@ -5,8 +5,14 @@ using P = AiDotNet.Tensors.Engines.DirectGpu.PortableExtendedLinalg;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
 
-public sealed partial class VulkanBackend : IExtendedLinalgBackend
+public sealed partial class VulkanBackend : IExtendedLinalgBackend, ITriangularInverseBackend
 {
+    bool ITriangularInverseBackend.TryLinalgLowerTriangularInverse(IGpuBuffer lower, IGpuBuffer inverse, int batchCount, int n)
+    {
+        P.LowerTriangularInverse(LaunchSolver, lower, inverse, batchCount, n);
+        return true;
+    }
+
     /// <summary>Runs a shared la_ solver: buffers bind in argument order, every int is one push constant.</summary>
     private void LaunchSolver(string name, int threads, params object[] args)
     {

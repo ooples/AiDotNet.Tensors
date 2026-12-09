@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Helpers;
 
@@ -35,7 +36,125 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (factor == null) throw new ArgumentNullException(nameof(factor));
+        if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu)
+            && gpu.TryGpuCholeskyInverse((Tensor<float>)(object)factor, upper) is { } onDevice)
+            return (Tensor<T>)(object)onDevice;
+        if ((typeof(T) == typeof(float) || typeof(T) == typeof(double)) && factor.Rank >= 2
+            && factor.Shape[factor.Rank - 1] == factor.Shape[factor.Rank - 2])
+            return CholeskyInverseBlas(factor, upper);
         return CholeskySolve(Identity<T>(factor), factor, upper);
+    }
+
+    // A⁻¹ = Mᵀ·M with M = L⁻¹ for the lower factor (an upper factor U is Lᵀ), as LAPACK potri. M is inverted recursively
+    // (trtri): ~n³/3 flops, nearly all of them in GEMMs, where a triangular solve against the identity spent n³ in the
+    // solver's scalar diagonal blocks. The product is symmetric: one SYRK on the lower triangle (~n³ flops) mirrored,
+    // instead of a GEMM's 2n³.
+    private const int CholeskyInverseBlock = 64;
+
+    private static Tensor<T> CholeskyInverseBlas<T>(Tensor<T> factor, bool upper)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var ops = MathHelper.GetNumericOperations<T>();
+        T one = ops.One, zero = ops.Zero;
+        int n = factor.Shape[factor.Rank - 1], matrix = n * n;
+        var source = ReadOnlyKernelArray.Of(factor.ReadFlattened());
+        var result = new Tensor<T>(factor.Shape.ToArray());
+        using var resultLease = result.LeaseArray();
+        var output = resultLease.Array;
+        var lower = upper ? new T[matrix] : null;
+        var inverse = new T[matrix];
+        for (int start = 0; start < factor.Length; start += matrix)
+        {
+            ReadOnlySpan<T> l;
+            if (lower is null)
+            {
+                l = new ReadOnlySpan<T>(source, start, matrix);
+            }
+            else
+            {
+                for (int i = 0; i < n; i++)
+                    for (int j = 0; j <= i; j++)
+                        lower[i * n + j] = source[start + j * n + i];
+                l = lower;
+            }
+            Array.Clear(inverse, 0, matrix);
+            InvertLowerTriangular(l, n, inverse, n, n);
+            var c = new Span<T>(output, start, matrix);
+            Engines.BlasManaged.BlasManaged.Syrk(Engines.BlasManaged.Uplo.Lower, true, n, n, one, inverse, n, zero, c, n);
+            for (int i = 0; i < n; i++)
+                for (int j = i + 1; j < n; j++)
+                    c[i * n + j] = c[j * n + i];
+        }
+        return result;
+    }
+
+    // M = L⁻¹ for an n×n lower-triangular L (row-major, leading dimensions ld / ldm); writes M's lower triangle and
+    // leaves its strict upper triangle as it was (zero). [L11 0; L21 L22]⁻¹ = [M11 0; -M22·L21·M11 M22]. float and
+    // double only (the element types CholeskyInverseBlas serves).
+    internal static void InvertLowerTriangular<T>(ReadOnlySpan<T> l, int ld, Span<T> m, int ldm, int n) where T : unmanaged
+    {
+        if (n <= CholeskyInverseBlock)
+        {
+            if (typeof(T) == typeof(float))
+                InvertLowerTriangularBlock(MemoryMarshal.Cast<T, float>(l), ld, MemoryMarshal.Cast<T, float>(m), ldm, n);
+            else
+                InvertLowerTriangularBlock(MemoryMarshal.Cast<T, double>(l), ld, MemoryMarshal.Cast<T, double>(m), ldm, n);
+            return;
+        }
+        int n1 = (n / 2 + CholeskyInverseBlock - 1) / CholeskyInverseBlock * CholeskyInverseBlock, n2 = n - n1;
+        InvertLowerTriangular(l, ld, m, ldm, n1);
+        InvertLowerTriangular(l.Slice(n1 * ld + n1), ld, m.Slice(n1 * ldm + n1), ldm, n2);
+        // M21 = -M22·(L21·M11)
+        var product = new T[n2 * n1];
+        Engines.BlasManaged.BlasManaged.Gemm<T>(l.Slice(n1 * ld), ld, false, m, ldm, false, product, n1, n2, n1, n1);
+        var m21 = m.Slice(n1 * ldm);
+        Engines.BlasManaged.BlasManaged.Gemm<T>(m.Slice(n1 * ldm + n1), ldm, false, product, n1, false, m21, ldm, n2, n1, n2);
+        for (int i = 0; i < n2; i++)
+        {
+            if (typeof(T) == typeof(float))
+                Negate(MemoryMarshal.Cast<T, float>(m21.Slice(i * ldm, n1)));
+            else
+                Negate(MemoryMarshal.Cast<T, double>(m21.Slice(i * ldm, n1)));
+        }
+    }
+
+    private static void Negate(Span<float> values)
+    {
+        for (int i = 0; i < values.Length; i++) values[i] = -values[i];
+    }
+
+    private static void Negate(Span<double> values)
+    {
+        for (int i = 0; i < values.Length; i++) values[i] = -values[i];
+    }
+
+    // Forward substitution against the identity, one column of M at a time (accumulated in double).
+    private static void InvertLowerTriangularBlock(ReadOnlySpan<float> l, int ld, Span<float> m, int ldm, int n)
+    {
+        for (int j = 0; j < n; j++)
+        {
+            m[j * ldm + j] = 1f / l[j * ld + j];
+            for (int i = j + 1; i < n; i++)
+            {
+                double sum = 0;
+                for (int k = j; k < i; k++) sum += (double)l[i * ld + k] * m[k * ldm + j];
+                m[i * ldm + j] = (float)(-sum / l[i * ld + i]);
+            }
+        }
+    }
+
+    private static void InvertLowerTriangularBlock(ReadOnlySpan<double> l, int ld, Span<double> m, int ldm, int n)
+    {
+        for (int j = 0; j < n; j++)
+        {
+            m[j * ldm + j] = 1.0 / l[j * ld + j];
+            for (int i = j + 1; i < n; i++)
+            {
+                double sum = 0;
+                for (int k = j; k < i; k++) sum += l[i * ld + k] * m[k * ldm + j];
+                m[i * ldm + j] = -sum / l[i * ld + i];
+            }
+        }
     }
 
     // The [..., n, n] identity matching a [..., n, n] tensor.

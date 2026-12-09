@@ -17,7 +17,7 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// <c>PixelShuffle</c> and <c>PixelShuffleBackward</c>, which WebGPU dispatches through other WGSL modules.</para>
 /// </summary>
 internal sealed class DawnWebGpuBatchBackend : DelegatingGpuBackend, IGpuBatchExecution, IMeshgridBackend, IGenericFftBackend, IFftBackend,
-    IFastWalshHadamardBackend
+    IFastWalshHadamardBackend, ITriangularInverseBackend
 {
     private readonly OpenClBackend _host;
     private readonly PortableGenericFft.Launcher _launch;
@@ -220,5 +220,12 @@ internal sealed class DawnWebGpuBatchBackend : DelegatingGpuBackend, IGpuBatchEx
     public void FastWalshHadamard(IGpuBuffer data, int outer, int axisLen, int inner, int blockSize)
         => FastWalshHadamardStages.Run(data, outer, axisLen, inner, blockSize, (threads, h, scale) =>
             _launch(BatchExecutionCudaKernels.FastWalshHadamardStage, threads, data, outer, axisLen, inner, blockSize, h, scale));
+
+    // WebGpuBackend's route: the WGSL port of la_tril_inverse, launched on Dawn.
+    public bool TryLinalgLowerTriangularInverse(IGpuBuffer lower, IGpuBuffer inverse, int batchCount, int n)
+    {
+        PortableExtendedLinalg.LowerTriangularInverse(_launch, lower, inverse, batchCount, n);
+        return true;
+    }
 }
 #endif

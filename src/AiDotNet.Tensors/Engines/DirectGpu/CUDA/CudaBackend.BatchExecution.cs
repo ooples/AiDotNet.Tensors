@@ -5,10 +5,16 @@ using K = AiDotNet.Tensors.Engines.DirectGpu.BatchExecutionCudaKernels;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 
-public sealed partial class CudaBackend : IFftBackend, IMeshgridBackend, IGpuBatchExecution
+public sealed partial class CudaBackend : IFftBackend, IMeshgridBackend, IGpuBatchExecution, ITriangularInverseBackend
 {
     private int _batchDepth;
     private int _secondaryStreamOwnerThreadId;
+
+    bool ITriangularInverseBackend.TryLinalgLowerTriangularInverse(IGpuBuffer lower, IGpuBuffer inverse, int batchCount, int n)
+    {
+        PortableExtendedLinalg.LowerTriangularInverse(LaunchBatchKernel, lower, inverse, batchCount, n);
+        return true;
+    }
 
     private unsafe void LaunchBatchKernel(string name, int threads, params object[] args)
     {
