@@ -17,26 +17,16 @@ public partial class CpuEngine
                 "TensorFastWalshHadamard",
                 new Tensor<T>?[] { input },
                 e => e.TensorFastWalshHadamard(input, blockSize, axis),
-                out var compiledNode))
+                out var compiledNode,
+                // A pure function of its input, so an inference trace replays it like a training trace does.
+                inInferenceTrace: true))
         {
             return compiledNode;
         }
 
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
 
-        if (input.Rank == 0)
-            throw new ArgumentException("Input tensor must have rank >= 1.", nameof(input));
-
-        int d = axis < 0 ? axis + input.Rank : axis;
-        if (d < 0 || d >= input.Rank)
-            throw new ArgumentOutOfRangeException(nameof(axis), axis, $"Axis {axis} is out of bounds for rank {input.Rank}.");
-
-        if (blockSize < 2 || (blockSize & (blockSize - 1)) != 0)
-            throw new ArgumentOutOfRangeException(nameof(blockSize), blockSize, "blockSize must be a power of 2 >= 2.");
-
-        int axisLen = input._shape[d];
-        if (axisLen <= 0 || axisLen % blockSize != 0)
-            throw new ArgumentException($"Axis {d} length ({axisLen}) must be a positive multiple of blockSize ({blockSize}).", nameof(blockSize));
+        int d = ValidateFastWalshHadamard(input, blockSize, axis, out int outer, out int axisLen, out int inner);
 
         var outShape = (int[])input._shape.Clone();
         var output = new Tensor<T>(outShape);
@@ -44,13 +34,6 @@ public partial class CpuEngine
         if (input.Length > 0)
         {
             var source = input.IsContiguous ? input : input.Contiguous();
-            int outer = 1;
-            for (int i = 0; i < d; i++)
-                outer *= source._shape[i];
-            int inner = 1;
-            for (int i = d + 1; i < source.Rank; i++)
-                inner *= source._shape[i];
-
             int numBlocks = axisLen / blockSize;
 
             using var srcLease = source.Lease();
@@ -81,6 +64,45 @@ public partial class CpuEngine
             new object[] { blockSize, d });
 
         return output;
+    }
+
+    /// <summary>
+    /// Validates a <see cref="TensorFastWalshHadamard{T}"/> request and returns the normalized axis, with the tensor
+    /// viewed as [<paramref name="outer"/>, <paramref name="axisLen"/>, <paramref name="inner"/>] around it.
+    /// </summary>
+    internal static int ValidateFastWalshHadamard<T>(Tensor<T> input, int blockSize, int axis,
+        out int outer, out int axisLen, out int inner)
+    {
+        if (input.Rank == 0)
+            throw new ArgumentException("Input tensor must have rank >= 1.", nameof(input));
+
+        // The transform scales by 1/sqrt(blockSize), which an integer element type rounds to zero.
+        if (typeof(T) != typeof(float) && typeof(T) != typeof(double))
+        {
+            var ops = MathHelper.GetNumericOperations<T>();
+            if (ops.ToDouble(ops.FromDouble(0.5)) != 0.5)
+                throw new NotSupportedException(
+                    $"TensorFastWalshHadamard needs a fractional element type to apply its 1/sqrt(blockSize) scale; {typeof(T).Name} cannot represent it.");
+        }
+
+        int d = axis < 0 ? axis + input.Rank : axis;
+        if (d < 0 || d >= input.Rank)
+            throw new ArgumentOutOfRangeException(nameof(axis), axis, $"Axis {axis} is out of bounds for rank {input.Rank}.");
+
+        if (blockSize < 2 || (blockSize & (blockSize - 1)) != 0)
+            throw new ArgumentOutOfRangeException(nameof(blockSize), blockSize, "blockSize must be a power of 2 >= 2.");
+
+        axisLen = input._shape[d];
+        if (axisLen <= 0 || axisLen % blockSize != 0)
+            throw new ArgumentException($"Axis {d} length ({axisLen}) must be a positive multiple of blockSize ({blockSize}).", nameof(blockSize));
+
+        outer = 1;
+        for (int i = 0; i < d; i++)
+            outer *= input._shape[i];
+        inner = 1;
+        for (int i = d + 1; i < input.Rank; i++)
+            inner *= input._shape[i];
+        return d;
     }
 
     private static void FastWalshHadamardInPlaceFloat(
@@ -276,7 +298,7 @@ public partial class CpuEngine
     }
 
     // Normalized FWHT is symmetric and orthogonal (H^T = H, H^2 = I), so the VJP is FWHT itself.
-    private static void FastWalshHadamardBackward<T>(
+    internal static void FastWalshHadamardBackward<T>(
         Tensor<T> gradOutput,
         Tensor<T>[] inputs,
         Tensor<T> output,

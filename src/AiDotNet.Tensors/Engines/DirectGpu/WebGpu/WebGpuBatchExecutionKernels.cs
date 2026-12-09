@@ -1522,6 +1522,7 @@ fn lstm_sig(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
     {
         [BatchExecutionCudaKernels.ChannelBiasLeaky] = ChannelBiasLeaky,
         [BatchExecutionCudaKernels.ChannelBiasResidual] = ChannelBiasResidual,
+        [BatchExecutionCudaKernels.FastWalshHadamardStage] = FastWalshHadamardStage,
         [ChannelBiasResidualOnlyName] = ChannelBiasResidualOnly,
         [BatchExecutionCudaKernels.GroupedConv2D] = GroupedConv2DShaders.Forward,
         [BatchExecutionCudaKernels.GroupedConv2DInputGrad] = GroupedConv2DShaders.InputGrad,

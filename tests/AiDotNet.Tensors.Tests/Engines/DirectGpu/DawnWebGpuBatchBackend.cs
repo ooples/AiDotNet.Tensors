@@ -16,7 +16,8 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// submission), <c>Copy</c> (a buffer copy), and <c>CosineSimilarity</c>, <c>PairwiseDistance</c>, <c>PairwiseDistanceSquared</c>,
 /// <c>PixelShuffle</c> and <c>PixelShuffleBackward</c>, which WebGPU dispatches through other WGSL modules.</para>
 /// </summary>
-internal sealed class DawnWebGpuBatchBackend : DelegatingGpuBackend, IGpuBatchExecution, IMeshgridBackend, IGenericFftBackend, IFftBackend
+internal sealed class DawnWebGpuBatchBackend : DelegatingGpuBackend, IGpuBatchExecution, IMeshgridBackend, IGenericFftBackend, IFftBackend,
+    IFastWalshHadamardBackend
 {
     private readonly OpenClBackend _host;
     private readonly PortableGenericFft.Launcher _launch;
@@ -214,5 +215,10 @@ internal sealed class DawnWebGpuBatchBackend : DelegatingGpuBackend, IGpuBatchEx
         => _portable.BatchOuterProduct(a, b, output, batchSize, M, N);
     public void Meshgrid2DPair(IGpuBuffer source0, IGpuBuffer source1, IGpuBuffer output0, IGpuBuffer output1, int n0, int n1, bool xy)
         => _portable.Meshgrid2DPair(source0, source1, output0, output1, n0, n1, xy);
+
+    // WebGpuBackend's stage schedule, launching the WGSL port of bx_fwht_stage on Dawn.
+    public void FastWalshHadamard(IGpuBuffer data, int outer, int axisLen, int inner, int blockSize)
+        => FastWalshHadamardStages.Run(data, outer, axisLen, inner, blockSize, (threads, h, scale) =>
+            _launch(BatchExecutionCudaKernels.FastWalshHadamardStage, threads, data, outer, axisLen, inner, blockSize, h, scale));
 }
 #endif

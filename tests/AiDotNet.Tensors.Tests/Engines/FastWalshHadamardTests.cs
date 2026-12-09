@@ -107,7 +107,9 @@ public sealed class FastWalshHadamardTests
     public void Fwht_NonContiguousTransposedInput_IsInvolutory()
     {
         var baseTensor = new Tensor<float>(MakeDeterministicFloat(16 * 8, seed: 77), new[] { 16, 8 });
-        var transposed = _engine.TensorTranspose(baseTensor);
+        // Tensor.Transpose is a strided view; TensorTranspose would return a contiguous copy.
+        var transposed = baseTensor.Transpose(new[] { 1, 0 });
+        Assert.False(transposed.IsContiguous);
         var y = _engine.TensorFastWalshHadamard(transposed, blockSize: 8, axis: -1);
         var rt = _engine.TensorFastWalshHadamard(y, blockSize: 8, axis: -1);
 
@@ -175,6 +177,15 @@ public sealed class FastWalshHadamardTests
         Assert.Throws<ArgumentOutOfRangeException>(() => _engine.TensorFastWalshHadamard(x, blockSize: 4, axis: 1));
         Assert.Throws<ArgumentOutOfRangeException>(() => _engine.TensorFastWalshHadamard(x, blockSize: 4, axis: -2));
         Assert.Throws<ArgumentException>(() => _engine.TensorFastWalshHadamard(x, blockSize: 8, axis: -1));
+    }
+
+    [Fact]
+    public void Fwht_IntegerElementType_IsRejectedRatherThanScaledToZero()
+    {
+        // 1/sqrt(4) = 0.5 rounds to 0 in Int32, which would turn [1, 2, 3, 4] into zeros instead of [5, -1, -2, 0].
+        var x = new Tensor<int>(new[] { 1, 2, 3, 4 }, new[] { 4 });
+        var error = Assert.Throws<NotSupportedException>(() => _engine.TensorFastWalshHadamard(x, blockSize: 4));
+        Assert.Contains("Int32", error.Message);
     }
 
     [Theory]

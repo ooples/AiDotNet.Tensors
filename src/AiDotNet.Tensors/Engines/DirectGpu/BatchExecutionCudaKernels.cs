@@ -22,13 +22,13 @@ internal static partial class BatchExecutionCudaKernels
     public const int BroadcastAdd = 0, BroadcastMul = 1;
     public const int GateGlu = 0, GateGeGlu = 1, GateReGlu = 2, GateSwiGlu = 3;
 
-    public static string GetSource() => CoreSource + SolverSource + AttentionSource + LstmSource + GruSource + DecodeLinearSource + DirectConvSource + WeightNormSource + RfftMagnitudeSource + ChannelBiasLeakySource + GroupedConv2DSource + ChannelBiasResidualSource;
+    public static string GetSource() => CoreSource + SolverSource + AttentionSource + LstmSource + GruSource + DecodeLinearSource + DirectConvSource + WeightNormSource + RfftMagnitudeSource + ChannelBiasLeakySource + GroupedConv2DSource + ChannelBiasResidualSource + FastWalshHadamardSource;
 
     private static string CoreSource => KernelSourceResources.Read("BatchExecution.core.c");
 
     public static string[] GetKernelNames() => new[]
     {
-        ChannelBiasLeaky, ChannelBiasResidual,
+        ChannelBiasLeaky, ChannelBiasResidual, FastWalshHadamardStage,
         GroupedConv2D, GroupedConv2DInputGrad, GroupedConv2DKernelGrad,
         RfftMagnitude, RfftMagnitudeSeed, RfftRealGradient,
         WeightNorm, WeightNormStats, WeightNormDirectionGrad, WeightNormGainGrad,
