@@ -263,7 +263,8 @@ public partial class CpuEngine
     {
         var ops = MathHelper.GetNumericOperations<T>();
         int blockElements = blockSize * inner;
-        if (typeof(T) != typeof(decimal))
+        if (typeof(T) == typeof(Half) || typeof(T) == typeof(NumericOperations.BFloat16)
+            || typeof(T) == typeof(NumericOperations.Float8E4M3) || typeof(T) == typeof(NumericOperations.Float8E5M2))
         {
             // Half, BFloat16, the 8-bit floats: the unnormalized butterflies grow by sqrt(blockSize) past the input
             // (64 values of 8 sum to 512, past Float8E4M3's 448) and the scale itself can underflow the type (1/sqrt(8192)
@@ -279,7 +280,7 @@ public partial class CpuEngine
                 }
             return;
         }
-        // decimal: its own arithmetic is wider than double's, and its range holds the unnormalized sums.
+        // decimal, complex and the other fractional types: their own arithmetic (wider than double, or not real).
         T scale = ops.FromDouble(1.0 / Math.Sqrt(blockSize));
 
         for (int o = 0; o < outer; o++)

@@ -190,6 +190,17 @@ public sealed class FastWalshHadamardTests
     }
 
     [Fact]
+    public void Fwht_Complex_TransformsBothParts()
+    {
+        // [i, i, i, i] with blockSize 4: the first coefficient is 4i/2 = 2i, the rest zero.
+        var x = new Tensor<Complex<double>>(Enumerable.Repeat(new Complex<double>(0, 1), 4).ToArray(), new[] { 4 });
+        var y = _engine.TensorFastWalshHadamard(x, blockSize: 4).ToArray();
+        Assert.Equal(0, y[0].Real, 12);
+        Assert.Equal(2, y[0].Imaginary, 12);
+        for (int i = 1; i < 4; i++) { Assert.Equal(0, y[i].Real, 12); Assert.Equal(0, y[i].Imaginary, 12); }
+    }
+
+    [Fact]
     public void Fwht_Float8_DoesNotSaturateTheUnnormalizedSums()
     {
         // 64 values of 8: the unnormalized first coefficient is 512, past Float8E4M3's 448; normalized it is 64.

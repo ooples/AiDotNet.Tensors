@@ -463,8 +463,84 @@ public class LayerStatisticsCaptureTests
         }
         var st = cap.Statistics[w];
         Assert.Equal(cap.StepIndex, st.Step);
-        Assert.NotNull(st.OutputGradientGram);
+        const int rows = 64;
+        // Host reference in double: Z = X·W + b over all 64 rows, dL/dZ = R ⊙ sigmoid'(Z).
+        var xa = x.ToArray(); var wa = w.ToArray(); var ba = b.ToArray(); var ra = r.ToArray();
+        var z = new double[rows * Out];
+        var gz = new double[rows * Out];
+        for (int i = 0; i < rows; i++)
+            for (int o = 0; o < Out; o++)
+            {
+                double v = ba[o];
+                for (int k = 0; k < In; k++) v += xa[i * In + k] * wa[k * Out + o];
+                z[i * Out + o] = v;
+                double sg = Sig(v);
+                gz[i * Out + o] = ra[i * Out + o] * sg * (1 - sg);
+            }
+        var xs = Arr(st.InputRows);
+        var zs = Arr(st.PreActivationRows);
+        for (int s2 = 0; s2 < Sample; s2++)
+        {
+            int row = -1;
+            for (int i = 0; i < rows && row < 0; i++)
+            {
+                bool eq = true;
+                for (int k = 0; k < In && eq; k++) eq = xa[i * In + k] == xs[s2 * In + k];
+                if (eq) row = i;
+            }
+            Assert.True(row >= 0, $"sampled row {s2} is not an input row");
+            for (int o = 0; o < Out; o++) Assert.Equal(z[row * Out + o], zs[s2 * Out + o], 4);
+        }
+        var gram = Arr(st.OutputGradientGram);
+        for (int p = 0; p < Out; p++)
+            for (int q = 0; q < Out; q++)
+            {
+                double e = 0;
+                for (int i = 0; i < rows; i++) e += gz[i * Out + p] * gz[i * Out + q];
+                Assert.Equal(e, gram[p * Out + q], 4);
+            }
         cap.EndStep();
+    }
+
+    [Fact]
+    public void ActivationBranchesOfOneOutput_BothReportTheFeeder()
+    {
+        var engine = new CpuEngine();
+        var x = Rnd(new[] { Rows, In }, 111);
+        var w1 = Rnd(new[] { In, Out }, 112);
+        var w2 = Rnd(new[] { Out, 3 }, 113);
+        var w3 = Rnd(new[] { Out, 2 }, 114);
+        var r2 = Rnd(new[] { Rows, 3 }, 115);
+        var r3 = Rnd(new[] { Rows, 2 }, 116);
+        using var cap = new LayerStatisticsCapture<float>(Sample, 10);
+        cap.Watch(w1);
+        cap.Watch(w2);
+        cap.Watch(w3);
+        cap.BeginStep();
+        using (var tape = new GradientTape<float>())
+        {
+            var z = engine.FusedLinear(x, w1, null, FusedActivationType.None);
+            var loss = engine.TensorAdd(
+                engine.ReduceSum(engine.TensorMultiply(engine.TensorMatMul(engine.Tanh(z), w2), r2), null),
+                engine.ReduceSum(engine.TensorMultiply(engine.TensorMatMul(engine.ReLU(z), w3), r3), null));
+            tape.ComputeGradients(loss, new[] { w1, w2, w3 });
+        }
+        Assert.Same(w1, cap.Statistics[w2].Feeder);
+        Assert.Same(w1, cap.Statistics[w3].Feeder);
+        // The branches disagree on the activation, so none is attributed to the layer.
+        Assert.Equal(FusedActivationType.None, cap.Statistics[w1].Activation);
+        cap.EndStep();
+    }
+
+    [Fact]
+    public void DisposedCapture_RejectsANewWatchWithoutReservingTheWeight()
+    {
+        var w = Rnd(new[] { In, Out }, 117);
+        var disposed = new LayerStatisticsCapture<float>(Sample, 1);
+        disposed.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => disposed.TryWatch(w));
+        using var live = new LayerStatisticsCapture<float>(Sample, 2);
+        Assert.True(live.TryWatch(w));
     }
 
     [Fact]

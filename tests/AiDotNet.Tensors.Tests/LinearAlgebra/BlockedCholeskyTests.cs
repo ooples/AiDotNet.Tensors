@@ -158,6 +158,18 @@ public class BlockedCholeskyTests
         Assert.Equal(-2f / 27f, g[3], 5);
     }
 
+    // A tiny factor: X = 1/L^2 = 1e24 and d sum(X)/dL = -2/L^3 = -2e36 are both finite in float, though X·2·X is not.
+    [Fact]
+    public void CholeskyInverse_TinyFactor_HasAFiniteGradient()
+    {
+        var l = new Tensor<float>(new[] { 1e-12f }, new[] { 1, 1 });
+        using var tape = new AiDotNet.Tensors.Engines.Autodiff.GradientTape<float>();
+        var loss = new AiDotNet.Tensors.Engines.CpuEngine().ReduceSum(Linalg.CholeskyInverse(l), null);
+        float g = tape.ComputeGradients(loss, new[] { l })[l].ToArray()[0];
+        Assert.False(float.IsNaN(g) || float.IsInfinity(g), $"gradient {g}");
+        Assert.InRange(g, -2.0001e36f, -1.9999e36f);
+    }
+
     // Against central differences on a general lower and upper factor (double).
     [Theory]
     [InlineData(false)]

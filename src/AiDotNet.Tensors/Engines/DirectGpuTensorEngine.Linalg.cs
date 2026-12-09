@@ -244,7 +244,9 @@ public partial class DirectGpuTensorEngine
         using var lease = EnterGpuOp();
         if (!lease.Held) return null;
         if (!TryGetBackend(out var backend) || backend is not DirectGpu.ITriangularInverseBackend triangular) return null;
-        var inBuf = GetOrAllocateBuffer(backend, lower);
+        // `using` covers a throw from the output allocation; on the normal paths the finally below releases it after the
+        // queued kernel, and the shared ownership token makes this dispose a no-op.
+        using var inBuf = GetOrAllocateBuffer(backend, lower);
         var outBuf = AllocateOutputBuffer(backend, batch * n * n);
         float[]? data = null;
         try

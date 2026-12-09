@@ -99,7 +99,8 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     private readonly Dictionary<BufferKey, Tensor<T>> _outputOwner = new();
     // Every watched weight that read a buffer as its input: one lower output can feed several upper layers.
     private readonly Dictionary<BufferKey, List<Tensor<T>>> _inputOwner = new();
-    private readonly Dictionary<BufferKey, (BufferKey Output, FusedActivationType Kind)> _activationOf = new();
+    // Every activation op applied to a buffer this step (one output can feed several activation branches).
+    private readonly Dictionary<BufferKey, List<(BufferKey Output, FusedActivationType Kind)>> _activationOf = new();
     private readonly Dictionary<BufferKey, BufferKey> _alias = new();
     private static readonly List<WeakReference<LayerStatisticsCapture<T>>> s_live = new();
     private readonly Random _rng;
@@ -162,6 +163,8 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
         if (weight is null) throw new ArgumentNullException(nameof(weight));
         lock (_gate)
         {
+            // A disposed capture never releases a registration made afterwards: reject it before touching global state.
+            if (_disposed) throw new ObjectDisposedException(nameof(LayerStatisticsCapture<T>));
             if (_stats.ContainsKey(weight)) return true;
             if (s_owner.TryGetValue(weight, out var other) && !ReferenceEquals(other, this))
                 return false;
@@ -283,7 +286,10 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
             lock (c._gate)
             {
                 var outKey = c.Canonical(BufferKey.Of(output));
-                if (input.IsContiguous && output.IsContiguous && c._inputOwner.ContainsKey(outKey)) c._activationOf[c.Canonical(BufferKey.Of(input))] = (outKey, kind);
+                if (!input.IsContiguous || !output.IsContiguous || !c._inputOwner.ContainsKey(outKey)) continue;
+                var inKey = c.Canonical(BufferKey.Of(input));
+                if (!c._activationOf.TryGetValue(inKey, out var links)) c._activationOf[inKey] = links = new();
+                if (!links.Contains((outKey, kind))) links.Add((outKey, kind));
             }
     }
 
@@ -383,9 +389,19 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
                 _outputOwner[outKey] = weight;
                 SetFeeder(outKey, weight);
                 // Linear op followed by its own activation op: the layers above read the activation's output.
-                if (activation == FusedActivationType.None && _activationOf.TryGetValue(outKey, out var act)
-                    && SetFeeder(act.Output, weight))
-                    activation = act.Kind;
+                if (activation == FusedActivationType.None && _activationOf.TryGetValue(outKey, out var links))
+                {
+                    // Every branch's layer is fed by this one; the layer's activation is known only when they agree.
+                    FusedActivationType? kind = null;
+                    bool agree = true;
+                    foreach (var link in links)
+                        if (SetFeeder(link.Output, weight))
+                        {
+                            if (kind is null) kind = link.Kind;
+                            else if (kind != link.Kind) agree = false;
+                        }
+                    if (kind is { } k && agree) activation = k;
+                }
             }
         }
         using (new NoGradScope<T>())
