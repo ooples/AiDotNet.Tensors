@@ -145,20 +145,32 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     public IReadOnlyDictionary<Tensor<T>, LinearLayerStatistics<T>> Statistics => _stats;
 
     /// <summary>Starts capturing statistics for the linear map whose weight is <paramref name="weight"/>.</summary>
+    /// <exception cref="InvalidOperationException">Another capture already watches <paramref name="weight"/>.</exception>
     public void Watch(Tensor<T> weight)
+    {
+        if (!TryWatch(weight))
+            throw new InvalidOperationException("The weight is already watched by another LayerStatisticsCapture.");
+    }
+
+    /// <summary>
+    /// Starts capturing statistics for <paramref name="weight"/> unless another capture already watches it.
+    /// </summary>
+    /// <returns>True when this capture watches the weight (already or now); false when another capture owns it.</returns>
+    public bool TryWatch(Tensor<T> weight)
     {
         if (weight is null) throw new ArgumentNullException(nameof(weight));
         lock (_gate)
         {
-            if (_stats.ContainsKey(weight)) return;
+            if (_stats.ContainsKey(weight)) return true;
             if (s_owner.TryGetValue(weight, out var other) && !ReferenceEquals(other, this))
-                throw new InvalidOperationException("The weight is already watched by another LayerStatisticsCapture.");
+                return false;
             s_owner.Remove(weight);
             s_owner.Add(weight, this);
             if (_stats.Count == 0)
                 lock (s_live) s_live.Add(new WeakReference<LayerStatisticsCapture<T>>(this));
             _stats[weight] = new LinearLayerStatistics<T>(weight);
             Interlocked.Increment(ref s_watchedCount);
+            return true;
         }
     }
 

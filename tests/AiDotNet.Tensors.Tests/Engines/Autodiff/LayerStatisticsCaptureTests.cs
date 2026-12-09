@@ -131,7 +131,14 @@ public class LayerStatisticsCaptureTests
         cap.Dispose();
         using var cap2 = new LayerStatisticsCapture<float>(Sample, 12345);
         cap2.Watch(other); // a disposed capture releases its weights
-        Assert.Throws<InvalidOperationException>(() => new LayerStatisticsCapture<float>(Sample, 12345).Watch(other));
+        using var third = new LayerStatisticsCapture<float>(Sample, 12345);
+        Assert.Throws<InvalidOperationException>(() => third.Watch(other));
+        // TryWatch reports the same conflict without throwing, and is idempotent for the owner.
+        Assert.False(third.TryWatch(other));
+        Assert.False(third.Statistics.ContainsKey(other));
+        Assert.True(cap2.TryWatch(other));
+        Assert.True(third.TryWatch(w));
+        Assert.True(third.Statistics.ContainsKey(w));
     }
 
     [Theory]
