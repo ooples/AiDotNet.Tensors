@@ -3,12 +3,13 @@ using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
-namespace AiDotNet.Tensors.Tests.LinearAlgebra;
+namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 
 /// <summary>
 /// Linalg.CholeskyInverse on a GPU engine inverts on the device (triangular inverse, then a GEMM); it must agree with the
 /// host path on both triangles, batched, at sizes inside and past one 64-wide block.
 /// </summary>
+[Collection("DirectGpuSerial")]
 public sealed class CholeskyInverseGpuTests
 {
     [SkippableTheory]
