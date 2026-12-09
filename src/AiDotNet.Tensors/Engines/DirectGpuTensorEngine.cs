@@ -11812,6 +11812,24 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
     }
 
+    /// <summary>
+    /// Holds <paramref name="param"/>'s cached weight buffer for a captured graph that reads it through a baked pointer,
+    /// as a configured device optimizer holds the weights it updates: a host write then goes into this buffer
+    /// (<see cref="RefreshHeldWeight"/>) instead of retiring it for a fresh upload the graph would never read. Null when
+    /// the weight has no cached buffer (it is bound to a buffer of its own) or the engine's cache moved on.
+    /// </summary>
+    internal DeviceOptimizerWeightToken? HoldCachedWeightForGraph<T>(Tensor<T> param)
+    {
+        if (param?.GetBackingArrayForCacheLookupUnsafe() is not { } key) return null;
+        return _persistentBufferCache.TryGetValue(key, out var entry) ? RetainDeviceOptimizerWeight(param, entry.Buffer) : null;
+    }
+
+    /// <summary>Brings a held weight's device buffer up to date with a host write, in place (no-op when current).</summary>
+    internal void RefreshHeldWeight<T>(IDirectGpuBackend backend, Tensor<T> param)
+    {
+        using var current = GetOrAllocateBuffer(backend, param);
+    }
+
     /// <summary>Whether a configured device optimizer holds <paramref name="param"/>'s weight buffer; for tests.</summary>
     internal bool IsDeviceOptimizerWeight<T>(Tensor<T> param)
     {
