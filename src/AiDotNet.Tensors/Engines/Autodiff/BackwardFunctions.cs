@@ -1198,7 +1198,10 @@ internal static partial class BackwardFunctions<T>
         bool needsInputGradient = DifferentiableOps.IsGradientRequired(inputs[0]);
         bool needsWeightGradient = DifferentiableOps.IsGradientRequired(inputs[1]);
         if (!needsInputGradient && !needsWeightGradient) return;
-        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], output, gradOutput, engine, null, output, FusedActivationType.None);
+        // The pre-activation is recomputed for the sampled rows rather than gathered from `output`: MatMul's backward is
+        // classed as not reading its forward output, so a span plan can release that buffer before this runs. `output`
+        // serves only as the pairing key (its identity, never its values).
+        LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], null, gradOutput, engine, null, output, FusedActivationType.None);
 
         // Requested-source training commonly crosses a frozen linear projection to reach an
         // earlier activation. The historical kernels still formed BOTH full GEMMs and merely let

@@ -167,6 +167,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     // Layer statistics the captured step graph records (null when no watched weight is trained here): replays restore
     // the host-side bookkeeping the graph cannot run.
     private Autodiff.LayerStatisticsCapture<T>.StepRecord? _statisticsReplay;
+    // Compiled with a lowering that skips the layer-statistics hooks (nothing was watched then): see ExecuteStepLocked.
+    private bool _bypassesLayerStatistics;
     private readonly Tensor<T>[] _parameters;
     // Present only when the caller registered tied weights more than once.
     // Each original slot maps to its canonical physical parameter slot.
@@ -4831,6 +4833,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
     private Tensor<T> ExecuteStepLocked()
     {
+        if (_bypassesLayerStatistics && Autodiff.LayerStatisticsCapture<T>.WatchesAny(_parameters))
+            throw new InvalidOperationException(
+                "A LayerStatisticsCapture started watching a parameter of this training plan after the plan was compiled. "
+                + "The plan replaced the linear or activation backward that reports statistics with a fused or analytic "
+                + "lowering, so the capture would receive nothing. Watch the weights before compiling the plan, or compile "
+                + "it again after Watch.");
         ResolvePingPongClaims(force: false);
         RebindOptimizerParametersAfterMigration();
         // The pre-step parameter upload and mark reset are part of the step: under the lock, so a concurrent caller
@@ -5046,6 +5054,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                         gte.EndGraphLifetime();
                         _graphEvictionSuspended = false;
                         RollBackCaptureResidency(gte);
+                        // The capture already ran this step's backward: the eager run replaces its statistics.
+                        Autodiff.LayerStatisticsCapture<T>.RewindStep(_parameters);
                         return StepResidentOrEager();
                     }
                     finally
@@ -5073,6 +5083,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                         gte.EndGraphLifetime();
                         _graphEvictionSuspended = false;
                         RollBackCaptureResidency(gte);
+                        // The capture already ran this step's backward: the eager run replaces its statistics.
+                        Autodiff.LayerStatisticsCapture<T>.RewindStep(_parameters);
                         return StepResidentOrEager();
                     }
                     _stepGraphOwner = gte;
@@ -5086,6 +5098,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                         // let the next step capture the in-place update. This step runs eagerly.
                         _pingPongRejected = true;
                         InvalidateCapturedStepGraph();
+                        Autodiff.LayerStatisticsCapture<T>.RewindStep(_parameters);
                         return StepResidentOrEager();
                     }
                     _scratchPinsAtCapture = _scratchPool?.PinnedCount ?? 0;
@@ -5129,13 +5142,18 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     InvalidateCapturedStepGraph();
                     return StepResidentOrEager();
                 }
-                if (_statisticsReplay is { } statisticsFit)
                 {
-                    var fit = Autodiff.LayerStatisticsCapture<T>.FitReplay(statisticsFit);
-                    // A Gram the graph does not compute (an occasional request): this step runs without the graph.
-                    if (fit == Autodiff.LayerStatisticsCapture<T>.ReplayFit.MissingGram) return StepResidentOrEager();
-                    // A Gram the graph computes but is no longer wanted: record the graph again without it.
-                    if (fit == Autodiff.LayerStatisticsCapture<T>.ReplayFit.ExtraGram)
+                    var fit = Autodiff.LayerStatisticsCapture<T>.FitReplay(_statisticsReplay, _parameters);
+                    // Otherwise (a Gram it computes that is no longer wanted, a Gram it lacks while the graph owns the
+                    // update, or a change in which capture watches the parameters) retire the graph before this step's
+                    // eager run, which updates the weights and the optimizer step outside it (a captured optimizer's device count would
+                    // no longer match the host's, and a ping-pong graph would hold stale weights). The next step
+                    // records the graph again for the current requests and watches.
+                    // A missing Gram alone keeps the graph when the step's update runs outside it anyway.
+                    bool keepGraph = fit == Autodiff.LayerStatisticsCapture<T>.ReplayFit.MissingGram
+                        && _capturedOptimizer is null && !NeedsParityGraphs;
+                    if (keepGraph) return StepResidentOrEager();
+                    if (fit != Autodiff.LayerStatisticsCapture<T>.ReplayFit.Exact)
                     {
                         InvalidateCapturedStepGraph();
                         return StepResidentOrEager();
@@ -7750,9 +7768,11 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     // Before a step: hold any weight uploaded since, and bring every held one up to date with host writes.
     private void HoldAndRefreshCachedWeights()
     {
-        if (typeof(T) != typeof(float) || !_engine.TryGet<Engines.DirectGpuTensorEngine>(out var engine)
-            || engine.GetBackend() is not { } backend)
-            return;
+        if (typeof(T) != typeof(float) || !_engine.TryGet<Engines.DirectGpuTensorEngine>(out var engine)) return;
+        // Runs before the step body takes its own lease: hold one through the refresh, so the backend cannot be disposed
+        // under it (and a strict-lease engine does not reject the backend lookup).
+        using var lease = engine.EnterGpuOp();
+        if (engine.GetBackend() is not { } backend) return;
         lock (_deviceOptimizerWeightsLock)
         {
             var held = _graphWeightHeld ??= new bool[_parameters.Length];
@@ -11545,6 +11565,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // analytic loss-MatMul backward and the specialized backwards bypass those functions, so a plan compiled under
         // a capture keeps the ops it observes generic.
         bool recordsLayerStatistics = Autodiff.LayerStatisticsCapture<T>.WatchesAny(parameters);
+        // Set when a lowering taken because nothing was watched skips those hooks: a capture that starts watching one of
+        // these parameters later would silently get no statistics, so the step then rejects it (see ExecuteStepLocked).
+        bool bypassesLayerStatistics = false;
 
         // Diagnostic companion to GRAPHSTEP-DIAG (gated on AIDOTNET_CUDA_GRAPH_STEP=1): record the engine
         // type + SupportsGpu + the resulting preferGenericForGpu at compile time. When a GPU plan is
@@ -11572,6 +11595,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             TryFuseForwardBackward(forwardSteps, gradMap, fusionConsumerCount, engine,
                 fusedForwardActions, fusedBackwardActions, fusedStepIndices);
+            bypassesLayerStatistics |= fusedStepIndices.Any(f => ReportsLayerStatistics(forwardSteps[f].OpType));
         }
 
         // Issue #338 Phase G.7: detect "MatMul → ReduceSum-all → loss" pattern
@@ -11618,6 +11642,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             DetectAnalyticLossMatMulBackward(forwardSteps, fusionConsumerCount, gradMap,
                 analyticBackwardSpecs, skippableReduceSumIndices, analyticForwardSpecs,
                 skippableReduceSumForwardIndices, sharedRowSumCache, fusedStepIndices);
+            bypassesLayerStatistics |= analyticBackwardSpecs.Count > 0;
         }
 
         // Phase G.9: detect MatMul → Slice-prefix-of-last-dim chains where
@@ -11969,12 +11994,15 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var claims = new System.Runtime.CompilerServices.StrongBox<bool>();
             // Recording layer statistics: a specialized backward skips the backward function's hooks, so it runs after an
             // action that reports the step's buffers instead (null: the step keeps its generic backward and hooks).
-            Action<IEngine>? statistics = null;
-            bool keepGeneric = recordsLayerStatistics && ReportsLayerStatistics(step.OpType)
-                && (statistics = BuildLayerStatisticsAction(step, gradMap)) is null;
+            // The report runs whether or not anything is watched now (one volatile read when nothing is), so a capture
+            // that starts watching after compilation is still fed.
+            bool reports = ReportsLayerStatistics(step.OpType);
+            Action<IEngine>? statistics = reports ? BuildLayerStatisticsAction(step, gradMap) : null;
+            bool keepGeneric = recordsLayerStatistics && reports && statistics is null;
             var action = preferGenericForGpu || keepGeneric ? null
                 : BuildSpecializedBackward(step, gradMap, consumerCount, engine, pinnedHandles,
                 requiresGrad: requiresGradTensors, claimsFirstWrite: claims, gradWriterCount: gradWriterCount);
+            if (action is not null && reports && statistics is null) bypassesLayerStatistics = true;
             if (action is not null && statistics is not null)
             {
                 var specialized = action;
@@ -12423,6 +12451,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 forwardEmitKinds,
                 forwardFixedActions,
                 storageLeases);
+            plan._bypassesLayerStatistics = bypassesLayerStatistics;
             plan._weightNormWorkspace = weightNormWorkspace;
             storageLeases = null;
             plan._dataForwardReplay = dataReplay;
@@ -15974,7 +16003,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             return eng =>
             {
                 if (gradMap.TryGetValue(output, out var gradOut))
-                    Autodiff.LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], output, gradOut, eng, null, output,
+                    // Pre-activation recomputed on the sampled rows, as MatMulBackward does: the output's buffer may be released.
+                    Autodiff.LayerStatisticsCapture<T>.OnLinearBackward(inputs[1], inputs[0], null, gradOut, eng, null, output,
                         FusedActivationType.None);
             };
         if (step.OpType != OpType.FusedLinear) return null;

@@ -97,7 +97,8 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     private readonly HashSet<Tensor<T>> _gramRequested = new(ReferenceEqualityComparer<Tensor<T>>.Instance);
     private readonly Dictionary<int, Tensor<int>> _rowIndex = new();
     private readonly Dictionary<BufferKey, Tensor<T>> _outputOwner = new();
-    private readonly Dictionary<BufferKey, Tensor<T>> _inputOwner = new();
+    // Every watched weight that read a buffer as its input: one lower output can feed several upper layers.
+    private readonly Dictionary<BufferKey, List<Tensor<T>>> _inputOwner = new();
     private readonly Dictionary<BufferKey, (BufferKey Output, FusedActivationType Kind)> _activationOf = new();
     private readonly Dictionary<BufferKey, BufferKey> _alias = new();
     private static readonly List<WeakReference<LayerStatisticsCapture<T>>> s_live = new();
@@ -282,7 +283,7 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
             lock (c._gate)
             {
                 var outKey = c.Canonical(BufferKey.Of(output));
-                if (c._inputOwner.ContainsKey(outKey)) c._activationOf[c.Canonical(BufferKey.Of(input))] = (outKey, kind);
+                if (output.IsContiguous && c._inputOwner.ContainsKey(outKey)) c._activationOf[c.Canonical(BufferKey.Of(input))] = (outKey, kind);
             }
     }
 
@@ -351,6 +352,8 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
         // below already had its derivative applied by that op's backward.
         bool applyDerivative = gradientIsAfterActivation && activation != FusedActivationType.None;
         int inF = weight._shape[0], outF = weight._shape[1];
+        // A zero-width layer has no rows to sample (and the row count below would divide by zero).
+        if (inF == 0 || outF == 0) return;
         if (input.Length % inF != 0 || grad.Length % outF != 0) return;
         int rows = input.Length / inF;
         if (grad.Length / outF != rows || (pre is not null && pre.Length / outF != rows)) return;
@@ -365,22 +368,24 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
             st.Feeder = null;
             // Pair layers whose input is the (activated) output of another watched layer's op on this step. Backward
             // visits the upper layer first, so the link is made from whichever side is captured second.
-            var inKey = Canonical(BufferKey.Of(input));
-            if (_outputOwner.TryGetValue(inKey, out var below)) st.Feeder = below;
-            _inputOwner[inKey] = weight;
-            if (output is not null)
+            // Only row-major buffers pair: a strided view of the same storage (a transpose) does not keep row identity,
+            // so its sampled rows would not line up with the other layer's.
+            if (input.IsContiguous)
+            {
+                var inKey = Canonical(BufferKey.Of(input));
+                if (_outputOwner.TryGetValue(inKey, out var below) && below._shape[1] == inF) st.Feeder = below;
+                if (!_inputOwner.TryGetValue(inKey, out var readers)) _inputOwner[inKey] = readers = new List<Tensor<T>>();
+                if (!readers.Contains(weight)) readers.Add(weight);
+            }
+            if (output is not null && output.IsContiguous)
             {
                 var outKey = Canonical(BufferKey.Of(output));
                 _outputOwner[outKey] = weight;
-                if (_inputOwner.TryGetValue(outKey, out var above) && _stats.TryGetValue(above, out var aboveSt))
-                    aboveSt.Feeder = weight;
-                // Linear op followed by its own activation op: the layer above reads the activation's output.
+                SetFeeder(outKey, weight);
+                // Linear op followed by its own activation op: the layers above read the activation's output.
                 if (activation == FusedActivationType.None && _activationOf.TryGetValue(outKey, out var act)
-                    && _inputOwner.TryGetValue(act.Output, out var aboveAct) && _stats.TryGetValue(aboveAct, out var aboveActSt))
-                {
-                    aboveActSt.Feeder = weight;
+                    && SetFeeder(act.Output, weight))
                     activation = act.Kind;
-                }
             }
         }
         using (new NoGradScope<T>())
@@ -398,7 +403,9 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
             {
                 // pre-activation not kept by this op: recompute only the sampled rows, Xs·W (+ b)
                 var zs = engine.TensorMatMul(xs, weight);
-                st.PreActivationRows = Store(st, SlotPre, bias is null ? zs : engine.TensorAdd(zs, bias), engine);
+                // Broadcast explicitly: a strict shape policy rejects [sample, out] + [out].
+                st.PreActivationRows = Store(st, SlotPre,
+                    bias is null ? zs : engine.TensorAdd(zs, engine.TensorBroadcastTo(bias, (int[])zs._shape.Clone())), engine);
             }
             st.Activation = activation;
             var dz = ActivationDerivative(st.PreActivationRows, activation, engine);
@@ -407,12 +414,46 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
             if (applyDerivative && dz is not null) gs = engine.TensorMultiply(gs, dz);
             st.PreActivationGradientRows = Store(st, SlotGradient, gs, engine);
             st.ActivationDerivativeRows = dz is null ? null : Store(st, SlotDerivative, dz, engine);
-            st.OutputGradientGram = gram ? Store(st, SlotGram, engine.TensorMatMul(engine.TensorTranspose(g2), g2), engine) : null;
+            if (gram)
+            {
+                // The Gram is of dL/dZ over every row: a gradient taken after the op's own activation is first multiplied
+                // by the activation derivative of the full pre-activation (recomputed when the op did not keep it).
+                var gz = g2;
+                if (applyDerivative)
+                {
+                    Tensor<T> zFull = pre is not null
+                        ? engine.Reshape(pre.IsContiguous ? pre : pre.Contiguous(), new[] { rows, outF })
+                        : engine.TensorMatMul(x2, weight);
+                    if (pre is null && bias is not null)
+                        zFull = engine.TensorAdd(zFull, engine.TensorBroadcastTo(bias, new[] { rows, outF }));
+                    if (ActivationDerivative(zFull, activation, engine) is { } dzFull) gz = engine.TensorMultiply(g2, dzFull);
+                }
+                st.OutputGradientGram = Store(st, SlotGram, engine.TensorMatMul(engine.TensorTranspose(gz), gz), engine);
+            }
+            else
+            {
+                st.OutputGradientGram = null;
+            }
         }
         st.CaptureCount = st.Step == StepIndex ? st.CaptureCount + 1 : 1;
         st.TotalRows = rows;
         st.SampledRows = idx.Length;
         st.Step = StepIndex;
+    }
+
+    // Marks every watched layer that read <paramref name="key"/> as fed by <paramref name="weight"/>. Caller holds _gate.
+    private bool SetFeeder(BufferKey key, Tensor<T> weight)
+    {
+        if (!_inputOwner.TryGetValue(key, out var readers)) return false;
+        bool any = false;
+        foreach (var above in readers)
+            // Rows line up only when the upper layer reads exactly the lower layer's output width.
+            if (above._shape[0] == weight._shape[1] && _stats.TryGetValue(above, out var aboveSt))
+            {
+                aboveSt.Feeder = weight;
+                any = true;
+            }
+        return any;
     }
 
     // Captured statistics are read by the optimizer after backward, but the gathers above are backward temporaries
@@ -480,8 +521,11 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     /// </summary>
     internal sealed class StepRecord
     {
-        internal StepRecord(Entry[] entries) { Entries = entries; }
+        internal StepRecord(Entry[] entries, LayerStatisticsCapture<T>?[] owners) { Entries = entries; Owners = owners; }
         internal Entry[] Entries { get; }
+
+        /// <summary>The capture that watched each of the step's parameters when it was recorded (null: unwatched).</summary>
+        internal LayerStatisticsCapture<T>?[] Owners { get; }
 
         /// <summary>Every buffer the recorded step writes (a replay leaves their host copies stale).</summary>
         internal IEnumerable<Tensor<T>> Buffers
@@ -536,6 +580,12 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
         MissingGram,
         /// <summary>The graph computes a Gram no longer requested: record the graph again.</summary>
         ExtraGram,
+        /// <summary>
+        /// Which capture watches the parameters changed since the graph was recorded (a capture disposed, another one
+        /// watching, a weight newly watched): the graph's statistics would go to the wrong capture or none, so record it
+        /// again.
+        /// </summary>
+        WatchesChanged,
     }
 
     /// <summary>
@@ -558,20 +608,43 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     internal static StepRecord? RecordStep(IReadOnlyList<Tensor<T>> parameters)
     {
         if (Volatile.Read(ref s_watchedCount) == 0) return null;
-        List<StepRecord.Entry>? entries = null;
-        foreach (var parameter in parameters)
+        var entries = new List<StepRecord.Entry>();
+        var owners = new LayerStatisticsCapture<T>?[parameters.Count];
+        bool anyWatched = false;
+        for (int i = 0; i < parameters.Count; i++)
         {
-            if (!s_owner.TryGetValue(parameter, out var capture)) continue;
+            if (!s_owner.TryGetValue(parameters[i], out var capture)) continue;
+            owners[i] = capture;
+            anyWatched = true;
             lock (capture._gate)
-                if (capture._stats.TryGetValue(parameter, out var st) && st.Step == capture.StepIndex)
-                    (entries ??= new List<StepRecord.Entry>()).Add(new StepRecord.Entry(capture, st));
+                if (capture._stats.TryGetValue(parameters[i], out var st) && st.Step == capture.StepIndex)
+                    entries.Add(new StepRecord.Entry(capture, st));
         }
-        return entries is null ? null : new StepRecord(entries.ToArray());
+        return anyWatched ? new StepRecord(entries.ToArray(), owners) : null;
     }
 
-    /// <summary>Whether a graph recorded as <paramref name="record"/> computes the output Grams requested on this step.</summary>
-    internal static ReplayFit FitReplay(StepRecord record)
+    /// <summary>
+    /// Whether a graph recorded as <paramref name="record"/> (null: it recorded no statistics) over
+    /// <paramref name="parameters"/> still reports to the captures watching them now, and computes the output Grams
+    /// requested on this step.
+    /// </summary>
+    internal static ReplayFit FitReplay(StepRecord? record, IReadOnlyList<Tensor<T>> parameters)
     {
+        if (record is null)
+        {
+            if (Volatile.Read(ref s_watchedCount) == 0) return ReplayFit.Exact;
+            foreach (var parameter in parameters)
+                if (s_owner.TryGetValue(parameter, out _)) return ReplayFit.WatchesChanged;
+            return ReplayFit.Exact;
+        }
+        // Each parameter must still be watched by the capture (or none) that watched it when the graph was recorded; a
+        // disposed capture no longer owns its weights.
+        if (record.Owners.Length != parameters.Count) return ReplayFit.WatchesChanged;
+        for (int i = 0; i < parameters.Count; i++)
+        {
+            s_owner.TryGetValue(parameters[i], out var owner);
+            if (!ReferenceEquals(owner, record.Owners[i]) || owner is { _disposed: true }) return ReplayFit.WatchesChanged;
+        }
         bool missing = false;
         foreach (var e in record.Entries)
         {

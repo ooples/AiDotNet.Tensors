@@ -364,6 +364,200 @@ public class LayerStatisticsCaptureTests
         }
     }
 
+    [Fact]
+    public void ZeroWidthWatchedWeight_IsSkippedRatherThanDividingByZero()
+    {
+        var engine = new CpuEngine();
+        var x = new Tensor<float>(new[] { Rows, 0 });
+        var w = new Tensor<float>(new[] { 0, Out });
+        var r = Rnd(new[] { Rows, Out }, 81);
+        using var cap = new LayerStatisticsCapture<float>(Sample, 3);
+        cap.Watch(w);
+        cap.BeginStep();
+        using (var tape = new GradientTape<float>())
+            tape.ComputeGradients(engine.ReduceSum(engine.TensorMultiply(engine.TensorMatMul(x, w), r), null), new[] { w });
+        Assert.NotEqual(cap.StepIndex, cap.Statistics[w].Step);
+        cap.EndStep();
+    }
+
+    [Fact]
+    public void FeederOutput_ReadByTwoUpperLayers_IsTheFeederOfBoth()
+    {
+        var engine = new CpuEngine();
+        var x = Rnd(new[] { Rows, In }, 82);
+        var w1 = Rnd(new[] { In, Out }, 83);
+        var w2 = Rnd(new[] { Out, 3 }, 84);
+        var w3 = Rnd(new[] { Out, 2 }, 85);
+        var r2 = Rnd(new[] { Rows, 3 }, 86);
+        var r3 = Rnd(new[] { Rows, 2 }, 87);
+        using var cap = new LayerStatisticsCapture<float>(Sample, 4);
+        cap.Watch(w1);
+        cap.Watch(w2);
+        cap.Watch(w3);
+        cap.BeginStep();
+        using (var tape = new GradientTape<float>())
+        {
+            var z = engine.TensorMatMul(x, w1);
+            var loss = engine.TensorAdd(
+                engine.ReduceSum(engine.TensorMultiply(engine.TensorMatMul(z, w2), r2), null),
+                engine.ReduceSum(engine.TensorMultiply(engine.TensorMatMul(z, w3), r3), null));
+            tape.ComputeGradients(loss, new[] { w1, w2, w3 });
+        }
+        Assert.Same(w1, cap.Statistics[w2].Feeder);
+        Assert.Same(w1, cap.Statistics[w3].Feeder);
+        cap.EndStep();
+    }
+
+    [Fact]
+    public void TransposedOutput_IsNotPairedWithItsProducer()
+    {
+        var engine = new CpuEngine();
+        var x = Rnd(new[] { Rows, In }, 88);
+        var w1 = Rnd(new[] { In, Out }, 89);
+        var w2 = Rnd(new[] { Rows, 3 }, 90);
+        var r = Rnd(new[] { Out, 3 }, 91);
+        using var cap = new LayerStatisticsCapture<float>(Sample, 6);
+        cap.Watch(w1);
+        cap.Watch(w2);
+        cap.BeginStep();
+        using (var tape = new GradientTape<float>())
+        {
+            var z = engine.TensorMatMul(x, w1);
+            // [Out, Rows]: its rows are z's columns, so z's sampled rows do not line up with this layer's.
+            var y = engine.TensorMatMul(engine.TensorTranspose(z), w2);
+            tape.ComputeGradients(engine.ReduceSum(engine.TensorMultiply(y, r), null), new[] { w1, w2 });
+        }
+        Assert.Null(cap.Statistics[w2].Feeder);
+        cap.EndStep();
+    }
+
+    [Fact]
+    public void BiasedLayer_RecomputesItsPreActivation_UnderAStrictShapePolicy()
+    {
+        var engine = new CpuEngine();
+        var x = Rnd(new[] { Rows, In }, 92);
+        var w = Rnd(new[] { In, Out }, 93);
+        var b = Rnd(new[] { Out }, 94);
+        var r = Rnd(new[] { Rows, Out }, 95);
+        using var cap = new LayerStatisticsCapture<float>(Sample, 7);
+        cap.Watch(w);
+        cap.BeginStep();
+        Tensor<float> z;
+        using (ShapePolicy.Strict())
+        using (var tape = new GradientTape<float>())
+        {
+            z = engine.TensorAdd(engine.TensorMatMul(x, w), engine.TensorBroadcastTo(b, new[] { Rows, Out }));
+            var y = engine.FusedLinear(x, w, b, FusedActivationType.Sigmoid);
+            tape.ComputeGradients(engine.ReduceSum(engine.TensorMultiply(y, r), null), new[] { w });
+        }
+        var st = cap.Statistics[w];
+        Assert.Equal(cap.StepIndex, st.Step);
+        // Each sampled pre-activation row is the matching row of X·W + b.
+        var xs = Arr(st.InputRows);
+        var zs = Arr(st.PreActivationRows);
+        var xa = x.ToArray();
+        var za = z.ToArray();
+        for (int s = 0; s < Sample; s++)
+        {
+            int row = FindRow(xa, xs, s);
+            Assert.True(row >= 0);
+            for (int o = 0; o < Out; o++) Assert.Equal(za[row * Out + o], zs[s * Out + o], 4);
+        }
+        cap.EndStep();
+    }
+
+    [Fact]
+    public void CompiledTrainingPlan_FusedReluLayer_OutputGramIsOfThePreActivationGradient()
+    {
+        var previous = AiDotNetEngine.Current;
+        AiDotNetEngine.Current = new CpuEngine();
+        try
+        {
+            var x = Rnd(new[] { Rows, In }, 96);
+            var w1 = Rnd(new[] { In, Out }, 97);
+            var b1 = Rnd(new[] { Out }, 98);
+            var w2 = Rnd(new[] { Out, 3 }, 99);
+            var r = Rnd(new[] { Rows, 3 }, 100);
+            Tensor<float> Loss(IEngine e)
+                => e.ReduceSum(e.TensorMultiply(e.TensorMatMul(e.FusedLinear(x, w1, b1, FusedActivationType.ReLU), w2), r), null);
+
+            float[] expected;
+            using (var eager = new LayerStatisticsCapture<float>(Sample, 9))
+            {
+                eager.Watch(w1);
+                eager.BeginStep();
+                eager.RequestOutputGram(w1);
+                using (var tape = new GradientTape<float>())
+                    tape.ComputeGradients(Loss(new CpuEngine()), new[] { w1, w2 });
+                expected = Arr(eager.Statistics[w1].OutputGradientGram);
+                eager.EndStep();
+            }
+
+            using var cap = new LayerStatisticsCapture<float>(Sample, 9);
+            cap.Watch(w1);
+            AiDotNet.Tensors.Engines.Compilation.ICompiledTrainingPlan<float> plan;
+            using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.Enable())
+            {
+                Loss(AiDotNetEngine.Current);
+                plan = scope.CompileTraining(new[] { w1, b1, w2 });
+            }
+            try
+            {
+                cap.BeginStep();
+                cap.RequestOutputGram(w1);
+                plan.Step();
+                AssertClose(expected, Arr(cap.Statistics[w1].OutputGradientGram));
+                cap.EndStep();
+            }
+            finally
+            {
+                plan.Dispose();
+            }
+        }
+        finally
+        {
+            AiDotNetEngine.Current = previous;
+        }
+    }
+
+    [Fact]
+    public void CompiledTrainingPlan_WeightWatchedAfterAnAnalyticLowering_IsRejected()
+    {
+        var previous = AiDotNetEngine.Current;
+        AiDotNetEngine.Current = new CpuEngine();
+        try
+        {
+            var x = Rnd(new[] { Rows, In }, 101);
+            var w = Rnd(new[] { In, Out }, 102);
+            AiDotNet.Tensors.Engines.Compilation.ICompiledTrainingPlan<float> plan;
+            // MatMul -> ReduceSum-all loss: compiled with nothing watched, the MatMul's backward is analytic and skips
+            // the statistics hook.
+            using (var scope = AiDotNet.Tensors.Engines.Compilation.GraphMode.Enable())
+            {
+                AiDotNetEngine.Current.ReduceSum(AiDotNetEngine.Current.TensorMatMul(x, w), null);
+                plan = scope.CompileTraining(new[] { w });
+            }
+            try
+            {
+                plan.Step();
+                using var cap = new LayerStatisticsCapture<float>(Sample, 2);
+                cap.Watch(w);
+                cap.BeginStep();
+                var ex = Assert.Throws<InvalidOperationException>(() => plan.Step());
+                Assert.Contains("after the plan was compiled", ex.Message);
+                cap.EndStep();
+            }
+            finally
+            {
+                plan.Dispose();
+            }
+        }
+        finally
+        {
+            AiDotNetEngine.Current = previous;
+        }
+    }
+
     private static double GeluAt(double z) => 0.5 * z * (1 + Tanh(Math.Sqrt(2 / Math.PI) * (z + 0.044715 * z * z * z)));
     private static double Tanh(double v) => Math.Tanh(v);
 

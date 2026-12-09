@@ -80,7 +80,8 @@ public partial class CpuEngine
         if (typeof(T) != typeof(float) && typeof(T) != typeof(double))
         {
             var ops = MathHelper.GetNumericOperations<T>();
-            if (ops.ToDouble(ops.FromDouble(0.5)) != 0.5)
+            // An integer type rounds 0.5 to 0 or 1; any fractional type keeps it to well within a quarter.
+            if (Math.Abs(ops.ToDouble(ops.FromDouble(0.5)) - 0.5) >= 0.25)
                 throw new NotSupportedException(
                     $"TensorFastWalshHadamard needs a fractional element type to apply its 1/sqrt(blockSize) scale; {typeof(T).Name} cannot represent it.");
         }
