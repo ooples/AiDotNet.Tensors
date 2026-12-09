@@ -1046,7 +1046,7 @@ public partial class CpuEngine
     // Fused CPU float32 implementations (SIMD + ParallelForOrSerial)
     // =====================================================================
 
-    internal sealed class FullDistillationFloatState
+    internal sealed class FullDistillationFloatState : Compilation.ISignatureConfiguredState
     {
         public const int Stride = 6; // [maxS, logSumST, maxT, logSumTT, logSumS1, rowTotal]
 
@@ -1067,6 +1067,10 @@ public partial class CpuEngine
         public double Alpha { get; }
         public bool HasDenseTargets { get; }
         public Tensor<int>? TargetIndices { get; }
+
+        // Rows, Cols and RowStats are rewritten from the live operands on every replay; only these are frozen.
+        object?[] Compilation.ISignatureConfiguredState.SignatureConfiguration
+            => new object?[] { Temperature, Alpha, HasDenseTargets, TargetIndices };
         public float[] RowStats { get; private set; }
 
         public void EnsureShape(int rows, int cols)
@@ -1655,7 +1659,7 @@ public partial class CpuEngine
     // Sparse Top-K + Tail-Bucket CPU float32 implementation
     // =====================================================================
 
-    internal sealed class SparseDistillationFloatState
+    internal sealed class SparseDistillationFloatState : Compilation.ISignatureConfiguredState
     {
         public const int Stride = 7; // [maxS, logSumST, logSumS1, mTeacher, qTail, logSTail, rowTotal]
 
@@ -1688,6 +1692,10 @@ public partial class CpuEngine
         public bool HasDenseTargets { get; }
         public Tensor<int> TopIndices { get; }
         public Tensor<int>? TargetIndices { get; }
+
+        // Rows, Cols and RowStats are rewritten from the live operands on every replay; only these are frozen.
+        object?[] Compilation.ISignatureConfiguredState.SignatureConfiguration
+            => new object?[] { Temperature, Alpha, HasDenseTargets, K, TopIndices, TargetIndices };
         public float[] RowStats { get; private set; }
 
         public void EnsureShape(int rows, int cols, int k)
@@ -2623,7 +2631,7 @@ public partial class CpuEngine
     // Exact CPU float64 implementations (1e-15 IEEE-754 double precision)
     // =====================================================================
 
-    internal sealed class FullDistillationDoubleState
+    internal sealed class FullDistillationDoubleState : Compilation.ISignatureConfiguredState
     {
         public const int Stride = 6; // [maxS, logSumST, maxT, logSumTT, logSumS1, rowTotal]
 
@@ -2644,6 +2652,10 @@ public partial class CpuEngine
         public double Alpha { get; }
         public bool HasDenseTargets { get; }
         public Tensor<int>? TargetIndices { get; }
+
+        // Rows, Cols and RowStats are rewritten from the live operands on every replay; only these are frozen.
+        object?[] Compilation.ISignatureConfiguredState.SignatureConfiguration
+            => new object?[] { Temperature, Alpha, HasDenseTargets, TargetIndices };
         public double[] RowStats { get; private set; }
 
         public void EnsureShape(int rows, int cols)
@@ -3111,7 +3123,7 @@ public partial class CpuEngine
         }
     }
 
-    internal sealed class SparseDistillationDoubleState
+    internal sealed class SparseDistillationDoubleState : Compilation.ISignatureConfiguredState
     {
         public const int Stride = 7; // [maxS, logSumST, logSumS1, mTeacher, qTail, logSTail, rowTotal]
 
@@ -3144,6 +3156,10 @@ public partial class CpuEngine
         public bool HasDenseTargets { get; }
         public Tensor<int> TopIndices { get; }
         public Tensor<int>? TargetIndices { get; }
+
+        // Rows, Cols and RowStats are rewritten from the live operands on every replay; only these are frozen.
+        object?[] Compilation.ISignatureConfiguredState.SignatureConfiguration
+            => new object?[] { Temperature, Alpha, HasDenseTargets, K, TopIndices, TargetIndices };
         public double[] RowStats { get; private set; }
 
         public void EnsureShape(int rows, int cols, int k)
