@@ -78,7 +78,10 @@ public sealed class FlashAttentionDropoutGpuParityTests
         for (int i = 0; i < expected.Length; i++)
         {
             double error = Math.Abs(actual[i] - expected[i]) / Math.Max(1.0, Math.Abs(expected[i]));
-            if (!(error <= worst)) { worst = error; at = i; }
+            // A NaN error fails at once: kept as the running maximum, the next finite error would replace it
+            // (error <= NaN is false), so [NaN, 0] against [0, 0] would pass.
+            Assert.False(double.IsNaN(error), $"{what}: element {i} is NaN (expected {expected[i]}, got {actual[i]}).");
+            if (error > worst) { worst = error; at = i; }
         }
         Assert.True(worst <= tolerance,
             $"{what}: worst scaled error {worst:E3} at {at} (expected {(at >= 0 ? expected[at] : 0)}, got {(at >= 0 ? actual[at] : 0)}).");
@@ -142,6 +145,50 @@ public sealed class FlashAttentionDropoutGpuParityTests
     [SkippableFact]
     public void Cuda_fused_attention_dropout_matches_cpu()
     { using var backend = new CudaBackend(); Skip.IfNot(backend.IsAvailable, "CUDA unavailable."); VerifyBothBackwardForms(backend, "CUDA"); }
+
+    // Past flash_attention_v2's MAX_HEAD_DIM (128) the kernel returns without writing; with dropout (or a bias) the
+    // declared route is skipped, so the launch must refuse loudly rather than hand back unwritten buffers.
+    [SkippableFact]
+    public void Cuda_dropout_past_the_kernels_head_dim_is_refused_and_the_engine_falls_back()
+    {
+        const int b = 1, h = 1, s = 32, d = 160;
+        const double rate = 0.25;
+        const ulong seed = 3;
+        using (var backend = new CudaBackend())
+        {
+            Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
+            float[] q = Values(b * h * s * d, 1), k = Values(b * h * s * d, 2), v = Values(b * h * s * d, 3);
+            using var qb = backend.AllocateBuffer(q);
+            using var kb = backend.AllocateBuffer(k);
+            using var vb = backend.AllocateBuffer(v);
+            using var output = backend.AllocateBuffer(b * h * s * d);
+            using var stats = backend.AllocateBuffer(b * h * s);
+            float scale = (float)(1.0 / Math.Sqrt(d));
+            Assert.Throws<NotSupportedException>(() => backend.FlashAttentionV2(qb, kb, vb, output, stats, b, h, s, s, d,
+                scale, false, null, 0, rate, seed));
+            // The hand-written backward holds a query row in a MAX_HEAD_DIM register array: it refuses too.
+            using var gq = backend.AllocateBuffer(b * h * s * d);
+            using var gk = backend.AllocateBuffer(b * h * s * d);
+            using var gv = backend.AllocateBuffer(b * h * s * d);
+            Assert.Throws<NotSupportedException>(() => backend.FlashAttentionBackward(qb, qb, kb, vb, output, stats,
+                gq, gk, gv, b, h, s, s, d, scale, false, null, 0, rate, seed));
+        }
+
+        DirectGpuTensorEngine gpu;
+        try { gpu = new DirectGpuTensorEngine(); }
+        catch { Skip.If(true, "No GPU backend"); return; }
+        using (gpu)
+        {
+            Skip.IfNot(gpu.IsGpuAvailable, "No GPU available");
+            var qt = new Tensor<float>(Values(b * h * s * d, 1), new[] { b, h, s, d });
+            var kt = new Tensor<float>(Values(b * h * s * d, 2), new[] { b, h, s, d });
+            var vt = new Tensor<float>(Values(b * h * s * d, 3), new[] { b, h, s, d });
+            var expected = new CpuEngine().FlashAttention(qt, kt, vt, null, false, out _, null, rate, seed).ToArray()
+                .Select(x => (double)x).ToArray();
+            var actual = gpu.FlashAttention(qt, kt, vt, null, false, out _, null, rate, seed).ToArray();
+            AssertClose(expected, actual, 1e-5, "CUDA D160 dropout output");
+        }
+    }
 
     [SkippableFact]
     public void Hip_fused_attention_dropout_matches_cpu()

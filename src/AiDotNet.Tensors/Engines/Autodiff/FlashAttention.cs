@@ -743,16 +743,18 @@ public static class FlashAttention<T> where T : unmanaged
                             oSpan, qLen, kLen, Dv);
                     }
 
+                    // The keep scale is applied in double before the one rounding to float: scaling an already-rounded
+                    // float would lose a result the scale lifts back into range (a subnormal mean rounded to zero).
+                    // Rate zero multiplies by exactly 1, and a float quotient formed in double rounds to the same float.
+                    double keepScale = dropout.KeepScaleOrOne;
                     for (int ii = 0; ii < qLen; ii++)
                     {
                         float* oRowPtr = pO + oBase + (qStart + ii) * Dv;
                         float* oBlockRowPtr = pOBlock + ii * Dv;
                         for (int d = 0; d < Dv; d++)
                             oRowPtr[d] = wide is null
-                                ? (lRow[ii] == 0f ? 0f : oBlockRowPtr[d] / lRow[ii])
-                                : (float)wide[ii * Dv + d].Mean(wideMass[ii]);
-                        if (dropout.IsActive)
-                            for (int d = 0; d < Dv; d++) oRowPtr[d] *= (float)dropout.KeepScale;
+                                ? (lRow[ii] == 0f ? 0f : (float)((double)oBlockRowPtr[d] / lRow[ii] * keepScale))
+                                : (float)(wide[ii * Dv + d].Mean(wideMass[ii]) * keepScale);
                         pLse[lseBase + qStart + ii] = mRow[ii] + MathF.Log(lRow[ii] == 0f ? 1e-30f : lRow[ii]);
                     }
                 }
@@ -986,8 +988,14 @@ public static class FlashAttention<T> where T : unmanaged
                                 float p = pPBlock[ii * Bc + jj];
                                 if (p == 0f) continue;
                                 float* vRowPtr = pV + vBase + (kStart + jj) * Dv;
-                                float dP = FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv);
-                                if (dropout.IsActive) dP *= dropout.Factor(b, qStart + ii, kStart + jj);
+                                // A dropped key's dP is zero by definition; its dot product is never formed, so an
+                                // overflowing dO·V cannot turn into Inf·0 = NaN. dS below still runs: -p·dI is the
+                                // softmax contribution of the other keys.
+                                float dropFactor = dropout.IsActive ? dropout.Factor(b, qStart + ii, kStart + jj) : 1f;
+                                float dP = dropFactor == 0f
+                                    ? 0f
+                                    : FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv);
+                                if (dropout.IsActive) dP *= dropFactor;
                                 float dS = p * (dP - dI) * scale;
                                 if (dS == 0f) continue;
                                 float* kRowPtr = pK + kBase + (kStart + jj) * headDim;
@@ -1365,9 +1373,14 @@ public static class FlashAttention<T> where T : unmanaged
                             int vRow = vBase + (kStart + jj) * Dv;
                             double p = pBlock[ii * Bc + jj];
                             if (p == 0.0) continue;
+                            // A dropped key's dP is zero without forming dO·V (Inf·0 would be NaN); dS still runs.
+                            double dropFactor = dropout.IsActive ? dropout.FactorDouble(b, qStart + ii, kStart + jj) : 1.0;
                             double dP = 0.0;
-                            for (int d = 0; d < Dv; d++) dP += dO[dORow + d] * v[vRow + d];
-                            if (dropout.IsActive) dP *= dropout.FactorDouble(b, qStart + ii, kStart + jj);
+                            if (dropFactor != 0.0)
+                            {
+                                for (int d = 0; d < Dv; d++) dP += dO[dORow + d] * v[vRow + d];
+                                if (dropout.IsActive) dP *= dropFactor;
+                            }
                             double dS = p * (dP - dI) * scale;
                             int qRow = qBase + (qStart + ii) * headDim;
                             int kRow = kBase + (kStart + jj) * headDim;
@@ -1602,9 +1615,14 @@ public static class FlashAttention<T> where T : unmanaged
                         for (int jj = 0; jj < kLen; jj++)
                         {
                             int vRow = vBase + (kStart + jj) * Dv;
+                            // A dropped key's dP is zero without forming dO·V (Inf·0 would be NaN); dS still runs.
+                            double dropFactor = dropout.IsActive ? dropout.FactorDouble(b, qStart + ii, kStart + jj) : 1.0;
                             double dP = 0.0;
-                            for (int d = 0; d < Dv; d++) dP += ops.ToDouble(dO[dORow + d]) * ops.ToDouble(v[vRow + d]);
-                            if (dropout.IsActive) dP *= dropout.FactorDouble(b, qStart + ii, kStart + jj);
+                            if (dropFactor != 0.0)
+                            {
+                                for (int d = 0; d < Dv; d++) dP += ops.ToDouble(dO[dORow + d]) * ops.ToDouble(v[vRow + d]);
+                                if (dropout.IsActive) dP *= dropFactor;
+                            }
                             double p = pBlock[ii * Bc + jj];
                             double dS = p * (dP - dI) * scale;
                             int qRow = qBase + (qStart + ii) * headDim;

@@ -10,7 +10,7 @@ namespace AiDotNet.Tensors.Engines.Autodiff;
 /// </summary>
 /// <remarks>
 /// A weight is kept when its hash is at least <see cref="Threshold"/>, i.e. with probability <c>1 - rate</c>, and a
-/// kept weight is scaled by <c>1 / (1 - rate)</c> (inverted dropout), so the expected output equals the output
+/// kept weight is scaled by the reciprocal of that probability, <c>1 / (1 - rate)</c> to within 2^-32 (inverted dropout), so the expected output equals the output
 /// without dropout. The GPU kernels carry exact copies of <see cref="Hash"/>; keep them in step.
 /// </remarks>
 internal static class AttentionDropoutMask
@@ -44,8 +44,20 @@ internal static class AttentionDropoutMask
         return t >= 4294967295.0 ? 4294967295u : (uint)t;
     }
 
-    /// <summary>The factor a kept weight is multiplied by, <c>1 / (1 - rate)</c>.</summary>
-    internal static double KeepScale(double rate) => rate > 0 ? 1.0 / (1.0 - rate) : 1.0;
+    /// <summary>
+    /// The factor a kept weight is multiplied by: the reciprocal of the probability the mask actually keeps a weight,
+    /// <c>2^32 / (2^32 - Threshold)</c>, which is <c>1 / (1 - rate)</c> to within the mask's 2^-32 resolution.
+    /// </summary>
+    /// <remarks>
+    /// Derived from the quantized threshold, not from the rate, so the expected multiplier stays exactly 1 for every
+    /// rate. A rate within 2^-32 of 1 saturates the threshold (one hash in 2^32 is kept); <c>1 / (1 - rate)</c> would
+    /// then be about 1e11 for rate 0.99999999999 and the expected multiplier about 23 instead of 1.
+    /// </remarks>
+    internal static double KeepScale(double rate)
+    {
+        uint threshold = Threshold(rate);
+        return threshold == 0 ? 1.0 : 4294967296.0 / (4294967296.0 - threshold);
+    }
 
     /// <summary>Rejects a rate outside [0, 1).</summary>
     internal static void Validate(double rate, string paramName)

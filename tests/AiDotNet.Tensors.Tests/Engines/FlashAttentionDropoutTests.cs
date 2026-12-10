@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
+using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -256,5 +257,184 @@ public sealed class FlashAttentionDropoutTests
         Near(expected.GradQ, Read(grads[qt]), 1e-3, "dQ");
         Near(expected.GradK, Read(grads[kt]), 1e-3, "dK");
         Near(expected.GradV, Read(grads[vt]), 1e-3, "dV");
+    }
+
+    // ── Review regressions (#1945) ───────────────────────────────────────────────────────────────
+
+    [Theory]
+    [InlineData(0.99999999999)]        // threshold saturates: one hash in 2^32 kept
+    [InlineData(0.9999999997)]         // within a few hashes of saturation
+    [InlineData(0.3)]
+    [InlineData(0.5)]
+    public void KeepScale_IsTheReciprocalOfTheMasksKeepProbability(double rate)
+    {
+        var drop = new AttentionDropout(rate, 1UL);
+        double keepProbability = (4294967296.0 - drop.Threshold) / 4294967296.0;
+        // The expected multiplier E[factor] = P(keep) · scale must be 1 for every rate, not ~23 near rate 1.
+        Assert.Equal(1.0, keepProbability * drop.KeepScale, 12);
+        // Away from the resolution limit it is still 1 / (1 - rate) to within 2^-32.
+        if (rate < 0.9) Assert.True(Math.Abs(drop.KeepScale * (1 - rate) - 1) < 1e-8, $"scale {drop.KeepScale}");
+    }
+
+    [Fact]
+    public void KeepScale_NearOne_StaysBoundedByTheMaskResolution()
+    {
+        var drop = new AttentionDropout(0.99999999999, 1UL);
+        Assert.Equal(uint.MaxValue, drop.Threshold);
+        Assert.Equal(4294967296.0, drop.KeepScale);
+    }
+
+    [Fact]
+    public void Forward_AppliesTheKeepScaleBeforeRoundingToFloat()
+    {
+        // Q = K = 0: uniform weights 1/4. Only key 0 survives at seed 4, rate 0.75, so the output is
+        // V[0] / 4 · 4 = float.Epsilon; rounding V[0] / 4 to float first would give 0.
+        const double rate = 0.75;
+        ulong seed = 0;
+        var drop = new AttentionDropout(rate, 0);
+        for (; seed < 4096; seed++)
+        {
+            drop = new AttentionDropout(rate, seed);
+            if (drop.Keeps(0, 0, 0) && !drop.Keeps(0, 0, 1) && !drop.Keeps(0, 0, 2) && !drop.Keeps(0, 0, 3)) break;
+        }
+        Assert.True(seed < 4096, "no seed keeps only key 0");
+        var q = new Tensor<float>(new float[4], new[] { 1, 1, 1, 4 });
+        var k = new Tensor<float>(new float[16], new[] { 1, 1, 4, 4 });
+        var vData = new float[16];
+        vData[0] = float.Epsilon;
+        var v = new Tensor<float>(vData, new[] { 1, 1, 4, 4 });
+        var output = _engine.FlashAttention(q, k, v, 1.0, false, out _, null, rate, seed).ToArray();
+        Assert.Equal(float.Epsilon, output[0]);
+    }
+
+    [Fact]
+    public void Backward_DroppedKeyWithOverflowingValue_HasNoNaN()
+    {
+        // One key, dropped: forward is 0. dO·V overflows (2 · MaxValue), and Inf · 0 would be NaN in dQ and dK.
+        const double rate = 0.5;
+        ulong seed = 0;
+        for (; seed < 4096 && new AttentionDropout(rate, seed).Keeps(0, 0, 0); seed++) { }
+        Assert.True(seed < 4096, "no seed drops the only key");
+
+        void Check<T>(T max, T two)
+        {
+            var q = new Tensor<T>(new T[1], new[] { 1, 1, 1, 1 });
+            var k = new Tensor<T>(new T[1], new[] { 1, 1, 1, 1 });
+            var v = new Tensor<T>(new[] { max }, new[] { 1, 1, 1, 1 });
+            var dO = new Tensor<T>(new[] { two }, new[] { 1, 1, 1, 1 });
+            var output = _engine.FlashAttention(q, k, v, 1.0, false, out var stats, null, rate, seed);
+            _engine.FlashAttentionBackward(dO, q, k, v, output, stats, 1.0, false,
+                out var gq, out var gk, out var gv, null, rate, seed);
+            foreach (var g in new[] { gq, gk, gv })
+                foreach (var x in g.Cast<double>().ToArray())
+                    Assert.False(double.IsNaN(x), $"{typeof(T).Name}: NaN gradient");
+        }
+        Check(float.MaxValue, 2f);
+        Check(double.MaxValue, 2.0);
+    }
+
+#if NET5_0_OR_GREATER
+    [Fact]
+    public void HalfBackward_UsesDoublePrecisionStatistics()
+    {
+        // Q = [100], K = [100, 100]: scores 10000 and 10000, log-sum-exp 10000 + log 2, which Half rounds to 10000.
+        // Rebuilt from that rounded statistic each weight is 1 instead of 0.5 and dV doubles.
+        const double rate = 0.5;
+        const ulong seed = 0;
+        var drop = new AttentionDropout(rate, seed);
+        var q = new Tensor<Half>(new[] { (Half)100 }, new[] { 1, 1, 1, 1 });
+        var k = new Tensor<Half>(new[] { (Half)100, (Half)100 }, new[] { 1, 1, 2, 1 });
+        var v = new Tensor<Half>(new[] { (Half)1, (Half)1 }, new[] { 1, 1, 2, 1 });
+        var dO = new Tensor<Half>(new[] { (Half)1 }, new[] { 1, 1, 1, 1 });
+        var output = _engine.FlashAttention(q, k, v, 1.0, false, out var stats, null, rate, seed);
+        _engine.FlashAttentionBackward(dO, q, k, v, output, stats, 1.0, false,
+            out _, out _, out var gv, null, rate, seed);
+        var got = gv.Cast<double>().ToArray();
+        for (int j = 0; j < 2; j++)
+            Assert.Equal(0.5 * drop.FactorDouble(0, 0, j), got[j], 3);
+    }
+#endif
+
+    [Fact]
+    public void Compiled_EachStepDrawsTheNextSeedsMask_AndIsNeverGraphCaptured()
+    {
+        const int b = 1, h = 2, s = 3, d = 4;
+        const double rate = 0.25;
+        const ulong seed = 7UL;
+        var prior = AiDotNetEngine.Current;
+        AiDotNetEngine.Current = _engine;
+        try
+        {
+            var q = Make<double>(Random(b * h * s * d, 21), b, h, s, d);
+            var k = Make<double>(Random(b * h * s * d, 22), b, h, s, d);
+            var v = Make<double>(Random(b * h * s * d, 23), b, h, s, d);
+            var parameters = new[] { q, k, v };
+
+            Dictionary<Tensor<double>, double[]> Eager(ulong at)
+            {
+                using var tape = new GradientTape<double>();
+                var o = _engine.FlashAttention(q, k, v, null, false, out _, null, rate, at);
+                var g = tape.ComputeGradients(_engine.ReduceSum(o, null), parameters);
+                var r = new Dictionary<Tensor<double>, double[]>();
+                foreach (var p in parameters) r[p] = g[p].ToArray();
+                return r;
+            }
+
+            // The test only discriminates if consecutive seeds' masks give different gradients.
+            var atSeed = Eager(seed);
+            var atNext = Eager(CpuEngine.NextAttentionDropoutSeed(seed));
+            Assert.Contains(parameters, p => !System.Linq.Enumerable.SequenceEqual(atSeed[p], atNext[p]));
+
+            ICompiledTrainingPlan<double> plan;
+            using (var scope = GraphMode.EnableTraining(parameters))
+            {
+                var traced = _engine.FlashAttention(q, k, v, null, false, out _, null, rate, seed);
+                var node = Assert.IsType<LazyNode<double>>(traced.LazySource);
+                Assert.True(node.ReplaysHostState, "the seed-advancing replay must keep the plan out of CUDA graph capture");
+                _engine.ReduceSum(traced, null);
+                plan = scope.CompileTraining(parameters);
+            }
+            using (plan)
+            {
+                // Each Step() draws the next seed of the SplitMix64 sequence from the traced seed (compilation may
+                // itself consume one replay), and its gradient is the tape's at exactly that seed's mask.
+                double MaxDiff(Dictionary<Tensor<double>, double[]> want)
+                {
+                    double worst = 0;
+                    for (int i = 0; i < parameters.Length; i++)
+                    {
+                        var got = plan.Gradients[i].ToArray();
+                        for (int j = 0; j < got.Length; j++)
+                            worst = Math.Max(worst, Math.Abs(got[j] - want[parameters[i]][j]));
+                    }
+                    return worst;
+                }
+
+                plan.Step();
+                ulong stepSeed = seed;
+                int draws = 0;
+                while (draws < 4)
+                {
+                    stepSeed = CpuEngine.NextAttentionDropoutSeed(stepSeed);
+                    draws++;
+                    if (MaxDiff(Eager(stepSeed)) <= 1e-12) break;
+                }
+                Assert.True(MaxDiff(Eager(stepSeed)) <= 1e-12,
+                    "the first step's gradient matches no mask among the next four seeds of the traced seed");
+
+                for (int step = 1; step < 3; step++)
+                {
+                    plan.Step();
+                    stepSeed = CpuEngine.NextAttentionDropoutSeed(stepSeed);
+                    var want = Eager(stepSeed);
+                    for (int i = 0; i < parameters.Length; i++)
+                        Near(want[parameters[i]], plan.Gradients[i].ToArray(), 1e-12, $"step {step} grad {i}");
+                }
+            }
+        }
+        finally
+        {
+            AiDotNetEngine.Current = prior;
+        }
     }
 }

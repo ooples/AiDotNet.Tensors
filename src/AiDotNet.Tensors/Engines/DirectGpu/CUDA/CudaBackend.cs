@@ -11477,6 +11477,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         IGpuBuffer output, IGpuBuffer softmaxStats, int batch, int numHeads, int seqQ, int seqK, int headDim, float scale,
         bool isCausal, IGpuBuffer? attentionBias, int biasBatchStride, Autodiff.AttentionDropout dropout)
     {
+        // Past MAX_HEAD_DIM the kernel returns before writing the output or the statistics; refuse the launch so the
+        // engine falls back instead of returning unwritten buffers.
+        if (headDim > FlashAttentionMaxHeadDim)
+            throw new NotSupportedException(
+                $"CUDA flash_attention_v2 supports head dimensions up to {FlashAttentionMaxHeadDim} (got {headDim}); the engine falls back to the CPU FlashAttention.");
         var kernel = _kernelCache["flash_attention_v2"];
         uint dropThreshold = dropout.Threshold, dropSeedLo = dropout.SeedLo, dropSeedHi = dropout.SeedHi;
         float dropKeepScale = (float)dropout.KeepScale;
@@ -11558,6 +11563,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         bool isCausal, IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
 
     {
+        // The backward kernels hold a query row in a MAX_HEAD_DIM register array; a wider head would overrun it.
+        if (headDim > FlashAttentionMaxHeadDim)
+            throw new NotSupportedException(
+                $"CUDA FlashAttention backward supports head dimensions up to {FlashAttentionMaxHeadDim} (got {headDim}); the engine falls back to the CPU FlashAttention backward.");
         int causalFlag = isCausal ? 1 : 0;
         int hasBias = attentionBias is not null ? 1 : 0;
         IntPtr biasPtr = attentionBias is not null ? attentionBias.Handle : IntPtr.Zero;

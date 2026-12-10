@@ -33222,10 +33222,21 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         if (typeof(T) == typeof(float)) return Run<float>();
         if (typeof(T) == typeof(double)) return Run<double>();
+        // The saved output and log-sum-exp were rounded to T (a Half log-sum-exp of 10000 + log 2 rounds to 10000), and
+        // widening them cannot restore what was lost: the probabilities rebuilt from a rounded statistic are wrong. So
+        // the forward reruns in double on the same inputs and mask, and the backward reads its exact output and
+        // statistics; the saved T copies are not used.
+        var qD = query.Cast<double>();
+        var kD = key.Cast<double>();
+        var vD = value.Cast<double>();
+        var biasD = attentionBias?.Cast<double>();
+        var forward = Autodiff.FlashAttention<double>.ForwardCore(
+            qD, kD, vD, blockSizeQ: 0, blockSizeKV: 0, scale, isCausal,
+            queryOffset: 0, biasD, requireCausalWindowWithinKeys: false, dropout);
         var d = Autodiff.FlashAttention<double>.BackwardCore(
-            gradOutput.Cast<double>(), query.Cast<double>(), key.Cast<double>(), value.Cast<double>(),
-            output.Cast<double>(), softmaxStats.Cast<double>(), blockSizeQ: 0, blockSizeKV: 0, scale, isCausal,
-            queryOffset: 0, attentionBias?.Cast<double>(), dropout, requireCausalWindowWithinKeys: false);
+            gradOutput.Cast<double>(), qD, kD, vD,
+            forward.Output, forward.LogSumExp, blockSizeQ: 0, blockSizeKV: 0, scale, isCausal,
+            queryOffset: 0, biasD, dropout, requireCausalWindowWithinKeys: false);
         return (d.GradQuery.Cast<T>(), d.GradKey.Cast<T>(), d.GradValue.Cast<T>());
     }
 
@@ -33369,6 +33380,10 @@ public partial class CpuEngine : ITensorLevelEngine
                     },
                     BackwardFunctions<T>.FlashAttentionBackward,
                     savedState);
+                // The replay advances the dropout seed on the host every step; a captured CUDA graph would skip that
+                // closure and replay the capture-time mask forever, so a plan holding this node is never captured.
+                if (capturedRate > 0 && lazyResult.LazySource is LazyNode<T> dropoutNode)
+                    dropoutNode.ReplaysHostState = true;
 
                 // Mirror eager output bytes into the lazy result so any caller
                 // that uses the returned tensor's data BEFORE plan.Step() sees

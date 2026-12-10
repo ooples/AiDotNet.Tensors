@@ -148,7 +148,8 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         IntPtr biasPointer = attentionBias?.Pointer ?? IntPtr.Zero;
         uint dropThreshold = dropout.Threshold, dropSeedLo = dropout.SeedLo, dropSeedHi = dropout.SeedHi;
         float dropKeepScale = (float)dropout.KeepScale;
-        void** gradKeyValueArguments = stackalloc void*[12];
+        // Eight tensors, the optional bias pointer and four dropout scalars: 13 slots when both are baked in.
+        void** gradKeyValueArguments = stackalloc void*[8 + 1 + 4];
         gradKeyValueArguments[0] = &go;
         gradKeyValueArguments[1] = &q;
         gradKeyValueArguments[2] = &k;
@@ -173,7 +174,8 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
             (uint)(WarpsPerBlock * 32), 1, 1, 0, gradKeyValueArguments);
 
         IntPtr gq = gradQuery.Pointer;
-        void** gradQueryArguments = stackalloc void*[11];
+        // Seven tensors, the optional bias pointer and four dropout scalars: 12 slots when both are baked in.
+        void** gradQueryArguments = stackalloc void*[7 + 1 + 4];
         gradQueryArguments[0] = &go;
         gradQueryArguments[1] = &q;
         gradQueryArguments[2] = &k;
