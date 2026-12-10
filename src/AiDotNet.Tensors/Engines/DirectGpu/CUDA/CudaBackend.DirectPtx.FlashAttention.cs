@@ -15,10 +15,10 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 /// </summary>
 public sealed partial class CudaBackend
 {
-    private readonly Dictionary<(int HeadDimension, bool IsCausal, bool Fp16Accumulate), PtxFlashAttentionKernel>
+    private readonly Dictionary<(int HeadDimension, bool IsCausal, bool Fp16Accumulate, bool Dropout), PtxFlashAttentionKernel>
         _directPtxFlashAttentionKernels = new();
     // Specializations whose build failed (JIT rejection, register or local-memory budget): not retried on every call.
-    private readonly Dictionary<(int HeadDimension, bool IsCausal, bool Fp16Accumulate), string> _directPtxFlashAttentionFailed = new();
+    private readonly Dictionary<(int HeadDimension, bool IsCausal, bool Fp16Accumulate, bool Dropout), string> _directPtxFlashAttentionFailed = new();
     private long _directPtxFlashAttentionDispatchCount;
 
     /// <summary>Flash-attention forward launches on this backend (test and diagnostics hook).</summary>
@@ -40,8 +40,11 @@ public sealed partial class CudaBackend
         float scale,
         bool isCausal,
         int causalQueryOffset = 0,
-        bool reducedPrecisionRequested = false)
+        bool reducedPrecisionRequested = false,
+        double dropoutRate = 0.0,
+        ulong dropoutSeed = 0)
     {
+        var dropout = new Autodiff.AttentionDropout(dropoutRate, dropoutSeed);
         // The direct-PTX attention opt-in, or a caller that already chose FP16 (autocast, FP16 activations).
         if (!(_directPtxAttentionOptedIn || reducedPrecisionRequested) || !IsAvailable || _ccMajor < 8)
             return false;
@@ -83,7 +86,7 @@ public sealed partial class CudaBackend
             EnsureContextCurrent();
             lock (_directPtxLock)
             {
-                var key = (headDimension, isCausal, fp16Accumulate);
+                var key = (headDimension, isCausal, fp16Accumulate, dropout.IsActive);
                 if (_directPtxFlashAttentionFailed.TryGetValue(key, out var buildError))
                 {
                     DirectPtxLastError = buildError;
@@ -101,7 +104,7 @@ public sealed partial class CudaBackend
                     try
                     {
                         kernel = new PtxFlashAttentionKernel(_directPtxRuntime, headDimension, isCausal, fp16Accumulate,
-                            emitStats: true);
+                            emitStats: true, dropout: dropout.IsActive);
                     }
                     catch (Exception ex) when (ex is InvalidOperationException or ArgumentException
                                                    or NotSupportedException or PlatformNotSupportedException)
@@ -115,7 +118,7 @@ public sealed partial class CudaBackend
                 lock (GpuDispatchLock)
                     kernel.Launch(queryHalf.Handle, keyHalf.Handle, valueHalf.Handle, outputFloat.Handle,
                         softmaxStatsFloat.Handle, batch, queryHeads, keyValueHeads, querySequence, keyValueSequence,
-                        scale, causalQueryOffset);
+                        scale, causalQueryOffset, dropout: dropout);
             }
             System.Threading.Interlocked.Increment(ref _directPtxFlashAttentionDispatchCount);
             DirectPtxLastError = null;

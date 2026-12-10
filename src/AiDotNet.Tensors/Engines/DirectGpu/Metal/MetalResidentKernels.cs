@@ -1458,19 +1458,33 @@ kernel void attention_backward_serial(
     }
 }
 
+// Fused attention dropout (AiDotNet.Tensors.Engines.Autodiff.AttentionDropoutMask): weight (row, col) of slice
+// b * heads + h is kept when the hash reaches the threshold (rate * 2^32); every backend carries this same hash.
+inline uint attn_drop_mix(uint x) { x ^= x >> 16; x *= 0x85EBCA6Bu; x ^= x >> 13; x *= 0xC2B2AE35u; x ^= x >> 16; return x; }
+// The multiplier Z: keepScale when kept, 0 when dropped, exactly 1 with dropout off.
+inline float attn_drop_factor(uint threshold, uint lo, uint hi, float keepScale, uint slice, uint row, uint col)
+{
+    if (threshold == 0u) return 1.0f;
+    uint h = lo ^ attn_drop_mix(hi + slice * 0x9E3779B1u);
+    h = attn_drop_mix(h ^ (row * 0x85EBCA77u));
+    h = attn_drop_mix(h ^ (col * 0xC2B2AE3Du));
+    return h >= threshold ? keepScale : 0.0f;
+}
+
 kernel void flash_attention_forward_serial(
     device const float* query [[buffer(0)]], device const float* key [[buffer(1)]], device const float* value [[buffer(2)]],
     device float* output [[buffer(3)]], device float* stats [[buffer(4)]], device const float* bias [[buffer(5)]],
     constant uint& batch [[buffer(6)]], constant uint& heads [[buffer(7)]], constant uint& queryLength [[buffer(8)]], constant uint& keyLength [[buffer(9)]], constant uint& dimension [[buffer(10)]],
-    constant uint& scaleBits [[buffer(11)]], constant uint& causal [[buffer(12)]], constant uint& hasBias [[buffer(13)]], constant uint& biasBatchStride [[buffer(14)]], uint gid [[thread_position_in_grid]])
+    constant uint& scaleBits [[buffer(11)]], constant uint& causal [[buffer(12)]], constant uint& hasBias [[buffer(13)]], constant uint& biasBatchStride [[buffer(14)]],
+    constant uint& dropThreshold [[buffer(15)]], constant uint& dropSeedLo [[buffer(16)]], constant uint& dropSeedHi [[buffer(17)]], constant uint& dropKeepScaleBits [[buffer(18)]], uint gid [[thread_position_in_grid]])
 {
-    if (gid != 0u) return; float scale = as_type<float>(scaleBits);
+    if (gid != 0u) return; float scale = as_type<float>(scaleBits), keepScale = as_type<float>(dropKeepScaleBits);
     for (uint b = 0; b < batch; ++b) for (uint h = 0; h < heads; ++h) { uint queryOffset = (b * heads + h) * queryLength * dimension, keyOffset = (b * heads + h) * keyLength * dimension, statsOffset = (b * heads + h) * queryLength, biasOffset = b * biasBatchStride + h * queryLength * keyLength;
         for (uint i = 0; i < queryLength; ++i) { float maximum = -INFINITY;
             for (uint j = 0; j < keyLength; ++j) if (causal == 0u || j <= i) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (hasBias != 0u) score += bias[biasOffset + i * keyLength + j]; maximum = max(maximum, score); }
             float sumExp = 0.0f; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || j <= i) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (hasBias != 0u) score += bias[biasOffset + i * keyLength + j]; sumExp += exp(score - maximum); }
             stats[statsOffset + i] = maximum + log(sumExp);
-            for (uint d = 0; d < dimension; ++d) { float sum = 0.0f; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || j <= i) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (hasBias != 0u) score += bias[biasOffset + i * keyLength + j]; sum += (exp(score - maximum) / sumExp) * value[keyOffset + j * dimension + d]; } output[queryOffset + i * dimension + d] = sum; }
+            for (uint d = 0; d < dimension; ++d) { float sum = 0.0f; for (uint j = 0; j < keyLength; ++j) if (causal == 0u || j <= i) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (hasBias != 0u) score += bias[biasOffset + i * keyLength + j]; sum += (exp(score - maximum) / sumExp) * attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, keepScale, b * heads + h, i, j) * value[keyOffset + j * dimension + d]; } output[queryOffset + i * dimension + d] = sum; }
         }
     }
 }
@@ -1479,15 +1493,17 @@ kernel void flash_attention_backward_serial(
     device const float* gradOutput [[buffer(0)]], device const float* query [[buffer(1)]], device const float* key [[buffer(2)]], device const float* value [[buffer(3)]],
     device const float* stats [[buffer(4)]], device const float* bias [[buffer(5)]], device float* gradQuery [[buffer(6)]], device float* gradKey [[buffer(7)]], device float* gradValue [[buffer(8)]],
     constant uint& batch [[buffer(9)]], constant uint& heads [[buffer(10)]], constant uint& queryLength [[buffer(11)]], constant uint& keyLength [[buffer(12)]], constant uint& dimension [[buffer(13)]],
-    constant uint& scaleBits [[buffer(14)]], constant uint& causal [[buffer(15)]], constant uint& hasBias [[buffer(16)]], constant uint& biasBatchStride [[buffer(17)]], uint gid [[thread_position_in_grid]])
+    constant uint& scaleBits [[buffer(14)]], constant uint& causal [[buffer(15)]], constant uint& hasBias [[buffer(16)]], constant uint& biasBatchStride [[buffer(17)]],
+    constant uint& dropThreshold [[buffer(18)]], constant uint& dropSeedLo [[buffer(19)]], constant uint& dropSeedHi [[buffer(20)]], constant uint& dropKeepScaleBits [[buffer(21)]], uint gid [[thread_position_in_grid]])
 {
-    if (gid != 0u) return; float scale = as_type<float>(scaleBits); uint queryCount = batch * heads * queryLength * dimension, keyCount = batch * heads * keyLength * dimension;
+    // Dropout (Z = mask * keepScale): dV += Z P dO, D = dO . O with O = sum Z P V, dS = P (Z dP - D) scale.
+    if (gid != 0u) return; float scale = as_type<float>(scaleBits), keepScale = as_type<float>(dropKeepScaleBits); uint queryCount = batch * heads * queryLength * dimension, keyCount = batch * heads * keyLength * dimension;
     for (uint i = 0; i < queryCount; ++i) gradQuery[i] = 0.0f; for (uint i = 0; i < keyCount; ++i) { gradKey[i] = 0.0f; gradValue[i] = 0.0f; }
     for (uint b = 0; b < batch; ++b) for (uint h = 0; h < heads; ++h) { uint queryOffset = (b * heads + h) * queryLength * dimension, keyOffset = (b * heads + h) * keyLength * dimension, statsOffset = (b * heads + h) * queryLength, biasOffset = b * biasBatchStride + h * queryLength * keyLength;
         for (uint i = 0; i < queryLength; ++i) { float lse = stats[statsOffset + i];
-            for (uint j = 0; j < keyLength; ++j) { float weight = 0.0f; if (causal == 0u || j <= i) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (hasBias != 0u) score += bias[biasOffset + i * keyLength + j]; weight = exp(score - lse); } for (uint d = 0; d < dimension; ++d) gradValue[keyOffset + j * dimension + d] += weight * gradOutput[queryOffset + i * dimension + d]; }
-            float dot = 0.0f; for (uint d = 0; d < dimension; ++d) { float sum = 0.0f; for (uint j = 0; j < keyLength; ++j) { float weight = 0.0f; if (causal == 0u || j <= i) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (hasBias != 0u) score += bias[biasOffset + i * keyLength + j]; weight = exp(score - lse); } sum += weight * value[keyOffset + j * dimension + d]; } dot += gradOutput[queryOffset + i * dimension + d] * sum; }
-            for (uint j = 0; j < keyLength; ++j) { float weight = 0.0f; if (causal == 0u || j <= i) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (hasBias != 0u) score += bias[biasOffset + i * keyLength + j]; weight = exp(score - lse); } float gradWeight = 0.0f; for (uint d = 0; d < dimension; ++d) gradWeight += gradOutput[queryOffset + i * dimension + d] * value[keyOffset + j * dimension + d]; float gradScore = weight * (gradWeight - dot) * scale; for (uint d = 0; d < dimension; ++d) { gradQuery[queryOffset + i * dimension + d] += gradScore * key[keyOffset + j * dimension + d]; gradKey[keyOffset + j * dimension + d] += gradScore * query[queryOffset + i * dimension + d]; } }
+            for (uint j = 0; j < keyLength; ++j) { float weight = 0.0f; if (causal == 0u || j <= i) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (hasBias != 0u) score += bias[biasOffset + i * keyLength + j]; weight = exp(score - lse) * attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, keepScale, b * heads + h, i, j); } for (uint d = 0; d < dimension; ++d) gradValue[keyOffset + j * dimension + d] += weight * gradOutput[queryOffset + i * dimension + d]; }
+            float dot = 0.0f; for (uint d = 0; d < dimension; ++d) { float sum = 0.0f; for (uint j = 0; j < keyLength; ++j) { float weight = 0.0f; if (causal == 0u || j <= i) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (hasBias != 0u) score += bias[biasOffset + i * keyLength + j]; weight = exp(score - lse) * attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, keepScale, b * heads + h, i, j); } sum += weight * value[keyOffset + j * dimension + d]; } dot += gradOutput[queryOffset + i * dimension + d] * sum; }
+            for (uint j = 0; j < keyLength; ++j) { float weight = 0.0f; if (causal == 0u || j <= i) { float score = resident_attention_dot(query, key, queryOffset + i * dimension, keyOffset + j * dimension, dimension) * scale; if (hasBias != 0u) score += bias[biasOffset + i * keyLength + j]; weight = exp(score - lse); } float gradWeight = 0.0f; for (uint d = 0; d < dimension; ++d) gradWeight += gradOutput[queryOffset + i * dimension + d] * value[keyOffset + j * dimension + d]; float gradScore = weight * (gradWeight * attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, keepScale, b * heads + h, i, j) - dot) * scale; for (uint d = 0; d < dimension; ++d) { gradQuery[queryOffset + i * dimension + d] += gradScore * key[keyOffset + j * dimension + d]; gradKey[keyOffset + j * dimension + d] += gradScore * query[queryOffset + i * dimension + d]; } }
         }
     }
 }

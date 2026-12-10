@@ -2478,7 +2478,8 @@ public sealed partial class CudaBackend
         float scale,
         bool isCausal,
         IGpuBuffer? attentionBias,
-        int biasBatchStride = 0)
+        int biasBatchStride = 0,
+        Autodiff.AttentionDropout dropout = default)
     {
         if (!IsDirectPtxFlashAttentionBackwardEnabled) return false;
         if (headDimension != PtxFlashAttentionBackwardD64Kernel.HeadDimension)
@@ -2550,7 +2551,7 @@ public sealed partial class CudaBackend
             EnsureContextCurrent();
             var keyShape = new DirectPtxFlashAttentionBackwardKey(
                 batch, heads, querySequence, keyValueSequence, isCausal,
-                PtxCompat.SingleToInt32Bits(scale), bakedBiasBatchStride);
+                PtxCompat.SingleToInt32Bits(scale), bakedBiasBatchStride, dropout.IsActive);
             lock (_directPtxLock)
             {
                 if (capturing && !_directPtxFlashAttentionBackwardKernels.TryGetValue(keyShape, out _))
@@ -2576,7 +2577,8 @@ public sealed partial class CudaBackend
                         DirectPtxTensorView.Create(gradQuery, kernel.Blueprint.Tensors[6]),
                         DirectPtxTensorView.Create(gradKey, kernel.Blueprint.Tensors[7]),
                         DirectPtxTensorView.Create(gradValue, kernel.Blueprint.Tensors[8]),
-                        biasView);
+                        biasView,
+                        dropout);
             }
             System.Threading.Interlocked.Increment(ref _directPtxFlashAttentionBackwardDispatchCount);
             DirectPtxLastError = null;
@@ -2607,7 +2609,7 @@ public sealed partial class CudaBackend
         _directPtxFlashAttentionBackwardKernels.GetOrAdd(key, () =>
             new PtxFlashAttentionBackwardD64Kernel(
                 _directPtxRuntime!, key.Batch, key.Heads, key.QuerySequence,
-                key.KeyValueSequence, scale, key.IsCausal, key.BiasBatchStride));
+                key.KeyValueSequence, scale, key.IsCausal, key.BiasBatchStride, key.HasDropout));
 
     internal bool PrewarmDirectPtxFlashAttentionBackwardD64(
         int batch,
@@ -2616,7 +2618,8 @@ public sealed partial class CudaBackend
         int keyValueSequence,
         float scale,
         bool isCausal,
-        int biasBatchStride = -1)
+        int biasBatchStride = -1,
+        bool hasDropout = false)
     {
         if (!IsDirectPtxFlashAttentionBackwardEnabled) return false;
         try
@@ -2632,7 +2635,7 @@ public sealed partial class CudaBackend
                 _directPtxRuntime ??= new DirectPtxRuntime(_cudaContext, _mainStream);
                 var key = new DirectPtxFlashAttentionBackwardKey(
                     batch, heads, querySequence, keyValueSequence, isCausal,
-                    PtxCompat.SingleToInt32Bits(scale), biasBatchStride);
+                    PtxCompat.SingleToInt32Bits(scale), biasBatchStride, hasDropout);
                 _ = GetOrCreateFlashAttentionBackwardKernel(key, scale);
             }
             DirectPtxLastError = null;
@@ -2654,13 +2657,14 @@ public sealed partial class CudaBackend
         bool isCausal,
         out DirectPtxKernelAudit gradQueryAudit,
         out DirectPtxKernelAudit gradKeyValueAudit,
-        int biasBatchStride = -1)
+        int biasBatchStride = -1,
+        bool hasDropout = false)
     {
         lock (_directPtxLock)
         {
             var key = new DirectPtxFlashAttentionBackwardKey(
                 batch, heads, querySequence, keyValueSequence, isCausal,
-                PtxCompat.SingleToInt32Bits(scale), biasBatchStride);
+                PtxCompat.SingleToInt32Bits(scale), biasBatchStride, hasDropout);
             if (_directPtxFlashAttentionBackwardKernels.TryGetValue(key, out var kernel))
             {
                 gradQueryAudit = kernel.GradQueryAudit;
@@ -6960,7 +6964,8 @@ public sealed partial class CudaBackend
         int KeyValueSequence,
         bool IsCausal,
         int ScaleBits,
-        int BiasBatchStride);
+        int BiasBatchStride,
+        bool HasDropout);
     private readonly record struct DirectPtxComplexMultiplyKey(int NumPairs);
     private readonly record struct DirectPtxMseLossKey(int Rows, int Columns);
     private readonly record struct DirectPtxQkvRopeCacheKey(

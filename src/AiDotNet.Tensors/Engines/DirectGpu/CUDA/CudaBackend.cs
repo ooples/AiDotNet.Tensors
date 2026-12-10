@@ -11246,7 +11246,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         {
             using var softmaxStats = AllocateBuffer(checked(batch * numHeads * seqQ));
             LaunchFlashAttentionV2Kernel(query, key, value, output, softmaxStats, batch, numHeads, seqQ, seqK, headDim,
-                scale, isCausal, null, 0);
+                scale, isCausal, null, 0, default);
             return;
         }
 
@@ -11452,19 +11452,21 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     public unsafe void FlashAttentionV2(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer output, IGpuBuffer softmaxStats,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+        IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
     {
         if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         using var _ = PushContext();
         // #890 phase 4d: the declared attention program (materialised scores, 1.4-9.8x the fused kernel on a GTX
         // 1660 Ti), with the row log-sum-exp as softmaxStats. Not with a bias, nor causal across unequal lengths: the
         // flash kernel's causal rule (key <= query) has no offset, the declared one aligns the last query and key.
-        if (attentionBias is null && (!isCausal || seqQ == seqK) &&
+        var dropout = new Autodiff.AttentionDropout(dropoutRate, dropoutSeed);
+        // The declared program materializes the weights and has no dropout; the flash kernel fuses it.
+        if (attentionBias is null && !dropout.IsActive && (!isCausal || seqQ == seqK) &&
             TryDeclaredAttention(query, key, value, output, null, null, batch, numHeads, numHeads, seqQ, seqK, headDim,
                 scale, isCausal, maskMode: 0, softcap: 0f, stats: softmaxStats))
             return;
         LaunchFlashAttentionV2Kernel(query, key, value, output, softmaxStats, batch, numHeads, seqQ, seqK, headDim, scale,
-            isCausal, attentionBias, biasBatchStride);
+            isCausal, attentionBias, biasBatchStride, dropout);
     }
 
     // flash_attention_v2's MAX_HEAD_DIM (CudaAttentionKernels): past it the kernel returns without writing.
@@ -11473,16 +11475,18 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // The hand-written flash forward itself, without FlashAttentionV2's declared route in front of it.
     private unsafe void LaunchFlashAttentionV2Kernel(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer output, IGpuBuffer softmaxStats, int batch, int numHeads, int seqQ, int seqK, int headDim, float scale,
-        bool isCausal, IGpuBuffer? attentionBias, int biasBatchStride)
+        bool isCausal, IGpuBuffer? attentionBias, int biasBatchStride, Autodiff.AttentionDropout dropout)
     {
         var kernel = _kernelCache["flash_attention_v2"];
+        uint dropThreshold = dropout.Threshold, dropSeedLo = dropout.SeedLo, dropSeedHi = dropout.SeedHi;
+        float dropKeepScale = (float)dropout.KeepScale;
         uint gridX = (uint)((seqQ + 31) / 32);
         uint gridY = (uint)Math.Min((long)(batch * numHeads), MaxGridDimY);
         int causalFlag = isCausal ? 1 : 0;
         int hasBias = attentionBias is not null ? 1 : 0;
         IntPtr biasPtr = attentionBias is not null ? attentionBias.Handle : IntPtr.Zero;
 
-        void** args = stackalloc void*[15];
+        void** args = stackalloc void*[19];
         IntPtr qPtr = query.Handle;
         IntPtr kPtr = key.Handle;
         IntPtr vPtr = value.Handle;
@@ -11503,6 +11507,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         args[12] = &biasPtr;
         args[13] = &hasBias;
         args[14] = &biasBatchStride;
+        args[15] = &dropThreshold;
+        args[16] = &dropSeedLo;
+        args[17] = &dropSeedHi;
+        args[18] = &dropKeepScale;
 
         // Shared memory: 2 * ATTN_BC(32) * headDim * sizeof(float)
         uint sharedBytes = (uint)(2 * 32 * headDim * sizeof(float));
@@ -11513,18 +11521,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         IGpuBuffer output, IGpuBuffer softmaxStats,
         IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+        IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
     {
         if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         using var _ = PushContext();
+        var dropout = new Autodiff.AttentionDropout(dropoutRate, dropoutSeed);
         if (TryDirectPtxFlashAttentionBackwardD64(
             gradOutput, query, key, value, output, softmaxStats,
             gradQuery, gradKey, gradValue,
             batch, numHeads, seqQ, seqK, headDim, scale, isCausal,
-            attentionBias, biasBatchStride))
+            attentionBias, biasBatchStride, dropout))
             return;
         // #890 phase 4d: the declared backward (weights recomputed from softmaxStats) where the forward was declared.
-        if (attentionBias is null &&
+        if (attentionBias is null && !dropout.IsActive &&
             TryDeclaredFlashAttentionBackward(gradOutput, query, key, value, output, softmaxStats, gradQuery, gradKey,
                 gradValue, batch, numHeads, seqQ, seqK, headDim, scale, isCausal))
             return;
@@ -11533,7 +11542,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                 output, softmaxStats, gradQuery, gradKey,
                 gradValue, batch, numHeads, seqQ,
                 seqK, headDim, scale, isCausal,
-                attentionBias, biasBatchStride);
+                attentionBias, biasBatchStride, dropoutRate, dropoutSeed);
     }
 
     /// <summary>
@@ -11546,12 +11555,15 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         IGpuBuffer output, IGpuBuffer softmaxStats,
         IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale,
-        bool isCausal, IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+        bool isCausal, IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
 
     {
         int causalFlag = isCausal ? 1 : 0;
         int hasBias = attentionBias is not null ? 1 : 0;
         IntPtr biasPtr = attentionBias is not null ? attentionBias.Handle : IntPtr.Zero;
+        var dropout = new Autodiff.AttentionDropout(dropoutRate, dropoutSeed);
+        uint dropThreshold = dropout.Threshold, dropSeedLo = dropout.SeedLo, dropSeedHi = dropout.SeedHi;
+        float dropKeepScale = (float)dropout.KeepScale;
         IntPtr goPtr = gradOutput.Handle;
         IntPtr qPtr = query.Handle;
         IntPtr kPtr = key.Handle;
@@ -11579,17 +11591,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         {
             uint shared = (uint)Kernels.CudaAttentionKernels.TiledBackwardSharedBytes(tile, headDim);
             uint bhCount = (uint)(batch * numHeads);
-            void** argsKv = stackalloc void*[18];
+            void** argsKv = stackalloc void*[22];
             argsKv[0] = &goPtr; argsKv[1] = &qPtr; argsKv[2] = &kPtr; argsKv[3] = &vPtr; argsKv[4] = &oPtr;
             argsKv[5] = &sPtr; argsKv[6] = &gkPtr; argsKv[7] = &gvPtr; argsKv[8] = &batch; argsKv[9] = &numHeads;
             argsKv[10] = &seqQ; argsKv[11] = &seqK; argsKv[12] = &headDim; argsKv[13] = &scale; argsKv[14] = &causalFlag;
             argsKv[15] = &biasPtr; argsKv[16] = &hasBias; argsKv[17] = &biasBatchStride;
+            argsKv[18] = &dropThreshold; argsKv[19] = &dropSeedLo; argsKv[20] = &dropSeedHi; argsKv[21] = &dropKeepScale;
             LaunchKernel2DWithSharedMem(tiledKv, (uint)((seqK + tile - 1) / tile), bhCount, 256, 1, shared, argsKv);
-            void** argsQ2 = stackalloc void*[17];
+            void** argsQ2 = stackalloc void*[21];
             argsQ2[0] = &goPtr; argsQ2[1] = &qPtr; argsQ2[2] = &kPtr; argsQ2[3] = &vPtr; argsQ2[4] = &oPtr;
             argsQ2[5] = &sPtr; argsQ2[6] = &gqPtr; argsQ2[7] = &batch; argsQ2[8] = &numHeads; argsQ2[9] = &seqQ;
             argsQ2[10] = &seqK; argsQ2[11] = &headDim; argsQ2[12] = &scale; argsQ2[13] = &causalFlag;
             argsQ2[14] = &biasPtr; argsQ2[15] = &hasBias; argsQ2[16] = &biasBatchStride;
+            argsQ2[17] = &dropThreshold; argsQ2[18] = &dropSeedLo; argsQ2[19] = &dropSeedHi; argsQ2[20] = &dropKeepScale;
             LaunchKernel2DWithSharedMem(tiledQ, (uint)((seqQ + tile - 1) / tile), bhCount, 256, 1, shared, argsQ2);
             return;
         }
@@ -11597,7 +11611,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (GpuDeterminism.IsActive)
         {
             var kernelQ = _kernelCache["flash_attention_backward_gradq_deterministic"];
-            void** argsQ = stackalloc void*[17];
+            void** argsQ = stackalloc void*[21];
             argsQ[0] = &goPtr;
             argsQ[1] = &qPtr;
             argsQ[2] = &kPtr;
@@ -11615,12 +11629,16 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             argsQ[14] = &biasPtr;
             argsQ[15] = &hasBias;
             argsQ[16] = &biasBatchStride;
+            argsQ[17] = &dropThreshold;
+            argsQ[18] = &dropSeedLo;
+            argsQ[19] = &dropSeedHi;
+            argsQ[20] = &dropKeepScale;
             uint gridQX = (uint)((seqQ + 63) / 64);
             uint gridQY = (uint)Math.Min((long)(batch * numHeads), MaxGridDimY);
             LaunchKernel2D(kernelQ, gridQX, gridQY, 64, 1, argsQ);
 
             var kernelKV = _kernelCache["flash_attention_backward_gradkv_deterministic"];
-            void** argsKV = stackalloc void*[18];
+            void** argsKV = stackalloc void*[22];
             argsKV[0] = &goPtr;
             argsKV[1] = &qPtr;
             argsKV[2] = &kPtr;
@@ -11639,6 +11657,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             argsKV[15] = &biasPtr;
             argsKV[16] = &hasBias;
             argsKV[17] = &biasBatchStride;
+            argsKV[18] = &dropThreshold;
+            argsKV[19] = &dropSeedLo;
+            argsKV[20] = &dropSeedHi;
+            argsKV[21] = &dropKeepScale;
             uint gridKVX = (uint)((headDim + 15) / 16);
             uint gridKVY = (uint)((seqK + 3) / 4);
             uint gridKVZ = (uint)Math.Min((long)(batch * numHeads), MaxGridDimY);
@@ -11649,7 +11671,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         var kernel = _kernelCache["flash_attention_backward"];
         uint gridX = (uint)((seqQ + 31) / 32);
         uint gridY = (uint)Math.Min((long)(batch * numHeads), MaxGridDimY);
-        void** args = stackalloc void*[19];
+        void** args = stackalloc void*[23];
         args[0] = &goPtr;
         args[1] = &qPtr;
         args[2] = &kPtr;
@@ -11669,6 +11691,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         args[16] = &biasPtr;
         args[17] = &hasBias;
         args[18] = &biasBatchStride;
+        args[19] = &dropThreshold;
+        args[20] = &dropSeedLo;
+        args[21] = &dropSeedHi;
+        args[22] = &dropKeepScale;
         uint sharedBytes = (uint)(2 * 32 * headDim * sizeof(float));
         LaunchKernel2DWithSharedMem(kernel, gridX, gridY, 32, 1, sharedBytes, args);
     }
@@ -11678,14 +11704,14 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         IGpuBuffer output, IGpuBuffer softmaxStats,
         IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale,
-        bool isCausal, IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+        bool isCausal, IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
     {
             FlashAttentionBackwardLaunch(
                 gradOutput, query, key, value,
                 output, softmaxStats, gradQuery, gradKey,
                 gradValue, batch, numHeads, seqQ,
                 seqK, headDim, scale, isCausal,
-                attentionBias, biasBatchStride);
+                attentionBias, biasBatchStride, dropoutRate, dropoutSeed);
     }
 
     public unsafe void GroupedQueryAttention(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,

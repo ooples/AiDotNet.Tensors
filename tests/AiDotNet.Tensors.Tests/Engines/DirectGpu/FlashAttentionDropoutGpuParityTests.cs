@@ -1,0 +1,402 @@
+using System;
+using System.Linq;
+using AiDotNet.Tensors.Engines;
+using AiDotNet.Tensors.Engines.Autodiff;
+using AiDotNet.Tensors.Engines.DirectGpu;
+using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
+using AiDotNet.Tensors.Engines.DirectGpu.CUDA.Ptx;
+using AiDotNet.Tensors.Engines.DirectGpu.HIP;
+using AiDotNet.Tensors.Engines.DirectGpu.Metal;
+using AiDotNet.Tensors.Engines.DirectGpu.OpenCL;
+using AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
+using AiDotNet.Tensors.LinearAlgebra;
+using Xunit;
+
+namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
+
+/// <summary>
+/// #1662: attention dropout fused into the FlashAttention forward and backward kernels of every GPU backend must draw
+/// the CPU's mask (the counter-based AttentionDropoutMask hash) and give the CPU's output, statistics and gradients:
+/// the forward drops weights from P V only (the log-sum-exp stays pre-dropout) and scales by 1 / (1 - p), and the
+/// backward regenerates the mask, so dV = Z P dO and dS = P (Z dP - D). The reference is the fp64 CPU engine.
+/// CUDA, HIP and OpenCL run both their default and deterministic backward kernels; CUDA also runs its direct-PTX D64
+/// backward and the tensor-core FP16 flash forward.
+/// </summary>
+[Collection("DirectGpuSerial")]
+public sealed class FlashAttentionDropoutGpuParityTests
+{
+    // (batch, heads, seqQ, seqK, headDim, causal, bias, rate, seed): a small square-free shape, tiles crossed with a
+    // causal mask, a per-batch bias at head dimension 64, and rate 0 (dropout off must stay the plain kernel).
+    private static readonly (int B, int H, int Sq, int Sk, int D, bool Causal, bool Bias, double Rate, ulong Seed)[] Cases =
+    {
+        (2, 2, 5, 7, 8, false, false, 0.3, 11UL),
+        (1, 3, 37, 45, 16, true, false, 0.5, 12UL),
+        (2, 2, 33, 40, 64, false, true, 0.25, 13UL),
+        (1, 2, 9, 9, 8, false, false, 0.0, 14UL),
+    };
+
+    private static float[] Values(int count, int salt)
+    {
+        var v = new float[count];
+        for (int i = 0; i < count; i++) v[i] = (float)Math.Sin(0.37 * (i + 1) * salt + salt) * 0.8f;
+        return v;
+    }
+
+    private static Tensor<double> AsDouble(float[] data, params int[] shape) =>
+        new(data.Select(x => (double)x).ToArray(), shape);
+
+    private sealed class Reference
+    {
+        public double[] Output = Array.Empty<double>(), Stats = Array.Empty<double>();
+        public double[] GradQuery = Array.Empty<double>(), GradKey = Array.Empty<double>(), GradValue = Array.Empty<double>();
+    }
+
+    private static Reference Cpu(float[] q, float[] k, float[] v, float[] gradOut, float[]? bias,
+        int b, int h, int sq, int sk, int d, bool causal, double rate, ulong seed)
+    {
+        var engine = new CpuEngine();
+        var qt = AsDouble(q, b, h, sq, d);
+        var kt = AsDouble(k, b, h, sk, d);
+        var vt = AsDouble(v, b, h, sk, d);
+        var bt = bias is null ? null : AsDouble(bias, b, h, sq, sk);
+        double scale = 1.0 / Math.Sqrt(d);
+        var output = engine.FlashAttention(qt, kt, vt, scale, causal, out var stats, bt, rate, seed);
+        engine.FlashAttentionBackward(AsDouble(gradOut, b, h, sq, d), qt, kt, vt, output, stats, scale, causal,
+            out var gq, out var gk, out var gv, bt, rate, seed);
+        return new Reference
+        {
+            Output = output.ToArray(), Stats = stats.ToArray(),
+            GradQuery = gq.ToArray(), GradKey = gk.ToArray(), GradValue = gv.ToArray(),
+        };
+    }
+
+    private static void AssertClose(double[] expected, float[] actual, double tolerance, string what)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        double worst = 0;
+        int at = -1;
+        for (int i = 0; i < expected.Length; i++)
+        {
+            double error = Math.Abs(actual[i] - expected[i]) / Math.Max(1.0, Math.Abs(expected[i]));
+            if (!(error <= worst)) { worst = error; at = i; }
+        }
+        Assert.True(worst <= tolerance,
+            $"{what}: worst scaled error {worst:E3} at {at} (expected {(at >= 0 ? expected[at] : 0)}, got {(at >= 0 ? actual[at] : 0)}).");
+    }
+
+    private static void Verify(IDirectGpuBackend backend, string label)
+    {
+        foreach (var (b, h, sq, sk, d, causal, hasBias, rate, seed) in Cases)
+        {
+            string what = $"{label} B{b} H{h} Sq{sq} Sk{sk} D{d} causal={causal} bias={hasBias} p={rate}";
+            float[] q = Values(b * h * sq * d, 1), k = Values(b * h * sk * d, 2), v = Values(b * h * sk * d, 3);
+            float[] gradOut = Values(b * h * sq * d, 5);
+            float[]? bias = hasBias ? Values(b * h * sq * sk, 4).Select(x => x * 0.5f).ToArray() : null;
+            var expected = Cpu(q, k, v, gradOut, bias, b, h, sq, sk, d, causal, rate, seed);
+
+            using var qb = backend.AllocateBuffer(q);
+            using var kb = backend.AllocateBuffer(k);
+            using var vb = backend.AllocateBuffer(v);
+            using var gob = backend.AllocateBuffer(gradOut);
+            using var biasBuffer = bias is null ? null : backend.AllocateBuffer(bias);
+            using var output = backend.AllocateBuffer(b * h * sq * d);
+            using var stats = backend.AllocateBuffer(b * h * sq);
+            float scale = (float)(1.0 / Math.Sqrt(d));
+            int biasStride = hasBias ? h * sq * sk : 0;
+            backend.FlashAttentionV2(qb, kb, vb, output, stats, b, h, sq, sk, d, scale, causal,
+                biasBuffer, biasStride, rate, seed);
+            AssertClose(expected.Output, backend.DownloadBuffer(output), 2e-4, what + " output");
+            AssertClose(expected.Stats, backend.DownloadBuffer(stats), 2e-4, what + " log-sum-exp");
+
+            using var gq = backend.AllocateBuffer(b * h * sq * d);
+            using var gk = backend.AllocateBuffer(b * h * sk * d);
+            using var gv = backend.AllocateBuffer(b * h * sk * d);
+            backend.Fill(gq, 0f, b * h * sq * d);
+            backend.Fill(gk, 0f, b * h * sk * d);
+            backend.Fill(gv, 0f, b * h * sk * d);
+            backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, b, h, sq, sk, d, scale, causal,
+                biasBuffer, biasStride, rate, seed);
+            AssertClose(expected.GradQuery, backend.DownloadBuffer(gq), 5e-4, what + " dQ");
+            AssertClose(expected.GradKey, backend.DownloadBuffer(gk), 5e-4, what + " dK");
+            AssertClose(expected.GradValue, backend.DownloadBuffer(gv), 5e-4, what + " dV");
+        }
+    }
+
+    // The default backward kernels, then the deterministic (atomic-free) ones.
+    private static void VerifyBothBackwardForms(IDirectGpuBackend backend, string label)
+    {
+        bool previous = AiDotNetEngine.DeterministicMode;
+        try
+        {
+            AiDotNetEngine.SetDeterministicMode(false);
+            Verify(backend, label);
+            AiDotNetEngine.SetDeterministicMode(true);
+            Verify(backend, label + " deterministic");
+        }
+        finally
+        {
+            AiDotNetEngine.SetDeterministicMode(previous);
+        }
+    }
+
+    [SkippableFact]
+    public void Cuda_fused_attention_dropout_matches_cpu()
+    { using var backend = new CudaBackend(); Skip.IfNot(backend.IsAvailable, "CUDA unavailable."); VerifyBothBackwardForms(backend, "CUDA"); }
+
+    [SkippableFact]
+    public void Hip_fused_attention_dropout_matches_cpu()
+    { using var backend = new HipBackend(); Skip.IfNot(backend.IsAvailable, "HIP unavailable."); VerifyBothBackwardForms(backend, "HIP"); }
+
+    [SkippableFact]
+    public void OpenCl_fused_attention_dropout_matches_cpu()
+    { using var backend = new OpenClBackend(); Skip.IfNot(backend.IsAvailable, "OpenCL unavailable."); VerifyBothBackwardForms(backend, "OpenCL"); }
+
+    [SkippableFact]
+    public void Metal_fused_attention_dropout_matches_cpu()
+    {
+#if NET5_0_OR_GREATER
+        Skip.IfNot(OperatingSystem.IsMacOS() || OperatingSystem.IsIOS(), "Metal unavailable on this OS.");
+#else
+        Skip.IfNot(System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.OSX), "Metal unavailable on this OS.");
+#endif
+        using var backend = new MetalBackend(); Skip.IfNot(backend.IsAvailable, "Metal unavailable."); Verify(backend, "Metal");
+    }
+
+    [SkippableFact]
+    public void Vulkan_fused_attention_dropout_matches_cpu()
+    { var backend = VulkanBackend.Instance; Skip.IfNot(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan unavailable."); Verify(backend, "Vulkan"); }
+
+#if NET7_0_OR_GREATER
+    [SkippableFact]
+    public void WebGpu_fused_attention_dropout_matches_cpu()
+    {
+        var backend = DawnHostedWebGpu.BackendOrNull();
+        Skip.If(backend is null || !backend.IsAvailable, "Dawn is not set up (AIDOTNET_WEBGPU_NODE_DIR).");
+        if (backend is not null) Verify(backend, "WebGPU");
+    }
+#endif
+
+    // The engine end to end on whichever GPU backend it picks: the forward records the rate and seed with the node, so
+    // the tape's device backward regenerates the forward's mask and matches the CPU's gradients.
+    [SkippableFact]
+    public void Engine_tape_gradients_through_fused_attention_dropout_match_cpu()
+    {
+        using var engine = new DirectGpuTensorEngine();
+        Skip.IfNot(engine.IsGpuAvailable, "No GPU tensor engine.");
+        const int b = 2, h = 2, s = 24, d = 16;
+        const double rate = 0.3;
+        const ulong seed = 4242UL;
+        var gpu = Engine(engine, b, h, s, d, rate, seed);
+        var cpu = Engine(new CpuEngine(), b, h, s, d, rate, seed);
+        for (int i = 0; i < 4; i++)
+            AssertClose(cpu[i].Select(x => (double)x).ToArray(), gpu[i], 5e-4, new[] { "output", "dQ", "dK", "dV" }[i]);
+    }
+
+    private static float[][] Engine(IEngine engine, int b, int h, int s, int d, double rate, ulong seed)
+    {
+        var q = new Tensor<float>(Values(b * h * s * d, 1), new[] { b, h, s, d });
+        var k = new Tensor<float>(Values(b * h * s * d, 2), new[] { b, h, s, d });
+        var v = new Tensor<float>(Values(b * h * s * d, 3), new[] { b, h, s, d });
+        var w = new Tensor<float>(Values(b * h * s * d, 5), new[] { b, h, s, d });
+        using var tape = new GradientTape<float>();
+        var output = engine.FlashAttention(q, k, v, null, true, out _, null, rate, seed);
+        var loss = engine.ReduceSum(engine.TensorMultiply(output, w), null);
+        var grads = tape.ComputeGradients(loss, new[] { q, k, v });
+        return new[] { output.ToArray(), grads[q].ToArray(), grads[k].ToArray(), grads[v].ToArray() };
+    }
+
+#if NET5_0_OR_GREATER
+    // Under FP16 autocast the engine takes the tensor-core flash forward, which now fuses the dropout instead of falling
+    // back; the output matches the CPU to FP16 accuracy (scaled by the keep factor).
+    [SkippableFact]
+    public void Engine_fp16_autocast_takes_the_ptx_flash_forward_with_dropout()
+    {
+        Skip.IfNot(DirectPtxRuntime.IsAvailable && CudaBackend.IsCudaAvailable, "Requires CUDA with NVRTC.");
+        using var engine = new DirectGpuTensorEngine();
+        Skip.IfNot(engine.IsGpuAvailable, "CUDA tensor engine is unavailable.");
+        var backend = Assert.IsType<CudaBackend>(engine.GetBackend());
+        Skip.IfNot(backend.GetDirectPtxRuntime().ComputeCapabilityMajor >= 8, "The flash kernel needs compute capability 8.0+.");
+        int[] shape = { 2, 4, 150, 64 };
+        int n = shape.Aggregate(1, (x, y) => x * y);
+        var q = new Tensor<float>(Values(n, 1), shape);
+        var k = new Tensor<float>(Values(n, 2), shape);
+        var v = new Tensor<float>(Values(n, 3), shape);
+        const double rate = 0.2;
+        const ulong seed = 31UL;
+        long before = backend.DirectPtxFlashAttentionDispatchCount;
+        Tensor<float> output;
+        using (new AiDotNet.Tensors.Engines.Gpu.AutocastScope(AiDotNet.Tensors.Engines.Gpu.PrecisionMode.Float16))
+            output = engine.FlashAttention(q, k, v, 0.125, true, out _, null, rate, seed);
+        Assert.Equal(before + 1, backend.DirectPtxFlashAttentionDispatchCount);
+        var expected = new CpuEngine().FlashAttention(q, k, v, 0.125, true, out _, null, rate, seed).ToArray();
+        float[] actual = output.ToArray();
+        double worst = 0;
+        for (int i = 0; i < actual.Length; i++) worst = Math.Max(worst, Math.Abs(actual[i] - (double)expected[i]));
+        Assert.True(worst <= 6e-3 / (1 - rate), $"max |err| {worst:E2}");
+    }
+#endif
+
+    // The direct-PTX D64 backward (Ampere): its sequence buckets, causal and a per-batch bias, with dropout baked in.
+    [SkippableTheory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Cuda_direct_ptx_d64_backward_regenerates_the_dropout_mask(bool causal, bool hasBias)
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
+        bool? previous = DirectPtxFeatureGate.TestOverride;
+        DirectPtxFeatureGate.TestOverride = true;
+        try
+        {
+            Skip.IfNot(backend.IsDirectPtxFlashAttentionBackwardEnabled, "The D64 backward is validated on Ampere only.");
+            const int b = 2, h = 2, sq = 32, sk = 64, d = 64;
+            const double rate = 0.3;
+            const ulong seed = 99UL;
+            float[] q = Values(b * h * sq * d, 1), k = Values(b * h * sk * d, 2), v = Values(b * h * sk * d, 3);
+            float[] gradOut = Values(b * h * sq * d, 5);
+            float[]? bias = hasBias ? Values(b * h * sq * sk, 4).Select(x => x * 0.5f).ToArray() : null;
+            var expected = Cpu(q, k, v, gradOut, bias, b, h, sq, sk, d, causal, rate, seed);
+
+            using var qb = backend.AllocateBuffer(q);
+            using var kb = backend.AllocateBuffer(k);
+            using var vb = backend.AllocateBuffer(v);
+            using var gob = backend.AllocateBuffer(gradOut);
+            using var biasBuffer = bias is null ? null : backend.AllocateBuffer(bias);
+            using var output = backend.AllocateBuffer(expected.Output.Select(x => (float)x).ToArray());
+            using var stats = backend.AllocateBuffer(expected.Stats.Select(x => (float)x).ToArray());
+            using var gq = backend.AllocateBuffer(b * h * sq * d);
+            using var gk = backend.AllocateBuffer(b * h * sk * d);
+            using var gv = backend.AllocateBuffer(b * h * sk * d);
+            long before = backend.DirectPtxFlashAttentionBackwardDispatchCount;
+            backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, b, h, sq, sk, d,
+                (float)(1.0 / Math.Sqrt(d)), causal, biasBuffer, hasBias ? h * sq * sk : 0, rate, seed);
+            Assert.True(backend.DirectPtxFlashAttentionBackwardDispatchCount > before,
+                $"The D64 backward did not launch: {backend.DirectPtxLastError}");
+            AssertClose(expected.GradQuery, backend.DownloadBuffer(gq), 5e-4, "D64 dQ");
+            AssertClose(expected.GradKey, backend.DownloadBuffer(gk), 5e-4, "D64 dK");
+            AssertClose(expected.GradValue, backend.DownloadBuffer(gv), 5e-4, "D64 dV");
+        }
+        finally
+        {
+            DirectPtxFeatureGate.TestOverride = previous;
+        }
+    }
+
+    // The D64 backward's numerics run on Ampere only (above); its dropout PTX (the hash, the launch parameters, the
+    // masked dP and dV) must still assemble on every compute capability 8.0+ device, with no local memory.
+    [SkippableTheory]
+    [InlineData(false, -1)]
+    [InlineData(true, 0)]
+    public void Ptx_d64_backward_with_dropout_assembles(bool causal, int biasBatchStride)
+    {
+        Skip.IfNot(DirectPtxRuntime.IsAvailable, "Requires an NVIDIA CUDA driver and GPU.");
+        using var runtime = new DirectPtxRuntime();
+        Skip.If(runtime.ComputeCapabilityMajor < 8, "Needs compute capability 8.0+.");
+        string ptx = PtxFlashAttentionBackwardD64Kernel.EmitPtx(runtime.ComputeCapabilityMajor,
+            runtime.ComputeCapabilityMinor, 2, 2, 32, 64, 0.125f, causal, biasBatchStride, hasDropout: true);
+        Assert.Contains(".param .u32 drop_threshold", ptx);
+        Assert.DoesNotContain("drop_threshold", PtxFlashAttentionBackwardD64Kernel.EmitPtx(runtime.ComputeCapabilityMajor,
+            runtime.ComputeCapabilityMinor, 2, 2, 32, 64, 0.125f, causal, biasBatchStride));
+        using var module = runtime.LoadModule(ptx);
+        foreach (string entry in new[] { PtxFlashAttentionBackwardD64Kernel.GradQueryEntryPoint,
+                     PtxFlashAttentionBackwardD64Kernel.GradKeyValueEntryPoint })
+        {
+            Assert.NotEqual(IntPtr.Zero, module.GetFunction(entry, out DirectPtxFunctionInfo info));
+            Assert.Equal(0, info.LocalBytesPerThread);
+        }
+    }
+
+#if NETCOREAPP
+    // The tensor-core FP16 flash forward with dropout, against fp64 of the same FP16-rounded inputs: P is masked after the
+    // row sums (so the log-sum-exp stays pre-dropout) and the output is scaled by 1 / (1 - p). Ragged lengths cross the
+    // 64-key tiles, and grouped heads check the mask's slice is the query head.
+    [SkippableTheory]
+    [InlineData(64, false, false)]
+    [InlineData(64, true, true)]
+    [InlineData(128, false, true)]
+    [InlineData(128, true, false)]
+    public void Ptx_flash_forward_fuses_the_dropout_mask(int d, bool causal, bool fp16Accumulate)
+    {
+        DirectPtxRuntime runtime;
+        try { runtime = new DirectPtxRuntime(); }
+        catch (Exception ex) when (ex is DllNotFoundException or InvalidOperationException or NotSupportedException)
+        {
+            Skip.If(true, $"No CUDA device: {ex.Message}");
+            throw;
+        }
+        using (runtime)
+        {
+            Skip.If(runtime.ComputeCapabilityMajor < 8, "Needs compute capability 8.0+.");
+            using var kernel = new PtxFlashAttentionKernel(runtime, d, causal, fp16Accumulate, emitStats: true, dropout: true);
+            const int b = 2, hq = 4, hkv = 2, sq = 100, sk = 130;
+            const double rate = 0.4;
+            var dropout = new AttentionDropout(rate, 0x1234_5678_9ABC_DEF0UL);
+            var rng = new Random(d + (causal ? 1 : 0));
+            Half[] q = Enumerable.Range(0, b * hq * sq * d).Select(_ => (Half)(rng.NextDouble() * 2 - 1)).ToArray();
+            Half[] k = Enumerable.Range(0, b * hkv * sk * d).Select(_ => (Half)(rng.NextDouble() * 2 - 1)).ToArray();
+            Half[] v = Enumerable.Range(0, b * hkv * sk * d).Select(_ => (Half)(rng.NextDouble() * 2 - 1)).ToArray();
+            double scale = 1.0 / Math.Sqrt(d);
+
+            var expected = new double[b * hq * sq * d];
+            var expectedLse = new double[b * hq * sq];
+            var logits = new double[sk];
+            for (int bi = 0; bi < b; bi++)
+                for (int h = 0; h < hq; h++)
+                {
+                    int kvh = h / (hq / hkv), slice = bi * hq + h;
+                    for (int i = 0; i < sq; i++)
+                    {
+                        int qBase = (slice * sq + i) * d;
+                        int visible = causal ? Math.Min(sk, i + 1) : sk;
+                        double max = double.NegativeInfinity;
+                        for (int j = 0; j < visible; j++)
+                        {
+                            int kBase = ((bi * hkv + kvh) * sk + j) * d;
+                            double dot = 0;
+                            for (int c = 0; c < d; c++) dot += (double)q[qBase + c] * (double)k[kBase + c];
+                            logits[j] = dot * scale;
+                            max = Math.Max(max, logits[j]);
+                        }
+                        double sum = 0;
+                        for (int j = 0; j < visible; j++) sum += logits[j] = Math.Exp(logits[j] - max);
+                        expectedLse[slice * sq + i] = max + Math.Log(sum);
+                        for (int j = 0; j < visible; j++)
+                        {
+                            int vBase = ((bi * hkv + kvh) * sk + j) * d;
+                            double p = logits[j] / sum * dropout.FactorDouble(slice, i, j);
+                            for (int c = 0; c < d; c++) expected[qBase + c] += p * (double)v[vBase + c];
+                        }
+                    }
+                }
+
+            using var dq = runtime.AllocateBytes((nuint)(q.Length * 2));
+            using var dk = runtime.AllocateBytes((nuint)(k.Length * 2));
+            using var dv = runtime.AllocateBytes((nuint)(v.Length * 2));
+            using var dout = runtime.AllocateBytes((nuint)(q.Length * 4));
+            using var dlse = runtime.AllocateBytes((nuint)(expectedLse.Length * 4));
+            dq.Upload<Half>(q);
+            dk.Upload<Half>(k);
+            dv.Upload<Half>(v);
+            kernel.Launch(dq.Pointer, dk.Pointer, dv.Pointer, dout.Pointer, dlse.Pointer, b, hq, hkv, sq, sk, (float)scale,
+                dropout: dropout);
+            runtime.Synchronize();
+            var actual = new float[q.Length];
+            dout.Download<float>(actual);
+            var actualLse = new float[expectedLse.Length];
+            dlse.Download<float>(actualLse);
+
+            double worst = 0;
+            for (int i = 0; i < expected.Length; i++) worst = Math.Max(worst, Math.Abs(actual[i] - expected[i]));
+            // The unmasked kernel's bound (P in FP16, FP16 tile partials) times the keep scale 1 / (1 - p).
+            double bound = (fp16Accumulate ? 6e-3 : 3e-3) * dropout.KeepScale;
+            Assert.True(worst <= bound, $"max |err| {worst:E2} > {bound:E2}");
+            double worstLse = 0;
+            for (int i = 0; i < expectedLse.Length; i++) worstLse = Math.Max(worstLse, Math.Abs(actualLse[i] - expectedLse[i]));
+            Assert.True(worstLse <= 1e-3, $"log-sum-exp max |err| {worstLse:E2}");
+            Assert.Throws<ArgumentException>(() => kernel.Launch(dq.Pointer, dk.Pointer, dv.Pointer, dout.Pointer,
+                dlse.Pointer, b, hq, hkv, sq, sk, (float)scale));
+        }
+    }
+#endif
+}

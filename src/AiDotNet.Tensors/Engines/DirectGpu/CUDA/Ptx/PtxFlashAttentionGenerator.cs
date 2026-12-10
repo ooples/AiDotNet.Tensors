@@ -54,12 +54,12 @@ internal static class PtxFlashAttentionGenerator
     internal static int SharedBytes(int headDimension) => 2 * BlockN * Pitch(headDimension) * 2;
 
     internal static string Emit(int ccMajor, int ccMinor, int headDimension, bool isCausal, bool fp16Accumulate,
-        bool emitStats)
+        bool emitStats, bool dropout = false)
     {
         if (ccMajor < 8) throw new PlatformNotSupportedException("Tensor-core FP16 MMA and cp.async need compute capability 8.0+.");
         if (!SupportsHeadDimension(headDimension))
             throw new ArgumentOutOfRangeException(nameof(headDimension), "Flash attention supports head dimension 64 or 128.");
-        return new Emitter(headDimension, isCausal, fp16Accumulate, emitStats).Build(ccMajor, ccMinor);
+        return new Emitter(headDimension, isCausal, fp16Accumulate, emitStats, dropout).Build(ccMajor, ccMinor);
     }
 
     private sealed class Emitter
@@ -68,6 +68,7 @@ internal static class PtxFlashAttentionGenerator
         private readonly bool _causal;
         private readonly bool _fp16;
         private readonly bool _stats;
+        private readonly bool _dropout;
         private readonly StringBuilder _body = new();
         private int _r, _f, _p, _rd, _h;
 
@@ -85,13 +86,16 @@ internal static class PtxFlashAttentionGenerator
         private string[,] _rowMax = new string[0, 0];     // [m tile, row half (g, g + 8)]
         private string[,] _rowSum = new string[0, 0];
         private string _tiles = "", _bad = "";
+        // Fused dropout: threshold, the slice's partial hash lo ^ mix(hi + bh * C1), and the keep scale.
+        private string _dropThreshold = "", _dropSlice = "", _dropKeepScale = "";
 
-        internal Emitter(int d, bool causal, bool fp16, bool stats)
+        internal Emitter(int d, bool causal, bool fp16, bool stats, bool dropout)
         {
             _d = d;
             _causal = causal;
             _fp16 = fp16;
             _stats = stats;
+            _dropout = dropout;
         }
 
         private int Mt => RowsPerWarp(_d) / 16;   // m16 tiles per warp
@@ -153,7 +157,7 @@ internal static class PtxFlashAttentionGenerator
             ptx.AppendLine("//");
             ptx.Append("// flash-attention fp16 d").Append(I(_d)).Append(_causal ? " causal" : "")
                 .Append(_fp16 ? " (fp16 accumulate per tile, fp32 redo on overflow)" : " (fp32 accumulate)")
-                .AppendLine(_stats ? " + logsumexp" : "");
+                .Append(_stats ? " + logsumexp" : "").AppendLine(_dropout ? " + dropout" : "");
             ptx.AppendLine("//");
             ptx.AppendLine(".version 7.1");
             ptx.Append(".target ").AppendLine(PtxIsa71Target.For(ccMajor, ccMinor));
@@ -162,7 +166,10 @@ internal static class PtxFlashAttentionGenerator
             ptx.Append(".visible .entry ").Append(EntryPoint).AppendLine("(");
             ptx.AppendLine("    .param .u64 q_ptr, .param .u64 k_ptr, .param .u64 v_ptr, .param .u64 o_ptr, .param .u64 lse_ptr,");
             ptx.AppendLine("    .param .u32 sq, .param .u32 sk, .param .u32 q_heads, .param .u32 group,");
-            ptx.AppendLine("    .param .f32 scale_log2, .param .s32 causal_offset)");
+            ptx.AppendLine(_dropout
+                ? "    .param .f32 scale_log2, .param .s32 causal_offset, .param .u32 drop_threshold, .param .u32 drop_seed_lo,\n" +
+                  "    .param .u32 drop_seed_hi, .param .f32 drop_keep_scale)"
+                : "    .param .f32 scale_log2, .param .s32 causal_offset)");
             ptx.AppendLine("{");
             ptx.Append("    .reg .b32 %r<").Append(I(Math.Max(_r, 1))).AppendLine(">;");
             ptx.Append("    .reg .f32 %f<").Append(I(Math.Max(_f, 1))).AppendLine(">;");
@@ -226,6 +233,20 @@ internal static class PtxFlashAttentionGenerator
             _m0 = R();
             L($"mov.u32 {_m0}, %ctaid.x;");
             L($"mul.lo.u32 {_m0}, {_m0}, {I(BlockM(_d, _causal))};");
+
+            if (_dropout)
+            {
+                // AttentionDropoutMask: h = lo ^ mix(hi + slice * 0x9E3779B1), the slice being the query head bh.
+                _dropThreshold = R(); _dropSlice = R(); _dropKeepScale = F();
+                string seedLo = R(), seedHi = R();
+                L($"ld.param.u32 {_dropThreshold}, [drop_threshold];");
+                L($"ld.param.u32 {seedLo}, [drop_seed_lo];");
+                L($"ld.param.u32 {seedHi}, [drop_seed_hi];");
+                L($"ld.param.f32 {_dropKeepScale}, [drop_keep_scale];");
+                L($"mad.lo.u32 {_dropSlice}, {_bh}, 0x9E3779B1, {seedHi};");
+                DropMix(_dropSlice);
+                L($"xor.b32 {_dropSlice}, {_dropSlice}, {seedLo};");
+            }
 
             // Shared regions: Q, K stage 0/1, V stage 0/1.
             _qShared = R(); _kShared = R(); _vShared = R();
@@ -445,6 +466,8 @@ internal static class PtxFlashAttentionGenerator
                     L($"add.f32 {x}, {x}, {y};");
                     L($"fma.rn.f32 {_rowSum[m, r]}, {_rowSum[m, r]}, {alpha[r]}, {x};");
                 }
+                // Dropout drops weights from P V only: the row sums above stay pre-dropout, as on every backend.
+                if (_dropout) DropProbabilities(pa, m, n0);
                 RescaleOutputs(m, alpha);
             }
             return pa;
@@ -858,6 +881,7 @@ internal static class PtxFlashAttentionGenerator
             L($"setp.eq.f32 {empty}, {rowSum}, 0f00000000;");
             L($"rcp.rn.f32 {inv}, {rowSum};");
             L($"selp.f32 {inv}, 0f00000000, {inv}, {empty};");
+            if (_dropout) L($"mul.f32 {inv}, {inv}, {_dropKeepScale};");
             string elems = RD(), address = RD(), colBytes = RD(), tcol = R();
             L($"mul.wide.u32 {elems}, {row}, {I(_d)};");
             L($"shl.b64 {address}, {elems}, 2;");
@@ -890,6 +914,59 @@ internal static class PtxFlashAttentionGenerator
                 L($"st.global.f32 [{lseAddress}], {lse};");
             }
             Label(done);
+        }
+
+        // murmur3 fmix32 in place.
+        private void DropMix(string x)
+        {
+            string t = R();
+            L($"shr.u32 {t}, {x}, 16;");
+            L($"xor.b32 {x}, {x}, {t};");
+            L($"mul.lo.u32 {x}, {x}, 0x85EBCA6B;");
+            L($"shr.u32 {t}, {x}, 13;");
+            L($"xor.b32 {x}, {x}, {t};");
+            L($"mul.lo.u32 {x}, {x}, 0xC2B2AE35;");
+            L($"shr.u32 {t}, {x}, 16;");
+            L($"xor.b32 {x}, {x}, {t};");
+        }
+
+        // Zeroes the dropped halves of m tile m's packed P fragments. Fragment pa[m, k, i] holds row g (i even) or
+        // g + 8 (i odd) at keys n0 + (2k + i / 2) * 8 + 2t and + 1 (low and high half). A half with its bits cleared is +0.
+        private void DropProbabilities(string[,,] pa, int m, string n0)
+        {
+            string warpRow = R(), keyBase = R();
+            L($"mul.lo.u32 {warpRow}, {_warp}, {I(RowsPerWarp(_d))};");
+            L($"add.u32 {warpRow}, {warpRow}, {_m0};");
+            L($"add.u32 {warpRow}, {warpRow}, {_g};");
+            L($"shl.b32 {keyBase}, {_t}, 1;");
+            L($"add.u32 {keyBase}, {keyBase}, {n0};");
+            var rowHash = new string[2];
+            for (int r = 0; r < 2; r++)
+            {
+                string row = R(), mixed = R();
+                rowHash[r] = R();
+                L($"add.u32 {row}, {warpRow}, {I(m * 16 + r * 8)};");
+                L($"mul.lo.u32 {mixed}, {row}, 0x85EBCA77;");
+                L($"xor.b32 {rowHash[r]}, {_dropSlice}, {mixed};");
+                DropMix(rowHash[r]);
+            }
+            for (int k = 0; k < 4; k++)
+                for (int i = 0; i < 4; i++)
+                {
+                    string keep = R();
+                    L($"mov.u32 {keep}, 0;");
+                    for (int half = 0; half < 2; half++)
+                    {
+                        string key = R(), h = R(), kept = P();
+                        L($"add.u32 {key}, {keyBase}, {I((2 * k + i / 2) * 8 + half)};");
+                        L($"mul.lo.u32 {key}, {key}, 0xC2B2AE3D;");
+                        L($"xor.b32 {h}, {rowHash[i & 1]}, {key};");
+                        DropMix(h);
+                        L($"setp.ge.u32 {kept}, {h}, {_dropThreshold};");
+                        L($"@{kept} or.b32 {keep}, {keep}, {(half == 0 ? "0x0000FFFF" : "0xFFFF0000")};");
+                    }
+                    L($"and.b32 {pa[m, k, i]}, {pa[m, k, i]}, {keep};");
+                }
         }
 
         private static int Log2(int value)

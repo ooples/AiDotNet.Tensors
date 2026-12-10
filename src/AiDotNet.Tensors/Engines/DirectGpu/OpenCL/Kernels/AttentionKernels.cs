@@ -22,6 +22,24 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL.Kernels
 // ===========================================================================
 #define NEGATIVE_INFINITY (-3.402823466e+38f)
 
+// Fused attention dropout (AiDotNet.Tensors.Engines.Autodiff.AttentionDropoutMask): weight (row, col) of attention
+// slice b*heads + h survives when a 32-bit hash of the seed and those indices reaches dropThreshold (rate * 2^32).
+// The forward and the backward regenerate the same mask; every backend carries this same hash.
+inline uint attn_drop_mix(uint x) {
+    x ^= x >> 16; x *= 0x85EBCA6Bu; x ^= x >> 13; x *= 0xC2B2AE35u; x ^= x >> 16; return x;
+}
+inline uint attn_drop_hash(uint lo, uint hi, int slice, int row, int col) {
+    uint h = lo ^ attn_drop_mix(hi + (uint)slice * 0x9E3779B1u);
+    h = attn_drop_mix(h ^ ((uint)row * 0x85EBCA77u));
+    return attn_drop_mix(h ^ ((uint)col * 0xC2B2AE3Du));
+}
+inline float attn_drop_keep(uint thr, uint lo, uint hi, int slice, int row, int col) {
+    return (thr == 0u || attn_drop_hash(lo, hi, slice, row, col) >= thr) ? 1.0f : 0.0f;
+}
+inline float attn_drop_factor(uint thr, uint lo, uint hi, float keepScale, int slice, int row, int col) {
+    return thr == 0u ? 1.0f : (attn_drop_hash(lo, hi, slice, row, col) >= thr ? keepScale : 0.0f);
+}
+
 // Atomic add for float (not natively supported in OpenCL, uses CAS loop)
 inline void atomic_add_float(__global float* addr, float val) {
     union {
@@ -166,7 +184,8 @@ __kernel void flash_attention_v2(
     const int isCausal,
     __global const float* attentionBias,  // optional bias (pass dummy buffer if unused)
     const int hasBias,
-    const int biasBatchStride)
+    const int biasBatchStride,
+    const uint dropThreshold, const uint dropSeedLo, const uint dropSeedHi, const float dropKeepScale)
 {
     const int bh = get_global_id(1);  // batch * head index
     const int qi = get_global_id(0);  // query position
@@ -244,10 +263,11 @@ __kernel void flash_attention_v2(
 
             float expScore = exp(score - newMax);
             newSum += expScore;
+            float keptScore = expScore * attn_drop_keep(dropThreshold, dropSeedLo, dropSeedHi, bh, qi, ki);
 
             // Accumulate weighted value
             for (int d = 0; d < headDim; d++) {
-                outAcc[d] += expScore * value[vOffset + ki * headDim + d];
+                outAcc[d] += keptScore * value[vOffset + ki * headDim + d];
             }
         }
 
@@ -257,8 +277,9 @@ __kernel void flash_attention_v2(
 
     // Final normalization and write output
     float invSum = 1.0f / rowSum;
+    float outScale = dropThreshold != 0u ? dropKeepScale : 1.0f;
     for (int d = 0; d < headDim; d++) {
-        output[oOffset + d] = outAcc[d] * invSum;
+        output[oOffset + d] = outAcc[d] * invSum * outScale;
     }
 
     // Store log-sum-exp for backward pass
@@ -295,7 +316,8 @@ __kernel void flash_attention_backward_gradq_deterministic(
     const int isCausal,
     __global const float* attentionBias,
     const int hasBias,
-    const int biasBatchStride)
+    const int biasBatchStride,
+    const uint dropThreshold, const uint dropSeedLo, const uint dropSeedHi, const float dropKeepScale)
 {
     const int bh = get_global_id(1);
     const int qi = get_global_id(0);
@@ -340,7 +362,7 @@ __kernel void flash_attention_backward_gradq_deterministic(
             doV += gradOutput[gOffset + d] * value[vOffset + ki * headDim + d];
         }
 
-        float dS = attnWeight * (doV - doO) * scale;
+        float dS = attnWeight * (doV * attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki) - doO) * scale;
 
         // Only gradQuery is written here — gradKey/gradValue are produced by the
         // companion gradkv kernel.
@@ -368,7 +390,8 @@ __kernel void flash_attention_backward_gradkv_deterministic(
     const int isCausal,
     __global const float* attentionBias,
     const int hasBias,
-    const int biasBatchStride)
+    const int biasBatchStride,
+    const uint dropThreshold, const uint dropSeedLo, const uint dropSeedHi, const float dropKeepScale)
 {
     const int bh = get_global_id(2);
     const int ki = get_global_id(1);
@@ -413,8 +436,9 @@ __kernel void flash_attention_backward_gradkv_deterministic(
             doV += gradOutput[gOffset + dd] * value[vOffset + ki * headDim + dd];
         }
 
-        accV += attnWeight * gradOutput[gOffset + d];
-        float dS = attnWeight * (doV - doO) * scale;
+        float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki);
+        accV += attnWeight * dropZ * gradOutput[gOffset + d];
+        float dS = attnWeight * (doV * dropZ - doO) * scale;
         accK += dS * query[qOffset + d];
     }
 
@@ -442,7 +466,8 @@ __kernel void flash_attention_backward(
     const int isCausal,
     __global const float* attentionBias,
     const int hasBias,
-    const int biasBatchStride)
+    const int biasBatchStride,
+    const uint dropThreshold, const uint dropSeedLo, const uint dropSeedHi, const float dropKeepScale)
 {
     const int bh = get_global_id(1);
     const int qi = get_global_id(0);
@@ -485,11 +510,12 @@ __kernel void flash_attention_backward(
 
         // Recompute attention weight
         float attnWeight = exp(score - logsumexp);
+        float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki);
 
         // Gradient w.r.t. V: attnWeight * gradOutput
         for (int d = 0; d < headDim; d++) {
             atomic_add_float(&gradValue[vOffset + ki * headDim + d],
-                             attnWeight * gradOutput[gOffset + d]);
+                             attnWeight * dropZ * gradOutput[gOffset + d]);
         }
 
         // Compute dO @ v
@@ -499,7 +525,7 @@ __kernel void flash_attention_backward(
         }
 
         // dS = attnWeight * (doV - doO) * scale
-        float dS = attnWeight * (doV - doO) * scale;
+        float dS = attnWeight * (doV * dropZ - doO) * scale;
 
         // Gradient w.r.t. Q: dS * K
         for (int d = 0; d < headDim; d++) {

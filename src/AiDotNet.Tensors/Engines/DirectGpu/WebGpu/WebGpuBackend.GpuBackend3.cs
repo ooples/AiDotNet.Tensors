@@ -32,7 +32,8 @@ public sealed partial class WebGpuBackend
     private static float[] MakeAttentionParams(
         int batch, int numQHeads, int numKVHeads, int seqQ, int seqK, int headDim,
         int queriesPerKV, float scale, bool isCausal, bool hasBias, int biasBatchStride,
-        bool flag0, bool flag1 = false, int booleanMaskMode = 0, float softcap = 0f, int causalOffset = 0)
+        bool flag0, bool flag1 = false, int booleanMaskMode = 0, float softcap = 0f, int causalOffset = 0,
+        Autodiff.AttentionDropout dropout = default)
     {
         return new float[]
         {
@@ -52,7 +53,12 @@ public sealed partial class WebGpuBackend
             BitConverter.Int32BitsToSingle(booleanMaskMode),
             softcap,
             // The causal diagonal (signed): key j is visible to query i when j <= i + causalOffset.
-            BitConverter.Int32BitsToSingle(causalOffset)
+            BitConverter.Int32BitsToSingle(causalOffset),
+            // Fused attention dropout: threshold, seed halves, keep scale (all zero with dropout off).
+            BitConverter.Int32BitsToSingle(unchecked((int)dropout.Threshold)),
+            BitConverter.Int32BitsToSingle(unchecked((int)dropout.SeedLo)),
+            BitConverter.Int32BitsToSingle(unchecked((int)dropout.SeedHi)),
+            (float)dropout.KeepScale
         };
     }
 
@@ -61,7 +67,7 @@ public sealed partial class WebGpuBackend
         IGpuBuffer? attentionWeights, IGpuBuffer? softmaxStats, IGpuBuffer? attentionBias,
         int batch, int numQHeads, int numKVHeads, int seqQ, int seqK, int headDim,
         float scale, bool isCausal, int biasBatchStride, int booleanMaskMode = 0, float softcap = 0f,
-        int? causalOffset = null)
+        int? causalOffset = null, Autodiff.AttentionDropout dropout = default)
     {
         if (numKVHeads <= 0 || numQHeads <= 0 || numQHeads % numKVHeads != 0)
             throw new ArgumentException("The number of query heads must be divisible by the number of KV heads.");
@@ -98,7 +104,7 @@ public sealed partial class WebGpuBackend
         var uniforms = MakeAttentionParams(batch, numQHeads, numKVHeads, seqQ, seqK, headDim,
             queriesPerKV, scale, isCausal, attentionBias is not null, biasBatchStride,
             attentionWeights is not null, softmaxStats is not null, booleanMaskMode, softcap,
-            causalOffset ?? seqK - seqQ);
+            causalOffset ?? seqK - seqQ, dropout);
         IGpuBuffer dummy = SharedDummyBuffer;
         DispatchNBufferAsync("AttentionResident", WebGpuKernels.AttentionSource, "attention_forward_resident",
             new[]
@@ -113,7 +119,8 @@ public sealed partial class WebGpuBackend
         IGpuBuffer? attentionWeights, IGpuBuffer? attentionBias,
         IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
         int batch, int numQHeads, int numKVHeads, int seqQ, int seqK, int headDim,
-        float scale, bool isCausal, int queriesPerKV, int biasBatchStride, int? causalOffset = null)
+        float scale, bool isCausal, int queriesPerKV, int biasBatchStride, int? causalOffset = null,
+        Autodiff.AttentionDropout dropout = default)
     {
         if (queriesPerKV <= 0 || (numQHeads - 1) / queriesPerKV >= numKVHeads)
             throw new ArgumentOutOfRangeException(nameof(queriesPerKV),
@@ -146,7 +153,7 @@ public sealed partial class WebGpuBackend
 
         var uniforms = MakeAttentionParams(batch, numQHeads, numKVHeads, seqQ, seqK, headDim,
             queriesPerKV, scale, isCausal, attentionBias is not null, biasBatchStride,
-            attentionWeights is not null, causalOffset: causalOffset ?? seqK - seqQ);
+            attentionWeights is not null, causalOffset: causalOffset ?? seqK - seqQ, dropout: dropout);
         IGpuBuffer dummy = SharedDummyBuffer;
         var queryBuffers = new[]
         {
@@ -219,24 +226,26 @@ public sealed partial class WebGpuBackend
     public void FlashAttentionV2(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer output, IGpuBuffer softmaxStats,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+        IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
     {
         if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         // FlashAttention's causal mask is top-left (offset 0), as on the CPU and the CUDA/OpenCL flash kernels.
         AttentionForwardResident(query, key, value, output, null, softmaxStats, attentionBias,
-            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride, causalOffset: 0);
+            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride, causalOffset: 0,
+            dropout: new Autodiff.AttentionDropout(dropoutRate, dropoutSeed));
     }
 
     public void FlashAttentionBackward(IGpuBuffer gradOutput, IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer output, IGpuBuffer softmaxStats,
         IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+        IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
     {
         if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         AttentionBackwardResident(gradOutput, query, key, value, null, attentionBias,
             gradQuery, gradKey, gradValue, batch, numHeads, numHeads, seqQ, seqK, headDim,
-            scale, isCausal, 1, biasBatchStride, causalOffset: 0);
+            scale, isCausal, 1, biasBatchStride, causalOffset: 0,
+            dropout: new Autodiff.AttentionDropout(dropoutRate, dropoutSeed));
     }
 
     public void GroupedQueryAttention(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,

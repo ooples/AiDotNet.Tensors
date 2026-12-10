@@ -4932,8 +4932,28 @@ struct AttentionForwardParams {
     boolean_mask_mode: u32,
     softcap: f32,
     causal_offset: i32,
+    drop_threshold: u32,
+    drop_seed_lo: u32,
+    drop_seed_hi: u32,
+    drop_keep_scale: f32,
 }
 @group(0) @binding(7) var<uniform> attention_params: AttentionForwardParams;
+
+// Fused attention dropout (AiDotNet.Tensors.Engines.Autodiff.AttentionDropoutMask), the hash every backend carries:
+// weight (row, col) of slice b * heads + head is kept when it reaches drop_threshold (rate * 2^32). The multiplier
+// is drop_keep_scale when kept, 0 when dropped, exactly 1 with dropout off.
+fn attn_drop_mix_fwd(v: u32) -> u32 {
+    var x = v;
+    x = x ^ (x >> 16u); x = x * 0x85EBCA6Bu; x = x ^ (x >> 13u); x = x * 0xC2B2AE35u; x = x ^ (x >> 16u);
+    return x;
+}
+fn attn_drop_factor_fwd(slice: u32, row: u32, col: u32) -> f32 {
+    if (attention_params.drop_threshold == 0u) { return 1.0; }
+    var h = attention_params.drop_seed_lo ^ attn_drop_mix_fwd(attention_params.drop_seed_hi + slice * 0x9E3779B1u);
+    h = attn_drop_mix_fwd(h ^ (row * 0x85EBCA77u));
+    h = attn_drop_mix_fwd(h ^ (col * 0xC2B2AE3Du));
+    return select(0.0, attention_params.drop_keep_scale, h >= attention_params.drop_threshold);
+}
 
 fn attention_forward_excluded(b: u32, q_head: u32, q_pos: u32, k_pos: u32) -> bool {
     // Causal: query q_pos sees keys up to q_pos + causal_offset. SDPA/GQA pass the KV-cache offset seq_k - seq_q
@@ -5025,7 +5045,9 @@ fn attention_forward_resident(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var k_pos: u32 = 0u; k_pos < attention_params.seq_k; k_pos = k_pos + 1u) {
             if (!attention_forward_excluded(b, q_head, q_pos, k_pos) && sum_exp > 0.0) {
                 let weight = exp(attention_forward_score(b, q_head, kv_head, q_pos, k_pos) - max_score) / sum_exp;
-                result = result + weight * value[value_head_base + k_pos * attention_params.head_dim + d];
+                // Dropout drops weights from P V only; stored weights and statistics stay pre-dropout.
+                result = result + weight * attn_drop_factor_fwd(row / attention_params.seq_q, q_pos, k_pos)
+                    * value[value_head_base + k_pos * attention_params.head_dim + d];
             }
         }
         output[out_base + d] = result;
@@ -9950,8 +9972,28 @@ struct AttentionBackwardResidentParams {
     _pad1: u32,
     _pad2: u32,
     causal_offset: i32,
+    drop_threshold: u32,
+    drop_seed_lo: u32,
+    drop_seed_hi: u32,
+    drop_keep_scale: f32,
 }
 @group(0) @binding(8) var<uniform> backward_params: AttentionBackwardResidentParams;
+
+// Fused attention dropout (AiDotNet.Tensors.Engines.Autodiff.AttentionDropoutMask), the hash every backend carries:
+// weight (row, col) of slice b * heads + head is kept when it reaches drop_threshold (rate * 2^32). The multiplier
+// is drop_keep_scale when kept, 0 when dropped, exactly 1 with dropout off.
+fn attn_drop_mix_bwd(v: u32) -> u32 {
+    var x = v;
+    x = x ^ (x >> 16u); x = x * 0x85EBCA6Bu; x = x ^ (x >> 13u); x = x * 0xC2B2AE35u; x = x ^ (x >> 16u);
+    return x;
+}
+fn attn_drop_factor_bwd(slice: u32, row: u32, col: u32) -> f32 {
+    if (backward_params.drop_threshold == 0u) { return 1.0; }
+    var h = backward_params.drop_seed_lo ^ attn_drop_mix_bwd(backward_params.drop_seed_hi + slice * 0x9E3779B1u);
+    h = attn_drop_mix_bwd(h ^ (row * 0x85EBCA77u));
+    h = attn_drop_mix_bwd(h ^ (col * 0xC2B2AE3Du));
+    return select(0.0, backward_params.drop_keep_scale, h >= backward_params.drop_threshold);
+}
 
 fn attention_backward_resident_score(b: u32, q_head: u32, kv_head: u32, q_pos: u32, k_pos: u32) -> f32 {
     if (backward_params.is_causal != 0u && i32(k_pos) > i32(q_pos) + backward_params.causal_offset) {
@@ -10029,7 +10071,9 @@ fn attention_backward_resident_query(@builtin(global_invocation_id) gid: vec3<u3
             grad_weight = grad_weight + backward_grad_out[grad_out_base + od]
                 * backward_value[value_head_base + k_pos * backward_params.head_dim + od];
         }
-        weighted_grad_sum = weighted_grad_sum + weight * grad_weight;
+        // With dropout (Z the multiplier): D = sum Z P dP = dO . O and dS = P (Z dP - D).
+        weighted_grad_sum = weighted_grad_sum + weight * grad_weight
+            * attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos);
     }
 
     var grad_q: f32 = 0.0;
@@ -10041,7 +10085,8 @@ fn attention_backward_resident_query(@builtin(global_invocation_id) gid: vec3<u3
             grad_weight = grad_weight + backward_grad_out[grad_out_base + od]
                 * backward_value[value_head_base + k_pos * backward_params.head_dim + od];
         }
-        let grad_score = weight * (grad_weight - weighted_grad_sum);
+        let grad_score = weight
+            * (grad_weight * attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos) - weighted_grad_sum);
         grad_q = grad_q + grad_score
             * backward_key[value_head_base + k_pos * backward_params.head_dim + d]
             * backward_params.scale;
@@ -10095,7 +10140,8 @@ fn attention_backward_resident_key_value(@builtin(global_invocation_id) gid: vec
                     kk_grad_weight = kk_grad_weight + backward_grad_out[grad_out_base + od]
                         * backward_value[kv_head_base + kk * backward_params.head_dim + od];
                 }
-                weighted_grad_sum = weighted_grad_sum + kk_weight * kk_grad_weight;
+                weighted_grad_sum = weighted_grad_sum + kk_weight * kk_grad_weight
+                    * attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, kk);
             }
 
             let weight = attention_backward_resident_weight(
@@ -10105,11 +10151,12 @@ fn attention_backward_resident_key_value(@builtin(global_invocation_id) gid: vec
                 grad_weight = grad_weight + backward_grad_out[grad_out_base + od]
                     * backward_value[kv_head_base + k_pos * backward_params.head_dim + od];
             }
-            let grad_score = weight * (grad_weight - weighted_grad_sum);
+            let drop_z = attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos);
+            let grad_score = weight * (grad_weight * drop_z - weighted_grad_sum);
             let q_idx = ((b * backward_params.num_q_heads + q_head) * backward_params.seq_q + q_pos)
                 * backward_params.head_dim + d;
             grad_k = grad_k + grad_score * backward_query[q_idx] * backward_params.scale;
-            grad_v = grad_v + weight * backward_grad_out[grad_out_base + d];
+            grad_v = grad_v + weight * drop_z * backward_grad_out[grad_out_base + d];
         }
     }
 

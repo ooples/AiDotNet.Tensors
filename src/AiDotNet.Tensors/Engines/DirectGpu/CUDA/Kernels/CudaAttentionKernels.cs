@@ -19,6 +19,26 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels
 #define ATTN_BC 32   // KV tile size
 #define MAX_HEAD_DIM 128
 
+// Fused attention dropout (AiDotNet.Tensors.Engines.Autodiff.AttentionDropoutMask): weight (row, col) of attention
+// slice b*heads + h survives when a 32-bit hash of the seed and those indices reaches dropThreshold (rate * 2^32).
+// The forward and the backward regenerate the same mask; every backend carries this same hash.
+__device__ __forceinline__ unsigned int attn_drop_mix(unsigned int x) {
+    x ^= x >> 16; x *= 0x85EBCA6Bu; x ^= x >> 13; x *= 0xC2B2AE35u; x ^= x >> 16; return x;
+}
+__device__ __forceinline__ unsigned int attn_drop_hash(unsigned int lo, unsigned int hi, int slice, int row, int col) {
+    unsigned int h = lo ^ attn_drop_mix(hi + (unsigned int)slice * 0x9E3779B1u);
+    h = attn_drop_mix(h ^ ((unsigned int)row * 0x85EBCA77u));
+    return attn_drop_mix(h ^ ((unsigned int)col * 0xC2B2AE3Du));
+}
+// 1 when the weight is kept (always, with dropout off), else 0.
+__device__ __forceinline__ float attn_drop_keep(unsigned int thr, unsigned int lo, unsigned int hi, int slice, int row, int col) {
+    return (thr == 0u || attn_drop_hash(lo, hi, slice, row, col) >= thr) ? 1.0f : 0.0f;
+}
+// The backward's multiplier Z: keepScale when kept, 0 when dropped, exactly 1 with dropout off.
+__device__ __forceinline__ float attn_drop_factor(unsigned int thr, unsigned int lo, unsigned int hi, float keepScale, int slice, int row, int col) {
+    return thr == 0u ? 1.0f : (attn_drop_hash(lo, hi, slice, row, col) >= thr ? keepScale : 0.0f);
+}
+
 // ===========================================================================
 // SCALED DOT-PRODUCT ATTENTION
 // One invocation owns one query row. Scores are recomputed in fixed key order,
@@ -134,7 +154,7 @@ __device__ __forceinline__ void flash_attention_v2_at(
     int isCausal,
     const float* __restrict__ attentionBias,  // optional, NULL if unused
     int hasBias,
-    int biasBatchStride, int gridStrideY)
+    int biasBatchStride, unsigned int dropThreshold, unsigned int dropSeedLo, unsigned int dropSeedHi, float dropKeepScale, int gridStrideY)
 {
     int qBase = blockIdx.x * ATTN_BR;
     int qi = qBase + threadIdx.x;
@@ -209,10 +229,11 @@ __device__ __forceinline__ void flash_attention_v2_at(
                 float rescale = expf(rowMax - newMax);
                 float expScore = expf(score - newMax);
                 rowSum = rowSum * rescale + expScore;
+                float keptScore = expScore * attn_drop_keep(dropThreshold, dropSeedLo, dropSeedHi, bh, qi, ki);
 
                 // Accumulate weighted V (V from shared memory)
                 for (int d = 0; d < headDim; d++) {
-                    outAcc[d] = outAcc[d] * rescale + expScore * Vs[t * headDim + d];
+                    outAcc[d] = outAcc[d] * rescale + keptScore * Vs[t * headDim + d];
                 }
                 rowMax = newMax;
             }
@@ -226,8 +247,9 @@ __device__ __forceinline__ void flash_attention_v2_at(
         int sOffset = bh * seqQ + qi;
 
         float invSum = (rowSum > 0.0f) ? (1.0f / rowSum) : 0.0f;
+        float outScale = dropThreshold != 0u ? dropKeepScale : 1.0f;
         for (int d = 0; d < headDim; d++) {
-            output[oOffset + d] = outAcc[d] * invSum;
+            output[oOffset + d] = outAcc[d] * invSum * outScale;
         }
         softmaxStats[sOffset] = rowMax + logf(fmaxf(rowSum, 1e-20f));
     }
@@ -247,12 +269,12 @@ extern ""C"" __global__ __launch_bounds__(256) void flash_attention_v2(
     int isCausal,
     const float* __restrict__ attentionBias,  // optional, NULL if unused
     int hasBias,
-    int biasBatchStride)
+    int biasBatchStride, unsigned int dropThreshold, unsigned int dropSeedLo, unsigned int dropSeedHi, float dropKeepScale)
 {
     // gridDim.y is capped at 65535; the host clamps it and this loop covers the rest.
     for (int gridStrideY = blockIdx.y; gridStrideY < batch * numHeads; gridStrideY += gridDim.y)
         {
-            flash_attention_v2_at(query, key, value, output, softmaxStats, batch, numHeads, seqQ, seqK, headDim, scale, isCausal, attentionBias, hasBias, biasBatchStride, gridStrideY);
+            flash_attention_v2_at(query, key, value, output, softmaxStats, batch, numHeads, seqQ, seqK, headDim, scale, isCausal, attentionBias, hasBias, biasBatchStride, dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, gridStrideY);
             // Shared memory is reused by the next index; no thread may overwrite it while another still reads it.
             __syncthreads();
         }
@@ -290,7 +312,7 @@ __device__ __forceinline__ void flash_attention_backward_gradq_deterministic_at(
     int isCausal,
     const float* __restrict__ attentionBias,
     int hasBias,
-    int biasBatchStride, int gridStrideY)
+    int biasBatchStride, unsigned int dropThreshold, unsigned int dropSeedLo, unsigned int dropSeedHi, float dropKeepScale, int gridStrideY)
 {
     int qi = blockIdx.x * blockDim.x + threadIdx.x;
     int bh = gridStrideY;
@@ -334,7 +356,7 @@ __device__ __forceinline__ void flash_attention_backward_gradq_deterministic_at(
             doV += gradOutput[gOffset + d] * value[vOffset + ki * headDim + d];
         }
 
-        float dS = attnWeight * (doV - doO) * scale;
+        float dS = attnWeight * (doV * attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki) - doO) * scale;
 
         for (int d = 0; d < headDim; d++) {
             gradQuery[qOffset + d] += dS * key[kOffset + ki * headDim + d];
@@ -358,11 +380,11 @@ extern ""C"" __global__ __launch_bounds__(256) void flash_attention_backward_gra
     int isCausal,
     const float* __restrict__ attentionBias,
     int hasBias,
-    int biasBatchStride)
+    int biasBatchStride, unsigned int dropThreshold, unsigned int dropSeedLo, unsigned int dropSeedHi, float dropKeepScale)
 {
     // gridDim.y is capped at 65535; the host clamps it and this loop covers the rest.
     for (int gridStrideY = blockIdx.y; gridStrideY < batch * numHeads; gridStrideY += gridDim.y)
-        flash_attention_backward_gradq_deterministic_at(gradOutput, query, key, value, output, softmaxStats, gradQuery, batch, numHeads, seqQ, seqK, headDim, scale, isCausal, attentionBias, hasBias, biasBatchStride, gridStrideY);
+        flash_attention_backward_gradq_deterministic_at(gradOutput, query, key, value, output, softmaxStats, gradQuery, batch, numHeads, seqQ, seqK, headDim, scale, isCausal, attentionBias, hasBias, biasBatchStride, dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, gridStrideY);
 }
 
 __device__ __forceinline__ void flash_attention_backward_gradkv_deterministic_at(
@@ -383,7 +405,7 @@ __device__ __forceinline__ void flash_attention_backward_gradkv_deterministic_at
     int isCausal,
     const float* __restrict__ attentionBias,
     int hasBias,
-    int biasBatchStride, int gridStrideZ)
+    int biasBatchStride, unsigned int dropThreshold, unsigned int dropSeedLo, unsigned int dropSeedHi, float dropKeepScale, int gridStrideZ)
 {
     int d = blockIdx.x * blockDim.x + threadIdx.x;
     int ki = blockIdx.y * blockDim.y + threadIdx.y;
@@ -428,8 +450,9 @@ __device__ __forceinline__ void flash_attention_backward_gradkv_deterministic_at
             doV += gradOutput[gOffset + dd] * value[vOffset + ki * headDim + dd];
         }
 
-        accV += attnWeight * gradOutput[gOffset + d];
-        float dS = attnWeight * (doV - doO) * scale;
+        float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki);
+        accV += attnWeight * dropZ * gradOutput[gOffset + d];
+        float dS = attnWeight * (doV * dropZ - doO) * scale;
         accK += dS * query[qOffset + d];
     }
 
@@ -454,11 +477,11 @@ extern ""C"" __global__ __launch_bounds__(256) void flash_attention_backward_gra
     int isCausal,
     const float* __restrict__ attentionBias,
     int hasBias,
-    int biasBatchStride)
+    int biasBatchStride, unsigned int dropThreshold, unsigned int dropSeedLo, unsigned int dropSeedHi, float dropKeepScale)
 {
     // gridDim.z is capped at 65535; the host clamps it and this loop covers the rest.
     for (int gridStrideZ = blockIdx.z; gridStrideZ < batch * numHeads; gridStrideZ += gridDim.z)
-        flash_attention_backward_gradkv_deterministic_at(gradOutput, query, key, value, output, softmaxStats, gradKey, gradValue, batch, numHeads, seqQ, seqK, headDim, scale, isCausal, attentionBias, hasBias, biasBatchStride, gridStrideZ);
+        flash_attention_backward_gradkv_deterministic_at(gradOutput, query, key, value, output, softmaxStats, gradKey, gradValue, batch, numHeads, seqQ, seqK, headDim, scale, isCausal, attentionBias, hasBias, biasBatchStride, dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, gridStrideZ);
 }
 
 __device__ __forceinline__ void flash_attention_backward_at(
@@ -480,7 +503,7 @@ __device__ __forceinline__ void flash_attention_backward_at(
     int isCausal,
     const float* __restrict__ attentionBias,  // optional bias (NULL if unused)
     int hasBias,
-    int biasBatchStride, int gridStrideY)
+    int biasBatchStride, unsigned int dropThreshold, unsigned int dropSeedLo, unsigned int dropSeedHi, float dropKeepScale, int gridStrideY)
 {
     int qBase = blockIdx.x * ATTN_BR;
     int qi = qBase + threadIdx.x;
@@ -558,11 +581,12 @@ __device__ __forceinline__ void flash_attention_backward_at(
                 if (hasBias) score += attentionBias[biasBase + ki];
 
                 float attnWeight = expf(score - logsumexp);
+                float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki);
 
                 // Gradient w.r.t. V: gradOutput from registers
                 for (int d = 0; d < headDim; d++) {
                     atomicAdd(&gradValue[vBase + ki * headDim + d],
-                              attnWeight * goRow[d]);
+                              attnWeight * dropZ * goRow[d]);
                 }
 
                 // Compute dO dot V from shared memory, gradOutput from registers
@@ -571,7 +595,7 @@ __device__ __forceinline__ void flash_attention_backward_at(
                     doV += goRow[d] * Vs[t * headDim + d];
                 }
 
-                float dS = attnWeight * (doV - doO) * scale;
+                float dS = attnWeight * (doV * dropZ - doO) * scale;
 
                 // Gradient w.r.t. Q (from shared memory K)
                 for (int d = 0; d < headDim; d++) {
@@ -607,12 +631,12 @@ extern ""C"" __global__ __launch_bounds__(256) void flash_attention_backward(
     int isCausal,
     const float* __restrict__ attentionBias,  // optional bias (NULL if unused)
     int hasBias,
-    int biasBatchStride)
+    int biasBatchStride, unsigned int dropThreshold, unsigned int dropSeedLo, unsigned int dropSeedHi, float dropKeepScale)
 {
     // gridDim.y is capped at 65535; the host clamps it and this loop covers the rest.
     for (int gridStrideY = blockIdx.y; gridStrideY < batch * numHeads; gridStrideY += gridDim.y)
         {
-            flash_attention_backward_at(gradOutput, query, key, value, output, softmaxStats, gradQuery, gradKey, gradValue, batch, numHeads, seqQ, seqK, headDim, scale, isCausal, attentionBias, hasBias, biasBatchStride, gridStrideY);
+            flash_attention_backward_at(gradOutput, query, key, value, output, softmaxStats, gradQuery, gradKey, gradValue, batch, numHeads, seqQ, seqK, headDim, scale, isCausal, attentionBias, hasBias, biasBatchStride, dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, gridStrideY);
             // Shared memory is reused by the next index; no thread may overwrite it while another still reads it.
             __syncthreads();
         }
@@ -1272,7 +1296,8 @@ extern ""C"" __global__ __launch_bounds__(256) void flash_attention_backward_kv_
     const float* __restrict__ value, const float* __restrict__ output, const float* __restrict__ softmaxStats,
     float* __restrict__ gradKey, float* __restrict__ gradValue,
     int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, int isCausal,
-    const float* __restrict__ attentionBias, int hasBias, int biasBatchStride)
+    const float* __restrict__ attentionBias, int hasBias, int biasBatchStride,
+    unsigned int dropThreshold, unsigned int dropSeedLo, unsigned int dropSeedHi, float dropKeepScale)
 {
     const int T = " + t + @";
     const int PER = 256 / T;
@@ -1334,7 +1359,9 @@ extern ""C"" __global__ __launch_bounds__(256) void flash_attention_backward_kv_
                 sc *= scale;
                 if (hasBias) sc += attentionBias[biasHead + (long)(q0 + qq) * seqK + k0 + kk];
                 pw = expf(sc - Ls[qq]);
-                ds = pw * (dp - Ds[qq]) * scale;
+                float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, q0 + qq, k0 + kk);
+                ds = pw * (dp * dropZ - Ds[qq]) * scale;
+                pw *= dropZ;
             }
             Ps[i] = pw;
             Ss[i] = ds;
@@ -1373,7 +1400,8 @@ extern ""C"" __global__ __launch_bounds__(256) void flash_attention_backward_q_t
     const float* __restrict__ value, const float* __restrict__ output, const float* __restrict__ softmaxStats,
     float* __restrict__ gradQuery,
     int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, int isCausal,
-    const float* __restrict__ attentionBias, int hasBias, int biasBatchStride)
+    const float* __restrict__ attentionBias, int hasBias, int biasBatchStride,
+    unsigned int dropThreshold, unsigned int dropSeedLo, unsigned int dropSeedHi, float dropKeepScale)
 {
     const int T = " + t + @";
     const int PER = 256 / T;
@@ -1435,7 +1463,7 @@ extern ""C"" __global__ __launch_bounds__(256) void flash_attention_backward_q_t
                 sc *= scale;
                 if (hasBias) sc += attentionBias[biasHead + (long)(q0 + qq) * seqK + k0 + kk];
                 float pw = expf(sc - Ls[qq]);
-                ds = pw * (dp - Ds[qq]) * scale;
+                ds = pw * (dp * attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, q0 + qq, k0 + kk) - Ds[qq]) * scale;
             }
             Ss[i] = ds;
         }

@@ -702,8 +702,19 @@ layout(set = 0, binding = 5) readonly buffer Mask { float maskData[]; };
 layout(push_constant) uniform Params {
     uint batch; uint queryHeads; uint kvHeads; uint seqQ; uint seqK; uint headDim;
     float scale; uint causal; uint writeWeights; uint maskMode; uint maskBatchStride; float softcap;
-    int causalOffset;
+    int causalOffset; uint dropThreshold; uint dropSeedLo; uint dropSeedHi; float dropKeepScale;
 };
+// Fused attention dropout (AiDotNet.Tensors.Engines.Autodiff.AttentionDropoutMask), the hash every backend carries:
+// weight (row, col) of slice batch * queryHeads + head is kept when it reaches dropThreshold (rate * 2^32). The
+// multiplier is dropKeepScale when kept, 0 when dropped, exactly 1 with dropout off.
+uint attnDropMix(uint x) { x ^= x >> 16; x *= 0x85EBCA6Bu; x ^= x >> 13; x *= 0xC2B2AE35u; x ^= x >> 16; return x; }
+float attnDropFactor(uint slice, uint row, uint col) {
+    if (dropThreshold == 0u) return 1.0;
+    uint h = dropSeedLo ^ attnDropMix(dropSeedHi + slice * 0x9E3779B1u);
+    h = attnDropMix(h ^ (row * 0x85EBCA77u));
+    h = attnDropMix(h ^ (col * 0xC2B2AE3Du));
+    return h >= dropThreshold ? dropKeepScale : 0.0;
+}
 float attentionScore(uint batchIndex, uint queryHead, uint kvHead, uint queryIndex, uint keyIndex) {
     uint queryOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
     uint keyOffset = ((batchIndex * kvHeads + kvHead) * seqK + keyIndex) * headDim;
@@ -763,7 +774,8 @@ void main() {
         for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
             if ((causal != 0u && int(keyIndex) > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex) || denominator <= 0.0) continue;
             float weight = exp(attentionScore(batchIndex, queryHead, kvHead, queryIndex, keyIndex) - rowMax) / denominator;
-            sum += weight * valueData[valueOffset + keyIndex * headDim + d0];
+            // Dropout drops weights from P V only; the stored weights and the row statistics stay pre-dropout.
+            sum += weight * attnDropFactor(q, queryIndex, keyIndex) * valueData[valueOffset + keyIndex * headDim + d0];
         }
         outputData[outputOffset + d0] = sum;
     }
@@ -801,7 +813,19 @@ layout(set = 0, binding = 5) writeonly buffer Grad { float gradData[]; };
 layout(push_constant) uniform Params {
     uint batch; uint queryHeads; uint kvHeads; uint seqQ; uint seqK; uint headDim;
     float scale; uint causal; uint operation; uint queriesPerKv; int causalOffset;
+    uint dropThreshold; uint dropSeedLo; uint dropSeedHi; float dropKeepScale;
 };
+// Fused attention dropout (AiDotNet.Tensors.Engines.Autodiff.AttentionDropoutMask), the hash every backend carries:
+// weight (row, col) of slice batch * queryHeads + head is kept when it reaches dropThreshold (rate * 2^32). The
+// multiplier is dropKeepScale when kept, 0 when dropped, exactly 1 with dropout off.
+uint attnDropMix(uint x) { x ^= x >> 16; x *= 0x85EBCA6Bu; x ^= x >> 13; x *= 0xC2B2AE35u; x ^= x >> 16; return x; }
+float attnDropFactor(uint slice, uint row, uint col) {
+    if (dropThreshold == 0u) return 1.0;
+    uint h = dropSeedLo ^ attnDropMix(dropSeedHi + slice * 0x9E3779B1u);
+    h = attnDropMix(h ^ (row * 0x85EBCA77u));
+    h = attnDropMix(h ^ (col * 0xC2B2AE3Du));
+    return h >= dropThreshold ? dropKeepScale : 0.0;
+}
 float gradAttention(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex, uint kvHead) {
     uint goOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
     uint valueOffset = ((batchIndex * kvHeads + kvHead) * seqK + keyIndex) * headDim;
@@ -813,11 +837,14 @@ float gradScore(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex,
     // As the forward: query row queryIndex sees keys up to queryIndex + causalOffset (signed).
     if (causal != 0u && int(keyIndex) > int(queryIndex) + causalOffset) return 0.0;
     uint weightOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * seqK;
+    // With dropout (Z the multiplier): D = sum_j Z_j P_j dP_j = dO . O, and dS = P (Z dP - D).
+    uint slice = batchIndex * queryHeads + queryHead;
     float dot = 0.0;
     for (uint j = 0u; j < seqK; ++j)
-        dot += gradAttention(batchIndex, queryHead, queryIndex, j, kvHead) * weightData[weightOffset + j];
+        dot += gradAttention(batchIndex, queryHead, queryIndex, j, kvHead) * weightData[weightOffset + j]
+            * attnDropFactor(slice, queryIndex, j);
     return weightData[weightOffset + keyIndex] *
-        (gradAttention(batchIndex, queryHead, queryIndex, keyIndex, kvHead) - dot);
+        (gradAttention(batchIndex, queryHead, queryIndex, keyIndex, kvHead) * attnDropFactor(slice, queryIndex, keyIndex) - dot);
 }
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -850,7 +877,8 @@ void main() {
             for (uint queryIndex = 0u; queryIndex < seqQ; ++queryIndex) {
                 if (operation == 2u) {
                     uint goOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
-                    sum += weightData[weightHeadOffset + queryIndex * seqK + keyIndex] * gradOutputData[goOffset + dim];
+                    sum += weightData[weightHeadOffset + queryIndex * seqK + keyIndex]
+                        * attnDropFactor(batchIndex * queryHeads + queryHead, queryIndex, keyIndex) * gradOutputData[goOffset + dim];
                 } else {
                     uint queryOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
                     sum += gradScore(batchIndex, queryHead, queryIndex, keyIndex, kvHead) * queryData[queryOffset + dim] * scale;
