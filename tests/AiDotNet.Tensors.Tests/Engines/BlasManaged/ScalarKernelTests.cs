@@ -2210,8 +2210,11 @@ public class ScalarKernelTests
         using var arena = AiDotNet.Tensors.Helpers.TensorArena.Create();
         Assert.True(ArenaIntegration.IsArenaActive);
 
-        Span<byte> result = ArenaIntegration.TryRentBytes(2048);
-        Assert.Equal(2048, result.Length);
+        // A size the arena keeps across arenas (64 Ki elements and up). Smaller pack buffers stay in the per-thread
+        // pool under an arena (ArenaPackBufferTests covers that half).
+        const int bytes = 128 * 1024;
+        Span<byte> result = ArenaIntegration.TryRentBytes(bytes);
+        Assert.Equal(bytes, result.Length);
     }
 
     [Fact]
