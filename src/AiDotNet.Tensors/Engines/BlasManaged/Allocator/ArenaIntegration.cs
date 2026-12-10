@@ -39,6 +39,11 @@ internal static class ArenaIntegration
 
         var arena = TensorArena.Current;
         if (arena is null) return Span<byte>.Empty;
+        // A buffer the arena drops at Dispose instead of keeping for the next arena is allocated again by every
+        // per-step arena (a fused training step creates one per step), so it stays in the per-thread pool, which
+        // keeps its largest buffer for the thread's lifetime. A 3-layer MLP training step allocated 32 KB of
+        // pack buffers per step that way on a 28-core machine.
+        if (!TensorArena.KeepsAcrossArenas<byte>(bytes)) return Span<byte>.Empty;
 
         var buffer = arena.TryAllocateUninitialized<byte>(bytes);
         if (buffer is null) return Span<byte>.Empty;  // Arena disposed.
