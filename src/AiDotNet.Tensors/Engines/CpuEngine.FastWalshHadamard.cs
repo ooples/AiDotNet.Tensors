@@ -349,10 +349,10 @@ public partial class CpuEngine
 
     private static void FastWalshHadamardComponent<C>(C[] part, int outer, int axisLen, int inner, int blockSize, int numBlocks)
     {
-        if (typeof(C) == typeof(float))
-            FastWalshHadamardInPlaceFloat(((float[])(object)part).AsSpan(), outer, axisLen, inner, blockSize, numBlocks);
-        else if (typeof(C) == typeof(double))
-            FastWalshHadamardInPlaceDouble(((double[])(object)part).AsSpan(), outer, axisLen, inner, blockSize, numBlocks);
+        if (part is float[] single)
+            FastWalshHadamardInPlaceFloat(single.AsSpan(), outer, axisLen, inner, blockSize, numBlocks);
+        else if (part is double[] wide)
+            FastWalshHadamardInPlaceDouble(wide.AsSpan(), outer, axisLen, inner, blockSize, numBlocks);
         else
             FastWalshHadamardInPlaceGeneric(part.AsSpan(), outer, axisLen, inner, blockSize, numBlocks);
     }
