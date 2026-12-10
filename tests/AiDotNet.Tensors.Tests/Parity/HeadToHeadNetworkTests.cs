@@ -75,7 +75,9 @@ public abstract class HeadToHeadTestBase
         }
 
         _output.WriteLine($"  best vs best: ours {r.Tensors.Best.MinMs:F3} ms ({r.Tensors.BestMode}), torch {r.Torch.Best.MinMs:F3} ms ({r.Torch.BestMode})");
-        _output.WriteLine($"  step ratio (min/min, gated) {r.StepRatio:F3}; median/median {r.MedianStepRatio:F3}; run noise {r.NoiseBand:P1}");
+        _output.WriteLine($"  step ratio (median of per-round min/min, gated) {r.StepRatio:F3}; per round " +
+                          string.Join(", ", r.RoundStepRatios.Select(x => x.ToString("F3"))) +
+                          $"; unpaired min/min {r.UnpairedMinRatio:F3}; median/median {r.MedianStepRatio:F3}; run noise {r.NoiseBand:P1}");
     }
 
     private static void AssertLossesAgree(HeadToHeadNetworkHarness.CaseResult r)

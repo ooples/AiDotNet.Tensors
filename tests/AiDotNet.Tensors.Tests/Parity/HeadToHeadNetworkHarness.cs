@@ -50,14 +50,39 @@ internal static class HeadToHeadNetworkHarness
         PhaseStats Best,
         IReadOnlyList<ModeResult> Modes);
 
-    internal sealed record CaseResult(string Network, string Device, string MachineKey, SideResult Torch, SideResult Tensors)
+    internal sealed record CaseResult(
+        string Network,
+        string Device,
+        string MachineKey,
+        SideResult Torch,
+        SideResult Tensors,
+        IReadOnlyList<double> RoundStepRatios)
     {
+        /// <summary>A single round: its one paired ratio is our fastest step over theirs.</summary>
+        public CaseResult(string network, string device, string machineKey, SideResult torch, SideResult tensors)
+            : this(network, device, machineKey, torch, tensors, new[] { tensors.Best.MinMs / torch.Best.MinMs })
+        {
+        }
+
         /// <summary>
-        /// The gated ratio: our fastest step over theirs, each side at its best. The minimum is each side's cost
-        /// with the least interference, and it is the stable statistic here. Across five process launches of the
-        /// MLP case on one machine it moved 3.21-3.41x, while the ratio of medians moved 2.99-3.65x.
+        /// The gated ratio: the median over rounds of each round's paired ratio (our fastest step over theirs, each
+        /// side at its best, both measured in that round). Each side's minimum is its cost with the least
+        /// interference (across five process launches of the MLP case on one machine the min/min ratio moved
+        /// 3.21-3.41x, the ratio of medians 2.99-3.65x); pairing the two minimums of one round compares windows that
+        /// are adjacent in time, and the median over rounds drops a round that neighbour load hit on one side only.
         /// </summary>
-        public double StepRatio => Tensors.Best.MinMs / Torch.Best.MinMs;
+        /// <remarks>
+        /// The unpaired ratio of each side's minimum over every round (<see cref="UnpairedMinRatio"/>) pairs one
+        /// side's single quiet window with the other side's ordinary ones. On the shared CUDA host it read 1.475x
+        /// (median/median 0.991x) for cnn-fp16 on the RTX 3090 in run 48004000634 and 0.913x (median/median 1.923x)
+        /// on the RTX 3080 the next night (run 48246348021); on a hosted CPU runner it read 1.054x for cnn with a
+        /// median/median of 0.978x (run 48008078761). Two statistics of the same runs disagreeing by 50-100% is
+        /// interference, not the code.
+        /// </remarks>
+        public double StepRatio => MedianOf(RoundStepRatios);
+
+        /// <summary>Each side's fastest step over every round, unpaired: reported alongside, not gated.</summary>
+        public double UnpairedMinRatio => Tensors.Best.MinMs / Torch.Best.MinMs;
 
         /// <summary>The ratio of median steps: reported alongside, not gated.</summary>
         public double MedianStepRatio => Tensors.Best.MedianMs / Torch.Best.MedianMs;
@@ -72,6 +97,13 @@ internal static class HeadToHeadNetworkHarness
                 return Math.Sqrt(Math.Pow(a.IqrMs / a.MedianMs, 2) + Math.Pow(b.IqrMs / b.MedianMs, 2));
             }
         }
+    }
+
+    internal static double MedianOf(IEnumerable<double> values)
+    {
+        var o = values.OrderBy(v => v).ToList();
+        if (o.Count == 0) throw new ArgumentException("A median needs at least one value.", nameof(values));
+        return o.Count % 2 == 1 ? o[o.Count / 2] : (o[o.Count / 2 - 1] + o[o.Count / 2]) / 2.0;
     }
 
     /// <summary>
@@ -264,8 +296,9 @@ internal static class HeadToHeadNetworkHarness
     /// <summary>
     /// Runs the two sides <c>repeats</c> times (from the spec, default 1), alternating, and combines them. On a shared
     /// runner a burst of neighbour load lands on one side of one repetition; alternating spreads it, and the gated
-    /// statistic (fastest step per side, over every repetition) is the least sensitive to it. Measured on the hosted
-    /// 4-core runner: single-shot min/min ratios of 2.05, 2.12 and 2.82 for the unchanged MLP.
+    /// statistic (the median over repetitions of each repetition's paired min/min ratio, see
+    /// <see cref="CaseResult.StepRatio"/>) drops the repetition it hit. Measured on the hosted 4-core runner:
+    /// single-shot min/min ratios of 2.05, 2.12 and 2.82 for the unchanged MLP.
     /// </summary>
     private static (CaseResult? Result, Deferral? Deferred) RunWith(string root, string network, string device, DirectGpuTensorEngine? gpu)
     {
@@ -279,6 +312,7 @@ internal static class HeadToHeadNetworkHarness
         }
         var torchRuns = new List<SideResult>();
         var tensorsRuns = new List<SideResult>();
+        var roundRatios = new List<double>();
         string machineKey = MachineKey(device);
         for (int r = 0; r < repeats; r++)
         {
@@ -287,10 +321,11 @@ internal static class HeadToHeadNetworkHarness
             if (once is null) throw new InvalidOperationException("A repetition returned neither a result nor a deferral.");
             torchRuns.Add(once.Torch);
             tensorsRuns.Add(once.Tensors);
+            roundRatios.Add(once.StepRatio);
             machineKey = once.MachineKey;
         }
 
-        var result = new CaseResult(network, device, machineKey, Combine(torchRuns), Combine(tensorsRuns));
+        var result = new CaseResult(network, device, machineKey, Combine(torchRuns), Combine(tensorsRuns), roundRatios);
         WriteArtifact(result);
         return (result, null);
     }
@@ -302,11 +337,7 @@ internal static class HeadToHeadNetworkHarness
     private static SideResult Combine(List<SideResult> runs)
     {
         if (runs.Count == 1) return runs[0];
-        static double Median(IEnumerable<double> values)
-        {
-            var o = values.OrderBy(v => v).ToList();
-            return o.Count % 2 == 1 ? o[o.Count / 2] : (o[o.Count / 2 - 1] + o[o.Count / 2]) / 2.0;
-        }
+        static double Median(IEnumerable<double> values) => MedianOf(values);
 
         static PhaseStats CombineStats(IReadOnlyList<PhaseStats> stats) => new(
             Median(stats.Select(s => s.MedianMs)),
@@ -394,6 +425,8 @@ internal static class HeadToHeadNetworkHarness
             device = r.Device,
             machineKey = r.MachineKey,
             stepRatio = r.StepRatio,
+            roundStepRatios = r.RoundStepRatios,
+            unpairedMinRatio = r.UnpairedMinRatio,
             medianStepRatio = r.MedianStepRatio,
             noiseBand = r.NoiseBand,
             protocol = Protocol,

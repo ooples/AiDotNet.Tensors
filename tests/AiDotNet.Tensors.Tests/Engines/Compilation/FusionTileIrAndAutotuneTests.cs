@@ -579,20 +579,32 @@ public sealed class FusionTileIrAndAutotuneTests
         {
             string jsonPath = Path.Combine(tempDir, "tune.json");
             var shape = new DirectPtxShapeKey(86, TunedKernelOp.Gemm, 64, 64, 64);
+            // Deterministic microsecond clock: each candidate advances it by its scripted latency, so the winner is
+            // decided by the scripted costs rather than by wall-clock noise (GC pauses / preemption on CI hosts).
+            long fakeClockUs = 0;
             int directCalls = 0, vendorCalls = 0;
-            var direct = new[] { new AutotuneExecutableCandidate("shared_id", TunedKernelOrigin.Generated, () => directCalls++) };
+            var direct = new[]
+            {
+                new AutotuneExecutableCandidate("shared_id", TunedKernelOrigin.Generated, () =>
+                {
+                    directCalls++;
+                    fakeClockUs += 1;
+                })
+            };
             // The vendor candidate shares the id but is much slower, so the direct candidate wins.
             var vendor = new FakeVendorProvider(new AutotuneExecutableCandidate("shared_id", TunedKernelOrigin.Vendor, () =>
             {
                 vendorCalls++;
-                System.Threading.Thread.Sleep(20);
+                fakeClockUs += 20_000;
             }));
             DirectPtxAutotunerOptions Opts(bool allowVendor) => new()
             {
                 AllowExternalVendorLibraries = allowVendor,
                 WarmupRuns = 0,
                 MeasuredRuns = 1,
-                PersistenceFilePath = jsonPath
+                PersistenceFilePath = jsonPath,
+                TimestampSource = () => fakeClockUs,
+                TimestampFrequency = 1_000_000
             };
 
             _ = new DirectPtxAutotuner(Opts(false), vendor).SelectOrTune(shape, direct, out var standaloneRec);
@@ -638,10 +650,14 @@ public sealed class FusionTileIrAndAutotuneTests
                 new AutotuneExecutableCandidate("shared_id", TunedKernelOrigin.Generated, () =>
                 {
                     slowDirectCalls++;
-                    System.Threading.Thread.Sleep(20);
+                    fakeClockUs += 20_000;
                 })
             };
-            var fastVendorCandidate = new AutotuneExecutableCandidate("shared_id", TunedKernelOrigin.Vendor, () => fastVendorCalls++);
+            var fastVendorCandidate = new AutotuneExecutableCandidate("shared_id", TunedKernelOrigin.Vendor, () =>
+            {
+                fastVendorCalls++;
+                fakeClockUs += 1;
+            });
             var vendorWinsTuner = new DirectPtxAutotuner(Opts(true), new FakeVendorProvider(fastVendorCandidate));
             var vendorWinner = vendorWinsTuner.SelectOrTune(vendorShape, slowDirect, out var vendorWinRec);
             Assert.Same(fastVendorCandidate, vendorWinner);
