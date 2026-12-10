@@ -93,7 +93,9 @@ public partial class DirectGpuTensorEngine
         // never run outBuf.Dispose (the activation cache owns it, disposing
         // would double-free). infoBuf is sync-downloaded and `using`-scoped.
         using var inBuf = GetOrAllocateBuffer(backend, input);
-        using var infoBuf = AllocateInt32Buffer(backend, batch);
+        // An info that is never read needs no host-zeroed upload: a device allocation the kernel writes is enough, and
+        // keeps the factorization free of host transfers (so it records into a graph).
+        using var infoBuf = readInfo ? AllocateInt32Buffer(backend, batch) : AllocateOutputBuffer(backend, Math.Max(1, batch));
         var outBuf = AllocateOutputBuffer(backend, batch * n * n);
         float[] factorArr;
         try

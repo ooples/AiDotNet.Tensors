@@ -23646,6 +23646,24 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // Check for common broadcast patterns that we can accelerate
         try
         {
+            // A one-element operand (a 0-d device scalar such as a reduction result): scale the other operand by it on
+            // the device -- one last-axis broadcast kernel with an inner extent of 1 -- so the scalar is never read back
+            // to the host (a stream synchronization, and an abort inside a graph capture).
+            if (b.Length == 1 && a.Length > 1 && b.Rank <= a.Rank)
+            {
+                using var bufferA = GetOrAllocateBuffer(backend, a);
+                using var bufferB = GetOrAllocateBuffer(backend, b);
+                return RecordGpuResult(DispatchDeferredGpuOp<T>(backend, a.Length, a.Shape.ToArray(), output =>
+                    backend.BroadcastMultiplyLastAxis(bufferA.Buffer, bufferB.Buffer, output, a.Length, 1), fullyWritten: true));
+            }
+            if (a.Length == 1 && b.Length > 1 && a.Rank <= b.Rank)
+            {
+                using var bufferA = GetOrAllocateBuffer(backend, a);
+                using var bufferB = GetOrAllocateBuffer(backend, b);
+                return RecordGpuResult(DispatchDeferredGpuOp<T>(backend, b.Length, b.Shape.ToArray(), output =>
+                    backend.BroadcastMultiplyLastAxis(bufferB.Buffer, bufferA.Buffer, output, b.Length, 1), fullyWritten: true));
+            }
+
             // Pattern 1: (outer, inner) * (inner,) -> broadcast along last axis
             if (b.Rank == 1 && a.Shape._dims[a.Rank - 1] == b.Shape._dims[0])
             {
