@@ -80,8 +80,10 @@ public partial class DifferentiableOpsGradCheckSweep
             SafeTensor([2, 6, 3], r), SafeTensor([2, 3], r), SafeTensor([2, 3], r), 0.2, true, null!];
 
         // --- attention ---
+        // Dropout on, at a fixed seed: the mask is a pure function of (seed, slice, row, column), so the op stays
+        // deterministic and the finite differences check the masked, rescaled path too.
         cases["FlashAttention"] = r => [SafeTensor([1, 2, 3, 4], r), SafeTensor([1, 2, 3, 4], r), SafeTensor([1, 2, 3, 4], r),
-            null!, false, null!, null!];
+            null!, false, null!, null!, 0.25, 7UL];
         cases["GroupedQueryAttention"] = r => [SafeTensor([1, 4, 3, 4], r), SafeTensor([1, 2, 3, 4], r), SafeTensor([1, 2, 3, 4], r),
             2, null!, false, null!];
         cases["ScaledDotProductAttention|T,T,T,Tb,double?,T,double"] = r => [SafeTensor([1, 2, 3, 4], r),
