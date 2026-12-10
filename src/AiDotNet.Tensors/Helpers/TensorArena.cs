@@ -172,6 +172,10 @@ public sealed class TensorArena : IDisposable
     /// 85-256 KB activations allocated them again on every forward (MobileNetV2 at batch 16: 5.7 MB a forward on the
     /// LOH and a gen-2 GC every ninth call, the gap to torch.compile at that batch, #2561).
     /// </summary>
+    /// <summary>True when an arena returns a buffer of <paramref name="elementCount"/> elements to the cross-arena
+    /// pool at Dispose, so the next arena reuses it; false when it leaves it to the garbage collector.</summary>
+    internal static bool KeepsAcrossArenas<T>(int elementCount) => Persists(typeof(T), elementCount);
+
     private static bool Persists(Type type, int elementCount)
         => elementCount >= PersistThresholdElems
            || (elementCount >= 1024 && (long)elementCount * ElementBytes(type) >= LargeObjectHeapThresholdBytes);
