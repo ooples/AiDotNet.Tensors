@@ -18,6 +18,27 @@ public class ProgramReplayHardeningTests : IDisposable
     public ProgramReplayHardeningTests() { AiDotNetEngine.Current = new CpuEngine(); }
     public void Dispose() { AiDotNetEngine.Current = _prior; }
 
+    [Fact]
+    public void A_ulong_dropout_seed_above_long_max_survives_trace_and_package_round_trip()
+    {
+        // The seed is recorded as the long with the same 64 bits; a conversion through double would change it, and with
+        // it every dropped attention weight. 0xF00D... has its top bit set, so it is not representable as a long value.
+        const ulong seed = 0xF00DCAFE12345678UL;
+        Tensor<double> Forward(Tensor<double> q) =>
+            AiDotNetEngine.Current.FlashAttention(q, q, q, null, false, out _, null, 0.25, seed);
+        var example = new Tensor<double>(Enumerable.Range(0, 24).Select(i => Math.Sin(i * 0.37)).ToArray(), new[] { 1, 2, 3, 4 });
+        var program = TensorProgram.Trace<double>(Forward, example);
+        var input = new Tensor<double>(Enumerable.Range(0, 24).Select(i => Math.Cos(i * 0.21)).ToArray(), new[] { 1, 2, 3, 4 });
+        double[] expected = Forward(input).ToArray();
+        Assert.Equal(expected, program.Run(new[] { input })[0].ToArray());
+        using var stream = new MemoryStream();
+        new ProgramPackage(program).Save(stream);
+        stream.Position = 0;
+        Assert.Equal(expected, ProgramPackage.Load(stream).Program.Run(new[] { input })[0].ToArray());
+        // A different seed draws a different mask, so the check above would catch a seed that changed on the way.
+        Assert.NotEqual(expected, AiDotNetEngine.Current.FlashAttention(input, input, input, null, false, out _, null, 0.25, seed ^ 1UL).ToArray());
+    }
+
     private static Tensor<float> Random(int seed, params int[] shape) => ProgramPackagePlanTests.Random(seed, shape);
 
     [Fact]

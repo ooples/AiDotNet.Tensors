@@ -201,7 +201,7 @@ public sealed class EngineSurfaceGenerator : IIncrementalGenerator
         switch (t.SpecialType)
         {
             case SpecialType.System_Boolean: case SpecialType.System_Int32: case SpecialType.System_Int64:
-            case SpecialType.System_Single: case SpecialType.System_Double: case SpecialType.System_String:
+            case SpecialType.System_UInt64: case SpecialType.System_Single: case SpecialType.System_Double: case SpecialType.System_String:
                 return "Primitive";
         }
         if (t is IArrayTypeSymbol arr)

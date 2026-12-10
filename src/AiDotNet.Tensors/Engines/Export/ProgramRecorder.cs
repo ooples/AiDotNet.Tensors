@@ -193,7 +193,9 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
             case EngineValueKind.Enum or EngineValueKind.NullableEnum:
                 return new ProgramArg(p.Name, ProgramArgKind.Literal, literal: new EnumLiteral(value.ToString()!));
             case EngineValueKind.Primitive or EngineValueKind.NullablePrimitive:
-                return new ProgramArg(p.Name, ProgramArgKind.Literal, literal: value);
+                // A ulong (a dropout seed) is kept as the long with the same 64 bits, so the program format needs no
+                // new literal kind; replay converts it back bit for bit (EngineArgCoercion).
+                return new ProgramArg(p.Name, ProgramArgKind.Literal, literal: value is ulong u ? unchecked((long)u) : value);
             case EngineValueKind.PrimitiveArray:
                 return new ProgramArg(p.Name, ProgramArgKind.Literal, literal: CopyLiteralArray((Array)value));
             case EngineValueKind.ScalarArray:

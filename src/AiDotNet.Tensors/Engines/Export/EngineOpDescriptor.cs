@@ -24,7 +24,7 @@ public enum EngineValueKind
     Matrix,
     /// <summary>A scalar of the op's element type; stored as a double so it replays at any element type.</summary>
     Scalar,
-    /// <summary>bool, int, long, float, double or string.</summary>
+    /// <summary>bool, int, long, ulong (stored as its 64-bit pattern in a long), float, double or string.</summary>
     Primitive,
     /// <summary>A one-dimensional array of primitives or enum values.</summary>
     PrimitiveArray,
