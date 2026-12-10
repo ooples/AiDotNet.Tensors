@@ -201,6 +201,18 @@ public sealed class FastWalshHadamardTests
     }
 
     [Fact]
+    public void Fwht_ComplexOfFloat8_WidensEachComponent()
+    {
+        // 64 values of (8, -8): each component's unnormalized first coefficient is +-512, past Float8E4M3's 448.
+        var v = new Complex<Float8E4M3>(Float8E4M3.FromFloat(8f), Float8E4M3.FromFloat(-8f));
+        var x = new Tensor<Complex<Float8E4M3>>(Enumerable.Repeat(v, 64).ToArray(), new[] { 64 });
+        var y = _engine.TensorFastWalshHadamard(x, blockSize: 64).ToArray();
+        Assert.Equal(64f, y[0].Real.ToFloat());
+        Assert.Equal(-64f, y[0].Imaginary.ToFloat());
+        for (int i = 1; i < y.Length; i++) { Assert.Equal(0f, y[i].Real.ToFloat()); Assert.Equal(0f, y[i].Imaginary.ToFloat()); }
+    }
+
+    [Fact]
     public void Fwht_Float8_DoesNotSaturateTheUnnormalizedSums()
     {
         // 64 values of 8: the unnormalized first coefficient is 512, past Float8E4M3's 448; normalized it is 64.

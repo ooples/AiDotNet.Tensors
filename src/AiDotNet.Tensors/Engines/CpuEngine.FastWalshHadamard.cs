@@ -280,7 +280,16 @@ public partial class CpuEngine
                 }
             return;
         }
-        // decimal, complex and the other fractional types: their own arithmetic (wider than double, or not real).
+        if (ComplexFastWalshHadamard<T>.Run is { } complex)
+        {
+            // The transform has real coefficients, so a complex block is two real transforms: each component takes its own
+            // type's path (a narrow component is widened and rounded once, like the real narrow types above).
+            var all = data.ToArray();
+            complex(all, outer, axisLen, inner, blockSize, numBlocks);
+            all.AsSpan().CopyTo(data);
+            return;
+        }
+        // decimal and the other fractional types: their own arithmetic (wider than double).
         T scale = ops.FromDouble(1.0 / Math.Sqrt(blockSize));
 
         for (int o = 0; o < outer; o++)
@@ -314,6 +323,38 @@ public partial class CpuEngine
                     data[baseOff + k] = ops.Multiply(data[baseOff + k], scale);
             }
         }
+    }
+
+    private static class ComplexFastWalshHadamard<T>
+    {
+        // Null unless T is Complex<C>; then the split-component transform over C.
+        public static readonly Action<T[], int, int, int, int, int>? Run =
+            typeof(T).IsGenericType && typeof(T).GetGenericTypeDefinition() == typeof(Complex<>)
+                ? (Action<T[], int, int, int, int, int>)typeof(CpuEngine)
+                    .GetMethod(nameof(FastWalshHadamardComplex), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                    .MakeGenericMethod(typeof(T).GetGenericArguments()[0])
+                    .CreateDelegate(typeof(Action<T[], int, int, int, int, int>))
+                : null;
+    }
+
+    private static void FastWalshHadamardComplex<C>(Complex<C>[] data, int outer, int axisLen, int inner, int blockSize, int numBlocks)
+    {
+        var re = new C[data.Length];
+        var im = new C[data.Length];
+        for (int i = 0; i < data.Length; i++) { re[i] = data[i].Real; im[i] = data[i].Imaginary; }
+        FastWalshHadamardComponent(re, outer, axisLen, inner, blockSize, numBlocks);
+        FastWalshHadamardComponent(im, outer, axisLen, inner, blockSize, numBlocks);
+        for (int i = 0; i < data.Length; i++) data[i] = new Complex<C>(re[i], im[i]);
+    }
+
+    private static void FastWalshHadamardComponent<C>(C[] part, int outer, int axisLen, int inner, int blockSize, int numBlocks)
+    {
+        if (typeof(C) == typeof(float))
+            FastWalshHadamardInPlaceFloat(((float[])(object)part).AsSpan(), outer, axisLen, inner, blockSize, numBlocks);
+        else if (typeof(C) == typeof(double))
+            FastWalshHadamardInPlaceDouble(((double[])(object)part).AsSpan(), outer, axisLen, inner, blockSize, numBlocks);
+        else
+            FastWalshHadamardInPlaceGeneric(part.AsSpan(), outer, axisLen, inner, blockSize, numBlocks);
     }
 
     // Normalized FWHT is symmetric and orthogonal (H^T = H, H^2 = I), so the VJP is FWHT itself.
