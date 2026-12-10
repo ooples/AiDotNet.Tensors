@@ -1346,7 +1346,7 @@ public static class FlashAttention<T> where T : unmanaged
                             for (int ii = 0; ii < qLen; ii++)
                             {
                                 double probability = pBlock[ii * Bc + jj];
-                                if (probability != 0.0 && dropout.IsActive)
+                                if (dropout.IsActive)
                                     probability *= dropout.FactorDouble(b, qStart + ii, kStart + jj);
                                 if (probability != 0.0)
                                     acc += probability * dO[oBase + (qStart + ii) * Dv + d];
@@ -1496,7 +1496,7 @@ public static class FlashAttention<T> where T : unmanaged
 
                 for (int ii = 0; ii < qLen; ii++)
                 {
-                    double invL = lRow[ii] == 0.0 ? 0.0 : dropout.KeepScaleOrOne / lRow[ii];
+                    double invL = lRow[ii] > 0.0 ? dropout.KeepScaleOrOne / lRow[ii] : 0.0;
                     int oRow = oBase + (qStart + ii) * Dv;
                     for (int d = 0; d < Dv; d++) o[oRow + d] = ops.FromDouble(oBlock[ii * Dv + d] * invL);
                     lse[lseBase + qStart + ii] = ops.FromDouble(mRow[ii] + Math.Log(lRow[ii] == 0.0 ? 1e-300 : lRow[ii]));

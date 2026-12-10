@@ -16685,7 +16685,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // The online kernel for its validated short shapes (S <= 128, D = 64); the flash kernel for every other
             // length and for D = 128 (#1549).
             // The online kernel has no dropout; the flash kernel fuses it.
-            bool online = directCuda.IsDirectPtxAttentionEnabled && dropoutRate == 0.0
+            bool online = directCuda.IsDirectPtxAttentionEnabled && dropoutRate <= 0.0
                 && headDim == PtxOnlineFusedAttention128x64Kernel.HeadDimension
                 && PtxOnlineFusedAttention128x64Kernel.IsSupportedSequenceLength(seqQ)
                 && PtxOnlineFusedAttention128x64Kernel.IsSupportedSequenceLength(seqK);

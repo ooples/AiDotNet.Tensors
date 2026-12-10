@@ -39,7 +39,7 @@ internal static class AttentionDropoutMask
     /// <summary>The hash a weight must reach to be kept: <c>rate · 2^32</c>, saturated. Zero keeps every weight.</summary>
     internal static uint Threshold(double rate)
     {
-        if (!(rate > 0)) return 0;
+        if (double.IsNaN(rate) || rate <= 0) return 0;
         double t = rate * 4294967296.0;
         return t >= 4294967295.0 ? 4294967295u : (uint)t;
     }
