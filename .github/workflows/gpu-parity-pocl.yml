@@ -52,12 +52,15 @@ jobs:
   gpu-parity-pocl:
     # Skip on the release-please Release PR and the release merge-commit push (mirrors build.yml).
     if: "${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(main): release')) && !startsWith(github.head_ref, 'release-please--') }}"
-    # POCL runs on hosted CPUs, so an offline self-hosted runner cannot strand required work.
+    # Shards named in the repository variable POCL_SELF_HOSTED_SHARDS (comma-separated) run on the self-hosted Linux
+    # runners (label linux-ci, WSL on the maintainer's laptop) for same-repository events, to keep them off the
+    # hosted-runner quota; every other shard, and every fork PR, runs on hosted CPUs. Required shards stay out of the
+    # variable, so an offline self-hosted runner cannot strand required work.
     # Keep every shard scheduled; device initialization and parity checks still fail on errors.
     # Pinned: ubuntu-latest moved to 26.04, whose apt POCL 6.0 (LLVM 18) aborts compiling a recurrent kernel with
     # "Instruction Combining did not reach a fixpoint" (an LLVM verifier abort, not a parity failure). The lane was
     # validated on 24.04's POCL 5.0; move it when the kernel compiles under POCL 6.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.POCL_SELF_HOSTED_SHARDS), format(',{0},', matrix.name))) && '["self-hosted","Linux","linux-ci"]' || '"ubuntu-24.04"') }}
     strategy:
       fail-fast: false
       matrix:
@@ -150,13 +153,13 @@ jobs:
         # archive in a `.list` file is not left with no sources at all. `rm -f` is a no-op when
         # they are absent.
         sudo rm -f /etc/apt/sources.list.d/google-chrome.list                    /etc/apt/sources.list.d/microsoft-prod.list
-        sudo apt-get update -o Acquire::Retries=3
-        sudo apt-get install -y -o Acquire::Retries=3 ocl-icd-opencl-dev pocl-opencl-icd clinfo
+        sudo apt-get update -o Acquire::Retries=3 -o DPkg::Lock::Timeout=600
+        sudo apt-get install -y -o Acquire::Retries=3 -o DPkg::Lock::Timeout=600 ocl-icd-opencl-dev pocl-opencl-icd clinfo
         echo "=== clinfo: OpenCL platforms/devices ==="
         device_ready=0
         for attempt in 1 2 3; do
-          if clinfo -l > /tmp/pocl-devices.txt && grep -q 'Device #' /tmp/pocl-devices.txt; then
-            cat /tmp/pocl-devices.txt
+          if clinfo -l > "$RUNNER_TEMP/pocl-devices.txt" && grep -q 'Device #' "$RUNNER_TEMP/pocl-devices.txt"; then
+            cat "$RUNNER_TEMP/pocl-devices.txt"
             device_ready=1
             break
           fi
