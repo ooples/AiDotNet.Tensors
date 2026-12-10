@@ -86,7 +86,8 @@ public static class FlashAttention<T> where T : unmanaged
     // additionally requires a query window that fits inside its KV history.
     internal static (Tensor<T> Output, Tensor<T> LogSumExp) ForwardCore(
         Tensor<T> query, Tensor<T> key, Tensor<T> value, int blockSizeQ, int blockSizeKV,
-        double? scale, bool isCausal, int queryOffset, Tensor<T>? attentionBias, bool requireCausalWindowWithinKeys)
+        double? scale, bool isCausal, int queryOffset, Tensor<T>? attentionBias, bool requireCausalWindowWithinKeys,
+        AttentionDropout dropout = default)
     {
         ValidateInputs(query, key, value, attentionBias, queryOffset, isCausal,
             out int batchProduct, out int Sq, out int Sk, out int headDim, out int Dv,
@@ -145,7 +146,7 @@ public static class FlashAttention<T> where T : unmanaged
                 (float[])(object)outArr, (float[])(object)lseArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, (float)scaleVal, isCausal, queryOffset,
-                prefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides, dropout);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -155,7 +156,7 @@ public static class FlashAttention<T> where T : unmanaged
                 (double[])(object)outArr, (double[])(object)lseArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
-                prefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides, dropout);
         }
         else
         {
@@ -163,7 +164,7 @@ public static class FlashAttention<T> where T : unmanaged
                 qArr, kArr, vArr, attentionBias?.GetDataArray(), outArr, lseArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
-                prefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides, dropout);
         }
 
         return (output, logsumexp);
@@ -181,6 +182,20 @@ public static class FlashAttention<T> where T : unmanaged
         int blockSizeQ = 0, int blockSizeKV = 0,
         double? scale = null, bool isCausal = false, int queryOffset = 0,
         Tensor<T>? attentionBias = null)
+        => BackwardCore(gradOutput, query, key, value, output, logsumexp, blockSizeQ, blockSizeKV, scale, isCausal,
+            queryOffset, attentionBias, AttentionDropout.None, requireCausalWindowWithinKeys: true);
+
+    /// <summary>
+    /// <see cref="Backward"/> of a forward that applied attention dropout: <paramref name="dropout"/> must be the
+    /// forward's, so the kernel regenerates the same mask.
+    /// </summary>
+    internal static (Tensor<T> GradQuery, Tensor<T> GradKey, Tensor<T> GradValue) BackwardCore(
+        Tensor<T> gradOutput,
+        Tensor<T> query, Tensor<T> key, Tensor<T> value,
+        Tensor<T> output, Tensor<T> logsumexp,
+        int blockSizeQ, int blockSizeKV,
+        double? scale, bool isCausal, int queryOffset,
+        Tensor<T>? attentionBias, AttentionDropout dropout, bool requireCausalWindowWithinKeys)
     {
         if (gradOutput is null) throw new ArgumentNullException(nameof(gradOutput));
         if (output is null) throw new ArgumentNullException(nameof(output));
@@ -188,7 +203,7 @@ public static class FlashAttention<T> where T : unmanaged
 
         ValidateInputs(query, key, value, attentionBias, queryOffset, isCausal,
             out int batchProduct, out int Sq, out int Sk, out int headDim, out int Dv,
-            out int[] prefixShape, out int[] biasPrefixStrides);
+            out int[] prefixShape, out int[] biasPrefixStrides, requireCausalWindowWithinKeys);
 
         // Validate gradOutput / output / logsumexp shapes match what
         // the forward produced for this (query, key, value) triple.
@@ -243,7 +258,7 @@ public static class FlashAttention<T> where T : unmanaged
                 (float[])(object)dQArr, (float[])(object)dKArr, (float[])(object)dVArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, (float)scaleVal, isCausal, queryOffset,
-                prefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides, dropout);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -254,7 +269,7 @@ public static class FlashAttention<T> where T : unmanaged
                 (double[])(object)dQArr, (double[])(object)dKArr, (double[])(object)dVArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
-                prefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides, dropout);
         }
         else
         {
@@ -263,7 +278,7 @@ public static class FlashAttention<T> where T : unmanaged
                 dQArr, dKArr, dVArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
-                prefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides, dropout);
         }
 
         return (dQ, dK, dV);
@@ -557,7 +572,7 @@ public static class FlashAttention<T> where T : unmanaged
         float[] o, float[] lse,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, float scale, bool isCausal, int queryOffset,
-        int[] prefixShape, int[] biasPrefixStrides)
+        int[] prefixShape, int[] biasPrefixStrides, AttentionDropout dropout)
     {
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
@@ -688,6 +703,8 @@ public static class FlashAttention<T> where T : unmanaged
                                         scores[j] = MathF.Exp(scores[j] - max);
                                         mass += scores[j];
                                     }
+                                    if (dropout.IsActive)
+                                        DropWeights(scores, dropout, b, qStart + ii, kStart);
                                     AccumulateScaled<float>(scores, v.AsSpan(vBase + kStart * Dv, kLen * Dv),
                                         wide.AsSpan(ii * Dv, Dv), rescale);
                                     wideMass[ii] = mass;
@@ -703,6 +720,9 @@ public static class FlashAttention<T> where T : unmanaged
                                 if (alpha != 1f) FlashAttentionFloatSimd.NormalizeRow(oRowPtr, alpha, Dv);
                                 mRow[ii] = mNew;
                                 lRow[ii] = alpha * lRow[ii] + lUpdate;
+                                // The mass above is the softmax normalizer, taken before dropout; only P @ V drops.
+                                if (dropout.IsActive)
+                                    DropWeights(new Span<float>(sRowPtr, kLen), dropout, b, qStart + ii, kStart);
                             }
                         }
 
@@ -731,6 +751,8 @@ public static class FlashAttention<T> where T : unmanaged
                             oRowPtr[d] = wide is null
                                 ? (lRow[ii] == 0f ? 0f : oBlockRowPtr[d] / lRow[ii])
                                 : (float)wide[ii * Dv + d].Mean(wideMass[ii]);
+                        if (dropout.IsActive)
+                            for (int d = 0; d < Dv; d++) oRowPtr[d] *= (float)dropout.KeepScale;
                         pLse[lseBase + qStart + ii] = mRow[ii] + MathF.Log(lRow[ii] == 0f ? 1e-30f : lRow[ii]);
                     }
                 }
@@ -817,7 +839,7 @@ public static class FlashAttention<T> where T : unmanaged
         float[] dQ, float[] dK, float[] dV,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, float scale, bool isCausal, int queryOffset,
-        int[] prefixShape, int[] biasPrefixStrides)
+        int[] prefixShape, int[] biasPrefixStrides, AttentionDropout dropout)
     {
         // D_i = row-wise sum(dO * O) across Dv — used in dS. Inner sum
         // is a SIMD dot product (same primitive as the forward Q·K^T).
@@ -940,6 +962,7 @@ public static class FlashAttention<T> where T : unmanaged
                             for (int ii = 0; ii < qLen; ii++)
                             {
                                 float pij = pPBlock[ii * Bc + jj];
+                                if (dropout.IsActive) pij *= dropout.Factor(b, qStart + ii, kStart + jj);
                                 if (pij == 0f) continue;
                                 float* dORowPtr = pdO + oBase + (qStart + ii) * Dv;
                                 FlashAttentionFloatSimd.AxpyAccumulate(dvRowPtr, dORowPtr, pij, Dv);
@@ -964,6 +987,7 @@ public static class FlashAttention<T> where T : unmanaged
                                 if (p == 0f) continue;
                                 float* vRowPtr = pV + vBase + (kStart + jj) * Dv;
                                 float dP = FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv);
+                                if (dropout.IsActive) dP *= dropout.Factor(b, qStart + ii, kStart + jj);
                                 float dS = p * (dP - dI) * scale;
                                 if (dS == 0f) continue;
                                 float* kRowPtr = pK + kBase + (kStart + jj) * headDim;
@@ -985,7 +1009,7 @@ public static class FlashAttention<T> where T : unmanaged
         double[] o, double[] lse,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, double scale, bool isCausal, int queryOffset,
-        int[] prefixShape, int[] biasPrefixStrides)
+        int[] prefixShape, int[] biasPrefixStrides, AttentionDropout dropout)
     {
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
@@ -1064,6 +1088,8 @@ public static class FlashAttention<T> where T : unmanaged
                             sBlock[sRowBase + jj] = p;
                             lNew += p;
                         }
+                        if (dropout.IsActive)
+                            DropWeights(sBlock.AsSpan(sRowBase, kLen), dropout, b, qStart + ii, kStart);
                         mRow[ii] = mNew;
                         lRow[ii] = lNew;
                         if (wide is not null)
@@ -1088,9 +1114,9 @@ public static class FlashAttention<T> where T : unmanaged
                 {
                     int oRow = oBase + (qStart + ii) * Dv;
                     for (int d = 0; d < Dv; d++)
-                        o[oRow + d] = wide is null
+                        o[oRow + d] = (wide is null
                             ? (lRow[ii] == 0 ? 0 : oBlock[ii * Dv + d] / lRow[ii])
-                            : wide[ii * Dv + d].Mean(lRow[ii]);
+                            : wide[ii * Dv + d].Mean(lRow[ii])) * dropout.KeepScaleOrOne;
                     lse[lseBase + qStart + ii] = mRow[ii] + Math.Log(lRow[ii] == 0.0 ? 1e-300 : lRow[ii]);
                 }
             }
@@ -1247,7 +1273,7 @@ public static class FlashAttention<T> where T : unmanaged
         double[] dQ, double[] dK, double[] dV,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, double scale, bool isCausal, int queryOffset,
-        int[] prefixShape, int[] biasPrefixStrides)
+        int[] prefixShape, int[] biasPrefixStrides, AttentionDropout dropout)
     {
         var D = new double[batchProduct * Sq];
         for (int b = 0; b < batchProduct; b++)
@@ -1320,6 +1346,8 @@ public static class FlashAttention<T> where T : unmanaged
                             for (int ii = 0; ii < qLen; ii++)
                             {
                                 double probability = pBlock[ii * Bc + jj];
+                                if (probability != 0.0 && dropout.IsActive)
+                                    probability *= dropout.FactorDouble(b, qStart + ii, kStart + jj);
                                 if (probability != 0.0)
                                     acc += probability * dO[oBase + (qStart + ii) * Dv + d];
                             }
@@ -1339,6 +1367,7 @@ public static class FlashAttention<T> where T : unmanaged
                             if (p == 0.0) continue;
                             double dP = 0.0;
                             for (int d = 0; d < Dv; d++) dP += dO[dORow + d] * v[vRow + d];
+                            if (dropout.IsActive) dP *= dropout.FactorDouble(b, qStart + ii, kStart + jj);
                             double dS = p * (dP - dI) * scale;
                             int qRow = qBase + (qStart + ii) * headDim;
                             int kRow = kBase + (kStart + jj) * headDim;
@@ -1354,13 +1383,25 @@ public static class FlashAttention<T> where T : unmanaged
         }
     }
 
+    /// <summary>
+    /// Zeroes the dropped weights of one row of a score tile (columns <paramref name="col0"/> onward). Kept weights stay
+    /// unscaled: the kernels multiply the normalized output by the keep scale once, which also keeps the wide
+    /// accumulator's bound (a weighted mean never exceeds its largest value) valid.
+    /// </summary>
+    private static void DropWeights<TW>(Span<TW> weights, AttentionDropout dropout, int slice, int row, int col0)
+        where TW : unmanaged
+    {
+        for (int j = 0; j < weights.Length; j++)
+            if (!dropout.Keeps(slice, row, col0 + j)) weights[j] = default;
+    }
+
     // ── Generic-T fallback (correct-but-slow via INumericOperations<T>) ──
 
     private static void ForwardGeneric(
         T[] q, T[] k, T[] v, T[]? bias, T[] o, T[] lse,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, double scale, bool isCausal, int queryOffset,
-        int[] prefixShape, int[] biasPrefixStrides)
+        int[] prefixShape, int[] biasPrefixStrides, AttentionDropout dropout)
     {
         // Generic path: convert each tile through ToDouble, run the
         // double kernel inline, FromDouble for output. Slower than
@@ -1435,6 +1476,7 @@ public static class FlashAttention<T> where T : unmanaged
                         {
                             double p = Math.Exp(sBlock[sRowBase + jj] - mNew);
                             lNew += p;
+                            if (dropout.IsActive && !dropout.Keeps(b, qStart + ii, kStart + jj)) p = 0.0;
                             int vRow = vBase + (kStart + jj) * Dv;
                             if (jj == 0 && alpha != 1.0)
                             {
@@ -1454,7 +1496,7 @@ public static class FlashAttention<T> where T : unmanaged
 
                 for (int ii = 0; ii < qLen; ii++)
                 {
-                    double invL = lRow[ii] == 0.0 ? 0.0 : 1.0 / lRow[ii];
+                    double invL = lRow[ii] == 0.0 ? 0.0 : dropout.KeepScaleOrOne / lRow[ii];
                     int oRow = oBase + (qStart + ii) * Dv;
                     for (int d = 0; d < Dv; d++) o[oRow + d] = ops.FromDouble(oBlock[ii * Dv + d] * invL);
                     lse[lseBase + qStart + ii] = ops.FromDouble(mRow[ii] + Math.Log(lRow[ii] == 0.0 ? 1e-300 : lRow[ii]));
@@ -1468,7 +1510,7 @@ public static class FlashAttention<T> where T : unmanaged
         T[] dQ, T[] dK, T[] dV,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, double scale, bool isCausal, int queryOffset,
-        int[] prefixShape, int[] biasPrefixStrides)
+        int[] prefixShape, int[] biasPrefixStrides, AttentionDropout dropout)
     {
         // Same integral-T guard as ForwardGeneric — see that comment.
         ThrowIfIntegralT();
@@ -1544,7 +1586,11 @@ public static class FlashAttention<T> where T : unmanaged
                         {
                             double acc = 0.0;
                             for (int ii = 0; ii < qLen; ii++)
-                                acc += pBlock[ii * Bc + jj] * ops.ToDouble(dO[oBase + (qStart + ii) * Dv + d]);
+                            {
+                                double probability = pBlock[ii * Bc + jj];
+                                if (dropout.IsActive) probability *= dropout.FactorDouble(b, qStart + ii, kStart + jj);
+                                acc += probability * ops.ToDouble(dO[oBase + (qStart + ii) * Dv + d]);
+                            }
                             dV[vRow + d] = ops.Add(dV[vRow + d], ops.FromDouble(acc));
                         }
                     }
@@ -1558,6 +1604,7 @@ public static class FlashAttention<T> where T : unmanaged
                             int vRow = vBase + (kStart + jj) * Dv;
                             double dP = 0.0;
                             for (int d = 0; d < Dv; d++) dP += ops.ToDouble(dO[dORow + d]) * ops.ToDouble(v[vRow + d]);
+                            if (dropout.IsActive) dP *= dropout.FactorDouble(b, qStart + ii, kStart + jj);
                             double p = pBlock[ii * Bc + jj];
                             double dS = p * (dP - dI) * scale;
                             int qRow = qBase + (qStart + ii) * headDim;

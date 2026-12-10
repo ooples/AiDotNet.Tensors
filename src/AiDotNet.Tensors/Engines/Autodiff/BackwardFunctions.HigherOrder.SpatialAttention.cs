@@ -404,13 +404,24 @@ internal static partial class BackwardFunctions<T>
         return RoIAlignPlan.FromDoubles<T>(mask, (int[])weights._shape.Clone());
     }
 
+    /// <summary>The fused attention dropout's multipliers of head <paramref name="head"/>, [batch, sq, sk].</summary>
+    private static Tensor<T> DropoutFactors(AttentionDropout dropout, int batch, int heads, int head, int sq, int sk)
+    {
+        var factors = new double[batch * sq * sk];
+        for (int b = 0; b < batch; b++)
+            for (int i = 0; i < sq; i++)
+                for (int j = 0; j < sk; j++)
+                    factors[(b * sq + i) * sk + j] = dropout.FactorDouble(b * heads + head, i, j);
+        return RoIAlignPlan.FromDoubles<T>(factors, new[] { batch, sq, sk });
+    }
+
     /// <summary>
     /// softmax(q·kᵀ·scale + bias [+ causal mask])·v over [batch, heads, seq, dim] tensors as recorded ops, query head h
     /// reading key/value head h / <paramref name="queriesPerKv"/> (grouped-query attention; 1 for ordinary attention).
     /// The causal mask lets query i see keys j ≤ i + (Sk − Sq), the alignment the fused kernels use for a KV cache.
     /// </summary>
     internal static Tensor<T> AttentionRecorded(IEngine e, Tensor<T> query, Tensor<T> key, Tensor<T> value, double scale,
-        bool isCausal, Tensor<T>? bias, int queriesPerKv)
+        bool isCausal, Tensor<T>? bias, int queriesPerKv, AttentionDropout dropout = default)
     {
         var ops = MathHelper.GetNumericOperations<T>();
         int batch = query._shape[0], heads = query._shape[1], sq = query._shape[2];
@@ -442,7 +453,10 @@ internal static partial class BackwardFunctions<T>
                     : e.TensorBroadcastTo(biasHead, scores._shape));
             }
             if (causal is not null) scores = e.TensorAdd(scores, causal);
-            outputs.Add(e.BatchMatMul(e.Softmax(scores, -1), vh));
+            var weights = e.Softmax(scores, -1);
+            // The fused kernel's dropout as a constant multiplier: the same hash, slice b·heads + h.
+            if (dropout.IsActive) weights = e.TensorMultiply(weights, DropoutFactors(dropout, batch, heads, h, sq, sk));
+            outputs.Add(e.BatchMatMul(weights, vh));
         }
         return RecordedOps<T>.Stack(e, outputs, 1);
     }

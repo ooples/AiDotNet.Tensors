@@ -3650,13 +3650,23 @@ internal static partial class BackwardFunctions<T>
         var scale = (double)savedState[1];
         var isCausal = (bool)savedState[2];
         Tensor<T>? attentionBias = savedState.Length > 3 && savedState[3] is Tensor<T> b ? b : null;
+        // Fused attention dropout: rate and seed trail the state (see CpuEngine.FlashAttentionSavedState).
+        double dropoutRate = 0.0;
+        ulong dropoutSeed = 0;
+        if (savedState.Length >= 5 && savedState[savedState.Length - 2] is double rate
+            && savedState[savedState.Length - 1] is long seed)
+        {
+            dropoutRate = rate;
+            dropoutSeed = unchecked((ulong)seed);
+        }
         // Under create-graph: differentiate the attention as recorded ops (the fused backward kernel records nothing).
         var flashInputs = inputs;
-        if (CreatesGraph && FlashAttentionBackwardCreateGraph(gradOutput, inputs, engine, grads, flashInputs, scale, isCausal, attentionBias))
+        if (CreatesGraph && FlashAttentionBackwardCreateGraph(gradOutput, inputs, engine, grads, flashInputs, scale, isCausal,
+                attentionBias, new AttentionDropout(dropoutRate, dropoutSeed)))
             return;
         engine.FlashAttentionBackward(
             gradOutput, inputs[0], inputs[1], inputs[2], output, softmaxStats, scale, isCausal,
-            out var gradQ, out var gradK, out var gradV, attentionBias);
+            out var gradQ, out var gradK, out var gradV, attentionBias, dropoutRate, dropoutSeed);
         if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradQ, engine);
         if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradK, engine);
         if (DifferentiableOps.IsGradientRequired(inputs[2])) DifferentiableOps.AccumulateGrad(grads, inputs[2], gradV, engine);
@@ -3671,9 +3681,10 @@ internal static partial class BackwardFunctions<T>
             Tensor<T>[] flashInputs,
             double scale,
             bool isCausal,
-            Tensor<T>? attentionBias)
+            Tensor<T>? attentionBias,
+            AttentionDropout dropout)
         => TryCompositeBackward(gradOutput, inputs, engine, grads,
-            e => AttentionRecorded(e, flashInputs[0], flashInputs[1], flashInputs[2], scale, isCausal, attentionBias, 1));
+            e => AttentionRecorded(e, flashInputs[0], flashInputs[1], flashInputs[2], scale, isCausal, attentionBias, 1, dropout));
 
     // ──────────────────────────────────────────────────────────────
     // Reduction operations
