@@ -153,8 +153,9 @@ jobs:
         # archive in a `.list` file is not left with no sources at all. `rm -f` is a no-op when
         # they are absent.
         sudo rm -f /etc/apt/sources.list.d/google-chrome.list                    /etc/apt/sources.list.d/microsoft-prod.list
-        sudo apt-get update -o Acquire::Retries=3 -o DPkg::Lock::Timeout=600
-        sudo apt-get install -y -o Acquire::Retries=3 -o DPkg::Lock::Timeout=600 ocl-icd-opencl-dev pocl-opencl-icd clinfo
+        # Self-hosted Linux runners share one WSL distro, so two shards can reach apt at once; apt's list lock has no
+        # timeout option, so both apt steps run under one machine-wide flock (a no-op wait on a hosted runner).
+        sudo flock --timeout 900 /var/lock/ci-apt.lock sh -c 'apt-get update -o Acquire::Retries=3 && apt-get install -y -o Acquire::Retries=3 ocl-icd-opencl-dev pocl-opencl-icd clinfo'
         echo "=== clinfo: OpenCL platforms/devices ==="
         device_ready=0
         for attempt in 1 2 3; do
