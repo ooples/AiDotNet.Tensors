@@ -192,12 +192,18 @@ public sealed class FastWalshHadamardTests
     [Fact]
     public void Fwht_Complex_TransformsBothParts()
     {
-        // [i, i, i, i] with blockSize 4: the first coefficient is 4i/2 = 2i, the rest zero.
-        var x = new Tensor<Complex<double>>(Enumerable.Repeat(new Complex<double>(0, 1), 4).ToArray(), new[] { 4 });
+        // Real parts [1, 2, 3, 4] and imaginary parts [-2, 0, 5, 1], block 4: each part is H4·v / 2 on its own.
+        double[] re = { 1, 2, 3, 4 }, im = { -2, 0, 5, 1 };
+        var x = new Tensor<Complex<double>>(Enumerable.Range(0, 4).Select(i => new Complex<double>(re[i], im[i])).ToArray(), new[] { 4 });
         var y = _engine.TensorFastWalshHadamard(x, blockSize: 4).ToArray();
-        Assert.Equal(0, y[0].Real, 12);
-        Assert.Equal(2, y[0].Imaginary, 12);
-        for (int i = 1; i < 4; i++) { Assert.Equal(0, y[i].Real, 12); Assert.Equal(0, y[i].Imaginary, 12); }
+        int[,] h = { { 1, 1, 1, 1 }, { 1, -1, 1, -1 }, { 1, 1, -1, -1 }, { 1, -1, -1, 1 } };
+        for (int k = 0; k < 4; k++)
+        {
+            double er = 0, ei = 0;
+            for (int j = 0; j < 4; j++) { er += h[k, j] * re[j]; ei += h[k, j] * im[j]; }
+            Assert.Equal(er / 2, y[k].Real, 12);
+            Assert.Equal(ei / 2, y[k].Imaginary, 12);
+        }
     }
 
     [Fact]

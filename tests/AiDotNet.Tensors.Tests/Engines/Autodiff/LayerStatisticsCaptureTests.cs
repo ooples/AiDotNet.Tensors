@@ -444,8 +444,12 @@ public class LayerStatisticsCaptureTests
         cap.EndStep();
     }
 
-    [Fact]
-    public void FeatureOnlyRank3Bias_RecomputesThePreActivation()
+    [Theory]
+    // Sigmoid saves its pre-activation for the backward; ReLU does not, so the capture recomputes X·W + b itself and
+    // has to broadcast the [1, 1, out] bias over the rows.
+    [InlineData(FusedActivationType.Sigmoid)]
+    [InlineData(FusedActivationType.ReLU)]
+    public void FeatureOnlyRank3Bias_RecomputesThePreActivation(FusedActivationType activation)
     {
         var engine = new CpuEngine();
         var x = Rnd(new[] { 2, 32, In }, 107);
@@ -458,13 +462,13 @@ public class LayerStatisticsCaptureTests
         cap.RequestOutputGram(w);
         using (var tape = new GradientTape<float>())
         {
-            var y = engine.FusedLinear(x, w, b, FusedActivationType.Sigmoid);
+            var y = engine.FusedLinear(x, w, b, activation);
             tape.ComputeGradients(engine.ReduceSum(engine.TensorMultiply(y, r), null), new[] { w });
         }
         var st = cap.Statistics[w];
         Assert.Equal(cap.StepIndex, st.Step);
         const int rows = 64;
-        // Host reference in double: Z = X·W + b over all 64 rows, dL/dZ = R ⊙ sigmoid'(Z).
+        // Host reference in double: Z = X·W + b over all 64 rows, dL/dZ = R ⊙ act'(Z).
         var xa = x.ToArray(); var wa = w.ToArray(); var ba = b.ToArray(); var ra = r.ToArray();
         var z = new double[rows * Out];
         var gz = new double[rows * Out];
@@ -475,7 +479,8 @@ public class LayerStatisticsCaptureTests
                 for (int k = 0; k < In; k++) v += xa[i * In + k] * wa[k * Out + o];
                 z[i * Out + o] = v;
                 double sg = Sig(v);
-                gz[i * Out + o] = ra[i * Out + o] * sg * (1 - sg);
+                double slope = activation == FusedActivationType.ReLU ? (v > 0 ? 1 : 0) : sg * (1 - sg);
+                gz[i * Out + o] = ra[i * Out + o] * slope;
             }
         var xs = Arr(st.InputRows);
         var zs = Arr(st.PreActivationRows);
