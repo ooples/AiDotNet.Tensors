@@ -11553,6 +11553,13 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                 attentionBias, biasBatchStride, dropoutRate, dropoutSeed);
     }
 
+    /// <summary>Which NVRTC FlashAttention backward the last <see cref="FlashAttentionBackwardLaunch"/> ran: "tiled_t32",
+    /// "tiled_t16", "deterministic" or "atomic". Tests read it to prove the variant they meant to cover actually ran.</summary>
+    internal string? LastFlashAttentionBackwardKernel { get; private set; }
+
+    /// <summary>Test hook: false sends the backward past the tiled kernels to the deterministic or atomic ones.</summary>
+    internal bool TiledFlashAttentionBackwardEnabled { get; set; } = true;
+
     /// <summary>
     /// Benchmark-only resident hook for the established NVRTC FlashAttention
     /// backward. It bypasses direct-PTX routing while retaining the same stream,
@@ -11599,8 +11606,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             : tile == 16
               && _kernelCache.TryGetValue("flash_attention_backward_kv_t16", out tiledKv)
               && _kernelCache.TryGetValue("flash_attention_backward_q_t16", out tiledQ);
+        // The tiled kernels take the slice from blockIdx.y without a grid-stride loop, so past gridDim.y's limit they
+        // would fail to launch; the deterministic and atomic kernels grid-stride and cover any slice count.
+        if (tiled && (!TiledFlashAttentionBackwardEnabled || (long)batch * numHeads > MaxGridDimY)) tiled = false;
         if (tiled)
         {
+            LastFlashAttentionBackwardKernel = tile == 32 ? "tiled_t32" : "tiled_t16";
             uint shared = (uint)Kernels.CudaAttentionKernels.TiledBackwardSharedBytes(tile, headDim);
             uint bhCount = (uint)(batch * numHeads);
             void** argsKv = stackalloc void*[22];
@@ -11622,6 +11633,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
         if (GpuDeterminism.IsActive)
         {
+            LastFlashAttentionBackwardKernel = "deterministic";
             var kernelQ = _kernelCache["flash_attention_backward_gradq_deterministic"];
             void** argsQ = stackalloc void*[21];
             argsQ[0] = &goPtr;
@@ -11680,6 +11692,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return;
         }
 
+        LastFlashAttentionBackwardKernel = "atomic";
         var kernel = _kernelCache["flash_attention_backward"];
         uint gridX = (uint)((seqQ + 31) / 32);
         uint gridY = (uint)Math.Min((long)(batch * numHeads), MaxGridDimY);
