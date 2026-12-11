@@ -1071,7 +1071,7 @@ public static class FlashAttention<T> where T : unmanaged
             float score = FlashAttentionFloatSimd.DotProduct(qRow, kSlice + j * headDim, headDim) * scale;
             if (bias is not null) score += bias[biasRow + j];
             float p = MathF.Exp(score - lse);
-            if (p == 0f) continue;
+            if (!(p > 0f)) continue;   // exp underflowed to 0 (p is never negative)
             D += (double)(p * keep) * WideDot(dORow, vSlice + j * Dv, Dv);
         }
         return D;
@@ -1251,7 +1251,7 @@ public static class FlashAttention<T> where T : unmanaged
     {
         double max = 0.0;
         for (int i = start; i < start + count; i++) max = Math.Max(max, Math.Abs(x[i]));
-        if (max == 0.0 || double.IsNaN(max) || double.IsInfinity(max)) return 0;
+        if (!(max > 0.0) || double.IsInfinity(max)) return 0;   // all zero, or NaN
         int e = (int)((BitConverter.DoubleToInt64Bits(max) >> 52) & 0x7FF) - 1023;
         return Math.Max(e, -1022);
     }

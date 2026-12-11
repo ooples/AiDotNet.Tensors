@@ -566,11 +566,25 @@ public sealed class TensorArena : IDisposable
         }
     }
 
-    private static IEnumerable<TensorArena> LocalIssuers()
+    private static IEnumerable<TensorArena> LocalIssuers() =>
+        Volatile.Read(ref s_localIssuers)
+            .Select(weak => weak.TryGetTarget(out var arena) ? arena : null)
+            .Where(arena => arena is not null)!;
+
+    // The registry of arenas holding a local issued set is process-wide: it is written only here, under its gate, by
+    // static methods (an arena registers itself on its first local issue and leaves on ForgetLocallyIssued). Entries
+    // whose arena was collected are dropped on every write.
+    private static void RegisterLocalIssuer(WeakReference<TensorArena> self)
     {
-        foreach (var weak in Volatile.Read(ref s_localIssuers))
-            if (weak.TryGetTarget(out var arena)) yield return arena;
+        var grown = s_localIssuers.Where(weak => weak.TryGetTarget(out _)).ToList();
+        grown.Add(self);
+        Volatile.Write(ref s_localIssuers, grown.ToArray());
     }
+
+    private static void UnregisterLocalIssuer(TensorArena arena) =>
+        Volatile.Write(ref s_localIssuers, s_localIssuers
+            .Where(weak => weak.TryGetTarget(out var live) && !ReferenceEquals(live, arena))
+            .ToArray());
 
     private void MarkIssued(Array array, Type type, int elementCount)
     {
@@ -585,12 +599,8 @@ public sealed class TensorArena : IDisposable
             local = new HashSet<Array>(Engines.Autodiff.ReferenceEqualityComparer<Array>.Instance);
             lock (s_localIssuersGate)
             {
-                var grown = new List<WeakReference<TensorArena>>(s_localIssuers.Length + 1);
-                foreach (var weak in s_localIssuers)
-                    if (weak.TryGetTarget(out _)) grown.Add(weak);
-                grown.Add(WeakSelf);
+                RegisterLocalIssuer(WeakSelf);
                 _localIssued = local;
-                Volatile.Write(ref s_localIssuers, grown.ToArray());
             }
         }
         lock (local) local.Add(array);
@@ -620,10 +630,7 @@ public sealed class TensorArena : IDisposable
         if (local is null) return;
         lock (s_localIssuersGate)
         {
-            var kept = new List<WeakReference<TensorArena>>(s_localIssuers.Length);
-            foreach (var weak in s_localIssuers)
-                if (weak.TryGetTarget(out var arena) && !ReferenceEquals(arena, this)) kept.Add(weak);
-            Volatile.Write(ref s_localIssuers, kept.ToArray());
+            UnregisterLocalIssuer(this);
             _localIssued = null;
         }
         lock (local) local.Clear();
@@ -858,9 +865,8 @@ public sealed class TensorArena : IDisposable
         }
         if (((LinearAlgebra.IBackingArraySource)tensor).TryGetBackingArray(out var localBacking) && localBacking is not null)
         {
-            foreach (var owner in LocalIssuers())
+            foreach (var owner in LocalIssuers().Where(o => o.IsLocallyIssued(localBacking)))
             {
-                if (!owner.IsLocallyIssued(localBacking)) continue;
                 if (visited is not null && !visited.Add(owner)) continue;
                 owner.ExtractExistingTensor(tensor, keepPinned: false);
             }
