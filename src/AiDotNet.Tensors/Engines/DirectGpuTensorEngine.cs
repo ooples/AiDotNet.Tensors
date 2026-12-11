@@ -4339,8 +4339,16 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 _retiredWeightBuffers.Clear();   // left to their finalizers (see CacheMayFreeReleasedBuffers)
             if (!capturing && _retiredWeightBuffers.Count > 0)
             {
-                backend.Synchronize();
-                foreach (var retired in _retiredWeightBuffers) retired.Dispose();
+                if (backend is IQueuedBufferRelease queued)
+                {
+                    foreach (var retired in _retiredWeightBuffers)
+                        queued.ReleaseAfterQueuedWork(retired);
+                }
+                else
+                {
+                    backend.Synchronize();
+                    foreach (var retired in _retiredWeightBuffers) retired.Dispose();
+                }
                 _retiredWeightBuffers.Clear();
             }
 
@@ -4387,7 +4395,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // Not cached (or just invalidated) - upload and cache for future use.
             float[] floatData = data is float[] dataFloats ? dataFloats : DirectGpuEngine.ConvertToFloat<T>(data);
             IGpuBuffer gpuBuffer = backend.AllocateBuffer(floatData);
-            if (!capturing)
+            if (!capturing && backend is not IQueuedBufferRelease)
                 backend.Synchronize();
 
             // Keep insertion ownership explicit, including any reentrant registration during upload.
@@ -5500,8 +5508,16 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 _retiredWeightBuffers.Clear();
             if (!capturing && _retiredWeightBuffers.Count > 0)
             {
-                backend.Synchronize();
-                foreach (var retired in _retiredWeightBuffers) retired.Dispose();
+                if (backend is IQueuedBufferRelease queued)
+                {
+                    foreach (var retired in _retiredWeightBuffers)
+                        queued.ReleaseAfterQueuedWork(retired);
+                }
+                else
+                {
+                    backend.Synchronize();
+                    foreach (var retired in _retiredWeightBuffers) retired.Dispose();
+                }
                 _retiredWeightBuffers.Clear();
             }
 
