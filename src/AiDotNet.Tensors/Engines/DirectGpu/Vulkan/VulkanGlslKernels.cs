@@ -838,13 +838,23 @@ float gradScore(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex,
     if (causal != 0u && int(keyIndex) > int(queryIndex) + causalOffset) return 0.0;
     uint weightOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * seqK;
     // With dropout (Z the multiplier): D = sum_j Z_j P_j dP_j = dO . O, and dS = P (Z dP - D).
+    // With dropout on, the probability meets the keep scale first (Z dP alone can overflow where P Z dP - P D is in
+    // range), and a dropped key's dP is never formed (Inf * 0 is NaN). With dropout off it is exactly P (dP - D).
     uint slice = batchIndex * queryHeads + queryHead;
     float dot = 0.0;
-    for (uint j = 0u; j < seqK; ++j)
-        dot += gradAttention(batchIndex, queryHead, queryIndex, j, kvHead) * weightData[weightOffset + j]
-            * attnDropFactor(slice, queryIndex, j);
-    return weightData[weightOffset + keyIndex] *
-        (gradAttention(batchIndex, queryHead, queryIndex, keyIndex, kvHead) * attnDropFactor(slice, queryIndex, keyIndex) - dot);
+    for (uint j = 0u; j < seqK; ++j) {
+        if (dropThreshold == 0u) {
+            dot += gradAttention(batchIndex, queryHead, queryIndex, j, kvHead) * weightData[weightOffset + j];
+        } else {
+            float zj = attnDropFactor(slice, queryIndex, j);
+            if (zj > 0.0) dot += (weightData[weightOffset + j] * zj) * gradAttention(batchIndex, queryHead, queryIndex, j, kvHead);
+        }
+    }
+    float p = weightData[weightOffset + keyIndex];
+    if (dropThreshold == 0u)
+        return p * (gradAttention(batchIndex, queryHead, queryIndex, keyIndex, kvHead) - dot);
+    float z = attnDropFactor(slice, queryIndex, keyIndex);
+    return (z > 0.0 ? (p * z) * gradAttention(batchIndex, queryHead, queryIndex, keyIndex, kvHead) : 0.0) - p * dot;
 }
 void main() {
     uint idx = gl_GlobalInvocationID.x;

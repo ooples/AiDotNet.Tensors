@@ -335,11 +335,14 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         if (hasDropout)
         {
             EmitDropoutFactor(ptx, "%r5", "%r6", "%r8", "%f31");
-            ptx.AppendLine("    mul.rn.f32 %f19, %f19, %f31;");
+            EmitDropoutGradScore(ptx, "%f21", "%f16", "%f19", "%f6", "%f22", "%f23", scale);
         }
-        ptx.AppendLine("    sub.rn.f32 %f21, %f19, %f6;");
-        ptx.AppendLine("    mul.rn.f32 %f21, %f21, %f16;");
-        ptx.AppendLine($"    mul.rn.f32 %f21, %f21, {FloatLiteral(scale)};");
+        else
+        {
+            ptx.AppendLine("    sub.rn.f32 %f21, %f19, %f6;");
+            ptx.AppendLine("    mul.rn.f32 %f21, %f21, %f16;");
+            ptx.AppendLine($"    mul.rn.f32 %f21, %f21, {FloatLiteral(scale)};");
+        }
         ptx.AppendLine("    fma.rn.f32 %f9, %f21, %f11, %f9;");
         ptx.AppendLine("    fma.rn.f32 %f10, %f21, %f12, %f10;");
         ptx.AppendLine("DQ_KEY_NEXT:");
@@ -438,11 +441,14 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         if (hasDropout)
         {
             EmitDropoutFactor(ptx, "%r5", "%r8", "%r6", "%f31");
-            ptx.AppendLine("    mul.rn.f32 %f21, %f21, %f31;");
+            EmitDropoutGradScore(ptx, "%f23", "%f18", "%f21", "%f19", "%f25", "%f26", scale);
         }
-        ptx.AppendLine("    sub.rn.f32 %f23, %f21, %f19;");
-        ptx.AppendLine("    mul.rn.f32 %f23, %f23, %f18;");
-        ptx.AppendLine($"    mul.rn.f32 %f23, %f23, {FloatLiteral(scale)};");
+        else
+        {
+            ptx.AppendLine("    sub.rn.f32 %f23, %f21, %f19;");
+            ptx.AppendLine("    mul.rn.f32 %f23, %f23, %f18;");
+            ptx.AppendLine($"    mul.rn.f32 %f23, %f23, {FloatLiteral(scale)};");
+        }
         ptx.AppendLine("    fma.rn.f32 %f4, %f23, %f8, %f4;");
         ptx.AppendLine("    fma.rn.f32 %f5, %f23, %f9, %f5;");
         // dV takes the dropped weights Z * P.
@@ -526,6 +532,23 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         EmitDropoutMix(ptx);
         ptx.AppendLine("    setp.ge.u32 %p3, %r27, %r24;");
         ptx.AppendLine($"    selp.f32 {factor}, %f30, 0f00000000, %p3;");
+    }
+
+    /// <summary>
+    /// Emits dS = ((kept ? (P * Z) * dP : 0) - P * D) * scale into <paramref name="result"/>, after EmitDropoutFactor
+    /// (Z in %f31, kept in %p3). The probability meets the keep scale first, since Z * dP alone can overflow where
+    /// P Z dP - P D is in range, and a dropped key's dP never enters (Inf * 0 is NaN).
+    /// </summary>
+    private static void EmitDropoutGradScore(
+        StringBuilder ptx, string result, string probability, string gradProbability, string rowDot,
+        string temp0, string temp1, float scale)
+    {
+        ptx.AppendLine($"    mul.rn.f32 {temp0}, {probability}, %f31;");
+        ptx.AppendLine($"    mul.rn.f32 {temp0}, {temp0}, {gradProbability};");
+        ptx.AppendLine($"    selp.f32 {temp0}, {temp0}, 0f00000000, %p3;");
+        ptx.AppendLine($"    mul.rn.f32 {temp1}, {probability}, {rowDot};");
+        ptx.AppendLine($"    sub.rn.f32 {result}, {temp0}, {temp1};");
+        ptx.AppendLine($"    mul.rn.f32 {result}, {result}, {FloatLiteral(scale)};");
     }
 
     // murmur3 fmix32 of %r27 in place, using %r28.

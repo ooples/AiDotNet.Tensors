@@ -9994,6 +9994,17 @@ fn attn_drop_factor_bwd(slice: u32, row: u32, col: u32) -> f32 {
     h = attn_drop_mix_bwd(h ^ (col * 0xC2B2AE3Du));
     return select(0.0, backward_params.drop_keep_scale, h >= backward_params.drop_threshold);
 }
+// Z P dP with dropout on: the probability meets the keep scale first (Z dP alone can overflow where P Z dP - P D is
+// in range), and a dropped key's dP never enters (Inf * 0 is NaN). Exactly P dP with dropout off.
+fn attn_drop_weighted_bwd(p: f32, z: f32, dp: f32) -> f32 {
+    if (backward_params.drop_threshold == 0u) { return p * dp; }
+    return select(0.0, (p * z) * dp, z > 0.0);
+}
+// The unscaled dS = P (Z dP - D) in that order; exactly P (dP - D) with dropout off.
+fn attn_drop_grad_score_bwd(p: f32, z: f32, dp: f32, d: f32) -> f32 {
+    if (backward_params.drop_threshold == 0u) { return p * (dp - d); }
+    return attn_drop_weighted_bwd(p, z, dp) - p * d;
+}
 
 fn attention_backward_resident_score(b: u32, q_head: u32, kv_head: u32, q_pos: u32, k_pos: u32) -> f32 {
     if (backward_params.is_causal != 0u && i32(k_pos) > i32(q_pos) + backward_params.causal_offset) {
@@ -10072,8 +10083,8 @@ fn attention_backward_resident_query(@builtin(global_invocation_id) gid: vec3<u3
                 * backward_value[value_head_base + k_pos * backward_params.head_dim + od];
         }
         // With dropout (Z the multiplier): D = sum Z P dP = dO . O and dS = P (Z dP - D).
-        weighted_grad_sum = weighted_grad_sum + weight * grad_weight
-            * attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos);
+        weighted_grad_sum = weighted_grad_sum + attn_drop_weighted_bwd(
+            weight, attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos), grad_weight);
     }
 
     var grad_q: f32 = 0.0;
@@ -10085,8 +10096,8 @@ fn attention_backward_resident_query(@builtin(global_invocation_id) gid: vec3<u3
             grad_weight = grad_weight + backward_grad_out[grad_out_base + od]
                 * backward_value[value_head_base + k_pos * backward_params.head_dim + od];
         }
-        let grad_score = weight
-            * (grad_weight * attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos) - weighted_grad_sum);
+        let grad_score = attn_drop_grad_score_bwd(
+            weight, attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos), grad_weight, weighted_grad_sum);
         grad_q = grad_q + grad_score
             * backward_key[value_head_base + k_pos * backward_params.head_dim + d]
             * backward_params.scale;
@@ -10140,8 +10151,8 @@ fn attention_backward_resident_key_value(@builtin(global_invocation_id) gid: vec
                     kk_grad_weight = kk_grad_weight + backward_grad_out[grad_out_base + od]
                         * backward_value[kv_head_base + kk * backward_params.head_dim + od];
                 }
-                weighted_grad_sum = weighted_grad_sum + kk_weight * kk_grad_weight
-                    * attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, kk);
+                weighted_grad_sum = weighted_grad_sum + attn_drop_weighted_bwd(
+                    kk_weight, attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, kk), kk_grad_weight);
             }
 
             let weight = attention_backward_resident_weight(
@@ -10152,7 +10163,7 @@ fn attention_backward_resident_key_value(@builtin(global_invocation_id) gid: vec
                     * backward_value[kv_head_base + k_pos * backward_params.head_dim + od];
             }
             let drop_z = attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos);
-            let grad_score = weight * (grad_weight * drop_z - weighted_grad_sum);
+            let grad_score = attn_drop_grad_score_bwd(weight, drop_z, grad_weight, weighted_grad_sum);
             let q_idx = ((b * backward_params.num_q_heads + q_head) * backward_params.seq_q + q_pos)
                 * backward_params.head_dim + d;
             grad_k = grad_k + grad_score * backward_query[q_idx] * backward_params.scale;

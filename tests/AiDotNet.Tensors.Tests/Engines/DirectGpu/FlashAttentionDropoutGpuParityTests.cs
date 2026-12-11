@@ -142,6 +142,112 @@ public sealed class FlashAttentionDropoutGpuParityTests
         }
     }
 
+    // A seed at rate 0.5 that keeps key 0 and drops key 1 of row 0 in slice 0.
+    private static ulong SeedKeepingOnlyKeyZero(double rate)
+    {
+        for (ulong seed = 0; seed < 4096; seed++)
+        {
+            var drop = new AttentionDropout(rate, seed);
+            if (drop.Keeps(0, 0, 0) && !drop.Keeps(0, 0, 1)) return seed;
+        }
+        throw new InvalidOperationException("No seed keeps only key 0.");
+    }
+
+    // Q = K = 0, V row 0 = MaxValue * e0 (the other rows 0), every dO row e0, rate 0.5 with key 0 kept in row 0: the
+    // forward is finite, but the kept key's Z * dP = 2 * MaxValue overflows on its own while P Z dP - P D is in range.
+    // dS must therefore stay finite, so dQ = dS K and dK = dS Q are exactly 0; the old P (Z dP - D) gave Inf * 0 = NaN.
+    // With two keys a fused multiply-add can still form Z dP - D = MaxValue exactly, so four keys (P = 1/4, where
+    // Z dP - D = 1.5 MaxValue overflows even unrounded) make the case fail the old formula on FMA hardware too.
+    // The backward reads the CPU's output and statistics, so only the backward is under test.
+    private static void VerifyKeptKeyOverflow(IDirectGpuBackend backend, string label)
+    {
+        VerifyKeptKeyOverflow(backend, label + " Sk2", 1, 2, 1);
+        VerifyKeptKeyOverflow(backend, label + " Sk4", 1, 4, 1);
+    }
+
+    private static void VerifyKeptKeyOverflow(IDirectGpuBackend backend, string label, int sq, int sk, int d)
+    {
+        const double rate = 0.5;
+        ulong seed = SeedKeepingOnlyKeyZero(rate);
+        float[] q = new float[sq * d], k = new float[sk * d], v = new float[sk * d], gradOut = new float[sq * d];
+        v[0] = float.MaxValue;
+        for (int i = 0; i < sq; i++) gradOut[i * d] = 1f;
+        var expected = Cpu(q, k, v, gradOut, null, 1, 1, sq, sk, d, false, rate, seed);
+
+        using var qb = backend.AllocateBuffer(q);
+        using var kb = backend.AllocateBuffer(k);
+        using var vb = backend.AllocateBuffer(v);
+        using var gob = backend.AllocateBuffer(gradOut);
+        using var output = backend.AllocateBuffer(expected.Output.Select(x => (float)x).ToArray());
+        using var stats = backend.AllocateBuffer(expected.Stats.Select(x => (float)x).ToArray());
+        using var gq = backend.AllocateBuffer(sq * d);
+        using var gk = backend.AllocateBuffer(sk * d);
+        using var gv = backend.AllocateBuffer(sk * d);
+        backend.Fill(gq, 0f, sq * d);
+        backend.Fill(gk, 0f, sk * d);
+        backend.Fill(gv, 0f, sk * d);
+        backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, 1, 1, sq, sk, d,
+            (float)(1.0 / Math.Sqrt(d)), false, null, 0, rate, seed);
+        float[] dq = backend.DownloadBuffer(gq), dk = backend.DownloadBuffer(gk), dv = backend.DownloadBuffer(gv);
+        for (int i = 0; i < dq.Length; i++) Assert.True(dq[i] == 0f, $"{label} dQ[{i}] = {dq[i]}, expected exactly 0.");
+        for (int i = 0; i < dk.Length; i++) Assert.True(dk[i] == 0f, $"{label} dK[{i}] = {dk[i]}, expected exactly 0.");
+        Assert.All(dv, x => Assert.True(!float.IsNaN(x) && !float.IsInfinity(x), $"{label} dV holds {x}."));
+        AssertClose(expected.GradValue, dv, 5e-4, label + " overflow dV");
+    }
+
+    private static void VerifyKeptKeyOverflowBothForms(IDirectGpuBackend backend, string label)
+    {
+        bool previous = AiDotNetEngine.DeterministicMode;
+        try
+        {
+            AiDotNetEngine.SetDeterministicMode(false);
+            VerifyKeptKeyOverflow(backend, label);
+            AiDotNetEngine.SetDeterministicMode(true);
+            VerifyKeptKeyOverflow(backend, label + " deterministic");
+        }
+        finally
+        {
+            AiDotNetEngine.SetDeterministicMode(previous);
+        }
+    }
+
+    [SkippableFact]
+    public void Cuda_dropout_backward_keeps_an_overflowing_kept_key_finite()
+    { using var backend = new CudaBackend(); Skip.IfNot(backend.IsAvailable, "CUDA unavailable."); VerifyKeptKeyOverflowBothForms(backend, "CUDA"); }
+
+    [SkippableFact]
+    public void Hip_dropout_backward_keeps_an_overflowing_kept_key_finite()
+    { using var backend = new HipBackend(); Skip.IfNot(backend.IsAvailable, "HIP unavailable."); VerifyKeptKeyOverflowBothForms(backend, "HIP"); }
+
+    [SkippableFact]
+    public void OpenCl_dropout_backward_keeps_an_overflowing_kept_key_finite()
+    { using var backend = new OpenClBackend(); Skip.IfNot(backend.IsAvailable, "OpenCL unavailable."); VerifyKeptKeyOverflowBothForms(backend, "OpenCL"); }
+
+    [SkippableFact]
+    public void Metal_dropout_backward_keeps_an_overflowing_kept_key_finite()
+    {
+#if NET5_0_OR_GREATER
+        Skip.IfNot(OperatingSystem.IsMacOS() || OperatingSystem.IsIOS(), "Metal unavailable on this OS.");
+#else
+        Skip.IfNot(System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.OSX), "Metal unavailable on this OS.");
+#endif
+        using var backend = new MetalBackend(); Skip.IfNot(backend.IsAvailable, "Metal unavailable."); VerifyKeptKeyOverflow(backend, "Metal");
+    }
+
+    [SkippableFact]
+    public void Vulkan_dropout_backward_keeps_an_overflowing_kept_key_finite()
+    { var backend = VulkanBackend.Instance; Skip.IfNot(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan unavailable."); VerifyKeptKeyOverflow(backend, "Vulkan"); }
+
+#if NET7_0_OR_GREATER
+    [SkippableFact]
+    public void WebGpu_dropout_backward_keeps_an_overflowing_kept_key_finite()
+    {
+        var backend = DawnHostedWebGpu.BackendOrNull();
+        Skip.If(backend is null || !backend.IsAvailable, "Dawn is not set up (AIDOTNET_WEBGPU_NODE_DIR).");
+        if (backend is not null) VerifyKeptKeyOverflow(backend, "WebGPU");
+    }
+#endif
+
     [SkippableFact]
     public void Cuda_fused_attention_dropout_matches_cpu()
     { using var backend = new CudaBackend(); Skip.IfNot(backend.IsAvailable, "CUDA unavailable."); VerifyBothBackwardForms(backend, "CUDA"); }
@@ -322,6 +428,28 @@ public sealed class FlashAttentionDropoutGpuParityTests
             AssertClose(expected.GradQuery, backend.DownloadBuffer(gq), 5e-4, "D64 dQ");
             AssertClose(expected.GradKey, backend.DownloadBuffer(gk), 5e-4, "D64 dK");
             AssertClose(expected.GradValue, backend.DownloadBuffer(gv), 5e-4, "D64 dV");
+        }
+        finally
+        {
+            DirectPtxFeatureGate.TestOverride = previous;
+        }
+    }
+
+    // The direct-PTX D64 backward with a kept key whose Z * dP overflows (VerifyKeptKeyOverflow at head dimension 64).
+    [SkippableFact]
+    public void Cuda_direct_ptx_d64_backward_keeps_an_overflowing_kept_key_finite()
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
+        bool? previous = DirectPtxFeatureGate.TestOverride;
+        DirectPtxFeatureGate.TestOverride = true;
+        try
+        {
+            Skip.IfNot(backend.IsDirectPtxFlashAttentionBackwardEnabled, "The D64 backward is validated on Ampere only.");
+            long before = backend.DirectPtxFlashAttentionBackwardDispatchCount;
+            VerifyKeptKeyOverflow(backend, "D64", 32, 64, 64);
+            Assert.True(backend.DirectPtxFlashAttentionBackwardDispatchCount > before,
+                $"The D64 backward did not launch: {backend.DirectPtxLastError}");
         }
         finally
         {

@@ -39,6 +39,12 @@ inline float attn_drop_keep(uint thr, uint lo, uint hi, int slice, int row, int 
 inline float attn_drop_factor(uint thr, uint lo, uint hi, float keepScale, int slice, int row, int col) {
     return thr == 0u ? 1.0f : (attn_drop_hash(lo, hi, slice, row, col) >= thr ? keepScale : 0.0f);
 }
+// dS = P (Z dP - D) scale with dropout on: the probability meets the keep scale first, since Z dP alone can
+// overflow where P Z dP - P D is in range, and a dropped key's dP never enters (Inf * 0 is NaN). Exactly
+// P (dP - D) scale with dropout off.
+inline float attn_drop_ds(uint thr, float p, float z, float dp, float d, float scale) {
+    return thr == 0u ? p * (dp - d) * scale : ((z > 0.0f ? (p * z) * dp : 0.0f) - p * d) * scale;
+}
 
 // Atomic add for float (not natively supported in OpenCL, uses CAS loop)
 inline void atomic_add_float(__global float* addr, float val) {
@@ -362,7 +368,8 @@ __kernel void flash_attention_backward_gradq_deterministic(
             doV += gradOutput[gOffset + d] * value[vOffset + ki * headDim + d];
         }
 
-        float dS = attnWeight * (doV * attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki) - doO) * scale;
+        float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki);
+        float dS = attn_drop_ds(dropThreshold, attnWeight, dropZ, doV, doO, scale);
 
         // Only gradQuery is written here — gradKey/gradValue are produced by the
         // companion gradkv kernel.
@@ -438,7 +445,7 @@ __kernel void flash_attention_backward_gradkv_deterministic(
 
         float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki);
         accV += attnWeight * dropZ * gradOutput[gOffset + d];
-        float dS = attnWeight * (doV * dropZ - doO) * scale;
+        float dS = attn_drop_ds(dropThreshold, attnWeight, dropZ, doV, doO, scale);
         accK += dS * query[qOffset + d];
     }
 
@@ -525,7 +532,7 @@ __kernel void flash_attention_backward(
         }
 
         // dS = attnWeight * (doV - doO) * scale
-        float dS = attnWeight * (doV * dropZ - doO) * scale;
+        float dS = attn_drop_ds(dropThreshold, attnWeight, dropZ, doV, doO, scale);
 
         // Gradient w.r.t. Q: dS * K
         for (int d = 0; d < headDim; d++) {
