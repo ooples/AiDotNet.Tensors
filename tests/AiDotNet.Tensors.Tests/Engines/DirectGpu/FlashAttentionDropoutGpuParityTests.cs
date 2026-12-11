@@ -46,6 +46,21 @@ public sealed class FlashAttentionDropoutGpuParityTests
 
     // HIP and OpenCL record a failed start-up (as opposed to absent hardware) in InitializationState; that is a test
     // failure carrying the recorded exception, never a skip.
+    // CUDA absence (no driver or no NVRTC) skips; a detected device whose backend then fails to initialize (a failed
+    // cuStreamCreate, say) fails the test with the recorded InitializationError.
+    private static CudaBackend CudaOrSkip()
+    {
+        Skip.IfNot(CudaBackend.IsCudaAvailable, "CUDA driver or NVRTC is unavailable.");
+        var backend = new CudaBackend();
+        if (!backend.IsAvailable)
+        {
+            string reason = backend.InitializationError ?? "no error was recorded";
+            backend.Dispose();
+            throw new InvalidOperationException("CUDA and NVRTC were detected, but the CUDA backend failed to initialize: " + reason);
+        }
+        return backend;
+    }
+
     private static HipBackend HipOrSkip()
     {
         var backend = new HipBackend();
@@ -297,8 +312,7 @@ public sealed class FlashAttentionDropoutGpuParityTests
     [InlineData(false, true, 96)]
     public void Cuda_dropout_backward_keeps_an_overflowing_kept_key_finite(bool tiled, bool deterministic, int d)
     {
-        using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
+        using var backend = CudaOrSkip();
         string? kernel = ExpectedCudaKernel(tiled, deterministic, d);
         void Ran(string what) => Assert.True(kernel == backend.LastFlashAttentionBackwardKernel,
             $"{what}: expected the {kernel} backward, ran {backend.LastFlashAttentionBackwardKernel ?? "none"}.");
@@ -349,8 +363,7 @@ public sealed class FlashAttentionDropoutGpuParityTests
     [InlineData(false, true, true)]
     public void Cuda_fused_attention_dropout_matches_cpu(bool tiled, bool deterministic, bool tile16Cases)
     {
-        using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
+        using var backend = CudaOrSkip();
         WithCudaBackwardVariant(backend, tiled, deterministic, () =>
             Verify(backend, $"CUDA tiled={tiled} deterministic={deterministic}", tile16Cases ? Tile16Cases : Cases,
                 (what, d) =>
@@ -368,8 +381,7 @@ public sealed class FlashAttentionDropoutGpuParityTests
     [InlineData(true)]
     public void Cuda_dropout_backward_past_the_grid_limit_takes_a_grid_striding_kernel(bool deterministic)
     {
-        using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
+        using var backend = CudaOrSkip();
         const int b = 4096, h = 16, s = 1, d = 8;
         const double rate = 0.25;
         const ulong seed = 21;
@@ -407,8 +419,7 @@ public sealed class FlashAttentionDropoutGpuParityTests
         const int b = 1, h = 1, s = 32, d = 160;
         const double rate = 0.25;
         const ulong seed = 3;
-        using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
+        using var backend = CudaOrSkip();
         {
             float[] q = Values(b * h * s * d, 1), k = Values(b * h * s * d, 2), v = Values(b * h * s * d, 3);
             using var qb = backend.AllocateBuffer(q);
@@ -447,6 +458,19 @@ public sealed class FlashAttentionDropoutGpuParityTests
 
     // "Nx op: Reason" entries of the process-wide fallback probe; counted before and after, never reset, because other
     // collections may run concurrently.
+    // Every recorded fallback of the FlashAttention forward ("FlashAttention: <reason>"), whatever the reason.
+    private static long FlashAttentionForwardFallbacks()
+    {
+        long total = 0;
+        foreach (string entry in GpuLaunchProbe.Fallbacks)
+        {
+            int x = entry.IndexOf("x ", StringComparison.Ordinal);
+            if (x > 0 && entry.Substring(x + 2).StartsWith("FlashAttention:", StringComparison.Ordinal))
+                total += long.Parse(entry.Substring(0, x));
+        }
+        return total;
+    }
+
     private static long FallbackCount(string key)
     {
         foreach (string entry in GpuLaunchProbe.Fallbacks)
@@ -503,7 +527,11 @@ public sealed class FlashAttentionDropoutGpuParityTests
         try
         {
             DirectGpuTensorEngine.ThrowOnGpuKernelFallback = true;
+            // The forward's capability catch does not consult the strict flag: a refused GPU forward would record CPU saved
+            // state that the GPU backward could then consume, so the forward's fallbacks are counted and must not move.
+            long forwardFallbacks = FlashAttentionForwardFallbacks();
             gpu = Engine(engine, b, h, s, d, rate, seed);
+            Assert.Equal(forwardFallbacks, FlashAttentionForwardFallbacks());
         }
         finally
         {
@@ -538,8 +566,7 @@ public sealed class FlashAttentionDropoutGpuParityTests
         Skip.IfNot(DirectPtxRuntime.IsAvailable && CudaBackend.IsCudaAvailable, "Requires CUDA with NVRTC.");
         // An explicitly owned CUDA backend, independent of GpuBackendOptions.BackendOrder, used directly for the dispatch
         // count (no borrowed GetBackend, so no GPU-op lease is needed).
-        using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
+        using var backend = CudaOrSkip();
         Skip.IfNot(backend.GetDirectPtxRuntime().ComputeCapabilityMajor >= 8, "The flash kernel needs compute capability 8.0+.");
         using var direct = new DirectGpuEngine(backend, borrowsBackend: true);
         using var engine = new DirectGpuTensorEngine(direct);
@@ -571,8 +598,7 @@ public sealed class FlashAttentionDropoutGpuParityTests
     [InlineData(false, true)]
     public void Cuda_direct_ptx_d64_backward_regenerates_the_dropout_mask(bool causal, bool hasBias)
     {
-        using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
+        using var backend = CudaOrSkip();
         bool? previous = DirectPtxFeatureGate.TestOverride;
         DirectPtxFeatureGate.TestOverride = true;
         try
@@ -615,8 +641,7 @@ public sealed class FlashAttentionDropoutGpuParityTests
     [SkippableFact]
     public void Cuda_direct_ptx_d64_backward_keeps_an_overflowing_kept_key_finite()
     {
-        using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
+        using var backend = CudaOrSkip();
         bool? previous = DirectPtxFeatureGate.TestOverride;
         DirectPtxFeatureGate.TestOverride = true;
         try
