@@ -174,10 +174,9 @@ public sealed class FlashAttentionDropoutGpuParityTests
                 gq, gk, gv, b, h, s, s, d, scale, false, null, 0, rate, seed));
         }
 
-        DirectGpuTensorEngine gpu;
-        try { gpu = new DirectGpuTensorEngine(); }
-        catch { Skip.If(true, "No GPU backend"); return; }
-        using (gpu)
+        // Construction failures fail the test: the CUDA backend already proved available above, and ordinary hardware
+        // absence reports through IsGpuAvailable.
+        using (var gpu = new DirectGpuTensorEngine())
         {
             Skip.IfNot(gpu.IsGpuAvailable, "No GPU available");
             var qt = new Tensor<float>(Values(b * h * s * d, 1), new[] { b, h, s, d });

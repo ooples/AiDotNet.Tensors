@@ -753,8 +753,8 @@ public static class FlashAttention<T> where T : unmanaged
                         float* oBlockRowPtr = pOBlock + ii * Dv;
                         for (int d = 0; d < Dv; d++)
                             oRowPtr[d] = wide is null
-                                ? (lRow[ii] == 0f ? 0f : (float)((double)oBlockRowPtr[d] / lRow[ii] * keepScale))
-                                : (float)(wide[ii * Dv + d].Mean(wideMass[ii]) * keepScale);
+                                ? (lRow[ii] <= 0f ? 0f : (float)((double)oBlockRowPtr[d] / lRow[ii] * keepScale))
+                                : (float)wide[ii * Dv + d].Mean(wideMass[ii], keepScale);
                         pLse[lseBase + qStart + ii] = mRow[ii] + MathF.Log(lRow[ii] == 0f ? 1e-30f : lRow[ii]);
                     }
                 }
@@ -988,15 +988,22 @@ public static class FlashAttention<T> where T : unmanaged
                                 float p = pPBlock[ii * Bc + jj];
                                 if (p == 0f) continue;
                                 float* vRowPtr = pV + vBase + (kStart + jj) * Dv;
-                                // A dropped key's dP is zero by definition; its dot product is never formed, so an
-                                // overflowing dO·V cannot turn into Inf·0 = NaN. dS below still runs: -p·dI is the
-                                // softmax contribution of the other keys.
-                                float dropFactor = dropout.IsActive ? dropout.Factor(b, qStart + ii, kStart + jj) : 1f;
-                                float dP = dropFactor == 0f
-                                    ? 0f
-                                    : FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv);
-                                if (dropout.IsActive) dP *= dropFactor;
-                                float dS = p * (dP - dI) * scale;
+                                float dS;
+                                if (!dropout.IsActive)
+                                {
+                                    dS = p * (FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv) - dI) * scale;
+                                }
+                                else
+                                {
+                                    // A dropped key's dP is zero by definition; its dot product is never formed, so an
+                                    // overflowing dO·V cannot turn into Inf·0 = NaN. dS still runs: -p·dI is the softmax
+                                    // contribution of the other keys. A kept key's keep scale meets the probability
+                                    // first, in double: k·dO·V alone can overflow where p·k·dO·V - p·dI is in range.
+                                    double pkdP = dropout.Keeps(b, qStart + ii, kStart + jj)
+                                        ? (double)p * dropout.KeepScale * FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv)
+                                        : 0.0;
+                                    dS = (float)((pkdP - (double)p * dI) * scale);
+                                }
                                 if (dS == 0f) continue;
                                 float* kRowPtr = pK + kBase + (kStart + jj) * headDim;
                                 float* dkRowPtr = pdK + kBase + (kStart + jj) * headDim;
@@ -1122,14 +1129,25 @@ public static class FlashAttention<T> where T : unmanaged
                 {
                     int oRow = oBase + (qStart + ii) * Dv;
                     for (int d = 0; d < Dv; d++)
-                        o[oRow + d] = (wide is null
-                            ? (lRow[ii] == 0 ? 0 : oBlock[ii * Dv + d] / lRow[ii])
-                            : wide[ii * Dv + d].Mean(lRow[ii])) * dropout.KeepScaleOrOne;
+                        o[oRow + d] = wide is null
+                            ? (lRow[ii] <= 0 ? 0 : oBlock[ii * Dv + d] / lRow[ii] * dropout.KeepScaleOrOne)
+                            : wide[ii * Dv + d].Mean(lRow[ii], dropout.KeepScaleOrOne);
                     lse[lseBase + qStart + ii] = mRow[ii] + Math.Log(lRow[ii] == 0.0 ? 1e-300 : lRow[ii]);
                 }
             }
         });
     }
+
+    /// <summary>
+    /// dS for one (query, key) weight: <c>p·(dP - dI)·scale</c> without dropout. With dropout, a kept key contributes
+    /// <c>p·k·dP</c> with the probability meeting the keep scale k before dO·V, so k·dO·V overflowing alone cannot
+    /// make the gradient infinite (and then NaN in dS·Q, dS·K) when the product is in range; a dropped key contributes
+    /// only <c>-p·dI</c>.
+    /// </summary>
+    private static double DropoutDS(AttentionDropout dropout, bool kept, double p, double dP, double dI, double scale)
+        => dropout.IsActive
+            ? ((kept ? p * dropout.KeepScale * dP : 0.0) - p * dI) * scale
+            : p * (dP - dI) * scale;
 
     // Accumulate sum(weight * V) as a binary mantissa and an unbounded exponent, so neither a tiny rescale
     // factor nor a tiny quotient underflows a contribution whose final mean is still representable.
@@ -1185,14 +1203,33 @@ public static class FlashAttention<T> where T : unmanaged
             Normalize();
         }
 
-        public double Mean(double mass)
+        public double Mean(double mass) => Mean(mass, 1.0);
+
+        /// <summary>
+        /// The weighted mean times <paramref name="factor"/> (the dropout keep scale), rounded once: the factor is applied
+        /// to the exact mantissa and exponent, so a mean that would round to zero or a subnormal on its own and is then
+        /// lifted back by the factor keeps its value. The bound that a mean cannot exceed the largest contributing
+        /// magnitude is applied to the unscaled mean; a factor of exactly 1 gives the plain mean.
+        /// </summary>
+        public double Mean(double mass, double factor)
         {
             if (mass == 0 || _mantissa == 0) return 0;
             if (double.IsInfinity(_mantissa) || double.IsNaN(_mantissa)) return _mantissa;
             double quotient = _mantissa / SplitExponent(mass, out int massExponent);
-            double mean = ScaleByPowerOfTwo(quotient, _exponent - massExponent);
-            // A finite weighted mean cannot exceed the largest contributing magnitude.
-            return Math.Max(-_magnitude, Math.Min(_magnitude, mean));
+            int exponent = _exponent - massExponent;
+            // A finite weighted mean cannot exceed the largest contributing magnitude: compare in (mantissa, exponent)
+            // form, where neither side has rounded.
+            double boundMantissa = SplitExponent(_magnitude, out int boundExponent);
+            double normalized = SplitExponent(quotient, out int quotientExponent);
+            exponent += quotientExponent;
+            if (exponent > boundExponent || exponent == boundExponent && Math.Abs(normalized) > boundMantissa)
+            {
+                normalized = Math.Sign(normalized) * boundMantissa;
+                exponent = boundExponent;
+            }
+            // A factor of 1 splits to (1, 0), so the plain mean is unchanged.
+            double factorMantissa = SplitExponent(factor, out int factorExponent);
+            return ScaleByPowerOfTwo(normalized * factorMantissa, exponent + factorExponent);
         }
 
         private void Normalize()
@@ -1373,15 +1410,14 @@ public static class FlashAttention<T> where T : unmanaged
                             int vRow = vBase + (kStart + jj) * Dv;
                             double p = pBlock[ii * Bc + jj];
                             if (p == 0.0) continue;
-                            // A dropped key's dP is zero without forming dO·V (Inf·0 would be NaN); dS still runs.
-                            double dropFactor = dropout.IsActive ? dropout.FactorDouble(b, qStart + ii, kStart + jj) : 1.0;
+                            // A dropped key's dP is zero without forming dO·V (Inf·0 would be NaN); dS still runs. A kept
+                            // key's keep scale meets the probability first (DropoutDS): k·dO·V alone can overflow where
+                            // p·k·dO·V - p·dI is in range.
+                            bool kept = !dropout.IsActive || dropout.Keeps(b, qStart + ii, kStart + jj);
                             double dP = 0.0;
-                            if (dropFactor != 0.0)
-                            {
+                            if (kept)
                                 for (int d = 0; d < Dv; d++) dP += dO[dORow + d] * v[vRow + d];
-                                if (dropout.IsActive) dP *= dropFactor;
-                            }
-                            double dS = p * (dP - dI) * scale;
+                            double dS = DropoutDS(dropout, kept, p, dP, dI, scale);
                             int qRow = qBase + (qStart + ii) * headDim;
                             int kRow = kBase + (kStart + jj) * headDim;
                             for (int d = 0; d < headDim; d++)
@@ -1615,16 +1651,15 @@ public static class FlashAttention<T> where T : unmanaged
                         for (int jj = 0; jj < kLen; jj++)
                         {
                             int vRow = vBase + (kStart + jj) * Dv;
-                            // A dropped key's dP is zero without forming dO·V (Inf·0 would be NaN); dS still runs.
-                            double dropFactor = dropout.IsActive ? dropout.FactorDouble(b, qStart + ii, kStart + jj) : 1.0;
+                            // A dropped key's dP is zero without forming dO·V (Inf·0 would be NaN); dS still runs. A kept
+                            // key's keep scale meets the probability first (DropoutDS): k·dO·V alone can overflow where
+                            // p·k·dO·V - p·dI is in range.
+                            bool kept = !dropout.IsActive || dropout.Keeps(b, qStart + ii, kStart + jj);
                             double dP = 0.0;
-                            if (dropFactor != 0.0)
-                            {
+                            if (kept)
                                 for (int d = 0; d < Dv; d++) dP += ops.ToDouble(dO[dORow + d]) * ops.ToDouble(v[vRow + d]);
-                                if (dropout.IsActive) dP *= dropFactor;
-                            }
                             double p = pBlock[ii * Bc + jj];
-                            double dS = p * (dP - dI) * scale;
+                            double dS = DropoutDS(dropout, kept, p, dP, dI, scale);
                             int qRow = qBase + (qStart + ii) * headDim;
                             int kRow = kBase + (kStart + jj) * headDim;
                             for (int d = 0; d < headDim; d++)

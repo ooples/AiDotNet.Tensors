@@ -333,6 +333,58 @@ public sealed class FlashAttentionDropoutTests
         Check(double.MaxValue, 2.0);
     }
 
+    [Fact]
+    public void Forward_Double_AppliesTheKeepScaleBeforeTheWideMeanRounds()
+    {
+        // Q = K = 0: uniform weights 1/4. Only key 0 survives at rate 0.75, so the output is V[0] / 4 · 4 = double.Epsilon;
+        // letting the mean round double.Epsilon / 4 to zero before the keep scale would give 0.
+        const double rate = 0.75;
+        ulong seed = 0;
+        for (; seed < 4096; seed++)
+        {
+            var drop = new AttentionDropout(rate, seed);
+            if (drop.Keeps(0, 0, 0) && !drop.Keeps(0, 0, 1) && !drop.Keeps(0, 0, 2) && !drop.Keeps(0, 0, 3)) break;
+        }
+        Assert.True(seed < 4096, "no seed keeps only key 0");
+        var q = new Tensor<double>(new double[1], new[] { 1, 1, 1, 1 });
+        var k = new Tensor<double>(new double[4], new[] { 1, 1, 4, 1 });
+        var v = new Tensor<double>(new[] { double.Epsilon, 0, 0, 0 }, new[] { 1, 1, 4, 1 });
+        var output = _engine.FlashAttention(q, k, v, 1.0, false, out _, null, rate, seed).ToArray();
+        Assert.Equal(double.Epsilon, output[0]);
+    }
+
+    [Fact]
+    public void Backward_KeptKeyWhoseScaledValueOverflows_HasFiniteGradients()
+    {
+        // Q = K = 0, two keys, V = [MaxValue, 0], dO = 1, rate 0.5 with only key 0 kept: the forward is the finite
+        // MaxValue. The kept key's k·dO·V = 2·MaxValue overflows on its own, but p·k·dO·V - p·dI = MaxValue / 2 does not,
+        // and with Q = K = 0 the query and key gradients are exactly zero.
+        const double rate = 0.5;
+        ulong seed = 0;
+        for (; seed < 4096; seed++)
+        {
+            var drop = new AttentionDropout(rate, seed);
+            if (drop.Keeps(0, 0, 0) && !drop.Keeps(0, 0, 1)) break;
+        }
+        Assert.True(seed < 4096, "no seed keeps only key 0");
+
+        void Check<T>(T max, T one)
+        {
+            var q = new Tensor<T>(new T[1], new[] { 1, 1, 1, 1 });
+            var k = new Tensor<T>(new T[2], new[] { 1, 1, 2, 1 });
+            var v = new Tensor<T>(new[] { max, default(T)! }, new[] { 1, 1, 2, 1 });
+            var dO = new Tensor<T>(new[] { one }, new[] { 1, 1, 1, 1 });
+            var output = _engine.FlashAttention(q, k, v, 1.0, false, out var stats, null, rate, seed);
+            Assert.Equal(Convert.ToDouble(max), output.Cast<double>().ToArray()[0]);
+            _engine.FlashAttentionBackward(dO, q, k, v, output, stats, 1.0, false,
+                out var gq, out var gk, out _, null, rate, seed);
+            Assert.All(gq.Cast<double>().ToArray(), x => Assert.Equal(0.0, x));
+            Assert.All(gk.Cast<double>().ToArray(), x => Assert.Equal(0.0, x));
+        }
+        Check(float.MaxValue, 1f);
+        Check(double.MaxValue, 1.0);
+    }
+
 #if NET5_0_OR_GREATER
     [Fact]
     public void HalfBackward_UsesDoublePrecisionStatistics()

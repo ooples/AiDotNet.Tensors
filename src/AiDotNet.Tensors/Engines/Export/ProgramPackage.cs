@@ -875,8 +875,8 @@ public sealed class ProgramPackage
         if (containerVersion == 0 || containerVersion > ProgramSerializer.Version)
             throw new ProgramFormatException($"Program package version {containerVersion} is newer than this runtime supports ({ProgramSerializer.Version}).");
         int programVersion = r.Int();
-        if (programVersion <= 0 || programVersion > TensorProgram.FormatVersion)
-            throw new ProgramFormatException($"Program format version {programVersion} is newer than this runtime supports ({TensorProgram.FormatVersion}).");
+        if (programVersion != TensorProgram.FormatVersion)
+            throw new ProgramFormatException($"Program format version {programVersion} is not the version this runtime reads ({TensorProgram.FormatVersion}); re-export the program.");
 
         byte[]? programBytes = null, tensorBytes = null;
         var targets = new List<CompiledTarget>();

@@ -39,6 +39,29 @@ public class ProgramReplayHardeningTests : IDisposable
         Assert.NotEqual(expected, AiDotNetEngine.Current.FlashAttention(input, input, input, null, false, out _, null, 0.25, seed ^ 1UL).ToArray());
     }
 
+    [Fact]
+    public void A_64_bit_seed_that_follows_a_dynamic_batch_replays_at_full_width()
+    {
+        // The seed 2^32 + batch generalizes to a symbolic argument; replay narrowing it to int would throw (or, with
+        // verification on, fail the trace itself), and a different seed would draw a different mask.
+        static Tensor<double> Forward(Tensor<double> q) =>
+            AiDotNetEngine.Current.FlashAttention(q, q, q, null, false, out _, null, 0.25, 0x1_0000_0000UL + (ulong)q.Shape[0]);
+        static Tensor<double> Input(int length, double phase) =>
+            new(Enumerable.Range(0, length * 2 * 3 * 4).Select(i => Math.Sin(i * 0.37 + phase)).ToArray(), new[] { length, 2, 3, 4 });
+        var program = TensorProgram.Trace<double>(Forward, Input(5, 0));
+        Assert.True(program.InputDimensions[0][0].Symbol >= 0, string.Join("; ", program.Diagnostics));
+        var arg = program.Nodes.SelectMany(n => n.Args).Single(a => a.Name == "dropoutSeed");
+        Assert.Equal(ProgramArgKind.Symbolic, arg.Kind);
+        Assert.True(arg.SymbolicIsWide);
+        var input = Input(9, 1);
+        double[] expected = Forward(input).ToArray();
+        Assert.Equal(expected, program.Run(new[] { input })[0].ToArray());
+        using var stream = new MemoryStream();
+        new ProgramPackage(program).Save(stream);
+        stream.Position = 0;
+        Assert.Equal(expected, ProgramPackage.Load(stream).Program.Run(new[] { input })[0].ToArray());
+    }
+
     private static Tensor<float> Random(int seed, params int[] shape) => ProgramPackagePlanTests.Random(seed, shape);
 
     [Fact]
