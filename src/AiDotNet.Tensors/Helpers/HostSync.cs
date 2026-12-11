@@ -325,6 +325,15 @@ internal sealed class HostSync
         Volatile.Write(ref sync._retained, true);
     }
 
+    /// <summary>
+    /// <see cref="MarkRetained"/> for a key that already has a state; never creates one. For host-only data, which no
+    /// release can reach: an untracked key has nothing to exempt, and creating its state would enter it in the table.
+    /// </summary>
+    internal static void MarkRetainedIfTracked(object key)
+    {
+        if (Find(key) is { } sync) Volatile.Write(ref sync._retained, true);
+    }
+
     /// <summary>True when <paramref name="key"/> was exempted from release (see <see cref="MarkRetained"/>).</summary>
     internal static bool IsRetained(object key) => Find(key) is { } sync && Volatile.Read(ref sync._retained);
 }

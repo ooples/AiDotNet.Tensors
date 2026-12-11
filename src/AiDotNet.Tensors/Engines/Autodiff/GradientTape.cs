@@ -1394,6 +1394,17 @@ public sealed class GradientTape<T> : IDisposable
         var root = this;
         while (root._parent is not null) root = root._parent;
         var array = tensor.GetBackingArrayForCacheLookupUnsafe();
+        if (root._snapshotEngine is null && tensor._gpuBackend is null)
+        {
+            // Nothing is released without a GPU snapshot, and a host-only result has no device memory to release. Only
+            // a state that already exists (the storage was on a device before) takes the mark: creating one entered
+            // every loss and gradient of a CPU tape in HostSync's weak table, a dependent GC handle per array that the
+            // collector freed only with the table's old containers, at a gen-2 collection. A per-sample CPU training
+            // loop piled up hundreds of thousands of them, and every gen-0 collection scanned them all.
+            if (array is not null) Helpers.HostSync.MarkRetainedIfTracked(array);
+            Helpers.HostSync.MarkRetainedIfTracked(tensor.DataVector);
+            return;
+        }
         if (array is not null) Helpers.HostSync.MarkRetained(array);
         Helpers.HostSync.MarkRetained(tensor.DataVector);
         if (root._snapshotEngine is null) return;   // nothing is released without a GPU snapshot
