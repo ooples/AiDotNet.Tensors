@@ -60,12 +60,13 @@ __device__ __noinline__ float attn_drop_ds_wide(unsigned int thr, float p, float
     double pz = (double)p * (thr == 0u ? 1.0 : (double)z);
     return (float)(((kept ? pz * dp : 0.0) - (double)p * dd) * (double)scale);
 }
-// attn_drop_ds, falling back to attn_drop_ds_wide when the fast value is nonfinite; dO, o and v are the query's
-// gradient and output rows and the key's value row.
+// attn_drop_ds, falling back to attn_drop_ds_wide when the fast value is nonfinite with dropout on; dO, o and v are the
+// query's gradient and output rows and the key's value row. With dropout off it is exactly attn_drop_ds (the pre-dropout
+// kernels' P (dP - D) scale, bit for bit).
 __device__ __forceinline__ float attn_drop_ds_safe(unsigned int thr, float p, float z, float dp, float d, float scale,
     const float* dO, const float* o, const float* v, int headDim) {
     float ds = attn_drop_ds(thr, p, z, dp, d, scale);
-    return isfinite(ds) ? ds : attn_drop_ds_wide(thr, p, z, scale, dO, o, v, headDim);
+    return (thr == 0u || isfinite(ds)) ? ds : attn_drop_ds_wide(thr, p, z, scale, dO, o, v, headDim);
 }
 
 // ===========================================================================
@@ -272,11 +273,18 @@ __device__ __forceinline__ void flash_attention_v2_at(
         float invSum = (rowSum > 0.0f) ? (1.0f / rowSum) : 0.0f;
         float outScale = dropThreshold != 0u ? dropKeepScale : 1.0f;
         bool outOfRange = false;
-        for (int d = 0; d < headDim; d++) {
-            float o = outAcc[d] * invSum * outScale;
-            output[oOffset + d] = o;
-            if (!isfinite(o)) outOfRange = true;
+        if (dropThreshold == 0u) {
+            for (int d = 0; d < headDim; d++) {
+                output[oOffset + d] = outAcc[d] * invSum * outScale;
+            }
+        } else {
+            for (int d = 0; d < headDim; d++) {
+                float o = outAcc[d] * invSum * outScale;
+                output[oOffset + d] = o;
+                if (!isfinite(o)) outOfRange = true;
+            }
         }
+        // Dropout on only (outOfRange stays false with dropout off, which keeps the plain kernel's result).
         // The unnormalized accumulator can overflow (or meet Inf - Inf) where the output is in range. Then the row
         // is recomputed in double with normalized weights exp(s - m) / l (l the pre-dropout row sum, re-summed in
         // double), whose partial sums stay within max |V| as the weights sum to at most 1, and the keep scale is

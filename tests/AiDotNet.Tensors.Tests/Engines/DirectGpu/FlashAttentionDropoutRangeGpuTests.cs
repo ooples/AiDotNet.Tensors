@@ -224,6 +224,205 @@ public sealed class FlashAttentionDropoutRangeGpuTests
         }
     }
 
+    // Reviewer cases with nonzero Q and K (B = H = Sq = D = 1, Sk = 2, rate 0.5, seed 0: key 0 dropped, key 1 kept, both
+    // logits equal so P = 1/2): dP, D or dS * K leave float range although every gradient is in range.
+    private sealed class GradientCase
+    {
+        public string Name = "";
+        public float[] Q = Array.Empty<float>(), K = Array.Empty<float>(), V = Array.Empty<float>(), GradOut = Array.Empty<float>();
+        public float Scale;
+        public double[] ExactGradQuery = Array.Empty<double>(), ExactGradKey = Array.Empty<double>();
+    }
+
+    private static GradientCase[] GradientCases()
+    {
+        float p100 = (float)Math.Pow(2, 100), p29 = (float)Math.Pow(2, 29);
+        return new[]
+        {
+            // dP = D = 2^200 even with dO scaled by a fixed 2^-64; dS = -+2^109 (scale 2^-90), dK = dS * Q = [-2^109, 2^109].
+            new GradientCase
+            {
+                Name = "exponent-aware dot (dO = V = 2^100, scale 2^-90)", Q = new[] { 1f }, K = new[] { 1f, 1f },
+                V = new[] { 0f, p100 }, GradOut = new[] { p100 }, Scale = (float)Math.Pow(2, -90),
+                ExactGradQuery = new[] { 0.0 }, ExactGradKey = new[] { -Math.Pow(2, 109), Math.Pow(2, 109) },
+            },
+            // dS = 2^70 with the scale folded in, but the unscaled 2^99 times K = 2^29 is 2^128: dQ = 2^99.
+            new GradientCase
+            {
+                Name = "scaled dS times K (K = 2^29, scale 2^-29)", Q = new[] { 0f }, K = new[] { 0f, p29 },
+                V = new[] { 0f, p100 }, GradOut = new[] { 1f }, Scale = (float)Math.Pow(2, -29),
+                ExactGradQuery = new[] { Math.Pow(2, 99) }, ExactGradKey = new[] { 0.0, 0.0 },
+            },
+            // The same with the 2^29 on Q: dK = dS * Q = [-2^99, 2^99].
+            new GradientCase
+            {
+                Name = "scaled dS times Q (Q = 2^29, scale 2^-29)", Q = new[] { p29 }, K = new[] { 0f, 0f },
+                V = new[] { 0f, p100 }, GradOut = new[] { 1f }, Scale = (float)Math.Pow(2, -29),
+                ExactGradQuery = new[] { 0.0 }, ExactGradKey = new[] { -Math.Pow(2, 99), Math.Pow(2, 99) },
+            },
+        };
+    }
+
+    // |actual - expected| <= tolerance * magnitude, magnitude the case's largest gradient: the size of the terms whose
+    // cancellation leaves a zero gradient, so a zero is checked to the precision those terms carry.
+    private static void AssertCloseTo(double[] expected, float[] actual, double tolerance, double magnitude, string what)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        for (int i = 0; i < expected.Length; i++)
+        {
+            Assert.False(float.IsNaN(actual[i]) || float.IsInfinity(actual[i]),
+                $"{what}: element {i} is {actual[i]} (expected {expected[i]}).");
+            double error = Math.Abs(actual[i] - expected[i]) / magnitude;
+            Assert.True(error <= tolerance, $"{what}: element {i} is {actual[i]}, expected {expected[i]} (error {error:E3} of {magnitude:E3}).");
+        }
+    }
+
+    // The backward against the fp64 CPU engine and the exact gradients, from the CPU's output and statistics.
+    private static void VerifyGradients(IDirectGpuBackend backend, string label, GradientCase c, Action<string>? afterRun = null)
+    {
+        const double rate = 0.5;
+        const ulong seed = 0UL;
+        string what = $"{label} {c.Name}";
+        var drop = new AttentionDropout(rate, seed);
+        Assert.True(!drop.Keeps(0, 0, 0) && drop.Keeps(0, 0, 1), $"{what}: the case needs key 0 dropped and key 1 kept.");
+        var engine = new CpuEngine();
+        var qt = AsDouble(c.Q, 1, 1, 1, 1);
+        var kt = AsDouble(c.K, 1, 1, 2, 1);
+        var vt = AsDouble(c.V, 1, 1, 2, 1);
+        var expectedOutput = engine.FlashAttention(qt, kt, vt, c.Scale, false, out var expectedStats, null, rate, seed);
+        engine.FlashAttentionBackward(AsDouble(c.GradOut, 1, 1, 1, 1), qt, kt, vt, expectedOutput, expectedStats, c.Scale,
+            false, out var expectedGradQuery, out var expectedGradKey, out var expectedGradValue, null, rate, seed);
+        double[] eq = expectedGradQuery.ToArray(), ek = expectedGradKey.ToArray(), ev = expectedGradValue.ToArray();
+        double magnitude = Math.Max(1.0, eq.Concat(ek).Concat(ev).Max(Math.Abs));
+        AssertCloseTo(c.ExactGradQuery, eq.Select(x => (float)x).ToArray(), 1e-6, magnitude, what + " CPU dQ");
+        AssertCloseTo(c.ExactGradKey, ek.Select(x => (float)x).ToArray(), 1e-6, magnitude, what + " CPU dK");
+
+        using var qb = backend.AllocateBuffer(c.Q);
+        using var kb = backend.AllocateBuffer(c.K);
+        using var vb = backend.AllocateBuffer(c.V);
+        using var gob = backend.AllocateBuffer(c.GradOut);
+        using var output = backend.AllocateBuffer(expectedOutput.ToArray().Select(x => (float)x).ToArray());
+        using var stats = backend.AllocateBuffer(expectedStats.ToArray().Select(x => (float)x).ToArray());
+        using var gq = backend.AllocateBuffer(1);
+        using var gk = backend.AllocateBuffer(2);
+        using var gv = backend.AllocateBuffer(2);
+        backend.Fill(gq, 0f, 1);
+        backend.Fill(gk, 0f, 2);
+        backend.Fill(gv, 0f, 2);
+        backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, 1, 1, 1, 2, 1, c.Scale, false,
+            null, 0, rate, seed);
+        afterRun?.Invoke(what);
+        AssertCloseTo(eq, backend.DownloadBuffer(gq), 1e-5, magnitude, what + " dQ");
+        AssertCloseTo(ek, backend.DownloadBuffer(gk), 1e-5, magnitude, what + " dK");
+        AssertCloseTo(ev, backend.DownloadBuffer(gv), 1e-5, magnitude, what + " dV");
+    }
+
+    private static void VerifyGradients(IDirectGpuBackend backend, string label)
+    {
+        foreach (var c in GradientCases()) VerifyGradients(backend, label, c);
+    }
+
+    private static void VerifyGradientsBothForms(IDirectGpuBackend backend, string label)
+    {
+        bool previous = AiDotNetEngine.DeterministicMode;
+        try
+        {
+            AiDotNetEngine.SetDeterministicMode(false);
+            VerifyGradients(backend, label);
+            AiDotNetEngine.SetDeterministicMode(true);
+            VerifyGradients(backend, label + " deterministic");
+        }
+        finally
+        {
+            AiDotNetEngine.SetDeterministicMode(previous);
+        }
+    }
+
+    // Dropout off keeps the kernels' plain arithmetic bit for bit: the range recovery is for active dropout only. With
+    // eight equal logits and V = MaxValue / 4 (B = H = Sq = D = 1, an all-zero bias), the online-softmax kernels (CUDA,
+    // HIP, OpenCL) sum 8 * MaxValue / 4 before normalizing and return +Inf, as they did before dropout existed; the
+    // kernels that normalize each weight first (Metal, Vulkan, WebGPU) return MaxValue / 4 exactly.
+    private static void VerifyZeroRateForward(IDirectGpuBackend backend, string label, float expected)
+    {
+        using var qb = backend.AllocateBuffer(new float[1]);
+        using var kb = backend.AllocateBuffer(new float[8]);
+        using var vb = backend.AllocateBuffer(Enumerable.Repeat(float.MaxValue / 4, 8).ToArray());
+        using var bias = backend.AllocateBuffer(new float[8]);
+        using var output = backend.AllocateBuffer(1);
+        using var stats = backend.AllocateBuffer(1);
+        backend.FlashAttentionV2(qb, kb, vb, output, stats, 1, 1, 1, 8, 1, 1f, false, bias, 0, 0.0, 0UL);
+        float actual = backend.DownloadBuffer(output)[0];
+        Assert.True(actual.Equals(expected), $"{label} zero-rate forward: {actual}, expected the plain kernel's {expected}.");
+    }
+
+    // The zero-rate backward of V = 2^127, dO = 2 (B = H = Sq = Sk = D = 1, Q = K = 0) forms dP = D = Inf, and the plain
+    // P (dP - D) scale is NaN, so dQ and dK are NaN as before dropout existed: no range recovery runs with dropout off.
+    private static void VerifyZeroRateBackward(IDirectGpuBackend backend, string label, Action<string>? afterRun = null)
+    {
+        float big = (float)Math.Pow(2, 127);
+        using var qb = backend.AllocateBuffer(new float[1]);
+        using var kb = backend.AllocateBuffer(new float[1]);
+        using var vb = backend.AllocateBuffer(new[] { big });
+        using var gob = backend.AllocateBuffer(new[] { 2f });
+        using var output = backend.AllocateBuffer(new[] { big });
+        using var stats = backend.AllocateBuffer(new float[1]);
+        using var gq = backend.AllocateBuffer(1);
+        using var gk = backend.AllocateBuffer(1);
+        using var gv = backend.AllocateBuffer(1);
+        backend.Fill(gq, 0f, 1);
+        backend.Fill(gk, 0f, 1);
+        backend.Fill(gv, 0f, 1);
+        backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, 1, 1, 1, 1, 1, 1f, false, null, 0, 0.0, 0UL);
+        afterRun?.Invoke(label);
+        float dq = backend.DownloadBuffer(gq)[0], dk = backend.DownloadBuffer(gk)[0], dv = backend.DownloadBuffer(gv)[0];
+        Assert.True(float.IsNaN(dq), $"{label} zero-rate backward: dQ = {dq}, expected the plain kernel's NaN.");
+        Assert.True(float.IsNaN(dk), $"{label} zero-rate backward: dK = {dk}, expected the plain kernel's NaN.");
+        Assert.True(dv == 2f, $"{label} zero-rate backward: dV = {dv}, expected 2.");
+    }
+
+    private static void VerifyZeroRateBackwardBothForms(IDirectGpuBackend backend, string label)
+    {
+        bool previous = AiDotNetEngine.DeterministicMode;
+        try
+        {
+            AiDotNetEngine.SetDeterministicMode(false);
+            VerifyZeroRateBackward(backend, label);
+            AiDotNetEngine.SetDeterministicMode(true);
+            VerifyZeroRateBackward(backend, label + " deterministic");
+        }
+        finally
+        {
+            AiDotNetEngine.SetDeterministicMode(previous);
+        }
+    }
+
+    // Runs body once per NVRTC backward variant (tiled_t32 at head dimension 1, deterministic, atomic), asserting the
+    // variant ran; the direct-PTX backward is kept out.
+    private static void ForEachCudaBackwardVariant(CudaBackend backend, Action<string, Action<string>> body)
+    {
+        bool previousDeterministic = AiDotNetEngine.DeterministicMode;
+        bool? previousPtx = DirectPtxFeatureGate.TestOverride;
+        try
+        {
+            DirectPtxFeatureGate.TestOverride = false;
+            foreach (var (variant, tiledOn, deterministic) in new[]
+                     { ("tiled_t32", true, false), ("deterministic", false, true), ("atomic", false, false) })
+            {
+                backend.TiledFlashAttentionBackwardEnabled = tiledOn;
+                AiDotNetEngine.SetDeterministicMode(deterministic);
+                body("CUDA " + variant, what =>
+                    Assert.True(backend.LastFlashAttentionBackwardKernel == variant,
+                        $"{what}: ran {backend.LastFlashAttentionBackwardKernel ?? "no NVRTC backward"}, expected {variant}."));
+            }
+        }
+        finally
+        {
+            backend.TiledFlashAttentionBackwardEnabled = true;
+            AiDotNetEngine.SetDeterministicMode(previousDeterministic);
+            DirectPtxFeatureGate.TestOverride = previousPtx;
+        }
+    }
+
     private static CudaBackend CudaOrSkip()
     {
         Skip.IfNot(CudaBackend.IsCudaAvailable, "CUDA driver or NVRTC is unavailable.");
@@ -390,6 +589,98 @@ public sealed class FlashAttentionDropoutRangeGpuTests
     public void WebGpu_dropout_backward_stays_in_range()
     {
         VerifyBackward(DawnHostedWebGpu.BackendOrSkip(), "WebGPU");
+    }
+#endif
+
+    [SkippableFact]
+    public void Cuda_dropout_backward_keeps_large_gradients_in_every_nvrtc_variant()
+    {
+        using var backend = CudaOrSkip();
+        ForEachCudaBackwardVariant(backend, (label, afterRun) =>
+        {
+            foreach (var c in GradientCases()) VerifyGradients(backend, label, c, afterRun);
+        });
+    }
+
+    [SkippableFact]
+    public void Cuda_zero_rate_keeps_the_plain_kernel_results()
+    {
+        using var backend = CudaOrSkip();
+        VerifyZeroRateForward(backend, "CUDA", float.PositiveInfinity);
+        ForEachCudaBackwardVariant(backend, (label, afterRun) => VerifyZeroRateBackward(backend, label, afterRun));
+    }
+
+    [SkippableFact]
+    public void Hip_dropout_backward_keeps_large_gradients()
+    {
+        using var backend = HipOrSkip();
+        VerifyGradientsBothForms(backend, "HIP");
+    }
+
+    [SkippableFact]
+    public void Hip_zero_rate_keeps_the_plain_kernel_results()
+    {
+        using var backend = HipOrSkip();
+        VerifyZeroRateForward(backend, "HIP", float.PositiveInfinity);
+        VerifyZeroRateBackwardBothForms(backend, "HIP");
+    }
+
+    [SkippableFact]
+    public void OpenCl_dropout_backward_keeps_large_gradients()
+    {
+        using var backend = OpenClOrSkip();
+        VerifyGradientsBothForms(backend, "OpenCL");
+    }
+
+    [SkippableFact]
+    public void OpenCl_zero_rate_keeps_the_plain_kernel_results()
+    {
+        using var backend = OpenClOrSkip();
+        VerifyZeroRateForward(backend, "OpenCL", float.PositiveInfinity);
+        VerifyZeroRateBackwardBothForms(backend, "OpenCL");
+    }
+
+    [SkippableFact]
+    public void Metal_dropout_backward_keeps_large_gradients()
+    {
+        using var backend = MetalOrSkip();
+        VerifyGradients(backend, "Metal");
+    }
+
+    // Metal's fast math does not promise Inf - Inf = NaN, so only its forward result is pinned.
+    [SkippableFact]
+    public void Metal_zero_rate_keeps_the_plain_kernel_result()
+    {
+        using var backend = MetalOrSkip();
+        VerifyZeroRateForward(backend, "Metal", float.MaxValue / 4);
+    }
+
+    [SkippableFact]
+    public void Vulkan_dropout_backward_keeps_large_gradients()
+    {
+        VerifyGradients(VulkanOrSkip(), "Vulkan");
+    }
+
+    [SkippableFact]
+    public void Vulkan_zero_rate_keeps_the_plain_kernel_results()
+    {
+        var backend = VulkanOrSkip();
+        VerifyZeroRateForward(backend, "Vulkan", float.MaxValue / 4);
+        VerifyZeroRateBackward(backend, "Vulkan");
+    }
+
+#if NET7_0_OR_GREATER
+    [SkippableFact]
+    public void WebGpu_dropout_backward_keeps_large_gradients()
+    {
+        VerifyGradients(DawnHostedWebGpu.BackendOrSkip(), "WebGPU");
+    }
+
+    // WGSL does not guarantee Inf or NaN, so only the finite forward result is pinned.
+    [SkippableFact]
+    public void WebGpu_zero_rate_keeps_the_plain_kernel_result()
+    {
+        VerifyZeroRateForward(DawnHostedWebGpu.BackendOrSkip(), "WebGPU", float.MaxValue / 4);
     }
 #endif
 }

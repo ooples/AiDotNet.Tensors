@@ -715,6 +715,44 @@ float attnDropFactor(uint slice, uint row, uint col) {
     h = attnDropMix(h ^ (col * 0xC2B2AE3Du));
     return h >= dropThreshold ? dropKeepScale : 0.0;
 }
+// Range-safe arithmetic for the dropout path (dropout ON only; dropout off keeps the plain expressions). Finite by
+// construction: no Inf/NaN is produced or tested, as drivers differ in how they produce and detect them. Values that
+// can leave float range are carried as (mantissa, int exponent); a power of two is built from its exponent bits with
+// the exponent clamped to [-126, 127], and a larger shift is applied in steps. Power-of-two scaling is exact barring
+// underflow, and an operand is scaled only once it reaches 2^(cap+1), so ordinary values take the plain arithmetic.
+const float RS_FLT_MAX = 3.402823466e+38;
+float rsPow2(int k) { return uintBitsToFloat(uint(clamp(k, -126, 127) + 127) << 23); }
+int rsExp(float x) { return int((floatBitsToUint(x) >> 23) & 0xFFu) - 127; }
+float rsMant(float x) { uint b = floatBitsToUint(x); return ((b >> 23) & 0xFFu) == 0u ? x : uintBitsToFloat((b & 0x807FFFFFu) | 0x3F000000u); }
+int rsMexp(float x) { uint e = (floatBitsToUint(x) >> 23) & 0xFFu; return e == 0u ? 0 : int(e) - 126; }
+// x * 2^k: on the exponent bits when x and the result are normal (no reassociation can move the shift onto another
+// factor), otherwise by multiplication in steps of at most 2^127 / 2^-126.
+float rsScale(float x, int k) {
+    uint b = floatBitsToUint(x);
+    int e = int((b >> 23) & 0xFFu), ne = e + k;
+    if (e != 0 && e != 255 && ne >= 1 && ne <= 254) return uintBitsToFloat((b & 0x807FFFFFu) | (uint(ne) << 23));
+    k = clamp(k, -320, 320);
+    for (int i = 0; i < 3 && k > 127; ++i) { x *= rsPow2(127); k -= 127; }
+    for (int i = 0; i < 3 && k < -126; ++i) { x *= rsPow2(-126); k += 126; }
+    return x * rsPow2(k);
+}
+// x * 2^-a for a >= 0 on the exponent bits (exact; a result below the normal range flushes to a signed zero).
+float rsDown(float x, int a) {
+    uint b = floatBitsToUint(x);
+    if (a <= 0) return x;
+    return int((b >> 23) & 0xFFu) - a >= 1 ? uintBitsToFloat(b - (uint(a) << 23)) : uintBitsToFloat(b & 0x80000000u);
+}
+int rsCeilLog2(uint n) { int s = 0; while (s < 31 && (1u << uint(s)) < n) ++s; return s; }
+// Dropout forward: each kept weight is scaled by 2^-s, s = ceil(log2 seqK) + 1, so the sum m stays below max |V| / 2.
+// The output (m 2^s) keepScale is formed directly when clearly in range; otherwise it is decided with finite
+// comparisons against limit = FLT_MAX / (2^s keepScale) and the error bound gamma * sAbs (sAbs = sum w |v| 2^-s, gamma
+// a generous bound on n-term summation plus exp/divide error, 2 seqK + 512 ulp): beyond the band the product genuinely
+// overflows, inside it the exact output is within the computation's error of FLT_MAX and saturates to +-FLT_MAX.
+float rsDropOut(float m, int s, float limit, float gammaS) {
+    float am = abs(m);
+    if (am <= limit * (1.0 - 9.5367431640625e-07) || am - gammaS > limit) return (m * rsPow2(s)) * dropKeepScale;
+    return m < 0.0 ? -RS_FLT_MAX : RS_FLT_MAX;
+}
 float attentionScore(uint batchIndex, uint queryHead, uint kvHead, uint queryIndex, uint keyIndex) {
     uint queryOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
     uint keyOffset = ((batchIndex * kvHeads + kvHead) * seqK + keyIndex) * headDim;
@@ -769,6 +807,7 @@ void main() {
     }
     uint valueOffset = (batchIndex * kvHeads + kvHead) * seqK * headDim;
     uint outputOffset = row * headDim;
+    if (dropThreshold == 0u) {
     for (uint d0 = 0u; d0 < headDim; ++d0) {
         float sum = 0.0;
         for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
@@ -777,26 +816,26 @@ void main() {
             // Dropout drops weights from P V only; the stored weights and the row statistics stay pre-dropout.
             sum += weight * attnDropFactor(q, queryIndex, keyIndex) * valueData[valueOffset + keyIndex * headDim + d0];
         }
-        // Each Z P V term can overflow (or meet Inf - Inf) where the output is in range: then sum the kept P V, bounded by
-        // max |V| as P sums to at most 1, and apply the keep scale once. Finiteness is read from the exponent bits. An
-        // output within that float sum's rounding error (2^-20 relative) of the largest float saturates to it rather
-        // than rounding up to infinity.
-        if ((floatBitsToUint(sum) & 0x7F800000u) == 0x7F800000u && denominator > 0.0) {
-            float acc = 0.0;
-            for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
-                if ((causal != 0u && int(keyIndex) > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex)) continue;
-                if (attnDropFactor(q, queryIndex, keyIndex) == 0.0) continue;
-                float weight = exp(attentionScore(batchIndex, queryHead, kvHead, queryIndex, keyIndex) - rowMax) / denominator;
-                acc += weight * valueData[valueOffset + keyIndex * headDim + d0];
-            }
-            float outScale = dropThreshold != 0u ? dropKeepScale : 1.0;
-            sum = acc * outScale;
-            float largest = uintBitsToFloat(0x7F7FFFFFu);
-            if ((floatBitsToUint(sum) & 0x7F800000u) == 0x7F800000u && (floatBitsToUint(acc) & 0x7F800000u) != 0x7F800000u
-                && abs(acc) <= (largest / outScale) * (1.0 + 9.5367431640625e-07))
-                sum = acc < 0.0 ? -largest : largest;
-        }
         outputData[outputOffset + d0] = sum;
+    }
+    } else {
+        // Dropout on, range-safe (rsDropOut): the kept weights are scaled by 2^-s and the keep scale applied once.
+        int s = rsCeilLog2(seqK) + 1;
+        float down = rsPow2(-s);
+        float limit = (RS_FLT_MAX * down) / dropKeepScale;
+        float gamma = float(2u * seqK + 512u) * 1.1920928955078125e-07;
+        for (uint d0 = 0u; d0 < headDim; ++d0) {
+            float sum = 0.0, sAbs = 0.0;
+            for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
+                if ((causal != 0u && int(keyIndex) > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex) || denominator <= 0.0) continue;
+                if (attnDropFactor(q, queryIndex, keyIndex) == 0.0) continue;
+                float weight = (exp(attentionScore(batchIndex, queryHead, kvHead, queryIndex, keyIndex) - rowMax) / denominator) * down;
+                float v = valueData[valueOffset + keyIndex * headDim + d0];
+                sum += weight * v;
+                sAbs += weight * abs(v);
+            }
+            outputData[outputOffset + d0] = rsDropOut(sum, s, limit, gamma * sAbs);
+        }
     }
 }";
 
@@ -845,6 +884,88 @@ float attnDropFactor(uint slice, uint row, uint col) {
     h = attnDropMix(h ^ (col * 0xC2B2AE3Du));
     return h >= dropThreshold ? dropKeepScale : 0.0;
 }
+// Range-safe arithmetic for the dropout path (dropout ON only; dropout off keeps the plain expressions). Finite by
+// construction: no Inf/NaN is produced or tested, as drivers differ in how they produce and detect them. Values that
+// can leave float range are carried as (mantissa, int exponent); a power of two is built from its exponent bits with
+// the exponent clamped to [-126, 127], and a larger shift is applied in steps. Power-of-two scaling is exact barring
+// underflow, and an operand is scaled only once it reaches 2^(cap+1), so ordinary values take the plain arithmetic.
+const float RS_FLT_MAX = 3.402823466e+38;
+float rsPow2(int k) { return uintBitsToFloat(uint(clamp(k, -126, 127) + 127) << 23); }
+int rsExp(float x) { return int((floatBitsToUint(x) >> 23) & 0xFFu) - 127; }
+float rsMant(float x) { uint b = floatBitsToUint(x); return ((b >> 23) & 0xFFu) == 0u ? x : uintBitsToFloat((b & 0x807FFFFFu) | 0x3F000000u); }
+int rsMexp(float x) { uint e = (floatBitsToUint(x) >> 23) & 0xFFu; return e == 0u ? 0 : int(e) - 126; }
+// x * 2^k: on the exponent bits when x and the result are normal (no reassociation can move the shift onto another
+// factor), otherwise by multiplication in steps of at most 2^127 / 2^-126.
+float rsScale(float x, int k) {
+    uint b = floatBitsToUint(x);
+    int e = int((b >> 23) & 0xFFu), ne = e + k;
+    if (e != 0 && e != 255 && ne >= 1 && ne <= 254) return uintBitsToFloat((b & 0x807FFFFFu) | (uint(ne) << 23));
+    k = clamp(k, -320, 320);
+    for (int i = 0; i < 3 && k > 127; ++i) { x *= rsPow2(127); k -= 127; }
+    for (int i = 0; i < 3 && k < -126; ++i) { x *= rsPow2(-126); k += 126; }
+    return x * rsPow2(k);
+}
+// x * 2^-a for a >= 0 on the exponent bits (exact; a result below the normal range flushes to a signed zero).
+float rsDown(float x, int a) {
+    uint b = floatBitsToUint(x);
+    if (a <= 0) return x;
+    return int((b >> 23) & 0xFFu) - a >= 1 ? uintBitsToFloat(b - (uint(a) << 23)) : uintBitsToFloat(b & 0x80000000u);
+}
+int rsCeilLog2(uint n) { int s = 0; while (s < 31 && (1u << uint(s)) < n) ++s; return s; }
+// Dropout backward, range-safe. Per row: aG / aV shift dO and the kept keys' V (cap so that sum_j (P Z)_j dP_j stays
+// below 2^124: n = headDim products below 2^(2 cap + 2), times P Z summing to under 2^K, K = exponent of keepScale + 1),
+// and D = sum_j kept (P Z)_j dP_j is carried as (mantissa, exponent). A dropped key's dP is never formed.
+void rsRowTerms(uint batchIndex, uint queryHead, uint queryIndex, uint kvHead, out int aG, out int aV, out float dMant, out int dExp) {
+    uint goOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
+    uint weightOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * seqK;
+    uint slice = batchIndex * queryHeads + queryHead;
+    int cap = (122 - rsCeilLog2(headDim) - (rsExp(dropKeepScale) + 1)) / 2;
+    float gMax = 0.0, vMax = 0.0;
+    for (uint d0 = 0u; d0 < headDim; ++d0) gMax = max(gMax, abs(gradOutputData[goOffset + d0]));
+    for (uint j = 0u; j < seqK; ++j) {
+        if (causal != 0u && int(j) > int(queryIndex) + causalOffset) continue;
+        if (attnDropFactor(slice, queryIndex, j) == 0.0) continue;
+        uint valueOffset = ((batchIndex * kvHeads + kvHead) * seqK + j) * headDim;
+        for (uint d0 = 0u; d0 < headDim; ++d0) vMax = max(vMax, abs(valueData[valueOffset + d0]));
+    }
+    aG = max(0, rsExp(gMax) - cap);
+    aV = max(0, rsExp(vMax) - cap);
+    float dot = 0.0;
+    for (uint j = 0u; j < seqK; ++j) {
+        if (causal != 0u && int(j) > int(queryIndex) + causalOffset) continue;
+        float zj = attnDropFactor(slice, queryIndex, j);
+        if (zj == 0.0) continue;
+        uint valueOffset = ((batchIndex * kvHeads + kvHead) * seqK + j) * headDim;
+        float dp = 0.0;
+        for (uint d0 = 0u; d0 < headDim; ++d0) dp += rsDown(gradOutputData[goOffset + d0], aG) * rsDown(valueData[valueOffset + d0], aV);
+        dot += (weightData[weightOffset + j] * zj) * dp;
+    }
+    dExp = aG + aV + rsMexp(dot);
+    dMant = rsMant(dot);
+}
+// dS = ((P Z) dP - P D) scale of one key with dropout on, as mantissa (returned) and exponent: the terms are aligned
+// on the larger exponent (the smaller scaled down) and the attention scale is folded as its mantissa and exponent.
+float rsGradScore(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex, uint kvHead, int aG, int aV, float dMant, int dExp, out int e) {
+    e = 0;
+    if (causal != 0u && int(keyIndex) > int(queryIndex) + causalOffset) return 0.0;
+    float p = weightData[((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * seqK + keyIndex];
+    float z = attnDropFactor(batchIndex * queryHeads + queryHead, queryIndex, keyIndex);
+    float a = 0.0;
+    int aExp = 0;
+    if (z > 0.0) {
+        uint goOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
+        uint valueOffset = ((batchIndex * kvHeads + kvHead) * seqK + keyIndex) * headDim;
+        float dp = 0.0;
+        for (uint d0 = 0u; d0 < headDim; ++d0) dp += rsDown(gradOutputData[goOffset + d0], aG) * rsDown(valueData[valueOffset + d0], aV);
+        a = (p * z) * rsMant(dp);
+        aExp = aG + aV + rsMexp(dp);
+    }
+    float b = p * dMant;
+    int big = a == 0.0 ? dExp : (b == 0.0 ? aExp : max(aExp, dExp));
+    float r = (rsScale(a, aExp - big) - rsScale(b, dExp - big)) * rsMant(scale);
+    e = big + rsMexp(scale) + rsMexp(r);
+    return rsMant(r);
+}
 float gradAttention(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex, uint kvHead) {
     uint goOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
     uint valueOffset = ((batchIndex * kvHeads + kvHead) * seqK + keyIndex) * headDim;
@@ -875,34 +996,6 @@ float gradScore(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex,
     float z = attnDropFactor(slice, queryIndex, keyIndex);
     return (z > 0.0 ? (p * z) * gradAttention(batchIndex, queryHead, queryIndex, keyIndex, kvHead) : 0.0) - p * dot;
 }
-float gradAttentionScaled(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex, uint kvHead) {
-    uint goOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
-    uint valueOffset = ((batchIndex * kvHeads + kvHead) * seqK + keyIndex) * headDim;
-    float sum = 0.0;
-    for (uint d0 = 0u; d0 < headDim; ++d0) sum += ldexp(gradOutputData[goOffset + d0], -64) * valueData[valueOffset + d0];
-    return sum;
-}
-// gradScore times scale. When the fast dS is out of float range (a kept dP, D, or a product of them overflowing before
-// the difference cancels), dP and D = sum Z P dP are reformed with dO scaled by 2^-64, dS is scaled there, and the exact
-// power of two is undone on the result; prescaled then reports that scale is already applied. A dropped key's dP is
-// never formed.
-float gradScoreChecked(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex, uint kvHead, out bool prescaled) {
-    prescaled = false;
-    float fast = gradScore(batchIndex, queryHead, queryIndex, keyIndex, kvHead);
-    if ((floatBitsToUint(fast) & 0x7F800000u) != 0x7F800000u) return fast;
-    prescaled = true;
-    uint weightOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * seqK;
-    uint slice = batchIndex * queryHeads + queryHead;
-    float dot = 0.0;
-    for (uint j = 0u; j < seqK; ++j) {
-        float zj = attnDropFactor(slice, queryIndex, j);
-        if (zj > 0.0) dot += (weightData[weightOffset + j] * zj) * gradAttentionScaled(batchIndex, queryHead, queryIndex, j, kvHead);
-    }
-    float p = weightData[weightOffset + keyIndex];
-    float z = attnDropFactor(slice, queryIndex, keyIndex);
-    float ds = (z > 0.0 ? (p * z) * gradAttentionScaled(batchIndex, queryHead, queryIndex, keyIndex, kvHead) : 0.0) - p * dot;
-    return ldexp(ds * scale, 64);
-}
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     // KV head h owns query heads [h * queriesPerKv, (h + 1) * queriesPerKv) clipped to queryHeads, the CPU
@@ -917,15 +1010,22 @@ void main() {
         uint kvHead = queryHead / queriesPerKv;
         if (kvHead >= kvHeads) { gradData[idx] = 0.0; return; }
         uint keyBase = (batchIndex * kvHeads + kvHead) * seqK * headDim;
-        float sum = 0.0, sumScaled = 0.0;
-        bool anyScaled = false;
-        for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
-            bool prescaled;
-            float ds = gradScoreChecked(batchIndex, queryHead, queryIndex, keyIndex, kvHead, prescaled);
-            if (prescaled) { sumScaled += ds * keyData[keyBase + keyIndex * headDim + dim]; anyScaled = true; }
-            else sum += ds * keyData[keyBase + keyIndex * headDim + dim];
+        float sum = 0.0;
+        if (dropThreshold == 0u) {
+        for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex)
+            sum += gradScore(batchIndex, queryHead, queryIndex, keyIndex, kvHead) * keyData[keyBase + keyIndex * headDim + dim];
+        gradData[idx] = sum * scale;
+        } else {
+            // Dropout on: each dS (scale folded) times K restored stepwise from its mantissa.
+            int aG, aV, dExp, e;
+            float dMant;
+            rsRowTerms(batchIndex, queryHead, queryIndex, kvHead, aG, aV, dMant, dExp);
+            for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
+                float m = rsGradScore(batchIndex, queryHead, queryIndex, keyIndex, kvHead, aG, aV, dMant, dExp, e);
+                sum += rsScale(m * keyData[keyBase + keyIndex * headDim + dim], e);
+            }
+            gradData[idx] = sum;
         }
-        gradData[idx] = anyScaled ? sum * scale + sumScaled : sum * scale;
     } else {
         if (idx >= batch * kvHeads * seqK * headDim) return;
         uint dim = idx % headDim;
@@ -941,11 +1041,17 @@ void main() {
                     uint goOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
                     sum += weightData[weightHeadOffset + queryIndex * seqK + keyIndex]
                         * attnDropFactor(batchIndex * queryHeads + queryHead, queryIndex, keyIndex) * gradOutputData[goOffset + dim];
-                } else {
+                } else if (dropThreshold == 0u) {
                     uint queryOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
-                    bool prescaled;
-                    float ds = gradScoreChecked(batchIndex, queryHead, queryIndex, keyIndex, kvHead, prescaled);
-                    sum += prescaled ? ds * queryData[queryOffset + dim] : ds * queryData[queryOffset + dim] * scale;
+                    sum += gradScore(batchIndex, queryHead, queryIndex, keyIndex, kvHead) * queryData[queryOffset + dim] * scale;
+                } else {
+                    // Dropout on: dS (scale folded) times Q restored stepwise from its mantissa.
+                    uint queryOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
+                    int aG, aV, dExp, e;
+                    float dMant;
+                    rsRowTerms(batchIndex, queryHead, queryIndex, kvHead, aG, aV, dMant, dExp);
+                    float m = rsGradScore(batchIndex, queryHead, queryIndex, keyIndex, kvHead, aG, aV, dMant, dExp, e);
+                    sum += rsScale(m * queryData[queryOffset + dim], e);
                 }
             }
         }

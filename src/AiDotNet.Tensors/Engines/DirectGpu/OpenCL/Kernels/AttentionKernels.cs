@@ -45,26 +45,91 @@ inline float attn_drop_factor(uint thr, uint lo, uint hi, float keepScale, int s
 inline float attn_drop_ds(uint thr, float p, float z, float dp, float d, float scale) {
     return thr == 0u ? p * (dp - d) * scale : ((z > 0.0f ? (p * z) * dp : 0.0f) - p * d) * scale;
 }
-// The fast dS above is out of float range only when its dP or D is (or a product of them overflows before the
-// difference cancels). Then the kept key's dP and D = dO . O are reformed from the rows in global memory with dO
-// scaled by 2^-64, (P Z) dP - P D is taken in that range, and the exact power-of-two scale is undone on the result.
-// A dropped key's dP is never formed.
-inline float attn_drop_ds_wide(uint thr, float p, float z, float scale,
-    __global const float* dO, __global const float* o, __global const float* v, int headDim) {
-    const float down = 5.421010862427522e-20f; // 2^-64
-    int kept = thr == 0u || z > 0.0f;
-    float dd = 0.0f, dp = 0.0f;
-    for (int c = 0; c < headDim; c++) dd += (dO[c] * down) * o[c];
-    if (kept) for (int c = 0; c < headDim; c++) dp += (dO[c] * down) * v[c];
-    float pz = thr == 0u ? p : p * z;
-    return ldexp(((kept ? pz * dp : 0.0f) - p * dd) * scale, 64);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Range-safe arithmetic for the dropout path (dropout ON only; dropout off keeps the plain expressions above).
+// Finite by construction: no Inf/NaN is produced or tested (these kernels build with finite-math-only flags). Values
+// that can leave float range are carried as (mantissa, int exponent); every power of two is built from its exponent
+// bits with the exponent clamped to [-126, 127], and a larger shift is applied in steps. Power-of-two scaling is exact
+// barring underflow, and an operand is scaled only once its magnitude reaches 2^(cap+1), so ordinary values take
+// bitwise the plain arithmetic.
+// ---------------------------------------------------------------------------------------------------------------
+inline float rs_pow2(int k) { return as_float((uint)(clamp(k, -126, 127) + 127) << 23); }
+// floor(log2 |x|) of a normal x from its exponent bits; -127 for zero and subnormals.
+inline int rs_exp(float x) { return (int)((as_uint(x) >> 23) & 0xFFu) - 127; }
+// frexp from the bits: x = rs_mant(x) * 2^rs_mexp(x), |rs_mant| in [0.5, 1); zero and subnormals pass unchanged.
+inline float rs_mant(float x) { uint b = as_uint(x); return ((b >> 23) & 0xFFu) == 0u ? x : as_float((b & 0x807FFFFFu) | 0x3F000000u); }
+inline int rs_mexp(float x) { uint e = (as_uint(x) >> 23) & 0xFFu; return e == 0u ? 0 : (int)e - 126; }
+// x * 2^k: on the exponent bits when x and the result are normal floats (so no fast-math reassociation can move the
+// shift onto another factor), otherwise by multiplication in steps of at most 2^127 / 2^-126 (k is bounded first:
+// beyond +-320 the result has left float range anyway).
+inline float rs_scale(float x, int k) {
+    uint b = as_uint(x);
+    int e = (int)((b >> 23) & 0xFFu), ne = e + k;
+    if (e != 0 && e != 255 && ne >= 1 && ne <= 254) return as_float((b & 0x807FFFFFu) | ((uint)ne << 23));
+    k = clamp(k, -320, 320);
+    for (int i = 0; i < 3 && k > 127; i++) { x *= rs_pow2(127); k -= 127; }
+    for (int i = 0; i < 3 && k < -126; i++) { x *= rs_pow2(-126); k += 126; }
+    return x * rs_pow2(k);
 }
-// attn_drop_ds, falling back to attn_drop_ds_wide when the fast value is nonfinite; dO, o and v are the query's
-// gradient and output rows and the key's value row.
-inline float attn_drop_ds_safe(uint thr, float p, float z, float dp, float d, float scale,
-    __global const float* dO, __global const float* o, __global const float* v, int headDim) {
-    float ds = attn_drop_ds(thr, p, z, dp, d, scale);
-    return isfinite(ds) ? ds : attn_drop_ds_wide(thr, p, z, scale, dO, o, v, headDim);
+// x * 2^-a for a >= 0 on the exponent bits (exact; a result below the normal range flushes to a signed zero).
+inline float rs_down(float x, int a) {
+    uint b = as_uint(x);
+    int e = (int)((b >> 23) & 0xFFu);
+    if (a <= 0) return x;
+    return e - a >= 1 ? as_float(b - ((uint)a << 23)) : as_float(b & 0x80000000u);
+}
+// Down-shift for a dot operand whose largest magnitude is maxAbs: 0 unless maxAbs >= 2^(cap+1).
+inline int rs_shift(float maxAbs, int cap) { return max(0, rs_exp(maxAbs) - cap); }
+inline float rs_maxabs(__global const float* x, int n) { float m = 0.0f; for (int c = 0; c < n; c++) m = fmax(m, fabs(x[c])); return m; }
+// Operand cap: with both operands below 2^(cap+1), the n = headDim products and their sum stay below 2^(2 cap + 2 + log2 n)
+// <= 2^124 (headDim <= 4096 here).
+#define RS_DOT_CAP 55
+// x . y with x scaled by 2^-ax and y by 2^-ay, returned as mantissa with *e = ax + ay + the sum's exponent.
+inline float rs_dot(__global const float* x, int ax, __global const float* y, int ay, int n, int* e) {
+    float s = 0.0f;
+    for (int c = 0; c < n; c++) s += rs_down(x[c], ax) * rs_down(y[c], ay);
+    *e = ax + ay + rs_mexp(s);
+    return rs_mant(s);
+}
+// dS = ((P Z) dP - P D) scale from dP = dpm 2^dpe and D = dm 2^de (mantissas in [0.5, 1)), as mantissa with *e. The
+// terms are aligned on the larger exponent (the smaller scaled down) and the scale is folded as its own mantissa and
+// exponent; a dropped key (kept = 0) contributes no dP term.
+inline float rs_drop_ds(int kept, float p, float z, float dpm, int dpe, float dm, int de, float scale, int* e) {
+    float a = kept ? (p * z) * dpm : 0.0f, b = p * dm;
+    int big = a == 0.0f ? de : (b == 0.0f ? dpe : max(dpe, de));
+    float r = (rs_scale(a, dpe - big) - rs_scale(b, de - big)) * rs_mant(scale);
+    *e = big + rs_mexp(scale) + rs_mexp(r);
+    return rs_mant(r);
+}
+// One gradient contribution dS * x with dS = dsm 2^dse (|dsm| < 1, so dsm * x stays finite), restored stepwise.
+inline float rs_contrib(float dsm, int dse, float x) { return rs_scale(dsm * x, dse); }
+// Accumulator shift for the dropout forward: s = ceil(log2 seqK) + 1, so seqK weights <= 1 times 2^-s sum below 1/2.
+inline int rs_acc_shift(int seqK) { int s = 1; while ((1 << (s - 1)) < seqK && s < 64) s++; return s; }
+// The dropout forward's output from the 2^-s-scaled mean m (|m| <= max|V| / 2): (m 2^s) keepScale when that is clearly
+// in range; otherwise decided with finite comparisons against limit = FLT_MAX / (2^s keepScale) and the forward error
+// bound gamma * sAbs (sAbs = sum (w / l) |v| 2^-s): beyond the band it is the genuinely overflowing product, inside it
+// the exact output is within the computation's error of FLT_MAX and saturates to +-FLT_MAX.
+inline float rs_drop_out(float m, int s, float keepScale, float limit, float gammaS) {
+    float am = fabs(m);
+    if (am <= limit * (1.0f - 9.5367431640625e-07f) || am - gammaS > limit) return (m * rs_pow2(s)) * keepScale;
+    return copysign(FLT_MAX, m);
+}
+// gamma: a generous bound on the forward's relative error against sAbs: n-term summation (2n ulp, the online rescales
+// included) plus fast-math exp (at most a few hundred ulp over the exp range), divide and the limit itself (512 ulp).
+inline float rs_drop_gamma(int seqK) { return (float)(2 * seqK + 512) * 1.1920928955078125e-07f; }
+// The dropout backward's per-row terms: aG the dO shift, D = dO . O as mantissa with *e.
+inline int rs_row_shift(__global const float* x, int n) { return rs_shift(rs_maxabs(x, n), RS_DOT_CAP); }
+inline float rs_drop_row_d(__global const float* dO, int aG, __global const float* o, int n, int* e) {
+    return rs_dot(dO, aG, o, rs_row_shift(o, n), n, e);
+}
+// dS of one key with dropout on, as mantissa with *e: a kept key's dP = dO . v is reformed range-safely; a dropped
+// key's dP is never formed.
+inline float rs_drop_key_ds(float p, float z, __global const float* dO, int aG, __global const float* v, int n,
+    float dm, int de, float scale, int* e) {
+    int kept = z > 0.0f, dpe = 0;
+    float dpm = kept ? rs_dot(dO, aG, v, rs_row_shift(v, n), n, &dpe) : 0.0f;
+    return rs_drop_ds(kept, p, z, dpm, dpe, dm, de, scale, e);
 }
 
 // Atomic add for float (not natively supported in OpenCL, uses CAS loop)
@@ -237,6 +302,10 @@ __kernel void flash_attention_v2(
     // Initialize accumulators for online softmax
     float rowMax = NEGATIVE_INFINITY;
     float rowSum = 0.0f;
+    // Dropout on: each kept weight is scaled by 2^-accShift so the accumulator stays below max |V| / 2 (exactly 1 with
+    // dropout off).
+    const int accShift = dropThreshold != 0u ? rs_acc_shift(seqK) : 0;
+    const float accDown = dropThreshold != 0u ? rs_pow2(-accShift) : 1.0f;
 
     // Initialize output to zero
     float outAcc[128]; // Max headDim supported
@@ -290,7 +359,7 @@ __kernel void flash_attention_v2(
 
             float expScore = exp(score - newMax);
             newSum += expScore;
-            float keptScore = expScore * attn_drop_keep(dropThreshold, dropSeedLo, dropSeedHi, bh, qi, ki);
+            float keptScore = expScore * attn_drop_keep(dropThreshold, dropSeedLo, dropSeedHi, bh, qi, ki) * accDown;
 
             // Accumulate weighted value
             for (int d = 0; d < headDim; d++) {
@@ -305,34 +374,32 @@ __kernel void flash_attention_v2(
     // Final normalization and write output
     float invSum = 1.0f / rowSum;
     float outScale = dropThreshold != 0u ? dropKeepScale : 1.0f;
-    int outOfRange = 0;
-    for (int d = 0; d < headDim; d++) {
-        float o = outAcc[d] * invSum * outScale;
-        output[oOffset + d] = o;
-        if (!isfinite(o)) outOfRange = 1;
-    }
-    // The unnormalized accumulator can overflow (or meet Inf - Inf) where the output is in range. Then the row is
-    // recomputed with normalized weights exp(s - m) / l, whose partial sums stay within max |V| as the weights sum
-    // to at most 1, and the keep scale is applied once at the end. That is still float arithmetic: an output whose
-    // exact value lies within its rounding error (2^-20 relative) of FLT_MAX saturates to +-FLT_MAX rather than
-    // rounding up to infinity.
-    if (outOfRange && rowSum > 0.0f) {
-        for (int d = 0; d < headDim; d++) outAcc[d] = 0.0f;
-        for (int ki = 0; ki < seqK; ki++) {
-            if (isCausal && ki > qi) break;
-            if (attn_drop_keep(dropThreshold, dropSeedLo, dropSeedHi, bh, qi, ki) == 0.0f) continue;
-            float score = 0.0f;
-            for (int d = 0; d < headDim; d++) score += query[qOffset + d] * key[kOffset + ki * headDim + d];
-            score *= scale;
-            if (hasBias) score += attentionBias[biasBase + ki];
-            float w = exp(score - rowMax) / rowSum;
-            for (int d = 0; d < headDim; d++) outAcc[d] += w * value[vOffset + ki * headDim + d];
-        }
-        float limit = (FLT_MAX / outScale) * (1.0f + 9.5367431640625e-07f);
+    if (dropThreshold == 0u) {
         for (int d = 0; d < headDim; d++) {
-            float o = outAcc[d] * outScale;
-            if (!isfinite(o) && isfinite(outAcc[d]) && fabs(outAcc[d]) <= limit) o = copysign(FLT_MAX, outAcc[d]);
-            output[oOffset + d] = o;
+            output[oOffset + d] = outAcc[d] * invSum * outScale;
+        }
+    } else {
+        // Dropout on: the scaled mean m = acc / l is finite; the output (m 2^s) keepScale is formed directly when it is
+        // clearly in range and otherwise decided by rs_drop_out, whose error bound needs sum (w / l) |v| 2^-s, re-summed
+        // here over the kept keys for that column only.
+        const float limit = (FLT_MAX * accDown) / dropKeepScale;
+        for (int d = 0; d < headDim; d++) {
+            float m = outAcc[d] * invSum;
+            if (fabs(m) <= limit * (1.0f - 9.5367431640625e-07f)) {
+                output[oOffset + d] = (m * rs_pow2(accShift)) * dropKeepScale;
+                continue;
+            }
+            float sAbs = 0.0f;
+            for (int ki = 0; ki < seqK; ki++) {
+                if (isCausal && ki > qi) break;
+                if (attn_drop_keep(dropThreshold, dropSeedLo, dropSeedHi, bh, qi, ki) == 0.0f) continue;
+                float score = 0.0f;
+                for (int c = 0; c < headDim; c++) score += query[qOffset + c] * key[kOffset + ki * headDim + c];
+                score *= scale;
+                if (hasBias) score += attentionBias[biasBase + ki];
+                sAbs += (exp(score - rowMax) * accDown) * fabs(value[vOffset + ki * headDim + d]);
+            }
+            output[oOffset + d] = rs_drop_out(m, accShift, dropKeepScale, limit, rs_drop_gamma(seqK) * (sAbs * invSum));
         }
     }
 
@@ -398,6 +465,13 @@ __kernel void flash_attention_backward_gradq_deterministic(
         doO += gradOutput[gOffset + d] * output[qOffset + d];
         gradQuery[qOffset + d] = 0.0f;
     }
+    // Dropout on: the dO shift and D = dO . O in range-safe form (unused with dropout off).
+    int aG = 0, dExp = 0;
+    float dMant = 0.0f;
+    if (dropThreshold != 0u) {
+        aG = rs_row_shift(gradOutput + gOffset, headDim);
+        dMant = rs_drop_row_d(gradOutput + gOffset, aG, output + qOffset, headDim, &dExp);
+    }
 
     for (int ki = 0; ki < seqK; ki++) {
         if (isCausal && ki > qi) continue;
@@ -411,19 +485,27 @@ __kernel void flash_attention_backward_gradq_deterministic(
 
         float attnWeight = exp(score - logsumexp);
 
-        float doV = 0.0f;
-        for (int d = 0; d < headDim; d++) {
-            doV += gradOutput[gOffset + d] * value[vOffset + ki * headDim + d];
-        }
-
         float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki);
-        float dS = attn_drop_ds_safe(dropThreshold, attnWeight, dropZ, doV, doO, scale,
-            gradOutput + gOffset, output + qOffset, value + vOffset + ki * headDim, headDim);
+        if (dropThreshold == 0u) {
+            float doV = 0.0f;
+            for (int d = 0; d < headDim; d++) {
+                doV += gradOutput[gOffset + d] * value[vOffset + ki * headDim + d];
+            }
 
-        // Only gradQuery is written here — gradKey/gradValue are produced by the
-        // companion gradkv kernel.
-        for (int d = 0; d < headDim; d++) {
-            gradQuery[qOffset + d] += dS * key[kOffset + ki * headDim + d];
+            float dS = attn_drop_ds(dropThreshold, attnWeight, dropZ, doV, doO, scale);
+
+            // Only gradQuery is written here — gradKey/gradValue are produced by the
+            // companion gradkv kernel.
+            for (int d = 0; d < headDim; d++) {
+                gradQuery[qOffset + d] += dS * key[kOffset + ki * headDim + d];
+            }
+        } else {
+            int dsExp;
+            float dsMant = rs_drop_key_ds(attnWeight, dropZ, gradOutput + gOffset, aG, value + vOffset + ki * headDim,
+                headDim, dMant, dExp, scale, &dsExp);
+            for (int d = 0; d < headDim; d++) {
+                gradQuery[qOffset + d] += rs_contrib(dsMant, dsExp, key[kOffset + ki * headDim + d]);
+            }
         }
     }
 }
@@ -483,20 +565,28 @@ __kernel void flash_attention_backward_gradkv_deterministic(
 
         float attnWeight = exp(score - logsumexp);
 
-        float doO = 0.0f;
-        for (int dd = 0; dd < headDim; dd++) {
-            doO += gradOutput[gOffset + dd] * output[qOffset + dd];
-        }
-        float doV = 0.0f;
-        for (int dd = 0; dd < headDim; dd++) {
-            doV += gradOutput[gOffset + dd] * value[vOffset + ki * headDim + dd];
-        }
-
         float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki);
         accV += attnWeight * dropZ * gradOutput[gOffset + d];
-        float dS = attn_drop_ds_safe(dropThreshold, attnWeight, dropZ, doV, doO, scale,
-            gradOutput + gOffset, output + qOffset, value + vOffset + ki * headDim, headDim);
-        accK += dS * query[qOffset + d];
+        if (dropThreshold == 0u) {
+            float doO = 0.0f;
+            for (int dd = 0; dd < headDim; dd++) {
+                doO += gradOutput[gOffset + dd] * output[qOffset + dd];
+            }
+            float doV = 0.0f;
+            for (int dd = 0; dd < headDim; dd++) {
+                doV += gradOutput[gOffset + dd] * value[vOffset + ki * headDim + dd];
+            }
+
+            float dS = attn_drop_ds(dropThreshold, attnWeight, dropZ, doV, doO, scale);
+            accK += dS * query[qOffset + d];
+        } else {
+            // Dropout on: dS range-safe as mantissa and exponent (see rs_drop_key_ds).
+            int aG = rs_row_shift(gradOutput + gOffset, headDim), dExp, dsExp;
+            float dMant = rs_drop_row_d(gradOutput + gOffset, aG, output + qOffset, headDim, &dExp);
+            float dsMant = rs_drop_key_ds(attnWeight, dropZ, gradOutput + gOffset, aG, value + vOffset + ki * headDim,
+                headDim, dMant, dExp, scale, &dsExp);
+            accK += rs_contrib(dsMant, dsExp, query[qOffset + d]);
+        }
     }
 
     gradValue[vOffset + ki * headDim + d] = accV;
@@ -552,6 +642,13 @@ __kernel void flash_attention_backward(
     for (int d = 0; d < headDim; d++) {
         doO += gradOutput[gOffset + d] * output[qOffset + d];
     }
+    // Dropout on: the dO shift and D = dO . O in range-safe form (unused with dropout off).
+    int aG = 0, dExp = 0;
+    float dMant = 0.0f;
+    if (dropThreshold != 0u) {
+        aG = rs_row_shift(gradOutput + gOffset, headDim);
+        dMant = rs_drop_row_d(gradOutput + gOffset, aG, output + qOffset, headDim, &dExp);
+    }
 
     // Process each key position
     for (int ki = 0; ki < seqK; ki++) {
@@ -575,25 +672,37 @@ __kernel void flash_attention_backward(
                              attnWeight * dropZ * gradOutput[gOffset + d]);
         }
 
-        // Compute dO @ v
-        float doV = 0.0f;
-        for (int d = 0; d < headDim; d++) {
-            doV += gradOutput[gOffset + d] * value[vOffset + ki * headDim + d];
-        }
+        if (dropThreshold == 0u) {
+            // Compute dO @ v
+            float doV = 0.0f;
+            for (int d = 0; d < headDim; d++) {
+                doV += gradOutput[gOffset + d] * value[vOffset + ki * headDim + d];
+            }
 
-        // dS = attnWeight * (doV - doO) * scale
-        float dS = attn_drop_ds_safe(dropThreshold, attnWeight, dropZ, doV, doO, scale,
-            gradOutput + gOffset, output + qOffset, value + vOffset + ki * headDim, headDim);
+            // dS = attnWeight * (doV - doO) * scale
+            float dS = attn_drop_ds(dropThreshold, attnWeight, dropZ, doV, doO, scale);
 
-        // Gradient w.r.t. Q: dS * K
-        for (int d = 0; d < headDim; d++) {
-            gradQuery[qOffset + d] += dS * key[kOffset + ki * headDim + d];
-        }
+            // Gradient w.r.t. Q: dS * K
+            for (int d = 0; d < headDim; d++) {
+                gradQuery[qOffset + d] += dS * key[kOffset + ki * headDim + d];
+            }
 
-        // Gradient w.r.t. K: dS * Q
-        for (int d = 0; d < headDim; d++) {
-            atomic_add_float(&gradKey[kOffset + ki * headDim + d],
-                             dS * query[qOffset + d]);
+            // Gradient w.r.t. K: dS * Q
+            for (int d = 0; d < headDim; d++) {
+                atomic_add_float(&gradKey[kOffset + ki * headDim + d],
+                                 dS * query[qOffset + d]);
+            }
+        } else {
+            // Dropout on: dS range-safe as mantissa and exponent; each dS * K and dS * Q restored stepwise.
+            int dsExp;
+            float dsMant = rs_drop_key_ds(attnWeight, dropZ, gradOutput + gOffset, aG, value + vOffset + ki * headDim,
+                headDim, dMant, dExp, scale, &dsExp);
+            for (int d = 0; d < headDim; d++) {
+                gradQuery[qOffset + d] += rs_contrib(dsMant, dsExp, key[kOffset + ki * headDim + d]);
+            }
+            for (int d = 0; d < headDim; d++) {
+                atomic_add_float(&gradKey[kOffset + ki * headDim + d], rs_contrib(dsMant, dsExp, query[qOffset + d]));
+            }
         }
     }
 }
