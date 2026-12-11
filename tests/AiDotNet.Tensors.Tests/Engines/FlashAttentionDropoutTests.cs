@@ -213,7 +213,7 @@ public sealed class FlashAttentionDropoutTests
     public void Mask_IsAPureFunctionOfSeedAndIndices()
     {
         // The GPU kernels carry copies of this hash; these fixed values pin it so a change shows up here first.
-        Assert.Equal(AttentionDropoutMask.Hash(1, 2, 3, 4, 5), AttentionDropoutMask.Hash(1, 2, 3, 4, 5));
+        Assert.Equal(0xC98DC16Bu, AttentionDropoutMask.Hash(1, 2, 3, 4, 5));
         Assert.NotEqual(AttentionDropoutMask.Hash(1, 2, 3, 4, 5), AttentionDropoutMask.Hash(1, 2, 3, 5, 4));
         Assert.NotEqual(AttentionDropoutMask.Hash(1, 2, 3, 4, 5), AttentionDropoutMask.Hash(1, 2, 4, 4, 5));
         Assert.NotEqual(AttentionDropoutMask.Hash(1, 2, 3, 4, 5), AttentionDropoutMask.Hash(2, 2, 3, 4, 5));
@@ -383,6 +383,79 @@ public sealed class FlashAttentionDropoutTests
         }
         Check(float.MaxValue, 1f);
         Check(double.MaxValue, 1.0);
+    }
+
+    [Fact]
+    public void Backward_KeptKeysWhoseWeightedValuesOverflowBeforeTheScale_HaveZeroQueryAndKeyGradients()
+    {
+        // Q = [0], K = [0, 0], V = [MaxValue, -MaxValue], dO = [1], scale 0.25, rate 0.75, seed 32: both keys survive, so
+        // p = 0.5, p·k = 2 and the forward is 0 (dI = 0). Each p·k·dP = ±2·MaxValue overflows before the scale brings
+        // dS = ±MaxValue / 2 back into range; an infinite dS would make dQ = dS·K and dK = dS·Q NaN (Inf · 0).
+        const double rate = 0.75;
+        const ulong seed = 32;
+        var drop = new AttentionDropout(rate, seed);
+        Assert.True(drop.Keeps(0, 0, 0) && drop.Keeps(0, 0, 1), "seed 32 must keep both keys");
+
+        void Check<T>(T max, T negMax, T one)
+        {
+            var q = new Tensor<T>(new T[1], new[] { 1, 1, 1, 1 });
+            var k = new Tensor<T>(new T[2], new[] { 1, 1, 2, 1 });
+            var v = new Tensor<T>(new[] { max, negMax }, new[] { 1, 1, 2, 1 });
+            var dO = new Tensor<T>(new[] { one }, new[] { 1, 1, 1, 1 });
+            var output = _engine.FlashAttention(q, k, v, 0.25, false, out var stats, null, rate, seed);
+            Assert.Equal(0.0, output.Cast<double>().ToArray()[0]);
+            _engine.FlashAttentionBackward(dO, q, k, v, output, stats, 0.25, false,
+                out var gq, out var gk, out var gv, null, rate, seed);
+            Assert.All(gq.Cast<double>().ToArray(), x => Assert.Equal(0.0, x));
+            Assert.All(gk.Cast<double>().ToArray(), x => Assert.Equal(0.0, x));
+            Assert.All(gv.Cast<double>().ToArray(), x => Assert.Equal(2.0, x));
+        }
+        Check(float.MaxValue, -float.MaxValue, 1f);
+        Check(double.MaxValue, -double.MaxValue, 1.0);
+    }
+
+    [Fact]
+    public void Backward_SingleKeptKeyWhoseOutputDotOverflows_HasZeroQueryAndKeyGradients()
+    {
+        // Q = K = 0, one key V = 1e38 (5e307 in double), dO = 2, rate 0.5, seed 2 (the key survives): the output is
+        // 2·V, so D = dO·O = 4·V overflows, as does p·k·dP. The exact dS is 0, so dQ and dK must be 0, not NaN.
+        const double rate = 0.5;
+        const ulong seed = 2;
+        Assert.True(new AttentionDropout(rate, seed).Keeps(0, 0, 0), "seed 2 must keep the only key");
+
+        void Check<T>(T big, T two)
+        {
+            var q = new Tensor<T>(new T[1], new[] { 1, 1, 1, 1 });
+            var k = new Tensor<T>(new T[1], new[] { 1, 1, 1, 1 });
+            var v = new Tensor<T>(new[] { big }, new[] { 1, 1, 1, 1 });
+            var dO = new Tensor<T>(new[] { two }, new[] { 1, 1, 1, 1 });
+            var output = _engine.FlashAttention(q, k, v, 1.0, false, out var stats, null, rate, seed);
+            Assert.Equal(2 * Convert.ToDouble(big), output.Cast<double>().ToArray()[0], 1e-6 * Convert.ToDouble(big));
+            _engine.FlashAttentionBackward(dO, q, k, v, output, stats, 1.0, false,
+                out var gq, out var gk, out var gv, null, rate, seed);
+            Assert.Equal(0.0, gq.Cast<double>().ToArray()[0]);
+            Assert.Equal(0.0, gk.Cast<double>().ToArray()[0]);
+            Assert.Equal(4.0, gv.Cast<double>().ToArray()[0]);
+        }
+        Check(1e38f, 2f);
+        Check(5e307, 2.0);
+    }
+
+    [Fact]
+    public void Forward_Double_KeepScaleMeetsAnUnderflowingWeightedProduct()
+    {
+        // Q = [1], K = [-744, 0], V = [0.25, 0], scale 1, rate 0.5, seed 4: only key 0 survives. V is normal, so the
+        // narrow accumulator runs; exp(-744)·0.25 alone rounds to 0, while the dropout output exp(-744)·0.25·2 / (1 + tiny)
+        // rounds to double.Epsilon. Without dropout the same product correctly rounds to 0.
+        const double rate = 0.5;
+        const ulong seed = 4;
+        var drop = new AttentionDropout(rate, seed);
+        Assert.True(drop.Keeps(0, 0, 0) && !drop.Keeps(0, 0, 1), "seed 4 must keep key 0 only");
+        var q = new Tensor<double>(new[] { 1.0 }, new[] { 1, 1, 1, 1 });
+        var k = new Tensor<double>(new[] { -744.0, 0.0 }, new[] { 1, 1, 2, 1 });
+        var v = new Tensor<double>(new[] { 0.25, 0.0 }, new[] { 1, 1, 2, 1 });
+        Assert.Equal(double.Epsilon, _engine.FlashAttention(q, k, v, 1.0, false, out _, null, rate, seed).ToArray()[0]);
+        Assert.Equal(0.0, _engine.FlashAttention(q, k, v, 1.0, false, out _, null, 0.0, seed).ToArray()[0]);
     }
 
     [Fact]
