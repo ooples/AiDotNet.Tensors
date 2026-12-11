@@ -514,7 +514,7 @@ public sealed class TensorArena : IDisposable
                     else if (ReferenceEquals(existing, arena))
                         return;
                 }
-                _owners.Add(new WeakReference<TensorArena>(arena));
+                _owners.Add(arena.WeakSelf);
             }
         }
 
@@ -538,8 +538,105 @@ public sealed class TensorArena : IDisposable
     private void MarkIssued(Array array)
         => s_issuedArrays.GetValue(array, static _ => new IssuedOwnerChain()).Record(this);
 
+    // A scratch or ring array too small for the cross-arena persistent pool (see Persists) can only ever be reissued
+    // by the arena that rented it, and only until that arena is disposed, when it is dropped for the GC. It is
+    // tracked here instead of in s_issuedArrays: each entry there is a dependent GC handle, and a long-lived
+    // ConditionalWeakTable frees the handles of dead entries only when its old containers are finalized, at a gen-2
+    // collection. An arena per step (a per-sample GradientTape's tape-owned arena) rents fresh small arrays every
+    // step, so those handles piled up by the hundred thousand between gen-2 collections and every gen-0 collection
+    // scanned them all: a per-sample CPU training loop slowed down fit after fit. Identity, strong keys: the arena
+    // holds these arrays anyway until it is disposed, which forgets them all at once.
+    private HashSet<Array>? _localIssued;
+
+    // Arenas with a _localIssued set, for IsArenaIssued from any thread. Copy-on-write under s_localIssuersGate. Weak:
+    // an arena dropped without Dispose (a detached arena's holder let go) issues nothing again and must not be kept.
+    private static WeakReference<TensorArena>[] s_localIssuers = Array.Empty<WeakReference<TensorArena>>();
+    private static readonly object s_localIssuersGate = new();
+
+    // One weak reference to this arena, shared by every registration of it (s_localIssuers and each IssuedOwnerChain).
+    private WeakReference<TensorArena>? _weakSelf;
+    private WeakReference<TensorArena> WeakSelf
+    {
+        get
+        {
+            var weak = Volatile.Read(ref _weakSelf);
+            if (weak is not null) return weak;
+            var created = new WeakReference<TensorArena>(this);
+            return Interlocked.CompareExchange(ref _weakSelf, created, null) ?? created;
+        }
+    }
+
+    private static IEnumerable<TensorArena> LocalIssuers()
+    {
+        foreach (var weak in Volatile.Read(ref s_localIssuers))
+            if (weak.TryGetTarget(out var arena)) yield return arena;
+    }
+
+    private void MarkIssued(Array array, Type type, int elementCount)
+    {
+        if (Persists(type, elementCount))
+        {
+            MarkIssued(array);   // may move to the persistent pool, and so to later arenas
+            return;
+        }
+        var local = _localIssued;
+        if (local is null)
+        {
+            local = new HashSet<Array>(Engines.Autodiff.ReferenceEqualityComparer<Array>.Instance);
+            lock (s_localIssuersGate)
+            {
+                var grown = new List<WeakReference<TensorArena>>(s_localIssuers.Length + 1);
+                foreach (var weak in s_localIssuers)
+                    if (weak.TryGetTarget(out _)) grown.Add(weak);
+                grown.Add(WeakSelf);
+                _localIssued = local;
+                Volatile.Write(ref s_localIssuers, grown.ToArray());
+            }
+        }
+        lock (local) local.Add(array);
+    }
+
+    private bool IsLocallyIssued(Array array)
+    {
+        var local = _localIssued;
+        if (local is null) return false;
+        lock (local) return local.Contains(array);
+    }
+
+    // An array this arena gives up to a caller leaves the local set: like any other array an arena issued that
+    // outlives it, it is entered in s_issuedArrays, so IsArenaIssued keeps answering for it after this arena is gone.
+    private void PromoteLocallyIssued(Array array)
+    {
+        var local = _localIssued;
+        if (local is null) return;
+        bool removed;
+        lock (local) removed = local.Remove(array);
+        if (removed) MarkIssued(array);
+    }
+
+    private void ForgetLocallyIssued()
+    {
+        var local = _localIssued;
+        if (local is null) return;
+        lock (s_localIssuersGate)
+        {
+            var kept = new List<WeakReference<TensorArena>>(s_localIssuers.Length);
+            foreach (var weak in s_localIssuers)
+                if (weak.TryGetTarget(out var arena) && !ReferenceEquals(arena, this)) kept.Add(weak);
+            Volatile.Write(ref s_localIssuers, kept.ToArray());
+            _localIssued = null;
+        }
+        lock (local) local.Clear();
+    }
+
     /// <summary>True when <paramref name="array"/> was issued by an arena, which may reissue it.</summary>
-    internal static bool IsArenaIssued(Array array) => s_issuedArrays.TryGetValue(array, out _);
+    internal static bool IsArenaIssued(Array array)
+    {
+        if (s_issuedArrays.TryGetValue(array, out _)) return true;
+        foreach (var weak in Volatile.Read(ref s_localIssuers))
+            if (weak.TryGetTarget(out var arena) && arena.IsLocallyIssued(array)) return true;
+        return false;
+    }
 
     // When true, Dispose returns this arena's scratch/ring backing arrays to the
     // cross-arena persistent pool EVEN when nested (_previous != null). Normally
@@ -759,6 +856,15 @@ public sealed class TensorArena : IDisposable
                 if (arena._activationPredecessor is { } saved) pending.Push(saved);
             }
         }
+        if (((LinearAlgebra.IBackingArraySource)tensor).TryGetBackingArray(out var localBacking) && localBacking is not null)
+        {
+            foreach (var owner in LocalIssuers())
+            {
+                if (!owner.IsLocallyIssued(localBacking)) continue;
+                if (visited is not null && !visited.Add(owner)) continue;
+                owner.ExtractExistingTensor(tensor, keepPinned: false);
+            }
+        }
         if (((LinearAlgebra.IBackingArraySource)tensor).TryGetBackingArray(out var backing)
             && backing is not null
             && s_issuedArrays.TryGetValue(backing, out var chain))
@@ -847,6 +953,7 @@ public sealed class TensorArena : IDisposable
             _pendingCarryReturn = null;
             ownedByArena = true;
         }
+        if (ownedByArena) PromoteLocallyIssued(backing);
         if (!keepPinned)
         {
             for (int i = _pinnedArrays.Count - 1; i >= 0; i--)
@@ -919,7 +1026,7 @@ public sealed class TensorArena : IDisposable
         // here for models with many distinct sizes, and zeroing each recycled
         // buffer was 17% of DenseNet-121 training's main-thread zeroing.
         var arr = RentPersistent(typeof(T), elementCount, zero: clear) as T[] ?? new T[elementCount];
-        MarkIssued(arr);
+        MarkIssued(arr, typeof(T), elementCount);
         bucket.Add(arr);
         TrackBackingBytes<T>(elementCount);
         _cursor[key] = cursor + 1;
@@ -1150,7 +1257,7 @@ public sealed class TensorArena : IDisposable
                 // backing array if available (ring tensors are uninitialized:
                 // the caller overwrites every element, so no clear needed).
                 var newArr = RentPersistent(typeof(T), totalSize, zero: false) as T[] ?? new T[totalSize];
-                MarkIssued(newArr);
+                MarkIssued(newArr, typeof(T), totalSize);
                 _ringBackingArrays.Add((typeof(T), totalSize, newArr));
                 TrackBackingBytes<T>(totalSize);
                 var newTensor = Watched(LinearAlgebra.Tensor<T>.FromMemory(new Memory<T>(newArr, 0, totalSize), shape), newArr);
@@ -1165,7 +1272,7 @@ public sealed class TensorArena : IDisposable
         if (_tensorRingCount < MaxTensorRingSlots)
         {
             var arr = RentPersistent(typeof(T), totalSize, zero: false) as T[] ?? new T[totalSize];
-            MarkIssued(arr);
+            MarkIssued(arr, typeof(T), totalSize);
             _ringBackingArrays.Add((typeof(T), totalSize, arr));
             TrackBackingBytes<T>(totalSize);
             var tensor = Watched(LinearAlgebra.Tensor<T>.FromMemory(new Memory<T>(arr, 0, totalSize), shape), arr);
@@ -1216,7 +1323,7 @@ public sealed class TensorArena : IDisposable
         if (cached.IsDisposed)
         {
             var replacementArray = RentPersistent(typeof(T), totalSize, zero: false) as T[] ?? new T[totalSize];
-            MarkIssued(replacementArray);
+            MarkIssued(replacementArray, typeof(T), totalSize);
             _ringBackingArrays.Add((typeof(T), totalSize, replacementArray));
             TrackBackingBytes<T>(totalSize);
             cached = Watched(LinearAlgebra.Tensor<T>.FromMemory(
@@ -1702,6 +1809,7 @@ public sealed class TensorArena : IDisposable
         _cursor.Clear();
         _pinnedArrays.Clear();
         _ringBackingArrays.Clear();
+        ForgetLocallyIssued();   // dropped for the GC above: no arena reissues them any more
         _poolFree = null;
         _issueLog = null;
         _forwardLog = null;
