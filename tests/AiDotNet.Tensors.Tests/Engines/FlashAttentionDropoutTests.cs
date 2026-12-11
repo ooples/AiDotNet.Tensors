@@ -442,6 +442,49 @@ public sealed class FlashAttentionDropoutTests
     }
 
     [Fact]
+    public void Backward_SingleKeptKeyWithLargeKeyInTheWideFallback_HasZeroQueryGradient()
+    {
+        // [1,1,1,1]: Q = 0, K = 1e10, V = 1e38, dO = 10, scale 1, rate 0.3, seed 4: the only key survives, so the output
+        // (finite) does not depend on Q or K and dQ must be 0. dO·V overflows float, so the wide fallback runs; a D taken
+        // from the float-rounded output left a residue (about -2.4e31) that K = 1e10 multiplied to -Inf.
+        const double rate = 0.3;
+        const ulong seed = 4;
+        Assert.True(new AttentionDropout(rate, seed).Keeps(0, 0, 0), "seed 4 must keep the only key");
+        var q = new Tensor<float>(new[] { 0f }, new[] { 1, 1, 1, 1 });
+        var k = new Tensor<float>(new[] { 1e10f }, new[] { 1, 1, 1, 1 });
+        var v = new Tensor<float>(new[] { 1e38f }, new[] { 1, 1, 1, 1 });
+        var dO = new Tensor<float>(new[] { 10f }, new[] { 1, 1, 1, 1 });
+        var output = _engine.FlashAttention(q, k, v, 1.0, false, out var stats, null, rate, seed);
+        Assert.False(float.IsInfinity(output.ToArray()[0]));
+        _engine.FlashAttentionBackward(dO, q, k, v, output, stats, 1.0, false,
+            out var gq, out var gk, out _, null, rate, seed);
+        Assert.Equal(0f, gq.ToArray()[0]);
+        Assert.Equal(0f, gk.ToArray()[0]);
+    }
+
+    [Fact]
+    public void Backward_Double_FallbackScalesByTheOperandMagnitudes()
+    {
+        // [1,1,1,1] double: Q = K = 0, V = 1e100, dO = 1e300, scale 1, rate 0.5, seed 2 (the key survives). The forward is
+        // 2e100; dO·V = 1e400 overflows, and a fixed 2^-64 shift still leaves 5.4e280·1e100. dQ and dK must be 0 and dV
+        // the finite 2e300.
+        const double rate = 0.5;
+        const ulong seed = 2;
+        Assert.True(new AttentionDropout(rate, seed).Keeps(0, 0, 0), "seed 2 must keep the only key");
+        var q = new Tensor<double>(new[] { 0.0 }, new[] { 1, 1, 1, 1 });
+        var k = new Tensor<double>(new[] { 0.0 }, new[] { 1, 1, 1, 1 });
+        var v = new Tensor<double>(new[] { 1e100 }, new[] { 1, 1, 1, 1 });
+        var dO = new Tensor<double>(new[] { 1e300 }, new[] { 1, 1, 1, 1 });
+        var output = _engine.FlashAttention(q, k, v, 1.0, false, out var stats, null, rate, seed);
+        Assert.Equal(2e100, output.ToArray()[0], 1e86);
+        _engine.FlashAttentionBackward(dO, q, k, v, output, stats, 1.0, false,
+            out var gq, out var gk, out var gv, null, rate, seed);
+        Assert.Equal(0.0, gq.ToArray()[0]);
+        Assert.Equal(0.0, gk.ToArray()[0]);
+        Assert.Equal(2e300, gv.ToArray()[0], 1e286);
+    }
+
+    [Fact]
     public void Forward_Double_KeepScaleMeetsAnUnderflowingWeightedProduct()
     {
         // Q = [1], K = [-744, 0], V = [0.25, 0], scale 1, rate 0.5, seed 4: only key 0 survives. V is normal, so the

@@ -988,6 +988,7 @@ public static class FlashAttention<T> where T : unmanaged
                             float dI = pD[lseBase + qStart + ii];
                             float* dqRowPtr = pdQ + qBase + (qStart + ii) * headDim;
                             float* qRowPtr = pQ + qBase + (qStart + ii) * headDim;
+                            double wideD = double.NaN; // the row's D in double, formed only if a dS overflows
                             for (int jj = 0; jj < kLen; jj++)
                             {
                                 float p = pPBlock[ii * Bc + jj];
@@ -997,8 +998,6 @@ public static class FlashAttention<T> where T : unmanaged
                                 if (!dropout.IsActive)
                                 {
                                     dS = p * (FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv) - dI) * scale;
-                                    if (float.IsNaN(dS) || float.IsInfinity(dS))
-                                        dS = WideDropoutDS(dORowPtr, vRowPtr, pO + oBase + (qStart + ii) * Dv, Dv, p, p, scale);
                                 }
                                 else
                                 {
@@ -1013,7 +1012,14 @@ public static class FlashAttention<T> where T : unmanaged
                                     float pkdP = pk > 0f ? pk * FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv) : 0f;
                                     dS = (pkdP - p * dI) * scale;
                                     if (float.IsNaN(dS) || float.IsInfinity(dS))
-                                        dS = WideDropoutDS(dORowPtr, vRowPtr, pO + oBase + (qStart + ii) * Dv, Dv, p, pk, scale);
+                                    {
+                                        if (double.IsNaN(wideD))
+                                            wideD = WideDropoutD(pQ + qBase + (qStart + ii) * headDim, pK + kBase, pV + vBase,
+                                                dORowPtr, Sk, headDim, Dv, scale, bias, biasBase + (qStart + ii) * Sk,
+                                                isCausal ? queryOffset + qStart + ii : int.MaxValue,
+                                                pLse[lseBase + qStart + ii], dropout, b, qStart + ii);
+                                        dS = WideDropoutDS(dORowPtr, vRowPtr, Dv, p, pk, wideD, scale);
+                                    }
                                 }
                                 if (dS == 0f) continue;
                                 float* kRowPtr = pK + kBase + (kStart + jj) * headDim;
@@ -1029,19 +1035,46 @@ public static class FlashAttention<T> where T : unmanaged
     }
 
     /// <summary>
-    /// A float dS whose fast form went nonfinite: dP (a kept key's only; <paramref name="pk"/> is 0 for a dropped key, whose
-    /// dO·V is never formed) and D = dO·O are re-formed in double from the rows, with the same float-rounded p·k, so a dot
-    /// or a product that overflowed float on the way to a representable dS cancels in range and rounds to float once.
+    /// A float dropout dS whose fast form went nonfinite, re-formed in double (float products, dots and the keep scale all
+    /// fit): <c>(pk·dP - p·D)·scale</c> with <paramref name="wideD"/> from <see cref="WideDropoutD"/>, so both cancelling
+    /// terms come from the same float-rounded p·k and the same double dP. A dropped key (<paramref name="pk"/> 0) never
+    /// forms dO·V.
     /// </summary>
-    private static unsafe float WideDropoutDS(float* dORow, float* vRow, float* oRow, int Dv, float p, float pk, float scale)
+    private static unsafe float WideDropoutDS(float* dORow, float* vRow, int Dv, float p, float pk, double wideD, float scale)
     {
-        double dP = 0.0, dI = 0.0;
-        for (int d = 0; d < Dv; d++)
+        double dP = pk > 0f ? WideDot(dORow, vRow, Dv) : 0.0;
+        return (float)(((double)pk * dP - (double)p * wideD) * scale);
+    }
+
+    private static unsafe double WideDot(float* a, float* b, int n)
+    {
+        double sum = 0.0;
+        for (int d = 0; d < n; d++) sum += (double)a[d] * b[d];
+        return sum;
+    }
+
+    /// <summary>
+    /// D = dO·O of one query row in double, from its definition <c>Σ_j p_j·k_j·dP_j</c> over the kept keys rather than from
+    /// the float-rounded output: each term is the same <c>pk·dP</c> the row's dS forms, so a row whose output depends on one
+    /// surviving key gets dS = pk·dP - 1·(pk·dP) = 0 exactly, which a large K or Q would otherwise multiply up from a
+    /// rounding residue. p and pk are formed as the tile loop forms them (MathF.Exp, float keep scale).
+    /// </summary>
+    private static unsafe double WideDropoutD(float* qRow, float* kSlice, float* vSlice, float* dORow, int Sk, int headDim,
+        int Dv, float scale, AttentionBiasReader<float>? bias, int biasRow, int lastVisibleKey, float lse,
+        AttentionDropout dropout, int slice, int row)
+    {
+        float keep = (float)dropout.KeepScale;
+        double D = 0.0;
+        for (int j = 0; j < Sk && j <= lastVisibleKey; j++)
         {
-            if (pk > 0f) dP += (double)dORow[d] * vRow[d];
-            dI += (double)dORow[d] * oRow[d];
+            if (!dropout.Keeps(slice, row, j)) continue;
+            float score = FlashAttentionFloatSimd.DotProduct(qRow, kSlice + j * headDim, headDim) * scale;
+            if (bias is not null) score += bias[biasRow + j];
+            float p = MathF.Exp(score - lse);
+            if (p == 0f) continue;
+            D += (double)(p * keep) * WideDot(dORow, vSlice + j * Dv, Dv);
         }
-        return (float)(((double)pk * dP - (double)p * dI) * scale);
+        return D;
     }
 
     // ── Double kernel (research / scientific) ──────────────────────────
@@ -1188,23 +1221,39 @@ public static class FlashAttention<T> where T : unmanaged
             : p * (dP - dI) * scale;
 
     /// <summary>
-    /// <see cref="DropoutDS"/> once its fast form went nonfinite: dP (kept keys only) and D = dO·O are re-formed with dO
-    /// scaled by 2^-64, which is exact for normal values, and the difference is scaled back by 2^64 after the keep scale
-    /// and the score scale have brought it into range, so a dot or a p·k·dP that overflowed on the way cancels instead.
+    /// <see cref="DropoutDS"/> once its fast form went nonfinite. Each operand row is scaled down by the power of two of its
+    /// largest magnitude (exact, apart from elements too small to matter beside it), so the dots dP and D = dO·O and every
+    /// product stay in range whatever the inputs; the two terms are aligned to the larger exponent, scaled by the keep and
+    /// score scales, and the exponents are restored with one exact power-of-two scaling. A dropped key never forms dO·V.
     /// </summary>
     private static double ScaledDropoutDS(AttentionDropout dropout, bool kept, double p, double[] dO, int dORow,
         double[] v, int vRow, double[] o, int Dv, double scale)
     {
-        const double down = 5.421010862427522e-20; // 2^-64
-        const double up = 18446744073709551616.0;  // 2^64
+        int eg = RowExponent(dO, dORow, Dv), ev = kept ? RowExponent(v, vRow, Dv) : int.MinValue, eo = RowExponent(o, dORow, Dv);
+        double gs = ScaledNumerator.ScaleByPowerOfTwo(1.0, -eg), vs = kept ? ScaledNumerator.ScaleByPowerOfTwo(1.0, -ev) : 0, os = ScaledNumerator.ScaleByPowerOfTwo(1.0, -eo);
         double dP = 0.0, dI = 0.0;
         for (int d = 0; d < Dv; d++)
         {
-            double g = dO[dORow + d] * down;
-            if (kept) dP += g * v[vRow + d];
-            dI += g * o[dORow + d];
+            double g = dO[dORow + d] * gs;
+            if (kept) dP += g * (v[vRow + d] * vs);
+            dI += g * (o[dORow + d] * os);
         }
-        return DropoutDS(dropout, kept, p, dP, dI, scale) * up;
+        // dP carries 2^(eg+ev), dI 2^(eg+eo): align both to the larger exponent (scaling the other down).
+        int top = kept ? Math.Max(ev, eo) : eo;
+        double dPa = kept ? ScaledNumerator.ScaleByPowerOfTwo(dP, ev - top) : 0.0;
+        double dIa = ScaledNumerator.ScaleByPowerOfTwo(dI, eo - top);
+        double scaled = DropoutDS(dropout, kept, p, dPa, dIa, scale);
+        return ScaledNumerator.ScaleByPowerOfTwo(scaled, eg + top);
+    }
+
+    // The binary exponent of the largest |x| in a row (0 for an all-zero row), clamped to the normal range so 2^-e exists.
+    private static int RowExponent(double[] x, int start, int count)
+    {
+        double max = 0.0;
+        for (int i = start; i < start + count; i++) max = Math.Max(max, Math.Abs(x[i]));
+        if (max == 0.0 || double.IsNaN(max) || double.IsInfinity(max)) return 0;
+        int e = (int)((BitConverter.DoubleToInt64Bits(max) >> 52) & 0x7FF) - 1023;
+        return Math.Max(e, -1022);
     }
 
     // Accumulate sum(weight * V) as a binary mantissa and an unbounded exponent, so neither a tiny rescale
@@ -1325,7 +1374,7 @@ public static class FlashAttention<T> where T : unmanaged
         }
 
         // x * 2^n with a single rounding, including into the subnormal range (as in C scalbn).
-        private static double ScaleByPowerOfTwo(double x, int n)
+        internal static double ScaleByPowerOfTwo(double x, int n)
         {
             double twoTo1023 = BitConverter.Int64BitsToDouble(0x7FEL << 52);
             double twoToMinus969 = BitConverter.Int64BitsToDouble(54L << 52); // 2^-1022 * 2^53
@@ -1476,7 +1525,7 @@ public static class FlashAttention<T> where T : unmanaged
                             if (kept)
                                 for (int d = 0; d < Dv; d++) dP += dO[dORow + d] * v[vRow + d];
                             double dS = DropoutDS(dropout, kept, p, dP, dI, scale);
-                            if (double.IsNaN(dS) || double.IsInfinity(dS))
+                            if (dropout.IsActive && (double.IsNaN(dS) || double.IsInfinity(dS)))
                                 dS = ScaledDropoutDS(dropout, kept, p, dO, dORow, v, vRow, o, Dv, scale);
                             int qRow = qBase + (qStart + ii) * headDim;
                             int kRow = kBase + (kStart + jj) * headDim;
