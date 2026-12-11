@@ -687,6 +687,11 @@ jobs:
         # Must equal the job's timeout-minutes.
         JOB_LIMIT_MINUTES: ${{ (matrix.arch == 'pr' || matrix.arch == 'sm75' || matrix.arch == 'sm89') && 305 || 750 }}
         DIAGNOSTICS_RESERVE_MINUTES: '30'
+        # The CPU head-to-head cases (HeadToHeadNetworkTests) launch the PyTorch runner, whose default budget (60 minutes
+        # per case) is past this step's 15-minute hang blame. On a loaded host a runner that overran the blame aborted
+        # the test host and every test after it (PR #1937, the GRU case, twice); stopped by the harness at 12 minutes it
+        # fails only its own case, with the runner's progress lines.
+        PARITY_RUNNER_BUDGET_MINUTES: '12'
         # Coverage on a pull request's suites and on the nightly SM86 lane; the slower SM75/SM89 lanes run near their
         # watchdogs without it, and their lines are the same.
         COLLECT_COVERAGE: ${{ (matrix.arch == 'pr' || matrix.arch == 'sm86') && 'true' || 'false' }}

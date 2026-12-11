@@ -135,10 +135,25 @@ internal static class HeadToHeadNetworkHarness
     internal sealed record Deferral(string Reason);
 
     /// <summary>
-    /// One PyTorch run of a spec. Measuring every mode compiles the network several times (torch.compile default,
-    /// max-autotune and, on CUDA, reduce-overhead, each with and without channels_last), which dominates the run.
+    /// How long the PyTorch runs of one case may take together, over every repetition. Measuring every mode compiles
+    /// the network several times (torch.compile default, max-autotune and, on CUDA, reduce-overhead, each with and
+    /// without channels_last), which dominates a run; 60 minutes by default. PARITY_RUNNER_BUDGET_MINUTES sets it, and
+    /// a lane whose hang blame is shorter than the default must set it below that: a runner the harness stops fails
+    /// the case with the runner's own progress lines, while a runner the blame stops aborts the test host and every
+    /// test after it with only a stack of this thread waiting (PR #1937: the GRU CPU case under a 15-minute blame).
     /// </summary>
-    private static readonly TimeSpan RunnerTimeout = TimeSpan.FromMinutes(60);
+    internal static TimeSpan RunnerBudget
+    {
+        get
+        {
+            string? configured = Environment.GetEnvironmentVariable("PARITY_RUNNER_BUDGET_MINUTES");
+            if (string.IsNullOrWhiteSpace(configured)) return TimeSpan.FromMinutes(60);
+            if (!double.TryParse(configured, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double minutes)
+                || !(minutes > 0) || double.IsInfinity(minutes))
+                throw new InvalidOperationException($"PARITY_RUNNER_BUDGET_MINUTES must be a positive number of minutes, got '{configured}'.");
+            return TimeSpan.FromMinutes(minutes);
+        }
+    }
 
     internal static string PythonExecutable
         => Environment.GetEnvironmentVariable("PARITY_PYTHON") is { Length: > 0 } configured ? configured : "python";
@@ -314,9 +329,15 @@ internal static class HeadToHeadNetworkHarness
         var tensorsRuns = new List<SideResult>();
         var roundRatios = new List<double>();
         string machineKey = MachineKey(device);
+        var budget = RunnerBudget;
+        var caseClock = Stopwatch.StartNew();
         for (int r = 0; r < repeats; r++)
         {
-            var (once, deferred) = RunOnce(root, network, device, gpu);
+            var remaining = budget - caseClock.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+                throw new TimeoutException($"{network} on {device}: {r} of {repeats} repetitions took {caseClock.Elapsed:hh\\:mm\\:ss}, " +
+                                           $"past the PyTorch runner budget of {budget} (PARITY_RUNNER_BUDGET_MINUTES).");
+            var (once, deferred) = RunOnce(root, network, device, gpu, remaining);
             if (deferred is not null) return (null, deferred);
             if (once is null) throw new InvalidOperationException("A repetition returned neither a result nor a deferral.");
             torchRuns.Add(once.Torch);
@@ -357,7 +378,7 @@ internal static class HeadToHeadNetworkHarness
             fastest.BestMode, CombineStats(sameMode), runs[0].Modes);
     }
 
-    private static (CaseResult? Result, Deferral? Deferred) RunOnce(string root, string network, string device, DirectGpuTensorEngine? gpu)
+    private static (CaseResult? Result, Deferral? Deferred) RunOnce(string root, string network, string device, DirectGpuTensorEngine? gpu, TimeSpan timeout)
     {
         string spec = Path.Combine(root, "parity", "networks", network + ".json");
         string work = Path.Combine(Path.GetTempPath(), "aidotnet-parity", network + "-" + device + "-" + Guid.NewGuid().ToString("N").Substring(0, 8));
@@ -386,16 +407,21 @@ internal static class HeadToHeadNetworkHarness
         // pipe (torch writes warnings there): the child blocks on its next write and never exits.
         var stdoutTask = process.StandardOutput.ReadToEndAsync();
         var stderrTask = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit((int)RunnerTimeout.TotalMilliseconds))
+        if (!process.WaitForExit((int)Math.Min(int.MaxValue, Math.Ceiling(timeout.TotalMilliseconds))))
         {
             try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
             process.WaitForExit();
-            throw new TimeoutException($"PyTorch runner for {network} on {device} did not finish within {RunnerTimeout}.");
+            // The pipes close with the process tree, so what the runner printed so far (a line per finished mode) is
+            // read in full and says where the time went.
+            string progress = stderrTask.GetAwaiter().GetResult().Trim();
+            throw new TimeoutException($"PyTorch runner for {network} on {device} did not finish within {timeout:hh\\:mm\\:ss} " +
+                                       $"(PARITY_RUNNER_BUDGET_MINUTES, {RunnerBudget} per case); it was stopped. Its output so far:" +
+                                       $"{Environment.NewLine}{Tail(progress, 4000)}");
         }
 
         string stdout = stdoutTask.GetAwaiter().GetResult();
         string stderr = stderrTask.GetAwaiter().GetResult();
-        if (process.ExitCode == 3) return (null, new Deferral(stderr.Trim()));
+        if (process.ExitCode == 3) return (null, new Deferral(DeferralReason(stderr)));
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"PyTorch runner failed ({process.ExitCode}):{Environment.NewLine}{stderr}{stdout}");
 
@@ -412,6 +438,24 @@ internal static class HeadToHeadNetworkHarness
         var tensors = RunTensors(specJson, work, gpu, torch.Losses);
         return (new CaseResult(network, device, MachineKey(device, gpuName, cudnnAutocastConv), torch, tensors), null);
     }
+
+    /// <summary>
+    /// The runner's own DEFERRED line(s) when it printed any, else all of its stderr. torch prints warnings ahead of
+    /// them (a TF32 deprecation notice on every run), and the skip summary shows only a reason's first few hundred
+    /// characters, so the whole stderr as the reason hid why the case deferred.
+    /// </summary>
+    internal static string DeferralReason(string stderr)
+    {
+        var lines = stderr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.Trim())
+            .Where(l => l.StartsWith("DEFERRED:", StringComparison.Ordinal))
+            .Select(l => l.Substring("DEFERRED:".Length).Trim())
+            .ToList();
+        return lines.Count > 0 ? string.Join(" ", lines) : stderr.Trim();
+    }
+
+    private static string Tail(string text, int maxChars)
+        => text.Length <= maxChars ? text : "..." + text.Substring(text.Length - maxChars);
 
     /// <summary>Latest result per case, for tooling and for the stamped evidence the GPU lane commits.</summary>
     internal static string ArtifactPath(string network, string device)
