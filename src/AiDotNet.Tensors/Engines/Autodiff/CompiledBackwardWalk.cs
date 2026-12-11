@@ -450,6 +450,24 @@ internal static class CompiledBackwardWalk<T>
     /// inliner that accumulates a single computed gradient into a single
     /// input — the bulk of them. Saves ~7 IL lines per inliner.
     /// </summary>
+    private static readonly MethodInfo s_onActivationBackward =
+        typeof(LayerStatisticsCapture<T>).GetMethod(nameof(LayerStatisticsCapture<T>.OnActivationBackward),
+            BindingFlags.Static | BindingFlags.NonPublic)!;
+
+    // The interpreted ReLU/Sigmoid/Tanh/GELU backwards report the activation to layer-statistics capture, which pairs a
+    // linear layer with the one above its separate activation op. The inliners replace those backwards, so they emit the
+    // same report (one volatile read when nothing is watched): a capture can start watching after this walk is compiled.
+    private static void EmitActivationReport(ILGenerator il, LocalBuilder entryRefLocal, FieldInfo input0Field,
+        FieldInfo outputField, FusedActivationType kind)
+    {
+        il.Emit(OpCodes.Ldloc, entryRefLocal);
+        il.Emit(OpCodes.Ldfld, input0Field);
+        il.Emit(OpCodes.Ldloc, entryRefLocal);
+        il.Emit(OpCodes.Ldfld, outputField);
+        il.Emit(OpCodes.Ldc_I4, (int)kind);
+        il.Emit(OpCodes.Call, s_onActivationBackward);
+    }
+
     private static void EmitAccumulateGradToInput(
         ILGenerator il, LocalBuilder stateLocal, LocalBuilder entryRefLocal,
         LocalBuilder gradLocal, FieldInfo gradsField, FieldInfo inputField,
@@ -889,6 +907,7 @@ internal static class CompiledBackwardWalk<T>
             FieldInfo savedStateField,
             MethodInfo accumulateGradMethod)
         {
+            EmitActivationReport(il, entryRefLocal, input0Field, outputField, FusedActivationType.ReLU);
             // grad = engine.ReluBackward(gradOutput, entry.Input0)
             var gradLocal = il.DeclareLocal(typeof(Tensor<T>));
             il.Emit(OpCodes.Ldarg_3);
@@ -925,6 +944,7 @@ internal static class CompiledBackwardWalk<T>
             FieldInfo savedStateField,
             MethodInfo accumulateGradMethod)
         {
+            EmitActivationReport(il, entryRefLocal, input0Field, outputField, FusedActivationType.Sigmoid);
             // grad = engine.SigmoidBackward(gradOutput, entry.Output)
             var gradLocal = il.DeclareLocal(typeof(Tensor<T>));
             il.Emit(OpCodes.Ldarg_3);
@@ -960,6 +980,7 @@ internal static class CompiledBackwardWalk<T>
             FieldInfo savedStateField,
             MethodInfo accumulateGradMethod)
         {
+            EmitActivationReport(il, entryRefLocal, input0Field, outputField, FusedActivationType.Tanh);
             var gradLocal = il.DeclareLocal(typeof(Tensor<T>));
             il.Emit(OpCodes.Ldarg_3);
             il.Emit(OpCodes.Ldloc, gradOutputLocal);
@@ -995,6 +1016,7 @@ internal static class CompiledBackwardWalk<T>
             FieldInfo savedStateField,
             MethodInfo accumulateGradMethod)
         {
+            EmitActivationReport(il, entryRefLocal, input0Field, outputField, FusedActivationType.GELU);
             var gradLocal = il.DeclareLocal(typeof(Tensor<T>));
             il.Emit(OpCodes.Ldarg_3);
             il.Emit(OpCodes.Ldloc, gradOutputLocal);

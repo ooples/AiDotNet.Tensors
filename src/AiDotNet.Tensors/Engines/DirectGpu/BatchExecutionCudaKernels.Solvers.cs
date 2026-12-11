@@ -12,7 +12,7 @@ internal static partial class BatchExecutionCudaKernels
     public const int LaMaxN = 8;
 
     public const string LaSymmetrize = "la_symmetrize", LaLuSolve = "la_lu_solve", LaLdlFactor = "la_ldl_factor",
-        LaLdlSolve = "la_ldl_solve", LaSolveVector = "la_solve_vector", LaTriangularSolveVector = "la_tri_solve_vector",
+        LaLdlSolve = "la_ldl_solve", LaSolveVector = "la_solve_vector", LaTriangularSolveVector = "la_tri_solve_vector", LaLowerTriangularInverse = "la_tril_inverse",
         LaCholeskyBackwardLower = "la_cholesky_backward_lower", LaSolveBackwardVector = "la_solve_backward_vector",
         LaSvdReduced = "la_svd_reduced", LaQrReduced = "la_qr_reduced";
 
@@ -164,6 +164,20 @@ extern ""C"" __global__ __launch_bounds__(256) void la_tri_solve_vector(const fl
         if (upper != 0) { for (int j = i + 1; j < n; j++) s -= a[o + i * n + j] * x[xo + j]; }
         else { for (int j = 0; j < i; j++) s -= a[o + i * n + j] * x[xo + j]; }
         x[xo + i] = unitDiagonal != 0 ? s : s / a[o + i * n + i];
+    }
+}
+
+// M = L^-1 for lower-triangular L: one thread per (matrix, column) j, a forward substitution of e_j; the strict upper
+// triangle of M is zero.
+extern ""C"" __global__ __launch_bounds__(256) void la_tril_inverse(const float* l, float* m, int batch, int n) {
+    int g = bx_gid(); if (g >= batch * n) return;
+    int o = (g / n) * n * n; int j = g % n;
+    for (int i = 0; i < j; i++) m[o + i * n + j] = 0.0f;
+    m[o + j * n + j] = 1.0f / l[o + j * n + j];
+    for (int i = j + 1; i < n; i++) {
+        float s = 0.0f;
+        for (int k = j; k < i; k++) s += l[o + i * n + k] * m[o + k * n + j];
+        m[o + i * n + j] = -s / l[o + i * n + i];
     }
 }
 

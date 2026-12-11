@@ -418,8 +418,9 @@ jobs:
         repository: ooples/AiDotNet
         # AiDotNet #2524 (fractional hash-grid API migration and build-contract repairs) plus one commit on
         # ci/tensors-cuda-lane-pin passing the LARS epsilon that #1844 added to IDirectGpuBackend.LarsUpdate, and one
-        # reading through ReadFlattened after #1933 removed GetFlattenedData and GetReadOnlyDataArray.
-        ref: 09b7077d0cc99d74ec04c1461f2e731283ef00fc
+        # reading through ReadFlattened after #1933 removed GetFlattenedData and GetReadOnlyDataArray, and one pinning
+        # System.Text.Json 10.0.16 above GHSA-jhxf-6qff-p2jg (its 10.0.13 failed restore with NU1903).
+        ref: 00f682ccfeae14ee1ca09fa13f20a0dccd3044d7
         path: aidn
         persist-credentials: false
 
@@ -1210,7 +1211,7 @@ jobs:
         exit 0
     # The CUDA step-time ratchets: each network's ours/PyTorch step ratio on this machine class may not rise above the
     # one recorded in parity/head-to-head-baseline.json. PyTorch compiles each network in every mode for up to an hour
-    # (the runner's RunnerTimeout), far past a pull request's budget and the 15-minute hang blame, so they run nightly
+    # (each HeadToHeadGpuNetworkTests case's xUnit timeout, 61 minutes, less a minute for the harness), far past a pull request's budget and the 15-minute hang blame, so they run nightly
     # and on dispatch on the RTX 3080 only (the SM86 job's limit is 720 minutes for it: at most about 337 minutes
     # before this step, counting both quiet-GPU waits, 360 in it, and the upload). They run only after every earlier step passed, so a red night does
     # not hold the shared runner for hours more. A deferral (no baseline for the machine class, a torch that cannot reach

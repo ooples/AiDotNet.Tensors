@@ -83,10 +83,10 @@ public class DeviceTelemetryTests
             var backend = (AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend)TestRequire.NotNull(gpu.GetBackend(), "the engine's backend");
             using var held = backend.AllocateBuffer(64 << 20);   // 256 MiB, so this process is on the device
             backend.Synchronize();
-            Skip.IfNot(TryNvidiaSmi(backend, out double smiBeforeMb, out double smiTotalMb), "nvidia-smi is not on PATH or did not answer.");
+            Skip.IfNot(TryNvidiaSmi(backend, out double smiBeforeMb, out double smiTotalMb, out string smiBefore), "nvidia-smi is not on PATH or did not answer: " + smiBefore);
             bool read = GpuUtilization.TryReadDeviceMemory(backend, out long used, out long total);
             Skip.IfNot(read, "NVML is not installed with this driver.");
-            Skip.IfNot(TryNvidiaSmi(backend, out double smiAfterMb, out _), "nvidia-smi did not answer.");
+            Skip.IfNot(TryNvidiaSmi(backend, out double smiAfterMb, out _, out string smiAfter), "nvidia-smi did not answer: " + smiAfter);
             double usedMb = used / (1024.0 * 1024.0), totalMb = total / (1024.0 * 1024.0);
             Assert.Equal(smiTotalMb, totalMb, 0.5);
             // NVML is read between two nvidia-smi reads, so other processes' allocations meanwhile widen the bracket
@@ -98,32 +98,55 @@ public class DeviceTelemetryTests
         }
     }
 
-    private static bool TryNvidiaSmi(AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend backend, out double usedMb, out double totalMb)
+    // A laptop GPU waking from its idle power state answers NVML queries with "[Unknown Error]" or a failed exit for
+    // a few seconds (the CUDA lane's 30-second sampler logged a minute of them as the second test host started, the
+    // minute this read skipped), so a malformed answer is read again before the test gives up; what nvidia-smi said
+    // last is the skip's reason.
+    private static bool TryNvidiaSmi(AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend backend, out double usedMb, out double totalMb, out string answer)
     {
         usedMb = totalMb = 0;
+        answer = "the CUDA backend reported no device UUID";
         string? uuid = backend.DeviceUuidForTests;
         if (uuid is null) return false;
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            if (attempt > 0) System.Threading.Thread.Sleep(1000);
+            if (TryNvidiaSmiOnce(uuid, out usedMb, out totalMb, out answer)) return true;
+            if (answer.StartsWith("not started", StringComparison.Ordinal)) return false;
+        }
+        return false;
+    }
+
+    private static bool TryNvidiaSmiOnce(string uuid, out double usedMb, out double totalMb, out string answer)
+    {
+        usedMb = totalMb = 0;
         try
         {
             var info = new System.Diagnostics.ProcessStartInfo("nvidia-smi",
                 $"-i {uuid} --query-gpu=memory.used,memory.total --format=csv,noheader,nounits")
-            { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
+            { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
             using var smi = TestRequire.NotNull(System.Diagnostics.Process.Start(info), "the nvidia-smi process");
             var output = smi.StandardOutput.ReadToEndAsync();
+            var error = smi.StandardError.ReadToEndAsync();
             // A stalled nvidia-smi skips the test instead of hanging the run.
-            if (!smi.WaitForExit(15000) || !output.Wait(5000))
+            if (!smi.WaitForExit(15000) || !output.Wait(5000) || !error.Wait(5000))
             {
                 try { smi.Kill(); } catch (InvalidOperationException) { }
+                answer = "no answer within 15 seconds";
                 return false;
             }
             string line = output.Result.Trim();
+            answer = $"exit {smi.ExitCode}: {line} {error.Result.Trim()}".Trim();
             var parts = line.Split(',');
-            if (smi.ExitCode != 0 || parts.Length != 2) return false;
-            usedMb = double.Parse(parts[0].Trim(), System.Globalization.CultureInfo.InvariantCulture);
-            totalMb = double.Parse(parts[1].Trim(), System.Globalization.CultureInfo.InvariantCulture);
-            return true;
+            return smi.ExitCode == 0 && parts.Length == 2
+                && double.TryParse(parts[0].Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out usedMb)
+                && double.TryParse(parts[1].Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out totalMb);
         }
-        catch (System.ComponentModel.Win32Exception) { return false; }
+        catch (System.ComponentModel.Win32Exception e)
+        {
+            answer = "not started: " + e.Message;
+            return false;
+        }
     }
 
     // loss = sum(p^2): the gradient is 2p, so the pre-clip norm is 2 ||p||. A learning rate of 0 keeps p, so every step

@@ -5,8 +5,24 @@ using P = AiDotNet.Tensors.Engines.DirectGpu.PortableExtendedLinalg;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
 
-public sealed partial class VulkanBackend : IExtendedLinalgBackend
+public sealed partial class VulkanBackend : IExtendedLinalgBackend, ITriangularInverseBackend
 {
+    bool ITriangularInverseBackend.TryLinalgLowerTriangularInverse(IGpuBuffer lower, IGpuBuffer inverse, int batchCount, int n)
+    {
+        try
+        {
+            P.LowerTriangularInverse(LaunchSolver, lower, inverse, batchCount, n);
+            return true;
+        }
+        catch (InvalidOperationException pipelineFailure) when (pipelineFailure is not ObjectDisposedException)
+        {
+            // The shader did not compile or its pipeline was not created on this device: no GPU result, so the caller
+            // takes its CPU path instead of failing.
+            GpuLaunchProbe.OnFallback("la_tril_inverse", pipelineFailure);
+            return false;
+        }
+    }
+
     /// <summary>Runs a shared la_ solver: buffers bind in argument order, every int is one push constant.</summary>
     private void LaunchSolver(string name, int threads, params object[] args)
     {

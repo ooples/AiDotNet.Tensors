@@ -50,14 +50,39 @@ internal static class HeadToHeadNetworkHarness
         PhaseStats Best,
         IReadOnlyList<ModeResult> Modes);
 
-    internal sealed record CaseResult(string Network, string Device, string MachineKey, SideResult Torch, SideResult Tensors)
+    internal sealed record CaseResult(
+        string Network,
+        string Device,
+        string MachineKey,
+        SideResult Torch,
+        SideResult Tensors,
+        IReadOnlyList<double> RoundStepRatios)
     {
+        /// <summary>A single round: its one paired ratio is our fastest step over theirs.</summary>
+        public CaseResult(string network, string device, string machineKey, SideResult torch, SideResult tensors)
+            : this(network, device, machineKey, torch, tensors, new[] { tensors.Best.MinMs / torch.Best.MinMs })
+        {
+        }
+
         /// <summary>
-        /// The gated ratio: our fastest step over theirs, each side at its best. The minimum is each side's cost
-        /// with the least interference, and it is the stable statistic here. Across five process launches of the
-        /// MLP case on one machine it moved 3.21-3.41x, while the ratio of medians moved 2.99-3.65x.
+        /// The gated ratio: the median over rounds of each round's paired ratio (our fastest step over theirs, each
+        /// side at its best, both measured in that round). Each side's minimum is its cost with the least
+        /// interference (across five process launches of the MLP case on one machine the min/min ratio moved
+        /// 3.21-3.41x, the ratio of medians 2.99-3.65x); pairing the two minimums of one round compares windows that
+        /// are adjacent in time, and the median over rounds drops a round that neighbour load hit on one side only.
         /// </summary>
-        public double StepRatio => Tensors.Best.MinMs / Torch.Best.MinMs;
+        /// <remarks>
+        /// The unpaired ratio of each side's minimum over every round (<see cref="UnpairedMinRatio"/>) pairs one
+        /// side's single quiet window with the other side's ordinary ones. On the shared CUDA host it read 1.475x
+        /// (median/median 0.991x) for cnn-fp16 on the RTX 3090 in run 48004000634 and 0.913x (median/median 1.923x)
+        /// on the RTX 3080 the next night (run 48246348021); on a hosted CPU runner it read 1.054x for cnn with a
+        /// median/median of 0.978x (run 48008078761). Two statistics of the same runs disagreeing by 50-100% is
+        /// interference, not the code.
+        /// </remarks>
+        public double StepRatio => MedianOf(RoundStepRatios);
+
+        /// <summary>Each side's fastest step over every round, unpaired: reported alongside, not gated.</summary>
+        public double UnpairedMinRatio => Tensors.Best.MinMs / Torch.Best.MinMs;
 
         /// <summary>The ratio of median steps: reported alongside, not gated.</summary>
         public double MedianStepRatio => Tensors.Best.MedianMs / Torch.Best.MedianMs;
@@ -72,6 +97,13 @@ internal static class HeadToHeadNetworkHarness
                 return Math.Sqrt(Math.Pow(a.IqrMs / a.MedianMs, 2) + Math.Pow(b.IqrMs / b.MedianMs, 2));
             }
         }
+    }
+
+    internal static double MedianOf(IEnumerable<double> values)
+    {
+        var o = values.OrderBy(v => v).ToList();
+        if (o.Count == 0) throw new ArgumentException("A median needs at least one value.", nameof(values));
+        return o.Count % 2 == 1 ? o[o.Count / 2] : (o[o.Count / 2 - 1] + o[o.Count / 2]) / 2.0;
     }
 
     /// <summary>
@@ -103,10 +135,12 @@ internal static class HeadToHeadNetworkHarness
     internal sealed record Deferral(string Reason);
 
     /// <summary>
-    /// One PyTorch run of a spec. Measuring every mode compiles the network several times (torch.compile default,
-    /// max-autotune and, on CUDA, reduce-overhead, each with and without channels_last), which dominates the run.
+    /// How much of a test's xUnit timeout the harness keeps back from the PyTorch runner: the runner is stopped this
+    /// long before xUnit would abandon the test, so the case fails with the runner's own progress lines (one per
+    /// finished mode) instead of xUnit's bare timeout, or a hang blame aborting the test host with only a stack of this
+    /// thread waiting (PR #1937: the GRU CPU case under the CUDA lane's 15-minute blame, twice).
     /// </summary>
-    private static readonly TimeSpan RunnerTimeout = TimeSpan.FromMinutes(60);
+    internal static readonly TimeSpan TimeoutReserve = TimeSpan.FromMinutes(1);
 
     internal static string PythonExecutable
         => Environment.GetEnvironmentVariable("PARITY_PYTHON") is { Length: > 0 } configured ? configured : "python";
@@ -235,8 +269,14 @@ internal static class HeadToHeadNetworkHarness
          : RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "macos"
          : "other";
 
-    internal static (CaseResult? Result, Deferral? Deferred) Run(string root, string network, string device)
+    /// <summary>
+    /// Runs one case. <paramref name="testTimeout"/> is the calling test's xUnit timeout; every PyTorch run of the case
+    /// together, over every repetition, must finish <see cref="TimeoutReserve"/> before it.
+    /// </summary>
+    internal static (CaseResult? Result, Deferral? Deferred) Run(string root, string network, string device, TimeSpan testTimeout)
     {
+        if (testTimeout <= TimeoutReserve)
+            throw new ArgumentOutOfRangeException(nameof(testTimeout), testTimeout, $"A head-to-head test's timeout must exceed {TimeoutReserve}.");
         if (device != "cpu" && device != "cuda") throw new ArgumentException($"Unknown device '{device}'.", nameof(device));
         if (TorchUnavailableReason is { } noTorch) return (null, new Deferral(noTorch));
         DirectGpuTensorEngine? gpu = null;
@@ -253,7 +293,7 @@ internal static class HeadToHeadNetworkHarness
 
         try
         {
-            return RunWith(root, network, device, gpu);
+            return RunWith(root, network, device, gpu, testTimeout - TimeoutReserve);
         }
         finally
         {
@@ -264,10 +304,11 @@ internal static class HeadToHeadNetworkHarness
     /// <summary>
     /// Runs the two sides <c>repeats</c> times (from the spec, default 1), alternating, and combines them. On a shared
     /// runner a burst of neighbour load lands on one side of one repetition; alternating spreads it, and the gated
-    /// statistic (fastest step per side, over every repetition) is the least sensitive to it. Measured on the hosted
-    /// 4-core runner: single-shot min/min ratios of 2.05, 2.12 and 2.82 for the unchanged MLP.
+    /// statistic (the median over repetitions of each repetition's paired min/min ratio, see
+    /// <see cref="CaseResult.StepRatio"/>) drops the repetition it hit. Measured on the hosted 4-core runner:
+    /// single-shot min/min ratios of 2.05, 2.12 and 2.82 for the unchanged MLP.
     /// </summary>
-    private static (CaseResult? Result, Deferral? Deferred) RunWith(string root, string network, string device, DirectGpuTensorEngine? gpu)
+    private static (CaseResult? Result, Deferral? Deferred) RunWith(string root, string network, string device, DirectGpuTensorEngine? gpu, TimeSpan budget)
     {
         string specPath = Path.Combine(root, "parity", "networks", network + ".json");
         var specJson = ReadJson(specPath);
@@ -279,18 +320,25 @@ internal static class HeadToHeadNetworkHarness
         }
         var torchRuns = new List<SideResult>();
         var tensorsRuns = new List<SideResult>();
+        var roundRatios = new List<double>();
         string machineKey = MachineKey(device);
+        var caseClock = Stopwatch.StartNew();
         for (int r = 0; r < repeats; r++)
         {
-            var (once, deferred) = RunOnce(root, network, device, gpu);
+            var remaining = budget - caseClock.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+                throw new TimeoutException($"{network} on {device}: {r} of {repeats} repetitions took {caseClock.Elapsed:hh\\:mm\\:ss}, " +
+                                           $"past the case's budget of {budget} (the test's timeout less {TimeoutReserve}).");
+            var (once, deferred) = RunOnce(root, network, device, gpu, remaining);
             if (deferred is not null) return (null, deferred);
             if (once is null) throw new InvalidOperationException("A repetition returned neither a result nor a deferral.");
             torchRuns.Add(once.Torch);
             tensorsRuns.Add(once.Tensors);
+            roundRatios.Add(once.StepRatio);
             machineKey = once.MachineKey;
         }
 
-        var result = new CaseResult(network, device, machineKey, Combine(torchRuns), Combine(tensorsRuns));
+        var result = new CaseResult(network, device, machineKey, Combine(torchRuns), Combine(tensorsRuns), roundRatios);
         WriteArtifact(result);
         return (result, null);
     }
@@ -302,11 +350,7 @@ internal static class HeadToHeadNetworkHarness
     private static SideResult Combine(List<SideResult> runs)
     {
         if (runs.Count == 1) return runs[0];
-        static double Median(IEnumerable<double> values)
-        {
-            var o = values.OrderBy(v => v).ToList();
-            return o.Count % 2 == 1 ? o[o.Count / 2] : (o[o.Count / 2 - 1] + o[o.Count / 2]) / 2.0;
-        }
+        static double Median(IEnumerable<double> values) => MedianOf(values);
 
         static PhaseStats CombineStats(IReadOnlyList<PhaseStats> stats) => new(
             Median(stats.Select(s => s.MedianMs)),
@@ -326,7 +370,7 @@ internal static class HeadToHeadNetworkHarness
             fastest.BestMode, CombineStats(sameMode), runs[0].Modes);
     }
 
-    private static (CaseResult? Result, Deferral? Deferred) RunOnce(string root, string network, string device, DirectGpuTensorEngine? gpu)
+    private static (CaseResult? Result, Deferral? Deferred) RunOnce(string root, string network, string device, DirectGpuTensorEngine? gpu, TimeSpan timeout)
     {
         string spec = Path.Combine(root, "parity", "networks", network + ".json");
         string work = Path.Combine(Path.GetTempPath(), "aidotnet-parity", network + "-" + device + "-" + Guid.NewGuid().ToString("N").Substring(0, 8));
@@ -355,16 +399,22 @@ internal static class HeadToHeadNetworkHarness
         // pipe (torch writes warnings there): the child blocks on its next write and never exits.
         var stdoutTask = process.StandardOutput.ReadToEndAsync();
         var stderrTask = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit((int)RunnerTimeout.TotalMilliseconds))
+        if (!process.WaitForExit((int)Math.Min(int.MaxValue, Math.Ceiling(timeout.TotalMilliseconds))))
         {
             try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
             process.WaitForExit();
-            throw new TimeoutException($"PyTorch runner for {network} on {device} did not finish within {RunnerTimeout}.");
+            // The pipes close with the process tree, so what the runner printed so far (a line per finished mode) is
+            // read in full and says where the time went.
+            string progress = stderrTask.GetAwaiter().GetResult().Trim();
+            throw new TimeoutException($"PyTorch runner for {network} on {device} did not finish within {timeout:hh\\:mm\\:ss} " +
+                                       "(what was left of the case's budget, the test's timeout less " +
+                                       $"{TimeoutReserve}); it was stopped. Its output so far:" +
+                                       $"{Environment.NewLine}{Tail(progress, 4000)}");
         }
 
         string stdout = stdoutTask.GetAwaiter().GetResult();
         string stderr = stderrTask.GetAwaiter().GetResult();
-        if (process.ExitCode == 3) return (null, new Deferral(stderr.Trim()));
+        if (process.ExitCode == 3) return (null, new Deferral(DeferralReason(stderr)));
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"PyTorch runner failed ({process.ExitCode}):{Environment.NewLine}{stderr}{stdout}");
 
@@ -382,6 +432,24 @@ internal static class HeadToHeadNetworkHarness
         return (new CaseResult(network, device, MachineKey(device, gpuName, cudnnAutocastConv), torch, tensors), null);
     }
 
+    /// <summary>
+    /// The runner's own DEFERRED line(s) when it printed any, else all of its stderr. torch prints warnings ahead of
+    /// them (a TF32 deprecation notice on every run), and the skip summary shows only a reason's first few hundred
+    /// characters, so the whole stderr as the reason hid why the case deferred.
+    /// </summary>
+    internal static string DeferralReason(string stderr)
+    {
+        var lines = stderr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.Trim())
+            .Where(l => l.StartsWith("DEFERRED:", StringComparison.Ordinal))
+            .Select(l => l.Substring("DEFERRED:".Length).Trim())
+            .ToList();
+        return lines.Count > 0 ? string.Join(" ", lines) : stderr.Trim();
+    }
+
+    private static string Tail(string text, int maxChars)
+        => text.Length <= maxChars ? text : "..." + text.Substring(text.Length - maxChars);
+
     /// <summary>Latest result per case, for tooling and for the stamped evidence the GPU lane commits.</summary>
     internal static string ArtifactPath(string network, string device)
         => Path.Combine(Path.GetTempPath(), "aidotnet-parity", $"{network}-{device}-latest.json");
@@ -394,6 +462,8 @@ internal static class HeadToHeadNetworkHarness
             device = r.Device,
             machineKey = r.MachineKey,
             stepRatio = r.StepRatio,
+            roundStepRatios = r.RoundStepRatios,
+            unpairedMinRatio = r.UnpairedMinRatio,
             medianStepRatio = r.MedianStepRatio,
             noiseBand = r.NoiseBand,
             protocol = Protocol,

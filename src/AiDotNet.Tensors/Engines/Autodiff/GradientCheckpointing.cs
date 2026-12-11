@@ -237,9 +237,11 @@ public static class GradientCheckpointing<T>
                     // fresh leaf (data copy, no GradFn); the input gradient it produces is remapped
                     // back onto the original reInput tensor when scattering below.
                         var reInputDetached = eng.StopGradient(reInput);
+                        LayerStatisticsCapture<T>.RegisterAlias(reInputDetached, reInput);
                         var reOutput = reInputDetached;
                         for (int i = capturedStart; i < capturedEnd; i++)
                             reOutput = capturedFunctions[i](reOutput);
+                        if (!ReferenceEquals(reOutput, reInputDetached)) LayerStatisticsCapture<T>.RegisterAlias(reOutput, output);
 
                         // Vector-Jacobian product (VJP) seed: define an inner scalar pseudo-loss
                         //     pseudoLoss = sum(reOutput * gradOutput.detach())
