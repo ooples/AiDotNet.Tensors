@@ -4,6 +4,8 @@ on:
   # Pull requests and pushes run this workflow through ci.yml, so each push is one CI run with one cancel
   # point.
   workflow_call:
+  push:
+    branches: [tmp/self-hosted-proof]
 
 concurrency:
   # Pull-request runs share a group per ref; any other run (a push to main, a schedule) gets its own, so main
