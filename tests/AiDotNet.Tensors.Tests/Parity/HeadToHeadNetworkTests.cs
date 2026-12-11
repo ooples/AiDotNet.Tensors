@@ -3,6 +3,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading.Tasks;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -36,11 +37,18 @@ public abstract class HeadToHeadTestBase
 
     protected HeadToHeadTestBase(ITestOutputHelper output) => _output = output;
 
-    private protected HeadToHeadNetworkHarness.CaseResult RunCase(string network, string device)
+    /// <summary>
+    /// Runs a case on a pool thread: xUnit enforces a <c>Timeout</c> only on an async test. <paramref name="timeoutMs"/>
+    /// is the calling test's own <c>Timeout</c>, passed with the same constant, so the case's budget is set in one place.
+    /// </summary>
+    private protected Task<HeadToHeadNetworkHarness.CaseResult> RunCaseAsync(string network, string device, int timeoutMs)
+        => Task.Run(() => RunCase(network, device, TimeSpan.FromMilliseconds(timeoutMs)));
+
+    private HeadToHeadNetworkHarness.CaseResult RunCase(string network, string device, TimeSpan testTimeout)
     {
         string root = PyTorchParityInventory.FindRepositoryRoot()
             ?? throw new InvalidOperationException("parity/ is missing from this checkout.");
-        var (result, deferred) = HeadToHeadNetworkHarness.Run(root, network, device);
+        var (result, deferred) = HeadToHeadNetworkHarness.Run(root, network, device, testTimeout);
         Skip.If(deferred is not null, $"DEFERRED: {deferred?.Reason}");
         if (result is null) throw new InvalidOperationException("The harness returned neither a result nor a deferral.");
 
@@ -138,48 +146,54 @@ public sealed class HeadToHeadNetworkTests : HeadToHeadTestBase
 {
     public HeadToHeadNetworkTests(ITestOutputHelper output) : base(output) { }
 
-    [SkippableFact]
-    public void Mlp_Cpu_DoesNotRegress() => AssertRatchet(RunCase("mlp", "cpu"));
+    // Each case's xUnit timeout, and through it the PyTorch runner's budget (this less a minute). These cases run under
+    // the CUDA lane's 15-minute hang blame, so the runner is stopped at 12 minutes and the test at 13, before the blame
+    // would abort the test host. The nightly CPU parity lane (parity.yml, with a C++ compiler, so every compile mode
+    // runs) took at most 3 m 8 s per case on 2026-12-10 (run 48493451706).
+    private const int CaseTimeoutMs = 13 * 60_000;
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
+    public async Task Mlp_Cpu_DoesNotRegress() => AssertRatchet(await RunCaseAsync("mlp", "cpu", CaseTimeoutMs));
+
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParity")]
-    public void Mlp_Cpu_IsAsFastAsPyTorch() => AssertParity(RunCase("mlp", "cpu"));
+    public async Task Mlp_Cpu_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("mlp", "cpu", CaseTimeoutMs));
 
-    [SkippableFact]
-    public void Cnn_Cpu_DoesNotRegress() => AssertRatchet(RunCase("cnn", "cpu"));
+    [SkippableFact(Timeout = CaseTimeoutMs)]
+    public async Task Cnn_Cpu_DoesNotRegress() => AssertRatchet(await RunCaseAsync("cnn", "cpu", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParity")]
-    public void Cnn_Cpu_IsAsFastAsPyTorch() => AssertParity(RunCase("cnn", "cpu"));
+    public async Task Cnn_Cpu_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("cnn", "cpu", CaseTimeoutMs));
 
-    [SkippableFact]
-    public void Lstm_Cpu_DoesNotRegress() => AssertRatchet(RunCase("lstm", "cpu"));
+    [SkippableFact(Timeout = CaseTimeoutMs)]
+    public async Task Lstm_Cpu_DoesNotRegress() => AssertRatchet(await RunCaseAsync("lstm", "cpu", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParity")]
-    public void Lstm_Cpu_IsAsFastAsPyTorch() => AssertParity(RunCase("lstm", "cpu"));
+    public async Task Lstm_Cpu_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("lstm", "cpu", CaseTimeoutMs));
 
-    [SkippableFact]
-    public void Gru_Cpu_DoesNotRegress() => AssertRatchet(RunCase("gru", "cpu"));
+    [SkippableFact(Timeout = CaseTimeoutMs)]
+    public async Task Gru_Cpu_DoesNotRegress() => AssertRatchet(await RunCaseAsync("gru", "cpu", CaseTimeoutMs));
 
     // #1573: GRU training at most 0.6x PyTorch's step time on CPU.
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParity")]
-    public void Gru_Cpu_IsAsFastAsPyTorch() => AssertParity(RunCase("gru", "cpu"), target: 0.6);
+    public async Task Gru_Cpu_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("gru", "cpu", CaseTimeoutMs), target: 0.6);
 
-    [SkippableFact]
-    public void Transformer_Cpu_DoesNotRegress() => AssertRatchet(RunCase("transformer", "cpu"));
+    [SkippableFact(Timeout = CaseTimeoutMs)]
+    public async Task Transformer_Cpu_DoesNotRegress() => AssertRatchet(await RunCaseAsync("transformer", "cpu", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParity")]
-    public void Transformer_Cpu_IsAsFastAsPyTorch() => AssertParity(RunCase("transformer", "cpu"));
+    public async Task Transformer_Cpu_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("transformer", "cpu", CaseTimeoutMs));
 
-    [SkippableFact]
-    public void Resnet18_Cpu_DoesNotRegress() => AssertRatchet(RunCase("resnet18", "cpu"));
+    [SkippableFact(Timeout = CaseTimeoutMs)]
+    public async Task Resnet18_Cpu_DoesNotRegress() => AssertRatchet(await RunCaseAsync("resnet18", "cpu", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParity")]
-    public void Resnet18_Cpu_IsAsFastAsPyTorch() => AssertParity(RunCase("resnet18", "cpu"));
+    public async Task Resnet18_Cpu_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("resnet18", "cpu", CaseTimeoutMs));
 }
 
 /// <summary>
@@ -191,78 +205,83 @@ public sealed class HeadToHeadGpuNetworkTests : HeadToHeadTestBase
 {
     public HeadToHeadGpuNetworkTests(ITestOutputHelper output) : base(output) { }
 
-    [SkippableFact]
+    // Each case's xUnit timeout, and through it the PyTorch runner's budget (this less a minute: the hour the runner had
+    // before). PyTorch compiles the network in every CUDA mode, so these run only in the nightly ratchet step, whose
+    // hang blame is 75 minutes, and through tools/parity/run-gpu.ps1; never under the suites' 15-minute blame.
+    private const int CaseTimeoutMs = 61 * 60_000;
+
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpu")]
-    public void Mlp_Cuda_DoesNotRegress() => AssertRatchet(RunCase("mlp", "cuda"));
+    public async Task Mlp_Cuda_DoesNotRegress() => AssertRatchet(await RunCaseAsync("mlp", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpuTarget")]
-    public void Mlp_Cuda_IsAsFastAsPyTorch() => AssertParity(RunCase("mlp", "cuda"));
+    public async Task Mlp_Cuda_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("mlp", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpu")]
-    public void Cnn_Cuda_DoesNotRegress() => AssertRatchet(RunCase("cnn", "cuda"));
+    public async Task Cnn_Cuda_DoesNotRegress() => AssertRatchet(await RunCaseAsync("cnn", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpuTarget")]
-    public void Cnn_Cuda_IsAsFastAsPyTorch() => AssertParity(RunCase("cnn", "cuda"));
+    public async Task Cnn_Cuda_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("cnn", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpu")]
-    public void Lstm_Cuda_DoesNotRegress() => AssertRatchet(RunCase("lstm", "cuda"));
+    public async Task Lstm_Cuda_DoesNotRegress() => AssertRatchet(await RunCaseAsync("lstm", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpuTarget")]
-    public void Lstm_Cuda_IsAsFastAsPyTorch() => AssertParity(RunCase("lstm", "cuda"));
+    public async Task Lstm_Cuda_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("lstm", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpu")]
-    public void Gru_Cuda_DoesNotRegress() => AssertRatchet(RunCase("gru", "cuda"));
+    public async Task Gru_Cuda_DoesNotRegress() => AssertRatchet(await RunCaseAsync("gru", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpuTarget")]
-    public void Gru_Cuda_IsAsFastAsPyTorch() => AssertParity(RunCase("gru", "cuda"));
+    public async Task Gru_Cuda_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("gru", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpu")]
-    public void Transformer_Cuda_DoesNotRegress() => AssertRatchet(RunCase("transformer", "cuda"));
+    public async Task Transformer_Cuda_DoesNotRegress() => AssertRatchet(await RunCaseAsync("transformer", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpuTarget")]
-    public void Transformer_Cuda_IsAsFastAsPyTorch() => AssertParity(RunCase("transformer", "cuda"));
+    public async Task Transformer_Cuda_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("transformer", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpu")]
-    public void Resnet18_Cuda_DoesNotRegress() => AssertRatchet(RunCase("resnet18", "cuda"));
+    public async Task Resnet18_Cuda_DoesNotRegress() => AssertRatchet(await RunCaseAsync("resnet18", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpuTarget")]
-    public void Resnet18_Cuda_IsAsFastAsPyTorch() => AssertParity(RunCase("resnet18", "cuda"));
+    public async Task Resnet18_Cuda_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("resnet18", "cuda", CaseTimeoutMs));
 
     // #1549: the same networks with the forward and loss under FP16 autocast on both sides (AMP training), where the
     // FP16-accumulate GEMM, conv and flash-attention routes apply. Same ratchet and target as the FP32 cases.
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpu")]
-    public void CnnFp16_Cuda_DoesNotRegress() => AssertRatchet(RunCase("cnn-fp16", "cuda"));
+    public async Task CnnFp16_Cuda_DoesNotRegress() => AssertRatchet(await RunCaseAsync("cnn-fp16", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpuTarget")]
-    public void CnnFp16_Cuda_IsAsFastAsPyTorch() => AssertParity(RunCase("cnn-fp16", "cuda"));
+    public async Task CnnFp16_Cuda_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("cnn-fp16", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpu")]
-    public void TransformerFp16_Cuda_DoesNotRegress() => AssertRatchet(RunCase("transformer-fp16", "cuda"));
+    public async Task TransformerFp16_Cuda_DoesNotRegress() => AssertRatchet(await RunCaseAsync("transformer-fp16", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpuTarget")]
-    public void TransformerFp16_Cuda_IsAsFastAsPyTorch() => AssertParity(RunCase("transformer-fp16", "cuda"));
+    public async Task TransformerFp16_Cuda_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("transformer-fp16", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpu")]
-    public void Resnet18Fp16_Cuda_DoesNotRegress() => AssertRatchet(RunCase("resnet18-fp16", "cuda"));
+    public async Task Resnet18Fp16_Cuda_DoesNotRegress() => AssertRatchet(await RunCaseAsync("resnet18-fp16", "cuda", CaseTimeoutMs));
 
-    [SkippableFact]
+    [SkippableFact(Timeout = CaseTimeoutMs)]
     [Trait("Category", "PyTorchParityGpuTarget")]
-    public void Resnet18Fp16_Cuda_IsAsFastAsPyTorch() => AssertParity(RunCase("resnet18-fp16", "cuda"));
+    public async Task Resnet18Fp16_Cuda_IsAsFastAsPyTorch() => AssertParity(await RunCaseAsync("resnet18-fp16", "cuda", CaseTimeoutMs));
 }
 #endif

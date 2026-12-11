@@ -135,25 +135,12 @@ internal static class HeadToHeadNetworkHarness
     internal sealed record Deferral(string Reason);
 
     /// <summary>
-    /// How long the PyTorch runs of one case may take together, over every repetition. Measuring every mode compiles
-    /// the network several times (torch.compile default, max-autotune and, on CUDA, reduce-overhead, each with and
-    /// without channels_last), which dominates a run; 60 minutes by default. PARITY_RUNNER_BUDGET_MINUTES sets it, and
-    /// a lane whose hang blame is shorter than the default must set it below that: a runner the harness stops fails
-    /// the case with the runner's own progress lines, while a runner the blame stops aborts the test host and every
-    /// test after it with only a stack of this thread waiting (PR #1937: the GRU CPU case under a 15-minute blame).
+    /// How much of a test's xUnit timeout the harness keeps back from the PyTorch runner: the runner is stopped this
+    /// long before xUnit would abandon the test, so the case fails with the runner's own progress lines (one per
+    /// finished mode) instead of xUnit's bare timeout, or a hang blame aborting the test host with only a stack of this
+    /// thread waiting (PR #1937: the GRU CPU case under the CUDA lane's 15-minute blame, twice).
     /// </summary>
-    internal static TimeSpan RunnerBudget
-    {
-        get
-        {
-            string? configured = Environment.GetEnvironmentVariable("PARITY_RUNNER_BUDGET_MINUTES");
-            if (string.IsNullOrWhiteSpace(configured)) return TimeSpan.FromMinutes(60);
-            if (!double.TryParse(configured, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double minutes)
-                || !(minutes > 0) || double.IsInfinity(minutes))
-                throw new InvalidOperationException($"PARITY_RUNNER_BUDGET_MINUTES must be a positive number of minutes, got '{configured}'.");
-            return TimeSpan.FromMinutes(minutes);
-        }
-    }
+    internal static readonly TimeSpan TimeoutReserve = TimeSpan.FromMinutes(1);
 
     internal static string PythonExecutable
         => Environment.GetEnvironmentVariable("PARITY_PYTHON") is { Length: > 0 } configured ? configured : "python";
@@ -282,8 +269,14 @@ internal static class HeadToHeadNetworkHarness
          : RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "macos"
          : "other";
 
-    internal static (CaseResult? Result, Deferral? Deferred) Run(string root, string network, string device)
+    /// <summary>
+    /// Runs one case. <paramref name="testTimeout"/> is the calling test's xUnit timeout; every PyTorch run of the case
+    /// together, over every repetition, must finish <see cref="TimeoutReserve"/> before it.
+    /// </summary>
+    internal static (CaseResult? Result, Deferral? Deferred) Run(string root, string network, string device, TimeSpan testTimeout)
     {
+        if (testTimeout <= TimeoutReserve)
+            throw new ArgumentOutOfRangeException(nameof(testTimeout), testTimeout, $"A head-to-head test's timeout must exceed {TimeoutReserve}.");
         if (device != "cpu" && device != "cuda") throw new ArgumentException($"Unknown device '{device}'.", nameof(device));
         if (TorchUnavailableReason is { } noTorch) return (null, new Deferral(noTorch));
         DirectGpuTensorEngine? gpu = null;
@@ -300,7 +293,7 @@ internal static class HeadToHeadNetworkHarness
 
         try
         {
-            return RunWith(root, network, device, gpu);
+            return RunWith(root, network, device, gpu, testTimeout - TimeoutReserve);
         }
         finally
         {
@@ -315,7 +308,7 @@ internal static class HeadToHeadNetworkHarness
     /// <see cref="CaseResult.StepRatio"/>) drops the repetition it hit. Measured on the hosted 4-core runner:
     /// single-shot min/min ratios of 2.05, 2.12 and 2.82 for the unchanged MLP.
     /// </summary>
-    private static (CaseResult? Result, Deferral? Deferred) RunWith(string root, string network, string device, DirectGpuTensorEngine? gpu)
+    private static (CaseResult? Result, Deferral? Deferred) RunWith(string root, string network, string device, DirectGpuTensorEngine? gpu, TimeSpan budget)
     {
         string specPath = Path.Combine(root, "parity", "networks", network + ".json");
         var specJson = ReadJson(specPath);
@@ -329,14 +322,13 @@ internal static class HeadToHeadNetworkHarness
         var tensorsRuns = new List<SideResult>();
         var roundRatios = new List<double>();
         string machineKey = MachineKey(device);
-        var budget = RunnerBudget;
         var caseClock = Stopwatch.StartNew();
         for (int r = 0; r < repeats; r++)
         {
             var remaining = budget - caseClock.Elapsed;
             if (remaining <= TimeSpan.Zero)
                 throw new TimeoutException($"{network} on {device}: {r} of {repeats} repetitions took {caseClock.Elapsed:hh\\:mm\\:ss}, " +
-                                           $"past the PyTorch runner budget of {budget} (PARITY_RUNNER_BUDGET_MINUTES).");
+                                           $"past the case's budget of {budget} (the test's timeout less {TimeoutReserve}).");
             var (once, deferred) = RunOnce(root, network, device, gpu, remaining);
             if (deferred is not null) return (null, deferred);
             if (once is null) throw new InvalidOperationException("A repetition returned neither a result nor a deferral.");
@@ -415,7 +407,8 @@ internal static class HeadToHeadNetworkHarness
             // read in full and says where the time went.
             string progress = stderrTask.GetAwaiter().GetResult().Trim();
             throw new TimeoutException($"PyTorch runner for {network} on {device} did not finish within {timeout:hh\\:mm\\:ss} " +
-                                       $"(PARITY_RUNNER_BUDGET_MINUTES, {RunnerBudget} per case); it was stopped. Its output so far:" +
+                                       "(what was left of the case's budget, the test's timeout less " +
+                                       $"{TimeoutReserve}); it was stopped. Its output so far:" +
                                        $"{Environment.NewLine}{Tail(progress, 4000)}");
         }
 
