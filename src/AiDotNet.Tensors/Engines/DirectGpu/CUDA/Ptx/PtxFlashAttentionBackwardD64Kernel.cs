@@ -271,10 +271,11 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         EmitParameters(ptx, includeGradKeyValue: false, hasAttentionBias: biasBatchStride >= 0, hasDropout);
         ptx.AppendLine(")");
         ptx.AppendLine("{");
-        ptx.AppendLine("    .reg .pred %p<4>;");
+        ptx.AppendLine(hasDropout ? "    .reg .pred %p<5>;" : "    .reg .pred %p<4>;");
         ptx.AppendLine("    .reg .b32 %r<32>;");
         ptx.AppendLine("    .reg .b64 %rd<32>;");
         ptx.AppendLine("    .reg .f32 %f<32>;");
+        if (hasDropout) ptx.AppendLine("    .reg .f64 %fd<8>;");
         LoadCommonParameters(ptx);
         ptx.AppendLine("    ld.param.u64 %rd6, [grad_query_ptr];");
         if (biasBatchStride >= 0)
@@ -335,7 +336,9 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         if (hasDropout)
         {
             EmitDropoutFactor(ptx, "%r5", "%r6", "%r8", "%f31");
-            EmitDropoutGradScore(ptx, "%f21", "%f16", "%f19", "%f6", "%f22", "%f23", scale);
+            EmitDropoutGradScore(
+                ptx, "%f21", "%f16", "%f19", "%f6", "%f22", "%f23", scale, "DQ_DS",
+                ("%f2", "%f3"), ("%f17", "%f18"), ("%f4", "%f5"));
         }
         else
         {
@@ -373,10 +376,11 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         EmitParameters(ptx, includeGradKeyValue: true, hasAttentionBias: biasBatchStride >= 0, hasDropout);
         ptx.AppendLine(")");
         ptx.AppendLine("{");
-        ptx.AppendLine("    .reg .pred %p<4>;");
+        ptx.AppendLine(hasDropout ? "    .reg .pred %p<5>;" : "    .reg .pred %p<4>;");
         ptx.AppendLine("    .reg .b32 %r<32>;");
         ptx.AppendLine("    .reg .b64 %rd<32>;");
         ptx.AppendLine("    .reg .f32 %f<40>;");
+        if (hasDropout) ptx.AppendLine("    .reg .f64 %fd<8>;");
         LoadCommonParameters(ptx);
         ptx.AppendLine("    ld.param.u64 %rd6, [grad_key_ptr];");
         ptx.AppendLine("    ld.param.u64 %rd7, [grad_value_ptr];");
@@ -441,7 +445,9 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         if (hasDropout)
         {
             EmitDropoutFactor(ptx, "%r5", "%r8", "%r6", "%f31");
-            EmitDropoutGradScore(ptx, "%f23", "%f18", "%f21", "%f19", "%f25", "%f26", scale);
+            EmitDropoutGradScore(
+                ptx, "%f23", "%f18", "%f21", "%f19", "%f25", "%f26", scale, "DKV_DS",
+                ("%f10", "%f11"), ("%f2", "%f3"), ("%f12", "%f13"));
         }
         else
         {
@@ -538,10 +544,17 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
     /// Emits dS = ((kept ? (P * Z) * dP : 0) - P * D) * scale into <paramref name="result"/>, after EmitDropoutFactor
     /// (Z in %f31, kept in %p3). The probability meets the keep scale first, since Z * dP alone can overflow where
     /// P Z dP - P D is in range, and a dropped key's dP never enters (Inf * 0 is NaN).
+    /// The FP32 path is the fast path. FP32 can still overflow before the scale makes the exact term representable:
+    /// the dO.V reduction dP itself (2 * 2^127), (P Z) dP (two kept keys, P Z = 2), or the row term D = dO.O. Any
+    /// overflow leaves the FP32 dS nonfinite, so a nonfinite dS (warp-uniform: every lane holds the same butterfly
+    /// sums) re-reduces dP and D from the lane's FP32 pairs in FP64, where no product or 64-term sum of FP32 values
+    /// can overflow, forms the whole score term in FP64, and rounds the scaled result to float once. A dropped key's
+    /// FP64 dP is selected away exactly as on the fast path.
     /// </summary>
     private static void EmitDropoutGradScore(
         StringBuilder ptx, string result, string probability, string gradProbability, string rowDot,
-        string temp0, string temp1, float scale)
+        string temp0, string temp1, float scale, string label,
+        (string A, string B) gradOutput, (string A, string B) value, (string A, string B) output)
     {
         ptx.AppendLine($"    mul.rn.f32 {temp0}, {probability}, %f31;");
         ptx.AppendLine($"    mul.rn.f32 {temp0}, {temp0}, {gradProbability};");
@@ -549,6 +562,45 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         ptx.AppendLine($"    mul.rn.f32 {temp1}, {probability}, {rowDot};");
         ptx.AppendLine($"    sub.rn.f32 {result}, {temp0}, {temp1};");
         ptx.AppendLine($"    mul.rn.f32 {result}, {result}, {FloatLiteral(scale)};");
+        ptx.AppendLine($"    testp.finite.f32 %p4, {result};");
+        ptx.AppendLine($"    @%p4 bra {label}_DONE;");
+        // dP = dO . V in FP64 (%fd4).
+        ptx.AppendLine($"    cvt.f64.f32 %fd0, {gradOutput.A};");
+        ptx.AppendLine($"    cvt.f64.f32 %fd1, {gradOutput.B};");
+        ptx.AppendLine($"    cvt.f64.f32 %fd2, {value.A};");
+        ptx.AppendLine($"    cvt.f64.f32 %fd3, {value.B};");
+        ptx.AppendLine("    mul.rn.f64 %fd4, %fd0, %fd2;");
+        ptx.AppendLine("    fma.rn.f64 %fd4, %fd1, %fd3, %fd4;");
+        EmitWarpSumF64(ptx, "%fd4");
+        // D = dO . O in FP64 (%fd6).
+        ptx.AppendLine($"    cvt.f64.f32 %fd2, {output.A};");
+        ptx.AppendLine($"    cvt.f64.f32 %fd3, {output.B};");
+        ptx.AppendLine("    mul.rn.f64 %fd6, %fd0, %fd2;");
+        ptx.AppendLine("    fma.rn.f64 %fd6, %fd1, %fd3, %fd6;");
+        EmitWarpSumF64(ptx, "%fd6");
+        ptx.AppendLine($"    cvt.f64.f32 %fd0, {probability};");
+        ptx.AppendLine("    cvt.f64.f32 %fd1, %f31;");
+        ptx.AppendLine("    mul.rn.f64 %fd2, %fd0, %fd1;");
+        ptx.AppendLine("    mul.rn.f64 %fd2, %fd2, %fd4;");
+        ptx.AppendLine("    selp.f64 %fd2, %fd2, 0d0000000000000000, %p3;");
+        ptx.AppendLine("    mul.rn.f64 %fd3, %fd0, %fd6;");
+        ptx.AppendLine("    sub.rn.f64 %fd2, %fd2, %fd3;");
+        ptx.AppendLine($"    mul.rn.f64 %fd2, %fd2, {DoubleLiteral(scale)};");
+        ptx.AppendLine($"    cvt.rn.f32.f64 {result}, %fd2;");
+        ptx.AppendLine($"{label}_DONE:");
+    }
+
+    // Butterfly FP64 warp sum of value in place, using %fd5 and %r20, %r21, %r29, %r30.
+    private static void EmitWarpSumF64(StringBuilder ptx, string value)
+    {
+        foreach (int delta in new[] { 16, 8, 4, 2, 1 })
+        {
+            ptx.AppendLine($"    mov.b64 {{%r20,%r21}}, {value};");
+            ptx.AppendLine($"    shfl.sync.bfly.b32 %r29, %r20, {delta}, 31, 0xffffffff;");
+            ptx.AppendLine($"    shfl.sync.bfly.b32 %r30, %r21, {delta}, 31, 0xffffffff;");
+            ptx.AppendLine("    mov.b64 %fd5, {%r29,%r30};");
+            ptx.AppendLine($"    add.rn.f64 {value}, {value}, %fd5;");
+        }
     }
 
     // murmur3 fmix32 of %r27 in place, using %r28.
@@ -758,4 +810,7 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
 
     private static string FloatLiteral(float value) =>
         "0f" + PtxCompat.SingleToInt32Bits(value).ToString("X8", CultureInfo.InvariantCulture);
+
+    private static string DoubleLiteral(double value) =>
+        "0d" + BitConverter.DoubleToInt64Bits(value).ToString("X16", CultureInfo.InvariantCulture);
 }
