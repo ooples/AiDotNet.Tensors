@@ -777,6 +777,25 @@ void main() {
             // Dropout drops weights from P V only; the stored weights and the row statistics stay pre-dropout.
             sum += weight * attnDropFactor(q, queryIndex, keyIndex) * valueData[valueOffset + keyIndex * headDim + d0];
         }
+        // Each Z P V term can overflow (or meet Inf - Inf) where the output is in range: then sum the kept P V, bounded by
+        // max |V| as P sums to at most 1, and apply the keep scale once. Finiteness is read from the exponent bits. An
+        // output within that float sum's rounding error (2^-20 relative) of the largest float saturates to it rather
+        // than rounding up to infinity.
+        if ((floatBitsToUint(sum) & 0x7F800000u) == 0x7F800000u && denominator > 0.0) {
+            float acc = 0.0;
+            for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
+                if ((causal != 0u && int(keyIndex) > qPos) || attentionMasked(batchIndex, queryHead, queryIndex, keyIndex)) continue;
+                if (attnDropFactor(q, queryIndex, keyIndex) == 0.0) continue;
+                float weight = exp(attentionScore(batchIndex, queryHead, kvHead, queryIndex, keyIndex) - rowMax) / denominator;
+                acc += weight * valueData[valueOffset + keyIndex * headDim + d0];
+            }
+            float outScale = dropThreshold != 0u ? dropKeepScale : 1.0;
+            sum = acc * outScale;
+            float largest = uintBitsToFloat(0x7F7FFFFFu);
+            if ((floatBitsToUint(sum) & 0x7F800000u) == 0x7F800000u && (floatBitsToUint(acc) & 0x7F800000u) != 0x7F800000u
+                && abs(acc) <= (largest / outScale) * (1.0 + 9.5367431640625e-07))
+                sum = acc < 0.0 ? -largest : largest;
+        }
         outputData[outputOffset + d0] = sum;
     }
 }";
@@ -856,6 +875,34 @@ float gradScore(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex,
     float z = attnDropFactor(slice, queryIndex, keyIndex);
     return (z > 0.0 ? (p * z) * gradAttention(batchIndex, queryHead, queryIndex, keyIndex, kvHead) : 0.0) - p * dot;
 }
+float gradAttentionScaled(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex, uint kvHead) {
+    uint goOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
+    uint valueOffset = ((batchIndex * kvHeads + kvHead) * seqK + keyIndex) * headDim;
+    float sum = 0.0;
+    for (uint d0 = 0u; d0 < headDim; ++d0) sum += ldexp(gradOutputData[goOffset + d0], -64) * valueData[valueOffset + d0];
+    return sum;
+}
+// gradScore times scale. When the fast dS is out of float range (a kept dP, D, or a product of them overflowing before
+// the difference cancels), dP and D = sum Z P dP are reformed with dO scaled by 2^-64, dS is scaled there, and the exact
+// power of two is undone on the result; prescaled then reports that scale is already applied. A dropped key's dP is
+// never formed.
+float gradScoreChecked(uint batchIndex, uint queryHead, uint queryIndex, uint keyIndex, uint kvHead, out bool prescaled) {
+    prescaled = false;
+    float fast = gradScore(batchIndex, queryHead, queryIndex, keyIndex, kvHead);
+    if ((floatBitsToUint(fast) & 0x7F800000u) != 0x7F800000u) return fast;
+    prescaled = true;
+    uint weightOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * seqK;
+    uint slice = batchIndex * queryHeads + queryHead;
+    float dot = 0.0;
+    for (uint j = 0u; j < seqK; ++j) {
+        float zj = attnDropFactor(slice, queryIndex, j);
+        if (zj > 0.0) dot += (weightData[weightOffset + j] * zj) * gradAttentionScaled(batchIndex, queryHead, queryIndex, j, kvHead);
+    }
+    float p = weightData[weightOffset + keyIndex];
+    float z = attnDropFactor(slice, queryIndex, keyIndex);
+    float ds = (z > 0.0 ? (p * z) * gradAttentionScaled(batchIndex, queryHead, queryIndex, keyIndex, kvHead) : 0.0) - p * dot;
+    return ldexp(ds * scale, 64);
+}
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     // KV head h owns query heads [h * queriesPerKv, (h + 1) * queriesPerKv) clipped to queryHeads, the CPU
@@ -870,10 +917,15 @@ void main() {
         uint kvHead = queryHead / queriesPerKv;
         if (kvHead >= kvHeads) { gradData[idx] = 0.0; return; }
         uint keyBase = (batchIndex * kvHeads + kvHead) * seqK * headDim;
-        float sum = 0.0;
-        for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex)
-            sum += gradScore(batchIndex, queryHead, queryIndex, keyIndex, kvHead) * keyData[keyBase + keyIndex * headDim + dim];
-        gradData[idx] = sum * scale;
+        float sum = 0.0, sumScaled = 0.0;
+        bool anyScaled = false;
+        for (uint keyIndex = 0u; keyIndex < seqK; ++keyIndex) {
+            bool prescaled;
+            float ds = gradScoreChecked(batchIndex, queryHead, queryIndex, keyIndex, kvHead, prescaled);
+            if (prescaled) { sumScaled += ds * keyData[keyBase + keyIndex * headDim + dim]; anyScaled = true; }
+            else sum += ds * keyData[keyBase + keyIndex * headDim + dim];
+        }
+        gradData[idx] = anyScaled ? sum * scale + sumScaled : sum * scale;
     } else {
         if (idx >= batch * kvHeads * seqK * headDim) return;
         uint dim = idx % headDim;
@@ -891,7 +943,9 @@ void main() {
                         * attnDropFactor(batchIndex * queryHeads + queryHead, queryIndex, keyIndex) * gradOutputData[goOffset + dim];
                 } else {
                     uint queryOffset = ((batchIndex * queryHeads + queryHead) * seqQ + queryIndex) * headDim;
-                    sum += gradScore(batchIndex, queryHead, queryIndex, keyIndex, kvHead) * queryData[queryOffset + dim] * scale;
+                    bool prescaled;
+                    float ds = gradScoreChecked(batchIndex, queryHead, queryIndex, keyIndex, kvHead, prescaled);
+                    sum += prescaled ? ds * queryData[queryOffset + dim] : ds * queryData[queryOffset + dim] * scale;
                 }
             }
         }

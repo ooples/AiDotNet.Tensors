@@ -44,6 +44,25 @@ __device__ __forceinline__ float attn_drop_factor(unsigned int thr, unsigned int
 __device__ __forceinline__ float attn_drop_ds(unsigned int thr, float p, float z, float dp, float d, float scale) {
     return thr == 0u ? p * (dp - d) * scale : ((z > 0.0f ? (p * z) * dp : 0.0f) - p * d) * scale;
 }
+// The fast dS above is out of float range only when its dP or D is (or a product of them overflows before the
+// difference cancels). Then the kept key's dP and D = dO . O are reformed in double from the rows in global memory,
+// (P Z) dP - P D is taken there, and only the scaled result is rounded to float. A dropped key's dP is never formed.
+__device__ __noinline__ float attn_drop_ds_wide(unsigned int thr, float p, float z, float scale,
+    const float* dO, const float* o, const float* v, int headDim) {
+    bool kept = thr == 0u || z > 0.0f;
+    double dd = 0.0, dp = 0.0;
+    for (int c = 0; c < headDim; c++) dd += (double)dO[c] * (double)o[c];
+    if (kept) for (int c = 0; c < headDim; c++) dp += (double)dO[c] * (double)v[c];
+    double pz = (double)p * (thr == 0u ? 1.0 : (double)z);
+    return (float)(((kept ? pz * dp : 0.0) - (double)p * dd) * (double)scale);
+}
+// attn_drop_ds, falling back to attn_drop_ds_wide when the fast value is nonfinite; dO, o and v are the query's
+// gradient and output rows and the key's value row.
+__device__ __forceinline__ float attn_drop_ds_safe(unsigned int thr, float p, float z, float dp, float d, float scale,
+    const float* dO, const float* o, const float* v, int headDim) {
+    float ds = attn_drop_ds(thr, p, z, dp, d, scale);
+    return isfinite(ds) ? ds : attn_drop_ds_wide(thr, p, z, scale, dO, o, v, headDim);
+}
 
 // ===========================================================================
 // SCALED DOT-PRODUCT ATTENTION
@@ -254,8 +273,44 @@ __device__ __forceinline__ void flash_attention_v2_at(
 
         float invSum = (rowSum > 0.0f) ? (1.0f / rowSum) : 0.0f;
         float outScale = dropThreshold != 0u ? dropKeepScale : 1.0f;
+        bool outOfRange = false;
         for (int d = 0; d < headDim; d++) {
-            output[oOffset + d] = outAcc[d] * invSum * outScale;
+            float o = outAcc[d] * invSum * outScale;
+            output[oOffset + d] = o;
+            if (!isfinite(o)) outOfRange = true;
+        }
+        // The unnormalized accumulator can overflow (or meet Inf - Inf) where the output is in range. Then the row
+        // is recomputed in double with normalized weights exp(s - m) / l (l the pre-dropout row sum, re-summed in
+        // double), whose partial sums stay within max |V| as the weights sum to at most 1, and the keep scale is
+        // applied once before the single rounding to float. K and V come from global memory; the scores are the
+        // fast path's float scores. Eight output columns at a time keep the double accumulators in registers.
+        if (outOfRange && rowSum > 0.0f) {
+            double rowSumWide = 0.0;
+            for (int ki = 0; ki < seqK; ki++) {
+                if (isCausal && ki > qi) break;
+                float score = 0.0f;
+                for (int d = 0; d < headDim; d++) score += qRow[d] * key[kBase + ki * headDim + d];
+                score *= scale;
+                if (hasBias) score += attentionBias[biasBase + ki];
+                rowSumWide += exp((double)score - (double)rowMax);
+            }
+            for (int d0 = 0; d0 < headDim; d0 += 8) {
+                double acc[8];
+                for (int j = 0; j < 8; j++) acc[j] = 0.0;
+                for (int ki = 0; ki < seqK; ki++) {
+                    if (isCausal && ki > qi) break;
+                    if (attn_drop_keep(dropThreshold, dropSeedLo, dropSeedHi, bh, qi, ki) == 0.0f) continue;
+                    float score = 0.0f;
+                    for (int d = 0; d < headDim; d++) score += qRow[d] * key[kBase + ki * headDim + d];
+                    score *= scale;
+                    if (hasBias) score += attentionBias[biasBase + ki];
+                    double w = exp((double)score - (double)rowMax) / rowSumWide;
+                    for (int j = 0; j < 8; j++)
+                        if (d0 + j < headDim) acc[j] += w * (double)value[vBase + ki * headDim + d0 + j];
+                }
+                for (int j = 0; j < 8; j++)
+                    if (d0 + j < headDim) output[oOffset + d0 + j] = (float)(acc[j] * (double)outScale);
+            }
         }
         softmaxStats[sOffset] = rowMax + logf(fmaxf(rowSum, 1e-20f));
     }
@@ -363,7 +418,8 @@ __device__ __forceinline__ void flash_attention_backward_gradq_deterministic_at(
         }
 
         float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki);
-        float dS = attn_drop_ds(dropThreshold, attnWeight, dropZ, doV, doO, scale);
+        float dS = attn_drop_ds_safe(dropThreshold, attnWeight, dropZ, doV, doO, scale,
+            gradOutput + gOffset, output + qOffset, value + vOffset + ki * headDim, headDim);
 
         for (int d = 0; d < headDim; d++) {
             gradQuery[qOffset + d] += dS * key[kOffset + ki * headDim + d];
@@ -459,7 +515,8 @@ __device__ __forceinline__ void flash_attention_backward_gradkv_deterministic_at
 
         float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki);
         accV += attnWeight * dropZ * gradOutput[gOffset + d];
-        float dS = attn_drop_ds(dropThreshold, attnWeight, dropZ, doV, doO, scale);
+        float dS = attn_drop_ds_safe(dropThreshold, attnWeight, dropZ, doV, doO, scale,
+            gradOutput + gOffset, output + qOffset, value + vOffset + ki * headDim, headDim);
         accK += dS * query[qOffset + d];
     }
 
@@ -602,7 +659,9 @@ __device__ __forceinline__ void flash_attention_backward_at(
                     doV += goRow[d] * Vs[t * headDim + d];
                 }
 
-                float dS = attn_drop_ds(dropThreshold, attnWeight, dropZ, doV, doO, scale);
+                // Range fallback reads V from global memory: the tile in Vs holds the same row.
+                float dS = attn_drop_ds_safe(dropThreshold, attnWeight, dropZ, doV, doO, scale,
+                    gradOutput + gOffset, output + qOffset, value + vBase + ki * headDim, headDim);
 
                 // Gradient w.r.t. Q (from shared memory K)
                 for (int d = 0; d < headDim; d++) {
@@ -1367,7 +1426,8 @@ extern ""C"" __global__ __launch_bounds__(256) void flash_attention_backward_kv_
                 if (hasBias) sc += attentionBias[biasHead + (long)(q0 + qq) * seqK + k0 + kk];
                 pw = expf(sc - Ls[qq]);
                 float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, q0 + qq, k0 + kk);
-                ds = attn_drop_ds(dropThreshold, pw, dropZ, dp, Ds[qq], scale);
+                ds = attn_drop_ds_safe(dropThreshold, pw, dropZ, dp, Ds[qq], scale, gradOutput + qBase + (long)(q0 + qq) * headDim,
+                    output + qBase + (long)(q0 + qq) * headDim, value + kBase + (long)(k0 + kk) * headDim, headDim);
                 pw *= dropZ;
             }
             Ps[i] = pw;
@@ -1471,7 +1531,8 @@ extern ""C"" __global__ __launch_bounds__(256) void flash_attention_backward_q_t
                 if (hasBias) sc += attentionBias[biasHead + (long)(q0 + qq) * seqK + k0 + kk];
                 float pw = expf(sc - Ls[qq]);
                 float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, q0 + qq, k0 + kk);
-                ds = attn_drop_ds(dropThreshold, pw, dropZ, dp, Ds[qq], scale);
+                ds = attn_drop_ds_safe(dropThreshold, pw, dropZ, dp, Ds[qq], scale, gradOutput + qBase + (long)(q0 + qq) * headDim,
+                    output + qBase + (long)(q0 + qq) * headDim, value + kBase + (long)(k0 + kk) * headDim, headDim);
             }
             Ss[i] = ds;
         }

@@ -45,6 +45,27 @@ inline float attn_drop_factor(uint thr, uint lo, uint hi, float keepScale, int s
 inline float attn_drop_ds(uint thr, float p, float z, float dp, float d, float scale) {
     return thr == 0u ? p * (dp - d) * scale : ((z > 0.0f ? (p * z) * dp : 0.0f) - p * d) * scale;
 }
+// The fast dS above is out of float range only when its dP or D is (or a product of them overflows before the
+// difference cancels). Then the kept key's dP and D = dO . O are reformed from the rows in global memory with dO
+// scaled by 2^-64, (P Z) dP - P D is taken in that range, and the exact power-of-two scale is undone on the result.
+// A dropped key's dP is never formed.
+inline float attn_drop_ds_wide(uint thr, float p, float z, float scale,
+    __global const float* dO, __global const float* o, __global const float* v, int headDim) {
+    const float down = 5.421010862427522e-20f; // 2^-64
+    int kept = thr == 0u || z > 0.0f;
+    float dd = 0.0f, dp = 0.0f;
+    for (int c = 0; c < headDim; c++) dd += (dO[c] * down) * o[c];
+    if (kept) for (int c = 0; c < headDim; c++) dp += (dO[c] * down) * v[c];
+    float pz = thr == 0u ? p : p * z;
+    return ldexp(((kept ? pz * dp : 0.0f) - p * dd) * scale, 64);
+}
+// attn_drop_ds, falling back to attn_drop_ds_wide when the fast value is nonfinite; dO, o and v are the query's
+// gradient and output rows and the key's value row.
+inline float attn_drop_ds_safe(uint thr, float p, float z, float dp, float d, float scale,
+    __global const float* dO, __global const float* o, __global const float* v, int headDim) {
+    float ds = attn_drop_ds(thr, p, z, dp, d, scale);
+    return isfinite(ds) ? ds : attn_drop_ds_wide(thr, p, z, scale, dO, o, v, headDim);
+}
 
 // Atomic add for float (not natively supported in OpenCL, uses CAS loop)
 inline void atomic_add_float(__global float* addr, float val) {
@@ -284,8 +305,35 @@ __kernel void flash_attention_v2(
     // Final normalization and write output
     float invSum = 1.0f / rowSum;
     float outScale = dropThreshold != 0u ? dropKeepScale : 1.0f;
+    int outOfRange = 0;
     for (int d = 0; d < headDim; d++) {
-        output[oOffset + d] = outAcc[d] * invSum * outScale;
+        float o = outAcc[d] * invSum * outScale;
+        output[oOffset + d] = o;
+        if (!isfinite(o)) outOfRange = 1;
+    }
+    // The unnormalized accumulator can overflow (or meet Inf - Inf) where the output is in range. Then the row is
+    // recomputed with normalized weights exp(s - m) / l, whose partial sums stay within max |V| as the weights sum
+    // to at most 1, and the keep scale is applied once at the end. That is still float arithmetic: an output whose
+    // exact value lies within its rounding error (2^-20 relative) of FLT_MAX saturates to +-FLT_MAX rather than
+    // rounding up to infinity.
+    if (outOfRange && rowSum > 0.0f) {
+        for (int d = 0; d < headDim; d++) outAcc[d] = 0.0f;
+        for (int ki = 0; ki < seqK; ki++) {
+            if (isCausal && ki > qi) break;
+            if (attn_drop_keep(dropThreshold, dropSeedLo, dropSeedHi, bh, qi, ki) == 0.0f) continue;
+            float score = 0.0f;
+            for (int d = 0; d < headDim; d++) score += query[qOffset + d] * key[kOffset + ki * headDim + d];
+            score *= scale;
+            if (hasBias) score += attentionBias[biasBase + ki];
+            float w = exp(score - rowMax) / rowSum;
+            for (int d = 0; d < headDim; d++) outAcc[d] += w * value[vOffset + ki * headDim + d];
+        }
+        float limit = (FLT_MAX / outScale) * (1.0f + 9.5367431640625e-07f);
+        for (int d = 0; d < headDim; d++) {
+            float o = outAcc[d] * outScale;
+            if (!isfinite(o) && isfinite(outAcc[d]) && fabs(outAcc[d]) <= limit) o = copysign(FLT_MAX, outAcc[d]);
+            output[oOffset + d] = o;
+        }
     }
 
     // Store log-sum-exp for backward pass
@@ -369,7 +417,8 @@ __kernel void flash_attention_backward_gradq_deterministic(
         }
 
         float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki);
-        float dS = attn_drop_ds(dropThreshold, attnWeight, dropZ, doV, doO, scale);
+        float dS = attn_drop_ds_safe(dropThreshold, attnWeight, dropZ, doV, doO, scale,
+            gradOutput + gOffset, output + qOffset, value + vOffset + ki * headDim, headDim);
 
         // Only gradQuery is written here — gradKey/gradValue are produced by the
         // companion gradkv kernel.
@@ -445,7 +494,8 @@ __kernel void flash_attention_backward_gradkv_deterministic(
 
         float dropZ = attn_drop_factor(dropThreshold, dropSeedLo, dropSeedHi, dropKeepScale, bh, qi, ki);
         accV += attnWeight * dropZ * gradOutput[gOffset + d];
-        float dS = attn_drop_ds(dropThreshold, attnWeight, dropZ, doV, doO, scale);
+        float dS = attn_drop_ds_safe(dropThreshold, attnWeight, dropZ, doV, doO, scale,
+            gradOutput + gOffset, output + qOffset, value + vOffset + ki * headDim, headDim);
         accK += dS * query[qOffset + d];
     }
 
@@ -532,7 +582,8 @@ __kernel void flash_attention_backward(
         }
 
         // dS = attnWeight * (doV - doO) * scale
-        float dS = attn_drop_ds(dropThreshold, attnWeight, dropZ, doV, doO, scale);
+        float dS = attn_drop_ds_safe(dropThreshold, attnWeight, dropZ, doV, doO, scale,
+            gradOutput + gOffset, output + qOffset, value + vOffset + ki * headDim, headDim);
 
         // Gradient w.r.t. Q: dS * K
         for (int d = 0; d < headDim; d++) {

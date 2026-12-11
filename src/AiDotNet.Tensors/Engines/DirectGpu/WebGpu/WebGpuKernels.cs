@@ -5050,6 +5050,28 @@ fn attention_forward_resident(@builtin(global_invocation_id) gid: vec3<u32>) {
                     * value[value_head_base + k_pos * attention_params.head_dim + d];
             }
         }
+        // Each Z P V term can overflow (or meet Inf - Inf) where the output is in range: then sum the kept P V, bounded
+        // by max |V| as P sums to at most 1, and apply the keep scale once. Finiteness is read from the exponent bits. An
+        // output within that float sum's rounding error (2^-20 relative) of the largest f32 saturates to it rather than
+        // rounding up to infinity.
+        if ((bitcast<u32>(result) & 0x7F800000u) == 0x7F800000u && sum_exp > 0.0) {
+            var acc: f32 = 0.0;
+            for (var k_pos: u32 = 0u; k_pos < attention_params.seq_k; k_pos = k_pos + 1u) {
+                if (!attention_forward_excluded(b, q_head, q_pos, k_pos)
+                    && attn_drop_factor_fwd(row / attention_params.seq_q, q_pos, k_pos) > 0.0) {
+                    let weight = exp(attention_forward_score(b, q_head, kv_head, q_pos, k_pos) - max_score) / sum_exp;
+                    acc = acc + weight * value[value_head_base + k_pos * attention_params.head_dim + d];
+                }
+            }
+            var out_scale: f32 = 1.0;
+            if (attention_params.drop_threshold != 0u) { out_scale = attention_params.drop_keep_scale; }
+            result = acc * out_scale;
+            let largest = bitcast<f32>(0x7F7FFFFFu);
+            if ((bitcast<u32>(result) & 0x7F800000u) == 0x7F800000u && (bitcast<u32>(acc) & 0x7F800000u) != 0x7F800000u
+                && abs(acc) <= (largest / out_scale) * (1.0 + 9.5367431640625e-07)) {
+                result = select(largest, -largest, acc < 0.0);
+            }
+        }
         output[out_base + d] = result;
     }
 }
@@ -10043,6 +10065,41 @@ fn attention_backward_resident_weight(
     return exp(attention_backward_resident_score(b, q_head, kv_head, q_pos, k_pos) - max_score) / sum_exp;
 }
 
+fn attn_finite_bwd(x: f32) -> bool { return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u; }
+
+// dP = dO . V for one key with dO scaled by 2^-64.
+fn attn_scaled_grad_weight_bwd(grad_out_base: u32, value_base: u32) -> f32 {
+    var sum: f32 = 0.0;
+    for (var od: u32 = 0u; od < backward_params.head_dim; od = od + 1u) {
+        sum = sum + ldexp(backward_grad_out[grad_out_base + od], -64) * backward_value[value_base + od];
+    }
+    return sum;
+}
+
+// dS * scale for a key whose fast dS is out of float range (a kept dP, D = sum Z P dP, or a product of them overflowing
+// before the difference cancels): dP and D are reformed with dO scaled by 2^-64, dS is scaled there, and the exact power
+// of two is undone on the result. A dropped key's dP is never formed.
+fn attn_drop_grad_score_wide_bwd(
+    row: u32, b: u32, q_head: u32, kv_head: u32, q_pos: u32, k_pos: u32,
+    max_score: f32, sum_exp: f32, grad_out_base: u32, value_head_base: u32) -> f32 {
+    let slice = row / backward_params.seq_q;
+    var dot: f32 = 0.0;
+    for (var kk: u32 = 0u; kk < backward_params.seq_k; kk = kk + 1u) {
+        let zk = attn_drop_factor_bwd(slice, q_pos, kk);
+        if (zk > 0.0) {
+            let wk = attention_backward_resident_weight(row, b, q_head, kv_head, q_pos, kk, max_score, sum_exp);
+            dot = dot + (wk * zk) * attn_scaled_grad_weight_bwd(grad_out_base, value_head_base + kk * backward_params.head_dim);
+        }
+    }
+    let p = attention_backward_resident_weight(row, b, q_head, kv_head, q_pos, k_pos, max_score, sum_exp);
+    let z = attn_drop_factor_bwd(slice, q_pos, k_pos);
+    var ds = -(p * dot);
+    if (z > 0.0) {
+        ds = (p * z) * attn_scaled_grad_weight_bwd(grad_out_base, value_head_base + k_pos * backward_params.head_dim) - p * dot;
+    }
+    return ldexp(ds * backward_params.scale, 64);
+}
+
 @compute @workgroup_size(256)
 fn attention_backward_resident_query(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -10098,9 +10155,14 @@ fn attention_backward_resident_query(@builtin(global_invocation_id) gid: vec3<u3
         }
         let grad_score = attn_drop_grad_score_bwd(
             weight, attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos), grad_weight, weighted_grad_sum);
-        grad_q = grad_q + grad_score
-            * backward_key[value_head_base + k_pos * backward_params.head_dim + d]
-            * backward_params.scale;
+        if (attn_finite_bwd(grad_score)) {
+            grad_q = grad_q + grad_score
+                * backward_key[value_head_base + k_pos * backward_params.head_dim + d]
+                * backward_params.scale;
+        } else {
+            grad_q = grad_q + attn_drop_grad_score_wide_bwd(row, b, q_head, kv_head, q_pos, k_pos, max_score, sum_exp,
+                grad_out_base, value_head_base) * backward_key[value_head_base + k_pos * backward_params.head_dim + d];
+        }
     }
     backward_grad_primary[idx] = grad_q;
 }
@@ -10166,7 +10228,12 @@ fn attention_backward_resident_key_value(@builtin(global_invocation_id) gid: vec
             let grad_score = attn_drop_grad_score_bwd(weight, drop_z, grad_weight, weighted_grad_sum);
             let q_idx = ((b * backward_params.num_q_heads + q_head) * backward_params.seq_q + q_pos)
                 * backward_params.head_dim + d;
-            grad_k = grad_k + grad_score * backward_query[q_idx] * backward_params.scale;
+            if (attn_finite_bwd(grad_score)) {
+                grad_k = grad_k + grad_score * backward_query[q_idx] * backward_params.scale;
+            } else {
+                grad_k = grad_k + attn_drop_grad_score_wide_bwd(row, b, q_head, kv_head, q_pos, k_pos, max_score, sum_exp,
+                    grad_out_base, kv_head_base) * backward_query[q_idx];
+            }
             grad_v = grad_v + weight * drop_z * backward_grad_out[grad_out_base + d];
         }
     }
