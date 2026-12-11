@@ -4015,6 +4015,11 @@
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.DirectGpu.IDirectGpuBackend.FlashAttentionBackward(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Single,System.Boolean,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,System.Int32,System.Double,System.UInt64)</Target>
+    <Left>lib/net10.0/AiDotNet.Tensors.dll</Left>
+    <Right>lib/net10.0/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorFastWalshHadamard``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},System.Int32,System.Int32)</Target>
     <Left>lib/net10.0/AiDotNet.Tensors.dll</Left>
@@ -4045,6 +4050,12 @@
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.DirectGpu.IDirectGpuBackend.FlashAttentionBackward(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Single,System.Boolean,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,System.Int32,System.Double,System.UInt64)</Target>
+    <Left>lib/net462/AiDotNet.Tensors.dll</Left>
+    <Right>lib/net462/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorFastWalshHadamard``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},System.Int32,System.Int32)</Target>
     <Left>lib/net462/AiDotNet.Tensors.dll</Left>
     <Right>lib/net462/AiDotNet.Tensors.dll</Right>
@@ -4074,6 +4085,12 @@
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.DirectGpu.IDirectGpuBackend.FlashAttentionBackward(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Single,System.Boolean,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,System.Int32,System.Double,System.UInt64)</Target>
+    <Left>lib/net471/AiDotNet.Tensors.dll</Left>
+    <Right>lib/net471/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorFastWalshHadamard``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},System.Int32,System.Int32)</Target>
     <Left>lib/net471/AiDotNet.Tensors.dll</Left>
     <Right>lib/net471/AiDotNet.Tensors.dll</Right>
@@ -4103,6 +4120,12 @@
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.DirectGpu.IDirectGpuBackend.FlashAttentionBackward(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Single,System.Boolean,AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer,System.Int32,System.Double,System.UInt64)</Target>
+    <Left>lib/net8.0/AiDotNet.Tensors.dll</Left>
+    <Right>lib/net8.0/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorFastWalshHadamard``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},System.Int32,System.Int32)</Target>
     <Left>lib/net8.0/AiDotNet.Tensors.dll</Left>
     <Right>lib/net8.0/AiDotNet.Tensors.dll</Right>
@@ -4153,6 +4176,12 @@
   <Suppression>
     <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.FlashAttentionBackward``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},AiDotNet.Tensors.LinearAlgebra.Tensor{``0},System.Double,System.Boolean,AiDotNet.Tensors.LinearAlgebra.Tensor{``0}@,AiDotNet.Tensors.LinearAlgebra.Tensor{``0}@,AiDotNet.Tensors.LinearAlgebra.Tensor{``0}@,AiDotNet.Tensors.LinearAlgebra.Tensor{``0},System.Double,System.UInt64)</Target>
+    <Left>lib/netstandard2.0/AiDotNet.Tensors.dll</Left>
+    <Right>lib/netstandard2.0/AiDotNet.Tensors.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
     <Target>M:AiDotNet.Tensors.Engines.IEngine.TensorFastWalshHadamard``1(AiDotNet.Tensors.LinearAlgebra.Tensor{``0},System.Int32,System.Int32)</Target>
     <Left>lib/netstandard2.0/AiDotNet.Tensors.dll</Left>
     <Right>lib/netstandard2.0/AiDotNet.Tensors.dll</Right>
