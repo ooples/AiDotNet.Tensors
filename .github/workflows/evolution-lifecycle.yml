@@ -28,7 +28,7 @@ jobs:
             framework: net8.0
           - os: windows-latest
             framework: net471
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNS_ON || '"ubuntu-latest"') || matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,6 +41,12 @@ jobs:
           # framework when UseLocalEvolution is off, so the lifecycle suite runs against that same source.
           ref: 4323954aa1a12c5669d2dc48b3669d1b13285acc # v0.7.0
           path: evolution
+      # setup-dotnet installs into /usr/share/dotnet on Linux; a self-hosted runner installs into its home
+      # instead (kept between runs), as gpu-parity-pocl.yml does.
+      - name: SDK location (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: echo "DOTNET_INSTALL_DIR=$HOME/.dotnet" >> "$GITHUB_ENV"
+
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: |

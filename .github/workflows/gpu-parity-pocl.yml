@@ -60,7 +60,7 @@ jobs:
     # Pinned: ubuntu-latest moved to 26.04, whose apt POCL 6.0 (LLVM 18) aborts compiling a recurrent kernel with
     # "Instruction Combining did not reach a fixpoint" (an LLVM verifier abort, not a parity failure). The lane was
     # validated on 24.04's POCL 5.0; move it when the kernel compiles under POCL 6.
-    runs-on: ${{ fromJSON(((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.POCL_SELF_HOSTED_SHARDS), format(',{0},', matrix.name))) && '["self-hosted","Linux","linux-ci"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.POCL_SELF_HOSTED_SHARDS), format(',{0},', matrix.name))) && '["self-hosted","Linux","linux-ci"]' || ((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNS_ON) || '"ubuntu-24.04"') }}
     strategy:
       fail-fast: false
       matrix:

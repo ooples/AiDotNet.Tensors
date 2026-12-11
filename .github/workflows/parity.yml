@@ -40,11 +40,17 @@ env:
 jobs:
   ratchet:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNS_ON || '"ubuntu-latest"') }}
     # PyTorch is timed at its best: every execution mode, torch.compile included (see the parity job).
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # setup-dotnet installs into /usr/share/dotnet on Linux; a self-hosted runner installs into its home
+      # instead (kept between runs), as gpu-parity-pocl.yml does.
+      - name: SDK location (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: echo "DOTNET_INSTALL_DIR=$HOME/.dotnet" >> "$GITHUB_ENV"
 
       - name: Setup .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -136,12 +142,18 @@ jobs:
 
   parity:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNS_ON || '"ubuntu-latest"') }}
     # Every case times PyTorch in each mode it offers, torch.compile (default and max-autotune, with and without
     # channels_last) at both thread counts included, so a run compiles each network several times.
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # setup-dotnet installs into /usr/share/dotnet on Linux; a self-hosted runner installs into its home
+      # instead (kept between runs), as gpu-parity-pocl.yml does.
+      - name: SDK location (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: echo "DOTNET_INSTALL_DIR=$HOME/.dotnet" >> "$GITHUB_ENV"
 
       - name: Setup .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0

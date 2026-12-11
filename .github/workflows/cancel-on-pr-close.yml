@@ -16,9 +16,11 @@ permissions:
 
 jobs:
   cancel:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 5
     steps:
+      - name: Ensure CI tools (self-hosted runners may lack them)
+        uses: ooples/AiDotNet/.github/actions/ensure-ci-tools@b158d8d72a528f8c81f8930258e516ad8432abd7 # AiDotNet master
       - name: Cancel the pull request's queued and running runs
         shell: bash
         env:

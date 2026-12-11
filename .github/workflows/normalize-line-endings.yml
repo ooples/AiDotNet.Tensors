@@ -22,7 +22,7 @@ permissions:
 jobs:
   renormalize:
     name: Renormalize line endings and open PR
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 10
 
     steps:

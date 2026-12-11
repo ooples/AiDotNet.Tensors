@@ -38,18 +38,24 @@ permissions:
 
 jobs:
   offline-cubin-and-sass:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The repo-built tool runs after checkout; it must not find a token in .git/config.
           persist-credentials: false
 
+      # setup-dotnet installs into /usr/share/dotnet on Linux; a self-hosted runner installs into its home
+      # instead (kept between runs), as gpu-parity-pocl.yml does.
+      - name: SDK location (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: echo "DOTNET_INSTALL_DIR=$HOME/.dotnet" >> "$GITHUB_ENV"
+
       - name: Setup .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-          dotnet-quality: 'preview'
+          dotnet-quality: ${{ runner.environment == 'self-hosted' && 'ga' || 'preview' }}
 
       - name: Build the tool
         run: >-

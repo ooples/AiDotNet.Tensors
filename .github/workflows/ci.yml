@@ -30,7 +30,7 @@ permissions:
 jobs:
   changes:
     name: Changed paths
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 5
     outputs:
       ptx-capsule: ${{ steps.filters.outputs.ptx-capsule }}
@@ -56,6 +56,13 @@ jobs:
             scripts/ci/ci-changed-filters.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      # Hosted images let pip install into the system Python; a self-hosted Ubuntu 24.04 runner refuses
+      # (PEP 668, externally-managed-environment), so give it its own interpreter.
+      - name: Set up Python (self-hosted)
+        if: runner.environment == 'self-hosted'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       - id: filters
         env:
           GH_TOKEN: ${{ github.token }}
@@ -143,7 +150,7 @@ jobs:
     name: CUDA coverage upload
     needs: [cuda, build, gpu-parity-pocl]
     if: ${{ always() && (needs.cuda.result == 'success' || needs.cuda.result == 'failure') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNS_ON || '"ubuntu-latest"') }}
     permissions:
       contents: read
       actions: read
