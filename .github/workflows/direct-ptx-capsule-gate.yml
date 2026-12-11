@@ -38,7 +38,7 @@ permissions:
 
 jobs:
   offline-cubin-and-sass:
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNS_ON || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_LINUX_RUNS_ON || '["self-hosted","Linux","linux-ci"]') || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

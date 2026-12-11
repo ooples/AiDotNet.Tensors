@@ -42,7 +42,7 @@ jobs:
     # X.Y.Z") — same identical-code duplicate. Normal feature PRs and normal pushes to main still build
     # (head_ref is empty on push, so the release-please guard is a no-op there).
     if: "${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(main): release')) && !startsWith(github.head_ref, 'release-please--') }}"
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNS_ON || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_LINUX_RUNS_ON || '["self-hosted","Linux","linux-ci"]') || '"ubuntu-latest"') }}
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -377,7 +377,7 @@ jobs:
     # Skip on the release-please Release PR and on the release merge-commit push — same rationale as
     # the build job above (conditionally-skipped required checks report success to branch protection).
     if: "${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(main): release')) && !startsWith(github.head_ref, 'release-please--') }}"
-    runs-on: ${{ vars.AVX512_RUNNER || fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNS_ON || '"ubuntu-latest"') }}
+    runs-on: ${{ vars.AVX512_RUNNER || fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_LINUX_RUNS_ON || '["self-hosted","Linux","linux-ci"]') || '"ubuntu-latest"') }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
