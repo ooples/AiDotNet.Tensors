@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
@@ -19,7 +20,8 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 /// the CPU's mask (the counter-based AttentionDropoutMask hash) and give the CPU's output, statistics and gradients:
 /// the forward drops weights from P V only (the log-sum-exp stays pre-dropout) and scales by 1 / (1 - p), and the
 /// backward regenerates the mask, so dV = Z P dO and dS = P (Z dP - D). The reference is the fp64 CPU engine.
-/// CUDA, HIP and OpenCL run both their default and deterministic backward kernels; CUDA also runs its direct-PTX D64
+/// CUDA selects each NVRTC backward kernel in turn (tiled at tile 32 and 16, atomic, deterministic) and asserts the one
+/// that ran; HIP and OpenCL run their default and deterministic backward kernels. CUDA also runs its direct-PTX D64
 /// backward and the tensor-core FP16 flash forward.
 /// </summary>
 [Collection("DirectGpuSerial")]
@@ -34,6 +36,70 @@ public sealed class FlashAttentionDropoutGpuParityTests
         (2, 2, 33, 40, 64, false, true, 0.25, 13UL),
         (1, 2, 9, 9, 8, false, false, 0.0, 14UL),
     };
+
+    // Head dimension 96 takes CUDA's tile-16 tiled backward (TiledBackwardTile); the shared Cases all take tile 32.
+    private static readonly (int B, int H, int Sq, int Sk, int D, bool Causal, bool Bias, double Rate, ulong Seed)[] Tile16Cases =
+    {
+        (1, 2, 20, 27, 96, true, false, 0.35, 15UL),
+        (2, 1, 17, 19, 96, false, true, 0.2, 16UL),
+    };
+
+    // HIP and OpenCL record a failed start-up (as opposed to absent hardware) in InitializationState; that is a test
+    // failure carrying the recorded exception, never a skip.
+    private static HipBackend HipOrSkip()
+    {
+        var backend = new HipBackend();
+        if (backend.InitializationState == GpuBackendInitializationState.Failed)
+        {
+            var failure = backend.InitializationException;
+            backend.Dispose();
+            throw new InvalidOperationException("HIP was detected, but backend initialization failed.", failure);
+        }
+        if (!backend.IsAvailable)
+        {
+            backend.Dispose();
+            Skip.If(true, "HIP unavailable.");
+        }
+        return backend;
+    }
+
+    private static OpenClBackend OpenClOrSkip()
+    {
+        var backend = new OpenClBackend();
+        if (backend.InitializationState == GpuBackendInitializationState.Failed)
+        {
+            var failure = backend.InitializationException;
+            backend.Dispose();
+            throw new InvalidOperationException("OpenCL was detected, but backend initialization failed.", failure);
+        }
+        if (!backend.IsAvailable)
+        {
+            backend.Dispose();
+            Skip.If(true, "OpenCL unavailable.");
+        }
+        return backend;
+    }
+
+    // Runs a CUDA check with one NVRTC backward variant forced: the tiled kernels, or past them the deterministic or
+    // the atomic ones. Restores the determinism mode and the tiled switch.
+    private static void WithCudaBackwardVariant(CudaBackend backend, bool tiled, bool deterministic, Action run)
+    {
+        bool previousMode = AiDotNetEngine.DeterministicMode, previousTiled = backend.TiledFlashAttentionBackwardEnabled;
+        try
+        {
+            AiDotNetEngine.SetDeterministicMode(deterministic);
+            backend.TiledFlashAttentionBackwardEnabled = tiled;
+            run();
+        }
+        finally
+        {
+            AiDotNetEngine.SetDeterministicMode(previousMode);
+            backend.TiledFlashAttentionBackwardEnabled = previousTiled;
+        }
+    }
+
+    private static string? ExpectedCudaKernel(bool tiled, bool deterministic, int headDim) =>
+        tiled ? (headDim <= 64 ? "tiled_t32" : "tiled_t16") : deterministic ? "deterministic" : "atomic";
 
     private static float[] Values(int count, int salt)
     {
@@ -87,9 +153,15 @@ public sealed class FlashAttentionDropoutGpuParityTests
             $"{what}: worst scaled error {worst:E3} at {at} (expected {(at >= 0 ? expected[at] : 0)}, got {(at >= 0 ? actual[at] : 0)}).");
     }
 
-    private static void Verify(IDirectGpuBackend backend, string label)
+    private static void Verify(IDirectGpuBackend backend, string label) => Verify(backend, label, Cases, null);
+
+    // afterBackward sees each case that reaches the hand-written backward (dropout on or a bias; rate 0 without a bias
+    // takes the declared route) with its head dimension, so a caller can assert which kernel ran.
+    private static void Verify(IDirectGpuBackend backend, string label,
+        IEnumerable<(int B, int H, int Sq, int Sk, int D, bool Causal, bool Bias, double Rate, ulong Seed)> cases,
+        Action<string, int>? afterBackward)
     {
-        foreach (var (b, h, sq, sk, d, causal, hasBias, rate, seed) in Cases)
+        foreach (var (b, h, sq, sk, d, causal, hasBias, rate, seed) in cases)
         {
             string what = $"{label} B{b} H{h} Sq{sq} Sk{sk} D{d} causal={causal} bias={hasBias} p={rate}";
             float[] q = Values(b * h * sq * d, 1), k = Values(b * h * sk * d, 2), v = Values(b * h * sk * d, 3);
@@ -119,6 +191,7 @@ public sealed class FlashAttentionDropoutGpuParityTests
             backend.Fill(gv, 0f, b * h * sk * d);
             backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, b, h, sq, sk, d, scale, causal,
                 biasBuffer, biasStride, rate, seed);
+            if (rate > 0 || hasBias) afterBackward?.Invoke(what, d);
             AssertClose(expected.GradQuery, backend.DownloadBuffer(gq), 5e-4, what + " dQ");
             AssertClose(expected.GradKey, backend.DownloadBuffer(gk), 5e-4, what + " dK");
             AssertClose(expected.GradValue, backend.DownloadBuffer(gv), 5e-4, what + " dV");
@@ -165,7 +238,8 @@ public sealed class FlashAttentionDropoutGpuParityTests
         VerifyKeptKeyOverflow(backend, label + " Sk4", 1, 4, 1);
     }
 
-    private static void VerifyKeptKeyOverflow(IDirectGpuBackend backend, string label, int sq, int sk, int d)
+    private static void VerifyKeptKeyOverflow(IDirectGpuBackend backend, string label, int sq, int sk, int d,
+        Action<string>? afterBackward = null)
     {
         const double rate = 0.5;
         ulong seed = SeedKeepingOnlyKeyZero(rate);
@@ -188,6 +262,7 @@ public sealed class FlashAttentionDropoutGpuParityTests
         backend.Fill(gv, 0f, sk * d);
         backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, 1, 1, sq, sk, d,
             (float)(1.0 / Math.Sqrt(d)), false, null, 0, rate, seed);
+        afterBackward?.Invoke(label);
         float[] dq = backend.DownloadBuffer(gq), dk = backend.DownloadBuffer(gk), dv = backend.DownloadBuffer(gv);
         for (int i = 0; i < dq.Length; i++) Assert.True(dq[i] == 0f, $"{label} dQ[{i}] = {dq[i]}, expected exactly 0.");
         for (int i = 0; i < dk.Length; i++) Assert.True(dk[i] == 0f, $"{label} dK[{i}] = {dk[i]}, expected exactly 0.");
@@ -211,17 +286,36 @@ public sealed class FlashAttentionDropoutGpuParityTests
         }
     }
 
-    [SkippableFact]
-    public void Cuda_dropout_backward_keeps_an_overflowing_kept_key_finite()
-    { using var backend = new CudaBackend(); Skip.IfNot(backend.IsAvailable, "CUDA unavailable."); VerifyKeptKeyOverflowBothForms(backend, "CUDA"); }
+    // Every NVRTC backward kernel, each forced in turn and asserted: the tiled pair at tile 32 (head dimension 1) and
+    // tile 16 (head dimension 96), then the atomic and the deterministic kernels past the tiled ones.
+    [SkippableTheory]
+    [InlineData(true, false, 1)]
+    [InlineData(true, false, 96)]
+    [InlineData(false, false, 1)]
+    [InlineData(false, true, 1)]
+    [InlineData(false, false, 96)]
+    [InlineData(false, true, 96)]
+    public void Cuda_dropout_backward_keeps_an_overflowing_kept_key_finite(bool tiled, bool deterministic, int d)
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
+        string? kernel = ExpectedCudaKernel(tiled, deterministic, d);
+        void Ran(string what) => Assert.True(kernel == backend.LastFlashAttentionBackwardKernel,
+            $"{what}: expected the {kernel} backward, ran {backend.LastFlashAttentionBackwardKernel ?? "none"}.");
+        WithCudaBackwardVariant(backend, tiled, deterministic, () =>
+        {
+            VerifyKeptKeyOverflow(backend, $"CUDA {kernel} Sk2", 1, 2, d, Ran);
+            VerifyKeptKeyOverflow(backend, $"CUDA {kernel} Sk4", 1, 4, d, Ran);
+        });
+    }
 
     [SkippableFact]
     public void Hip_dropout_backward_keeps_an_overflowing_kept_key_finite()
-    { using var backend = new HipBackend(); Skip.IfNot(backend.IsAvailable, "HIP unavailable."); VerifyKeptKeyOverflowBothForms(backend, "HIP"); }
+    { using var backend = HipOrSkip(); VerifyKeptKeyOverflowBothForms(backend, "HIP"); }
 
     [SkippableFact]
     public void OpenCl_dropout_backward_keeps_an_overflowing_kept_key_finite()
-    { using var backend = new OpenClBackend(); Skip.IfNot(backend.IsAvailable, "OpenCL unavailable."); VerifyKeptKeyOverflowBothForms(backend, "OpenCL"); }
+    { using var backend = OpenClOrSkip(); VerifyKeptKeyOverflowBothForms(backend, "OpenCL"); }
 
     [SkippableFact]
     public void Metal_dropout_backward_keeps_an_overflowing_kept_key_finite()
@@ -241,16 +335,69 @@ public sealed class FlashAttentionDropoutGpuParityTests
 #if NET7_0_OR_GREATER
     [SkippableFact]
     public void WebGpu_dropout_backward_keeps_an_overflowing_kept_key_finite()
-    {
-        var backend = DawnHostedWebGpu.BackendOrNull();
-        Skip.If(backend is null || !backend.IsAvailable, "Dawn is not set up (AIDOTNET_WEBGPU_NODE_DIR).");
-        if (backend is not null) VerifyKeptKeyOverflow(backend, "WebGPU");
-    }
+    { var backend = DawnHostedWebGpu.BackendOrSkip(); VerifyKeptKeyOverflow(backend, "WebGPU"); }
 #endif
 
-    [SkippableFact]
-    public void Cuda_fused_attention_dropout_matches_cpu()
-    { using var backend = new CudaBackend(); Skip.IfNot(backend.IsAvailable, "CUDA unavailable."); VerifyBothBackwardForms(backend, "CUDA"); }
+    // Each NVRTC backward kernel forced in turn, with the one that ran asserted for every case that reaches it: the
+    // shared cases take tile 32 when tiled, Tile16Cases tile 16; past the tiled pair, the atomic and deterministic ones.
+    [SkippableTheory]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    public void Cuda_fused_attention_dropout_matches_cpu(bool tiled, bool deterministic, bool tile16Cases)
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
+        WithCudaBackwardVariant(backend, tiled, deterministic, () =>
+            Verify(backend, $"CUDA tiled={tiled} deterministic={deterministic}", tile16Cases ? Tile16Cases : Cases,
+                (what, d) =>
+                {
+                    string? kernel = ExpectedCudaKernel(tiled, deterministic, d);
+                    Assert.True(kernel == backend.LastFlashAttentionBackwardKernel,
+                        $"{what}: expected the {kernel} backward, ran {backend.LastFlashAttentionBackwardKernel ?? "none"}.");
+                }));
+    }
+
+    // Past gridDim.y's 65535 the tiled kernels (slice = blockIdx.y, no grid-stride loop) cannot launch, so 65536 slices
+    // with dropout must take a grid-striding kernel and still produce the CPU's gradients from the backend directly.
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Cuda_dropout_backward_past_the_grid_limit_takes_a_grid_striding_kernel(bool deterministic)
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
+        const int b = 4096, h = 16, s = 1, d = 8;
+        const double rate = 0.25;
+        const ulong seed = 21;
+        float[] q = Values(b * h * s * d, 1), k = Values(b * h * s * d, 2), v = Values(b * h * s * d, 3);
+        float[] gradOut = Values(b * h * s * d, 5);
+        var expected = Cpu(q, k, v, gradOut, null, b, h, s, s, d, false, rate, seed);
+        WithCudaBackwardVariant(backend, tiled: true, deterministic, () =>
+        {
+            using var qb = backend.AllocateBuffer(q);
+            using var kb = backend.AllocateBuffer(k);
+            using var vb = backend.AllocateBuffer(v);
+            using var gob = backend.AllocateBuffer(gradOut);
+            using var output = backend.AllocateBuffer(expected.Output.Select(x => (float)x).ToArray());
+            using var stats = backend.AllocateBuffer(expected.Stats.Select(x => (float)x).ToArray());
+            using var gq = backend.AllocateBuffer(b * h * s * d);
+            using var gk = backend.AllocateBuffer(b * h * s * d);
+            using var gv = backend.AllocateBuffer(b * h * s * d);
+            backend.Fill(gq, 0f, b * h * s * d);
+            backend.Fill(gk, 0f, b * h * s * d);
+            backend.Fill(gv, 0f, b * h * s * d);
+            backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, b, h, s, s, d,
+                (float)(1.0 / Math.Sqrt(d)), false, null, 0, rate, seed);
+            Assert.Equal(deterministic ? "deterministic" : "atomic", backend.LastFlashAttentionBackwardKernel);
+            AssertClose(expected.GradQuery, backend.DownloadBuffer(gq), 5e-4, "65536-slice dQ");
+            AssertClose(expected.GradKey, backend.DownloadBuffer(gk), 5e-4, "65536-slice dK");
+            AssertClose(expected.GradValue, backend.DownloadBuffer(gv), 5e-4, "65536-slice dV");
+        });
+    }
 
     // Past flash_attention_v2's MAX_HEAD_DIM (128) the kernel returns without writing; with dropout (or a bias) the
     // declared route is skipped, so the launch must refuse loudly rather than hand back unwritten buffers.
@@ -260,9 +407,9 @@ public sealed class FlashAttentionDropoutGpuParityTests
         const int b = 1, h = 1, s = 32, d = 160;
         const double rate = 0.25;
         const ulong seed = 3;
-        using (var backend = new CudaBackend())
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
         {
-            Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
             float[] q = Values(b * h * s * d, 1), k = Values(b * h * s * d, 2), v = Values(b * h * s * d, 3);
             using var qb = backend.AllocateBuffer(q);
             using var kb = backend.AllocateBuffer(k);
@@ -280,28 +427,43 @@ public sealed class FlashAttentionDropoutGpuParityTests
                 gq, gk, gv, b, h, s, s, d, scale, false, null, 0, rate, seed));
         }
 
-        // Construction failures fail the test: the CUDA backend already proved available above, and ordinary hardware
-        // absence reports through IsGpuAvailable.
-        using (var gpu = new DirectGpuTensorEngine())
+        // The engine runs on the very CUDA backend that refused above (not whatever backend discovery would pick), and
+        // the probe proves it attempted the CUDA forward and took its CPU fallback.
+        using (var direct = new DirectGpuEngine(backend, borrowsBackend: true))
+        using (var gpu = new DirectGpuTensorEngine(direct))
         {
-            Skip.IfNot(gpu.IsGpuAvailable, "No GPU available");
+            Assert.True(gpu.IsGpuAvailable, "The engine around the available CUDA backend reports no GPU.");
             var qt = new Tensor<float>(Values(b * h * s * d, 1), new[] { b, h, s, d });
             var kt = new Tensor<float>(Values(b * h * s * d, 2), new[] { b, h, s, d });
             var vt = new Tensor<float>(Values(b * h * s * d, 3), new[] { b, h, s, d });
             var expected = new CpuEngine().FlashAttention(qt, kt, vt, null, false, out _, null, rate, seed).ToArray()
                 .Select(x => (double)x).ToArray();
+            long fallbacksBefore = FallbackCount("FlashAttention: NotSupportedException");
             var actual = gpu.FlashAttention(qt, kt, vt, null, false, out _, null, rate, seed).ToArray();
+            Assert.Equal(fallbacksBefore + 1, FallbackCount("FlashAttention: NotSupportedException"));
             AssertClose(expected, actual, 1e-5, "CUDA D160 dropout output");
         }
     }
 
+    // "Nx op: Reason" entries of the process-wide fallback probe; counted before and after, never reset, because other
+    // collections may run concurrently.
+    private static long FallbackCount(string key)
+    {
+        foreach (string entry in GpuLaunchProbe.Fallbacks)
+        {
+            int x = entry.IndexOf("x ", StringComparison.Ordinal);
+            if (x > 0 && entry.Substring(x + 2) == key) return long.Parse(entry.Substring(0, x));
+        }
+        return 0;
+    }
+
     [SkippableFact]
     public void Hip_fused_attention_dropout_matches_cpu()
-    { using var backend = new HipBackend(); Skip.IfNot(backend.IsAvailable, "HIP unavailable."); VerifyBothBackwardForms(backend, "HIP"); }
+    { using var backend = HipOrSkip(); VerifyBothBackwardForms(backend, "HIP"); }
 
     [SkippableFact]
     public void OpenCl_fused_attention_dropout_matches_cpu()
-    { using var backend = new OpenClBackend(); Skip.IfNot(backend.IsAvailable, "OpenCL unavailable."); VerifyBothBackwardForms(backend, "OpenCL"); }
+    { using var backend = OpenClOrSkip(); VerifyBothBackwardForms(backend, "OpenCL"); }
 
     [SkippableFact]
     public void Metal_fused_attention_dropout_matches_cpu()
@@ -321,15 +483,13 @@ public sealed class FlashAttentionDropoutGpuParityTests
 #if NET7_0_OR_GREATER
     [SkippableFact]
     public void WebGpu_fused_attention_dropout_matches_cpu()
-    {
-        var backend = DawnHostedWebGpu.BackendOrNull();
-        Skip.If(backend is null || !backend.IsAvailable, "Dawn is not set up (AIDOTNET_WEBGPU_NODE_DIR).");
-        if (backend is not null) Verify(backend, "WebGPU");
-    }
+    { var backend = DawnHostedWebGpu.BackendOrSkip(); Verify(backend, "WebGPU"); }
 #endif
 
     // The engine end to end on whichever GPU backend it picks: the forward records the rate and seed with the node, so
-    // the tape's device backward regenerates the forward's mask and matches the CPU's gradients.
+    // the tape's device backward regenerates the forward's mask and matches the CPU's gradients. Each tape is bound to
+    // the engine under test, and in the GPU arm a device kernel that fails rethrows (ThrowOnGpuKernelFallback) instead
+    // of handing back CPU gradients that would make the comparison trivial; the CPU arm is the numerical reference.
     [SkippableFact]
     public void Engine_tape_gradients_through_fused_attention_dropout_match_cpu()
     {
@@ -338,7 +498,17 @@ public sealed class FlashAttentionDropoutGpuParityTests
         const int b = 2, h = 2, s = 24, d = 16;
         const double rate = 0.3;
         const ulong seed = 4242UL;
-        var gpu = Engine(engine, b, h, s, d, rate, seed);
+        float[][] gpu;
+        bool previousThrow = DirectGpuTensorEngine.ThrowOnGpuKernelFallback;
+        try
+        {
+            DirectGpuTensorEngine.ThrowOnGpuKernelFallback = true;
+            gpu = Engine(engine, b, h, s, d, rate, seed);
+        }
+        finally
+        {
+            DirectGpuTensorEngine.ThrowOnGpuKernelFallback = previousThrow;
+        }
         var cpu = Engine(new CpuEngine(), b, h, s, d, rate, seed);
         for (int i = 0; i < 4; i++)
             AssertClose(cpu[i].Select(x => (double)x).ToArray(), gpu[i], 5e-4, new[] { "output", "dQ", "dK", "dV" }[i]);
@@ -351,9 +521,11 @@ public sealed class FlashAttentionDropoutGpuParityTests
         var v = new Tensor<float>(Values(b * h * s * d, 3), new[] { b, h, s, d });
         var w = new Tensor<float>(Values(b * h * s * d, 5), new[] { b, h, s, d });
         using var tape = new GradientTape<float>();
+        tape.BindEngineIfUnset(engine);
         var output = engine.FlashAttention(q, k, v, null, true, out _, null, rate, seed);
         var loss = engine.ReduceSum(engine.TensorMultiply(output, w), null);
         var grads = tape.ComputeGradients(loss, new[] { q, k, v });
+        Assert.Same(engine, tape.Engine);
         return new[] { output.ToArray(), grads[q].ToArray(), grads[k].ToArray(), grads[v].ToArray() };
     }
 
@@ -364,10 +536,14 @@ public sealed class FlashAttentionDropoutGpuParityTests
     public void Engine_fp16_autocast_takes_the_ptx_flash_forward_with_dropout()
     {
         Skip.IfNot(DirectPtxRuntime.IsAvailable && CudaBackend.IsCudaAvailable, "Requires CUDA with NVRTC.");
-        using var engine = new DirectGpuTensorEngine();
-        Skip.IfNot(engine.IsGpuAvailable, "CUDA tensor engine is unavailable.");
-        var backend = Assert.IsType<CudaBackend>(engine.GetBackend());
+        // An explicitly owned CUDA backend, independent of GpuBackendOptions.BackendOrder, used directly for the dispatch
+        // count (no borrowed GetBackend, so no GPU-op lease is needed).
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA unavailable.");
         Skip.IfNot(backend.GetDirectPtxRuntime().ComputeCapabilityMajor >= 8, "The flash kernel needs compute capability 8.0+.");
+        using var direct = new DirectGpuEngine(backend, borrowsBackend: true);
+        using var engine = new DirectGpuTensorEngine(direct);
+        Assert.True(engine.IsGpuAvailable, "The engine around the available CUDA backend reports no GPU.");
         int[] shape = { 2, 4, 150, 64 };
         int n = shape.Aggregate(1, (x, y) => x * y);
         var q = new Tensor<float>(Values(n, 1), shape);
@@ -492,14 +668,10 @@ public sealed class FlashAttentionDropoutGpuParityTests
     [InlineData(128, true, false)]
     public void Ptx_flash_forward_fuses_the_dropout_mask(int d, bool causal, bool fp16Accumulate)
     {
-        DirectPtxRuntime runtime;
-        try { runtime = new DirectPtxRuntime(); }
-        catch (Exception ex) when (ex is DllNotFoundException or InvalidOperationException or NotSupportedException)
-        {
-            Skip.If(true, $"No CUDA device: {ex.Message}");
-            throw;
-        }
-        using (runtime)
+        // Absence is the driver check the assembly theory uses; a runtime that fails to construct on a present driver
+        // (a failed cuStreamCreate, say) fails the test.
+        Skip.IfNot(DirectPtxRuntime.IsAvailable, "Requires an NVIDIA CUDA driver and GPU.");
+        using (var runtime = new DirectPtxRuntime())
         {
             Skip.If(runtime.ComputeCapabilityMajor < 8, "Needs compute capability 8.0+.");
             using var kernel = new PtxFlashAttentionKernel(runtime, d, causal, fp16Accumulate, emitStats: true, dropout: true);
