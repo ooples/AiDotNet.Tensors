@@ -385,6 +385,32 @@ public sealed class FlashAttentionDropoutTests
         Check(double.MaxValue, 1.0);
     }
 
+    [Fact]
+    public void Backward_SingleSurvivingKeyWithLargeKey_HasZeroQueryAndKeyGradients()
+    {
+        // One key, kept: the output is k·V whatever Q and K are, so dQ and dK are exactly 0. With K = 1e20 any rounding
+        // mismatch between p·k·dP and p·dI (dI comes from the rounded output) is multiplied up into a huge gradient.
+        const double rate = 0.3;
+        ulong seed = 0;
+        for (; seed < 4096 && !new AttentionDropout(rate, seed).Keeps(0, 0, 0); seed++) { }
+        Assert.True(seed < 4096, "no seed keeps the only key");
+
+        void Check<T>(T zero, T big, T one)
+        {
+            var q = new Tensor<T>(new[] { zero }, new[] { 1, 1, 1, 1 });
+            var k = new Tensor<T>(new[] { big }, new[] { 1, 1, 1, 1 });
+            var v = new Tensor<T>(new[] { one }, new[] { 1, 1, 1, 1 });
+            var dO = new Tensor<T>(new[] { one }, new[] { 1, 1, 1, 1 });
+            var output = _engine.FlashAttention(q, k, v, 1.0, false, out var stats, null, rate, seed);
+            _engine.FlashAttentionBackward(dO, q, k, v, output, stats, 1.0, false,
+                out var gq, out var gk, out _, null, rate, seed);
+            Assert.Equal(0.0, gq.Cast<double>().ToArray()[0]);
+            Assert.Equal(0.0, gk.Cast<double>().ToArray()[0]);
+        }
+        Check(0f, 1e20f, 1f);
+        Check(0.0, 1e20, 1.0);
+    }
+
 #if NET5_0_OR_GREATER
     [Fact]
     public void HalfBackward_UsesDoublePrecisionStatistics()

@@ -629,6 +629,19 @@ fn la_lu(w: ptr<function, array<f32, 64>>, pv: ptr<function, array<i32, 8>>, n: 
     }
 }");
 
+    public static readonly string LaLowerTriangularInverse = Shader(new[] { "r:l", "rw:m" }, "batch: i32, n: i32", LaCommon + Main + @"
+    let n = p.n;
+    if (i >= p.batch * n) { return; }
+    let o = (i / n) * n * n; let j = i % n;
+    for (var r = 0; r < j; r++) { m[o + r * n + j] = 0.0; }
+    m[o + j * n + j] = 1.0 / l[o + j * n + j];
+    for (var r = j + 1; r < n; r++) {
+        var s = 0.0;
+        for (var k = j; k < r; k++) { s += l[o + r * n + k] * m[o + k * n + j]; }
+        m[o + r * n + j] = -s / l[o + r * n + r];
+    }
+}");
+
     public static readonly string LaTriangularSolveVector = Shader(new[] { "r:a", "r:rhs", "rw:x" }, "batch: i32, n: i32, upper: i32, unitDiagonal: i32", LaCommon + Main + @"
     let b = i; let n = p.n; let upper = p.upper; let unitDiagonal = p.unitDiagonal;
     if (b >= p.batch) { return; }
@@ -1522,6 +1535,7 @@ fn lstm_sig(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
     {
         [BatchExecutionCudaKernels.ChannelBiasLeaky] = ChannelBiasLeaky,
         [BatchExecutionCudaKernels.ChannelBiasResidual] = ChannelBiasResidual,
+        [BatchExecutionCudaKernels.FastWalshHadamardStage] = FastWalshHadamardStage,
         [ChannelBiasResidualOnlyName] = ChannelBiasResidualOnly,
         [BatchExecutionCudaKernels.GroupedConv2D] = GroupedConv2DShaders.Forward,
         [BatchExecutionCudaKernels.GroupedConv2DInputGrad] = GroupedConv2DShaders.InputGrad,
@@ -1550,6 +1564,7 @@ fn lstm_sig(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
         [BatchExecutionCudaKernels.LaSymmetrize] = LaSymmetrize, [BatchExecutionCudaKernels.LaLuSolve] = LaLuSolve,
         [BatchExecutionCudaKernels.LaLdlFactor] = LaLdlFactor, [BatchExecutionCudaKernels.LaLdlSolve] = LaLdlSolve,
         [BatchExecutionCudaKernels.LaSolveVector] = LaSolveVector, [BatchExecutionCudaKernels.LaTriangularSolveVector] = LaTriangularSolveVector,
+        [BatchExecutionCudaKernels.LaLowerTriangularInverse] = LaLowerTriangularInverse,
         [BatchExecutionCudaKernels.LaCholeskyBackwardLower] = LaCholeskyBackwardLower,
         [BatchExecutionCudaKernels.LaSolveBackwardVector] = LaSolveBackwardVector, [BatchExecutionCudaKernels.LaSvdReduced] = LaSvdReduced,
         [BatchExecutionCudaKernels.LaQrReduced] = LaQrReduced,

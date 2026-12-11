@@ -20,7 +20,7 @@ public static class BatchExecutionKernels
     /// The IExtendedLinalgBackend solvers, translated mechanically from the shared CUDA C so OpenCL runs the same
     /// code HIP and Metal run: kernel qualifiers, global pointers, the thread index and the float builtins.
     /// </summary>
-    private static readonly string SolverSource = TranslateSolvers(K.SolverSource + K.AttentionSource + K.LstmSource + K.GruSource + K.DecodeLinearSource + K.DirectConvSource + K.WeightNormSource + K.RfftMagnitudeSource + K.ChannelBiasLeakySource + K.GroupedConv2DSource + K.ChannelBiasResidualSource)
+    private static readonly string SolverSource = TranslateSolvers(K.SolverSource + K.AttentionSource + K.LstmSource + K.GruSource + K.DecodeLinearSource + K.DirectConvSource + K.WeightNormSource + K.RfftMagnitudeSource + K.ChannelBiasLeakySource + K.GroupedConv2DSource + K.ChannelBiasResidualSource + K.FastWalshHadamardSource)
         .Replace(TranslateSolvers(K.ChannelBiasLeakySource), GetChannelBiasLeakySource());
 
     // Keep the shared CUDA constant intact so all backends deduplicate the common module in CLR metadata.
@@ -267,14 +267,14 @@ __kernel void bx_fft_from_storage(__global const uint* words, __global float* de
         return new[]
         {
             K.RfftMagnitude, K.RfftMagnitudeSeed, K.RfftRealGradient,
-            K.ChannelBiasLeaky, K.ChannelBiasResidual,
+            K.ChannelBiasLeaky, K.ChannelBiasResidual, K.FastWalshHadamardStage,
             K.GroupedConv2D, K.GroupedConv2DInputGrad, K.GroupedConv2DKernelGrad,
             K.WeightNorm, K.WeightNormStats, K.WeightNormDirectionGrad, K.WeightNormGainGrad,
             "bx_full_reduce", "bx_reduce_max_backward", "bx_reduce_variance_backward", "bx_reduce_log_variance",
             "bx_reduce_log_variance_backward", "bx_sincos", "bx_slice_axis", "bx_set_slice_axis",
             "bx_crop_2d_backward", "bx_sparsemax", "bx_mse_loss_rows", "bx_meshgrid2d",
             "bx_fft_chirp", "bx_fft_bluestein_pre", "bx_fft_cmul", "bx_fft_bluestein_post", "bx_fft_to_storage", "bx_fft_from_storage",
-            K.LaSymmetrize, K.LaLuSolve, K.LaLdlFactor, K.LaLdlSolve, K.LaSolveVector, K.LaTriangularSolveVector,
+            K.LaSymmetrize, K.LaLuSolve, K.LaLdlFactor, K.LaLdlSolve, K.LaSolveVector, K.LaTriangularSolveVector, K.LaLowerTriangularInverse,
             K.LaCholeskyBackwardLower, K.LaSolveBackwardVector, K.LaSvdReduced, K.LaQrReduced,
             K.FaLse, K.FaOut, K.FaDelta, K.FaDq, K.FaDk, K.FaDv,
             K.StridedViewCopy, K.LstmGates, K.LstmCell, K.LstmCellBackward, K.LstmHiddenBackward, K.LstmInputGrad, K.LstmWeightIhGrad,

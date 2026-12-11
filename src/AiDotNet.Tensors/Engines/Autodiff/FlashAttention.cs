@@ -997,12 +997,14 @@ public static class FlashAttention<T> where T : unmanaged
                                 {
                                     // A dropped key's dP is zero by definition; its dot product is never formed, so an
                                     // overflowing dO·V cannot turn into Inf·0 = NaN. dS still runs: -p·dI is the softmax
-                                    // contribution of the other keys. A kept key's keep scale meets the probability
-                                    // first, in double: k·dO·V alone can overflow where p·k·dO·V - p·dI is in range.
-                                    double pkdP = dropout.Keeps(b, qStart + ii, kStart + jj)
-                                        ? (double)p * dropout.KeepScale * FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv)
-                                        : 0.0;
-                                    dS = (float)((pkdP - (double)p * dI) * scale);
+                                    // contribution of the other keys. A kept key's float keep scale meets the probability
+                                    // first: k·dO·V alone can overflow where p·k·dO·V - p·dI is in range. Both terms stay
+                                    // in float, like dI (formed from the float output), so they cancel exactly when the
+                                    // output does not depend on the key (one surviving key: dS must be 0, not a rounding
+                                    // residue that a large K or Q would multiply up).
+                                    float pk = dropout.Keeps(b, qStart + ii, kStart + jj) ? p * (float)dropout.KeepScale : 0f;
+                                    float pkdP = pk > 0f ? pk * FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv) : 0f;
+                                    dS = (pkdP - p * dI) * scale;
                                 }
                                 if (dS == 0f) continue;
                                 float* kRowPtr = pK + kBase + (kStart + jj) * headDim;

@@ -146,12 +146,19 @@ public sealed class TensorOpsGpuCpuParitySweepTests : IClassFixture<DirectGpuTen
         return baseT.Transpose(perm);
     }
 
+    // Non-tensor arguments whose default no sweep shape satisfies. FWHT's default 64-wide block divides none of the
+    // sweep's axes; a 4-wide block runs on [2, 3, 4] (contiguous and strided), and the CPU rejects the other shapes.
+    private static readonly Dictionary<(string Op, string Parameter), object> ArgOverrides = new()
+    {
+        [("TensorFastWalshHadamard", "blockSize")] = 4,
+    };
+
     private static object?[] Args(MethodInfo m, int[] shape, bool strided)
     {
         int salt = 1;
         return m.GetParameters().Select(p => p.ParameterType == typeof(Tensor<float>)
             ? (object)Make(shape, salt++, strided)
-            : p.DefaultValue).ToArray();
+            : ArgOverrides.TryGetValue((m.Name, p.Name!), out var value) ? value : p.DefaultValue).ToArray();
     }
 
     /// <summary>The CPU engine's rejection of an input it does not take: an argument or shape error, not a fault.</summary>

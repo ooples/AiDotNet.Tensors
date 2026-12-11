@@ -44,7 +44,10 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             k.SetArg(3, batchCount);
             k.SetArg(4, n);
             k.SetArg(5, upper ? 1 : 0);
+            // The kernel strides every loop over its group, so any size works: stay within what this compiled kernel
+            // allows on the device (a smaller CL_KERNEL_WORK_GROUP_SIZE would reject the enqueue).
             int local = LinalgLocal(n);
+            while (local > 1 && (ulong)local > k.MaxWorkGroupSize) local >>= 1;
             k.Execute1D(batchCount * local, local);
         }
 

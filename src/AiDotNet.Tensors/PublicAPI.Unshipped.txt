@@ -2569,3 +2569,36 @@ virtual AiDotNet.Tensors.Engines.Gpu.DelegatingGpuBackend.FlashAttentionV2(AiDot
 *REMOVED*AiDotNet.Tensors.Engines.DirectGpu.Vulkan.VulkanBackend.FlashAttentionBackward(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! gradOutput, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! query, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! key, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! value, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! output, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! softmaxStats, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! gradQuery, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! gradKey, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! gradValue, int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer? attentionBias = null, int biasBatchStride = 0) -> void
 *REMOVED*AiDotNet.Tensors.Engines.DirectGpu.Vulkan.VulkanBackend.FlashAttentionV2(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! query, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! key, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! value, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! output, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! softmaxStats, int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer? attentionBias = null, int biasBatchStride = 0) -> void
 AiDotNet.Tensors.Engines.Export.ProgramArg.SymbolicIsWide.get -> bool
+AiDotNet.Tensors.Engines.IEngine.TensorFastWalshHadamard<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! input, int blockSize = 64, int axis = -1) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!
+virtual AiDotNet.Tensors.Engines.CpuEngine.TensorFastWalshHadamard<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! input, int blockSize = 64, int axis = -1) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!
+override AiDotNet.Tensors.Engines.DirectGpuTensorEngine.TensorFastWalshHadamard<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! input, int blockSize = 64, int axis = -1) -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!
+AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>
+AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.BeginStep() -> void
+AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.Dispose() -> void
+AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.EndStep() -> void
+AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.LayerStatisticsCapture(int sampledRows, int seed) -> void
+AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.RequestOutputGram(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! weight) -> void
+AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.SampledRowsPerLayer.get -> int
+AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.Statistics.get -> System.Collections.Generic.IReadOnlyDictionary<AiDotNet.Tensors.LinearAlgebra.Tensor<T>!, AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>!>!
+AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.StepIndex.get -> long
+AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.Watch(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! weight) -> void
+AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.TryWatch(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! weight) -> bool
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.InputRows.get -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>?
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.OutputGradientGram.get -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>?
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.PreActivationGradientRows.get -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>?
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.PreActivationRows.get -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>?
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.RowScale.get -> double
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.SampledRows.get -> int
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.Step.get -> long
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.TotalRows.get -> int
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.Weight.get -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>!
+AiDotNet.Tensors.Engines.Autodiff.TapeStepContext<T>.LayerStatistics.get -> AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>?
+AiDotNet.Tensors.Engines.Autodiff.TapeStepContext<T>.LayerStatistics.set -> void
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.Activation.get -> AiDotNet.Tensors.Engines.FusedActivationType
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.ActivationDerivativeRows.get -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>?
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.Feeder.get -> AiDotNet.Tensors.LinearAlgebra.Tensor<T>?
+AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.LayerStatisticsCapture(double sampleFraction, int minimumRows, int seed) -> void
+AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.SampleFraction.get -> double?
+AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.CaptureCount.get -> int
+static AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.RegisterAlias(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! copy, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! original) -> void

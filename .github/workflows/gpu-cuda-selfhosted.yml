@@ -1211,7 +1211,7 @@ jobs:
         exit 0
     # The CUDA step-time ratchets: each network's ours/PyTorch step ratio on this machine class may not rise above the
     # one recorded in parity/head-to-head-baseline.json. PyTorch compiles each network in every mode for up to an hour
-    # (the runner's RunnerTimeout), far past a pull request's budget and the 15-minute hang blame, so they run nightly
+    # (each HeadToHeadGpuNetworkTests case's xUnit timeout, 61 minutes, less a minute for the harness), far past a pull request's budget and the 15-minute hang blame, so they run nightly
     # and on dispatch on the RTX 3080 only (the SM86 job's limit is 720 minutes for it: at most about 337 minutes
     # before this step, counting both quiet-GPU waits, 360 in it, and the upload). They run only after every earlier step passed, so a red night does
     # not hold the shared runner for hours more. A deferral (no baseline for the machine class, a torch that cannot reach

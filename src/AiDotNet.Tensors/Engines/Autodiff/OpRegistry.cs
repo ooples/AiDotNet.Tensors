@@ -54,6 +54,8 @@ internal static class OpRegistry
 
         // Quantiles: backward to the two order statistics read (CpuEngine.TorchCreation)
         "TensorQuantile", "TensorNanQuantile",
+        // Normalized block Fast Walsh-Hadamard Transform: self-adjoint orthogonal butterfly (CpuEngine.FastWalshHadamard)
+        "TensorFastWalshHadamard",
 
         // torch.special / element-wise parity ops (backward from the derivative, CpuEngine.TorchSpecial)
         "TensorErf", "TensorLogit", "TensorSinc", "TensorDeg2Rad",

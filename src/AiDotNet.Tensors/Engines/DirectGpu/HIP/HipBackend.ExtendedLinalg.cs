@@ -4,8 +4,14 @@ using P = AiDotNet.Tensors.Engines.DirectGpu.PortableExtendedLinalg;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.HIP;
 
-public sealed partial class HipBackend : IExtendedLinalgBackend
+public sealed partial class HipBackend : IExtendedLinalgBackend, ITriangularInverseBackend
 {
+    bool ITriangularInverseBackend.TryLinalgLowerTriangularInverse(IGpuBuffer lower, IGpuBuffer inverse, int batchCount, int n)
+    {
+        P.LowerTriangularInverse(LaunchBatch, lower, inverse, batchCount, n);
+        return true;
+    }
+
     void IExtendedLinalgBackend.LinalgQrReducedDirect(IGpuBuffer input, IGpuBuffer q, IGpuBuffer r, int batchCount, int m, int n)
         => P.QrReduced(this, LaunchBatch, input, q, r, batchCount, m, n);
 

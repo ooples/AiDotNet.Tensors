@@ -79,6 +79,13 @@ public sealed class TapeStepContext<T>
     public ParameterBuffer<T>? ParameterBuffer { get; }
 
     /// <summary>
+    /// Per-layer statistics (sampled layer inputs, pre-activations and pre-activation gradients) captured during
+    /// this step's backward, for Kronecker-factored optimizers. Null unless the training loop attached a
+    /// <see cref="LayerStatisticsCapture{T}"/> because the optimizer asked for one.
+    /// </summary>
+    public LayerStatisticsCapture<T>? LayerStatistics { get; set; }
+
+    /// <summary>
     /// Number of times <see cref="Reevaluate"/> has been called. Used for profiling
     /// and to detect excessive line search iterations.
     /// </summary>

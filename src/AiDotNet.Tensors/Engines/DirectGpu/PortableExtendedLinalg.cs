@@ -85,6 +85,14 @@ internal static class PortableExtendedLinalg
             unitDiagonal ? 1 : 0);
     }
 
+    /// <summary>M = L⁻¹ for each lower-triangular n×n slice, one thread per column (any n).</summary>
+    public static void LowerTriangularInverse(PortableGenericFft.Launcher launch, IGpuBuffer lower, IGpuBuffer inverse,
+        int batchCount, int n)
+    {
+        if (!Validate(batchCount, n)) return;
+        launch(K.LaLowerTriangularInverse, checked(batchCount * n), lower, inverse, batchCount, n);
+    }
+
     public static void CholeskyBackwardLower(PortableGenericFft.Launcher launch, IGpuBuffer factor,
         IGpuBuffer gradOutput, IGpuBuffer gradInput, int batchCount, int n)
     {

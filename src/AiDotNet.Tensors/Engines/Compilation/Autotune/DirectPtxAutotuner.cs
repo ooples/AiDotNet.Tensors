@@ -179,6 +179,16 @@ internal sealed class DirectPtxAutotunerOptions
 
     /// <summary>Optional explicit disk file path for JSON persistence.</summary>
     public string? PersistenceFilePath { get; init; }
+
+    /// <summary>
+    /// Monotonic timestamp source used to time each measured launch. Defaults to
+    /// <see cref="Stopwatch.GetTimestamp"/>; a deterministic clock can be supplied so winner selection does not
+    /// depend on wall-clock scheduling noise (GC pauses, preemption on loaded hosts).
+    /// </summary>
+    public Func<long> TimestampSource { get; init; } = Stopwatch.GetTimestamp;
+
+    /// <summary>Ticks per second of <see cref="TimestampSource"/>. Defaults to <see cref="Stopwatch.Frequency"/>.</summary>
+    public long TimestampFrequency { get; init; } = Stopwatch.Frequency;
 }
 
 /// <summary>
@@ -201,6 +211,10 @@ internal sealed class DirectPtxAutotuner
             throw new ArgumentOutOfRangeException(nameof(options), "WarmupRuns must be non-negative.");
         if (_options.MeasuredRuns < 1)
             throw new ArgumentOutOfRangeException(nameof(options), "MeasuredRuns must be at least 1.");
+        if (_options.TimestampSource is null)
+            throw new ArgumentException("TimestampSource cannot be null.", nameof(options));
+        if (_options.TimestampFrequency <= 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "TimestampFrequency must be positive.");
 
         _vendorProvider = vendorProvider;
         TryLoadFromDisk();
@@ -271,7 +285,7 @@ internal sealed class DirectPtxAutotuner
             for (int c = 0; c < allCandidates.Count; c++)
             {
                 var candidate = allCandidates[c];
-                double medianUs = MeasureCandidateMedianMicroseconds(candidate, _options.WarmupRuns, _options.MeasuredRuns);
+                double medianUs = MeasureCandidateMedianMicroseconds(candidate, _options);
 
                 if (candidate.Origin == TunedKernelOrigin.Vendor)
                 {
@@ -358,9 +372,11 @@ internal sealed class DirectPtxAutotuner
 
     private static double MeasureCandidateMedianMicroseconds(
         AutotuneExecutableCandidate candidate,
-        int warmupRuns,
-        int measuredRuns)
+        DirectPtxAutotunerOptions options)
     {
+        int warmupRuns = options.WarmupRuns;
+        int measuredRuns = options.MeasuredRuns;
+        Func<long> timestamp = options.TimestampSource;
         for (int w = 0; w < warmupRuns; w++)
         {
             candidate.Execute();
@@ -368,13 +384,13 @@ internal sealed class DirectPtxAutotuner
         candidate.SynchronizeDevice?.Invoke();
 
         var samples = new double[measuredRuns];
-        double ticksToMicroseconds = 1_000_000.0 / Stopwatch.Frequency;
+        double ticksToMicroseconds = 1_000_000.0 / options.TimestampFrequency;
         for (int m = 0; m < measuredRuns; m++)
         {
-            long t0 = Stopwatch.GetTimestamp();
+            long t0 = timestamp();
             candidate.Execute();
             candidate.SynchronizeDevice?.Invoke();
-            long t1 = Stopwatch.GetTimestamp();
+            long t1 = timestamp();
             samples[m] = (t1 - t0) * ticksToMicroseconds;
         }
 
