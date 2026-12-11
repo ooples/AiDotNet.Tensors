@@ -1071,7 +1071,9 @@ public static class FlashAttention<T> where T : unmanaged
             float score = FlashAttentionFloatSimd.DotProduct(qRow, kSlice + j * headDim, headDim) * scale;
             if (bias is not null) score += bias[biasRow + j];
             float p = MathF.Exp(score - lse);
-            if (!(p > 0f)) continue;   // exp underflowed to 0 (p is never negative)
+            // exp underflowed to 0 (p is never negative). A NaN p (NaN inputs) is kept, so it propagates into D as the
+            // fast path propagates it, rather than the fallback quietly dropping it.
+            if (p <= 0f) continue;
             D += (double)(p * keep) * WideDot(dORow, vSlice + j * Dv, Dv);
         }
         return D;
@@ -1251,7 +1253,8 @@ public static class FlashAttention<T> where T : unmanaged
     {
         double max = 0.0;
         for (int i = start; i < start + count; i++) max = Math.Max(max, Math.Abs(x[i]));
-        if (!(max > 0.0) || double.IsInfinity(max)) return 0;   // all zero, or NaN
+        // All zero, NaN or infinite: no scaling; a NaN or infinite operand then propagates through the dots unchanged.
+        if (max <= 0.0 || double.IsNaN(max) || double.IsInfinity(max)) return 0;
         int e = (int)((BitConverter.DoubleToInt64Bits(max) >> 52) & 0x7FF) - 1023;
         return Math.Max(e, -1022);
     }

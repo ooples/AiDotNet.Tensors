@@ -485,6 +485,40 @@ public sealed class FlashAttentionDropoutTests
     }
 
     [Fact]
+    public void Backward_WideFallbacks_PropagateANaNInput()
+    {
+        // A NaN in the inputs must reach the gradients through the range fallbacks as it does through the fast path,
+        // not be dropped by a fallback's zero test. Double: dO = [1e300, NaN] makes dO·V overflow (fallback) and the
+        // row's largest-magnitude scan meet NaN. Float: K = [0, NaN] with dO·V overflowing makes the fallback's
+        // probabilities NaN for the second key.
+        const double rate = 0.5;
+        const ulong seed = 2;
+        Assert.True(new AttentionDropout(rate, seed).Keeps(0, 0, 0), "seed 2 must keep key 0");
+        var qd = new Tensor<double>(new[] { 0.0, 0.0 }, new[] { 1, 1, 1, 2 });
+        var kd = new Tensor<double>(new[] { 1.0, 0.0 }, new[] { 1, 1, 1, 2 });
+        var vd = new Tensor<double>(new[] { 1e100, 1.0 }, new[] { 1, 1, 1, 2 });
+        var dOd = new Tensor<double>(new[] { 1e300, double.NaN }, new[] { 1, 1, 1, 2 });
+        var od = _engine.FlashAttention(qd, kd, vd, 1.0, false, out var sd, null, rate, seed);
+        _engine.FlashAttentionBackward(dOd, qd, kd, vd, od, sd, 1.0, false, out var gqd, out _, out _, null, rate, seed);
+        Assert.True(double.IsNaN(gqd.ToArray()[0]), $"double dQ = {gqd.ToArray()[0]}, expected NaN");
+
+        ulong both = 0;
+        for (; both < 4096; both++)
+        {
+            var drop = new AttentionDropout(rate, both);
+            if (drop.Keeps(0, 0, 0) && drop.Keeps(0, 0, 1)) break;
+        }
+        Assert.True(both < 4096, "no seed keeps both keys");
+        var qf = new Tensor<float>(new[] { 1f }, new[] { 1, 1, 1, 1 });
+        var kf = new Tensor<float>(new[] { 0f, float.NaN }, new[] { 1, 1, 2, 1 });
+        var vf = new Tensor<float>(new[] { 1e38f, 0f }, new[] { 1, 1, 2, 1 });
+        var dOf = new Tensor<float>(new[] { 10f }, new[] { 1, 1, 1, 1 });
+        var of = _engine.FlashAttention(qf, kf, vf, 1.0, false, out var sf, null, rate, both);
+        _engine.FlashAttentionBackward(dOf, qf, kf, vf, of, sf, 1.0, false, out var gqf, out _, out _, null, rate, both);
+        Assert.True(float.IsNaN(gqf.ToArray()[0]), $"float dQ = {gqf.ToArray()[0]}, expected NaN");
+    }
+
+    [Fact]
     public void Forward_Double_KeepScaleMeetsAnUnderflowingWeightedProduct()
     {
         // Q = [1], K = [-744, 0], V = [0.25, 0], scale 1, rate 0.5, seed 4: only key 0 survives. V is normal, so the

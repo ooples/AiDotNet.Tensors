@@ -461,24 +461,21 @@ public sealed class FlashAttentionDropoutGpuParityTests
     // Every recorded fallback of the FlashAttention forward ("FlashAttention: <reason>"), whatever the reason.
     private static long FlashAttentionForwardFallbacks()
     {
-        long total = 0;
-        foreach (string entry in GpuLaunchProbe.Fallbacks)
-        {
-            int x = entry.IndexOf("x ", StringComparison.Ordinal);
-            if (x > 0 && entry.Substring(x + 2).StartsWith("FlashAttention:", StringComparison.Ordinal))
-                total += long.Parse(entry.Substring(0, x));
-        }
-        return total;
+        return ParsedFallbacks().Where(f => f.Key.StartsWith("FlashAttention:", StringComparison.Ordinal)).Sum(f => f.Count);
     }
 
     private static long FallbackCount(string key)
     {
-        foreach (string entry in GpuLaunchProbe.Fallbacks)
-        {
-            int x = entry.IndexOf("x ", StringComparison.Ordinal);
-            if (x > 0 && entry.Substring(x + 2) == key) return long.Parse(entry.Substring(0, x));
-        }
-        return 0;
+        return ParsedFallbacks().Where(f => f.Key == key).Sum(f => f.Count);
+    }
+
+    // The probe's "Nx key" entries as (key, count).
+    private static IEnumerable<(string Key, long Count)> ParsedFallbacks()
+    {
+        return GpuLaunchProbe.Fallbacks
+            .Select(entry => (Entry: entry, At: entry.IndexOf("x ", StringComparison.Ordinal)))
+            .Where(e => e.At > 0)
+            .Select(e => (e.Entry.Substring(e.At + 2), long.Parse(e.Entry.Substring(0, e.At))));
     }
 
     [SkippableFact]

@@ -88,9 +88,8 @@ public class PerSampleTapeGcChurnTests
                 var loss = engine.ReduceMean(engine.TensorMultiply(diff, diff), new[] { 0, 1 }, keepDims: false);
                 grads = tape.ComputeGradients(loss, parameters);
             }
-            foreach (var p in parameters)
-                if (grads.TryGetValue(p, out var g))
-                    engine.TensorSubtractInPlace(p, engine.TensorMultiplyScalar(g, 0.01));
+            foreach (var p in parameters.Where(grads.ContainsKey))
+                engine.TensorSubtractInPlace(p, engine.TensorMultiplyScalar(grads[p], 0.01));
         }
     }
 
@@ -245,10 +244,10 @@ public class PerSampleTapeGcChurnTests
                 if (open.GetGenericArguments().Length != 1) continue;
                 try { type = open.MakeGenericType(typeof(double)); } catch (ArgumentException) { continue; }
             }
-            foreach (var field in type.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
+            foreach (var field in type.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+                         .Where(f => !f.FieldType.IsGenericParameter && f.FieldType.IsGenericType
+                                     && f.FieldType.GetGenericTypeDefinition() == typeof(ConditionalWeakTable<,>)))
             {
-                if (field.FieldType.IsGenericParameter || !field.FieldType.IsGenericType) continue;
-                if (field.FieldType.GetGenericTypeDefinition() != typeof(ConditionalWeakTable<,>)) continue;
                 object table;
                 try { table = field.GetValue(null); } catch (TargetInvocationException) { continue; }
                 if (table is not IEnumerable entries) continue;

@@ -640,9 +640,7 @@ public sealed class TensorArena : IDisposable
     internal static bool IsArenaIssued(Array array)
     {
         if (s_issuedArrays.TryGetValue(array, out _)) return true;
-        foreach (var weak in Volatile.Read(ref s_localIssuers))
-            if (weak.TryGetTarget(out var arena) && arena.IsLocallyIssued(array)) return true;
-        return false;
+        return LocalIssuers().Any(arena => arena.IsLocallyIssued(array));
     }
 
     // When true, Dispose returns this arena's scratch/ring backing arrays to the
@@ -865,21 +863,15 @@ public sealed class TensorArena : IDisposable
         }
         if (((LinearAlgebra.IBackingArraySource)tensor).TryGetBackingArray(out var localBacking) && localBacking is not null)
         {
-            foreach (var owner in LocalIssuers().Where(o => o.IsLocallyIssued(localBacking)))
-            {
-                if (visited is not null && !visited.Add(owner)) continue;
+            foreach (var owner in LocalIssuers().Where(o => o.IsLocallyIssued(localBacking) && (visited is null || visited.Add(o))))
                 owner.ExtractExistingTensor(tensor, keepPinned: false);
-            }
         }
         if (((LinearAlgebra.IBackingArraySource)tensor).TryGetBackingArray(out var backing)
             && backing is not null
             && s_issuedArrays.TryGetValue(backing, out var chain))
         {
-            foreach (var owner in chain.SnapshotLive())
-            {
-                if (visited is not null && !visited.Add(owner)) continue;
+            foreach (var owner in chain.SnapshotLive().Where(o => visited is null || visited.Add(o)))
                 owner.ExtractExistingTensor(tensor, keepPinned: false);
-            }
         }
     }
 
