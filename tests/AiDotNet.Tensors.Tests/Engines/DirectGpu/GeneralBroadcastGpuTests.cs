@@ -39,6 +39,8 @@ public sealed class GeneralBroadcastGpuTests : IClassFixture<DirectGpuTensorEngi
         [new[] { 2, 1, 4, 1 }, new[] { 1, 3, 1, 5 }], // alternating axes on both sides
         [new[] { 1 }, new[] { 3, 4 }],                // scalar-like operand first
         [new[] { 6, 4, 3 }, new[] { 1, 1, 1 }],       // every axis broadcast (inner extent 1)
+        [new[] { 6, 4 }, System.Array.Empty<int>()], // 0-d scalar operand (a full reduction's result)
+        [System.Array.Empty<int>(), new[] { 6, 4 }],
     ];
 
     [SkippableTheory]
@@ -86,6 +88,9 @@ public sealed class GeneralBroadcastGpuTests : IClassFixture<DirectGpuTensorEngi
         [new[] { 5, 2, 8, 1 }, new[] { 8, 1 }],
         [new[] { 1, 8 }, new[] { 1, 1 }],
         [new[] { 1, 1 }, new[] { 3, 8 }],
+        [new[] { 9, 9 }, System.Array.Empty<int>()],  // 0-d device scalar: scaled on the device, never read back
+        [System.Array.Empty<int>(), new[] { 9, 9 }],
+        [new[] { 9, 9 }, new[] { 1 }],
     ];
 
     [SkippableTheory]

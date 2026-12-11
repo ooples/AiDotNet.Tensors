@@ -135,6 +135,14 @@ public static partial class OpParityRegistry
         yield return new OpCase("TensorQuantile[4,9;q0.75;all]", "reduction",
             e => e.TensorQuantile(quant.F(), 0.75), e => e.TensorQuantile(quant.D(), 0.75),
             ParityTol.Accum(1e-5), opMethod: "TensorQuantile", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+        // The normalized block Walsh-Hadamard transform: each output is a signed sum of blockSize inputs, scaled once.
+        var fwht = OpInput.Rand(9433, new[] { 6, 32 }, -3.0, 3.0);
+        yield return new OpCase("TensorFastWalshHadamard[6,32;b8;-1]", "arithmetic",
+            e => e.TensorFastWalshHadamard(fwht.F(), 8), e => e.TensorFastWalshHadamard(fwht.D(), 8),
+            ParityTol.Accum(1e-5), opMethod: "TensorFastWalshHadamard");
+        yield return new OpCase("TensorFastWalshHadamard[6,32;b2;ax0]", "arithmetic",
+            e => e.TensorFastWalshHadamard(fwht.F(), 2, 0), e => e.TensorFastWalshHadamard(fwht.D(), 2, 0),
+            ParityTol.Accum(1e-5), opMethod: "TensorFastWalshHadamard");
         var soft = OpInput.Rand(9432, new[] { 4, 16 }, -4.0, 4.0);
         yield return new OpCase("TensorSoftmin[4,16;-1]", "activation",
             e => e.TensorSoftmin(soft.F()), e => e.TensorSoftmin(soft.D()), ParityTol.Accum(1e-5), opMethod: "TensorSoftmin");

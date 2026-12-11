@@ -22,13 +22,13 @@ internal static partial class BatchExecutionCudaKernels
     public const int BroadcastAdd = 0, BroadcastMul = 1;
     public const int GateGlu = 0, GateGeGlu = 1, GateReGlu = 2, GateSwiGlu = 3;
 
-    public static string GetSource() => CoreSource + SolverSource + AttentionSource + LstmSource + GruSource + DecodeLinearSource + DirectConvSource + WeightNormSource + RfftMagnitudeSource + ChannelBiasLeakySource + GroupedConv2DSource + ChannelBiasResidualSource;
+    public static string GetSource() => CoreSource + SolverSource + AttentionSource + LstmSource + GruSource + DecodeLinearSource + DirectConvSource + WeightNormSource + RfftMagnitudeSource + ChannelBiasLeakySource + GroupedConv2DSource + ChannelBiasResidualSource + FastWalshHadamardSource;
 
     private static string CoreSource => KernelSourceResources.Read("BatchExecution.core.c");
 
     public static string[] GetKernelNames() => new[]
     {
-        ChannelBiasLeaky, ChannelBiasResidual,
+        ChannelBiasLeaky, ChannelBiasResidual, FastWalshHadamardStage,
         GroupedConv2D, GroupedConv2DInputGrad, GroupedConv2DKernelGrad,
         RfftMagnitude, RfftMagnitudeSeed, RfftRealGradient,
         WeightNorm, WeightNormStats, WeightNormDirectionGrad, WeightNormGainGrad,
@@ -38,7 +38,7 @@ internal static partial class BatchExecutionCudaKernels
         "bx_linspace", "bx_diag", "bx_extract_diag", "bx_triangular_mask", "bx_index_select", "bx_row_loss",
         "bx_dropout_mask", "bx_gaussian_noise", "bx_gumbel_softmax", "bx_batch_outer_product", "bx_meshgrid2d", "bx_fft_chirp", "bx_fft_bluestein_pre",
         "bx_fft_cmul", "bx_fft_bluestein_post", "bx_fft_to_storage", "bx_fft_from_storage", "bx_fft_bit_reverse", "bx_fft_butterfly",
-        LaSymmetrize, LaLuSolve, LaLdlFactor, LaLdlSolve, LaSolveVector, LaTriangularSolveVector, LaCholeskyBackwardLower,
+        LaSymmetrize, LaLuSolve, LaLdlFactor, LaLdlSolve, LaSolveVector, LaTriangularSolveVector, LaLowerTriangularInverse, LaCholeskyBackwardLower,
         LaSolveBackwardVector, LaSvdReduced, LaQrReduced, FaLse, FaOut, FaDelta, FaDq, FaDk, FaDv,
         StridedViewCopy, LstmGates, LstmCell, LstmCellBackward, LstmHiddenBackward, LstmInputGrad, LstmWeightIhGrad, LstmWeightHhGrad, LstmBiasGrad, LstmGateCell, LstmGateCellBackward, XLstmTrainingForward, XLstmTrainingBackward,
         GruProjection, GruCell, GruCellBackward, GruHiddenBackward, GruInputGrad, GruWeightIhGrad, GruWeightHhGrad, GruBiasGrad,

@@ -201,6 +201,28 @@ internal static class LinalgBackward
     }
 
     // ═══════════════════════════════════════════════════════════════════════
+    // CholeskyInverse — X = (L·Lᵀ)⁻¹ from the lower factor L (or U = Lᵀ), as torch's cholesky_inverse_backward:
+    //   C = X·(G + Gᵀ)·X;  gradL = −C·L;  gradU = −U·C.
+    // ═══════════════════════════════════════════════════════════════════════
+
+    internal static BackwardFunction<T> CholeskyInverseBackward<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        return (gradOutput, inputs, output, savedState, engine, grads) =>
+        {
+            bool upper = savedState is { Length: > 0 } && savedState[0] is bool b && b;
+            var factor = inputs[0];
+            var symmetric = ElementwiseAdd(gradOutput, Transpose(gradOutput));
+            // Associated so each intermediate stays near the gradient's magnitude: X·L (= L⁻ᵀ) and U·X (= U⁻ᵀ) are
+            // formed first, where X·S·X alone would overflow for a tiny factor (X ~ 1/L²) or underflow for a large one.
+            var gradFactor = upper
+                ? MatMul(MatMul(MatMul(factor, output), symmetric), output)
+                : MatMul(output, MatMul(symmetric, MatMul(output, factor)));
+            Negate(gradFactor);
+            Accumulate(grads, factor, gradFactor);
+        };
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
     // Eigh — Giles (2008):
     //   For A = Q · diag(w) · Qᵀ (symmetric), gradA = Q · (gradW_diag + F ⊙ (Qᵀ·gradQ - gradQᵀ·Q)) · Qᵀ
     //   where F[i,j] = 1 / (w[j] - w[i]) for i ≠ j, 0 on diagonal.
@@ -646,13 +668,14 @@ internal static class LinalgBackward
     {
         if (typeof(T) == typeof(float)) return (float)(object)v!;
         if (typeof(T) == typeof(double)) return (double)(object)v!;
-        throw new NotSupportedException();
+        // Half, BFloat16, decimal and the other numeric types the forwards accept: through their numeric operations.
+        return MathHelper.GetNumericOperations<T>().ToDouble(v);
     }
 
     private static T FromD<T>(double v)
     {
         if (typeof(T) == typeof(float)) return (T)(object)(float)v;
         if (typeof(T) == typeof(double)) return (T)(object)v;
-        throw new NotSupportedException();
+        return MathHelper.GetNumericOperations<T>().FromDouble(v);
     }
 }

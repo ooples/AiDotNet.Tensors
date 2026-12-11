@@ -108,10 +108,16 @@ public static partial class Linalg
     /// <param name="upper">When true, return the upper triangular factor; otherwise lower.</param>
     public static Tensor<T> Cholesky<T>(Tensor<T> input, bool upper = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => CholeskyEx(input, upper).Factor;
+        => CholeskyCore(input, upper, readInfo: false).Factor;
 
     /// <summary>Cholesky factorization returning both the factor and an <c>info</c> flag.</summary>
     public static (Tensor<T> Factor, Tensor<int> Info) CholeskyEx<T>(Tensor<T> input, bool upper = false)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => CholeskyCore(input, upper, readInfo: true);
+
+    // readInfo false (Cholesky, which returns only the factor): the GPU path skips the info download, a stream
+    // synchronization that would stall the host behind all queued device work. The returned info is then empty.
+    private static (Tensor<T> Factor, Tensor<int> Info) CholeskyCore<T>(Tensor<T> input, bool upper, bool readInfo)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // GPU fast-path: when the active engine is DirectGpuTensorEngine + the
@@ -121,7 +127,7 @@ public static partial class Linalg
         Tensor<int> info;
         if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
-            var (gFactor, gInfo) = gpu.TryGpuCholesky((Tensor<float>)(object)input, upper);
+            var (gFactor, gInfo) = gpu.TryGpuCholesky((Tensor<float>)(object)input, upper, readInfo);
             if (gFactor is not null && gInfo is not null)
             {
                 factor = (Tensor<T>)(object)gFactor;

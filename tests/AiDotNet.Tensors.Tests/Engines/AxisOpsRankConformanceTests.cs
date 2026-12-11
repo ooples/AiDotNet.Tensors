@@ -385,6 +385,7 @@ public sealed class AxisOpsRankConformanceTests
     {
         "start" or "index" => 0,
         "chunks" or "numSplits" or "sections" or "repeats" => 2,
+        "blockSize" => 2, // a power of two that divides every probed axis length (2, 4, 6)
         _ => 1, // k, n, size, step, length, order
     };
 

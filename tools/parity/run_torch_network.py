@@ -275,6 +275,22 @@ def main() -> int:
         f.write(y_np.tobytes(order="C"))
 
     device = torch.device(args.device)
+    # Whether torch.compile can build anything here, decided before any timing. Without a compiler toolchain every
+    # compile mode fails and the case defers (below), so the eager reference and the eager modes timed first are
+    # thrown away. On an idle host that waste is half a minute; on the shared CUDA host under load the GRU case spent
+    # 12 minutes in it (PR #1937, run 48630287996: 00:18:03 to 00:25:16 before its first compile mode) and the next
+    # CPU case passed the lane's 15-minute hang blame, which aborted the test host. A one-op compile reaches the
+    # same backend (inductor's C++ on the CPU, Triton on CUDA) in seconds.
+    try:
+        torch.compile(lambda t: t * 2.0 + 1.0)(torch.ones(8, device=device))
+    except Exception as error:  # noqa: BLE001 - why compile cannot run is the deferral's reason
+        first = (str(error).strip().splitlines() or [""])[0]
+        print(f"DEFERRED: torch.compile cannot run here ({type(error).__name__}: {first[:300]}), so PyTorch at its "
+              "best cannot be measured. torch.compile needs a C++ compiler (MSVC 2022 with a Windows 11 SDK on "
+              "Windows, run under vcvars64.bat) and, on CUDA, Triton (triton-windows on Windows).", file=sys.stderr)
+        return 3
+    finally:
+        torch.compiler.reset()
     # True fp32 on both sides. cuDNN's default is allow_tf32=True, which runs convolutions on tensor cores with a
     # 10-bit mantissa: a different operation from the fp32 the Tensors side computes, and several times faster.
     # matmul already defaults to fp32 since torch 1.12; it is pinned too so a changed default cannot creep in.
@@ -341,6 +357,8 @@ def main() -> int:
             phases["optimizer"].append((t3 - t2) * 1e3)
             phases["step"].append((t3 - t0) * 1e3)
     del model, optimizer
+    # Progress on stderr: when the harness stops a runner that overran its budget, these lines say where the time went.
+    print(f"eager reference: {measured} steps in {time.perf_counter() - warm_start:.1f} s", file=sys.stderr)
 
     # 2. PyTorch at its best: every execution mode it offers for a training step, each from the same initial
     #    weights, timed as whole steps with one synchronisation per step (as the Tensors side is). A mode counts only
@@ -502,6 +520,7 @@ def main() -> int:
             for name, make in plans:
                 label = name if threads == default_threads else f"{name}@{threads}threads"
                 entry = {"name": label, "threads": threads if device.type == "cpu" else None}
+                mode_start = time.perf_counter()
                 try:
                     losses, samples = run_mode(make)
                 except Exception as error:  # noqa: BLE001 - a mode PyTorch cannot run is reported, not fatal
@@ -514,6 +533,7 @@ def main() -> int:
                     if mismatch is not None:
                         entry["reason"] = mismatch
                 modes.append(entry)
+                print(f"mode {label}: {entry['status']} in {time.perf_counter() - mode_start:.1f} s", file=sys.stderr)
                 torch.compiler.reset()
     finally:
         # Restored even when an interrupt escapes a mode.

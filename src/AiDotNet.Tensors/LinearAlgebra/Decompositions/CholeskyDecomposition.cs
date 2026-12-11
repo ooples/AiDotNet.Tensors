@@ -1,4 +1,5 @@
 using System;
+using AiDotNet.Tensors.Engines.BlasManaged;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
@@ -95,6 +96,21 @@ internal static class CholeskyDecomposition
         if (typeof(T) != typeof(float) && typeof(T) != typeof(double))
             return GenericLinalg<T>.CholeskyFactor(a, off, n, upper);
 
+        // Large matrices: blocked right-looking factorization, so the O(n^3) work runs in the GEMM core.
+        if (n >= 2 * FactorBlock)
+        {
+            // float: the blocked Schur updates round in float, so a pivot that is positive only by less than a float
+            // ulp of the diagonal can come out zero. Keep the input to retry such a failure with the loop below, which
+            // accumulates in double; a genuinely indefinite matrix fails there too and reports the same minor.
+            T[]? original = typeof(T) == typeof(float) ? new T[n * n] : null;
+            if (original is not null) Array.Copy(a, off, original, 0, n * n);
+            if (upper) TransposeInPlace(a, off, n);
+            int blockedStatus = FactorBlockedLower(a, off, n);
+            if (upper) TransposeInPlace(a, off, n);
+            if (blockedStatus == 0 || original is null) return blockedStatus;
+            Array.Copy(original, 0, a, off, n * n);
+        }
+
         // Managed right-looking Cholesky. Fails gracefully: returns k+1 when the
         // leading minor of order k+1 is not positive definite.
         if (upper)
@@ -136,6 +152,98 @@ internal static class CholeskyDecomposition
             }
         }
         return 0;
+    }
+
+    // Width of the diagonal blocks of the blocked factorization.
+    private const int FactorBlock = 64;
+
+    /// <summary>
+    /// Lower factorization A = L·Lᵀ in blocks of <see cref="FactorBlock"/> columns: factor the diagonal block
+    /// unblocked, solve the panel below it (L21 = A21·L11⁻ᵀ, a right triangular solve) and subtract L21·L21ᵀ from the
+    /// trailing matrix (a symmetric rank-b update). Reads only the lower triangle. Returns 0, or k+1 when the leading
+    /// minor of order k+1 is not positive definite.
+    /// </summary>
+    private static int FactorBlockedLower<T>(T[] a, int off, int n)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var ops = MathHelper.GetNumericOperations<T>();
+        T one = ops.One, minusOne = ops.Negate(one);
+        var panel = new T[(n - FactorBlock) * FactorBlock];
+        // float/double: the panel solve is a GEMM against the diagonal block's inverse (LAPACK-style recursive inverse,
+        // ~b³/3 flops), not a triangular solve whose scalar diagonal kernels dominated the factorization.
+        bool gemmSolve = typeof(T) == typeof(float) || typeof(T) == typeof(double);
+        var diagonalInverse = gemmSolve ? new T[FactorBlock * FactorBlock] : Array.Empty<T>();
+        var solved = gemmSolve ? new T[panel.Length] : Array.Empty<T>();
+        for (int k0 = 0; k0 < n; k0 += FactorBlock)
+        {
+            int b = Math.Min(FactorBlock, n - k0);
+            int status = FactorLowerBlock(a, off, n, k0, b);
+            if (status != 0) return k0 + status;
+            int r = n - k0 - b;
+            if (r == 0) break;
+
+            // The panel is copied out so the solve and the update work on a contiguous r×b block.
+            for (int i = 0; i < r; i++)
+                Array.Copy(a, off + (k0 + b + i) * n + k0, panel, i * b, b);
+            var diagonal = new ReadOnlySpan<T>(a, off + k0 * n + k0, (b - 1) * n + b);
+            var result = panel;
+            if (gemmSolve)
+            {
+                // L21 = A21·L11⁻ᵀ
+                Array.Clear(diagonalInverse, 0, b * b);
+                Linalg.InvertLowerTriangular(diagonal, n, new Span<T>(diagonalInverse, 0, b * b), b, b);
+                BlasManaged.Gemm<T>(new ReadOnlySpan<T>(panel, 0, r * b), b, false, new ReadOnlySpan<T>(diagonalInverse, 0, b * b), b,
+                    true, new Span<T>(solved, 0, r * b), b, r, b, b);
+                result = solved;
+            }
+            else
+            {
+                BlasManaged.Trsm(Side.Right, Uplo.Lower, true, Diag.NonUnit, r, b, one, diagonal, n, new Span<T>(panel, 0, r * b), b);
+            }
+            for (int i = 0; i < r; i++)
+                Array.Copy(result, i * b, a, off + (k0 + b + i) * n + k0, b);
+
+            int trailing = off + (k0 + b) * n + k0 + b;
+            BlasManaged.Syrk(Uplo.Lower, false, r, b, minusOne, new ReadOnlySpan<T>(result, 0, r * b), b, one,
+                new Span<T>(a, trailing, (r - 1) * n + r), n);
+        }
+        return 0;
+    }
+
+    // Unblocked lower factorization of the b×b diagonal block at (k0, k0) of the n×n matrix at off.
+    private static int FactorLowerBlock<T>(T[] a, int off, int n, int k0, int b)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        int origin = off + k0 * n + k0;
+        for (int j = 0; j < b; j++)
+        {
+            int rowJ = origin + j * n;
+            double diag = ToDouble(a[rowJ + j]);
+            for (int k = 0; k < j; k++)
+            {
+                double l = ToDouble(a[rowJ + k]);
+                diag -= l * l;
+            }
+            if (diag <= 0.0) return j + 1;
+            double sqrtDiag = Math.Sqrt(diag);
+            a[rowJ + j] = FromDouble<T>(sqrtDiag);
+            for (int i = j + 1; i < b; i++)
+            {
+                int rowI = origin + i * n;
+                double sum = ToDouble(a[rowI + j]);
+                for (int k = 0; k < j; k++)
+                    sum -= ToDouble(a[rowI + k]) * ToDouble(a[rowJ + k]);
+                a[rowI + j] = FromDouble<T>(sum / sqrtDiag);
+            }
+        }
+        return 0;
+    }
+
+    private static void TransposeInPlace<T>(T[] a, int off, int n)
+    {
+        for (int i = 0; i < n; i++)
+            for (int j = i + 1; j < n; j++)
+                (a[off + i * n + j], a[off + j * n + i]) = (a[off + j * n + i], a[off + i * n + j]);
     }
 
     private static void ZeroOpposite<T>(T[] a, int off, int n, bool upper)

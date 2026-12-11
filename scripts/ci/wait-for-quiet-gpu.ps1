@@ -22,8 +22,16 @@ function Read-Gpu {
         # NVSMI_GPU (set by the workflow's GPU step from the runner's CUDA_VISIBLE_DEVICES pin) selects this runner's
         # card on a multi-GPU machine; otherwise the first line is the only card.
         $select = if ($env:NVSMI_GPU) { @('-i', $env:NVSMI_GPU) } else { @() }
-        $line = & nvidia-smi @select --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits
-        if ($LASTEXITCODE -ne 0 -or -not $line) { throw "nvidia-smi failed ($LASTEXITCODE)." }
+        # nvidia-smi can fail a single query while another process saturates the card (exit 255 at 23.4 GB and 100 %
+        # on the RTX 3090, 2026-12-10), so one failed reading is retried; only a device that stays unreadable fails.
+        $line = $null
+        foreach ($attempt in 1..5) {
+            $line = & nvidia-smi @select --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits
+            if ($LASTEXITCODE -eq 0 -and $line) { break }
+            if ($attempt -eq 5) { throw "nvidia-smi failed ($LASTEXITCODE) on five consecutive attempts." }
+            Write-Output "nvidia-smi failed ($LASTEXITCODE); retrying the reading."
+            Start-Sleep -Seconds (10 * $attempt)
+        }
         $parts = ($line | Select-Object -First 1).Split(',') | ForEach-Object { [double]$_.Trim() }
         [pscustomobject]@{ MemoryGb = $parts[0] / 1024; Utilization = $parts[1] }
     }
