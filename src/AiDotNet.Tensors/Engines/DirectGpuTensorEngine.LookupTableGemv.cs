@@ -13,12 +13,24 @@ public partial class DirectGpuTensorEngine
         public IDirectGpuBackend Backend { get; }
         public IGpuBuffer Buffer { get; }
         public int ByteLength { get; }
+        public int Version { get; }
+        public int StorageMutationVersion { get; }
+        public byte MaxIndex { get; }
 
-        public CachedByteBufferEntry(IDirectGpuBackend backend, IGpuBuffer buffer, int byteLength)
+        public CachedByteBufferEntry(
+            IDirectGpuBackend backend,
+            IGpuBuffer buffer,
+            int byteLength,
+            int version,
+            int storageMutationVersion,
+            byte maxIndex)
         {
             Backend = backend;
             Buffer = buffer;
             ByteLength = byteLength;
+            Version = version;
+            StorageMutationVersion = storageMutationVersion;
+            MaxIndex = maxIndex;
         }
     }
 
@@ -52,21 +64,24 @@ public partial class DirectGpuTensorEngine
             using var inputBuf = GetOrAllocateBuffer(backend, input);
             using var codebookBuf = GetOrAllocateBuffer(backend, codebook);
             using var scalesBuf = GetOrAllocateBuffer(backend, rowScales);
-            var indicesBuf = GetOrUploadLookupIndicesBuffer(backend, packedIndices, out bool ownsIndicesBuf);
-            var output = AllocateOutputBuffer(backend, outFeatures);
+            var indicesBuf = GetOrUploadLookupIndicesBuffer(backend, packedIndices, codebookSize, out bool ownsIndicesBuf);
             try
             {
-                lut.LookupTableGemv(
-                    inputBuf.Buffer, indicesBuf, codebookBuf.Buffer, scalesBuf.Buffer, output.Buffer,
-                    outFeatures, inFeatures, numGroups, codebookSize, vecDim);
-                var result = DeferTensorResult<T>(backend, output.Buffer, outFeatures, outShape);
-                output.RelinquishOwnership();
-                return result;
-            }
-            catch
-            {
-                output.Dispose();
-                throw;
+                var output = AllocateOutputBuffer(backend, outFeatures);
+                try
+                {
+                    lut.LookupTableGemv(
+                        inputBuf.Buffer, indicesBuf, codebookBuf.Buffer, scalesBuf.Buffer, output.Buffer,
+                        outFeatures, inFeatures, numGroups, codebookSize, vecDim);
+                    var result = DeferTensorResult<T>(backend, output.Buffer, outFeatures, outShape);
+                    output.RelinquishOwnership();
+                    return result;
+                }
+                catch
+                {
+                    output.Dispose();
+                    throw;
+                }
             }
             finally
             {
@@ -81,26 +96,39 @@ public partial class DirectGpuTensorEngine
         }
     }
 
-    private IGpuBuffer GetOrUploadLookupIndicesBuffer(IDirectGpuBackend backend, Tensor<byte> packedIndices, out bool ownsBuffer)
+    private IGpuBuffer GetOrUploadLookupIndicesBuffer(
+        IDirectGpuBackend backend, Tensor<byte> packedIndices, int codebookSize, out bool ownsBuffer)
     {
         int byteLen = packedIndices.Length;
         int paddedLen = checked((byteLen + 3) / 4 * 4);
 
-        if (packedIndices.IsContiguous && packedIndices._storageOffset == 0)
+        if (packedIndices.IsContiguous && packedIndices._storageOffset == 0 && !packedIndices.IsPrefixView)
         {
             var data = packedIndices.GetDataArray();
             if (data.Length >= byteLen)
             {
+                int version = packedIndices.Version;
+                int storageVersion = packedIndices.StorageMutationVersion;
+
                 lock (_lutIndicesCacheLock)
                 {
                     if (_lutIndicesCache.TryGetValue(data, out var cached)
                         && ReferenceEquals(cached.Backend, backend)
-                        && cached.ByteLength == byteLen)
+                        && cached.ByteLength == byteLen
+                        && cached.Version == version
+                        && cached.StorageMutationVersion == storageVersion)
                     {
+                        if (cached.MaxIndex >= codebookSize)
+                        {
+                            throw new ArgumentOutOfRangeException(
+                                nameof(packedIndices), cached.MaxIndex,
+                                $"Codebook index {cached.MaxIndex} out of range [0, {codebookSize}).");
+                        }
                         ownsBuffer = false;
                         return cached.Buffer;
                     }
 
+                    byte maxIndex = ValidateAndFindMaxIndex(data.AsSpan(0, byteLen), codebookSize);
                     byte[] uploadBytes = data.Length == paddedLen ? data : PadBytes(data, byteLen, paddedLen);
                     var gpuBuf = backend.AllocateByteBuffer(paddedLen);
                     try
@@ -114,7 +142,8 @@ public partial class DirectGpuTensorEngine
                     }
 
                     _lutIndicesCache.Remove(data);
-                    _lutIndicesCache.Add(data, new CachedByteBufferEntry(backend, gpuBuf, byteLen));
+                    _lutIndicesCache.Add(data, new CachedByteBufferEntry(
+                        backend, gpuBuf, byteLen, version, storageVersion, maxIndex));
                     ownsBuffer = false;
                     return gpuBuf;
                 }
@@ -123,6 +152,7 @@ public partial class DirectGpuTensorEngine
 
         var contig = packedIndices.IsContiguous ? packedIndices : packedIndices.Contiguous();
         using var lease = contig.Lease();
+        ValidateAndFindMaxIndex(lease.Span, codebookSize);
         var padded = new byte[paddedLen];
         lease.Span.CopyTo(padded);
         var transient = backend.AllocateByteBuffer(paddedLen);
@@ -137,6 +167,22 @@ public partial class DirectGpuTensorEngine
         }
         ownsBuffer = true;
         return transient;
+    }
+
+    private static byte ValidateAndFindMaxIndex(ReadOnlySpan<byte> indices, int codebookSize)
+    {
+        byte maxIdx = 0;
+        for (int i = 0; i < indices.Length; i++)
+        {
+            byte v = indices[i];
+            if (v >= codebookSize)
+            {
+                throw new ArgumentOutOfRangeException(
+                    "packedIndices", v, $"Codebook index {v} out of range [0, {codebookSize}).");
+            }
+            if (v > maxIdx) maxIdx = v;
+        }
+        return maxIdx;
     }
 
     private static byte[] PadBytes(byte[] source, int byteLen, int paddedLen)

@@ -1,4 +1,5 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
+using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -30,35 +31,52 @@ public partial class CpuEngine
         var codebookContig = codebook.IsContiguous ? codebook : codebook.Contiguous();
         var scalesContig = rowScales.IsContiguous ? rowScales : rowScales.Contiguous();
 
-        using var inLease = inputContig.Lease();
         using var idxLease = indicesContig.Lease();
-        using var cbLease = codebookContig.Lease();
-        using var scLease = scalesContig.Lease();
 
         var outArr = output.GetDataArray();
-        if (outArr is float[] outFloat)
+        if (outArr is float[] outFloat
+            && (object)inputContig.ReadFlattened() is ReadOnlyMemory<float> inFloatMem
+            && (object)codebookContig.ReadFlattened() is ReadOnlyMemory<float> cbFloatMem
+            && (object)scalesContig.ReadFlattened() is ReadOnlyMemory<float> scFloatMem)
         {
             LookupTableGemvFloat(
-                inputContig.GetDataArray() as float[] ?? Array.Empty<float>(), inputContig._storageOffset,
+                inFloatMem.Span,
                 idxLease.Span,
-                codebookContig.GetDataArray() as float[] ?? Array.Empty<float>(), codebookContig._storageOffset,
-                scalesContig.GetDataArray() as float[] ?? Array.Empty<float>(), scalesContig._storageOffset,
-                outFloat, outFeatures, inFeatures, numGroups, codebookSize, vecDim);
+                cbFloatMem.Span,
+                scFloatMem.Span,
+                outFloat.AsSpan(0, outFeatures),
+                outFeatures, inFeatures, numGroups, codebookSize, vecDim);
         }
-        else if (outArr is double[] outDouble)
+        else if (outArr is double[] outDouble
+            && (object)inputContig.ReadFlattened() is ReadOnlyMemory<double> inDoubleMem
+            && (object)codebookContig.ReadFlattened() is ReadOnlyMemory<double> cbDoubleMem
+            && (object)scalesContig.ReadFlattened() is ReadOnlyMemory<double> scDoubleMem)
         {
             LookupTableGemvDouble(
-                inputContig.GetDataArray() as double[] ?? Array.Empty<double>(), inputContig._storageOffset,
+                inDoubleMem.Span,
                 idxLease.Span,
-                codebookContig.GetDataArray() as double[] ?? Array.Empty<double>(), codebookContig._storageOffset,
-                scalesContig.GetDataArray() as double[] ?? Array.Empty<double>(), scalesContig._storageOffset,
-                outDouble, outFeatures, inFeatures, numGroups, codebookSize, vecDim);
+                cbDoubleMem.Span,
+                scDoubleMem.Span,
+                outDouble.AsSpan(0, outFeatures),
+                outFeatures, inFeatures, numGroups, codebookSize, vecDim);
         }
         else
         {
-            LookupTableGemvGeneric(
-                inLease.Span, idxLease.Span, cbLease.Span, scLease.Span,
-                outArr.AsSpan(), outFeatures, inFeatures, numGroups, codebookSize, vecDim);
+            using var inLease = inputContig.Lease();
+            using var cbLease = codebookContig.Lease();
+            using var scLease = scalesContig.Lease();
+            if (IsLowPrecisionFloat<T>())
+            {
+                LookupTableGemvLowPrecision(
+                    inLease.Span, idxLease.Span, cbLease.Span, scLease.Span,
+                    outArr.AsSpan(), outFeatures, inFeatures, numGroups, codebookSize, vecDim);
+            }
+            else
+            {
+                LookupTableGemvGeneric(
+                    inLease.Span, idxLease.Span, cbLease.Span, scLease.Span,
+                    outArr.AsSpan(), outFeatures, inFeatures, numGroups, codebookSize, vecDim);
+            }
         }
 
         return output;
@@ -83,6 +101,12 @@ public partial class CpuEngine
         if (outFeatures < 1) throw new ArgumentOutOfRangeException(nameof(outFeatures), outFeatures, "outFeatures must be >= 1.");
         if (inFeatures < 1) throw new ArgumentOutOfRangeException(nameof(inFeatures), inFeatures, "inFeatures must be >= 1.");
         if (vecDim < 1) throw new ArgumentOutOfRangeException(nameof(vecDim), vecDim, "vecDim must be >= 1.");
+
+        if (GradientTape<T>.Current is not null && !NoGradScope<T>.IsSuppressed)
+        {
+            throw new NotSupportedException(
+                "TensorLookupTableGemv does not support gradient tape recording; wrap inference calls in a NoGradScope<T>.");
+        }
 
         if (input.Rank == 1)
         {
@@ -132,11 +156,11 @@ public partial class CpuEngine
     }
 
     private static void LookupTableGemvFloat(
-        float[] input, int inputOffset,
+        ReadOnlySpan<float> input,
         ReadOnlySpan<byte> packedIndices,
-        float[] codebook, int codebookOffset,
-        float[] rowScales, int scalesOffset,
-        float[] output,
+        ReadOnlySpan<float> codebook,
+        ReadOnlySpan<float> rowScales,
+        Span<float> output,
         int outFeatures, int inFeatures, int numGroups, int codebookSize, int vecDim)
     {
         int fullGroups = inFeatures / vecDim;
@@ -149,8 +173,8 @@ public partial class CpuEngine
                 int idx = packedIndices[rowBase + t];
                 if (idx >= codebookSize)
                     throw new ArgumentOutOfRangeException(nameof(packedIndices), idx, $"Codebook index {idx} out of range [0, {codebookSize}).");
-                int cbBase = codebookOffset + idx * vecDim;
-                int kBase = inputOffset + t * vecDim;
+                int cbBase = idx * vecDim;
+                int kBase = t * vecDim;
                 for (int d = 0; d < vecDim; d++)
                     acc += codebook[cbBase + d] * input[kBase + d];
             }
@@ -159,23 +183,22 @@ public partial class CpuEngine
                 int idx = packedIndices[rowBase + fullGroups];
                 if (idx >= codebookSize)
                     throw new ArgumentOutOfRangeException(nameof(packedIndices), idx, $"Codebook index {idx} out of range [0, {codebookSize}).");
-                int cbBase = codebookOffset + idx * vecDim;
+                int cbBase = idx * vecDim;
                 int kStart = fullGroups * vecDim;
                 int tail = inFeatures - kStart;
-                int kBase = inputOffset + kStart;
                 for (int d = 0; d < tail; d++)
-                    acc += codebook[cbBase + d] * input[kBase + d];
+                    acc += codebook[cbBase + d] * input[kStart + d];
             }
-            output[m] = acc * rowScales[scalesOffset + m];
+            output[m] = acc * rowScales[m];
         }
     }
 
     private static void LookupTableGemvDouble(
-        double[] input, int inputOffset,
+        ReadOnlySpan<double> input,
         ReadOnlySpan<byte> packedIndices,
-        double[] codebook, int codebookOffset,
-        double[] rowScales, int scalesOffset,
-        double[] output,
+        ReadOnlySpan<double> codebook,
+        ReadOnlySpan<double> rowScales,
+        Span<double> output,
         int outFeatures, int inFeatures, int numGroups, int codebookSize, int vecDim)
     {
         int fullGroups = inFeatures / vecDim;
@@ -188,8 +211,8 @@ public partial class CpuEngine
                 int idx = packedIndices[rowBase + t];
                 if (idx >= codebookSize)
                     throw new ArgumentOutOfRangeException(nameof(packedIndices), idx, $"Codebook index {idx} out of range [0, {codebookSize}).");
-                int cbBase = codebookOffset + idx * vecDim;
-                int kBase = inputOffset + t * vecDim;
+                int cbBase = idx * vecDim;
+                int kBase = t * vecDim;
                 for (int d = 0; d < vecDim; d++)
                     acc += codebook[cbBase + d] * input[kBase + d];
             }
@@ -198,14 +221,53 @@ public partial class CpuEngine
                 int idx = packedIndices[rowBase + fullGroups];
                 if (idx >= codebookSize)
                     throw new ArgumentOutOfRangeException(nameof(packedIndices), idx, $"Codebook index {idx} out of range [0, {codebookSize}).");
-                int cbBase = codebookOffset + idx * vecDim;
+                int cbBase = idx * vecDim;
                 int kStart = fullGroups * vecDim;
                 int tail = inFeatures - kStart;
-                int kBase = inputOffset + kStart;
                 for (int d = 0; d < tail; d++)
-                    acc += codebook[cbBase + d] * input[kBase + d];
+                    acc += codebook[cbBase + d] * input[kStart + d];
             }
-            output[m] = acc * rowScales[scalesOffset + m];
+            output[m] = acc * rowScales[m];
+        }
+    }
+
+    [ScalarKernel("Low-precision float types accumulate in FP32 and round once after row scaling.")]
+    private static void LookupTableGemvLowPrecision<T>(
+        ReadOnlySpan<T> input,
+        ReadOnlySpan<byte> packedIndices,
+        ReadOnlySpan<T> codebook,
+        ReadOnlySpan<T> rowScales,
+        Span<T> output,
+        int outFeatures, int inFeatures, int numGroups, int codebookSize, int vecDim)
+    {
+        var ops = MathHelper.GetNumericOperations<T>();
+        int fullGroups = inFeatures / vecDim;
+        for (int m = 0; m < outFeatures; m++)
+        {
+            float acc = 0f;
+            int rowBase = m * numGroups;
+            for (int t = 0; t < fullGroups; t++)
+            {
+                int idx = packedIndices[rowBase + t];
+                if (idx >= codebookSize)
+                    throw new ArgumentOutOfRangeException(nameof(packedIndices), idx, $"Codebook index {idx} out of range [0, {codebookSize}).");
+                int cbBase = idx * vecDim;
+                int kBase = t * vecDim;
+                for (int d = 0; d < vecDim; d++)
+                    acc += ops.ToFloat(codebook[cbBase + d]) * ops.ToFloat(input[kBase + d]);
+            }
+            if (fullGroups < numGroups)
+            {
+                int idx = packedIndices[rowBase + fullGroups];
+                if (idx >= codebookSize)
+                    throw new ArgumentOutOfRangeException(nameof(packedIndices), idx, $"Codebook index {idx} out of range [0, {codebookSize}).");
+                int cbBase = idx * vecDim;
+                int kStart = fullGroups * vecDim;
+                int tail = inFeatures - kStart;
+                for (int d = 0; d < tail; d++)
+                    acc += ops.ToFloat(codebook[cbBase + d]) * ops.ToFloat(input[kStart + d]);
+            }
+            output[m] = LowPrecisionFromFloat<T>(acc * ops.ToFloat(rowScales[m]));
         }
     }
 

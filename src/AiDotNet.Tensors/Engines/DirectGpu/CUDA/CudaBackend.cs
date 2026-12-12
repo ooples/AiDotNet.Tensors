@@ -1898,9 +1898,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         CompileKernelModule(device, BatchExecutionCudaKernels.FastWalshHadamardPreciseSource, "fwht_precise_kernels",
             new[] { BatchExecutionCudaKernels.FastWalshHadamardStage, BatchExecutionCudaKernels.FastWalshHadamardFusedBlock },
             useFastMath: false);
-        // Warp-parallel lookup-table GEMV with shared-memory codebook caching.
+        // Warp-parallel lookup-table GEMV with shared-memory codebook caching (precise FP32, subnormals preserved).
         CompileKernelModule(device, BatchExecutionCudaKernels.LookupTableGemvCudaSource, "lut_gemv_warp_kernels",
-            new[] { BatchExecutionCudaKernels.LookupTableGemvWarp });
+            new[] { BatchExecutionCudaKernels.LookupTableGemvWarp }, useFastMath: false);
 
         // Self-contained FP16 kernels (#558 layer 7): manual IEEE-754 half<->float, NO cuda_fp16.h, so
         // they compile with the driver alone (the header-based CudaFp16Kernels below silently fails on
