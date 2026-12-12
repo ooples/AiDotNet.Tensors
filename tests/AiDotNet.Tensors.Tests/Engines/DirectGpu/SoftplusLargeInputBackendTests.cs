@@ -154,10 +154,9 @@ public sealed class SoftplusLargeInputBackendTests
     [SkippableFact]
     public void Vulkan_Softplus_ForwardAndBackward_MatchTheFloat64Reference()
     {
-        if (!VulkanDevicePrimitives.IsAvailable) { Absent("The Vulkan loader is not available."); return; }
         var backend = VulkanBackend.Instance;   // process-wide singleton: not disposed here
-        // A loader without a device (no ICD, or lavapipe not installed) initializes to false rather than throwing.
-        if (!backend.Initialize()) { Absent("The Vulkan loader has no usable device."); return; }
+        // No loader, or a loader without a device (no ICD, lavapipe not installed), initializes to false.
+        if (!backend.Initialize()) { Absent("Vulkan has no loader or no usable device."); return; }
         Assert.True(backend.IsGlslCompilerAvailable, "Vulkan initialized, but its GLSL compiler is unavailable.");
         Check(backend);
     }
