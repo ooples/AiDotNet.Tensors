@@ -1,5 +1,6 @@
 #if NET6_0_OR_GREATER
 using System;
+using System.Diagnostics;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.DirectGpu;
@@ -9,6 +10,7 @@ using AiDotNet.Tensors.Engines.DirectGpu.OpenCL;
 using AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 
@@ -20,6 +22,12 @@ namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 [Collection("DirectGpuSerial")]
 public sealed class FastWalshHadamardBackendParityTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public FastWalshHadamardBackendParityTests(ITestOutputHelper output)
+    {
+        _output = output;
+    }
     // (outer, axisLen, inner, blockSize): the default 64-wide block over a last axis, several blocks per row, an inner
     // stride (a transform along a middle axis), the smallest block, and a 1024-wide block.
     private static readonly (int Outer, int AxisLen, int Inner, int BlockSize)[] Shapes =
@@ -152,6 +160,125 @@ public sealed class FastWalshHadamardBackendParityTests
         var actual = gradX.ToArray();
         for (int i = 0; i < expected.Length; i++)
             Assert.True(Math.Abs(expected[i] - actual[i]) <= 1e-5f, $"element {i}: expected {expected[i]}, got {actual[i]}");
+    }
+
+    [SkippableFact]
+    public void Cuda_FastWalshHadamard_ParityAcrossBlockSizesAndStrides()
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
+        using var gpu = new DirectGpuTensorEngine();
+        Skip.IfNot(gpu.IsGpuAvailable, "No DirectGpu backend available");
+
+        var cpu = new CpuEngine();
+        int[] blockSizes = { 16, 64, 128, 256, 512 };
+        int[] innerStrides = { 1, 3 };
+        float globalMaxErr = 0f;
+
+        foreach (int blockSize in blockSizes)
+        {
+            foreach (int inner in innerStrides)
+            {
+                int outer = 3;
+                int axisLen = blockSize * 2;
+                var values = Values(outer * axisLen * inner, blockSize * 31 + inner * 7);
+                var shape = inner == 1 ? new[] { outer, axisLen } : new[] { outer, axisLen, inner };
+                int axis = inner == 1 ? -1 : 1;
+                var input = new Tensor<float>(values, shape);
+
+                var expected = cpu.TensorFastWalshHadamard(input, blockSize, axis).ToArray();
+
+                // 1. Direct backend in-place check
+                using (var buf = backend.AllocateBuffer(values))
+                {
+                    ((IFastWalshHadamardBackend)backend).FastWalshHadamard(buf, outer, axisLen, inner, blockSize);
+                    var actualBackend = backend.DownloadBuffer(buf);
+                    float maxErr = 0f;
+                    for (int i = 0; i < expected.Length; i++)
+                    {
+                        float err = Math.Abs(expected[i] - actualBackend[i]);
+                        if (err > maxErr) maxErr = err;
+                        Assert.True(BitConverter.SingleToInt32Bits(expected[i]) == BitConverter.SingleToInt32Bits(actualBackend[i]),
+                            $"Backend [block={blockSize}, inner={inner}] idx={i}: expected {expected[i]:R}, got {actualBackend[i]:R}");
+                    }
+                    if (maxErr > globalMaxErr) globalMaxErr = maxErr;
+                }
+
+                // 2. Engine out-of-place check
+                var actualEngine = gpu.TensorFastWalshHadamard(input, blockSize, axis).ToArray();
+                for (int i = 0; i < expected.Length; i++)
+                {
+                    float err = Math.Abs(expected[i] - actualEngine[i]);
+                    if (err > globalMaxErr) globalMaxErr = err;
+                    Assert.True(err < 1e-5f, $"Engine [block={blockSize}, inner={inner}] idx={i}: expected {expected[i]:R}, got {actualEngine[i]:R}");
+                }
+            }
+        }
+
+        _output.WriteLine($"FWHT parity max_abs_err across blockSizes={{16,64,128,256,512}}, inner={{1,3}}: {globalMaxErr:E3}");
+    }
+
+    [SkippableFact]
+    public void Cuda_FastWalshHadamard_BenchmarkBlock128()
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
+        using var gpu = new DirectGpuTensorEngine();
+        Skip.IfNot(gpu.IsGpuAvailable, "No DirectGpu backend available");
+
+        var shapes = new[] { (Rows: 2048, Cols: 2048), (Rows: 4096, Cols: 4096) };
+        const int blockSize = 128;
+        const int warmup = 10;
+        const int iters = 50;
+        double ticksToMs = 1000.0 / Stopwatch.Frequency;
+
+        foreach (var (rows, cols) in shapes)
+        {
+            var data = Values(rows * cols, rows + cols);
+            using var buf = backend.AllocateBuffer(data);
+            var fwht = (IFastWalshHadamardBackend)backend;
+
+            for (int w = 0; w < warmup; w++)
+                fwht.FastWalshHadamard(buf, rows, cols, 1, blockSize);
+            backend.Synchronize();
+
+            var backendTimes = new double[iters];
+            for (int i = 0; i < iters; i++)
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                fwht.FastWalshHadamard(buf, rows, cols, 1, blockSize);
+                backend.Synchronize();
+                backendTimes[i] = (Stopwatch.GetTimestamp() - t0) * ticksToMs;
+            }
+            Array.Sort(backendTimes);
+
+            var input = new Tensor<float>(data, new[] { rows, cols });
+            // Pre-upload input to GPU so we measure steady-state GPU-resident engine dispatch
+            var warmed = gpu.TensorFastWalshHadamard(input, blockSize, -1);
+            var deviceInput = warmed;
+            for (int w = 0; w < warmup; w++)
+            {
+                var tmp = gpu.TensorFastWalshHadamard(deviceInput, blockSize, -1);
+                tmp.Dispose();
+            }
+            gpu.GetBackend()?.Synchronize();
+
+            var engineTimes = new double[iters];
+            for (int i = 0; i < iters; i++)
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                var outTensor = gpu.TensorFastWalshHadamard(deviceInput, blockSize, -1);
+                gpu.GetBackend()?.Synchronize();
+                engineTimes[i] = (Stopwatch.GetTimestamp() - t0) * ticksToMs;
+                outTensor.Dispose();
+            }
+            deviceInput.Dispose();
+            Array.Sort(engineTimes);
+
+            _output.WriteLine(
+                $"FWHT[{rows}x{cols}, b={blockSize}] Backend median={backendTimes[iters / 2]:F4} ms (p95={backendTimes[(int)(iters * 0.95)]:F4} ms) | " +
+                $"Engine median={engineTimes[iters / 2]:F4} ms (p95={engineTimes[(int)(iters * 0.95)]:F4} ms)");
+        }
     }
 }
 #endif

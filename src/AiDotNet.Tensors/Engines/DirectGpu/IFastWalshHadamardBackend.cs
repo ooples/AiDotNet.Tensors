@@ -12,6 +12,13 @@ internal interface IFastWalshHadamardBackend
     /// <paramref name="inner"/>], in place along the middle axis in blocks of <paramref name="blockSize"/>.
     /// </summary>
     void FastWalshHadamard(IGpuBuffer data, int outer, int axisLen, int inner, int blockSize);
+
+    /// <summary>
+    /// Optional single-launch out-of-place fast path that reads <paramref name="input"/> and writes directly to
+    /// <paramref name="output"/> without a preceding copy. Returns <c>false</c> when the backend should fall back to
+    /// copy + <see cref="FastWalshHadamard"/>.
+    /// </summary>
+    bool TryFastWalshHadamardOutOfPlace(IGpuBuffer input, IGpuBuffer output, int outer, int axisLen, int inner, int blockSize);
 }
 
 /// <summary>The stage schedule every backend runs, so each one launches the same kernels with the same arguments.</summary>
