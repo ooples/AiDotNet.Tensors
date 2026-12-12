@@ -153,14 +153,8 @@ extern ""C"" __global__ __launch_bounds__(256) void mish(const float* __restrict
     output[idx] = x * tanhf(sp);
 }
 
-extern ""C"" __global__ __launch_bounds__(256) void softplus(const float* __restrict__ input, float* __restrict__ output, int size)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= size) return;
-    // max(x, 0) + log1p(exp(-|x|)): exp never sees a positive argument, so large x does not overflow to +inf.
-    float x = input[idx];
-    output[idx] = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
-}
+// softplus is defined once, in CudaActivationKernels: a second softplus kernel here (compiled later) replaced it in the
+// kernel cache, so the launched math depended on module registration order.
 
 extern ""C"" __global__ __launch_bounds__(256) void hardswish(const float* __restrict__ input, float* __restrict__ output, int size)
 {
@@ -2969,7 +2963,6 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_avgpool_backward(
                 "silu",
                 "swish_backward",
                 "mish",
-                "softplus",
                 "hardswish",
                 // Loss functions
                 "cross_entropy_loss",

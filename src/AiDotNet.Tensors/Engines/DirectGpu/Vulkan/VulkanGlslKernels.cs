@@ -313,7 +313,7 @@ void main() {
         case 3u: z = y > 0.0 ? x : 0.0; break;
         case 4u: z = x * y * (1.0 - y); break;
         case 5u: z = x * (1.0 - y * y); break;
-        case 6u: z = x / (1.0 + exp(-y)); break;
+        case 6u: { float e = exp(-abs(y)); z = x * (y >= 0.0 ? 1.0 : e) / (1.0 + e); break; }   // softplus': sigmoid(y), exp never overflows
         case 7u: z = x * (y < -3.0 ? 0.0 : (y > 3.0 ? 1.0 : (2.0*y+3.0)/6.0)); break;
         case 8u: z = x * v1 * (y >= 0.0 ? 1.0 : v0 * exp(y)); break;
         case 9u: z = x * (y > -3.0 && y < 3.0 ? 0.1666666666666667 : 0.0); break;

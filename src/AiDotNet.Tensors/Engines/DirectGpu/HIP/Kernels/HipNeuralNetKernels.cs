@@ -150,14 +150,7 @@ extern ""C"" __global__ __launch_bounds__(256) void mish(const float* input, flo
     output[idx] = x * tanhf(sp);
 }
 
-extern ""C"" __global__ __launch_bounds__(256) void softplus(const float* input, float* output, int size)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= size) return;
-    // max(x, 0) + log1p(exp(-|x|)): exp never sees a positive argument, so large x does not overflow to +inf.
-    float x = input[idx];
-    output[idx] = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
-}
+// Softplus is defined once, as softplus_vector in HipActivationKernels (what HipBackend.Softplus launches).
 
 extern ""C"" __global__ __launch_bounds__(256) void hardswish(const float* input, float* output, int size)
 {
@@ -2664,7 +2657,7 @@ extern ""C"" __global__ __launch_bounds__(256) void batched_gemm(
         {
             "relu_backward", "sigmoid_backward", "tanh_backward", "gelu_backward",
             "softmax_backward", "leaky_relu", "leaky_relu_backward",
-            "elu", "elu_backward", "silu", "swish_backward", "mish", "softplus", "hardswish",
+            "elu", "elu_backward", "silu", "swish_backward", "mish", "hardswish",
             "cross_entropy_loss", "cross_entropy_backward", "bce_loss", "bce_backward",
             "mse_loss_elementwise", "mse_backward", "smooth_l1_loss", "smooth_l1_backward",
             "triplet_loss", "triplet_loss_backward",

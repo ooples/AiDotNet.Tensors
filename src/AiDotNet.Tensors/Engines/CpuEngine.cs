@@ -48125,7 +48125,8 @@ public partial class CpuEngine : ITensorLevelEngine
             for (int i = 0; i < length; i++)
             {
                 double x = numOps.ToDouble(srcSpan[i]);
-                dstSpan[i] = numOps.FromDouble(x > 20.0 ? x : Math.Log(1.0 + Math.Exp(x)));
+                // max(x, 0) + log(1 + exp(-|x|)): exact to double precision on both tails (a cutoff at 20 drops 2e-9).
+                dstSpan[i] = numOps.FromDouble(Math.Max(x, 0.0) + Math.Log(1.0 + Math.Exp(-Math.Abs(x))));
             }
         }
 
