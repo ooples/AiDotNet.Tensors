@@ -193,6 +193,7 @@ public sealed class FlashAttentionDropoutRangeGpuTests
         backend.Fill(gq, 0f, sq * d);
         backend.Fill(gk, 0f, sk * d);
         backend.Fill(gv, 0f, sk * d);
+        if (backend is CudaBackend cudaRun) cudaRun.LastFlashAttentionBackwardKernel = null;
         backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, 1, 1, sq, sk, d, (float)scale, c.Causal,
             null, 0, c.Rate, c.Seed);
         afterRun?.Invoke(what);
@@ -309,6 +310,7 @@ public sealed class FlashAttentionDropoutRangeGpuTests
         backend.Fill(gq, 0f, 1);
         backend.Fill(gk, 0f, 2);
         backend.Fill(gv, 0f, 2);
+        if (backend is CudaBackend cudaRun) cudaRun.LastFlashAttentionBackwardKernel = null;
         backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, 1, 1, 1, 2, 1, c.Scale, false,
             null, 0, rate, seed);
         afterRun?.Invoke(what);
@@ -372,6 +374,7 @@ public sealed class FlashAttentionDropoutRangeGpuTests
         backend.Fill(gq, 0f, 1);
         backend.Fill(gk, 0f, 1);
         backend.Fill(gv, 0f, 1);
+        if (backend is CudaBackend cudaRun) cudaRun.LastFlashAttentionBackwardKernel = null;
         backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, 1, 1, 1, 1, 1, 1f, false, null, 0, 0.0, 0UL);
         afterRun?.Invoke(label);
         float dq = backend.DownloadBuffer(gq)[0], dk = backend.DownloadBuffer(gk)[0], dv = backend.DownloadBuffer(gv)[0];
@@ -397,17 +400,22 @@ public sealed class FlashAttentionDropoutRangeGpuTests
     }
 
     // Runs body once per NVRTC backward variant (tiled_t32 at head dimension 1, deterministic, atomic), asserting the
-    // variant ran; the direct-PTX backward is kept out.
+    // variant ran; the direct-PTX backward and the declared programs are kept out. The declared backward takes a rate-0,
+    // bias-free call on devices whose codegen kernels are released (Ampere), so without this the zero-rate case would
+    // never reach an NVRTC kernel there; the recorded kernel is cleared before each run so a stale name cannot pass.
     private static void ForEachCudaBackwardVariant(CudaBackend backend, Action<string, Action<string>> body)
     {
         bool previousDeterministic = AiDotNetEngine.DeterministicMode;
         bool? previousPtx = DirectPtxFeatureGate.TestOverride;
+        bool? previousDeclared = backend.DeclaredKernelsSwitch;
         try
         {
             DirectPtxFeatureGate.TestOverride = false;
+            backend.DeclaredKernelsSwitch = false;
             foreach (var (variant, tiledOn, deterministic) in new[]
                      { ("tiled_t32", true, false), ("deterministic", false, true), ("atomic", false, false) })
             {
+                backend.LastFlashAttentionBackwardKernel = null;
                 backend.TiledFlashAttentionBackwardEnabled = tiledOn;
                 AiDotNetEngine.SetDeterministicMode(deterministic);
                 body("CUDA " + variant, what =>
@@ -419,6 +427,7 @@ public sealed class FlashAttentionDropoutRangeGpuTests
         {
             backend.TiledFlashAttentionBackwardEnabled = true;
             AiDotNetEngine.SetDeterministicMode(previousDeterministic);
+            backend.DeclaredKernelsSwitch = previousDeclared;
             DirectPtxFeatureGate.TestOverride = previousPtx;
         }
     }
@@ -508,6 +517,7 @@ public sealed class FlashAttentionDropoutRangeGpuTests
                 foreach (var (variant, tiledOn, deterministic) in new[]
                          { (tiled, true, false), ("deterministic", false, true), ("atomic", false, false) })
                 {
+                    backend.LastFlashAttentionBackwardKernel = null;
                     backend.TiledFlashAttentionBackwardEnabled = tiledOn;
                     AiDotNetEngine.SetDeterministicMode(deterministic);
                     VerifyBackward(backend, "CUDA " + variant, c, what =>

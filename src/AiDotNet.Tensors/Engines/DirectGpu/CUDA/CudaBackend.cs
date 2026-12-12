@@ -11555,7 +11555,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     /// <summary>Which NVRTC FlashAttention backward the last <see cref="FlashAttentionBackwardLaunch"/> ran: "tiled_t32",
     /// "tiled_t16", "deterministic" or "atomic". Tests read it to prove the variant they meant to cover actually ran.</summary>
-    internal string? LastFlashAttentionBackwardKernel { get; private set; }
+    internal string? LastFlashAttentionBackwardKernel { get; set; }
 
     /// <summary>Test hook: false sends the backward past the tiled kernels to the deterministic or atomic ones.</summary>
     internal bool TiledFlashAttentionBackwardEnabled { get; set; } = true;

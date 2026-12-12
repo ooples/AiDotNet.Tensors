@@ -96,20 +96,26 @@ public sealed class FlashAttentionDropoutGpuParityTests
     }
 
     // Runs a CUDA check with one NVRTC backward variant forced: the tiled kernels, or past them the deterministic or
-    // the atomic ones. Restores the determinism mode and the tiled switch.
+    // the atomic ones. The direct-PTX backward and the declared programs (which take some calls on Ampere) are kept out,
+    // so the asserted variant is the one that ran on every device. Restores every switch.
     private static void WithCudaBackwardVariant(CudaBackend backend, bool tiled, bool deterministic, Action run)
     {
         bool previousMode = AiDotNetEngine.DeterministicMode, previousTiled = backend.TiledFlashAttentionBackwardEnabled;
+        bool? previousPtx = DirectPtxFeatureGate.TestOverride, previousDeclared = backend.DeclaredKernelsSwitch;
         try
         {
             AiDotNetEngine.SetDeterministicMode(deterministic);
             backend.TiledFlashAttentionBackwardEnabled = tiled;
+            DirectPtxFeatureGate.TestOverride = false;
+            backend.DeclaredKernelsSwitch = false;
             run();
         }
         finally
         {
             AiDotNetEngine.SetDeterministicMode(previousMode);
             backend.TiledFlashAttentionBackwardEnabled = previousTiled;
+            DirectPtxFeatureGate.TestOverride = previousPtx;
+            backend.DeclaredKernelsSwitch = previousDeclared;
         }
     }
 
@@ -204,6 +210,7 @@ public sealed class FlashAttentionDropoutGpuParityTests
             backend.Fill(gq, 0f, b * h * sq * d);
             backend.Fill(gk, 0f, b * h * sk * d);
             backend.Fill(gv, 0f, b * h * sk * d);
+            if (backend is CudaBackend cudaRun) cudaRun.LastFlashAttentionBackwardKernel = null;
             backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, b, h, sq, sk, d, scale, causal,
                 biasBuffer, biasStride, rate, seed);
             if (rate > 0 || hasBias) afterBackward?.Invoke(what, d);
@@ -275,6 +282,7 @@ public sealed class FlashAttentionDropoutGpuParityTests
         backend.Fill(gq, 0f, sq * d);
         backend.Fill(gk, 0f, sk * d);
         backend.Fill(gv, 0f, sk * d);
+        if (backend is CudaBackend cudaRun) cudaRun.LastFlashAttentionBackwardKernel = null;
         backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, 1, 1, sq, sk, d,
             (float)(1.0 / Math.Sqrt(d)), false, null, 0, rate, seed);
         afterBackward?.Invoke(label);
@@ -402,6 +410,7 @@ public sealed class FlashAttentionDropoutGpuParityTests
             backend.Fill(gq, 0f, b * h * s * d);
             backend.Fill(gk, 0f, b * h * s * d);
             backend.Fill(gv, 0f, b * h * s * d);
+            backend.LastFlashAttentionBackwardKernel = null;
             backend.FlashAttentionBackward(gob, qb, kb, vb, output, stats, gq, gk, gv, b, h, s, s, d,
                 (float)(1.0 / Math.Sqrt(d)), false, null, 0, rate, seed);
             Assert.Equal(deterministic ? "deterministic" : "atomic", backend.LastFlashAttentionBackwardKernel);
