@@ -251,7 +251,7 @@ void main() {
         case 32u: y = x >= 0.0 ? x : v0 * (exp(x) - 1.0); break;
         case 33u: y = x / (1.0 + exp(-x)); break;
         case 34u: y = x * tanh(clamp(log(1.0 + exp(x)), -10.0, 10.0)); break;
-        case 35u: y = log(1.0 + exp(x)); break;
+        case 35u: y = max(x, 0.0) + log(1.0 + exp(-abs(x))); break;   // softplus; exp of a non-positive argument cannot overflow
         case 36u: y = x <= -3.0 ? 0.0 : (x >= 3.0 ? x : x * (x + 3.0) / 6.0); break;
         case 37u: y = v1 * (x >= 0.0 ? x : v0 * (exp(x) - 1.0)); break;
         case 38u: y = clamp(x / 6.0 + 0.5, 0.0, 1.0); break;

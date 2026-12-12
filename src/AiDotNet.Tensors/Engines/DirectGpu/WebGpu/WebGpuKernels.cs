@@ -735,7 +735,9 @@ fn gelu_op(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn softplus(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
-        B[idx] = log(1.0 + exp(A[idx]));
+        // max(x, 0) + log(1 + exp(-|x|)): exp never sees a positive argument, so large x does not overflow to +inf.
+        let x = A[idx];
+        B[idx] = max(x, 0.0) + log(1.0 + exp(-abs(x)));
     }
 }
 

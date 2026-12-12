@@ -154,7 +154,9 @@ extern ""C"" __global__ __launch_bounds__(256) void softplus(const float* input,
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
-    output[idx] = logf(1.0f + expf(input[idx]));
+    // max(x, 0) + log1p(exp(-|x|)): exp never sees a positive argument, so large x does not overflow to +inf.
+    float x = input[idx];
+    output[idx] = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void hardswish(const float* input, float* output, int size)
