@@ -354,10 +354,8 @@ public static class GpuEmitterCommon
                 return FormatSelect($"{a} > {zero}", a, $"({aLit} * ({d.Exp}({a}) - {one}))", useWgslSelect);
             }
             case CodegenOpKind.SoftPlus:
-            {
-                string twenty = FormatScalarLiteral(20.0, useFloatSuffix);
-                return FormatSelect($"{a} > {twenty}", a, $"{d.Log}({one} + {d.Exp}({a}))", useWgslSelect);
-            }
+                // max(x, 0) + log(1 + exp(-|x|)): exp never sees a positive argument, so no input overflows to +inf.
+                return $"({d.Max}({a}, {zero}) + {d.Log}({one} + {d.Exp}(-{d.Abs}({a}))))";
             case CodegenOpKind.HardSwish:
             {
                 string three = FormatScalarLiteral(3.0, useFloatSuffix);

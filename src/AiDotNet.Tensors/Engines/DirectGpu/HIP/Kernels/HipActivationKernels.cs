@@ -811,7 +811,8 @@ extern ""C"" __global__ __launch_bounds__(256) void softplus_vector(const float*
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
     float x = A[idx];
-    B[idx] = x > 20.0f ? x : logf(1.0f + expf(x));
+    // max(x, 0) + log1p(exp(-|x|)): exp never sees a positive argument, so no input overflows to +inf.
+    B[idx] = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
 }
 
 // Hardswish: x * min(max(x+3, 0), 6) / 6
@@ -932,8 +933,9 @@ extern ""C"" __global__ __launch_bounds__(256) void softplus_backward(const floa
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
     float x = input[idx];
-    // Numerically stable sigmoid
-    float sig = x >= 0.0f ? 1.0f / (1.0f + expf(-x)) : expf(x) / (1.0f + expf(x));
+    // sigmoid(x) from e = exp(-|x|) <= 1: 1/(1+e) for x >= 0, e/(1+e) below, so exp never overflows.
+    float e = expf(-fabsf(x));
+    float sig = (x >= 0.0f ? 1.0f : e) / (1.0f + e);
     gradInput[idx] = gradOutput[idx] * sig;
 }
 

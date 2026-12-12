@@ -238,8 +238,8 @@ __kernel void softplus_forward(
     if (idx >= size) return;
 
     float x = input[idx];
-    // Use stable version for large x
-    output[idx] = x > 20.0f ? x : log(1.0f + exp(x));
+    // max(x, 0) + log1p(exp(-|x|)): exp never sees a positive argument, so no input overflows to +inf.
+    output[idx] = fmax(x, 0.0f) + log1p(exp(-fabs(x)));
 }
 
 // Hardswish: x * min(max(x + 3, 0), 6) / 6

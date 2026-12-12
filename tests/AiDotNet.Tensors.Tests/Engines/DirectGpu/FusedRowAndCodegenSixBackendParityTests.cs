@@ -67,7 +67,8 @@ public sealed class FusedRowAndCodegenSixBackendParityTests
         int geluNode = biasGeluGraph.AddNode(new CodegenNode(CodegenOpKind.GELU, new[] { sumNode }, CodegenElementType.Float32, new[] { 4, 8 }));
         biasGeluGraph.AddNode(new CodegenNode(CodegenOpKind.StoreOutput, new[] { geluNode }, CodegenElementType.Float32, new[] { 4, 8 }, 0));
 
-        // 2. SwiGLU + SoftPlus + HardSwish + Constant scale chain: [16]
+        // 2. SwiGLU + SoftPlus + HardSwish + ELU + Constant scale chain: [16]. ELU is the chain's conditional (SoftPlus
+        // is branch-free), so WGSL still has to lower a select.
         var chainGraph = new CodegenGraph();
         int gateIn = chainGraph.AddNode(new CodegenNode(CodegenOpKind.LoadInput, Array.Empty<int>(), CodegenElementType.Float32, new[] { 16 }, 0));
         int upIn = chainGraph.AddNode(new CodegenNode(CodegenOpKind.LoadInput, Array.Empty<int>(), CodegenElementType.Float32, new[] { 16 }, 1));
@@ -77,7 +78,8 @@ public sealed class FusedRowAndCodegenSixBackendParityTests
         int scaled = chainGraph.AddNode(new CodegenNode(CodegenOpKind.Mul, new[] { prod, cScale }, CodegenElementType.Float32, new[] { 16 }));
         int sp = chainGraph.AddNode(new CodegenNode(CodegenOpKind.SoftPlus, new[] { scaled }, CodegenElementType.Float32, new[] { 16 }));
         int hsw = chainGraph.AddNode(new CodegenNode(CodegenOpKind.HardSwish, new[] { sp }, CodegenElementType.Float32, new[] { 16 }));
-        chainGraph.AddNode(new CodegenNode(CodegenOpKind.StoreOutput, new[] { hsw }, CodegenElementType.Float32, new[] { 16 }, 0));
+        int elu = chainGraph.AddNode(new CodegenNode(CodegenOpKind.ELU, new[] { hsw }, CodegenElementType.Float32, new[] { 16 }));
+        chainGraph.AddNode(new CodegenNode(CodegenOpKind.StoreOutput, new[] { elu }, CodegenElementType.Float32, new[] { 16 }, 0));
 
         IKernelEmitter[] emitters =
         {
@@ -103,7 +105,7 @@ public sealed class FusedRowAndCodegenSixBackendParityTests
             }
 
             var r2 = emitter.Emit(chainGraph, CodegenElementType.Float32);
-            Assert.False(r2.Declined, $"{emitter.GetType().Name} declined SwiGLU+SoftPlus+HardSwish chain: {r2.DeclineReason}");
+            Assert.False(r2.Declined, $"{emitter.GetType().Name} declined SwiGLU+SoftPlus+HardSwish+ELU chain: {r2.DeclineReason}");
             Assert.NotNull(r2.Kernel);
             if (emitter is WgslEmitter)
             {

@@ -735,7 +735,9 @@ fn gelu_op(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn softplus(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
-        B[idx] = log(1.0 + exp(A[idx]));
+        // max(x, 0) + log(1 + exp(-|x|)): exp never sees a positive argument, so large x does not overflow to +inf.
+        let x = A[idx];
+        B[idx] = max(x, 0.0) + log(1.0 + exp(-abs(x)));
     }
 }
 
@@ -2380,7 +2382,10 @@ fn mish_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn softplus_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < params.size) {
-        grad_input[idx] = grad_output[idx] / (1.0 + exp(-forward_data[idx]));
+        // sigmoid(x) from e = exp(-|x|) <= 1: 1/(1+e) for x >= 0, e/(1+e) below, so exp never overflows.
+        let x = forward_data[idx];
+        let e = exp(-abs(x));
+        grad_input[idx] = grad_output[idx] * select(e, 1.0, x >= 0.0) / (1.0 + e);
     }
 }
 

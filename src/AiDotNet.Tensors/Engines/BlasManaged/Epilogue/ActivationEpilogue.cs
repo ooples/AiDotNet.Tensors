@@ -162,12 +162,12 @@ internal static class ActivationEpilogue
                     }
                 break;
             case FusedActivationType.Softplus:
-                // log(1+exp(x)); x>20 linear cutoff avoids exp overflow (PyTorch threshold).
+                // max(x, 0) + log(1 + exp(-|x|)): exp never overflows, and exact to double precision on both tails.
                 for (int i = 0; i < m; i++)
                     for (int j = 0; j < n; j++)
                     {
                         double x = c[i * ldc + j];
-                        c[i * ldc + j] = x > 20.0 ? x : Math.Log(1.0 + Math.Exp(x));
+                        c[i * ldc + j] = Math.Max(x, 0.0) + Math.Log(1.0 + Math.Exp(-Math.Abs(x)));
                     }
                 break;
             case FusedActivationType.HardSwish:
