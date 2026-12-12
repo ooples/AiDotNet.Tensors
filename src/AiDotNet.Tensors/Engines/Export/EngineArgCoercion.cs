@@ -37,6 +37,9 @@ public static class EngineArgCoercion
         if (value is EnumLiteral literal) value = literal.Member;
         if (target.IsEnum) return ToEnum(value, target);
 
+        // A ulong is recorded as the long with the same bits (ProgramRecorder); a trip through double would lose them.
+        if (target == typeof(ulong) && value is long bits) return unchecked((ulong)bits);
+        if (target == typeof(ulong) && value is int small) return unchecked((ulong)(long)small);
         if (value is double or float or int or long or Half && IsNumeric(target))
             return ConvertScalar(value, target);
 

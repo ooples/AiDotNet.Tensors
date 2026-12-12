@@ -4945,6 +4945,11 @@ public partial interface IEngine
     /// FlashAttention cleverly avoids this by computing attention in small chunks, dramatically
     /// reducing memory usage while still getting the exact same results.</para>
     /// </remarks>
+    /// <param name="dropoutRate">Attention dropout fused into the kernel: the probability of dropping each attention
+    /// weight, in [0, 1); zero (the default) disables it. Weight (i, j) of slice b·heads + h is dropped by a
+    /// counter-based hash of (<paramref name="dropoutSeed"/>, slice, i, j) and kept weights are scaled by 1 / (1 - rate).
+    /// The mask is never stored, so training memory stays O(seq) per head, and every backend draws the same mask.</param>
+    /// <param name="dropoutSeed">Seed of the dropout mask. A compiled training step advances it on every replay.</param>
     Tensor<T> FlashAttention<T>(
         Tensor<T> query,
         Tensor<T> key,
@@ -4952,7 +4957,9 @@ public partial interface IEngine
         double? scale,
         bool isCausal,
         out Tensor<T> softmaxStats,
-        Tensor<T>? attentionBias = null);
+        Tensor<T>? attentionBias = null,
+        double dropoutRate = 0.0,
+        ulong dropoutSeed = 0);
 
     /// <summary>
     /// Computes the backward pass for FlashAttention.
@@ -4979,6 +4986,8 @@ public partial interface IEngine
     /// the stored softmax statistics, maintaining the O(N) memory complexity.
     /// </para>
     /// </remarks>
+    /// <param name="dropoutRate">The forward's attention dropout rate; the kernel regenerates its mask.</param>
+    /// <param name="dropoutSeed">The forward's dropout seed.</param>
     Tensor<T> FlashAttentionBackward<T>(
         Tensor<T> gradOutput,
         Tensor<T> query,
@@ -4991,7 +5000,9 @@ public partial interface IEngine
         out Tensor<T> gradQuery,
         out Tensor<T> gradKey,
         out Tensor<T> gradValue,
-        Tensor<T>? attentionBias = null);
+        Tensor<T>? attentionBias = null,
+        double dropoutRate = 0.0,
+        ulong dropoutSeed = 0);
 
     /// <summary>
     /// Computes Grouped Query Attention (GQA) for efficient inference.

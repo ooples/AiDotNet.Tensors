@@ -95,6 +95,12 @@ public readonly struct SymbolicInt : IEquatable<SymbolicInt>
     /// <summary>Evaluates against the bound symbol values.</summary>
     public long Evaluate(IReadOnlyList<long> symbols) => Symbol < 0 ? Offset : checked(Scale * symbols[Symbol] + Offset);
 
+    /// <summary>
+    /// The value modulo 2^64: a wide argument is fitted in wrapping 64-bit arithmetic (a ulong seed above
+    /// <see cref="long.MaxValue"/> is a negative long), so it is evaluated the same way to reproduce the recorded bits.
+    /// </summary>
+    internal long EvaluateWrapping(IReadOnlyList<long> symbols) => Symbol < 0 ? Offset : unchecked(Scale * symbols[Symbol] + Offset);
+
     /// <inheritdoc/>
     public bool Equals(SymbolicInt other) => Symbol == other.Symbol && Scale == other.Scale && Offset == other.Offset;
 
@@ -114,7 +120,7 @@ public readonly struct SymbolicInt : IEquatable<SymbolicInt>
 /// <summary>One argument of a node, bound to an IEngine parameter by name.</summary>
 public sealed class ProgramArg
 {
-    internal ProgramArg(string name, ProgramArgKind kind, int[]? values = null, object? literal = null, SymbolicInt[]? symbolic = null, bool symbolicIsArray = false)
+    internal ProgramArg(string name, ProgramArgKind kind, int[]? values = null, object? literal = null, SymbolicInt[]? symbolic = null, bool symbolicIsArray = false, bool symbolicIsWide = false)
     {
         Name = name;
         Kind = kind;
@@ -122,6 +128,7 @@ public sealed class ProgramArg
         Literal = literal;
         Symbolic = symbolic;
         SymbolicIsArray = symbolicIsArray;
+        SymbolicIsWide = symbolicIsWide;
     }
 
     /// <summary>The IEngine parameter name.</summary>
@@ -142,7 +149,14 @@ public sealed class ProgramArg
     /// <summary>Whether a symbolic argument is an int array (true) or a single int (false).</summary>
     public bool SymbolicIsArray { get; }
 
-    internal ProgramArg WithSymbolic(SymbolicInt[] symbolic, bool isArray) => new(Name, ProgramArgKind.Symbolic, null, null, symbolic, isArray);
+    /// <summary>
+    /// Whether a symbolic argument was traced from a 64-bit literal (a long, a long array, or a ulong such as a dropout
+    /// seed). Replay then evaluates it at 64 bits, wrapping like the recorded bits, instead of narrowing it to int.
+    /// </summary>
+    public bool SymbolicIsWide { get; }
+
+    internal ProgramArg WithSymbolic(SymbolicInt[] symbolic, bool isArray, bool isWide)
+        => new(Name, ProgramArgKind.Symbolic, null, null, symbolic, isArray, isWide);
 }
 
 /// <summary>One recorded call to a public IEngine method.</summary>

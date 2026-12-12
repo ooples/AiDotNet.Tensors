@@ -9509,11 +9509,12 @@ KERNEL VARIANTS (A/B testing):
         public void FlashAttentionV2(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
             IGpuBuffer output, IGpuBuffer softmaxStats,
             int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-            IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+            IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
         {
             if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
             // FlashAttention V2 with online softmax and log-sum-exp statistics
             // Uses tiled computation for O(N) memory complexity
+            var dropout = new Autodiff.AttentionDropout(dropoutRate, dropoutSeed);
             var k = _kernelCache["flash_attention_v2"];
             uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)query).Buffer.Handle);
@@ -9535,7 +9536,11 @@ KERNEL VARIANTS (A/B testing):
             else
                 k.SetArg(arg++, IntPtr.Zero);
             k.SetArg(arg++, attentionBias is not null ? 1 : 0);
-            k.SetArg(arg, biasBatchStride);
+            k.SetArg(arg++, biasBatchStride);
+            k.SetArg(arg++, dropout.Threshold);
+            k.SetArg(arg++, dropout.SeedLo);
+            k.SetArg(arg++, dropout.SeedHi);
+            k.SetArg(arg, (float)dropout.KeepScale);
 
             // Each work item handles one query position
             int localX = Math.Min(64, seqQ);
@@ -9546,9 +9551,10 @@ KERNEL VARIANTS (A/B testing):
             IGpuBuffer output, IGpuBuffer softmaxStats,
             IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
             int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-            IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+            IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
         {
             if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
+            var dropout = new Autodiff.AttentionDropout(dropoutRate, dropoutSeed);
             if (GpuDeterminism.IsActive)
             {
                 // Issue #382: atomic_add_float scatter into gradKey/gradValue is FP-
@@ -9577,7 +9583,11 @@ KERNEL VARIANTS (A/B testing):
                 else
                     kq.SetArg(aq++, IntPtr.Zero);
                 kq.SetArg(aq++, attentionBias is not null ? 1 : 0);
-                kq.SetArg(aq, biasBatchStride);
+                kq.SetArg(aq++, biasBatchStride);
+                kq.SetArg(aq++, dropout.Threshold);
+                kq.SetArg(aq++, dropout.SeedLo);
+                kq.SetArg(aq++, dropout.SeedHi);
+                kq.SetArg(aq, (float)dropout.KeepScale);
 
                 int lqx = Math.Min(64, seqQ);
                 kq.Execute2D(seqQ, batch * numHeads, lqx, 1);
@@ -9604,7 +9614,11 @@ KERNEL VARIANTS (A/B testing):
                 else
                     kkv.SetArg(akv++, IntPtr.Zero);
                 kkv.SetArg(akv++, attentionBias is not null ? 1 : 0);
-                kkv.SetArg(akv, biasBatchStride);
+                kkv.SetArg(akv++, biasBatchStride);
+                kkv.SetArg(akv++, dropout.Threshold);
+                kkv.SetArg(akv++, dropout.SeedLo);
+                kkv.SetArg(akv++, dropout.SeedHi);
+                kkv.SetArg(akv, (float)dropout.KeepScale);
 
                 int lkvX = Math.Min(16, headDim);
                 int lkvY = Math.Min(4, seqK);
@@ -9638,7 +9652,11 @@ KERNEL VARIANTS (A/B testing):
             else
                 k.SetArg(arg++, IntPtr.Zero);
             k.SetArg(arg++, attentionBias is not null ? 1 : 0);
-            k.SetArg(arg, biasBatchStride);
+            k.SetArg(arg++, biasBatchStride);
+            k.SetArg(arg++, dropout.Threshold);
+            k.SetArg(arg++, dropout.SeedLo);
+            k.SetArg(arg++, dropout.SeedHi);
+            k.SetArg(arg, (float)dropout.KeepScale);
 
             // Process in blocks
             int localX = Math.Min(64, seqQ);

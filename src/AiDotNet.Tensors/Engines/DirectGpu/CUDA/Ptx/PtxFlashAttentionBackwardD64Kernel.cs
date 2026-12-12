@@ -30,6 +30,9 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
     internal bool IsCausal { get; }
     internal int BiasBatchStride { get; }
     internal bool HasAttentionBias => BiasBatchStride >= 0;
+    /// <summary>Whether the specialization regenerates a fused attention-dropout mask (AttentionDropoutMask); its
+    /// threshold, seed and keep scale are launch parameters, so a new seed each step reuses the module.</summary>
+    internal bool HasDropout { get; }
     internal string Ptx { get; }
     internal DirectPtxKernelBlueprint Blueprint { get; }
     internal DirectPtxKernelAudit GradQueryAudit { get; }
@@ -43,7 +46,8 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         int keyValueSequence,
         float scale,
         bool isCausal,
-        int biasBatchStride = -1)
+        int biasBatchStride = -1,
+        bool hasDropout = false)
     {
         PtxCompat.ThrowIfNull(runtime, nameof(runtime));
         if (runtime.ArchitectureFamily != DirectPtxArchitectureFamily.Ampere)
@@ -58,13 +62,14 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         Scale = scale;
         IsCausal = isCausal;
         BiasBatchStride = biasBatchStride;
+        HasDropout = hasDropout;
         Blueprint = CreateBlueprint(
             runtime.ArchitectureFamily, batch, heads, querySequence, keyValueSequence,
-            isCausal, biasBatchStride);
+            isCausal, biasBatchStride, hasDropout);
         Ptx = EmitPtx(
             runtime.ComputeCapabilityMajor, runtime.ComputeCapabilityMinor,
             batch, heads, querySequence, keyValueSequence, scale, isCausal,
-            biasBatchStride);
+            biasBatchStride, hasDropout);
         var loaded = DirectPtxResourceInitialization.Complete(
             runtime.LoadModule(Ptx),
             module =>
@@ -107,8 +112,12 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         DirectPtxTensorView gradQuery,
         DirectPtxTensorView gradKey,
         DirectPtxTensorView gradValue,
-        DirectPtxTensorView? attentionBias = null)
+        DirectPtxTensorView? attentionBias = null,
+        Autodiff.AttentionDropout dropout = default)
     {
+        if (HasDropout != dropout.IsActive)
+            throw new ArgumentException(
+                "The dropout must match the baked FlashAttention-backward specialization.", nameof(dropout));
         DirectPtxAbi.Require(gradOutput, Blueprint.Tensors[0], nameof(gradOutput));
         DirectPtxAbi.Require(query, Blueprint.Tensors[1], nameof(query));
         DirectPtxAbi.Require(key, Blueprint.Tensors[2], nameof(key));
@@ -137,7 +146,10 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         IntPtr gk = gradKey.Pointer;
         IntPtr gv = gradValue.Pointer;
         IntPtr biasPointer = attentionBias?.Pointer ?? IntPtr.Zero;
-        void** gradKeyValueArguments = stackalloc void*[HasAttentionBias ? 9 : 8];
+        uint dropThreshold = dropout.Threshold, dropSeedLo = dropout.SeedLo, dropSeedHi = dropout.SeedHi;
+        float dropKeepScale = (float)dropout.KeepScale;
+        // Eight tensors, the optional bias pointer and four dropout scalars: 13 slots when both are baked in.
+        void** gradKeyValueArguments = stackalloc void*[8 + 1 + 4];
         gradKeyValueArguments[0] = &go;
         gradKeyValueArguments[1] = &q;
         gradKeyValueArguments[2] = &k;
@@ -146,7 +158,15 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         gradKeyValueArguments[5] = &lse;
         gradKeyValueArguments[6] = &gk;
         gradKeyValueArguments[7] = &gv;
-        if (HasAttentionBias) gradKeyValueArguments[8] = &biasPointer;
+        int kvArgument = 8;
+        if (HasAttentionBias) gradKeyValueArguments[kvArgument++] = &biasPointer;
+        if (HasDropout)
+        {
+            gradKeyValueArguments[kvArgument++] = &dropThreshold;
+            gradKeyValueArguments[kvArgument++] = &dropSeedLo;
+            gradKeyValueArguments[kvArgument++] = &dropSeedHi;
+            gradKeyValueArguments[kvArgument] = &dropKeepScale;
+        }
         int keyRows = checked(Batch * Heads * KeyValueSequence);
         _module.Launch(
             _gradKeyValueFunction,
@@ -154,7 +174,8 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
             (uint)(WarpsPerBlock * 32), 1, 1, 0, gradKeyValueArguments);
 
         IntPtr gq = gradQuery.Pointer;
-        void** gradQueryArguments = stackalloc void*[HasAttentionBias ? 8 : 7];
+        // Seven tensors, the optional bias pointer and four dropout scalars: 12 slots when both are baked in.
+        void** gradQueryArguments = stackalloc void*[7 + 1 + 4];
         gradQueryArguments[0] = &go;
         gradQueryArguments[1] = &q;
         gradQueryArguments[2] = &k;
@@ -162,7 +183,15 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         gradQueryArguments[4] = &o;
         gradQueryArguments[5] = &lse;
         gradQueryArguments[6] = &gq;
-        if (HasAttentionBias) gradQueryArguments[7] = &biasPointer;
+        int qArgument = 7;
+        if (HasAttentionBias) gradQueryArguments[qArgument++] = &biasPointer;
+        if (HasDropout)
+        {
+            gradQueryArguments[qArgument++] = &dropThreshold;
+            gradQueryArguments[qArgument++] = &dropSeedLo;
+            gradQueryArguments[qArgument++] = &dropSeedHi;
+            gradQueryArguments[qArgument] = &dropKeepScale;
+        }
         int queryRows = checked(Batch * Heads * QuerySequence);
         _module.Launch(
             _gradQueryFunction,
@@ -208,7 +237,8 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         int keyValueSequence,
         float scale,
         bool isCausal,
-        int biasBatchStride = -1)
+        int biasBatchStride = -1,
+        bool hasDropout = false)
     {
         ValidateShape(batch, heads, querySequence, keyValueSequence, scale, biasBatchStride);
         var ptx = new StringBuilder(20_000);
@@ -217,11 +247,11 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         ptx.AppendLine();
         EmitGradQuery(
             ptx, batch, heads, querySequence, keyValueSequence, scale, isCausal,
-            biasBatchStride);
+            biasBatchStride, hasDropout);
         ptx.AppendLine();
         EmitGradKeyValue(
             ptx, batch, heads, querySequence, keyValueSequence, scale, isCausal,
-            biasBatchStride);
+            biasBatchStride, hasDropout);
         return ptx.ToString();
     }
 
@@ -233,21 +263,24 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         int keyValueSequence,
         float scale,
         bool isCausal,
-        int biasBatchStride)
+        int biasBatchStride,
+        bool hasDropout)
     {
         int totalRows = checked(batch * heads * querySequence);
         ptx.AppendLine($".visible .entry {GradQueryEntryPoint}(");
-        EmitParameters(ptx, includeGradKeyValue: false, hasAttentionBias: biasBatchStride >= 0);
+        EmitParameters(ptx, includeGradKeyValue: false, hasAttentionBias: biasBatchStride >= 0, hasDropout);
         ptx.AppendLine(")");
         ptx.AppendLine("{");
-        ptx.AppendLine("    .reg .pred %p<4>;");
+        ptx.AppendLine(hasDropout ? "    .reg .pred %p<5>;" : "    .reg .pred %p<4>;");
         ptx.AppendLine("    .reg .b32 %r<32>;");
         ptx.AppendLine("    .reg .b64 %rd<32>;");
         ptx.AppendLine("    .reg .f32 %f<32>;");
+        if (hasDropout) ptx.AppendLine("    .reg .f64 %fd<8>;");
         LoadCommonParameters(ptx);
         ptx.AppendLine("    ld.param.u64 %rd6, [grad_query_ptr];");
         if (biasBatchStride >= 0)
             ptx.AppendLine("    ld.param.u64 %rd20, [attention_bias_ptr];");
+        if (hasDropout) LoadDropoutParameters(ptx);
         EmitWarpRow(ptx, totalRows, querySequence, "DQ_RETURN");
         ptx.AppendLine("    shl.b32 %r7, %r2, 1;");
         ptx.AppendLine("    mul.wide.u32 %rd7, %r4, 256;");
@@ -300,9 +333,19 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         ptx.AppendLine("    mul.rn.f32 %f19, %f2, %f17;");
         ptx.AppendLine("    fma.rn.f32 %f19, %f3, %f18, %f19;");
         EmitWarpSum(ptx, "%f19", "%f20", "%r20", "%r21");
-        ptx.AppendLine("    sub.rn.f32 %f21, %f19, %f6;");
-        ptx.AppendLine("    mul.rn.f32 %f21, %f21, %f16;");
-        ptx.AppendLine($"    mul.rn.f32 %f21, %f21, {FloatLiteral(scale)};");
+        if (hasDropout)
+        {
+            EmitDropoutFactor(ptx, "%r5", "%r6", "%r8", "%f31");
+            EmitDropoutGradScore(
+                ptx, "%f21", "%f16", "%f19", "%f6", "%f22", "%f23", scale, "DQ_DS",
+                ("%f2", "%f3"), ("%f17", "%f18"), ("%f4", "%f5"));
+        }
+        else
+        {
+            ptx.AppendLine("    sub.rn.f32 %f21, %f19, %f6;");
+            ptx.AppendLine("    mul.rn.f32 %f21, %f21, %f16;");
+            ptx.AppendLine($"    mul.rn.f32 %f21, %f21, {FloatLiteral(scale)};");
+        }
         ptx.AppendLine("    fma.rn.f32 %f9, %f21, %f11, %f9;");
         ptx.AppendLine("    fma.rn.f32 %f10, %f21, %f12, %f10;");
         ptx.AppendLine("DQ_KEY_NEXT:");
@@ -325,22 +368,25 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         int keyValueSequence,
         float scale,
         bool isCausal,
-        int biasBatchStride)
+        int biasBatchStride,
+        bool hasDropout)
     {
         int totalRows = checked(batch * heads * keyValueSequence);
         ptx.AppendLine($".visible .entry {GradKeyValueEntryPoint}(");
-        EmitParameters(ptx, includeGradKeyValue: true, hasAttentionBias: biasBatchStride >= 0);
+        EmitParameters(ptx, includeGradKeyValue: true, hasAttentionBias: biasBatchStride >= 0, hasDropout);
         ptx.AppendLine(")");
         ptx.AppendLine("{");
-        ptx.AppendLine("    .reg .pred %p<4>;");
+        ptx.AppendLine(hasDropout ? "    .reg .pred %p<5>;" : "    .reg .pred %p<4>;");
         ptx.AppendLine("    .reg .b32 %r<32>;");
         ptx.AppendLine("    .reg .b64 %rd<32>;");
         ptx.AppendLine("    .reg .f32 %f<40>;");
+        if (hasDropout) ptx.AppendLine("    .reg .f64 %fd<8>;");
         LoadCommonParameters(ptx);
         ptx.AppendLine("    ld.param.u64 %rd6, [grad_key_ptr];");
         ptx.AppendLine("    ld.param.u64 %rd7, [grad_value_ptr];");
         if (biasBatchStride >= 0)
             ptx.AppendLine("    ld.param.u64 %rd20, [attention_bias_ptr];");
+        if (hasDropout) LoadDropoutParameters(ptx);
         EmitWarpRow(ptx, totalRows, keyValueSequence, "DKV_RETURN");
         ptx.AppendLine("    shl.b32 %r7, %r2, 1;");
         EmitBhKeyPairAddress(ptx, "%rd2", "%rd8", "%r5", "%r6", "%r7", keyValueSequence);
@@ -396,11 +442,23 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         ptx.AppendLine("    mul.rn.f32 %f21, %f10, %f2;");
         ptx.AppendLine("    fma.rn.f32 %f21, %f11, %f3, %f21;");
         EmitWarpSum(ptx, "%f21", "%f22", "%r20", "%r21");
-        ptx.AppendLine("    sub.rn.f32 %f23, %f21, %f19;");
-        ptx.AppendLine("    mul.rn.f32 %f23, %f23, %f18;");
-        ptx.AppendLine($"    mul.rn.f32 %f23, %f23, {FloatLiteral(scale)};");
+        if (hasDropout)
+        {
+            EmitDropoutFactor(ptx, "%r5", "%r8", "%r6", "%f31");
+            EmitDropoutGradScore(
+                ptx, "%f23", "%f18", "%f21", "%f19", "%f25", "%f26", scale, "DKV_DS",
+                ("%f10", "%f11"), ("%f2", "%f3"), ("%f12", "%f13"));
+        }
+        else
+        {
+            ptx.AppendLine("    sub.rn.f32 %f23, %f21, %f19;");
+            ptx.AppendLine("    mul.rn.f32 %f23, %f23, %f18;");
+            ptx.AppendLine($"    mul.rn.f32 %f23, %f23, {FloatLiteral(scale)};");
+        }
         ptx.AppendLine("    fma.rn.f32 %f4, %f23, %f8, %f4;");
         ptx.AppendLine("    fma.rn.f32 %f5, %f23, %f9, %f5;");
+        // dV takes the dropped weights Z * P.
+        if (hasDropout) ptx.AppendLine("    mul.rn.f32 %f18, %f18, %f31;");
         ptx.AppendLine("    fma.rn.f32 %f6, %f18, %f10, %f6;");
         ptx.AppendLine("    fma.rn.f32 %f7, %f18, %f11, %f7;");
         ptx.AppendLine("DKV_QUERY_NEXT:");
@@ -419,29 +477,143 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
     private static void EmitParameters(
         StringBuilder ptx,
         bool includeGradKeyValue,
-        bool hasAttentionBias)
+        bool hasAttentionBias,
+        bool hasDropout)
     {
-        ptx.AppendLine("    .param .u64 grad_output_ptr,");
-        ptx.AppendLine("    .param .u64 query_ptr,");
-        ptx.AppendLine("    .param .u64 key_ptr,");
-        ptx.AppendLine("    .param .u64 value_ptr,");
-        ptx.AppendLine("    .param .u64 output_ptr,");
-        ptx.AppendLine("    .param .u64 softmax_stats_ptr,");
+        var parameters = new List<string>
+        {
+            ".param .u64 grad_output_ptr",
+            ".param .u64 query_ptr",
+            ".param .u64 key_ptr",
+            ".param .u64 value_ptr",
+            ".param .u64 output_ptr",
+            ".param .u64 softmax_stats_ptr"
+        };
         if (includeGradKeyValue)
         {
-            ptx.AppendLine("    .param .u64 grad_key_ptr,");
-            ptx.AppendLine(hasAttentionBias
-                ? "    .param .u64 grad_value_ptr,"
-                : "    .param .u64 grad_value_ptr");
+            parameters.Add(".param .u64 grad_key_ptr");
+            parameters.Add(".param .u64 grad_value_ptr");
         }
         else
         {
-            ptx.AppendLine(hasAttentionBias
-                ? "    .param .u64 grad_query_ptr,"
-                : "    .param .u64 grad_query_ptr");
+            parameters.Add(".param .u64 grad_query_ptr");
         }
         if (hasAttentionBias)
-            ptx.AppendLine("    .param .u64 attention_bias_ptr");
+            parameters.Add(".param .u64 attention_bias_ptr");
+        if (hasDropout)
+        {
+            parameters.Add(".param .u32 drop_threshold");
+            parameters.Add(".param .u32 drop_seed_lo");
+            parameters.Add(".param .u32 drop_seed_hi");
+            parameters.Add(".param .f32 drop_keep_scale");
+        }
+        for (int i = 0; i < parameters.Count; i++)
+            ptx.AppendLine("    " + parameters[i] + (i + 1 < parameters.Count ? "," : ""));
+    }
+
+    private static void LoadDropoutParameters(StringBuilder ptx)
+    {
+        ptx.AppendLine("    ld.param.u32 %r24, [drop_threshold];");
+        ptx.AppendLine("    ld.param.u32 %r25, [drop_seed_lo];");
+        ptx.AppendLine("    ld.param.u32 %r26, [drop_seed_hi];");
+        ptx.AppendLine("    ld.param.f32 %f30, [drop_keep_scale];");
+    }
+
+    /// <summary>
+    /// Emits the multiplier Z of AttentionDropoutMask for (slice, row, col) into <paramref name="factor"/>: the
+    /// keep scale when the hash reaches the threshold, else 0. Every lane computes the same value.
+    /// </summary>
+    private static void EmitDropoutFactor(
+        StringBuilder ptx, string slice, string row, string column, string factor)
+    {
+        ptx.AppendLine($"    mul.lo.u32 %r27, {slice}, 0x9E3779B1;");
+        ptx.AppendLine("    add.u32 %r27, %r27, %r26;");
+        EmitDropoutMix(ptx);
+        ptx.AppendLine("    xor.b32 %r27, %r27, %r25;");
+        ptx.AppendLine($"    mul.lo.u32 %r28, {row}, 0x85EBCA77;");
+        ptx.AppendLine("    xor.b32 %r27, %r27, %r28;");
+        EmitDropoutMix(ptx);
+        ptx.AppendLine($"    mul.lo.u32 %r28, {column}, 0xC2B2AE3D;");
+        ptx.AppendLine("    xor.b32 %r27, %r27, %r28;");
+        EmitDropoutMix(ptx);
+        ptx.AppendLine("    setp.ge.u32 %p3, %r27, %r24;");
+        ptx.AppendLine($"    selp.f32 {factor}, %f30, 0f00000000, %p3;");
+    }
+
+    /// <summary>
+    /// Emits dS = ((kept ? (P * Z) * dP : 0) - P * D) * scale into <paramref name="result"/>, after EmitDropoutFactor
+    /// (Z in %f31, kept in %p3). The probability meets the keep scale first, since Z * dP alone can overflow where
+    /// P Z dP - P D is in range, and a dropped key's dP never enters (Inf * 0 is NaN).
+    /// The FP32 path is the fast path. FP32 can still overflow before the scale makes the exact term representable:
+    /// the dO.V reduction dP itself (2 * 2^127), (P Z) dP (two kept keys, P Z = 2), or the row term D = dO.O. Any
+    /// overflow leaves the FP32 dS nonfinite, so a nonfinite dS (warp-uniform: every lane holds the same butterfly
+    /// sums) re-reduces dP and D from the lane's FP32 pairs in FP64, where no product or 64-term sum of FP32 values
+    /// can overflow, forms the whole score term in FP64, and rounds the scaled result to float once. A dropped key's
+    /// FP64 dP is selected away exactly as on the fast path.
+    /// </summary>
+    private static void EmitDropoutGradScore(
+        StringBuilder ptx, string result, string probability, string gradProbability, string rowDot,
+        string temp0, string temp1, float scale, string label,
+        (string A, string B) gradOutput, (string A, string B) value, (string A, string B) output)
+    {
+        ptx.AppendLine($"    mul.rn.f32 {temp0}, {probability}, %f31;");
+        ptx.AppendLine($"    mul.rn.f32 {temp0}, {temp0}, {gradProbability};");
+        ptx.AppendLine($"    selp.f32 {temp0}, {temp0}, 0f00000000, %p3;");
+        ptx.AppendLine($"    mul.rn.f32 {temp1}, {probability}, {rowDot};");
+        ptx.AppendLine($"    sub.rn.f32 {result}, {temp0}, {temp1};");
+        ptx.AppendLine($"    mul.rn.f32 {result}, {result}, {FloatLiteral(scale)};");
+        ptx.AppendLine($"    testp.finite.f32 %p4, {result};");
+        ptx.AppendLine($"    @%p4 bra {label}_DONE;");
+        // dP = dO . V in FP64 (%fd4).
+        ptx.AppendLine($"    cvt.f64.f32 %fd0, {gradOutput.A};");
+        ptx.AppendLine($"    cvt.f64.f32 %fd1, {gradOutput.B};");
+        ptx.AppendLine($"    cvt.f64.f32 %fd2, {value.A};");
+        ptx.AppendLine($"    cvt.f64.f32 %fd3, {value.B};");
+        ptx.AppendLine("    mul.rn.f64 %fd4, %fd0, %fd2;");
+        ptx.AppendLine("    fma.rn.f64 %fd4, %fd1, %fd3, %fd4;");
+        EmitWarpSumF64(ptx, "%fd4");
+        // D = dO . O in FP64 (%fd6).
+        ptx.AppendLine($"    cvt.f64.f32 %fd2, {output.A};");
+        ptx.AppendLine($"    cvt.f64.f32 %fd3, {output.B};");
+        ptx.AppendLine("    mul.rn.f64 %fd6, %fd0, %fd2;");
+        ptx.AppendLine("    fma.rn.f64 %fd6, %fd1, %fd3, %fd6;");
+        EmitWarpSumF64(ptx, "%fd6");
+        ptx.AppendLine($"    cvt.f64.f32 %fd0, {probability};");
+        ptx.AppendLine("    cvt.f64.f32 %fd1, %f31;");
+        ptx.AppendLine("    mul.rn.f64 %fd2, %fd0, %fd1;");
+        ptx.AppendLine("    mul.rn.f64 %fd2, %fd2, %fd4;");
+        ptx.AppendLine("    selp.f64 %fd2, %fd2, 0d0000000000000000, %p3;");
+        ptx.AppendLine("    mul.rn.f64 %fd3, %fd0, %fd6;");
+        ptx.AppendLine("    sub.rn.f64 %fd2, %fd2, %fd3;");
+        ptx.AppendLine($"    mul.rn.f64 %fd2, %fd2, {DoubleLiteral(scale)};");
+        ptx.AppendLine($"    cvt.rn.f32.f64 {result}, %fd2;");
+        ptx.AppendLine($"{label}_DONE:");
+    }
+
+    // Butterfly FP64 warp sum of value in place, using %fd5 and %r20, %r21, %r29, %r30.
+    private static void EmitWarpSumF64(StringBuilder ptx, string value)
+    {
+        foreach (int delta in new[] { 16, 8, 4, 2, 1 })
+        {
+            ptx.AppendLine($"    mov.b64 {{%r20,%r21}}, {value};");
+            ptx.AppendLine($"    shfl.sync.bfly.b32 %r29, %r20, {delta}, 31, 0xffffffff;");
+            ptx.AppendLine($"    shfl.sync.bfly.b32 %r30, %r21, {delta}, 31, 0xffffffff;");
+            ptx.AppendLine("    mov.b64 %fd5, {%r29,%r30};");
+            ptx.AppendLine($"    add.rn.f64 {value}, {value}, %fd5;");
+        }
+    }
+
+    // murmur3 fmix32 of %r27 in place, using %r28.
+    private static void EmitDropoutMix(StringBuilder ptx)
+    {
+        ptx.AppendLine("    shr.u32 %r28, %r27, 16;");
+        ptx.AppendLine("    xor.b32 %r27, %r27, %r28;");
+        ptx.AppendLine("    mul.lo.u32 %r27, %r27, 0x85EBCA6B;");
+        ptx.AppendLine("    shr.u32 %r28, %r27, 13;");
+        ptx.AppendLine("    xor.b32 %r27, %r27, %r28;");
+        ptx.AppendLine("    mul.lo.u32 %r27, %r27, 0xC2B2AE35;");
+        ptx.AppendLine("    shr.u32 %r28, %r27, 16;");
+        ptx.AppendLine("    xor.b32 %r27, %r27, %r28;");
     }
 
     private static void LoadCommonParameters(StringBuilder ptx)
@@ -530,7 +702,8 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
         int querySequence,
         int keyValueSequence,
         bool isCausal,
-        int biasBatchStride)
+        int biasBatchStride,
+        bool hasDropout)
     {
         var query = new DirectPtxExtent(batch, heads, querySequence, HeadDimension);
         var keyValue = new DirectPtxExtent(batch, heads, keyValueSequence, HeadDimension);
@@ -541,7 +714,8 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
             Architecture: architecture,
             Variant: (isCausal ? "deterministic-causal-top-left" : "deterministic-unmasked") +
                 (biasBatchStride < 0 ? "-no-bias" :
-                    biasBatchStride == 0 ? "-bias-broadcast" : "-bias-per-batch"),
+                    biasBatchStride == 0 ? "-bias-broadcast" : "-bias-per-batch") +
+                (hasDropout ? "-dropout" : ""),
             Tensors: CreateTensorContracts(
                 batch, heads, querySequence, keyValueSequence,
                 query, keyValue, stats, biasBatchStride),
@@ -560,6 +734,7 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
                 ["mask"] = isCausal ? "causal-top-left-baked" : "none",
                 ["bias"] = biasBatchStride < 0 ? "none" :
                     biasBatchStride == 0 ? "broadcast-baked" : "per-batch-baked",
+                ["dropout"] = hasDropout ? "hash-mask-launch-seed" : "none",
                 ["determinism"] = "fixed-order-no-atomics",
                 ["global-intermediates"] = "none",
                 ["temporary-device-allocation"] = "none",
@@ -635,4 +810,7 @@ internal sealed class PtxFlashAttentionBackwardD64Kernel : IDisposable
 
     private static string FloatLiteral(float value) =>
         "0f" + PtxCompat.SingleToInt32Bits(value).ToString("X8", CultureInfo.InvariantCulture);
+
+    private static string DoubleLiteral(double value) =>
+        "0d" + BitConverter.DoubleToInt64Bits(value).ToString("X16", CultureInfo.InvariantCulture);
 }

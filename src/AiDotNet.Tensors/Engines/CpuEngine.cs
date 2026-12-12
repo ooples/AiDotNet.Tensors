@@ -33169,6 +33169,87 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     /// <summary>
+    /// The saved state of a FlashAttention tape entry: [stats, scale, isCausal], then the bias when present, then the
+    /// dropout rate and seed (as long) when dropout is on. Optional trailing entries, not null placeholders, because the
+    /// tape serializer rejects nulls.
+    /// </summary>
+    internal static object[] FlashAttentionSavedState<T>(Tensor<T> stats, double scale, bool isCausal,
+        Tensor<T>? attentionBias, double dropoutRate, ulong dropoutSeed)
+    {
+        bool dropout = dropoutRate > 0;
+        var state = new object[3 + (attentionBias is null ? 0 : 1) + (dropout ? 2 : 0)];
+        state[0] = stats;
+        state[1] = scale;
+        state[2] = isCausal;
+        int next = 3;
+        if (attentionBias is not null) state[next++] = attentionBias;
+        if (dropout)
+        {
+            state[next++] = dropoutRate;
+            state[next] = unchecked((long)dropoutSeed);
+        }
+        return state;
+    }
+
+    /// <summary>
+    /// Fused-dropout FlashAttention for an element type without a native tiled kernel (Half, BFloat16, ...): the double
+    /// kernel on converted copies, the same mask, results converted back.
+    /// </summary>
+    private static (Tensor<T> Output, Tensor<T> LogSumExp) FlashAttentionDropoutInDouble<T>(
+        Tensor<T> query, Tensor<T> key, Tensor<T> value, double scale, bool isCausal, Tensor<T>? attentionBias,
+        Autodiff.AttentionDropout dropout)
+    {
+        var result = Autodiff.FlashAttention<double>.ForwardCore(
+            query.Cast<double>(), key.Cast<double>(), value.Cast<double>(), blockSizeQ: 0, blockSizeKV: 0, scale, isCausal,
+            queryOffset: 0, attentionBias?.Cast<double>(), requireCausalWindowWithinKeys: false, dropout);
+        return (result.Output.Cast<T>(), result.LogSumExp.Cast<T>());
+    }
+
+    /// <summary>The backward of a fused-dropout FlashAttention: the tiled kernel the forward ran, same mask.</summary>
+    private static (Tensor<T> GradQuery, Tensor<T> GradKey, Tensor<T> GradValue) FlashAttentionDropoutBackward<T>(
+        Tensor<T> gradOutput, Tensor<T> query, Tensor<T> key, Tensor<T> value, Tensor<T> output, Tensor<T> softmaxStats,
+        double scale, bool isCausal, Tensor<T>? attentionBias, Autodiff.AttentionDropout dropout)
+    {
+        (Tensor<T>, Tensor<T>, Tensor<T>) Run<TFloat>() where TFloat : unmanaged
+        {
+            var g = Autodiff.FlashAttention<TFloat>.BackwardCore(
+                CastTensorReference<TFloat>(gradOutput), CastTensorReference<TFloat>(query),
+                CastTensorReference<TFloat>(key), CastTensorReference<TFloat>(value),
+                CastTensorReference<TFloat>(output), CastTensorReference<TFloat>(softmaxStats),
+                blockSizeQ: 0, blockSizeKV: 0, scale, isCausal, queryOffset: 0,
+                CastTensorReference<TFloat>(attentionBias), dropout, requireCausalWindowWithinKeys: false);
+            return (CastTensorReference<T>(g.GradQuery), CastTensorReference<T>(g.GradKey), CastTensorReference<T>(g.GradValue));
+        }
+        if (typeof(T) == typeof(float)) return Run<float>();
+        if (typeof(T) == typeof(double)) return Run<double>();
+        // The saved output and log-sum-exp were rounded to T (a Half log-sum-exp of 10000 + log 2 rounds to 10000), and
+        // widening them cannot restore what was lost: the probabilities rebuilt from a rounded statistic are wrong. So
+        // the forward reruns in double on the same inputs and mask, and the backward reads its exact output and
+        // statistics; the saved T copies are not used.
+        var qD = query.Cast<double>();
+        var kD = key.Cast<double>();
+        var vD = value.Cast<double>();
+        var biasD = attentionBias?.Cast<double>();
+        var forward = Autodiff.FlashAttention<double>.ForwardCore(
+            qD, kD, vD, blockSizeQ: 0, blockSizeKV: 0, scale, isCausal,
+            queryOffset: 0, biasD, requireCausalWindowWithinKeys: false, dropout);
+        var d = Autodiff.FlashAttention<double>.BackwardCore(
+            gradOutput.Cast<double>(), qD, kD, vD,
+            forward.Output, forward.LogSumExp, blockSizeQ: 0, blockSizeKV: 0, scale, isCausal,
+            queryOffset: 0, biasD, dropout, requireCausalWindowWithinKeys: false);
+        return (d.GradQuery.Cast<T>(), d.GradKey.Cast<T>(), d.GradValue.Cast<T>());
+    }
+
+    /// <summary>The attention-dropout seed of the next replay of a compiled step (SplitMix64).</summary>
+    internal static ulong NextAttentionDropoutSeed(ulong seed)
+    {
+        ulong z = unchecked(seed + 0x9E3779B97F4A7C15UL);
+        z = unchecked((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL);
+        z = unchecked((z ^ (z >> 27)) * 0x94D049BB133111EBUL);
+        return z ^ (z >> 31);
+    }
+
+    /// <summary>
     /// Computes memory-efficient attention using the FlashAttention algorithm.
     /// </summary>
     /// <remarks>
@@ -33184,11 +33265,14 @@ public partial class CpuEngine : ITensorLevelEngine
         double? scale,
         bool isCausal,
         out Tensor<T> softmaxStats,
-        Tensor<T>? attentionBias = null)
+        Tensor<T>? attentionBias = null,
+        double dropoutRate = 0.0,
+        ulong dropoutSeed = 0)
     {
         if (query == null) throw new ArgumentNullException(nameof(query));
         if (key == null) throw new ArgumentNullException(nameof(key));
         if (value == null) throw new ArgumentNullException(nameof(value));
+        var dropout = new Autodiff.AttentionDropout(dropoutRate, dropoutSeed);
 
         if (GraphMode.IsInferenceTrace)
         {
@@ -33200,7 +33284,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 engine =>
                 {
                     Tensor<T> result = engine.FlashAttention(
-                        query, key, value, scale, isCausal, out Tensor<T> freshStats, attentionBias);
+                        query, key, value, scale, isCausal, out Tensor<T> freshStats, attentionBias, dropoutRate, dropoutSeed);
                     return new[] { result, freshStats };
                 });
             softmaxStats = outputs[1];
@@ -33251,7 +33335,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 // sees a registered node, not nested record calls.
                 var savedScope = GraphMode.Current;
                 GraphMode.SetCurrent(null);
-                var eagerOutput = FlashAttention(query, key, value, scale, isCausal, out var eagerStats, attentionBias);
+                var eagerOutput = FlashAttention(query, key, value, scale, isCausal, out var eagerStats, attentionBias, dropoutRate, dropoutSeed);
                 GraphMode.SetCurrent(savedScope);
 
                 softmaxStats = eagerStats; // expose to caller (savedState references this object)
@@ -33266,6 +33350,12 @@ public partial class CpuEngine : ITensorLevelEngine
                 var inputs = attentionBias is null
                     ? new[] { query, key, value }
                     : new[] { query, key, value, attentionBias };
+                // Each replay draws a fresh dropout mask, as Engine.Dropout does: the seed advances per step and the
+                // saved state the backward reads is updated to the seed the replay used.
+                var savedState = FlashAttentionSavedState(capturedStats, capturedScale ?? 1.0 / Math.Sqrt(headDim),
+                    capturedIsCausal, capturedBias, dropoutRate, dropoutSeed);
+                var capturedRate = dropoutRate;
+                var stepSeed = dropoutSeed;
 
                 var lazyResult = scope.RecordVariadic(
                     LazyNodeType.Custom, "FlashAttention",
@@ -33277,16 +33367,23 @@ public partial class CpuEngine : ITensorLevelEngine
                         // copied back into the SAME tensor instance the
                         // savedState holds so the backward kernel reads fresh
                         // log-sum-exp values.
+                        if (capturedRate > 0)
+                        {
+                            stepSeed = NextAttentionDropoutSeed(stepSeed);
+                            savedState[savedState.Length - 1] = unchecked((long)stepSeed);
+                        }
                         var freshOut = eng.FlashAttention(
                             capturedQuery, capturedKey, capturedValue,
-                            capturedScale, capturedIsCausal, out var freshStats, capturedBias);
+                            capturedScale, capturedIsCausal, out var freshStats, capturedBias, capturedRate, stepSeed);
                         DirectGpuTensorEngine.CopyResultInto(eng, freshOut, output);
                         DirectGpuTensorEngine.CopyResultInto(eng, freshStats, capturedStats);
                     },
                     BackwardFunctions<T>.FlashAttentionBackward,
-                    capturedBias is null
-                        ? new object[] { capturedStats, capturedScale ?? 1.0 / Math.Sqrt(headDim), capturedIsCausal }
-                        : new object[] { capturedStats, capturedScale ?? 1.0 / Math.Sqrt(headDim), capturedIsCausal, capturedBias });
+                    savedState);
+                // The replay advances the dropout seed on the host every step; a captured CUDA graph would skip that
+                // closure and replay the capture-time mask forever, so a plan holding this node is never captured.
+                if (capturedRate > 0 && lazyResult.LazySource is LazyNode<T> dropoutNode)
+                    dropoutNode.ReplaysHostState = true;
 
                 // Mirror eager output bytes into the lazy result so any caller
                 // that uses the returned tensor's data BEFORE plan.Step() sees
@@ -33332,7 +33429,8 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // Reuse the online-softmax kernels for the host's floating-point types. The tape owns the
         // same Q/K/V references and logarithmic row normalizers as the scalar path below.
-        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+        // Dropout runs in the tiled kernel for every element type; the scalar path below has none.
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double) || dropout.IsActive)
         {
             double factor = scale ?? 1.0 / Math.Sqrt(headDim);
             (Tensor<T> Output, Tensor<T> LogSumExp) RunTiled<TFloat>() where TFloat : unmanaged
@@ -33340,14 +33438,14 @@ public partial class CpuEngine : ITensorLevelEngine
                 var result = Autodiff.FlashAttention<TFloat>.ForwardCore(
                     CastTensorReference<TFloat>(query), CastTensorReference<TFloat>(key), CastTensorReference<TFloat>(value),
                     blockSizeQ: 0, blockSizeKV: 0, factor, isCausal, queryOffset: 0,
-                    CastTensorReference<TFloat>(attentionBias), requireCausalWindowWithinKeys: false);
+                    CastTensorReference<TFloat>(attentionBias), requireCausalWindowWithinKeys: false, dropout);
                 return (CastTensorReference<T>(result.Output), CastTensorReference<T>(result.LogSumExp));
             }
-            var tiled = typeof(T) == typeof(float) ? RunTiled<float>() : RunTiled<double>();
+            var tiled = typeof(T) == typeof(float) ? RunTiled<float>()
+                : typeof(T) == typeof(double) ? RunTiled<double>()
+                : FlashAttentionDropoutInDouble(query, key, value, factor, isCausal, attentionBias, dropout);
             softmaxStats = tiled.LogSumExp;
-            var savedState = attentionBias is null
-                ? new object[] { softmaxStats, factor, isCausal }
-                : new object[] { softmaxStats, factor, isCausal, attentionBias };
+            var savedState = FlashAttentionSavedState(softmaxStats, factor, isCausal, attentionBias, dropoutRate, dropoutSeed);
             DifferentiableOps.RecordIfActive("FlashAttention", tiled.Output,
                 new[] { query, key, value }, BackwardFunctions<T>.FlashAttentionBackward, savedState);
             return tiled.Output;
@@ -33517,9 +33615,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // FlashAttentionBackward and SavedStateSerializer for why DBNull /
         // null entries can't be used in their place.
         double scaleValGen = scale ?? 1.0 / Math.Sqrt(headDim);
-        var savedGen = attentionBias is null
-            ? new object[] { softmaxStats, scaleValGen, isCausal }
-            : new object[] { softmaxStats, scaleValGen, isCausal, attentionBias };
+        var savedGen = FlashAttentionSavedState(softmaxStats, scaleValGen, isCausal, attentionBias, 0.0, 0UL);
         DifferentiableOps.RecordIfActive("FlashAttention", resultGen,
             new[] { query, key, value },
             BackwardFunctions<T>.FlashAttentionBackward,
@@ -33542,9 +33638,12 @@ public partial class CpuEngine : ITensorLevelEngine
         out Tensor<T> gradQuery,
         out Tensor<T> gradKey,
         out Tensor<T> gradValue,
-        Tensor<T>? attentionBias = null)
+        Tensor<T>? attentionBias = null,
+        double dropoutRate = 0.0,
+        ulong dropoutSeed = 0)
     {
         if (gradOutput == null) throw new ArgumentNullException(nameof(gradOutput));
+        var dropout = new Autodiff.AttentionDropout(dropoutRate, dropoutSeed);
         if (query == null) throw new ArgumentNullException(nameof(query));
         if (key == null) throw new ArgumentNullException(nameof(key));
         if (value == null) throw new ArgumentNullException(nameof(value));
@@ -33592,6 +33691,14 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentException(
                 $"softmaxStats shape [{string.Join(",", softmaxStats._shape)}] must be [batch={batch}, heads={heads}, seqQ={seqQ}].",
                 nameof(softmaxStats));
+
+        // The fused dropout lives in the tiled kernel the forward ran; its backward regenerates the same mask.
+        if (dropout.IsActive)
+        {
+            (gradQuery, gradKey, gradValue) = FlashAttentionDropoutBackward(
+                gradOutput, query, key, value, output, softmaxStats, scale, isCausal, attentionBias, dropout);
+            return gradOutput;
+        }
 
         T scaleFactor = numOps.FromDouble(scale);
 

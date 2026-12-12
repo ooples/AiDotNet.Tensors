@@ -4339,8 +4339,16 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 _retiredWeightBuffers.Clear();   // left to their finalizers (see CacheMayFreeReleasedBuffers)
             if (!capturing && _retiredWeightBuffers.Count > 0)
             {
-                backend.Synchronize();
-                foreach (var retired in _retiredWeightBuffers) retired.Dispose();
+                if (backend is IQueuedBufferRelease queued)
+                {
+                    foreach (var retired in _retiredWeightBuffers)
+                        queued.ReleaseAfterQueuedWork(retired);
+                }
+                else
+                {
+                    backend.Synchronize();
+                    foreach (var retired in _retiredWeightBuffers) retired.Dispose();
+                }
                 _retiredWeightBuffers.Clear();
             }
 
@@ -4387,7 +4395,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // Not cached (or just invalidated) - upload and cache for future use.
             float[] floatData = data is float[] dataFloats ? dataFloats : DirectGpuEngine.ConvertToFloat<T>(data);
             IGpuBuffer gpuBuffer = backend.AllocateBuffer(floatData);
-            if (!capturing)
+            if (!capturing && backend is not IQueuedBufferRelease)
                 backend.Synchronize();
 
             // Keep insertion ownership explicit, including any reentrant registration during upload.
@@ -5500,8 +5508,16 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 _retiredWeightBuffers.Clear();
             if (!capturing && _retiredWeightBuffers.Count > 0)
             {
-                backend.Synchronize();
-                foreach (var retired in _retiredWeightBuffers) retired.Dispose();
+                if (backend is IQueuedBufferRelease queued)
+                {
+                    foreach (var retired in _retiredWeightBuffers)
+                        queued.ReleaseAfterQueuedWork(retired);
+                }
+                else
+                {
+                    backend.Synchronize();
+                    foreach (var retired in _retiredWeightBuffers) retired.Dispose();
+                }
                 _retiredWeightBuffers.Clear();
             }
 
@@ -16500,8 +16516,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         double? scale,
         bool isCausal,
         out Tensor<T> softmaxStats,
-        Tensor<T>? attentionBias = null)
+        Tensor<T>? attentionBias = null,
+        double dropoutRate = 0.0,
+        ulong dropoutSeed = 0)
     {
+        Autodiff.AttentionDropoutMask.Validate(dropoutRate, nameof(dropoutRate));
         using var __gpuOp = EnterGpuOp();
         // Same rationale as FusedLinear / GroupedQueryAttention: the GPU
         // FlashAttention kernel produces softmaxStats + output without
@@ -16511,11 +16530,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // K, V works. Keeping `public override` makes the IEngine dispatch
         // reach this method instead of CpuEngine's implicit-interface impl.
         if (!TryGetBackend(out var backend))
-            return base.FlashAttention(query, key, value, scale, isCausal, out softmaxStats, attentionBias);
+            return base.FlashAttention(query, key, value, scale, isCausal, out softmaxStats, attentionBias, dropoutRate, dropoutSeed);
 
         // Validate tensor shapes [batch, heads, seq, head_dim]
         if (query.Rank != 4 || key.Rank != 4 || value.Rank != 4)
-            return base.FlashAttention(query, key, value, scale, isCausal, out softmaxStats, attentionBias);
+            return base.FlashAttention(query, key, value, scale, isCausal, out softmaxStats, attentionBias, dropoutRate, dropoutSeed);
 
         int batch = query.Shape._dims[0];
         int heads = query.Shape._dims[1];
@@ -16533,11 +16552,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // shape/stride/layout checks. Unsupported shapes or any JIT failure
         // fall through to the existing NVRTC FlashAttention implementation.
         if (TryDirectPtxFlashAttention(query, key, value, attentionBias, backend,
-            batch, heads, seqQ, seqK, headDim, scaleFloat, isCausal,
+            batch, heads, seqQ, seqK, headDim, scaleFloat, isCausal, dropoutRate, dropoutSeed,
             out Tensor<T> directResult, out Tensor<T> directSoftmaxStats))
         {
             softmaxStats = directSoftmaxStats;
-            RecordFlashAttention(directResult, query, key, value, softmaxStats, scale ?? 1.0 / Math.Sqrt(headDim), isCausal, attentionBias);
+            RecordFlashAttention(directResult, query, key, value, softmaxStats, scale ?? 1.0 / Math.Sqrt(headDim), isCausal, attentionBias, dropoutRate, dropoutSeed);
             return directResult;
         }
 #endif
@@ -16565,12 +16584,13 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     && outBufR.Handle != System.IntPtr.Zero && statsBufR.Handle != System.IntPtr.Zero)
                 {
                     backend.FlashAttentionV2(qBufR.Buffer, kBufR.Buffer, vBufR.Buffer, outBufR, statsBufR,
-                        batch, heads, seqQ, seqK, headDim, scaleFloat, isCausal, null, 0);   // no bias: the eager path's null
+                        batch, heads, seqQ, seqK, headDim, scaleFloat, isCausal, null, 0,   // no bias: the eager path's null
+                        dropoutRate, dropoutSeed);
                     ResidentSyncCheck("FlashAttention");
                     BindResidentBuffer(outT, outBufR, backend);
                     BindResidentBuffer(statsT, statsBufR, backend);
                     softmaxStats = statsT;
-                    RecordFlashAttention(outT, query, key, value, softmaxStats, scale ?? 1.0 / Math.Sqrt(headDim), isCausal, attentionBias);
+                    RecordFlashAttention(outT, query, key, value, softmaxStats, scale ?? 1.0 / Math.Sqrt(headDim), isCausal, attentionBias, dropoutRate, dropoutSeed);
                     return outT;
                 }
             }
@@ -16596,19 +16616,19 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // Execute GPU FlashAttention with optional bias
             backend.FlashAttentionV2(queryBuffer.Buffer, keyBuffer.Buffer, valueBuffer.Buffer, outputBuffer.Buffer, statsBuffer.Buffer,
                 batch, heads, seqQ, seqK, headDim, scaleFloat, isCausal,
-                attentionBias is not null ? biasBufferHandle.Buffer : null, biasBatchStride);
+                attentionBias is not null ? biasBufferHandle.Buffer : null, biasBatchStride, dropoutRate, dropoutSeed);
 
             var result = DeferTensorResult<T>(backend, outputBuffer.Buffer,
                 batch * heads * seqQ * headDim, new[] { batch, heads, seqQ, headDim });
             softmaxStats = DeferTensorResult<T>(backend, statsBuffer.Buffer,
                 batch * heads * seqQ, new[] { batch, heads, seqQ });
             faHanded = true;
-            RecordFlashAttention(result, query, key, value, softmaxStats, scale ?? 1.0 / Math.Sqrt(headDim), isCausal, attentionBias);
+            RecordFlashAttention(result, query, key, value, softmaxStats, scale ?? 1.0 / Math.Sqrt(headDim), isCausal, attentionBias, dropoutRate, dropoutSeed);
             return result;
         }
         catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("FlashAttention", capabilityGap);
             // Fall back to CPU on any GPU error
-            return base.FlashAttention(query, key, value, scale, isCausal, out softmaxStats, attentionBias);
+            return base.FlashAttention(query, key, value, scale, isCausal, out softmaxStats, attentionBias, dropoutRate, dropoutSeed);
         }
         finally
         {
@@ -16619,16 +16639,15 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     /// <summary>
     /// Records the node CpuEngine records for FlashAttention: the per-row log-sum-exp stats, the scale as a double, the
-    /// causal flag, and the bias only when there is one (a missing entry is the only null the saved-state serializer
-    /// can carry). Every device path produces stats in that same LSE layout, and the backward runs this engine's
-    /// FlashAttentionBackward, which falls back to the CPU only for inputs the device forward never takes.
+    /// causal flag, the bias only when there is one (a missing entry is the only null the saved-state serializer can
+    /// carry), and the dropout rate and seed when dropout is on, so the backward regenerates the forward's mask. Every
+    /// device path produces stats in that same LSE layout, and the backward runs this engine's FlashAttentionBackward,
+    /// which falls back to the CPU only for inputs the device forward never takes.
     /// </summary>
     private static void RecordFlashAttention<T>(Tensor<T> result, Tensor<T> query, Tensor<T> key, Tensor<T> value,
-        Tensor<T> softmaxStats, double scale, bool isCausal, Tensor<T>? attentionBias)
+        Tensor<T> softmaxStats, double scale, bool isCausal, Tensor<T>? attentionBias, double dropoutRate, ulong dropoutSeed)
     {
-        var saved = attentionBias is null
-            ? new object[] { softmaxStats, scale, isCausal }
-            : new object[] { softmaxStats, scale, isCausal, attentionBias };
+        var saved = FlashAttentionSavedState(softmaxStats, scale, isCausal, attentionBias, dropoutRate, dropoutSeed);
         Autodiff.DifferentiableOps.RecordIfActive("FlashAttention", result, new[] { query, key, value },
             Autodiff.BackwardFunctions<T>.FlashAttentionBackward, saved);
     }
@@ -16651,6 +16670,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int headDim,
         float scale,
         bool isCausal,
+        double dropoutRate,
+        ulong dropoutSeed,
         out Tensor<T> result,
         out Tensor<T> softmaxStats)
     {
@@ -16697,7 +16718,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 value, keyValueElements, directCuda, backend, out valueHalfOwned);
             // The online kernel for its validated short shapes (S <= 128, D = 64); the flash kernel for every other
             // length and for D = 128 (#1549).
-            bool online = directCuda.IsDirectPtxAttentionEnabled
+            // The online kernel has no dropout; the flash kernel fuses it.
+            bool online = directCuda.IsDirectPtxAttentionEnabled && dropoutRate <= 0.0
                 && headDim == PtxOnlineFusedAttention128x64Kernel.HeadDimension
                 && PtxOnlineFusedAttention128x64Kernel.IsSupportedSequenceLength(seqQ)
                 && PtxOnlineFusedAttention128x64Kernel.IsSupportedSequenceLength(seqK);
@@ -16710,7 +16732,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     queryHalf, keyHalf, valueHalf,
                     directOutput.Buffer, directStats.Buffer,
                     batch, heads, heads, seqQ, seqK, headDim, scale, isCausal,
-                    causalQueryOffset: 0, reducedPrecisionRequested: reducedPrecision);
+                    causalQueryOffset: 0, reducedPrecisionRequested: reducedPrecision,
+                    dropoutRate: dropoutRate, dropoutSeed: dropoutSeed);
             if (!launched)
             {
                 AliasDiag($"FlashAttention direct-PTX FELLBACK: {directCuda.DirectPtxLastError ?? "specialization unavailable"}");
@@ -16762,16 +16785,19 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         out Tensor<T> gradQuery,
         out Tensor<T> gradKey,
         out Tensor<T> gradValue,
-        Tensor<T>? attentionBias = null)
+        Tensor<T>? attentionBias = null,
+        double dropoutRate = 0.0,
+        ulong dropoutSeed = 0)
     {
+        Autodiff.AttentionDropoutMask.Validate(dropoutRate, nameof(dropoutRate));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             return base.FlashAttentionBackward(gradOutput, query, key, value, output, softmaxStats, scale, isCausal,
-                out gradQuery, out gradKey, out gradValue, attentionBias);
+                out gradQuery, out gradKey, out gradValue, attentionBias, dropoutRate, dropoutSeed);
 
         if (query.Rank != 4)
             return base.FlashAttentionBackward(gradOutput, query, key, value, output, softmaxStats, scale, isCausal,
-                out gradQuery, out gradKey, out gradValue, attentionBias);
+                out gradQuery, out gradKey, out gradValue, attentionBias, dropoutRate, dropoutSeed);
 
         int batch = query.Shape._dims[0];
         int heads = query.Shape._dims[1];
@@ -16806,7 +16832,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             backend.FlashAttentionBackward(gradOutBuffer.Buffer, queryBuffer.Buffer, keyBuffer.Buffer, valueBuffer.Buffer,
                 outputBuffer.Buffer, statsBuffer.Buffer, gradQBuffer.Buffer, gradKBuffer.Buffer, gradVBuffer.Buffer,
                 batch, heads, seqQ, seqK, headDim, (float)scale, isCausal,
-                attentionBias is not null ? biasBufferHandle.Buffer : null, biasBatchStride);
+                attentionBias is not null ? biasBufferHandle.Buffer : null, biasBatchStride, dropoutRate, dropoutSeed);
 
             gradQuery = DeferTensorResult<T>(backend, gradQBuffer.Buffer,
                 batch * heads * seqQ * headDim, query.Shape.ToArray());
@@ -16824,7 +16850,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         {
             if (ThrowOnGpuKernelFallback) throw;
             return base.FlashAttentionBackward(gradOutput, query, key, value, output, softmaxStats, scale, isCausal,
-                out gradQuery, out gradKey, out gradValue, attentionBias);
+                out gradQuery, out gradKey, out gradValue, attentionBias, dropoutRate, dropoutSeed);
         }
     }
 

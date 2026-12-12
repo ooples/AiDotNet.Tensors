@@ -56,11 +56,11 @@ public sealed class Fp16ReviewRegressionTests
     {
         using var backend = RequireAmpere();
         backend.ForceMmaRateForTests(60, 120);
-        var failures = (System.Collections.Generic.Dictionary<(int, bool, bool), string>)typeof(CudaBackend)
+        var failures = (System.Collections.Generic.Dictionary<(int, bool, bool, bool), string>)typeof(CudaBackend)
             .GetField("_directPtxFlashAttentionFailed", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(backend)!;
         const string original = "flash-attention-specialization-failed-to-load: original JIT diagnostic";
-        failures.Add((64, false, true), original);
-        failures.Add((64, false, false), original);
+        failures.Add((64, false, true, false), original);
+        failures.Add((64, false, false, false), original);
         using var qkv = backend.AllocateByteBuffer(64 * 2);
         using var output = backend.AllocateBuffer(64);
         using var stats = backend.AllocateBuffer(1);

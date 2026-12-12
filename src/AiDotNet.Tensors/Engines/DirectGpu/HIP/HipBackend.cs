@@ -6786,7 +6786,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
     public unsafe void FlashAttentionV2(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer output, IGpuBuffer softmaxStats,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+        IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
     {
         if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         if (!_kernelCache.TryGetValue("flash_attention_v2", out var krnl))
@@ -6795,13 +6795,16 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         int causalFlag = isCausal ? 1 : 0;
         int hasBias = attentionBias is not null ? 1 : 0;
         IntPtr biasPtr = attentionBias is not null ? attentionBias.Handle : IntPtr.Zero;
+        var dropout = new Autodiff.AttentionDropout(dropoutRate, dropoutSeed);
+        uint dropThreshold = dropout.Threshold, dropSeedLo = dropout.SeedLo, dropSeedHi = dropout.SeedHi;
+        float dropKeepScale = (float)dropout.KeepScale;
             {
             IntPtr _p0 = query.Handle;
             IntPtr _p1 = key.Handle;
             IntPtr _p2 = value.Handle;
             IntPtr _p3 = output.Handle;
             IntPtr _p4 = softmaxStats.Handle;
-            void** args = stackalloc void*[15];
+            void** args = stackalloc void*[19];
             args[0] = &_p0;
             args[1] = &_p1;
             args[2] = &_p2;
@@ -6817,7 +6820,10 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             args[12] = &biasPtr;
             args[13] = &hasBias;
             args[14] = &biasBatchStride;
-
+            args[15] = &dropThreshold;
+            args[16] = &dropSeedLo;
+            args[17] = &dropSeedHi;
+            args[18] = &dropKeepScale;
 
             uint gridX = (uint)((seqQ + 31) / 32);
             uint gridY = (uint)Math.Min((long)(batch * numHeads), MaxGridDimY);
@@ -6831,12 +6837,15 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         IGpuBuffer output, IGpuBuffer softmaxStats,
         IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+        IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
     {
         if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         int causalFlag = isCausal ? 1 : 0;
         int hasBias = attentionBias is not null ? 1 : 0;
         IntPtr biasPtr = attentionBias is not null ? attentionBias.Handle : IntPtr.Zero;
+        var dropout = new Autodiff.AttentionDropout(dropoutRate, dropoutSeed);
+        uint dropThreshold = dropout.Threshold, dropSeedLo = dropout.SeedLo, dropSeedHi = dropout.SeedHi;
+        float dropKeepScale = (float)dropout.KeepScale;
 
         IntPtr _p0 = gradOutput.Handle;
         IntPtr _p1 = query.Handle;
@@ -6853,7 +6862,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             // Issue #382: split into atomic-free gradq + gradkv kernels.
             if (!_kernelCache.TryGetValue("flash_attention_backward_gradq_deterministic", out var krnlQ))
                 throw new GpuCapabilityUnavailableException("HIP kernel not found: flash_attention_backward_gradq_deterministic");
-            void** argsQ = stackalloc void*[17];
+            void** argsQ = stackalloc void*[21];
             argsQ[0] = &_p0;
             argsQ[1] = &_p1;
             argsQ[2] = &_p2;
@@ -6871,6 +6880,10 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             argsQ[14] = &biasPtr;
             argsQ[15] = &hasBias;
             argsQ[16] = &biasBatchStride;
+            argsQ[17] = &dropThreshold;
+            argsQ[18] = &dropSeedLo;
+            argsQ[19] = &dropSeedHi;
+            argsQ[20] = &dropKeepScale;
 
             uint gQX = (uint)((seqQ + 63) / 64);
             uint gQY = (uint)Math.Min((long)(batch * numHeads), MaxGridDimY);
@@ -6878,7 +6891,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
             if (!_kernelCache.TryGetValue("flash_attention_backward_gradkv_deterministic", out var krnlKV))
                 throw new GpuCapabilityUnavailableException("HIP kernel not found: flash_attention_backward_gradkv_deterministic");
-            void** argsKV = stackalloc void*[18];
+            void** argsKV = stackalloc void*[22];
             argsKV[0] = &_p0;
             argsKV[1] = &_p1;
             argsKV[2] = &_p2;
@@ -6897,6 +6910,10 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             argsKV[15] = &biasPtr;
             argsKV[16] = &hasBias;
             argsKV[17] = &biasBatchStride;
+            argsKV[18] = &dropThreshold;
+            argsKV[19] = &dropSeedLo;
+            argsKV[20] = &dropSeedHi;
+            argsKV[21] = &dropKeepScale;
 
             uint gKVX = (uint)((headDim + 15) / 16);
             uint gKVY = (uint)((seqK + 3) / 4);
@@ -6909,7 +6926,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         if (!_kernelCache.TryGetValue("flash_attention_backward", out var krnl))
             throw new GpuCapabilityUnavailableException("HIP kernel not found: flash_attention_backward");
 
-        void** args = stackalloc void*[19];
+        void** args = stackalloc void*[23];
         args[0] = &_p0;
         args[1] = &_p1;
         args[2] = &_p2;
@@ -6929,6 +6946,10 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         args[16] = &biasPtr;
         args[17] = &hasBias;
         args[18] = &biasBatchStride;
+        args[19] = &dropThreshold;
+        args[20] = &dropSeedLo;
+        args[21] = &dropSeedHi;
+        args[22] = &dropKeepScale;
 
         uint gridX = (uint)((seqQ + 31) / 32);
         uint gridY = (uint)Math.Min((long)(batch * numHeads), MaxGridDimY);
