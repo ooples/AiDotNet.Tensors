@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.157.0](https://github.com/ooples/AiDotNet.Tensors/compare/v0.156.0...v0.157.0) (2026-12-12)
+
+
+### Features
+
+* fused attention dropout in flash attention on cpu and every gpu backend ([#1945](https://github.com/ooples/AiDotNet.Tensors/issues/1945)) ([55b8146](https://github.com/ooples/AiDotNet.Tensors/commit/55b8146b5eae9e986f619b966670f5815280459a))
+* fwht on all gpu backends, layer statistics capture, blocked cholesky, distillation signing ([#1937](https://github.com/ooples/AiDotNet.Tensors/issues/1937)) ([14758df](https://github.com/ooples/AiDotNet.Tensors/commit/14758df788856a3934c096ba9d37c12c39f45a9f))
+
+
+### Bug Fixes
+
+* **deps:** pin system.text.json 10.0.16 above ghsa-jhxf-6qff-p2jg ([e95e582](https://github.com/ooples/AiDotNet.Tensors/commit/e95e582fae80ff99e191c0abe76e6939a726b901))
+* **deps:** pin system.text.json 10.0.16 above ghsa-jhxf-6qff-p2jg ([0f9e92f](https://github.com/ooples/AiDotNet.Tensors/commit/0f9e92fdfa6bc4feec92eb63a73e1f91b143bb00))
+
 ## [0.156.0](https://github.com/ooples/AiDotNet.Tensors/compare/v0.155.0...v0.156.0) (2026-12-08)
 
 
