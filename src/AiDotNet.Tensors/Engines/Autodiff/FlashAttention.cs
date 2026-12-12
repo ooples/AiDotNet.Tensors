@@ -86,7 +86,8 @@ public static class FlashAttention<T> where T : unmanaged
     // additionally requires a query window that fits inside its KV history.
     internal static (Tensor<T> Output, Tensor<T> LogSumExp) ForwardCore(
         Tensor<T> query, Tensor<T> key, Tensor<T> value, int blockSizeQ, int blockSizeKV,
-        double? scale, bool isCausal, int queryOffset, Tensor<T>? attentionBias, bool requireCausalWindowWithinKeys)
+        double? scale, bool isCausal, int queryOffset, Tensor<T>? attentionBias, bool requireCausalWindowWithinKeys,
+        AttentionDropout dropout = default)
     {
         ValidateInputs(query, key, value, attentionBias, queryOffset, isCausal,
             out int batchProduct, out int Sq, out int Sk, out int headDim, out int Dv,
@@ -145,7 +146,7 @@ public static class FlashAttention<T> where T : unmanaged
                 (float[])(object)outArr, (float[])(object)lseArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, (float)scaleVal, isCausal, queryOffset,
-                prefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides, dropout);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -155,7 +156,7 @@ public static class FlashAttention<T> where T : unmanaged
                 (double[])(object)outArr, (double[])(object)lseArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
-                prefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides, dropout);
         }
         else
         {
@@ -163,7 +164,7 @@ public static class FlashAttention<T> where T : unmanaged
                 qArr, kArr, vArr, attentionBias?.GetDataArray(), outArr, lseArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
-                prefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides, dropout);
         }
 
         return (output, logsumexp);
@@ -181,6 +182,20 @@ public static class FlashAttention<T> where T : unmanaged
         int blockSizeQ = 0, int blockSizeKV = 0,
         double? scale = null, bool isCausal = false, int queryOffset = 0,
         Tensor<T>? attentionBias = null)
+        => BackwardCore(gradOutput, query, key, value, output, logsumexp, blockSizeQ, blockSizeKV, scale, isCausal,
+            queryOffset, attentionBias, AttentionDropout.None, requireCausalWindowWithinKeys: true);
+
+    /// <summary>
+    /// <see cref="Backward"/> of a forward that applied attention dropout: <paramref name="dropout"/> must be the
+    /// forward's, so the kernel regenerates the same mask.
+    /// </summary>
+    internal static (Tensor<T> GradQuery, Tensor<T> GradKey, Tensor<T> GradValue) BackwardCore(
+        Tensor<T> gradOutput,
+        Tensor<T> query, Tensor<T> key, Tensor<T> value,
+        Tensor<T> output, Tensor<T> logsumexp,
+        int blockSizeQ, int blockSizeKV,
+        double? scale, bool isCausal, int queryOffset,
+        Tensor<T>? attentionBias, AttentionDropout dropout, bool requireCausalWindowWithinKeys)
     {
         if (gradOutput is null) throw new ArgumentNullException(nameof(gradOutput));
         if (output is null) throw new ArgumentNullException(nameof(output));
@@ -188,7 +203,7 @@ public static class FlashAttention<T> where T : unmanaged
 
         ValidateInputs(query, key, value, attentionBias, queryOffset, isCausal,
             out int batchProduct, out int Sq, out int Sk, out int headDim, out int Dv,
-            out int[] prefixShape, out int[] biasPrefixStrides);
+            out int[] prefixShape, out int[] biasPrefixStrides, requireCausalWindowWithinKeys);
 
         // Validate gradOutput / output / logsumexp shapes match what
         // the forward produced for this (query, key, value) triple.
@@ -243,7 +258,7 @@ public static class FlashAttention<T> where T : unmanaged
                 (float[])(object)dQArr, (float[])(object)dKArr, (float[])(object)dVArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, (float)scaleVal, isCausal, queryOffset,
-                prefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides, dropout);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -254,7 +269,7 @@ public static class FlashAttention<T> where T : unmanaged
                 (double[])(object)dQArr, (double[])(object)dKArr, (double[])(object)dVArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
-                prefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides, dropout);
         }
         else
         {
@@ -263,7 +278,7 @@ public static class FlashAttention<T> where T : unmanaged
                 dQArr, dKArr, dVArr,
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
-                prefixShape, biasPrefixStrides);
+                prefixShape, biasPrefixStrides, dropout);
         }
 
         return (dQ, dK, dV);
@@ -557,7 +572,7 @@ public static class FlashAttention<T> where T : unmanaged
         float[] o, float[] lse,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, float scale, bool isCausal, int queryOffset,
-        int[] prefixShape, int[] biasPrefixStrides)
+        int[] prefixShape, int[] biasPrefixStrides, AttentionDropout dropout)
     {
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
@@ -586,7 +601,11 @@ public static class FlashAttention<T> where T : unmanaged
                 int qBase = b * Sq * headDim;
                 int kBase = b * Sk * headDim;
                 int vBase = b * Sk * Dv;
-                float safeMagnitude = float.MaxValue / (2.0f * Sk);
+                // The narrow path folds the keep scale into the kept weights (see DropAndScaleWeights), so its bound on
+                // |V| shrinks by that scale; past it the wide accumulator applies the scale to the exact mean instead.
+                float safeMagnitude = dropout.IsActive
+                    ? (float)(float.MaxValue / (2.0 * Sk) / dropout.KeepScale)
+                    : float.MaxValue / (2.0f * Sk);
                 ScaledNumerator[]? wide = null;
                 for (int j = vBase; j < vBase + Sk * Dv; j++)
                 {
@@ -688,6 +707,8 @@ public static class FlashAttention<T> where T : unmanaged
                                         scores[j] = MathF.Exp(scores[j] - max);
                                         mass += scores[j];
                                     }
+                                    if (dropout.IsActive)
+                                        DropWeights(scores, dropout, b, qStart + ii, kStart);
                                     AccumulateScaled<float>(scores, v.AsSpan(vBase + kStart * Dv, kLen * Dv),
                                         wide.AsSpan(ii * Dv, Dv), rescale);
                                     wideMass[ii] = mass;
@@ -703,6 +724,9 @@ public static class FlashAttention<T> where T : unmanaged
                                 if (alpha != 1f) FlashAttentionFloatSimd.NormalizeRow(oRowPtr, alpha, Dv);
                                 mRow[ii] = mNew;
                                 lRow[ii] = alpha * lRow[ii] + lUpdate;
+                                // The mass above is the softmax normalizer, taken before dropout; only P @ V drops.
+                                if (dropout.IsActive)
+                                    DropAndScaleWeights(new Span<float>(sRowPtr, kLen), dropout, b, qStart + ii, kStart);
                             }
                         }
 
@@ -723,14 +747,19 @@ public static class FlashAttention<T> where T : unmanaged
                             oSpan, qLen, kLen, Dv);
                     }
 
+                    // The narrow path already carries the keep scale in its weights, so each weighted product is formed
+                    // at its final magnitude and a product the scale lifts out of the subnormal range is never rounded
+                    // there first; the quotient is formed in double and rounded to float once. The wide path applies
+                    // the keep scale to its exact mean.
+                    double keepScale = dropout.KeepScaleOrOne;
                     for (int ii = 0; ii < qLen; ii++)
                     {
                         float* oRowPtr = pO + oBase + (qStart + ii) * Dv;
                         float* oBlockRowPtr = pOBlock + ii * Dv;
                         for (int d = 0; d < Dv; d++)
                             oRowPtr[d] = wide is null
-                                ? (lRow[ii] == 0f ? 0f : oBlockRowPtr[d] / lRow[ii])
-                                : (float)wide[ii * Dv + d].Mean(wideMass[ii]);
+                                ? (lRow[ii] <= 0f ? 0f : (float)((double)oBlockRowPtr[d] / lRow[ii]))
+                                : (float)wide[ii * Dv + d].Mean(wideMass[ii], keepScale);
                         pLse[lseBase + qStart + ii] = mRow[ii] + MathF.Log(lRow[ii] == 0f ? 1e-30f : lRow[ii]);
                     }
                 }
@@ -817,7 +846,7 @@ public static class FlashAttention<T> where T : unmanaged
         float[] dQ, float[] dK, float[] dV,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, float scale, bool isCausal, int queryOffset,
-        int[] prefixShape, int[] biasPrefixStrides)
+        int[] prefixShape, int[] biasPrefixStrides, AttentionDropout dropout)
     {
         // D_i = row-wise sum(dO * O) across Dv — used in dS. Inner sum
         // is a SIMD dot product (same primitive as the forward Q·K^T).
@@ -940,6 +969,7 @@ public static class FlashAttention<T> where T : unmanaged
                             for (int ii = 0; ii < qLen; ii++)
                             {
                                 float pij = pPBlock[ii * Bc + jj];
+                                if (dropout.IsActive) pij *= dropout.Factor(b, qStart + ii, kStart + jj);
                                 if (pij == 0f) continue;
                                 float* dORowPtr = pdO + oBase + (qStart + ii) * Dv;
                                 FlashAttentionFloatSimd.AxpyAccumulate(dvRowPtr, dORowPtr, pij, Dv);
@@ -958,13 +988,39 @@ public static class FlashAttention<T> where T : unmanaged
                             float dI = pD[lseBase + qStart + ii];
                             float* dqRowPtr = pdQ + qBase + (qStart + ii) * headDim;
                             float* qRowPtr = pQ + qBase + (qStart + ii) * headDim;
+                            double wideD = double.NaN; // the row's D in double, formed only if a dS overflows
                             for (int jj = 0; jj < kLen; jj++)
                             {
                                 float p = pPBlock[ii * Bc + jj];
                                 if (p == 0f) continue;
                                 float* vRowPtr = pV + vBase + (kStart + jj) * Dv;
-                                float dP = FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv);
-                                float dS = p * (dP - dI) * scale;
+                                float dS;
+                                if (!dropout.IsActive)
+                                {
+                                    dS = p * (FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv) - dI) * scale;
+                                }
+                                else
+                                {
+                                    // A dropped key's dP is zero by definition; its dot product is never formed, so an
+                                    // overflowing dO·V cannot turn into Inf·0 = NaN. dS still runs: -p·dI is the softmax
+                                    // contribution of the other keys. A kept key's float keep scale meets the probability
+                                    // first: k·dO·V alone can overflow where p·k·dO·V - p·dI is in range. Both terms stay
+                                    // in float, like dI (formed from the float output), so they cancel exactly when the
+                                    // output does not depend on the key (one surviving key: dS must be 0, not a rounding
+                                    // residue that a large K or Q would multiply up).
+                                    float pk = dropout.Keeps(b, qStart + ii, kStart + jj) ? p * (float)dropout.KeepScale : 0f;
+                                    float pkdP = pk > 0f ? pk * FlashAttentionFloatSimd.DotProduct(dORowPtr, vRowPtr, Dv) : 0f;
+                                    dS = (pkdP - p * dI) * scale;
+                                    if (float.IsNaN(dS) || float.IsInfinity(dS))
+                                    {
+                                        if (double.IsNaN(wideD))
+                                            wideD = WideDropoutD(pQ + qBase + (qStart + ii) * headDim, pK + kBase, pV + vBase,
+                                                dORowPtr, Sk, headDim, Dv, scale, bias, biasBase + (qStart + ii) * Sk,
+                                                isCausal ? queryOffset + qStart + ii : int.MaxValue,
+                                                pLse[lseBase + qStart + ii], dropout, b, qStart + ii);
+                                        dS = WideDropoutDS(dORowPtr, vRowPtr, Dv, p, pk, wideD, scale);
+                                    }
+                                }
                                 if (dS == 0f) continue;
                                 float* kRowPtr = pK + kBase + (kStart + jj) * headDim;
                                 float* dkRowPtr = pdK + kBase + (kStart + jj) * headDim;
@@ -978,6 +1034,51 @@ public static class FlashAttention<T> where T : unmanaged
         }
     }
 
+    /// <summary>
+    /// A float dropout dS whose fast form went nonfinite, re-formed in double (float products, dots and the keep scale all
+    /// fit): <c>(pk·dP - p·D)·scale</c> with <paramref name="wideD"/> from <see cref="WideDropoutD"/>, so both cancelling
+    /// terms come from the same float-rounded p·k and the same double dP. A dropped key (<paramref name="pk"/> 0) never
+    /// forms dO·V.
+    /// </summary>
+    private static unsafe float WideDropoutDS(float* dORow, float* vRow, int Dv, float p, float pk, double wideD, float scale)
+    {
+        double dP = pk > 0f ? WideDot(dORow, vRow, Dv) : 0.0;
+        return (float)(((double)pk * dP - (double)p * wideD) * scale);
+    }
+
+    private static unsafe double WideDot(float* a, float* b, int n)
+    {
+        double sum = 0.0;
+        for (int d = 0; d < n; d++) sum += (double)a[d] * b[d];
+        return sum;
+    }
+
+    /// <summary>
+    /// D = dO·O of one query row in double, from its definition <c>Σ_j p_j·k_j·dP_j</c> over the kept keys rather than from
+    /// the float-rounded output: each term is the same <c>pk·dP</c> the row's dS forms, so a row whose output depends on one
+    /// surviving key gets dS = pk·dP - 1·(pk·dP) = 0 exactly, which a large K or Q would otherwise multiply up from a
+    /// rounding residue. p and pk are formed as the tile loop forms them (MathF.Exp, float keep scale).
+    /// </summary>
+    private static unsafe double WideDropoutD(float* qRow, float* kSlice, float* vSlice, float* dORow, int Sk, int headDim,
+        int Dv, float scale, AttentionBiasReader<float>? bias, int biasRow, int lastVisibleKey, float lse,
+        AttentionDropout dropout, int slice, int row)
+    {
+        float keep = (float)dropout.KeepScale;
+        double D = 0.0;
+        for (int j = 0; j < Sk && j <= lastVisibleKey; j++)
+        {
+            if (!dropout.Keeps(slice, row, j)) continue;
+            float score = FlashAttentionFloatSimd.DotProduct(qRow, kSlice + j * headDim, headDim) * scale;
+            if (bias is not null) score += bias[biasRow + j];
+            float p = MathF.Exp(score - lse);
+            // exp underflowed to 0 (p is never negative). A NaN p (NaN inputs) is kept, so it propagates into D as the
+            // fast path propagates it, rather than the fallback quietly dropping it.
+            if (p <= 0f) continue;
+            D += (double)(p * keep) * WideDot(dORow, vSlice + j * Dv, Dv);
+        }
+        return D;
+    }
+
     // ── Double kernel (research / scientific) ──────────────────────────
 
     private static void ForwardDouble(
@@ -985,7 +1086,7 @@ public static class FlashAttention<T> where T : unmanaged
         double[] o, double[] lse,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, double scale, bool isCausal, int queryOffset,
-        int[] prefixShape, int[] biasPrefixStrides)
+        int[] prefixShape, int[] biasPrefixStrides, AttentionDropout dropout)
     {
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
@@ -1000,7 +1101,10 @@ public static class FlashAttention<T> where T : unmanaged
             int qBase = b * Sq * headDim;
             int kBase = b * Sk * headDim;
             int vBase = b * Sk * Dv;
-            double safeMagnitude = double.MaxValue / (2.0 * Sk);
+            // As in ForwardFloat: the narrow path's kept weights carry the keep scale, so its bound shrinks by it.
+            double safeMagnitude = dropout.IsActive
+                ? double.MaxValue / (2.0 * Sk) / dropout.KeepScale
+                : double.MaxValue / (2.0 * Sk);
             ScaledNumerator[]? wide = null;
             for (int j = vBase; j < vBase + Sk * Dv; j++)
             {
@@ -1064,6 +1168,16 @@ public static class FlashAttention<T> where T : unmanaged
                             sBlock[sRowBase + jj] = p;
                             lNew += p;
                         }
+                        if (dropout.IsActive)
+                        {
+                            // Narrow: the keep scale meets each kept weight before it meets V, so a product that only
+                            // the scale lifts out of the subnormal range is not rounded there first. Wide: the scale
+                            // is applied to the exact mean (ScaledNumerator.Mean).
+                            if (wide is null)
+                                DropAndScaleWeights(sBlock.AsSpan(sRowBase, kLen), dropout, b, qStart + ii, kStart);
+                            else
+                                DropWeights(sBlock.AsSpan(sRowBase, kLen), dropout, b, qStart + ii, kStart);
+                        }
                         mRow[ii] = mNew;
                         lRow[ii] = lNew;
                         if (wide is not null)
@@ -1089,12 +1203,60 @@ public static class FlashAttention<T> where T : unmanaged
                     int oRow = oBase + (qStart + ii) * Dv;
                     for (int d = 0; d < Dv; d++)
                         o[oRow + d] = wide is null
-                            ? (lRow[ii] == 0 ? 0 : oBlock[ii * Dv + d] / lRow[ii])
-                            : wide[ii * Dv + d].Mean(lRow[ii]);
+                            ? (lRow[ii] <= 0 ? 0 : oBlock[ii * Dv + d] / lRow[ii])
+                            : wide[ii * Dv + d].Mean(lRow[ii], dropout.KeepScaleOrOne);
                     lse[lseBase + qStart + ii] = mRow[ii] + Math.Log(lRow[ii] == 0.0 ? 1e-300 : lRow[ii]);
                 }
             }
         });
+    }
+
+    /// <summary>
+    /// dS for one (query, key) weight: <c>p·(dP - dI)·scale</c> without dropout. With dropout, a kept key contributes
+    /// <c>p·k·dP</c> with the probability meeting the keep scale k before dO·V, so k·dO·V overflowing alone cannot
+    /// make the gradient infinite (and then NaN in dS·Q, dS·K) when the product is in range; a dropped key contributes
+    /// only <c>-p·dI</c>.
+    /// </summary>
+    private static double DropoutDS(AttentionDropout dropout, bool kept, double p, double dP, double dI, double scale)
+        => dropout.IsActive
+            ? ((kept ? p * dropout.KeepScale * dP : 0.0) - p * dI) * scale
+            : p * (dP - dI) * scale;
+
+    /// <summary>
+    /// <see cref="DropoutDS"/> once its fast form went nonfinite. Each operand row is scaled down by the power of two of its
+    /// largest magnitude (exact, apart from elements too small to matter beside it), so the dots dP and D = dO·O and every
+    /// product stay in range whatever the inputs; the two terms are aligned to the larger exponent, scaled by the keep and
+    /// score scales, and the exponents are restored with one exact power-of-two scaling. A dropped key never forms dO·V.
+    /// </summary>
+    private static double ScaledDropoutDS(AttentionDropout dropout, bool kept, double p, double[] dO, int dORow,
+        double[] v, int vRow, double[] o, int Dv, double scale)
+    {
+        int eg = RowExponent(dO, dORow, Dv), ev = kept ? RowExponent(v, vRow, Dv) : int.MinValue, eo = RowExponent(o, dORow, Dv);
+        double gs = ScaledNumerator.ScaleByPowerOfTwo(1.0, -eg), vs = kept ? ScaledNumerator.ScaleByPowerOfTwo(1.0, -ev) : 0, os = ScaledNumerator.ScaleByPowerOfTwo(1.0, -eo);
+        double dP = 0.0, dI = 0.0;
+        for (int d = 0; d < Dv; d++)
+        {
+            double g = dO[dORow + d] * gs;
+            if (kept) dP += g * (v[vRow + d] * vs);
+            dI += g * (o[dORow + d] * os);
+        }
+        // dP carries 2^(eg+ev), dI 2^(eg+eo): align both to the larger exponent (scaling the other down).
+        int top = kept ? Math.Max(ev, eo) : eo;
+        double dPa = kept ? ScaledNumerator.ScaleByPowerOfTwo(dP, ev - top) : 0.0;
+        double dIa = ScaledNumerator.ScaleByPowerOfTwo(dI, eo - top);
+        double scaled = DropoutDS(dropout, kept, p, dPa, dIa, scale);
+        return ScaledNumerator.ScaleByPowerOfTwo(scaled, eg + top);
+    }
+
+    // The binary exponent of the largest |x| in a row (0 for an all-zero row), clamped to the normal range so 2^-e exists.
+    private static int RowExponent(double[] x, int start, int count)
+    {
+        double max = 0.0;
+        for (int i = start; i < start + count; i++) max = Math.Max(max, Math.Abs(x[i]));
+        // All zero, NaN or infinite: no scaling; a NaN or infinite operand then propagates through the dots unchanged.
+        if (max <= 0.0 || double.IsNaN(max) || double.IsInfinity(max)) return 0;
+        int e = (int)((BitConverter.DoubleToInt64Bits(max) >> 52) & 0x7FF) - 1023;
+        return Math.Max(e, -1022);
     }
 
     // Accumulate sum(weight * V) as a binary mantissa and an unbounded exponent, so neither a tiny rescale
@@ -1151,14 +1313,33 @@ public static class FlashAttention<T> where T : unmanaged
             Normalize();
         }
 
-        public double Mean(double mass)
+        public double Mean(double mass) => Mean(mass, 1.0);
+
+        /// <summary>
+        /// The weighted mean times <paramref name="factor"/> (the dropout keep scale), rounded once: the factor is applied
+        /// to the exact mantissa and exponent, so a mean that would round to zero or a subnormal on its own and is then
+        /// lifted back by the factor keeps its value. The bound that a mean cannot exceed the largest contributing
+        /// magnitude is applied to the unscaled mean; a factor of exactly 1 gives the plain mean.
+        /// </summary>
+        public double Mean(double mass, double factor)
         {
             if (mass == 0 || _mantissa == 0) return 0;
             if (double.IsInfinity(_mantissa) || double.IsNaN(_mantissa)) return _mantissa;
             double quotient = _mantissa / SplitExponent(mass, out int massExponent);
-            double mean = ScaleByPowerOfTwo(quotient, _exponent - massExponent);
-            // A finite weighted mean cannot exceed the largest contributing magnitude.
-            return Math.Max(-_magnitude, Math.Min(_magnitude, mean));
+            int exponent = _exponent - massExponent;
+            // A finite weighted mean cannot exceed the largest contributing magnitude: compare in (mantissa, exponent)
+            // form, where neither side has rounded.
+            double boundMantissa = SplitExponent(_magnitude, out int boundExponent);
+            double normalized = SplitExponent(quotient, out int quotientExponent);
+            exponent += quotientExponent;
+            if (exponent > boundExponent || exponent == boundExponent && Math.Abs(normalized) > boundMantissa)
+            {
+                normalized = Math.Sign(normalized) * boundMantissa;
+                exponent = boundExponent;
+            }
+            // A factor of 1 splits to (1, 0), so the plain mean is unchanged.
+            double factorMantissa = SplitExponent(factor, out int factorExponent);
+            return ScaleByPowerOfTwo(normalized * factorMantissa, exponent + factorExponent);
         }
 
         private void Normalize()
@@ -1196,7 +1377,7 @@ public static class FlashAttention<T> where T : unmanaged
         }
 
         // x * 2^n with a single rounding, including into the subnormal range (as in C scalbn).
-        private static double ScaleByPowerOfTwo(double x, int n)
+        internal static double ScaleByPowerOfTwo(double x, int n)
         {
             double twoTo1023 = BitConverter.Int64BitsToDouble(0x7FEL << 52);
             double twoToMinus969 = BitConverter.Int64BitsToDouble(54L << 52); // 2^-1022 * 2^53
@@ -1247,7 +1428,7 @@ public static class FlashAttention<T> where T : unmanaged
         double[] dQ, double[] dK, double[] dV,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, double scale, bool isCausal, int queryOffset,
-        int[] prefixShape, int[] biasPrefixStrides)
+        int[] prefixShape, int[] biasPrefixStrides, AttentionDropout dropout)
     {
         var D = new double[batchProduct * Sq];
         for (int b = 0; b < batchProduct; b++)
@@ -1320,6 +1501,8 @@ public static class FlashAttention<T> where T : unmanaged
                             for (int ii = 0; ii < qLen; ii++)
                             {
                                 double probability = pBlock[ii * Bc + jj];
+                                if (dropout.IsActive)
+                                    probability *= dropout.FactorDouble(b, qStart + ii, kStart + jj);
                                 if (probability != 0.0)
                                     acc += probability * dO[oBase + (qStart + ii) * Dv + d];
                             }
@@ -1337,9 +1520,16 @@ public static class FlashAttention<T> where T : unmanaged
                             int vRow = vBase + (kStart + jj) * Dv;
                             double p = pBlock[ii * Bc + jj];
                             if (p == 0.0) continue;
+                            // A dropped key's dP is zero without forming dO·V (Inf·0 would be NaN); dS still runs. A kept
+                            // key's keep scale meets the probability first (DropoutDS): k·dO·V alone can overflow where
+                            // p·k·dO·V - p·dI is in range.
+                            bool kept = !dropout.IsActive || dropout.Keeps(b, qStart + ii, kStart + jj);
                             double dP = 0.0;
-                            for (int d = 0; d < Dv; d++) dP += dO[dORow + d] * v[vRow + d];
-                            double dS = p * (dP - dI) * scale;
+                            if (kept)
+                                for (int d = 0; d < Dv; d++) dP += dO[dORow + d] * v[vRow + d];
+                            double dS = DropoutDS(dropout, kept, p, dP, dI, scale);
+                            if (dropout.IsActive && (double.IsNaN(dS) || double.IsInfinity(dS)))
+                                dS = ScaledDropoutDS(dropout, kept, p, dO, dORow, v, vRow, o, Dv, scale);
                             int qRow = qBase + (qStart + ii) * headDim;
                             int kRow = kBase + (kStart + jj) * headDim;
                             for (int d = 0; d < headDim; d++)
@@ -1354,13 +1544,47 @@ public static class FlashAttention<T> where T : unmanaged
         }
     }
 
+    /// <summary>
+    /// Zeroes the dropped weights of one row of a score tile (columns <paramref name="col0"/> onward). Kept weights stay
+    /// unscaled: the kernels multiply the normalized output by the keep scale once, which also keeps the wide
+    /// accumulator's bound (a weighted mean never exceeds its largest value) valid.
+    /// </summary>
+    private static void DropWeights<TW>(Span<TW> weights, AttentionDropout dropout, int slice, int row, int col0)
+        where TW : unmanaged
+    {
+        for (int j = 0; j < weights.Length; j++)
+            if (!dropout.Keeps(slice, row, col0 + j)) weights[j] = default;
+    }
+
+    /// <summary>
+    /// The narrow forward paths' form of <see cref="DropWeights{TW}"/>: dropped weights become zero and kept weights are
+    /// multiplied by the keep scale (rounded to the weight's type), so P Z V is formed term by term at its final
+    /// magnitude. The callers bound |V| by the keep scale before choosing this path, so the sum cannot overflow.
+    /// </summary>
+    private static void DropAndScaleWeights<TW>(Span<TW> weights, AttentionDropout dropout, int slice, int row, int col0)
+        where TW : unmanaged
+    {
+        if (typeof(TW) == typeof(float))
+        {
+            var w = System.Runtime.InteropServices.MemoryMarshal.Cast<TW, float>(weights);
+            float keep = (float)dropout.KeepScale;
+            for (int j = 0; j < w.Length; j++) w[j] = dropout.Keeps(slice, row, col0 + j) ? w[j] * keep : 0f;
+        }
+        else
+        {
+            var w = System.Runtime.InteropServices.MemoryMarshal.Cast<TW, double>(weights);
+            double keep = dropout.KeepScale;
+            for (int j = 0; j < w.Length; j++) w[j] = dropout.Keeps(slice, row, col0 + j) ? w[j] * keep : 0.0;
+        }
+    }
+
     // ── Generic-T fallback (correct-but-slow via INumericOperations<T>) ──
 
     private static void ForwardGeneric(
         T[] q, T[] k, T[] v, T[]? bias, T[] o, T[] lse,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, double scale, bool isCausal, int queryOffset,
-        int[] prefixShape, int[] biasPrefixStrides)
+        int[] prefixShape, int[] biasPrefixStrides, AttentionDropout dropout)
     {
         // Generic path: convert each tile through ToDouble, run the
         // double kernel inline, FromDouble for output. Slower than
@@ -1435,6 +1659,7 @@ public static class FlashAttention<T> where T : unmanaged
                         {
                             double p = Math.Exp(sBlock[sRowBase + jj] - mNew);
                             lNew += p;
+                            if (dropout.IsActive && !dropout.Keeps(b, qStart + ii, kStart + jj)) p = 0.0;
                             int vRow = vBase + (kStart + jj) * Dv;
                             if (jj == 0 && alpha != 1.0)
                             {
@@ -1454,7 +1679,7 @@ public static class FlashAttention<T> where T : unmanaged
 
                 for (int ii = 0; ii < qLen; ii++)
                 {
-                    double invL = lRow[ii] == 0.0 ? 0.0 : 1.0 / lRow[ii];
+                    double invL = lRow[ii] > 0.0 ? dropout.KeepScaleOrOne / lRow[ii] : 0.0;
                     int oRow = oBase + (qStart + ii) * Dv;
                     for (int d = 0; d < Dv; d++) o[oRow + d] = ops.FromDouble(oBlock[ii * Dv + d] * invL);
                     lse[lseBase + qStart + ii] = ops.FromDouble(mRow[ii] + Math.Log(lRow[ii] == 0.0 ? 1e-300 : lRow[ii]));
@@ -1468,7 +1693,7 @@ public static class FlashAttention<T> where T : unmanaged
         T[] dQ, T[] dK, T[] dV,
         int batchProduct, int Sq, int Sk, int headDim, int Dv,
         int blockSizeQ, int blockSizeKV, double scale, bool isCausal, int queryOffset,
-        int[] prefixShape, int[] biasPrefixStrides)
+        int[] prefixShape, int[] biasPrefixStrides, AttentionDropout dropout)
     {
         // Same integral-T guard as ForwardGeneric — see that comment.
         ThrowIfIntegralT();
@@ -1544,7 +1769,11 @@ public static class FlashAttention<T> where T : unmanaged
                         {
                             double acc = 0.0;
                             for (int ii = 0; ii < qLen; ii++)
-                                acc += pBlock[ii * Bc + jj] * ops.ToDouble(dO[oBase + (qStart + ii) * Dv + d]);
+                            {
+                                double probability = pBlock[ii * Bc + jj];
+                                if (dropout.IsActive) probability *= dropout.FactorDouble(b, qStart + ii, kStart + jj);
+                                acc += probability * ops.ToDouble(dO[oBase + (qStart + ii) * Dv + d]);
+                            }
                             dV[vRow + d] = ops.Add(dV[vRow + d], ops.FromDouble(acc));
                         }
                     }
@@ -1556,10 +1785,15 @@ public static class FlashAttention<T> where T : unmanaged
                         for (int jj = 0; jj < kLen; jj++)
                         {
                             int vRow = vBase + (kStart + jj) * Dv;
+                            // A dropped key's dP is zero without forming dO·V (Inf·0 would be NaN); dS still runs. A kept
+                            // key's keep scale meets the probability first (DropoutDS): k·dO·V alone can overflow where
+                            // p·k·dO·V - p·dI is in range.
+                            bool kept = !dropout.IsActive || dropout.Keeps(b, qStart + ii, kStart + jj);
                             double dP = 0.0;
-                            for (int d = 0; d < Dv; d++) dP += ops.ToDouble(dO[dORow + d]) * ops.ToDouble(v[vRow + d]);
+                            if (kept)
+                                for (int d = 0; d < Dv; d++) dP += ops.ToDouble(dO[dORow + d]) * ops.ToDouble(v[vRow + d]);
                             double p = pBlock[ii * Bc + jj];
-                            double dS = p * (dP - dI) * scale;
+                            double dS = DropoutDS(dropout, kept, p, dP, dI, scale);
                             int qRow = qBase + (qStart + ii) * headDim;
                             int kRow = kBase + (kStart + jj) * headDim;
                             for (int d = 0; d < headDim; d++)

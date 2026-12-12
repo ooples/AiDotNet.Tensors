@@ -39,7 +39,8 @@ public sealed unsafe partial class VulkanBackend
     private void AttentionForwardCore(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer output, IGpuBuffer? attentionWeights, IGpuBuffer? mask,
         int batch, int queryHeads, int kvHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        int maskBatchStride = 0, float softcap = 0.0f, bool additiveBias = false, int? causalOffset = null)
+        int maskBatchStride = 0, float softcap = 0.0f, bool additiveBias = false, int? causalOffset = null,
+        Autodiff.AttentionDropout dropout = default)
     {
         // The causal diagonal: null is the SDPA/GQA KV-cache alignment seqK - seqQ; FlashAttention passes 0 (top-left).
         int offset = causalOffset ?? seqK - seqQ;
@@ -69,7 +70,8 @@ public sealed unsafe partial class VulkanBackend
                 {
                     (uint)batch, (uint)queryHeads, (uint)kvHeads, (uint)seqQ, (uint)seqK, (uint)headDim,
                     FloatBits(scale), isCausal ? 1u : 0u, attentionWeights is null ? 0u : 1u, maskMode,
-                    effectiveMaskBatchStride, FloatBits(softcap), unchecked((uint)offset)
+                    effectiveMaskBatchStride, FloatBits(softcap), unchecked((uint)offset),
+                    dropout.Threshold, dropout.SeedLo, dropout.SeedHi, FloatBits((float)dropout.KeepScale)
                 });
         }
         finally
@@ -88,12 +90,12 @@ public sealed unsafe partial class VulkanBackend
     private void AttentionBackwardGeneral(IGpuBuffer gradOutput, IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer attentionWeights, IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
         int batch, int queryHeads, int kvHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        int? causalOffset = null)
+        int? causalOffset = null, Autodiff.AttentionDropout dropout = default)
     {
         if (queryHeads <= 0 || kvHeads <= 0 || queryHeads % kvHeads != 0)
             throw new ArgumentException("queryHeads must be a positive multiple of kvHeads.");
         AttentionBackwardGrouped(gradOutput, query, key, value, attentionWeights, gradQuery, gradKey, gradValue,
-            batch, queryHeads, kvHeads, seqQ, seqK, headDim, scale, isCausal, queryHeads / kvHeads, causalOffset);
+            batch, queryHeads, kvHeads, seqQ, seqK, headDim, scale, isCausal, queryHeads / kvHeads, causalOffset, dropout);
     }
 
     /// <summary>
@@ -104,14 +106,15 @@ public sealed unsafe partial class VulkanBackend
     private void AttentionBackwardGrouped(IGpuBuffer gradOutput, IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer attentionWeights, IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
         int batch, int queryHeads, int kvHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        int queriesPerKv, int? causalOffset = null)
+        int queriesPerKv, int? causalOffset = null, Autodiff.AttentionDropout dropout = default)
     {
         if (queryHeads <= 0 || kvHeads <= 0 || queriesPerKv <= 0)
             throw new ArgumentException("queryHeads, kvHeads and queriesPerKv must be positive.");
         var common = new uint[]
         {
             (uint)batch, (uint)queryHeads, (uint)kvHeads, (uint)seqQ, (uint)seqK, (uint)headDim,
-            FloatBits(scale), isCausal ? 1u : 0u, 0, (uint)queriesPerKv, unchecked((uint)(causalOffset ?? seqK - seqQ))
+            FloatBits(scale), isCausal ? 1u : 0u, 0, (uint)queriesPerKv, unchecked((uint)(causalOffset ?? seqK - seqQ)),
+            dropout.Threshold, dropout.SeedLo, dropout.SeedHi, FloatBits((float)dropout.KeepScale)
         };
         var buffers = new[] { gradOutput, query, key, value, attentionWeights, gradQuery };
         GlslNaryOp(VulkanGlslKernels.AttentionBackward, buffers, batch * queryHeads * seqQ * headDim, common);
@@ -138,7 +141,7 @@ public sealed unsafe partial class VulkanBackend
     public void FlashAttentionV2(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer output, IGpuBuffer softmaxStats,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+        IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
     {
         if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         if (batch <= 0 || numHeads <= 0 || seqQ <= 0 || seqK <= 0 || headDim <= 0)
@@ -147,7 +150,7 @@ public sealed unsafe partial class VulkanBackend
         // shared attention kernel defaults to the SDPA/GQA KV-cache alignment, which disagreed for seqQ != seqK.
         AttentionForwardCore(query, key, value, output, null, attentionBias,
             batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride, additiveBias: true,
-            causalOffset: 0);
+            causalOffset: 0, dropout: new Autodiff.AttentionDropout(dropoutRate, dropoutSeed));
         IGpuBuffer? dummyBias = null;
         try
         {
@@ -172,15 +175,17 @@ public sealed unsafe partial class VulkanBackend
         IGpuBuffer output, IGpuBuffer softmaxStats,
         IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+        IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
     {
         if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
+        var dropout = new Autodiff.AttentionDropout(dropoutRate, dropoutSeed);
         using var attentionWeights = AllocateBuffer(checked(batch * numHeads * seqQ * seqK));
+        // Recomputes the forward (the same dropped output) for the pre-dropout weights the backward reads.
         AttentionForwardCore(query, key, value, output, attentionWeights, attentionBias,
             batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, biasBatchStride, additiveBias: true,
-            causalOffset: 0);
+            causalOffset: 0, dropout: dropout);
         AttentionBackwardGeneral(gradOutput, query, key, value, attentionWeights, gradQuery, gradKey, gradValue,
-            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, causalOffset: 0);
+            batch, numHeads, numHeads, seqQ, seqK, headDim, scale, isCausal, causalOffset: 0, dropout: dropout);
     }
 
     public void GroupedQueryAttention(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,

@@ -35,9 +35,10 @@ internal interface IDirectPtxBackend : IFp16ActivationBackend
     /// The FP16 flash-attention forward (#1549): any sequence lengths, head dimension 64 or 128, causal or not,
     /// grouped-query heads; FP32 output and the per-row log-sum-exp (natural log) of the scaled scores. Runs under the
     /// direct-PTX attention opt-in, or without it when <paramref name="reducedPrecisionRequested"/> (the caller already
-    /// chose FP16: an autocast scope or FP16-resident activations).
+    /// chose FP16: an autocast scope or FP16-resident activations). A nonzero <paramref name="dropoutRate"/> fuses the
+    /// AttentionDropoutMask dropout into P V (the log-sum-exp stays pre-dropout).
     /// </summary>
-    bool TryDirectPtxFlashAttention(IGpuBuffer queryHalf, IGpuBuffer keyHalf, IGpuBuffer valueHalf, IGpuBuffer outputFloat, IGpuBuffer softmaxStatsFloat, int batch, int queryHeads, int keyValueHeads, int querySequence, int keyValueSequence, int headDimension, float scale, bool isCausal, int causalQueryOffset = 0, bool reducedPrecisionRequested = false);
+    bool TryDirectPtxFlashAttention(IGpuBuffer queryHalf, IGpuBuffer keyHalf, IGpuBuffer valueHalf, IGpuBuffer outputFloat, IGpuBuffer softmaxStatsFloat, int batch, int queryHeads, int keyValueHeads, int querySequence, int keyValueSequence, int headDimension, float scale, bool isCausal, int causalQueryOffset = 0, bool reducedPrecisionRequested = false, double dropoutRate = 0.0, ulong dropoutSeed = 0);
 
     /// <summary>The direct-PTX TryDirectPtxGroupNormSwishUnit64 route.</summary>
     bool TryDirectPtxGroupNormSwishUnit64(IGpuBuffer input, IGpuBuffer output, IGpuBuffer gamma, IGpuBuffer beta, int batch, int groups, int channels, int spatialSize, float epsilon);

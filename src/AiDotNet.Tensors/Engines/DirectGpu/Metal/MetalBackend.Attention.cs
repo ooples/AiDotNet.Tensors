@@ -92,10 +92,11 @@ public sealed partial class MetalBackend
     public void FlashAttentionV2(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer output, IGpuBuffer softmaxStats,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+        IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
     {
         if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         ThrowIfDisposed();
+        var dropout = new Autodiff.AttentionDropout(dropoutRate, dropoutSeed);
         int outputCount = checked(batch * numHeads * seqQ * headDim);
         int statsCount = checked(batch * numHeads * seqQ);
         if (outputCount <= 0) return;
@@ -105,7 +106,8 @@ public sealed partial class MetalBackend
         DispatchResidentMetal("flash_attention_forward_serial", 1,
             new[] { query, key, value, outputTemporary, statsTemporary, attentionBias ?? unusedBias! },
             (uint)batch, (uint)numHeads, (uint)seqQ, (uint)seqK, (uint)headDim, unchecked((uint)SingleToInt32BitsCompat(scale)),
-            isCausal ? 1u : 0u, attentionBias is null ? 0u : 1u, (uint)biasBatchStride);
+            isCausal ? 1u : 0u, attentionBias is null ? 0u : 1u, (uint)biasBatchStride,
+            dropout.Threshold, dropout.SeedLo, dropout.SeedHi, unchecked((uint)SingleToInt32BitsCompat((float)dropout.KeepScale)));
         Copy(outputTemporary, output, outputCount);
         Copy(statsTemporary, softmaxStats, statsCount);
     }
@@ -117,10 +119,11 @@ public sealed partial class MetalBackend
         IGpuBuffer output, IGpuBuffer softmaxStats,
         IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        IGpuBuffer? attentionBias = null, int biasBatchStride = 0)
+        IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0)
     {
         if (biasBatchStride < 0) throw new ArgumentOutOfRangeException(nameof(biasBatchStride), "The bias batch stride is 0 (one bias broadcast across the batch) or a positive element stride.");
         ThrowIfDisposed();
+        var dropout = new Autodiff.AttentionDropout(dropoutRate, dropoutSeed);
         int queryCount = checked(batch * numHeads * seqQ * headDim);
         int keyCount = checked(batch * numHeads * seqK * headDim);
         if (queryCount <= 0 || keyCount <= 0) return;
@@ -132,7 +135,8 @@ public sealed partial class MetalBackend
             new[] { gradOutput, query, key, value, softmaxStats, attentionBias ?? unusedBias!,
                 queryGradient, keyGradient, valueGradient },
             (uint)batch, (uint)numHeads, (uint)seqQ, (uint)seqK, (uint)headDim, unchecked((uint)SingleToInt32BitsCompat(scale)),
-            isCausal ? 1u : 0u, attentionBias is null ? 0u : 1u, (uint)biasBatchStride);
+            isCausal ? 1u : 0u, attentionBias is null ? 0u : 1u, (uint)biasBatchStride,
+            dropout.Threshold, dropout.SeedLo, dropout.SeedHi, unchecked((uint)SingleToInt32BitsCompat((float)dropout.KeepScale)));
         Copy(queryGradient, gradQuery, queryCount);
         Copy(keyGradient, gradKey, keyCount);
         Copy(valueGradient, gradValue, keyCount);

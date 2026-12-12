@@ -20,6 +20,8 @@ internal sealed class PtxFlashAttentionKernel : IDisposable
     internal bool IsCausal { get; }
     internal bool Fp16Accumulate { get; }
     internal bool EmitStats { get; }
+    /// <summary>Whether the kernel fuses attention dropout (AttentionDropoutMask); the seed is a launch argument.</summary>
+    internal bool HasDropout { get; }
     internal string Ptx { get; }
     internal DirectPtxKernelBlueprint Blueprint { get; }
     internal DirectPtxKernelAudit Audit { get; }
@@ -33,17 +35,18 @@ internal sealed class PtxFlashAttentionKernel : IDisposable
     }
 
     internal PtxFlashAttentionKernel(DirectPtxRuntime runtime, int headDimension, bool isCausal, bool fp16Accumulate,
-        bool emitStats = false)
+        bool emitStats = false, bool dropout = false)
     {
         PtxCompat.ThrowIfNull(runtime, nameof(runtime));
         HeadDimension = headDimension;
         IsCausal = isCausal;
         Fp16Accumulate = fp16Accumulate;
         EmitStats = emitStats;
+        HasDropout = dropout;
         Ptx = PtxFlashAttentionGenerator.Emit(runtime.ComputeCapabilityMajor, runtime.ComputeCapabilityMinor,
-            headDimension, isCausal, fp16Accumulate, emitStats);
+            headDimension, isCausal, fp16Accumulate, emitStats, dropout);
         _sharedBytes = (uint)PtxFlashAttentionGenerator.SharedBytes(headDimension);
-        Blueprint = CreateBlueprint(runtime.ArchitectureFamily, headDimension, isCausal, fp16Accumulate, emitStats);
+        Blueprint = CreateBlueprint(runtime.ArchitectureFamily, headDimension, isCausal, fp16Accumulate, emitStats, dropout);
         DirectPtxLoadedKernel loaded = DirectPtxResourceInitialization.LoadKernel(
             runtime, Ptx, PtxFlashAttentionGenerator.EntryPoint, PtxFlashAttentionGenerator.Threads(headDimension, isCausal), Blueprint);
         _module = loaded.Module;
@@ -59,8 +62,10 @@ internal sealed class PtxFlashAttentionKernel : IDisposable
     /// </summary>
     internal unsafe void Launch(IntPtr query, IntPtr key, IntPtr value, IntPtr output, IntPtr logSumExp,
         int batch, int queryHeads, int keyValueHeads, int querySequence, int keyValueSequence, float scale,
-        int causalOffset = 0, IntPtr stream = default)
+        int causalOffset = 0, IntPtr stream = default, Autodiff.AttentionDropout dropout = default)
     {
+        if (HasDropout != dropout.IsActive)
+            throw new ArgumentException("The dropout must match the kernel's dropout specialization.", nameof(dropout));
         if (batch <= 0) throw new ArgumentOutOfRangeException(nameof(batch));
         if (queryHeads <= 0) throw new ArgumentOutOfRangeException(nameof(queryHeads));
         if (keyValueHeads <= 0 || queryHeads % keyValueHeads != 0)
@@ -80,7 +85,9 @@ internal sealed class PtxFlashAttentionKernel : IDisposable
         uint sq = (uint)querySequence, sk = (uint)keyValueSequence, hq = (uint)queryHeads;
         uint group = (uint)(queryHeads / keyValueHeads);
         int offset = causalOffset;
-        void** arguments = stackalloc void*[11];
+        uint dropThreshold = dropout.Threshold, dropSeedLo = dropout.SeedLo, dropSeedHi = dropout.SeedHi;
+        float dropKeepScale = (float)dropout.KeepScale;
+        void** arguments = stackalloc void*[15];
         arguments[0] = &q;
         arguments[1] = &k;
         arguments[2] = &v;
@@ -92,6 +99,10 @@ internal sealed class PtxFlashAttentionKernel : IDisposable
         arguments[8] = &group;
         arguments[9] = &scaleLog2;
         arguments[10] = &offset;
+        arguments[11] = &dropThreshold;
+        arguments[12] = &dropSeedLo;
+        arguments[13] = &dropSeedHi;
+        arguments[14] = &dropKeepScale;
         int blockM = PtxFlashAttentionGenerator.BlockM(HeadDimension, IsCausal);
         uint gridX = (uint)((querySequence + blockM - 1) / blockM);
         _module.Launch(_function, gridX, (uint)(batch * queryHeads), 1, (uint)PtxFlashAttentionGenerator.Threads(HeadDimension, IsCausal), 1, 1,
@@ -101,7 +112,7 @@ internal sealed class PtxFlashAttentionKernel : IDisposable
     public void Dispose() => _module.Dispose();
 
     private static DirectPtxKernelBlueprint CreateBlueprint(DirectPtxArchitectureFamily architecture, int headDimension,
-        bool isCausal, bool fp16Accumulate, bool emitStats)
+        bool isCausal, bool fp16Accumulate, bool emitStats, bool dropout)
     {
         var any = new DirectPtxExtent(1, 1);
         return new DirectPtxKernelBlueprint(
@@ -109,7 +120,7 @@ internal sealed class PtxFlashAttentionKernel : IDisposable
             Version: 1,
             Architecture: architecture,
             Variant: "d" + headDimension + (isCausal ? "-causal" : "") + (fp16Accumulate ? "-f16acc" : "-f32acc") +
-                     (emitStats ? "-lse" : ""),
+                     (emitStats ? "-lse" : "") + (dropout ? "-dropout" : ""),
             Tensors:
             [
                 new("q", DirectPtxPhysicalType.Float16, DirectPtxPhysicalLayout.RowMajor2D,
@@ -136,6 +147,7 @@ internal sealed class PtxFlashAttentionKernel : IDisposable
                 ["dynamic-shared-bytes"] = PtxFlashAttentionGenerator.SharedBytes(headDimension)
                     .ToString(System.Globalization.CultureInfo.InvariantCulture),
                 ["edges"] = "cp.async zero-fill past either sequence; keys past Sk masked; rows past Sq not stored; a row with no visible key stores zeros",
+                ["dropout"] = dropout ? "hash-mask (AttentionDropoutMask) on P V; row sums and logsumexp pre-dropout; output x 1/(1-p)" : "none",
                 ["global-intermediates"] = "none",
                 ["temporary-device-allocation"] = "none",
             });

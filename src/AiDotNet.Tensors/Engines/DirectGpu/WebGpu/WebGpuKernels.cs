@@ -4932,8 +4932,80 @@ struct AttentionForwardParams {
     boolean_mask_mode: u32,
     softcap: f32,
     causal_offset: i32,
+    drop_threshold: u32,
+    drop_seed_lo: u32,
+    drop_seed_hi: u32,
+    drop_keep_scale: f32,
 }
 @group(0) @binding(7) var<uniform> attention_params: AttentionForwardParams;
+
+// Fused attention dropout (AiDotNet.Tensors.Engines.Autodiff.AttentionDropoutMask), the hash every backend carries:
+// weight (row, col) of slice b * heads + head is kept when it reaches drop_threshold (rate * 2^32). The multiplier
+// is drop_keep_scale when kept, 0 when dropped, exactly 1 with dropout off.
+fn attn_drop_mix_fwd(v: u32) -> u32 {
+    var x = v;
+    x = x ^ (x >> 16u); x = x * 0x85EBCA6Bu; x = x ^ (x >> 13u); x = x * 0xC2B2AE35u; x = x ^ (x >> 16u);
+    return x;
+}
+fn attn_drop_factor_fwd(slice: u32, row: u32, col: u32) -> f32 {
+    if (attention_params.drop_threshold == 0u) { return 1.0; }
+    var h = attention_params.drop_seed_lo ^ attn_drop_mix_fwd(attention_params.drop_seed_hi + slice * 0x9E3779B1u);
+    h = attn_drop_mix_fwd(h ^ (row * 0x85EBCA77u));
+    h = attn_drop_mix_fwd(h ^ (col * 0xC2B2AE3Du));
+    return select(0.0, attention_params.drop_keep_scale, h >= attention_params.drop_threshold);
+}
+// Range-safe arithmetic for the dropout path (dropout ON only; dropout off keeps the plain expressions). WGSL does not
+// guarantee Inf or NaN, so every intermediate is finite by construction and nothing tests for them. Values that can
+// leave f32 range are carried as (mantissa, i32 exponent); powers of two and operand shifts act on the exponent bits
+// (exact), the exponent clamped to [-126, 127] where a constant is built. An operand is shifted only once it reaches
+// 2^(cap+1), so ordinary values take the plain arithmetic.
+fn rs_pow2_fwd(k: i32) -> f32 { return bitcast<f32>(u32(clamp(k, -126, 127) + 127) << 23u); }
+fn rs_exp_fwd(x: f32) -> i32 { return i32((bitcast<u32>(x) >> 23u) & 0xFFu) - 127; }
+fn rs_mant_fwd(x: f32) -> f32 {
+    let b = bitcast<u32>(x);
+    if (((b >> 23u) & 0xFFu) == 0u) { return x; }
+    return bitcast<f32>((b & 0x807FFFFFu) | 0x3F000000u);
+}
+fn rs_mexp_fwd(x: f32) -> i32 {
+    let e = (bitcast<u32>(x) >> 23u) & 0xFFu;
+    if (e == 0u) { return 0; }
+    return i32(e) - 126;
+}
+// x * 2^k on the exponent bits when x and the result are normal, otherwise by multiplication in steps.
+fn rs_scale_fwd(x0: f32, k0: i32) -> f32 {
+    let b = bitcast<u32>(x0);
+    let e = i32((b >> 23u) & 0xFFu);
+    let ne = e + k0;
+    if (e != 0 && e != 255 && ne >= 1 && ne <= 254) { return bitcast<f32>((b & 0x807FFFFFu) | (u32(ne) << 23u)); }
+    var x = x0;
+    var k = clamp(k0, -320, 320);
+    for (var i: i32 = 0; i < 3 && k > 127; i = i + 1) { x = x * rs_pow2_fwd(127); k = k - 127; }
+    for (var i: i32 = 0; i < 3 && k < -126; i = i + 1) { x = x * rs_pow2_fwd(-126); k = k + 126; }
+    return x * rs_pow2_fwd(k);
+}
+// x * 2^-a for a >= 0 on the exponent bits (a result below the normal range flushes to a signed zero).
+fn rs_down_fwd(x: f32, a: i32) -> f32 {
+    let b = bitcast<u32>(x);
+    if (a <= 0) { return x; }
+    if (i32((b >> 23u) & 0xFFu) - a >= 1) { return bitcast<f32>(b - (u32(a) << 23u)); }
+    return bitcast<f32>(b & 0x80000000u);
+}
+fn rs_ceil_log2_fwd(n: u32) -> i32 {
+    var s: i32 = 0;
+    loop { if (s >= 31 || (1u << u32(s)) >= n) { break; } s = s + 1; }
+    return s;
+}
+// The dropout forward's output from the 2^-s-scaled mean m (|m| <= max|V| / 2): (m 2^s) keep scale when clearly in
+// range; otherwise decided with finite comparisons against limit = FLT_MAX / (2^s keep scale) and the error bound
+// gamma_s = gamma * sum w |v| 2^-s, gamma = (2 n + 512) 2^-23 covering n-term summation plus exp and divide error:
+// beyond the band the genuinely overflowing product, inside it +-FLT_MAX.
+fn rs_drop_out_fwd(m: f32, s: i32, limit: f32, gamma_s: f32) -> f32 {
+    let am = abs(m);
+    if (am <= limit * (1.0 - 9.5367431640625e-07) || am - gamma_s > limit) {
+        return (m * rs_pow2_fwd(s)) * attention_params.drop_keep_scale;
+    }
+    return select(bitcast<f32>(0x7F7FFFFFu), bitcast<f32>(0xFF7FFFFFu), m < 0.0);
+}
 
 fn attention_forward_excluded(b: u32, q_head: u32, q_pos: u32, k_pos: u32) -> bool {
     // Causal: query q_pos sees keys up to q_pos + causal_offset. SDPA/GQA pass the KV-cache offset seq_k - seq_q
@@ -5020,15 +5092,40 @@ fn attention_forward_resident(@builtin(global_invocation_id) gid: vec3<u32>) {
     let out_base = row * attention_params.head_dim;
     let value_head_base = (b * attention_params.num_kv_heads + kv_head)
         * attention_params.seq_k * attention_params.head_dim;
+    if (attention_params.drop_threshold == 0u) {
     for (var d: u32 = 0u; d < attention_params.head_dim; d = d + 1u) {
         var result: f32 = 0.0;
         for (var k_pos: u32 = 0u; k_pos < attention_params.seq_k; k_pos = k_pos + 1u) {
             if (!attention_forward_excluded(b, q_head, q_pos, k_pos) && sum_exp > 0.0) {
                 let weight = exp(attention_forward_score(b, q_head, kv_head, q_pos, k_pos) - max_score) / sum_exp;
-                result = result + weight * value[value_head_base + k_pos * attention_params.head_dim + d];
+                // Dropout drops weights from P V only; stored weights and statistics stay pre-dropout.
+                result = result + weight * attn_drop_factor_fwd(row / attention_params.seq_q, q_pos, k_pos)
+                    * value[value_head_base + k_pos * attention_params.head_dim + d];
             }
         }
         output[out_base + d] = result;
+    }
+    } else {
+        // Dropout on, range-safe: the kept weights are scaled by 2^-s, s = ceil(log2 seq_k) + 1, so the sum stays below
+        // max |V| / 2, and rs_drop_out_fwd applies 2^s and the keep scale.
+        let s = rs_ceil_log2_fwd(attention_params.seq_k) + 1;
+        let down = rs_pow2_fwd(-s);
+        let limit = (bitcast<f32>(0x7F7FFFFFu) * down) / attention_params.drop_keep_scale;
+        let gamma = f32(2u * attention_params.seq_k + 512u) * 1.1920928955078125e-07;
+        for (var d: u32 = 0u; d < attention_params.head_dim; d = d + 1u) {
+            var result: f32 = 0.0;
+            var s_abs: f32 = 0.0;
+            for (var k_pos: u32 = 0u; k_pos < attention_params.seq_k; k_pos = k_pos + 1u) {
+                if (!attention_forward_excluded(b, q_head, q_pos, k_pos) && sum_exp > 0.0
+                    && attn_drop_factor_fwd(row / attention_params.seq_q, q_pos, k_pos) > 0.0) {
+                    let w = (exp(attention_forward_score(b, q_head, kv_head, q_pos, k_pos) - max_score) / sum_exp) * down;
+                    let v = value[value_head_base + k_pos * attention_params.head_dim + d];
+                    result = result + w * v;
+                    s_abs = s_abs + w * abs(v);
+                }
+            }
+            output[out_base + d] = rs_drop_out_fwd(result, s, limit, gamma * s_abs);
+        }
     }
 }
 ";
@@ -9950,8 +10047,39 @@ struct AttentionBackwardResidentParams {
     _pad1: u32,
     _pad2: u32,
     causal_offset: i32,
+    drop_threshold: u32,
+    drop_seed_lo: u32,
+    drop_seed_hi: u32,
+    drop_keep_scale: f32,
 }
 @group(0) @binding(8) var<uniform> backward_params: AttentionBackwardResidentParams;
+
+// Fused attention dropout (AiDotNet.Tensors.Engines.Autodiff.AttentionDropoutMask), the hash every backend carries:
+// weight (row, col) of slice b * heads + head is kept when it reaches drop_threshold (rate * 2^32). The multiplier
+// is drop_keep_scale when kept, 0 when dropped, exactly 1 with dropout off.
+fn attn_drop_mix_bwd(v: u32) -> u32 {
+    var x = v;
+    x = x ^ (x >> 16u); x = x * 0x85EBCA6Bu; x = x ^ (x >> 13u); x = x * 0xC2B2AE35u; x = x ^ (x >> 16u);
+    return x;
+}
+fn attn_drop_factor_bwd(slice: u32, row: u32, col: u32) -> f32 {
+    if (backward_params.drop_threshold == 0u) { return 1.0; }
+    var h = backward_params.drop_seed_lo ^ attn_drop_mix_bwd(backward_params.drop_seed_hi + slice * 0x9E3779B1u);
+    h = attn_drop_mix_bwd(h ^ (row * 0x85EBCA77u));
+    h = attn_drop_mix_bwd(h ^ (col * 0xC2B2AE3Du));
+    return select(0.0, backward_params.drop_keep_scale, h >= backward_params.drop_threshold);
+}
+// Z P dP with dropout on: the probability meets the keep scale first (Z dP alone can overflow where P Z dP - P D is
+// in range), and a dropped key's dP never enters (Inf * 0 is NaN). Exactly P dP with dropout off.
+fn attn_drop_weighted_bwd(p: f32, z: f32, dp: f32) -> f32 {
+    if (backward_params.drop_threshold == 0u) { return p * dp; }
+    return select(0.0, (p * z) * dp, z > 0.0);
+}
+// The unscaled dS = P (Z dP - D) in that order; exactly P (dP - D) with dropout off.
+fn attn_drop_grad_score_bwd(p: f32, z: f32, dp: f32, d: f32) -> f32 {
+    if (backward_params.drop_threshold == 0u) { return p * (dp - d); }
+    return attn_drop_weighted_bwd(p, z, dp) - p * d;
+}
 
 fn attention_backward_resident_score(b: u32, q_head: u32, kv_head: u32, q_pos: u32, k_pos: u32) -> f32 {
     if (backward_params.is_causal != 0u && i32(k_pos) > i32(q_pos) + backward_params.causal_offset) {
@@ -9990,6 +10118,122 @@ fn attention_backward_resident_weight(
     return exp(attention_backward_resident_score(b, q_head, kv_head, q_pos, k_pos) - max_score) / sum_exp;
 }
 
+// Range-safe arithmetic for the dropout path (dropout ON only; dropout off keeps the plain expressions). WGSL does not
+// guarantee Inf or NaN, so every intermediate is finite by construction and nothing tests for them. Values that can
+// leave f32 range are carried as (mantissa, i32 exponent); powers of two and operand shifts act on the exponent bits
+// (exact), the exponent clamped to [-126, 127] where a constant is built. An operand is shifted only once it reaches
+// 2^(cap+1), so ordinary values take the plain arithmetic.
+fn rs_pow2_bwd(k: i32) -> f32 { return bitcast<f32>(u32(clamp(k, -126, 127) + 127) << 23u); }
+fn rs_exp_bwd(x: f32) -> i32 { return i32((bitcast<u32>(x) >> 23u) & 0xFFu) - 127; }
+fn rs_mant_bwd(x: f32) -> f32 {
+    let b = bitcast<u32>(x);
+    if (((b >> 23u) & 0xFFu) == 0u) { return x; }
+    return bitcast<f32>((b & 0x807FFFFFu) | 0x3F000000u);
+}
+fn rs_mexp_bwd(x: f32) -> i32 {
+    let e = (bitcast<u32>(x) >> 23u) & 0xFFu;
+    if (e == 0u) { return 0; }
+    return i32(e) - 126;
+}
+// x * 2^k on the exponent bits when x and the result are normal, otherwise by multiplication in steps.
+fn rs_scale_bwd(x0: f32, k0: i32) -> f32 {
+    let b = bitcast<u32>(x0);
+    let e = i32((b >> 23u) & 0xFFu);
+    let ne = e + k0;
+    if (e != 0 && e != 255 && ne >= 1 && ne <= 254) { return bitcast<f32>((b & 0x807FFFFFu) | (u32(ne) << 23u)); }
+    var x = x0;
+    var k = clamp(k0, -320, 320);
+    for (var i: i32 = 0; i < 3 && k > 127; i = i + 1) { x = x * rs_pow2_bwd(127); k = k - 127; }
+    for (var i: i32 = 0; i < 3 && k < -126; i = i + 1) { x = x * rs_pow2_bwd(-126); k = k + 126; }
+    return x * rs_pow2_bwd(k);
+}
+// x * 2^-a for a >= 0 on the exponent bits (a result below the normal range flushes to a signed zero).
+fn rs_down_bwd(x: f32, a: i32) -> f32 {
+    let b = bitcast<u32>(x);
+    if (a <= 0) { return x; }
+    if (i32((b >> 23u) & 0xFFu) - a >= 1) { return bitcast<f32>(b - (u32(a) << 23u)); }
+    return bitcast<f32>(b & 0x80000000u);
+}
+fn rs_ceil_log2_bwd(n: u32) -> i32 {
+    var s: i32 = 0;
+    loop { if (s >= 31 || (1u << u32(s)) >= n) { break; } s = s + 1; }
+    return s;
+}
+struct RsRowBwd { a_g: i32, a_v: i32, d_mant: f32, d_exp: i32, }
+struct RsDsBwd { m: f32, e: i32, }
+fn rs_causal_excluded_bwd(q_pos: u32, k_pos: u32) -> bool {
+    return backward_params.is_causal != 0u && i32(k_pos) > i32(q_pos) + backward_params.causal_offset;
+}
+// Dropout backward per row: a_g / a_v shift dO and the kept keys' V (the cap keeps head_dim products times P Z weights
+// summing to under 2^K, K = exponent of the keep scale + 1, below 2^124), and D = sum_kept (P Z) dP is carried as
+// (mantissa, exponent). A dropped key's dP is never formed.
+fn rs_row_terms_bwd(row: u32, b: u32, q_head: u32, kv_head: u32, q_pos: u32, max_score: f32, sum_exp: f32) -> RsRowBwd {
+    let grad_out_base = row * backward_params.head_dim;
+    let value_head_base = (b * backward_params.num_kv_heads + kv_head) * backward_params.seq_k * backward_params.head_dim;
+    let slice = row / backward_params.seq_q;
+    let cap = (122 - rs_ceil_log2_bwd(backward_params.head_dim) - (rs_exp_bwd(backward_params.drop_keep_scale) + 1)) / 2;
+    var g_max: f32 = 0.0;
+    var v_max: f32 = 0.0;
+    for (var od: u32 = 0u; od < backward_params.head_dim; od = od + 1u) {
+        g_max = max(g_max, abs(backward_grad_out[grad_out_base + od]));
+    }
+    for (var kk: u32 = 0u; kk < backward_params.seq_k; kk = kk + 1u) {
+        if (rs_causal_excluded_bwd(q_pos, kk) || attn_drop_factor_bwd(slice, q_pos, kk) == 0.0) { continue; }
+        for (var od: u32 = 0u; od < backward_params.head_dim; od = od + 1u) {
+            v_max = max(v_max, abs(backward_value[value_head_base + kk * backward_params.head_dim + od]));
+        }
+    }
+    var t: RsRowBwd;
+    t.a_g = max(0, rs_exp_bwd(g_max) - cap);
+    t.a_v = max(0, rs_exp_bwd(v_max) - cap);
+    var dot: f32 = 0.0;
+    for (var kk: u32 = 0u; kk < backward_params.seq_k; kk = kk + 1u) {
+        let z = attn_drop_factor_bwd(slice, q_pos, kk);
+        if (rs_causal_excluded_bwd(q_pos, kk) || z == 0.0) { continue; }
+        let weight = attention_backward_resident_weight(row, b, q_head, kv_head, q_pos, kk, max_score, sum_exp);
+        var dp: f32 = 0.0;
+        for (var od: u32 = 0u; od < backward_params.head_dim; od = od + 1u) {
+            dp = dp + rs_down_bwd(backward_grad_out[grad_out_base + od], t.a_g)
+                * rs_down_bwd(backward_value[value_head_base + kk * backward_params.head_dim + od], t.a_v);
+        }
+        dot = dot + (weight * z) * dp;
+    }
+    t.d_exp = t.a_g + t.a_v + rs_mexp_bwd(dot);
+    t.d_mant = rs_mant_bwd(dot);
+    return t;
+}
+// dS = ((P Z) dP - P D) scale of one key with dropout on, as mantissa and exponent: the terms are aligned on the larger
+// exponent (the smaller scaled down) and the attention scale is folded as its mantissa and exponent.
+fn rs_key_ds_bwd(row: u32, b: u32, q_head: u32, kv_head: u32, q_pos: u32, k_pos: u32, max_score: f32, sum_exp: f32,
+    t: RsRowBwd) -> RsDsBwd {
+    var r: RsDsBwd;
+    r.m = 0.0;
+    r.e = 0;
+    if (rs_causal_excluded_bwd(q_pos, k_pos)) { return r; }
+    let p = attention_backward_resident_weight(row, b, q_head, kv_head, q_pos, k_pos, max_score, sum_exp);
+    let z = attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos);
+    var a: f32 = 0.0;
+    var a_exp: i32 = 0;
+    if (z > 0.0) {
+        let grad_out_base = row * backward_params.head_dim;
+        let value_base = ((b * backward_params.num_kv_heads + kv_head) * backward_params.seq_k + k_pos) * backward_params.head_dim;
+        var dp: f32 = 0.0;
+        for (var od: u32 = 0u; od < backward_params.head_dim; od = od + 1u) {
+            dp = dp + rs_down_bwd(backward_grad_out[grad_out_base + od], t.a_g)
+                * rs_down_bwd(backward_value[value_base + od], t.a_v);
+        }
+        a = (p * z) * rs_mant_bwd(dp);
+        a_exp = t.a_g + t.a_v + rs_mexp_bwd(dp);
+    }
+    let bterm = p * t.d_mant;
+    var big = max(a_exp, t.d_exp);
+    if (a == 0.0) { big = t.d_exp; } else if (bterm == 0.0) { big = a_exp; }
+    let x = (rs_scale_bwd(a, a_exp - big) - rs_scale_bwd(bterm, t.d_exp - big)) * rs_mant_bwd(backward_params.scale);
+    r.e = big + rs_mexp_bwd(backward_params.scale) + rs_mexp_bwd(x);
+    r.m = rs_mant_bwd(x);
+    return r;
+}
+
 @compute @workgroup_size(256)
 fn attention_backward_resident_query(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -10020,6 +10264,19 @@ fn attention_backward_resident_query(@builtin(global_invocation_id) gid: vec3<u3
         }
     }
 
+    if (backward_params.drop_threshold != 0u) {
+        // Dropout on: each dS (scale folded) times K restored stepwise from its mantissa.
+        let t = rs_row_terms_bwd(row, b, q_head, kv_head, q_pos, max_score, sum_exp);
+        var grad_q_rs: f32 = 0.0;
+        for (var k_pos: u32 = 0u; k_pos < backward_params.seq_k; k_pos = k_pos + 1u) {
+            let ds = rs_key_ds_bwd(row, b, q_head, kv_head, q_pos, k_pos, max_score, sum_exp, t);
+            grad_q_rs = grad_q_rs
+                + rs_scale_bwd(ds.m * backward_key[value_head_base + k_pos * backward_params.head_dim + d], ds.e);
+        }
+        backward_grad_primary[idx] = grad_q_rs;
+        return;
+    }
+
     var weighted_grad_sum: f32 = 0.0;
     for (var k_pos: u32 = 0u; k_pos < backward_params.seq_k; k_pos = k_pos + 1u) {
         let weight = attention_backward_resident_weight(
@@ -10029,7 +10286,9 @@ fn attention_backward_resident_query(@builtin(global_invocation_id) gid: vec3<u3
             grad_weight = grad_weight + backward_grad_out[grad_out_base + od]
                 * backward_value[value_head_base + k_pos * backward_params.head_dim + od];
         }
-        weighted_grad_sum = weighted_grad_sum + weight * grad_weight;
+        // With dropout (Z the multiplier): D = sum Z P dP = dO . O and dS = P (Z dP - D).
+        weighted_grad_sum = weighted_grad_sum + attn_drop_weighted_bwd(
+            weight, attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos), grad_weight);
     }
 
     var grad_q: f32 = 0.0;
@@ -10041,7 +10300,8 @@ fn attention_backward_resident_query(@builtin(global_invocation_id) gid: vec3<u3
             grad_weight = grad_weight + backward_grad_out[grad_out_base + od]
                 * backward_value[value_head_base + k_pos * backward_params.head_dim + od];
         }
-        let grad_score = weight * (grad_weight - weighted_grad_sum);
+        let grad_score = attn_drop_grad_score_bwd(
+            weight, attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos), grad_weight, weighted_grad_sum);
         grad_q = grad_q + grad_score
             * backward_key[value_head_base + k_pos * backward_params.head_dim + d]
             * backward_params.scale;
@@ -10086,6 +10346,20 @@ fn attention_backward_resident_key_value(@builtin(global_invocation_id) gid: vec
                 }
             }
 
+            if (backward_params.drop_threshold != 0u) {
+                // Dropout on: dS (scale folded) times Q restored stepwise from its mantissa; dV as with dropout off.
+                let t = rs_row_terms_bwd(row, b, q_head, kv_head, q_pos, max_score, sum_exp);
+                let ds = rs_key_ds_bwd(row, b, q_head, kv_head, q_pos, k_pos, max_score, sum_exp, t);
+                let q_idx_rs = ((b * backward_params.num_q_heads + q_head) * backward_params.seq_q + q_pos)
+                    * backward_params.head_dim + d;
+                grad_k = grad_k + rs_scale_bwd(ds.m * backward_query[q_idx_rs], ds.e);
+                let weight_rs = attention_backward_resident_weight(
+                    row, b, q_head, kv_head, q_pos, k_pos, max_score, sum_exp);
+                grad_v = grad_v + weight_rs * attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos)
+                    * backward_grad_out[grad_out_base + d];
+                continue;
+            }
+
             var weighted_grad_sum: f32 = 0.0;
             for (var kk: u32 = 0u; kk < backward_params.seq_k; kk = kk + 1u) {
                 let kk_weight = attention_backward_resident_weight(
@@ -10095,7 +10369,8 @@ fn attention_backward_resident_key_value(@builtin(global_invocation_id) gid: vec
                     kk_grad_weight = kk_grad_weight + backward_grad_out[grad_out_base + od]
                         * backward_value[kv_head_base + kk * backward_params.head_dim + od];
                 }
-                weighted_grad_sum = weighted_grad_sum + kk_weight * kk_grad_weight;
+                weighted_grad_sum = weighted_grad_sum + attn_drop_weighted_bwd(
+                    kk_weight, attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, kk), kk_grad_weight);
             }
 
             let weight = attention_backward_resident_weight(
@@ -10105,11 +10380,12 @@ fn attention_backward_resident_key_value(@builtin(global_invocation_id) gid: vec
                 grad_weight = grad_weight + backward_grad_out[grad_out_base + od]
                     * backward_value[kv_head_base + k_pos * backward_params.head_dim + od];
             }
-            let grad_score = weight * (grad_weight - weighted_grad_sum);
+            let drop_z = attn_drop_factor_bwd(row / backward_params.seq_q, q_pos, k_pos);
+            let grad_score = attn_drop_grad_score_bwd(weight, drop_z, grad_weight, weighted_grad_sum);
             let q_idx = ((b * backward_params.num_q_heads + q_head) * backward_params.seq_q + q_pos)
                 * backward_params.head_dim + d;
             grad_k = grad_k + grad_score * backward_query[q_idx] * backward_params.scale;
-            grad_v = grad_v + weight * backward_grad_out[grad_out_base + d];
+            grad_v = grad_v + weight * drop_z * backward_grad_out[grad_out_base + d];
         }
     }
 

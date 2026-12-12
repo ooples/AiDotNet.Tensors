@@ -59,7 +59,7 @@ public sealed class TraceOptions
 public sealed partial class TensorProgram
 {
     /// <summary>The current program format version.</summary>
-    public const int FormatVersion = 1;
+    public const int FormatVersion = 2; // 2: symbolic arguments carry a 64-bit flag
 
     private readonly ConcurrentDictionary<Type, object[]> _parameterCache = new();
     private readonly ConcurrentDictionary<Type, object> _constantCache = new();
@@ -472,14 +472,17 @@ public sealed partial class TensorProgram
         var (u, v, w) = (Ints(p.Literal), Ints(q.Literal), Ints(r.Literal));
         if (u is null || v is null || w is null || u.Length != v.Length || u.Length != w.Length) return null;
         var exprs = new SymbolicInt[u.Length];
+        // A 64-bit literal (long, long[], or a ulong recorded as its long bits) is fitted modulo 2^64 and replayed at
+        // 64 bits; narrowing it to int would throw or change it. An int literal keeps the checked int replay.
+        bool isWide = p.Literal is long or long[];
         for (int k = 0; k < u.Length; k++)
         {
-            long scale = v[k] - u[k];
-            if (w[k] - v[k] != scale) return null;             // not linear across the three sizes
-            exprs[k] = scale == 0 ? new SymbolicInt(-1, 0, u[k]) : new SymbolicInt(symbol, scale, u[k] - scale * size);
+            long scale = unchecked(v[k] - u[k]);
+            if (unchecked(w[k] - v[k]) != scale) return null;             // not linear across the three sizes
+            exprs[k] = scale == 0 ? new SymbolicInt(-1, 0, u[k]) : new SymbolicInt(symbol, scale, unchecked(u[k] - scale * size));
         }
         bool isArray = p.Literal is Array;
-        return p.WithSymbolic(exprs, isArray);
+        return p.WithSymbolic(exprs, isArray, isWide);
     }
 
     private static Tensor<T> Resize<T>(Tensor<T> example, int[] axes, int newSize)
@@ -673,9 +676,13 @@ public sealed partial class TensorProgram
                 ProgramArgKind.Value => env[a.Values[0]],
                 ProgramArgKind.ValueList => a.Values.Select(v => env[v]).ToArray(),
                 ProgramArgKind.Literal => a.Literal,
-                ProgramArgKind.Symbolic => a.SymbolicIsArray
-                    ? a.Symbolic!.Select(s => checked((int)s.Evaluate(symbols))).ToArray()
-                    : checked((int)a.Symbolic![0].Evaluate(symbols)),
+                ProgramArgKind.Symbolic => a.SymbolicIsWide
+                    ? (a.SymbolicIsArray
+                        ? a.Symbolic!.Select(s => s.EvaluateWrapping(symbols)).ToArray()
+                        : a.Symbolic![0].EvaluateWrapping(symbols))
+                    : a.SymbolicIsArray
+                        ? a.Symbolic!.Select(s => checked((int)s.Evaluate(symbols))).ToArray()
+                        : checked((int)a.Symbolic![0].Evaluate(symbols)),
                 _ => null,
             };
         }

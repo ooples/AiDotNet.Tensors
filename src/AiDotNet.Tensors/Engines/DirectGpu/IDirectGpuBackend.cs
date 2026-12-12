@@ -1409,10 +1409,14 @@ public interface IDirectGpuBackend : IGpuDevice
     /// <param name="isCausal">If true, applies causal masking.</param>
     /// <param name="attentionBias">Optional additive attention bias buffer [batch * heads * seqQ * seqK] or [heads * seqQ * seqK] for ALiBi/relative position bias. Added after QK^T * scale, before softmax.</param>
     /// <param name="biasBatchStride">Batch stride for bias indexing. Set to numHeads * seqQ * seqK for 4D bias, or 0 for 3D (batch-broadcast).</param>
+    /// <param name="dropoutRate">Attention dropout fused into the kernel, in [0, 1); 0 disables it. Weight (i, j) of slice
+    /// b * numHeads + h is dropped by the counter-based hash of AttentionDropoutMask, and kept weights are scaled by
+    /// 1 / (1 - rate), so every backend and the CPU draw the same mask.</param>
+    /// <param name="dropoutSeed">Seed of the dropout mask.</param>
     void FlashAttentionV2(IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer output, IGpuBuffer softmaxStats,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        IGpuBuffer? attentionBias = null, int biasBatchStride = 0);
+        IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0);
 
     /// <summary>
     /// Backward pass for FlashAttention using recomputation for memory efficiency.
@@ -1420,11 +1424,13 @@ public interface IDirectGpuBackend : IGpuDevice
     /// </summary>
     /// <param name="attentionBias">Optional additive attention bias buffer, must match what was used in the forward pass. Used for score recomputation; no bias gradient is produced.</param>
     /// <param name="biasBatchStride">Batch stride for bias indexing, must match the forward pass.</param>
+    /// <param name="dropoutRate">The forward's attention dropout rate; the kernel regenerates its mask.</param>
+    /// <param name="dropoutSeed">The forward's dropout seed.</param>
     void FlashAttentionBackward(IGpuBuffer gradOutput, IGpuBuffer query, IGpuBuffer key, IGpuBuffer value,
         IGpuBuffer output, IGpuBuffer softmaxStats,
         IGpuBuffer gradQuery, IGpuBuffer gradKey, IGpuBuffer gradValue,
         int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal,
-        IGpuBuffer? attentionBias = null, int biasBatchStride = 0);
+        IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0.0, ulong dropoutSeed = 0);
 
     /// <summary>
     /// Grouped Query Attention - multiple query heads share same KV heads.

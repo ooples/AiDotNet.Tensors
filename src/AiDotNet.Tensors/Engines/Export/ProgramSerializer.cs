@@ -80,7 +80,7 @@ internal static class ProgramSerializer
                     case ProgramArgKind.Value or ProgramArgKind.ValueList: WriteInts(w, a.Values.ToArray()); break;
                     case ProgramArgKind.Literal: WriteLiteral(w, a.Literal); break;
                     case ProgramArgKind.Symbolic:
-                        w.Write(a.SymbolicIsArray);
+                        w.Write((byte)((a.SymbolicIsArray ? SymbolicArrayFlag : 0) | (a.SymbolicIsWide ? SymbolicWideFlag : 0)));
                         w.Write(a.Symbolic!.Count);
                         foreach (var s in a.Symbolic) WriteSym(w, s);
                         break;
@@ -259,13 +259,20 @@ internal static class ProgramSerializer
     private static int[] OneValue(int[] ids, int node) =>
         ids.Length == 1 ? ids : throw new ProgramFormatException($"Node {node} has a single-value argument with {ids.Length} values.");
 
+    private const int SymbolicArrayFlag = 1;
+    private const int SymbolicWideFlag = 2;
+
     private static ProgramArg ReadSymbolicArg(Reader r, string name, int symbolCount)
     {
-        bool isArray = r.Bool();
+        byte flags = r.Byte();
+        if ((flags & ~(SymbolicArrayFlag | SymbolicWideFlag)) != 0)
+            throw new ProgramFormatException($"Symbolic argument '{name}' has unknown flags 0x{flags:X2}.");
+        bool isArray = (flags & SymbolicArrayFlag) != 0;
+        bool isWide = (flags & SymbolicWideFlag) != 0;
         int count = r.Count(9);
         var syms = new SymbolicInt[count];
         for (int i = 0; i < count; i++) syms[i] = r.Sym(symbolCount);
-        return new ProgramArg(name, ProgramArgKind.Symbolic, symbolic: syms, symbolicIsArray: isArray);
+        return new ProgramArg(name, ProgramArgKind.Symbolic, symbolic: syms, symbolicIsArray: isArray, symbolicIsWide: isWide);
     }
 
     private static void WriteSym(BinaryWriter w, SymbolicInt s)
