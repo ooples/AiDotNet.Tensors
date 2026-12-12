@@ -27,4 +27,7 @@ public sealed partial class VulkanBackend : IFastWalshHadamardBackend
         => FastWalshHadamardStages.Run(data, outer, axisLen, inner, blockSize, (threads, h, scale) =>
             GlslNaryOp(VulkanBatchExecutionKernels.FastWalshHadamardStageShader, new[] { data }, threads,
                 new[] { Bits(outer), Bits(axisLen), Bits(inner), Bits(blockSize), Bits(h), FloatBits(scale) }));
+
+    bool IFastWalshHadamardBackend.TryFastWalshHadamardOutOfPlace(IGpuBuffer input, IGpuBuffer output, int outer, int axisLen, int inner, int blockSize)
+        => false;
 }
