@@ -230,7 +230,7 @@ internal sealed class DawnWebGpuBatchBackend : DelegatingGpuBackend, IGpuBatchEx
     {
         if (!FastWalshHadamardStages.TryGetFusedLaunch(input, output, outer, axisLen, inner, blockSize, out var launch))
             return false;
-        int threads = checked(launch.NumBlocks * 256);
+        int threads = checked(launch.NumBlocks * FastWalshHadamardStages.FusedMaxLanes);
         if (ReferenceEquals(input, output))
             _launch(WebGpuBatchExecutionKernels.FastWalshHadamardFusedInPlaceName, threads, input, launch.NumBlocks, blockSize, launch.Scale);
         else

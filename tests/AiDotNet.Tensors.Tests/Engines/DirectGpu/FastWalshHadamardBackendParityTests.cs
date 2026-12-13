@@ -97,6 +97,17 @@ public sealed class FastWalshHadamardBackendParityTests
         return engine;
     }
 
+    [Theory]
+    [InlineData(8388607, true)]
+    [InlineData(8388608, false)]
+    public void FusedShapeRule_DeclinesALaunchWhoseThreadCountOverflows(int outer, bool fits)
+    {
+        // blockSize 2 over axisLen 2: one block per row. 8388608 blocks x 256 lanes is 2^31 threads, past an int, where
+        // the staged path needs only 8388608; that shape must stage rather than throw at launch.
+        Assert.Equal(fits, FastWalshHadamardStages.FusedShapeFits(outer, 2, 1, 2, out int numBlocks));
+        Assert.Equal(fits ? outer : 0, numBlocks);
+    }
+
     [SkippableFact]
     public void OpenCl_FastWalshHadamard_MatchesCpuBitForBit()
     {

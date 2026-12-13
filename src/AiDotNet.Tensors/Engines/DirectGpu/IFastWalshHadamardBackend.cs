@@ -65,15 +65,34 @@ internal static class FastWalshHadamardStages
         out FusedLaunch launch)
     {
         launch = default;
+        if (!FusedShapeFits(outer, axisLen, inner, blockSize, out int numBlocks)) return false;
         if (input is null || output is null) return false;
+        int count = checked(outer * axisLen);
+        GpuBufferCapacity.Require(input, count, nameof(input));
+        GpuBufferCapacity.Require(output, count, nameof(output));
+        launch = new FusedLaunch(numBlocks, (float)(1.0 / Math.Sqrt(blockSize)));
+        return true;
+    }
+
+    /// <summary>The widest workgroup any backend launches the fused kernel with.</summary>
+    internal const int FusedMaxLanes = 256;
+
+    /// <summary>
+    /// The shape rule alone. A backend launching by thread count (HIP, OpenCL, Metal, WebGPU) asks for
+    /// numBlocks x <see cref="FusedMaxLanes"/> threads, so a shape whose expanded count does not fit an int declines here and
+    /// takes the staged path (which launches only half the elements), rather than overflowing at launch.
+    /// </summary>
+    internal static bool FusedShapeFits(int outer, int axisLen, int inner, int blockSize, out int numBlocks)
+    {
+        numBlocks = 0;
         if (inner != 1 || blockSize < 2 || blockSize > FusedMaxBlockSize || (blockSize & (blockSize - 1)) != 0)
             return false;
         if (outer < 1 || axisLen <= 0 || axisLen % blockSize != 0)
             return false;
-        int count = checked(outer * axisLen);
-        GpuBufferCapacity.Require(input, count, nameof(input));
-        GpuBufferCapacity.Require(output, count, nameof(output));
-        launch = new FusedLaunch(checked(outer * (axisLen / blockSize)), (float)(1.0 / Math.Sqrt(blockSize)));
+        long blocks = (long)outer * (axisLen / blockSize);
+        if (blocks * FusedMaxLanes > int.MaxValue)
+            return false;
+        numBlocks = (int)blocks;
         return true;
     }
 }

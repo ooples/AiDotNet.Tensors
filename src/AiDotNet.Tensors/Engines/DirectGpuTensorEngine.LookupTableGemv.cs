@@ -12,17 +12,12 @@ public partial class DirectGpuTensorEngine
 {
     /// <summary>
     /// A device copy of an index matrix, with the storage mutation stamp read before its bytes were, and the largest
-    /// index in those bytes (so a hit re-checks the codebook bound without rescanning).
+    /// index in those bytes (so a hit re-checks the codebook bound without rescanning). Calls borrow it until their launch
+    /// is submitted; a replaced or released upload is freed after its last borrower returns it, behind the queued work.
     /// </summary>
-    private sealed class CachedByteBufferEntry
+    private sealed class LutIndexUpload
     {
-        public IDirectGpuBackend Backend { get; }
-        public IGpuBuffer Buffer { get; }
-        public int ByteLength { get; }
-        public int MutationVersion { get; }
-        public int MaxIndex { get; }
-
-        public CachedByteBufferEntry(IDirectGpuBackend backend, IGpuBuffer buffer, int byteLength, int mutationVersion, int maxIndex)
+        public LutIndexUpload(IDirectGpuBackend backend, IGpuBuffer buffer, int byteLength, int mutationVersion, int maxIndex)
         {
             Backend = backend;
             Buffer = buffer;
@@ -30,10 +25,106 @@ public partial class DirectGpuTensorEngine
             MutationVersion = mutationVersion;
             MaxIndex = maxIndex;
         }
+
+        public IDirectGpuBackend Backend { get; }
+        public IGpuBuffer Buffer { get; }
+        public int ByteLength { get; }
+        public int MutationVersion { get; }
+        public int MaxIndex { get; }
+        public int Borrowers;
+        public bool Retired;
+        public bool Freed;
     }
 
-    private readonly ConditionalWeakTable<byte[], CachedByteBufferEntry> _lutIndicesCache = new();
+    /// <summary>
+    /// The uploads of one index array, one per (backend, logical length): a tensor and a zero-offset prefix of it share the
+    /// array but not the bytes a GEMV reads, so each keeps its own upload instead of evicting the other's.
+    /// </summary>
+    private sealed class LutIndexSlot
+    {
+        public readonly List<LutIndexUpload> Uploads = new();
+    }
+
+    private readonly ConditionalWeakTable<byte[], LutIndexSlot> _lutIndicesCache = new();
+    // The live slots, for teardown: ConditionalWeakTable cannot be enumerated on every target framework.
+    private readonly List<WeakReference<LutIndexSlot>> _lutIndexSlots = new();
     private readonly object _lutIndicesCacheLock = new();
+    private int _lutIndexUploadsOutstanding;
+
+    /// <summary>Cached index uploads not yet freed (for tests of the cache's lifetime).</summary>
+    internal int LookupIndexUploadsOutstanding => Volatile.Read(ref _lutIndexUploadsOutstanding);
+
+    /// <summary>A call's hold on its index buffer until its launch is submitted.</summary>
+    private readonly struct LutIndexLease : IDisposable
+    {
+        private readonly DirectGpuTensorEngine? _engine;
+        private readonly LutIndexUpload? _upload;
+        private readonly IDirectGpuBackend? _transientBackend;
+
+        public LutIndexLease(DirectGpuTensorEngine engine, LutIndexUpload upload)
+        {
+            _engine = engine;
+            _upload = upload;
+            _transientBackend = null;
+            Buffer = upload.Buffer;
+        }
+
+        public LutIndexLease(IDirectGpuBackend backend, IGpuBuffer transient)
+        {
+            _engine = null;
+            _upload = null;
+            _transientBackend = backend;
+            Buffer = transient;
+        }
+
+        public IGpuBuffer Buffer { get; }
+
+        public void Dispose()
+        {
+            if (_upload is not null && _engine is not null) _engine.ReturnLutIndexUpload(_upload);
+            else if (_transientBackend is not null) DisposeBufferAfterQueuedUse(_transientBackend, Buffer);
+        }
+    }
+
+    private void ReturnLutIndexUpload(LutIndexUpload upload)
+    {
+        lock (_lutIndicesCacheLock)
+        {
+            upload.Borrowers--;
+            if (upload.Retired && upload.Borrowers == 0) FreeLutIndexUpload(upload);
+        }
+    }
+
+    // Called under _lutIndicesCacheLock.
+    private void RetireLutIndexUpload(LutIndexUpload upload)
+    {
+        upload.Retired = true;
+        if (upload.Borrowers == 0) FreeLutIndexUpload(upload);
+    }
+
+    // Called under _lutIndicesCacheLock: the free waits for the launches already queued on the buffer.
+    private void FreeLutIndexUpload(LutIndexUpload upload)
+    {
+        if (upload.Freed) return;
+        upload.Freed = true;
+        Interlocked.Decrement(ref _lutIndexUploadsOutstanding);
+        DisposeBufferAfterQueuedUse(upload.Backend, upload.Buffer);
+    }
+
+    /// <summary>Engine teardown: every cached index upload is retired (and freed once no call still borrows it).</summary>
+    private void ReleaseLookupIndexUploads()
+    {
+        lock (_lutIndicesCacheLock)
+        {
+            foreach (var weak in _lutIndexSlots)
+            {
+                if (!weak.TryGetTarget(out var slot)) continue;
+                foreach (var upload in slot.Uploads) RetireLutIndexUpload(upload);
+                slot.Uploads.Clear();
+            }
+            _lutIndexSlots.Clear();
+        }
+    }
 
     /// <inheritdoc/>
     public override Tensor<T> TensorLookupTableGemv<T>(
@@ -62,11 +153,11 @@ public partial class DirectGpuTensorEngine
             using var inputBuf = GetOrAllocateBuffer(backend, input);
             using var codebookBuf = GetOrAllocateBuffer(backend, codebook);
             using var scalesBuf = GetOrAllocateBuffer(backend, rowScales);
-            // Validates every index against the codebook (the kernels cannot report one past it) before any launch.
-            var indicesBuf = GetOrUploadLookupIndicesBuffer(backend, packedIndices, codebookSize, out bool ownsIndicesBuf);
-            // A transient upload is this call's to free, on every path including a failed output allocation, once the
-            // launch queued on it is done; a cached one belongs to the cache.
-            using var indicesRelease = new QueuedRelease(backend, ownsIndicesBuf ? indicesBuf : null);
+            // Validates every index against the codebook (the kernels cannot report one past it) before any launch. The
+            // lease holds the buffer until this call's launch is queued, on every path including a failed output
+            // allocation: a cached upload another call replaces meanwhile is freed only after it is returned.
+            using var indicesLease = AcquireLookupIndices(backend, packedIndices, codebookSize);
+            var indicesBuf = indicesLease.Buffer;
             Tensor<T> result;
             var output = AllocateOutputBuffer(backend, outFeatures);
             try
@@ -97,24 +188,6 @@ public partial class DirectGpuTensorEngine
         }
     }
 
-    /// <summary>Frees an owned device buffer after the work queued on it, when the scope ends.</summary>
-    private readonly struct QueuedRelease : IDisposable
-    {
-        private readonly IDirectGpuBackend _backend;
-        private readonly IGpuBuffer? _buffer;
-
-        public QueuedRelease(IDirectGpuBackend backend, IGpuBuffer? buffer)
-        {
-            _backend = backend;
-            _buffer = buffer;
-        }
-
-        public void Dispose()
-        {
-            if (_buffer is not null) DisposeBufferAfterQueuedUse(_backend, _buffer);
-        }
-    }
-
     private static byte[] SnapshotLookupIndices(Tensor<byte> packedIndices)
     {
         var contig = packedIndices.IsContiguous ? packedIndices : packedIndices.Contiguous();
@@ -122,8 +195,7 @@ public partial class DirectGpuTensorEngine
         return lease.Span.ToArray();
     }
 
-    private IGpuBuffer GetOrUploadLookupIndicesBuffer(
-        IDirectGpuBackend backend, Tensor<byte> packedIndices, int codebookSize, out bool ownsBuffer)
+    private LutIndexLease AcquireLookupIndices(IDirectGpuBackend backend, Tensor<byte> packedIndices, int codebookSize)
     {
         int byteLen = packedIndices.Length;
         int paddedLen = checked((byteLen + 3) / 4 * 4);
@@ -140,38 +212,47 @@ public partial class DirectGpuTensorEngine
         {
             lock (_lutIndicesCacheLock)
             {
-                if (_lutIndicesCache.TryGetValue(backing, out var cached)
-                    && ReferenceEquals(cached.Backend, backend)
-                    && cached.ByteLength == byteLen
-                    && cached.MutationVersion == version)
+                if (!_lutIndicesCache.TryGetValue(backing, out var slot))
                 {
+                    slot = new LutIndexSlot();
+                    _lutIndicesCache.Add(backing, slot);
+                    _lutIndexSlots.RemoveAll(w => !w.TryGetTarget(out _));
+                    _lutIndexSlots.Add(new WeakReference<LutIndexSlot>(slot));
+                }
+
+                int existing = slot.Uploads.FindIndex(u => ReferenceEquals(u.Backend, backend) && u.ByteLength == byteLen);
+                if (existing >= 0 && slot.Uploads[existing].MutationVersion == version)
+                {
+                    var cached = slot.Uploads[existing];
                     if (cached.MaxIndex >= codebookSize)
                         ValidateLookupTableIndices(memory.Span, codebookSize);
-                    ownsBuffer = false;
-                    return cached.Buffer;
+                    cached.Borrowers++;
+                    return new LutIndexLease(this, cached);
                 }
 
                 int maxIndex = MaxLookupIndex(memory.Span);
                 if (maxIndex >= codebookSize)
                     ValidateLookupTableIndices(memory.Span, codebookSize);
-                var gpuBuf = UploadLookupIndices(backend, memory.Span, paddedLen);
+                var upload = new LutIndexUpload(backend, UploadLookupIndices(backend, memory.Span, paddedLen), byteLen, version, maxIndex);
+                Interlocked.Increment(ref _lutIndexUploadsOutstanding);
 
-                // A replaced upload is retired once the launches already queued on it finish, so repeated index edits
-                // do not keep superseded device buffers alive until finalization.
-                if (_lutIndicesCache.TryGetValue(backing, out var replaced))
+                // The stale upload (the array was edited) is freed once its borrowers return it.
+                if (existing >= 0)
                 {
-                    _lutIndicesCache.Remove(backing);
-                    DisposeBufferAfterQueuedUse(replaced.Backend, replaced.Buffer);
+                    RetireLutIndexUpload(slot.Uploads[existing]);
+                    slot.Uploads[existing] = upload;
                 }
-                _lutIndicesCache.Add(backing, new CachedByteBufferEntry(backend, gpuBuf, byteLen, version, maxIndex));
-                ownsBuffer = false;
-                return gpuBuf;
+                else
+                {
+                    slot.Uploads.Add(upload);
+                }
+                upload.Borrowers++;
+                return new LutIndexLease(this, upload);
             }
         }
 
         ValidateLookupTableIndices(memory.Span, codebookSize);
-        ownsBuffer = true;
-        return UploadLookupIndices(backend, memory.Span, paddedLen);
+        return new LutIndexLease(backend, UploadLookupIndices(backend, memory.Span, paddedLen));
     }
 
     private static int MaxLookupIndex(ReadOnlySpan<byte> indices)

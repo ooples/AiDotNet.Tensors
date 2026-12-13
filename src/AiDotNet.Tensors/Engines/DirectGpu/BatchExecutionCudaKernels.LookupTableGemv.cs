@@ -56,7 +56,10 @@ extern ""C"" __global__ __launch_bounds__(256) void bx_lut_gemv(
 
     // CUDA-specific high-throughput warp-per-row lookup-table GEMV:
     // 4 warps (128 threads) per block, 1 warp per output row, coalesced 32-lane byte loads across numGroups,
-    // shared-memory codebook caching (up to 4096 floats = 16 KB), and warp-shuffle reduction.
+    // shared-memory codebook caching (up to 4096 floats = 16 KB), and warp-shuffle reduction. Each float product is
+    // summed in double: lanes combine their partials in shuffle order, not the row's order, so two like-signed float
+    // partials could overflow to +inf and -inf where the sequential sum cancels to a finite value. The row total is
+    // rounded to float once, before the row scale, as the CPU's float accumulator is.
     internal const string LookupTableGemvCudaSource = @"
 extern ""C"" __global__ __launch_bounds__(128) void bx_lut_gemv_warp(
     const float* __restrict__ x,
@@ -79,13 +82,13 @@ extern ""C"" __global__ __launch_bounds__(128) void bx_lut_gemv_warp(
 
     const unsigned char* rowPtr = packedIndices + (size_t)m * (size_t)numGroups;
     int fullGroups = inFeatures / vecDim;
-    float acc = 0.0f;
+    double acc = 0.0;
 
     if (vecDim == 1) {
         for (int t = lane; t < fullGroups; t += 32) {
             int idx = (int)rowPtr[t];
             if (idx < codebookSize) {
-                acc += sCodebook[idx] * x[t];
+                acc += (double)(sCodebook[idx] * x[t]);
             }
         }
     } else if (vecDim == 3) {
@@ -94,7 +97,7 @@ extern ""C"" __global__ __launch_bounds__(128) void bx_lut_gemv_warp(
             if (idx < codebookSize) {
                 int cb = idx * 3;
                 int k = t * 3;
-                acc += sCodebook[cb] * x[k] + sCodebook[cb + 1] * x[k + 1] + sCodebook[cb + 2] * x[k + 2];
+                acc += (double)(sCodebook[cb] * x[k]) + (double)(sCodebook[cb + 1] * x[k + 1]) + (double)(sCodebook[cb + 2] * x[k + 2]);
             }
         }
     } else if (vecDim == 4) {
@@ -103,10 +106,10 @@ extern ""C"" __global__ __launch_bounds__(128) void bx_lut_gemv_warp(
             if (idx < codebookSize) {
                 int cb = idx << 2;
                 int k = t << 2;
-                acc += sCodebook[cb] * x[k]
-                     + sCodebook[cb + 1] * x[k + 1]
-                     + sCodebook[cb + 2] * x[k + 2]
-                     + sCodebook[cb + 3] * x[k + 3];
+                acc += (double)(sCodebook[cb] * x[k])
+                     + (double)(sCodebook[cb + 1] * x[k + 1])
+                     + (double)(sCodebook[cb + 2] * x[k + 2])
+                     + (double)(sCodebook[cb + 3] * x[k + 3]);
             }
         }
     } else {
@@ -116,7 +119,7 @@ extern ""C"" __global__ __launch_bounds__(128) void bx_lut_gemv_warp(
                 int cb = idx * vecDim;
                 int k = t * vecDim;
                 for (int d = 0; d < vecDim; d++) {
-                    acc += sCodebook[cb + d] * x[k + d];
+                    acc += (double)(sCodebook[cb + d] * x[k + d]);
                 }
             }
         }
@@ -130,7 +133,7 @@ extern ""C"" __global__ __launch_bounds__(128) void bx_lut_gemv_warp(
             for (int d = 0; d < vecDim; d++) {
                 int k = kBase + d;
                 if (k < inFeatures) {
-                    acc += sCodebook[cb + d] * x[k];
+                    acc += (double)(sCodebook[cb + d] * x[k]);
                 }
             }
         }
@@ -141,7 +144,7 @@ extern ""C"" __global__ __launch_bounds__(128) void bx_lut_gemv_warp(
     }
 
     if (lane == 0) {
-        y[m] = acc * rowScales[m];
+        y[m] = (float)acc * rowScales[m];
     }
 }
 ";

@@ -33606,6 +33606,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             Stage(() => { _compiledWorkspaceBroker?.Release(); _compiledWorkspaceBroker = null; });
 
             Stage(ReleaseGraphAttentionGraphs);
+            Stage(ReleaseLookupIndexUploads);
 
             Stage(() =>
             {

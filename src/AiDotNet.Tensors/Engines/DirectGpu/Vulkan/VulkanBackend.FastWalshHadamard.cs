@@ -103,7 +103,7 @@ public sealed partial class VulkanBackend : IFastWalshHadamardBackend
         if (launch.NumBlocks > FastWalshHadamardMaxFusedBlocks)
             return false;
         var push = new[] { Bits(launch.NumBlocks), Bits(blockSize), FloatBits(launch.Scale) };
-        int threads = checked(launch.NumBlocks * 256);
+        int threads = checked(launch.NumBlocks * FastWalshHadamardStages.FusedMaxLanes);
         if (ReferenceEquals(input, output))
             GlslNaryOp(VulkanBatchExecutionKernels.FastWalshHadamardFusedInPlaceShader, new[] { input }, threads, push);
         else

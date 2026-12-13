@@ -326,6 +326,99 @@ public sealed class LookupTableGemvTests
     }
 
     [Fact]
+    public void CpuEngine_LookupTableGemv_CreateGraphGradientDifferentiatesAgain()
+    {
+        // y = 3x, loss = y^2 = 9x^2: d loss/dx = 18x = 36 at x = 2, and its derivative is 18.
+        var cpu = new CpuEngine();
+        var x = new Tensor<double>(new[] { 2.0 }, new[] { 1 });
+        var indices = new Tensor<byte>(new byte[] { 0 }, new[] { 1, 1 });
+        var codebook = new Tensor<double>(new[] { 3.0 }, new[] { 1 });
+        var scales = new Tensor<double>(new[] { 1.0 }, new[] { 1 });
+
+        using var tape = new GradientTape<double>();
+        var y = cpu.TensorLookupTableGemv(x, indices, codebook, scales, 1, 1);
+        var loss = cpu.ReduceSum(cpu.TensorMultiply(y, y), null);
+        var dx = tape.ComputeGradients(loss, new[] { x }, createGraph: true)[x];
+        Assert.Equal(36.0, dx.ToArray()[0], 12);
+        var ddx = tape.ComputeGradients(cpu.ReduceSum(dx, null), new[] { x })[x];
+        Assert.Equal(18.0, ddx.ToArray()[0], 12);
+    }
+
+    [Fact]
+    public void CpuEngine_LookupTableGemv_ComplexRunsWithoutATapeAndIsRefusedUnderOne()
+    {
+        var cpu = new CpuEngine();
+        var x = new Tensor<Complex<double>>(new[] { new Complex<double>(2.0, 1.0) }, new[] { 1 });
+        var indices = new Tensor<byte>(new byte[] { 0 }, new[] { 1, 1 });
+        var codebook = new Tensor<Complex<double>>(new[] { new Complex<double>(3.0, 0.0) }, new[] { 1 });
+        var scales = new Tensor<Complex<double>>(new[] { new Complex<double>(1.0, 0.0) }, new[] { 1 });
+
+        var y = cpu.TensorLookupTableGemv(x, indices, codebook, scales, 1, 1).ToArray()[0];
+        Assert.Equal(6.0, y.Real, 12);
+        Assert.Equal(3.0, y.Imaginary, 12);
+
+        using var tape = new GradientTape<Complex<double>>();
+        Assert.Throws<NotSupportedException>(() => cpu.TensorLookupTableGemv(x, indices, codebook, scales, 1, 1));
+        using (new NoGradScope<Complex<double>>())
+            Assert.Equal(6.0, cpu.TensorLookupTableGemv(x, indices, codebook, scales, 1, 1).ToArray()[0].Real, 12);
+    }
+
+    [SkippableFact]
+    public void Cuda_LookupTableGemv_WarpReductionKeepsCancellingRowsFinite()
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
+        var lut = (ILookupTableGemvBackend)backend;
+        // Lanes 0 and 2 (and 1 and 3) meet first in the shuffle tree: two float partials of 2e38 overflow, while the row
+        // sums to 0 in order, as the CPU computes it.
+        var x = new[] { 2e38f, -2e38f, 2e38f, -2e38f };
+        float expected = new CpuEngine().TensorLookupTableGemv(new Tensor<float>((float[])x.Clone(), new[] { 4 }),
+            new Tensor<byte>(new byte[4], new[] { 1, 4 }), new Tensor<float>(new[] { 1f }, new[] { 1 }),
+            new Tensor<float>(new[] { 1f }, new[] { 1 }), 1, 4).ToArray()[0];
+        Assert.Equal(0f, expected);
+
+        using var inBuf = backend.AllocateBuffer(x);
+        using var idxBuf = backend.AllocateByteBuffer(4);
+        backend.UploadByteBuffer(idxBuf, new byte[4]);
+        using var cbBuf = backend.AllocateBuffer(new[] { 1f });
+        using var scBuf = backend.AllocateBuffer(new[] { 1f });
+        using var outBuf = backend.AllocateBuffer(1);
+        lut.LookupTableGemv(inBuf, idxBuf, cbBuf, scBuf, outBuf, 1, 4, 4, 1, 1);
+        Assert.Equal(expected, backend.DownloadBuffer(outBuf)[0]);
+    }
+
+    [SkippableFact]
+    public void DirectGpuEngine_LookupTableGemv_PrefixViewsKeepTheirOwnUploadsAndDisposeFreesThem()
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
+        var gpu = new DirectGpuTensorEngine(new DirectGpuEngine(backend, borrowsBackend: true));
+        try
+        {
+            var input = new Tensor<float>(new[] { 1f, 10f }, new[] { 2 });
+            var codebook = new Tensor<float>(new[] { 2f, 3f }, new[] { 2 });
+            var scales2 = new Tensor<float>(new[] { 1f, 1f }, new[] { 2 });
+            var scales1 = new Tensor<float>(new[] { 1f }, new[] { 1 });
+            // [[0, 1], [1, 0]] and its zero-offset first row share one array but not their logical bytes.
+            var full = new Tensor<byte>(new byte[] { 0, 1, 1, 0 }, new[] { 2, 2 });
+            var prefix = full.Slice(0, 0, 1);
+
+            for (int round = 0; round < 3; round++)
+            {
+                Assert.Equal(new[] { 32f, 23f }, gpu.TensorLookupTableGemv(input, full, codebook, scales2, 2, 2).ToArray());
+                Assert.Equal(new[] { 32f }, gpu.TensorLookupTableGemv(input, prefix, codebook, scales1, 1, 2).ToArray());
+            }
+            Assert.Equal(2, gpu.LookupIndexUploadsOutstanding);
+        }
+        finally
+        {
+            gpu.Dispose();
+        }
+        // The borrowed backend stays open, so only the engine's teardown can free these uploads.
+        Assert.Equal(0, gpu.LookupIndexUploadsOutstanding);
+    }
+
+    [Fact]
     public void CpuEngine_LookupTableGemv_RejectsAnIndexPastTheCodebook()
     {
         var (input, codebook, scales) = (new Tensor<float>(new[] { 1f }, new[] { 1 }),
@@ -445,9 +538,15 @@ public sealed class LookupTableGemvTests
         {
             var (input, indices, codebook, scales) = MakeProblem(outF, inF, vecDim, cbSize, rank2Input: true, seed: outF + inF);
 
-            // Outside the timed region: the GPU result against the CPU's.
+            // Outside the timed region: the GPU result against the CPU's, and proof the device computed it (a backend
+            // that declines falls back to the CPU, which would also match and would time the CPU as the GPU).
             var reference = cpu.TensorLookupTableGemv(input, indices, codebook, scales, outF, inF, vecDim).ToArray();
-            var check = gpu.TensorLookupTableGemv(input, indices, codebook, scales, outF, inF, vecDim).ToArray();
+            int fallbacks = GpuLaunchProbe.Fallbacks.Length;
+            var deviceResult = gpu.TensorLookupTableGemv(input, indices, codebook, scales, outF, inF, vecDim);
+            Assert.True(deviceResult.IsGpuResident || deviceResult.HasPendingGpuData,
+                $"LUT-GEMV[{outF}x{inF}] did not run on {gpu.GetBackend()?.GetType().Name}.");
+            Assert.Equal(fallbacks, GpuLaunchProbe.Fallbacks.Length);
+            var check = deviceResult.ToArray();
             for (int i = 0; i < reference.Length; i++)
                 Assert.True(Math.Abs(reference[i] - check[i]) < 1e-4f,
                     $"LUT-GEMV[{outF}x{inF}] idx={i}: expected {reference[i]:R}, got {check[i]:R}");
@@ -477,6 +576,7 @@ public sealed class LookupTableGemvTests
                 long t0 = Stopwatch.GetTimestamp();
                 var yGpu = gpu.TensorLookupTableGemv(input, indices, codebook, scales, outF, inF, vecDim);
                 gpu.GetBackend()?.Synchronize();
+                Assert.True(yGpu.IsGpuResident || yGpu.HasPendingGpuData, "A timed LUT-GEMV fell back to the CPU.");
                 gpuTimes[i] = (Stopwatch.GetTimestamp() - t0) * ticksToMs;
                 yGpu.Dispose();
             }
