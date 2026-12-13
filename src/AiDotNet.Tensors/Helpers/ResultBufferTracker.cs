@@ -600,13 +600,10 @@ internal static class ResultBufferTracker
         get
         {
             if (Volatile.Read(ref s_count) == 0) return 0;
-            long free = 0;
             lock (s_lock)
-            {
-                foreach (var entry in s_byArray.Values)
-                    if (!entry.Parked && entry.Owner.Target is null) free += entry.Bytes;
-            }
-            return free;
+                return System.Linq.Enumerable.Sum(
+                    System.Linq.Enumerable.Where(s_byArray.Values, static entry => !entry.Parked && entry.Owner.Target is null),
+                    static entry => entry.Bytes);
         }
     }
 
