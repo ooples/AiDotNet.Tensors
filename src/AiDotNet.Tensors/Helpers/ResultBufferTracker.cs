@@ -613,7 +613,10 @@ internal static class ResultBufferTracker
         lock (s_lock) return s_byArray.ContainsKey(array);
     }
 
-    /// <summary>Gen-2 collections after which the tracker trimmed its free arrays (<see cref="Gen2Trimmer"/>).</summary>
+    /// <summary>
+    /// Gen-2 collections after which the tracker trimmed its free arrays (<see cref="Gen2Trimmer"/>). One whose trim
+    /// found the lock busy is not counted; the next gen-2 collection trims instead.
+    /// </summary>
     internal static long Gen2Trims;
 
     /// <summary>
@@ -632,17 +635,19 @@ internal static class ResultBufferTracker
     }
 
     /// <summary>
-    /// Trims the free arrays to <see cref="FreeCapBytes"/> after every gen-2 collection, so a process that stops
-    /// asking for large results (a worker between jobs) does not keep up to <see cref="HardCapBytes"/> of dead results
-    /// reachable until its next large miss: <see cref="TakeFree{T}"/> was the only caller of the trim. A full
-    /// collection is also the point where every dead owner's weak handle has been cleared, so everything a trim can
-    /// drop is known to be free then.
+    /// Trims the free arrays to <see cref="FreeCapBytes"/> after every gen-2 collection, so a process that stops asking
+    /// for large results (a worker between jobs) does not keep up to <see cref="HardCapBytes"/> of dead results
+    /// reachable until its next large miss: <see cref="TakeFree{T}"/> was the only caller of the trim. A full collection is also the point where every dead owner's weak handle has
+    /// been cleared, so everything a trim can drop is known to be free then.
     /// </summary>
     /// <remarks>
     /// The runtime's <c>Gen2GcCallback</c> pattern: an unreachable object whose finalizer re-registers itself, so it runs
     /// after each collection of the generation the object lives in (gen 2 once it is promoted there). The finalizer
     /// acts only when the gen-2 collection count moved, so the early gen-0 and gen-1 finalizations while it is still
-    /// young do nothing. The trim takes the tracker's lock, which no holder keeps across a wait for finalizers.
+    /// young do nothing. It never blocks the finalizer thread: when another thread holds the tracker's lock, it skips
+    /// this collection and the next gen-2 one trims instead. It does not drop everything under high memory load: that
+    /// made reuse depend on the machine's load (on a host near the GC's high-load mark every gen-2 collection emptied
+    /// the tracker), and within the cap the free arrays are at most <see cref="FreeCapBytes"/>.
     /// </remarks>
     private sealed class Gen2Trimmer
     {
@@ -659,19 +664,39 @@ internal static class ResultBufferTracker
             int gen2 = GC.CollectionCount(2);
             if (gen2 != _lastGen2)
             {
-                _lastGen2 = gen2;
                 try
                 {
-                    TrimFree();
-                    Interlocked.Increment(ref Gen2Trims);
+                    if (OnGen2Collection()) _lastGen2 = gen2;
                 }
-                catch (OutOfMemoryException)
+                catch (Exception error)
                 {
-                    // An exception escaping a finalizer ends the process; the next gen-2 collection tries again.
+                    // An exception escaping a finalizer ends the process; the trim is an optimisation, and the next
+                    // gen-2 collection tries again.
+                    System.Diagnostics.Trace.TraceWarning($"ResultBufferTracker gen-2 trim failed: {error}");
                 }
             }
             GC.ReRegisterForFinalize(this);
         }
+    }
+
+    /// <summary>
+    /// The gen-2 trim: free arrays down to <see cref="FreeCapBytes"/>. False when the tracker's lock was busy and nothing
+    /// was done.
+    /// </summary>
+    internal static bool OnGen2Collection()
+    {
+        if (Volatile.Read(ref s_count) == 0) return true;
+        if (!Monitor.TryEnter(s_lock)) return false;
+        try
+        {
+            TrimFree(FreeCapBytes);
+        }
+        finally
+        {
+            Monitor.Exit(s_lock);
+        }
+        Interlocked.Increment(ref Gen2Trims);
+        return true;
     }
 
     private static void RemoveLocked(Entry entry)

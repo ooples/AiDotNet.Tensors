@@ -84,6 +84,10 @@ public sealed class ResultBufferTrackerReleaseTests
         GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
         GC.WaitForPendingFinalizers();
         GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+        // The gen-2 hook runs on the finalizer thread after the collection that queued it: wait for it, or the
+        // assertions race the trim. (The first wait also guarantees the hook is not still running from an earlier
+        // collection, which would let the second collection pass without queueing it.)
+        GC.WaitForPendingFinalizers();
     }
 
     private static void WithSettings(long freeCap, Action body)
@@ -119,6 +123,10 @@ public sealed class ResultBufferTrackerReleaseTests
 
             ResultBufferTracker.FreeCapBytes = smallCap;
             FullCompactingCollect();
+            // The hook skips a collection while another thread holds the tracker's lock (it never blocks the
+            // finalizer thread); the next gen-2 collection trims instead.
+            for (int attempt = 0; attempt < 5 && Interlocked.Read(ref ResultBufferTracker.Gen2Trims) == trimsBefore; attempt++)
+                FullCompactingCollect();
 
             Assert.True(Interlocked.Read(ref ResultBufferTracker.Gen2Trims) > trimsBefore, "no gen-2 collection trimmed the tracker");
             Assert.Equal(0, TrackedBytesOf(arrays));
@@ -156,6 +164,87 @@ public sealed class ResultBufferTrackerReleaseTests
             Assert.Equal(0, TrackedBytesOf(arrays));
             FullCompactingCollect();
             Assert.Equal(0, AliveCount(arrays));
+        });
+    }
+
+    // A disposed result's array waits in the thread cache for the next result of its size (parked in the tracker).
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference DisposeIntoTheThreadCache(int n)
+    {
+        var input = new Tensor<double>(new[] { n, n });
+        input.AsWritableSpan().Fill(1.5);
+        var result = new CpuEngine().TensorAdd(input, input);
+        var array = result.GetDataArrayUnmarked();
+        Assert.True(ResultBufferTracker.IsTracked(array), "a large result was not tracked");
+        long retainedBefore = ThreadLocalTensorCache<double>.RetainedBytes;
+        result.Dispose();
+        Assert.True(ThreadLocalTensorCache<double>.RetainedBytes > retainedBefore, "the thread cache did not take the disposed result");
+        return new WeakReference(array);
+    }
+
+    // In a frame of its own, so no local of the test method keeps the array reachable.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool StillTracked(WeakReference array) => array.Target is double[] held && ResultBufferTracker.IsTracked(held);
+
+    [Fact]
+    public void ReleaseCachedResults_AlsoDropsTheThreadCachesBuffers()
+    {
+        // Taken over from #1954: a disposed result's array is not free (the thread cache holds it for the next rent), so
+        // dropping the free arrays alone would keep it. The release call clears the calling thread's cache first.
+        WithSettings(long.MaxValue / 64, () =>
+        {
+            Assert.Null(TensorArena.Current);
+            ThreadLocalTensorCache<double>.Clear();
+            var array = DisposeIntoTheThreadCache(1000);
+            FullCompactingCollect();
+            Assert.True(array.IsAlive, "the thread cache's buffer was collected before the release call");
+
+            AiDotNetEngine.ReleaseCachedResults();
+
+            Assert.Equal(0, ThreadLocalTensorCache<double>.RetainedBytes);
+            Assert.False(StillTracked(array), "the tracker still holds the buffer");
+            FullCompactingCollect();
+            Assert.False(array.IsAlive, "the thread cache's buffer survived the release call");
+        });
+    }
+
+    [Fact]
+    public void Gen2Trim_KeepsFreeArraysWithinTheCap_AndNeverLiveOnes()
+    {
+        WithSettings(long.MaxValue / 64, () =>
+        {
+            var live = Square(Sizes[0]).Multiply(2.0);
+            var liveArray = live.AsSpanUnmarkedArray();
+            var arrays = ProduceAndDropAll();
+            FullCompactingCollect();
+            Assert.Equal(TotalBytes(), TrackedBytesOf(arrays));
+
+            // Within the cap the trim keeps them for reuse; with a zero cap it drops every free one, never the live one.
+            Assert.True(ResultBufferTracker.OnGen2Collection());
+            Assert.Equal(TotalBytes(), TrackedBytesOf(arrays));
+            ResultBufferTracker.FreeCapBytes = 0;
+            Assert.True(ResultBufferTracker.OnGen2Collection());
+            Assert.Equal(0, TrackedBytesOf(arrays));
+            Assert.True(ResultBufferTracker.IsTracked(liveArray), "the gen-2 trim released a live result's array");
+            GC.KeepAlive(live);
+        });
+    }
+
+    [Fact]
+    public void FreeBytes_CountsOnlyFreeArrays()
+    {
+        WithSettings(long.MaxValue / 64, () =>
+        {
+            AiDotNetEngine.ReleaseCachedResults();
+            var live = Square(Sizes[1]).Multiply(2.0);
+            var arrays = ProduceAndDropAll();
+            FullCompactingCollect();
+            // Other collections may add free arrays of their own, never take these: no one rents these sizes.
+            Assert.True(ResultBufferTracker.FreeBytes >= TotalBytes(), $"free bytes {ResultBufferTracker.FreeBytes} < {TotalBytes()}");
+            Assert.True(AiDotNetEngine.ReleaseCachedResults() >= TotalBytes());
+            Assert.Equal(0, TrackedBytesOf(arrays));
+            Assert.True(ResultBufferTracker.IsTracked(live.AsSpanUnmarkedArray()));
+            GC.KeepAlive(live);
         });
     }
 
