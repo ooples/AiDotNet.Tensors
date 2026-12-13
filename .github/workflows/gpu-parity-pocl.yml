@@ -200,18 +200,25 @@ jobs:
         free -m
         limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo unknown)
         echo "cgroup memory limit: $limit"
+        # oom_kill counts the cgroup's OOM kills since it was created: on a persistent self-hosted runner it includes
+        # earlier jobs, and the difference across the build is this build's.
+        ooms_before=$(awk '$1 == "oom_kill" { print $2 }' /sys/fs/cgroup/memory.events 2>/dev/null || true)
+        echo "cgroup oom_kill before the build: ${ooms_before:-unknown}"
         ps -eo rss=,args= | awk '/dotnet|VBCSCompiler/ && !/awk/ { s += $1 } END { printf "dotnet processes already resident: %d MiB\n", s / 1024 }'
         peak_file="$RUNNER_TEMP/build-memory-peak"
-        echo "0 0" > "$peak_file"
+        echo "0 0 0" > "$peak_file"
         (
-          used_peak=0; proc_peak=0
+          used_peak=0; proc_peak=0; anon_peak=0
           while :; do
             used=$(free -m | awk '/^Mem:/ { print $3 }')
             proc=$(ps -eo rss= --sort=-rss | head -n 1 | awk '{ print int($1 / 1024) }')
+            # The cgroup's anonymous memory: what the OOM killer weighs, without the page cache memory.peak includes.
+            anon=$(awk '$1 == "anon" { print int($2 / 1048576) }' /sys/fs/cgroup/memory.stat 2>/dev/null || echo 0)
             [ "$used" -gt "$used_peak" ] && used_peak=$used
             [ "$proc" -gt "$proc_peak" ] && proc_peak=$proc
+            [ "${anon:-0}" -gt "$anon_peak" ] && anon_peak=$anon
             # Written aside and renamed, so the kill below cannot leave a truncated file behind.
-            echo "$used_peak $proc_peak" > "$peak_file.tmp" && mv -f "$peak_file.tmp" "$peak_file"
+            echo "$used_peak $proc_peak $anon_peak" > "$peak_file.tmp" && mv -f "$peak_file.tmp" "$peak_file"
             sleep 1
           done
         ) &
@@ -221,11 +228,12 @@ jobs:
           --no-restore -maxcpucount:1 -p:UseSharedCompilation=false || status=$?
         kill "$sampler" 2>/dev/null || true
         wait "$sampler" 2>/dev/null || true
-        read -r used_peak proc_peak < "$peak_file" || true
-        echo "build memory peak: ${used_peak} MiB used on the host, largest process ${proc_peak} MiB"
+        read -r used_peak proc_peak anon_peak < "$peak_file" || true
+        echo "build memory peak: ${used_peak} MiB used on the host, largest process ${proc_peak} MiB, cgroup anon ${anon_peak} MiB"
         cg_peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null || echo unknown)
-        echo "cgroup memory peak: $cg_peak"
-        echo "### Build memory (${{ matrix.name }}): host peak ${used_peak} MiB, largest process ${proc_peak} MiB, cgroup limit ${limit}, cgroup peak ${cg_peak}" >> "$GITHUB_STEP_SUMMARY"
+        ooms_after=$(awk '$1 == "oom_kill" { print $2 }' /sys/fs/cgroup/memory.events 2>/dev/null || true)
+        echo "cgroup memory peak (with page cache): $cg_peak; oom_kill after the build: ${ooms_after:-unknown}"
+        echo "### Build memory (${{ matrix.name }}): host peak ${used_peak} MiB, largest process ${proc_peak} MiB, cgroup anon peak ${anon_peak} MiB, cgroup limit ${limit}, cgroup peak ${cg_peak}, oom_kill ${ooms_before:-?} -> ${ooms_after:-?}" >> "$GITHUB_STEP_SUMMARY"
         exit "$status"
 
     - name: Run CPU-vs-GPU parity on POCL (shard ${{ matrix.name }})
