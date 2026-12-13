@@ -103,8 +103,18 @@ public class GpuPinnedLifetimeTests
         // On a host without GPU offload allocator (CPU CI), the accessor
         // must return a usable tensor — RentPinnedOnGpu's fallback path.
         var tensor = TensorAllocator.RentPinnedOnGpu<float>(new[] { 4, 8 });
-        Assert.NotNull(tensor);
-        Assert.Equal(32, tensor.Length);
+        try
+        {
+            Assert.NotNull(tensor);
+            Assert.Equal(32, tensor.Length);
+        }
+        finally
+        {
+            // On a GPU host this takes the GpuPinned path, which registers an offload allocation with the
+            // process-wide WeightRegistry. Left to the GC, it stays registered until the tensor is collected, and a
+            // later WeightRegistry.Configure fails with "the active GPU offload allocator has live allocations".
+            if (tensor.Lifetime == WeightLifetime.GpuPinned) WeightRegistry.UnregisterWeight(tensor);
+        }
     }
 
     [SkippableFact]
