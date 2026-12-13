@@ -919,24 +919,18 @@ kernel void selu(
     }
 }
 
-// Softplus: log(1 + exp(x))
+// Softplus: log(1 + exp(x)), as max(x, 0) + log(1 + exp(-|x|)) so exp never sees a positive argument and no input
+// overflows to +inf. Bound like every unary kernel (A, B, size at 2): it used to read a beta at 2 and the size at 3,
+// which ExecuteUnaryOp never binds.
 kernel void softplus(
     device const float* A [[buffer(0)]],
     device float* B [[buffer(1)]],
-    constant float& beta [[buffer(2)]],
-    constant uint& size [[buffer(3)]],
+    constant uint& size [[buffer(2)]],
     uint gid [[thread_position_in_grid]])
 {
     if (gid < size) {
-        float x = A[gid] * beta;
-        // Numerically stable softplus
-        if (x > 20.0f) {
-            B[gid] = A[gid];
-        } else if (x < -20.0f) {
-            B[gid] = 0.0f;
-        } else {
-            B[gid] = log(1.0f + exp(x)) / beta;
-        }
+        float x = A[gid];
+        B[gid] = max(x, 0.0f) + log(1.0f + exp(-abs(x)));
     }
 }
 

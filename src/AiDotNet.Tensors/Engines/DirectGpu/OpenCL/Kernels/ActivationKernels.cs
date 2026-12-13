@@ -854,8 +854,8 @@ __kernel void softplus(
     if (idx >= size) return;
 
     float x = input[idx];
-    // Numerically stable softplus
-    output[idx] = x > 20.0f ? x : (x < -20.0f ? exp(x) : log(1.0f + exp(x)));
+    // max(x, 0) + log1p(exp(-|x|)): exp never sees a positive argument, so no input overflows to +inf.
+    output[idx] = fmax(x, 0.0f) + log1p(exp(-fabs(x)));
 }
 
 // HardSwish: x * clamp(x + 3, 0, 6) / 6
@@ -985,7 +985,9 @@ __kernel void softplus_backward(
     if (idx >= size) return;
 
     float x = input[idx];
-    float sig = 1.0f / (1.0f + exp(-x));
+    // sigmoid(x) from e = exp(-|x|) <= 1: 1/(1+e) for x >= 0, e/(1+e) below, so exp never overflows.
+    float e = exp(-fabs(x));
+    float sig = (x >= 0.0f ? 1.0f : e) / (1.0f + e);
     gradInput[idx] = gradOutput[idx] * sig;
 }
 

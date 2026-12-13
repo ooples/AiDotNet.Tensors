@@ -1789,7 +1789,7 @@ public static class CpuFusedOperations
     [MethodImpl(Hot)]
     private static double ApplySeluDouble(double x) => 1.0507009873554805 * (x > 0.0 ? x : 1.6732632423543772 * (Math.Exp(x) - 1.0));
     [MethodImpl(Hot)]
-    private static double ApplySoftplusDouble(double x) => x > 20.0 ? x : Math.Log(1.0 + Math.Exp(x));
+    private static double ApplySoftplusDouble(double x) => Math.Max(x, 0.0) + Math.Log(1.0 + Math.Exp(-Math.Abs(x)));
     [MethodImpl(Hot)]
     private static double ApplyMishDouble(double x) => x * Math.Tanh(ApplySoftplusDouble(x));
     [MethodImpl(Hot)]
