@@ -210,7 +210,8 @@ jobs:
             proc=$(ps -eo rss= --sort=-rss | head -n 1 | awk '{ print int($1 / 1024) }')
             [ "$used" -gt "$used_peak" ] && used_peak=$used
             [ "$proc" -gt "$proc_peak" ] && proc_peak=$proc
-            echo "$used_peak $proc_peak" > "$peak_file"
+            # Written aside and renamed, so the kill below cannot leave a truncated file behind.
+            echo "$used_peak $proc_peak" > "$peak_file.tmp" && mv -f "$peak_file.tmp" "$peak_file"
             sleep 1
           done
         ) &
@@ -219,7 +220,8 @@ jobs:
         dotnet build tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --framework net10.0 \
           --no-restore -maxcpucount:1 -p:UseSharedCompilation=false || status=$?
         kill "$sampler" 2>/dev/null || true
-        read -r used_peak proc_peak < "$peak_file"
+        wait "$sampler" 2>/dev/null || true
+        read -r used_peak proc_peak < "$peak_file" || true
         echo "build memory peak: ${used_peak} MiB used on the host, largest process ${proc_peak} MiB"
         cg_peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null || echo unknown)
         echo "cgroup memory peak: $cg_peak"
