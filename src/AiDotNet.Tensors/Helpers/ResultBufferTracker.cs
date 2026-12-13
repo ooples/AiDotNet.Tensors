@@ -263,6 +263,7 @@ internal static class ResultBufferTracker
 
         var state = new ResultBufferState { TrackedArray = array };
         var owner = new ResultBufferOwner(state);
+        EnsureGen2Trim();
         lock (s_lock)
         {
             // Re-issued without an untrack (a path that returned it to the cache directly): the old owner's death must
@@ -551,7 +552,103 @@ internal static class ResultBufferTracker
     /// <summary>Lets the GC have free arrays beyond <see cref="FreeCapBytes"/> (largest first).</summary>
     private static void TrimFree()
     {
-        lock (s_lock)
+        lock (s_lock) TrimFreeLocked();
+    }
+
+    /// <summary>
+    /// Stops holding every free array (owner gone, not parked in a thread cache), so the next collection can reclaim
+    /// them and the GC can return their memory to the OS. Arrays results still own, and parked ones, are untouched.
+    /// </summary>
+    /// <returns>Bytes released.</returns>
+    internal static long ReleaseFree()
+    {
+        if (Volatile.Read(ref s_count) == 0) return 0;
+        lock (s_lock) return ReleaseFreeLocked();
+    }
+
+    private static long ReleaseFreeLocked()
+    {
+        List<Entry>? free = null;
+        foreach (var entry in s_byArray.Values)
+        {
+            if (entry.Parked || entry.Owner.Target is not null) continue;
+            (free ??= new List<Entry>()).Add(entry);
+        }
+        if (free is null) return 0;
+        long released = 0;
+        foreach (var entry in free)
+        {
+            released += entry.Bytes;
+            RemoveLocked(entry);
+        }
+        return released;
+    }
+
+    // Free arrays used to be trimmed only by TakeFree, i.e. on the next large miss, so a process that went idle after
+    // training kept up to HardCapBytes of dead results strongly referenced forever (#1952). This hook runs after every
+    // gen-2 collection, the point at which every dead owner's weak handle has been cleared: it trims the free arrays
+    // to FreeCapBytes, and drops all of them when the GC reports high memory load.
+    private static int s_gen2TrimStarted;
+
+    private static void EnsureGen2Trim()
+    {
+        if (Volatile.Read(ref s_gen2TrimStarted) != 0 || Interlocked.Exchange(ref s_gen2TrimStarted, 1) != 0) return;
+        Gen2Trim.Start();
+    }
+
+    /// <summary>Called on the finalizer thread after a gen-2 collection; never blocks it.</summary>
+    private static void OnGen2Collection()
+    {
+        if (Volatile.Read(ref s_count) == 0) return;
+        // A thread holding the lock is mid-operation; the next gen-2 collection trims instead.
+        if (!Monitor.TryEnter(s_lock)) return;
+        try
+        {
+            if (UnderHighMemoryLoad()) ReleaseFreeLocked();
+            else TrimFreeLocked();
+        }
+        finally
+        {
+            Monitor.Exit(s_lock);
+        }
+    }
+
+    private static bool UnderHighMemoryLoad()
+    {
+#if NET5_0_OR_GREATER
+        var info = GC.GetGCMemoryInfo();
+        return info.HighMemoryLoadThresholdBytes > 0 && info.MemoryLoadBytes >= info.HighMemoryLoadThresholdBytes;
+#else
+        return false;
+#endif
+    }
+
+    /// <summary>
+    /// An unreachable object whose finalizer runs once per gen-2 collection: it lives in gen 2, so only a gen-2
+    /// collection finds it dead, and it re-registers itself each time.
+    /// </summary>
+    private sealed class Gen2Trim
+    {
+        internal static void Start() => _ = new Gen2Trim();
+
+        ~Gen2Trim()
+        {
+            if (Environment.HasShutdownStarted) return;
+            try
+            {
+                OnGen2Collection();
+            }
+            catch (Exception ex)
+            {
+                // A finalizer must never throw; the trim is an optimisation, the next collection retries it.
+                System.Diagnostics.Trace.TraceWarning($"ResultBufferTracker gen-2 trim failed: {ex}");
+            }
+            GC.ReRegisterForFinalize(this);
+        }
+    }
+
+    private static void TrimFreeLocked()
+    {
         {
             long free = 0;
             List<Entry>? candidates = null;

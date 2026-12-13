@@ -344,4 +344,100 @@ internal static class ResultBufferTrackerTestExtensions
     internal static double[] AsSpanUnmarkedArray(this VectorBase<double> v)
         => System.Runtime.InteropServices.MemoryMarshal.TryGetArray<double>(v.AsMemoryUnmarkedForTests(), out var seg) ? seg.Array! : throw new InvalidOperationException();
 }
+/// <summary>
+/// #1952: free tracked arrays (results gone, not yet reused) used to stay strongly held until the next large miss
+/// trimmed them, so a process that went idle after training kept them live forever. They must become collectable after
+/// a gen-2 collection beyond the free cap, and all of them after <see cref="AiDotNet.Tensors.Engines.AiDotNetEngine.ReleaseCachedResults"/>.
+/// Each test uses a size no other test uses, so no concurrent rent takes its arrays.
+/// </summary>
+[Collection(ResultBufferTrackerCollection.Name)]
+public sealed class ResultBufferTrackerReleaseTests
+{
+    private const int Results = 4;
+
+    // Several results live at once (so none reuses another's array), dropped on return; only weak references remain.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference[] ProduceAndDrop(int n)
+    {
+        var source = new Matrix<double>(n, n);
+        var span = source.AsWritableSpanUnmarked();
+        for (int i = 0; i < span.Length; i++) span[i] = i;
+        var results = new Matrix<double>[Results];
+        var arrays = new WeakReference[Results];
+        for (int i = 0; i < Results; i++)
+        {
+            results[i] = source.Multiply(2.0);
+            arrays[i] = new WeakReference(results[i].AsSpanUnmarkedArray());
+        }
+        for (int i = 0; i < Results; i++)
+            for (int j = i + 1; j < Results; j++)
+                Assert.NotSame(arrays[i].Target, arrays[j].Target);
+        return arrays;
+    }
+
+    private static int Alive(WeakReference[] arrays)
+    {
+        int alive = 0;
+        foreach (var weak in arrays) if (weak.IsAlive) alive++;
+        return alive;
+    }
+
+    private static void Collect()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+    }
+
+    [Fact]
+    public void FreeArraysBeyondTheCap_AreCollectable_AfterAGen2Collection_WithoutAnotherRent()
+    {
+        long savedCap = ResultBufferTracker.FreeCapBytes;
+        bool savedStress = ResultBufferTracker.Stress;
+        ResultBufferTracker.FreeCapBytes = 0;
+        ResultBufferTracker.Stress = false;
+        try
+        {
+            var arrays = ProduceAndDrop(523);   // 2.2 MB results: tracked
+            Assert.True(ResultBufferTracker.TrackedCount > 0, "the results were not tracked");
+            // The first full collection clears the dead owners and runs the gen-2 trim, which stops holding the free
+            // arrays; the next one reclaims them. No large rent happens in between. A trim skipped because another
+            // thread held the tracker's lock is retried by the next gen-2 collection.
+            for (int attempt = 0; attempt < 5 && Alive(arrays) > 0; attempt++) Collect();
+            Assert.Equal(0, Alive(arrays));
+        }
+        finally
+        {
+            ResultBufferTracker.FreeCapBytes = savedCap;
+            ResultBufferTracker.Stress = savedStress;
+        }
+    }
+
+    [Fact]
+    public void ReleaseCachedResults_LetsTheGcReclaimEveryFreeArray_WithinTheFreeCap()
+    {
+        long savedCap = ResultBufferTracker.FreeCapBytes;
+        bool savedStress = ResultBufferTracker.Stress;
+        // No cap, so the gen-2 trim keeps every free array and only the release call can let them go.
+        ResultBufferTracker.FreeCapBytes = long.MaxValue;
+        ResultBufferTracker.Stress = false;
+        try
+        {
+            var arrays = ProduceAndDrop(529);   // 4 x 2.2 MB results: tracked
+            Collect();
+            // Within the cap, the gen-2 trim keeps them for reuse.
+            Assert.Equal(Results, Alive(arrays));
+
+            long released = AiDotNet.Tensors.Engines.AiDotNetEngine.ReleaseCachedResults();
+            Assert.True(released >= (long)Results * 529 * 529 * sizeof(double), $"released only {released} bytes");
+            Collect();
+            Assert.Equal(0, Alive(arrays));
+        }
+        finally
+        {
+            ResultBufferTracker.FreeCapBytes = savedCap;
+            ResultBufferTracker.Stress = savedStress;
+        }
+    }
+}
 #endif

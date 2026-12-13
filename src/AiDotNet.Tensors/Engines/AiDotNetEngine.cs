@@ -791,6 +791,21 @@ public static class AiDotNetEngine
     }
 
     /// <summary>
+    /// Releases the large result arrays the engine keeps for reuse after their results are gone, and the calling
+    /// thread's cached float and double buffers, so the next collection can reclaim them and return the memory to the
+    /// OS. Call it when a job ends and the process goes idle (a worker between jobs). Arrays live results own are not
+    /// touched. The engine also trims these arrays on its own after each gen-2 collection, and releases all of them
+    /// when the GC reports high memory load.
+    /// </summary>
+    /// <returns>Bytes of tracked result arrays released.</returns>
+    public static long ReleaseCachedResults()
+    {
+        ThreadLocalTensorCache<float>.Clear();
+        ThreadLocalTensorCache<double>.Clear();
+        return ResultBufferTracker.ReleaseFree();
+    }
+
+    /// <summary>
     /// Frees the GPU engine <see cref="AutoDetectAndConfigureGpu()"/> adopted, whether it is current or parked by
     /// <see cref="ResetToCpu"/>: its CUDA (or other backend) context, kernel modules and device memory. Ops other
     /// threads are running on it finish first; new ops take their CPU paths. Every pending device result is downloaded
