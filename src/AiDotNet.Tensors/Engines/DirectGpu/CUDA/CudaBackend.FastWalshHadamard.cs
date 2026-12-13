@@ -6,13 +6,8 @@ public sealed partial class CudaBackend : IFastWalshHadamardBackend
     void IFastWalshHadamardBackend.FastWalshHadamard(IGpuBuffer data, int outer, int axisLen, int inner, int blockSize)
     {
         if (data is null) throw new ArgumentNullException(nameof(data));
-
-        if (inner == 1 && blockSize >= 2 && blockSize <= 512 && (blockSize & (blockSize - 1)) == 0
-            && outer >= 1 && axisLen > 0 && axisLen % blockSize == 0
-            && TryFastWalshHadamardOutOfPlace(data, data, outer, axisLen, inner, blockSize))
-        {
+        if (TryFastWalshHadamardOutOfPlace(data, data, outer, axisLen, inner, blockSize))
             return;
-        }
 
         FastWalshHadamardStages.Run(data, outer, axisLen, inner, blockSize, (threads, h, scale) =>
             LaunchBatchKernel(BatchExecutionCudaKernels.FastWalshHadamardStage, threads, data, outer, axisLen, inner, blockSize, h, scale));
@@ -22,25 +17,18 @@ public sealed partial class CudaBackend : IFastWalshHadamardBackend
         IGpuBuffer input, IGpuBuffer output, int outer, int axisLen, int inner, int blockSize)
         => TryFastWalshHadamardOutOfPlace(input, output, outer, axisLen, inner, blockSize);
 
+    // blockSize / 2 lanes per block (at most 256): each lane owns one butterfly pair of every stage.
     internal unsafe bool TryFastWalshHadamardOutOfPlace(
         IGpuBuffer input, IGpuBuffer output, int outer, int axisLen, int inner, int blockSize)
     {
-        if (inner != 1 || blockSize < 2 || blockSize > 512 || (blockSize & (blockSize - 1)) != 0)
-            return false;
-        if (outer < 1 || axisLen <= 0 || axisLen % blockSize != 0)
-            return false;
-        if (input is null || output is null)
+        if (!FastWalshHadamardStages.TryGetFusedLaunch(input, output, outer, axisLen, inner, blockSize, out var launch))
             return false;
         if (!_kernelCache.TryGetValue(BatchExecutionCudaKernels.FastWalshHadamardFusedBlock, out var kernel))
             return false;
 
-        int count = checked(outer * axisLen);
-        GpuBufferCapacity.Require(input, count, nameof(input));
-        GpuBufferCapacity.Require(output, count, nameof(output));
-
-        int numBlocks = checked(outer * (axisLen / blockSize));
+        int numBlocks = launch.NumBlocks;
+        float scale = launch.Scale;
         int halfBlock = blockSize >> 1;
-        float scale = (float)(1.0 / Math.Sqrt(blockSize));
 
         using var _ = PushContext();
         IntPtr inPtr = input.Handle;

@@ -44,4 +44,36 @@ internal static class FastWalshHadamardStages
         for (int h = 1; h < blockSize; h <<= 1)
             launch(threads, h, (h << 1) == blockSize ? lastScale : 1f);
     }
+
+    /// <summary>The largest block the fused kernel holds: bx_fwht_fused_block's shared tile is 512 floats.</summary>
+    internal const int FusedMaxBlockSize = 512;
+
+    /// <summary>One launch of the fused block kernel: a workgroup per block, and the CPU's float last-stage scale.</summary>
+    internal readonly struct FusedLaunch
+    {
+        internal FusedLaunch(int numBlocks, float scale) { NumBlocks = numBlocks; Scale = scale; }
+        internal int NumBlocks { get; }
+        internal float Scale { get; }
+    }
+
+    /// <summary>
+    /// Whether the fused shared-memory kernel covers this shape (contiguous blocks, <paramref name="inner"/> == 1, a
+    /// power-of-two <paramref name="blockSize"/> up to <see cref="FusedMaxBlockSize"/>), with its launch. Every backend
+    /// asks this one question, so they take the fused path for exactly the same shapes and stage the rest.
+    /// </summary>
+    internal static bool TryGetFusedLaunch(IGpuBuffer? input, IGpuBuffer? output, int outer, int axisLen, int inner, int blockSize,
+        out FusedLaunch launch)
+    {
+        launch = default;
+        if (input is null || output is null) return false;
+        if (inner != 1 || blockSize < 2 || blockSize > FusedMaxBlockSize || (blockSize & (blockSize - 1)) != 0)
+            return false;
+        if (outer < 1 || axisLen <= 0 || axisLen % blockSize != 0)
+            return false;
+        int count = checked(outer * axisLen);
+        GpuBufferCapacity.Require(input, count, nameof(input));
+        GpuBufferCapacity.Require(output, count, nameof(output));
+        launch = new FusedLaunch(checked(outer * (axisLen / blockSize)), (float)(1.0 / Math.Sqrt(blockSize)));
+        return true;
+    }
 }

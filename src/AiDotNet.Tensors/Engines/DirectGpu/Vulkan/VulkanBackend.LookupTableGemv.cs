@@ -60,18 +60,13 @@ public sealed partial class VulkanBackend : ILookupTableGemvBackend
             input, packedIndices, codebook, rowScales, output,
             outFeatures, inFeatures, numGroups, codebookSize, vecDim, out long indexBytes);
 
-        IGpuBuffer? scratch = null;
-        try
+        var words = PortableFusedDecodeLinear.WholeWords(this, packedIndices, indexBytes, out var scratch);
+        using (scratch)
         {
-            var words = PortableFusedDecodeLinear.WholeWords(this, packedIndices, indexBytes, out scratch);
             GlslNaryOp(VulkanBatchExecutionKernels.LookupTableGemvShader,
                 new[] { input, words, codebook, rowScales, output },
                 outFeatures,
                 new[] { Bits(outFeatures), Bits(inFeatures), Bits(numGroups), Bits(codebookSize), Bits(vecDim) });
-        }
-        finally
-        {
-            scratch?.Dispose();
         }
     }
 }

@@ -89,17 +89,12 @@ internal static class PortableLookupTableGemv
         Validate(input, packedIndices, codebook, rowScales, output,
             outFeatures, inFeatures, numGroups, codebookSize, vecDim, out long indexBytes);
 
-        IGpuBuffer? scratch = null;
-        try
+        var words = PortableFusedDecodeLinear.WholeWords(backend, packedIndices, indexBytes, out var scratch);
+        using (scratch)
         {
-            var words = PortableFusedDecodeLinear.WholeWords(backend, packedIndices, indexBytes, out scratch);
             launch(K.LookupTableGemv, outFeatures,
                 input, words, codebook, rowScales, output,
                 outFeatures, inFeatures, numGroups, codebookSize, vecDim);
-        }
-        finally
-        {
-            scratch?.Dispose();
         }
     }
 }

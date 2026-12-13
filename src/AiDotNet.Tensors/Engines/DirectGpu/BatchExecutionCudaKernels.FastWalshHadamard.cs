@@ -20,36 +20,37 @@ internal static partial class BatchExecutionCudaKernels
         + FastWalshHadamardSource
         + FastWalshHadamardFusedBlockSource;
 
+    // The whole block transform in one launch: one workgroup owns one contiguous block of blockSize (inner == 1) and
+    // runs every radix-2 stage in shared memory, so the data crosses global memory once instead of once per stage.
+    // Each lane strides over the block's pairs by the workgroup width, so the kernel is correct for any width the
+    // backend launches (CUDA launches blockSize / 2 lanes, the portable backends a fixed or device-limited width) and
+    // every lane reaches every barrier. Input and output may alias: every read lands before the first barrier and every
+    // write after the last. The sums and the scale are the stage kernel's (scale 1 until the last stage), so the result
+    // is bit-identical to the staged schedule and the CPU loop.
     internal const string FastWalshHadamardFusedBlockSource = @"
 extern ""C"" __global__ __launch_bounds__(256) void bx_fwht_fused_block(
     const float* input, float* output, int numBlocks, int blockSize, float scale) {
-    int blk = blockIdx.x;
+    int blk = (int)blockIdx.x; int lane = (int)threadIdx.x; int width = (int)blockDim.x;
     if (blk >= numBlocks) return;
-    int tid = threadIdx.x;
-    int halfBlock = blockSize >> 1;
-    if (tid >= halfBlock) return;
-
-    __shared__ float sdata[512];
-    size_t baseIdx = (size_t)blk * (size_t)blockSize;
-    sdata[tid] = input[baseIdx + tid];
-    sdata[tid + halfBlock] = input[baseIdx + tid + halfBlock];
+    __shared__ float fwhtTile[512];
+    int halfBlock = blockSize / 2;
+    int baseIdx = blk * blockSize;
+    for (int j = lane; j < blockSize; j += width) fwhtTile[j] = input[baseIdx + j];
     __syncthreads();
-
-    for (int h = 1; h < halfBlock; h <<= 1) {
-        int mask = h - 1;
-        int a = ((tid & ~mask) << 1) | (tid & mask);
-        int b = a + h;
-        float u = sdata[a];
-        float v = sdata[b];
-        sdata[a] = u + v;
-        sdata[b] = u - v;
+    for (int h = 1; h < halfBlock; h *= 2) {
+        for (int q = lane; q < halfBlock; q += width) {
+            int a = (q / h) * 2 * h + (q % h); int b = a + h;
+            float u = fwhtTile[a]; float v = fwhtTile[b];
+            float sum = u + v; float diff = u - v;
+            fwhtTile[a] = sum; fwhtTile[b] = diff;
+        }
         __syncthreads();
     }
-
-    float u = sdata[tid];
-    float v = sdata[tid + halfBlock];
-    output[baseIdx + tid] = (u + v) * scale;
-    output[baseIdx + tid + halfBlock] = (u - v) * scale;
+    for (int q = lane; q < halfBlock; q += width) {
+        float u = fwhtTile[q]; float v = fwhtTile[q + halfBlock];
+        float sum = u + v; float diff = u - v;
+        output[baseIdx + q] = sum * scale; output[baseIdx + q + halfBlock] = diff * scale;
+    }
 }
 ";
 

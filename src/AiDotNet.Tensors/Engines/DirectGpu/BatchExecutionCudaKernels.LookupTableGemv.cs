@@ -6,6 +6,14 @@ internal static partial class BatchExecutionCudaKernels
     internal const string LookupTableGemv = "bx_lut_gemv";
     internal const string LookupTableGemvWarp = "bx_lut_gemv_warp";
 
+    /// <summary>
+    /// The portable kernel alone, for the CUDA module that compiles it without --use_fast_math (the fallback for a
+    /// codebook too large for the warp kernel's shared cache): fast math flushes subnormal inputs and products to zero,
+    /// where the CPU reference keeps them.
+    /// </summary>
+    internal const string LookupTableGemvPreciseSource =
+        "__device__ __forceinline__ int bx_gid() { return blockIdx.x * blockDim.x + threadIdx.x; }\n" + LookupTableGemvSource;
+
     // Portable lookup-table GEMV (one thread per output row, reading byte indices through 32-bit int words so it
     // translates cleanly to HIP, OpenCL, Metal, GLSL, and WGSL).
     internal const string LookupTableGemvSource = @"

@@ -29,10 +29,13 @@ public sealed class FastWalshHadamardBackendParityTests
         _output = output;
     }
     // (outer, axisLen, inner, blockSize): the default 64-wide block over a last axis, several blocks per row, an inner
-    // stride (a transform along a middle axis), the smallest block, and a 1024-wide block.
+    // stride (a transform along a middle axis), the smallest block, and a 1024-wide block. The contiguous shapes with a
+    // block of at most 512 take the fused shared-memory kernel: the smallest fused block, the largest (more pairs than a
+    // 256-lane workgroup, so lanes stride), and a mid-size one.
     private static readonly (int Outer, int AxisLen, int Inner, int BlockSize)[] Shapes =
     {
         (3, 64, 1, 64), (2, 256, 1, 64), (4, 32, 5, 8), (7, 6, 3, 2), (1, 2048, 1, 1024),
+        (5, 8, 1, 2), (3, 1024, 1, 512), (6, 256, 1, 128),
     };
 
     private static float[] Values(int count, int seed)
@@ -60,11 +63,38 @@ public sealed class FastWalshHadamardBackendParityTests
 
             using var data = backend.AllocateBuffer(values);
             fwht.FastWalshHadamard(data, outer, axisLen, inner, blockSize);
-            var actual = backend.DownloadBuffer(data);
-            for (int i = 0; i < expected.Length; i++)
-                Assert.True(BitConverter.SingleToInt32Bits(expected[i]) == BitConverter.SingleToInt32Bits(actual[i]),
-                    $"[{outer}x{axisLen}x{inner}, block {blockSize}] element {i}: expected {expected[i]:R}, got {actual[i]:R}");
+            AssertBitIdentical(expected, backend.DownloadBuffer(data), $"[{outer}x{axisLen}x{inner}, block {blockSize}] in place");
+
+            // The fused kernel covers every contiguous block up to 512 on every backend, and writes a separate output
+            // without touching the input; the other shapes decline so the engine stages them.
+            bool fusable = inner == 1 && blockSize <= FastWalshHadamardStages.FusedMaxBlockSize;
+            using var source = backend.AllocateBuffer(values);
+            using var destination = backend.AllocateBuffer(values.Length);
+            bool fused = fwht.TryFastWalshHadamardOutOfPlace(source, destination, outer, axisLen, inner, blockSize);
+            Assert.True(fused == fusable,
+                $"{backend.GetType().Name} [{outer}x{axisLen}x{inner}, block {blockSize}]: fused path taken = {fused}, expected {fusable}.");
+            if (fused)
+            {
+                AssertBitIdentical(expected, backend.DownloadBuffer(destination), $"[{outer}x{axisLen}x{inner}, block {blockSize}] out of place");
+                AssertBitIdentical(values, backend.DownloadBuffer(source), $"[{outer}x{axisLen}x{inner}, block {blockSize}] input after out of place");
+            }
         }
+    }
+
+    private static void AssertBitIdentical(float[] expected, float[] actual, string label)
+    {
+        for (int i = 0; i < expected.Length; i++)
+            Assert.True(BitConverter.SingleToInt32Bits(expected[i]) == BitConverter.SingleToInt32Bits(actual[i]),
+                $"{label} element {i}: expected {expected[i]:R}, got {actual[i]:R}");
+    }
+
+    // The engine bound to this backend, whatever backend order the process is configured with. It borrows the backend,
+    // so disposing the engine leaves the caller's backend open.
+    private static DirectGpuTensorEngine EngineOn(IDirectGpuBackend backend)
+    {
+        var engine = new DirectGpuTensorEngine(new DirectGpuEngine(backend, borrowsBackend: true));
+        Assert.Same(backend, engine.GetBackend());
+        return engine;
     }
 
     [SkippableFact]
@@ -167,8 +197,7 @@ public sealed class FastWalshHadamardBackendParityTests
     {
         using var backend = new CudaBackend();
         Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
-        using var gpu = new DirectGpuTensorEngine();
-        Skip.IfNot(gpu.IsGpuAvailable, "No DirectGpu backend available");
+        using var gpu = EngineOn(backend);
 
         var cpu = new CpuEngine();
         int[] blockSizes = { 16, 64, 128, 256, 512 };
@@ -223,8 +252,8 @@ public sealed class FastWalshHadamardBackendParityTests
     {
         using var backend = new CudaBackend();
         Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
-        using var gpu = new DirectGpuTensorEngine();
-        Skip.IfNot(gpu.IsGpuAvailable, "No DirectGpu backend available");
+        using var gpu = EngineOn(backend);
+        var cpu = new CpuEngine();
 
         var shapes = new[] { (Rows: 2048, Cols: 2048), (Rows: 4096, Cols: 4096) };
         const int blockSize = 128;
@@ -252,10 +281,19 @@ public sealed class FastWalshHadamardBackendParityTests
             }
             Array.Sort(backendTimes);
 
+            // Outside the timed loops: one transform of fresh data on the backend, bit-identical to the CPU.
+            var expected = cpu.TensorFastWalshHadamard(new Tensor<float>((float[])data.Clone(), new[] { rows, cols }), blockSize, -1).ToArray();
+            using (var check = backend.AllocateBuffer(data))
+            {
+                fwht.FastWalshHadamard(check, rows, cols, 1, blockSize);
+                AssertBitIdentical(expected, backend.DownloadBuffer(check), $"backend [{rows}x{cols}, block {blockSize}]");
+            }
+
             var input = new Tensor<float>(data, new[] { rows, cols });
             // Pre-upload input to GPU so we measure steady-state GPU-resident engine dispatch
             var warmed = gpu.TensorFastWalshHadamard(input, blockSize, -1);
             var deviceInput = warmed;
+            AssertBitIdentical(expected, warmed.ToArray(), $"engine [{rows}x{cols}, block {blockSize}]");
             for (int w = 0; w < warmup; w++)
             {
                 var tmp = gpu.TensorFastWalshHadamard(deviceInput, blockSize, -1);
