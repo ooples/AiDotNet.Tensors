@@ -116,9 +116,11 @@ public partial class DirectGpuTensorEngine
     {
         lock (_lutIndicesCacheLock)
         {
-            foreach (var weak in _lutIndexSlots)
+            var liveSlots = _lutIndexSlots
+                .Select(weak => weak.TryGetTarget(out var slot) ? slot : null)
+                .OfType<LutIndexSlot>();
+            foreach (var slot in liveSlots)
             {
-                if (!weak.TryGetTarget(out var slot)) continue;
                 foreach (var upload in slot.Uploads) RetireLutIndexUpload(upload);
                 slot.Uploads.Clear();
             }
