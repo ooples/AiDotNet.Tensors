@@ -19,8 +19,7 @@ public sealed partial class CudaBackend : ILookupTableGemvBackend
             input, packedIndices, codebook, rowScales, output,
             outFeatures, inFeatures, numGroups, codebookSize, vecDim, out _);
 
-        if ((long)codebookSize * vecDim <= 4096
-            && _kernelCache.TryGetValue(BatchExecutionCudaKernels.LookupTableGemvWarp, out var warpKernel))
+        if (TryGetLookupTableGemvWarp(codebookSize, vecDim, out var warpKernel))
         {
             LaunchLookupTableGemvWarp(
                 warpKernel, input, packedIndices, codebook, rowScales, output,
@@ -31,6 +30,19 @@ public sealed partial class CudaBackend : ILookupTableGemvBackend
         PortableLookupTableGemv.Run(this, LaunchBatchKernel,
             input, packedIndices, codebook, rowScales, output,
             outFeatures, inFeatures, numGroups, codebookSize, vecDim);
+    }
+
+    /// <summary>The warp kernel's shared codebook holds 4096 floats; larger codebooks take the portable kernel.</summary>
+    internal const int LookupTableGemvWarpCodebookFloats = 4096;
+
+    /// <summary>Whether a GEMV with this codebook runs the warp-per-row kernel (else the portable one).</summary>
+    internal bool UsesLookupTableGemvWarp(int codebookSize, int vecDim) => TryGetLookupTableGemvWarp(codebookSize, vecDim, out _);
+
+    private bool TryGetLookupTableGemvWarp(int codebookSize, int vecDim, out IntPtr kernel)
+    {
+        kernel = IntPtr.Zero;
+        return (long)codebookSize * vecDim <= LookupTableGemvWarpCodebookFloats
+            && _kernelCache.TryGetValue(BatchExecutionCudaKernels.LookupTableGemvWarp, out kernel);
     }
 
     private unsafe void LaunchLookupTableGemvWarp(

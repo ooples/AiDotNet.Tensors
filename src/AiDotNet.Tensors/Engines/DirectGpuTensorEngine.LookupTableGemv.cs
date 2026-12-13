@@ -34,6 +34,7 @@ public partial class DirectGpuTensorEngine
         public int Borrowers;
         public bool Retired;
         public bool Freed;
+        public long LastUse;
     }
 
     /// <summary>
@@ -45,14 +46,48 @@ public partial class DirectGpuTensorEngine
         public readonly List<LutIndexUpload> Uploads = new();
     }
 
+    /// <summary>A slot and the array it caches, held weakly: once the array is collected, the slot's uploads are retired.</summary>
+    private sealed class LutSlotRef
+    {
+        public LutSlotRef([ReadOnlyOperand] byte[] key, LutIndexSlot slot)
+        {
+            Key = new WeakReference<byte[]>(key);
+            Slot = slot;
+        }
+
+        public WeakReference<byte[]> Key { get; }
+        public LutIndexSlot Slot { get; }
+    }
+
+    /// <summary>
+    /// The most lengths one index array keeps uploads for. A caller cycling through many zero-offset prefixes of one large
+    /// array would otherwise keep one device copy per length alive as long as the array; past this, the least recently
+    /// used upload is retired through the borrower-aware path.
+    /// </summary>
+    internal const int MaxLookupIndexUploadsPerArray = 4;
+
     private readonly ConditionalWeakTable<byte[], LutIndexSlot> _lutIndicesCache = new();
-    // The live slots, for teardown: ConditionalWeakTable cannot be enumerated on every target framework.
-    private readonly List<WeakReference<LutIndexSlot>> _lutIndexSlots = new();
+    // Every slot, strongly, with its array weakly: teardown and the sweep reach every upload, including those whose array
+    // was collected (ConditionalWeakTable cannot be enumerated on every target framework).
+    private readonly List<LutSlotRef> _lutIndexSlots = new();
     private readonly object _lutIndicesCacheLock = new();
     private int _lutIndexUploadsOutstanding;
+    private long _lutIndexUseClock;
 
-    /// <summary>Cached index uploads not yet freed (for tests of the cache's lifetime).</summary>
+    /// <summary>Index uploads this engine allocated and has not yet freed, cached or held by a captured graph.</summary>
     internal int LookupIndexUploadsOutstanding => Volatile.Read(ref _lutIndexUploadsOutstanding);
+
+    /// <summary>Retires the uploads of index arrays that have been collected. Called under the cache lock.</summary>
+    private void SweepCollectedLookupIndexSlots()
+    {
+        var dead = _lutIndexSlots.Where(slotRef => !slotRef.Key.TryGetTarget(out _)).ToList();
+        foreach (var slotRef in dead)
+        {
+            foreach (var upload in slotRef.Slot.Uploads) RetireLutIndexUpload(upload);
+            slotRef.Slot.Uploads.Clear();
+            _lutIndexSlots.Remove(slotRef);
+        }
+    }
 
     /// <summary>A call's hold on its index buffer until its launch is submitted.</summary>
     private readonly struct LutIndexLease : IDisposable
@@ -116,10 +151,7 @@ public partial class DirectGpuTensorEngine
     {
         lock (_lutIndicesCacheLock)
         {
-            var liveSlots = _lutIndexSlots
-                .Select(weak => weak.TryGetTarget(out var slot) ? slot : null)
-                .OfType<LutIndexSlot>();
-            foreach (var slot in liveSlots)
+            foreach (var slot in _lutIndexSlots.Select(slotRef => slotRef.Slot))
             {
                 foreach (var upload in slot.Uploads) RetireLutIndexUpload(upload);
                 slot.Uploads.Clear();
@@ -183,7 +215,7 @@ public partial class DirectGpuTensorEngine
             }
             return result;
         }
-        catch (NotSupportedException capabilityGap)
+        catch (NotSupportedException capabilityGap) when (!IsCapturing(backend))
         {
             GpuLaunchProbe.OnFallback("TensorLookupTableGemv", capabilityGap);
             return base.TensorLookupTableGemv(input, packedIndices, codebook, rowScales, outFeatures, inFeatures, vecDim);
@@ -216,10 +248,10 @@ public partial class DirectGpuTensorEngine
             {
                 if (!_lutIndicesCache.TryGetValue(backing, out var slot))
                 {
+                    SweepCollectedLookupIndexSlots();
                     slot = new LutIndexSlot();
                     _lutIndicesCache.Add(backing, slot);
-                    _lutIndexSlots.RemoveAll(w => !w.TryGetTarget(out _));
-                    _lutIndexSlots.Add(new WeakReference<LutIndexSlot>(slot));
+                    _lutIndexSlots.Add(new LutSlotRef(backing, slot));
                 }
 
                 int existing = slot.Uploads.FindIndex(u => ReferenceEquals(u.Backend, backend) && u.ByteLength == byteLen);
@@ -229,8 +261,16 @@ public partial class DirectGpuTensorEngine
                     if (cached.MaxIndex >= codebookSize)
                         ValidateLookupTableIndices(memory.Span, codebookSize);
                     cached.Borrowers++;
+                    cached.LastUse = ++_lutIndexUseClock;
+                    // A captured graph keeps reading this buffer: it borrows the upload for its lifetime and rewrites it
+                    // from the index tensor before each replay.
+                    RecordLookupIndexBinding(cached, packedIndices, codebookSize);
                     return new LutIndexLease(this, cached);
                 }
+
+                // A graph replays the buffer it captured, so the upload must exist before the capture (run the step once
+                // uncaptured first), as for host index tensors.
+                ThrowIfCapturingLookupIndices(backend);
 
                 int maxIndex = MaxLookupIndex(memory.Span);
                 if (maxIndex >= codebookSize)
@@ -246,15 +286,89 @@ public partial class DirectGpuTensorEngine
                 }
                 else
                 {
+                    if (slot.Uploads.Count >= MaxLookupIndexUploadsPerArray)
+                    {
+                        var leastRecent = slot.Uploads.OrderBy(u => u.LastUse).First();
+                        RetireLutIndexUpload(leastRecent);
+                        slot.Uploads.Remove(leastRecent);
+                    }
                     slot.Uploads.Add(upload);
                 }
                 upload.Borrowers++;
+                upload.LastUse = ++_lutIndexUseClock;
                 return new LutIndexLease(this, upload);
             }
         }
 
+        ThrowIfCapturingLookupIndices(backend);
         ValidateLookupTableIndices(memory.Span, codebookSize);
         return new LutIndexLease(backend, UploadLookupIndices(backend, memory.Span, paddedLen));
+    }
+
+    /// <summary>A captured graph's hold on a lookup-table index upload, rewritten from its tensor before each replay.</summary>
+    private sealed class LutIndexBinding
+    {
+        public LutIndexBinding(LutIndexUpload upload, Tensor<byte> source, int codebookSize)
+        {
+            Upload = upload;
+            Source = source;
+            CodebookSize = codebookSize;
+        }
+
+        public LutIndexUpload Upload { get; }
+        public Tensor<byte> Source { get; }
+        public int CodebookSize { get; set; }
+    }
+
+    // Called under _lutIndicesCacheLock with the upload already borrowed by the capturing call.
+    private void RecordLookupIndexBinding(LutIndexUpload upload, Tensor<byte> source, int codebookSize)
+    {
+        var bindings = t_indexReplayCapture;
+        if (bindings is null || !ReferenceEquals(bindings.Engine, this)) return;
+        foreach (var binding in bindings.LookupIndices)
+        {
+            if (ReferenceEquals(binding.Upload, upload) && ReferenceEquals(binding.Source, source))
+            {
+                binding.CodebookSize = Math.Min(binding.CodebookSize, codebookSize);
+                return;
+            }
+        }
+        upload.Borrowers++;
+        bindings.LookupIndices.Add(new LutIndexBinding(upload, source, codebookSize));
+    }
+
+    // Before a replay: the graph reads the bytes the index tensor holds now, checked against the codebook like an eager
+    // call, written into the buffer the graph captured.
+    private static void RefreshLookupIndexBinding(LutIndexBinding binding)
+    {
+        var upload = binding.Upload;
+        if (upload.Freed)
+            throw new InvalidOperationException("A captured lookup-table index buffer was released.");
+        var contig = binding.Source.IsContiguous ? binding.Source : binding.Source.Contiguous();
+        using var lease = contig.Lease();
+        if (lease.Span.Length != upload.ByteLength)
+            throw new InvalidOperationException("A captured lookup-table index tensor changed length.");
+        ValidateLookupTableIndices(lease.Span, binding.CodebookSize);
+        var padded = new byte[(upload.ByteLength + 3) / 4 * 4];
+        lease.Span.CopyTo(padded);
+        upload.Backend.UploadByteBuffer(upload.Buffer, padded);
+    }
+
+    private void ReturnLookupIndexBindings(IndexReplayBindings bindings)
+    {
+        foreach (var binding in bindings.LookupIndices) ReturnLutIndexUpload(binding.Upload);
+        bindings.LookupIndices.Clear();
+    }
+
+    private static bool IsCapturing(IDirectGpuBackend backend)
+        => backend is IGpuGraphCapture capture && capture.IsStreamCapturing();
+
+    private static void ThrowIfCapturingLookupIndices(IDirectGpuBackend backend)
+    {
+        if (IsCapturing(backend))
+            throw new NotSupportedException(
+                "A lookup-table index matrix's device copy cannot be created inside a graph capture: run the step " +
+                "uncaptured first so the copy exists before the capture.");
     }
 
     private static int MaxLookupIndex(ReadOnlySpan<byte> indices)
