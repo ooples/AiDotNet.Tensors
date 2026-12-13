@@ -139,7 +139,7 @@ internal sealed class NvrtcGraphEmitter : IKernelEmitter
         sb.AppendLine("    return 0.5f * x * (1.0f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x)));");
         sb.AppendLine("}");
         sb.AppendLine("__device__ __forceinline__ float aidn_softplus_f32(float x) {");
-        sb.AppendLine("    return x > 20.0f ? x : log1pf(expf(x));");
+        sb.AppendLine("    return fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));");
         sb.AppendLine("}");
         sb.Append("extern \"C\" __global__ void ").Append(EntryPlaceholder).Append('(');
         for (int p = 0; p < graph.InputNodes.Count; p++)
