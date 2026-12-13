@@ -248,6 +248,33 @@ public sealed class ResultBufferTrackerReleaseTests
         });
     }
 
+    private sealed class ThrowingListener : System.Diagnostics.TraceListener
+    {
+        internal int Calls;
+        public override void Write(string? message) { Calls++; throw new System.IO.IOException("listener failed"); }
+        public override void WriteLine(string? message) { Calls++; throw new System.IO.IOException("listener failed"); }
+    }
+
+    [Fact]
+    public void Gen2Trim_Failure_NeverEscapes_EvenWhenTheTraceListenerThrows()
+    {
+        // The hook runs in a finalizer, where an escaping exception ends the process. A failed trim is reported through
+        // Trace, and a listener that throws while reporting it must not let that second exception out either.
+        var listener = new ThrowingListener();
+        System.Diagnostics.Trace.Listeners.Add(listener);
+        try
+        {
+            bool trimmed = ResultBufferTracker.RunGen2Trim(() => throw new System.IO.IOException("trim failed"));
+            Assert.False(trimmed);
+            Assert.True(listener.Calls > 0, "the failure was not reported");
+        }
+        finally
+        {
+            System.Diagnostics.Trace.Listeners.Remove(listener);
+        }
+        Assert.True(ResultBufferTracker.RunGen2Trim(() => true));
+    }
+
     [Fact]
     public void LiveResults_AreNeverReleased()
     {

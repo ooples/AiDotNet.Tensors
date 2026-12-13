@@ -664,18 +664,36 @@ internal static class ResultBufferTracker
             int gen2 = GC.CollectionCount(2);
             if (gen2 != _lastGen2)
             {
-                try
-                {
-                    if (OnGen2Collection()) _lastGen2 = gen2;
-                }
-                catch (Exception error)
-                {
-                    // An exception escaping a finalizer ends the process; the trim is an optimisation, and the next
-                    // gen-2 collection tries again.
-                    System.Diagnostics.Trace.TraceWarning($"ResultBufferTracker gen-2 trim failed: {error}");
-                }
+                if (RunGen2Trim(OnGen2Collection)) _lastGen2 = gen2;
             }
             GC.ReRegisterForFinalize(this);
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="trim"/> for the gen-2 hook without letting anything escape: an exception escaping a
+    /// finalizer ends the process. A failed trim is reported through <see cref="System.Diagnostics.Trace"/>, and a
+    /// listener that throws while reporting it is ignored too (the first failure can itself come from a listener: the
+    /// trim reads <see cref="FreeCapBytes"/>, whose deprecated environment variable warns through Trace). False when
+    /// nothing was trimmed, so the next gen-2 collection tries again.
+    /// </summary>
+    internal static bool RunGen2Trim(Func<bool> trim)
+    {
+        try
+        {
+            return trim();
+        }
+        catch (Exception error)
+        {
+            try
+            {
+                System.Diagnostics.Trace.TraceWarning($"ResultBufferTracker gen-2 trim failed: {error}");
+            }
+            catch
+            {
+                // Nothing left to report it to; the next gen-2 collection tries again.
+            }
+            return false;
         }
     }
 
