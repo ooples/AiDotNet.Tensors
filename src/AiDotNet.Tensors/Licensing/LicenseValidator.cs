@@ -262,6 +262,8 @@ public sealed class LicenseValidator
             ["license_key"] = _licenseKey.Key,
             ["package"] = "AiDotNet.Tensors",
             ["nonce"] = nonce,
+            // Same seat lease the main SDK asks for (LicenseSeatIdentity, ooples/AiDotNet#2856).
+            ["seat_mode"] = LicenseSeatIdentity.ToWireValue(LicenseSeatIdentity.GetSeatMode()),
         };
         if (_licenseKey.Environment is not null)
             body["environment"] = _licenseKey.Environment;

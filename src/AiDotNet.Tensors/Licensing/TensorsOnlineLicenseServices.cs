@@ -89,6 +89,19 @@ internal static class TensorsOnlineLicenseServices
     /// (for a server <c>AIDN-*</c> key) mints + caches a fresh offline token. Never blocks the caller and never
     /// throws. Throttled by <see cref="RefreshInterval"/>.
     /// </summary>
+    /// <summary>The issue-license request body. Visible to tests.</summary>
+    internal static Dictionary<string, string?> BuildIssueRequestBody(string licenseKey, string machineIdHash) => new()
+    {
+        ["license_key"] = licenseKey,
+        ["machine_id_hash"] = machineIdHash,
+        // A standalone Tensors app wants the tensors capability set on the minted token, so it
+        // tags the issue request with its own package name (the main SDK sends "AiDotNet").
+        ["package"] = "AiDotNet.Tensors",
+        // issue-license records a seat for machine_id_hash: a CI job or throwaway container asks for a short lease
+        // so the seat frees itself soon after the container exits (LicenseSeatIdentity, ooples/AiDotNet#2856).
+        ["seat_mode"] = LicenseSeatIdentity.ToWireValue(LicenseSeatIdentity.GetSeatMode()),
+    };
+
     internal static void RefreshInBackground(string validateUrl, string licenseKey, string machineIdHash)
     {
         // Throttle the CRL and this key's offline token INDEPENDENTLY: a fresh CRL must not suppress minting
@@ -156,15 +169,7 @@ internal static class TensorsOnlineLicenseServices
                 string? issueUrl = DeriveFunctionUrl(validateUrl, "issue-license");
                 if (issueUrl is not null)
                 {
-                    var payload = new Dictionary<string, string?>
-                    {
-                        ["license_key"] = licenseKey,
-                        ["machine_id_hash"] = machineIdHash,
-                        // A standalone Tensors app wants the tensors capability set on the minted token, so it
-                        // tags the issue request with its own package name (the main SDK sends "AiDotNet").
-                        ["package"] = "AiDotNet.Tensors",
-                    };
-                    string body = JsonSerializer.Serialize(payload);
+                    string body = JsonSerializer.Serialize(BuildIssueRequestBody(licenseKey, machineIdHash));
                     string? resp = HttpPost(issueUrl, body);
                     string? token = ExtractOfflineToken(resp);
                     // Only cache a token that actually verifies against THIS build's embedded public key — a
