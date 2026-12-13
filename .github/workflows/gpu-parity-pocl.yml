@@ -190,7 +190,41 @@ jobs:
         exit 1
 
     - name: Build tests (net10.0)
-      run: dotnet build tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --framework net10.0 --no-restore
+      # One project at a time, each csc in its own process that exits when its project is done. With the defaults, the
+      # shared VBCSCompiler server kept the library's compilation (well over 10 GB for AiDotNet.Tensors) resident while
+      # it compiled the test project, and parallel project builds added more compilers on top: tape-grad-2 on the
+      # self-hosted tensors-super-server-1 died with "csc exited with code 137" (killed for memory). The step prints the
+      # runner's memory limit, what was already resident, and the peak it reached, so a regression shows its numbers.
+      run: |
+        echo "nproc: $(nproc)"
+        free -m
+        limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo unknown)
+        echo "cgroup memory limit: $limit"
+        ps -eo rss=,args= | awk '/dotnet|VBCSCompiler/ && !/awk/ { s += $1 } END { printf "dotnet processes already resident: %d MiB\n", s / 1024 }'
+        peak_file="$RUNNER_TEMP/build-memory-peak"
+        echo "0 0" > "$peak_file"
+        (
+          used_peak=0; proc_peak=0
+          while :; do
+            used=$(free -m | awk '/^Mem:/ { print $3 }')
+            proc=$(ps -eo rss= --sort=-rss | head -n 1 | awk '{ print int($1 / 1024) }')
+            [ "$used" -gt "$used_peak" ] && used_peak=$used
+            [ "$proc" -gt "$proc_peak" ] && proc_peak=$proc
+            echo "$used_peak $proc_peak" > "$peak_file"
+            sleep 1
+          done
+        ) &
+        sampler=$!
+        status=0
+        dotnet build tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --framework net10.0 \
+          --no-restore -maxcpucount:1 -p:UseSharedCompilation=false || status=$?
+        kill "$sampler" 2>/dev/null || true
+        read -r used_peak proc_peak < "$peak_file"
+        echo "build memory peak: ${used_peak} MiB used on the host, largest process ${proc_peak} MiB"
+        cg_peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null || echo unknown)
+        echo "cgroup memory peak: $cg_peak"
+        echo "### Build memory (${{ matrix.name }}): host peak ${used_peak} MiB, largest process ${proc_peak} MiB, cgroup limit ${limit}, cgroup peak ${cg_peak}" >> "$GITHUB_STEP_SUMMARY"
+        exit "$status"
 
     - name: Run CPU-vs-GPU parity on POCL (shard ${{ matrix.name }})
       # The focused recurrence shard is required; broad legacy shards remain informational.
