@@ -1,0 +1,139 @@
+using System;
+using System.Collections.Concurrent;
+using System.Threading;
+
+namespace AiDotNet.Tensors.Licensing;
+
+/// <summary>
+/// Keeps an ephemeral seat leased while the process runs: after a successful online validation in ephemeral mode, a
+/// background timer revalidates every <see cref="RenewalInterval"/>. Port of the main SDK's renewal
+/// (ooples/AiDotNet#2856).
+/// </summary>
+/// <remarks>
+/// <para><b>Why:</b> an ephemeral seat is a short lease (2 hours by default, server-side) that the server extends on
+/// each validation. A process that validates once and then computes for hours would otherwise lose its seat to another
+/// machine. One renewal per key and server, never overlapping; disposed on process exit. A definitive denial stops the
+/// renewal; an unreachable server does not.</para>
+/// </remarks>
+internal static class EphemeralSeatRenewal
+{
+    internal static readonly TimeSpan RenewalInterval = TimeSpan.FromMinutes(30);
+
+    private static readonly ConcurrentDictionary<string, Renewal> Renewals = new(StringComparer.Ordinal);
+
+    static EphemeralSeatRenewal()
+    {
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => StopAll();
+    }
+
+    /// <summary>Starts renewing <paramref name="licenseKey"/>'s seat when this process holds an ephemeral one.</summary>
+    internal static void TrackIfEphemeral(AiDotNetTensorsLicenseKey licenseKey)
+    {
+        if (licenseKey is null) throw new ArgumentNullException(nameof(licenseKey));
+        if (LicenseSeatIdentity.GetSeatMode() != LicenseSeatMode.Ephemeral) return;
+        if (licenseKey.ServerUrl is { } url && url.Trim().Length == 0) return; // offline-only: no server seat
+
+        // A fresh validator per renewal, so its cached result cannot answer instead of the server.
+        Track(RenewalId(licenseKey), () => new LicenseValidator(licenseKey).Validate().Status, RenewalInterval);
+    }
+
+    /// <summary>Starts a renewal under <paramref name="id"/>; false when one is already running.</summary>
+    internal static bool Track(string id, Func<LicenseKeyStatus> renew, TimeSpan interval)
+    {
+        if (id is null) throw new ArgumentNullException(nameof(id));
+        if (renew is null) throw new ArgumentNullException(nameof(renew));
+        if (interval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(interval));
+        if (Renewals.ContainsKey(id)) return false;
+
+        var renewal = new Renewal(id, renew);
+        if (!Renewals.TryAdd(id, renewal))
+        {
+            renewal.Dispose();
+            return false;
+        }
+
+        renewal.Start(interval);
+        return true;
+    }
+
+    internal static bool IsTracked(string id) => Renewals.ContainsKey(id);
+
+    /// <summary>Runs one renewal of <paramref name="id"/> now (tests); false when none is tracked or one is running.</summary>
+    internal static bool RenewNow(string id) => Renewals.TryGetValue(id, out var renewal) && renewal.Renew();
+
+    internal static void Stop(string id)
+    {
+        if (Renewals.TryRemove(id, out var renewal)) renewal.Dispose();
+    }
+
+    private static void StopAll()
+    {
+        foreach (var id in Renewals.Keys) Stop(id);
+    }
+
+    // The key itself is never part of an id that could be logged: only its hash.
+    private static string RenewalId(AiDotNetTensorsLicenseKey licenseKey)
+    {
+        byte[] hash;
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            hash = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(licenseKey.Key + "\n" + (licenseKey.ServerUrl ?? string.Empty)));
+        }
+
+        return BitConverter.ToString(hash).Replace("-", string.Empty);
+    }
+
+    private static bool IsDefinitiveDenial(LicenseKeyStatus status) =>
+        status == LicenseKeyStatus.Revoked || status == LicenseKeyStatus.Expired || status == LicenseKeyStatus.Invalid
+            || status == LicenseKeyStatus.SeatLimitReached;
+
+    private sealed class Renewal : IDisposable
+    {
+        private readonly string _id;
+        private readonly Func<LicenseKeyStatus> _renew;
+        private Timer? _timer;
+        private int _running;
+
+        public Renewal(string id, Func<LicenseKeyStatus> renew)
+        {
+            _id = id;
+            _renew = renew;
+        }
+
+        public void Start(TimeSpan interval) => _timer = new Timer(_ => Renew(), null, interval, interval);
+
+        public bool Renew()
+        {
+            if (Interlocked.CompareExchange(ref _running, 1, 0) != 0) return false;
+            try
+            {
+                LicenseKeyStatus status;
+                try
+                {
+                    status = _renew();
+                }
+                catch (Exception ex)
+                {
+                    // Treated like an unreachable server: the next tick tries again.
+                    System.Diagnostics.Trace.TraceWarning("EphemeralSeatRenewal: renewal failed: " + ex.GetType().Name);
+                    return true;
+                }
+
+                if (IsDefinitiveDenial(status))
+                {
+                    System.Diagnostics.Trace.TraceWarning(
+                        "EphemeralSeatRenewal: the license server denied the seat renewal (" + status + "); renewal stopped.");
+                    Stop(_id);
+                }
+
+                return true;
+            }
+            finally
+            {
+                Volatile.Write(ref _running, 0);
+            }
+        }
+
+        public void Dispose() => Interlocked.Exchange(ref _timer, null)?.Dispose();
+    }
+}

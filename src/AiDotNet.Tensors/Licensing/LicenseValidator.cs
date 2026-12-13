@@ -127,63 +127,72 @@ public sealed class LicenseValidator
             }
         }
 
+        LicenseValidationResult result;
         try
         {
-            var result = ValidateOnline();
-
-            // v2 hybrid: off the hot path (background, throttled), refresh the signed CRL and — for a server
-            // AIDN-* key — mint + cache a fresh machine-bound offline aidn2 token, so this key keeps working
-            // (with correct caps, still revocable) the next time the server is unreachable. Best-effort:
-            // never blocks or throws into this result.
-            if (result.Status == LicenseKeyStatus.Active)
-            {
-                TensorsOnlineLicenseServices.RefreshInBackground(
-                    _licenseKey.ServerUrl ?? DefaultServerUrl,
-                    _licenseKey.Key,
-                    TensorsMachineFingerprint.GetMachineIdHash());
-            }
-
-            return Cache(result);
+            result = ValidateOnline();
         }
         catch (Exception ex)
         {
             Trace.TraceWarning(
                 "AiDotNet.Tensors LicenseValidator: online validation failed: "
                 + ex.GetType().Name + ": " + ex.Message);
-
-            // Fall back to cached result if still in grace.
-            lock (_cacheLock)
-            {
-                if (_cached is not null
-                    && _cached.ValidatedAt + _licenseKey.OfflineGracePeriod > DateTimeOffset.UtcNow)
-                {
-                    return _cached;
-                }
-            }
-
-            // Stale cache → expired. No cache → pending.
-            lock (_cacheLock)
-            {
-                if (_cached is not null)
-                {
-                    var expired = new LicenseValidationResult(
-                        LicenseKeyStatus.Expired,
-                        tier: _cached.Tier,
-                        expiresAt: _cached.ExpiresAt,
-                        validatedAt: DateTimeOffset.UtcNow,
-                        message: "License server unreachable and grace period exceeded.",
-                        capabilities: null);
-                    _cached = expired;
-                    return expired;
-                }
-            }
-
-            return Cache(new LicenseValidationResult(
-                LicenseKeyStatus.ValidationPending,
-                tier: null, expiresAt: null, validatedAt: DateTimeOffset.UtcNow,
-                message: "License server unreachable. Initial validation pending.",
-                capabilities: null));
+            return AfterOutage();
         }
+
+        // A server-side failure (5xx, "server_error") says nothing about the key: treat it like an unreachable server,
+        // so a valid cached result keeps working through its grace window instead of being replaced by a denial.
+        if (result.Status == LicenseKeyStatus.ValidationPending) return AfterOutage();
+
+        if (result.Status == LicenseKeyStatus.Active)
+        {
+            // v2 hybrid: off the hot path (background, throttled), refresh the signed CRL and — for a server
+            // AIDN-* key — mint + cache a fresh machine-bound offline aidn2 token, so this key keeps working
+            // (with correct caps, still revocable) the next time the server is unreachable. Best-effort:
+            // never blocks or throws into this result.
+            TensorsOnlineLicenseServices.RefreshInBackground(
+                _licenseKey.ServerUrl ?? DefaultServerUrl,
+                _licenseKey.Key,
+                TensorsMachineFingerprint.GetMachineIdHash());
+            // A short ephemeral seat lease must be renewed while the process works, not only when it next
+            // validates (ooples/AiDotNet#2856).
+            EphemeralSeatRenewal.TrackIfEphemeral(_licenseKey);
+        }
+
+        return Cache(result);
+    }
+
+    // The server was unreachable or failed: the cached result while it is inside its grace window, else Expired
+    // (a stale cache) or ValidationPending (no cache).
+    private LicenseValidationResult AfterOutage()
+    {
+        lock (_cacheLock)
+        {
+            if (_cached is not null
+                && _cached.ValidatedAt + _licenseKey.OfflineGracePeriod > DateTimeOffset.UtcNow)
+            {
+                return _cached;
+            }
+
+            if (_cached is not null)
+            {
+                var expired = new LicenseValidationResult(
+                    LicenseKeyStatus.Expired,
+                    tier: _cached.Tier,
+                    expiresAt: _cached.ExpiresAt,
+                    validatedAt: DateTimeOffset.UtcNow,
+                    message: "License server unreachable and grace period exceeded.",
+                    capabilities: null);
+                _cached = expired;
+                return expired;
+            }
+        }
+
+        return Cache(new LicenseValidationResult(
+            LicenseKeyStatus.ValidationPending,
+            tier: null, expiresAt: null, validatedAt: DateTimeOffset.UtcNow,
+            message: "License server unreachable. Initial validation pending.",
+            capabilities: null));
     }
 
     private LicenseValidationResult Cache(LicenseValidationResult r)
@@ -243,36 +252,55 @@ public sealed class LicenseValidator
         return true;
     }
 
-    private LicenseValidationResult ValidateOnline()
+    /// <summary>
+    /// The validate-license request body: the main SDK's fields (<c>license_key</c>, <c>machine_id_hash</c>,
+    /// <c>package</c>, <c>seat_mode</c>, and <c>hostname</c>/<c>os_description</c> with telemetry on), plus this
+    /// layer's <c>nonce</c> and optional <c>environment</c>. The server rejects a request without
+    /// <c>machine_id_hash</c> (400 <c>missing_fields</c>). Visible to tests.
+    /// </summary>
+    internal Dictionary<string, string?> BuildRequestBody(string nonce)
     {
-        string url = _licenseKey.ServerUrl ?? DefaultServerUrl;
-
-        // Build minimal request body. Mirrors upstream's body keys plus
-        // a `package` hint so the server can attach the right capability
-        // set for the calling library — `AiDotNet.Tensors` gets the
-        // tensors:* capabilities, `AiDotNet` gets the model:* set, and
-        // higher tiers get both.
-        // Per-request nonce: the server binds it into its signed response so a
-        // captured/spoofed response can't be replayed (the nonce won't match the
-        // next request). Always sent; only ENFORCED when RequireSignedResponse.
-        string nonce = LicenseResponseVerifier.NewNonce();
-
         var body = new Dictionary<string, string?>
         {
             ["license_key"] = _licenseKey.Key,
+            // Same hash as the main SDK's LicenseValidator.GetMachineIdHash(), so one machine holds one seat
+            // whichever package validates.
+            ["machine_id_hash"] = TensorsMachineFingerprint.GetMachineIdHash(),
+            // Analytics hint only: the server returns the full capability set the tier authorises either way.
             ["package"] = "AiDotNet.Tensors",
-            ["nonce"] = nonce,
-            // Same seat lease the main SDK asks for (LicenseSeatIdentity, ooples/AiDotNet#2856).
+            // A CI job or throwaway container asks for a short seat lease (LicenseSeatIdentity, ooples/AiDotNet#2856).
             ["seat_mode"] = LicenseSeatIdentity.ToWireValue(LicenseSeatIdentity.GetSeatMode()),
+            ["nonce"] = nonce,
         };
         if (_licenseKey.Environment is not null)
             body["environment"] = _licenseKey.Environment;
         if (_licenseKey.EnableTelemetry)
         {
-            try { body["hostname"] = Environment.MachineName; } catch { }
-            try { body["os_description"] = System.Runtime.InteropServices.RuntimeInformation.OSDescription; } catch { }
+            try { body["hostname"] = Environment.MachineName; }
+            catch (Exception ex) when (ex is InvalidOperationException || ex is System.Security.SecurityException)
+            {
+                Trace.TraceWarning("AiDotNet.Tensors LicenseValidator: unable to read MachineName: " + ex.GetType().Name);
+            }
+
+            try { body["os_description"] = System.Runtime.InteropServices.RuntimeInformation.OSDescription; }
+            catch (Exception ex) when (ex is InvalidOperationException || ex is System.Security.SecurityException || ex is PlatformNotSupportedException)
+            {
+                Trace.TraceWarning("AiDotNet.Tensors LicenseValidator: unable to read OSDescription: " + ex.GetType().Name);
+            }
         }
 
+        return body;
+    }
+
+    private LicenseValidationResult ValidateOnline()
+    {
+        string url = _licenseKey.ServerUrl ?? DefaultServerUrl;
+
+        // Per-request nonce: the server binds it into its signed response so a
+        // captured/spoofed response can't be replayed (the nonce won't match the
+        // next request). Always sent; only ENFORCED when RequireSignedResponse.
+        string nonce = LicenseResponseVerifier.NewNonce();
+        var body = BuildRequestBody(nonce);
         string json = JsonSerializer.Serialize(body);
 
 #if !NETCOREAPP
@@ -293,7 +321,18 @@ public sealed class LicenseValidator
         req.ContentLength = bodyBytes.Length;
         using (var rs = req.GetRequestStream()) rs.Write(bodyBytes, 0, bodyBytes.Length);
 
-        using var resp = (HttpWebResponse)req.GetResponse();
+        HttpWebResponse response;
+        try
+        {
+            response = (HttpWebResponse)req.GetResponse();
+        }
+        catch (WebException ex) when (ex.Response is HttpWebResponse errorResponse)
+        {
+            // The server answers a denial with 403 (and a malformed request with 400) and a JSON body that says why.
+            response = errorResponse;
+        }
+
+        using var resp = response;
         using var stream = resp.GetResponseStream() ?? Stream.Null;
         using var reader = new StreamReader(stream, Encoding.UTF8);
         string responseJson = reader.ReadToEnd();
@@ -317,33 +356,64 @@ public sealed class LicenseValidator
     internal static LicenseValidationResult ParseResponse(
         string responseJson, int statusCode, string? nonce = null, bool requireSigned = false)
     {
-        // Network non-2xx → invalid. The Edge Function returns 200
-        // for both valid and invalid keys with status in the body, so
-        // a non-2xx is a transport failure rather than a key rejection.
-        if (statusCode < 200 || statusCode >= 300)
+        JsonDocument doc;
+        try
         {
+            doc = JsonDocument.Parse(responseJson);
+        }
+        catch (JsonException ex)
+        {
+            bool ok2xx = statusCode >= 200 && statusCode < 300;
             return new LicenseValidationResult(
-                LicenseKeyStatus.Invalid,
+                statusCode >= 500 ? LicenseKeyStatus.ValidationPending : LicenseKeyStatus.Invalid,
                 tier: null, expiresAt: null, validatedAt: DateTimeOffset.UtcNow,
-                message: $"License server returned HTTP {statusCode}.",
+                message: ok2xx
+                    ? "Failed to parse license server response: " + ex.Message
+                    : $"License server returned HTTP {statusCode}.",
                 capabilities: null);
         }
 
+        using var response = doc;
         try
         {
-            using var doc = JsonDocument.Parse(responseJson);
-            var root = doc.RootElement;
-
-            string? statusStr = root.TryGetProperty("status", out var s) ? s.GetString() : null;
-            var status = statusStr switch
+            var root = response.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
             {
-                "active" => LicenseKeyStatus.Active,
-                "expired" => LicenseKeyStatus.Expired,
-                "revoked" => LicenseKeyStatus.Revoked,
-                "seat_limit_reached" => LicenseKeyStatus.SeatLimitReached,
-                "invalid" => LicenseKeyStatus.Invalid,
-                _ => LicenseKeyStatus.Invalid,
-            };
+                return new LicenseValidationResult(
+                    statusCode >= 500 ? LicenseKeyStatus.ValidationPending : LicenseKeyStatus.Invalid,
+                    tier: null, expiresAt: null, validatedAt: DateTimeOffset.UtcNow,
+                    message: "Invalid server response.", capabilities: null);
+            }
+
+            // The deployed validate-license function answers { valid, tier?, error?, message?, capabilities?, ... }
+            // with 200 when valid, 403 when denied, 400 for a malformed request and 500 for a server failure; the
+            // mapping is the main SDK's (AiDotNet LicenseValidator.ParseResponse). The { status, ... } shape of the
+            // signed-response draft (build/license-server) is still read when "valid" is absent.
+            string? statusStr = root.TryGetProperty("status", out var s) && s.ValueKind == JsonValueKind.String
+                ? s.GetString() : null;
+            string? error = root.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String
+                ? e.GetString() : null;
+            LicenseKeyStatus status;
+            if (root.TryGetProperty("valid", out var validEl)
+                && (validEl.ValueKind == JsonValueKind.True || validEl.ValueKind == JsonValueKind.False))
+            {
+                status = validEl.ValueKind == JsonValueKind.True ? LicenseKeyStatus.Active : FromServerError(error, statusCode);
+            }
+            else if (statusStr is not null)
+            {
+                status = statusStr switch
+                {
+                    "active" => LicenseKeyStatus.Active,
+                    "expired" => LicenseKeyStatus.Expired,
+                    "revoked" => LicenseKeyStatus.Revoked,
+                    "seat_limit_reached" => LicenseKeyStatus.SeatLimitReached,
+                    _ => LicenseKeyStatus.Invalid,
+                };
+            }
+            else
+            {
+                status = FromServerError(error, statusCode);
+            }
 
             string? tier = root.TryGetProperty("tier", out var t) ? t.GetString() : null;
             DateTimeOffset? expiresAt = null;
@@ -351,7 +421,10 @@ public sealed class LicenseValidator
             {
                 if (DateTimeOffset.TryParse(exp.GetString(), out var parsed)) expiresAt = parsed;
             }
-            string? message = root.TryGetProperty("message", out var m) ? m.GetString() : null;
+            string? message = root.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String
+                ? m.GetString() : null;
+            if (message is null && (statusCode < 200 || statusCode >= 300))
+                message = $"License server returned HTTP {statusCode}.";
 
             var caps = new List<string>();
             if (root.TryGetProperty("capabilities", out var capsEl)
@@ -378,7 +451,8 @@ public sealed class LicenseValidator
             {
                 string? signature = root.TryGetProperty("signature", out var sigEl) ? sigEl.GetString() : null;
                 string? expiresRaw = root.TryGetProperty("expires_at", out var expRaw) ? expRaw.GetString() : null;
-                bool ok = LicenseResponseVerifier.Verify(nonce ?? string.Empty, statusStr, tier, expiresRaw, caps, signature);
+                bool ok = LicenseResponseVerifier.Verify(
+                    nonce ?? string.Empty, statusStr ?? ToWireStatus(status), tier, expiresRaw, caps, signature);
                 if (!ok)
                 {
                     return new LicenseValidationResult(
@@ -396,13 +470,40 @@ public sealed class LicenseValidator
                 message: message,
                 capabilities: caps);
         }
-        catch (Exception ex)
+        catch (InvalidOperationException ex)
         {
+            // A field of an unexpected JSON kind (GetString on a number, say).
+            Trace.TraceWarning("AiDotNet.Tensors LicenseValidator: malformed license server response: " + ex.GetType().Name);
             return new LicenseValidationResult(
                 LicenseKeyStatus.Invalid,
                 tier: null, expiresAt: null, validatedAt: DateTimeOffset.UtcNow,
-                message: "Failed to parse license server response: " + ex.Message,
+                message: "Failed to parse license server response.",
                 capabilities: null);
         }
     }
+
+    // The error codes of the validate-license function and validate_license_key, mapped as the main SDK maps them.
+    private static LicenseKeyStatus FromServerError(string? error, int statusCode) => error switch
+    {
+        "invalid_key" => LicenseKeyStatus.Invalid,
+        "license_expired" => LicenseKeyStatus.Expired,
+        "license_revoked" => LicenseKeyStatus.Revoked,
+        "license_suspended" => LicenseKeyStatus.Revoked,
+        "activation_limit" => LicenseKeyStatus.SeatLimitReached,
+        "server_error" => LicenseKeyStatus.ValidationPending,
+        "server_configuration_error" => LicenseKeyStatus.ValidationPending,
+        "missing_fields" => LicenseKeyStatus.Invalid,
+        "method_not_allowed" => LicenseKeyStatus.Invalid,
+        _ => statusCode >= 500 ? LicenseKeyStatus.ValidationPending : LicenseKeyStatus.Invalid
+    };
+
+    // The status token of the signed-response canonical form, for a response that carries "valid" instead.
+    private static string ToWireStatus(LicenseKeyStatus status) => status switch
+    {
+        LicenseKeyStatus.Active => "active",
+        LicenseKeyStatus.Expired => "expired",
+        LicenseKeyStatus.Revoked => "revoked",
+        LicenseKeyStatus.SeatLimitReached => "seat_limit_reached",
+        _ => "invalid"
+    };
 }
