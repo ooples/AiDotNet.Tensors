@@ -267,6 +267,65 @@ public sealed class LookupTableGemvTests
     }
 
     [Fact]
+    public void LookupTableGemv_SlicedTensors_MatchMaterializedReferenceOnCpu()
+    {
+        var cpu = new CpuEngine();
+        const int outFeatures = 8;
+        const int inFeatures = 14;
+        const int vecDim = 4;
+        const int codebookSize = 16;
+        int numGroups = (inFeatures + vecDim - 1) / vecDim;
+
+        // Allocate padded backing tensors and take non-zero-offset slices.
+        var fullInput = new Tensor<float>(new float[3 + inFeatures + 2], new[] { 3 + inFeatures + 2 });
+        var fullIndices = new Tensor<byte>(new byte[(2 + outFeatures + 1) * numGroups], new[] { 2 + outFeatures + 1, numGroups });
+        var fullCodebook = new Tensor<float>(new float[(4 + codebookSize + 2) * vecDim], new[] { 4 + codebookSize + 2, vecDim });
+        var fullScales = new Tensor<float>(new float[5 + outFeatures + 3], new[] { 5 + outFeatures + 3 });
+
+        var rng = new Random(1234);
+        for (int i = 0; i < fullInput.Length; i++) fullInput[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+        for (int r = 0; r < fullIndices._shape[0]; r++)
+            for (int c = 0; c < numGroups; c++)
+                fullIndices[r, c] = (byte)rng.Next(codebookSize);
+        for (int r = 0; r < fullCodebook._shape[0]; r++)
+            for (int c = 0; c < vecDim; c++)
+                fullCodebook[r, c] = (float)(rng.NextDouble() * 2.0 - 1.0);
+        for (int i = 0; i < fullScales.Length; i++) fullScales[i] = (float)(0.5 + rng.NextDouble());
+
+        var slicedInput = fullInput.Slice(0, 3, 3 + inFeatures);
+        var slicedIndices = fullIndices.Slice(0, 2, 2 + outFeatures);
+        var slicedCodebook = fullCodebook.Slice(0, 4, 4 + codebookSize);
+        var slicedScales = fullScales.Slice(0, 5, 5 + outFeatures);
+
+        var actual = cpu.TensorLookupTableGemv(slicedInput, slicedIndices, slicedCodebook, slicedScales, outFeatures, inFeatures, vecDim);
+        var expected = cpu.TensorLookupTableGemv(
+            new Tensor<float>(slicedInput.ToArray(), new[] { inFeatures }),
+            new Tensor<byte>(slicedIndices.ToArray(), new[] { outFeatures, numGroups }),
+            new Tensor<float>(slicedCodebook.ToArray(), new[] { codebookSize, vecDim }),
+            new Tensor<float>(slicedScales.ToArray(), new[] { outFeatures }),
+            outFeatures, inFeatures, vecDim);
+
+        var actArr = actual.ToArray();
+        var expArr = expected.ToArray();
+        for (int i = 0; i < expArr.Length; i++)
+            Assert.True(Math.Abs(expArr[i] - actArr[i]) < 1e-6f, $"Sliced CPU mismatch at {i}: expected {expArr[i]:R}, got {actArr[i]:R}");
+    }
+
+    [Fact]
+    public void CpuEngine_LookupTableGemv_UnderNoGradScopeRecordsNothing()
+    {
+        var cpu = new CpuEngine();
+        var (input, indices, codebook, scales) = MakeProblem(8, 16, 4, 16, false, seed: 42);
+        using var tape = new GradientTape<float>();
+        using (new NoGradScope<float>())
+        {
+            var y = cpu.TensorLookupTableGemv(input, indices, codebook, scales, 8, 16, 4);
+            Assert.Equal(new[] { 8 }, y._shape);
+            Assert.Null(y.GradFn);
+        }
+    }
+
+    [Fact]
     public void CpuEngine_LookupTableGemv_RejectsAnIndexPastTheCodebook()
     {
         var (input, codebook, scales) = (new Tensor<float>(new[] { 1f }, new[] { 1 }),

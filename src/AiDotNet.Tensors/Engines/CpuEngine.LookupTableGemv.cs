@@ -21,6 +21,18 @@ public partial class CpuEngine
         ValidateLookupTableGemv(input, packedIndices, codebook, rowScales, outFeatures, inFeatures, vecDim,
             out int numGroups, out int codebookSize, out bool rank2Input);
 
+        // A training trace records the op as one node whose backward re-runs it under a tape; its output shape comes from
+        // the arguments alone. The byte index matrix is read by the closure on every replay, so an edit between steps is
+        // seen. An inference trace still refuses it at the host boundary below.
+        if (TryRecordCompiledOp(
+                "TensorLookupTableGemv",
+                new Tensor<T>?[] { input, codebook, rowScales },
+                e => e.TensorLookupTableGemv(input, packedIndices, codebook, rowScales, outFeatures, inFeatures, vecDim),
+                out var compiledNode))
+        {
+            return compiledNode;
+        }
+
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
 
         var outShape = rank2Input ? new[] { 1, outFeatures } : new[] { outFeatures };
@@ -36,28 +48,24 @@ public partial class CpuEngine
         var scalesContig = rowScales.IsContiguous ? rowScales : rowScales.Contiguous();
 
         var outArr = output.GetDataArray();
-        if (outArr is float[] outFloat)
+        if (outArr is float[] outFloat && inputContig is Tensor<float> inputF
+            && codebookContig is Tensor<float> codebookF && scalesContig is Tensor<float> scalesF)
         {
-            // Each operand's backing array together with its own start in it: a view's storage offset indexes the
-            // shared array, never a logical copy of the view.
-            using var inLease = inputContig.LeaseReadMemory();
-            using var cbLease = codebookContig.LeaseReadMemory();
-            using var scLease = scalesContig.LeaseReadMemory();
-            var x = (float[])(object)HostKernelArray(inLease.Memory, out int xOffset);
-            var cb = (float[])(object)HostKernelArray(cbLease.Memory, out int cbOffset);
-            var sc = (float[])(object)HostKernelArray(scLease.Memory, out int scOffset);
-            LookupTableGemvFloat(x, xOffset, indices, cb, cbOffset, sc, scOffset,
+            using var inLease = inputF.LeaseReadMemory();
+            using var cbLease = codebookF.LeaseReadMemory();
+            using var scLease = scalesF.LeaseReadMemory();
+            // Each memory starts at its own operand's first element: a view's storage offset is already applied.
+            LookupTableGemvFloat(inLease.Memory.Span, indices, cbLease.Memory.Span, scLease.Memory.Span,
                 outFloat, outFeatures, inFeatures, numGroups, vecDim);
         }
-        else if (outArr is double[] outDouble)
+        else if (outArr is double[] outDouble && inputContig is Tensor<double> inputD
+            && codebookContig is Tensor<double> codebookD && scalesContig is Tensor<double> scalesD)
         {
-            using var inLease = inputContig.LeaseReadMemory();
-            using var cbLease = codebookContig.LeaseReadMemory();
-            using var scLease = scalesContig.LeaseReadMemory();
-            var x = (double[])(object)HostKernelArray(inLease.Memory, out int xOffset);
-            var cb = (double[])(object)HostKernelArray(cbLease.Memory, out int cbOffset);
-            var sc = (double[])(object)HostKernelArray(scLease.Memory, out int scOffset);
-            LookupTableGemvDouble(x, xOffset, indices, cb, cbOffset, sc, scOffset,
+            using var inLease = inputD.LeaseReadMemory();
+            using var cbLease = codebookD.LeaseReadMemory();
+            using var scLease = scalesD.LeaseReadMemory();
+            // Each memory starts at its own operand's first element: a view's storage offset is already applied.
+            LookupTableGemvDouble(inLease.Memory.Span, indices, cbLease.Memory.Span, scLease.Memory.Span,
                 outDouble, outFeatures, inFeatures, numGroups, vecDim);
         }
         else if (IsLowPrecisionFloat<T>())
@@ -68,8 +76,8 @@ public partial class CpuEngine
             using var cbLease = codebookContig.Lease();
             using var scLease = scalesContig.Lease();
             var outWide = new float[outFeatures];
-            LookupTableGemvFloat(WidenToFloat(inLease.Span), 0, indices, WidenToFloat(cbLease.Span), 0,
-                WidenToFloat(scLease.Span), 0, outWide, outFeatures, inFeatures, numGroups, vecDim);
+            LookupTableGemvFloat(WidenToFloat(inLease.Span), indices, WidenToFloat(cbLease.Span),
+                WidenToFloat(scLease.Span), outWide, outFeatures, inFeatures, numGroups, vecDim);
             for (int m = 0; m < outFeatures; m++)
                 outArr[m] = LowPrecisionFromFloat<T>(outWide[m]);
         }
@@ -88,15 +96,7 @@ public partial class CpuEngine
         return output;
     }
 
-    /// <summary>The backing array of <paramref name="memory"/> and the memory's start in it, or a copy at offset 0.</summary>
-    private static TElem[] HostKernelArray<TElem>(ReadOnlyMemory<TElem> memory, out int offset)
-    {
-        var backing = ReadOnlyKernelArray.Backing(memory, out offset);
-        if (backing is not null) return backing;
-        offset = 0;
-        return memory.ToArray();
-    }
-
+    [ScalarKernel("Widens a low-precision operand to float once per element.")]
     private static float[] WidenToFloat<T>(ReadOnlySpan<T> source)
     {
         var wide = new float[source.Length];
@@ -183,6 +183,7 @@ public partial class CpuEngine
         if (ds is not null) DifferentiableOps.AccumulateGrad(grads, rowScales, FromDoubles(ds, rowScales._shape, ops), engine);
     }
 
+    [ScalarKernel("Backward of a small decode GEMV, widened to double once per element so every T sums exactly alike.")]
     private static double[] ReadAsDoubles<T>(Tensor<T> tensor, Interfaces.INumericOperations<T> ops)
     {
         var contig = tensor.IsContiguous ? tensor : tensor.Contiguous();
@@ -194,6 +195,7 @@ public partial class CpuEngine
         return values;
     }
 
+    [ScalarKernel("Narrows each double gradient back to T once.")]
     private static Tensor<T> FromDoubles<T>(double[] values, int[] shape, Interfaces.INumericOperations<T> ops)
     {
         var data = new T[values.Length];
@@ -271,10 +273,10 @@ public partial class CpuEngine
 
     // The indices were validated against the codebook before any kernel runs.
     private static void LookupTableGemvFloat(
-        [ReadOnlyOperand] float[] input, int inputOffset,
+        ReadOnlySpan<float> input,
         ReadOnlySpan<byte> packedIndices,
-        [ReadOnlyOperand] float[] codebook, int codebookOffset,
-        [ReadOnlyOperand] float[] rowScales, int scalesOffset,
+        ReadOnlySpan<float> codebook,
+        ReadOnlySpan<float> rowScales,
         float[] output,
         int outFeatures, int inFeatures, int numGroups, int vecDim)
     {
@@ -285,29 +287,29 @@ public partial class CpuEngine
             int rowBase = m * numGroups;
             for (int t = 0; t < fullGroups; t++)
             {
-                int cbBase = codebookOffset + packedIndices[rowBase + t] * vecDim;
-                int kBase = inputOffset + t * vecDim;
+                int cbBase = packedIndices[rowBase + t] * vecDim;
+                int kBase = t * vecDim;
                 for (int d = 0; d < vecDim; d++)
                     acc += codebook[cbBase + d] * input[kBase + d];
             }
             if (fullGroups < numGroups)
             {
-                int cbBase = codebookOffset + packedIndices[rowBase + fullGroups] * vecDim;
+                int cbBase = packedIndices[rowBase + fullGroups] * vecDim;
                 int kStart = fullGroups * vecDim;
                 int tail = inFeatures - kStart;
-                int kBase = inputOffset + kStart;
+                int kBase = kStart;
                 for (int d = 0; d < tail; d++)
                     acc += codebook[cbBase + d] * input[kBase + d];
             }
-            output[m] = acc * rowScales[scalesOffset + m];
+            output[m] = acc * rowScales[m];
         }
     }
 
     private static void LookupTableGemvDouble(
-        [ReadOnlyOperand] double[] input, int inputOffset,
+        ReadOnlySpan<double> input,
         ReadOnlySpan<byte> packedIndices,
-        [ReadOnlyOperand] double[] codebook, int codebookOffset,
-        [ReadOnlyOperand] double[] rowScales, int scalesOffset,
+        ReadOnlySpan<double> codebook,
+        ReadOnlySpan<double> rowScales,
         double[] output,
         int outFeatures, int inFeatures, int numGroups, int vecDim)
     {
@@ -318,21 +320,21 @@ public partial class CpuEngine
             int rowBase = m * numGroups;
             for (int t = 0; t < fullGroups; t++)
             {
-                int cbBase = codebookOffset + packedIndices[rowBase + t] * vecDim;
-                int kBase = inputOffset + t * vecDim;
+                int cbBase = packedIndices[rowBase + t] * vecDim;
+                int kBase = t * vecDim;
                 for (int d = 0; d < vecDim; d++)
                     acc += codebook[cbBase + d] * input[kBase + d];
             }
             if (fullGroups < numGroups)
             {
-                int cbBase = codebookOffset + packedIndices[rowBase + fullGroups] * vecDim;
+                int cbBase = packedIndices[rowBase + fullGroups] * vecDim;
                 int kStart = fullGroups * vecDim;
                 int tail = inFeatures - kStart;
-                int kBase = inputOffset + kStart;
+                int kBase = kStart;
                 for (int d = 0; d < tail; d++)
                     acc += codebook[cbBase + d] * input[kBase + d];
             }
-            output[m] = acc * rowScales[scalesOffset + m];
+            output[m] = acc * rowScales[m];
         }
     }
 

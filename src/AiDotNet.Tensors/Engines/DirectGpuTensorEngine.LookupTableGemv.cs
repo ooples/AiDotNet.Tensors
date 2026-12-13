@@ -64,38 +64,54 @@ public partial class DirectGpuTensorEngine
             using var scalesBuf = GetOrAllocateBuffer(backend, rowScales);
             // Validates every index against the codebook (the kernels cannot report one past it) before any launch.
             var indicesBuf = GetOrUploadLookupIndicesBuffer(backend, packedIndices, codebookSize, out bool ownsIndicesBuf);
-            // A transient upload is this call's to free, on every path including a failed output allocation; a cached
-            // one belongs to the cache.
-            using (ownsIndicesBuf ? indicesBuf : null)
+            // A transient upload is this call's to free, on every path including a failed output allocation, once the
+            // launch queued on it is done; a cached one belongs to the cache.
+            using var indicesRelease = new QueuedRelease(backend, ownsIndicesBuf ? indicesBuf : null);
+            Tensor<T> result;
+            var output = AllocateOutputBuffer(backend, outFeatures);
+            try
             {
-                Tensor<T> result;
-                var output = AllocateOutputBuffer(backend, outFeatures);
-                try
-                {
-                    lut.LookupTableGemv(
-                        inputBuf.Buffer, indicesBuf, codebookBuf.Buffer, scalesBuf.Buffer, output.Buffer,
-                        outFeatures, inFeatures, numGroups, codebookSize, vecDim);
-                    result = DeferTensorResult<T>(backend, output.Buffer, outFeatures, outShape);
-                    output.RelinquishOwnership();
-                }
-                catch
-                {
-                    output.Dispose();
-                    throw;
-                }
-
-                if (DifferentiableOps.IsRecording<T>())
-                {
-                    RecordLookupTableGemv(result, input, codebook, rowScales, SnapshotLookupIndices(packedIndices),
-                        outFeatures, inFeatures, vecDim, numGroups);
-                }
-                return result;
+                lut.LookupTableGemv(
+                    inputBuf.Buffer, indicesBuf, codebookBuf.Buffer, scalesBuf.Buffer, output.Buffer,
+                    outFeatures, inFeatures, numGroups, codebookSize, vecDim);
+                result = DeferTensorResult<T>(backend, output.Buffer, outFeatures, outShape);
+                output.RelinquishOwnership();
             }
+            catch
+            {
+                output.Dispose();
+                throw;
+            }
+
+            if (DifferentiableOps.IsRecording<T>())
+            {
+                RecordLookupTableGemv(result, input, codebook, rowScales, SnapshotLookupIndices(packedIndices),
+                    outFeatures, inFeatures, vecDim, numGroups);
+            }
+            return result;
         }
         catch (NotSupportedException capabilityGap)
         {
             GpuLaunchProbe.OnFallback("TensorLookupTableGemv", capabilityGap);
             return base.TensorLookupTableGemv(input, packedIndices, codebook, rowScales, outFeatures, inFeatures, vecDim);
+        }
+    }
+
+    /// <summary>Frees an owned device buffer after the work queued on it, when the scope ends.</summary>
+    private readonly struct QueuedRelease : IDisposable
+    {
+        private readonly IDirectGpuBackend _backend;
+        private readonly IGpuBuffer? _buffer;
+
+        public QueuedRelease(IDirectGpuBackend backend, IGpuBuffer? buffer)
+        {
+            _backend = backend;
+            _buffer = buffer;
+        }
+
+        public void Dispose()
+        {
+            if (_buffer is not null) DisposeBufferAfterQueuedUse(_backend, _buffer);
         }
     }
 
@@ -140,8 +156,13 @@ public partial class DirectGpuTensorEngine
                     ValidateLookupTableIndices(memory.Span, codebookSize);
                 var gpuBuf = UploadLookupIndices(backend, memory.Span, paddedLen);
 
-                // A replaced upload is not disposed here: a launch queued before this call may still read it.
-                _lutIndicesCache.Remove(backing);
+                // A replaced upload is retired once the launches already queued on it finish, so repeated index edits
+                // do not keep superseded device buffers alive until finalization.
+                if (_lutIndicesCache.TryGetValue(backing, out var replaced))
+                {
+                    _lutIndicesCache.Remove(backing);
+                    DisposeBufferAfterQueuedUse(replaced.Backend, replaced.Buffer);
+                }
                 _lutIndicesCache.Add(backing, new CachedByteBufferEntry(backend, gpuBuf, byteLen, version, maxIndex));
                 ownsBuffer = false;
                 return gpuBuf;

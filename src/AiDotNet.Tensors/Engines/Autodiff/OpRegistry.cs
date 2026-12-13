@@ -56,6 +56,9 @@ internal static class OpRegistry
         "TensorQuantile", "TensorNanQuantile",
         // Normalized block Fast Walsh-Hadamard Transform: self-adjoint orthogonal butterfly (CpuEngine.FastWalshHadamard)
         "TensorFastWalshHadamard",
+        // Lookup-table GEMV: linear in the input, the codebook and the row scales; the byte indices are structural
+        // (CpuEngine.LookupTableGemv)
+        "TensorLookupTableGemv",
 
         // torch.special / element-wise parity ops (backward from the derivative, CpuEngine.TorchSpecial)
         "TensorErf", "TensorLogit", "TensorSinc", "TensorDeg2Rad",
