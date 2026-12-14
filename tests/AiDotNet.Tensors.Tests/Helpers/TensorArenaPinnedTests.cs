@@ -227,7 +227,15 @@ public class TensorArenaPinnedTests
             // A real GPU offload allocator is present → the GpuPinned path (pinned-host + DMA mapping) is
             // taken, which is the correct behavior here. The CPU-fallback branch is covered on CI hosts
             // without a GPU.
-            Assert.Equal(WeightLifetime.GpuPinned, tensor.Lifetime);
+            try { Assert.Equal(WeightLifetime.GpuPinned, tensor.Lifetime); }
+            finally
+            {
+                // The GpuPinned path registers an offload allocation with the process-wide WeightRegistry. Left to
+                // the GC, it stays registered until the tensor is collected, and the next WeightRegistry.Configure
+                // (another test class's constructor) fails with "the active GPU offload allocator has live
+                // allocations".
+                if (tensor.Lifetime == WeightLifetime.GpuPinned) WeightRegistry.UnregisterWeight(tensor);
+            }
         }
     }
 
