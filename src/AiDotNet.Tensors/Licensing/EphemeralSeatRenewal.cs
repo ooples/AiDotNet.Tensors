@@ -46,14 +46,18 @@ internal static class EphemeralSeatRenewal
         if (Renewals.ContainsKey(id)) return false;
 
         var renewal = new Renewal(id, renew);
-        if (!Renewals.TryAdd(id, renewal))
+        bool added = false;
+        try
         {
-            renewal.Dispose();
-            return false;
+            added = Renewals.TryAdd(id, renewal);
+            if (added) renewal.Start(interval);
+            return added;
         }
-
-        renewal.Start(interval);
-        return true;
+        finally
+        {
+            // Not tracked (lost a race, or TryAdd/Start threw): nothing else owns this renewal, so dispose it here.
+            if (!added) renewal.Dispose();
+        }
     }
 
     internal static bool IsTracked(string id) => Renewals.ContainsKey(id);
@@ -82,6 +86,10 @@ internal static class EphemeralSeatRenewal
 
         return BitConverter.ToString(hash).Replace("-", string.Empty);
     }
+
+    private static bool IsFatal(Exception ex) =>
+        ex is OutOfMemoryException || ex is StackOverflowException || ex is AccessViolationException
+            || ex is ThreadAbortException;
 
     private static bool IsDefinitiveDenial(LicenseKeyStatus status) =>
         status == LicenseKeyStatus.Revoked || status == LicenseKeyStatus.Expired || status == LicenseKeyStatus.Invalid
@@ -112,9 +120,10 @@ internal static class EphemeralSeatRenewal
                 {
                     status = _renew();
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!IsFatal(ex))
                 {
-                    // Treated like an unreachable server: the next tick tries again.
+                    // Any non-fatal failure of a renewal (network, TLS, a malformed reply, ...) is treated like an
+                    // unreachable server: the next tick tries again. Fatal runtime errors propagate.
                     System.Diagnostics.Trace.TraceWarning("EphemeralSeatRenewal: renewal failed: " + ex.GetType().Name);
                     return true;
                 }
