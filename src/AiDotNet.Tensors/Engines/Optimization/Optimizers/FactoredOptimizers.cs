@@ -245,6 +245,46 @@ public sealed class MuonOptimizer : ShapedOptimizerBase
     private readonly IEngine _engine = new CpuEngine();
 
     /// <inheritdoc />
+    private protected override bool TryStepOnDevice(int gi, int pi, Tensor<float> parameter, Tensor<float> gradient)
+    {
+        if (parameter.Length == 0) return true;
+        var shape = ParameterShape(gi, pi, parameter.Length);
+        if (shape.Length != 2)
+            throw new InvalidOperationException(
+                $"Muon optimizes 2-D parameters only; got shape [{string.Join(", ", shape)}]. Optimize biases and " +
+                "embeddings with an elementwise optimizer such as AdamW.");
+
+        var g = ParamGroups[gi];
+        double lr = g.LearningRate;
+        double wd = g.GetOption("weight_decay", 0.1);
+        float momentum = (float)g.GetOption("momentum", 0.95);
+        bool nesterov = g.GetOption("nesterov", 1.0) != 0;
+        double a = g.GetOption("ns_a", 3.4445), b = g.GetOption("ns_b", -4.7750), c = g.GetOption("ns_c", 2.0315);
+        double eps = g.GetOption("eps", 1e-7);
+        int nsSteps = (int)g.GetOption("ns_steps", 5.0);
+        int adjust = (int)g.GetOption("adjust_lr_fn", 0.0);
+
+        var slot = DeviceState(gi, pi, parameter.Length);
+        if (!slot.TryGetValue("momentum_buffer", out var momVal)
+            || momVal.DeviceTensor is null
+            || momVal.DeviceTensor.Length != parameter.Length)
+        {
+            momVal = new OptimizerStateValue { DeviceTensor = Gpu.GpuOptimizer.CreateStateTensor(new[] { parameter.Length }) };
+            slot["momentum_buffer"] = momVal;
+        }
+
+        var momTensor = momVal.DeviceTensor;
+        if (momTensor is null) return false;
+        if (!Gpu.GpuOptimizer.TryMuonStep(
+            parameter, gradient, momTensor,
+            shape[0], shape[1], lr, wd, momentum, nesterov, a, b, c, eps, nsSteps, adjust))
+            return false;
+
+        slot["step"].IntValue = (slot["step"].IntValue ?? 0) + 1;
+        return true;
+    }
+
+    /// <inheritdoc />
     public override void Step()
     {
         BeginStep();
