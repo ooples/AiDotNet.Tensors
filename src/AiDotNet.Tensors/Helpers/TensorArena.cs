@@ -523,6 +523,9 @@ public sealed class TensorArena : IDisposable
     {
         var suspension = ActiveSuspension();
         if (suspension is null) return false;
+        // A sealed suspension (a plan trace) hides every arena, even one opened inside it.
+        for (var open = suspension; open is not null; open = open.Outer)
+            if (open.Sealed && !open.IsDisposed) return true;
         for (var under = Volatile.Read(ref arena._activatedUnder); under is not null; under = under.Outer)
             if (ReferenceEquals(under, suspension)) return false;
         return true;
@@ -539,6 +542,14 @@ public sealed class TensorArena : IDisposable
 
     /// <summary>True while the calling flow is inside a <see cref="Suspend"/> scope.</summary>
     internal static bool IsSuspended => Volatile.Read(ref s_liveSuspensions) != 0 && ActiveSuspension() is not null;
+
+    // The arena to make current again when a nested activation ends: the given one, or the first outer arena it would
+    // have restored that is not disposed (one disposed while the nested arena was current issues nothing again).
+    private static TensorArena? LiveRestoreTarget(TensorArena? arena)
+    {
+        while (arena is not null && arena._disposed) arena = arena._restore;
+        return arena;
+    }
 
     private void RecordActivation()
         => Volatile.Write(ref _activatedUnder, Volatile.Read(ref s_liveSuspensions) == 0 ? null : ActiveSuspension());
@@ -799,7 +810,7 @@ public sealed class TensorArena : IDisposable
                 // Back to the activation it had before: re-activating an arena inside a suspension must not leave it
                 // usable there once that activation ends.
                 Volatile.Write(ref _activated._activatedUnder, _savedSuspension);
-                _current = _saved;
+                _current = LiveRestoreTarget(_saved);
             }
         }
     }
@@ -827,10 +838,13 @@ public sealed class TensorArena : IDisposable
     /// and inside parallel work items started from the scope, and it hides whatever arena such a thread had active.
     /// An arena created or activated inside the scope is usable there. The scope may be disposed on any thread.</para>
     /// </remarks>
-    internal static IDisposable Suspend()
+    /// <param name="sealedScope">Also hide arenas created or activated inside the scope. For a plan trace: what it
+    /// rents is plan state, and an arena the traced code opens is reset or disposed while the plan still uses it.</param>
+    internal static IDisposable Suspend(bool sealedScope = false)
     {
         Interlocked.Increment(ref s_liveSuspensions);
-        var suspension = new SuspendScope(s_suspension.Value);
+        // Linked to the innermost OPEN suspension: scopes other flows disposed are not kept on this flow's chain.
+        var suspension = new SuspendScope(ActiveSuspension(), sealedScope);
         s_suspension.Value = suspension;
         return suspension;
     }
@@ -838,8 +852,9 @@ public sealed class TensorArena : IDisposable
     internal sealed class SuspendScope : IDisposable
     {
         internal readonly SuspendScope? Outer;
+        internal readonly bool Sealed;
         private int _disposed;
-        internal SuspendScope(SuspendScope? outer) { Outer = outer; }
+        internal SuspendScope(SuspendScope? outer, bool sealedScope) { Outer = outer; Sealed = sealedScope; }
         internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
         public void Dispose()
         {
@@ -1827,7 +1842,11 @@ public sealed class TensorArena : IDisposable
         _lastDisposedPeakBackingBytes = _peakBackingBytes;
 
         if (_current == this)
-            _current = _restore; // restore outer arena if nested (a suspended one stays suspended)
+        {
+            // Restore the outer arena if nested (a suspended one stays suspended), skipping any already disposed: an
+            // outer arena disposed while this one was current must not become the thread's arena again.
+            _current = LiveRestoreTarget(_restore);
+        }
 
         // Return large backing arrays to the cross-arena persistent pool so the
         // NEXT arena on this thread reuses them instead of GC-allocating fresh

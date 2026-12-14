@@ -102,33 +102,41 @@ public sealed class TensorArenaSuspendTests
             .Where(m => m.GetParameters() is { Length: > 0 } ps
                 && ps.All(p => p.ParameterType == typeof(Tensor<float>) || p.IsOptional))
             .ToList();
+        object?[] ArgsFor(MethodInfo method) => method.GetParameters()
+            .Select((p, i) => p.ParameterType == typeof(Tensor<float>) ? (object)Owned(8, 8, 0.003f * (i + 1)) : p.DefaultValue)
+            .ToArray();
+
+        using var arena = TensorArena.Create();
+        // Unsuspended, the ops fill the arena's pools with every size they rent, and show which ops accept these
+        // arguments at all. Only those are swept; each must then also run, and be checked, suspended.
+        var supported = new List<MethodInfo>();
+        foreach (var method in methods)
+        {
+            Tensor<float>? result;
+            try { result = (Tensor<float>?)method.Invoke(Engine, ArgsFor(method)); }
+            catch (TargetInvocationException) { continue; }   // shapes or argument defaults this op rejects
+            if (result is not null && !result.IsSparse && result._storage is not null) supported.Add(method);
+        }
+        arena.Reset();
 
         var results = new List<(string Name, Tensor<float> Result, float[] Expected)>();
-        using var arena = TensorArena.Create();
-        for (int pass = 0; pass < 2; pass++)
+        var failed = new List<string>();
+        foreach (var method in supported)
         {
-            // Pass 0 fills the arena's pools with every size these ops rent; pass 1 runs suspended against them.
-            foreach (var method in methods)
+            try
             {
-                var args = method.GetParameters()
-                    .Select((p, i) => p.ParameterType == typeof(Tensor<float>) ? (object)Owned(8, 8, 0.003f * (i + 1)) : p.DefaultValue)
-                    .ToArray();
                 Tensor<float>? result;
-                try
-                {
-                    if (pass == 0) result = (Tensor<float>?)method.Invoke(Engine, args);
-                    else using (TensorArena.Suspend()) result = (Tensor<float>?)method.Invoke(Engine, args);
-                }
-                catch (TargetInvocationException)
-                {
-                    continue;   // shapes or argument defaults this op rejects
-                }
-                if (pass == 1 && result is not null && !result.IsSparse && result._storage is not null)
-                    results.Add((method.Name, result, result.ToArray()));
+                using (TensorArena.Suspend()) result = (Tensor<float>?)method.Invoke(Engine, ArgsFor(method));
+                if (result is null) { failed.Add(method.Name + " returned null"); continue; }
+                results.Add((method.Name, result, result.ToArray()));
             }
-            if (pass == 0) arena.Reset();
+            catch (TargetInvocationException e)
+            {
+                failed.Add($"{method.Name} threw {e.InnerException?.GetType().Name}");
+            }
         }
 
+        Assert.True(failed.Count == 0, "ops that ran unsuspended failed under Suspend: " + string.Join(", ", failed));
         Assert.True(results.Count > 200, $"only {results.Count} engine ops ran; the sweep no longer covers the op surface");
         var issued = results.Where(r => ArenaIssued(r.Result)).Select(r => r.Name).ToList();
         Assert.True(issued.Count == 0, "arena storage under Suspend: " + string.Join(", ", issued));
@@ -160,6 +168,33 @@ public sealed class TensorArenaSuspendTests
             Assert.False(ArenaIssued(replay));
             Assert.Equal(expected, replay.ToArray());
         }
+    }
+
+    [Fact]
+    public void Inference_plan_whose_forward_opens_its_own_arena_owns_its_buffers()
+    {
+        var input = Owned(4, 300);
+        using var cache = new CompiledModelCache<float>();
+        Func<Tensor<float>, Tensor<float>> plain = t => Engine.TensorMultiplyScalar(Engine.Tanh(t), 2f);
+        var expected = plain(input).ToArray();
+        TensorArena? opened = null;
+        Func<Tensor<float>, Tensor<float>> forward = t =>
+        {
+            // A layer that brackets its forward in an arena of its own: the arena is gone when the trace compiles.
+            using var own = TensorArena.Create();
+            opened = own;
+            Assert.Null(TensorArena.Current);
+            var hidden = TensorAllocator.Rent<float>(new[] { 16 });
+            Assert.False(ArenaIssued(hidden), "a plan trace rented from an arena its own callback opened");
+            return plain(t);
+        };
+
+        using var arena = TensorArena.Create();
+        var output = cache.GetOrCompileInference(input, forward).Execute();
+        Assert.NotNull(opened);
+        Assert.False(ArenaIssued(output));
+        Clobber(arena, new[] { input.Length, 16 });
+        Assert.Equal(expected, output.ToArray());
     }
 
     [Fact]
@@ -225,29 +260,39 @@ public sealed class TensorArenaSuspendTests
     {
         var input = Owned(64, 64);
         using var arena = TensorArena.Create();
-        // The arena stays on this thread; the suspended part resumes on a pool thread and disposes its scope there.
-        var (kept, hiddenAfterAwait, leftOnContinuation) = RunSuspendedAcrossAnAwait(input).GetAwaiter().GetResult();
+        int testThread = Environment.CurrentManagedThreadId;
+        // The arena stays on this thread. The suspended part awaits a task that is still incomplete when it gets there,
+        // and that another thread completes, so it resumes on a pool thread and disposes its scope there.
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = RunSuspendedAcrossAnAwait(input, gate.Task);
+        Assert.False(run.IsCompleted);
+        var completer = new Thread(() => gate.SetResult(true));
+        using (ExecutionContext.SuppressFlow())
+            completer.Start();
+        var (kept, hiddenAfterAwait, leftOnContinuation, continuationThread) = run.GetAwaiter().GetResult();
+        completer.Join();
 
+        Assert.NotEqual(testThread, continuationThread);
         Assert.True(hiddenAfterAwait, "the arena was usable after the await inside the suspension");
         Assert.Null(leftOnContinuation);
         Assert.False(ArenaIssued(kept));
         Assert.Same(arena, TensorArena.Current);
     }
 
-    private static async Task<(Tensor<float> Kept, bool HiddenAfterAwait, TensorArena? LeftOnContinuation)> RunSuspendedAcrossAnAwait(
-        Tensor<float> input)
+    private static async Task<(Tensor<float> Kept, bool HiddenAfterAwait, TensorArena? LeftOnContinuation, int Thread)>
+        RunSuspendedAcrossAnAwait(Tensor<float> input, Task gate)
     {
         Tensor<float> kept;
         bool hidden;
         using (TensorArena.Suspend())
         {
-            await Task.Delay(1).ConfigureAwait(false);
+            await gate.ConfigureAwait(false);
             hidden = TensorArena.Current is null;
             kept = Engine.TensorRandomUniformRange(input._shape, -1f, 1f, 5);
         }
         // The scope was disposed on the continuation's pool thread, which never had an arena: disposing must not have
         // handed it the one this flow suspended.
-        return (kept, hidden, TensorArena.Current);
+        return (kept, hidden, TensorArena.Current, Environment.CurrentManagedThreadId);
     }
 
     [Fact]
@@ -255,18 +300,64 @@ public sealed class TensorArenaSuspendTests
     {
         using var arena = TensorArena.Create();
         var suspension = TensorArena.Suspend();
-        Assert.Null(TensorArena.Current);
+        try
+        {
+            Assert.Null(TensorArena.Current);
 
-        TensorArena? seenThere = arena;
-        var other = new Thread(() => { suspension.Dispose(); seenThere = TensorArena.Current; });
-        using (ExecutionContext.SuppressFlow())
-            other.Start();
-        other.Join();
+            TensorArena? seenThere = arena;
+            var other = new Thread(() => { suspension.Dispose(); seenThere = TensorArena.Current; });
+            using (ExecutionContext.SuppressFlow())
+                other.Start();
+            other.Join();
 
-        Assert.Null(seenThere);
-        // The flow that suspended resumes using its arena once the scope it opened is gone.
-        suspension.Dispose();
+            Assert.Null(seenThere);
+            // The scope is over wherever it was disposed: the flow that opened it uses its arena again at once.
+            Assert.Same(arena, TensorArena.Current);
+        }
+        finally
+        {
+            suspension.Dispose();
+        }
         Assert.Same(arena, TensorArena.Current);
+    }
+
+    [Fact]
+    public void Suspensions_disposed_by_another_flow_do_not_accumulate_on_the_origin_flow()
+    {
+        for (int i = 0; i < 50; i++)
+        {
+            var suspension = TensorArena.Suspend();
+            var other = new Thread(suspension.Dispose);
+            using (ExecutionContext.SuppressFlow())
+                other.Start();
+            other.Join();
+        }
+        using var next = (TensorArena.SuspendScope)TensorArena.Suspend();
+        Assert.Null(next.Outer);
+    }
+
+    [Fact]
+    public void Disposing_a_nested_arena_skips_an_outer_arena_already_disposed()
+    {
+        using var root = TensorArena.Create();
+        var outer = TensorArena.Create();
+        var inner = TensorArena.Create();
+        outer.Dispose();   // out of order: inner is still current
+        Assert.Same(inner, TensorArena.Current);
+        inner.Dispose();
+        Assert.Same(root, TensorArena.Current);
+    }
+
+    [Fact]
+    public void Ending_an_activation_skips_an_arena_disposed_meanwhile()
+    {
+        using var root = TensorArena.Create();
+        var outer = TensorArena.Create();
+        using var detached = TensorArena.CreateDetached();
+        var activation = detached.Activate();
+        outer.Dispose();   // not current, so it changes nothing yet
+        activation.Dispose();
+        Assert.Same(root, TensorArena.Current);
     }
 
     [Fact]
