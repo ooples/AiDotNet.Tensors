@@ -565,8 +565,8 @@ public sealed class TensorArena : IDisposable
             if (!candidate._disposed) return candidate;
             // Pushed outermost first, so the innermost saved arena is tried first.
             if (candidate._restore is { } restore) pending.Push(restore);
-            foreach (var saved in ActivationSavesOf(candidate))
-                if (saved is not null) pending.Push(saved);
+            foreach (var saved in ActivationSavesOf(candidate).OfType<TensorArena>())
+                pending.Push(saved);
         }
         return null;
     }
@@ -994,8 +994,8 @@ public sealed class TensorArena : IDisposable
                 arena.ExtractExistingTensor(tensor, keepPinned: false);
                 if (arena._previous is { } prev) pending.Push(prev);
                 if (arena._restore is { } restore) pending.Push(restore);
-                foreach (var saved in ActivationSavesOf(arena))
-                    if (saved is not null) pending.Push(saved);
+                foreach (var saved in ActivationSavesOf(arena).OfType<TensorArena>())
+                    pending.Push(saved);
             }
         }
         if (((LinearAlgebra.IBackingArraySource)tensor).TryGetBackingArray(out var localBacking) && localBacking is not null)
