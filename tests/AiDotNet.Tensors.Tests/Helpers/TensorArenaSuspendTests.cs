@@ -402,6 +402,72 @@ public sealed class TensorArenaSuspendTests
         Assert.Same(root, TensorArena.Current);
     }
 
+    // A scenario that once looped forever runs on its own thread, so a regression fails the test instead of hanging it.
+    private static void RunWithin(TimeSpan limit, Action scenario)
+    {
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
+        var thread = new Thread(() =>
+        {
+            try { scenario(); }
+            catch (Exception ex) { failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex); }
+        }) { IsBackground = true };
+        thread.Start();
+        Assert.True(thread.Join(limit), "disposing the arena never returned");
+        failure?.Throw();
+    }
+
+    [Fact]
+    public void Disposing_a_detached_arena_activated_inside_itself_restores_the_arena_its_outer_activation_saved()
+    {
+        RunWithin(TimeSpan.FromSeconds(30), () =>
+        {
+            using var root = TensorArena.Create();
+            var detached = TensorArena.CreateDetached();
+            var outer = detached.Activate();
+            var inner = detached.Activate();   // saves the arena itself
+            detached.Dispose();
+            Assert.Same(root, TensorArena.Current);
+            inner.Dispose();
+            outer.Dispose();
+            Assert.Same(root, TensorArena.Current);
+        });
+    }
+
+    [Fact]
+    public void Disposing_detached_arenas_that_activated_each_other_restores_the_nearest_live_saved_arena()
+    {
+        RunWithin(TimeSpan.FromSeconds(30), () =>
+        {
+            using var root = TensorArena.Create();
+            var a = TensorArena.CreateDetached();
+            var b = TensorArena.CreateDetached();
+            var aOuter = a.Activate();
+            var bScope = b.Activate();
+            var aInner = a.Activate();   // a saved root, then b; b saved a
+            a.Dispose();
+            Assert.Same(b, TensorArena.Current);
+            b.Dispose();                 // b's saved a is disposed, and a leads back to b: root
+            Assert.Same(root, TensorArena.Current);
+            aInner.Dispose();
+            bScope.Dispose();
+            aOuter.Dispose();
+            Assert.Same(root, TensorArena.Current);
+        });
+    }
+
+    [Fact]
+    public void Ending_a_repeated_activation_restores_the_arena_itself_then_what_the_outer_one_saved()
+    {
+        using var root = TensorArena.Create();
+        using var detached = TensorArena.CreateDetached();
+        var outer = detached.Activate();
+        var inner = detached.Activate();
+        inner.Dispose();
+        Assert.Same(detached, TensorArena.Current);
+        outer.Dispose();
+        Assert.Same(root, TensorArena.Current);
+    }
+
     [Fact]
     public void An_arena_created_inside_a_suspension_is_used_and_the_outer_one_returns_after_both()
     {

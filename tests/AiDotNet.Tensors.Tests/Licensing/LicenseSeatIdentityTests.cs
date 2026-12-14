@@ -194,6 +194,21 @@ public class LicenseSeatIdentityTests
         }
     }
 
+    [Theory]
+    [InlineData(typeof(System.OutOfMemoryException), true)]
+    [InlineData(typeof(System.AccessViolationException), true)]
+    [InlineData(typeof(System.Net.WebException), false)]
+    [InlineData(typeof(System.TimeoutException), false)]
+    [InlineData(typeof(System.IO.IOException), false)]
+    [InlineData(typeof(System.Text.Json.JsonException), false)]
+    public void Outage_ClassificationSharedByValidationAndRenewalLetsOnlyFatalErrorsThrough(System.Type type, bool fatal)
+    {
+        // LicenseValidator.Validate and the seat renewal both treat a non-fatal failure as an unreachable server and let
+        // a fatal runtime error propagate; both filter on this one classification.
+        var ex = Assert.IsAssignableFrom<System.Exception>(System.Activator.CreateInstance(type));
+        Assert.Equal(fatal, EphemeralSeatRenewal.IsFatal(ex));
+    }
+
     [Fact]
     public void Renewal_StoppedRenewalNeverTicks()
     {

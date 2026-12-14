@@ -118,7 +118,8 @@ internal static class EphemeralSeatRenewal
         return BitConverter.ToString(hash).Replace("-", string.Empty);
     }
 
-    private static bool IsFatal(Exception ex) =>
+    // Runtime failures no caller can recover from: never treated as an unreachable license server.
+    internal static bool IsFatal(Exception ex) =>
         ex is OutOfMemoryException || ex is StackOverflowException || ex is AccessViolationException
             || ex is ThreadAbortException;
 
@@ -130,6 +131,7 @@ internal static class EphemeralSeatRenewal
     {
         private readonly string _id;
         private readonly Func<LicenseKeyStatus> _renew;
+        private readonly object _timerGate = new();
         private Timer? _timer;
         private int _running;
         private int _cancelled;
@@ -142,7 +144,15 @@ internal static class EphemeralSeatRenewal
 
         public void Start(TimeSpan interval)
         {
-            Interlocked.Exchange(ref _timer, new Timer(_ => Renew(), null, interval, interval))?.Dispose();
+            // The renewal owns its timer: it replaces (and releases) any earlier one, and Cancel releases it.
+            var timer = new Timer(_ => Renew(), null, interval, interval);
+            Timer? replaced;
+            lock (_timerGate)
+            {
+                replaced = _timer;
+                _timer = timer;
+            }
+            replaced?.Dispose();
 
             // Stopped while starting (Stop ran between registration and here): release the timer just created.
             if (Volatile.Read(ref _cancelled) != 0) Cancel();
@@ -186,7 +196,13 @@ internal static class EphemeralSeatRenewal
         public void Cancel()
         {
             Volatile.Write(ref _cancelled, 1);
-            Interlocked.Exchange(ref _timer, null)?.Dispose();
+            Timer? timer;
+            lock (_timerGate)
+            {
+                timer = _timer;
+                _timer = null;
+            }
+            timer?.Dispose();
         }
     }
 }

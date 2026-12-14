@@ -134,7 +134,9 @@ public sealed class LicenseValidator
         {
             result = ValidateOnline();
         }
-        catch (Exception ex)
+        // Any non-fatal failure (network, TLS, a malformed reply, ...) is an outage; a fatal runtime error propagates
+        // instead of being served as a cached grace result.
+        catch (Exception ex) when (!EphemeralSeatRenewal.IsFatal(ex))
         {
             Trace.TraceWarning(
                 "AiDotNet.Tensors LicenseValidator: online validation failed: "

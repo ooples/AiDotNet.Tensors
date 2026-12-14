@@ -547,17 +547,29 @@ public sealed class TensorArena : IDisposable
     /// <summary>True while the calling flow is inside a <see cref="Suspend"/> scope.</summary>
     internal static bool IsSuspended => AnySuspensionOpen && ActiveSuspension() is not null;
 
-    // The arena to make current again when a nested activation ends: the given one, or the first outer arena it would
-    // have restored that is not disposed (one disposed while the nested arena was current issues nothing again).
+    // The arena to make current again when a nested activation ends: the given one, or the nearest outer arena it would
+    // have restored that is not disposed (one disposed while the nested arena was current issues nothing again). An
+    // arena's predecessors are what its open Activate scopes saved, innermost first, then the arena current when it was
+    // created. Activations can save an arena more than once or save each other (A inside A, or A, B, A), so the walk
+    // keeps a visited set: it always ends, at the nearest live saved arena or at none.
     private static TensorArena? LiveRestoreTarget(TensorArena? arena)
     {
-        while (arena is not null && arena._disposed) arena = arena.Predecessor;
-        return arena;
+        if (arena is null || !arena._disposed) return arena;
+        var visited = new HashSet<TensorArena>();
+        var pending = new Stack<TensorArena>();
+        pending.Push(arena);
+        while (pending.Count > 0)
+        {
+            var candidate = pending.Pop();
+            if (!visited.Add(candidate)) continue;
+            if (!candidate._disposed) return candidate;
+            // Pushed outermost first, so the innermost saved arena is tried first.
+            if (candidate._restore is { } restore) pending.Push(restore);
+            foreach (var saved in ActivationSavesOf(candidate))
+                if (saved is not null) pending.Push(saved);
+        }
+        return null;
     }
-
-    // What was current before this arena: the arena its open Activate scope saved (a detached arena has no creation
-    // predecessor), else the one current when it was created.
-    private TensorArena? Predecessor => _activationPredecessor ?? _restore;
 
     private void RecordActivation()
         => Volatile.Write(ref _activatedUnder, AnySuspensionOpen ? ActiveSuspension() : null);
@@ -771,16 +783,37 @@ public sealed class TensorArena : IDisposable
     /// dispose or reset this arena — pair with <see cref="Reset"/> between iterations to reuse its
     /// buffers. Only valid on a detached arena (one the caller owns across iterations).
     /// </summary>
-    private TensorArena? _activationPredecessor;
+    // What each open Activate scope of this arena saved, outermost first: one entry per scope, so activating the arena
+    // again (or inside an arena it saved) never overwrites the arena an outer scope restores.
+    private List<TensorArena?>? _activationSaves;
+
+    // A snapshot of the arena's open activation saves, outermost first (an arena may be activated on several threads).
+    private static TensorArena?[] ActivationSavesOf(TensorArena arena)
+    {
+        var saves = Volatile.Read(ref arena._activationSaves);
+        if (saves is null) return Array.Empty<TensorArena?>();
+        lock (saves) return saves.ToArray();
+    }
 
     public ActivationScope Activate()
     {
         var saved = _current;
-        _activationPredecessor = saved;
+        var saves = Volatile.Read(ref _activationSaves);
+        if (saves is null)
+        {
+            var created = new List<TensorArena?>();
+            saves = Interlocked.CompareExchange(ref _activationSaves, created, null) ?? created;
+        }
+        int depth;
+        lock (saves)
+        {
+            depth = saves.Count;
+            saves.Add(saved);
+        }
         var savedSuspension = Volatile.Read(ref _activatedUnder);
         RecordActivation();
         SetCurrent(this);
-        return new ActivationScope(this, saved, savedSuspension);
+        return new ActivationScope(this, saved, savedSuspension, depth);
     }
 
     /// <summary>Restores the thread's active arena to what it was before the paired
@@ -796,13 +829,15 @@ public sealed class TensorArena : IDisposable
         private readonly TensorArena? _saved;
         private readonly TensorArena _activated;
         private readonly SuspendScope? _savedSuspension;
+        private readonly int _depth;
         private bool _disposed;
 
-        internal ActivationScope(TensorArena activated, TensorArena? saved, SuspendScope? savedSuspension)
+        internal ActivationScope(TensorArena activated, TensorArena? saved, SuspendScope? savedSuspension, int depth)
         {
             _activated = activated;
             _saved = saved;
             _savedSuspension = savedSuspension;
+            _depth = depth;
             _disposed = false;
         }
 
@@ -814,7 +849,11 @@ public sealed class TensorArena : IDisposable
             // after us owns _current until it disposes.
             if (ReferenceEquals(_current, _activated))
             {
-                _activated._activationPredecessor = null;
+                // This scope's saved arena, and any left by scopes nested in it that ended out of order.
+                var saves = _activated._activationSaves;
+                if (saves is not null)
+                    lock (saves)
+                        if (saves.Count > _depth) saves.RemoveRange(_depth, saves.Count - _depth);
                 // Back to the activation it had before: re-activating an arena inside a suspension must not leave it
                 // usable there once that activation ends.
                 Volatile.Write(ref _activated._activatedUnder, _savedSuspension);
@@ -955,7 +994,8 @@ public sealed class TensorArena : IDisposable
                 arena.ExtractExistingTensor(tensor, keepPinned: false);
                 if (arena._previous is { } prev) pending.Push(prev);
                 if (arena._restore is { } restore) pending.Push(restore);
-                if (arena._activationPredecessor is { } saved) pending.Push(saved);
+                foreach (var saved in ActivationSavesOf(arena))
+                    if (saved is not null) pending.Push(saved);
             }
         }
         if (((LinearAlgebra.IBackingArraySource)tensor).TryGetBackingArray(out var localBacking) && localBacking is not null)
@@ -1859,7 +1899,7 @@ public sealed class TensorArena : IDisposable
         {
             // Restore the outer arena if nested (a suspended one stays suspended), skipping any already disposed: an
             // outer arena disposed while this one was current must not become the thread's arena again.
-            SetCurrent(LiveRestoreTarget(Predecessor));
+            SetCurrent(LiveRestoreTarget(this));
         }
 
         // Return large backing arrays to the cross-arena persistent pool so the
