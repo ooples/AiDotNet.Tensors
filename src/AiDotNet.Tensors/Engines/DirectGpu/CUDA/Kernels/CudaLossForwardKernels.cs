@@ -269,6 +269,37 @@ extern ""C"" __global__ __launch_bounds__(256) void kl_div_loss(
     loss[idx] = (t > 0.0f) ? t * (logf(t) - input[idx]) : 0.0f;
 }
 
+extern ""C"" __global__ __launch_bounds__(256) void kl_div_loss_reduce_sum(
+    const float* __restrict__ input,
+    const float* __restrict__ target,
+    float* __restrict__ partialSums,
+    int size)
+{
+    __shared__ float sdata[256];
+    int tid = threadIdx.x;
+    int stride = gridDim.x * blockDim.x;
+    float sum = 0.0f;
+    for (int idx = blockIdx.x * blockDim.x + tid; idx < size; idx += stride) {
+        float t = target[idx];
+        if (t > 0.0f) {
+            sum += t * (logf(t) - input[idx]);
+        }
+    }
+    sdata[tid] = sum;
+    __syncthreads();
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        partialSums[blockIdx.x] = sdata[0];
+    }
+}
+
 // ============================================================================
 // Cosine Similarity: dot(a,b) / (||a|| * ||b||) per batch
 // Uses warp-level reduction for high-performance dot products
@@ -406,6 +437,7 @@ extern ""C"" __global__ __launch_bounds__(256) void bce_with_logits_backward(
             "bce_with_logits_loss",
             "nll_loss",
             "kl_div_loss",
+            "kl_div_loss_reduce_sum",
             "cosine_similarity_batch",
             // Loss backward kernels
             "mse_loss_backward",

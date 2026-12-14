@@ -1118,6 +1118,103 @@ public static partial class GpuOptimizer
         => TryExecuteDense(p, g, "TrySgdStep", (b, pb, gb) => b.SgdUpdate(pb, gb, lr, weightDecay, p.Length));
 
     /// <summary>
+    /// GPU-resident Muon step for a 2-D parameter matrix: momentum + optional Nesterov,
+    /// Frobenius normalization, quintic Newton-Schulz orthogonalization via device GEMMs,
+    /// and decoupled weight decay + update, with zero host transfers of matrix buffers.
+    /// </summary>
+    internal static bool TryMuonStep(
+        Tensor<float> parameter, Tensor<float> gradient, Tensor<float> momentumBuffer,
+        int rows, int cols,
+        double lr, double weightDecay, float momentum, bool nesterov,
+        double a, double b, double c, double eps, int nsSteps, int adjustLrFn)
+    {
+        int n = rows * cols;
+        if (rows <= 0 || cols <= 0 || parameter.Length != n || gradient.Length != n || momentumBuffer.Length != n)
+            return false;
+
+        double adjusted = adjustLrFn == 0
+            ? lr * Math.Sqrt(Math.Max(1.0, (double)rows / cols))
+            : lr * 0.2 * Math.Sqrt(Math.Max(rows, cols));
+        float keep = (float)(1.0 - lr * weightDecay);
+        float step = (float)adjusted;
+        float fa = (float)a, fb = (float)b, fc = (float)c;
+        bool tall = rows > cols;
+        int r = tall ? cols : rows;
+        int k = tall ? rows : cols;
+        int gramSize = r * r;
+
+        return TryExecuteDense(parameter, gradient, momentumBuffer, "TryMuonStep", (backend, pb, gb, sb) =>
+        {
+            static IGpuBuffer AllocScratch(IDirectGpuBackend b, int len)
+                => b is IUninitializedGpuAllocation uninit ? uninit.AllocateBufferUninitialized(len) : b.AllocateBuffer(len);
+
+            using var nextMom = AllocScratch(backend, n);
+            using var xBufOwned = AllocScratch(backend, n);
+            using var xNextBufOwned = AllocScratch(backend, n);
+            using var gramBuf = AllocScratch(backend, gramSize);
+            using var polyBuf = AllocScratch(backend, gramSize);
+
+            IGpuBuffer xBuf = xBufOwned;
+            IGpuBuffer xNextBuf = xNextBufOwned;
+
+            // Compute next momentum into scratch first so fallback stays atomic if a later op throws NotSupportedException.
+            backend.Lerp(sb, gb, nextMom, 1f - momentum, n);
+
+            // Optional Nesterov lookahead and transpose so X is wide [r, k] with r <= k.
+            if (nesterov)
+            {
+                if (tall)
+                {
+                    backend.Lerp(gb, nextMom, xNextBuf, momentum, n);
+                    backend.Transpose(xNextBuf, xBuf, rows, cols);
+                }
+                else
+                {
+                    backend.Lerp(gb, nextMom, xBuf, momentum, n);
+                }
+            }
+            else if (tall)
+            {
+                backend.Transpose(nextMom, xBuf, rows, cols);
+            }
+            else
+            {
+                backend.Copy(nextMom, xBuf, n);
+            }
+
+            // Frobenius normalization: X = X / max(||X||_F, eps).
+            float norm = backend.L2Norm(xBuf, n);
+            float inv = (float)(1.0 / Math.Max((double)norm, eps));
+            backend.Scale(xBuf, xBuf, inv, n);
+
+            // Quintic Newton-Schulz iterations: X <- a * X + (b * A + c * A^2) * X, A = X * X^T.
+            for (int s = 0; s < nsSteps; s++)
+            {
+                backend.Transpose(xBuf, xNextBuf, r, k);
+                backend.Gemm(xBuf, xNextBuf, gramBuf, r, r, k, 1f, 0f);
+                backend.Copy(gramBuf, polyBuf, gramSize);
+                backend.Gemm(gramBuf, gramBuf, polyBuf, r, r, r, fc, fb);
+                backend.Copy(xBuf, xNextBuf, n);
+                backend.Gemm(polyBuf, xBuf, xNextBuf, r, k, r, 1f, fa);
+                var swap = xBuf;
+                xBuf = xNextBuf;
+                xNextBuf = swap;
+            }
+
+            // Un-transpose if tall, then commit parameter and momentum buffer updates in place.
+            IGpuBuffer orthoBuf = xBuf;
+            if (tall)
+            {
+                backend.Transpose(xBuf, xNextBuf, r, k);
+                orthoBuf = xNextBuf;
+            }
+
+            backend.AddScaled(pb, orthoBuf, pb, keep, -step, n);
+            backend.Copy(nextMom, sb, n);
+        });
+    }
+
+    /// <summary>
     /// Downloads a device-resident tensor's elements, or returns null when it has no device buffer. The backend may
     /// round a buffer up, so exactly <c>tensor.Length</c> elements are returned.
     /// </summary>
