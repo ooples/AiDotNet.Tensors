@@ -15,12 +15,20 @@ internal static class VulkanLoaderProbe
 {
     private const string Lib = "vulkan-1";
 
-#if NET5_0_OR_GREATER
+    // Assigned in the static constructor, after the resolver is registered. A field initializer runs before the
+    // constructor body, so it probed before the resolver existed: "vulkan-1" never resolved to libvulkan.so.1 and the
+    // probe reported no Vulkan on every Linux host.
+    public static readonly bool IsAvailable;
+
     static VulkanLoaderProbe()
     {
+#if NET5_0_OR_GREATER
         AiDotNet.Tensors.Engines.NativeLibraryResolverRegistry.Register(ResolveLib);
+#endif
+        IsAvailable = Probe();
     }
 
+#if NET5_0_OR_GREATER
     private static IntPtr ResolveLib(string name, System.Reflection.Assembly asm, DllImportSearchPath? path)
     {
         if (name != Lib) return IntPtr.Zero;
@@ -40,8 +48,6 @@ internal static class VulkanLoaderProbe
 
     [DllImport(Lib)]
     private static extern int vkEnumerateInstanceVersion(out uint pApiVersion);
-
-    public static readonly bool IsAvailable = Probe();
 
     private static bool Probe()
     {
