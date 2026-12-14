@@ -361,6 +361,48 @@ public sealed class TensorArenaSuspendTests
     }
 
     [Fact]
+    public void Disposing_an_active_detached_arena_restores_what_its_activation_saved()
+    {
+        using var root = TensorArena.Create();
+        var detached = TensorArena.CreateDetached();
+        var activation = detached.Activate();
+        detached.Dispose();
+        Assert.Same(root, TensorArena.Current);
+        activation.Dispose();   // its arena is no longer current: changes nothing
+        Assert.Same(root, TensorArena.Current);
+    }
+
+    [Fact]
+    public void Disposing_a_nested_arena_skips_a_disposed_detached_arena_to_what_its_activation_saved()
+    {
+        using var root = TensorArena.Create();
+        var detached = TensorArena.CreateDetached();
+        var activation = detached.Activate();
+        var nested = TensorArena.Create();
+        detached.Dispose();   // out of order: nested is still current
+        Assert.Same(nested, TensorArena.Current);
+        nested.Dispose();
+        Assert.Same(root, TensorArena.Current);
+        activation.Dispose();
+        Assert.Same(root, TensorArena.Current);
+    }
+
+    [Fact]
+    public void Ending_an_activation_skips_a_disposed_detached_arena_it_saved()
+    {
+        using var root = TensorArena.Create();
+        var first = TensorArena.CreateDetached();
+        var firstActivation = first.Activate();
+        using var second = TensorArena.CreateDetached();
+        var secondActivation = second.Activate();
+        first.Dispose();   // not current, so it changes nothing yet
+        secondActivation.Dispose();
+        Assert.Same(root, TensorArena.Current);
+        firstActivation.Dispose();
+        Assert.Same(root, TensorArena.Current);
+    }
+
+    [Fact]
     public void An_arena_created_inside_a_suspension_is_used_and_the_outer_one_returns_after_both()
     {
         using var outer = TensorArena.Create();

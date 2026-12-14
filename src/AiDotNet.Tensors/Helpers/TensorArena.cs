@@ -551,9 +551,13 @@ public sealed class TensorArena : IDisposable
     // have restored that is not disposed (one disposed while the nested arena was current issues nothing again).
     private static TensorArena? LiveRestoreTarget(TensorArena? arena)
     {
-        while (arena is not null && arena._disposed) arena = arena._restore;
+        while (arena is not null && arena._disposed) arena = arena.Predecessor;
         return arena;
     }
+
+    // What was current before this arena: the arena its open Activate scope saved (a detached arena has no creation
+    // predecessor), else the one current when it was created.
+    private TensorArena? Predecessor => _activationPredecessor ?? _restore;
 
     private void RecordActivation()
         => Volatile.Write(ref _activatedUnder, AnySuspensionOpen ? ActiveSuspension() : null);
@@ -1855,7 +1859,7 @@ public sealed class TensorArena : IDisposable
         {
             // Restore the outer arena if nested (a suspended one stays suspended), skipping any already disposed: an
             // outer arena disposed while this one was current must not become the thread's arena again.
-            SetCurrent(LiveRestoreTarget(_restore));
+            SetCurrent(LiveRestoreTarget(Predecessor));
         }
 
         // Return large backing arrays to the cross-arena persistent pool so the
