@@ -10784,7 +10784,7 @@ public partial class DirectGpuTensorEngine
         if (typeof(T) != typeof(float) || query.Rank != 4 || key.Rank != 4 || value.Rank != 4
             || AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.DecomposeScaledDotProductAttention)
             return base.TensorScaledDotProductAttention(query, key, value);
-        return ((IEngine)this).ScaledDotProductAttention(query, key, value, null, null, out _);
+        return ScaledDotProductAttention(query, key, value, mask: null, scale: null, isCausal: false, softcap: 0.0);
     }
 
     Tensor<T> IEngine.TensorEinsum<T>(string subscripts, params Tensor<T>[] tensors)
@@ -10874,7 +10874,7 @@ public partial class DirectGpuTensorEngine
                 $"Embeddings must be a 2D tensor [vocab_size, embedding_dim]. Got rank {embeddings.Rank}.");
         if (typeof(TValue) != typeof(float)
             || (typeof(TIndex) != typeof(int) && typeof(TIndex) != typeof(byte))
-            || IsTapeActive<TValue>() || Compilation.GraphMode.IsActive
+            || Compilation.GraphMode.IsActive
             || !TryGetBackend(out var backend))
             return base.TensorEmbeddingLookup(embeddings, indices);
 
@@ -10941,6 +10941,17 @@ public partial class DirectGpuTensorEngine
                 var result = DeferTensorResult<TValue>(backend, outputBuffer.Buffer,
                     numIndices * embeddingDim, outputShape);
                 outputBuffer.RelinquishOwnership();
+                if (DifferentiableOps.IsTapeActiveForThread<TValue>())
+                {
+                    var indicesSnap = SnapshotIndicesToLongArray(indices);
+                    var indicesShapeSnap = (int[])indices._shape.Clone();
+                    DifferentiableOps.RecordUnary(
+                        "TensorEmbeddingLookup",
+                        result,
+                        embeddings,
+                        BackwardFunctions<TValue>.TensorEmbeddingLookupBackward,
+                        new object[] { indicesSnap, indicesShapeSnap, vocabSize, embeddingDim });
+                }
                 return result;
             }
         }

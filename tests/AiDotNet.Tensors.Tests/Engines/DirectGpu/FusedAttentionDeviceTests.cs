@@ -21,12 +21,13 @@ public class FusedAttentionDeviceTests : IClassFixture<DirectGpuTensorEngineTest
     private readonly DirectGpuTensorEngineTestFixture _fixture;
     public FusedAttentionDeviceTests(DirectGpuTensorEngineTestFixture fixture) => _fixture = fixture;
 
-    private IEngine GpuOrSkip()
+    private IEngine GpuOrSkip(int headDim = 64)
     {
         Skip.If(!_fixture.IsAvailable, "No DirectGpu backend available.");
-        DirectGpuTensorEngine gpu = _fixture.Engine!;
-        Skip.IfNot(gpu.GetBackend() is IFusedAttentionBackend fused && fused.SupportsFusedAttention(64),
-            "This GPU backend has no fused attention kernels for head dim 64.");
+        DirectGpuTensorEngine? gpu = _fixture.Engine;
+        Skip.If(gpu is null, "No DirectGpu engine available.");
+        Skip.IfNot(gpu.GetBackend() is IFusedAttentionBackend fused && fused.SupportsFusedAttention(headDim),
+            $"This GPU backend has no fused attention kernels for head dim {headDim}.");
         return gpu;
     }
 
@@ -89,9 +90,12 @@ public class FusedAttentionDeviceTests : IClassFixture<DirectGpuTensorEngineTest
     [InlineData(16)]
     [InlineData(32)]
     [InlineData(64)]
+    [InlineData(80)]
+    [InlineData(96)]
+    [InlineData(128)]
     public void Sdpa_MatchesCpu_EveryOption(int d)
     {
-        var gpu = GpuOrSkip();
+        var gpu = GpuOrSkip(d);
         CheckSdpa(gpu, 2, 3, 37, 37, d, null, false, 0, "plain");
         CheckSdpa(gpu, 2, 3, 37, 37, d, null, true, 0, "causal");
         CheckSdpa(gpu, 2, 3, 21, 45, d, null, true, 0, "causal Sq<Sk");

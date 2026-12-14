@@ -39450,7 +39450,7 @@ public partial class CpuEngine : ITensorLevelEngine
     /// note on the original int-snapshot pattern).
     /// </summary>
     [MethodImpl(Hot)]
-    private static long[] SnapshotIndicesToLongArray<TIndex>(Tensor<TIndex> indices)
+    private protected static long[] SnapshotIndicesToLongArray<TIndex>(Tensor<TIndex> indices)
         where TIndex : unmanaged
     {
         int n = indices.Length;
@@ -53037,7 +53037,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // path (verified for ScaledDotProductAttentionInto in #696). GraphMode falls through so the
         // primitive ops still record for autodiff.
         if (typeof(T) == typeof(float) && query.Rank == 4 && key.Rank == 4 && value.Rank == 4
-            && !GraphMode.IsActive
+            && !GraphMode.IsActive && !DifferentiableOps.IsRecording<T>()
             && !AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.DecomposeScaledDotProductAttention) // forces the old path for A/B
         {
             int b = query._shape[0], h = query._shape[1], sq = query._shape[2], dv = value._shape[3];
@@ -53045,6 +53045,9 @@ public partial class CpuEngine : ITensorLevelEngine
             ScaledDotProductAttentionInto(outT, query, key, value, 1.0 / Math.Sqrt(dk));
             return outT;
         }
+
+        if (query.Rank == 4 && key.Rank == 4 && value.Rank == 4 && DifferentiableOps.IsRecording<T>())
+            return ScaledDotProductAttention(query, key, value, mask: null, scale: null, isCausal: false, softcap: 0.0);
 
         var numOps = MathHelper.GetNumericOperations<T>();
         T scale = numOps.FromDouble(1.0 / Math.Sqrt(dk));

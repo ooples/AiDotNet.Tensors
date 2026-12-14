@@ -248,7 +248,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     private sealed class ThreadCublas
     {
         public IntPtr Handle;
-        public bool IsDeterministic;
+        public int ActiveMathMode;
         public IntPtr Stream;
         // Held for the handle's lifetime: cuBLAS keeps the raw pointer.
         public IGpuBuffer? Workspace;
@@ -3320,20 +3320,26 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// so a steady determinism setting costs at most ONE cublasSetMathMode (first GEMM after a toggle),
     /// not one per call. Called at the top of every fp32 GEMM entry point.
     /// </summary>
+    private int ResolveDesiredGemmMathMode()
+        => _ccMajor >= 8 && !GpuDeterminism.IsActive && CudaDispatchPolicy.AllowTF32
+            ? CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH
+            : CuBlasNative.CUBLAS_PEDANTIC_MATH;
+
     private void ApplyDeterministicGemmMathMode()
     {
         // Without cuBLAS there is no handle: the generated fallback is strict FP32 in every mode.
         if (!IsCublasAvailable) return;
         // Operate on THIS thread's handle + its tracked mode (the ThreadCublas is created in the current
-        // determinism mode, so this only fires on an actual toggle after creation).
-        var tc = (_threadCublas ??= new ThreadLocal<ThreadCublas>(CreateThreadCublas, trackAllValues: true)).Value!;
-        bool wantDeterministic = GpuDeterminism.IsActive;
-        if (wantDeterministic == tc.IsDeterministic) return;
-        int mode = wantDeterministic ? CuBlasNative.CUBLAS_PEDANTIC_MATH : _initGemmMathMode;
+        // determinism/TF32 mode, so this only fires on an actual toggle after creation).
+        var local = _threadCublas ??= new ThreadLocal<ThreadCublas>(CreateThreadCublas, trackAllValues: true);
+        var tc = local.Value;
+        if (tc is null) return;
+        int mode = ResolveDesiredGemmMathMode();
+        if (mode == tc.ActiveMathMode) return;
         CuBlasNative.CheckCublasStatus(
             CuBlasNative.cublasSetMathMode(tc.Handle, mode),
-            "cublasSetMathMode(determinism)");
-        tc.IsDeterministic = wantDeterministic;
+            "cublasSetMathMode(policy)");
+        tc.ActiveMathMode = mode;
     }
 
     public void Gemm(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int M, int N, int K, float alpha = 1.0f, float beta = 0.0f)
@@ -4186,7 +4192,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         // An autocast route passes the compute type of the state it read (autocastCompute), not a second read of it.
         if (autocastCompute < 0) autocastCompute = GemmAutocastComputeType;
         var compute = autocastCompute is int autocast and not 0 ? (CublasComputeType)autocast
-            : !GpuDeterminism.IsActive && _initGemmMathMode == CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH
+            : ResolveDesiredGemmMathMode() == CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH
                 ? CublasComputeType.Float32FastTf32 : CublasComputeType.Float32;
         return lt.TryMatmulColumnMajor(transA, transB, m, n, k, a, lda, b, ldb, d, ldd, alpha, beta, compute,
             workspace.Handle, (ulong)CublasWorkspaceFloats * sizeof(float), _stream) == CublasStatus.Success;
@@ -7611,8 +7617,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         EnsureContextCurrent();
         CuBlasNative.CheckCublasStatus(CuBlasNative.cublasCreate(out var h), "cublasCreate(per-thread)");
         CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetStream(h, _stream), "cublasSetStream(per-thread)");
-        bool det = GpuDeterminism.IsActive;
-        int initMode = det ? CuBlasNative.CUBLAS_PEDANTIC_MATH : _initGemmMathMode;
+        int initMode = ResolveDesiredGemmMathMode();
         CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetMathMode(h, initMode), "cublasSetMathMode(per-thread)");
         IGpuBuffer? workspace = null;
         try
@@ -7645,7 +7650,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         IGpuBuffer? skinnyCounters = workspace is null ? null : AllocateBuffer(SkinnyCounterSlots);
         var created = new ThreadCublas
         {
-            Handle = h, IsDeterministic = det, Stream = _stream, Workspace = workspace, SkinnyCounters = skinnyCounters,
+            Handle = h, ActiveMathMode = initMode, Stream = _stream, Workspace = workspace, SkinnyCounters = skinnyCounters,
         };
         _allThreadCublas.Enqueue(created);
         return created;
