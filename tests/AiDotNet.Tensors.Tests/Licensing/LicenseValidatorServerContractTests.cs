@@ -139,6 +139,7 @@ public class LicenseValidatorServerContractTests
         finally
         {
             EphemeralSeatRenewal.Stop(id);
+            EphemeralSeatRenewal.ClearDenial(id);
         }
     }
 

@@ -121,7 +121,9 @@ public sealed class LicenseValidator
         {
             if (_cached is not null
                 && _cached.Status == LicenseKeyStatus.Active
-                && _cached.ValidatedAt + _licenseKey.OfflineGracePeriod > DateTimeOffset.UtcNow)
+                && _cached.ValidatedAt + _licenseKey.OfflineGracePeriod > DateTimeOffset.UtcNow
+                // A background seat renewal was denied: the cached Active is stale, ask the server again.
+                && !EphemeralSeatRenewal.TryGetDenial(_licenseKey, out _))
             {
                 return _cached;
             }
@@ -150,6 +152,8 @@ public sealed class LicenseValidator
             // AIDN-* key — mint + cache a fresh machine-bound offline aidn2 token, so this key keeps working
             // (with correct caps, still revocable) the next time the server is unreachable. Best-effort:
             // never blocks or throws into this result.
+            // The server accepts the key again: a denial an earlier background renewal recorded no longer applies.
+            EphemeralSeatRenewal.ClearDenial(_licenseKey);
             TensorsOnlineLicenseServices.RefreshInBackground(
                 _licenseKey.ServerUrl ?? DefaultServerUrl,
                 _licenseKey.Key,
@@ -166,6 +170,17 @@ public sealed class LicenseValidator
     // (a stale cache) or ValidationPending (no cache).
     private LicenseValidationResult AfterOutage()
     {
+        // The server denied this key's seat renewal and cannot be reached to say otherwise: that denial is the
+        // latest verdict, so neither the cached Active nor its grace window may outlive it.
+        if (EphemeralSeatRenewal.TryGetDenial(_licenseKey, out var renewalDenial))
+        {
+            return Cache(new LicenseValidationResult(
+                renewalDenial,
+                tier: null, expiresAt: null, validatedAt: DateTimeOffset.UtcNow,
+                message: "The license server denied this machine's seat renewal (" + renewalDenial + ").",
+                capabilities: null));
+        }
+
         lock (_cacheLock)
         {
             if (_cached is not null
@@ -452,7 +467,9 @@ public sealed class LicenseValidator
                 string? signature = root.TryGetProperty("signature", out var sigEl) ? sigEl.GetString() : null;
                 string? expiresRaw = root.TryGetProperty("expires_at", out var expRaw) ? expRaw.GetString() : null;
                 bool ok = LicenseResponseVerifier.Verify(
-                    nonce ?? string.Empty, statusStr ?? ToWireStatus(status), tier, expiresRaw, caps, signature);
+                    // The status the result will carry, whichever field it came from: an unsigned "valid" added to a
+                    // response signed with another status cannot change what is returned.
+                    nonce ?? string.Empty, ToWireStatus(status), tier, expiresRaw, caps, signature);
                 if (!ok)
                 {
                     return new LicenseValidationResult(

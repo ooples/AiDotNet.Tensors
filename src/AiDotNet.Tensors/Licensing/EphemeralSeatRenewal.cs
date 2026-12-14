@@ -21,6 +21,11 @@ internal static class EphemeralSeatRenewal
 
     private static readonly ConcurrentDictionary<string, Renewal> Renewals = new(StringComparer.Ordinal);
 
+    // Definitive denials a background renewal received, by renewal id. Every validator of the key consults them
+    // before it reuses a cached Active result or falls back to a grace window, so a seat lost in the background is
+    // not hidden behind a cached Active. A later successful online validation clears the denial.
+    private static readonly ConcurrentDictionary<string, LicenseKeyStatus> Denials = new(StringComparer.Ordinal);
+
     static EphemeralSeatRenewal()
     {
         AppDomain.CurrentDomain.ProcessExit += (_, _) => StopAll();
@@ -34,7 +39,7 @@ internal static class EphemeralSeatRenewal
         if (licenseKey.ServerUrl is { } url && url.Trim().Length == 0) return; // offline-only: no server seat
 
         // A fresh validator per renewal, so its cached result cannot answer instead of the server.
-        Track(RenewalId(licenseKey), () => new LicenseValidator(licenseKey).Validate().Status, RenewalInterval);
+        Track(RenewalIdFor(licenseKey), () => new LicenseValidator(licenseKey).Validate().Status, RenewalInterval);
     }
 
     /// <summary>Starts a renewal under <paramref name="id"/>; false when one is already running.</summary>
@@ -69,6 +74,25 @@ internal static class EphemeralSeatRenewal
 
     internal static bool IsTracked(string id) => Renewals.ContainsKey(id);
 
+    /// <summary>The definitive denial a background renewal of <paramref name="licenseKey"/> received, if any.</summary>
+    internal static bool TryGetDenial(AiDotNetTensorsLicenseKey licenseKey, out LicenseKeyStatus status)
+    {
+        if (licenseKey is null) throw new ArgumentNullException(nameof(licenseKey));
+        status = default;
+        return !Denials.IsEmpty && Denials.TryGetValue(RenewalIdFor(licenseKey), out status);
+    }
+
+    /// <summary>Forgets a recorded renewal denial: the server has since accepted the key.</summary>
+    internal static void ClearDenial(AiDotNetTensorsLicenseKey licenseKey)
+    {
+        if (licenseKey is null) throw new ArgumentNullException(nameof(licenseKey));
+        if (!Denials.IsEmpty) ClearDenial(RenewalIdFor(licenseKey));
+    }
+
+    internal static void ClearDenial(string id) => Denials.TryRemove(id, out _);
+
+    internal static bool IsDenied(string id) => Denials.ContainsKey(id);
+
     /// <summary>Runs one renewal of <paramref name="id"/> now (tests); false when none is tracked or one is running.</summary>
     internal static bool RenewNow(string id) => Renewals.TryGetValue(id, out var renewal) && renewal.Renew();
 
@@ -83,7 +107,7 @@ internal static class EphemeralSeatRenewal
     }
 
     // The key itself is never part of an id that could be logged: only its hash.
-    private static string RenewalId(AiDotNetTensorsLicenseKey licenseKey)
+    internal static string RenewalIdFor(AiDotNetTensorsLicenseKey licenseKey)
     {
         byte[] hash;
         using (var sha = System.Security.Cryptography.SHA256.Create())
@@ -146,6 +170,7 @@ internal static class EphemeralSeatRenewal
                 {
                     System.Diagnostics.Trace.TraceWarning(
                         "EphemeralSeatRenewal: the license server denied the seat renewal (" + status + "); renewal stopped.");
+                    Denials[_id] = status;
                     Stop(_id);
                 }
 
