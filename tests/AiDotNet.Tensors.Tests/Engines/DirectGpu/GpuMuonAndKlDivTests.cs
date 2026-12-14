@@ -9,7 +9,7 @@ using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace AiDotNet.Tensors.Tests.Engines;
+namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 
 [Collection("GPU")]
 public sealed class GpuMuonAndKlDivTests
@@ -18,20 +18,15 @@ public sealed class GpuMuonAndKlDivTests
 
     public GpuMuonAndKlDivTests(ITestOutputHelper output) => _output = output;
 
+    // Null only when this machine has no GPU backend. A backend that fails to initialize throws here: a GPU lane must
+    // report that failure, not skip the comparison as if the device were absent.
     private static DirectGpuTensorEngine? TryCreateGpuEngine()
     {
-        try
-        {
-            var gpu = new DirectGpuTensorEngine();
-            if (gpu.SupportsGpu && gpu.GetBackend() is not null)
-                return gpu;
-            gpu.Dispose();
-            return null;
-        }
-        catch
-        {
-            return null;
-        }
+        var gpu = new DirectGpuTensorEngine();
+        if (gpu.SupportsGpu && gpu.GetBackend() is not null)
+            return gpu;
+        gpu.Dispose();
+        return null;
     }
 
     private static Tensor<float> CreateDeterministicTensor(int[] shape, int seed, float scale = 0.5f)

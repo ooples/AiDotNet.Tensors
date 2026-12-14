@@ -5,7 +5,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.Metal;
 
 public sealed partial class MetalBackend : IFusedKlDivLossBackend
 {
-    private const string FusedKlDivSource = @"
+    internal const string FusedKlDivSource = @"
 #include <metal_stdlib>
 using namespace metal;
 
