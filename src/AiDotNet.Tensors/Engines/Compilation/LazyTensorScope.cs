@@ -16,6 +16,7 @@ namespace AiDotNet.Tensors.Engines.Compilation;
 internal sealed class LazyTensorScope : IDisposable
 {
     private readonly LazyTensorScope? _parent;
+    private readonly IDisposable? _arenaSuspension;
     private readonly List<ILazyNode> _nodes = new();
     private readonly TensorStorageLeaseSet _storageLeases = new();
     private IEngine _engine;
@@ -35,6 +36,13 @@ internal sealed class LazyTensorScope : IDisposable
         _parent = parent;
         _traceKind = traceKind;
         _isProbe = isProbe;
+        // A plan compiled from this trace is replayed for as long as it is cached, so every buffer the trace and the
+        // compile allocate is plan state, not the caller's per-step scratch. Rented from a caller's arena, those
+        // buffers came back to the next rents after its Reset: the plan's replay output and activations were
+        // overwritten by unrelated work (CompiledModelCache's training path already suspended for this reason).
+        // Compatibility scopes realize eagerly into the caller's flow and keep its arena.
+        if (traceKind != GraphTraceKind.Compatibility)
+            _arenaSuspension = Helpers.TensorArena.Suspend();
         // Default to AiDotNetEngine.Current; the first op recorded into the
         // scope will rebind via BindEngineIfUnset to the engine instance the
         // user actually invoked the op on. This matters because the global
@@ -1103,6 +1111,7 @@ internal sealed class LazyTensorScope : IDisposable
             if (ReferenceEquals(GraphMode.Current, this))
                 GraphMode.SetCurrent(_parent);
             _storageLeases.Dispose();
+            _arenaSuspension?.Dispose();
         }
     }
 }
