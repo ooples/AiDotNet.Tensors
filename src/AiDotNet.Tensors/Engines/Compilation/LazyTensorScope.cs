@@ -16,6 +16,7 @@ namespace AiDotNet.Tensors.Engines.Compilation;
 internal sealed class LazyTensorScope : IDisposable
 {
     private readonly LazyTensorScope? _parent;
+    private readonly IDisposable? _arenaSuspension;
     private readonly List<ILazyNode> _nodes = new();
     private readonly TensorStorageLeaseSet _storageLeases = new();
     private IEngine _engine;
@@ -47,6 +48,15 @@ internal sealed class LazyTensorScope : IDisposable
         // CPU-tensor BatchNorm path.
         _engine = AiDotNetEngine.Current;
         _engineExplicitlyBound = false;
+        // A plan compiled from this trace is replayed for as long as it is cached, so every buffer the trace and the
+        // compile allocate is plan state, not the caller's per-step scratch. Rented from a caller's arena, those
+        // buffers came back to the next rents after its Reset: the plan's replay output and activations were
+        // overwritten by unrelated work (CompiledModelCache's training path already suspended for this reason). The
+        // suspension is sealed: an arena the traced callback opens itself is hidden too, since it is reset or disposed
+        // before the plan stops using what it rented. Compatibility scopes realize eagerly into the caller's flow and
+        // keep its arena. Opened last, so a constructor that throws (engine initialization) leaves no suspension behind.
+        if (traceKind != GraphTraceKind.Compatibility)
+            _arenaSuspension = Helpers.TensorArena.Suspend(sealedScope: true);
     }
 
     /// <summary>
@@ -1079,6 +1089,8 @@ internal sealed class LazyTensorScope : IDisposable
         if (_disposed) return;
         _disposed = true;
 
+        // The trace's arena suspension ends with the scope, after everything below.
+        using var arenaSuspension = _arenaSuspension;
         try
         {
             // Compatibility scopes retain the historical lazy-evaluation
