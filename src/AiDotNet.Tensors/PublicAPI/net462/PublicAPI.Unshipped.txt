@@ -25,3 +25,21 @@ static AiDotNet.Tensors.Engines.OpenClNative.clEnqueueReadBuffer(System.IntPtr c
 *REMOVED*static extern AiDotNet.Tensors.Engines.OpenClNative.clEnqueueWriteBuffer(System.IntPtr commandQueue, System.IntPtr buffer, uint blockingWrite, System.UIntPtr offset, System.UIntPtr size, System.IntPtr ptr, uint numEventsInWaitList, System.IntPtr[]! eventWaitList, out System.IntPtr evt) -> AiDotNet.Tensors.Engines.OpenClNative.ClError
 static AiDotNet.Tensors.Engines.OpenClNative.clEnqueueWriteBuffer(System.IntPtr commandQueue, System.IntPtr buffer, uint blockingWrite, System.UIntPtr offset, System.UIntPtr size, System.IntPtr ptr, uint numEventsInWaitList, System.IntPtr[]! eventWaitList, out System.IntPtr evt) -> AiDotNet.Tensors.Engines.OpenClNative.ClError
 AiDotNet.Tensors.Engines.Compilation.Codegen.CudaGraph.CudaGraphTreePool.SharedArenaHandle.get -> System.IntPtr
+AiDotNet.Tensors.Engines.CpuReducedPrecision
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.AmxBf16 = 6 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.Avx2Bf16 = 2 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.Avx2F16c = 3 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.Avx512Bf16 = 4 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.Avx512F16c = 5 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.Managed = 1 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.None = 0 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.Describe() -> string!
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.GetKernel(AiDotNet.Tensors.Engines.Gpu.PrecisionMode precision) -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAmxBf16.get -> bool
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAvx2Fma.get -> bool
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAvx512Bf16.get -> bool
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAvx512F.get -> bool
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAvx512Fp16.get -> bool
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasF16c.get -> bool
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.IsFasterThanFloat32(AiDotNet.Tensors.Engines.Gpu.PrecisionMode precision) -> bool

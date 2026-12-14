@@ -561,4 +561,37 @@ internal sealed class X64Assembler
     internal void VbroadcastSdZ(int dst, int baseReg, int disp32) => EvexMemDisp32(Map0F38, Pp66, 1, 0x19, dst, baseReg, disp32);
     /// <summary>vbroadcastss zmm, [base+disp32]. EVEX.512.66.0F38.W0 18.</summary>
     internal void VbroadcastSsZ(int dst, int baseReg, int disp32) => EvexMemDisp32(Map0F38, Pp66, 0, 0x18, dst, baseReg, disp32);
+
+    // ── Reduced-precision GEMM kernels: BF16/FP16 widening loads, EVEX BF16 dot product, xgetbv ──
+
+    /// <summary>vpmovzxwd ymm, [base+disp32]: eight u16 to eight u32. VEX.256.66.0F38.WIG 33.</summary>
+    internal void VpmovzxwdLoadD32(int dst, int baseReg, int disp32) => VexMemDisp32(Map0F38, Pp66, 0, 1, 0x33, dst, baseReg, disp32);
+    /// <summary>vcvtph2ps ymm, [base+disp32]: eight FP16 to eight FP32 (F16C). VEX.256.66.0F38.W0 13.</summary>
+    internal void Vcvtph2psLoadD32(int dst, int baseReg, int disp32) => VexMemDisp32(Map0F38, Pp66, 0, 1, 0x13, dst, baseReg, disp32);
+    /// <summary>vcvtps2ph [base+disp32], ymm, imm8: eight FP32 to eight FP16 (F16C). VEX.256.66.0F3A.W0 1D /r ib.</summary>
+    internal void Vcvtps2phStoreD32(int baseReg, int disp32, int src, byte imm)
+    {
+        VexMemDisp32(3, Pp66, 0, 1, 0x1D, src, baseReg, disp32);
+        B(imm);
+    }
+    /// <summary>vcvtph2ps zmm, [base+disp32]: sixteen FP16 to sixteen FP32 (AVX-512F). EVEX.512.66.0F38.W0 13.</summary>
+    internal void Vcvtph2psLoadZ(int dst, int baseReg, int disp32) => EvexMemDisp32(Map0F38, Pp66, 0, 0x13, dst, baseReg, disp32);
+    /// <summary>vdpbf16ps zmm, zmm, zmm over zmm0-31 (AVX-512-BF16). EVEX.512.F3.0F38.W0 52.</summary>
+    internal void Vdpbf16psZ(int dst, int s1, int s2) => EvexRR(Map0F38, PpF3, 0, 0x52, dst, s1, s2);
+    /// <summary>mov r64, [base+disp8].</summary>
+    internal void MovRegMem(int dst, int baseReg, sbyte disp8)
+    {
+        byte rex = (byte)(0x48 | (((dst >> 3) & 1) << 2) | ((baseReg >> 3) & 1));
+        B(rex, 0x8B, (byte)(0x40 | ((dst & 7) << 3) | (baseReg & 7)));
+        if ((baseReg & 7) == 4) _code.Add(0x24);
+        _code.Add((byte)disp8);
+    }
+    /// <summary>vpand ymm, ymm, ymm. VEX.256.66.0F.WIG DB.</summary>
+    internal void Vpand(int dst, int s1, int s2) => VexRR(Map0F, Pp66, 0, 1, 0xDB, dst, s1, s2);
+    /// <summary>vpcmpeqd ymm, ymm, ymm (all ones when s1 == s2). VEX.256.66.0F.WIG 76.</summary>
+    internal void Vpcmpeqd(int dst, int s1, int s2) => VexRR(Map0F, Pp66, 0, 1, 0x76, dst, s1, s2);
+    /// <summary>xgetbv (reads XCR[ecx] into edx:eax). 0F 01 D0.</summary>
+    internal void Xgetbv() => B(0x0F, 0x01, 0xD0);
+    /// <summary>xor ecx, ecx.</summary>
+    internal void XorEcxEcx() => B(0x31, 0xC9);
 }
