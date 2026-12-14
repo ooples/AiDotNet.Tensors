@@ -216,11 +216,16 @@ public partial class CpuEngine
     internal const int LookupTableGemvBackwardTileElements = 1 << 22;
 
     // The same adjoint as engine ops, so a createGraph backward records how each gradient depends on the operands and the
-    // upstream gradient (a second derivative needs that path). Rows go in tiles of at most
-    // LookupTableGemvBackwardTileElements decoded weights, so the compressed matrix is never expanded whole. In a tile,
-    // W[m, k] = cb[idx(m, k / vecDim), k % vecDim] is gathered from the codebook: dx += (g * s) W, ds = g * (W x), and
-    // dcb += the outer product (g * s) x scattered back through W's gather (duplicates summed in float for Half and
-    // BFloat16). The gather map and W are built only for the gradients requested.
+    // upstream gradient (a second derivative needs that path). With W[m, k] = cb[idx(m, k / vecDim), k % vecDim]:
+    // dx = (g * s) W, ds = g * (W x) and dcb[c, d] = sum over (m, t) with idx(m, t) = c of (g * s)[m] x[t * vecDim + d].
+    // Every gradient element comes out of ONE reduction (a matmul or a scatter, both of which sum low-precision types in
+    // float), so a Half or BFloat16 gradient is rounded once, not once per tile or per product:
+    //   dx goes in COLUMN tiles of W: each dx[k] is a whole column, summed over every row in one matmul;
+    //   ds goes in ROW tiles of W: each ds[m] is a whole row;
+    //   dcb never forms the products (g * s)[m] x[k], which can overflow T before they cancel: the scales are first
+    //   scattered by code, A[c, t] = sum over m with idx(m, t) = c of (g * s)[m], and dcb = A X with X = x as
+    //   [groups, vecDim], one matmul.
+    // No tile holds more than LookupTableGemvBackwardTileElements decoded weights, so W is never expanded whole.
     private static void LookupTableGemvBackwardRecorded<T>(
         Tensor<T> gradOutput, Tensor<T> input, Tensor<T> codebook, Tensor<T> rowScales, byte[] indices,
         int outFeatures, int inFeatures, int vecDim, int numGroups,
@@ -228,64 +233,91 @@ public partial class CpuEngine
         IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
         int codebookLength = codebook.Length;
-        int tileRows = Math.Max(1, Math.Min(outFeatures, LookupTableGemvBackwardTileElements / inFeatures));
+        int codebookSize = codebookLength / vecDim;
         var codebookFlat = engine.Reshape(codebook, new[] { codebookLength });
         var x = engine.Reshape(input, new[] { inFeatures });
         var g = engine.Reshape(gradOutput, new[] { outFeatures });
         var gs = engine.TensorMultiply(g, rowScales);
-        bool needWeights = needInput || needScales;
 
-        Tensor<T>? dx = null, dcb = null;
-        var dsTiles = needScales ? new List<Tensor<T>>() : null;
-        for (int start = 0; start < outFeatures; start += tileRows)
+        if (needInput)
         {
-            int rows = Math.Min(tileRows, outFeatures - start);
-            int count = rows * inFeatures;
-            var gather = new int[count];
-            for (int r = 0; r < rows; r++)
+            int tileColumns = Math.Max(1, Math.Min(inFeatures, LookupTableGemvBackwardTileElements / outFeatures));
+            var gsRow = engine.Reshape(gs, new[] { 1, outFeatures });
+            var dxTiles = new List<Tensor<T>>();
+            for (int start = 0; start < inFeatures; start += tileColumns)
             {
-                int rowBase = (start + r) * numGroups;
-                for (int k = 0; k < inFeatures; k++)
-                {
-                    int t = k / vecDim;
-                    gather[r * inFeatures + k] = indices[rowBase + t] * vecDim + (k - t * vecDim);
-                }
+                int columns = Math.Min(tileColumns, inFeatures - start);
+                var weights = GatherLookupWeights(engine, codebookFlat, indices, 0, outFeatures, start, columns,
+                    numGroups, vecDim);
+                dxTiles.Add(engine.Reshape(engine.TensorMatMul(gsRow, weights), new[] { columns }));
             }
-            var gatherIndices = new Tensor<int>(gather, new[] { count });
-            var gsTile = rows == outFeatures ? gs : engine.TensorNarrow(gs, 0, start, rows);
-
-            if (needWeights)
-            {
-                var weights = engine.Reshape(engine.TensorTake(codebookFlat, gatherIndices), new[] { rows, inFeatures });
-                if (needInput)
-                {
-                    var part = engine.Reshape(engine.TensorMatMul(engine.Reshape(gsTile, new[] { 1, rows }), weights), new[] { inFeatures });
-                    dx = dx is null ? part : engine.TensorAdd(dx, part);
-                }
-                if (dsTiles is not null)
-                {
-                    var gTile = rows == outFeatures ? g : engine.TensorNarrow(g, 0, start, rows);
-                    var wx = engine.Reshape(engine.TensorMatMul(weights, engine.Reshape(x, new[] { inFeatures, 1 })), new[] { rows });
-                    dsTiles.Add(engine.TensorMultiply(gTile, wx));
-                }
-            }
-            if (needCodebook)
-            {
-                var outer = engine.TensorMatMul(engine.Reshape(gsTile, new[] { rows, 1 }), engine.Reshape(x, new[] { 1, inFeatures }));
-                dcb = engine.TensorIndexAdd(dcb ?? new Tensor<T>(new[] { codebookLength }), 0, gatherIndices,
-                    engine.Reshape(outer, new[] { count }));
-            }
+            var dx = dxTiles.Count == 1 ? dxTiles[0] : engine.TensorConcatenate(dxTiles.ToArray(), 0);
+            DifferentiableOps.AccumulateGrad(grads, input, engine.Reshape(dx, (int[])input._shape.Clone()), engine);
         }
 
-        if (dx is not null)
-            DifferentiableOps.AccumulateGrad(grads, input, engine.Reshape(dx, (int[])input._shape.Clone()), engine);
-        if (dsTiles is not null)
+        if (needScales)
         {
+            int tileRows = Math.Max(1, Math.Min(outFeatures, LookupTableGemvBackwardTileElements / inFeatures));
+            var xColumn = engine.Reshape(x, new[] { inFeatures, 1 });
+            var dsTiles = new List<Tensor<T>>();
+            for (int start = 0; start < outFeatures; start += tileRows)
+            {
+                int rows = Math.Min(tileRows, outFeatures - start);
+                var weights = GatherLookupWeights(engine, codebookFlat, indices, start, rows, 0, inFeatures,
+                    numGroups, vecDim);
+                var wx = engine.Reshape(engine.TensorMatMul(weights, xColumn), new[] { rows });
+                var gTile = rows == outFeatures ? g : engine.TensorNarrow(g, 0, start, rows);
+                dsTiles.Add(engine.TensorMultiply(gTile, wx));
+            }
             var ds = dsTiles.Count == 1 ? dsTiles[0] : engine.TensorConcatenate(dsTiles.ToArray(), 0);
             DifferentiableOps.AccumulateGrad(grads, rowScales, ds, engine);
         }
-        if (dcb is not null)
+
+        if (needCodebook)
+        {
+            // One entry per stored index: (m, t) -> the row it scales and the (code, group) slot it lands in.
+            int pairs = outFeatures * numGroups;
+            var rowOf = new int[pairs];
+            var slotOf = new int[pairs];
+            for (int m = 0; m < outFeatures; m++)
+            {
+                int rowBase = m * numGroups;
+                for (int t = 0; t < numGroups; t++)
+                {
+                    rowOf[rowBase + t] = m;
+                    slotOf[rowBase + t] = indices[rowBase + t] * numGroups + t;
+                }
+            }
+            var scalesPerPair = engine.TensorTake(gs, new Tensor<int>(rowOf, new[] { pairs }));
+            var byCode = engine.TensorIndexAdd(new Tensor<T>(new[] { codebookSize * numGroups }), 0,
+                new Tensor<int>(slotOf, new[] { pairs }), scalesPerPair);
+            // The last group may be partial (inFeatures not a multiple of vecDim): its missing inputs are zeros.
+            int padded = numGroups * vecDim;
+            var xGroups = padded == inFeatures ? x
+                : engine.TensorConcatenate(new[] { x, new Tensor<T>(new[] { padded - inFeatures }) }, 0);
+            var dcb = engine.TensorMatMul(engine.Reshape(byCode, new[] { codebookSize, numGroups }),
+                engine.Reshape(xGroups, new[] { numGroups, vecDim }));
             DifferentiableOps.AccumulateGrad(grads, codebook, engine.Reshape(dcb, (int[])codebook._shape.Clone()), engine);
+        }
+    }
+
+    // W[firstRow .. firstRow + rows, firstColumn .. firstColumn + columns], gathered from the codebook by a recorded take.
+    private static Tensor<T> GatherLookupWeights<T>(IEngine engine, Tensor<T> codebookFlat, byte[] indices,
+        int firstRow, int rows, int firstColumn, int columns, int numGroups, int vecDim)
+    {
+        var gather = new int[rows * columns];
+        for (int r = 0; r < rows; r++)
+        {
+            int rowBase = (firstRow + r) * numGroups;
+            for (int c = 0; c < columns; c++)
+            {
+                int k = firstColumn + c;
+                int t = k / vecDim;
+                gather[r * columns + c] = indices[rowBase + t] * vecDim + (k - t * vecDim);
+            }
+        }
+        return engine.Reshape(engine.TensorTake(codebookFlat, new Tensor<int>(gather, new[] { gather.Length })),
+            new[] { rows, columns });
     }
 
     [ScalarKernel("Backward of a small decode GEMV, widened to double once per element so every T sums exactly alike.")]

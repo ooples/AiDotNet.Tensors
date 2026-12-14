@@ -701,75 +701,81 @@ public sealed partial class CudaBackend
     public void DestroyCapturedGraph(IntPtr graphExec)
     {
         if (graphExec == IntPtr.Zero) return;
-        // A plan can outlive the engine it captured on (a thread-cached compiled training step disposed after its
-        // model's engine was): cuCtxDestroy already reclaimed the graph with the context, and touching the dead
-        // context threw "cuStreamSynchronize (graph destroy) failed: Invalid context" out of plan disposal.
-        // Checked under the lifecycle lock so a concurrent context destroy cannot land between check and use.
-        // The graph's direct-PTX pins are released only after that lock is let go: _directPtxLock is held while a
-        // program builds, and a build allocates, which drains finalized frees under ContextLifecycleLock. Taking
+        // The graph's direct-PTX pins are released only after the lifecycle lock is let go: _directPtxLock is held while
+        // a program builds, and a build allocates, which drains finalized frees under ContextLifecycleLock. Taking
         // _directPtxLock while still holding the lifecycle lock inverted that order and deadlocked an autotune's
         // timing-graph destroy against a concurrent declared-program build.
         bool releasePins = false;
         try
         {
-            lock (ContextLifecycleLock)
-            {
-                if (!IsLiveContext(_cudaContext, _contextGeneration))
-                {
-                    releasePins = true;
-                    return;
-                }
-                // A context the circuit breaker found corrupted is not called into at all, not even to wait: only the
-                // tracking goes (see below), and the context's memory goes with the process.
-                if (AiDotNetEngine.GpuCircuitBroken)
-                {
-                    ForgetCapturedGraph(graphExec);
-                    return;
-                }
-                using var _ = PushContext();
-                System.Runtime.ExceptionServices.ExceptionDispatchInfo? waitFailure = null;
-                try
-                {
-                    CuBlasNative.CheckCudaResult(
-                        CudaNativeBindings.cuStreamSynchronize(_stream),
-                        "cuStreamSynchronize (graph destroy)");
-                }
-                catch (Exception ex)
-                {
-                    waitFailure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
-                }
-
-                // Destroyed and unpinned even when the wait failed: the caller has already let go of the handle, so
-                // nothing else would ever destroy this graph or release what it pins. Not on a context the circuit
-                // breaker found corrupted, where any native call can fault: only the tracking goes, and the context's
-                // memory goes with the process, as the breaker itself leaves it.
-                if (AiDotNetEngine.GpuCircuitBroken)
-                {
-                    ForgetCapturedGraph(graphExec);
-                }
-                else
-                {
-                    try
-                    {
-                        var destroyed = CudaNativeBindings.cuGraphExecDestroy(graphExec);
-                        // The failed wait is the error reported; a destroy failing after it is only traced.
-                        if (waitFailure is null) CuBlasNative.CheckCudaResult(destroyed, "cuGraphExecDestroy");
-                        else if (destroyed != CudaResult.Success)
-                            System.Diagnostics.Trace.TraceWarning("cuGraphExecDestroy returned " + destroyed + " after a failed wait.");
-                    }
-                    finally
-                    {
-                        releasePins = true;
-                        RetireGraphMemoryPool(graphExec);
-                    }
-                }
-
-                waitFailure?.Throw();
-            }
+            DestroyCapturedGraphUnderLifecycleLock(graphExec, ref releasePins);
         }
         finally
         {
             if (releasePins) ReleaseDirectPtxGraphPins(graphExec);
+        }
+    }
+
+    // Everything of DestroyCapturedGraph but the pin release, which it reports through releasePins.
+    private void DestroyCapturedGraphUnderLifecycleLock(IntPtr graphExec, ref bool releasePins)
+    {
+        // A plan can outlive the engine it captured on (a thread-cached compiled training step disposed after its
+        // model's engine was): cuCtxDestroy already reclaimed the graph with the context, and touching the dead
+        // context threw "cuStreamSynchronize (graph destroy) failed: Invalid context" out of plan disposal.
+        // Checked under the lifecycle lock so a concurrent context destroy cannot land between check and use.
+        lock (ContextLifecycleLock)
+        {
+            if (!IsLiveContext(_cudaContext, _contextGeneration))
+            {
+                releasePins = true;
+                return;
+            }
+            // A context the circuit breaker found corrupted is not called into at all, not even to wait: only the
+            // tracking goes (see below), and the context's memory goes with the process.
+            if (AiDotNetEngine.GpuCircuitBroken)
+            {
+                ForgetCapturedGraph(graphExec);
+                return;
+            }
+            using var _ = PushContext();
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo? waitFailure = null;
+            try
+            {
+                CuBlasNative.CheckCudaResult(
+                    CudaNativeBindings.cuStreamSynchronize(_stream),
+                    "cuStreamSynchronize (graph destroy)");
+            }
+            catch (Exception ex)
+            {
+                waitFailure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+            }
+
+            // Destroyed and unpinned even when the wait failed: the caller has already let go of the handle, so
+            // nothing else would ever destroy this graph or release what it pins. Not on a context the circuit
+            // breaker found corrupted, where any native call can fault: only the tracking goes, and the context's
+            // memory goes with the process, as the breaker itself leaves it.
+            if (AiDotNetEngine.GpuCircuitBroken)
+            {
+                ForgetCapturedGraph(graphExec);
+            }
+            else
+            {
+                try
+                {
+                    var destroyed = CudaNativeBindings.cuGraphExecDestroy(graphExec);
+                    // The failed wait is the error reported; a destroy failing after it is only traced.
+                    if (waitFailure is null) CuBlasNative.CheckCudaResult(destroyed, "cuGraphExecDestroy");
+                    else if (destroyed != CudaResult.Success)
+                        System.Diagnostics.Trace.TraceWarning("cuGraphExecDestroy returned " + destroyed + " after a failed wait.");
+                }
+                finally
+                {
+                    releasePins = true;
+                    RetireGraphMemoryPool(graphExec);
+                }
+            }
+
+            waitFailure?.Throw();
         }
     }
 

@@ -442,9 +442,75 @@ public sealed class LookupTableGemvTests
     }
 
     [Fact]
+    public void CpuEngine_LookupTableGemv_HalfInputGradientCancelsAcrossTilesWithAndWithoutCreateGraph()
+    {
+        // 4096 inputs and more rows than one row tile holds: the scales 4096, 1, 0 ..., -4096 sum to 1 in every column.
+        // Rounding a partial sum to Half (4097 -> 4096) before the last row cancels it would return 0.
+        const int inFeatures = 4096;
+        int outFeatures = CpuEngine.LookupTableGemvBackwardTileElements / inFeatures + 1;
+        var scaleValues = new Half[outFeatures];
+        scaleValues[0] = (Half)4096f;
+        scaleValues[1] = (Half)1f;
+        scaleValues[outFeatures - 1] = (Half)(-4096f);
+        var ones = new Half[inFeatures];
+        for (int i = 0; i < inFeatures; i++) ones[i] = (Half)1f;
+        foreach (bool createGraph in new[] { false, true })
+        {
+            var cpu = new CpuEngine();
+            var input = new Tensor<Half>((Half[])ones.Clone(), new[] { inFeatures });
+            var indices = new Tensor<byte>(new byte[outFeatures * inFeatures], new[] { outFeatures, inFeatures });
+            var codebook = new Tensor<Half>(new[] { (Half)1f }, new[] { 1 });
+            var scales = new Tensor<Half>((Half[])scaleValues.Clone(), new[] { outFeatures });
+            using var tape = new GradientTape<Half>();
+            var y = cpu.TensorLookupTableGemv(input, indices, codebook, scales, outFeatures, inFeatures);
+            var dx = tape.ComputeGradients(cpu.ReduceSum(y, null), new[] { input }, createGraph)[input].ToArray();
+            Assert.All(dx, v => Assert.Equal(1f, (float)v));
+        }
+    }
+
+    [Fact]
+    public void CpuEngine_LookupTableGemv_HalfCodebookGradientDoesNotOverflowBeforeItCancels()
+    {
+        // dcb[0] = 2 * 32768 + 2 * -32768 = 0, but each product alone (65536) overflows Half to an infinity.
+        foreach (bool createGraph in new[] { false, true })
+        {
+            var cpu = new CpuEngine();
+            var input = new Tensor<Half>(new[] { (Half)32768f, (Half)(-32768f) }, new[] { 2 });
+            var indices = new Tensor<byte>(new byte[2], new[] { 1, 2 });
+            var codebook = new Tensor<Half>(new[] { (Half)1f }, new[] { 1 });
+            var scales = new Tensor<Half>(new[] { (Half)2f }, new[] { 1 });
+            using var tape = new GradientTape<Half>();
+            var y = cpu.TensorLookupTableGemv(input, indices, codebook, scales, 1, 2);
+            var dcb = tape.ComputeGradients(cpu.ReduceSum(y, null), new[] { codebook }, createGraph)[codebook];
+            Assert.Equal(0f, (float)dcb.ToArray()[0]);
+        }
+    }
+
+    [Fact]
+    public void CpuEngine_IndexAdd_LeavesTheBitsOfSlotsNoIndexReaches()
+    {
+        // A signaling-NaN BFloat16 in slot 0: a float round trip would return it quiet (0x7FC1).
+        var cpu = new CpuEngine();
+        var tensor = new Tensor<AiDotNet.Tensors.NumericOperations.BFloat16>(new[]
+        {
+            AiDotNet.Tensors.NumericOperations.BFloat16.FromRawBits(0x7F81),
+            AiDotNet.Tensors.NumericOperations.BFloat16.FromFloat(1f),
+        }, new[] { 2 });
+        var source = new Tensor<AiDotNet.Tensors.NumericOperations.BFloat16>(new[]
+        {
+            AiDotNet.Tensors.NumericOperations.BFloat16.FromFloat(2f),
+            AiDotNet.Tensors.NumericOperations.BFloat16.FromFloat(3f),
+        }, new[] { 2 });
+        var result = cpu.TensorIndexAdd(tensor, 0, new Tensor<int>(new[] { 1, 1 }, new[] { 2 }), source).ToArray();
+        Assert.Equal((ushort)0x7F81, result[0].RawValue);
+        Assert.Equal(6f, (float)result[1]);
+    }
+
+    [Fact]
     public void CpuEngine_LookupTableGemv_CreateGraphBackwardMatchesAcrossRowTiles()
     {
-        // More rows than one tile of the recorded backward holds, so dx, ds and dcb are assembled from several tiles.
+        // More rows than one tile of the recorded backward holds, so ds comes from several row tiles and dx from
+        // several column tiles.
         int inFeatures = 4;
         int outFeatures = CpuEngine.LookupTableGemvBackwardTileElements / inFeatures + 3;
         const int vecDim = 2, codebookSize = 3;
@@ -570,6 +636,37 @@ public sealed class LookupTableGemvTests
         {
             gpu.DestroyGpuGraph(graph);
         }
+    }
+
+    [SkippableFact]
+    public void DirectGpuEngine_LookupTableGemv_RefusesACaptureThatCouldNotRefreshItsIndices()
+    {
+        // The backend's own CaptureGraph installs no index bindings, so its replay would keep reading index 0 after the
+        // tensor says 1. The capture is refused; the engine's CaptureGpuGraph (which refreshes them) still captures.
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
+        using var gpu = new DirectGpuTensorEngine(new DirectGpuEngine(backend, borrowsBackend: true));
+        Skip.IfNot(gpu.SupportsInferenceGraphCapture, "This CUDA backend does not capture graphs.");
+        using var scope = gpu.EnterResidentCaptureScope();
+        var input = new Tensor<float>(new[] { 1f }, new[] { 1 });
+        var codebook = new Tensor<float>(new[] { 2f, 3f }, new[] { 2, 1 });
+        var scales = new Tensor<float>(new[] { 1f }, new[] { 1 });
+        var indices = new Tensor<byte>(new byte[] { 0 }, new[] { 1, 1 });
+        gpu.RegisterPersistentTensor(input, PersistentTensorRole.Weights);
+        gpu.RegisterPersistentTensor(codebook, PersistentTensorRole.Weights);
+        gpu.RegisterPersistentTensor(scales, PersistentTensorRole.Weights);
+        void Step() => gpu.TensorLookupTableGemv(input, indices, codebook, scales, 1, 1);
+        Step();
+
+        IntPtr raw = backend.CaptureGraph(Step);
+        if (raw != IntPtr.Zero) backend.DestroyCapturedGraph(raw);
+        Assert.Equal(IntPtr.Zero, raw);
+        Assert.Contains("CaptureGpuGraph", ((IGpuGraphCapture)backend).LastCaptureFailure ?? string.Empty);
+
+        IntPtr managed = gpu.CaptureGpuGraph(Step);
+        Assert.True(managed != IntPtr.Zero, ((IGpuGraphCapture)backend).LastCaptureFailure);
+        gpu.DestroyGpuGraph(managed);
+        Assert.Equal(new[] { 2f }, gpu.TensorLookupTableGemv(input, indices, codebook, scales, 1, 1).ToArray());
     }
 
     [Fact]

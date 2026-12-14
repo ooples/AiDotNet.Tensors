@@ -172,9 +172,15 @@ public class CaptureGateTests
 
         Thread destroyer;
         bool lifecycleFree;
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? destroyFailure = null;
         lock (ptxLock)
         {
-            destroyer = new Thread(() => cuda.DestroyCapturedGraph(exec)) { IsBackground = true };
+            // A throw on a raw thread would end the test host: it is carried back and rethrown on this thread.
+            destroyer = new Thread(() =>
+            {
+                try { cuda.DestroyCapturedGraph(exec); }
+                catch (Exception ex) { destroyFailure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex); }
+            }) { IsBackground = true };
             destroyer.Start();
             // Let the destroy run until it blocks on the direct-PTX lock this thread holds.
             var deadline = DateTime.UtcNow.AddSeconds(10);
@@ -186,6 +192,7 @@ public class CaptureGateTests
             if (lifecycleFree) Monitor.Exit(CudaBackend.ContextLifecycleLock);
         }
         Assert.True(destroyer.Join(TimeSpan.FromSeconds(30)), "the graph destroy never finished");
+        destroyFailure?.Throw();
         Assert.True(lifecycleFree, "the graph destroy held ContextLifecycleLock while waiting for _directPtxLock");
     }
 }

@@ -2525,8 +2525,10 @@ public partial class CpuEngine
     private static void IndexAddLowPrecision<T>(Span<T> dst, ReadOnlySpan<T> src, ReadOnlySpan<int> indices,
         int outerSize, int innerSize, int dstAxis, int srcAxis)
     {
+        // Only slots an index reaches are widened and narrowed again: a round trip would rewrite an untouched slot's
+        // bits (a BFloat16 signaling NaN comes back quiet), where the plain loop leaves it as it was.
         var wide = new float[dst.Length];
-        for (int i = 0; i < wide.Length; i++) wide[i] = LowPrecisionToFloat(dst[i]);
+        var touched = new bool[dst.Length];
         for (int outer = 0; outer < outerSize; outer++)
         {
             int dstOuter = outer * dstAxis * innerSize;
@@ -2537,10 +2539,19 @@ public partial class CpuEngine
                 if (target < 0 || target >= dstAxis)
                     throw new IndexOutOfRangeException($"indices[{i}]={target} out of range for axis size {dstAxis}");
                 for (int inner = 0; inner < innerSize; inner++)
-                    wide[dstOuter + target * innerSize + inner] += LowPrecisionToFloat(src[srcOuter + i * innerSize + inner]);
+                {
+                    int slot = dstOuter + target * innerSize + inner;
+                    if (!touched[slot])
+                    {
+                        touched[slot] = true;
+                        wide[slot] = LowPrecisionToFloat(dst[slot]);
+                    }
+                    wide[slot] += LowPrecisionToFloat(src[srcOuter + i * innerSize + inner]);
+                }
             }
         }
-        for (int i = 0; i < wide.Length; i++) dst[i] = LowPrecisionFromFloat<T>(wide[i]);
+        for (int i = 0; i < wide.Length; i++)
+            if (touched[i]) dst[i] = LowPrecisionFromFloat<T>(wide[i]);
     }
 
     /// <inheritdoc/>

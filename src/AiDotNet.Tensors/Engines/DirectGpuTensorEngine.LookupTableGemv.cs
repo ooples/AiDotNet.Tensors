@@ -260,6 +260,7 @@ public partial class DirectGpuTensorEngine
                     var cached = slot.Uploads[existing];
                     if (cached.MaxIndex >= codebookSize)
                         ValidateLookupTableIndices(memory.Span, codebookSize);
+                    ThrowIfCapturingWithoutLookupIndexBindings(backend);
                     cached.Borrowers++;
                     cached.LastUse = ++_lutIndexUseClock;
                     // A captured graph keeps reading this buffer: it borrows the upload for its lifetime and rewrites it
@@ -369,6 +370,19 @@ public partial class DirectGpuTensorEngine
             throw new NotSupportedException(
                 "A lookup-table index matrix's device copy cannot be created inside a graph capture: run the step " +
                 "uncaptured first so the copy exists before the capture.");
+    }
+
+    // A capture through the backend's own CaptureGraph has no index bindings: its replay would read the bytes of the
+    // capture forever, while an eager call sees every edit. Only this engine's CaptureGpuGraph rewrites the captured
+    // buffer from the index tensor before each LaunchGpuGraph, so any other capture is refused.
+    private void ThrowIfCapturingWithoutLookupIndexBindings(IDirectGpuBackend backend)
+    {
+        if (!IsCapturing(backend)) return;
+        var bindings = t_indexReplayCapture;
+        if (bindings is null || !ReferenceEquals(bindings.Engine, this))
+            throw new NotSupportedException(
+                "A lookup-table GEMV captured outside this engine's CaptureGpuGraph would replay the index bytes of the " +
+                "capture: capture it with CaptureGpuGraph and replay it with LaunchGpuGraph, which refresh the indices.");
     }
 
     private static int MaxLookupIndex(ReadOnlySpan<byte> indices)
