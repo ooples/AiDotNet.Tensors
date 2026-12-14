@@ -1089,6 +1089,8 @@ internal sealed class LazyTensorScope : IDisposable
         if (_disposed) return;
         _disposed = true;
 
+        // The trace's arena suspension ends with the scope, after everything below.
+        using var arenaSuspension = _arenaSuspension;
         try
         {
             // Compatibility scopes retain the historical lazy-evaluation
@@ -1113,7 +1115,6 @@ internal sealed class LazyTensorScope : IDisposable
             if (ReferenceEquals(GraphMode.Current, this))
                 GraphMode.SetCurrent(_parent);
             _storageLeases.Dispose();
-            _arenaSuspension?.Dispose();
         }
     }
 }
