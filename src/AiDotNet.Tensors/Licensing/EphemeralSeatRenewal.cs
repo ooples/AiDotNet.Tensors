@@ -45,18 +45,25 @@ internal static class EphemeralSeatRenewal
         if (interval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(interval));
         if (Renewals.ContainsKey(id)) return false;
 
+        // A renewal owns nothing until Start creates its timer, so one that loses the race is simply dropped.
         var renewal = new Renewal(id, renew);
-        bool added = false;
+        if (!Renewals.TryAdd(id, renewal)) return false;
+
+        bool started = false;
         try
         {
-            added = Renewals.TryAdd(id, renewal);
-            if (added) renewal.Start(interval);
-            return added;
+            renewal.Start(interval);
+            started = true;
+            return true;
         }
         finally
         {
-            // Not tracked (lost a race, or TryAdd/Start threw): nothing else owns this renewal, so dispose it here.
-            if (!added) renewal.Dispose();
+            // Start threw: untrack exactly this renewal (never a later one under the same id).
+            if (!started)
+            {
+                ((System.Collections.Generic.ICollection<System.Collections.Generic.KeyValuePair<string, Renewal>>)Renewals)
+                    .Remove(new System.Collections.Generic.KeyValuePair<string, Renewal>(id, renewal));
+            }
         }
     }
 
@@ -67,7 +74,7 @@ internal static class EphemeralSeatRenewal
 
     internal static void Stop(string id)
     {
-        if (Renewals.TryRemove(id, out var renewal)) renewal.Dispose();
+        if (Renewals.TryRemove(id, out var renewal)) renewal.Cancel();
     }
 
     private static void StopAll()
@@ -95,12 +102,13 @@ internal static class EphemeralSeatRenewal
         status == LicenseKeyStatus.Revoked || status == LicenseKeyStatus.Expired || status == LicenseKeyStatus.Invalid
             || status == LicenseKeyStatus.SeatLimitReached;
 
-    private sealed class Renewal : IDisposable
+    private sealed class Renewal
     {
         private readonly string _id;
         private readonly Func<LicenseKeyStatus> _renew;
         private Timer? _timer;
         private int _running;
+        private int _cancelled;
 
         public Renewal(string id, Func<LicenseKeyStatus> renew)
         {
@@ -108,7 +116,13 @@ internal static class EphemeralSeatRenewal
             _renew = renew;
         }
 
-        public void Start(TimeSpan interval) => _timer = new Timer(_ => Renew(), null, interval, interval);
+        public void Start(TimeSpan interval)
+        {
+            Interlocked.Exchange(ref _timer, new Timer(_ => Renew(), null, interval, interval))?.Dispose();
+
+            // Stopped while starting (Stop ran between registration and here): release the timer just created.
+            if (Volatile.Read(ref _cancelled) != 0) Cancel();
+        }
 
         public bool Renew()
         {
@@ -143,6 +157,11 @@ internal static class EphemeralSeatRenewal
             }
         }
 
-        public void Dispose() => Interlocked.Exchange(ref _timer, null)?.Dispose();
+        /// <summary>Stops and releases the timer; a renewal that was never started has none.</summary>
+        public void Cancel()
+        {
+            Volatile.Write(ref _cancelled, 1);
+            Interlocked.Exchange(ref _timer, null)?.Dispose();
+        }
     }
 }
