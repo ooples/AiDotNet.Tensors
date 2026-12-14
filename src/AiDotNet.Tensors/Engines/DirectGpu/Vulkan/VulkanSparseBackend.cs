@@ -24,8 +24,20 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.Vulkan
         // VulkanBackend construction allocates device + command pool + descriptor
         // pool and compiles the shader cache — expensive. Reuse the process-lifetime
         // shared instance (VulkanBackend.Instance) instead of constructing our own.
-        /// <summary>True when Vulkan is available on this host (loader + physical device).</summary>
-        public static bool IsAvailable => VulkanDevicePrimitives.IsAvailable;
+        /// <summary>
+        /// True when the shared Vulkan backend initializes on this host and has its runtime GLSL compiler. The loader
+        /// probe alone is not enough: a loader with no usable device, or no shaderc, must leave SparseOps on its next
+        /// tier (CPU) instead of selecting Vulkan and throwing from <see cref="GetOrCreate"/>.
+        /// </summary>
+        public static bool IsAvailable
+        {
+            get
+            {
+                if (!VulkanDevicePrimitives.IsAvailable) return false;
+                var backend = VulkanBackend.Instance;   // Initialize is idempotent and reports failure as false
+                return backend.Initialize() && backend.IsGlslCompilerAvailable;
+            }
+        }
 
         private static VulkanBackend GetOrCreate()
         {
