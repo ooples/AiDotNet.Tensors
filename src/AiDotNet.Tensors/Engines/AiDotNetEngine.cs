@@ -791,6 +791,30 @@ public static class AiDotNetEngine
     }
 
     /// <summary>
+    /// Drops the arrays of large CPU results that are kept for reuse after their results were collected or released,
+    /// and the calling thread's cached float and double buffers, so the GC can reclaim them (and return the memory to
+    /// the OS once it compacts). Arrays of results that are still alive are never touched.
+    /// </summary>
+    /// <remarks>
+    /// Large results (at least the large-object threshold) reuse the arrays of earlier results nobody needs any more,
+    /// which skips the page faults and zeroing of a fresh large allocation. Up to
+    /// <see cref="TensorMemoryOptions.ResultRecycleFreeCapBytes"/> of such arrays (64 MiB by default) stay held between
+    /// calls, also after a full collection. Call this
+    /// when a job ends and the process will sit idle, to give that memory back too; call it on each worker thread to
+    /// clear that thread's buffer cache as well. The next large results then allocate fresh arrays again. Safe to call
+    /// from any thread at any time; on .NET Framework, where large results are not recycled, it only clears the
+    /// thread's cache.
+    /// </remarks>
+    /// <returns>The bytes of tracked result arrays released (the thread cache's buffers are not counted).</returns>
+    public static long ReleaseCachedResults()
+    {
+        // First, so the arrays the cache held for disposed results (parked in the tracker) become free and go too.
+        ThreadLocalTensorCache<float>.Clear();
+        ThreadLocalTensorCache<double>.Clear();
+        return ResultBufferTracker.ReleaseFree();
+    }
+
+    /// <summary>
     /// Frees the GPU engine <see cref="AutoDetectAndConfigureGpu()"/> adopted, whether it is current or parked by
     /// <see cref="ResetToCpu"/>: its CUDA (or other backend) context, kernel modules and device memory. Ops other
     /// threads are running on it finish first; new ops take their CPU paths. Every pending device result is downloaded

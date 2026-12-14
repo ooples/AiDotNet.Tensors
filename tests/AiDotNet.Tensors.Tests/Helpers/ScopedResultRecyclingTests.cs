@@ -67,7 +67,6 @@ public sealed class ScopedResultRecyclingTests
 
         long trackedBefore = ResultBufferTracker.TrackedBytes;
         long inducedBefore = ResultBufferTracker.InducedCollections;
-        int gen1 = GC.CollectionCount(1), gen2 = GC.CollectionCount(2);
         long allocated = GC.GetAllocatedBytesForCurrentThread();
         long maxTracked = 0;
         const int iterations = 2000;
@@ -80,9 +79,13 @@ public sealed class ScopedResultRecyclingTests
         }
         long perIteration = (GC.GetAllocatedBytesForCurrentThread() - allocated) / iterations;
 
+        // The tracker induced no collection. (The process-wide GC.CollectionCount(1)/(2) deltas used to be asserted
+        // here too, but they count collections from every thread: parallel test collections that allocate or call
+        // GC.Collect, and the GC's own promotion of gen-0 collections to gen 1 when the machine's memory load is high,
+        // failed this test with 3-7 gen-1 collections while it ran alone and allocated nothing large. What those deltas
+        // stood for is asserted from this thread's own counters: a fresh large result would show up in the bytes this
+        // thread allocated, and an induced collection in the tracker's count.)
         Assert.Equal(0, ResultBufferTracker.InducedCollections - inducedBefore);
-        Assert.Equal(0, GC.CollectionCount(2) - gen2);
-        Assert.Equal(0, GC.CollectionCount(1) - gen1);
         // Only small bookkeeping (tensor objects, the scope) is left to gen 0: never a large array.
         Assert.True(perIteration < 85_000, $"a scoped iteration allocated {perIteration} B: a large result was fresh");
         Assert.True(maxTracked <= Math.Max(trackedBefore, 6L * N * sizeof(float)),

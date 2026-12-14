@@ -69,7 +69,8 @@ internal sealed class ResultBufferState
 /// misses the thread cache takes a same-size array whose owner a collection has cleared. When none is free and tracked
 /// bytes have grown past the collection mark, it induces a collection (gen 0, escalating while promoted owners keep it
 /// from freeing anything) and looks again. Free arrays stay with the tracker until a rent of their size takes them,
-/// up to <see cref="FreeCapBytes"/>.</para>
+/// up to <see cref="FreeCapBytes"/>: a large miss and every gen-2 collection trim them to it, and
+/// <see cref="Engines.AiDotNetEngine.ReleaseCachedResults"/> drops them all.</para>
 /// <para><b>Contract.</b> Raw access that can outlive a wrapper (a span or Memory taken from a result and used after
 /// the result's last reference) must keep the wrapper alive. Wrapping a tracked array whose owner has already died is
 /// such a bug; the array then stops being tracked rather than ever being reused (<c>AIDOTNET_RECYCLE_STRESS=1</c>
@@ -277,6 +278,7 @@ internal static class ResultBufferTracker
             s_trackedBytes += bytes;
             s_count++;
         }
+        EnsureGen2Trimmer();
         return owner;
     }
 
@@ -548,9 +550,16 @@ internal static class ResultBufferTracker
         return array;
     }
 
-    /// <summary>Lets the GC have free arrays beyond <see cref="FreeCapBytes"/> (largest first).</summary>
-    private static void TrimFree()
+    /// <summary>Lets the GC have free arrays beyond <see cref="FreeCapBytes"/> (sizes asked for least recently first).</summary>
+    private static long TrimFree() => TrimFree(FreeCapBytes);
+
+    /// <summary>
+    /// Lets the GC have free arrays (owner collected, not parked, not yet reused) beyond <paramref name="cap"/> bytes,
+    /// sizes asked for least recently first. Returns the bytes released.
+    /// </summary>
+    private static long TrimFree(long cap)
     {
+        long released = 0;
         lock (s_lock)
         {
             long free = 0;
@@ -561,7 +570,7 @@ internal static class ResultBufferTracker
                 free += entry.Bytes;
                 (candidates ??= new List<Entry>()).Add(entry);
             }
-            if (free <= FreeCapBytes || candidates is null) return;
+            if (free <= cap || candidates is null) return 0;
             // Sizes asked for least recently go first (never asked: first of all), largest first among equals. Largest
             // first alone dropped the arrays of the biggest size still in use (a 1024x1024 transpose reused 19% of its
             // results) while sizes no op asks for any more kept their free arrays.
@@ -572,11 +581,137 @@ internal static class ResultBufferTracker
             });
             foreach (var entry in candidates)
             {
-                if (free <= FreeCapBytes) break;
+                if (free <= cap) break;
                 free -= entry.Bytes;
+                released += entry.Bytes;
                 RemoveLocked(entry);
             }
         }
+        return released;
+    }
+
+    /// <summary>
+    /// Bytes of free tracked arrays: their owner is gone (collected, or the result was released) and they are neither
+    /// parked in a thread cache nor reused yet. The tracker holds them strongly until a rent takes them or a trim drops
+    /// them.
+    /// </summary>
+    internal static long FreeBytes
+    {
+        get
+        {
+            if (Volatile.Read(ref s_count) == 0) return 0;
+            lock (s_lock)
+                return System.Linq.Enumerable.Sum(
+                    System.Linq.Enumerable.Where(s_byArray.Values, static entry => !entry.Parked && entry.Owner.Target is null),
+                    static entry => entry.Bytes);
+        }
+    }
+
+    /// <summary>Whether <paramref name="array"/> has a tracker entry (live, parked or free).</summary>
+    internal static bool IsTracked(Array array)
+    {
+        lock (s_lock) return s_byArray.ContainsKey(array);
+    }
+
+    /// <summary>
+    /// Gen-2 collections after which the tracker trimmed its free arrays (<see cref="Gen2Trimmer"/>). One whose trim
+    /// found the lock busy is not counted; the next gen-2 collection trims instead.
+    /// </summary>
+    internal static long Gen2Trims;
+
+    /// <summary>
+    /// Drops every free tracked array (see <see cref="FreeBytes"/>), so the GC can reclaim it; arrays of live results
+    /// and arrays parked in a thread cache stay. Returns the bytes released.
+    /// </summary>
+    internal static long ReleaseFree() => Volatile.Read(ref s_count) == 0 ? 0 : TrimFree(0);
+
+    // Set once the first array is tracked: a process that never tracks one never registers the gen-2 hook.
+    private static int s_gen2TrimmerStarted;
+
+    private static void EnsureGen2Trimmer()
+    {
+        if (Volatile.Read(ref s_gen2TrimmerStarted) != 0 || Interlocked.Exchange(ref s_gen2TrimmerStarted, 1) != 0) return;
+        Gen2Trimmer.Start();
+    }
+
+    /// <summary>
+    /// Trims the free arrays to <see cref="FreeCapBytes"/> after every gen-2 collection, so a process that stops asking
+    /// for large results (a worker between jobs) does not keep up to <see cref="HardCapBytes"/> of dead results
+    /// reachable until its next large miss: <see cref="TakeFree{T}"/> was the only caller of the trim. A full collection is also the point where every dead owner's weak handle has
+    /// been cleared, so everything a trim can drop is known to be free then.
+    /// </summary>
+    /// <remarks>
+    /// The runtime's <c>Gen2GcCallback</c> pattern: an unreachable object whose finalizer re-registers itself, so it runs
+    /// after each collection of the generation the object lives in (gen 2 once it is promoted there). The finalizer
+    /// acts only when the gen-2 collection count moved, so the early gen-0 and gen-1 finalizations while it is still
+    /// young do nothing. It never blocks the finalizer thread: when another thread holds the tracker's lock, it skips
+    /// this collection and the next gen-2 one trims instead. It does not drop everything under high memory load: that
+    /// made reuse depend on the machine's load (on a host near the GC's high-load mark every gen-2 collection emptied
+    /// the tracker), and within the cap the free arrays are at most <see cref="FreeCapBytes"/>.
+    /// </remarks>
+    private sealed class Gen2Trimmer
+    {
+        private int _lastGen2 = GC.CollectionCount(2);
+
+        private Gen2Trimmer() { }
+
+        // Allocated and dropped at once: only the finalizer keeps it going.
+        internal static void Start() => _ = new Gen2Trimmer();
+
+        ~Gen2Trimmer()
+        {
+            if (Environment.HasShutdownStarted) return;
+            int gen2 = GC.CollectionCount(2);
+            if (gen2 != _lastGen2 && RunGen2Trim(OnGen2Collection)) _lastGen2 = gen2;
+            GC.ReRegisterForFinalize(this);
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="trim"/> for the gen-2 hook without letting anything escape: an exception escaping a
+    /// finalizer ends the process. A failed trim is reported through <see cref="System.Diagnostics.Trace"/>, and a
+    /// listener that throws while reporting it is ignored too (the first failure can itself come from a listener: the
+    /// trim reads <see cref="FreeCapBytes"/>, whose deprecated environment variable warns through Trace). False when
+    /// nothing was trimmed, so the next gen-2 collection tries again.
+    /// </summary>
+    internal static bool RunGen2Trim(Func<bool> trim)
+    {
+        try
+        {
+            return trim();
+        }
+        catch (Exception error)   // deliberately every exception: this is a finalizer boundary
+        {
+            try
+            {
+                System.Diagnostics.Trace.TraceWarning($"ResultBufferTracker gen-2 trim failed: {error}");
+            }
+            catch   // deliberately every exception: a trace listener can throw anything
+            {
+                // Nothing left to report it to; the next gen-2 collection tries again.
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The gen-2 trim: free arrays down to <see cref="FreeCapBytes"/>. False when the tracker's lock was busy and nothing
+    /// was done.
+    /// </summary>
+    internal static bool OnGen2Collection()
+    {
+        if (Volatile.Read(ref s_count) == 0) return true;
+        if (!Monitor.TryEnter(s_lock)) return false;
+        try
+        {
+            TrimFree(FreeCapBytes);
+        }
+        finally
+        {
+            Monitor.Exit(s_lock);
+        }
+        Interlocked.Increment(ref Gen2Trims);
+        return true;
     }
 
     private static void RemoveLocked(Entry entry)
