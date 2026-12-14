@@ -662,10 +662,7 @@ internal static class ResultBufferTracker
         {
             if (Environment.HasShutdownStarted) return;
             int gen2 = GC.CollectionCount(2);
-            if (gen2 != _lastGen2)
-            {
-                if (RunGen2Trim(OnGen2Collection)) _lastGen2 = gen2;
-            }
+            if (gen2 != _lastGen2 && RunGen2Trim(OnGen2Collection)) _lastGen2 = gen2;
             GC.ReRegisterForFinalize(this);
         }
     }
@@ -683,13 +680,13 @@ internal static class ResultBufferTracker
         {
             return trim();
         }
-        catch (Exception error)
+        catch (Exception error)   // deliberately every exception: this is a finalizer boundary
         {
             try
             {
                 System.Diagnostics.Trace.TraceWarning($"ResultBufferTracker gen-2 trim failed: {error}");
             }
-            catch
+            catch   // deliberately every exception: a trace listener can throw anything
             {
                 // Nothing left to report it to; the next gen-2 collection tries again.
             }
