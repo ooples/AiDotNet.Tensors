@@ -373,7 +373,7 @@ public partial class DirectGpuTensorEngine
             lse.RelinquishOwnership();
             ownsLse = false;
             Autodiff.DifferentiableOps.RecordIfActive(opName, result, new[] { query, key, value }, FusedAttentionDeviceBackward<T>,
-                new object[] { p, headDim, lseTensor, maskDevice! });
+                new object[] { p, headDim, lseTensor, (object?)maskDevice ?? NoAttentionMask });
             return result;
         }
         catch (Exception ex)
@@ -869,6 +869,9 @@ public partial class DirectGpuTensorEngine
         }
         return copy;
     }
+
+    // Stands in for an absent mask in the saved state (read back with "as Tensor<int>", which yields null).
+    private static readonly object NoAttentionMask = new object();
 
     // True where the fused forward excluded a score (explicit mask word 0, or j > i + CausalOffset), over the logical
     // [B, H, Sq, Sk] scores; null when it excluded none.

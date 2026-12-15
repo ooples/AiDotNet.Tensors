@@ -221,7 +221,12 @@ public sealed partial class CudaBackend
         CudaGemmRouteDecision decision;
         try
         {
+            // The candidate was tuned in the mode read before the awaits; the cuBLAS baseline runs in the live mode.
+            // A TF32/determinism change in between would compare (and persist) a verdict across two modes, so the
+            // result is discarded instead, both before and after the comparison.
+            ThrowIfGemmModeChanged(strict);
             decision = CompareWithCublas(candidate, name, m, n, k, strict);
+            ThrowIfGemmModeChanged(strict);
         }
         catch
         {
@@ -249,6 +254,14 @@ public sealed partial class CudaBackend
     /// false (cuBLAS stays) for no verdict, cuBLAS verdicts in both modes, another device, or a stale genome. A verdict
     /// persisted before graph verdicts were measured routes graph captures to cuBLAS.
     /// </summary>
+    private void ThrowIfGemmModeChanged(bool tunedStrict)
+    {
+        if (GemmRouteIsStrict != tunedStrict)
+            throw new InvalidOperationException(
+                "The GEMM precision policy (AllowTF32 or determinism) changed while the route was being tuned; its "
+                + "verdict was discarded rather than recorded under a mode it was not compared in. Tune again.");
+    }
+
     public bool TryActivatePersistedGemmRoute(int m, int n, int k)
     {
         if (m <= 0 || n <= 0 || k <= 0 || !IsAvailable) return false;
