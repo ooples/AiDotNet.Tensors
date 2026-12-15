@@ -28,6 +28,12 @@ internal static class MachineCodeReducedPrecisionKernel
     internal const int Unroll = 4;
     /// <summary>Bytes of the AMX tile configuration that precede the C block.</summary>
     internal const int AmxConfigBytes = 64;
+    /// <summary>Rows of every AMX tile, FP32 columns of a C tile, and bytes per tile row (the palette-1 maximum).</summary>
+    internal const int AmxTileRows = 16, AmxTileCols = 16, AmxTileRowBytes = 64;
+    /// <summary>Bytes of one A or B tile, and of one packed A or B step (two tiles).</summary>
+    internal const int AmxTileBytes = AmxTileRows * AmxTileRowBytes, AmxPanelStepBytes = 2 * AmxTileBytes;
+    // Tile registers: C in tmm0-3, A halves in tmm4-5, B halves in tmm6-7.
+    private const int AmxA0 = 4, AmxB0 = 6;
 
     private static void SysVPrologue(X64Assembler asm)
     {
@@ -170,34 +176,35 @@ internal static class MachineCodeReducedPrecisionKernel
 
     /// <summary>
     /// AMX-BF16 32×32 kernel: four C tiles (tmm0-3) stay resident while each step loads two A tiles (tmm4-5,
-    /// 16 rows × 32 BF16) and two VNNI B tiles (tmm6-7, 16 K-pairs × 16 columns) and issues four
-    /// <c>tdpbf16ps</c>. <c>cTile</c> points at the 64-byte tile configuration, followed by the 32×32 FP32 block.
-    /// A step packs A as <c>[32 rows][32 k]</c> and B as two <c>[16 pairs][16 cols][2]</c> halves (2048 bytes each).
+    /// <see cref="AmxTileRows"/> rows × <see cref="AmxK"/> BF16) and two VNNI B tiles (tmm6-7, <see cref="AmxTileRows"/>
+    /// K-pairs × <see cref="AmxTileCols"/> columns × 2) and issues four <c>tdpbf16ps</c>. <c>cTile</c> points at the
+    /// <see cref="AmxConfigBytes"/>-byte tile configuration, followed by the 32×32 FP32 block. A step packs A as
+    /// <c>[32 rows][32 k]</c> (<see cref="AmxPanelStepBytes"/> bytes) and B as two <c>[16 pairs][16 cols][2]</c> halves
+    /// of <see cref="AmxTileBytes"/> bytes each (<see cref="AmxPanelStepBytes"/> bytes per step).
     /// </summary>
     internal static byte[] EmitAmx(bool windows)
     {
         var asm = new X64Assembler();
         if (!windows) SysVPrologue(asm);
         asm.Ldtilecfg(R8);
-        asm.MovRegImm32(RAX, AmxNr * 4);
+        asm.MovRegImm32(RAX, AmxNr * sizeof(float));
         EmitCTiles(asm, load: true);
-        asm.MovRegImm32(R10, 64);
+        asm.MovRegImm32(R10, AmxTileRowBytes);
         int loop = asm.NewLabel();
         asm.MarkLabel(loop);
-        asm.TileloadD(4, RCX, R10);
+        asm.TileloadD(AmxA0, RCX, R10);
         asm.MovRegReg(R11, RCX);
-        asm.AddRegImm32(R11, 1024);
-        asm.TileloadD(5, R11, R10);
-        asm.TileloadD(6, RDX, R10);
+        asm.AddRegImm32(R11, AmxTileBytes);
+        asm.TileloadD(AmxA0 + 1, R11, R10);
+        asm.TileloadD(AmxB0, RDX, R10);
         asm.MovRegReg(R11, RDX);
-        asm.AddRegImm32(R11, 1024);
-        asm.TileloadD(7, R11, R10);
-        asm.Tdpbf16ps(0, 6, 4);
-        asm.Tdpbf16ps(1, 7, 4);
-        asm.Tdpbf16ps(2, 6, 5);
-        asm.Tdpbf16ps(3, 7, 5);
-        asm.AddRegImm32(RCX, 2048);
-        asm.AddRegImm32(RDX, 2048);
+        asm.AddRegImm32(R11, AmxTileBytes);
+        asm.TileloadD(AmxB0 + 1, R11, R10);
+        for (int row = 0; row < 2; row++)
+            for (int col = 0; col < 2; col++)
+                asm.Tdpbf16ps(2 * row + col, AmxB0 + col, AmxA0 + row);
+        asm.AddRegImm32(RCX, AmxPanelStepBytes);
+        asm.AddRegImm32(RDX, AmxPanelStepBytes);
         asm.DecReg(R9);
         asm.JnzLabel32(loop);
         EmitCTiles(asm, load: false);
@@ -206,17 +213,18 @@ internal static class MachineCodeReducedPrecisionKernel
         return asm.ToArray();
     }
 
-    // C tiles: tmm0 = rows 0-15 cols 0-15, tmm1 = rows 0-15 cols 16-31, tmm2/tmm3 = rows 16-31. Row stride rax = 128.
+    // C tiles: tmm0 = rows 0-15 cols 0-15, tmm1 = rows 0-15 cols 16-31, tmm2/tmm3 = rows 16-31. Row stride in rax.
     private static void EmitCTiles(X64Assembler asm, bool load)
     {
+        const int cRowBytes = AmxNr * sizeof(float);
         asm.MovRegReg(R10, R8);
         asm.AddRegImm8(R10, AmxConfigBytes);
         asm.MovRegReg(R11, R10);
-        asm.AddRegImm8(R11, 64);
+        asm.AddRegImm8(R11, AmxTileCols * sizeof(float));
         Tile(0, R10);
         Tile(1, R11);
-        asm.AddRegImm32(R10, 16 * AmxNr * 4);
-        asm.AddRegImm32(R11, 16 * AmxNr * 4);
+        asm.AddRegImm32(R10, AmxTileRows * cRowBytes);
+        asm.AddRegImm32(R11, AmxTileRows * cRowBytes);
         Tile(2, R10);
         Tile(3, R11);
 
@@ -227,11 +235,11 @@ internal static class MachineCodeReducedPrecisionKernel
         }
     }
 
-    /// <summary>The AMX tile configuration: palette 1, eight tiles of 16 rows × 64 bytes.</summary>
+    /// <summary>The AMX tile configuration: palette 1, eight tiles of <see cref="AmxTileRows"/> rows × <see cref="AmxTileRowBytes"/> bytes.</summary>
     internal static byte[] AmxTileConfig()
     {
         var tiles = new (int rows, int colsb)[8];
-        for (int t = 0; t < tiles.Length; t++) tiles[t] = (16, 64);
+        for (int t = 0; t < tiles.Length; t++) tiles[t] = (AmxTileRows, AmxTileRowBytes);
         return MachineCodeAmxKernel.BuildTileConfig(tiles);
     }
 

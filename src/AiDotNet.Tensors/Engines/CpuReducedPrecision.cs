@@ -33,7 +33,10 @@ public static class CpuReducedPrecision
     public static bool HasAvx2Fma => ReducedPrecisionIsa.Avx2Fma;
     /// <summary>The CPU supports F16C (FP16 &lt;-&gt; FP32 conversion).</summary>
     public static bool HasF16c => ReducedPrecisionIsa.F16c;
-    /// <summary>The CPU and OS support AVX-512F.</summary>
+    /// <summary>
+    /// The CPU and OS support AVX-512F. Read from CPUID and XCR0; when dynamic code cannot run XGETBV, the runtime's
+    /// OS-aware AVX-512F check decides the OS part.
+    /// </summary>
     public static bool HasAvx512F => ReducedPrecisionIsa.Avx512F;
     /// <summary>The CPU supports AVX-512-BF16 (VDPBF16PS) and the OS saves AVX-512 state.</summary>
     public static bool HasAvx512Bf16 => ReducedPrecisionIsa.Avx512Bf16;
@@ -42,8 +45,13 @@ public static class CpuReducedPrecision
     /// widens to FP32 instead; it is reported for completeness.
     /// </summary>
     public static bool HasAvx512Fp16 => ReducedPrecisionIsa.Avx512Fp16;
-    /// <summary>The CPU supports AMX-BF16 and AMX-TILE and the OS grants this process the tile state.</summary>
-    public static bool HasAmxBf16 => ReducedPrecisionIsa.Amx;
+    /// <summary>
+    /// The CPU supports AMX-BF16 and AMX-TILE and the OS enables the tile state in XCR0 (read with XGETBV, which needs
+    /// dynamic code). This query requests nothing; on Linux the per-process tile-data permission is requested only
+    /// when an AMX product is selected (<see cref="GetKernel"/>, <see cref="IsFasterThanFloat32"/> or a BF16 GEMM),
+    /// and the AVX-512-BF16 or AVX2 kernel runs if it is refused.
+    /// </summary>
+    public static bool HasAmxBf16 => ReducedPrecisionIsa.AmxSupported;
 
     /// <summary>The kernel a large product in <paramref name="precision"/> runs on this machine.</summary>
     public static CpuReducedPrecisionKernel GetKernel(PrecisionMode precision)
@@ -77,6 +85,9 @@ public static class CpuReducedPrecision
     /// for BF16 on a CPU with native BF16 dot products (AMX-BF16 or AVX-512-BF16). The AVX2 and AVX-512F kernels
     /// widen to FP32 and run FP32 FMAs, so they halve operand memory but do not compute faster; FP16 has no
     /// FP32-accumulating native product on x86 and reports false.
+    /// <para>The native BF16 instructions treat BF16 subnormal operands as zero and flush subnormal results, as other
+    /// native BF16 GEMMs do; a product whose only contributions involve BF16 subnormals (below about 1.2e-38) can
+    /// differ from the widening kernels.</para>
     /// </summary>
     public static bool IsFasterThanFloat32(PrecisionMode precision)
         => GetKernel(precision) is CpuReducedPrecisionKernel.AmxBf16 or CpuReducedPrecisionKernel.Avx512Bf16;

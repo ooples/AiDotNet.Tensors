@@ -44,6 +44,7 @@ internal static class ReducedPrecisionIsa
     internal static readonly bool Avx512Bf16;
     internal static readonly bool Avx512Fp16;
     internal static readonly bool AmxBf16Cpu;
+    /// <summary>XCR0 enables the tile configuration and tile data state (read passively; no permission request).</summary>
     internal static readonly bool AmxOsEnabled;
 
     static ReducedPrecisionIsa()
@@ -60,54 +61,71 @@ internal static class ReducedPrecisionIsa
         if (maxLeaf < 7) return;
         var leaf7 = X86Base.CpuId(7, 0);
         bool osxsave = (leaf1.Ecx & (1 << 27)) != 0;
-        uint xcr0 = osxsave && DynamicCode ? ReadXcr0() : 0;
-        // AVX-512F in CPUID and the OS saving opmask + ZMM state (XCR0 bits 1, 2, 5, 6, 7). Read directly rather than
-        // through Avx512F.IsSupported so the kernels follow the CPU, including one Intel SDE emulates.
+        uint? xcr0 = osxsave && DynamicCode ? ReadXcr0() : null;
+        // AVX-512F in CPUID and the OS saving opmask + ZMM state (XCR0 bits 1, 2, 5, 6, 7). XCR0 is read directly so
+        // the kernels follow the CPU, including one Intel SDE emulates; without dynamic code to run XGETBV the
+        // runtime's own OS-aware check stands in.
         const uint avx512State = 0xE6;
-        Avx512F = Avx2Fma && (leaf7.Ebx & (1 << 16)) != 0 && (xcr0 & avx512State) == avx512State;
+        bool avx512Os = xcr0 is { } bits ? (bits & avx512State) == avx512State
+#if NET8_0_OR_GREATER
+            : System.Runtime.Intrinsics.X86.Avx512F.IsSupported;
+#else
+            : false;
+#endif
+        Avx512F = Avx2Fma && (leaf7.Ebx & (1 << 16)) != 0 && avx512Os;
         if (leaf7.Eax >= 1)
             Avx512Bf16 = Avx512F && (X86Base.CpuId(7, 1).Eax & (1 << 5)) != 0;
         Avx512Fp16 = Avx512F && (leaf7.Edx & (1 << 23)) != 0;
         AmxBf16Cpu = (leaf7.Edx & (1 << 22)) != 0 && (leaf7.Edx & (1 << 24)) != 0;
-        if (AmxBf16Cpu && osxsave && DynamicCode)
-            AmxOsEnabled = DetectAmxOsSupport(xcr0);
+        const uint tileState = (1u << 17) | (1u << 18);
+        AmxOsEnabled = AmxBf16Cpu && xcr0 is { } tiles && (tiles & tileState) == tileState
+            && (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) || RuntimeInformation.IsOSPlatform(OSPlatform.Windows));
 #endif
     }
 
 #if NET5_0_OR_GREATER
-    private static unsafe uint ReadXcr0()
+    private static unsafe uint? ReadXcr0()
     {
         using var mem = ExecutableMemory.TryAllocate(MachineCodeReducedPrecisionKernel.EmitXgetbv0());
-        if (mem is null || mem.Pointer == IntPtr.Zero) return 0;
+        if (mem is null || mem.Pointer == IntPtr.Zero) return null;
         return ((delegate* unmanaged<uint>)mem.Pointer)();
     }
 
-    private static bool DetectAmxOsSupport(uint xcr0)
-    {
-        try
-        {
-            const uint tileState = (1u << 17) | (1u << 18);
-            if ((xcr0 & tileState) != tileState) return false;
-            // Linux grants the tile-data state per process; Windows enables it for every process that uses it.
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-                return LinuxRequestTileData() == 0;
-            return RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
-        }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
-        {
-            return false;
-        }
-    }
+    private const long SysArchPrctl = 158;          // x86-64 syscall number of arch_prctl
+    private const long ArchReqXcompPerm = 0x1023;   // ARCH_REQ_XCOMP_PERM
+    private const long XfeatureXtileData = 18;      // XFEATURE_XTILEDATA
 
-    // arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA) through syscall(SYS_arch_prctl = 158).
-    private static long LinuxRequestTileData() => syscall(158, 0x1023, 18);
+    // Linux grants the AMX tile-data state per process on request; Windows enables it for every process that uses it.
+    // The request enlarges the process's signal frames, so it is made only when an AMX GEMM is about to run.
+    private static readonly Lazy<bool> TilePermission = new(() =>
+    {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux)) return true;
+        try { return syscall(SysArchPrctl, ArchReqXcompPerm, XfeatureXtileData) == 0; }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { return false; }
+    });
 
     [DllImport("libc", SetLastError = true)]
     private static extern long syscall(long number, long arg1, long arg2);
 #endif
 
-    /// <summary>The AMX kernel runs: CPU AMX-BF16 + AMX-TILE, OS tile state, x64, dynamic code.</summary>
-    internal static bool Amx => AmxBf16Cpu && AmxOsEnabled && X64 && DynamicCode;
+    /// <summary>The CPU (AMX-BF16 + AMX-TILE) and OS (XCR0 tile state) support AMX. Passive: requests nothing.</summary>
+    internal static bool AmxSupported => AmxBf16Cpu && AmxOsEnabled && X64 && DynamicCode;
+
+    /// <summary>
+    /// The AMX kernel may run in this process: <see cref="AmxSupported"/> and, on Linux, the tile-data permission
+    /// granted. The first read requests that permission, so only code about to run (or select) an AMX GEMM reads it.
+    /// </summary>
+    internal static bool Amx
+    {
+        get
+        {
+#if NET5_0_OR_GREATER
+            return AmxSupported && TilePermission.Value;
+#else
+            return false;
+#endif
+        }
+    }
 }
 
 /// <summary>
@@ -119,15 +137,21 @@ internal static class ReducedPrecisionIsa
 /// VCVTPH2PS + FMA for FP16), then AVX2 + FMA (BF16 widened in registers by a shift, FP16 by F16C), then a
 /// managed loop. AVX-512-FP16 arithmetic accumulates in FP16, so the FP16 kernel uses the FP32-accumulating
 /// AVX-512F route on those CPUs.</para>
-/// <para>Each output accumulates its K products in order. A BF16 or FP16 product is exact in FP32, so the AVX2,
-/// AVX-512 and managed kernels give the bits of a scalar FP32 FMA chain (VDPBF16PS adds the high pair element
-/// first, and the packing puts the earlier K step there). AVX-512-BF16 and AMX flush subnormal inputs and
-/// outputs, and AMX sums each K pair in its own order; it runs only for products of at least 64 in each
-/// dimension.</para>
+/// <para>Each output accumulates its K products in order. The product of two BF16 or two FP16 values is exact in FP32
+/// unless it overflows or underflows FP32, so in that range the AVX2, AVX-512 and managed kernels (the managed loop
+/// rounds each product before adding it, the FMA kernels fuse it) give the same bits (VDPBF16PS adds the high pair
+/// element first, and the packing puts the earlier K step there). A product that overflows or underflows FP32 on its
+/// own can differ between the fused and unfused paths.</para>
+/// <para>AVX-512-BF16 and AMX treat BF16 subnormal inputs as zero and flush subnormal results regardless of MXCSR,
+/// like other native BF16 GEMMs; AMX also sums each K pair in its own order and runs only for products of at least
+/// 64 in each dimension.</para>
 /// </remarks>
 internal static unsafe class ReducedPrecisionGemm
 {
     private const int Kc = 256;
+    // K rows packed per pass, and the packed-B budget (16-bit words, 32 MiB) that bounds the column chunk.
+    private const int KChunk = Kc * 16;
+    private const long PackedBudgetWords = 1L << 24;
     private const long ParallelWork = 64L * 64 * 64;
     internal const int AmxMinDimension = 64;
 
@@ -408,6 +432,42 @@ internal static unsafe class ReducedPrecisionGemm
             return;
         }
         var g = Geometry.For(selected, format);
+#if NET5_0_OR_GREATER
+        if (selected != ReducedPrecisionKernelKind.Portable)
+        {
+            // Bound the packed-B workspace: column chunks × K chunks of at most PackedBudgetWords words. Each column
+            // range accumulates its K chunks in order, so the result equals one pass over K.
+            int kChunk = Math.Min(k, KChunk);
+            int allColumns = Blocks(n, g.Nr) * g.Nr;
+            int colChunk = (int)Math.Min(allColumns, Math.Max(g.Nr, PackedBudgetWords / kChunk / g.Nr * g.Nr));
+            for (int j0 = 0; j0 < n; j0 += colChunk)
+            {
+                int cols = Math.Min(colChunk, n - j0);
+                for (int k0 = 0; k0 < k; k0 += KChunk)
+                {
+                    int depth = Math.Min(KChunk, k - k0);
+                    RunMachineChunk(format, selected, g, a + k0 * csA, rsA, csA, b + k0 * rsB + j0 * csB, rsB, csB,
+                        c + j0, ldc, m, cols, depth, accumulate: k0 > 0);
+                }
+            }
+            return;
+        }
+#endif
+        bool parallel = (long)m * n * k >= ParallelWork && Environment.ProcessorCount > 1;
+        int mc = g.Mr * 16;
+        int nc = Blocks(n, g.Nr) * g.Nr;
+        if (parallel)
+            while (Blocks(m, mc) * Blocks(n, nc) < Environment.ProcessorCount && mc > g.Mr) mc = Math.Max(g.Mr, mc / 2 / g.Mr * g.Mr);
+        int nBlocks = Blocks(n, nc);
+        var job = new Job(format, selected, g, a, rsA, csA, b, rsB, csB, c, ldc, m, n, k, mc, nc, accumulate: false);
+        RunTasks(job, Blocks(m, mc) * nBlocks, nBlocks, parallel);
+    }
+
+#if NET5_0_OR_GREATER
+    private static void RunMachineChunk(ReducedPrecisionFormat format, ReducedPrecisionKernelKind selected, Geometry g,
+        [ReadOnlyOperand] ushort* a, long rsA, long csA, [ReadOnlyOperand] ushort* b, long rsB, long csB,
+        float* c, long ldc, int m, int n, int k, bool accumulate)
+    {
         int threads = Math.Max(1, Environment.ProcessorCount);
         bool parallel = (long)m * n * k >= ParallelWork && threads > 1;
         // Row blocks share the packed B; split rows first (A packing repeats per column block), then columns.
@@ -420,32 +480,25 @@ internal static unsafe class ReducedPrecisionGemm
             while (Blocks(m, mc) * Blocks(n, nc) < threads && nc > 4 * g.Nr) nc = Math.Max(4 * g.Nr, nc / 2 / g.Nr * g.Nr);
         }
         int mBlocks = Blocks(m, mc), nBlocks = Blocks(n, nc), tasks = mBlocks * nBlocks;
-        var job = new Job(format, selected, g, a, rsA, csA, b, rsB, csB, c, ldc, m, n, k, mc, nc);
-        ushort[]? packedB = null;
+        var job = new Job(format, selected, g, a, rsA, csA, b, rsB, csB, c, ldc, m, n, k, mc, nc, accumulate);
+        var packedB = System.Buffers.ArrayPool<ushort>.Shared.Rent(job.PackedBWords);
         try
         {
-#if NET5_0_OR_GREATER
-            if (selected != ReducedPrecisionKernelKind.Portable)
+            fixed (ushort* pb = packedB)
             {
-                packedB = System.Buffers.ArrayPool<ushort>.Shared.Rent(job.PackedBWords);
-                fixed (ushort* pb = packedB)
-                {
-                    job.PackedB = pb;
-                    int panels = Blocks(n, g.Nr) * Blocks(k, Kc);
-                    if (parallel) Parallel.For(0, panels, job.PackBPanel);
-                    else for (int panel = 0; panel < panels; panel++) job.PackBPanel(panel);
-                    RunTasks(job, tasks, nBlocks, parallel);
-                }
-                return;
+                job.PackedB = pb;
+                int panels = Blocks(n, g.Nr) * Blocks(k, Kc);
+                if (parallel) Parallel.For(0, panels, job.PackBPanel);
+                else for (int panel = 0; panel < panels; panel++) job.PackBPanel(panel);
+                RunTasks(job, tasks, nBlocks, parallel);
             }
-#endif
-            RunTasks(job, tasks, nBlocks, parallel);
         }
         finally
         {
-            if (packedB is not null) System.Buffers.ArrayPool<ushort>.Shared.Return(packedB);
+            System.Buffers.ArrayPool<ushort>.Shared.Return(packedB);
         }
     }
+#endif
 
     private static void RunTasks(Job job, int tasks, int nBlocks, bool parallel)
     {
@@ -486,6 +539,22 @@ internal static unsafe class ReducedPrecisionGemm
         };
     }
 
+    /// <summary>Per-thread packing buffers, reused across GEMM calls on the same thread.</summary>
+    private static class Scratch
+    {
+        [ThreadStatic] private static float[]? t_panel;
+        [ThreadStatic] private static float[]? t_tile;
+
+        internal static float[] Panel(int length) => Get(ref t_panel, length);
+        internal static float[] Tile(int length) => Get(ref t_tile, length);
+
+        private static float[] Get(ref float[]? slot, int length)
+        {
+            if (slot is { } existing && existing.Length >= length) return existing;
+            return slot = new float[Math.Max(length, 1024)];
+        }
+    }
+
     private sealed class Job
     {
         private readonly ReducedPrecisionFormat _format;
@@ -496,27 +565,27 @@ internal static unsafe class ReducedPrecisionGemm
         private readonly long _rsA, _csA, _rsB, _csB, _ldc;
         private readonly float* _c;
         private readonly int _m, _n, _k, _mc, _nc;
+        // C already holds the earlier K chunks of this product: load it instead of starting from zero.
+        private readonly bool _accumulate;
         private readonly int _nPanels, _bPanelWords;
 
 #if NET5_0_OR_GREATER
         /// <summary>B packed once for every K block and NR panel: [kBlock][panel][bPanelWords].</summary>
         internal ushort* PackedB;
-        internal int PackedBWords => Blocks(_k, Kc) * _nPanels * _bPanelWords;
+        internal int PackedBWords => checked(Blocks(_k, Kc) * _nPanels * _bPanelWords);
 #endif
 
         internal Job(ReducedPrecisionFormat format, ReducedPrecisionKernelKind kind, Geometry g, [ReadOnlyOperand] ushort* a,
-            long rsA, long csA, [ReadOnlyOperand] ushort* b, long rsB, long csB, float* c, long ldc, int m, int n, int k, int mc, int nc)
+            long rsA, long csA, [ReadOnlyOperand] ushort* b, long rsB, long csB, float* c, long ldc, int m, int n, int k, int mc, int nc,
+            bool accumulate)
         {
+            _accumulate = accumulate;
             _format = format; _kind = kind; _g = g; _a = a; _rsA = rsA; _csA = csA; _b = b; _rsB = rsB; _csB = csB;
             _c = c; _ldc = ldc; _m = m; _n = n; _k = k; _mc = mc; _nc = nc;
             _nPanels = Blocks(n, g.Nr);
             _bPanelWords = g.Steps(Math.Min(Kc, k)) * g.KStep * g.Nr;
         }
 
-        [ThreadStatic] private static float[]? t_aPack;
-#if NET5_0_OR_GREATER
-        [ThreadStatic] private static float[]? t_cTile;
-#endif
 
         internal void Run(int task, int nBlocks)
         {
@@ -530,7 +599,7 @@ internal static unsafe class ReducedPrecisionGemm
 
         private void RunPortable(int i0, int rows, int j0, int cols)
         {
-            var bRow = t_aPack is { } existing && existing.Length >= cols ? existing : (t_aPack = new float[Math.Max(cols, 64)]);
+            var bRow = Scratch.Panel(cols);
             for (int i = i0; i < i0 + rows; i++)
                 for (int j = j0; j < j0 + cols; j++) _c[i * _ldc + j] = 0f;
             for (int p = 0; p < _k; p++)
@@ -563,9 +632,9 @@ internal static unsafe class ReducedPrecisionGemm
             int stepsMax = _g.Steps(Math.Min(Kc, _k));
             bool amx = _kind == ReducedPrecisionKernelKind.Amx;
             int aPanelFloats = amx ? stepsMax * mr * step / 2 : stepsMax * mr;
-            var aPack = Rent(ref t_aPack, mPanels * aPanelFloats);
+            var aPack = Scratch.Panel(mPanels * aPanelFloats);
             int cOffset = amx ? MachineCodeReducedPrecisionKernel.AmxConfigBytes / 4 : 0;
-            var cTile = Rent(ref t_cTile, cOffset + mr * nr);
+            var cTile = Scratch.Tile(cOffset + mr * nr);
             fixed (float* pa = aPack)
             fixed (float* pc = cTile)
             {
@@ -592,7 +661,7 @@ internal static unsafe class ReducedPrecisionGemm
                             for (int r = 0; r < mr; r++)
                             {
                                 float* trow = tile + r * nr;
-                                if (p0 == 0 || r >= nRows) new Span<float>(trow, nr).Clear();
+                                if ((p0 == 0 && !_accumulate) || r >= nRows) new Span<float>(trow, nr).Clear();
                                 else
                                 {
                                     float* crow = _c + (ii + r) * _ldc + jj;
@@ -611,11 +680,6 @@ internal static unsafe class ReducedPrecisionGemm
                 }
             }
         }
-        private static T[] Rent<T>(ref T[]? slot, int length)
-        {
-            if (slot is { } existing && existing.Length >= length) return existing;
-            return slot = GC.AllocateUninitializedArray<T>(Math.Max(length, 1024));
-        }
 
         // A panel for rows [i, i + nRows) and K [p0, p0 + kc); rows past nRows and K past kc are zero.
         private void PackA(float* dst, int p0, int kc, int steps, int i, int nRows)
@@ -623,15 +687,16 @@ internal static unsafe class ReducedPrecisionGemm
             int mr = _g.Mr;
             if (_kind == ReducedPrecisionKernelKind.Amx)
             {
-                // [step][32 rows][32 k] BF16.
+                // [step][AmxMr rows][AmxK k] BF16.
+                const int depth = MachineCodeReducedPrecisionKernel.AmxK;
                 ushort* d = (ushort*)dst;
                 for (int s = 0; s < steps; s++)
                     for (int r = 0; r < mr; r++)
                     {
-                        ushort* drow = d + (s * mr + r) * 32;
-                        for (int q = 0; q < 32; q++)
+                        ushort* drow = d + (s * mr + r) * depth;
+                        for (int q = 0; q < depth; q++)
                         {
-                            int p = s * 32 + q;
+                            int p = s * depth + q;
                             drow[q] = r < nRows && p < kc ? _a[(i + r) * _rsA + (p0 + p) * _csA] : (ushort)0;
                         }
                     }
@@ -676,19 +741,23 @@ internal static unsafe class ReducedPrecisionGemm
             int nr = _g.Nr;
             if (_kind == ReducedPrecisionKernelKind.Amx)
             {
-                // [step][half][16 pairs][16 cols][2]: column c of half h is j + 16h + c.
+                // [step][half][pairs][cols][2]: column c of half h is j + cols·h + c (VNNI layout of one B tile).
+                const int pairs = MachineCodeReducedPrecisionKernel.AmxTileRows;
+                const int tileCols = MachineCodeReducedPrecisionKernel.AmxTileCols;
+                const int halves = MachineCodeReducedPrecisionKernel.AmxNr / tileCols;
+                const int depth = MachineCodeReducedPrecisionKernel.AmxK;
                 for (int s = 0; s < steps; s++)
-                    for (int h = 0; h < 2; h++)
-                        for (int pr = 0; pr < 16; pr++)
+                    for (int h = 0; h < halves; h++)
+                        for (int pr = 0; pr < pairs; pr++)
                         {
-                            ushort* drow = dst + ((s * 2 + h) * 16 + pr) * 32;
+                            ushort* drow = dst + ((s * halves + h) * pairs + pr) * tileCols * 2;
                             for (int e = 0; e < 2; e++)
                             {
-                                int p = s * 32 + 2 * pr + e;
+                                int p = s * depth + 2 * pr + e;
                                 ushort* brow = _b + (p0 + p) * _rsB;
-                                for (int col = 0; col < 16; col++)
+                                for (int col = 0; col < tileCols; col++)
                                 {
-                                    int cc = h * 16 + col;
+                                    int cc = h * tileCols + col;
                                     drow[col * 2 + e] = p < kc && cc < nCols ? brow[(j + cc) * _csB] : (ushort)0;
                                 }
                             }

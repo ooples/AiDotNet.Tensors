@@ -42,7 +42,7 @@ public class ReducedPrecisionGemmAvx512AmxTests
         Assert.Contains(ReducedPrecisionGemm.BestVectorKernel(format), kinds);
         double unit = format == ReducedPrecisionFormat.BFloat16 ? Math.Pow(2, -8) : Math.Pow(2, -11);
         var random = new Random(1234);
-        var shapes = new[] { (1, 1, 1), (7, 13, 5), (35, 17, 31), (6, 16, 1), (64, 64, 64), (97, 130, 301), (130, 70, 600) };
+        var shapes = new[] { (1, 1, 1), (7, 13, 5), (35, 17, 31), (6, 16, 1), (64, 64, 64), (97, 130, 301), (130, 70, 600), (5, 40, 4500) }; // the last spans two K chunks
         foreach (var (m, n, k) in shapes)
         foreach (var (transA, transB) in new[] { (false, false), (false, true), (true, false) })
         {
@@ -147,12 +147,14 @@ public class ReducedPrecisionGemmAvx512AmxTests
         var bf16 = CpuReducedPrecision.GetKernel(PrecisionMode.BFloat16);
         var fp16 = CpuReducedPrecision.GetKernel(PrecisionMode.Float16);
         Assert.Equal(CpuReducedPrecisionKernel.None, CpuReducedPrecision.GetKernel(PrecisionMode.Float32));
-        Assert.Equal(CpuReducedPrecision.HasAmxBf16 || CpuReducedPrecision.HasAvx512Bf16,
-            CpuReducedPrecision.IsFasterThanFloat32(PrecisionMode.BFloat16));
+        bool nativeAvx512 = CpuReducedPrecision.HasAvx512Bf16
+            && ReducedPrecisionGemm.IsAvailable(ReducedPrecisionKernelKind.Avx512, ReducedPrecisionFormat.BFloat16);
+        Assert.Equal(ReducedPrecisionIsa.Amx || nativeAvx512, CpuReducedPrecision.IsFasterThanFloat32(PrecisionMode.BFloat16));
+        if (!CpuReducedPrecision.HasAmxBf16) Assert.False(ReducedPrecisionIsa.Amx);
         Assert.False(CpuReducedPrecision.IsFasterThanFloat32(PrecisionMode.Float16));
         Assert.False(CpuReducedPrecision.IsFasterThanFloat32(PrecisionMode.Float32));
-        var expectedBf16 = CpuReducedPrecision.HasAmxBf16 ? CpuReducedPrecisionKernel.AmxBf16
-            : CpuReducedPrecision.HasAvx512Bf16 && ReducedPrecisionIsa.DynamicCode ? CpuReducedPrecisionKernel.Avx512Bf16
+        var expectedBf16 = ReducedPrecisionIsa.Amx ? CpuReducedPrecisionKernel.AmxBf16
+            : nativeAvx512 ? CpuReducedPrecisionKernel.Avx512Bf16
             : ReducedPrecisionGemm.IsAvailable(ReducedPrecisionKernelKind.Avx2, ReducedPrecisionFormat.BFloat16)
                 ? CpuReducedPrecisionKernel.Avx2Bf16 : CpuReducedPrecisionKernel.Managed;
         Assert.Equal(expectedBf16, bf16);

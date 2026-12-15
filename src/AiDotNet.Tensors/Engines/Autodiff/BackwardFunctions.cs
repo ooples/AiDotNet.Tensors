@@ -1842,7 +1842,7 @@ internal static partial class BackwardFunctions<T>
     /// argument: for an upstream <c>U</c> shaped like <c>X</c>, <c>&lt;U, dX&gt; = &lt;conv2d(U, W), dY&gt;</c>, so its
     /// gradients are <c>conv2d(U, W)</c> for <c>dY</c> and <c>conv2d_backward_kernel(dY, U)</c> for <c>W</c>.
     /// </summary>
-    private static Tensor<T> Conv2DInputGradRecorded(
+    internal static Tensor<T> Conv2DInputGradRecorded(
         Tensor<T> gradOutput, Tensor<T> kernel, int[] inputShape, object[] savedState, IEngine engine)
     {
         var gradInput = engine.Conv2DBackwardInput(
@@ -1856,7 +1856,7 @@ internal static partial class BackwardFunctions<T>
     /// <c>V</c> shaped like <c>W</c>, <c>&lt;V, dW&gt; = &lt;conv2d(X, V), dY&gt;</c>, so its gradients are
     /// <c>conv2d(X, V)</c> for <c>dY</c> and <c>conv2d_backward_input(dY, V)</c> for <c>X</c>.
     /// </summary>
-    private static Tensor<T> Conv2DKernelGradRecorded(
+    internal static Tensor<T> Conv2DKernelGradRecorded(
         Tensor<T> gradOutput, Tensor<T> input, int[] kernelShape, object[] savedState, IEngine engine)
     {
         var gradKernel = engine.Conv2DBackwardKernel(

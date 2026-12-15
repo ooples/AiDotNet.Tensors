@@ -219,4 +219,38 @@ public class CpuReducedPrecisionAutocastTests
                 Assert.Equal(eagerGrads[parameters[i]].ToArray(), plan.Gradients[i].ToArray());
         }
     }
+
+    [Theory]
+    [InlineData(PrecisionMode.BFloat16, "matmul")]
+    [InlineData(PrecisionMode.BFloat16, "transposed")]
+    [InlineData(PrecisionMode.BFloat16, "batched")]
+    [InlineData(PrecisionMode.BFloat16, "conv")]
+    [InlineData(PrecisionMode.Float16, "matmul")]
+    [InlineData(PrecisionMode.Float16, "conv")]
+    public void CreateGraphGradientsStayDifferentiableThroughTheOtherOperand(PrecisionMode precision, string kind)
+    {
+        var cpu = new CpuEngine();
+        using var current = AiDotNetEngine.UseInCurrentContext(cpu);
+        bool conv = kind == "conv";
+        var a = conv ? new Tensor<float>(new[] { 1, 1, 1, 2 }, new Vector<float>(new[] { 0.7f, -1.3f }))
+            : kind == "batched" ? Random(20, 2, 1, 2) : Random(20, 1, 2);
+        var b = conv ? new Tensor<float>(new[] { 1, 1, 1, 1 }, new Vector<float>(new[] { 1.013f }))
+            : kind == "transposed" ? Random(21, 1, 2) : kind == "batched" ? Random(21, 2, 2, 1) : Random(21, 2, 1);
+        using var tape = new GradientTape<float>();
+        Tensor<float> product;
+        using (cpu.EnterCpuMatMulAutocast(precision))
+            product = conv ? cpu.Conv2D(a, b) : kind == "transposed" ? cpu.TensorMatMulTransposed(a, b) : cpu.TensorMatMul(a, b);
+        var first = tape.ComputeGradients(cpu.ReduceSum(product, null), new[] { a, b }, createGraph: true);
+        // penalty = Σ dA²; dA is the rounded other operand (B, or W per pixel), so dPenalty/dB = 2·round(B)·uses.
+        var penalty = cpu.ReduceSum(cpu.TensorMultiply(first[a], first[a]), null);
+        var second = tape.ComputeGradients(penalty, new[] { b });
+        Assert.True(second.TryGetValue(b, out var gradB) && gradB is not null, "dA lost its dependence on B");
+        int uses = conv ? 2 : kind == "batched" ? 1 : a.Shape[a.Rank - 2];
+        for (int i = 0; i < b.Length; i++)
+        {
+            double expected = 2 * Rounded(precision, b.GetFlat(i)) * uses;
+            Assert.True(Math.Abs(gradB!.GetFlat(i) - expected) <= 1e-5 * Math.Abs(expected) + 1e-7,
+                $"{kind} d2[{i}] = {gradB.GetFlat(i)}, expected {expected}");
+        }
+    }
 }

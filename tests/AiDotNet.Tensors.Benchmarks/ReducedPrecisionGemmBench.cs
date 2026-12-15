@@ -172,7 +172,7 @@ internal static class ReducedPrecisionVerify
                         double y = ReducedPrecisionGemm.Widen(format, tb ? b[j * k + p] : b[p * n + j]);
                         sum += x * y; mag += Math.Abs(x * y);
                     }
-                    if (Math.Abs(c[i * n + j] - sum) > k * Math.Pow(2, -24) * mag + 1e-30)
+                    if (!(Math.Abs(c[i * n + j] - sum) <= k * Math.Pow(2, -24) * mag + 1e-30)) // NaN fails too
                     {
                         Console.WriteLine($"MISMATCH {kind} {format} {m}x{n}x{k} tA={ta} tB={tb} C[{i},{j}]={c[i * n + j]} fp64={sum}");
                         ok = false;

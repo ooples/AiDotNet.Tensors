@@ -25,6 +25,8 @@ public partial class CpuEngine
     /// <see cref="CpuReducedPrecision"/> for the kernel this machine runs). Each backward product also rounds
     /// its incoming gradient and runs the same kernel. Bias, reduction and optimizer arithmetic retain FP32.
     /// A graph keeps the precision in which it was traced on later replays.
+    /// <para>On CPUs with native BF16 dot products (AVX-512-BF16, AMX-BF16) BF16 subnormal operands count as zero and
+    /// subnormal results flush, as in other native BF16 GEMMs (see <see cref="CpuReducedPrecision.IsFasterThanFloat32"/>).</para>
     /// </summary>
     /// <param name="precision">BFloat16 or Float16, or Float32 to suspend narrowing in a nested scope.</param>
     public IDisposable EnterCpuMatMulAutocast(PrecisionMode precision)
@@ -141,7 +143,9 @@ public partial class CpuEngine
         var format = CpuReducedProductFormat<T>()!.Value;
         var left = CastTensorReference<float>(a)!;
         var right = CastTensorReference<float>(b)!;
-        var plan = PlanReducedMatMul(left._shape, right._shape, transposed, format);
+        // Packed (NCHWc) operands keep the rounding path, whose boundaries restore each operand's layout in backward.
+        var plan = left.Layout == LinearAlgebra.TensorLayout.Nchw && right.Layout == LinearAlgebra.TensorLayout.Nchw
+            ? PlanReducedMatMul(left._shape, right._shape, transposed, format) : null;
         if (plan is null) return RoundedOperandMatMul(a, b, transposed, format);
         var shape = MatMulOutputShape(left._shape, plan.N);
         string name = format == ReducedPrecisionFormat.BFloat16 ? "CpuBFloat16MatMul" : "CpuFloat16MatMul";
@@ -200,6 +204,12 @@ public partial class CpuEngine
         if (!needA && !needB) return;
         var a = inputs[0];
         var b = inputs[1];
+        // Under create-graph the gradients are differentiated again, so they come from recorded ops.
+        if (DifferentiableOps._isBackwardCreateGraph)
+        {
+            RecordedMatMulBackward(plan, grad, a, b, needA, needB, engine, grads);
+            return;
+        }
         var g16 = ToReducedPrecision(engine, plan.Format, grad, out _);
         var a16 = needB ? ToReducedPrecision(engine, plan.Format, a, out _) : null;
         var b16 = needA ? ToReducedPrecision(engine, plan.Format, b, out _) : null;
@@ -259,6 +269,54 @@ public partial class CpuEngine
         }
     }
 
+    // Create-graph backward: dA = dY·Bᵀ and dB = Aᵀ·dY as recorded FP32 products of the operands and dY rounded to the
+    // format through recorded boundaries, so each gradient stays connected to the other operand and to dY.
+    private static void RecordedMatMulBackward(MatMulPlan plan, Tensor<float> grad, Tensor<float> a, Tensor<float> b,
+        bool needA, bool needB, IEngine engine, Dictionary<Tensor<float>, Tensor<float>> grads)
+    {
+        if (!engine.TryGet<CpuEngine>(out var cpu))
+            throw new InvalidOperationException("The reduced-precision CPU product must be differentiated with a CPU engine.");
+        var format = plan.Format;
+        var g = cpu.RoundingBoundary(grad, roundForward: true, format);
+        var left = needB ? cpu.RoundingBoundary(a, roundForward: true, format) : null;
+        var right = needA ? cpu.RoundingBoundary(b, roundForward: true, format) : null;
+        Tensor<float>? dA = null, dB = null;
+        using (GemmAutocastExemption.Enter())
+        {
+            if (plan.Batches == 1 || plan.BroadcastB)
+            {
+                int rows = plan.Batches * plan.M;
+                var g2 = cpu.Reshape(g, new[] { rows, plan.N });
+                if (right is not null)
+                {
+                    var b2 = cpu.Reshape(right, plan.Transposed ? new[] { plan.N, plan.K } : new[] { plan.K, plan.N });
+                    dA = cpu.Reshape(cpu.TensorMatMul(g2, plan.Transposed ? b2 : cpu.TensorTranspose(b2)), a._shape);
+                }
+                if (left is not null)
+                {
+                    var a2 = cpu.Reshape(left, new[] { rows, plan.K });
+                    var product = plan.Transposed ? cpu.TensorMatMul(cpu.TensorTranspose(g2), a2)
+                        : cpu.TensorMatMul(cpu.TensorTranspose(a2), g2);
+                    dB = cpu.Reshape(product, b._shape);
+                }
+            }
+            else
+            {
+                int rank = a.Rank;
+                var swap = new int[rank];
+                for (int i = 0; i < rank; i++) swap[i] = i;
+                swap[rank - 2] = rank - 1;
+                swap[rank - 1] = rank - 2;
+                if (right is not null) dA = cpu.TensorMatMul(g, plan.Transposed ? right : cpu.TensorPermute(right, swap));
+                if (left is not null)
+                    dB = plan.Transposed ? cpu.TensorMatMul(cpu.TensorPermute(g, swap), left)
+                        : cpu.TensorMatMul(cpu.TensorPermute(left, swap), g);
+            }
+        }
+        if (dA is not null) DifferentiableOps.AccumulateGrad(grads, a, dA, engine);
+        if (dB is not null) DifferentiableOps.AccumulateGrad(grads, b, dB, engine);
+    }
+
     // Rounds a tensor's logical (NCHW, row-major) elements into a pooled 16-bit buffer.
     private static ushort[] ToReducedPrecision(IEngine engine, ReducedPrecisionFormat format, Tensor<float> tensor, out int length)
     {
@@ -281,11 +339,16 @@ public partial class CpuEngine
 
     // ── Conv2D ─────────────────────────────────────────────────────────────────────────────
 
+    // 32 Mi elements: 64 MiB of 16-bit columns and 128 MiB for the FP32 product or column gradient.
+    private const long MaxReducedIm2ColElements = 32L << 20;
+
     private sealed class ConvPlan
     {
         internal ReducedPrecisionFormat Format;
         internal int Batch, Channels, Height, Width, Filters, KernelH, KernelW, OutH, OutW;
         internal int StrideH, StrideW, PadH, PadW, DilationH, DilationW;
+        internal object[] RecordedState => new object[]
+            { new[] { StrideH, StrideW }, new[] { PadH, PadW }, new[] { DilationH, DilationW } };
         internal int Depth => Channels * KernelH * KernelW;
         internal int Pixels => OutH * OutW;
     }
@@ -297,7 +360,12 @@ public partial class CpuEngine
         var format = CpuReducedProductFormat<T>()!.Value;
         var x = CastTensorReference<float>(input)!;
         var w = CastTensorReference<float>(kernel)!;
-        if (x.Rank != 4 || w.Rank != 4 || stride.Length != 2 || padding.Length != 2 || dilation.Length != 2)
+        if (stride is null) throw new ArgumentException("Conv2D stride cannot be null.", nameof(stride));
+        if (padding is null) throw new ArgumentException("Conv2D padding cannot be null.", nameof(padding));
+        if (dilation is null) throw new ArgumentException("Conv2D dilation cannot be null.", nameof(dilation));
+        // A packed kernel keeps the rounding path, whose boundary restores its layout in backward.
+        if (x.Rank != 4 || w.Rank != 4 || stride.Length != 2 || padding.Length != 2 || dilation.Length != 2
+            || w.Layout != LinearAlgebra.TensorLayout.Nchw)
             return RoundedOperandConv2D(input, kernel, stride, padding, dilation, format);
         var logical = x.Layout != LinearAlgebra.TensorLayout.Nchw ? ReorderToNchw(x)._shape : x._shape;
         var plan = new ConvPlan
@@ -315,6 +383,11 @@ public partial class CpuEngine
         plan.OutW = (plan.Width + 2 * plan.PadW - plan.DilationW * (plan.KernelW - 1) - 1) / plan.StrideW + 1;
         if (plan.OutH <= 0 || plan.OutW <= 0)
             throw new ArgumentException("Conv2D output would be empty for this input, kernel, padding and dilation.");
+        // The im2col columns (16-bit) and the FP32 product / column gradient are whole buffers: above the budget the
+        // rounding path runs the engine's tiled FP32 convolution instead.
+        long columns = (long)plan.Batch * plan.Pixels;
+        if ((long)plan.Depth * columns > MaxReducedIm2ColElements || (long)plan.Filters * columns > MaxReducedIm2ColElements)
+            return RoundedOperandConv2D(input, kernel, stride, padding, dilation, format);
         var shape = new[] { plan.Batch, plan.Filters, plan.OutH, plan.OutW };
         string name = format == ReducedPrecisionFormat.BFloat16 ? "CpuBFloat16Conv2D" : "CpuFloat16Conv2D";
         var saved = new object[] { plan };
@@ -403,6 +476,11 @@ public partial class CpuEngine
         bool needInput = DifferentiableOps.IsGradientRequired(inputs[0]);
         bool needKernel = DifferentiableOps.IsGradientRequired(inputs[1]);
         if (!needInput && !needKernel) return;
+        if (DifferentiableOps._isBackwardCreateGraph)
+        {
+            RecordedConvBackward(plan, grad, inputs, needInput, needKernel, engine, grads);
+            return;
+        }
         int pixels = plan.Pixels, columns = plan.Batch * pixels, filters = plan.Filters, depth = plan.Depth;
         var gy = ToReducedPrecision(engine, plan.Format, grad, out _);
         var g16 = ArrayPool<ushort>.Shared.Rent(Math.Max(1, filters * columns));
@@ -447,6 +525,35 @@ public partial class CpuEngine
             if (col is not null) ArrayPool<ushort>.Shared.Return(col);
             if (w16 is not null) ArrayPool<ushort>.Shared.Return(w16);
             if (dCol is not null) ArrayPool<float>.Shared.Return(dCol);
+        }
+    }
+
+    // Create-graph backward: the recorded Conv2D gradient ops on the rounded operands and dY, so dX stays connected
+    // to the kernel and dW to the input.
+    private static void RecordedConvBackward(ConvPlan plan, Tensor<float> grad, Tensor<float>[] inputs, bool needInput,
+        bool needKernel, IEngine engine, Dictionary<Tensor<float>, Tensor<float>> grads)
+    {
+        if (!engine.TryGet<CpuEngine>(out var cpu))
+            throw new InvalidOperationException("The reduced-precision CPU convolution must be differentiated with a CPU engine.");
+        var g = cpu.RoundingBoundary(grad, roundForward: true, plan.Format);
+        var state = plan.RecordedState;
+        using (GemmAutocastExemption.Enter())
+        {
+            if (needInput)
+            {
+                var w = cpu.RoundingBoundary(inputs[1], roundForward: true, plan.Format);
+                var dX = BackwardFunctions<float>.Conv2DInputGradRecorded(g, w,
+                    new[] { plan.Batch, plan.Channels, plan.Height, plan.Width }, state, engine);
+                if (inputs[0].Layout != LinearAlgebra.TensorLayout.Nchw) dX = engine.ReorderToNchwc(dX, inputs[0].Layout);
+                DifferentiableOps.AccumulateGrad(grads, inputs[0], dX, engine);
+            }
+            if (needKernel)
+            {
+                var x = inputs[0].Layout != LinearAlgebra.TensorLayout.Nchw ? engine.ReorderToNchw(inputs[0]) : inputs[0];
+                var xr = cpu.RoundingBoundary(x, roundForward: true, plan.Format);
+                var dW = BackwardFunctions<float>.Conv2DKernelGradRecorded(g, xr, inputs[1]._shape, state, engine);
+                DifferentiableOps.AccumulateGrad(grads, inputs[1], dW, engine);
+            }
         }
     }
 
@@ -523,13 +630,23 @@ public partial class CpuEngine
     {
         if (input.Layout != LinearAlgebra.TensorLayout.Nchw) input = engine.ReorderToNchw(input);
         var destination = output.AsWritableSpan();
-        for (int i = 0; i < input.Length; i++)
+        if (input.IsContiguous)
         {
-            float value = input.IsContiguous ? input.AsSpan()[i] : input.GetFlat(i);
-            destination[i] = !round ? value : format == ReducedPrecisionFormat.BFloat16
-                ? ReducedPrecisionGemm.BFloat16BitsToSingle(ReducedPrecisionGemm.ToBFloat16Bits(value))
-                : ReducedPrecisionGemm.HalfBitsToSingle(ReducedPrecisionGemm.ToHalfBits(value));
+            var source = input.AsSpan();
+            if (!round)
+            {
+                source.CopyTo(destination);
+                return;
+            }
+            for (int i = 0; i < source.Length; i++) destination[i] = Round(source[i]);
+            return;
         }
+        for (int i = 0; i < input.Length; i++)
+            destination[i] = round ? Round(input.GetFlat(i)) : input.GetFlat(i);
+
+        float Round(float value) => format == ReducedPrecisionFormat.BFloat16
+            ? ReducedPrecisionGemm.BFloat16BitsToSingle(ReducedPrecisionGemm.ToBFloat16Bits(value))
+            : ReducedPrecisionGemm.HalfBitsToSingle(ReducedPrecisionGemm.ToHalfBits(value));
     }
 
     private static void PassGradient(Tensor<float> grad, Tensor<float>[] inputs, Tensor<float> output,
