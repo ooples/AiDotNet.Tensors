@@ -10883,6 +10883,17 @@ public partial class DirectGpuTensorEngine
             int vocabSize = embeddings.Shape._dims[0];
             int embeddingDim = embeddings.Shape._dims[1];
             int numIndices = indices.Length;
+            // A taped lookup snapshots its ids for the backward anyway; reading them before dispatch also range-checks
+            // device-resident ids (an argmax result, say), which the device kernel would otherwise read out of bounds.
+            long[]? tapeIndices = null;
+            if (DifferentiableOps.IsTapeActiveForThread<TValue>())
+            {
+                tapeIndices = SnapshotIndicesToLongArray(indices);
+                for (int i = 0; i < tapeIndices.Length; i++)
+                    if (tapeIndices[i] < 0 || tapeIndices[i] >= vocabSize)
+                        throw new ArgumentOutOfRangeException(nameof(indices),
+                            $"Embedding index {tapeIndices[i]} at position {i} is outside [0, {vocabSize}).");
+            }
             OwnedBuffer indexBuffer;
             if (typeof(TIndex) == typeof(int))
             {
@@ -10941,9 +10952,9 @@ public partial class DirectGpuTensorEngine
                 var result = DeferTensorResult<TValue>(backend, outputBuffer.Buffer,
                     numIndices * embeddingDim, outputShape);
                 outputBuffer.RelinquishOwnership();
-                if (DifferentiableOps.IsTapeActiveForThread<TValue>())
+                if (tapeIndices is not null)
                 {
-                    var indicesSnap = SnapshotIndicesToLongArray(indices);
+                    var indicesSnap = tapeIndices;
                     var indicesShapeSnap = (int[])indices._shape.Clone();
                     DifferentiableOps.RecordUnary(
                         "TensorEmbeddingLookup",

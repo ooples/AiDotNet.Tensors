@@ -29394,7 +29394,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         // The kernels run over the first operand's length: a shorter second operand would be read past its end.
         ValidateElementwisePair("TensorL1Loss", predictions, targets);
-        if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float)
+        if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float) || TapedInLazyDeferredScope<T>()
             || predictions.Length == 0 || !TryGetBackend(out var backend))
             return base.TensorL1Loss(predictions, targets);
 
@@ -29423,7 +29423,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         // The kernels run over the first operand's length: a shorter second operand would be read past its end.
         ValidateElementwisePair("TensorHuberLoss", predictions, targets);
-        if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float)
+        if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float) || TapedInLazyDeferredScope<T>()
             || predictions.Length == 0 || !TryGetBackend(out var backend))
             return base.TensorHuberLoss(predictions, targets, delta);
 
@@ -29446,6 +29446,13 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
     }
 
+    // A taped loss inside a deferred scope that does not execute while recording: its kernels would run now while
+    // its mean scaling stays queued, so a later op on the tape could read the unscaled sum. Such a call takes the
+    // base path, as every taped loss did before the GPU tape paths.
+    private static bool TapedInLazyDeferredScope<T>()
+        => IsTapeActive<T>() && Gpu.DeferredScope.Current is { IsRecording: true } scope
+            && !scope.Options.ExecuteEagerlyWhileRecording;
+
     public override Tensor<T> TensorBCEWithLogitsLoss<T>(Tensor<T> logits, Tensor<T> targets)
     {
         using var __gpuOp = EnterGpuOp();
@@ -29453,7 +29460,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         ValidateElementwisePair("TensorBCEWithLogitsLoss", logits, targets);
         // Run the per-element kernel then reduce to the mean over all elements on-device (ScalarMeanResult),
         // recording the tape node so training steps stay on-device. GraphMode/non-float defer to the base.
-        if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float)
+        if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float) || TapedInLazyDeferredScope<T>()
             || logits.Length == 0 || logits.Length != targets.Length || !TryGetBackend(out var backend))
             return base.TensorBCEWithLogitsLoss(logits, targets);
         try
@@ -29480,8 +29487,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // direct backend, including OpenCL/Metal/WebGPU which do not implement IGpuBatchExecution.
         if (logits is null) throw new ArgumentNullException(nameof(logits));
         if (targets is null) throw new ArgumentNullException(nameof(targets));
-        if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float)
-            || logits.Rank != 2 || targets.Rank != 2 || logits.Length != targets.Length
+        if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float) || TapedInLazyDeferredScope<T>()
+            || logits.Rank != 2 || targets.Rank != 2
+            || logits._shape[0] != targets._shape[0] || logits._shape[1] != targets._shape[1]
             || !logits.IsContiguous || !targets.IsContiguous
             || !TryGetBackend(out var backend))
             return base.TensorCrossEntropyLoss(logits, targets);
