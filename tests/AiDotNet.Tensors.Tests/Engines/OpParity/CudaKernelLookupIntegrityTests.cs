@@ -168,8 +168,10 @@ public sealed class CudaKernelLookupIntegrityTests
         // under CUDA/Kernels.
         if (Regex.IsMatch(backend, @"CompileKernelModule\(\s*\w+\s*,\s*KnowledgeDistillationCudaSource\b", RegexOptions.None, RegexTimeout))
             runtimeSources.Add(AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.KnowledgeDistillationCudaSource);
+        // \b anchors the assignment target at a word start: unanchored, (\w+) retried from every character of every
+        // identifier in the whole backend and hit the 5 s budget on a loaded runner. 30 s matches the scan below.
         foreach (Match tileCall in Regex.Matches(backend,
-            @"(\w+)\s*=\s*FusionTileLinker\.CreateCrossLayerNormResidualRopeTile\(\s*useLayerNorm:\s*(true|false)\s*\)[\s\S]{0,400}?CompileKernelModule\(\s*\w+\s*,\s*\1\.CudaDeviceFragment\b", RegexOptions.None, RegexTimeout))
+            @"\b(\w+)\s*=\s*FusionTileLinker\.CreateCrossLayerNormResidualRopeTile\(\s*useLayerNorm:\s*(true|false)\s*\)[\s\S]{0,400}?CompileKernelModule\(\s*\w+\s*,\s*\1\.CudaDeviceFragment\b", RegexOptions.None, TimeSpan.FromSeconds(30)))
             runtimeSources.Add(AiDotNet.Tensors.Engines.Compilation.FusionTileIr.FusionTileLinker
                 .CreateCrossLayerNormResidualRopeTile(tileCall.Groups[2].Value == "true").CudaDeviceFragment);
         foreach (string runtimeSource in runtimeSources)
