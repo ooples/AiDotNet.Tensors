@@ -440,12 +440,13 @@ internal static unsafe class ReducedPrecisionGemm
             int kChunk = Math.Min(k, KChunk);
             int allColumns = Blocks(n, g.Nr) * g.Nr;
             int colChunk = (int)Math.Min(allColumns, Math.Max(g.Nr, PackedBudgetWords / kChunk / g.Nr * g.Nr));
-            for (int j0 = 0; j0 < n; j0 += colChunk)
+            // Advance by the chunk just done (never past n or k), so the loops cannot wrap near int.MaxValue.
+            for (int j0 = 0, cols; j0 < n; j0 += cols)
             {
-                int cols = Math.Min(colChunk, n - j0);
-                for (int k0 = 0; k0 < k; k0 += KChunk)
+                cols = Math.Min(colChunk, n - j0);
+                for (int k0 = 0, depth; k0 < k; k0 += depth)
                 {
-                    int depth = Math.Min(KChunk, k - k0);
+                    depth = Math.Min(KChunk, k - k0);
                     RunMachineChunk(format, selected, g, a + k0 * csA, rsA, csA, b + k0 * rsB + j0 * csB, rsB, csB,
                         c + j0, ldc, m, cols, depth, accumulate: k0 > 0);
                 }

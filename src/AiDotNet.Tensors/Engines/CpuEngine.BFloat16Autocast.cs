@@ -549,8 +549,9 @@ public partial class CpuEngine
             }
             if (needKernel)
             {
-                var x = inputs[0].Layout != LinearAlgebra.TensorLayout.Nchw ? engine.ReorderToNchw(inputs[0]) : inputs[0];
-                var xr = cpu.RoundingBoundary(x, roundForward: true, plan.Format);
+                // The boundary records inputs[0] itself (it reorders packed storage while copying), so dW stays
+                // connected to the input even when the input is NCHWc.
+                var xr = cpu.RoundingBoundary(inputs[0], roundForward: true, plan.Format);
                 var dW = BackwardFunctions<float>.Conv2DKernelGradRecorded(g, xr, inputs[1]._shape, state, engine);
                 DifferentiableOps.AccumulateGrad(grads, inputs[1], dW, engine);
             }

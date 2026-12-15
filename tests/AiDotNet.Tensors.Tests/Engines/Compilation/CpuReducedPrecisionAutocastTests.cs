@@ -253,4 +253,34 @@ public class CpuReducedPrecisionAutocastTests
                 $"{kind} d2[{i}] = {gradB.GetFlat(i)}, expected {expected}");
         }
     }
+
+    [Theory]
+    [InlineData(PrecisionMode.BFloat16)]
+    [InlineData(PrecisionMode.Float16)]
+    public void CreateGraphKernelGradientStaysConnectedToAPackedInput(PrecisionMode precision)
+    {
+        var cpu = new CpuEngine();
+        using var current = AiDotNetEngine.UseInCurrentContext(cpu);
+        var plain = new Tensor<float>(new[] { 1, 8, 1, 2 },
+            new Vector<float>(Enumerable.Range(0, 16).Select(i => 0.25f + i / 16f).ToArray()));
+        var x = cpu.ReorderToNchwc(plain, TensorLayout.Nchwc8);
+        var w = new Tensor<float>(new[] { 1, 8, 1, 1 }, new Vector<float>(Enumerable.Repeat(1f, 8).ToArray()));
+        using var tape = new GradientTape<float>();
+        Tensor<float> y;
+        using (cpu.EnterCpuMatMulAutocast(precision))
+            y = cpu.Conv2D(x, w);
+        var first = tape.ComputeGradients(cpu.ReduceSum(y, null), new[] { x, w }, createGraph: true);
+        // dW[c] = Σ_p round(x[c,p]); penalty = Σ_c dW[c]^2, so dPenalty/dx[c,p] = 2·dW[c].
+        var penalty = cpu.ReduceSum(cpu.TensorMultiply(first[w], first[w]), null);
+        var second = tape.ComputeGradients(penalty, new[] { x });
+        Assert.True(second.TryGetValue(x, out var gradX) && gradX is not null, "dW lost its dependence on the packed input");
+        var logical = cpu.ReorderToNchw(gradX!);
+        for (int c = 0; c < 8; c++)
+        {
+            double dW = Rounded(precision, plain.GetFlat(2 * c)) + Rounded(precision, plain.GetFlat(2 * c + 1));
+            for (int p = 0; p < 2; p++)
+                Assert.True(Math.Abs(logical.GetFlat(2 * c + p) - 2 * dW) <= 1e-5 * Math.Abs(2 * dW),
+                    $"dx[{c},{p}] = {logical.GetFlat(2 * c + p)}, expected {2 * dW}");
+        }
+    }
 }
