@@ -779,9 +779,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     private IntPtr _wmmaModule;
     private int _ccMajor;
     private int _ccMinor;
-    // cublasGemmEx fp32 compute type: COMPUTE_32F (TF32 allowed) or COMPUTE_32F_PEDANTIC (strict fp32),
-    // set at init to mirror the handle math mode / AIDOTNET_DISABLE_TF32. Default = TF32-allowed.
-    private int _fp32GemmComputeType = CuBlasNative.CUBLAS_COMPUTE_32F;
 
     /// <summary>
     /// True when this device supports the bfloat16 GEMM / MHA fanout
@@ -1141,10 +1138,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             int mathMode = useTF32
                 ? CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH
                 : CuBlasNative.CUBLAS_PEDANTIC_MATH;
-            // cublasGemmEx takes a per-call compute type that ALSO permits TF32 under plain COMPUTE_32F
-            // on Ampere+ regardless of the handle math mode; mirror the TF32 decision so the GemmEx fp32
-            // paths honor AIDOTNET_DISABLE_TF32 too.
-            _fp32GemmComputeType = useTF32 ? CuBlasNative.CUBLAS_COMPUTE_32F : CuBlasNative.CUBLAS_COMPUTE_32F_PEDANTIC;
             // Wrap in CheckCublasStatus so a math-mode set failure surfaces
             // immediately rather than leaving the handle in an unknown state.
             // Same pattern as cublasCreate / cublasSetStream above; a silent
@@ -3333,6 +3326,13 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             ? CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH
             : CuBlasNative.CUBLAS_PEDANTIC_MATH;
 
+    // The cublasGemmEx compute type matching the live math mode: plain COMPUTE_32F admits TF32 on Ampere+, so a
+    // disabled (or deterministic) policy must pass the pedantic type, and an enabled one the plain type.
+    private int LiveFp32GemmComputeType
+        => ResolveDesiredGemmMathMode() == CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH
+            ? CuBlasNative.CUBLAS_COMPUTE_32F
+            : CuBlasNative.CUBLAS_COMPUTE_32F_PEDANTIC;
+
     private void ApplyDeterministicGemmMathMode()
     {
         // Without cuBLAS there is no handle: the generated fallback is strict FP32 in every mode.
@@ -3912,7 +3912,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                             qPtr, inDtype, headDim,
                             betaPtr,
                             sPtr, CuBlasNative.CUDA_R_32F, seqLen,
-                            _fp32GemmComputeType,
+                            LiveFp32GemmComputeType,
                             CuBlasNative.CUBLAS_GEMM_DEFAULT), $"cublasGemmEx MHA score batch={batchIdx} head={headIdx}");
                 });
             }
@@ -4105,7 +4105,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                         aPtr, inDtype, K,
                         betaPtr,
                         cPtr, CuBlasNative.CUDA_R_32F, N,
-                        _fp32GemmComputeType,
+                        LiveFp32GemmComputeType,
                         CuBlasNative.CUBLAS_GEMM_DEFAULT), $"cublasGemmEx slice {slice}");
             });
         }
@@ -7571,7 +7571,16 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     {
         get
         {
-            var tc = (_threadCublas ??= new ThreadLocal<ThreadCublas>(CreateThreadCublas, trackAllValues: true)).Value!;
+            var tc = (_threadCublas ??= new ThreadLocal<ThreadCublas>(CreateThreadCublas, trackAllValues: true)).Value
+                ?? throw new InvalidOperationException("The per-thread cuBLAS handle could not be created.");
+            // Every consumer of the handle (GemmAsync included, not only the synchronous GEMM entry points) runs
+            // under the live TF32/determinism policy: a toggle since the handle's last use is applied here.
+            int mode = ResolveDesiredGemmMathMode();
+            if (mode != tc.ActiveMathMode)
+            {
+                CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetMathMode(tc.Handle, mode), "cublasSetMathMode(policy)");
+                tc.ActiveMathMode = mode;
+            }
             // A fan-out slice (#1315) runs on its leased stream; otherwise the thread's current stream.
             IntPtr fanout = GemmLaunchStream;
             IntPtr stream = fanout != IntPtr.Zero ? fanout : _stream;
