@@ -86,8 +86,8 @@ internal sealed class MemoryMappedWeightStore : IDisposable
         }
         catch
         {
-            try { _file?.Dispose(); } catch { /* best-effort */ }
-            try { if (File.Exists(_path)) File.Delete(_path); } catch { /* best-effort */ }
+            try { _file?.Dispose(); } catch (Exception ex) when (IsFileSystemFailure(ex)) { /* best-effort */ }
+            try { if (File.Exists(_path)) File.Delete(_path); } catch (Exception ex) when (IsFileSystemFailure(ex)) { /* best-effort */ }
             UnregisterLive(_path);
             throw;
         }
@@ -207,7 +207,7 @@ internal sealed class MemoryMappedWeightStore : IDisposable
             // Delete-on-close already removed the file when the handle closed; this explicit delete is the
             // backstop for a file system that ignores the flag. Either way the file is gone after Dispose
             // (on Windows a still-live writable alias keeps it delete-pending until that alias closes).
-            try { if (File.Exists(_path)) File.Delete(_path); } catch { /* best-effort */ }
+            try { if (File.Exists(_path)) File.Delete(_path); } catch (Exception ex) when (IsFileSystemFailure(ex)) { /* best-effort */ }
             UnregisterLive(_path);
         }
     }
@@ -231,8 +231,8 @@ internal sealed class MemoryMappedWeightStore : IDisposable
     private void CloseHandles()
     {
         _disposed = true;
-        try { Unmap(); } catch { /* best-effort teardown */ }
-        try { _file?.Dispose(); } catch { /* best-effort */ }
+        try { Unmap(); } catch (Exception ex) when (IsFileSystemFailure(ex)) { /* best-effort teardown */ }
+        try { _file?.Dispose(); } catch (Exception ex) when (IsFileSystemFailure(ex)) { /* best-effort */ }
     }
 
     // ---- orphan sweep ---------------------------------------------------------------------------
@@ -255,7 +255,7 @@ internal sealed class MemoryMappedWeightStore : IDisposable
     private static string NormalizePath(string path)
     {
         try { return System.IO.Path.GetFullPath(path).TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar); }
-        catch { return path; }
+        catch (Exception ex) when (IsFileSystemFailure(ex)) { return path; }
     }
 
     private static void RegisterLive(string path) { lock (SweepState) _liveFiles.Add(NormalizePath(path)); }
@@ -274,7 +274,11 @@ internal sealed class MemoryMappedWeightStore : IDisposable
         {
             if (!_sweptDirs.Add(NormalizePath(directory))) return;
         }
-        var thread = new Thread(() => { try { SweepOrphanedFiles(directory); } catch { /* best-effort */ } })
+        var thread = new Thread(() =>
+        {
+            try { SweepOrphanedFiles(directory); }
+            catch (Exception ex) when (IsFileSystemFailure(ex)) { /* best-effort: the next process sweeps again */ }
+        })
         {
             IsBackground = true,
             Name = "aidotnet-paramio-sweep",
@@ -295,10 +299,13 @@ internal sealed class MemoryMappedWeightStore : IDisposable
     {
         int reclaimed = 0;
         DateTime cutoff = DateTime.UtcNow - (minimumAge ?? OrphanMinimumAge);
+        // On a network file system the exclusive-open probe does not prove the owner is gone (Unix .NET takes no
+        // advisory lock on writable NFS handles, and another host's process is invisible), so nothing is reclaimed.
+        if (IsNetworkDirectory(directory)) return 0;
 
         string[] candidates;
         try { candidates = Directory.GetFiles(directory, ParamIoFilePrefix + "*" + ScratchFileExtension); }
-        catch { return 0; }
+        catch (Exception ex) when (IsFileSystemFailure(ex)) { return 0; }
 
         foreach (string file in candidates)
         {
@@ -311,13 +318,45 @@ internal sealed class MemoryMappedWeightStore : IDisposable
                 File.Delete(file);
                 reclaimed++;
             }
-            catch
+            catch (Exception ex) when (IsFileSystemFailure(ex))
             {
                 // Raced with its owner, permissions, or a handle we cannot see — the next process sweeps again.
             }
         }
         return reclaimed;
     }
+
+    /// <summary>The directory is on a network file system: a UNC path, or a drive or mount the OS reports as network.</summary>
+    internal static bool IsNetworkDirectory(string directory)
+    {
+        try
+        {
+            string full = System.IO.Path.GetFullPath(directory);
+            if (full.StartsWith(@"\\", StringComparison.Ordinal) || full.StartsWith("//", StringComparison.Ordinal)) return true;
+            DriveInfo? best = null;
+            int bestLength = -1;
+            var comparison = RuntimeInformationIsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            foreach (var drive in DriveInfo.GetDrives())
+            {
+                string root = drive.RootDirectory.FullName;
+                if (!full.StartsWith(root, comparison) || root.Length <= bestLength) continue;
+                best = drive;
+                bestLength = root.Length;
+            }
+            return best?.DriveType == DriveType.Network;
+        }
+        catch (Exception ex) when (IsFileSystemFailure(ex))
+        {
+            return false;
+        }
+    }
+
+    // The failures a best-effort file-system step tolerates; anything else (a bug) propagates.
+    private static bool IsFileSystemFailure(Exception ex) => ex is IOException or UnauthorizedAccessException
+        or ArgumentException or NotSupportedException or System.Security.SecurityException or ObjectDisposedException;
+
+    private static bool RuntimeInformationIsWindows =>
+        System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows);
 
     /// <summary>True for exactly <see cref="ParamIoFilePrefix"/> + 32 hex digits + <see cref="ScratchFileExtension"/>
     /// — a prefix match alone (e.g. a user's <c>aidotnet-paramio-backup.bin</c>) is not ownership.</summary>
@@ -329,9 +368,7 @@ internal sealed class MemoryMappedWeightStore : IDisposable
         if (!name.EndsWith(ScratchFileExtension, StringComparison.OrdinalIgnoreCase)) return false;
         for (int i = ParamIoFilePrefix.Length; i < ParamIoFilePrefix.Length + 32; i++)
         {
-            char c = name[i];
-            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-            if (!hex) return false;
+            if (!Uri.IsHexDigit(name[i])) return false;
         }
         return true;
     }

@@ -139,4 +139,12 @@ public class ParamIoScratchFileReclaimTests
         }
         finally { Cleanup(dir); }
     }
+
+    [Fact]
+    public void NetworkDirectoriesAreNeverSwept()
+    {
+        if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
+            Assert.True(MemoryMappedWeightStore.IsNetworkDirectory(@"\\server\share\temp"));
+        Assert.False(MemoryMappedWeightStore.IsNetworkDirectory(System.IO.Path.GetTempPath()));
+    }
 }

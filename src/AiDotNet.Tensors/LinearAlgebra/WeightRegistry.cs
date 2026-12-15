@@ -688,9 +688,12 @@ public static partial class WeightRegistry
         if (_paramIoStore is not null) return _paramIoStore;
         string dir = System.IO.Path.GetTempPath();
         MemoryMappedWeightStore.ScheduleOrphanSweep(dir);
-        return _paramIoStore = new MemoryMappedWeightStore(System.IO.Path.Combine(dir,
-            MemoryMappedWeightStore.ParamIoFilePrefix + System.Guid.NewGuid().ToString("N")
-            + MemoryMappedWeightStore.ScratchFileExtension));
+        // The name is minted here (prefix + Guid + extension), never rooted, so plain concatenation is the path.
+        string name = MemoryMappedWeightStore.ParamIoFilePrefix + System.Guid.NewGuid().ToString("N")
+            + MemoryMappedWeightStore.ScratchFileExtension;
+        char last = dir.Length > 0 ? dir[dir.Length - 1] : System.IO.Path.DirectorySeparatorChar;
+        bool separated = last == System.IO.Path.DirectorySeparatorChar || last == System.IO.Path.AltDirectorySeparatorChar;
+        return _paramIoStore = new MemoryMappedWeightStore(separated ? dir + name : dir + System.IO.Path.DirectorySeparatorChar + name);
     }
 
     /// <summary>Test hook: creates the param-IO store if needed and returns its backing-file path.</summary>
