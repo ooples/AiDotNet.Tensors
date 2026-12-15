@@ -865,9 +865,11 @@ internal static class CpuJitKernels
             e.Vxorps(X86Emitter.YMM1, X86Emitter.YMM1, X86Emitter.YMM1); // zero
             e.Vsubps(X86Emitter.YMM0, X86Emitter.YMM1, X86Emitter.YMM0); // -x
 
-            // Clamp -x to [-87.3, 88.7]
-            e.Vmaxps(X86Emitter.YMM0, X86Emitter.YMM0, X86Emitter.YMM8);
-            e.Vminps(X86Emitter.YMM0, X86Emitter.YMM0, X86Emitter.YMM9);
+            // Clamp -x to [-87.3, 88.7]. VMAXPS/VMINPS return their SECOND source operand when
+            // either is NaN, so -x must be the second operand: with the constant second, NaN was
+            // clamped to -87.3 and sigmoid(NaN) came out as 1 instead of NaN.
+            e.Vmaxps(X86Emitter.YMM0, X86Emitter.YMM8, X86Emitter.YMM0);
+            e.Vminps(X86Emitter.YMM0, X86Emitter.YMM9, X86Emitter.YMM0);
 
             // n = round(-x * log2e) → VCVTPS2DQ rounds to nearest int
             e.Vmulps(X86Emitter.YMM1, X86Emitter.YMM0, X86Emitter.YMM10); // -x * log2e

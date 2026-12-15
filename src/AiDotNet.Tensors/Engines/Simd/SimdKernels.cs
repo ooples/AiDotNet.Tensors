@@ -1382,7 +1382,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 {
                     var x = Avx.LoadVector256(input + i);
                     var v = Avx.Add(Avx.Multiply(x, inv6), half);
-                    Avx.Store(output + i, Avx.Min(Avx.Max(v, zero), one));
+                    Avx.Store(output + i, Avx.Min(one, Avx.Max(zero, v))); // v second: NaN propagates
                 }
             }
 #endif
@@ -2994,7 +2994,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 {
                     for (int k = 0; k < 16; k += 4)
                     {
-                        var x = Avx.Min(Avx.Max(ReadVector256Double(input, i + k), clampLo), clampHi);
+                        var x = Avx.Min(clampHi, Avx.Max(clampLo, ReadVector256Double(input, i + k)));
                         var e2x = FastExpDouble256(Avx.Multiply(two, x));
                         WriteVector256Double(output, i + k,
                             Avx.Divide(Avx.Subtract(e2x, one), Avx.Add(e2x, one)));
@@ -3011,7 +3011,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 int simdLength = i + ((length - i) & ~3);
                 for (; i < simdLength; i += 4)
                 {
-                    var x = Avx.Min(Avx.Max(ReadVector256Double(input, i), clampLo), clampHi);
+                    var x = Avx.Min(clampHi, Avx.Max(clampLo, ReadVector256Double(input, i)));
                     var e2x = FastExpDouble256(Avx.Multiply(two, x));
                     WriteVector256Double(output, i,
                         Avx.Divide(Avx.Subtract(e2x, one), Avx.Add(e2x, one)));
@@ -5713,10 +5713,10 @@ namespace AiDotNet.Tensors.Engines.Simd
                 int simdLen = length & ~15;
                 for (; i < simdLen; i += 16)
                 {
-                    var x0 = Avx.Min(Avx.Max(Avx.LoadVector256(input + i), clampLo), clampHi);
-                    var x1 = Avx.Min(Avx.Max(Avx.LoadVector256(input + i + 4), clampLo), clampHi);
-                    var x2 = Avx.Min(Avx.Max(Avx.LoadVector256(input + i + 8), clampLo), clampHi);
-                    var x3 = Avx.Min(Avx.Max(Avx.LoadVector256(input + i + 12), clampLo), clampHi);
+                    var x0 = Avx.Min(clampHi, Avx.Max(clampLo, Avx.LoadVector256(input + i)));
+                    var x1 = Avx.Min(clampHi, Avx.Max(clampLo, Avx.LoadVector256(input + i + 4)));
+                    var x2 = Avx.Min(clampHi, Avx.Max(clampLo, Avx.LoadVector256(input + i + 8)));
+                    var x3 = Avx.Min(clampHi, Avx.Max(clampLo, Avx.LoadVector256(input + i + 12)));
                     // tanh = (exp(2x)-1)/(exp(2x)+1)
                     var e0 = FastExpDouble256(Avx.Multiply(two, x0));
                     var e1 = FastExpDouble256(Avx.Multiply(two, x1));
@@ -5737,7 +5737,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 int simdLen = i + ((length - i) & ~3);
                 for (; i < simdLen; i += 4)
                 {
-                    var x0 = Avx.Min(Avx.Max(Avx.LoadVector256(input + i), clampLo), clampHi);
+                    var x0 = Avx.Min(clampHi, Avx.Max(clampLo, Avx.LoadVector256(input + i)));
                     var e0 = FastExpDouble256(Avx.Multiply(two, x0));
                     Avx.Store(output + i, Avx.Divide(Avx.Subtract(e0, one), Avx.Add(e0, one)));
                 }
@@ -5776,7 +5776,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     var x = Avx.LoadVector256(input + i);
                     var x3 = Avx.Multiply(Avx.Multiply(x, x), x);
                     var inner = Fma.MultiplyAdd(vCoeff, x3, x);
-                    var tanhArg = Avx.Min(Avx.Max(Avx.Multiply(vSqrt2OverPi, inner), vTanhClampLo), vTanhClampHi);
+                    var tanhArg = Avx.Min(vTanhClampHi, Avx.Max(vTanhClampLo, Avx.Multiply(vSqrt2OverPi, inner)));
                     // tanh(z) = (exp(2z)-1)/(exp(2z)+1)
                     var e2z = FastExpDouble256(Avx.Multiply(vTwo, tanhArg));
                     var tanhVal = Avx.Divide(Avx.Subtract(e2z, vOne), Avx.Add(e2z, vOne));
@@ -6323,7 +6323,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     var x = ReadVector256Double(input, i);
                     var x3 = Avx.Multiply(Avx.Multiply(x, x), x);
                     var inner = Fma.MultiplyAdd(vCoeff, x3, x);
-                    var tanhArg = Avx.Min(Avx.Max(Avx.Multiply(vSqrt2OverPi, inner), vTanhClampLo), vTanhClampHi);
+                    var tanhArg = Avx.Min(vTanhClampHi, Avx.Max(vTanhClampLo, Avx.Multiply(vSqrt2OverPi, inner)));
                     // tanh via (exp(2t)-1)/(exp(2t)+1)
                     var e2t = FastExpDouble256(Avx.Multiply(vTwo, tanhArg));
                     var tanhVal = Avx.Divide(Avx.Subtract(e2t, vOne), Avx.Add(e2t, vOne));
@@ -7937,7 +7937,7 @@ namespace AiDotNet.Tensors.Engines.Simd
             var shift = Vector256.Create(127);
             var maxClamp = Vector256.Create(88f);
             var minClamp = Vector256.Create(-88f);
-            x = Avx.Max(Avx.Min(x, maxClamp), minClamp);
+            x = Avx.Max(minClamp, Avx.Min(maxClamp, x)); // x second: MINPS/MAXPS keep a NaN second operand
             var fx = Avx.Multiply(x, log2e);
             var floorFx = Avx.Floor(fx);
             var r = Avx.Subtract(x, Avx.Multiply(floorFx, ln2));
@@ -8378,7 +8378,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     var x2 = Avx.Multiply(x, x);
                     var x3 = Avx.Multiply(x2, x);
                     var inner = Fma.MultiplyAdd(vCoeff, x3, x);     // x + 0.044715·x³
-                    var tanhArg = Avx.Min(Avx.Max(Avx.Multiply(vSqrt2OverPi, inner), vTanhClampLo), vTanhClampHi);
+                    var tanhArg = Avx.Min(vTanhClampHi, Avx.Max(vTanhClampLo, Avx.Multiply(vSqrt2OverPi, inner)));
                     var e2z = FastExpDouble256(Avx.Multiply(vTwo, tanhArg));
                     var tanhVal = Avx.Divide(Avx.Subtract(e2z, vOne), Avx.Add(e2z, vOne));
                     var sechSq = Fma.MultiplyAddNegated(tanhVal, tanhVal, vOne);   // 1 − t²

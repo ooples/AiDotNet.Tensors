@@ -137,10 +137,13 @@ internal static class PadeSigmoid
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static float Sigmoid(float x)
     {
-        x = MathF.Max(-20f, MathF.Min(20f, x));
-        float negX = -x;
+        // Same clamp-before-reduction as Sigmoid8: the old +/-20 clamp made the scalar tail saturate
+        // at sigmoid(-20) = 2.1e-9 while vector lanes carried on towards 0, so one input gave two
+        // answers depending on its position. MathF.Min/Max propagate NaN, so NaN still returns NaN.
+        float negX = MathF.Max(-ReductionLimit, MathF.Min(ReductionLimit, -x));
         float n = MathF.Round(negX * 1.44269504088896341f);
         float r = negX - n * 0.6931471805599453f;
+        n = MathF.Max(-MaxExponent, MathF.Min(MaxExponent, n));
         float r2 = r * r;
         float r3 = r2 * r;
         float even = 1f + r2 * 0.1f;
