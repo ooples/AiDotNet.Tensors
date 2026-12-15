@@ -663,7 +663,10 @@ internal static partial class BackwardFunctions<T>
             }
         }
         var keepMask = Constant(keep, shape);
-        var probabilities = e.Softmax(e.TensorAdd(e.TensorMultiply(scores, keepMask), Constant(fill, shape)), -1);
+        var allowed = new bool[excluded.Length];
+        for (int i = 0; i < allowed.Length; i++) allowed[i] = !excluded[i];
+        // A select rather than scores * keep + fill: an excluded score that overflowed would make 0 * inf a NaN.
+        var probabilities = e.Softmax(e.TensorWhere(allowed, scores, Constant(fill, shape)), -1);
         return e.TensorMultiply(probabilities, keepMask);
     }
 
