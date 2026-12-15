@@ -588,10 +588,20 @@ internal static partial class BackwardFunctions<T>
             perm[rank - 2] = rank - 1;
             var scores = e.TensorMultiplyScalar(e.TensorMatMul(q, e.TensorPermute(k, perm)), Num(scale));
             var weights = RoIAlignPlan.ToDoubles(attentionWeights);
-            if (Array.Exists(weights, w => w == 0))
+            // The saved weights are softmax probabilities, never negative, and a masked score's probability is exactly
+            // zero. "w <= 0" therefore selects precisely the masked (or fully underflowed, equally inert) scores without
+            // a floating-point equality test; the mask is computed once and drives the bias.
+            var masked = new bool[weights.Length];
+            bool anyMasked = false;
+            for (int i = 0; i < weights.Length; i++)
+            {
+                masked[i] = weights[i] <= 0;
+                anyMasked |= masked[i];
+            }
+            if (anyMasked)
             {
                 var bias = new double[weights.Length];
-                for (int i = 0; i < bias.Length; i++) bias[i] = weights[i] == 0 ? -1e30 : 0;
+                for (int i = 0; i < bias.Length; i++) bias[i] = masked[i] ? -1e30 : 0;
                 scores = e.TensorAdd(scores, Constant(bias, (int[])scores._shape.Clone()));
             }
             return e.TensorMatMul(e.Softmax(scores, -1), v);
@@ -599,13 +609,13 @@ internal static partial class BackwardFunctions<T>
 
     /// <summary>
     /// The fused device attention as recorded ops, for a create-graph backward: softmax(soft-cap(scale · Q Kᵀ) + bias) V
-    /// over the logical [B, H, S, D] layout. <paramref name="bias"/> is -1e30 where the forward masked a score (its
-    /// explicit mask or causal limit) and 0 elsewhere, or null when nothing was masked; a row with no allowed key
+    /// over the logical [B, H, S, D] layout. <paramref name="excluded"/> marks each score the forward masked (its
+    /// explicit mask or causal limit), which gets a -1e30 bias; null when nothing was masked. A row with no allowed key
     /// outputs zero, as the kernel does. An interleaved forward is permuted to the logical layout and its output
     /// permuted back; a rank-3 multi-head input [B, S, H·D] is first split into [B, S, H, D] heads.
     /// </summary>
     internal static bool TrySecondOrderFusedAttention(Tensor<T> gradOutput, Tensor<T>[] inputs, IEngine engine,
-        Dictionary<Tensor<T>, Tensor<T>> grads, double scale, double softcap, double[]? bias, bool interleaved,
+        Dictionary<Tensor<T>, Tensor<T>> grads, double scale, double softcap, bool[]? excluded, bool interleaved,
         int heads, int headDim)
         => TryCompositeBackwardFor(gradOutput, inputs, engine, grads, FirstThreeInputs, e =>
         {
@@ -622,10 +632,14 @@ internal static partial class BackwardFunctions<T>
             if (softcap > 0.0)
                 scores = e.TensorMultiplyScalar(e.Tanh(e.TensorMultiplyScalar(scores, Num(1.0 / softcap))), Num(softcap));
             var shape = (int[])scores._shape.Clone();
-            if (bias is not null)
+            if (excluded is not null)
+            {
+                var bias = new double[excluded.Length];
+                for (int i = 0; i < bias.Length; i++) bias[i] = excluded[i] ? -1e30 : 0;
                 scores = e.TensorAdd(scores, Constant(bias, shape));
+            }
             var probabilities = e.Softmax(scores, -1);
-            if (bias is not null && FullyMaskedRowKeep(bias, shape[shape.Length - 1]) is { } keep)
+            if (excluded is not null && FullyMaskedRowKeep(excluded, shape[shape.Length - 1]) is { } keep)
                 probabilities = e.TensorMultiply(probabilities, Constant(keep, shape));
             var output = e.TensorMatMul(probabilities, v);
             if (interleaved) output = e.TensorPermute(output, swapSeqHead);
@@ -635,15 +649,15 @@ internal static partial class BackwardFunctions<T>
         });
 
     // 0 over every row whose keys are all masked (softmax would spread it evenly), 1 elsewhere; null when no row is.
-    private static double[]? FullyMaskedRowKeep(double[] bias, int keys)
+    private static double[]? FullyMaskedRowKeep(bool[] excluded, int keys)
     {
         double[]? keep = null;
-        for (int row = 0; row < bias.Length / keys; row++)
+        for (int row = 0; row < excluded.Length / keys; row++)
         {
             bool anyAllowed = false;
-            for (int j = 0; j < keys && !anyAllowed; j++) anyAllowed = bias[row * keys + j] == 0;
+            for (int j = 0; j < keys && !anyAllowed; j++) anyAllowed = !excluded[row * keys + j];
             if (anyAllowed) continue;
-            if (keep is null) { keep = new double[bias.Length]; for (int i = 0; i < keep.Length; i++) keep[i] = 1; }
+            if (keep is null) { keep = new double[excluded.Length]; for (int i = 0; i < keep.Length; i++) keep[i] = 1; }
             for (int j = 0; j < keys; j++) keep[row * keys + j] = 0;
         }
         return keep;

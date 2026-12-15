@@ -840,7 +840,7 @@ public partial class DirectGpuTensorEngine
         // backward differentiates the same attention rebuilt from recorded ops instead.
         if (Autodiff.BackwardFunctions<T>.CreatesGraph
             && Autodiff.BackwardFunctions<T>.TrySecondOrderFusedAttention(gradOutput, inputs, engine, grads, p.Scale,
-                p.Softcap, FusedAttentionBias(p, mask), interleaved: p.Qh < p.Qr, heads: p.H, headDim: headDim))
+                p.Softcap, FusedAttentionExcluded(p, mask), interleaved: p.Qh < p.Qr, heads: p.H, headDim: headDim))
             return;
         var (dQ, dK, dV) = gpu.FusedAttentionBackwardOnDevice(gradOutput, inputs[0], inputs[1], inputs[2], output, lse, mask, p, headDim);
         Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[0], dQ, engine);
@@ -867,13 +867,13 @@ public partial class DirectGpuTensorEngine
         return copy;
     }
 
-    // -1e30 where the fused forward excluded a score (explicit mask word 0, or j > i + CausalOffset), over the logical
+    // True where the fused forward excluded a score (explicit mask word 0, or j > i + CausalOffset), over the logical
     // [B, H, Sq, Sk] scores; null when it excluded none.
-    private static double[]? FusedAttentionBias(FusedAttentionParams p, Tensor<int>? mask)
+    private static bool[]? FusedAttentionExcluded(FusedAttentionParams p, Tensor<int>? mask)
     {
         if (p.Causal == 0 && (p.HasMask == 0 || mask is null)) return null;
         int[]? words = p.HasMask != 0 && mask is not null ? mask.ToArray() : null;
-        var bias = new double[checked((long)p.B * p.H * p.Sq * p.Sk)];
+        var excludedScores = new bool[checked((long)p.B * p.H * p.Sq * p.Sk)];
         long index = 0;
         for (int b = 0; b < p.B; b++)
             for (int h = 0; h < p.H; h++)
@@ -883,9 +883,9 @@ public partial class DirectGpuTensorEngine
                         bool excluded = p.Causal != 0 && j > i + p.CausalOffset;
                         if (!excluded && words is not null)
                             excluded = words[b * p.Mb + h * p.Mh + i * p.Mi + j * p.Mj] == 0;
-                        if (excluded) bias[index] = -1e30;
+                        excludedScores[index] = excluded;
                     }
-        return bias;
+        return excludedScores;
     }
 
     /// <summary>dQ, dK and dV of a fused attention on the device. In a resident step, <paramref name="intoQ"/> /
