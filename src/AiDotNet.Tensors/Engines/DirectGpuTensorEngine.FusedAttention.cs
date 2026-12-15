@@ -836,11 +836,14 @@ public partial class DirectGpuTensorEngine
         int headDim = (int)savedState[1];
         var lse = (Tensor<float>)savedState[2];
         var mask = savedState[3] as Tensor<int>;
+        // A rank-3 [B, S, H*D] input is always the interleaved layout. With one head its strides (Qh == Qr == D) look
+        // like the [B, H, S, D] layout, so the stride test alone would skip the sequence/head swap.
         // The kernel writes raw gradients with no record of their dependence on Q, K and V, so a create-graph
         // backward differentiates the same attention rebuilt from recorded ops instead.
         if (Autodiff.BackwardFunctions<T>.CreatesGraph
             && Autodiff.BackwardFunctions<T>.TrySecondOrderFusedAttention(gradOutput, inputs, engine, grads, p.Scale,
-                p.Softcap, FusedAttentionExcluded(p, mask), interleaved: p.Qh < p.Qr, heads: p.H, headDim: headDim))
+                p.Softcap, FusedAttentionExcluded(p, mask), interleaved: inputs[0].Rank == 3 || p.Qh < p.Qr,
+                heads: p.H, headDim: headDim))
             return;
         var (dQ, dK, dV) = gpu.FusedAttentionBackwardOnDevice(gradOutput, inputs[0], inputs[1], inputs[2], output, lse, mask, p, headDim);
         Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[0], dQ, engine);

@@ -598,13 +598,7 @@ internal static partial class BackwardFunctions<T>
                 masked[i] = weights[i] <= 0;
                 anyMasked |= masked[i];
             }
-            if (anyMasked)
-            {
-                var bias = new double[weights.Length];
-                for (int i = 0; i < bias.Length; i++) bias[i] = masked[i] ? -1e30 : 0;
-                scores = e.TensorAdd(scores, Constant(bias, (int[])scores._shape.Clone()));
-            }
-            return e.TensorMatMul(e.Softmax(scores, -1), v);
+            return e.TensorMatMul(anyMasked ? MaskedSoftmax(e, scores, masked) : e.Softmax(scores, -1), v);
         });
 
     /// <summary>
@@ -631,16 +625,8 @@ internal static partial class BackwardFunctions<T>
             var scores = e.TensorMultiplyScalar(e.TensorMatMul(q, e.TensorPermute(k, new[] { 0, 1, 3, 2 })), Num(scale));
             if (softcap > 0.0)
                 scores = e.TensorMultiplyScalar(e.Tanh(e.TensorMultiplyScalar(scores, Num(1.0 / softcap))), Num(softcap));
-            var shape = (int[])scores._shape.Clone();
-            if (excluded is not null)
-            {
-                var bias = new double[excluded.Length];
-                for (int i = 0; i < bias.Length; i++) bias[i] = excluded[i] ? -1e30 : 0;
-                scores = e.TensorAdd(scores, Constant(bias, shape));
-            }
-            var probabilities = e.Softmax(scores, -1);
-            if (excluded is not null && FullyMaskedRowKeep(excluded, shape[shape.Length - 1]) is { } keep)
-                probabilities = e.TensorMultiply(probabilities, Constant(keep, shape));
+            // MaskedSoftmax zeroes every excluded key exactly, so a row with no allowed key outputs zero as well.
+            var probabilities = excluded is not null ? MaskedSoftmax(e, scores, excluded) : e.Softmax(scores, -1);
             var output = e.TensorMatMul(probabilities, v);
             if (interleaved) output = e.TensorPermute(output, swapSeqHead);
             return inputs[0].Rank == 3
@@ -648,20 +634,39 @@ internal static partial class BackwardFunctions<T>
                 : output;
         });
 
-    // 0 over every row whose keys are all masked (softmax would spread it evenly), 1 elsewhere; null when no row is.
-    private static double[]? FullyMaskedRowKeep(bool[] excluded, int keys)
+    /// <summary>
+    /// Softmax over the last axis that gives each <paramref name="excluded"/> score exactly zero probability and zero
+    /// gradient, as the fused kernels do. A fixed additive bias such as -1e30 is not enough: when the allowed scores
+    /// are themselves below it, the biased key wins the row. Each excluded score is replaced by a constant below its
+    /// row's lowest allowed score by 1000 + |that score| (computed in double, so it stays below in float too), which
+    /// underflows its exponential to zero; the result is then multiplied by the keep mask, which also zeroes a row
+    /// with no allowed key.
+    /// </summary>
+    private static Tensor<T> MaskedSoftmax(IEngine e, Tensor<T> scores, bool[] excluded)
     {
-        double[]? keep = null;
+        var shape = (int[])scores._shape.Clone();
+        int keys = shape[shape.Length - 1];
+        var values = RoIAlignPlan.ToDoubles(scores);
+        var keep = new double[excluded.Length];
+        var fill = new double[excluded.Length];
         for (int row = 0; row < excluded.Length / keys; row++)
         {
-            bool anyAllowed = false;
-            for (int j = 0; j < keys && !anyAllowed; j++) anyAllowed = !excluded[row * keys + j];
-            if (anyAllowed) continue;
-            if (keep is null) { keep = new double[excluded.Length]; for (int i = 0; i < keep.Length; i++) keep[i] = 1; }
-            for (int j = 0; j < keys; j++) keep[row * keys + j] = 0;
+            int start = row * keys;
+            double lowest = double.PositiveInfinity;
+            for (int j = 0; j < keys; j++)
+                if (!excluded[start + j] && values[start + j] < lowest) lowest = values[start + j];
+            double below = double.IsPositiveInfinity(lowest) ? 0.0 : lowest - (1000.0 + Math.Abs(lowest));
+            for (int j = 0; j < keys; j++)
+            {
+                keep[start + j] = excluded[start + j] ? 0.0 : 1.0;
+                fill[start + j] = excluded[start + j] ? below : 0.0;
+            }
         }
-        return keep;
+        var keepMask = Constant(keep, shape);
+        var probabilities = e.Softmax(e.TensorAdd(e.TensorMultiply(scores, keepMask), Constant(fill, shape)), -1);
+        return e.TensorMultiply(probabilities, keepMask);
     }
+
 
     // ── sequence models ──────────────────────────────────────────────
 
