@@ -10886,7 +10886,8 @@ public partial class DirectGpuTensorEngine
             // A taped lookup snapshots its ids for the backward anyway; reading them before dispatch also range-checks
             // device-resident ids (an argmax result, say), which the device kernel would otherwise read out of bounds.
             long[]? tapeIndices = null;
-            if (DifferentiableOps.IsTapeActiveForThread<TValue>())
+            // Anomaly mode without a tape used to take the validating CPU path; it is validated here as well.
+            if (DifferentiableOps.IsTapeActiveForThread<TValue>() || Autodiff.AnomalyModeScope.IsActive)
             {
                 tapeIndices = SnapshotIndicesToLongArray(indices);
                 for (int i = 0; i < tapeIndices.Length; i++)
@@ -10952,7 +10953,7 @@ public partial class DirectGpuTensorEngine
                 var result = DeferTensorResult<TValue>(backend, outputBuffer.Buffer,
                     numIndices * embeddingDim, outputShape);
                 outputBuffer.RelinquishOwnership();
-                if (tapeIndices is not null)
+                if (tapeIndices is not null && DifferentiableOps.IsTapeActiveForThread<TValue>())
                 {
                     var indicesSnap = tapeIndices;
                     var indicesShapeSnap = (int[])indices._shape.Clone();

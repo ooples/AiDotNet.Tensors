@@ -164,8 +164,10 @@ public class ParamIoScratchFileReclaimTests
         Skip.If(System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows),
             "Windows reads a leading // as UNC.");
         Skip.IfNot(Directory.Exists("/tmp"), "No /tmp on this host.");
-        Assert.False(MemoryMappedWeightStore.IsNetworkDirectory("//tmp/"));
-        Assert.False(MemoryMappedWeightStore.IsNetworkDirectory("//tmp/aidotnet-scratch"));
+        // /tmp itself may be a network mount; the double-slash spelling must classify exactly like the single one.
+        Assert.Equal(MemoryMappedWeightStore.IsNetworkDirectory("/tmp/"), MemoryMappedWeightStore.IsNetworkDirectory("//tmp/"));
+        Assert.Equal(MemoryMappedWeightStore.IsNetworkDirectory("/tmp/aidotnet-scratch"),
+            MemoryMappedWeightStore.IsNetworkDirectory("//tmp/aidotnet-scratch"));
     }
 
     private static string NewDirAndCleanup()

@@ -173,7 +173,7 @@ public sealed partial class CudaBackend
     // Strict FP32 under determinism (the default) or when TF32 is unavailable or disabled; TF32 otherwise. The same rule
     // picks cuBLAS's math mode (ApplyDeterministicGemmMathMode), so a route always competes with the cuBLAS it replaces.
     private bool GemmRouteIsStrict =>
-        GpuDeterminism.IsActive || _initGemmMathMode != CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH;
+        ResolveDesiredGemmMathMode() != CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH;   // the live policy, as cuBLAS runs it
 
     /// <summary>
     /// Tunes the generated GEMM for <c>C[M,N] = A[M,K] @ B[K,N]</c> in the current math mode (strict FP32 when

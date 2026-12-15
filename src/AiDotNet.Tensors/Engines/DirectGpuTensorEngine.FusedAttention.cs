@@ -840,7 +840,7 @@ public partial class DirectGpuTensorEngine
         // backward differentiates the same attention rebuilt from recorded ops instead.
         if (Autodiff.BackwardFunctions<T>.CreatesGraph
             && Autodiff.BackwardFunctions<T>.TrySecondOrderFusedAttention(gradOutput, inputs, engine, grads, p.Scale,
-                p.Softcap, FusedAttentionBias(p, mask), interleaved: p.Qh < p.Qr))
+                p.Softcap, FusedAttentionBias(p, mask), interleaved: p.Qh < p.Qr, heads: p.H, headDim: headDim))
             return;
         var (dQ, dK, dV) = gpu.FusedAttentionBackwardOnDevice(gradOutput, inputs[0], inputs[1], inputs[2], output, lse, mask, p, headDim);
         Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[0], dQ, engine);
@@ -855,7 +855,15 @@ public partial class DirectGpuTensorEngine
     private OwnedBuffer? CopyToAligned(IDirectGpuBackend backend, IGpuBuffer source, int length)
     {
         var copy = AllocateFullyWrittenOutputBuffer(backend, length);
-        backend.Copy(source, copy.Buffer, length);
+        try
+        {
+            backend.Copy(source, copy.Buffer, length);
+        }
+        catch
+        {
+            copy.Dispose();
+            throw;
+        }
         return copy;
     }
 

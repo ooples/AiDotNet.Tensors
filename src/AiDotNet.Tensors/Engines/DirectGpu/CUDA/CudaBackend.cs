@@ -3342,6 +3342,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         var local = _threadCublas ??= new ThreadLocal<ThreadCublas>(CreateThreadCublas, trackAllValues: true);
         var tc = local.Value;
         if (tc is null) return;
+        SyncGemmMathMode(tc);
+    }
+
+    // The one place a handle's math mode follows the live TF32/determinism policy; a no-op while it already does.
+    private void SyncGemmMathMode(ThreadCublas tc)
+    {
         int mode = ResolveDesiredGemmMathMode();
         if (mode == tc.ActiveMathMode) return;
         CuBlasNative.CheckCublasStatus(
@@ -7575,12 +7581,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                 ?? throw new InvalidOperationException("The per-thread cuBLAS handle could not be created.");
             // Every consumer of the handle (GemmAsync included, not only the synchronous GEMM entry points) runs
             // under the live TF32/determinism policy: a toggle since the handle's last use is applied here.
-            int mode = ResolveDesiredGemmMathMode();
-            if (mode != tc.ActiveMathMode)
-            {
-                CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetMathMode(tc.Handle, mode), "cublasSetMathMode(policy)");
-                tc.ActiveMathMode = mode;
-            }
+            SyncGemmMathMode(tc);
             // A fan-out slice (#1315) runs on its leased stream; otherwise the thread's current stream.
             IntPtr fanout = GemmLaunchStream;
             IntPtr stream = fanout != IntPtr.Zero ? fanout : _stream;

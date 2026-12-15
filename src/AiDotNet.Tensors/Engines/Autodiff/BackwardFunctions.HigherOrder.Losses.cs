@@ -600,25 +600,54 @@ internal static partial class BackwardFunctions<T>
     /// <summary>
     /// The fused device attention as recorded ops, for a create-graph backward: softmax(soft-cap(scale · Q Kᵀ) + bias) V
     /// over the logical [B, H, S, D] layout. <paramref name="bias"/> is -1e30 where the forward masked a score (its
-    /// explicit mask or causal limit) and 0 elsewhere, or null when nothing was masked. An interleaved [B, S, H, D]
-    /// forward is permuted to the logical layout and its output permuted back.
+    /// explicit mask or causal limit) and 0 elsewhere, or null when nothing was masked; a row with no allowed key
+    /// outputs zero, as the kernel does. An interleaved forward is permuted to the logical layout and its output
+    /// permuted back; a rank-3 multi-head input [B, S, H·D] is first split into [B, S, H, D] heads.
     /// </summary>
     internal static bool TrySecondOrderFusedAttention(Tensor<T> gradOutput, Tensor<T>[] inputs, IEngine engine,
-        Dictionary<Tensor<T>, Tensor<T>> grads, double scale, double softcap, double[]? bias, bool interleaved)
+        Dictionary<Tensor<T>, Tensor<T>> grads, double scale, double softcap, double[]? bias, bool interleaved,
+        int heads, int headDim)
         => TryCompositeBackwardFor(gradOutput, inputs, engine, grads, FirstThreeInputs, e =>
         {
             var swapSeqHead = new[] { 0, 2, 1, 3 };
-            var q = interleaved ? e.TensorPermute(inputs[0], swapSeqHead) : inputs[0];
-            var k = interleaved ? e.TensorPermute(inputs[1], swapSeqHead) : inputs[1];
-            var v = interleaved ? e.TensorPermute(inputs[2], swapSeqHead) : inputs[2];
+            Tensor<T> Logical(Tensor<T> x)
+            {
+                if (x.Rank == 3) x = e.Reshape(x, new[] { x._shape[0], x._shape[1], heads, headDim });
+                return interleaved ? e.TensorPermute(x, swapSeqHead) : x;
+            }
+            var q = Logical(inputs[0]);
+            var k = Logical(inputs[1]);
+            var v = Logical(inputs[2]);
             var scores = e.TensorMultiplyScalar(e.TensorMatMul(q, e.TensorPermute(k, new[] { 0, 1, 3, 2 })), Num(scale));
             if (softcap > 0.0)
                 scores = e.TensorMultiplyScalar(e.Tanh(e.TensorMultiplyScalar(scores, Num(1.0 / softcap))), Num(softcap));
+            var shape = (int[])scores._shape.Clone();
             if (bias is not null)
-                scores = e.TensorAdd(scores, Constant(bias, (int[])scores._shape.Clone()));
-            var output = e.TensorMatMul(e.Softmax(scores, -1), v);
-            return interleaved ? e.TensorPermute(output, swapSeqHead) : output;
+                scores = e.TensorAdd(scores, Constant(bias, shape));
+            var probabilities = e.Softmax(scores, -1);
+            if (bias is not null && FullyMaskedRowKeep(bias, shape[shape.Length - 1]) is { } keep)
+                probabilities = e.TensorMultiply(probabilities, Constant(keep, shape));
+            var output = e.TensorMatMul(probabilities, v);
+            if (interleaved) output = e.TensorPermute(output, swapSeqHead);
+            return inputs[0].Rank == 3
+                ? e.Reshape(output, new[] { output._shape[0], output._shape[1], heads * headDim })
+                : output;
         });
+
+    // 0 over every row whose keys are all masked (softmax would spread it evenly), 1 elsewhere; null when no row is.
+    private static double[]? FullyMaskedRowKeep(double[] bias, int keys)
+    {
+        double[]? keep = null;
+        for (int row = 0; row < bias.Length / keys; row++)
+        {
+            bool anyAllowed = false;
+            for (int j = 0; j < keys && !anyAllowed; j++) anyAllowed = bias[row * keys + j] == 0;
+            if (anyAllowed) continue;
+            if (keep is null) { keep = new double[bias.Length]; for (int i = 0; i < keep.Length; i++) keep[i] = 1; }
+            for (int j = 0; j < keys; j++) keep[row * keys + j] = 0;
+        }
+        return keep;
+    }
 
     // ── sequence models ──────────────────────────────────────────────
 
