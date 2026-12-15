@@ -354,8 +354,10 @@ public class PersistenceGuardTests
     [Fact]
     public void LicenseValidator_ParseResponse_HandlesNon2xx()
     {
+        // A 5xx is a server failure, not a verdict on the key: ValidationPending, as in the main SDK's ParseResponse,
+        // so Validate falls back to its cached result instead of denying (see LicenseValidatorServerContractTests).
         var r = LicenseValidator.ParseResponse("{}", 500);
-        Assert.Equal(LicenseKeyStatus.Invalid, r.Status);
+        Assert.Equal(LicenseKeyStatus.ValidationPending, r.Status);
         Assert.Contains("HTTP 500", r.Message);
     }
 

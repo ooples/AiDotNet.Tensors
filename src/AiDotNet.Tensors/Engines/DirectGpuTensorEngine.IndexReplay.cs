@@ -31,6 +31,7 @@ public partial class DirectGpuTensorEngine
         internal readonly List<HostIndexBinding> Host = new();
         internal readonly List<(Tensor<int> Source, IntPtr Handle)> Resident = new();
         internal readonly List<(HostMaskDeviceCopy Copy, Tensor<bool> Source, IntPtr Handle)> Masks = new();
+        internal readonly List<LutIndexBinding> LookupIndices = new();
         internal IndexReplayBindings(DirectGpuTensorEngine engine) => Engine = engine;
     }
 
@@ -102,15 +103,29 @@ public partial class DirectGpuTensorEngine
         foreach (var binding in bindings.Resident)
             RefreshResidentIndexInPlace(backend, binding.Source, binding.Handle);
         RefreshMaskGraphBindings(backend, bindings.Masks);
+        foreach (var binding in bindings.LookupIndices)
+            RefreshLookupIndexBinding(binding);
     }
 
     internal void RetireIndexGraphBindings(IntPtr graphExec)
     {
-        lock (_indexReplayGraphLock) _indexReplayGraphs.Remove(graphExec);
+        IndexReplayBindings? retired;
+        lock (_indexReplayGraphLock)
+        {
+            if (!_indexReplayGraphs.TryGetValue(graphExec, out retired)) return;
+            _indexReplayGraphs.Remove(graphExec);
+        }
+        ReturnLookupIndexBindings(retired);
     }
 
     private void ReleaseIndexReplayBindings()
     {
-        lock (_indexReplayGraphLock) _indexReplayGraphs.Clear();
+        List<IndexReplayBindings> released;
+        lock (_indexReplayGraphLock)
+        {
+            released = new List<IndexReplayBindings>(_indexReplayGraphs.Values);
+            _indexReplayGraphs.Clear();
+        }
+        foreach (var bindings in released) ReturnLookupIndexBindings(bindings);
     }
 }

@@ -2488,21 +2488,29 @@ public partial class CpuEngine
         int dstAxisStride = innerSize;
         int srcAxisStride = innerSize;
 
-        for (int outer = 0; outer < outerSize; outer++)
+        if (IsLowPrecisionFloat<T>())
         {
-            int dstOuter = outer * dstAxis * dstAxisStride;
-            int srcOuter = outer * srcAxis * srcAxisStride;
-            for (int i = 0; i < idxData.Length; i++)
+            // Duplicate indices sum in float and round to T once: a Half slot that has reached 2048 no longer grows by 1.
+            IndexAddLowPrecision(dst, srcData, idxData, outerSize, innerSize, dstAxis, srcAxis);
+        }
+        else
+        {
+            for (int outer = 0; outer < outerSize; outer++)
             {
-                int target = idxData[i];
-                if (target < 0 || target >= dstAxis)
-                    throw new IndexOutOfRangeException(
-                        $"indices[{i}]={target} out of range for axis size {dstAxis}");
-                for (int inner = 0; inner < innerSize; inner++)
+                int dstOuter = outer * dstAxis * dstAxisStride;
+                int srcOuter = outer * srcAxis * srcAxisStride;
+                for (int i = 0; i < idxData.Length; i++)
                 {
-                    int dstPos = dstOuter + target * dstAxisStride + inner;
-                    int srcPos = srcOuter + i * srcAxisStride + inner;
-                    dst[dstPos] = ops.Add(dst[dstPos], srcData[srcPos]);
+                    int target = idxData[i];
+                    if (target < 0 || target >= dstAxis)
+                        throw new IndexOutOfRangeException(
+                            $"indices[{i}]={target} out of range for axis size {dstAxis}");
+                    for (int inner = 0; inner < innerSize; inner++)
+                    {
+                        int dstPos = dstOuter + target * dstAxisStride + inner;
+                        int srcPos = srcOuter + i * srcAxisStride + inner;
+                        dst[dstPos] = ops.Add(dst[dstPos], srcData[srcPos]);
+                    }
                 }
             }
         }
@@ -2511,6 +2519,39 @@ public partial class CpuEngine
             BackwardFunctions<T>.IndexAddBackward,
             savedState: new object[] { axis, indices });
         return result;
+    }
+
+    [ScalarKernel("Widens each low-precision element to float once, sums duplicates there, and narrows each slot once.")]
+    private static void IndexAddLowPrecision<T>(Span<T> dst, ReadOnlySpan<T> src, ReadOnlySpan<int> indices,
+        int outerSize, int innerSize, int dstAxis, int srcAxis)
+    {
+        // Only slots an index reaches are widened and narrowed again: a round trip would rewrite an untouched slot's
+        // bits (a BFloat16 signaling NaN comes back quiet), where the plain loop leaves it as it was.
+        var wide = new float[dst.Length];
+        var touched = new bool[dst.Length];
+        for (int outer = 0; outer < outerSize; outer++)
+        {
+            int dstOuter = outer * dstAxis * innerSize;
+            int srcOuter = outer * srcAxis * innerSize;
+            for (int i = 0; i < indices.Length; i++)
+            {
+                int target = indices[i];
+                if (target < 0 || target >= dstAxis)
+                    throw new IndexOutOfRangeException($"indices[{i}]={target} out of range for axis size {dstAxis}");
+                for (int inner = 0; inner < innerSize; inner++)
+                {
+                    int slot = dstOuter + target * innerSize + inner;
+                    if (!touched[slot])
+                    {
+                        touched[slot] = true;
+                        wide[slot] = LowPrecisionToFloat(dst[slot]);
+                    }
+                    wide[slot] += LowPrecisionToFloat(src[srcOuter + i * innerSize + inner]);
+                }
+            }
+        }
+        for (int i = 0; i < wide.Length; i++)
+            if (touched[i]) dst[i] = LowPrecisionFromFloat<T>(wide[i]);
     }
 
     /// <inheritdoc/>

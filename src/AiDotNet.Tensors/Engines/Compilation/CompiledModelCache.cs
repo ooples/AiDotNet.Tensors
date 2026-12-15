@@ -21,21 +21,25 @@ public sealed class CompiledModelCache<T> : IDisposable
     // the engine, so match each cached variant against that engine's current precision scope.
     private sealed class PrecisionCache<TValue> where TValue : class
     {
-        private readonly ConcurrentDictionary<(long Shape, bool BFloat16), (IEngine Engine, TValue Value)> _entries = new();
+        private readonly ConcurrentDictionary<(long Shape, int Precision), (IEngine Engine, TValue Value)> _entries = new();
 
-        private static bool IsBFloat16(IEngine engine) =>
-            typeof(T) == typeof(float) && engine.TryGet<CpuEngine>(out var cpu) && cpu.CpuBFloat16Products<T>();
+        // 0: FP32 products; 1 + format: a BF16 or FP16 CPU autocast scope.
+        private static int PrecisionOf(IEngine engine) =>
+            typeof(T) == typeof(float) && engine.TryGet<CpuEngine>(out var cpu) && cpu.CpuReducedProductFormat<T>() is { } format
+                ? 1 + (int)format : 0;
 
         internal bool TryGetValue(long shape, out TValue value) => TryGetValue(shape, out value, out _);
 
         internal bool TryGetValue(long shape, out TValue value, out IEngine engine)
         {
-            if ((_entries.TryGetValue((shape, false), out var entry) && !IsBFloat16(entry.Engine)) ||
-                (_entries.TryGetValue((shape, true), out entry) && IsBFloat16(entry.Engine)))
+            for (int precision = 0; precision <= 2; precision++)
             {
-                value = entry.Value;
-                engine = entry.Engine;
-                return true;
+                if (_entries.TryGetValue((shape, precision), out var entry) && PrecisionOf(entry.Engine) == precision)
+                {
+                    value = entry.Value;
+                    engine = entry.Engine;
+                    return true;
+                }
             }
             value = null!;
             engine = null!;
@@ -45,7 +49,7 @@ public sealed class CompiledModelCache<T> : IDisposable
         // Writes and invalidation are serialized by the owning cache's compile lock.
         internal TValue? Set(long shape, IEngine engine, TValue value)
         {
-            var key = (shape, IsBFloat16(engine));
+            var key = (shape, PrecisionOf(engine));
             _entries.TryGetValue(key, out var previous);
             _entries[key] = (engine, value);
             return previous.Value;

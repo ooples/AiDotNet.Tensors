@@ -16,6 +16,7 @@ namespace AiDotNet.Tensors.Tests.Engines.BlasManaged;
 /// kernels (and the fused bias + ReLU epilogue) must match a double-precision scalar reference and
 /// must actually fire. This is the regression gate that protects the "we exceed OpenBLAS" win.
 /// </summary>
+[Collection("CpuParallelSettings")]
 public class JitGemmGeneratorTests
 {
     // The ISA/OS contract JitGemmGenerator.IsSupported must honor (everything EXCEPT the Enabled
@@ -163,7 +164,10 @@ public class JitGemmGeneratorTests
     /// <summary>
     /// The generator runs on one thread, so inside the thin-M box (a batch-64 linear layer) Gemm leaves the shape to
     /// the parallel direct kernel: [64,512]x[512,128] ran 90 us on the generator against 42 us there. Outside the box
-    /// (32 rows) the generator still takes it. The strides are unusual so no other test's kernels match them.
+    /// (32 rows) the generator still takes it. The strides are unusual so no other test's kernels match them. The
+    /// stand-aside depends on the thread budget, a process-wide setting, so the test sets it (two threads) instead of
+    /// reading whatever the machine or a concurrent test left: the class runs in the serial CpuParallelSettings
+    /// collection, apart from every test that changes it.
     /// </summary>
     [Fact]
     public void Gemm_LeavesAThinMBatchShapeToTheParallelKernel()
@@ -174,19 +178,55 @@ public class JitGemmGeneratorTests
             Assert.False(JitGemmGenerator.IsSupported);
             return;
         }
-        Assert.True(AiDotNet.Tensors.Helpers.CpuParallelSettings.MaxDegreeOfParallelism >= 2,
-            "the stand-aside applies only with a second thread to run the parallel kernel on");
-        var b = Rand(k * n, 7);
+        int previous = AiDotNet.Tensors.Helpers.CpuParallelSettings.MaxDegreeOfParallelism;
+        try
+        {
+            AiDotNet.Tensors.Helpers.CpuParallelSettings.MaxDegreeOfParallelism = 2;
+            var b = Rand(k * n, 7);
 
-        var aBatch = Rand(64 * k, 6); var cBatch = new float[64 * n];
-        AiDotNet.Tensors.Engines.BlasManaged.BlasManaged.Gemm<float>(aBatch, k, false, b, n, false, cBatch, n, 64, n, k);
-        Assert.True(MaxAbsErr(cBatch, ScalarRef(aBatch, b, 64, n, k, null, false)) < 1e-3, "batch-64 result must match scalar ref");
-        Assert.False(JitGemmGenerator.HasKernelForStrides(k, n, n), "the generator ran a shape the parallel kernel serves");
+            var aBatch = Rand(64 * k, 6); var cBatch = new float[64 * n];
+            AiDotNet.Tensors.Engines.BlasManaged.BlasManaged.Gemm<float>(aBatch, k, false, b, n, false, cBatch, n, 64, n, k);
+            Assert.True(MaxAbsErr(cBatch, ScalarRef(aBatch, b, 64, n, k, null, false)) < 1e-3, "batch-64 result must match scalar ref");
+            Assert.False(JitGemmGenerator.HasKernelForStrides(k, n, n), "the generator ran a shape the parallel kernel serves");
 
-        var aThin = Rand(32 * k, 8); var cThin = new float[32 * n];
-        AiDotNet.Tensors.Engines.BlasManaged.BlasManaged.Gemm<float>(aThin, k, false, b, n, false, cThin, n, 32, n, k);
-        Assert.True(MaxAbsErr(cThin, ScalarRef(aThin, b, 32, n, k, null, false)) < 1e-3, "32-row result must match scalar ref");
-        Assert.True(JitGemmGenerator.HasKernelForStrides(k, n, n), "the generator must still take a 32-row GEMM");
+            var aThin = Rand(32 * k, 8); var cThin = new float[32 * n];
+            AiDotNet.Tensors.Engines.BlasManaged.BlasManaged.Gemm<float>(aThin, k, false, b, n, false, cThin, n, 32, n, k);
+            Assert.True(MaxAbsErr(cThin, ScalarRef(aThin, b, 32, n, k, null, false)) < 1e-3, "32-row result must match scalar ref");
+            Assert.True(JitGemmGenerator.HasKernelForStrides(k, n, n), "the generator must still take a 32-row GEMM");
+        }
+        finally
+        {
+            AiDotNet.Tensors.Helpers.CpuParallelSettings.MaxDegreeOfParallelism = previous;
+        }
+    }
+
+    /// <summary>
+    /// With one thread there is no parallel kernel to stand aside for, so the generator keeps the batch-64 shape it
+    /// would otherwise leave. Its own strides, so the two-thread case above cannot have compiled them first.
+    /// </summary>
+    [Fact]
+    public void Gemm_KeepsAThinMBatchShapeOnTheGeneratorWithOneThread()
+    {
+        const int k = 536, n = 112;
+        if (!HardwareSupportsJit)
+        {
+            Assert.False(JitGemmGenerator.IsSupported);
+            return;
+        }
+        int previous = AiDotNet.Tensors.Helpers.CpuParallelSettings.MaxDegreeOfParallelism;
+        try
+        {
+            AiDotNet.Tensors.Helpers.CpuParallelSettings.MaxDegreeOfParallelism = 1;
+            var b = Rand(k * n, 9);
+            var a = Rand(64 * k, 10); var c = new float[64 * n];
+            AiDotNet.Tensors.Engines.BlasManaged.BlasManaged.Gemm<float>(a, k, false, b, n, false, c, n, 64, n, k);
+            Assert.True(MaxAbsErr(c, ScalarRef(a, b, 64, n, k, null, false)) < 1e-3, "batch-64 result must match scalar ref");
+            Assert.True(JitGemmGenerator.HasKernelForStrides(k, n, n), "with one thread the generator must keep the shape");
+        }
+        finally
+        {
+            AiDotNet.Tensors.Helpers.CpuParallelSettings.MaxDegreeOfParallelism = previous;
+        }
     }
 
     [Fact]

@@ -248,3 +248,21 @@ const AiDotNet.Tensors.Engines.DirectGpu.WebGpu.WebGpuKernels.TrigSource = "\n@g
 *REMOVED*AiDotNet.Tensors.Engines.DirectGpu.WebGpu.WebGpuBackend.FlashAttentionV2(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! query, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! key, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! value, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! output, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! softmaxStats, int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer? attentionBias = null, int biasBatchStride = 0) -> void
 AiDotNet.Tensors.Engines.DirectGpu.WebGpu.WebGpuBackend.FlashAttentionBackward(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! gradOutput, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! query, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! key, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! value, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! output, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! softmaxStats, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! gradQuery, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! gradKey, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! gradValue, int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0, ulong dropoutSeed = 0) -> void
 AiDotNet.Tensors.Engines.DirectGpu.WebGpu.WebGpuBackend.FlashAttentionV2(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! query, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! key, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! value, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! output, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! softmaxStats, int batch, int numHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer? attentionBias = null, int biasBatchStride = 0, double dropoutRate = 0, ulong dropoutSeed = 0) -> void
+AiDotNet.Tensors.Engines.CpuReducedPrecision
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.AmxBf16 = 6 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.Avx2Bf16 = 2 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.Avx2F16c = 3 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.Avx512Bf16 = 4 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.Avx512F16c = 5 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.Managed = 1 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel.None = 0 -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.Describe() -> string!
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.GetKernel(AiDotNet.Tensors.Engines.Gpu.PrecisionMode precision) -> AiDotNet.Tensors.Engines.CpuReducedPrecisionKernel
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAmxBf16.get -> bool
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAvx2Fma.get -> bool
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAvx512Bf16.get -> bool
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAvx512F.get -> bool
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAvx512Fp16.get -> bool
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasF16c.get -> bool
+static AiDotNet.Tensors.Engines.CpuReducedPrecision.IsFasterThanFloat32(AiDotNet.Tensors.Engines.Gpu.PrecisionMode precision) -> bool

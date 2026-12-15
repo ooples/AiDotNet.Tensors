@@ -143,6 +143,18 @@ public static partial class OpParityRegistry
         yield return new OpCase("TensorFastWalshHadamard[6,32;b2;ax0]", "arithmetic",
             e => e.TensorFastWalshHadamard(fwht.F(), 2, 0), e => e.TensorFastWalshHadamard(fwht.D(), 2, 0),
             ParityTol.Accum(1e-5), opMethod: "TensorFastWalshHadamard");
+        // Lookup-table GEMV: each row a scaled sum of codebook entries times the input, with a short tail group. The
+        // byte index matrix makes the signature heterogeneous, and the op is a host boundary under capture.
+        var lutX = OpInput.Rand(9434, new[] { 7 }, -2.0, 2.0);
+        var lutCb = OpInput.Rand(9435, new[] { 5, 3 }, -1.0, 1.0);
+        var lutScale = OpInput.Rand(9436, new[] { 4 }, 0.5, 1.5);
+        byte[] lutIdx = { 0, 4, 2, 1, 3, 0, 4, 4, 1, 2, 0, 3 };
+        Tensor<byte> LutIndices() => new Tensor<byte>((byte[])lutIdx.Clone(), new[] { 4, 3 });
+        yield return new OpCase("TensorLookupTableGemv[4x7;d3;cb5]", "linalg",
+            e => e.TensorLookupTableGemv(lutX.F(), LutIndices(), lutCb.F(), lutScale.F(), 4, 7, 3),
+            e => e.TensorLookupTableGemv(lutX.D(), LutIndices(), lutCb.D(), lutScale.D(), 4, 7, 3),
+            ParityTol.Accum(1e-5), opMethod: "TensorLookupTableGemv",
+            graphCaptureExpectation: GraphCaptureExpectation.HeterogeneousInput);
         var soft = OpInput.Rand(9432, new[] { 4, 16 }, -4.0, 4.0);
         yield return new OpCase("TensorSoftmin[4,16;-1]", "activation",
             e => e.TensorSoftmin(soft.F()), e => e.TensorSoftmin(soft.D()), ParityTol.Accum(1e-5), opMethod: "TensorSoftmin");

@@ -152,6 +152,49 @@ public class CaptureGateTests
             Assert.True(GateFreeFromAnotherThread(gate), "a failed capture kept the gate");
         }
     }
+
+    /// <summary>
+    /// A declared-program build holds _directPtxLock and allocates, which drains finalized frees under the process-wide
+    /// ContextLifecycleLock. Destroying a graph took the two the other way round (lifecycle, then the direct-PTX lock to
+    /// release the graph's pins), so an autotune dropping its timing graph deadlocked against a concurrent build and hung
+    /// the CUDA test host. While the destroy waits for the direct-PTX lock it must not hold the lifecycle lock.
+    /// </summary>
+    [SkippableFact]
+    public void Destroying_a_graph_does_not_hold_the_lifecycle_lock_while_waiting_for_the_direct_ptx_lock()
+    {
+        using var cuda = new CudaBackend();
+        Skip.IfNot(cuda.IsAvailable, "CUDA is not available.");
+        var field = typeof(CudaBackend).GetField("_directPtxLock",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        var ptxLock = Assert.IsAssignableFrom<object>(field?.GetValue(cuda));
+        IntPtr exec = cuda.CaptureGraph(() => { });
+        Assert.NotEqual(IntPtr.Zero, exec);
+
+        Thread destroyer;
+        bool lifecycleFree;
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? destroyFailure = null;
+        lock (ptxLock)
+        {
+            // A throw on a raw thread would end the test host: it is carried back and rethrown on this thread.
+            destroyer = new Thread(() =>
+            {
+                try { cuda.DestroyCapturedGraph(exec); }
+                catch (Exception ex) { destroyFailure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex); }
+            }) { IsBackground = true };
+            destroyer.Start();
+            // Let the destroy run until it blocks on the direct-PTX lock this thread holds.
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while ((destroyer.ThreadState & ThreadState.WaitSleepJoin) == 0 && destroyer.IsAlive && DateTime.UtcNow < deadline)
+                Thread.Sleep(10);
+            Thread.Sleep(200);
+            // What a build under the direct-PTX lock does next: take the lifecycle lock to drain finalized frees.
+            lifecycleFree = Monitor.TryEnter(CudaBackend.ContextLifecycleLock, TimeSpan.FromSeconds(5));
+            if (lifecycleFree) Monitor.Exit(CudaBackend.ContextLifecycleLock);
+        }
+        Assert.True(destroyer.Join(TimeSpan.FromSeconds(30)), "the graph destroy never finished");
+        destroyFailure?.Throw();
+        Assert.True(lifecycleFree, "the graph destroy held ContextLifecycleLock while waiting for _directPtxLock");
+    }
 }
 
 /// <summary>

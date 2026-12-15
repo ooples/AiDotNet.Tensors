@@ -114,6 +114,9 @@ public partial class DifferentiableOpsGradCheckSweep
         ["TensorCosineSimilarity"] = r => [SafeTensor([2, 4], r), SafeTensor([2, 4], r), 1, 1e-8],
         // --- Walsh-Hadamard: every axis length is a multiple of the (power-of-two) block size, so the axis variants run ---
         ["TensorFastWalshHadamard"] = r => [SafeTensor([4, 8], r), 4, -1],
+        // 3 rows over 5 inputs in groups of 3 (a short tail group), codebook of 4 entries.
+        ["TensorLookupTableGemv"] = r => [SafeTensor([5], r), new Tensor<byte>(new byte[] { 0, 3, 2, 1, 3, 0 }, new[] { 3, 2 }),
+            SafeTensor([4, 3], r), SafeTensor([3], r), 3, 5, 3],
 
         // --- diagonal_scatter: src is sized to the chosen diagonal (offset 1 of a 3 x 4 input has 3 elements) ---
         ["TensorDiagonalScatter"] = r => [SafeTensor([3, 4], r), SafeTensor([3], r), 1, 0, 1],

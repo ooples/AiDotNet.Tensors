@@ -99,6 +99,29 @@ __kernel void kl_div_loss(__global const float* input, __global const float* tar
     float t = target[idx];
     loss[idx] = (t > 0.0f) ? t * (log(t) - input[idx]) : 0.0f;
 }
+__kernel void kl_div_loss_reduce_sum(__global const float* input, __global const float* target, __global float* partialSums, int size) {
+    __local float sdata[256];
+    int tid = get_local_id(0);
+    int stride = get_global_size(0);
+    float sum = 0.0f;
+    for (int idx = get_global_id(0); idx < size; idx += stride) {
+        float t = target[idx];
+        if (t > 0.0f) {
+            sum += t * (log(t) - input[idx]);
+        }
+    }
+    sdata[tid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid == 0) {
+        partialSums[get_group_id(0)] = sdata[0];
+    }
+}
 __kernel void mse_loss_backward(__global const float* gradOutput, __global const float* predictions, __global const float* targets, __global float* gradInput, int size, float inv_n) {
     int idx = get_global_id(0); if (idx >= size) return;
     gradInput[idx] = gradOutput[0] * 2.0f * (predictions[idx] - targets[idx]) * inv_n;
@@ -126,7 +149,7 @@ __kernel void bce_with_logits_backward(__global const float* gradOutput, __globa
     public static string[] GetKernelNames()
     {
         return new[] { "cross_entropy_loss", "bce_loss", "dropout_mask", "stateless_dropout_mask", "gaussian_noise",
-            "l1_loss", "huber_loss", "bce_with_logits_loss", "nll_loss", "kl_div_loss",
+            "l1_loss", "huber_loss", "bce_with_logits_loss", "nll_loss", "kl_div_loss", "kl_div_loss_reduce_sum",
             "mse_loss_backward", "l1_loss_backward", "huber_loss_backward", "bce_with_logits_backward" };
     }
 }

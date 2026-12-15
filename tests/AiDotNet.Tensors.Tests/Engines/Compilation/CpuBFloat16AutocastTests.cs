@@ -274,14 +274,15 @@ public class CpuBFloat16AutocastTests
     }
 
     [Fact]
-    public void ScopesNestOnTheOwningEngineAndDeclineFp16()
+    public void ScopesNestOnTheOwningEngineAndDeclineFloat8()
     {
         var cpu = new CpuEngine();
         var other = new CpuEngine();
         var tensor = new Tensor<float>(new[] { 1, 1 }, new Vector<float>(new[] { 1.001f }));
         float Product(CpuEngine engine) => engine.TensorMatMul(tensor, tensor).GetFlat(0);
         float full = Product(cpu);
-        Assert.Throws<NotSupportedException>(() => cpu.EnterCpuMatMulAutocast(PrecisionMode.Float16));
+        Assert.Throws<NotSupportedException>(() => cpu.EnterCpuMatMulAutocast(PrecisionMode.Float8E4M3));
+        Assert.Throws<NotSupportedException>(() => cpu.EnterCpuMatMulAutocast(PrecisionMode.Float8E5M2));
         using (cpu.EnterCpuMatMulAutocast(PrecisionMode.BFloat16))
         {
             Assert.Equal(1f, Product(cpu));

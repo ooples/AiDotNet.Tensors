@@ -161,6 +161,54 @@ public class LicenseResponseVerifierTests
     }
 
     [Fact]
+    public void ParseResponse_RequireSigned_UnsignedValidCannotOverrideSignedStatus()
+    {
+        // A genuine response signed with status "expired", plus an unsigned "valid":true added in transit: the
+        // returned status must be the authenticated one, so the signature check fails rather than yielding Active.
+        var (rsa, embedded) = NewKeypair();
+        using (rsa)
+        WithEmbeddedKey(embedded, () =>
+        {
+            string nonce = LicenseResponseVerifier.NewNonce();
+            string sig = Sign(rsa, LicenseResponseVerifier.BuildCanonical(nonce, "expired", null, null, null));
+            string json = JsonSerializer.Serialize(new { valid = true, status = "expired", signature = sig });
+            var r = LicenseValidator.ParseResponse(json, 200, nonce, requireSigned: true);
+            Assert.NotEqual(LicenseKeyStatus.Active, r.Status);
+            Assert.Equal(LicenseKeyStatus.Invalid, r.Status);
+        });
+    }
+
+    [Fact]
+    public void ParseResponse_RequireSigned_ConsistentValidAndStatus_StillActive()
+    {
+        var (rsa, embedded) = NewKeypair();
+        using (rsa)
+        WithEmbeddedKey(embedded, () =>
+        {
+            string nonce = LicenseResponseVerifier.NewNonce();
+            string sig = Sign(rsa, LicenseResponseVerifier.BuildCanonical(nonce, "active", "enterprise", null, null));
+            string json = JsonSerializer.Serialize(new { valid = true, status = "active", tier = "enterprise", signature = sig });
+            var r = LicenseValidator.ParseResponse(json, 200, nonce, requireSigned: true);
+            Assert.Equal(LicenseKeyStatus.Active, r.Status);
+        });
+    }
+
+    [Fact]
+    public void ParseResponse_RequireSigned_SignedValidShapeWithoutStatus_StillActive()
+    {
+        var (rsa, embedded) = NewKeypair();
+        using (rsa)
+        WithEmbeddedKey(embedded, () =>
+        {
+            string nonce = LicenseResponseVerifier.NewNonce();
+            string sig = Sign(rsa, LicenseResponseVerifier.BuildCanonical(nonce, "active", "enterprise", null, null));
+            string json = JsonSerializer.Serialize(new { valid = true, tier = "enterprise", signature = sig });
+            var r = LicenseValidator.ParseResponse(json, 200, nonce, requireSigned: true);
+            Assert.Equal(LicenseKeyStatus.Active, r.Status);
+        });
+    }
+
+    [Fact]
     public void ParseResponse_NotRequiringSignature_UnsignedStillParses()
     {
         // Default path (requireSigned: false) is unchanged — unsigned response parses normally.

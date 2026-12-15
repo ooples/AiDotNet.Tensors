@@ -29561,23 +29561,36 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     public override Tensor<T> TensorKLDivLoss<T>(Tensor<T> input, Tensor<T> target)
     {
         using var __gpuOp = EnterGpuOp();
-        // Run the per-element KL kernel and scalar mean reduction on-device, recording the tape node
-        // so training and distillation steps stay GPU-resident without host round-trips.
         if (input is null) throw new ArgumentNullException(nameof(input));
         if (target is null) throw new ArgumentNullException(nameof(target));
-        if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float)
-            || input.Length == 0 || input.Length != target.Length || !TryGetBackend(out var backend))
+        if (Compilation.GraphMode.IsActive || RefusesDoubleNarrowing<T>() || input.Length == 0 || input.Length != target.Length)
+            return base.TensorKLDivLoss(input, target);
+        if (!TryGetBackend(out var backend))
             return base.TensorKLDivLoss(input, target);
 
         try
         {
             using var bufI = GetOrAllocateBuffer(backend, input);
             using var bufT = GetOrAllocateBuffer(backend, target);
-            using var bufOut = AllocateFullyWrittenOutputBuffer(backend, input.Length);
-            backend.KlDivLoss(bufI.Buffer, bufT.Buffer, bufOut.Buffer, input.Length);
-            var result = ScalarMeanResult<T>(backend, bufOut, input.Length);
+            Tensor<T> result;
+
+            if (backend is DirectGpu.IFusedKlDivLossBackend fusedKl)
+            {
+                using var scalar = AllocateOutputBuffer(backend, 1);
+                fusedKl.KlDivLossMean(bufI.Buffer, bufT.Buffer, scalar.Buffer, input.Length);
+                result = DeferTensorResult<T>(backend, scalar.Buffer, 1, new[] { 1 });
+                scalar.RelinquishOwnership();
+            }
+            else
+            {
+                using var bufOut = AllocateFullyWrittenOutputBuffer(backend, input.Length);
+                backend.KlDivLoss(bufI.Buffer, bufT.Buffer, bufOut.Buffer, input.Length);
+                result = ScalarMeanResult<T>(backend, bufOut, input.Length);
+            }
+
             Autodiff.DifferentiableOps.RecordBinary("KLDivLoss", result, input, target,
                 Autodiff.BackwardFunctions<T>.KLDivLossBackward);
+            Compilation.AutoTracer.RecordOp("KLDivLoss", result, eng => eng.TensorKLDivLoss(input, target));
             return result;
         }
         catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorKLDivLoss", capabilityGap);
@@ -33617,6 +33630,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             Stage(() => { _compiledWorkspaceBroker?.Release(); _compiledWorkspaceBroker = null; });
 
             Stage(ReleaseGraphAttentionGraphs);
+            Stage(ReleaseLookupIndexUploads);
 
             Stage(() =>
             {

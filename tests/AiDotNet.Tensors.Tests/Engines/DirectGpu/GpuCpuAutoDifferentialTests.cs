@@ -645,6 +645,9 @@ public sealed class GpuCpuAutoDifferentialTests : IClassFixture<GpuCpuAutoDiffer
     // TODO(gpu-correctness): add dedicated GPU-vs-CPU tests for these and remove them from the list.
     private static readonly HashSet<string> DedicatedlyCovered = new(StringComparer.Ordinal)
     {
+        // A byte index matrix the generic harness cannot synthesize: LookupTableGemvTests checks the engine against the
+        // CPU across vecDim 1/3/4 and shapes up to [14336, 4096], each backend directly, gradients and index edits.
+        "TensorLookupTableGemv(Tensor<T>,Tensor<Byte>,Tensor<T>,Tensor<T>,Int32,Int32,Int32)",
         // Decode steps writing their state in place, each against a float64 reference on the CPU and GPU engines and
         // replayed by a captured plan: GatedDeltaNetStepTests, CausalConv1dStepTests, KvCacheAppendTests.
         "GatedDeltaNetStep(Tensor<T>,Tensor<T>,Tensor<T>,Tensor<T>,Tensor<T>,Tensor<T>,GatedDeltaRule)",
