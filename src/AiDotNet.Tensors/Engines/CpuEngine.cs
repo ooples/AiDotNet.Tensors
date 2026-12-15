@@ -53046,7 +53046,10 @@ public partial class CpuEngine : ITensorLevelEngine
             return outT;
         }
 
-        if (query.Rank == 4 && key.Rank == 4 && value.Rank == 4 && DifferentiableOps.IsRecording<T>())
+        // The decomposition option also governs recording: the fused overload is virtual, so a GPU engine would
+        // otherwise launch its fused kernel when the separate operations below were requested.
+        if (query.Rank == 4 && key.Rank == 4 && value.Rank == 4 && DifferentiableOps.IsRecording<T>()
+            && !AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngineOptions.DecomposeScaledDotProductAttention)
             return ScaledDotProductAttention(query, key, value, mask: null, scale: null, isCausal: false, softcap: 0.0);
 
         var numOps = MathHelper.GetNumericOperations<T>();

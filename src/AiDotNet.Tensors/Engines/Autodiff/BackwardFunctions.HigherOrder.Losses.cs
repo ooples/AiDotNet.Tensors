@@ -597,6 +597,29 @@ internal static partial class BackwardFunctions<T>
             return e.TensorMatMul(e.Softmax(scores, -1), v);
         });
 
+    /// <summary>
+    /// The fused device attention as recorded ops, for a create-graph backward: softmax(soft-cap(scale · Q Kᵀ) + bias) V
+    /// over the logical [B, H, S, D] layout. <paramref name="bias"/> is -1e30 where the forward masked a score (its
+    /// explicit mask or causal limit) and 0 elsewhere, or null when nothing was masked. An interleaved [B, S, H, D]
+    /// forward is permuted to the logical layout and its output permuted back.
+    /// </summary>
+    internal static bool TrySecondOrderFusedAttention(Tensor<T> gradOutput, Tensor<T>[] inputs, IEngine engine,
+        Dictionary<Tensor<T>, Tensor<T>> grads, double scale, double softcap, double[]? bias, bool interleaved)
+        => TryCompositeBackwardFor(gradOutput, inputs, engine, grads, FirstThreeInputs, e =>
+        {
+            var swapSeqHead = new[] { 0, 2, 1, 3 };
+            var q = interleaved ? e.TensorPermute(inputs[0], swapSeqHead) : inputs[0];
+            var k = interleaved ? e.TensorPermute(inputs[1], swapSeqHead) : inputs[1];
+            var v = interleaved ? e.TensorPermute(inputs[2], swapSeqHead) : inputs[2];
+            var scores = e.TensorMultiplyScalar(e.TensorMatMul(q, e.TensorPermute(k, new[] { 0, 1, 3, 2 })), Num(scale));
+            if (softcap > 0.0)
+                scores = e.TensorMultiplyScalar(e.Tanh(e.TensorMultiplyScalar(scores, Num(1.0 / softcap))), Num(softcap));
+            if (bias is not null)
+                scores = e.TensorAdd(scores, Constant(bias, (int[])scores._shape.Clone()));
+            var output = e.TensorMatMul(e.Softmax(scores, -1), v);
+            return interleaved ? e.TensorPermute(output, swapSeqHead) : output;
+        });
+
     // ── sequence models ──────────────────────────────────────────────
 
     /// <summary>
