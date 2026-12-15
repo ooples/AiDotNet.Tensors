@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using AiDotNet.Tensors.Helpers;
+using AiDotNet.Tensors.NumericOperations;
 using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Compatibility;
@@ -156,5 +156,11 @@ public class HalfBinary16Tests
         Assert.Equal("65500", Half.MaxValue.ToString(System.Globalization.CultureInfo.InvariantCulture));
         Assert.Equal("0.1", ((Half)0.1f).ToString(System.Globalization.CultureInfo.InvariantCulture));
         Assert.Equal("6E-08", Half.Epsilon.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal("6e-08", Half.Epsilon.ToString("g", System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal("1.526E-05", ((Half)0.0000152587890625f).ToString("G", System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal("1.526e-05", ((Half)0.0000152587890625f).ToString("g", System.Globalization.CultureInfo.InvariantCulture));
+        // Raw bits round-trip exactly, including a signalling NaN payload.
+        Assert.Equal((ushort)0x7C01, HalfBits.GetBits(HalfBits.FromBits(0x7C01)));
+        Assert.Equal((ushort)0xFE7F, HalfBits.GetBits(HalfBits.FromBits(0xFE7F)));
     }
 }

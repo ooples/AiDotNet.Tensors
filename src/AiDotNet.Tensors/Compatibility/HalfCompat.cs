@@ -1,5 +1,6 @@
 using System;
 using AiDotNet.Tensors.Helpers;
+using AiDotNet.Tensors.NumericOperations;
 
 #if !NET5_0_OR_GREATER
 namespace System
@@ -58,17 +59,18 @@ namespace System
         public static explicit operator Half(decimal value) => new Half((double)value);
 
         public static bool IsNaN(Half value) => HalfBits.IsNaN(value._bits);
-        public static bool IsInfinity(Half value) => (value._bits & 0x7FFF) == HalfBits.PositiveInfinityBits;
+        public static bool IsInfinity(Half value) => HalfBits.IsInfinity(value._bits);
         public static bool IsPositiveInfinity(Half value) => value._bits == HalfBits.PositiveInfinityBits;
         public static bool IsNegativeInfinity(Half value) => value._bits == HalfBits.NegativeInfinityBits;
-        public static bool IsFinite(Half value) => (value._bits & 0x7FFF) < HalfBits.PositiveInfinityBits;
-        public static bool IsNegative(Half value) => (value._bits & 0x8000) != 0;
+        public static bool IsFinite(Half value) => (value._bits & HalfBits.MagnitudeMask) < HalfBits.PositiveInfinityBits;
+        public static bool IsNegative(Half value) => (value._bits & HalfBits.SignBit) != 0;
         public static bool IsNormal(Half value)
         {
-            int exponent = (value._bits >> 10) & 0x1F;
-            return exponent != 0 && exponent != 0x1F;
+            int exponent = (value._bits >> HalfBits.MantissaBits) & HalfBits.ExponentMask;
+            return exponent != 0 && exponent != HalfBits.ExponentMask;
         }
-        public static bool IsSubnormal(Half value) => ((value._bits >> 10) & 0x1F) == 0 && (value._bits & 0x3FF) != 0;
+        public static bool IsSubnormal(Half value) =>
+            ((value._bits >> HalfBits.MantissaBits) & HalfBits.ExponentMask) == 0 && (value._bits & HalfBits.MantissaMask) != 0;
 
         public int CompareTo(object obj)
         {
@@ -100,13 +102,15 @@ namespace System
             if (!string.IsNullOrEmpty(format) && format != "G" && format != "g" && format != "R" && format != "r")
                 return value.ToString(format, provider);
             if (IsNaN(this) || IsInfinity(this) || HalfBits.IsZero(_bits)) return value.ToString(provider);
+            // "g" and "r" keep a lowercase exponent, as System.Half does; the default and "G"/"R" use uppercase.
+            string general = format is "g" or "r" ? "g" : "G";
             for (int digits = 1; digits < 9; digits++)
             {
                 string text = value.ToString("G" + digits.ToString(Globalization.CultureInfo.InvariantCulture), provider);
                 float shortest = float.Parse(text, Globalization.NumberStyles.Float, provider);
-                if (HalfBits.FromSingle(shortest) == _bits) return shortest.ToString(provider);
+                if (HalfBits.FromSingle(shortest) == _bits) return shortest.ToString(general, provider);
             }
-            return value.ToString("R", provider);
+            return value.ToString(general == "g" ? "r" : "R", provider);
         }
 
         public static bool operator ==(Half left, Half right) => left.Value == right.Value;
@@ -115,7 +119,7 @@ namespace System
         public static bool operator >(Half left, Half right) => left.Value > right.Value;
         public static bool operator <=(Half left, Half right) => left.Value <= right.Value;
         public static bool operator >=(Half left, Half right) => left.Value >= right.Value;
-        public static Half operator -(Half value) => new Half((ushort)(value._bits ^ 0x8000), raw: true);
+        public static Half operator -(Half value) => new Half((ushort)(value._bits ^ HalfBits.SignBit), raw: true);
         public static Half operator +(Half value) => value;
         public static Half operator +(Half left, Half right) => (Half)(left.Value + right.Value);
         public static Half operator -(Half left, Half right) => (Half)(left.Value - right.Value);
