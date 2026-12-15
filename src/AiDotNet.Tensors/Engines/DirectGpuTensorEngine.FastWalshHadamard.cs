@@ -37,8 +37,11 @@ public partial class DirectGpuTensorEngine
             var output = AllocateOutputBuffer(backend, length);
             try
             {
-                backend.Copy(source.Buffer, output.Buffer, length);
-                fwht.FastWalshHadamard(output.Buffer, outer, axisLen, inner, blockSize);
+                if (!fwht.TryFastWalshHadamardOutOfPlace(source.Buffer, output.Buffer, outer, axisLen, inner, blockSize))
+                {
+                    backend.Copy(source.Buffer, output.Buffer, length);
+                    fwht.FastWalshHadamard(output.Buffer, outer, axisLen, inner, blockSize);
+                }
                 result = DeferTensorResult<T>(backend, output.Buffer, length, (int[])input._shape.Clone());
                 output.RelinquishOwnership();
             }

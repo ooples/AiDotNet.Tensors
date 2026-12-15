@@ -1894,9 +1894,17 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         // The GRU kernels again, without --use_fast_math; compiled second, so they replace the fast-math entries above.
         CompileKernelModule(device, BatchExecutionCudaKernels.GruPreciseSource, "gru_precise_kernels",
             BatchExecutionCudaKernels.GruKernelNames, useFastMath: false);
-        // The FWHT stage again, precisely (subnormals kept), replacing the fast-math entry: bit-exact with the CPU.
+        // The FWHT stage and fused shared-memory block kernel, precisely (subnormals kept), bit-exact with the CPU.
         CompileKernelModule(device, BatchExecutionCudaKernels.FastWalshHadamardPreciseSource, "fwht_precise_kernels",
-            new[] { BatchExecutionCudaKernels.FastWalshHadamardStage }, useFastMath: false);
+            new[] { BatchExecutionCudaKernels.FastWalshHadamardStage, BatchExecutionCudaKernels.FastWalshHadamardFusedBlock },
+            useFastMath: false);
+        // Warp-parallel lookup-table GEMV with shared-memory codebook caching, precisely: fast math flushes a subnormal
+        // input to zero where the CPU reference (and every other backend) multiplies it.
+        CompileKernelModule(device, BatchExecutionCudaKernels.LookupTableGemvCudaSource, "lut_gemv_warp_kernels",
+            new[] { BatchExecutionCudaKernels.LookupTableGemvWarp }, useFastMath: false);
+        // The portable GEMV again, precisely, replacing the fast-math entry the batch module compiled above.
+        CompileKernelModule(device, BatchExecutionCudaKernels.LookupTableGemvPreciseSource, "lut_gemv_precise_kernels",
+            new[] { BatchExecutionCudaKernels.LookupTableGemv }, useFastMath: false);
 
         // Self-contained FP16 kernels (#558 layer 7): manual IEEE-754 half<->float, NO cuda_fp16.h, so
         // they compile with the driver alone (the header-based CudaFp16Kernels below silently fails on

@@ -13,6 +13,7 @@ namespace AiDotNet.Tensors.Tests.Engines;
 /// ties in original index order). #1134: a 2-D GridSample point with a NaN, infinite or out-of-int-range coordinate
 /// samples nothing (0) in every mode and padding, and passes no gradient.
 /// </summary>
+[Collection("CpuParallelSettings")]
 public class NonFiniteSortAndGridSampleTests
 {
     private readonly CpuEngine _cpu = new();

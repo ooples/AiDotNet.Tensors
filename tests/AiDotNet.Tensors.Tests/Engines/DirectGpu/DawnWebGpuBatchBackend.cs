@@ -2,6 +2,7 @@
 using System;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.DirectGpu.OpenCL;
+using AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
 using AiDotNet.Tensors.Engines.Gpu;
 
 namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
@@ -216,10 +217,26 @@ internal sealed class DawnWebGpuBatchBackend : DelegatingGpuBackend, IGpuBatchEx
     public void Meshgrid2DPair(IGpuBuffer source0, IGpuBuffer source1, IGpuBuffer output0, IGpuBuffer output1, int n0, int n1, bool xy)
         => _portable.Meshgrid2DPair(source0, source1, output0, output1, n0, n1, xy);
 
-    // WebGpuBackend's stage schedule, launching the WGSL port of bx_fwht_stage on Dawn.
+    // WebGpuBackend's route on Dawn: the fused WGSL block kernel where it covers the shape, else the stage schedule.
     public void FastWalshHadamard(IGpuBuffer data, int outer, int axisLen, int inner, int blockSize)
-        => FastWalshHadamardStages.Run(data, outer, axisLen, inner, blockSize, (threads, h, scale) =>
+    {
+        if (TryFastWalshHadamardOutOfPlace(data, data, outer, axisLen, inner, blockSize))
+            return;
+        FastWalshHadamardStages.Run(data, outer, axisLen, inner, blockSize, (threads, h, scale) =>
             _launch(BatchExecutionCudaKernels.FastWalshHadamardStage, threads, data, outer, axisLen, inner, blockSize, h, scale));
+    }
+
+    public bool TryFastWalshHadamardOutOfPlace(IGpuBuffer input, IGpuBuffer output, int outer, int axisLen, int inner, int blockSize)
+    {
+        if (!FastWalshHadamardStages.TryGetFusedLaunch(input, output, outer, axisLen, inner, blockSize, out var launch))
+            return false;
+        int threads = checked(launch.NumBlocks * FastWalshHadamardStages.FusedMaxLanes);
+        if (ReferenceEquals(input, output))
+            _launch(WebGpuBatchExecutionKernels.FastWalshHadamardFusedInPlaceName, threads, input, launch.NumBlocks, blockSize, launch.Scale);
+        else
+            _launch(BatchExecutionCudaKernels.FastWalshHadamardFusedBlock, threads, input, output, launch.NumBlocks, blockSize, launch.Scale);
+        return true;
+    }
 
     // WebGpuBackend's route: the WGSL port of la_tril_inverse, launched on Dawn.
     public bool TryLinalgLowerTriangularInverse(IGpuBuffer lower, IGpuBuffer inverse, int batchCount, int n)

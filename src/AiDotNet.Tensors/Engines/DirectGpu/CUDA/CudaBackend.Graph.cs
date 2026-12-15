@@ -701,6 +701,24 @@ public sealed partial class CudaBackend
     public void DestroyCapturedGraph(IntPtr graphExec)
     {
         if (graphExec == IntPtr.Zero) return;
+        // The graph's direct-PTX pins are released only after the lifecycle lock is let go: _directPtxLock is held while
+        // a program builds, and a build allocates, which drains finalized frees under ContextLifecycleLock. Taking
+        // _directPtxLock while still holding the lifecycle lock inverted that order and deadlocked an autotune's
+        // timing-graph destroy against a concurrent declared-program build.
+        bool releasePins = false;
+        try
+        {
+            DestroyCapturedGraphUnderLifecycleLock(graphExec, ref releasePins);
+        }
+        finally
+        {
+            if (releasePins) ReleaseDirectPtxGraphPins(graphExec);
+        }
+    }
+
+    // Everything of DestroyCapturedGraph but the pin release, which it reports through releasePins.
+    private void DestroyCapturedGraphUnderLifecycleLock(IntPtr graphExec, ref bool releasePins)
+    {
         // A plan can outlive the engine it captured on (a thread-cached compiled training step disposed after its
         // model's engine was): cuCtxDestroy already reclaimed the graph with the context, and touching the dead
         // context threw "cuStreamSynchronize (graph destroy) failed: Invalid context" out of plan disposal.
@@ -709,7 +727,7 @@ public sealed partial class CudaBackend
         {
             if (!IsLiveContext(_cudaContext, _contextGeneration))
             {
-                ReleaseDirectPtxGraphPins(graphExec);
+                releasePins = true;
                 return;
             }
             // A context the circuit breaker found corrupted is not called into at all, not even to wait: only the
@@ -752,7 +770,7 @@ public sealed partial class CudaBackend
                 }
                 finally
                 {
-                    ReleaseDirectPtxGraphPins(graphExec);
+                    releasePins = true;
                     RetireGraphMemoryPool(graphExec);
                 }
             }

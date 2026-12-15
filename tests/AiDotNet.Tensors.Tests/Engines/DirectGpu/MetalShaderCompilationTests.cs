@@ -57,6 +57,7 @@ public sealed class MetalShaderCompilationTests
         yield return ("AddActivation", () => MetalBackend.AddActivationSource, false);
         yield return ("FusedComposites", () => MetalBackend.FusedCompositesSource, true);
         yield return ("FusedGemm", () => MetalBackend.FusedGemmSource, false);
+        yield return ("FusedKlDiv", () => MetalBackend.FusedKlDivSource, false);
         yield return ("Recurrence", () => MetalRecurrenceKernels.Source, false);
         yield return ("FusedAdvancedKernels", () => MetalFusedAdvancedKernels.Source, false);
         yield return ("Ann", () => MetalAnnKernels.Source, false);

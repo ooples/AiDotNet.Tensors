@@ -2963,6 +2963,32 @@ void main() {
     c[idx] = (t > 0.0) ? t * (log(t) - a[idx]) : 0.0;
 }";
 
+    internal static string KlDivReduceSum => Header + ThreeBufferLayout + @"
+layout(push_constant) uniform Params { uint size; };
+shared float sdata[256];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    float sum = 0.0;
+    for (uint idx = gl_GlobalInvocationID.x; idx < size; idx += stride) {
+        float t = bdata[idx];
+        if (t > 0.0) {
+            sum += t * (log(t) - a[idx]);
+        }
+    }
+    sdata[tid] = sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        c[gl_WorkGroupID.x] = sdata[0];
+    }
+}";
+
     public static string HuberLossBackward => Header + @"
 layout(set = 0, binding = 0) readonly buffer GO { float gradOut[]; };
 layout(set = 0, binding = 1) readonly buffer P { float pred[]; };
