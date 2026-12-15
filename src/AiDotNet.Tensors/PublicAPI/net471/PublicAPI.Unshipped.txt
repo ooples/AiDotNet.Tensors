@@ -43,3 +43,14 @@ static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAvx512F.get -> bool
 static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAvx512Fp16.get -> bool
 static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasF16c.get -> bool
 static AiDotNet.Tensors.Engines.CpuReducedPrecision.IsFasterThanFloat32(AiDotNet.Tensors.Engines.Gpu.PrecisionMode precision) -> bool
+static System.Half.IsFinite(System.Half value) -> bool
+static System.Half.IsNegative(System.Half value) -> bool
+static System.Half.IsNormal(System.Half value) -> bool
+static System.Half.IsSubnormal(System.Half value) -> bool
+static System.Half.NegativeZero.get -> System.Half
+static System.Half.operator %(System.Half left, System.Half right) -> System.Half
+static System.Half.operator *(System.Half left, System.Half right) -> System.Half
+static System.Half.operator +(System.Half left, System.Half right) -> System.Half
+static System.Half.operator +(System.Half value) -> System.Half
+static System.Half.operator -(System.Half left, System.Half right) -> System.Half
+static System.Half.operator /(System.Half left, System.Half right) -> System.Half
