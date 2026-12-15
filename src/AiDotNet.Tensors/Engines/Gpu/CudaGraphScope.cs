@@ -85,7 +85,7 @@ public sealed class CudaGraphScope : IDisposable
     internal bool MathPolicyRetired => _hasGraph && _capturedTf32 && !LivePolicyIsTf32();
 
     // The fp32 GEMM math policy on the calling thread, as the CUDA backend resolves it (TF32 only on a CUDA backend).
-    private bool LivePolicyIsTf32() => Backend is CudaBackend cuda && cuda.GemmMathPolicyIsTf32;
+    private bool LivePolicyIsTf32() => CudaBackend.GemmMathPolicyIsTf32On(Backend);
 
     /// <summary>
     /// Creates a new CUDA graph scope.

@@ -427,6 +427,10 @@ public sealed partial class CudaBackend
     internal static bool GraphRunsRetiredTf32(IGpuGraphCapture backend, IntPtr graphExec) =>
         backend is CudaBackend cuda && cuda.CapturedGraphRunsRetiredTf32(graphExec);
 
+    /// <summary>The live fp32 GEMM math policy on the calling thread for any backend: TF32 only on a CUDA backend.</summary>
+    internal static bool GemmMathPolicyIsTf32On(IDirectGpuBackend backend) =>
+        backend is CudaBackend cuda && cuda.GemmMathPolicyIsTf32;
+
     [ThreadStatic] private static string? t_lastCaptureFailure;
 
     /// <inheritdoc cref="IGpuGraphCapture.LastCaptureFailure"/>
