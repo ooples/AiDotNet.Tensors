@@ -326,29 +326,81 @@ internal sealed class MemoryMappedWeightStore : IDisposable
         return reclaimed;
     }
 
-    /// <summary>The directory is on a network file system: a UNC path, or a drive or mount the OS reports as network.</summary>
+    /// <summary>
+    /// The directory is, or may be, on a network file system: a UNC path, or a path whose symlink-resolved location
+    /// lies on a drive or mount the OS reports as network. When the location cannot be established the answer is
+    /// true, so the sweep reclaims nothing rather than guess.
+    /// </summary>
     internal static bool IsNetworkDirectory(string directory)
     {
         try
         {
-            string full = System.IO.Path.GetFullPath(directory);
-            if (full.StartsWith(@"\\", StringComparison.Ordinal) || full.StartsWith("//", StringComparison.Ordinal)) return true;
+            string full = ResolvePhysicalPath(System.IO.Path.GetFullPath(directory));
+            if (IsUncPath(full)) return true;
+            var comparison = RuntimeInformationIsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             DriveInfo? best = null;
             int bestLength = -1;
-            var comparison = RuntimeInformationIsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             foreach (var drive in DriveInfo.GetDrives())
             {
                 string root = drive.RootDirectory.FullName;
-                if (!full.StartsWith(root, comparison) || root.Length <= bestLength) continue;
+                if (root.Length <= bestLength || !IsUnderRoot(full, root, comparison)) continue;
                 best = drive;
                 bestLength = root.Length;
             }
-            return best?.DriveType == DriveType.Network;
+            return best is null || best.DriveType == DriveType.Network;
         }
         catch (Exception ex) when (IsFileSystemFailure(ex))
         {
-            return false;
+            return true;
         }
+    }
+
+    private static bool IsUncPath(string path) =>
+        path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal);
+
+    // The mount root contains the path only at a separator boundary: /mnt/nfs-old does not contain /mnt/nfs-oldSibling.
+    private static bool IsUnderRoot(string path, string root, StringComparison comparison)
+    {
+        if (!path.StartsWith(root, comparison)) return false;
+        if (path.Length == root.Length) return true;
+        char last = root[root.Length - 1];
+        if (last == System.IO.Path.DirectorySeparatorChar || last == System.IO.Path.AltDirectorySeparatorChar) return true;
+        char next = path[root.Length];
+        return next == System.IO.Path.DirectorySeparatorChar || next == System.IO.Path.AltDirectorySeparatorChar;
+    }
+
+    // Follows symbolic links and junctions in every existing component, so a link into a network mount is classified
+    // by where it leads; components that do not exist yet are kept as written.
+    private static string ResolvePhysicalPath(string full)
+    {
+#if NET6_0_OR_GREATER
+        string root = System.IO.Path.GetPathRoot(full) ?? string.Empty;
+        string current = root;
+        var parts = full.Substring(root.Length).Split(new[] { System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar },
+            StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string next = Join(current, parts[i]);
+            if (!Directory.Exists(next))
+            {
+                for (int rest = i + 1; rest < parts.Length; rest++) next = Join(next, parts[rest]);
+                return next;
+            }
+            var info = new DirectoryInfo(next);
+            current = info.LinkTarget is null ? next : (info.ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? next);
+        }
+        return current;
+
+        // The parts come from splitting the path at separators, so none is rooted: a plain join cannot drop current.
+        static string Join(string head, string part)
+        {
+            char last = head.Length > 0 ? head[head.Length - 1] : System.IO.Path.DirectorySeparatorChar;
+            bool separated = last == System.IO.Path.DirectorySeparatorChar || last == System.IO.Path.AltDirectorySeparatorChar;
+            return separated ? head + part : head + System.IO.Path.DirectorySeparatorChar + part;
+        }
+#else
+        return full;
+#endif
     }
 
     // The failures a best-effort file-system step tolerates; anything else (a bug) propagates.

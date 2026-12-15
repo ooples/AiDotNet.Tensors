@@ -19,10 +19,16 @@ public class ParamIoScratchFileReclaimTests
 {
     private static string NewDir()
     {
-        var dir = Path.Combine(Path.GetTempPath(), "aidotnet-paramio-sweep-test-" + Guid.NewGuid().ToString("N"));
+        var dir = Path.Combine(LocalRoot(), "aidotnet-paramio-sweep-test-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
+        Assert.False(MemoryMappedWeightStore.IsNetworkDirectory(dir), $"{dir} must be on a local file system");
         return dir;
     }
+
+    // Reclamation is only tested on local storage: the system temp directory unless it is a network share, else the
+    // test output directory.
+    private static string LocalRoot() => MemoryMappedWeightStore.IsNetworkDirectory(Path.GetTempPath())
+        ? AppContext.BaseDirectory : Path.GetTempPath();
 
     private static string ScratchName() =>
         MemoryMappedWeightStore.ParamIoFilePrefix + Guid.NewGuid().ToString("N") + MemoryMappedWeightStore.ScratchFileExtension;
@@ -143,8 +149,18 @@ public class ParamIoScratchFileReclaimTests
     [Fact]
     public void NetworkDirectoriesAreNeverSwept()
     {
-        if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
-            Assert.True(MemoryMappedWeightStore.IsNetworkDirectory(@"\\server\share\temp"));
-        Assert.False(MemoryMappedWeightStore.IsNetworkDirectory(System.IO.Path.GetTempPath()));
+        // A UNC path is network storage by its form; the guard answers before touching the share.
+        string share = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows)
+            ? @"\\server\share\temp" : "//server/share/temp";
+        Assert.True(MemoryMappedWeightStore.IsNetworkDirectory(share));
+        Assert.Equal(0, MemoryMappedWeightStore.SweepOrphanedFiles(share, minimumAge: TimeSpan.Zero));
+        Assert.False(MemoryMappedWeightStore.IsNetworkDirectory(NewDirAndCleanup()));
+    }
+
+    private static string NewDirAndCleanup()
+    {
+        var dir = NewDir();
+        Cleanup(dir);
+        return dir;
     }
 }
