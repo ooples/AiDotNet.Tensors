@@ -3322,9 +3322,35 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// not one per call. Called at the top of every fp32 GEMM entry point.
     /// </summary>
     private int ResolveDesiredGemmMathMode()
-        => _ccMajor >= 8 && !GpuDeterminism.IsActive && CudaDispatchPolicy.AllowTF32
+        => t_pinnedGemmMathMode ?? (_ccMajor >= 8 && !GpuDeterminism.IsActive && CudaDispatchPolicy.AllowTF32
             ? CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH
-            : CuBlasNative.CUBLAS_PEDANTIC_MATH;
+            : CuBlasNative.CUBLAS_PEDANTIC_MATH);
+
+    // A math mode pinned on this thread for the duration of a synchronous measurement (RunInGemmMathMode): a GEMM route
+    // is compared against cuBLAS in the mode it was tuned for, even if AllowTF32 or determinism changes meanwhile.
+    [ThreadStatic] private static int? t_pinnedGemmMathMode;
+
+    /// <summary>True when fp32 GEMMs issued on the calling thread run TF32 under the live policy.</summary>
+    internal bool GemmMathPolicyIsTf32 => ResolveDesiredGemmMathMode() == CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH;
+
+    /// <summary>
+    /// Runs <paramref name="body"/> (synchronously, on the calling thread) with this thread's fp32 GEMMs in strict FP32
+    /// (<paramref name="strict"/> true) or TF32, whatever the live policy says meanwhile; the previous pin is restored.
+    /// </summary>
+    internal TResult RunInGemmMathMode<TResult>(bool strict, Func<TResult> body)
+    {
+        if (body is null) throw new ArgumentNullException(nameof(body));
+        int? outer = t_pinnedGemmMathMode;
+        t_pinnedGemmMathMode = strict ? CuBlasNative.CUBLAS_PEDANTIC_MATH : CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH;
+        try
+        {
+            return body();
+        }
+        finally
+        {
+            t_pinnedGemmMathMode = outer;
+        }
+    }
 
     // The cublasGemmEx compute type matching the live math mode: plain COMPUTE_32F admits TF32 on Ampere+, so a
     // disabled (or deterministic) policy must pass the pedantic type, and an enabled one the plain type.

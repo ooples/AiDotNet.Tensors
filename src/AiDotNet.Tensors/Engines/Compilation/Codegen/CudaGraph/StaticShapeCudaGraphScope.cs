@@ -228,6 +228,12 @@ public sealed class StaticShapeCudaGraphScope : IDisposable
                 return;
             }
 
+            // A graph that recorded TF32 GEMMs keeps running them: once the policy is strict FP32 (AllowTF32 turned
+            // off, or determinism on) it is captured again under the live policy.
+            if (_graphExec != IntPtr.Zero
+                && AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend.GraphRunsRetiredTf32(_captureBackend, _graphExec))
+                InvalidateLocked("The graph recorded TF32 GEMMs and the math policy is strict FP32 now.");
+
             if (_graphExec != IntPtr.Zero)
             {
                 if (MatchesCapturedLocked(snapshot, shapeAndScalarSignature, out string? mismatchReason))

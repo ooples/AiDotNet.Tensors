@@ -91,6 +91,9 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     private long _leafRewriteRecaptures;
     /// <summary>Captured graphs dropped because a leaf they read was rewritten after capture, for tests.</summary>
     internal long LeafRewriteRecaptures => Interlocked.Read(ref _leafRewriteRecaptures);
+    private long _mathPolicyRecaptures;
+    // Graphs dropped because they recorded TF32 GEMMs and the policy turned strict FP32 since (captured again).
+    internal long MathPolicyRecaptures => Interlocked.Read(ref _mathPolicyRecaptures);
     // The stable buffers the pre-residency pass and the capture draw each step's outputs and temporaries from, keyed by
     // step (see Engines.StepScratchPool): a capture may not allocate, so an op needing scratch (a two-sided broadcast,
     // say) otherwise declined to the CPU engine and abandoned the capture. Lives as long as the captured graph.
@@ -1123,8 +1126,13 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 bool replayed = false;
                 bool stateLaunchAttempted = false;
                 bool leafRewritten = ReadLeafRewritten();
+                // A graph that recorded TF32 GEMMs keeps running them: once the policy is strict FP32 (AllowTF32 turned
+                // off, or determinism on) it is dropped and the steps are captured again as they now run.
+                bool mathPolicyRetired = !leafRewritten
+                    && Engines.DirectGpu.CUDA.CudaBackend.GraphRunsRetiredTf32(cb, _graphExec);
+                bool recapture = leafRewritten || mathPolicyRetired;
                 InvalidOperationException? replayError = null;
-                if (!leafRewritten)
+                if (!recapture)
                 {
                     try
                     {
@@ -1156,6 +1164,8 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 // captures the steps as they now run.
                 if (leafRewritten)
                     Interlocked.Increment(ref _leafRewriteRecaptures);
+                else if (mathPolicyRetired)
+                    Interlocked.Increment(ref _mathPolicyRecaptures);
                 else if (replayError is not null)
                     TraceGraphTeardownFailure(++_graphReplayFailures >= MaxGraphReplayFailures
                         ? "replay the captured inference graph; this plan now runs eagerly"
@@ -1164,7 +1174,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                     ++_graphReplayFailures;
                 if (_graphExec != IntPtr.Zero) { var failedExec = _graphExec; BestEffortTeardown(() => cb.DestroyCapturedGraph(failedExec), "destroy the captured graph after a failed replay"); _graphExec = IntPtr.Zero; }
                 _graphBackend = null;
-                if (leafRewritten) _graphWarmupCalls = 0;
+                if (recapture) _graphWarmupCalls = 0;
                 else if (_graphReplayFailures >= MaxGraphReplayFailures) _graphCaptureDisabled = true;
                 else _graphWarmupCalls = InferenceGraphWarmup - 1;
                 if (_graphEngine is { } failedEngine)

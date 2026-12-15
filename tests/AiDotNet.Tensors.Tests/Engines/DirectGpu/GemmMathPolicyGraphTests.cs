@@ -1,0 +1,175 @@
+#if NETCOREAPP
+using System;
+using AiDotNet.Tensors.Engines.Compilation.Codegen.CudaGraph;
+using AiDotNet.Tensors.Engines.DirectGpu;
+using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
+using AiDotNet.Tensors.Engines.Gpu;
+using AiDotNet.Tensors.Helpers;
+using Xunit;
+
+namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
+
+/// <summary>
+/// The fp32 GEMM math policy (<see cref="CudaDispatchPolicy.AllowTF32"/>) can change at runtime: a GEMM route is compared
+/// against cuBLAS in the mode it was tuned for, and a CUDA graph that recorded TF32 GEMMs is not replayed once the
+/// policy is strict FP32 (the graphed steps capture again instead).
+/// </summary>
+[Collection("DirectGpuSerial")]
+public sealed class GemmMathPolicyGraphTests
+{
+    private const int M = 128, N = 128, K = 128;
+
+    private static CudaBackend RequireAmpereBackend()
+    {
+        var backend = new CudaBackend();
+        if (!backend.IsAvailable || backend.GetDirectPtxRuntime().ComputeCapabilityMajor < 8)
+        {
+            backend.Dispose();
+            Skip.If(true, "Needs a CUDA device of compute capability 8.0 or newer.");
+        }
+        if (!backend.IsCublasAvailable)
+        {
+            backend.Dispose();
+            Skip.If(true, "cuBLAS could not be loaded (cublas64 or its cublasLt dependency is missing).");
+        }
+        return backend;
+    }
+
+    private static float[] Values(int count, int seed)
+    {
+        var random = new Random(seed);
+        var values = new float[count];
+        for (int i = 0; i < values.Length; i++) values[i] = (float)(random.NextDouble() * 2 - 1);
+        return values;
+    }
+
+    // Runs body with TF32 allowed (or not) and determinism off on this thread, restoring both afterwards.
+    private static void WithPolicy(Action body)
+    {
+        bool previousTf32 = CudaDispatchPolicy.AllowTF32;
+        bool? previousDeterminism = BlasProvider.GetThreadLocalDeterministicMode();
+        try
+        {
+            BlasProvider.SetThreadLocalDeterministicMode(false);
+            CudaDispatchPolicy.AllowTF32 = true;
+            body();
+        }
+        finally
+        {
+            CudaDispatchPolicy.AllowTF32 = previousTf32;
+            BlasProvider.SetThreadLocalDeterministicMode(previousDeterminism);
+        }
+    }
+
+    [SkippableFact]
+    public void RunInGemmMathMode_PinsTheMode_WhateverTheLivePolicy()
+    {
+        using var backend = RequireAmpereBackend();
+        WithPolicy(() =>
+        {
+            Assert.True(backend.GemmMathPolicyIsTf32);
+            Assert.False(backend.RunInGemmMathMode(strict: true, () => backend.GemmMathPolicyIsTf32));
+
+            CudaDispatchPolicy.AllowTF32 = false;
+            Assert.False(backend.GemmMathPolicyIsTf32);
+            // A comparison pinned to TF32 measures TF32 even after the policy turned strict, and nested pins restore.
+            Assert.True(backend.RunInGemmMathMode(strict: false, () =>
+                backend.GemmMathPolicyIsTf32
+                && !backend.RunInGemmMathMode(strict: true, () => backend.GemmMathPolicyIsTf32)
+                && backend.GemmMathPolicyIsTf32));
+            Assert.False(backend.GemmMathPolicyIsTf32);
+        });
+    }
+
+    [SkippableFact]
+    public void CapturedGraph_IsRetired_OnlyWhenItRecordedTf32_AndThePolicyIsStrictNow()
+    {
+        using var backend = RequireAmpereBackend();
+        WithPolicy(() =>
+        {
+            using var a = backend.AllocateBuffer(Values(M * K, 1));
+            using var b = backend.AllocateBuffer(Values(K * N, 2));
+            using var c = backend.AllocateBuffer(M * N);
+
+            IntPtr tf32Graph = backend.CaptureGraph(() => backend.Gemm(a, b, c, M, N, K));
+            Skip.If(tf32Graph == IntPtr.Zero, "CUDA graph capture is unavailable: " + ((IGpuGraphCapture)backend).LastCaptureFailure);
+            IntPtr strictGraph = IntPtr.Zero;
+            try
+            {
+                Assert.False(backend.CapturedGraphRunsRetiredTf32(tf32Graph));
+                CudaDispatchPolicy.AllowTF32 = false;
+                Assert.True(backend.CapturedGraphRunsRetiredTf32(tf32Graph));
+
+                strictGraph = backend.CaptureGraph(() => backend.Gemm(a, b, c, M, N, K));
+                Assert.NotEqual(IntPtr.Zero, strictGraph);
+                Assert.False(backend.CapturedGraphRunsRetiredTf32(strictGraph));
+
+                // TF32 allowed again: the TF32 graph runs what the policy allows; a strict graph is never retired.
+                CudaDispatchPolicy.AllowTF32 = true;
+                Assert.False(backend.CapturedGraphRunsRetiredTf32(tf32Graph));
+                Assert.False(backend.CapturedGraphRunsRetiredTf32(strictGraph));
+            }
+            finally
+            {
+                backend.DestroyCapturedGraph(tf32Graph);
+                backend.DestroyCapturedGraph(strictGraph);
+            }
+            Assert.False(backend.CapturedGraphRunsRetiredTf32(tf32Graph));
+        });
+    }
+
+    [SkippableFact]
+    public void GraphedInferenceStep_RecapturesUnderTheStrictPolicy_AndTheRawScopeRefusesToReplay()
+    {
+        using var backend = RequireAmpereBackend();
+        WithPolicy(() =>
+        {
+            using var a = backend.AllocateBuffer(Values(M * K, 1));
+            using var b = backend.AllocateBuffer(Values(K * N, 2));
+            using var c = backend.AllocateBuffer(M * N);
+            IntPtr stream = backend.DefaultStream.Handle;
+
+            using (var scope = new CudaGraphScope(backend, stream))
+            {
+                Skip.IfNot(scope.IsSupported, "CUDA graph capture is unavailable on this driver.");
+                scope.BeginCapture();
+                try { backend.Gemm(a, b, c, M, N, K); }
+                finally { scope.EndCapture(); }
+                scope.Replay();
+                CudaDispatchPolicy.AllowTF32 = false;
+                Assert.True(scope.MathPolicyRetired);
+                Assert.Throws<InvalidOperationException>(() => scope.Replay());
+                CudaDispatchPolicy.AllowTF32 = true;
+                Assert.False(scope.MathPolicyRetired);
+            }
+
+            using var step = new GraphedInferenceStep(backend, stream, () => backend.Gemm(a, b, c, M, N, K),
+                new GraphedInferenceStepOptions { ThrowOnUnsupported = false });
+            step.Prepare();
+            step.Capture();
+            Skip.IfNot(step.HasGraph, "CUDA graph capture is unavailable on this driver.");
+            step.Replay();
+            Assert.Equal(1, step.CaptureCount);
+
+            // Strict FP32 now: the replay records the step again (cuBLAS in its strict mode) instead of running TF32.
+            CudaDispatchPolicy.AllowTF32 = false;
+            using var strictC = backend.AllocateBuffer(M * N);
+            backend.Gemm(a, b, strictC, M, N, K);
+            float[] expected = backend.DownloadBuffer(strictC);
+            step.Replay();
+            Assert.Equal(2, step.CaptureCount);
+            float[] actual = backend.DownloadBuffer(c);
+            double largest = 1e-30, worst = 0;
+            for (int i = 0; i < expected.Length; i++)
+            {
+                largest = Math.Max(largest, Math.Abs(expected[i]));
+                worst = Math.Max(worst, Math.Abs((double)actual[i] - expected[i]));
+            }
+            Assert.True(worst / largest <= 1e-4, $"replay after recapture differs from strict cuBLAS by {worst / largest:G3}");
+
+            step.Replay();
+            Assert.Equal(2, step.CaptureCount);   // captured under the live policy: replayed as is
+        });
+    }
+}
+#endif
