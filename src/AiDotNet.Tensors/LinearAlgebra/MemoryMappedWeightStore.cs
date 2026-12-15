@@ -335,6 +335,8 @@ internal sealed class MemoryMappedWeightStore : IDisposable
     {
         try
         {
+            // Check the path as given first: on Unix GetFullPath collapses a leading "//server/share" to "/server/share".
+            if (IsUncPath(directory)) return true;
             string full = ResolvePhysicalPath(System.IO.Path.GetFullPath(directory));
             if (IsUncPath(full)) return true;
             var comparison = RuntimeInformationIsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
