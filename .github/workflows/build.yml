@@ -423,6 +423,7 @@ jobs:
         DLL="tests/AiDotNet.Tensors.Benchmarks/bin/Release/net10.0/AiDotNet.Tensors.Benchmarks.dll"
         echo "Native run (no SDE): the AVX-512 kernels SKIP on a non-AVX-512 host —"
         dotnet "$DLL" --verify-microkernels
+        dotnet "$DLL" --verify-lowp
 
         SDE_DIR="$RUNNER_TEMP/sde"
         SDE_TAR="$RUNNER_TEMP/sde.tar.xz"
@@ -443,6 +444,9 @@ jobs:
         if [ "$SDE_OK" = "1" ]; then
           echo "Under Intel SDE (-spr, emulates Sapphire Rapids AVX-512):"
           "$SDE_DIR/sde64" -spr -- dotnet "$DLL" --verify-microkernels
+          echo "Reduced-precision (BF16/FP16) GEMM kernels under Intel SDE: AVX-512-BF16, AVX-512F FP16 and, where the"
+          echo "kernel grants this process the tile state, AMX-BF16 against fp64 and the managed kernel:"
+          "$SDE_DIR/sde64" -spr -- dotnet "$DLL" --verify-lowp --require-native
         else
           echo "::warning::Intel SDE download/extract failed for all mirrors (Intel rotated the URL). Skipping the SDE-emulated AVX-512 verification — the native --verify-microkernels above still ran. Update SDE_URLS in .github/workflows/build.yml with a current mirror link to re-enable it."
         fi

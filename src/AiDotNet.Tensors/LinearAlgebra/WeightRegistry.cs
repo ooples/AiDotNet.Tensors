@@ -680,9 +680,27 @@ public static partial class WeightRegistry
     // disposed (file deleted) on Reset. Process-global like the streaming pool.
     private static MemoryMappedWeightStore? _paramIoStore;
 
+    // Callers hold _lock. The backing file is delete-on-close (a killed process doesn't strand it on
+    // Windows); the first creation per process also sweeps files earlier processes stranded (Unix SIGKILL,
+    // or builds that predate delete-on-close).
     private static MemoryMappedWeightStore ParamIoStore()
-        => _paramIoStore ??= new MemoryMappedWeightStore(System.IO.Path.Combine(
-            System.IO.Path.GetTempPath(), "aidotnet-paramio-" + System.Guid.NewGuid().ToString("N") + ".bin"));
+    {
+        if (_paramIoStore is not null) return _paramIoStore;
+        string dir = System.IO.Path.GetTempPath();
+        MemoryMappedWeightStore.ScheduleOrphanSweep(dir);
+        // The name is minted here (prefix + Guid + extension), never rooted, so plain concatenation is the path.
+        string name = MemoryMappedWeightStore.ParamIoFilePrefix + System.Guid.NewGuid().ToString("N")
+            + MemoryMappedWeightStore.ScratchFileExtension;
+        char last = dir.Length > 0 ? dir[dir.Length - 1] : System.IO.Path.DirectorySeparatorChar;
+        bool separated = last == System.IO.Path.DirectorySeparatorChar || last == System.IO.Path.AltDirectorySeparatorChar;
+        return _paramIoStore = new MemoryMappedWeightStore(separated ? dir + name : dir + System.IO.Path.DirectorySeparatorChar + name);
+    }
+
+    /// <summary>Test hook: creates the param-IO store if needed and returns its backing-file path.</summary>
+    internal static string ParamIoStorePathForTests()
+    {
+        lock (_lock) return ParamIoStore().Path;
+    }
 
     /// <summary>
     /// #1715 writable zero-copy: copy <paramref name="weight"/>'s current bytes once into the param-IO

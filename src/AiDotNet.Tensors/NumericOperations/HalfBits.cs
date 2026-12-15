@@ -12,96 +12,97 @@ namespace AiDotNet.Tensors.NumericOperations;
 internal static class HalfBits
 {
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static unsafe ushort GetBits(Half value)
+    public static ushort GetBits(Half value)
     {
 #if NET5_0_OR_GREATER
         return BitConverter.HalfToUInt16Bits(value);
 #else
-        // The net471 compatibility Half stores a float, so it must be converted
-        // to IEEE-754 binary16 rather than reinterpreted as a 16-bit struct.
-        float single = (float)value;
-        uint bits = *(uint*)&single;
-        uint sign = (bits >> 16) & 0x8000u;
-        uint exponent = (bits >> 23) & 0xffu;
-        uint mantissa = bits & 0x7fffffu;
-
-        if (exponent == 0xffu)
-        {
-            if (mantissa == 0) return (ushort)(sign | 0x7c00u);
-            uint payload = mantissa >> 13;
-            return (ushort)(sign | 0x7c00u | payload | (payload == 0 ? 1u : 0u));
-        }
-
-        int halfExponent = (int)exponent - 127 + 15;
-        if (halfExponent >= 31) return (ushort)(sign | 0x7c00u);
-        if (halfExponent <= 0)
-        {
-            if (halfExponent < -10) return (ushort)sign;
-            mantissa |= 0x800000u;
-            int shift = 14 - halfExponent;
-            uint rounded = mantissa >> shift;
-            uint remainder = mantissa & ((1u << shift) - 1u);
-            uint halfway = 1u << (shift - 1);
-            if (remainder > halfway || (remainder == halfway && (rounded & 1u) != 0))
-                rounded++;
-            return (ushort)(sign | rounded);
-        }
-
-        uint halfMantissa = mantissa >> 13;
-        uint normalRemainder = mantissa & 0x1fffu;
-        if (normalRemainder > 0x1000u ||
-            (normalRemainder == 0x1000u && (halfMantissa & 1u) != 0))
-        {
-            halfMantissa++;
-            if (halfMantissa == 0x400u)
-            {
-                halfMantissa = 0;
-                halfExponent++;
-                if (halfExponent >= 31) return (ushort)(sign | 0x7c00u);
-            }
-        }
-        return (ushort)(sign | ((uint)halfExponent << 10) | halfMantissa);
+        // The .NET Framework / .NET Standard Half stores its binary16 bits, so they are read as they are.
+        return value.RawValue;
 #endif
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static unsafe Half FromBits(ushort raw)
+    public static Half FromBits(ushort raw)
     {
 #if NET5_0_OR_GREATER
         return BitConverter.UInt16BitsToHalf(raw);
 #else
-        uint sign = ((uint)raw & 0x8000u) << 16;
-        uint exponent = ((uint)raw >> 10) & 0x1fu;
-        uint mantissa = (uint)raw & 0x3ffu;
-        uint bits;
-        if (exponent == 0)
-        {
-            if (mantissa == 0)
-            {
-                bits = sign;
-            }
-            else
-            {
-                int unbiasedExponent = -14;
-                while ((mantissa & 0x400u) == 0)
-                {
-                    mantissa <<= 1;
-                    unbiasedExponent--;
-                }
-                mantissa &= 0x3ffu;
-                bits = sign | ((uint)(unbiasedExponent + 127) << 23) | (mantissa << 13);
-            }
-        }
-        else if (exponent == 0x1fu)
-        {
-            bits = sign | 0x7f800000u | (mantissa << 13);
-        }
-        else
-        {
-            bits = sign | ((exponent + 112u) << 23) | (mantissa << 13);
-        }
-        float single = *(float*)&bits;
-        return (Half)single;
+        // Raw bits, not a float round trip: a signalling NaN such as 0x7C01 is restored exactly.
+        return Half.FromRawBits(raw);
 #endif
     }
+
+    // ── IEEE 754 binary16 conversions (System.Half semantics, bit for bit) ───────────────────────────────────────
+
+    internal const int MantissaBits = 10, ExponentBias = 15, ExponentMask = 0x1F;
+    internal const ushort SignBit = 0x8000;
+    internal const ushort MagnitudeMask = 0x7FFF;
+    internal const ushort MantissaMask = 0x03FF;
+    internal const ushort QuietBit = 0x0200;            // highest mantissa bit
+    internal const ushort PositiveInfinityBits = 0x7C00;
+    internal const ushort NegativeInfinityBits = SignBit | PositiveInfinityBits;
+    internal const ushort NaNBits = SignBit | PositiveInfinityBits | QuietBit; // what (Half)float.NaN gives on .NET
+    internal const ushort MaxValueBits = 0x7BFF;        // 65504
+    internal const ushort MinValueBits = SignBit | MaxValueBits;
+    internal const ushort EpsilonBits = 0x0001;         // 2^-24, the smallest subnormal
+    internal const ushort NegativeZeroBits = SignBit;
+
+    private const int SingleMantissaBits = 23, SingleExponentBias = 127;
+    private const uint SingleExponentField = 0xFF;
+    private const int DoubleMantissaBits = 52, DoubleExponentBias = 1023;
+    private const int DoubleExponentField = 0x7FF;
+    // Smallest binary16 subnormal, 2^(1 - bias - mantissa bits) = 2^-24: the unit a subnormal mantissa counts.
+    private const float SubnormalUnit = 1f / (1 << (ExponentBias - 1 + MantissaBits));
+
+    /// <summary>Rounds a double to binary16 (round to nearest, ties to even; overflow to infinity; quiet NaN).</summary>
+    internal static ushort FromDouble(double value)
+    {
+        ulong bits = (ulong)BitConverter.DoubleToInt64Bits(value);
+        ushort sign = (ushort)((bits >> 48) & SignBit);
+        int exponent = (int)(bits >> DoubleMantissaBits) & DoubleExponentField;
+        ulong mantissa = bits & ((1UL << DoubleMantissaBits) - 1);
+        if (exponent == DoubleExponentField)
+            return mantissa == 0 ? (ushort)(sign | PositiveInfinityBits)
+                : (ushort)(sign | PositiveInfinityBits | QuietBit | (ushort)(mantissa >> (DoubleMantissaBits - MantissaBits)));
+        if (exponent == 0) return sign; // double subnormals are far below half's smallest subnormal
+        int e = exponent - DoubleExponentBias;
+        if (e > ExponentBias) return (ushort)(sign | PositiveInfinityBits);
+        int eh = Math.Max(e, 1 - ExponentBias);
+        // |value| = M·2^(e-52); the result's unit is 2^(eh-10), so q = M >> shift with shift = 42 + eh - e.
+        int shift = DoubleMantissaBits - MantissaBits + eh - e;
+        if (shift > DoubleMantissaBits + 1) return sign; // below half the smallest subnormal
+        ulong m = mantissa | (1UL << DoubleMantissaBits);
+        ulong q = m >> shift;
+        ulong remainder = m & ((1UL << shift) - 1);
+        ulong halfway = 1UL << (shift - 1);
+        if (remainder > halfway || (remainder == halfway && (q & 1) != 0)) q++;
+        // q carries the implicit bit for normals, so adding it to the exponent field is the encoding, and a rounding
+        // carry moves into the exponent (or to infinity) by itself.
+        ulong encoded = ((ulong)(eh + ExponentBias - 1) << MantissaBits) + q;
+        return encoded >= PositiveInfinityBits ? (ushort)(sign | PositiveInfinityBits) : (ushort)(sign | (ushort)encoded);
+    }
+
+    /// <summary>Rounds a float to binary16 (one rounding: the float widens to double exactly).</summary>
+    internal static ushort FromSingle(float value) => FromDouble(value);
+
+    /// <summary>The exact float value of binary16 bits.</summary>
+    internal static float ToSingle(ushort bits)
+    {
+        const int widen = SingleMantissaBits - MantissaBits;
+        uint sign = (uint)(bits & SignBit) << 16;
+        uint exponent = (uint)(bits >> MantissaBits) & ExponentMask;
+        uint mantissa = bits & (uint)MantissaMask;
+        if (exponent == ExponentMask) return FromSingleBits(sign | (SingleExponentField << SingleMantissaBits) | (mantissa << widen));
+        if (exponent != 0)
+            return FromSingleBits(sign | ((exponent + SingleExponentBias - ExponentBias) << SingleMantissaBits) | (mantissa << widen));
+        float magnitude = mantissa * SubnormalUnit;
+        return sign != 0 ? -magnitude : magnitude;
+    }
+
+    private static unsafe float FromSingleBits(uint bits) => *(float*)&bits;
+
+    internal static bool IsNaN(ushort bits) => (bits & MagnitudeMask) > PositiveInfinityBits;
+    internal static bool IsInfinity(ushort bits) => (bits & MagnitudeMask) == PositiveInfinityBits;
+    internal static bool IsZero(ushort bits) => (bits & MagnitudeMask) == 0;
 }

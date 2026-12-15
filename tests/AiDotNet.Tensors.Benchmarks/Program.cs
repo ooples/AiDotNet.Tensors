@@ -14,6 +14,23 @@ class Program
 
     static void Main(string[] args)
     {
+        // Reduced-precision (BF16/FP16) CPU GEMM against FP32, and the detected ISA.
+        if (args.Length > 0 && args[0] == "--verify-lowp")
+        {
+            Environment.ExitCode = ReducedPrecisionVerify.Run(args);
+            return;
+        }
+        if (args.Length > 2 && args[0] == "--lowp-dump")
+        {
+            Environment.ExitCode = ReducedPrecisionGemmBench.Dump(args);
+            return;
+        }
+        if (args.Length > 0 && args[0] == "--lowp-gemm")
+        {
+            Environment.ExitCode = ReducedPrecisionGemmBench.Run(args);
+            return;
+        }
+
         // GPU-free cubin generation and verification for the spectral family.
         if (args.Length > 0 && args[0] == "--resident-program")
         {
