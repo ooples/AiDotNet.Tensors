@@ -1722,6 +1722,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         {
             // Optional P2 serving kernel; its public call degrades gracefully.
         }
+        CompileServingDecodeModule(device);
         _attentionModule = CompileKernelModule(device, CudaAttentionKernels.GetSource(), "attention_kernels", CudaAttentionKernels.GetKernelNames());
         CompileFusedAttentionModule(device);   // #1141: optional; on failure the engine keeps its other attention paths
         _fftModule = CompileKernelModule(device, Kernels.CudaFFTKernels.GetSource(), "fft_kernels", Kernels.CudaFFTKernels.GetKernelNames());
@@ -3417,7 +3418,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     private void GemmIncumbent(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int M, int N, int K, float alpha, float beta)
     {
         using var _ = PushContext();
-        if (TrySkinnyGemm(A, B, C, M, N, K, transB: false, alpha, beta)
+        if (TryServingDecodeGemv(A, B, C, M, N, K, transB: false, alpha, beta)
+            || TrySkinnyGemm(A, B, C, M, N, K, transB: false, alpha, beta)
             || TrySmallGemm(A, B, C, M, N, K, transA: false, transB: false, alpha, beta))
         {
             System.Threading.Volatile.Write(ref _lastGemmDispatchPath, (int)CudaGemmDispatchPath.NarrowGemm);
@@ -3471,6 +3473,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // MatMulTransposed after the declared GEMM slot: the narrow kernels, then cuBLAS. The slot's reference for this layout.
     private void MatMulTransposedIncumbent(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int M, int N, int K, float alpha, float beta)
     {
+        if (!GemmAutocastActive && TryServingDecodeGemv(A, B, C, M, N, K, transB: true, alpha, beta)) return;
         if (!GemmAutocastActive && TrySkinnyGemm(A, B, C, M, N, K, transB: true, alpha, beta)) return;
         if (!GemmAutocastActive && TrySmallGemm(A, B, C, M, N, K, transA: false, transB: true, alpha, beta)) return;
 
@@ -11285,6 +11288,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (mask is not null && mask.Size < seqQ * seqK)
             throw new ArgumentException("The attention mask must contain at least seqQ * seqK elements.", nameof(mask));
         int maskMode = mask is null ? 0 : mask.Size >= weightsSize ? 2 : 1;
+        // Single-query autoregressive decode (S_q == 1): warp-parallel Flash-Decoding GQA with online softmax
+        // and zero [B, H, 1, S_kv] score materialization (causal query position is seqK - 1, so all keys 0..seqK-1 attend).
+        if (seqQ == 1 && attentionWeights is null && mask is null &&
+            TryFlashDecodeGqa(query, key, value, output, batch, numHeads, kvHeads, seqK, headDim, scale, softcap))
+            return;
         // #890 phase 4d: the declared program (two implicit GEMMs around a row softmax) unless the logits are soft-capped.
         if (TryDeclaredAttention(query, key, value, output, attentionWeights, mask, batch, numHeads, kvHeads, seqQ, seqK,
                 headDim, scale, isCausal, maskMode, softcap))
@@ -11794,6 +11802,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         int batch, int numQHeads, int numKVHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal)
     {
         using var _ = PushContext();
+        // Single-query autoregressive decode (S_q == 1): warp-parallel Flash-Decoding GQA with online softmax.
+        if (seqQ == 1 && attentionWeights is null &&
+            TryFlashDecodeGqa(query, key, value, output, batch, numQHeads, numKVHeads, seqK, headDim, scale, 0.0f))
+            return;
         // #1440: the declared attention program, which takes grouped key/value heads (h reads h / g), the same causal
         // rule (a KV-cache offset) and stores the normalised weights when asked.
         if (TryDeclaredAttention(query, key, value, output, attentionWeights, null, batch, numQHeads, numKVHeads, seqQ, seqK,
@@ -21790,6 +21802,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             UnloadModule(_flashDecodeModule);
             _flashDecodeModule = IntPtr.Zero;
         }
+        DisposeServingDecodeModule();
 
         if (_fusedModule != IntPtr.Zero)
         {
@@ -22173,6 +22186,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     public void SwiGluForward(IGpuBuffer input, IGpuBuffer output, int outerSize, int halfDim)
     {
         if (TryDirectPtxSwiGluForward(input, output, outerSize, halfDim))
+            return;
+        if (TryServingDecodeSwiGlu(input, output, outerSize, halfDim))
             return;
         LaunchGatedForward("swiglu_forward", input, output, outerSize, halfDim);
     }
