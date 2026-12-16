@@ -1723,6 +1723,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             // Optional P2 serving kernel; its public call degrades gracefully.
         }
         CompileServingDecodeModule(device);
+        CompileQuantizedGemvModule(device);
         _attentionModule = CompileKernelModule(device, CudaAttentionKernels.GetSource(), "attention_kernels", CudaAttentionKernels.GetKernelNames());
         CompileFusedAttentionModule(device);   // #1141: optional; on failure the engine keeps its other attention paths
         _fftModule = CompileKernelModule(device, Kernels.CudaFFTKernels.GetSource(), "fft_kernels", Kernels.CudaFFTKernels.GetKernelNames());
@@ -4483,6 +4484,22 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         GpuKernelGuards.Capacity(activations, (long)M * K, nameof(activations), nameof(DequantGemmInt8));
         GpuKernelGuards.Capacity(weightsInt8, (long)K * N, nameof(weightsInt8), nameof(DequantGemmInt8));
         GpuKernelGuards.Capacity(scales, scaleCount, nameof(scales), nameof(DequantGemmInt8));
+        if (QuantizedGemvKernelsEnabled && _quantizedGemvModule != IntPtr.Zero
+            && M >= 1 && M <= QuantizedGemvMaxM && K >= QuantizedGemvMinKForNN)
+        {
+            var fastOutput = AllocateBuffer(M * N);
+            try
+            {
+                if (TryDequantGemvInt8NN(activations, weightsInt8, scales, fastOutput, M, K, N, groupSize, scaleCount))
+                    return fastOutput;
+                fastOutput.Dispose();
+            }
+            catch
+            {
+                fastOutput.Dispose();
+                throw;
+            }
+        }
         return LaunchDequantGemm("dequant_gemm_int8", activations, weightsInt8, scales, M, K, N, groupSize, scaleCount);
     }
 
@@ -4601,6 +4618,22 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         GpuKernelGuards.Capacity(activations, (long)M * K, nameof(activations), nameof(DequantGemmInt4));
         GpuKernelGuards.Capacity(weightsInt4Packed, ((long)K * N + 1) / 2, nameof(weightsInt4Packed), nameof(DequantGemmInt4));
         GpuKernelGuards.Capacity(scales, scaleCount, nameof(scales), nameof(DequantGemmInt4));
+        if (QuantizedGemvKernelsEnabled && _quantizedGemvModule != IntPtr.Zero
+            && M >= 1 && M <= QuantizedGemvMaxM && K >= QuantizedGemvMinKForNN)
+        {
+            var fastOutput = AllocateBuffer(M * N);
+            try
+            {
+                if (TryDequantGemvInt4NN(activations, weightsInt4Packed, scales, fastOutput, M, K, N, groupSize, scaleCount))
+                    return fastOutput;
+                fastOutput.Dispose();
+            }
+            catch
+            {
+                fastOutput.Dispose();
+                throw;
+            }
+        }
         return LaunchDequantGemm("dequant_gemm_int4", activations, weightsInt4Packed, scales, M, K, N, groupSize, scaleCount);
     }
 
@@ -21803,6 +21836,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             _flashDecodeModule = IntPtr.Zero;
         }
         DisposeServingDecodeModule();
+        DisposeQuantizedGemvModule();
 
         if (_fusedModule != IntPtr.Zero)
         {
