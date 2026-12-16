@@ -6911,77 +6911,22 @@ namespace AiDotNet.Tensors.Engines.Simd
 
         /// <summary>
         /// Computes softmax for a single contiguous row using unsafe pointers.
+        /// Uses 4x-unrolled AVX-512 / AVX2+FMA vectorization for max, exp+sum, and normalize
+        /// across all row lengths (including vocab-sized rows &gt; 2048) with 8-wide and scalar tails.
         /// </summary>
         [MethodImpl(HotInline)]
         internal static unsafe void SoftmaxRowUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
-            // Tiled softmax: process in L1-cache-sized tiles to maximize data reuse.
-            // Tile size = 2048 floats = 8KB (fits in 32KB L1 with room for input+output).
-            // For small rows (<= tileSize), this degrades to the original 2-pass approach
-            // but with the divide fused into the same cache-hot window.
-            const int tileSize = 2048;
-
-            if (length <= tileSize)
-            {
-                // Small row: data fits in L1. Use fast 2-pass approach.
-                SoftmaxRowSmall(input, output, length);
-                return;
-            }
-
-            // Large row: tile to keep data in L1 cache.
-            // Pass 1: find global max across all tiles
-            float maxVal = float.NegativeInfinity;
-            for (int t = 0; t < length; t += tileSize)
-            {
-                int count = Math.Min(tileSize, length - t);
-                for (int j = 0; j < count; j++)
-                {
-                    float v = input[t + j];
-                    if (v > maxVal) maxVal = v;
-                }
-            }
-
-            // Pass 2: per-tile exp+store+sum, then immediately divide the tile
-            // while it's still in L1 cache (avoids full-array divide pass)
-            float totalSum = 0f;
-            // First compute all exp values and accumulate total sum
-            for (int t = 0; t < length; t += tileSize)
-            {
-                int count = Math.Min(tileSize, length - t);
-                float tileSum = 0f;
-                for (int j = 0; j < count; j++)
-                {
-#if NET5_0_OR_GREATER
-                    float e = MathF.Exp(input[t + j] - maxVal);
-#else
-                    float e = (float)Math.Exp(input[t + j] - maxVal);
-#endif
-                    output[t + j] = e;
-                    tileSum += e;
-                }
-                totalSum += tileSum;
-            }
-
-            // Pass 3: divide (can't fuse with pass 2 because we need total sum)
-            if (totalSum == 0f) return;
-            float invSum = 1f / totalSum;
-            for (int j = 0; j < length; j++)
-                output[j] *= invSum;
+            if (length <= 0) return;
+            SoftmaxRowVectorized(input, output, length);
         }
 
-        /// <summary>
-        /// Optimized softmax for rows that fit in L1 cache (≤ 2048 floats = 8KB).
-        /// Uses SIMD for max, fused exp+sum, and divide passes.
-        /// All data stays in L1 across the 2 passes.
-        /// </summary>
-
         [MethodImpl(Hot)]
-        private static unsafe void SoftmaxRowSmall([ReadOnlyOperand] float* input, float* output, int length)
+        private static unsafe void SoftmaxRowVectorized([ReadOnlyOperand] float* input, float* output, int length)
         {
-
             int i = 0;
 
-            // Pass 1: Find max (SIMD 4x unrolled)
+            // Pass 1: Find max (SIMD 4x unrolled + 8-wide tail)
             float maxVal = float.NegativeInfinity;
 #if NET5_0_OR_GREATER
             if (Avx.IsSupported && length >= 32)
@@ -6997,14 +6942,25 @@ namespace AiDotNet.Tensors.Engines.Simd
                     vmax3 = Avx.Max(vmax3, Avx.LoadVector256(input + i + 24));
                 }
                 vmax0 = Avx.Max(Avx.Max(vmax0, vmax1), Avx.Max(vmax2, vmax3));
+                int simd8 = length & ~7;
+                for (; i < simd8; i += 8)
+                    vmax0 = Avx.Max(vmax0, Avx.LoadVector256(input + i));
+                maxVal = HorizontalMax(vmax0);
+            }
+            else if (Avx.IsSupported && length >= 8)
+            {
+                var vmax0 = Vector256.Create(float.NegativeInfinity);
+                int simd8 = length & ~7;
+                for (; i < simd8; i += 8)
+                    vmax0 = Avx.Max(vmax0, Avx.LoadVector256(input + i));
                 maxVal = HorizontalMax(vmax0);
             }
 #endif
             for (; i < length; i++)
                 if (input[i] > maxVal) maxVal = input[i];
 
-            // Pass 2: Fused exp + store + sum (SIMD 4x unrolled). One exp kernel per width on every vendor (see
-            // ExpUnsafe): an Intel-only table exp here made softmax round differently by CPU maker.
+            // Pass 2: Fused exp + store + sum (SIMD 4x unrolled + 8-wide tail). One exp kernel per width on every
+            // vendor (see ExpUnsafe): an Intel-only table exp here made softmax round differently by CPU maker.
             float sumExp = 0f;
             i = 0;
 #if NET5_0_OR_GREATER
@@ -7031,13 +6987,21 @@ namespace AiDotNet.Tensors.Engines.Simd
                     vsum1 = Avx512F.Add(vsum1, e1);
                 }
                 vsum0 = Avx512F.Add(vsum0, vsum1);
-                // Reduce 16 → 1. Avx512F provides a hsum intrinsic via the
-                // 16→8 / 8→4 / 4→2 / 2→1 add ladder, or we can extract
-                // to a scalar via Sum API. Use GetLower/GetUpper + Avx.Add
-                // until we hit 8 wide, then reuse the existing horizontal.
                 var hi256 = vsum0.GetUpper();
                 var lo256 = vsum0.GetLower();
-                sumExp = HorizontalSum(Avx.Add(hi256, lo256));
+                var vsum256 = Avx.Add(hi256, lo256);
+                if (Avx2.IsSupported && Fma.IsSupported)
+                {
+                    var vmax256 = Vector256.Create(maxVal);
+                    int simd8 = length & ~7;
+                    for (; i < simd8; i += 8)
+                    {
+                        var e = FastExp256ForSoftmax(Avx.Subtract(Avx.LoadVector256(input + i), vmax256));
+                        Avx.Store(output + i, e);
+                        vsum256 = Avx.Add(vsum256, e);
+                    }
+                }
+                sumExp = HorizontalSum(vsum256);
             }
             else
 #endif
@@ -7067,6 +7031,26 @@ namespace AiDotNet.Tensors.Engines.Simd
                 // The AVX-512 path's grouping: its two accumulators pair group 0 with 2 and 1 with 3, so the two
                 // paths give the same bits.
                 vsum0 = Avx.Add(Avx.Add(vsum0, vsum2), Avx.Add(vsum1, vsum3));
+                int simd8 = length & ~7;
+                for (; i < simd8; i += 8)
+                {
+                    var e = FastExp256ForSoftmax(Avx.Subtract(Avx.LoadVector256(input + i), vmaxBcast));
+                    Avx.Store(output + i, e);
+                    vsum0 = Avx.Add(vsum0, e);
+                }
+                sumExp = HorizontalSum(vsum0);
+            }
+            else if (Avx2.IsSupported && Fma.IsSupported && length >= 8)
+            {
+                var vmaxBcast = Vector256.Create(maxVal);
+                var vsum0 = Vector256<float>.Zero;
+                int simd8 = length & ~7;
+                for (; i < simd8; i += 8)
+                {
+                    var e = FastExp256ForSoftmax(Avx.Subtract(Avx.LoadVector256(input + i), vmaxBcast));
+                    Avx.Store(output + i, e);
+                    vsum0 = Avx.Add(vsum0, e);
+                }
                 sumExp = HorizontalSum(vsum0);
             }
 #endif
@@ -7081,7 +7065,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 sumExp += e;
             }
 
-            // Divide (data still in L1 from pass 2)
+            // Pass 3: Normalize (SIMD 4x unrolled + 8-wide tail)
             if (sumExp == 0f) return;
             float invSum = 1f / sumExp;
             i = 0;
@@ -7097,6 +7081,16 @@ namespace AiDotNet.Tensors.Engines.Simd
                     Avx.Store(output + i + 16, Avx.Multiply(Avx.LoadVector256(output + i + 16), vInvSum));
                     Avx.Store(output + i + 24, Avx.Multiply(Avx.LoadVector256(output + i + 24), vInvSum));
                 }
+                int simd8 = length & ~7;
+                for (; i < simd8; i += 8)
+                    Avx.Store(output + i, Avx.Multiply(Avx.LoadVector256(output + i), vInvSum));
+            }
+            else if (Avx.IsSupported && length >= 8)
+            {
+                var vInvSum = Vector256.Create(invSum);
+                int simd8 = length & ~7;
+                for (; i < simd8; i += 8)
+                    Avx.Store(output + i, Avx.Multiply(Avx.LoadVector256(output + i), vInvSum));
             }
 #endif
             for (; i < length; i++)

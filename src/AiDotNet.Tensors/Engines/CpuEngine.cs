@@ -32006,6 +32006,42 @@ public partial class CpuEngine : ITensorLevelEngine
         // records nothing, so a taped GQA attention trained its query projection and left the key and value
         // projections with no gradient at all.
         bool recording = DifferentiableOps.IsRecording<T>();
+
+        // Single-token decode fast path (seqQ == 1, float32, eager inference):
+        // online-softmax Flash-Decoding directly over native GQA KV heads with zero KV duplication,
+        // zero causal mask materialization, and zero [B, H, 1, S_kv] score/weight allocation.
+        if (typeof(T) == typeof(float) && !recording && !IsDeviceEngine && query._shape[2] == 1)
+        {
+            int batch = query._shape[0];
+            int headDim = query._shape[3];
+            int seqK = key._shape[2];
+            int valueDim = value._shape[3];
+            if (key._shape[0] != batch || key._shape[3] != headDim)
+                throw new ArgumentException("Key shape mismatch with Query", nameof(key));
+            if (value._shape[0] != batch || value._shape[1] != kvHeads || value._shape[2] != seqK)
+                throw new ArgumentException("Value shape mismatch with Key", nameof(value));
+            if (double.IsNaN(softcap) || softcap < 0.0)
+                throw new ArgumentOutOfRangeException(nameof(softcap), "softcap must be >= 0.");
+
+            var qOp = new AttentionOperand((Tensor<float>)(object)query);
+            var kOp = new AttentionOperand((Tensor<float>)(object)key);
+            var vOp = new AttentionOperand((Tensor<float>)(object)value);
+            var resultF = new Tensor<float>(new[] { batch, qHeads, 1, valueDim });
+            var oArr = resultF.GetCpuBackingForContiguousWrite(out int oOff)
+                ?? throw new InvalidOperationException("ScaledDotProductAttentionGqa needs a host output buffer.");
+
+            // With KV-cache bottom-right causal alignment (offset = seqK - seqQ), seqQ == 1 attends to all seqK keys.
+            Simd.FusedAttention.FlashDecodeGqaFloat(
+                qOp.Data, qOp.Offset, qOp.BatchStride, qOp.HeadStride,
+                kOp.Data, kOp.Offset, kOp.BatchStride, kOp.HeadStride, kOp.RowStride,
+                vOp.Data, vOp.Offset, vOp.BatchStride, vOp.HeadStride, vOp.RowStride,
+                oArr, oOff, qHeads * valueDim, valueDim,
+                lse: null, lseOffset: 0,
+                batch, qHeads, kvHeads, seqK, keyLimit: seqK,
+                headDim, valueDim, (float)scale, (float)softcap);
+            return (Tensor<T>)(object)resultF;
+        }
+
         Tensor<T> k = qHeads == kvHeads ? key : recording ? TensorRepeatInterleave(key, qHeads / kvHeads, 1) : BroadcastKvHeads(key, qHeads);
         Tensor<T> v = qHeads == kvHeads ? value : recording ? TensorRepeatInterleave(value, qHeads / kvHeads, 1) : BroadcastKvHeads(value, qHeads);
 
@@ -32602,6 +32638,19 @@ public partial class CpuEngine : ITensorLevelEngine
         Tensor<bool>? mask, double scaleValue,
         int batch, int heads, int seqQ, int d_k, int seqK, int d_v)
     {
+        if (seqQ == 1 && mask is null)
+        {
+            Simd.FusedAttention.FlashDecodeGqaFloat(
+                qf, qBase, qBatchStride, qHeadStride,
+                kf, kBase, kBatchStride, kHeadStride, kRowStride,
+                vf, vBase, vBatchStride, vHeadStride, vRowStride,
+                outBuf, 0, heads * d_v, d_v,
+                lse: null, lseOffset: 0,
+                batch, heads, heads, seqK, keyLimit: seqK,
+                d_k, d_v, (float)scaleValue, softcap: 0f);
+            return;
+        }
+
         int bhCount = batch * heads;
         // Use long arithmetic for the score-buffer size: for large attention contexts
         // (e.g. batch=8, heads=16, seq=4096 → 2.1B floats) the 32-bit product would
@@ -34410,6 +34459,35 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // Compute scale
         double scaleValue = scale ?? 1.0 / Math.Sqrt(headDim);
+
+        if (typeof(T) == typeof(float))
+        {
+            int valueDim = value._shape[3];
+            var qContig = query.IsContiguous ? query : query.Contiguous();
+            var kContig = key.IsContiguous ? key : key.Contiguous();
+            var vContig = value.IsContiguous ? value : value.Contiguous();
+            var qArr = ReadOnlyKernelArray.Of(((Tensor<float>)(object)qContig).ReadFlattened());
+            var kArr = ReadOnlyKernelArray.Of(((Tensor<float>)(object)kContig).ReadFlattened());
+            var vArr = ReadOnlyKernelArray.Of(((Tensor<float>)(object)vContig).ReadFlattened());
+            var outArrF = new float[batch * numQHeads * seqQ * valueDim];
+            var weightsArrF = new float[batch * numQHeads * seqQ * seqK];
+
+            Simd.FusedAttention.GroupedQueryAttentionFloat(
+                qArr, kArr, vArr, outArrF, weightsArrF,
+                batch, numQHeads, numKVHeads, seqQ, seqK, headDim, valueDim,
+                (float)scaleValue, isCausal);
+
+            attentionWeights = (Tensor<T>)(object)TensorAllocator.Rent<float>(
+                new[] { batch, numQHeads, seqQ, seqK }, weightsArrF);
+            var gqaResultF = (Tensor<T>)(object)TensorAllocator.Rent<float>(
+                new[] { batch, numQHeads, seqQ, valueDim }, outArrF);
+            DifferentiableOps.RecordIfActive("GroupedQueryAttention", gqaResultF,
+                new[] { query, key, value },
+                BackwardFunctions<T>.GroupedQueryAttentionBackward,
+                new object[] { attentionWeights, numQueriesPerKV, scaleValue });
+            return gqaResultF;
+        }
+
         T scaleFactor = numOps.FromDouble(scaleValue);
         T negInf = numOps.FromDouble(double.NegativeInfinity);
 
