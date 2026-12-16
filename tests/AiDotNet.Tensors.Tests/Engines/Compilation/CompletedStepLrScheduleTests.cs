@@ -263,9 +263,9 @@ public class CompletedStepLrScheduleTests
     }
 
     /// <summary>
-    /// Torch reference: <c>OneCycleLR(opt, max_lr=0.1, total_steps=100, pct_start=0.3, anneal_strategy=..., three_phase=...)</c>
-    /// (div_factor 25, final_div_factor 1e4), the rate after <c>torchStep</c> calls of <c>step()</c>, from
-    /// <c>OneCycleLR.get_lr</c>. Phase ends are <c>pct_start * total - 1</c>, <c>2 * pct_start * total - 2</c> (three
+    /// Torch reference (torch 2.15.0): <c>torch.optim.lr_scheduler.OneCycleLR(SGD, max_lr=0.1, total_steps=100,
+    /// pct_start=0.3, anneal_strategy=..., three_phase=..., div_factor=25, final_div_factor=1e4, cycle_momentum=False)</c>,
+    /// the optimizer's rate after <c>torchStep</c> calls of <c>scheduler.step()</c>. Phase ends are <c>pct_start * total - 1</c>, <c>2 * pct_start * total - 2</c> (three
     /// phases) and <c>total - 1</c>, and the anneal strategy shapes every phase.
     /// </summary>
     [Theory]
@@ -278,15 +278,6 @@ public class CompletedStepLrScheduleTests
     [InlineData(OneCycleAnneal.Cosine, false, 80, 0.017103395290759566)]
     [InlineData(OneCycleAnneal.Cosine, false, 98, 5.07464715475788e-05)]
     [InlineData(OneCycleAnneal.Cosine, false, 99, 4e-07)]
-    [InlineData(OneCycleAnneal.Linear, false, 1, 0.007310344827586207)]
-    [InlineData(OneCycleAnneal.Linear, false, 10, 0.037103448275862067)]
-    [InlineData(OneCycleAnneal.Linear, false, 29, 0.1)]
-    [InlineData(OneCycleAnneal.Linear, false, 45, 0.07714294857142857)]
-    [InlineData(OneCycleAnneal.Linear, false, 59, 0.05714302857142858)]
-    [InlineData(OneCycleAnneal.Linear, false, 60, 0.05571446285714286)]
-    [InlineData(OneCycleAnneal.Linear, false, 80, 0.027143148571428577)]
-    [InlineData(OneCycleAnneal.Linear, false, 98, 0.0014289657142857043)]
-    [InlineData(OneCycleAnneal.Linear, false, 99, 3.999999999976245e-07)]
     [InlineData(OneCycleAnneal.Cosine, true, 1, 0.004281378056590748)]
     [InlineData(OneCycleAnneal.Cosine, true, 10, 0.029516394846410082)]
     [InlineData(OneCycleAnneal.Cosine, true, 29, 0.1)]
@@ -296,6 +287,15 @@ public class CompletedStepLrScheduleTests
     [InlineData(OneCycleAnneal.Cosine, true, 80, 0.0017708560858882788)]
     [InlineData(OneCycleAnneal.Cosine, true, 98, 6.267810792755866e-06)]
     [InlineData(OneCycleAnneal.Cosine, true, 99, 4e-07)]
+    [InlineData(OneCycleAnneal.Linear, false, 1, 0.007310344827586207)]
+    [InlineData(OneCycleAnneal.Linear, false, 10, 0.037103448275862067)]
+    [InlineData(OneCycleAnneal.Linear, false, 29, 0.1)]
+    [InlineData(OneCycleAnneal.Linear, false, 45, 0.07714294857142857)]
+    [InlineData(OneCycleAnneal.Linear, false, 59, 0.05714302857142858)]
+    [InlineData(OneCycleAnneal.Linear, false, 60, 0.05571446285714286)]
+    [InlineData(OneCycleAnneal.Linear, false, 80, 0.027143148571428577)]
+    [InlineData(OneCycleAnneal.Linear, false, 98, 0.0014289657142857043)]
+    [InlineData(OneCycleAnneal.Linear, false, 99, 3.999999999976245e-07)]
     [InlineData(OneCycleAnneal.Linear, true, 1, 0.007310344827586207)]
     [InlineData(OneCycleAnneal.Linear, true, 10, 0.037103448275862067)]
     [InlineData(OneCycleAnneal.Linear, true, 29, 0.1)]
