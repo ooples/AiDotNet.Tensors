@@ -82,7 +82,10 @@ namespace AiDotNet.Tensors.Ann
             if (numVectors < 1) throw new ArgumentException("Need training vectors", nameof(numVectors));
 
             if (_type == AnnIndexType.Ivf || _type == AnnIndexType.IvfPq)
-                _coarse = KMeans(trainingVectors, numVectors, _dim, Math.Min(_nlist, numVectors), _metric, _seed, _gpu);
+                // The coarse quantizer is trained, and vectors are assigned to lists, by L2 whatever the search
+                // metric (Lloyd's mean update minimises L2); queries probe the lists that score best under the
+                // search metric.
+                _coarse = KMeans(trainingVectors, numVectors, _dim, Math.Min(_nlist, numVectors), AnnPrimitives.MetricL2, _seed, _gpu);
 
             if (_type == AnnIndexType.Pq || _type == AnnIndexType.IvfPq)
             {
@@ -178,13 +181,33 @@ namespace AiDotNet.Tensors.Ann
         // ---------------- IVFPQ ----------------
         private (long[], float[]) SearchIvfPq(float[] query, int k)
         {
-            var lists = NearestCoarseLists(query, _nprobe);
+            var coarseScores = new float[_nlist];
+            var lists = NearestCoarseLists(query, _nprobe, coarseScores);
             var cand = new List<int>();
             for (int i = 0; i < _count; i++)
                 if (lists.Contains(_listOf[i])) cand.Add(i);
             if (cand.Count == 0) return (Array.Empty<long>(), Array.Empty<float>());
-            // ADC on residual space: table computed per probed list (query residual vs that list's centroid).
             var dist = new float[cand.Count];
+
+            if (_metric == AnnPrimitives.MetricInnerProduct)
+            {
+                // Inner product of x = c_list + r: <q, x> ~ <q, c_list> + <q, r_hat> (faiss IndexIVFPQ). The
+                // residual table comes from the raw query (no query residual) and is shared by every list; the
+                // per-list <q, c_list> term makes scores from different lists comparable.
+                var table = new float[_m * _ksub];
+                AnnGpuDispatch.PqComputeDistanceTables(_gpu, query, _pqCodebooks!, table, 1, _m, _ksub, _dsub, _metric);
+                for (int c = 0; c < cand.Count; c++)
+                {
+                    float sum = coarseScores[_listOf[cand[c]]];
+                    int codeOff = cand[c] * _m;
+                    for (int s = 0; s < _m; s++) sum += table[s * _ksub + _codes![codeOff + s]];
+                    dist[c] = sum;
+                }
+
+                return TopK(dist, Math.Min(k, cand.Count), i => _ids[cand[i]]);
+            }
+
+            // L2: ADC on residual space, table computed per probed list (query residual vs that list's centroid).
             var listTables = new Dictionary<int, float[]>();
             for (int c = 0; c < cand.Count; c++)
             {
@@ -226,13 +249,15 @@ namespace AiDotNet.Tensors.Ann
         private int NearestCoarse(float[] v)
         {
             var a = new int[1];
-            AnnGpuDispatch.IvfAssign(_gpu, v, _coarse!, a, 1, _nlist, _dim, _metric);
+            AnnGpuDispatch.IvfAssign(_gpu, v, _coarse!, a, 1, _nlist, _dim, AnnPrimitives.MetricL2);
             return a[0];
         }
 
-        private HashSet<int> NearestCoarseLists(float[] query, int nprobe)
+        private HashSet<int> NearestCoarseLists(float[] query, int nprobe) => NearestCoarseLists(query, nprobe, new float[_nlist]);
+
+        // dist receives the query's score against every coarse centroid (distance for L2, <q, c> for IP).
+        private HashSet<int> NearestCoarseLists(float[] query, int nprobe, float[] dist)
         {
-            var dist = new float[_nlist];
             AnnGpuDispatch.ComputeDistances(_gpu, query, _coarse!, dist, 1, _nlist, _dim, _metric);
             var order = Enumerable.Range(0, _nlist).ToArray();
             Array.Sort(order, (a, b) => _metric == AnnPrimitives.MetricInnerProduct
@@ -244,7 +269,7 @@ namespace AiDotNet.Tensors.Ann
         {
             var res = new float[n * _dim];
             var a = new int[n];
-            AnnGpuDispatch.IvfAssign(_gpu, vectors, _coarse!, a, n, _nlist, _dim, _metric);
+            AnnGpuDispatch.IvfAssign(_gpu, vectors, _coarse!, a, n, _nlist, _dim, AnnPrimitives.MetricL2);
             for (int i = 0; i < n; i++)
                 for (int d = 0; d < _dim; d++)
                     res[i * _dim + d] = vectors[i * _dim + d] - _coarse![a[i] * _dim + d];
@@ -272,15 +297,18 @@ namespace AiDotNet.Tensors.Ann
 
         private byte[] EncodePq(float[] vector)
         {
+            // Encode to the nearest codeword (L2) whatever the search metric: the code must approximate the
+            // vector. Under inner product the codeword with the largest dot product is the one with the largest
+            // norm in the subvector's direction, not the closest one.
             var code = new byte[_m];
             for (int s = 0; s < _m; s++)
             {
-                int best = 0; float bestScore = AnnPrimitives.WorstScore(_metric);
+                int best = 0; float bestScore = AnnPrimitives.WorstScore(AnnPrimitives.MetricL2);
                 int cbOff = s * _ksub * _dsub;
                 for (int c = 0; c < _ksub; c++)
                 {
-                    float score = AnnPrimitives.Distance(vector, s * _dsub, _pqCodebooks!, cbOff + c * _dsub, _dsub, _metric);
-                    if (AnnPrimitives.IsBetter(score, bestScore, _metric)) { bestScore = score; best = c; }
+                    float score = AnnPrimitives.Distance(vector, s * _dsub, _pqCodebooks!, cbOff + c * _dsub, _dsub, AnnPrimitives.MetricL2);
+                    if (AnnPrimitives.IsBetter(score, bestScore, AnnPrimitives.MetricL2)) { bestScore = score; best = c; }
                 }
                 code[s] = (byte)best;
             }
@@ -296,7 +324,10 @@ namespace AiDotNet.Tensors.Ann
                 var sub = new float[n * _dsub];
                 for (int i = 0; i < n; i++)
                     Array.Copy(vectors, i * _dim + s * _dsub, sub, i * _dsub, _dsub);
-                var centroids = KMeans(sub, n, _dsub, Math.Min(_ksub, n), _metric, _seed + s, _gpu);
+                // Codebooks always minimise L2 reconstruction error (faiss's ProductQuantizer), whatever the
+                // search metric: under inner product, Lloyd's mean update does not optimise an IP assignment,
+                // so IP-trained codebooks degenerate. Only the query-time tables use the search metric.
+                var centroids = KMeans(sub, n, _dsub, Math.Min(_ksub, n), AnnPrimitives.MetricL2, _seed + s, _gpu);
                 // Pad to ksub centroids if fewer training points than ksub.
                 Array.Copy(centroids, 0, cb, s * _ksub * _dsub, Math.Min(centroids.Length, _ksub * _dsub));
             }
