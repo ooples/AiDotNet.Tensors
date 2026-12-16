@@ -202,14 +202,16 @@ public abstract class LrSchedule
         => new CosineWarmRestartsLr(lr0, t0, tMult, etaMin);
 
     /// <summary>
-    /// One-cycle measured from the start rate <c>lrMax / divFactor</c>: a linear ramp over
-    /// <c>(int)(totalSteps * pctStart)</c> completed steps, then a cosine or linear anneal to
-    /// <c>lrMax / divFactor / finalDivFactor</c>. Image of <c>AiDotNet.LearningRateSchedulers.OneCycleLRScheduler</c>
-    /// stepped per batch; <see cref="OneCycle"/> is PyTorch's variant (rounded warmup, cosine only).
+    /// PyTorch <c>OneCycleLR</c> stepped per batch: from <c>lrMax / divFactor</c> up to <paramref name="lrMax"/> by
+    /// step <c>pctStart * totalSteps - 1</c>, then down to <c>lrMax / divFactor / finalDivFactor</c> at step
+    /// <c>totalSteps - 1</c>, each phase shaped by <paramref name="anneal"/> (torch <c>anneal_strategy</c>). With
+    /// <paramref name="threePhase"/> the rate first returns to <c>lrMax / divFactor</c> by step
+    /// <c>2 * pctStart * totalSteps - 2</c> and then anneals to the final rate (torch <c>three_phase=True</c>). Image of
+    /// <c>AiDotNet.LearningRateSchedulers.OneCycleLRScheduler</c>.
     /// </summary>
     public static LrSchedule OneCycleWithAnneal(double lrMax, int totalSteps, double pctStart = 0.3, double divFactor = 25.0,
-        double finalDivFactor = 1e4, OneCycleAnneal anneal = OneCycleAnneal.Cosine)
-        => new OneCycleWithAnnealLr(lrMax, totalSteps, pctStart, divFactor, finalDivFactor, anneal);
+        double finalDivFactor = 1e4, OneCycleAnneal anneal = OneCycleAnneal.Cosine, bool threePhase = false)
+        => new OneCycleWithAnnealLr(lrMax, totalSteps, pctStart, divFactor, finalDivFactor, anneal, threePhase);
 
     /// <summary>
     /// Cyclic rate between <paramref name="lrBase"/> and <paramref name="lrMax"/> with separate rise and fall lengths
