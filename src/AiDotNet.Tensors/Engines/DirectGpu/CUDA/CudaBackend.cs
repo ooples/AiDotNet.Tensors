@@ -3334,10 +3334,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     internal bool GemmMathPolicyIsTf32 => ResolveDesiredGemmMathMode() == CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH;
 
     /// <summary>
-    /// Runs <paramref name="body"/> (synchronously, on the calling thread) with this thread's fp32 GEMMs in strict FP32
+    /// Runs <paramref name="body"/> (synchronously, on the calling thread) with this thread's fp32 GEMMs, on every CUDA
+    /// backend, in strict FP32
     /// (<paramref name="strict"/> true) or TF32, whatever the live policy says meanwhile; the previous pin is restored.
     /// </summary>
-    internal TResult RunInGemmMathMode<TResult>(bool strict, Func<TResult> body)
+    internal static TResult RunInGemmMathMode<TResult>(bool strict, Func<TResult> body)
     {
         if (body is null) throw new ArgumentNullException(nameof(body));
         int? outer = t_pinnedGemmMathMode;

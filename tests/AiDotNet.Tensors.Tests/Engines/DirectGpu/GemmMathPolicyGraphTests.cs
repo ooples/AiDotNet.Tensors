@@ -68,14 +68,14 @@ public sealed class GemmMathPolicyGraphTests
         WithPolicy(() =>
         {
             Assert.True(backend.GemmMathPolicyIsTf32);
-            Assert.False(backend.RunInGemmMathMode(strict: true, () => backend.GemmMathPolicyIsTf32));
+            Assert.False(CudaBackend.RunInGemmMathMode(strict: true, () => backend.GemmMathPolicyIsTf32));
 
             CudaDispatchPolicy.AllowTF32 = false;
             Assert.False(backend.GemmMathPolicyIsTf32);
             // A comparison pinned to TF32 measures TF32 even after the policy turned strict, and nested pins restore.
-            Assert.True(backend.RunInGemmMathMode(strict: false, () =>
+            Assert.True(CudaBackend.RunInGemmMathMode(strict: false, () =>
                 backend.GemmMathPolicyIsTf32
-                && !backend.RunInGemmMathMode(strict: true, () => backend.GemmMathPolicyIsTf32)
+                && !CudaBackend.RunInGemmMathMode(strict: true, () => backend.GemmMathPolicyIsTf32)
                 && backend.GemmMathPolicyIsTf32));
             Assert.False(backend.GemmMathPolicyIsTf32);
         });
