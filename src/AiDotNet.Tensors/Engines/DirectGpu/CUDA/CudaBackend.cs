@@ -7672,7 +7672,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             // Registered only once every allocation succeeded, so nothing else would free these: release them here.
             skinnyCounters?.Dispose();
             workspace?.Dispose();
-            lock (CaptureGateFor(_cudaContext)) CuBlasNative.cublasDestroy(h);   // synchronizes the device
+            // Not on a context the GPU circuit breaker gave up on (a native call there can fail or block): the handle
+            // then leaks until process exit, as Dispose accepts for such a context.
+            if (!AiDotNetEngine.GpuCircuitBroken)
+                lock (CaptureGateFor(_cudaContext)) CuBlasNative.cublasDestroy(h);   // synchronizes the device
             throw;
         }
     }
