@@ -61,6 +61,25 @@ public sealed class GemmMathPolicyGraphTests
         }
     }
 
+    // A capture may not initialize cuBLAS, grow its workspace or load a module: the first GEMM of the shape in each math
+    // mode runs eagerly before anything is captured (as an inference step's warmup would).
+    private static void WarmUp(CudaBackend backend, IGpuBuffer a, IGpuBuffer b, IGpuBuffer c)
+    {
+        bool previous = CudaDispatchPolicy.AllowTF32;
+        try
+        {
+            CudaDispatchPolicy.AllowTF32 = false;
+            backend.Gemm(a, b, c, M, N, K);
+            CudaDispatchPolicy.AllowTF32 = true;
+            backend.Gemm(a, b, c, M, N, K);
+            backend.Synchronize();
+        }
+        finally
+        {
+            CudaDispatchPolicy.AllowTF32 = previous;
+        }
+    }
+
     [SkippableFact]
     public void RunInGemmMathMode_PinsTheMode_WhateverTheLivePolicy()
     {
@@ -90,6 +109,7 @@ public sealed class GemmMathPolicyGraphTests
             using var a = backend.AllocateBuffer(Values(M * K, 1));
             using var b = backend.AllocateBuffer(Values(K * N, 2));
             using var c = backend.AllocateBuffer(M * N);
+            WarmUp(backend, a, b, c);
 
             IntPtr tf32Graph = backend.CaptureGraph(() => backend.Gemm(a, b, c, M, N, K));
             Skip.If(tf32Graph == IntPtr.Zero, "CUDA graph capture is unavailable: " + ((IGpuGraphCapture)backend).LastCaptureFailure);
@@ -127,6 +147,7 @@ public sealed class GemmMathPolicyGraphTests
             using var a = backend.AllocateBuffer(Values(M * K, 1));
             using var b = backend.AllocateBuffer(Values(K * N, 2));
             using var c = backend.AllocateBuffer(M * N);
+            WarmUp(backend, a, b, c);
             IntPtr stream = backend.DefaultStream.Handle;
 
             using (var scope = new CudaGraphScope(backend, stream))
