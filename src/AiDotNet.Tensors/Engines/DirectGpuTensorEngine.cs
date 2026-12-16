@@ -29394,8 +29394,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         // The kernels run over the first operand's length: a shorter second operand would be read past its end.
         ValidateElementwisePair("TensorL1Loss", predictions, targets);
-        if (IsTapeActive<T>()) return base.TensorL1Loss(predictions, targets);
-        if (!TryGetBackend(out var backend))
+        if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float) || TapedInLazyDeferredScope<T>()
+            || predictions.Length == 0 || !TryGetBackend(out var backend))
             return base.TensorL1Loss(predictions, targets);
 
         try
@@ -29408,7 +29408,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             backend.L1Loss(bufP.Buffer, bufT.Buffer, bufOut.Buffer, batchSize, numFeatures);
             // Kernel returns per-row means; CpuEngine contract is a single scalar = mean over ALL
             // elements. With equal-length rows that equals the mean of the per-row means.
-            return ScalarMeanResult<T>(backend, bufOut, batchSize);
+            var result = ScalarMeanResult<T>(backend, bufOut, batchSize);
+            Autodiff.DifferentiableOps.RecordBinary("L1Loss", result, predictions, targets,
+                Autodiff.BackwardFunctions<T>.L1LossBackward);
+            return result;
         }
         catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorL1Loss", capabilityGap);
             return base.TensorL1Loss(predictions, targets);
@@ -29420,8 +29423,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         // The kernels run over the first operand's length: a shorter second operand would be read past its end.
         ValidateElementwisePair("TensorHuberLoss", predictions, targets);
-        if (IsTapeActive<T>()) return base.TensorHuberLoss(predictions, targets, delta);
-        if (!TryGetBackend(out var backend))
+        if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float) || TapedInLazyDeferredScope<T>()
+            || predictions.Length == 0 || !TryGetBackend(out var backend))
             return base.TensorHuberLoss(predictions, targets, delta);
 
         try
@@ -29433,24 +29436,32 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             using var bufOut = AllocateOutputBuffer(backend, batchSize);
             backend.HuberLoss(bufP.Buffer, bufT.Buffer, bufOut.Buffer, batchSize, numFeatures, (float)delta);
             // Reduce per-row means to the single scalar mean over all elements (CpuEngine contract).
-            return ScalarMeanResult<T>(backend, bufOut, batchSize);
+            var result = ScalarMeanResult<T>(backend, bufOut, batchSize);
+            Autodiff.DifferentiableOps.RecordBinary("HuberLoss", result, predictions, targets,
+                Autodiff.BackwardFunctions<T>.HuberLossBackward, savedState: new object[] { delta });
+            return result;
         }
         catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorHuberLoss", capabilityGap);
             return base.TensorHuberLoss(predictions, targets, delta);
         }
     }
 
+    // A taped loss inside a deferred scope that does not execute while recording: its kernels would run now while
+    // its mean scaling stays queued, so a later op on the tape could read the unscaled sum. Such a call takes the
+    // base path, as every taped loss did before the GPU tape paths.
+    private static bool TapedInLazyDeferredScope<T>()
+        => IsTapeActive<T>() && Gpu.DeferredScope.Current is { IsRecording: true } scope
+            && !scope.Options.ExecuteEagerlyWhileRecording;
+
     public override Tensor<T> TensorBCEWithLogitsLoss<T>(Tensor<T> logits, Tensor<T> targets)
     {
         using var __gpuOp = EnterGpuOp();
         // The kernels run over the first operand's length: a shorter second operand would be read past its end.
         ValidateElementwisePair("TensorBCEWithLogitsLoss", logits, targets);
-        // #775: the per-element BCE-with-logits kernel matches CpuEngine element-wise (the #775 loss is
-        // clean cross-engine); the only mismatch was aggregation — CpuEngine returns the scalar mean.
-        // Run the per-element kernel then reduce to the mean over all elements (ScalarMeanResult), same
-        // as TensorHuberLoss. Tape/GraphMode/non-float defer to the base.
-        if (IsTapeActive<T>() || Compilation.GraphMode.IsActive || typeof(T) != typeof(float)
-            || logits.Length != targets.Length || !TryGetBackend(out var backend))
+        // Run the per-element kernel then reduce to the mean over all elements on-device (ScalarMeanResult),
+        // recording the tape node so training steps stay on-device. GraphMode/non-float defer to the base.
+        if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float) || TapedInLazyDeferredScope<T>()
+            || logits.Length == 0 || logits.Length != targets.Length || !TryGetBackend(out var backend))
             return base.TensorBCEWithLogitsLoss(logits, targets);
         try
         {
@@ -29459,7 +29470,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             using var bufT = GetOrAllocateBuffer(backend, targets);
             using var bufOut = AllocateFullyWrittenOutputBuffer(backend, size);
             backend.BceWithLogitsLoss(bufL.Buffer, bufT.Buffer, bufOut.Buffer, size);
-            return ScalarMeanResult<T>(backend, bufOut, size);
+            var result = ScalarMeanResult<T>(backend, bufOut, size);
+            Autodiff.DifferentiableOps.RecordBinary("BCEWithLogitsLoss", result, logits, targets,
+                Autodiff.BackwardFunctions<T>.BCEWithLogitsLossBackward);
+            return result;
         }
         catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorBCEWithLogitsLoss", capabilityGap);
             return base.TensorBCEWithLogitsLoss(logits, targets);
@@ -29471,8 +29485,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         // Dense-target CE is composed from common resident primitives so it is available on every
         // direct backend, including OpenCL/Metal/WebGPU which do not implement IGpuBatchExecution.
-        if (IsTapeActive<T>() || Compilation.GraphMode.IsActive || typeof(T) != typeof(float)
-            || logits.Rank != 2 || targets.Rank != 2 || logits.Length != targets.Length
+        if (logits is null) throw new ArgumentNullException(nameof(logits));
+        if (targets is null) throw new ArgumentNullException(nameof(targets));
+        if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float) || TapedInLazyDeferredScope<T>()
+            || logits.Rank != 2 || targets.Rank != 2
+            || logits._shape[0] != targets._shape[0] || logits._shape[1] != targets._shape[1]
             || !logits.IsContiguous || !targets.IsContiguous
             || !TryGetBackend(out var backend))
             return base.TensorCrossEntropyLoss(logits, targets);
@@ -29512,6 +29529,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
             var result = DeferTensorResult<T>(backend, loss.Buffer, 1, new[] { 1 });
             loss.RelinquishOwnership();
+            Autodiff.DifferentiableOps.RecordBinary("CrossEntropyLoss", result, logits, targets,
+                Autodiff.BackwardFunctions<T>.CrossEntropyLossBackward);
             return result;
         }
         catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorCrossEntropyLoss", capabilityGap);
@@ -29550,6 +29569,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     public override Tensor<T> TensorKLDivLoss<T>(Tensor<T> input, Tensor<T> target)
     {
         using var __gpuOp = EnterGpuOp();
+        if (input is null) throw new ArgumentNullException(nameof(input));
+        if (target is null) throw new ArgumentNullException(nameof(target));
         if (Compilation.GraphMode.IsActive || RefusesDoubleNarrowing<T>() || input.Length == 0 || input.Length != target.Length)
             return base.TensorKLDivLoss(input, target);
         if (!TryGetBackend(out var backend))

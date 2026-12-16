@@ -1941,6 +1941,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         return false;
     }
 
+    private bool StepGraphsRunRetiredTf32(Engines.DirectGpu.IGpuGraphCapture cb) =>
+        Engines.DirectGpu.CUDA.CudaBackend.GraphRunsRetiredTf32(cb, _stepGraphExec)
+        || Engines.DirectGpu.CUDA.CudaBackend.GraphRunsRetiredTf32(cb, _stepGraphExecOdd)
+        || Engines.DirectGpu.CUDA.CudaBackend.GraphRunsRetiredTf32(cb, _updateGraphExec)
+        || Engines.DirectGpu.CUDA.CudaBackend.GraphRunsRetiredTf32(cb, _epilogueGraphExec);
+
     private void InvalidateCapturedStepGraph()
     {
         _capturedResultGradients = null;
@@ -4908,6 +4914,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             // Another plan revoked memory this plan's graph names (it keeps a value there past its step): re-record.
             if (_scratchPool?.TakeRevoked() == true && HasLiveStepGraph) InvalidateCapturedStepGraph();
+            // Graphs that recorded TF32 GEMMs keep running them: once the policy is strict FP32 (AllowTF32 turned off,
+            // or determinism on), re-record under the live policy.
+            if (HasLiveStepGraph && StepGraphsRunRetiredTf32(cb)) InvalidateCapturedStepGraph();
             _graphStepCalls++;
             if (_graphStepCalls > GraphWarmupSteps)
             {

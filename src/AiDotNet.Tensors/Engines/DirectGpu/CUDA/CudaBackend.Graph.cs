@@ -400,6 +400,37 @@ public sealed partial class CudaBackend
 
     // Per thread: captures are thread-local (CU_STREAM_CAPTURE_MODE_THREAD_LOCAL), and the reader is the thread that
     // just called CaptureGraph / TryUpdateCapturedGraph.
+    // Graphs recorded while fp32 GEMMs ran TF32 (cuBLAS in its TF32 math mode, a TF32 GEMM route). A graph replays the
+    // kernels it recorded, so one replayed after AllowTF32 was turned off (or determinism on) would keep running TF32:
+    // its owner asks CapturedGraphRunsRetiredTf32 before a replay and records the step again under the live policy.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<IntPtr, byte> _tf32CapturedGraphs = new();
+
+    // Set or clear on every capture: the driver may hand a destroyed graph's handle to a later one.
+    private void RecordGraphMathPolicy(IntPtr graphExec, bool tf32)
+    {
+        if (tf32) _tf32CapturedGraphs[graphExec] = 0;
+        else _tf32CapturedGraphs.TryRemove(graphExec, out _);
+    }
+
+    /// <summary>
+    /// True when <paramref name="graphExec"/> (from <see cref="CaptureGraph"/>) recorded TF32 GEMMs and the live policy
+    /// on the calling thread is now strict FP32, so replaying it would run math the policy no longer allows.
+    /// </summary>
+    internal bool CapturedGraphRunsRetiredTf32(IntPtr graphExec) =>
+        graphExec != IntPtr.Zero && !_tf32CapturedGraphs.IsEmpty && _tf32CapturedGraphs.ContainsKey(graphExec)
+        && !GemmMathPolicyIsTf32;
+
+    /// <summary>
+    /// <see cref="CapturedGraphRunsRetiredTf32(IntPtr)"/> for any graph-capturing backend: false for one that is not
+    /// CUDA (no TF32 policy) and for zero handles.
+    /// </summary>
+    internal static bool GraphRunsRetiredTf32(IGpuGraphCapture backend, IntPtr graphExec) =>
+        backend is CudaBackend cuda && cuda.CapturedGraphRunsRetiredTf32(graphExec);
+
+    /// <summary>The live fp32 GEMM math policy on the calling thread for any backend: TF32 only on a CUDA backend.</summary>
+    internal static bool GemmMathPolicyIsTf32On(IDirectGpuBackend backend) =>
+        backend is CudaBackend cuda && cuda.GemmMathPolicyIsTf32;
+
     [ThreadStatic] private static string? t_lastCaptureFailure;
 
     /// <inheritdoc cref="IGpuGraphCapture.LastCaptureFailure"/>
@@ -427,6 +458,7 @@ public sealed partial class CudaBackend
 
     private IntPtr CaptureGraphOnCurrentStream(Action launch)
     {
+        bool capturedTf32 = false;
         t_lastCaptureFailure = null;
         t_lastCaptureNodeCounts = null;
         EnterCapture();
@@ -454,8 +486,10 @@ public sealed partial class CudaBackend
             _backendStreamCaptureActive = true;
             System.Threading.Interlocked.Increment(ref _captureGeneration);
             System.Threading.Interlocked.Increment(ref s_captureEpoch);
+            capturedTf32 = GemmMathPolicyIsTf32;
             TestHookInsideCapture?.Invoke();
             launch();
+            capturedTf32 |= GemmMathPolicyIsTf32;
         }
         catch (Exception ex)
         {
@@ -540,6 +574,7 @@ public sealed partial class CudaBackend
         }
 
         CompleteDirectPtxCapturePinTracking(directPtxPins, graphExec);
+        RecordGraphMathPolicy(graphExec, capturedTf32);
         GcDiag("capture+instantiate SUCCEEDED");
         t_lastCaptureNodeCounts = new GraphNodeCounts(kernelNodes, memcpyNodes, memsetNodes, lastMemsetSources);
         return graphExec;
@@ -620,6 +655,7 @@ public sealed partial class CudaBackend
 
     private bool TryUpdateCapturedGraphOnCurrentStream(IntPtr graphExec, Action relaunch)
     {
+        bool capturedTf32 = false;
         t_lastCaptureFailure = null;
         EnterCapture();
         DirectPtxCapturePinSet directPtxPins;
@@ -642,7 +678,9 @@ public sealed partial class CudaBackend
             _backendStreamCaptureActive = true;
             System.Threading.Interlocked.Increment(ref _captureGeneration);
             System.Threading.Interlocked.Increment(ref s_captureEpoch);
+            capturedTf32 = GemmMathPolicyIsTf32;
             relaunch();
+            capturedTf32 |= GemmMathPolicyIsTf32;
         }
         catch (Exception ex)
         {
@@ -681,6 +719,7 @@ public sealed partial class CudaBackend
         if (updated)
         {
             ReplaceDirectPtxGraphPins(graphExec, directPtxPins);
+            RecordGraphMathPolicy(graphExec, capturedTf32);
         }
         else
         {
@@ -701,6 +740,7 @@ public sealed partial class CudaBackend
     public void DestroyCapturedGraph(IntPtr graphExec)
     {
         if (graphExec == IntPtr.Zero) return;
+        _tf32CapturedGraphs.TryRemove(graphExec, out _);
         // The graph's direct-PTX pins are released only after the lifecycle lock is let go: _directPtxLock is held while
         // a program builds, and a build allocates, which drains finalized frees under ContextLifecycleLock. Taking
         // _directPtxLock while still holding the lifecycle lock inverted that order and deadlocked an autotune's

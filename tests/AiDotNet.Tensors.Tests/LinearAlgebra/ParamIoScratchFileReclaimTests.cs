@@ -157,6 +157,19 @@ public class ParamIoScratchFileReclaimTests
         Assert.False(MemoryMappedWeightStore.IsNetworkDirectory(NewDirAndCleanup()));
     }
 
+    // TMPDIR=//tmp makes the temp path "//tmp/": on Unix that is the local /tmp, not a share, so it is swept.
+    [SkippableFact]
+    public void DoubleSlashLocalTempIsNotANetworkDirectory()
+    {
+        Skip.If(System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows),
+            "Windows reads a leading // as UNC.");
+        Skip.IfNot(Directory.Exists("/tmp"), "No /tmp on this host.");
+        // /tmp itself may be a network mount; the double-slash spelling must classify exactly like the single one.
+        Assert.Equal(MemoryMappedWeightStore.IsNetworkDirectory("/tmp/"), MemoryMappedWeightStore.IsNetworkDirectory("//tmp/"));
+        Assert.Equal(MemoryMappedWeightStore.IsNetworkDirectory("/tmp/aidotnet-scratch"),
+            MemoryMappedWeightStore.IsNetworkDirectory("//tmp/aidotnet-scratch"));
+    }
+
     private static string NewDirAndCleanup()
     {
         var dir = NewDir();

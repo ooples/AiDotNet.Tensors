@@ -173,14 +173,14 @@ public sealed partial class CudaBackend
     // Strict FP32 under determinism (the default) or when TF32 is unavailable or disabled; TF32 otherwise. The same rule
     // picks cuBLAS's math mode (ApplyDeterministicGemmMathMode), so a route always competes with the cuBLAS it replaces.
     private bool GemmRouteIsStrict =>
-        GpuDeterminism.IsActive || _initGemmMathMode != CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH;
+        ResolveDesiredGemmMathMode() != CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH;   // the live policy, as cuBLAS runs it
 
     /// <summary>
     /// Tunes the generated GEMM for <c>C[M,N] = A[M,K] @ B[K,N]</c> in the current math mode (strict FP32 when
     /// deterministic, TF32 otherwise), checks it reproduces cuBLAS's output, times it against cuBLAS in paired
     /// alternating rounds, and routes <see cref="Gemm"/> for this shape to it only when it wins. Eager launches and
     /// launches recorded into a CUDA graph capture are timed and routed separately. The verdicts, either way, are
-    /// persisted (unless <paramref name="persist"/> is false) for <see cref="TryActivatePersistedGemmRoute"/>.
+    /// persisted (unless <paramref name="persist"/> is false) for <see cref="TryActivatePersistedGemmRoute(int, int, int)"/>.
     /// </summary>
     public async Task<CudaGemmRouteDecision> TuneGemmRouteAsync(int m, int n, int k,
         EvolutionEngineOptions? engineOptions = null, KernelTuningOptions? tuningOptions = null, bool persist = true,
@@ -221,7 +221,9 @@ public sealed partial class CudaBackend
         CudaGemmRouteDecision decision;
         try
         {
-            decision = CompareWithCublas(candidate, name, m, n, k, strict);
+            // The mode captured above, not the live one: AllowTF32 may have changed while the tuning awaited, and the
+            // verdict is installed and persisted under this mode, so cuBLAS must be measured in it too.
+            decision = RunInGemmMathMode(strict, () => CompareWithCublas(candidate, name, m, n, k, strict));
         }
         catch
         {
@@ -249,10 +251,14 @@ public sealed partial class CudaBackend
     /// false (cuBLAS stays) for no verdict, cuBLAS verdicts in both modes, another device, or a stale genome. A verdict
     /// persisted before graph verdicts were measured routes graph captures to cuBLAS.
     /// </summary>
-    public bool TryActivatePersistedGemmRoute(int m, int n, int k)
+    public bool TryActivatePersistedGemmRoute(int m, int n, int k) =>
+        TryActivatePersistedGemmRoute(m, n, k, GemmRouteIsStrict);
+
+    // Activates the persisted verdict for one math mode: the caller's, so a dispatch that keyed its lookup by a mode
+    // activates that mode's route even if the live policy changed in between.
+    private bool TryActivatePersistedGemmRoute(int m, int n, int k, bool strict)
     {
         if (m <= 0 || n <= 0 || k <= 0 || !IsAvailable) return false;
-        bool strict = GemmRouteIsStrict;
         KernelChoice? choice;
         try
         {
@@ -392,7 +398,7 @@ public sealed partial class CudaBackend
         // First GEMM of a shape in this mode: activate its persisted verdict, if any. Never inside a stream capture,
         // where loading a module is not allowed; the shape is then looked up on its first uncaptured call.
         if (!_gemmRouteLookups.ContainsKey(key) && !IsStreamCapturing() && _gemmRouteLookups.TryAdd(key, 0))
-            TryActivatePersistedGemmRoute(m, n, k);
+            TryActivatePersistedGemmRoute(m, n, k, key.Strict);
         if (Volatile.Read(ref _gemmRouteCount) == 0) return false;
         if (!_gemmRoutes.TryGetValue(key, out GemmRoute? route)) return false;
         // Each launch mode follows its own verdict: a kernel can win on launch overhead alone, which a graph removes.

@@ -588,14 +588,88 @@ internal static partial class BackwardFunctions<T>
             perm[rank - 2] = rank - 1;
             var scores = e.TensorMultiplyScalar(e.TensorMatMul(q, e.TensorPermute(k, perm)), Num(scale));
             var weights = RoIAlignPlan.ToDoubles(attentionWeights);
-            if (Array.Exists(weights, w => w == 0))
+            // The saved weights are softmax probabilities, never negative, and a masked score's probability is exactly
+            // zero. "w <= 0" therefore selects precisely the masked (or fully underflowed, equally inert) scores without
+            // a floating-point equality test; the mask is computed once and drives the bias.
+            var masked = new bool[weights.Length];
+            bool anyMasked = false;
+            for (int i = 0; i < weights.Length; i++)
             {
-                var bias = new double[weights.Length];
-                for (int i = 0; i < bias.Length; i++) bias[i] = weights[i] == 0 ? -1e30 : 0;
-                scores = e.TensorAdd(scores, Constant(bias, (int[])scores._shape.Clone()));
+                masked[i] = weights[i] <= 0;
+                anyMasked |= masked[i];
             }
-            return e.TensorMatMul(e.Softmax(scores, -1), v);
+            return e.TensorMatMul(anyMasked ? MaskedSoftmax(e, scores, masked) : e.Softmax(scores, -1), v);
         });
+
+    /// <summary>
+    /// The fused device attention as recorded ops, for a create-graph backward: softmax(soft-cap(scale · Q Kᵀ) + bias) V
+    /// over the logical [B, H, S, D] layout. <paramref name="excluded"/> marks each score the forward masked (its
+    /// explicit mask or causal limit), which gets a -1e30 bias; null when nothing was masked. A row with no allowed key
+    /// outputs zero, as the kernel does. An interleaved forward is permuted to the logical layout and its output
+    /// permuted back; a rank-3 multi-head input [B, S, H·D] is first split into [B, S, H, D] heads.
+    /// </summary>
+    internal static bool TrySecondOrderFusedAttention(Tensor<T> gradOutput, Tensor<T>[] inputs, IEngine engine,
+        Dictionary<Tensor<T>, Tensor<T>> grads, double scale, double softcap, bool[]? excluded, bool interleaved,
+        int heads, int headDim)
+        => TryCompositeBackwardFor(gradOutput, inputs, engine, grads, FirstThreeInputs, e =>
+        {
+            var swapSeqHead = new[] { 0, 2, 1, 3 };
+            Tensor<T> Logical(Tensor<T> x)
+            {
+                if (x.Rank == 3) x = e.Reshape(x, new[] { x._shape[0], x._shape[1], heads, headDim });
+                return interleaved ? e.TensorPermute(x, swapSeqHead) : x;
+            }
+            var q = Logical(inputs[0]);
+            var k = Logical(inputs[1]);
+            var v = Logical(inputs[2]);
+            var scores = e.TensorMultiplyScalar(e.TensorMatMul(q, e.TensorPermute(k, new[] { 0, 1, 3, 2 })), Num(scale));
+            if (softcap > 0.0)
+                scores = e.TensorMultiplyScalar(e.Tanh(e.TensorMultiplyScalar(scores, Num(1.0 / softcap))), Num(softcap));
+            // MaskedSoftmax zeroes every excluded key exactly, so a row with no allowed key outputs zero as well.
+            var probabilities = excluded is not null ? MaskedSoftmax(e, scores, excluded) : e.Softmax(scores, -1);
+            var output = e.TensorMatMul(probabilities, v);
+            if (interleaved) output = e.TensorPermute(output, swapSeqHead);
+            return inputs[0].Rank == 3
+                ? e.Reshape(output, new[] { output._shape[0], output._shape[1], heads * headDim })
+                : output;
+        });
+
+    /// <summary>
+    /// Softmax over the last axis that gives each <paramref name="excluded"/> score exactly zero probability and zero
+    /// gradient, as the fused kernels do. A fixed additive bias such as -1e30 is not enough: when the allowed scores
+    /// are themselves below it, the biased key wins the row. Each excluded score is replaced by a constant below its
+    /// row's lowest allowed score by 1000 + |that score| (computed in double, so it stays below in float too), which
+    /// underflows its exponential to zero; the result is then multiplied by the keep mask, which also zeroes a row
+    /// with no allowed key.
+    /// </summary>
+    private static Tensor<T> MaskedSoftmax(IEngine e, Tensor<T> scores, bool[] excluded)
+    {
+        var shape = (int[])scores._shape.Clone();
+        int keys = shape[shape.Length - 1];
+        var values = RoIAlignPlan.ToDoubles(scores);
+        var keep = new double[excluded.Length];
+        var fill = new double[excluded.Length];
+        for (int row = 0; row < excluded.Length / keys; row++)
+        {
+            int start = row * keys;
+            double lowest = double.PositiveInfinity;
+            for (int j = 0; j < keys; j++)
+                if (!excluded[start + j] && values[start + j] < lowest) lowest = values[start + j];
+            double below = double.IsPositiveInfinity(lowest) ? 0.0 : lowest - (1000.0 + Math.Abs(lowest));
+            for (int j = 0; j < keys; j++)
+            {
+                keep[start + j] = excluded[start + j] ? 0.0 : 1.0;
+                fill[start + j] = excluded[start + j] ? below : 0.0;
+            }
+        }
+        var keepMask = Constant(keep, shape);
+        var allowed = new bool[excluded.Length];
+        for (int i = 0; i < allowed.Length; i++) allowed[i] = !excluded[i];
+        // A select rather than scores * keep + fill: an excluded score that overflowed would make 0 * inf a NaN.
+        var probabilities = e.Softmax(e.TensorWhere(allowed, scores, Constant(fill, shape)), -1);
+        return e.TensorMultiply(probabilities, keepMask);
+    }
+
 
     // ── sequence models ──────────────────────────────────────────────
 

@@ -355,6 +355,11 @@ public partial class DirectGpuTensorEngine
             using var q = GetOrAllocateBuffer(backend, query);
             using var k = GetOrAllocateBuffer(backend, key);
             using var v = GetOrAllocateBuffer(backend, value);
+            // The kernels stage Q, K and V with float4 loads: a view starting off a 16-byte boundary, or rows
+            // that are not whole float4s apart, takes the unfused path instead.
+            if (!FusedOperandAligned(q.Buffer, p.Qb, p.Qh, p.Qr) || !FusedOperandAligned(k.Buffer, p.Kb, p.Kh, p.Kr)
+                || !FusedOperandAligned(v.Buffer, p.Vb, p.Vh, p.Vr))
+                return null;
             int outLength = batch * heads * seqQ * headDim, rows = batch * heads * seqQ;
             output = AllocateFullyWrittenOutputBuffer(backend, outLength);
             ownsOutput = true;
@@ -368,7 +373,7 @@ public partial class DirectGpuTensorEngine
             lse.RelinquishOwnership();
             ownsLse = false;
             Autodiff.DifferentiableOps.RecordIfActive(opName, result, new[] { query, key, value }, FusedAttentionDeviceBackward<T>,
-                new object[] { p, headDim, lseTensor, maskDevice! });
+                new object[] { p, headDim, lseTensor, (object?)maskDevice ?? NoAttentionMask });
             return result;
         }
         catch (Exception ex)
@@ -831,10 +836,62 @@ public partial class DirectGpuTensorEngine
         int headDim = (int)savedState[1];
         var lse = (Tensor<float>)savedState[2];
         var mask = savedState[3] as Tensor<int>;
+        // A rank-3 [B, S, H*D] input is always the interleaved layout. With one head its strides (Qh == Qr == D) look
+        // like the [B, H, S, D] layout, so the stride test alone would skip the sequence/head swap.
+        // The kernel writes raw gradients with no record of their dependence on Q, K and V, so a create-graph
+        // backward differentiates the same attention rebuilt from recorded ops instead.
+        if (Autodiff.BackwardFunctions<T>.CreatesGraph
+            && Autodiff.BackwardFunctions<T>.TrySecondOrderFusedAttention(gradOutput, inputs, engine, grads, p.Scale,
+                p.Softcap, FusedAttentionExcluded(p, mask), interleaved: inputs[0].Rank == 3 || p.Qh < p.Qr,
+                heads: p.H, headDim: headDim))
+            return;
         var (dQ, dK, dV) = gpu.FusedAttentionBackwardOnDevice(gradOutput, inputs[0], inputs[1], inputs[2], output, lse, mask, p, headDim);
         Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[0], dQ, engine);
         Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[1], dK, engine);
         Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[2], dV, engine);
+    }
+
+    // float4 staging needs a 16-byte aligned base and float strides that keep every row on a float4 boundary.
+    private static bool FusedOperandAligned(IGpuBuffer buffer, long batchStride, long headStride, long rowStride)
+        => ((long)buffer.Handle & 15) == 0 && batchStride % 4 == 0 && headStride % 4 == 0 && rowStride % 4 == 0;
+
+    private OwnedBuffer? CopyToAligned(IDirectGpuBackend backend, IGpuBuffer source, int length)
+    {
+        var copy = AllocateFullyWrittenOutputBuffer(backend, length);
+        try
+        {
+            backend.Copy(source, copy.Buffer, length);
+        }
+        catch
+        {
+            copy.Dispose();
+            throw;
+        }
+        return copy;
+    }
+
+    // Stands in for an absent mask in the saved state (read back with "as Tensor<int>", which yields null).
+    private static readonly object NoAttentionMask = new object();
+
+    // True where the fused forward excluded a score (explicit mask word 0, or j > i + CausalOffset), over the logical
+    // [B, H, Sq, Sk] scores; null when it excluded none.
+    private static bool[]? FusedAttentionExcluded(FusedAttentionParams p, Tensor<int>? mask)
+    {
+        if (p.Causal == 0 && (p.HasMask == 0 || mask is null)) return null;
+        int[]? words = p.HasMask != 0 && mask is not null ? mask.ToArray() : null;
+        var excludedScores = new bool[checked((long)p.B * p.H * p.Sq * p.Sk)];
+        long index = 0;
+        for (int b = 0; b < p.B; b++)
+            for (int h = 0; h < p.H; h++)
+                for (int i = 0; i < p.Sq; i++)
+                    for (int j = 0; j < p.Sk; j++, index++)
+                    {
+                        bool excluded = p.Causal != 0 && j > i + p.CausalOffset;
+                        if (!excluded && words is not null)
+                            excluded = words[b * p.Mb + h * p.Mh + i * p.Mi + j * p.Mj] == 0;
+                        excludedScores[index] = excluded;
+                    }
+        return excludedScores;
     }
 
     /// <summary>dQ, dK and dV of a fused attention on the device. In a resident step, <paramref name="intoQ"/> /
@@ -857,13 +914,17 @@ public partial class DirectGpuTensorEngine
             using var k = GetOrAllocateBuffer(backend, key);
             using var v = GetOrAllocateBuffer(backend, value);
             using var o = GetOrAllocateBuffer(backend, output);
-            using var dO = GetOrAllocateBuffer(backend, gradOutput);
+            using var dOSource = GetOrAllocateBuffer(backend, gradOutput);
+            // dO is read with the output's float4 staging; an incoming gradient that is an unaligned view is copied
+            // into a fresh (aligned) buffer first.
+            using var dO = FusedOperandAligned(dOSource.Buffer, 4, 4, 4) ? default(OwnedBuffer?) : CopyToAligned(backend, dOSource.Buffer, gradOutput.Length);
+            var dOBuffer = dO?.Buffer ?? dOSource.Buffer;
             using var l = GetOrAllocateBuffer(backend, lse);
             // A target must differ from every buffer the kernel reads and from the other targets.
             var targetQ = ResolveDirectGradTarget(backend, intoQ, query.Length, q.Buffer, k.Buffer, v.Buffer);
             var targetK = ResolveDirectGradTarget(backend, intoK, key.Length, q.Buffer, k.Buffer, v.Buffer);
             var targetV = ResolveDirectGradTarget(backend, intoV, value.Length, q.Buffer, k.Buffer, v.Buffer);
-            IGpuBuffer[] otherReads = { o.Buffer, dO.Buffer, l.Buffer };
+            IGpuBuffer[] otherReads = { o.Buffer, dOBuffer, l.Buffer };
             if (targetQ is not null && Array.Exists(otherReads, r => r.Handle == targetQ.Handle)) targetQ = null;
             if (targetK is not null && (Array.Exists(otherReads, r => r.Handle == targetK.Handle)
                 || (targetQ is not null && targetK.Handle == targetQ.Handle))) targetK = null;
@@ -873,7 +934,7 @@ public partial class DirectGpuTensorEngine
             if (targetQ is null) { dq = AllocateFullyWrittenOutputBuffer(backend, query.Length); ownsQ = true; }
             if (targetK is null) { dk = AllocateFullyWrittenOutputBuffer(backend, key.Length); ownsK = true; }
             if (targetV is null) { dv = AllocateFullyWrittenOutputBuffer(backend, value.Length); ownsV = true; }
-            fused.FusedAttentionBackward(q.Buffer, k.Buffer, v.Buffer, o.Buffer, dO.Buffer, l.Buffer, mask?._gpuBuffer,
+            fused.FusedAttentionBackward(q.Buffer, k.Buffer, v.Buffer, o.Buffer, dOBuffer, l.Buffer, mask?._gpuBuffer,
                 targetQ ?? dq.Buffer, targetK ?? dk.Buffer, targetV ?? dv.Buffer, p, headDim);
             Tensor<T> Written(Tensor<T>? into, IGpuBuffer? target, ref OwnedBuffer owned, ref bool owns, Tensor<T> input)
             {

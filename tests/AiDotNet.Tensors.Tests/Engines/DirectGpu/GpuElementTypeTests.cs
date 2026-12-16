@@ -5,8 +5,13 @@ using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 
-public class GpuElementTypeTests
+[Collection("DirectGpuSerial")]
+public class GpuElementTypeTests : IClassFixture<DirectGpuTensorEngineTestFixture>
 {
+    private readonly DirectGpuTensorEngineTestFixture _fixture;
+
+    public GpuElementTypeTests(DirectGpuTensorEngineTestFixture fixture) => _fixture = fixture;
+
     [Theory]
     [InlineData(GpuElementType.Float64, 8)]
     [InlineData(GpuElementType.Int64, 8)]
@@ -72,7 +77,8 @@ public class GpuElementTypeTests
     [SkippableFact]
     public void DeviceBuffers_ReportTheirElementType()
     {
-        var gpu = AiDotNetEngine.Current as DirectGpuTensorEngine;
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        var gpu = _fixture.Engine;
         Skip.If(gpu is null, "Not a DirectGpu engine.");
         var backend = gpu.GetBackend();
         Skip.If(backend is null, "No GPU backend on this host.");
@@ -85,7 +91,8 @@ public class GpuElementTypeTests
     [SkippableFact]
     public void IntBuffers_ReportInt32_AndARecycledAllocationIsAFloatBufferAgain()
     {
-        var gpu = AiDotNetEngine.Current as DirectGpuTensorEngine;
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        var gpu = _fixture.Engine;
         Skip.If(gpu is null, "Not a DirectGpu engine.");
         var backend = gpu.GetBackend();
         Skip.If(backend is null, "No GPU backend on this host.");
@@ -106,7 +113,8 @@ public class GpuElementTypeTests
     [SkippableFact]
     public void Tag_RefusesAnElementTypeOfAnotherWidth()
     {
-        var gpu = AiDotNetEngine.Current as DirectGpuTensorEngine;
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        var gpu = _fixture.Engine;
         Skip.If(gpu is null, "Not a DirectGpu engine.");
         var backend = gpu.GetBackend();
         Skip.If(backend is null, "No GPU backend on this host.");
@@ -118,7 +126,8 @@ public class GpuElementTypeTests
     [SkippableFact]
     public void TypedBuffers_RoundTripEveryElementTypeTheBackendHolds()
     {
-        var gpu = AiDotNetEngine.Current as DirectGpuTensorEngine;
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        var gpu = _fixture.Engine;
         Skip.If(gpu is null, "Not a DirectGpu engine.");
         var backend = gpu.GetBackend();
         Skip.If(backend is null, "No GPU backend on this host.");
@@ -156,7 +165,8 @@ public class GpuElementTypeTests
     [SkippableFact]
     public void View_OfAnIntBuffer_IsAnIntBuffer()
     {
-        var gpu = AiDotNetEngine.Current as DirectGpuTensorEngine;
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        var gpu = _fixture.Engine;
         Skip.If(gpu is null, "Not a DirectGpu engine.");
         var backend = gpu.GetBackend();
         Skip.If(backend is not IGpuBufferViews, "This backend has no buffer views.");
@@ -178,7 +188,8 @@ public class GpuElementTypeTests
     [SkippableFact]
     public void View_OfADoubleBuffer_AddressesDoubles_OrIsDeclined()
     {
-        var gpu = AiDotNetEngine.Current as DirectGpuTensorEngine;
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        var gpu = _fixture.Engine;
         Skip.If(gpu is null, "Not a DirectGpu engine.");
         var backend = gpu.GetBackend();
         Skip.If(backend is not IGpuBufferViews, "This backend has no buffer views.");
@@ -200,7 +211,8 @@ public class GpuElementTypeTests
     [SkippableFact]
     public void ByteRead_OfAPrefix_ReturnsThoseBytes()
     {
-        var gpu = AiDotNetEngine.Current as DirectGpuTensorEngine;
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        var gpu = _fixture.Engine;
         Skip.If(gpu is null, "Not a DirectGpu engine.");
         var backend = gpu.GetBackend();
         Skip.If(backend is null, "No GPU backend on this host.");
@@ -219,7 +231,8 @@ public class GpuElementTypeTests
     [SkippableFact]
     public void TypedTransfer_RefusesAHostTypeThatIsNotTheBuffersElementType()
     {
-        var gpu = AiDotNetEngine.Current as DirectGpuTensorEngine;
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        var gpu = _fixture.Engine;
         Skip.If(gpu is null, "Not a DirectGpu engine.");
         var backend = gpu.GetBackend();
         Skip.If(backend is null, "No GPU backend on this host.");
@@ -237,7 +250,8 @@ public class GpuElementTypeTests
     [SkippableFact]
     public void FloatDownload_RefusesABufferThatIsNotFourByteWords()
     {
-        var gpu = AiDotNetEngine.Current as DirectGpuTensorEngine;
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        var gpu = _fixture.Engine;
         Skip.If(gpu is null, "Not a DirectGpu engine.");
         var backend = gpu.GetBackend();
         Skip.If(backend is null, "No GPU backend on this host.");
@@ -262,7 +276,8 @@ public class GpuElementTypeTests
     [SkippableFact]
     public void DeviceCopy_OfATypedBuffer_MovesWholeElements()
     {
-        var gpu = AiDotNetEngine.Current as DirectGpuTensorEngine;
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        var gpu = _fixture.Engine;
         Skip.If(gpu is null, "Not a DirectGpu engine.");
         var backend = gpu.GetBackend();
         Skip.If(backend is null, "No GPU backend on this host.");
@@ -326,7 +341,8 @@ public class GpuElementTypeTests
     [SkippableFact]
     public void CapabilityTable_AgreesWithTheBackendsCapabilityMembers()
     {
-        var gpu = AiDotNetEngine.Current as DirectGpuTensorEngine;
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        var gpu = _fixture.Engine;
         Skip.If(gpu is null, "Not a DirectGpu engine.");
         var backend = gpu.GetBackend();
         Skip.If(backend is null, "No GPU backend on this host.");

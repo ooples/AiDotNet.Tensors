@@ -16,7 +16,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels;
 /// The backward is FlashAttention-2's two passes without atomics: a delta = rowsum(dO * O) pass, a key-block pass
 /// (2 threads per key row, half the head dimension each) that owns dK / dV, and a query-block pass (2 threads per query
 /// row) that owns dQ. Every reduction has a fixed order, so results do not depend on scheduling.
-/// Head dimension D (= value dimension) is a template parameter: 16, 32 and 64 are compiled.
+/// Head dimension D (= value dimension) is a template parameter: 16, 32, 64, 80, 96 and 128 are compiled.
 /// <para>
 /// The default backward (<c>fa_backward_fused_d*</c>) is a CUDA-only implementation of
 /// <see cref="IFusedAttentionBackend.FusedAttentionBackward"/>, not a new operation: it computes the same dQ, dK and dV
@@ -30,10 +30,10 @@ internal static class CudaFusedAttentionKernels
 {
     public static string[] GetKernelNames() => new[]
     {
-        "fa_forward_d16", "fa_forward_d32", "fa_forward_d64",
-        "fa_backward_kv_d16", "fa_backward_kv_d32", "fa_backward_kv_d64",
-        "fa_backward_q_d16", "fa_backward_q_d32", "fa_backward_q_d64",
-        "fa_backward_fused_d16", "fa_backward_fused_d32", "fa_backward_fused_d64",
+        "fa_forward_d16", "fa_forward_d32", "fa_forward_d64", "fa_forward_d80", "fa_forward_d96", "fa_forward_d128",
+        "fa_backward_kv_d16", "fa_backward_kv_d32", "fa_backward_kv_d64", "fa_backward_kv_d80", "fa_backward_kv_d96", "fa_backward_kv_d128",
+        "fa_backward_q_d16", "fa_backward_q_d32", "fa_backward_q_d64", "fa_backward_q_d80", "fa_backward_q_d96", "fa_backward_q_d128",
+        "fa_backward_fused_d16", "fa_backward_fused_d32", "fa_backward_fused_d64", "fa_backward_fused_d80", "fa_backward_fused_d96", "fa_backward_fused_d128",
         "fa_backward_delta",
     };
 
@@ -99,8 +99,9 @@ template <int D>
 __device__ void fa_forward(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     float* __restrict__ o, float* __restrict__ lse, const int* __restrict__ mask, FaParams p)
 {
-    __shared__ __align__(16) float Ks[FA_FBC][D + 4];
-    __shared__ __align__(16) float Vs[FA_FBC][D + 4];
+    constexpr int FBC = D > 64 ? 32 : FA_FBC;
+    __shared__ __align__(16) float Ks[FBC][D + 4];
+    __shared__ __align__(16) float Vs[FBC][D + 4];
     // Causal: the last query blocks see the most keys, so they are launched first (shorter tail).
     int qBlock, bh;
     fa_block_order(p, true, &qBlock, &bh);
@@ -120,9 +121,9 @@ __device__ void fa_forward(const float* __restrict__ q, const float* __restrict_
     int keyEnd = p.causal ? min(p.Sk, lastRow + p.causalOffset + 1) : p.Sk;
     const float* kbase = k + b * p.kb + h * p.kh;
     const float* vbase = v + b * p.vb + h * p.vh;
-    for (int j0 = 0; j0 < keyEnd; j0 += FA_FBC)
+    for (int j0 = 0; j0 < keyEnd; j0 += FBC)
     {
-        int cols = min(FA_FBC, keyEnd - j0);
+        int cols = min(FBC, keyEnd - j0);
         for (int e = threadIdx.x; e < cols * (D / 4); e += blockDim.x)
         {
             int jj = e / (D / 4), d4 = e % (D / 4);
@@ -132,10 +133,10 @@ __device__ void fa_forward(const float* __restrict__ q, const float* __restrict_
         __syncthreads();
         if (active)
         {
-            float s[FA_FBC / FA_SPLIT];
+            float s[FBC / FA_SPLIT];
             float tileMax = -INFINITY;
             #pragma unroll
-            for (int t = 0; t < FA_FBC / FA_SPLIT; t++)
+            for (int t = 0; t < FBC / FA_SPLIT; t++)
             {
                 int jj = c + t * FA_SPLIT, j = j0 + jj;
                 float sv = -INFINITY;
@@ -163,7 +164,7 @@ __device__ void fa_forward(const float* __restrict__ q, const float* __restrict_
                 #pragma unroll
                 for (int d = 0; d < D; d++) acc[d] *= rescale;
                 #pragma unroll
-                for (int t = 0; t < FA_FBC / FA_SPLIT; t++)
+                for (int t = 0; t < FBC / FA_SPLIT; t++)
                 {
                     if (s[t] == -INFINITY) continue;
                     float pr = __expf(s[t] - mNew);
@@ -285,9 +286,10 @@ __device__ void fa_backward_kv(const float* __restrict__ q, const float* __restr
     float* __restrict__ dK, float* __restrict__ dV, const int* __restrict__ mask, FaParams p)
 {
     const int HALF = D / 2;
-    __shared__ __align__(16) float Qs[FA_QT][D + 4];
-    __shared__ __align__(16) float Gs[FA_QT][D + 4];
-    __shared__ float Ls[FA_QT], Ds[FA_QT];
+    constexpr int QT = D > 64 ? 16 : FA_QT;
+    __shared__ __align__(16) float Qs[QT][D + 4];
+    __shared__ __align__(16) float Gs[QT][D + 4];
+    __shared__ float Ls[QT], Ds[QT];
     int bh = blockIdx.y, b = bh / p.H, h = bh % p.H;
     int jr = threadIdx.x / 2, half = threadIdx.x % 2;
     int j = blockIdx.x * FA_KB + jr;
@@ -304,12 +306,12 @@ __device__ void fa_backward_kv(const float* __restrict__ q, const float* __restr
     // Causal: query rows before the first key of this block minus the offset see none of its keys.
     int firstKey = blockIdx.x * FA_KB;
     int iStart = p.causal ? max(0, firstKey - p.causalOffset) : 0;
-    iStart = iStart / FA_QT * FA_QT;
+    iStart = iStart / QT * QT;
     const float* qbase = q + b * p.qb + h * p.qh;
     const float* gbase = dO + b * p.ob + h * p.oh;
-    for (int i0 = iStart; i0 < p.Sq; i0 += FA_QT)
+    for (int i0 = iStart; i0 < p.Sq; i0 += QT)
     {
-        int rows = min(FA_QT, p.Sq - i0);
+        int rows = min(QT, p.Sq - i0);
         for (int e = threadIdx.x; e < rows * D; e += blockDim.x)
         {
             int ii = e / D, d = e % D;
@@ -374,8 +376,9 @@ __device__ void fa_backward_q(const float* __restrict__ q, const float* __restri
     float* __restrict__ dQ, const int* __restrict__ mask, FaParams p)
 {
     const int HALF = D / 2;
-    __shared__ __align__(16) float Ks[FA_BC][D + 4];
-    __shared__ __align__(16) float Vs[FA_BC][D + 4];
+    constexpr int BC = D > 64 ? 32 : FA_BC;
+    __shared__ __align__(16) float Ks[BC][D + 4];
+    __shared__ __align__(16) float Vs[BC][D + 4];
     int bh = blockIdx.y, b = bh / p.H, h = bh % p.H;
     int ir = threadIdx.x / 2, half = threadIdx.x % 2;
     int qBlock = p.causal ? (int)(gridDim.x - 1 - blockIdx.x) : (int)blockIdx.x;   // heaviest first when causal
@@ -394,9 +397,9 @@ __device__ void fa_backward_q(const float* __restrict__ q, const float* __restri
     int keyEnd = p.causal ? max(0, min(p.Sk, lastRow + p.causalOffset + 1)) : p.Sk;
     const float* kbase = k + b * p.kb + h * p.kh;
     const float* vbase = v + b * p.vb + h * p.vh;
-    for (int j0 = 0; j0 < keyEnd; j0 += FA_BC)
+    for (int j0 = 0; j0 < keyEnd; j0 += BC)
     {
-        int cols = min(FA_BC, keyEnd - j0);
+        int cols = min(BC, keyEnd - j0);
         for (int e = threadIdx.x; e < cols * D; e += blockDim.x)
         {
             int jj = e / D, d = e % D;
@@ -455,17 +458,19 @@ __device__ void fa_backward_fused(const float* __restrict__ q, const float* __re
 {
     const int HALF = D / 2;
     constexpr int OC = D / 16;
-    __shared__ __align__(16) float Qs[FA_QT][D + 4];
-    __shared__ __align__(16) float Gs[FA_QT][D + 4];
-    __shared__ __align__(16) float Ks[FA_FKB][D + 4];
-    __shared__ __align__(16) float dSs[FA_QT][FA_FKB + 4];
-    __shared__ float Ls[FA_QT], Ds[FA_QT];
+    constexpr int QT = D > 64 ? 16 : FA_QT;
+    constexpr int FKB = D > 64 ? 32 : FA_FKB;
+    __shared__ __align__(16) float Qs[QT][D + 4];
+    __shared__ __align__(16) float Gs[QT][D + 4];
+    __shared__ __align__(16) float Ks[FKB][D + 4];
+    __shared__ __align__(16) float dSs[QT][FKB + 4];
+    __shared__ float Ls[QT], Ds[QT];
     // Causal: the first key blocks see the most query rows, so they are launched first (shorter tail).
     int kBlock, bh;
     fa_block_order(p, false, &kBlock, &bh);
     int b = bh / p.H, h = bh % p.H;
     int jr = threadIdx.x / 2, half = threadIdx.x % 2;
-    int j = kBlock * FA_FKB + jr;
+    int j = kBlock * FKB + jr;
     bool active = j < p.Sk;
 
     float kr[HALF], vr[HALF], dk[HALF], dv[HALF];
@@ -481,30 +486,30 @@ __device__ void fa_backward_fused(const float* __restrict__ q, const float* __re
     }
     int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;   // the dQ tile: rows ty*4 .. +4, columns tx*OC .. +OC
 
-    int firstKey = kBlock * FA_FKB;
+    int firstKey = kBlock * FKB;
     int iStart = p.causal ? max(0, firstKey - p.causalOffset) : 0;
-    iStart = iStart / FA_QT * FA_QT;
+    iStart = iStart / QT * QT;
     const float* qbase = q + b * p.qb + h * p.qh;
     const float* gbase = dO + b * p.ob + h * p.oh;
     float* dqbase = dQ + b * p.qb + h * p.qh;
-    for (int i0 = iStart; i0 < p.Sq; i0 += FA_QT)
+    for (int i0 = iStart; i0 < p.Sq; i0 += QT)
     {
-        int rows = min(FA_QT, p.Sq - i0);
-        for (int e = threadIdx.x; e < FA_QT * D; e += blockDim.x)
+        int rows = min(QT, p.Sq - i0);
+        for (int e = threadIdx.x; e < QT * D; e += blockDim.x)
         {
             int ii = e / D, d = e % D;
             bool in = ii < rows;
             Qs[ii][d] = in ? qbase[(long long)(i0 + ii) * p.qr + d] * p.scale : 0.0f;
             Gs[ii][d] = in ? gbase[(long long)(i0 + ii) * p.orow + d] : 0.0f;
         }
-        for (int e = threadIdx.x; e < FA_QT; e += blockDim.x)
+        for (int e = threadIdx.x; e < QT; e += blockDim.x)
         {
             Ls[e] = e < rows ? lse[(long long)bh * p.Sq + i0 + e] : -INFINITY;
             Ds[e] = e < rows ? delta[(long long)bh * p.Sq + i0 + e] : 0.0f;
         }
         __syncthreads();
         #pragma unroll 4
-        for (int ii = 0; ii < FA_QT; ii++)
+        for (int ii = 0; ii < QT; ii++)
         {
             int i = i0 + ii;
             float sPart = 0.0f, dpPart = 0.0f;
@@ -546,7 +551,7 @@ __device__ void fa_backward_fused(const float* __restrict__ q, const float* __re
             #pragma unroll
             for (int u = 0; u < OC; u++) acc[r][u] = 0.0f;
         #pragma unroll 4
-        for (int c = 0; c < FA_FKB; c++)
+        for (int c = 0; c < FKB; c++)
         {
             float kv[OC];
             #pragma unroll
@@ -592,7 +597,7 @@ extern ""C"" __global__ __launch_bounds__(FA_QB * 2) void fa_backward_q_d##D(con
     const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ dO, \
     const float* __restrict__ lse, const float* __restrict__ delta, float* __restrict__ dQ, \
     const int* __restrict__ mask, FaParams p) { fa_backward_q<D>(q, k, v, dO, lse, delta, dQ, mask, p); } \
-extern ""C"" __global__ __launch_bounds__(FA_FKB * 2) void fa_backward_fused_d##D(const float* __restrict__ q, \
+extern ""C"" __global__ __launch_bounds__(((D) > 64 ? 32 : FA_FKB) * 2) void fa_backward_fused_d##D(const float* __restrict__ q, \
     const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ dO, \
     const float* __restrict__ lse, const float* __restrict__ delta, float* __restrict__ dQ, float* __restrict__ dK, \
     float* __restrict__ dV, const int* __restrict__ mask, FaParams p) \
@@ -601,5 +606,8 @@ extern ""C"" __global__ __launch_bounds__(FA_FKB * 2) void fa_backward_fused_d##
 FA_INSTANTIATE(16)
 FA_INSTANTIATE(32)
 FA_INSTANTIATE(64)
+FA_INSTANTIATE(80)
+FA_INSTANTIATE(96)
+FA_INSTANTIATE(128)
 ";
 }

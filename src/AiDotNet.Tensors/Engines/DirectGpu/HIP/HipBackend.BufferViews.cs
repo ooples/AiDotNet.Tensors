@@ -15,6 +15,13 @@ public sealed partial class HipBackend : IGpuBufferViews
     {
         if (parent is null || parent.Handle == IntPtr.Zero) return null;
         if (elementOffset < 0 || elementCount <= 0 || (long)elementOffset + elementCount > parent.Size) return null;
-        return HipGpuBuffer.CreateView(parent, parent.Handle + (elementOffset * sizeof(float)), elementCount, this);
+        // The offset is counted in 4-byte words, so only 4-byte element types are addressed correctly: a view of an
+        // 8-byte (or 2-byte) parent would land on the wrong elements and is declined.
+        var type = parent.ElementType;
+        if (type != GpuElementType.Float32 && type != GpuElementType.Int32) return null;
+        var view = HipGpuBuffer.CreateView(parent, parent.Handle + (elementOffset * sizeof(float)), elementCount, this);
+        // A view reports its parent's element type, so an int parent's view stays an int buffer.
+        ((IRetypableGpuBuffer)view).SetElementType(type);
+        return view;
     }
 }

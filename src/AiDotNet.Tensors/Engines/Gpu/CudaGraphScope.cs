@@ -59,6 +59,7 @@ public sealed class CudaGraphScope : IDisposable
     private IntPtr _graphExec;
     private bool _isCapturing;
     private bool _hasGraph;
+    private bool _capturedTf32;
     private bool _disposed;
 
     /// <summary>
@@ -75,6 +76,16 @@ public sealed class CudaGraphScope : IDisposable
     /// Gets whether a graph has been captured and is ready for replay.
     /// </summary>
     public bool HasGraph => _hasGraph;
+
+    /// <summary>
+    /// True when the graph recorded fp32 GEMMs that ran TF32 and the live policy (<see cref="CudaDispatchPolicy.AllowTF32"/>,
+    /// determinism) is strict FP32 now: a replay would keep running the TF32 kernels, so the graph must be captured
+    /// again. <see cref="Replay"/> refuses it; GraphedInferenceStep and GraphedTrainingStep recapture.
+    /// </summary>
+    internal bool MathPolicyRetired => _hasGraph && _capturedTf32 && !LivePolicyIsTf32();
+
+    // The fp32 GEMM math policy on the calling thread, as the CUDA backend resolves it (TF32 only on a CUDA backend).
+    private bool LivePolicyIsTf32() => CudaBackend.GemmMathPolicyIsTf32On(Backend);
 
     /// <summary>
     /// Creates a new CUDA graph scope.
@@ -121,6 +132,7 @@ public sealed class CudaGraphScope : IDisposable
             throw new InvalidOperationException($"cuStreamBeginCapture failed: {result}");
 
         _isCapturing = true;
+        _capturedTf32 = LivePolicyIsTf32();
     }
 
     /// <summary>
@@ -133,6 +145,7 @@ public sealed class CudaGraphScope : IDisposable
 
         var result = CudaNativeBindings.cuStreamEndCapture(_stream, out _graph);
         _isCapturing = false;
+        _capturedTf32 |= LivePolicyIsTf32();   // the policy may have changed while the work was recorded
 
         if (result != CudaResult.Success)
             throw new InvalidOperationException($"cuStreamEndCapture failed: {result}");
@@ -154,10 +167,17 @@ public sealed class CudaGraphScope : IDisposable
     /// <summary>
     /// Replays the captured graph with zero kernel launch overhead.
     /// </summary>
+    /// <exception cref="InvalidOperationException">No graph was captured, or the graph recorded TF32 GEMMs and the TF32
+    /// policy (or deterministic mode) has since made fp32 GEMMs strict: capture it again (BeginCapture/EndCapture) so
+    /// the replay runs the math the live policy allows.</exception>
     public void Replay()
     {
         if (!_hasGraph)
             throw new InvalidOperationException("No graph has been captured. Call BeginCapture/EndCapture first.");
+        if (MathPolicyRetired)
+            throw new InvalidOperationException(
+                "The graph was captured while fp32 GEMMs ran TF32, and the policy is strict FP32 now (AllowTF32 was " +
+                "turned off or deterministic mode on). Capture it again so the replay follows the live policy.");
 
         var result = CudaNativeBindings.cuGraphLaunch(_graphExec, _stream);
         if (result != CudaResult.Success)

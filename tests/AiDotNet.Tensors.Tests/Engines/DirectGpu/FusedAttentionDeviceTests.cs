@@ -21,12 +21,19 @@ public class FusedAttentionDeviceTests : IClassFixture<DirectGpuTensorEngineTest
     private readonly DirectGpuTensorEngineTestFixture _fixture;
     public FusedAttentionDeviceTests(DirectGpuTensorEngineTestFixture fixture) => _fixture = fixture;
 
-    private IEngine GpuOrSkip()
+    private IEngine GpuOrSkip(int headDim = 64)
     {
         Skip.If(!_fixture.IsAvailable, "No DirectGpu backend available.");
-        DirectGpuTensorEngine gpu = _fixture.Engine!;
-        Skip.IfNot(gpu.GetBackend() is IFusedAttentionBackend fused && fused.SupportsFusedAttention(64),
-            "This GPU backend has no fused attention kernels for head dim 64.");
+        DirectGpuTensorEngine? gpu = _fixture.Engine;
+        Skip.If(gpu is null, "No DirectGpu engine available.");
+        var backend = gpu.GetBackend();
+        // CUDA compiles every head dim these tests cover: a CUDA backend without one is a failure, not a skip.
+        if (backend is CudaBackend cuda)
+            Assert.True(((IFusedAttentionBackend)cuda).SupportsFusedAttention(headDim),
+                $"The CUDA backend must have fused attention kernels for head dim {headDim}.");
+        else
+            Skip.IfNot(backend is IFusedAttentionBackend fused && fused.SupportsFusedAttention(headDim),
+                $"This GPU backend has no fused attention kernels for head dim {headDim}.");
         return gpu;
     }
 
@@ -89,9 +96,12 @@ public class FusedAttentionDeviceTests : IClassFixture<DirectGpuTensorEngineTest
     [InlineData(16)]
     [InlineData(32)]
     [InlineData(64)]
+    [InlineData(80)]
+    [InlineData(96)]
+    [InlineData(128)]
     public void Sdpa_MatchesCpu_EveryOption(int d)
     {
-        var gpu = GpuOrSkip();
+        var gpu = GpuOrSkip(d);
         CheckSdpa(gpu, 2, 3, 37, 37, d, null, false, 0, "plain");
         CheckSdpa(gpu, 2, 3, 37, 37, d, null, true, 0, "causal");
         CheckSdpa(gpu, 2, 3, 21, 45, d, null, true, 0, "causal Sq<Sk");
@@ -218,5 +228,44 @@ public class FusedAttentionDeviceTests : IClassFixture<DirectGpuTensorEngineTest
             Assert.All(backend.DownloadBuffer(dV), x => Assert.Equal(0f, x));
         }
         finally { AiDotNet.Tensors.Helpers.CpuParallelSettings.DeterministicReductions = saved; }
+    }
+
+    // The GPU embedding lookup records its own tape node: the forward stays on the device, nothing falls back, and the
+    // gradient scatters one per looked-up row, as on the CPU.
+    [SkippableFact]
+    public void EmbeddingLookup_OnTape_StaysOnDevice_AndScattersGradient()
+    {
+        Skip.IfNot(_fixture.IsAvailable, "No DirectGpu backend available.");
+        var gpu = _fixture.Engine;
+        Skip.If(gpu is null, "No DirectGpu engine available.");
+        bool saved = DirectGpuTensorEngine.ThrowOnGpuKernelFallback;
+        DirectGpuTensorEngine.ThrowOnGpuKernelFallback = true;
+        try
+        {
+            var embeddings = new Tensor<float>(new[] { 1f, 2f, 3f, 4f, 5f, 6f }, new[] { 3, 2 });
+            var indices = new Tensor<int>(new[] { 2, 0 }, new[] { 2 });
+            using var tape = new GradientTape<float>();
+            var gathered = ((IEngine)gpu).TensorEmbeddingLookup(embeddings, indices);
+            Assert.True(gathered.IsGpuResident || gathered.HasPendingGpuData,
+                "The taped GPU embedding lookup must leave its result on the device.");
+            var loss = ((IEngine)gpu).ReduceSum(gathered, null);
+            var grads = tape.ComputeGradients(loss, new[] { embeddings });
+            Assert.True(grads.ContainsKey(embeddings));
+            Assert.Equal(new[] { 1f, 1f, 0f, 0f, 1f, 1f }, grads[embeddings].ToArray());
+        }
+        finally { DirectGpuTensorEngine.ThrowOnGpuKernelFallback = saved; }
+    }
+
+    // An out-of-vocabulary id is rejected on the taped GPU path too, never read past the table.
+    [SkippableFact]
+    public void EmbeddingLookup_OnTape_RejectsOutOfRangeIds()
+    {
+        Skip.IfNot(_fixture.IsAvailable, "No DirectGpu backend available.");
+        var gpu = _fixture.Engine;
+        Skip.If(gpu is null, "No DirectGpu engine available.");
+        var embeddings = new Tensor<float>(new[] { 1f, 2f, 3f, 4f, 5f, 6f, 7f, 8f }, new[] { 2, 4 });
+        var indices = new Tensor<int>(new[] { 3 }, new[] { 1 });
+        using var tape = new GradientTape<float>();
+        Assert.ThrowsAny<ArgumentException>(() => ((IEngine)gpu).TensorEmbeddingLookup(embeddings, indices));
     }
 }

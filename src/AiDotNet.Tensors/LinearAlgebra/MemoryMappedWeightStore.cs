@@ -335,8 +335,11 @@ internal sealed class MemoryMappedWeightStore : IDisposable
     {
         try
         {
+            // Check the path as given first: on Unix GetFullPath collapses a leading "//server/share" to "/server/share".
+            // Only a spelling naming a server AND a share counts: "//tmp" (TMPDIR=//tmp) is a local directory.
+            if (IsUncShare(directory)) return true;
             string full = ResolvePhysicalPath(System.IO.Path.GetFullPath(directory));
-            if (IsUncPath(full)) return true;
+            if (IsUncShare(full)) return true;
             var comparison = RuntimeInformationIsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             DriveInfo? best = null;
             int bestLength = -1;
@@ -353,6 +356,17 @@ internal sealed class MemoryMappedWeightStore : IDisposable
         {
             return true;
         }
+    }
+
+    // "//server/share[/...]" or "\\server\share[\...]": two leading separators, then a server and a share segment.
+    private static bool IsUncShare(string path)
+    {
+        if (!IsUncPath(path)) return false;
+        var segments = path.Substring(2).Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length < 2) return false;
+        // Unix has no UNC: the kernel reads "//tmp/x" as "/tmp/x". When that first segment is a local directory the
+        // path is local (its mount is then classified by the drive check); otherwise it is kept as a possible share.
+        return RuntimeInformationIsWindows || !Directory.Exists("/" + segments[0]);
     }
 
     private static bool IsUncPath(string path) =>

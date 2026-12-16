@@ -125,6 +125,7 @@ public sealed class GraphedInferenceStep : IDisposable
             finally { scope.EndCapture(); }
             _scope = scope;
             _captured = true;
+            CaptureCount++;
         }
         catch
         {
@@ -146,6 +147,7 @@ public sealed class GraphedInferenceStep : IDisposable
         if (!_captured || _scope is null)
             throw new InvalidOperationException(
                 "Replay called before Capture. Call Prepare + Capture first.");
+        RecaptureIfMathPolicyRetired();
         _scope.Replay();
         return _replayCount++;
     }
@@ -162,6 +164,7 @@ public sealed class GraphedInferenceStep : IDisposable
         if (!_captured || _scope is null)
             throw new InvalidOperationException(
                 "Replay called before Capture. Call Prepare + Capture first.");
+        RecaptureIfMathPolicyRetired();
         rebindInputs();
         _scope.Replay();
         return _replayCount++;
@@ -173,6 +176,23 @@ public sealed class GraphedInferenceStep : IDisposable
         if (_disposed) return;
         _disposed = true;
         _scope?.Dispose();
+    }
+
+    /// <summary>How many times the step was captured: the first <see cref="Capture"/>, then once per recapture.</summary>
+    internal int CaptureCount { get; private set; }
+
+    // A graph that recorded TF32 GEMMs keeps running them on replay. Once the policy is strict FP32 (AllowTF32 turned off
+    // or determinism on) the step is recorded again, under the live policy, before it replays.
+    private void RecaptureIfMathPolicyRetired()
+    {
+        if (_scope is null || !_scope.MathPolicyRetired) return;
+        _scope.Dispose();
+        _scope = null;
+        _captured = false;
+        Capture();
+        if (!_captured || _scope is null)
+            throw new InvalidOperationException(
+                "The TF32 policy changed since capture and the step could not be captured again; run it eagerly.");
     }
 
     private void ThrowIfDisposed()

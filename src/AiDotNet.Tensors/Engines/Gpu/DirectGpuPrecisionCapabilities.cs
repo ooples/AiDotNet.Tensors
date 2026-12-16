@@ -52,8 +52,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA
 
         private bool UsesTensorFloat32(GpuPrecisionOperation operation)
             => IsGemm(operation)
-                && _ccMajor >= 8
-                && _fp32GemmComputeType == CuBlasNative.CUBLAS_COMPUTE_32F;
+                // The live policy, as the GEMM routes resolve it, not the initialization-time choice.
+                && ResolveDesiredGemmMathMode() == CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH;
 
         private static GpuPrecisionImplementation Fp16Implementation(GpuPrecisionOperation operation)
             => operation switch

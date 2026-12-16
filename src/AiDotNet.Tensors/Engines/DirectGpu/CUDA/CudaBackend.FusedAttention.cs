@@ -83,7 +83,8 @@ public sealed partial class CudaBackend : IFusedAttentionBackend, IFusedAttentio
     }
 
     bool IFusedAttentionBackend.SupportsFusedAttention(int headDim)
-        => _fusedAttentionModule != IntPtr.Zero && (headDim == 16 || headDim == 32 || headDim == 64);
+        => _fusedAttentionModule != IntPtr.Zero
+           && (headDim == 16 || headDim == 32 || headDim == 64 || headDim == 80 || headDim == 96 || headDim == 128);
 
     private IntPtr FusedAttentionKernel(string name)
     {
@@ -162,7 +163,8 @@ public sealed partial class CudaBackend : IFusedAttentionBackend, IFusedAttentio
             void** fargs = stackalloc void*[11];
             fargs[0] = &pq; fargs[1] = &pk; fargs[2] = &pv; fargs[3] = &pg; fargs[4] = &pl; fargs[5] = &pd;
             fargs[6] = &pdq; fargs[7] = &pdk; fargs[8] = &pdv; fargs[9] = &pm; fargs[10] = &args0;
-            LaunchKernel2D(fusedKernel, (uint)((p.Sk + 63) / 64), (uint)(p.B * p.H), 128, 1, fargs);   // FA_FKB = 64 keys x 2
+            int fkb = headDim > 64 ? 32 : 64;
+            LaunchKernel2D(fusedKernel, (uint)((p.Sk + fkb - 1) / fkb), (uint)(p.B * p.H), (uint)(fkb * 2), 1, fargs);
             return;
         }
         if (p.Sk > 0)
