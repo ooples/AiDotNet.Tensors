@@ -311,4 +311,30 @@ public class CompletedStepLrScheduleTests
         // step N runs at the rate after N - 1 completed steps, i.e. torch's rate after N - 1 calls of step()
         Assert.Equal(expected, schedule.GetLr(torchStep + 1), 12);
     }
+
+    [Fact]
+    public void OneCycleWithAnneal_LegacyTwoIntCheckpoint_ResumesItsSavedTrajectory()
+    {
+        // Written by the earlier schedule: warmup over (int)(100 * 0.3) = 30 completed steps, linear, anneal to 100.
+        var legacy = new FusedLrScheduleCheckpoint(FusedLrScheduleKind.OneCycleWithAnneal,
+            new[] { 0.1, 0.3, 25.0, 1e4 }, new[] { 100, (int)OneCycleAnneal.Cosine }).ToSchedule();
+        double initial = 0.1 / 25;
+        Assert.Equal(initial + (0.1 - initial) * (10.0 / 30), legacy.GetLr(11), 15);
+        Assert.Equal(0.1, legacy.GetLr(31), 15);
+
+        var recaptured = legacy.TryCaptureCheckpoint();
+        Assert.NotNull(recaptured);
+        if (recaptured is null) return;
+        Assert.Equal(2, recaptured.Ints.Length);
+    }
+
+    [Fact]
+    public void OneCycleWithAnneal_ThreePhase_LargeTotal_DoesNotOverflow()
+    {
+        var schedule = LrSchedule.OneCycleWithAnneal(1.0, 1_500_000_000, 0.5, 25, 1e4, OneCycleAnneal.Linear, threePhase: true);
+        // 1e9 completed steps is past the peak (749,999,999) and before the return end (1,499,999,998): middle phase
+        double peakEnd = 1_500_000_000 * 0.5 - 1, returnEnd = 2.0 * 1_500_000_000 * 0.5 - 2;
+        double expected = (1.0 / 25 - 1.0) * ((1_000_000_000 - peakEnd) / (returnEnd - peakEnd)) + 1.0;
+        Assert.Equal(expected, schedule.GetLr(1_000_000_001), 12);
+    }
 }

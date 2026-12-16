@@ -67,7 +67,9 @@ internal abstract class CompletedStepLr : LrSchedule
                 FusedLrScheduleKind.TriStage => new TriStageLr(d[0], i[0], i[1], i[2], d[1], d[2]),
                 FusedLrScheduleKind.NoamHoldAnnealing => new NoamHoldAnnealingLr(d[0], i[0], i[1], d[1]),
                 FusedLrScheduleKind.CosineWarmRestarts => new CosineWarmRestartsLr(d[0], i[0], i[1], d[1]),
-                FusedLrScheduleKind.OneCycleWithAnneal => new OneCycleWithAnnealLr(d[0], i[0], d[1], d[2], d[3], (OneCycleAnneal)i[1], i.Length > 2 && i[2] != 0),
+                FusedLrScheduleKind.OneCycleWithAnneal => (i.Length > 2
+                    ? new OneCycleWithAnnealLr(d[0], i[0], d[1], d[2], d[3], (OneCycleAnneal)i[1], i[2] != 0)
+                    : OneCycleWithAnnealLr.Legacy(d[0], i[0], d[1], d[2], d[3], (OneCycleAnneal)i[1])),
                 FusedLrScheduleKind.CyclicRange => new CyclicRangeLr(d[0], d[1], i[0], i[1], (CyclicLrMode)i[2], d[2]),
                 FusedLrScheduleKind.Sequential => SequentialLr.FromCheckpoint(d, i, depth),
                 FusedLrScheduleKind.CosineAnnealingHold => new CosineAnnealingHoldLr(d[0], i[0], d[1]),
@@ -307,8 +309,24 @@ internal sealed class OneCycleWithAnnealLr : CompletedStepLr
     private readonly OneCycleAnneal _anneal;
     private readonly bool _threePhase;
 
+    // A checkpoint written before the torch phase boundaries (two ints, no three-phase flag) resumes on the
+    // trajectory it was saved from: warmup over (int)(total * pctStart) completed steps, linear ramp, anneal to total.
+    private readonly bool _legacy;
+    private readonly int _legacyWarmupSteps, _legacyAnnealSteps;
+
+    /// <summary>Restores a checkpoint saved by the earlier schedule, keeping its trajectory.</summary>
+    internal static OneCycleWithAnnealLr Legacy(double lrMax, int totalSteps, double pctStart, double divFactor,
+        double finalDivFactor, OneCycleAnneal anneal)
+        => new(lrMax, totalSteps, pctStart, divFactor, finalDivFactor, anneal, threePhase: false, legacy: true);
+
     public OneCycleWithAnnealLr(double lrMax, int totalSteps, double pctStart, double divFactor, double finalDivFactor,
         OneCycleAnneal anneal, bool threePhase = false)
+        : this(lrMax, totalSteps, pctStart, divFactor, finalDivFactor, anneal, threePhase, legacy: false)
+    {
+    }
+
+    private OneCycleWithAnnealLr(double lrMax, int totalSteps, double pctStart, double divFactor, double finalDivFactor,
+        OneCycleAnneal anneal, bool threePhase, bool legacy)
     {
         Require(!double.IsNaN(lrMax) && !double.IsInfinity(lrMax) && lrMax > 0, nameof(lrMax), "Max rate must be finite and positive.");
         Require(totalSteps > 0, nameof(totalSteps), "Total steps must be positive.");
@@ -318,7 +336,9 @@ internal sealed class OneCycleWithAnnealLr : CompletedStepLr
         Require(finalDivFactor > 0 && !double.IsInfinity(finalDivFactor), nameof(finalDivFactor), "finalDivFactor must be positive.");
         Require(Enum.IsDefined(typeof(OneCycleAnneal), anneal), nameof(anneal), "Undefined anneal shape.");
         _lrMax = lrMax; _total = totalSteps; _pctStart = pctStart; _divFactor = divFactor; _finalDivFactor = finalDivFactor;
-        _anneal = anneal; _threePhase = threePhase;
+        _anneal = anneal; _threePhase = threePhase; _legacy = legacy;
+        _legacyWarmupSteps = (int)(totalSteps * pctStart);
+        _legacyAnnealSteps = totalSteps - _legacyWarmupSteps;
         _initialLr = lrMax / divFactor;
         _finalLr = _initialLr / finalDivFactor;
         // Each factor alone can be valid while the quotient is not: lrMax / double.Epsilon overflows to infinity.
@@ -330,13 +350,14 @@ internal sealed class OneCycleWithAnnealLr : CompletedStepLr
 
     internal override double RateAfter(int t)
     {
+        if (_legacy) return LegacyRateAfter(t);
         double peakEnd = _total * _pctStart - 1;
         double lastStep = _total - 1;
         if (t >= lastStep) return _finalLr;
         if (t <= peakEnd) return Anneal(_initialLr, _lrMax, peakEnd > 0 ? t / peakEnd : 1.0);
         if (_threePhase)
         {
-            double returnEnd = 2 * _total * _pctStart - 2;
+            double returnEnd = 2.0 * _total * _pctStart - 2;   // promoted first: 2 * int overflows for large totals
             if (t <= returnEnd)
             {
                 double returnSpan = returnEnd - peakEnd;
@@ -351,6 +372,23 @@ internal sealed class OneCycleWithAnnealLr : CompletedStepLr
         return Anneal(_lrMax, _finalLr, span > 0 ? (t - peakEnd) / span : 1.0);
     }
 
+    private double LegacyRateAfter(int t)
+    {
+        if (t >= _total) return _finalLr;
+        if (t < _legacyWarmupSteps)
+        {
+            double progress = (double)t / _legacyWarmupSteps;
+            return _initialLr + (_lrMax - _initialLr) * progress;
+        }
+        double annealProgress = (double)(t - _legacyWarmupSteps) / _legacyAnnealSteps;
+        if (_anneal == OneCycleAnneal.Cosine)
+        {
+            double cosineValue = (1 + System.Math.Cos(System.Math.PI * annealProgress)) / 2;
+            return _finalLr + (_lrMax - _finalLr) * cosineValue;
+        }
+        return _lrMax - (_lrMax - _finalLr) * annealProgress;
+    }
+
     private double Anneal(double start, double end, double pct)
         => _anneal == OneCycleAnneal.Cosine
             ? end + (start - end) / 2.0 * (System.Math.Cos(System.Math.PI * pct) + 1)   // torch _annealing_cos
@@ -358,7 +396,7 @@ internal sealed class OneCycleWithAnnealLr : CompletedStepLr
 
     internal override FusedLrScheduleCheckpoint Checkpoint()
         => new(FusedLrScheduleKind.OneCycleWithAnneal, new[] { _lrMax, _pctStart, _divFactor, _finalDivFactor },
-            new[] { _total, (int)_anneal, _threePhase ? 1 : 0 });
+            _legacy ? new[] { _total, (int)_anneal } : new[] { _total, (int)_anneal, _threePhase ? 1 : 0 });
 }
 
 internal sealed class CyclicRangeLr : CompletedStepLr
