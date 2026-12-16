@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
@@ -23,17 +24,15 @@ namespace AiDotNet.Tensors.Engines.Simd;
 /// <para>Kernel layout matches llama.cpp Q8_0 / Q4_0:
 /// <list type="bullet">
 ///   <item><b>Q8_0</b>: 32 sbyte values per group with one float scale.
-///   AVX2 path uses <c>VPMADDUBSW</c> (sign-extend int8 → int16, multiply,
-///   pairwise-add to int16) followed by widen + multiply-by-scale.</item>
+///   AVX2 path streams row-major across N (unit-stride weight and output
+///   loads), widening 32 sbytes/iter via VPMOVSXBD + VCVTDQ2PS + VFMADD.</item>
 ///   <item><b>Q4_0</b>: 32 int4 values packed two-per-byte with one float
-///   scale. AVX2 unpack uses bit-shift + sign-extend to int8, then
-///   delegates to the Q8_0 path.</item>
+///   scale. AVX2 unpacks 16 bytes (32 nibbles) on the fly in registers
+///   with zero heap allocation.</item>
 /// </list></para>
 ///
 /// <para>Numerical contract: identical to dequantize-then-matmul to within
-/// the FP32 round-off accumulated across the K dimension (single-precision
-/// FMA is bit-stable across both paths). The win is single-pass cache
-/// behaviour, not numerical.</para>
+/// the FP32 round-off accumulated across the K dimension.</para>
 /// </summary>
 public static class FusedDequantMatmulKernels
 {
@@ -43,7 +42,7 @@ public static class FusedDequantMatmulKernels
     /// Output is float (activations are float; weights dequant on the fly).
     /// </summary>
     [MethodImpl(Hot)]
-    public static void Q8MatMul(
+    public static unsafe void Q8MatMul(
         ReadOnlySpan<float> activations,
         ReadOnlySpan<sbyte> weightsInt8,
         QuantizationScale weightsScale,
@@ -63,23 +62,14 @@ public static class FusedDequantMatmulKernels
             throw new NotSupportedException(
                 "Q8MatMul currently supports symmetric quantization only. " +
                 "Asymmetric (non-empty ZeroPoints) requires a separate kernel.");
-        if (k == 0 || n == 0)
+        if (m == 0 || k == 0 || n == 0)
         {
-            // Empty contraction (k=0) or empty output column dim (n=0):
-            // matmul of M×0 by 0×N or M×K by K×0 is conventionally an
-            // empty/zero result. Skip groupSize derivation so totalElements=0
-            // with GroupSize <= 0 doesn't divide by zero in totalGroups.
             output.Clear();
             return;
         }
 
         // QuantizationHelpersInt8.QuantizeInt8 emits scales over consecutive
-        // groups of the FLATTENED row-major weight buffer (flat index =
-        // kk * n + j). The kernel must use the same indexing — earlier
-        // versions assumed a per-(K-group, column) layout which silently
-        // produced wrong fused matmul results for n > 1 + groupSize < k*n
-        // (the scale-count guard still passed since both layouts have the
-        // same total count for groupSize that divides k*n evenly).
+        // groups of the FLATTENED row-major weight buffer (flat index = kk * n + j).
         int totalElements = checked(k * n);
         int groupSize = weightsScale.GroupSize <= 0 ? totalElements : weightsScale.GroupSize;
         int totalGroups = (totalElements + groupSize - 1) / groupSize;
@@ -89,83 +79,118 @@ public static class FusedDequantMatmulKernels
                 $"Scales length {weightsScale.Scales.Length} must be 1 (per-tensor) or {totalGroups} " +
                 $"(groups over flat k*n with groupSize={groupSize}).");
         bool perTensor = weightsScale.Scales.Length == 1;
+        float[] scales = weightsScale.Scales;
 
-        if (perTensor)
+        output.Clear();
+
+        fixed (float* pAct = activations)
+        fixed (sbyte* pW = weightsInt8)
+        fixed (float* pOut = output)
         {
-            // Per-tensor: one scale across the whole K accumulation, so we
-            // can keep the AVX2/FMA fast path with a single multiply at end.
-            float perTensorScale = weightsScale.Scales[0];
-            Span<int> wb = stackalloc int[8];
+            if (perTensor)
+            {
+                float perTensorScale = scales[0];
+                for (int i = 0; i < m; i++)
+                {
+                    float* actRow = pAct + i * k;
+                    float* outRow = pOut + i * n;
+                    for (int kk = 0; kk < k; kk++)
+                    {
+                        float aScaled = actRow[kk] * perTensorScale;
+                        if (aScaled == 0f) continue;
+                        AxpyInt8Row(aScaled, pW + kk * n, outRow, n);
+                    }
+                }
+                return;
+            }
+
+            // Per-group path: flip loop order to i -> kk -> j so both weightsInt8[kk*n + j]
+            // and output[i*n + j] stream contiguously (unit stride), and each contiguous
+            // group segment shares a single scale with zero per-element integer division.
             for (int i = 0; i < m; i++)
             {
-                for (int j = 0; j < n; j++)
-                {
-                    int actRow = i * k;
-                    float sum = 0f;
-                    int kk = 0;
-                    if (Avx2.IsSupported && k >= 8)
-                    {
-                        var vsum = Vector256<float>.Zero;
-                        for (; kk + 8 <= k; kk += 8)
-                        {
-                            var av = Vector256.Create(
-                                activations[actRow + kk + 0], activations[actRow + kk + 1],
-                                activations[actRow + kk + 2], activations[actRow + kk + 3],
-                                activations[actRow + kk + 4], activations[actRow + kk + 5],
-                                activations[actRow + kk + 6], activations[actRow + kk + 7]);
-                            for (int t = 0; t < 8; t++) wb[t] = weightsInt8[(kk + t) * n + j];
-                            var wv = Vector256.Create(wb[0], wb[1], wb[2], wb[3], wb[4], wb[5], wb[6], wb[7]);
-                            var wf = Avx.ConvertToVector256Single(wv);
-                            vsum = Fma.IsSupported
-                                ? Fma.MultiplyAdd(av, wf, vsum)
-                                : Avx.Add(vsum, Avx.Multiply(av, wf));
-                        }
-                        var lo = vsum.GetLower();
-                        var hi = vsum.GetUpper();
-                        var sum128 = Sse.Add(lo, hi);
-                        sum128 = Sse.Add(sum128, Sse.Shuffle(sum128, sum128, 0b01_00_11_10));
-                        sum128 = Sse.Add(sum128, Sse.Shuffle(sum128, sum128, 0b10_11_00_01));
-                        sum = sum128.ToScalar();
-                    }
-                    for (; kk < k; kk++)
-                        sum += activations[actRow + kk] * weightsInt8[kk * n + j];
-                    output[i * n + j] = sum * perTensorScale;
-                }
-            }
-            return;
-        }
-
-        // Per-group path: scale changes as flat = kk*n + j crosses a group
-        // boundary. For typical transformer shapes (n large, groupSize
-        // small) the scale changes every kk step for fixed j, so SIMD
-        // batching across kk would require a per-element scale gather.
-        // We use a scalar inner loop with a per-element scale fold-in.
-        // The fused dequant-then-multiply this kernel exists for is still
-        // a single pass over the int8 payload — the win remains.
-        for (int i = 0; i < m; i++)
-        {
-            for (int j = 0; j < n; j++)
-            {
-                int actRow = i * k;
-                float acc = 0f;
+                float* actRow = pAct + i * k;
+                float* outRow = pOut + i * n;
                 for (int kk = 0; kk < k; kk++)
                 {
-                    int flatIdx = kk * n + j;
-                    float scale = weightsScale.Scales[flatIdx / groupSize];
-                    acc += activations[actRow + kk] * weightsInt8[flatIdx] * scale;
+                    float aVal = actRow[kk];
+                    if (aVal == 0f) continue;
+                    int rowFlatStart = kk * n;
+                    int g = rowFlatStart / groupSize;
+                    int gRem = groupSize - (rowFlatStart % groupSize);
+                    int j = 0;
+                    while (j < n)
+                    {
+                        int segLen = Math.Min(n - j, gRem);
+                        float aScaled = aVal * scales[g];
+                        if (aScaled != 0f)
+                        {
+                            AxpyInt8Row(aScaled, pW + rowFlatStart + j, outRow + j, segLen);
+                        }
+                        j += segLen;
+                        g++;
+                        gRem = groupSize;
+                    }
                 }
-                output[i * n + j] = acc;
             }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
+    private static unsafe void AxpyInt8Row(float aScaled, [AiDotNet.Tensors.Helpers.ReadOnlyOperand] sbyte* wRow, float* outRow, int len)
+    {
+        int j = 0;
+        if (Avx2.IsSupported && len >= 8)
+        {
+            var vA = Vector256.Create(aScaled);
+            if (Fma.IsSupported)
+            {
+                int simd32 = len & ~31;
+                for (; j < simd32; j += 32)
+                {
+                    var s0 = Sse2.LoadVector128(wRow + j);
+                    var s1 = Sse2.LoadVector128(wRow + j + 16);
+                    var wf0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s0));
+                    var wf1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s0, 8)));
+                    var wf2 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s1));
+                    var wf3 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s1, 8)));
+                    Avx.Store(outRow + j, Fma.MultiplyAdd(vA, wf0, Avx.LoadVector256(outRow + j)));
+                    Avx.Store(outRow + j + 8, Fma.MultiplyAdd(vA, wf1, Avx.LoadVector256(outRow + j + 8)));
+                    Avx.Store(outRow + j + 16, Fma.MultiplyAdd(vA, wf2, Avx.LoadVector256(outRow + j + 16)));
+                    Avx.Store(outRow + j + 24, Fma.MultiplyAdd(vA, wf3, Avx.LoadVector256(outRow + j + 24)));
+                }
+                int simd8 = len & ~7;
+                for (; j < simd8; j += 8)
+                {
+                    var s8 = Vector128.CreateScalarUnsafe(*(long*)(wRow + j)).AsSByte();
+                    var wf = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s8));
+                    Avx.Store(outRow + j, Fma.MultiplyAdd(vA, wf, Avx.LoadVector256(outRow + j)));
+                }
+            }
+            else
+            {
+                int simd8 = len & ~7;
+                for (; j < simd8; j += 8)
+                {
+                    var s8 = Vector128.CreateScalarUnsafe(*(long*)(wRow + j)).AsSByte();
+                    var wf = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s8));
+                    Avx.Store(outRow + j, Avx.Add(Avx.LoadVector256(outRow + j), Avx.Multiply(vA, wf)));
+                }
+            }
+        }
+        for (; j < len; j++)
+        {
+            outRow[j] += aScaled * wRow[j];
         }
     }
 
     /// <summary>
     /// Fused Q4_0 matmul. int4 weights are unpacked from a byte-packed
     /// payload (two int4 values per byte: lower nibble first, sign-extend
-    /// to int8) on the fly; the inner loop is identical to Q8 once unpacked.
+    /// to int8) on the fly in SIMD registers with zero heap allocation.
     /// </summary>
     [MethodImpl(Hot)]
-    public static void Q4MatMul(
+    public static unsafe void Q4MatMul(
         ReadOnlySpan<float> activations,
         ReadOnlySpan<PackedInt4> weightsInt4,
         QuantizationScale weightsScale,
@@ -185,23 +210,162 @@ public static class FusedDequantMatmulKernels
         if (weightsScale.ZeroPoints.Length != 0)
             throw new NotSupportedException(
                 "Q4MatMul currently supports symmetric quantization only.");
-
-        // Unpack once into a temp int8 buffer so the inner loop matches Q8_0.
-        // For very large weights the temp buffer is k*n bytes — same as Q8_0
-        // storage. Fully-fused unpack-and-multiply would save that buffer
-        // but burns the SIMD lane budget on shifts + masks; the unpack-once
-        // approach is what llama.cpp does for the >32K-element matmuls
-        // common in transformer FFN layers.
-        var unpacked = new sbyte[k * n];
-        for (int idx = 0; idx < k * n; idx++)
+        if (m == 0 || k == 0 || n == 0)
         {
-            int packedIdx = idx / 2;
-            bool upper = (idx & 1) == 1;
-            int nibble = upper ? weightsInt4[packedIdx].HiNibble : weightsInt4[packedIdx].LoNibble;
-            unpacked[idx] = (sbyte)nibble; // already sign-extended via PackedInt4 accessor
+            output.Clear();
+            return;
         }
 
-        Q8MatMul(activations, unpacked, weightsScale, output, m, k, n);
+        int totalElements = checked(k * n);
+        int groupSize = weightsScale.GroupSize <= 0 ? totalElements : weightsScale.GroupSize;
+        int totalGroups = (totalElements + groupSize - 1) / groupSize;
+        int expectedScaleCount = weightsScale.Scales.Length == 1 ? 1 : totalGroups;
+        if (weightsScale.Scales.Length != expectedScaleCount)
+            throw new ArgumentException(
+                $"Scales length {weightsScale.Scales.Length} must be 1 (per-tensor) or {totalGroups} " +
+                $"(groups over flat k*n with groupSize={groupSize}).");
+        bool perTensor = weightsScale.Scales.Length == 1;
+        float[] scales = weightsScale.Scales;
+
+        output.Clear();
+
+        fixed (float* pAct = activations)
+        fixed (PackedInt4* pWPacked = weightsInt4)
+        fixed (float* pOut = output)
+        {
+            byte* pWBytes = (byte*)pWPacked;
+            if (perTensor)
+            {
+                float perTensorScale = scales[0];
+                for (int i = 0; i < m; i++)
+                {
+                    float* actRow = pAct + i * k;
+                    float* outRow = pOut + i * n;
+                    for (int kk = 0; kk < k; kk++)
+                    {
+                        float aScaled = actRow[kk] * perTensorScale;
+                        if (aScaled == 0f) continue;
+                        AxpyInt4Segment(aScaled, pWBytes, kk * n, outRow, n);
+                    }
+                }
+                return;
+            }
+
+            for (int i = 0; i < m; i++)
+            {
+                float* actRow = pAct + i * k;
+                float* outRow = pOut + i * n;
+                for (int kk = 0; kk < k; kk++)
+                {
+                    float aVal = actRow[kk];
+                    if (aVal == 0f) continue;
+                    int rowFlatStart = kk * n;
+                    int g = rowFlatStart / groupSize;
+                    int gRem = groupSize - (rowFlatStart % groupSize);
+                    int j = 0;
+                    while (j < n)
+                    {
+                        int segLen = Math.Min(n - j, gRem);
+                        float aScaled = aVal * scales[g];
+                        if (aScaled != 0f)
+                        {
+                            AxpyInt4Segment(aScaled, pWBytes, rowFlatStart + j, outRow + j, segLen);
+                        }
+                        j += segLen;
+                        g++;
+                        gRem = groupSize;
+                    }
+                }
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
+    private static unsafe void AxpyInt4Segment(float aScaled, [AiDotNet.Tensors.Helpers.ReadOnlyOperand] byte* packedBase, int flatStart, float* outPtr, int len)
+    {
+        if (len <= 0) return;
+
+        // Align flatStart to an even nibble boundary so each byte holds two consecutive elements.
+        if ((flatStart & 1) != 0)
+        {
+            int hi = (packedBase[flatStart >> 1] >> 4) & 0x0F;
+            int signedVal = (hi ^ 8) - 8;
+            outPtr[0] += aScaled * signedVal;
+            flatStart++;
+            outPtr++;
+            len--;
+        }
+
+        int j = 0;
+        byte* pBytes = packedBase + (flatStart >> 1);
+        if (Avx2.IsSupported && len >= 32)
+        {
+            var vA = Vector256.Create(aScaled);
+            var mask0F = Vector128.Create((byte)0x0F);
+            var v8 = Vector128.Create((byte)8);
+            int simd32 = len & ~31;
+            if (Fma.IsSupported)
+            {
+                for (; j < simd32; j += 32, pBytes += 16)
+                {
+                    var packed = Sse2.LoadVector128(pBytes);
+                    var lo = Sse2.And(packed, mask0F);
+                    var hi = Sse2.And(Sse2.ShiftRightLogical(packed.AsUInt16(), 4).AsByte(), mask0F);
+                    var nib0 = Sse2.UnpackLow(lo, hi);
+                    var nib1 = Sse2.UnpackHigh(lo, hi);
+                    var s0 = Sse2.Subtract(Sse2.Xor(nib0, v8), v8).AsSByte();
+                    var s1 = Sse2.Subtract(Sse2.Xor(nib1, v8), v8).AsSByte();
+
+                    var wf0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s0));
+                    var wf1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s0, 8)));
+                    var wf2 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s1));
+                    var wf3 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s1, 8)));
+
+                    Avx.Store(outPtr + j, Fma.MultiplyAdd(vA, wf0, Avx.LoadVector256(outPtr + j)));
+                    Avx.Store(outPtr + j + 8, Fma.MultiplyAdd(vA, wf1, Avx.LoadVector256(outPtr + j + 8)));
+                    Avx.Store(outPtr + j + 16, Fma.MultiplyAdd(vA, wf2, Avx.LoadVector256(outPtr + j + 16)));
+                    Avx.Store(outPtr + j + 24, Fma.MultiplyAdd(vA, wf3, Avx.LoadVector256(outPtr + j + 24)));
+                }
+            }
+            else
+            {
+                for (; j < simd32; j += 32, pBytes += 16)
+                {
+                    var packed = Sse2.LoadVector128(pBytes);
+                    var lo = Sse2.And(packed, mask0F);
+                    var hi = Sse2.And(Sse2.ShiftRightLogical(packed.AsUInt16(), 4).AsByte(), mask0F);
+                    var nib0 = Sse2.UnpackLow(lo, hi);
+                    var nib1 = Sse2.UnpackHigh(lo, hi);
+                    var s0 = Sse2.Subtract(Sse2.Xor(nib0, v8), v8).AsSByte();
+                    var s1 = Sse2.Subtract(Sse2.Xor(nib1, v8), v8).AsSByte();
+
+                    var wf0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s0));
+                    var wf1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s0, 8)));
+                    var wf2 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s1));
+                    var wf3 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s1, 8)));
+
+                    Avx.Store(outPtr + j, Avx.Add(Avx.LoadVector256(outPtr + j), Avx.Multiply(vA, wf0)));
+                    Avx.Store(outPtr + j + 8, Avx.Add(Avx.LoadVector256(outPtr + j + 8), Avx.Multiply(vA, wf1)));
+                    Avx.Store(outPtr + j + 16, Avx.Add(Avx.LoadVector256(outPtr + j + 16), Avx.Multiply(vA, wf2)));
+                    Avx.Store(outPtr + j + 24, Avx.Add(Avx.LoadVector256(outPtr + j + 24), Avx.Multiply(vA, wf3)));
+                }
+            }
+        }
+
+        // Scalar tail (2 elements per byte, then optional final odd element)
+        for (; j + 1 < len; j += 2, pBytes++)
+        {
+            byte b = *pBytes;
+            int loVal = ((b & 0x0F) ^ 8) - 8;
+            int hiVal = (((b >> 4) & 0x0F) ^ 8) - 8;
+            outPtr[j] += aScaled * loVal;
+            outPtr[j + 1] += aScaled * hiVal;
+        }
+        if (j < len)
+        {
+            int loVal = ((*pBytes & 0x0F) ^ 8) - 8;
+            outPtr[j] += aScaled * loVal;
+        }
     }
 }
 #endif

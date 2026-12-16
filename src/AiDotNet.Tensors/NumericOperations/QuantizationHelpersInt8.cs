@@ -1,6 +1,10 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+#if NET8_0_OR_GREATER
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+#endif
 
 namespace AiDotNet.Tensors.NumericOperations;
 
@@ -82,11 +86,56 @@ public static class QuantizationHelpersInt8
             throw new ArgumentException(
                 $"scale.Scales.Length {scale.Scales.Length} must match group count {groups} (n={src.Length}, group={groupSize}).");
 
+        float[] scales = scale.Scales;
+#if NET8_0_OR_GREATER
+        if (Avx2.IsSupported)
+        {
+            unsafe
+            {
+                fixed (sbyte* pSrc = src)
+                fixed (float* pDst = dst)
+                {
+                    for (int g = 0; g < groups; g++)
+                    {
+                        int start = g * groupSize;
+                        int end = Math.Min(start + groupSize, src.Length);
+                        float s = scales[g];
+                        var vScale = Vector256.Create(s);
+                        int i = start;
+                        int simd32End = start + ((end - start) & ~31);
+                        for (; i < simd32End; i += 32)
+                        {
+                            var s0 = Sse2.LoadVector128(pSrc + i);
+                            var s1 = Sse2.LoadVector128(pSrc + i + 16);
+                            var wf0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s0));
+                            var wf1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s0, 8)));
+                            var wf2 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s1));
+                            var wf3 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s1, 8)));
+                            Avx.Store(pDst + i, Avx.Multiply(wf0, vScale));
+                            Avx.Store(pDst + i + 8, Avx.Multiply(wf1, vScale));
+                            Avx.Store(pDst + i + 16, Avx.Multiply(wf2, vScale));
+                            Avx.Store(pDst + i + 24, Avx.Multiply(wf3, vScale));
+                        }
+                        int simd8End = start + ((end - start) & ~7);
+                        for (; i < simd8End; i += 8)
+                        {
+                            var s8 = Vector128.CreateScalarUnsafe(*(long*)(pSrc + i)).AsSByte();
+                            var wf = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s8));
+                            Avx.Store(pDst + i, Avx.Multiply(wf, vScale));
+                        }
+                        for (; i < end; i++)
+                            pDst[i] = pSrc[i] * s;
+                    }
+                }
+            }
+            return;
+        }
+#endif
         for (int g = 0; g < groups; g++)
         {
             int start = g * groupSize;
             int end = Math.Min(start + groupSize, src.Length);
-            float s = scale.Scales[g];
+            float s = scales[g];
             for (int i = start; i < end; i++) dst[i] = src[i] * s;
         }
     }

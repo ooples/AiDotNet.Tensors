@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 #if NET5_0_OR_GREATER
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 #endif
 using System.Threading.Tasks;
 using AiDotNet.Tensors.Engines.Autodiff;
@@ -14214,8 +14215,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var outputShape = input.Shape.ToArray();
         outputShape[actualDim] = halfSize;
 
-        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
-        var outputData = new T[input.Length / 2];
+        var inputOrig = input;
+        var src = input.IsContiguous ? input : input.Contiguous();
 
         int innerSize = 1;
         for (int i = actualDim + 1; i < input.Rank; i++)
@@ -14226,7 +14227,92 @@ public partial class CpuEngine : ITensorLevelEngine
             outerSize *= input._shape[i];
 
         // SwiGLU: a * (b * sigmoid(b))
-        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, outerSize, (long)input.Length, outer =>
+        if (typeof(T) == typeof(float))
+        {
+            var resultF = AutoTensorCache.RentOrAllocate<T>(outputShape);
+            using var keepIn = new KeepAliveScope(src);
+            using var pinIn = src.ReadOnlyDataUnmarked.Pin();
+            using var keepOut = new KeepAliveScope(resultF);
+            using var pinOut = resultF.DataUnmarked.Pin();
+            unsafe
+            {
+                float* pIn = (float*)pinIn.Pointer;
+                float* pOut = (float*)pinOut.Pointer;
+                if (outerSize == 1 && innerSize == 1)
+                {
+                    Simd.FusedKernels.SwiGluUnsafe(pIn, pIn + halfSize, pOut, halfSize);
+                }
+                else
+                {
+                    IntPtr ipIn = (IntPtr)pIn;
+                    IntPtr ipOut = (IntPtr)pOut;
+                    int ds = dimSize, hs = halfSize, ins = innerSize;
+                    AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, outerSize, (long)src.Length, [MethodImpl(Hot)] (outer) =>
+                    {
+                        float* inBase = (float*)ipIn + outer * ds * ins;
+                        float* outBase = (float*)ipOut + outer * hs * ins;
+                        if (ins == 1)
+                        {
+                            Simd.FusedKernels.SwiGluUnsafe(inBase, inBase + hs, outBase, hs);
+                        }
+                        else
+                        {
+                            int bOffset = hs * ins;
+                            for (int h = 0; h < hs; h++)
+                            {
+                                int hOff = h * ins;
+                                Simd.FusedKernels.SwiGluUnsafe(inBase + hOff, inBase + bOffset + hOff, outBase + hOff, ins);
+                            }
+                        }
+                    });
+                }
+            }
+
+            DifferentiableOps.RecordUnary("SwiGLU", resultF, inputOrig, BackwardFunctions<T>.SwiGLUBackward,
+                new object[] { actualDim });
+            return resultF;
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            var resultD = AutoTensorCache.RentOrAllocate<T>(outputShape);
+            using var keepIn = new KeepAliveScope(src);
+            using var pinIn = src.ReadOnlyDataUnmarked.Pin();
+            using var keepOut = new KeepAliveScope(resultD);
+            using var pinOut = resultD.DataUnmarked.Pin();
+            unsafe
+            {
+                IntPtr ipIn = (IntPtr)pinIn.Pointer;
+                IntPtr ipOut = (IntPtr)pinOut.Pointer;
+                int ds = dimSize, hs = halfSize, ins = innerSize;
+                AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, outerSize, (long)src.Length, [MethodImpl(Hot)] (outer) =>
+                {
+                    double* inBase = (double*)ipIn + outer * ds * ins;
+                    double* outBase = (double*)ipOut + outer * hs * ins;
+                    int bOffset = hs * ins;
+                    for (int h = 0; h < hs; h++)
+                    {
+                        int hOff = h * ins;
+                        for (int inner = 0; inner < ins; inner++)
+                        {
+                            double a = inBase[hOff + inner];
+                            double b = inBase[bOffset + hOff + inner];
+                            double sig = 1.0 / (1.0 + Math.Exp(-b));
+                            outBase[hOff + inner] = a * (b * sig);
+                        }
+                    }
+                });
+            }
+
+            DifferentiableOps.RecordUnary("SwiGLU", resultD, inputOrig, BackwardFunctions<T>.SwiGLUBackward,
+                new object[] { actualDim });
+            return resultD;
+        }
+
+        var inputData = ReadOnlyKernelArray.Of(src.ReadFlattened());
+        var outputData = new T[src.Length / 2];
+
+        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, outerSize, (long)src.Length, outer =>
         {
             for (int h = 0; h < halfSize; h++)
             {
@@ -14248,7 +14334,7 @@ public partial class CpuEngine : ITensorLevelEngine
         });
 
         var result = TensorAllocator.Rent<T>(outputShape, outputData);
-        DifferentiableOps.RecordUnary("SwiGLU", result, input, BackwardFunctions<T>.SwiGLUBackward,
+        DifferentiableOps.RecordUnary("SwiGLU", result, inputOrig, BackwardFunctions<T>.SwiGLUBackward,
             new object[] { actualDim });
         return result;
     }
@@ -31330,66 +31416,140 @@ public partial class CpuEngine : ITensorLevelEngine
         var src = input.IsContiguous ? input : input.Contiguous();
         int total = src.Length;
         int rows = total / headDim;
-        var outArr = new T[total];
+
+        var outShape = new int[rank];
+        for (int i = 0; i < rank; i++) outShape[i] = input._shape[i];
 
         // Matches the fused rope_interleaved kernel exactly (GPT-J / GGML interleaving): row r sits at sequence
         // position startPosition + (r % seqLen); pair (2i, 2i+1) rotates by the angle cached at [pos, i].
-        // Primitive fast paths cast to float/double and rotate with direct arithmetic (no INumericOperations<T>
-        // virtual dispatch), parallelized over rows — this is called per-token per-layer per-step on every
-        // LLaMA-style decoder, so the generic path was a measurable inference tax.
+        // AVX2+FMA fast paths use VFMADDSUB (even lanes: xEven*c - xOdd*s; odd lanes: xOdd*c + xEven*s) to
+        // rotate 4 float pairs (8 floats) or 2 double pairs (4 doubles) per instruction without deinterleaving.
         if (typeof(T) == typeof(float))
         {
-            using var fInLease = src.LeaseReadMemory();
-            var fIn = (float[])(object)ReadOnlyKernelArray.Of(fInLease.Memory);
-            using var fCosLease = cos.LeaseReadMemory();
-            var fCos = (float[])(object)ReadOnlyKernelArray.Of(fCosLease.Memory);
-            using var fSinLease = sin.LeaseReadMemory();
-            var fSin = (float[])(object)ReadOnlyKernelArray.Of(fSinLease.Memory);
-            var fOut = (float[])(object)outArr;
-            int hd = headDim, half = halfDim, sl = seqLen, sp = startPosition;
-            CpuParallelSettings.ParallelForOrSerial(0, rows, total, [MethodImpl(Hot)] (row) =>
+            var cosC = cos.IsContiguous ? cos : cos.Contiguous();
+            var sinC = sin.IsContiguous ? sin : sin.Contiguous();
+            var resultF = AutoTensorCache.RentOrAllocate<T>(outShape);
+            using var keepIn = new KeepAliveScope(src);
+            using var pinIn = src.ReadOnlyDataUnmarked.Pin();
+            using var keepCos = new KeepAliveScope(cosC);
+            using var pinCos = cosC.ReadOnlyDataUnmarked.Pin();
+            using var keepSin = new KeepAliveScope(sinC);
+            using var pinSin = sinC.ReadOnlyDataUnmarked.Pin();
+            using var keepOut = new KeepAliveScope(resultF);
+            using var pinOut = resultF.DataUnmarked.Pin();
+            unsafe
             {
-                int pos = sp + (row % sl);
-                int baseIdx = row * hd;
-                int cacheBase = pos * half;
-                for (int i = 0; i < half; i++)
+                IntPtr ipIn = (IntPtr)pinIn.Pointer;
+                IntPtr ipCos = (IntPtr)pinCos.Pointer;
+                IntPtr ipSin = (IntPtr)pinSin.Pointer;
+                IntPtr ipOut = (IntPtr)pinOut.Pointer;
+                int hd = headDim, half = halfDim, sl = seqLen, sp = startPosition;
+                CpuParallelSettings.ParallelForOrSerial(0, rows, total, [MethodImpl(Hot)] (row) =>
                 {
-                    float c = fCos[cacheBase + i];
-                    float sn = fSin[cacheBase + i];
-                    float xEven = fIn[baseIdx + 2 * i];
-                    float xOdd = fIn[baseIdx + 2 * i + 1];
-                    fOut[baseIdx + 2 * i] = xEven * c - xOdd * sn;
-                    fOut[baseIdx + 2 * i + 1] = xEven * sn + xOdd * c;
-                }
-            });
+                    int pos = sp + (sl == 1 ? 0 : row % sl);
+                    float* pRowIn = (float*)ipIn + row * hd;
+                    float* pRowOut = (float*)ipOut + row * hd;
+                    float* pRowCos = (float*)ipCos + pos * half;
+                    float* pRowSin = (float*)ipSin + pos * half;
+                    int i = 0;
+#if NET8_0_OR_GREATER
+                    if (Avx2.IsSupported && Fma.IsSupported && half >= 4)
+                    {
+                        int simdHalf = half & ~3;
+                        for (; i < simdHalf; i += 4)
+                        {
+                            var x = Avx.LoadVector256(pRowIn + (i << 1));
+                            var xSwap = Avx.Permute(x, 0b10_11_00_01);
+                            var c4 = Sse.LoadVector128(pRowCos + i);
+                            var s4 = Sse.LoadVector128(pRowSin + i);
+                            var cDup = Vector256.Create(Sse.UnpackLow(c4, c4), Sse.UnpackHigh(c4, c4));
+                            var sDup = Vector256.Create(Sse.UnpackLow(s4, s4), Sse.UnpackHigh(s4, s4));
+                            var rot = Fma.MultiplyAddSubtract(x, cDup, Avx.Multiply(xSwap, sDup));
+                            Avx.Store(pRowOut + (i << 1), rot);
+                        }
+                    }
+#endif
+                    for (; i < half; i++)
+                    {
+                        float c = pRowCos[i];
+                        float sn = pRowSin[i];
+                        float xEven = pRowIn[2 * i];
+                        float xOdd = pRowIn[2 * i + 1];
+                        pRowOut[2 * i] = xEven * c - xOdd * sn;
+                        pRowOut[2 * i + 1] = xEven * sn + xOdd * c;
+                    }
+                });
+            }
+
+            DifferentiableOps.RecordIfActive("ApplyRoPEInterleaved", resultF, new[] { input },
+                BackwardFunctions<T>.ApplyRoPEInterleavedBackward,
+                new object[] { cos, sin, startPosition });
+            return resultF;
         }
         else if (typeof(T) == typeof(double))
         {
-            using var dInLease = src.LeaseReadMemory();
-            var dIn = (double[])(object)ReadOnlyKernelArray.Of(dInLease.Memory);
-            using var dCosLease = cos.LeaseReadMemory();
-            var dCos = (double[])(object)ReadOnlyKernelArray.Of(dCosLease.Memory);
-            using var dSinLease = sin.LeaseReadMemory();
-            var dSin = (double[])(object)ReadOnlyKernelArray.Of(dSinLease.Memory);
-            var dOut = (double[])(object)outArr;
-            int hd = headDim, half = halfDim, sl = seqLen, sp = startPosition;
-            CpuParallelSettings.ParallelForOrSerial(0, rows, total, [MethodImpl(Hot)] (row) =>
+            var cosC = cos.IsContiguous ? cos : cos.Contiguous();
+            var sinC = sin.IsContiguous ? sin : sin.Contiguous();
+            var resultD = AutoTensorCache.RentOrAllocate<T>(outShape);
+            using var keepIn = new KeepAliveScope(src);
+            using var pinIn = src.ReadOnlyDataUnmarked.Pin();
+            using var keepCos = new KeepAliveScope(cosC);
+            using var pinCos = cosC.ReadOnlyDataUnmarked.Pin();
+            using var keepSin = new KeepAliveScope(sinC);
+            using var pinSin = sinC.ReadOnlyDataUnmarked.Pin();
+            using var keepOut = new KeepAliveScope(resultD);
+            using var pinOut = resultD.DataUnmarked.Pin();
+            unsafe
             {
-                int pos = sp + (row % sl);
-                int baseIdx = row * hd;
-                int cacheBase = pos * half;
-                for (int i = 0; i < half; i++)
+                IntPtr ipIn = (IntPtr)pinIn.Pointer;
+                IntPtr ipCos = (IntPtr)pinCos.Pointer;
+                IntPtr ipSin = (IntPtr)pinSin.Pointer;
+                IntPtr ipOut = (IntPtr)pinOut.Pointer;
+                int hd = headDim, half = halfDim, sl = seqLen, sp = startPosition;
+                CpuParallelSettings.ParallelForOrSerial(0, rows, total, [MethodImpl(Hot)] (row) =>
                 {
-                    double c = dCos[cacheBase + i];
-                    double sn = dSin[cacheBase + i];
-                    double xEven = dIn[baseIdx + 2 * i];
-                    double xOdd = dIn[baseIdx + 2 * i + 1];
-                    dOut[baseIdx + 2 * i] = xEven * c - xOdd * sn;
-                    dOut[baseIdx + 2 * i + 1] = xEven * sn + xOdd * c;
-                }
-            });
+                    int pos = sp + (sl == 1 ? 0 : row % sl);
+                    double* pRowIn = (double*)ipIn + row * hd;
+                    double* pRowOut = (double*)ipOut + row * hd;
+                    double* pRowCos = (double*)ipCos + pos * half;
+                    double* pRowSin = (double*)ipSin + pos * half;
+                    int i = 0;
+#if NET8_0_OR_GREATER
+                    if (Avx2.IsSupported && Fma.IsSupported && half >= 2)
+                    {
+                        int simdHalf = half & ~1;
+                        for (; i < simdHalf; i += 2)
+                        {
+                            var x = Avx.LoadVector256(pRowIn + (i << 1));
+                            var xSwap = Avx.Permute(x, 0b0101);
+                            var c2 = Sse2.LoadVector128(pRowCos + i);
+                            var s2 = Sse2.LoadVector128(pRowSin + i);
+                            var cDup = Vector256.Create(Sse2.UnpackLow(c2, c2), Sse2.UnpackHigh(c2, c2));
+                            var sDup = Vector256.Create(Sse2.UnpackLow(s2, s2), Sse2.UnpackHigh(s2, s2));
+                            var rot = Fma.MultiplyAddSubtract(x, cDup, Avx.Multiply(xSwap, sDup));
+                            Avx.Store(pRowOut + (i << 1), rot);
+                        }
+                    }
+#endif
+                    for (; i < half; i++)
+                    {
+                        double c = pRowCos[i];
+                        double sn = pRowSin[i];
+                        double xEven = pRowIn[2 * i];
+                        double xOdd = pRowIn[2 * i + 1];
+                        pRowOut[2 * i] = xEven * c - xOdd * sn;
+                        pRowOut[2 * i + 1] = xEven * sn + xOdd * c;
+                    }
+                });
+            }
+
+            DifferentiableOps.RecordIfActive("ApplyRoPEInterleaved", resultD, new[] { input },
+                BackwardFunctions<T>.ApplyRoPEInterleavedBackward,
+                new object[] { cos, sin, startPosition });
+            return resultD;
         }
-        else
+
+        var outArr = new T[total];
         {
             using var inSpanLease = src.Lease();
             var inSpan = inSpanLease.Span;
@@ -31415,8 +31575,6 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        var outShape = new int[rank];
-        for (int i = 0; i < rank; i++) outShape[i] = input._shape[i];
         var result = new Tensor<T>(outArr, outShape);
 
         // RoPE is an orthogonal rotation, so it is differentiable: record on the tape (when active) with an
@@ -31559,67 +31717,74 @@ public partial class CpuEngine : ITensorLevelEngine
         int featureSize = gamma.Length;
         var inputData = ReadOnlyKernelArray.Of(input.ReadRealized());
         var gammaData = ReadOnlyKernelArray.Of(gamma.ReadRealized());
-        var rmsData = new T[batchSize];
-        var outputData = new T[batchSize * featureSize];
 
-        // Primitive fast paths: direct float/double arithmetic, no
-        // INumericOperations<T> virtual dispatch. Used by every LLaMA-style
-        // transformer block — gets called per-token per-layer per-step.
-        // The backward (RMSNormBackward) already had these primitive branches;
-        // forward stayed generic, paying ~20× the cost per element on AVX2
-        // hosts vs the cast-to-primitive variant.
+        // SIMD-accelerated float/double fast paths using 4-way FMA sum-of-squares and vectorized normalize+scale.
         if (typeof(T) == typeof(float))
         {
             var fInput = (float[])(object)inputData;
             var fGamma = (float[])(object)gammaData;
-            var fRms = (float[])(object)rmsData;
-            var fOutput = (float[])(object)outputData;
+            var rmsTensorF = AutoTensorCache.RentOrAllocate<T>(batchShape);
+            var outTensorF = AutoTensorCache.RentOrAllocate<T>(input._shape);
+            using var keepRms = new KeepAliveScope(rmsTensorF);
+            using var keepOut = new KeepAliveScope(outTensorF);
+            var fRms = (float[])(object)rmsTensorF.GetDataArrayUnmarked();
+            var fOutput = (float[])(object)outTensorF.GetDataArrayUnmarked();
             float fEps = (float)epsilon;
             int fs = featureSize;
             float invFs = 1f / fs;
 
-            CpuParallelSettings.ParallelForOrSerial(0, batchSize, outputData.Length, [MethodImpl(Hot)] (b) =>
+            if (batchSize == 1)
             {
-                int offset = b * fs;
-                float sumSq = 0f;
-                for (int f = 0; f < fs; f++)
+                RmsNormForwardFloatRow(fInput, 0, fGamma, 0, fOutput, 0, fRms, 0, fs, invFs, fEps);
+            }
+            else
+            {
+                CpuParallelSettings.ParallelForOrSerial(0, batchSize, fOutput.Length, [MethodImpl(Hot)] (b) =>
                 {
-                    float val = fInput[offset + f];
-                    sumSq += val * val;
-                }
-                float rmsVal = MathF.Sqrt(sumSq * invFs + fEps);
-                fRms[b] = rmsVal;
-                float invRms = 1f / rmsVal;
-                for (int f = 0; f < fs; f++)
-                    fOutput[offset + f] = fGamma[f] * (fInput[offset + f] * invRms);
-            });
+                    RmsNormForwardFloatRow(fInput, b * fs, fGamma, 0, fOutput, b * fs, fRms, b, fs, invFs, fEps);
+                });
+            }
+
+            rms = rmsTensorF;
+            DifferentiableOps.RecordIfActive("RMSNorm", outTensorF, new[] { inputOrig, gamma },
+                BackwardFunctions<T>.RMSNormBackward, new object[] { rms, epsilon });
+            AutoTracer.RecordOp("RMSNorm", outTensorF, eng => outTensorF);
+            return outTensorF;
         }
         else if (typeof(T) == typeof(double))
         {
             var dInput = (double[])(object)inputData;
             var dGamma = (double[])(object)gammaData;
-            var dRms = (double[])(object)rmsData;
-            var dOutput = (double[])(object)outputData;
+            var rmsTensorD = AutoTensorCache.RentOrAllocate<T>(batchShape);
+            var outTensorD = AutoTensorCache.RentOrAllocate<T>(input._shape);
+            using var keepRms = new KeepAliveScope(rmsTensorD);
+            using var keepOut = new KeepAliveScope(outTensorD);
+            var dRms = (double[])(object)rmsTensorD.GetDataArrayUnmarked();
+            var dOutput = (double[])(object)outTensorD.GetDataArrayUnmarked();
             int fs = featureSize;
             double invFs = 1.0 / fs;
 
-            CpuParallelSettings.ParallelForOrSerial(0, batchSize, outputData.Length, [MethodImpl(Hot)] (b) =>
+            if (batchSize == 1)
             {
-                int offset = b * fs;
-                double sumSq = 0.0;
-                for (int f = 0; f < fs; f++)
+                RmsNormForwardDoubleRow(dInput, 0, dGamma, 0, dOutput, 0, dRms, 0, fs, invFs, epsilon);
+            }
+            else
+            {
+                CpuParallelSettings.ParallelForOrSerial(0, batchSize, dOutput.Length, [MethodImpl(Hot)] (b) =>
                 {
-                    double val = dInput[offset + f];
-                    sumSq += val * val;
-                }
-                double rmsVal = Math.Sqrt(sumSq * invFs + epsilon);
-                dRms[b] = rmsVal;
-                double invRms = 1.0 / rmsVal;
-                for (int f = 0; f < fs; f++)
-                    dOutput[offset + f] = dGamma[f] * (dInput[offset + f] * invRms);
-            });
+                    RmsNormForwardDoubleRow(dInput, b * fs, dGamma, 0, dOutput, b * fs, dRms, b, fs, invFs, epsilon);
+                });
+            }
+
+            rms = rmsTensorD;
+            DifferentiableOps.RecordIfActive("RMSNorm", outTensorD, new[] { inputOrig, gamma },
+                BackwardFunctions<T>.RMSNormBackward, new object[] { rms, epsilon });
+            AutoTracer.RecordOp("RMSNorm", outTensorD, eng => outTensorD);
+            return outTensorD;
         }
-        else
+
+        var rmsData = new T[batchSize];
+        var outputData = new T[batchSize * featureSize];
         {
             CpuParallelSettings.ParallelForOrSerial(0, batchSize, outputData.Length, b =>
             {
