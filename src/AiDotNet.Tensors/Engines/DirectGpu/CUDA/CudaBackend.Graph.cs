@@ -134,6 +134,7 @@ public sealed partial class CudaBackend
         try
         {
             if (_captureStream == IntPtr.Zero) CreateCaptureStream();
+            PrepareGemmLibrariesForCapture();
             // cuDNN gets a handle of its own for the capture stream (cudnnCreate is not capture-safe, so before the
             // capture begins): sharing one handle between it and the compute stream made every rebind record onto the
             // other stream (see CuDnnContext.BindStream).
@@ -172,6 +173,40 @@ public sealed partial class CudaBackend
             System.Threading.Monitor.Exit(gate);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Creates, before a capture begins, the cuBLAS state a GEMM inside it would otherwise create lazily: this thread's
+    /// handle (cublasCreate, its workspace and counters are allocations, which a capture forbids: the first GEMM of a
+    /// thread inside a capture failed with an internal cuBLAS error and invalidated the capture) and the cuBLASLt
+    /// handle. The math mode needs nothing here: TF32 and strict FP32 differ only in host-side settings
+    /// (cublasSetMathMode, the cuBLASLt compute type), which are applied per call and allowed during a capture.
+    /// A no-op once the state exists, without cuBLAS, or while the stream already captures (nothing can be created
+    /// then; the GEMM keeps its existing fallbacks).
+    /// </summary>
+    private void PrepareGemmLibrariesForCapture()
+    {
+        if (!IsCublasAvailable || IsStreamCapturing()) return;
+        try
+        {
+            using var context = PushContext();
+            _ = _cublasHandle;
+            if (UsesCublas) _ = TryGetCuBlasLt();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
+        {
+            // A capture without GEMMs must not fail on cuBLAS; one with GEMMs meets the same error inside it, as before.
+            System.Diagnostics.Trace.TraceWarning($"[CUDA] cuBLAS could not be prepared before a capture: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// <see cref="PrepareGemmLibrariesForCapture"/> for a capture begun outside this backend's capture scope (a
+    /// <see cref="AiDotNet.Tensors.Engines.Gpu.CudaGraphScope"/> on the backend's stream). Any non-CUDA backend: nothing.
+    /// </summary>
+    internal static void PrepareForExternalCapture(IDirectGpuBackend backend)
+    {
+        if (backend is CudaBackend cuda && cuda.IsAvailable) cuda.PrepareGemmLibrariesForCapture();
     }
 
     // All or nothing: a stream without its order event would pass the `_captureStream == 0` check next time and record on
