@@ -32,6 +32,7 @@ public class CompletedStepLrScheduleTests
         yield return new object[] { "sgdr", LrSchedule.CosineWarmRestarts(0.1, 7, 2, 1e-4) };
         yield return new object[] { "cosine-hold", LrSchedule.CosineAnnealing(0.1, 40, 1e-4) };
         yield return new object[] { "onecycle-lin", LrSchedule.OneCycleWithAnneal(0.1, 50, 0.3, 25, 1e4, OneCycleAnneal.Linear) };
+        yield return new object[] { "onecycle-3phase", LrSchedule.OneCycleWithAnneal(0.1, 50, 0.3, 25, 1e4, OneCycleAnneal.Cosine, threePhase: true) };
         yield return new object[] { "cyclic-exp", LrSchedule.Cyclic(1e-3, 1e-2, 6, 9, CyclicLrMode.ExponentialRange, 0.97) };
         yield return new object[] { "cyclic-tri2", LrSchedule.Cyclic(1e-3, 1e-2, 4, 4, CyclicLrMode.Triangular2) };
         yield return new object[] { "sequential", LrSchedule.Sequential(
@@ -99,6 +100,7 @@ public class CompletedStepLrScheduleTests
         Assert.Throws<ArgumentOutOfRangeException>(() => LrSchedule.NoamHoldAnnealing(1.0, 0, 0, 0.5));
         Assert.Throws<ArgumentOutOfRangeException>(() => LrSchedule.CosineWarmRestarts(1.0, 5, 0));
         Assert.Throws<ArgumentOutOfRangeException>(() => LrSchedule.OneCycleWithAnneal(1.0, 10, 1.0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => LrSchedule.OneCycleWithAnneal(1.0, 10, 0.6, threePhase: true));
         // Valid factors whose quotient overflows: the starting rate would be infinite.
         Assert.Throws<ArgumentOutOfRangeException>(() => LrSchedule.OneCycleWithAnneal(1.0, 10, 0.3, double.Epsilon, 1e4, OneCycleAnneal.Cosine));
         Assert.Throws<ArgumentOutOfRangeException>(() => LrSchedule.OneCycleWithAnneal(1.0, 10, 0.3, 1e-200, 1e-200, OneCycleAnneal.Linear));
@@ -258,5 +260,81 @@ public class CompletedStepLrScheduleTests
     private sealed class Custom : LrSchedule
     {
         public override double GetLr(int step) => 0.5;
+    }
+
+    /// <summary>
+    /// Torch reference (torch 2.15.0): <c>torch.optim.lr_scheduler.OneCycleLR(SGD, max_lr=0.1, total_steps=100,
+    /// pct_start=0.3, anneal_strategy=..., three_phase=..., div_factor=25, final_div_factor=1e4, cycle_momentum=False)</c>,
+    /// the optimizer's rate after <c>torchStep</c> calls of <c>scheduler.step()</c>. Phase ends are <c>pct_start * total - 1</c>, <c>2 * pct_start * total - 2</c> (three
+    /// phases) and <c>total - 1</c>, and the anneal strategy shapes every phase.
+    /// </summary>
+    [Theory]
+    [InlineData(OneCycleAnneal.Cosine, false, 1, 0.004281378056590748)]
+    [InlineData(OneCycleAnneal.Cosine, false, 10, 0.029516394846410082)]
+    [InlineData(OneCycleAnneal.Cosine, false, 29, 0.1)]
+    [InlineData(OneCycleAnneal.Cosine, false, 45, 0.08765362268588736)]
+    [InlineData(OneCycleAnneal.Cosine, false, 59, 0.06112620219362893)]
+    [InlineData(OneCycleAnneal.Cosine, false, 60, 0.05892800902855288)]
+    [InlineData(OneCycleAnneal.Cosine, false, 80, 0.017103395290759566)]
+    [InlineData(OneCycleAnneal.Cosine, false, 98, 5.07464715475788e-05)]
+    [InlineData(OneCycleAnneal.Cosine, false, 99, 4e-07)]
+    [InlineData(OneCycleAnneal.Cosine, true, 1, 0.004281378056590748)]
+    [InlineData(OneCycleAnneal.Cosine, true, 10, 0.029516394846410082)]
+    [InlineData(OneCycleAnneal.Cosine, true, 29, 0.1)]
+    [InlineData(OneCycleAnneal.Cosine, true, 45, 0.044234464165467294)]
+    [InlineData(OneCycleAnneal.Cosine, true, 59, 0.003994132189207244)]
+    [InlineData(OneCycleAnneal.Cosine, true, 60, 0.003976563191475942)]
+    [InlineData(OneCycleAnneal.Cosine, true, 80, 0.0017708560858882788)]
+    [InlineData(OneCycleAnneal.Cosine, true, 98, 6.267810792755866e-06)]
+    [InlineData(OneCycleAnneal.Cosine, true, 99, 4e-07)]
+    [InlineData(OneCycleAnneal.Linear, false, 1, 0.007310344827586207)]
+    [InlineData(OneCycleAnneal.Linear, false, 10, 0.037103448275862067)]
+    [InlineData(OneCycleAnneal.Linear, false, 29, 0.1)]
+    [InlineData(OneCycleAnneal.Linear, false, 45, 0.07714294857142857)]
+    [InlineData(OneCycleAnneal.Linear, false, 59, 0.05714302857142858)]
+    [InlineData(OneCycleAnneal.Linear, false, 60, 0.05571446285714286)]
+    [InlineData(OneCycleAnneal.Linear, false, 80, 0.027143148571428577)]
+    [InlineData(OneCycleAnneal.Linear, false, 98, 0.0014289657142857043)]
+    [InlineData(OneCycleAnneal.Linear, false, 99, 3.999999999976245e-07)]
+    [InlineData(OneCycleAnneal.Linear, true, 1, 0.007310344827586207)]
+    [InlineData(OneCycleAnneal.Linear, true, 10, 0.037103448275862067)]
+    [InlineData(OneCycleAnneal.Linear, true, 29, 0.1)]
+    [InlineData(OneCycleAnneal.Linear, true, 45, 0.047034482758620696)]
+    [InlineData(OneCycleAnneal.Linear, true, 59, 0.003902448780487805)]
+    [InlineData(OneCycleAnneal.Linear, true, 60, 0.00380489756097561)]
+    [InlineData(OneCycleAnneal.Linear, true, 80, 0.0018538731707317072)]
+    [InlineData(OneCycleAnneal.Linear, true, 98, 9.795121951219551e-05)]
+    [InlineData(OneCycleAnneal.Linear, true, 99, 4.0000000000022656e-07)]
+    public void OneCycleWithAnneal_MatchesTorchOneCycleLR(OneCycleAnneal anneal, bool threePhase, int torchStep, double expected)
+    {
+        var schedule = LrSchedule.OneCycleWithAnneal(0.1, 100, 0.3, 25, 1e4, anneal, threePhase);
+        // step N runs at the rate after N - 1 completed steps, i.e. torch's rate after N - 1 calls of step()
+        Assert.Equal(expected, schedule.GetLr(torchStep + 1), 12);
+    }
+
+    [Fact]
+    public void OneCycleWithAnneal_LegacyTwoIntCheckpoint_ResumesItsSavedTrajectory()
+    {
+        // Written by the earlier schedule: warmup over (int)(100 * 0.3) = 30 completed steps, linear, anneal to 100.
+        var legacy = new FusedLrScheduleCheckpoint(FusedLrScheduleKind.OneCycleWithAnneal,
+            new[] { 0.1, 0.3, 25.0, 1e4 }, new[] { 100, (int)OneCycleAnneal.Cosine }).ToSchedule();
+        double initial = 0.1 / 25;
+        Assert.Equal(initial + (0.1 - initial) * (10.0 / 30), legacy.GetLr(11), 15);
+        Assert.Equal(0.1, legacy.GetLr(31), 15);
+
+        var recaptured = legacy.TryCaptureCheckpoint();
+        Assert.NotNull(recaptured);
+        if (recaptured is null) return;
+        Assert.Equal(2, recaptured.Ints.Length);
+    }
+
+    [Fact]
+    public void OneCycleWithAnneal_ThreePhase_LargeTotal_DoesNotOverflow()
+    {
+        var schedule = LrSchedule.OneCycleWithAnneal(1.0, 1_500_000_000, 0.5, 25, 1e4, OneCycleAnneal.Linear, threePhase: true);
+        // 1e9 completed steps is past the peak (749,999,999) and before the return end (1,499,999,998): middle phase
+        double peakEnd = 1_500_000_000 * 0.5 - 1, returnEnd = 2.0 * 1_500_000_000 * 0.5 - 2;
+        double expected = (1.0 / 25 - 1.0) * ((1_000_000_000 - peakEnd) / (returnEnd - peakEnd)) + 1.0;
+        Assert.Equal(expected, schedule.GetLr(1_000_000_001), 12);
     }
 }
