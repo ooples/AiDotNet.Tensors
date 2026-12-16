@@ -4225,7 +4225,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     /// <summary>The cuBLASLt GEMM of <see cref="TryLtMatmulColumnMajor"/> itself.</summary>
     private bool TryLtMatmulCore(bool transA, bool transB, int m, int n, int k,
-        IntPtr a, int lda, IntPtr b, int ldb, IntPtr d, int ldd, float alpha, float beta, int autocastCompute = -1)
+        IntPtr a, int lda, IntPtr b, int ldb, IntPtr d, int ldd, float alpha, float beta,
+        int autocastCompute = -1, int inputType = CuBlasNative.CUDA_R_32F)
     {
         // cuBLASLt is part of cuBLAS: a caller that opted out of it (TensorCodecOptions.UseCublas) gets the generated kernels.
         if (!UsesCublas || !CurrentCublasHasWorkspace) return false;
@@ -4233,14 +4234,21 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (lt is null || _threadCublas?.Value?.Workspace is not { } workspace) return false;
         // The classic handle's fp32 mode: TF32 tensor cores where the init chose them (Ampere+) unless determinism
         // asks for strict fp32, which is what PEDANTIC gives the classic handle.
-        // Under matmul autocast the scope's compute type (CUBLAS_COMPUTE_32F_FAST_16F / _16BF).
+        // Under matmul autocast the scope's compute type (CUBLAS_COMPUTE_32F_FAST_16F / _16BF), or CUBLAS_COMPUTE_32F
+        // when operands were cast to 16-bit (CUDA_R_16BF / CUDA_R_16F) with FP32 accumulation.
         // An autocast route passes the compute type of the state it read (autocastCompute), not a second read of it.
         if (autocastCompute < 0) autocastCompute = GemmAutocastComputeType;
         var compute = autocastCompute is int autocast and not 0 ? (CublasComputeType)autocast
             : ResolveDesiredGemmMathMode() == CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH
                 ? CublasComputeType.Float32FastTf32 : CublasComputeType.Float32;
+        var ltInputType = inputType switch
+        {
+            CuBlasNative.CUDA_R_16BF => CublasDataType.BFloat16,
+            CuBlasNative.CUDA_R_16F => CublasDataType.Float16,
+            _ => CublasDataType.Float32,
+        };
         return lt.TryMatmulColumnMajor(transA, transB, m, n, k, a, lda, b, ldb, d, ldd, alpha, beta, compute,
-            workspace.Handle, (ulong)CublasWorkspaceFloats * sizeof(float), _stream) == CublasStatus.Success;
+            workspace.Handle, (ulong)CublasWorkspaceFloats * sizeof(float), _stream, ltInputType) == CublasStatus.Success;
     }
 
     /// <summary>One FP32 cuBLASLt GEMM (D = op(A) op(B), column-major) through <paramref name="lt"/>, for tests.</summary>

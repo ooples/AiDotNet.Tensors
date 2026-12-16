@@ -138,7 +138,8 @@ public sealed class CuBlasLtMatmul : IDisposable
         bool transA, bool transB, int m, int n, int k,
         IntPtr a, int lda, IntPtr b, int ldb, IntPtr d, int ldd,
         float alpha, float beta, CublasComputeType computeType,
-        IntPtr workspace, ulong workspaceSizeInBytes, IntPtr stream)
+        IntPtr workspace, ulong workspaceSizeInBytes, IntPtr stream,
+        CublasDataType inputType = CublasDataType.Float32)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(CuBlasLtMatmul));
         IntPtr opDesc = IntPtr.Zero, aDesc = IntPtr.Zero, bDesc = IntPtr.Zero, dDesc = IntPtr.Zero;
@@ -150,15 +151,15 @@ public sealed class CuBlasLtMatmul : IDisposable
             if ((status = SetAttrStatus(opDesc, CublasLtMatmulDescAttributes.TransA, ref tA)) != CublasStatus.Success
                 || (status = SetAttrStatus(opDesc, CublasLtMatmulDescAttributes.TransB, ref tB)) != CublasStatus.Success)
                 return status;
-            if ((status = CuBlasLtNative.cublasLtMatrixLayoutCreate(out aDesc, CublasDataType.Float32,
+            if ((status = CuBlasLtNative.cublasLtMatrixLayoutCreate(out aDesc, inputType,
                     (ulong)(transA ? k : m), (ulong)(transA ? m : k), lda)) != CublasStatus.Success
-                || (status = CuBlasLtNative.cublasLtMatrixLayoutCreate(out bDesc, CublasDataType.Float32,
+                || (status = CuBlasLtNative.cublasLtMatrixLayoutCreate(out bDesc, inputType,
                     (ulong)(transB ? n : k), (ulong)(transB ? k : n), ldb)) != CublasStatus.Success
                 || (status = CuBlasLtNative.cublasLtMatrixLayoutCreate(out dDesc, CublasDataType.Float32,
                     (ulong)m, (ulong)n, ldd)) != CublasStatus.Success)
                 return status;
             var key = new LtProblem(transA, transB, m, n, k, lda, ldb, ldd, computeType, workspaceSizeInBytes,
-                GpuDeterminism.IsActive);
+                GpuDeterminism.IsActive, inputType);
             // The lock covers the lookup and the insert only. Measuring a new problem times up to eight candidates on
             // the device, tens of milliseconds on a large GEMM, and holding the lock across it stalled every other
             // thread's GEMM -- including those whose problems were already cached. Two threads that meet the same new
@@ -202,7 +203,8 @@ public sealed class CuBlasLtMatmul : IDisposable
 
     // Deterministic is part of the key because the choice can differ by mode: see ChooseAlgorithm's fallback.
     private readonly record struct LtProblem(bool TransA, bool TransB, int M, int N, int K, int Lda, int Ldb, int Ldd,
-        CublasComputeType ComputeType, ulong WorkspaceBytes, bool Deterministic);
+        CublasComputeType ComputeType, ulong WorkspaceBytes, bool Deterministic,
+        CublasDataType InputType = CublasDataType.Float32);
 
     // The algorithm chosen for each problem: choosing is host (and, when measured, device) work, and one fixed choice
     // per problem is what keeps a process's results reproducible.
@@ -240,12 +242,19 @@ public sealed class CuBlasLtMatmul : IDisposable
         return (int)Math.Min(int.MaxValue, ((long)x + step - 1) / step * step);
     }
 
+    private static int InputAlignmentElements(CublasDataType inputType)
+        => inputType is CublasDataType.Float16 or CublasDataType.BFloat16 ? 8 : 4;
+
+    private static ulong InputElementBytes(CublasDataType inputType)
+        => inputType is CublasDataType.Float16 or CublasDataType.BFloat16 ? 2UL : sizeof(float);
+
     private static LtProblem TuningClass(in LtProblem p)
     {
-        int align = (p.Lda % 4 == 0 ? 1 : 0) | (p.Ldb % 4 == 0 ? 2 : 0) | (p.Ldd % 4 == 0 ? 4 : 0);
+        int inputAlign = InputAlignmentElements(p.InputType);
+        int align = (p.Lda % inputAlign == 0 ? 1 : 0) | (p.Ldb % inputAlign == 0 ? 2 : 0) | (p.Ldd % 4 == 0 ? 4 : 0);
         return new LtProblem(p.TransA, p.TransB, TuningBucket(p.M), TuningBucket(p.N), TuningBucket(p.K),
             TuningBucket(p.Lda), TuningBucket(p.Ldb), unchecked(TuningBucket(p.Ldd) * 8 + align), p.ComputeType, p.WorkspaceBytes,
-            p.Deterministic);
+            p.Deterministic, p.InputType);
     }
 
     /// <summary>The operands of the call that first meets a problem, for timing the heuristic's candidates on it.</summary>
@@ -281,7 +290,8 @@ public sealed class CuBlasLtMatmul : IDisposable
     {
         ulong version = CuBlasLtNative.cublasLtGetVersion().ToUInt64();
         // "-class": the record is a tuning class's (TuningClass), not one exact problem's as before.
-        var id = new Helpers.Autotune.KernelId("cublaslt-sgemm-class", $"{DeviceIdentity}-lt{version}-{p.ComputeType}");
+        string inputTag = p.InputType == CublasDataType.Float32 ? string.Empty : "-i" + p.InputType;
+        var id = new Helpers.Autotune.KernelId("cublaslt-sgemm-class", $"{DeviceIdentity}-lt{version}-{p.ComputeType}{inputTag}");
         var shape = new Helpers.Autotune.ShapeProfile(p.TransA ? 1 : 0, p.TransB ? 1 : 0, p.M, p.N, p.K, p.Lda, p.Ldb, p.Ldd,
             checked((int)(p.WorkspaceBytes >> 10)));
         return (id, shape);
@@ -397,13 +407,13 @@ public sealed class CuBlasLtMatmul : IDisposable
     /// A leading dimension of a class's grid problem: the class's rounded-up value, at least the grid problem's rows,
     /// with the source problem's four-float alignment kept (the heuristic's candidates depend on it).
     /// </summary>
-    internal static int GridLeadingDimension(int ld, int gridRows)
+    internal static int GridLeadingDimension(int ld, int gridRows, int alignment = 4)
     {
         // In long so a capped class (TuningBucket) cannot overflow; a result past int.MaxValue is returned as -1, which
         // TimeGridProblem treats as a grid problem it cannot set up.
         long g = Math.Max(TuningBucket(ld), gridRows);
-        if (ld % 4 == 0) g = (g + 3) / 4 * 4;
-        else if (g % 4 == 0) g++;
+        if (ld % alignment == 0) g = (g + alignment - 1) / alignment * alignment;
+        else if (g % alignment == 0) g++;
         return g > int.MaxValue ? -1 : (int)g;
     }
 
@@ -422,16 +432,18 @@ public sealed class CuBlasLtMatmul : IDisposable
         int m = TuningBucket(p.M), n = TuningBucket(p.N), k = TuningBucket(p.K);
         int rowsA = p.TransA ? k : m, colsA = p.TransA ? m : k;
         int rowsB = p.TransB ? n : k, colsB = p.TransB ? k : n;
-        int lda = GridLeadingDimension(p.Lda, rowsA), ldb = GridLeadingDimension(p.Ldb, rowsB);
+        int inputAlign = InputAlignmentElements(p.InputType);
+        int lda = GridLeadingDimension(p.Lda, rowsA, inputAlign), ldb = GridLeadingDimension(p.Ldb, rowsB, inputAlign);
         int ldd = GridLeadingDimension(p.Ldd, m);
         if (lda < 0 || ldb < 0 || ldd < 0) return false;
-        ulong bytesA = (ulong)lda * (ulong)colsA * sizeof(float), bytesB = (ulong)ldb * (ulong)colsB * sizeof(float);
+        ulong inputBytes = InputElementBytes(p.InputType);
+        ulong bytesA = (ulong)lda * (ulong)colsA * inputBytes, bytesB = (ulong)ldb * (ulong)colsB * inputBytes;
         IntPtr aDesc = IntPtr.Zero, bDesc = IntPtr.Zero, dDesc = IntPtr.Zero, a = IntPtr.Zero, b = IntPtr.Zero;
         try
         {
-            if (CuBlasLtNative.cublasLtMatrixLayoutCreate(out aDesc, CublasDataType.Float32, (ulong)rowsA, (ulong)colsA, lda)
+            if (CuBlasLtNative.cublasLtMatrixLayoutCreate(out aDesc, p.InputType, (ulong)rowsA, (ulong)colsA, lda)
                     != CublasStatus.Success
-                || CuBlasLtNative.cublasLtMatrixLayoutCreate(out bDesc, CublasDataType.Float32, (ulong)rowsB, (ulong)colsB, ldb)
+                || CuBlasLtNative.cublasLtMatrixLayoutCreate(out bDesc, p.InputType, (ulong)rowsB, (ulong)colsB, ldb)
                     != CublasStatus.Success
                 || CuBlasLtNative.cublasLtMatrixLayoutCreate(out dDesc, CublasDataType.Float32, (ulong)m, (ulong)n, ldd)
                     != CublasStatus.Success)

@@ -218,6 +218,8 @@ public sealed partial class WebGpuBackend
     {
         // Matmul autocast: under an open scope the operands are rounded to its 16-bit type first.
         using var autocast = _gemmAutocast.Round(this, ref A, (long)M * K, ref B, (long)K * N);
+        if (TryServingDecodeGemv(A, B, C, M, N, K, transB: false, alpha, beta))
+            return;
         GemmAsync(A, B, C, M, N, K, alpha, beta).GetAwaiter().GetResult();
     }
 
@@ -233,6 +235,8 @@ public sealed partial class WebGpuBackend
     {
         // Matmul autocast: under an open scope the operands are rounded to its 16-bit type first.
         using var autocast = _gemmAutocast.Round(this, ref A, (long)M * K, ref B, (long)K * N);
+        if (TryServingDecodeGemv(A, B, C, M, N, K, transB: true, alpha, beta))
+            return;
         // Routes through the WGSL gemm_transposed_simple kernel which
         // reads B with the [N, K] index pattern — no materialized
         // transpose copy.

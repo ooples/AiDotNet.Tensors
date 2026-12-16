@@ -97,7 +97,11 @@ public sealed partial class HipBackend : IGatedDeltaNetBackwardBackend, IGatedDe
         => LaunchResidentUnary("reglu_forward", input, output, outerSize, halfDim, outerSize * halfDim);
 
     public void SwiGluForward(IGpuBuffer input, IGpuBuffer output, int outerSize, int halfDim)
-        => LaunchResidentUnary("swiglu_forward", input, output, outerSize, halfDim, outerSize * halfDim);
+    {
+        if (TryServingDecodeSwiGlu(input, output, outerSize, halfDim))
+            return;
+        LaunchResidentUnary("swiglu_forward", input, output, outerSize, halfDim, outerSize * halfDim);
+    }
 
     public void BceLoss(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer loss, int size)
         => LaunchResidentBinary("bce_loss", predictions, targets, loss, size, size);

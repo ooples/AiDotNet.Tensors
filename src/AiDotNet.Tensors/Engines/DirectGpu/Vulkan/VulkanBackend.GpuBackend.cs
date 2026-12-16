@@ -681,6 +681,8 @@ void main() {
         using var autocast = _gemmAutocast.Round(this, ref A, (long)M * K, ref B, (long)K * N);
         EnsureInitialized();
         ValidateGemmBuffers(A, B, C, M, N, K, false);
+        if (TryServingDecodeGemv(A, B, C, M, N, K, transB: false, alpha, beta))
+            return;
         if (!TryGlslGemmFp32(A, B, C, M, N, K, alpha, beta))
             throw new InvalidOperationException("Vulkan GEMM pipeline creation failed.");
     }
@@ -768,6 +770,8 @@ void main() {
         if ((long)C.Size < (long)M * N)
             throw new ArgumentException($"C.Size {C.Size} < M*N = {(long)M * N}.", nameof(C));
 
+        if (TryServingDecodeGemv(A, B, C, M, N, K, transB: true, alpha, beta))
+            return;
         if (!TryGlslGemmTransposedFp32(A, B, C, M, N, K, alpha, beta))
             throw new InvalidOperationException("Vulkan transposed GEMM pipeline creation failed.");
     }

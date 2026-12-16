@@ -186,6 +186,9 @@ public sealed partial class WebGpuBackend
             throw new ArgumentException("The attention mask must contain at least seqQ * seqK elements.", nameof(mask));
         int maskMode = mask is null ? 0 : mask.Size >= fullMaskSize ? 2 : 1;
         int maskBatchStride = maskMode == 2 ? checked(numHeads * seqQ * seqK) : 0;
+        if (seqQ == 1 && attentionWeights is null && mask is null &&
+            TryFlashDecodeGqa(query, key, value, output, batch, numHeads, kvHeads, seqK, headDim, scale, softcap))
+            return;
         AttentionForwardResident(query, key, value, output, attentionWeights, null, mask,
             batch, numHeads, kvHeads, seqQ, seqK, headDim, scale, isCausal, maskBatchStride, maskMode, softcap);
     }
@@ -252,6 +255,9 @@ public sealed partial class WebGpuBackend
         IGpuBuffer output, IGpuBuffer? attentionWeights,
         int batch, int numQHeads, int numKVHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal)
     {
+        if (seqQ == 1 && attentionWeights is null &&
+            TryFlashDecodeGqa(query, key, value, output, batch, numQHeads, numKVHeads, seqK, headDim, scale, 0.0f))
+            return;
         AttentionForwardResident(query, key, value, output, attentionWeights, null, null,
             batch, numQHeads, numKVHeads, seqQ, seqK, headDim, scale, isCausal, 0);
     }

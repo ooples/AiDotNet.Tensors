@@ -438,6 +438,9 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 }
                 WriteDiag($"[OpenClBackend] Flash decode kernels: {string.Join(", ", FlashDecodeKernels.GetKernelNames())}");
 
+                CompileServingDecodeKernels();
+                CompileQuantizedGemvKernels(optimizationFlags);
+
                 // Compile activation kernels with NaN-preserving math flags: the
                 // relu kernel propagates NaN by contract, which -cl-finite-math-only
                 // / -cl-fast-relaxed-math would optimize away (the compiler assumes
@@ -2871,6 +2874,12 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             if ((long)C.Size < (long)M * N)
                 throw new ArgumentException($"C.Size {C.Size} < M*N = {(long)M * N}.", nameof(C));
 
+            if (TryServingDecodeGemv(A, B, C, M, N, K, transB: true, alpha, beta))
+            {
+                RecordGemmDispatch(OpenClGemmDispatchPath.BuiltInKernel);
+                return;
+            }
+
             // CLBlast's direct kernel reads the operands in place, in one launch. Past its packed-kernel threshold the
             // library first copies and pads the operands into buffers it allocates itself, outside the pool (VGG-11's
             // classifier input gradient, 64 x 4096 x 4096, held a 64 MB copy of the weight at every step, which set the
@@ -2927,6 +2936,11 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             RecordGemmDispatch(OpenClGemmDispatchPath.None);
 
             // A single row (a fully connected layer at batch 1) is a memory-bound GEMV: every weight read once.
+            if (TryServingDecodeGemv(A, B, C, M, N, K, transB: false, alpha, beta))
+            {
+                RecordGemmDispatch(OpenClGemmDispatchPath.BuiltInKernel);
+                return;
+            }
             if (TryExecuteRowVectorGemv(A, B, C, M, N, K, alpha, beta))
                 return;
 
@@ -3507,6 +3521,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             var output = AllocateBuffer(M * N);
             try
             {
+                if (TryDequantGemvInt8NN(activations, weightsInt8, scales, output, M, K, N, groupSize, scaleCount))
+                    return output;
                 var kernel = _kernelCache["dequant_gemm_int8"];
                 kernel.SetArg(0, ((DirectOpenClGpuBuffer)activations).Buffer.Handle);
                 kernel.SetArg(1, ((DirectOpenClGpuByteBuffer)weightsInt8).Buffer.Handle);
@@ -3552,6 +3568,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             var output = AllocateBuffer(M * N);
             try
             {
+                if (TryDequantGemvInt4NN(activations, weightsInt4Packed, scales, output, M, K, N, groupSize, scaleCount))
+                    return output;
                 var kernel = _kernelCache["dequant_gemm_int4"];
                 kernel.SetArg(0, ((DirectOpenClGpuBuffer)activations).Buffer.Handle);
                 kernel.SetArg(1, ((DirectOpenClGpuByteBuffer)weightsInt4Packed).Buffer.Handle);
@@ -9417,6 +9435,10 @@ KERNEL VARIANTS (A/B testing):
                 throw new ArgumentException("The attention mask must contain at least seqQ * seqK elements.", nameof(mask));
             int maskMode = mask is null ? 0 : mask.Size >= weightsSize ? 2 : 1;
 
+            if (seqQ == 1 && attentionWeights is null && mask is null &&
+                TryFlashDecodeGqa(query, key, value, output, batch, numHeads, kvHeads, seqK, headDim, scale, softcap))
+                return;
+
             var k = _kernelCache["scaled_dot_product_attention"];
             uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)query).Buffer.Handle);
@@ -9669,6 +9691,9 @@ KERNEL VARIANTS (A/B testing):
         {
             // GQA: Multiple query heads share same KV heads
             // numQHeads must be divisible by numKVHeads
+            if (seqQ == 1 && attentionWeights is null &&
+                TryFlashDecodeGqa(query, key, value, output, batch, numQHeads, numKVHeads, seqK, headDim, scale, 0.0f))
+                return;
             var k = _kernelCache["grouped_query_attention"];
             uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)query).Buffer.Handle);
@@ -14904,7 +14929,7 @@ KERNEL VARIANTS (A/B testing):
         public void GluForward(IGpuBuffer i, IGpuBuffer o, int os, int hd) { if (_context == null) return; var k = _kernelCache["glu_forward"]; k.SetArg(0, ((DirectOpenClGpuBuffer)i).Buffer.Handle); k.SetArg(1, ((DirectOpenClGpuBuffer)o).Buffer.Handle); k.SetArg(2, os); k.SetArg(3, hd); k.Execute1D(os * hd, CalculateOptimalWorkGroupSize1D(os * hd)); }
         public void GeGluForward(IGpuBuffer i, IGpuBuffer o, int os, int hd) { if (_context == null) return; var k = _kernelCache["geglu_forward"]; k.SetArg(0, ((DirectOpenClGpuBuffer)i).Buffer.Handle); k.SetArg(1, ((DirectOpenClGpuBuffer)o).Buffer.Handle); k.SetArg(2, os); k.SetArg(3, hd); k.Execute1D(os * hd, CalculateOptimalWorkGroupSize1D(os * hd)); }
         public void ReGluForward(IGpuBuffer i, IGpuBuffer o, int os, int hd) { if (_context == null) return; var k = _kernelCache["reglu_forward"]; k.SetArg(0, ((DirectOpenClGpuBuffer)i).Buffer.Handle); k.SetArg(1, ((DirectOpenClGpuBuffer)o).Buffer.Handle); k.SetArg(2, os); k.SetArg(3, hd); k.Execute1D(os * hd, CalculateOptimalWorkGroupSize1D(os * hd)); }
-        public void SwiGluForward(IGpuBuffer i, IGpuBuffer o, int os, int hd) { if (_context == null) return; var k = _kernelCache["swiglu_forward"]; k.SetArg(0, ((DirectOpenClGpuBuffer)i).Buffer.Handle); k.SetArg(1, ((DirectOpenClGpuBuffer)o).Buffer.Handle); k.SetArg(2, os); k.SetArg(3, hd); k.Execute1D(os * hd, CalculateOptimalWorkGroupSize1D(os * hd)); }
+        public void SwiGluForward(IGpuBuffer i, IGpuBuffer o, int os, int hd) { if (_context == null) return; if (TryServingDecodeSwiGlu(i, o, os, hd)) return; var k = _kernelCache["swiglu_forward"]; k.SetArg(0, ((DirectOpenClGpuBuffer)i).Buffer.Handle); k.SetArg(1, ((DirectOpenClGpuBuffer)o).Buffer.Handle); k.SetArg(2, os); k.SetArg(3, hd); k.Execute1D(os * hd, CalculateOptimalWorkGroupSize1D(os * hd)); }
         public void BceLoss(IGpuBuffer p, IGpuBuffer t, IGpuBuffer l, int sz) { ExecuteElementwise("bce_loss", p, t, l, sz); }
         public void AddScalar(IGpuBuffer i, IGpuBuffer o, float sc, int sz) { if (_context == null) return; var k = _kernelCache["add_scalar"]; k.SetArg(0, ((DirectOpenClGpuBuffer)i).Buffer.Handle); k.SetArg(1, ((DirectOpenClGpuBuffer)o).Buffer.Handle); k.SetArg(2, sc); k.SetArg(3, sz); k.Execute1D(sz, CalculateOptimalWorkGroupSize1D(sz)); }
         public void SubScalar(IGpuBuffer i, IGpuBuffer o, float sc, int sz) { if (_context == null) return; var k = _kernelCache["sub_scalar"]; k.SetArg(0, ((DirectOpenClGpuBuffer)i).Buffer.Handle); k.SetArg(1, ((DirectOpenClGpuBuffer)o).Buffer.Handle); k.SetArg(2, sc); k.SetArg(3, sz); k.Execute1D(sz, CalculateOptimalWorkGroupSize1D(sz)); }
