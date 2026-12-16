@@ -189,7 +189,7 @@ public sealed partial class CudaBackend
         if (!IsCublasAvailable || IsStreamCapturing()) return;
         try
         {
-            using var _ = PushContext();
+            using var context = PushContext();
             _ = _cublasHandle;
             if (UsesCublas) _ = TryGetCuBlasLt();
         }
