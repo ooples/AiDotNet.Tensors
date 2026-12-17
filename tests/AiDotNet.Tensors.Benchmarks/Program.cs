@@ -2143,6 +2143,19 @@ class Program
             return;
         }
 
+        // ooples/AiDotNet#1622: softmax / log-softmax / softmax backward over a non-last axis, before vs after.
+        if (args[0] == "--inner-axis-softmax")
+        {
+            BenchmarkRunner.Run<InnerAxisSoftmaxBenchmarks>(BenchConfig);
+            return;
+        }
+
+        if (args[0] == "--inner-axis-softmax-abba")
+        {
+            InnerAxisSoftmaxBenchmarks.RunAbba();
+            return;
+        }
+
         // FP64 primitive ops (BatchNorm, LayerNorm, Softmax, activations,
         // pools). Stage 0 baseline for Stage 4 SIMD ports of currently-scalar
         // FP64 primitives. (~10-20min).
@@ -2386,6 +2399,8 @@ class Program
         Console.WriteLine("  --conv2d-backward-double : FP64 Conv2DBackward dW+dX across cluster-#6 shapes; Stage 0 baseline");
         Console.WriteLine("  --conv3d-backward : FP32 Conv3D dInput+dKernel at video-diffusion temporal-block shapes");
         Console.WriteLine("  --fp64-primitives   : FP64 BN/LN/Softmax/activations/pools; Stage 0 baseline for Stage 4");
+        Console.WriteLine("  --inner-axis-softmax : float softmax/log-softmax/backward over axis 0 of [4096, 256], former column loop vs engine");
+        Console.WriteLine("  --inner-axis-softmax-abba : the same pairs timed ABBA (A,B,B,A windows), median before/after ratio");
         Console.WriteLine("  --dit-xl-sdpa       : ScaledDotProductAttention at DiT-XL shape [4,16,256,72] (Issue #162 SDPA fix)");
         Console.WriteLine("  --transformer-ffn   : Small-M transformer FFN matmul (Sgemm+Dgemm+batched) — Issue #245 coverage");
         Console.WriteLine();
