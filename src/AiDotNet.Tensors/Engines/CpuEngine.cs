@@ -9331,21 +9331,29 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             int rank = tensor.Rank;
             int cols = tensor._shape[rank - 1];
-            int rows = cols == 0 ? 0 : tensor.Length / cols;
+            int rows = 1;
+            for (int d = 0; d < rank - 1; d++) rows = checked(rows * tensor._shape[d]);
             var outShape = new int[keepDims ? rank : rank - 1];
             for (int d = 0; d < rank - 1; d++) outShape[d] = tensor._shape[d];
             if (keepDims) outShape[rank - 1] = 1;
 
-            var fastResult = AutoTensorCache.RentOrAllocate<T>(outShape);
-            using var srcArrLease = tensor.LeaseArray();
-            using var rArrLease = fastResult.LeaseArray();
-            if (typeof(T) == typeof(float))
+            var dstArr = RentLiveWritableOutput<T>(outShape, out var fastResult);
+            using var keepDst = new KeepAliveScope(fastResult);
+            if (cols == 0)
             {
-                ReduceSum2DRows((float[])(object)srcArrLease.Array, (float[])(object)rArrLease.Array, rows, cols);
+                if (rows > 0) Array.Clear(dstArr, 0, rows);
             }
-            else
+            else if (rows > 0)
             {
-                ReduceSum2DRows((double[])(object)srcArrLease.Array, (double[])(object)rArrLease.Array, rows, cols);
+                using var srcArrLease = tensor.LeaseArray();
+                if (typeof(T) == typeof(float))
+                {
+                    ReduceSum2DRows((float[])(object)srcArrLease.Array, (float[])(object)dstArr, rows, cols);
+                }
+                else
+                {
+                    ReduceSum2DRows((double[])(object)srcArrLease.Array, (double[])(object)dstArr, rows, cols);
+                }
             }
             DifferentiableOps.RecordUnary("ReduceSum", fastResult, tensorOrig, BackwardFunctions<T>.ReduceSumBackward,
                 new object[] { normalizedAxes.ToArray(), keepDims });
@@ -31777,18 +31785,12 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             var fInput = (float[])(object)inputData;
             var fGamma = (float[])(object)gammaData;
-            var rmsTensorF = TensorArena.Current is not null
-                ? new Tensor<T>(batchShape)
-                : AutoTensorCache.RentOrAllocate<T>(batchShape);
-            var outTensorF = AutoTensorCache.RentOrAllocate<T>(input._shape);
-            if (rmsTensorF.IsView || rmsTensorF._storageOffset != 0 || rmsTensorF._storage.Length != rmsTensorF.Length)
-                rmsTensorF = new Tensor<T>(batchShape);
-            if (outTensorF.IsView || outTensorF._storageOffset != 0 || outTensorF._storage.Length != outTensorF.Length)
-                outTensorF = TensorAllocator.RentUninitialized<T>(input._shape);
+            var rmsArrF = RentLiveWritableOutput<T>(batchShape, out var rmsTensorF, avoidArena: true);
+            var outArrF = RentLiveWritableOutput<T>(input._shape, out var outTensorF);
             using var keepRms = new KeepAliveScope(rmsTensorF);
             using var keepOut = new KeepAliveScope(outTensorF);
-            var fRms = System.Runtime.CompilerServices.Unsafe.As<float[]>(rmsTensorF.GetDataArrayUnmarked());
-            var fOutput = System.Runtime.CompilerServices.Unsafe.As<float[]>(outTensorF.GetDataArrayUnmarked());
+            var fRms = System.Runtime.CompilerServices.Unsafe.As<float[]>(rmsArrF);
+            var fOutput = System.Runtime.CompilerServices.Unsafe.As<float[]>(outArrF);
             float fEps = (float)epsilon;
             int fs = featureSize;
             float invFs = 1f / fs;
@@ -31815,18 +31817,12 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             var dInput = (double[])(object)inputData;
             var dGamma = (double[])(object)gammaData;
-            var rmsTensorD = TensorArena.Current is not null
-                ? new Tensor<T>(batchShape)
-                : AutoTensorCache.RentOrAllocate<T>(batchShape);
-            var outTensorD = AutoTensorCache.RentOrAllocate<T>(input._shape);
-            if (rmsTensorD.IsView || rmsTensorD._storageOffset != 0 || rmsTensorD._storage.Length != rmsTensorD.Length)
-                rmsTensorD = new Tensor<T>(batchShape);
-            if (outTensorD.IsView || outTensorD._storageOffset != 0 || outTensorD._storage.Length != outTensorD.Length)
-                outTensorD = TensorAllocator.RentUninitialized<T>(input._shape);
+            var rmsArrD = RentLiveWritableOutput<T>(batchShape, out var rmsTensorD, avoidArena: true);
+            var outArrD = RentLiveWritableOutput<T>(input._shape, out var outTensorD);
             using var keepRms = new KeepAliveScope(rmsTensorD);
             using var keepOut = new KeepAliveScope(outTensorD);
-            var dRms = System.Runtime.CompilerServices.Unsafe.As<double[]>(rmsTensorD.GetDataArrayUnmarked());
-            var dOutput = System.Runtime.CompilerServices.Unsafe.As<double[]>(outTensorD.GetDataArrayUnmarked());
+            var dRms = System.Runtime.CompilerServices.Unsafe.As<double[]>(rmsArrD);
+            var dOutput = System.Runtime.CompilerServices.Unsafe.As<double[]>(outArrD);
             int fs = featureSize;
             double invFs = 1.0 / fs;
 
@@ -32075,6 +32071,9 @@ public partial class CpuEngine : ITensorLevelEngine
             var oArr = resultF.GetCpuBackingForContiguousWrite(out int oOff)
                 ?? throw new InvalidOperationException("ScaledDotProductAttentionGqa needs a host output buffer.");
 
+            // Preserve positive softcaps that underflow to 0f when narrowed from double instead of
+            // collapsing them into the explicit 0.0 (uncapped) sentinel.
+            float softcapF = softcap > 0.0 ? Math.Max(float.Epsilon, (float)softcap) : 0f;
             // With KV-cache bottom-right causal alignment (offset = seqK - seqQ), seqQ == 1 attends to all seqK keys.
             Simd.FusedAttention.FlashDecodeGqaFloat(
                 qOp.Data, qOp.Offset, qOp.BatchStride, qOp.HeadStride,
@@ -32083,7 +32082,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 oArr, oOff, qHeads * valueDim, valueDim,
                 lse: null, lseOffset: 0,
                 batch, qHeads, kvHeads, seqK, keyLimit: seqK,
-                headDim, valueDim, (float)scale, (float)softcap);
+                headDim, valueDim, (float)scale, softcapF);
             return (Tensor<T>)(object)resultF;
         }
 
@@ -34425,6 +34424,10 @@ public partial class CpuEngine : ITensorLevelEngine
         if (value == null) throw new ArgumentNullException(nameof(value));
         if (numQueriesPerKV <= 0) throw new ArgumentOutOfRangeException(nameof(numQueriesPerKV));
 
+        if (query.Rank != 4) throw new ArgumentException("Query must be a 4D tensor [batch, numQHeads, seqQ, headDim].", nameof(query));
+        if (key.Rank != 4) throw new ArgumentException("Key must be a 4D tensor [batch, numKVHeads, seqK, headDim].", nameof(key));
+        if (value.Rank != 4) throw new ArgumentException("Value must be a 4D tensor [batch, numKVHeads, seqK, valueDim].", nameof(value));
+
         var numOps = MathHelper.GetNumericOperations<T>();
 
         int batch = query._shape[0];
@@ -34434,6 +34437,10 @@ public partial class CpuEngine : ITensorLevelEngine
         int numKVHeads = key._shape[1];
         int seqK = key._shape[2];
 
+        if (key._shape[0] != batch || key._shape[3] != headDim)
+            throw new ArgumentException("Key shape mismatch with Query.", nameof(key));
+        if (value._shape[0] != batch || value._shape[1] != numKVHeads || value._shape[2] != seqK)
+            throw new ArgumentException("Value shape mismatch with Key.", nameof(value));
         if (numQHeads != numKVHeads * numQueriesPerKV)
             throw new ArgumentException($"Query heads ({numQHeads}) must equal KV heads ({numKVHeads}) * numQueriesPerKV ({numQueriesPerKV})");
 
@@ -34671,6 +34678,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int headDim = query._shape[3];
         int numKVHeads = key._shape[1];
         int seqK = key._shape[2];
+        int valueDim = value._shape[3];
 
         T scaleFactor = numOps.FromDouble(scale);
 
@@ -34687,7 +34695,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var gradQData = new T[batch * numQHeads * seqQ * headDim];
         var gradKData = new T[batch * numKVHeads * seqK * headDim];
-        var gradVData = new T[batch * numKVHeads * seqK * headDim];
+        var gradVData = new T[batch * numKVHeads * seqK * valueDim];
 
         // Parallelize over (batch, KV head): each work item EXCLUSIVELY owns gradK/gradV for its
         // KV head AND gradQ for the query heads in that head's GQA group, so the accumulation needs
@@ -34710,7 +34718,7 @@ public partial class CpuEngine : ITensorLevelEngine
             int kvh = bkv % numKVHeads;
 
             int kOffset = (b * numKVHeads + kvh) * seqK * headDim;
-            int vOffset = kOffset;
+            int vOffset = (b * numKVHeads + kvh) * seqK * valueDim;
 
             // Per-work-item scratch, reused across all query positions (each is fully overwritten
             // before use, so no clear is needed). Hoisted out of the qi loop: the old per-(head,position)
@@ -34724,7 +34732,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 int qh = kvh * numQueriesPerKV + qLocal;
                 if (qh >= numQHeads) break; // defensive: never index gradQ past the query-head count
                 int qOffset = (b * numQHeads + qh) * seqQ * headDim;
-                int gOffset = qOffset;
+                int gOffset = (b * numQHeads + qh) * seqQ * valueDim;
                 int wOffset = (b * numQHeads + qh) * seqQ * seqK;
 
                 for (int qi = 0; qi < seqQ; qi++)
@@ -34733,11 +34741,11 @@ public partial class CpuEngine : ITensorLevelEngine
                     for (int ki = 0; ki < seqK; ki++)
                     {
                         T weight = weightsData[wOffset + qi * seqK + ki];
-                        for (int d = 0; d < headDim; d++)
+                        for (int d = 0; d < valueDim; d++)
                         {
-                            T gradV = numOps.Multiply(weight, gradOutData[gOffset + qi * headDim + d]);
-                            gradVData[vOffset + ki * headDim + d] = numOps.Add(
-                                gradVData[vOffset + ki * headDim + d], gradV);
+                            T gradV = numOps.Multiply(weight, gradOutData[gOffset + qi * valueDim + d]);
+                            gradVData[vOffset + ki * valueDim + d] = numOps.Add(
+                                gradVData[vOffset + ki * valueDim + d], gradV);
                         }
                     }
 
@@ -34745,11 +34753,11 @@ public partial class CpuEngine : ITensorLevelEngine
                     for (int ki = 0; ki < seqK; ki++)
                     {
                         T sum = numOps.Zero;
-                        for (int d = 0; d < headDim; d++)
+                        for (int d = 0; d < valueDim; d++)
                         {
                             sum = numOps.Add(sum, numOps.Multiply(
-                                gradOutData[gOffset + qi * headDim + d],
-                                valueData[vOffset + ki * headDim + d]));
+                                gradOutData[gOffset + qi * valueDim + d],
+                                valueData[vOffset + ki * valueDim + d]));
                         }
                         gradWeights[ki] = sum;
                     }
@@ -36349,10 +36357,10 @@ public partial class CpuEngine : ITensorLevelEngine
         bool denseMax = normalizedAxes.Length == 1 && input.IsContiguous && (typeof(T) == typeof(float) || typeof(T) == typeof(double));
         if (denseMax)
         {
-            var denseResult = AutoTensorCache.RentOrAllocate<T>(outputShape);
-            using var denseOutLease = denseResult.LeaseArray();
+            var denseOutArr = RentLiveWritableOutput<T>(outputShape, out var denseResult);
+            using var keepDense = new KeepAliveScope(denseResult);
             maxIndices = UninitializedArray<int>(outputSize);
-            if (TryReduceMaxSingleAxisDense(inputData, denseOutLease.Array, maxIndices, inputShape, normalizedAxes[0], minVal))
+            if (TryReduceMaxSingleAxisDense(inputData, denseOutArr, maxIndices, inputShape, normalizedAxes[0], minVal))
             {
                 DifferentiableOps.RecordUnary("ReduceMax", denseResult, input, BackwardFunctions<T>.ReduceMaxBackward, new object[] { maxIndices });
                 { var ci = input; var ca = axes; var ck = keepDims; AutoTracer.RecordOp("ReduceMax", denseResult, eng => { eng.ReduceMax(ci, ca, ck, out _); return denseResult; }); }
@@ -36417,10 +36425,11 @@ public partial class CpuEngine : ITensorLevelEngine
                 var inputShape = input._shape;
                 int rank = inputShape.Length;
                 int axisSize = inputShape[rank - 1];
-                int outer = axisSize == 0 ? 0 : input.Length / axisSize;
+                int outer = 1;
+                for (int d = 0; d < rank - 1; d++) outer = checked(outer * inputShape[d]);
                 var outShape = keepDims
                     ? new int[rank]
-                    : (rank == 1 ? new[] { 1 } : new int[rank - 1]);
+                    : (rank == 1 ? Array.Empty<int>() : new int[rank - 1]);
                 if (keepDims)
                 {
                     for (int d = 0; d < rank - 1; d++) outShape[d] = inputShape[d];
@@ -36430,11 +36439,24 @@ public partial class CpuEngine : ITensorLevelEngine
                 {
                     for (int d = 0; d < rank - 1; d++) outShape[d] = inputShape[d];
                 }
-                var fastResult = AutoTensorCache.RentOrAllocate<T>(outShape);
-                using var srcLease = input.LeaseReadMemory();
-                using var dstLease = fastResult.LeaseArray();
-                var srcArr = ReadOnlyKernelArray.Of(srcLease.Memory);
-                ReduceMaxLastAxisValuesOnly(srcArr, dstLease.Array, outer, axisSize);
+                var dstArr = RentLiveWritableOutput<T>(outShape, out var fastResult);
+                using var keepDst = new KeepAliveScope(fastResult);
+                if (axisSize == 0)
+                {
+                    if (outer > 0)
+                    {
+                        T negInfVal = typeof(T) == typeof(float)
+                            ? (T)(object)float.NegativeInfinity
+                            : (T)(object)double.NegativeInfinity;
+                        for (int r = 0; r < outer; r++) dstArr[r] = negInfVal;
+                    }
+                }
+                else if (outer > 0)
+                {
+                    using var srcLease = input.LeaseReadMemory();
+                    var srcArr = ReadOnlyKernelArray.Of(srcLease.Memory);
+                    ReduceMaxLastAxisValuesOnly(srcArr, dstArr, outer, axisSize);
+                }
                 return fastResult;
             }
         }
@@ -37122,9 +37144,9 @@ public partial class CpuEngine : ITensorLevelEngine
         if (!IsLowPrecisionFloat<T>() && normalizedAxes.Length == 1 && input.IsContiguous
             && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
         {
-            var denseMeanResult = AutoTensorCache.RentOrAllocate<T>(outputShape);
-            using var denseMeanLease = denseMeanResult.LeaseArray();
-            if (TryReduceMeanSingleAxisDense(inputData, denseMeanLease.Array, inputShape, normalizedAxes[0]))
+            var denseMeanArr = RentLiveWritableOutput<T>(outputShape, out var denseMeanResult);
+            using var keepMean = new KeepAliveScope(denseMeanResult);
+            if (TryReduceMeanSingleAxisDense(inputData, denseMeanArr, inputShape, normalizedAxes[0]))
             {
                 DifferentiableOps.RecordUnary("ReduceMean", denseMeanResult, input,
                     BackwardFunctions<T>.ReduceMeanBackward,
@@ -50616,10 +50638,9 @@ public partial class CpuEngine : ITensorLevelEngine
                         throw new ArgumentOutOfRangeException(nameof(targets), $"Target class {tc} is out of range [0, {numClasses}).");
                 }
             }
-            var fastGrad = AutoTensorCache.RentOrAllocate<T>(predictions._shape);
-            using var gradLease = fastGrad.LeaseArray();
-            var fGrad = (float[])(object)gradLease.Array;
-            float fScale = (float)scale;
+            var gradArr = RentLiveWritableOutput<T>(predictions._shape, out var fastGrad);
+            using var keepGrad = new KeepAliveScope(fastGrad);
+            var fGrad = (float[])(object)gradArr;
             long work = (long)rows * numClasses;
             int chunks = WorkChunks(rows, work);
             if (chunks <= 1)
@@ -50637,7 +50658,7 @@ public partial class CpuEngine : ITensorLevelEngine
                                 pPred + r * numClasses,
                                 sparseTargets ? pTarg : pTarg + r * numClasses,
                                 pGrad + r * numClasses,
-                                numClasses, tc, sparseTargets, fScale);
+                                numClasses, tc, sparseTargets, scale);
                         }
                     }
                 }
@@ -50662,7 +50683,7 @@ public partial class CpuEngine : ITensorLevelEngine
                                     pPred + r * numClasses,
                                     sparseTargets ? pTarg : pTarg + r * numClasses,
                                     pGrad + r * numClasses,
-                                    numClasses, tc, sparseTargets, fScale);
+                                    numClasses, tc, sparseTargets, scale);
                             }
                         }
                     }
@@ -50684,9 +50705,9 @@ public partial class CpuEngine : ITensorLevelEngine
                         throw new ArgumentOutOfRangeException(nameof(targets), $"Target class {tc} is out of range [0, {numClasses}).");
                 }
             }
-            var fastGrad = AutoTensorCache.RentOrAllocate<T>(predictions._shape);
-            using var gradLease = fastGrad.LeaseArray();
-            var dGrad = (double[])(object)gradLease.Array;
+            var gradArr = RentLiveWritableOutput<T>(predictions._shape, out var fastGrad);
+            using var keepGrad = new KeepAliveScope(fastGrad);
+            var dGrad = (double[])(object)gradArr;
             long work = (long)rows * numClasses;
             int chunks = WorkChunks(rows, work);
             if (chunks <= 1)
@@ -51964,6 +51985,20 @@ public partial class CpuEngine : ITensorLevelEngine
             view[i] = contiguous[i];
         }
     }
+    private static T[] RentLiveWritableOutput<T>(int[] shape, out Tensor<T> tensor, bool avoidArena = false)
+    {
+        tensor = (avoidArena && TensorArena.Current is not null)
+            ? new Tensor<T>(shape)
+            : AutoTensorCache.RentOrAllocate<T>(shape);
+        var arr = tensor.GetCpuBackingForContiguousWrite(out int offset);
+        if (arr is null || offset != 0 || tensor.IsView || tensor._storageOffset != 0 || arr.Length < tensor.Length)
+        {
+            tensor = new Tensor<T>(shape);
+            arr = tensor.GetCpuBackingForContiguousWrite(out _) ?? new T[tensor.Length];
+        }
+        return arr;
+    }
+
     private static unsafe void ParallelSwish([ReadOnlyOperand] float* src, float* dst, int length)
     {
         // Shared elementwise grain, as ParallelComputeBound.

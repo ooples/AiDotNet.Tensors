@@ -4,11 +4,13 @@ using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Simd;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
+using AiDotNet.Tensors.Tests.TestHelpers;
 using Xunit;
 using Xunit.Abstractions;
 
 namespace AiDotNet.Tensors.Tests.Engines.Simd;
 
+[Collection("CpuParallelSettings")]
 public class CpuFlashDecodeAttentionTests
 {
     private readonly ITestOutputHelper _output;
@@ -91,6 +93,7 @@ public class CpuFlashDecodeAttentionTests
         for (int i = 0; i < a.Length; i++)
         {
             float d = Math.Abs(a[i] - b[i]);
+            if (float.IsNaN(d)) return float.NaN;
             if (d > max) max = d;
         }
         return max;
@@ -192,31 +195,40 @@ public class CpuFlashDecodeAttentionTests
             var q = new Tensor<float>(qArr, new[] { batch, heads, 1, headDim });
             var k = new Tensor<float>(kArr, new[] { batch, heads, seqK, headDim });
             var v = new Tensor<float>(vArr, new[] { batch, heads, seqK, headDim });
-            var dst = new Tensor<float>(new[] { batch, heads, 1, headDim });
+            var dstDirect = new Tensor<float>(new[] { batch, heads, 1, headDim });
+            var dstInto = new Tensor<float>(new[] { batch, heads, 1, headDim });
 
             // Warmup JIT and caches.
-            var dstArr = dst.GetDataArray();
-            engine.ScaledDotProductAttentionInto(dst, q, k, v, scale);
+            var dstDirectArr = dstDirect.GetDataArray();
+            var dstIntoArr = dstInto.GetDataArray();
+            engine.ScaledDotProductAttentionInto(dstInto, q, k, v, scale);
 
-            long beforeDirect = GetAllocatedBytesCompat();
+            bool trackAlloc = ManagedAllocationCounter.SupportsCurrentThread;
+            long beforeDirect = trackAlloc ? ManagedAllocationCounter.CurrentThread() : 0L;
             FusedAttention.FlashDecodeGqaFloat(
                 qArr, 0, heads * headDim, headDim,
                 kArr, 0, heads * seqK * headDim, seqK * headDim, headDim,
                 vArr, 0, heads * seqK * headDim, seqK * headDim, headDim,
-                dstArr, 0, heads * headDim, headDim,
+                dstDirectArr, 0, heads * headDim, headDim,
                 lse: null, lseOffset: 0,
                 batch, heads, heads, seqK, seqK, headDim, headDim, (float)scale, softcap: 0f);
-            long directAllocBytes = GetAllocatedBytesCompat() - beforeDirect;
+            long directAllocBytes = trackAlloc ? ManagedAllocationCounter.CurrentThread() - beforeDirect : -1L;
 
-            long beforeBytes = GetAllocatedBytesCompat();
-            engine.ScaledDotProductAttentionInto(dst, q, k, v, scale);
-            long allocBytes = GetAllocatedBytesCompat() - beforeBytes;
+            Array.Clear(dstIntoArr, 0, dstIntoArr.Length);
+            long beforeBytes = trackAlloc ? ManagedAllocationCounter.CurrentThread() : 0L;
+            engine.ScaledDotProductAttentionInto(dstInto, q, k, v, scale);
+            long allocBytes = trackAlloc ? ManagedAllocationCounter.CurrentThread() - beforeBytes : -1L;
 
             var expected = ReferenceGqaDecodeFp64(qArr, kArr, vArr, batch, heads, heads, seqK, seqK, headDim, headDim, scale, 0.0);
-            float maxDiff = MaxAbsDiff(dstArr, expected);
-            Assert.True(maxDiff < 1e-5f, $"SDPAInto Sq=1 MaxAbsDiff={maxDiff:E3}");
-            Assert.Equal(0L, directAllocBytes);
-            Assert.True(allocBytes < 512, $"Expected < 512 B allocation on SDPAInto Sq=1 (zero score/K^T buffers), got {allocBytes} bytes");
+            float directDiff = MaxAbsDiff(dstDirectArr, expected);
+            float intoDiff = MaxAbsDiff(dstIntoArr, expected);
+            Assert.True(directDiff < 1e-5f, $"FlashDecodeGqaFloat Sq=1 MaxAbsDiff={directDiff:E3}");
+            Assert.True(intoDiff < 1e-5f, $"SDPAInto Sq=1 MaxAbsDiff={intoDiff:E3}");
+            if (trackAlloc)
+            {
+                Assert.Equal(0L, directAllocBytes);
+                Assert.True(allocBytes < 512, $"Expected < 512 B allocation on SDPAInto Sq=1 (zero score/K^T buffers), got {allocBytes} bytes");
+            }
         }
         finally
         {
@@ -459,23 +471,24 @@ public class CpuFlashDecodeAttentionTests
             var legacyMs = new double[iters];
             var flashMs = new double[iters];
 
-            long legacyAllocStart = GetAllocatedBytesCompat();
+            bool trackAlloc = ManagedAllocationCounter.SupportsCurrentThread;
+            long legacyAllocStart = trackAlloc ? ManagedAllocationCounter.CurrentThread() : 0L;
             for (int i = 0; i < iters; i++)
             {
                 long t0 = Stopwatch.GetTimestamp();
                 _ = LegacyBroadcastAndSdpa(engine, q, k, v, scale);
                 legacyMs[i] = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
             }
-            long legacyBytesPerCall = (GetAllocatedBytesCompat() - legacyAllocStart) / iters;
+            long legacyBytesPerCall = trackAlloc ? (ManagedAllocationCounter.CurrentThread() - legacyAllocStart) / iters : -1L;
 
-            long flashAllocStart = GetAllocatedBytesCompat();
+            long flashAllocStart = trackAlloc ? ManagedAllocationCounter.CurrentThread() : 0L;
             for (int i = 0; i < iters; i++)
             {
                 long t0 = Stopwatch.GetTimestamp();
                 _ = engine.ScaledDotProductAttentionGqa(q, k, v, scale, isCausal: true);
                 flashMs[i] = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
             }
-            long flashBytesPerCall = (GetAllocatedBytesCompat() - flashAllocStart) / iters;
+            long flashBytesPerCall = trackAlloc ? (ManagedAllocationCounter.CurrentThread() - flashAllocStart) / iters : -1L;
 
             Array.Sort(legacyMs);
             Array.Sort(flashMs);
@@ -532,9 +545,18 @@ public class CpuFlashDecodeAttentionTests
             Array.Sort(smSimdMs);
 
             _output.WriteLine($"GQA Decode (B=1, qH=32, kvH=4, S_kv=2048, D=128, DOP=4):");
-            _output.WriteLine($"  Before (Broadcast+SDPA): median={legacyMed:F3} ms, alloc={legacyBytesPerCall:N0} B/call");
-            _output.WriteLine($"  After  (FlashDecodeGqa): median={flashMed:F3} ms, alloc={flashBytesPerCall:N0} B/call");
-            _output.WriteLine($"  Speedup: {legacyMed / flashMed:F2}x, Alloc reduction: {(double)legacyBytesPerCall / Math.Max(1, flashBytesPerCall):F1}x");
+            if (trackAlloc)
+            {
+                _output.WriteLine($"  Before (Broadcast+SDPA): median={legacyMed:F3} ms, alloc={legacyBytesPerCall:N0} B/call");
+                _output.WriteLine($"  After  (FlashDecodeGqa): median={flashMed:F3} ms, alloc={flashBytesPerCall:N0} B/call");
+                _output.WriteLine($"  Speedup: {legacyMed / flashMed:F2}x, Alloc reduction: {(double)legacyBytesPerCall / Math.Max(1, flashBytesPerCall):F1}x");
+            }
+            else
+            {
+                _output.WriteLine($"  Before (Broadcast+SDPA): median={legacyMed:F3} ms, alloc=N/A");
+                _output.WriteLine($"  After  (FlashDecodeGqa): median={flashMed:F3} ms, alloc=N/A");
+                _output.WriteLine($"  Speedup: {legacyMed / flashMed:F2}x");
+            }
             _output.WriteLine($"Large-Row Softmax (rows={smRows}, axis={smAxis}, DOP=4):");
             _output.WriteLine($"  Before (Scalar >2048):   median={smScalarMs[iters / 2]:F3} ms");
             _output.WriteLine($"  After  (SIMD AVX2/512):  median={smSimdMs[iters / 2]:F3} ms");
@@ -546,12 +568,4 @@ public class CpuFlashDecodeAttentionTests
         }
     }
 
-    private static long GetAllocatedBytesCompat()
-    {
-#if NET5_0_OR_GREATER
-        return GC.GetAllocatedBytesForCurrentThread();
-#else
-        return 0L;
-#endif
-    }
 }

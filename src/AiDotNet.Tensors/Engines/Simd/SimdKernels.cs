@@ -6974,13 +6974,18 @@ namespace AiDotNet.Tensors.Engines.Simd
             if (CpuFeatures.HasAVX512F && length >= 32)
             {
                 var vmaxBcast = Vector512.Create(maxVal);
+                var vNegInf = Vector512.Create(float.NegativeInfinity);
                 var vsum0 = Vector512<float>.Zero;
                 var vsum1 = Vector512<float>.Zero;
                 int simdLen = length & ~31;
                 for (; i < simdLen; i += 32)
                 {
-                    var e0 = FastExp512ForSoftmax(Avx512F.Subtract(Avx512F.LoadVector512(input + i),      vmaxBcast));
-                    var e1 = FastExp512ForSoftmax(Avx512F.Subtract(Avx512F.LoadVector512(input + i + 16), vmaxBcast));
+                    var x0 = Avx512F.LoadVector512(input + i);
+                    var x1 = Avx512F.LoadVector512(input + i + 16);
+                    var e0 = FastExp512ForSoftmax(Avx512F.Subtract(x0, vmaxBcast));
+                    var e1 = FastExp512ForSoftmax(Avx512F.Subtract(x1, vmaxBcast));
+                    e0 = Vector512.ConditionalSelect(Vector512.Equals(x0, vNegInf), Vector512<float>.Zero, e0);
+                    e1 = Vector512.ConditionalSelect(Vector512.Equals(x1, vNegInf), Vector512<float>.Zero, e1);
                     Avx512F.Store(output + i,      e0);
                     Avx512F.Store(output + i + 16, e1);
                     vsum0 = Avx512F.Add(vsum0, e0);
@@ -6996,6 +7001,7 @@ namespace AiDotNet.Tensors.Engines.Simd
             if (Avx2.IsSupported && Fma.IsSupported && length >= 32)
             {
                 var vmaxBcast = Vector256.Create(maxVal);
+                var vNegInf = Vector256.Create(float.NegativeInfinity);
                 var vsum0 = Vector256<float>.Zero;
                 var vsum1 = Vector256<float>.Zero;
                 var vsum2 = Vector256<float>.Zero;
@@ -7003,10 +7009,18 @@ namespace AiDotNet.Tensors.Engines.Simd
                 int simdLen = length & ~31;
                 for (; i < simdLen; i += 32)
                 {
-                    var e0 = FastExp256ForSoftmax(Avx.Subtract(Avx.LoadVector256(input + i),      vmaxBcast));
-                    var e1 = FastExp256ForSoftmax(Avx.Subtract(Avx.LoadVector256(input + i + 8),  vmaxBcast));
-                    var e2 = FastExp256ForSoftmax(Avx.Subtract(Avx.LoadVector256(input + i + 16), vmaxBcast));
-                    var e3 = FastExp256ForSoftmax(Avx.Subtract(Avx.LoadVector256(input + i + 24), vmaxBcast));
+                    var x0 = Avx.LoadVector256(input + i);
+                    var x1 = Avx.LoadVector256(input + i + 8);
+                    var x2 = Avx.LoadVector256(input + i + 16);
+                    var x3 = Avx.LoadVector256(input + i + 24);
+                    var e0 = FastExp256ForSoftmax(Avx.Subtract(x0, vmaxBcast));
+                    var e1 = FastExp256ForSoftmax(Avx.Subtract(x1, vmaxBcast));
+                    var e2 = FastExp256ForSoftmax(Avx.Subtract(x2, vmaxBcast));
+                    var e3 = FastExp256ForSoftmax(Avx.Subtract(x3, vmaxBcast));
+                    e0 = Avx.AndNot(Avx.Compare(x0, vNegInf, FloatComparisonMode.OrderedEqualNonSignaling), e0);
+                    e1 = Avx.AndNot(Avx.Compare(x1, vNegInf, FloatComparisonMode.OrderedEqualNonSignaling), e1);
+                    e2 = Avx.AndNot(Avx.Compare(x2, vNegInf, FloatComparisonMode.OrderedEqualNonSignaling), e2);
+                    e3 = Avx.AndNot(Avx.Compare(x3, vNegInf, FloatComparisonMode.OrderedEqualNonSignaling), e3);
                     Avx.Store(output + i, e0);
                     Avx.Store(output + i + 8, e1);
                     Avx.Store(output + i + 16, e2);
@@ -7024,11 +7038,14 @@ namespace AiDotNet.Tensors.Engines.Simd
             else if (Avx2.IsSupported && Fma.IsSupported && length >= 8)
             {
                 var vmaxBcast = Vector256.Create(maxVal);
+                var vNegInf = Vector256.Create(float.NegativeInfinity);
                 var vsum0 = Vector256<float>.Zero;
                 int simd8 = length & ~7;
                 for (; i < simd8; i += 8)
                 {
-                    var e = FastExp256ForSoftmax(Avx.Subtract(Avx.LoadVector256(input + i), vmaxBcast));
+                    var x = Avx.LoadVector256(input + i);
+                    var e = FastExp256ForSoftmax(Avx.Subtract(x, vmaxBcast));
+                    e = Avx.AndNot(Avx.Compare(x, vNegInf, FloatComparisonMode.OrderedEqualNonSignaling), e);
                     Avx.Store(output + i, e);
                     vsum0 = Avx.Add(vsum0, e);
                 }
@@ -9479,13 +9496,24 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Single-pass alias-safe Swish/SiLU: output[i] = input[i] * sigmoid(input[i]).
         /// Uses 4x-unrolled AVX2+FMA Pade [3,3] sigmoid (max error 1.19e-7).
         /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static float ScalarSwishExact(float x)
+        {
+            if (float.IsNaN(x)) return float.NaN;
+            if (x > 87.0f) return x;
+            if (float.IsNegativeInfinity(x)) return 0f;
+            return (float)((double)x / (1.0 + Math.Exp(-(double)x)));
+        }
+
         [MethodImpl(HotInline)]
         internal static unsafe void FusedSwishUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
-            if (Avx2.IsSupported && Fma.IsSupported && length >= 32)
+            if (Avx2.IsSupported && Fma.IsSupported && length >= 8)
             {
+                var vAbsMask = Vector256.Create(0x7FFFFFFF).AsSingle();
+                var vLimit = Vector256.Create(87.0f);
                 int simdLen = length & ~31;
                 for (; i < simdLen; i += 32)
                 {
@@ -9494,26 +9522,50 @@ namespace AiDotNet.Tensors.Engines.Simd
                     var x2 = Avx.LoadVector256(input + i + 16);
                     var x3 = Avx.LoadVector256(input + i + 24);
 
+                    var oob0 = Avx.Compare(Avx.And(x0, vAbsMask), vLimit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
+                    var oob1 = Avx.Compare(Avx.And(x1, vAbsMask), vLimit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
+                    var oob2 = Avx.Compare(Avx.And(x2, vAbsMask), vLimit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
+                    var oob3 = Avx.Compare(Avx.And(x3, vAbsMask), vLimit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
+
                     Avx.Store(output + i, Avx.Multiply(x0, PadeSigmoid.Sigmoid8(x0)));
                     Avx.Store(output + i + 8, Avx.Multiply(x1, PadeSigmoid.Sigmoid8(x1)));
                     Avx.Store(output + i + 16, Avx.Multiply(x2, PadeSigmoid.Sigmoid8(x2)));
                     Avx.Store(output + i + 24, Avx.Multiply(x3, PadeSigmoid.Sigmoid8(x3)));
+
+                    int m0 = Avx.MoveMask(oob0);
+                    int m1 = Avx.MoveMask(oob1);
+                    int m2 = Avx.MoveMask(oob2);
+                    int m3 = Avx.MoveMask(oob3);
+                    if ((m0 | m1 | m2 | m3) != 0)
+                    {
+                        for (int k = 0; k < 8; k++)
+                        {
+                            if ((m0 & (1 << k)) != 0) output[i + k] = ScalarSwishExact(x0.GetElement(k));
+                            if ((m1 & (1 << k)) != 0) output[i + 8 + k] = ScalarSwishExact(x1.GetElement(k));
+                            if ((m2 & (1 << k)) != 0) output[i + 16 + k] = ScalarSwishExact(x2.GetElement(k));
+                            if ((m3 & (1 << k)) != 0) output[i + 24 + k] = ScalarSwishExact(x3.GetElement(k));
+                        }
+                    }
                 }
-            }
-            if (Avx2.IsSupported && Fma.IsSupported && length - i >= 8)
-            {
-                int simdLen = i + ((length - i) & ~7);
-                for (; i < simdLen; i += 8)
+                int simd8 = i + ((length - i) & ~7);
+                for (; i < simd8; i += 8)
                 {
                     var x = Avx.LoadVector256(input + i);
+                    var oob = Avx.Compare(Avx.And(x, vAbsMask), vLimit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
                     Avx.Store(output + i, Avx.Multiply(x, PadeSigmoid.Sigmoid8(x)));
+                    int m = Avx.MoveMask(oob);
+                    if (m != 0)
+                    {
+                        for (int k = 0; k < 8; k++)
+                            if ((m & (1 << k)) != 0) output[i + k] = ScalarSwishExact(x.GetElement(k));
+                    }
                 }
             }
 #endif
             for (; i < length; i++)
             {
                 float x = input[i];
-                output[i] = x * PadeSigmoid.Sigmoid(x);
+                output[i] = (x >= -87.0f && x <= 87.0f) ? x * PadeSigmoid.Sigmoid(x) : ScalarSwishExact(x);
             }
         }
 
@@ -9953,15 +10005,17 @@ namespace AiDotNet.Tensors.Engines.Simd
             int length,
             int sparseTarget,
             bool sparse,
-            float scale)
+            double scale)
         {
             float maxVal = MaxRowFloatUnsafe(logits, length);
             double sumExp = ExpShiftedSumUnsafe(logits, grad, maxVal, length);
-            float invSumScale = (float)(scale / sumExp);
+            double invSumScaleD = scale / sumExp;
+            float invSumScale = (float)invSumScaleD;
 
             int i = 0;
             if (sparse)
             {
+                double targetExp = grad[sparseTarget];
 #if NET5_0_OR_GREATER
                 if (Avx.IsSupported && length >= 32)
                 {
@@ -9986,43 +10040,36 @@ namespace AiDotNet.Tensors.Engines.Simd
                 }
 #endif
                 for (; i < length; i++)
-                    grad[i] *= invSumScale;
-                grad[sparseTarget] -= scale;
+                    grad[i] = (float)(grad[i] * invSumScaleD);
+                // Perform normalization and target subtraction in double precision to avoid FP32
+                // cancellation on confident logits (e.g. [0, -20]).
+                grad[sparseTarget] = (float)((targetExp / sumExp - 1.0) * scale);
             }
             else
             {
 #if NET5_0_OR_GREATER
-                if (Avx2.IsSupported && Fma.IsSupported && length >= 32)
+                if (Avx2.IsSupported && length >= 8)
                 {
                     var vInvScale = Vector256.Create(invSumScale);
-                    var vNegScale = Vector256.Create(-scale);
-                    int simdLen = length & ~31;
-                    for (; i < simdLen; i += 32)
-                    {
-                        var g0 = Avx.Multiply(Avx.LoadVector256(grad + i), vInvScale);
-                        var g1 = Avx.Multiply(Avx.LoadVector256(grad + i + 8), vInvScale);
-                        var g2 = Avx.Multiply(Avx.LoadVector256(grad + i + 16), vInvScale);
-                        var g3 = Avx.Multiply(Avx.LoadVector256(grad + i + 24), vInvScale);
-                        Avx.Store(grad + i, Fma.MultiplyAdd(Avx.LoadVector256(targets + i), vNegScale, g0));
-                        Avx.Store(grad + i + 8, Fma.MultiplyAdd(Avx.LoadVector256(targets + i + 8), vNegScale, g1));
-                        Avx.Store(grad + i + 16, Fma.MultiplyAdd(Avx.LoadVector256(targets + i + 16), vNegScale, g2));
-                        Avx.Store(grad + i + 24, Fma.MultiplyAdd(Avx.LoadVector256(targets + i + 24), vNegScale, g3));
-                    }
-                }
-                if (Avx2.IsSupported && Fma.IsSupported && length - i >= 8)
-                {
-                    var vInvScale = Vector256.Create(invSumScale);
-                    var vNegScale = Vector256.Create(-scale);
-                    int simdLen = i + ((length - i) & ~7);
+                    var vZero = Vector256<float>.Zero;
+                    int simdLen = length & ~7;
                     for (; i < simdLen; i += 8)
                     {
-                        var g0 = Avx.Multiply(Avx.LoadVector256(grad + i), vInvScale);
-                        Avx.Store(grad + i, Fma.MultiplyAdd(Avx.LoadVector256(targets + i), vNegScale, g0));
+                        var t = Avx.LoadVector256(targets + i);
+                        if (Avx.MoveMask(Avx.Compare(t, vZero, FloatComparisonMode.OrderedNotEqualNonSignaling)) == 0)
+                        {
+                            Avx.Store(grad + i, Avx.Multiply(Avx.LoadVector256(grad + i), vInvScale));
+                        }
+                        else
+                        {
+                            for (int k = 0; k < 8; k++)
+                                grad[i + k] = (float)(((double)grad[i + k] / sumExp - targets[i + k]) * scale);
+                        }
                     }
                 }
 #endif
                 for (; i < length; i++)
-                    grad[i] = grad[i] * invSumScale - targets[i] * scale;
+                    grad[i] = (float)(((double)grad[i] / sumExp - targets[i]) * scale);
             }
         }
 

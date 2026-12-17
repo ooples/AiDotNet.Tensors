@@ -509,6 +509,25 @@ internal static class FusedAttention
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe bool TryPrescaleQuery([ReadOnlyOperand] float* qRow, float* qScaled, float scale, int headDim)
+    {
+        if (float.IsNaN(scale) || float.IsInfinity(scale))
+            return false;
+        float maxAbsQ = 0f;
+        for (int d = 0; d < headDim; d++)
+        {
+            float a = Math.Abs(qRow[d]);
+            if (a > maxAbsQ) maxAbsQ = a;
+        }
+        if ((double)maxAbsQ * Math.Abs((double)scale) <= (double)float.MaxValue * 0.5)
+        {
+            ScaleCopySimd(qRow, qScaled, scale, headDim);
+            return true;
+        }
+        return false;
+    }
+
     [MethodImpl(Hot)]
     private static unsafe void FlashDecodeHeadCore(
         [ReadOnlyOperand] float* qRow, [ReadOnlyOperand] float* kHead, int kRowStride,
@@ -518,8 +537,8 @@ internal static class FusedAttention
         int keyLimit, int headDim, int valueDim,
         float scale, float softcap)
     {
-        // Pre-scale query once so the inner key loop performs pure dot products.
-        ScaleCopySimd(qRow, qScaled, scale, headDim);
+        // Pre-scale query only when max(|Q|) * |scale| cannot overflow FP32 (avoids 0 * Inf = NaN scores).
+        bool postScale = !TryPrescaleQuery(qRow, qScaled, scale, headDim);
         for (int d = 0; d < valueDim; d++)
             acc[d] = 0f;
 
@@ -527,7 +546,6 @@ internal static class FusedAttention
         float rowMax = float.NegativeInfinity;
         float rowSum = 0f;
         bool useSoftcap = softcap > 0f;
-        float invCap = useSoftcap ? 1f / softcap : 0f;
 
         for (int j0 = 0; j0 < keyLimit; j0 += DecodeTileK)
         {
@@ -535,12 +553,17 @@ internal static class FusedAttention
             float* kTile = kHead + j0 * kRowStride;
 
             // Step 1: 4-way register-blocked Q @ K_tile^T dot products.
-            ComputeDecodeScoresSimd(qScaled, kTile, kRowStride, scores, cols, headDim);
+            ComputeDecodeScoresSimd(postScale ? qRow : qScaled, kTile, kRowStride, scores, cols, headDim);
+            if (postScale)
+            {
+                for (int c = 0; c < cols; c++)
+                    scores[c] = (scores[c] > 0f || scores[c] < 0f) ? scores[c] * scale : 0f;
+            }
 
             if (useSoftcap)
             {
                 for (int c = 0; c < cols; c++)
-                    scores[c] = softcap * TanhScalar(scores[c] * invCap);
+                    scores[c] = softcap * TanhScalar(scores[c] / softcap);
             }
 
             // Step 2: Vectorized tile max.
@@ -548,32 +571,37 @@ internal static class FusedAttention
             if (float.IsNegativeInfinity(blockMax))
                 continue;
 
-            // Step 3: Online softmax state update and accumulator rescale (at most once per tile).
+            // Step 3: Normalized online softmax update (keeps acc as a convex combination of V, preventing
+            // FP32 overflow even when V contains multiple equal float.MaxValue entries).
             float newMax = rowMax > blockMax ? rowMax : blockMax;
-            if (rowSum > 0f)
-            {
-                float rescale = ExpScalar(rowMax - newMax);
-                if (rescale != 1f)
-                {
-                    RescaleRowSimd(acc, rescale, valueDim);
-                    rowSum *= rescale;
-                }
-            }
+            float rescale = rowSum > 0f ? ExpScalar(rowMax - newMax) : 0f;
+            float scaledPrevSum = rowSum * rescale;
 
             // Step 4: Vectorized exp(scores[c] - newMax) and tile sum.
             float blockSum = ExpShiftedAndSumSimd(scores, cols, newMax);
+            float newRowSum = scaledPrevSum + blockSum;
             rowMax = newMax;
-            rowSum += blockSum;
+            rowSum = newRowSum;
 
-            // Step 5: 4-way unrolled V accumulation: acc += sum_c scores[c] * v_c.
-            float* vTile = vHead + j0 * vRowStride;
-            AccumulateValueTileSimd(acc, scores, vTile, vRowStride, cols, valueDim);
+            if (newRowSum > 0f)
+            {
+                float prevWeight = scaledPrevSum / newRowSum;
+                if (prevWeight < 1f || prevWeight > 1f)
+                    RescaleRowSimd(acc, prevWeight, valueDim);
+                float invNewSum = 1f / newRowSum;
+                RescaleRowSimd(scores, invNewSum, cols);
+
+                // Step 5: 4-way unrolled normalized V accumulation: acc += sum_c (p_c / newRowSum) * v_c.
+                float* vTile = vHead + j0 * vRowStride;
+                AccumulateValueTileSimd(acc, scores, vTile, vRowStride, cols, valueDim);
+            }
         }
 
-        // Step 6: Normalize output and emit optional log-sum-exp.
+        // Step 6: Copy already-normalized output and emit optional log-sum-exp.
         if (rowSum > 0f)
         {
-            ScaleCopySimd(acc, oRow, 1f / rowSum, valueDim);
+            for (int d = 0; d < valueDim; d++)
+                oRow[d] = acc[d];
             if (lseSlot != null)
                 *lseSlot = rowMax + LogScalar(rowSum);
         }
@@ -673,8 +701,13 @@ internal static class FusedAttention
                 continue;
             }
 
-            ScaleCopySimd(qRow, qWork, scale, headDim);
-            ComputeDecodeScoresSimd(qWork, kHead, headDim, wRow, validKeys, headDim);
+            bool postScale = !TryPrescaleQuery(qRow, qWork, scale, headDim);
+            ComputeDecodeScoresSimd(postScale ? qRow : qWork, kHead, headDim, wRow, validKeys, headDim);
+            if (postScale)
+            {
+                for (int ki = 0; ki < validKeys; ki++)
+                    wRow[ki] = (wRow[ki] > 0f || wRow[ki] < 0f) ? wRow[ki] * scale : 0f;
+            }
 
             float maxScore = FindMaxSimd(wRow, validKeys);
             float sumExp = ExpShiftedAndSumSimd(wRow, validKeys, maxScore);
@@ -775,12 +808,15 @@ internal static class FusedAttention
         if (Avx2.IsSupported && Fma.IsSupported && length >= 8)
         {
             var vMax = Vector256.Create(maxVal);
+            var vMinExp = Vector256.Create(-87.0f);
             var vSum = Vector256<float>.Zero;
             int simdLen = length & ~7;
             for (; i < simdLen; i += 8)
             {
                 var shifted = Avx.Subtract(Avx.LoadVector256(data + i), vMax);
                 var ex = SimdKernels.FastExp256(shifted);
+                var inRange = Avx.Compare(shifted, vMinExp, FloatComparisonMode.OrderedGreaterThanOrEqualNonSignaling);
+                ex = Avx.And(ex, inRange);
                 Avx.Store(data + i, ex);
                 vSum = Avx.Add(vSum, ex);
             }

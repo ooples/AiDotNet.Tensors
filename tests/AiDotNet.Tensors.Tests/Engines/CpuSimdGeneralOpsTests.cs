@@ -3,11 +3,13 @@ using System.Diagnostics;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
+using AiDotNet.Tensors.Tests.TestHelpers;
 using Xunit;
 using Xunit.Abstractions;
 
 namespace AiDotNet.Tensors.Tests.Engines;
 
+[Collection("CpuParallelSettings")]
 public sealed class CpuSimdGeneralOpsTests
 {
     private readonly ITestOutputHelper _output;
@@ -391,26 +393,58 @@ public sealed class CpuSimdGeneralOpsTests
             for (int b = 0; b < 64; b++) ceSparseArr[b] = rng.Next(0, 32000);
             var ceSparse = new Tensor<float>(ceSparseArr, new[] { 64 });
 
-            Measure("TensorCrossEntropyLoss_Float_64x32000_Sparse", () => engine.TensorCrossEntropyLoss(ceLogits, ceSparse));
-            Measure("CrossEntropyLoss_Float_64x32000_Sparse", () => engine.CrossEntropyLoss(ceLogits, ceSparse));
-            Measure("CrossEntropyBackward_Float_64x32000_Sparse", () => engine.CrossEntropyBackward(ceLogits, ceSparse));
+            Tensor<float>? ceLossT = null;
+            float ceLossS = 0f;
+            Tensor<float>? ceGrad = null;
+            Measure("TensorCrossEntropyLoss_Float_64x32000_Sparse", () => ceLossT = engine.TensorCrossEntropyLoss(ceLogits, ceSparse));
+            Measure("CrossEntropyLoss_Float_64x32000_Sparse", () => ceLossS = engine.CrossEntropyLoss(ceLogits, ceSparse));
+            Measure("CrossEntropyBackward_Float_64x32000_Sparse", () => ceGrad = engine.CrossEntropyBackward(ceLogits, ceSparse));
+            Assert.NotNull(ceLossT);
+            Assert.NotNull(ceGrad);
+            float tLoss = ceLossT.GetFlat(0);
+            Assert.True(!float.IsNaN(tLoss) && tLoss > 0f);
+            Assert.True(!float.IsNaN(ceLossS) && Math.Abs(tLoss - ceLossS) < 1e-3f);
+            Assert.Equal(ceLogits.Length, ceGrad.Length);
+            double row0GradSum = 0.0;
+            for (int c = 0; c < 32000; c++) row0GradSum += ceGrad.GetFlat(c);
+            Assert.True(Math.Abs(row0GradSum) < 1e-4, $"Expected row 0 gradient sum near 0, got {row0GradSum}");
+            Assert.True(ceGrad.GetFlat((int)ceSparseArr[0]) < 0f);
 
             // 2. Swish / TensorSiLU [16, 512, 768] (6.29M floats)
             var swishF = new Tensor<float>(CreateRandomFloats(16 * 512 * 768, 21), new[] { 16, 512, 768 });
             var swishD = new Tensor<double>(CreateRandomDoubles(4 * 512 * 768, 22), new[] { 4, 512, 768 });
-            Measure("Swish_Float_16x512x768", () => engine.TensorSiLU(swishF));
-            Measure("Swish_Double_4x512x768", () => engine.TensorSiLU(swishD));
+            Tensor<float>? swOutF = null;
+            Tensor<double>? swOutD = null;
+            Measure("Swish_Float_16x512x768", () => swOutF = engine.TensorSiLU(swishF));
+            Measure("Swish_Double_4x512x768", () => swOutD = engine.TensorSiLU(swishD));
+            Assert.NotNull(swOutF);
+            Assert.NotNull(swOutD);
+            Assert.Equal(swishF.Length, swOutF.Length);
+            Assert.Equal(swishD.Length, swOutD.Length);
+            Assert.True(!float.IsNaN(swOutF.GetFlat(0)) && !float.IsInfinity(swOutF.GetFlat(0)));
+            Assert.True(!double.IsNaN(swOutD.GetFlat(0)) && !double.IsInfinity(swOutD.GetFlat(0)));
 
             // 3. Last-axis reductions [32, 128, 1024] (4.19M floats)
             var redF = new Tensor<float>(CreateRandomFloats(32 * 128 * 1024, 31), new[] { 32, 128, 1024 });
             var redD = new Tensor<double>(CreateRandomDoubles(16 * 128 * 1024, 32), new[] { 16, 128, 1024 });
             int[] lastAxis = new[] { 2 };
-            Measure("ReduceMean_LastAxis_Float_32x128x1024", () => engine.ReduceMean(redF, lastAxis, false));
-            Measure("ReduceMean_LastAxis_Double_16x128x1024", () => engine.ReduceMean(redD, lastAxis, false));
-            Measure("ReduceSum_LastAxis_Float_32x128x1024", () => engine.ReduceSum(redF, lastAxis, false));
-            Measure("ReduceSum_LastAxis_Double_16x128x1024", () => engine.ReduceSum(redD, lastAxis, false));
-            Measure("ReduceMax_LastAxis_Float_32x128x1024_NoIdx", () => engine.ReduceMax(redF, lastAxis, false));
-            Measure("ReduceMax_LastAxis_Float_32x128x1024_WithIdx", () => engine.ReduceMax(redF, lastAxis, false, out _));
+            Tensor<float>? meanF = null;
+            Tensor<double>? meanD = null;
+            Tensor<float>? sumF = null;
+            Tensor<double>? sumD = null;
+            Tensor<float>? maxNoIdx = null;
+            Tensor<float>? maxWithIdx = null;
+            Measure("ReduceMean_LastAxis_Float_32x128x1024", () => meanF = engine.ReduceMean(redF, lastAxis, false));
+            Measure("ReduceMean_LastAxis_Double_16x128x1024", () => meanD = engine.ReduceMean(redD, lastAxis, false));
+            Measure("ReduceSum_LastAxis_Float_32x128x1024", () => sumF = engine.ReduceSum(redF, lastAxis, false));
+            Measure("ReduceSum_LastAxis_Double_16x128x1024", () => sumD = engine.ReduceSum(redD, lastAxis, false));
+            Measure("ReduceMax_LastAxis_Float_32x128x1024_NoIdx", () => maxNoIdx = engine.ReduceMax(redF, lastAxis, false));
+            Measure("ReduceMax_LastAxis_Float_32x128x1024_WithIdx", () => maxWithIdx = engine.ReduceMax(redF, lastAxis, false, out _));
+            Assert.NotNull(meanF); Assert.NotNull(meanD); Assert.NotNull(sumF); Assert.NotNull(sumD);
+            Assert.NotNull(maxNoIdx); Assert.NotNull(maxWithIdx);
+            Assert.True(Math.Abs(sumF.GetFlat(0) / 1024f - meanF.GetFlat(0)) < 1e-4f);
+            Assert.True(Math.Abs(sumD.GetFlat(0) / 1024.0 - meanD.GetFlat(0)) < 1e-10);
+            Assert.Equal(maxWithIdx.GetFlat(0), maxNoIdx.GetFlat(0));
         }
         finally
         {
@@ -418,33 +452,28 @@ public sealed class CpuSimdGeneralOpsTests
         }
     }
 
-    private static long GetAllocatedBytesCompat()
-    {
-#if NET5_0_OR_GREATER
-        return GC.GetAllocatedBytesForCurrentThread();
-#else
-        return 0L;
-#endif
-    }
-
     private void Measure(string name, Action action, int warmup = 3, int iters = 11)
     {
         for (int i = 0; i < warmup; i++) action();
         var timesMs = new double[iters];
+        bool trackAlloc = ManagedAllocationCounter.SupportsCurrentThread;
         long allocSum = 0;
         for (int i = 0; i < iters; i++)
         {
-            long allocBefore = GetAllocatedBytesCompat();
+            long allocBefore = trackAlloc ? ManagedAllocationCounter.CurrentThread() : 0L;
             long t0 = Stopwatch.GetTimestamp();
             action();
             long t1 = Stopwatch.GetTimestamp();
-            long allocAfter = GetAllocatedBytesCompat();
+            if (trackAlloc)
+            {
+                long allocAfter = ManagedAllocationCounter.CurrentThread();
+                allocSum += Math.Max(0, allocAfter - allocBefore);
+            }
             timesMs[i] = (t1 - t0) * 1000.0 / Stopwatch.Frequency;
-            allocSum += Math.Max(0, allocAfter - allocBefore);
         }
         Array.Sort(timesMs);
         double medianMs = timesMs[iters / 2];
-        long avgAlloc = allocSum / iters;
-        _output.WriteLine($"BENCH | {name,-46} | median={medianMs,8:F3} ms | alloc={avgAlloc,12:N0} B");
+        string allocText = trackAlloc ? $"{allocSum / iters,12:N0} B" : "         N/A";
+        _output.WriteLine($"BENCH | {name,-46} | median={medianMs,8:F3} ms | alloc={allocText}");
     }
 }

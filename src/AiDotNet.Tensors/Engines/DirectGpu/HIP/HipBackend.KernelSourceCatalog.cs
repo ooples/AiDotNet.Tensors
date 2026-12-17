@@ -74,7 +74,7 @@ public sealed partial class HipBackend
         Add("fused", HipFusedKernels.GetSource(), HipFusedKernels.GetKernelNames());
         Add("quant_gemm", HipQuantGemmKernels.GetSource(), HipQuantGemmKernels.GetKernelNames());
         Add("quantized_gemv", HipQuantizedGemvKernels.GetSource(), HipQuantizedGemvKernels.GetKernelNames());
-        Add("serving_decode", HipServingDecodeKernels.GetSource(), HipServingDecodeKernels.GetKernelNames());
+        Add("serving_decode", HipServingDecodeKernels.GetSource(), HipServingDecodeKernels.GetKernelNames(), fastMath: false);
         Add("paged_attention", HipPagedAttentionKernels.GetSource(), HipPagedAttentionKernels.GetKernelNames());
         Add("flash_decode", HipFlashDecodeKernels.GetSource(), HipFlashDecodeKernels.GetKernelNames());
         Add("attention", HipAttentionKernels.GetSource(), HipAttentionKernels.GetKernelNames(), fastMath: false);
