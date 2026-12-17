@@ -118,8 +118,9 @@ internal static partial class SimdGemm
     internal static void SgemmWithInt4GroupScaledDispatch(
         [ReadOnlyOperand] float[] a, sbyte[] wData, float[] groupScales, int groupSize, float[] c, int m, int k, int n)
     {
+        if (a is null) throw new ArgumentNullException(nameof(a));
         var path = BestInt4IntegerPath;
-        if (path != Int4IntegerPath.Scalar && a is not null && m > 0 && k > 0
+        if (path != Int4IntegerPath.Scalar && m > 0 && k > 0
             && !ContainsNonFinite(a, (int)Math.Min(a.Length, (long)m * k)))
             SgemmWithInt4GroupScaledInteger(a, wData, groupScales, groupSize, c, m, k, n, path);
         else
@@ -130,7 +131,7 @@ internal static partial class SimdGemm
     /// True when <c>a[0..length)</c> holds a NaN or an infinity. <c>x - x</c> is 0 for every finite <c>x</c> and NaN
     /// otherwise, so the running sum of those differences stays 0 exactly when every element is finite.
     /// </summary>
-    internal static bool ContainsNonFinite(float[] a, int length)
+    internal static bool ContainsNonFinite([ReadOnlyOperand] float[] a, int length)
     {
         int i = 0;
         if (System.Numerics.Vector.IsHardwareAccelerated)
