@@ -32,8 +32,9 @@ internal static class GriffinLimIteration
         var phases = new double[count];
         for (int i = 0; i < count; i++)
             phases[i] = random.NextDouble() * 2.0 * Math.PI - Math.PI;
-        if (typeof(T) == typeof(double))
-            return new Tensor<T>((T[])(object)phases, shape);
+        object boxed = phases;
+        if (boxed is T[] exact)
+            return new Tensor<T>(exact, shape);
 
         // Other element types take the phases through one span conversion (float precision suffices for a start).
         var narrowed = new float[count];
@@ -60,6 +61,7 @@ internal static class GriffinLimIteration
             throw new ArgumentOutOfRangeException(nameof(momentum), momentum, "momentum must be non-negative.");
         var numOps = MathHelper.GetNumericOperations<T>();
         var beta = numOps.FromDouble(momentum / (1.0 + momentum));
+        bool extrapolate = momentum > 0;
         var phase = initialPhase;
         Tensor<T>? previousReal = null, previousImag = null;
 
@@ -71,10 +73,10 @@ internal static class GriffinLimIteration
             var imag = engine.TensorMultiply(rebuiltMagnitude, engine.TensorSin(rebuiltPhase));
 
             // a_n = c_n - beta c_{n-1}; only its angle is kept (the normalization by |.| in librosa).
-            var extrapolatedReal = previousReal is null || momentum == 0
+            var extrapolatedReal = previousReal is null || !extrapolate
                 ? real
                 : engine.TensorSubtract(real, engine.TensorMultiplyScalar(previousReal, beta));
-            var extrapolatedImag = previousImag is null || momentum == 0
+            var extrapolatedImag = previousImag is null || !extrapolate
                 ? imag
                 : engine.TensorSubtract(imag, engine.TensorMultiplyScalar(previousImag, beta));
             phase = engine.TensorAtan2(extrapolatedImag, extrapolatedReal);
