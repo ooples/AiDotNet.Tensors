@@ -397,8 +397,9 @@ public partial class DirectGpuTensorEngine
         Tensor<T>? componentAccumulator)
     {
         using var __gpuOp = EnterGpuOp();
+        // Distillation losses stay FP32 under AutocastScope (matching AutocastScope's allowlist);
+        // GetOrAllocateBuffer widens any FP16-tagged resident input to FP32 before kernel dispatch.
         if (typeof(T) != typeof(float)
-            || Gpu.AutocastScope.IsEnabled
             || GraphMode.Current is not { } scope
             || PlacementBackend is not IKnowledgeDistillationBackend
             || !scope.BindEngine(this))
@@ -502,8 +503,8 @@ public partial class DirectGpuTensorEngine
         Tensor<T>? componentAccumulator)
     {
         using var __gpuOp = EnterGpuOp();
+        // Distillation losses stay FP32 under AutocastScope; GetOrAllocateBuffer widens FP16-tagged inputs.
         if (typeof(T) != typeof(float)
-            || Gpu.AutocastScope.IsEnabled
             || GraphMode.IsActive
             || !TryGetBackend(out var backend)
             || backend is not IKnowledgeDistillationBackend kd)
@@ -781,9 +782,9 @@ public partial class DirectGpuTensorEngine
         Tensor<T>? componentAccumulator)
     {
         using var __gpuOp = EnterGpuOp();
+        // Sparse distillation loss stays FP32 under AutocastScope; GetOrAllocateBuffer widens FP16-tagged inputs.
         if (typeof(T) != typeof(float)
             || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
-            || Gpu.AutocastScope.IsEnabled
             || GraphMode.Current is not { } scope
             || PlacementBackend is not IKnowledgeDistillationBackend
             || !scope.BindEngine(this))
@@ -905,9 +906,9 @@ public partial class DirectGpuTensorEngine
         Tensor<T>? componentAccumulator)
     {
         using var __gpuOp = EnterGpuOp();
+        // Sparse distillation loss stays FP32 under AutocastScope; GetOrAllocateBuffer widens FP16-tagged inputs.
         if (typeof(T) != typeof(float)
             || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
-            || Gpu.AutocastScope.IsEnabled
             || GraphMode.IsActive
             || !TryGetBackend(out var backend)
             || backend is not IKnowledgeDistillationBackend kd)
@@ -1240,9 +1241,9 @@ public partial class DirectGpuTensorEngine
         int[] outShape)
     {
         using var __gpuOp = EnterGpuOp();
+        // Softmax/Top-K reductions stay FP32 under AutocastScope; GetOrAllocateBuffer widens FP16-tagged inputs.
         if (typeof(T) != typeof(float)
             || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
-            || Gpu.AutocastScope.IsEnabled
             || GraphMode.Current is not { } scope
             || PlacementBackend is not IKnowledgeDistillationBackend
             || !scope.BindEngine(this))
@@ -1389,9 +1390,9 @@ public partial class DirectGpuTensorEngine
         int[] outShape)
     {
         using var __gpuOp = EnterGpuOp();
+        // Softmax/Top-K reductions stay FP32 under AutocastScope; GetOrAllocateBuffer widens FP16-tagged inputs.
         if (typeof(T) != typeof(float)
             || k > KnowledgeDistillationKernelLimits.MaxFusedTopK
-            || Gpu.AutocastScope.IsEnabled
             || GraphMode.IsActive
             || !TryGetBackend(out var backend)
             || backend is not IKnowledgeDistillationBackend kd)
