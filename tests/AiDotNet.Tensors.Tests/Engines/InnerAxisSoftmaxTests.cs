@@ -77,6 +77,36 @@ public class InnerAxisSoftmaxTests
         }
     }
 
+    [Theory]
+    [InlineData(new[] { 7, 5 }, 0)]
+    [InlineData(new[] { 2, 6, 3 }, 1)]
+    public void OtherElementTypes_KeepTheColumnLoop_AndMatchTheDoubleReference(int[] shape, int axis)
+    {
+        // Only float and double take the tiled kernels; any other element type (decimal here) runs the column loop.
+        var engine = new CpuEngine();
+        var xf = Random(shape, 31, 6.0);
+        var gf = Random(shape, 32, 1.0);
+        var x = Array.ConvertAll(xf, v => (decimal)v);
+        var g = Array.ConvertAll(gf, v => (decimal)v);
+        Split(shape, axis, out int outer, out int axisSize, out int inner);
+
+        var softmax = engine.Softmax(new Tensor<decimal>(x, shape), axis).ToArray();
+        var logSoftmax = engine.TensorLogSoftmax(new Tensor<decimal>(x, shape), axis).ToArray();
+        var backward = engine.SoftmaxBackward(new Tensor<decimal>(g, shape), new Tensor<decimal>(softmax, shape), axis).ToArray();
+
+        var xd = Array.ConvertAll(xf, v => (double)v);
+        var expectedSoftmax = ReferenceDouble(xd, outer, axisSize, inner, log: false);
+        var expectedLog = ReferenceDouble(xd, outer, axisSize, inner, log: true);
+        var expectedBackward = ReferenceBackwardDouble(Array.ConvertAll(gf, v => (double)v),
+            Array.ConvertAll(softmax, v => (double)v), outer, axisSize, inner);
+        for (int i = 0; i < x.Length; i++)
+        {
+            Assert.Equal(expectedSoftmax[i], (double)softmax[i], 9);
+            Assert.Equal(expectedLog[i], (double)logSoftmax[i], 9);
+            Assert.Equal(expectedBackward[i], (double)backward[i], 9);
+        }
+    }
+
     private static void Split(int[] shape, int axis, out int outer, out int axisSize, out int inner)
     {
         outer = 1; inner = 1; axisSize = shape[axis];
