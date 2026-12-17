@@ -39,7 +39,7 @@ jobs:
           dotnet-quality: 'preview'
 
       - name: Restore audit target
-        run: dotnet restore tests/AiDotNet.Tensors.Benchmarks/AiDotNet.Tensors.Benchmarks.csproj
+        run: dotnet restore --locked-mode tests/AiDotNet.Tensors.Benchmarks/AiDotNet.Tensors.Benchmarks.csproj
 
       - name: Build audit target
         run: >-

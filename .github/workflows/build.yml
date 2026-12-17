@@ -68,7 +68,7 @@ jobs:
         dotnet-quality: 'preview'
 
     - name: Restore dependencies
-      run: dotnet restore
+      run: dotnet restore --locked-mode
 
     - name: Build (net10.0)
       run: |
@@ -88,7 +88,7 @@ jobs:
         dotnet build src/AiDotNet.Tensors/AiDotNet.Tensors.csproj --configuration Release --no-restore --framework net462
         dotnet build src/AiDotNet.Tensors/AiDotNet.Tensors.csproj --configuration Release --no-restore --framework netstandard2.0
         # Onnx is not in AiDotNet.Tensors.slnx, so the solution restore above does not cover it.
-        dotnet restore src/AiDotNet.Tensors.Onnx/AiDotNet.Tensors.Onnx.csproj
+        dotnet restore --locked-mode src/AiDotNet.Tensors.Onnx/AiDotNet.Tensors.Onnx.csproj
         dotnet build src/AiDotNet.Tensors.Onnx/AiDotNet.Tensors.Onnx.csproj --configuration Release --no-restore --framework net462
         dotnet build src/AiDotNet.Tensors.Onnx/AiDotNet.Tensors.Onnx.csproj --configuration Release --no-restore --framework netstandard2.0
         dotnet build tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --no-restore --framework net462
@@ -192,7 +192,7 @@ jobs:
       env:
         AIDOTNET_REQUIRE_ORT: '1'
       run: |
-        dotnet restore tests/AiDotNet.Tensors.Onnx.Tests/AiDotNet.Tensors.Onnx.Tests.csproj
+        dotnet restore --locked-mode tests/AiDotNet.Tensors.Onnx.Tests/AiDotNet.Tensors.Onnx.Tests.csproj
         dotnet test tests/AiDotNet.Tensors.Onnx.Tests/AiDotNet.Tensors.Onnx.Tests.csproj --configuration Release --no-restore --framework net10.0 --verbosity normal \
           --filter "FullyQualifiedName!~PerformanceComparison&FullyQualifiedName!~LatencyBenchmark"
 
@@ -533,7 +533,7 @@ jobs:
         dotnet-quality: 'preview'
 
     - name: Restore dependencies
-      run: dotnet restore
+      run: dotnet restore --locked-mode
 
     - name: Build
       run: dotnet build --configuration Release --no-restore -p:TelemetryUrl="${{ secrets.AIDOTNET_TELEMETRY_URL }}" -p:TelemetryKey="${{ secrets.AIDOTNET_TELEMETRY_KEY }}"
@@ -573,7 +573,7 @@ jobs:
         $allPresent = (Test-Path $moltenVKProj) -and ($moltenVKFiles | ForEach-Object { Test-Path $_ }) -notcontains $false
         if ($allPresent) {
           Write-Host "Restoring and building AiDotNet.Native.MoltenVK..."
-          dotnet restore $moltenVKProj
+          dotnet restore --locked-mode $moltenVKProj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet build $moltenVKProj --configuration Release --no-restore
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

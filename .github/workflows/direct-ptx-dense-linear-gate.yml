@@ -39,8 +39,8 @@ jobs:
 
       - name: Restore audit target
         run: |
-          dotnet restore tests/AiDotNet.Tensors.Benchmarks/AiDotNet.Tensors.Benchmarks.csproj
-          dotnet restore tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj
+          dotnet restore --locked-mode tests/AiDotNet.Tensors.Benchmarks/AiDotNet.Tensors.Benchmarks.csproj
+          dotnet restore --locked-mode tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj
 
       - name: Build audit target
         run: >-

@@ -1,5 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <!-- TorchSharp-cuda-windows is referenced only on Windows, so the package graph differs by OS. Each
+       OS family has its own committed lock file: packages.lock.json (Windows) and
+       packages.nonwindows.lock.json (Linux and macOS, the same graph without TorchSharp-cuda-windows). -->
+  <PropertyGroup Condition="!$([MSBuild]::IsOSPlatform('Windows'))">
+    <NuGetLockFilePath>packages.nonwindows.lock.json</NuGetLockFilePath>
+  </PropertyGroup>
+
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
