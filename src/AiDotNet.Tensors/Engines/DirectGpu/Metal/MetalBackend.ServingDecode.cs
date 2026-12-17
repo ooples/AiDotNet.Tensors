@@ -46,6 +46,8 @@ public sealed partial class MetalBackend
             return false;
         if (M < 1 || M > ServingDecodeGemvMaxM || K < ServingDecodeGemvMinK || N <= 0)
             return false;
+        if (!(alpha > 0f || alpha < 0f))
+            return false;
 
         if (transB)
         {
@@ -53,9 +55,9 @@ public sealed partial class MetalBackend
             ulong groupsX = (ulong)(((long)N + 3) / 4);
             using var enc = _commandQueue.CreateScopedComputeEncoder();
             enc.SetPipelineState(pipeline.Handle);
-            enc.SetBuffer(A.Handle, 0, 0);
-            enc.SetBuffer(B.Handle, 0, 1);
-            enc.SetBuffer(C.Handle, 0, 2);
+            enc.SetBuffer(AsMetal(A), 0);
+            enc.SetBuffer(AsMetal(B), 1);
+            enc.SetBuffer(AsMetal(C), 2);
             enc.SetBytes(M, 3);
             enc.SetBytes(N, 4);
             enc.SetBytes(K, 5);
@@ -71,9 +73,9 @@ public sealed partial class MetalBackend
         using (var enc = _commandQueue.CreateScopedComputeEncoder())
         {
             enc.SetPipelineState(nnPipeline.Handle);
-            enc.SetBuffer(A.Handle, 0, 0);
-            enc.SetBuffer(B.Handle, 0, 1);
-            enc.SetBuffer(C.Handle, 0, 2);
+            enc.SetBuffer(AsMetal(A), 0);
+            enc.SetBuffer(AsMetal(B), 1);
+            enc.SetBuffer(AsMetal(C), 2);
             enc.SetBytes(M, 3);
             enc.SetBytes(N, 4);
             enc.SetBytes(K, 5);
@@ -101,13 +103,16 @@ public sealed partial class MetalBackend
         if (totalHeads > int.MaxValue)
             return false;
 
+        if (BuffersOverlap(output, query) || BuffersOverlap(output, key) || BuffersOverlap(output, value))
+            return false;
+
         var pipeline = GetPipeline("ServingDecode", _servingDecodeLibrary, "metal_flash_decode_gqa");
         using var enc = _commandQueue.CreateScopedComputeEncoder();
         enc.SetPipelineState(pipeline.Handle);
-        enc.SetBuffer(query.Handle, 0, 0);
-        enc.SetBuffer(key.Handle, 0, 1);
-        enc.SetBuffer(value.Handle, 0, 2);
-        enc.SetBuffer(output.Handle, 0, 3);
+        enc.SetBuffer(AsMetal(query), 0);
+        enc.SetBuffer(AsMetal(key), 1);
+        enc.SetBuffer(AsMetal(value), 2);
+        enc.SetBuffer(AsMetal(output), 3);
         enc.SetBytes(batch, 4);
         enc.SetBytes(numHeads, 5);
         enc.SetBytes(numKVHeads, 6);
@@ -124,11 +129,11 @@ public sealed partial class MetalBackend
         IGpuBuffer kNew, IGpuBuffer vNew, IGpuBuffer kCache, IGpuBuffer vCache,
         int batch, int numKVHeads, int maxSeqLen, int seqNew, int headDim, int pos)
     {
-        if (!IsAvailable || _servingDecodeLibrary == IntPtr.Zero)
+        if (!ServingDecodeKernelsEnabled || !IsAvailable || _servingDecodeLibrary == IntPtr.Zero)
             return false;
         if (batch <= 0 || numKVHeads <= 0 || maxSeqLen <= 0 || seqNew <= 0 || headDim <= 0)
             return false;
-        if (pos < 0 || pos + seqNew > maxSeqLen)
+        if (pos < 0 || (long)pos + seqNew > maxSeqLen)
             throw new ArgumentOutOfRangeException(nameof(pos), "KV-cache scatter range exceeds maxSeqLen.");
 
         long srcElements = (long)batch * numKVHeads * seqNew * headDim;
@@ -141,10 +146,10 @@ public sealed partial class MetalBackend
         var (grid, tpg) = pipeline.Calculate1DDispatch((int)srcElements);
         using var enc = _commandQueue.CreateScopedComputeEncoder();
         enc.SetPipelineState(pipeline.Handle);
-        enc.SetBuffer(kNew.Handle, 0, 0);
-        enc.SetBuffer(vNew.Handle, 0, 1);
-        enc.SetBuffer(kCache.Handle, 0, 2);
-        enc.SetBuffer(vCache.Handle, 0, 3);
+        enc.SetBuffer(AsMetal(kNew), 0);
+        enc.SetBuffer(AsMetal(vNew), 1);
+        enc.SetBuffer(AsMetal(kCache), 2);
+        enc.SetBuffer(AsMetal(vCache), 3);
         enc.SetBytes(batch, 4);
         enc.SetBytes(numKVHeads, 5);
         enc.SetBytes(maxSeqLen, 6);
@@ -160,7 +165,7 @@ public sealed partial class MetalBackend
         IGpuBuffer residualOut, IGpuBuffer normOut, IGpuBuffer? saveRms,
         int batchSize, int normalizedSize, float epsilon)
     {
-        if (!IsAvailable || _servingDecodeLibrary == IntPtr.Zero)
+        if (!ServingDecodeKernelsEnabled || !IsAvailable || _servingDecodeLibrary == IntPtr.Zero)
             return false;
         if (batchSize <= 0 || normalizedSize <= 0)
             return false;
@@ -174,12 +179,12 @@ public sealed partial class MetalBackend
         var pipeline = GetPipeline("ServingDecode", _servingDecodeLibrary, "metal_fused_residual_rmsnorm");
         using var enc = _commandQueue.CreateScopedComputeEncoder();
         enc.SetPipelineState(pipeline.Handle);
-        enc.SetBuffer(residual.Handle, 0, 0);
-        enc.SetBuffer(x.Handle, 0, 1);
-        enc.SetBuffer(gamma.Handle, 0, 2);
-        enc.SetBuffer(residualOut.Handle, 0, 3);
-        enc.SetBuffer(normOut.Handle, 0, 4);
-        enc.SetBuffer(saveRms is not null ? saveRms.Handle : normOut.Handle, 0, 5);
+        enc.SetBuffer(AsMetal(residual), 0);
+        enc.SetBuffer(AsMetal(x), 1);
+        enc.SetBuffer(AsMetal(gamma), 2);
+        enc.SetBuffer(AsMetal(residualOut), 3);
+        enc.SetBuffer(AsMetal(normOut), 4);
+        enc.SetBuffer(AsMetal(saveRms ?? normOut), 5);
         enc.SetBytes(saveRms is not null ? 1 : 0, 6);
         enc.SetBytes(batchSize, 7);
         enc.SetBytes(normalizedSize, 8);
@@ -200,8 +205,8 @@ public sealed partial class MetalBackend
         var (grid, tpg) = pipeline.Calculate1DDispatch(total4);
         using var enc = _commandQueue.CreateScopedComputeEncoder();
         enc.SetPipelineState(pipeline.Handle);
-        enc.SetBuffer(input.Handle, 0, 0);
-        enc.SetBuffer(output.Handle, 0, 1);
+        enc.SetBuffer(AsMetal(input), 0);
+        enc.SetBuffer(AsMetal(output), 1);
         enc.SetBytes(outerSize, 2);
         enc.SetBytes(halfDim, 3);
         enc.DispatchThreadgroups(grid, tpg);
@@ -210,7 +215,7 @@ public sealed partial class MetalBackend
 
     internal bool TryFusedSwiGluSplitDecode(IGpuBuffer gate, IGpuBuffer up, IGpuBuffer output, int totalElements)
     {
-        if (!IsAvailable || _servingDecodeLibrary == IntPtr.Zero || totalElements <= 0)
+        if (!ServingDecodeKernelsEnabled || !IsAvailable || _servingDecodeLibrary == IntPtr.Zero || totalElements <= 0)
             return false;
         if (gate.Size < totalElements || up.Size < totalElements || output.Size < totalElements)
             throw new ArgumentException("Split SwiGLU decode buffers are smaller than totalElements.");
@@ -219,9 +224,9 @@ public sealed partial class MetalBackend
         var (grid, tpg) = pipeline.Calculate1DDispatch(totalElements);
         using var enc = _commandQueue.CreateScopedComputeEncoder();
         enc.SetPipelineState(pipeline.Handle);
-        enc.SetBuffer(gate.Handle, 0, 0);
-        enc.SetBuffer(up.Handle, 0, 1);
-        enc.SetBuffer(output.Handle, 0, 2);
+        enc.SetBuffer(AsMetal(gate), 0);
+        enc.SetBuffer(AsMetal(up), 1);
+        enc.SetBuffer(AsMetal(output), 2);
         enc.SetBytes(totalElements, 3);
         enc.DispatchThreadgroups(grid, tpg);
         return true;

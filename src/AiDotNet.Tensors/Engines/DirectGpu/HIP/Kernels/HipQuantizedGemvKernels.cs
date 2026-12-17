@@ -175,9 +175,9 @@ extern ""C"" __global__ __launch_bounds__(128) void hip_gemv_w8a32_group(
     const int warpId = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + warpId;
-    if (n >= N) return;
+    if (n >= N || K <= 0 || groupSize <= 0) return;
 
-    const int groupsPerRow = (K + groupSize - 1) / groupSize;
+    const int groupsPerRow = 1 + (K - 1) / groupSize;
     const long long scaleRowBase = (long long)n * groupsPerRow;
     const signed char* wRow = W + (long long)n * K;
     const bool hasZp = (zeroPoints != 0);
@@ -284,9 +284,9 @@ extern ""C"" __global__ __launch_bounds__(128) void hip_gemv_w4a32_group(
     const int warpId = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + warpId;
-    if (n >= N) return;
+    if (n >= N || K <= 0 || groupSize <= 0) return;
 
-    const int groupsPerRow = (K + groupSize - 1) / groupSize;
+    const int groupsPerRow = 1 + (K - 1) / groupSize;
     const long long scaleRowBase = (long long)n * groupsPerRow;
     const long long packedRowBytes = ((long long)K + 1LL) >> 1;
     const unsigned char* wRow = W + (long long)n * packedRowBytes;
@@ -423,11 +423,6 @@ extern ""C"" __global__ __launch_bounds__(256) void hip_gemv_w8a32_nn(
                 if (M > 2) acc2 = fmaf(act[(long long)2 * K + k], wv, acc2);
                 if (M > 3) acc3 = fmaf(act[(long long)3 * K + k], wv, acc3);
             }
-            float s = scales[0];
-            acc0 *= s;
-            if (M > 1) acc1 *= s;
-            if (M > 2) acc2 *= s;
-            if (M > 3) acc3 *= s;
         } else {
             for (int k = ty; k < K; k += 8) {
                 long long flat = (long long)k * N + j;
@@ -440,11 +435,14 @@ extern ""C"" __global__ __launch_bounds__(256) void hip_gemv_w8a32_nn(
         }
     }
 
+    const float outScale = (scaleCount == 1) ? scales[0] : 1.0f;
+
     smem[ty][tx] = acc0;
     __syncthreads();
     if (ty == 0 && j < N) {
-        outbuf[j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                  + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+        float sum0 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                   + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+        outbuf[j] = sum0 * outScale;
     }
 
     if (M > 1) {
@@ -452,8 +450,9 @@ extern ""C"" __global__ __launch_bounds__(256) void hip_gemv_w8a32_nn(
         smem[ty][tx] = acc1;
         __syncthreads();
         if (ty == 0 && j < N) {
-            outbuf[(long long)N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                     + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            float sum1 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                       + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[(long long)N + j] = sum1 * outScale;
         }
     }
 
@@ -462,8 +461,9 @@ extern ""C"" __global__ __launch_bounds__(256) void hip_gemv_w8a32_nn(
         smem[ty][tx] = acc2;
         __syncthreads();
         if (ty == 0 && j < N) {
-            outbuf[(long long)2 * N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                         + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            float sum2 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                       + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[(long long)2 * N + j] = sum2 * outScale;
         }
     }
 
@@ -472,8 +472,9 @@ extern ""C"" __global__ __launch_bounds__(256) void hip_gemv_w8a32_nn(
         smem[ty][tx] = acc3;
         __syncthreads();
         if (ty == 0 && j < N) {
-            outbuf[(long long)3 * N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                         + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            float sum3 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                       + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[(long long)3 * N + j] = sum3 * outScale;
         }
     }
 }
@@ -509,11 +510,6 @@ extern ""C"" __global__ __launch_bounds__(256) void hip_gemv_w4a32_nn(
                 if (M > 2) acc2 = fmaf(act[(long long)2 * K + k], wv, acc2);
                 if (M > 3) acc3 = fmaf(act[(long long)3 * K + k], wv, acc3);
             }
-            float s = scales[0];
-            acc0 *= s;
-            if (M > 1) acc1 *= s;
-            if (M > 2) acc2 *= s;
-            if (M > 3) acc3 *= s;
         } else {
             for (int k = ty; k < K; k += 8) {
                 long long flat = (long long)k * N + j;
@@ -528,11 +524,14 @@ extern ""C"" __global__ __launch_bounds__(256) void hip_gemv_w4a32_nn(
         }
     }
 
+    const float outScale = (scaleCount == 1) ? scales[0] : 1.0f;
+
     smem[ty][tx] = acc0;
     __syncthreads();
     if (ty == 0 && j < N) {
-        outbuf[j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                  + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+        float sum0 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                   + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+        outbuf[j] = sum0 * outScale;
     }
 
     if (M > 1) {
@@ -540,8 +539,9 @@ extern ""C"" __global__ __launch_bounds__(256) void hip_gemv_w4a32_nn(
         smem[ty][tx] = acc1;
         __syncthreads();
         if (ty == 0 && j < N) {
-            outbuf[(long long)N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                     + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            float sum1 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                       + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[(long long)N + j] = sum1 * outScale;
         }
     }
 
@@ -550,8 +550,9 @@ extern ""C"" __global__ __launch_bounds__(256) void hip_gemv_w4a32_nn(
         smem[ty][tx] = acc2;
         __syncthreads();
         if (ty == 0 && j < N) {
-            outbuf[(long long)2 * N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                         + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            float sum2 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                       + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[(long long)2 * N + j] = sum2 * outScale;
         }
     }
 
@@ -560,8 +561,9 @@ extern ""C"" __global__ __launch_bounds__(256) void hip_gemv_w4a32_nn(
         smem[ty][tx] = acc3;
         __syncthreads();
         if (ty == 0 && j < N) {
-            outbuf[(long long)3 * N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                         + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            float sum3 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                       + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[(long long)3 * N + j] = sum3 * outScale;
         }
     }
 }

@@ -46,12 +46,14 @@ public sealed partial class VulkanBackend
             scalesAreFp16 ? 1u : 0u,
             FloatBits(alpha), FloatBits(beta)
         };
-        int groups = (int)(((long)N + 3) / 4);
+        long groups = ((long)N + 3) / 4;
+        if (groups > _device.Limits.maxComputeWorkGroupCountX || groups * 128 > int.MaxValue)
+            return false;
         if (!TryDispatchServingGlsl(
             VulkanQuantizedGemvKernels.GemvW8A32PerRow,
             new[] { A, weightsInt8, scales, C },
             pc,
-            checked(groups * 128),
+            (int)(groups * 128),
             128))
             return false;
 
@@ -97,12 +99,14 @@ public sealed partial class VulkanBackend
             scalesAreFp16 ? 1u : 0u,
             FloatBits(alpha), FloatBits(beta)
         };
-        int groups = (int)(((long)N + 3) / 4);
+        long groups = ((long)N + 3) / 4;
+        if (groups > _device.Limits.maxComputeWorkGroupCountX || groups * 128 > int.MaxValue)
+            return false;
         if (!TryDispatchServingGlsl(
             VulkanQuantizedGemvKernels.GemvW8A32Group,
             new[] { A, weightsInt8, scales, zeroPoints ?? scales, C },
             pc,
-            checked(groups * 128),
+            (int)(groups * 128),
             128))
             return false;
 
@@ -151,12 +155,14 @@ public sealed partial class VulkanBackend
             scalesAreFp16 ? 1u : 0u,
             FloatBits(alpha), FloatBits(beta)
         };
-        int groups = (int)(((long)N + 3) / 4);
+        long groups = ((long)N + 3) / 4;
+        if (groups > _device.Limits.maxComputeWorkGroupCountX || groups * 128 > int.MaxValue)
+            return false;
         if (!TryDispatchServingGlsl(
             VulkanQuantizedGemvKernels.GemvW4A32Group,
             new[] { A, weightsInt4Packed, scales, zeroPoints ?? scales, C },
             pc,
-            checked(groups * 128),
+            (int)(groups * 128),
             128))
             return false;
 
@@ -208,12 +214,14 @@ public sealed partial class VulkanBackend
         {
             (uint)M, (uint)K, (uint)N, (uint)groupSize, (uint)scaleCount
         };
-        int groups = (int)(((long)N + 31) / 32);
+        long groups = ((long)N + 31) / 32;
+        if (groups > _device.Limits.maxComputeWorkGroupCountX || groups * 256 > int.MaxValue)
+            return false;
         if (!TryDispatchServingGlsl(
             glslSource,
             new[] { activations, weights, scales, output },
             pc,
-            checked(groups * 256),
+            (int)(groups * 256),
             256))
             return false;
 

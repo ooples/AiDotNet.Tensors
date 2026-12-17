@@ -301,7 +301,10 @@ fn webgpu_flash_decode_gqa(
             let newM = select(logit, max(m, logit), hasVal);
             let corr = select(0.0, exp(m - newM), hasVal);
             let pr = exp(logit - newM);
-            l = l * corr + pr;
+            let newL = l * corr + pr;
+            let prevScale = select(0.0, (l * corr) / newL, newL > 0.0);
+            let currScale = select(0.0, pr / newL, newL > 0.0);
+            l = newL;
             m = newM;
             hasVal = true;
 
@@ -309,7 +312,7 @@ fn webgpu_flash_decode_gqa(
             for (var i: u32 = 0u; i < numElems; i = i + 1u) {
                 let d = lane + (i << 5u);
                 if (d < p.headDim) {
-                    accReg[i] = fma(accReg[i], corr, pr * V[vRow + d]);
+                    accReg[i] = fma(accReg[i], prevScale, currScale * V[vRow + d]);
                 }
             }
         }
@@ -343,14 +346,17 @@ fn webgpu_flash_decode_gqa(
         for (var w: u32 = 0u; w < 8u; w = w + 1u) {
             let lw = sL[w];
             if (lw > 0.0) {
-                let ww = exp(sM[w] - globalM);
-                weights[w] = ww;
-                globalL = globalL + lw * ww;
+                let pw = lw * exp(sM[w] - globalM);
+                weights[w] = pw;
+                globalL = globalL + pw;
             } else {
                 weights[w] = 0.0;
             }
         }
         let invL = select(0.0, 1.0 / globalL, globalL > 0.0);
+        for (var w: u32 = 0u; w < 8u; w = w + 1u) {
+            weights[w] = weights[w] * invL;
+        }
         for (var i: u32 = 0u; i < numElems; i = i + 1u) {
             let d = lane + (i << 5u);
             if (d < p.headDim) {
@@ -360,7 +366,7 @@ fn webgpu_flash_decode_gqa(
                         sum = fma(sAcc[w * 256u + d], weights[w], sum);
                     }
                 }
-                O[qBase + d] = sum * invL;
+                O[qBase + d] = sum;
             }
         }
     }

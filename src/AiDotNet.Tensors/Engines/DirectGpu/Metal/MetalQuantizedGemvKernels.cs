@@ -158,8 +158,8 @@ kernel void metal_gemv_w8a32_group(
     const int n = int(gid) * 4 + int(sg);
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-    if (n < N) {
-        const int groupsPerRow = (K + groupSize - 1) / groupSize;
+    if (n < N && K > 0 && groupSize > 0) {
+        const int groupsPerRow = 1 + (K - 1) / groupSize;
         const long scaleRowBase = long(n) * long(groupsPerRow);
         const long wBase = long(n) * long(K);
         for (int k = int(lane); k < K; k += 32) {
@@ -248,8 +248,8 @@ kernel void metal_gemv_w4a32_group(
     const int n = int(gid) * 4 + int(sg);
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-    if (n < N) {
-        const int groupsPerRow = (K + groupSize - 1) / groupSize;
+    if (n < N && K > 0 && groupSize > 0) {
+        const int groupsPerRow = 1 + (K - 1) / groupSize;
         const long scaleRowBase = long(n) * long(groupsPerRow);
         const long packedRowBytes = (long(K) + 1L) >> 1;
         const long wBase = long(n) * packedRowBytes;
@@ -346,11 +346,6 @@ kernel void metal_gemv_w8a32_nn(
                 if (M > 2) acc2 = fma(act[long(2) * K + k], wv, acc2);
                 if (M > 3) acc3 = fma(act[long(3) * K + k], wv, acc3);
             }
-            float s = scales[0];
-            acc0 *= s;
-            if (M > 1) acc1 *= s;
-            if (M > 2) acc2 *= s;
-            if (M > 3) acc3 *= s;
         } else {
             for (int k = int(ty); k < K; k += 8) {
                 long flat = long(k) * long(N) + j;
@@ -363,11 +358,14 @@ kernel void metal_gemv_w8a32_nn(
         }
     }
 
+    const float outScale = (scaleCount == 1) ? scales[0] : 1.0f;
+
     smem[ty][tx] = acc0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ty == 0u && j < N) {
-        outbuf[j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                  + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+        float sum0 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                   + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+        outbuf[j] = sum0 * outScale;
     }
 
     if (M > 1) {
@@ -375,8 +373,9 @@ kernel void metal_gemv_w8a32_nn(
         smem[ty][tx] = acc1;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (ty == 0u && j < N) {
-            outbuf[long(N) + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            float sum1 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                       + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[long(N) + j] = sum1 * outScale;
         }
     }
 
@@ -385,8 +384,9 @@ kernel void metal_gemv_w8a32_nn(
         smem[ty][tx] = acc2;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (ty == 0u && j < N) {
-            outbuf[long(2) * N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                    + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            float sum2 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                       + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[long(2) * N + j] = sum2 * outScale;
         }
     }
 
@@ -395,8 +395,9 @@ kernel void metal_gemv_w8a32_nn(
         smem[ty][tx] = acc3;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (ty == 0u && j < N) {
-            outbuf[long(3) * N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                    + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            float sum3 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                       + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[long(3) * N + j] = sum3 * outScale;
         }
     }
 }
@@ -432,11 +433,6 @@ kernel void metal_gemv_w4a32_nn(
                 if (M > 2) acc2 = fma(act[long(2) * K + k], wv, acc2);
                 if (M > 3) acc3 = fma(act[long(3) * K + k], wv, acc3);
             }
-            float s = scales[0];
-            acc0 *= s;
-            if (M > 1) acc1 *= s;
-            if (M > 2) acc2 *= s;
-            if (M > 3) acc3 *= s;
         } else {
             for (int k = int(ty); k < K; k += 8) {
                 long flat = long(k) * long(N) + j;
@@ -451,11 +447,14 @@ kernel void metal_gemv_w4a32_nn(
         }
     }
 
+    const float outScale = (scaleCount == 1) ? scales[0] : 1.0f;
+
     smem[ty][tx] = acc0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ty == 0u && j < N) {
-        outbuf[j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                  + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+        float sum0 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                   + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+        outbuf[j] = sum0 * outScale;
     }
 
     if (M > 1) {
@@ -463,8 +462,9 @@ kernel void metal_gemv_w4a32_nn(
         smem[ty][tx] = acc1;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (ty == 0u && j < N) {
-            outbuf[long(N) + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            float sum1 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                       + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[long(N) + j] = sum1 * outScale;
         }
     }
 
@@ -473,8 +473,9 @@ kernel void metal_gemv_w4a32_nn(
         smem[ty][tx] = acc2;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (ty == 0u && j < N) {
-            outbuf[long(2) * N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                    + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            float sum2 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                       + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[long(2) * N + j] = sum2 * outScale;
         }
     }
 
@@ -483,8 +484,9 @@ kernel void metal_gemv_w4a32_nn(
         smem[ty][tx] = acc3;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (ty == 0u && j < N) {
-            outbuf[long(3) * N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                    + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            float sum3 = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                       + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[long(3) * N + j] = sum3 * outScale;
         }
     }
 }

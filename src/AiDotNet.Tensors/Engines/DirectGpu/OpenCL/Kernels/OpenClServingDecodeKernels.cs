@@ -268,14 +268,17 @@ __kernel void ocl_flash_decode_gqa(
             float newM = fmax(m, logit);
             float corr = (m == -INFINITY) ? 0.0f : exp(m - newM);
             float p = exp(logit - newM);
-            l = l * corr + p;
+            float newL = l * corr + p;
+            float prevScale = (newL > 0.0f) ? ((l * corr) / newL) : 0.0f;
+            float currScale = (newL > 0.0f) ? (p / newL) : 0.0f;
+            l = newL;
             m = newM;
 
             const long vRow = kvBase + (long)t * (long)headDim;
             for (int i = 0; i < numElems; ++i) {
                 int d = lane + (i << 5);
                 if (d < headDim) {
-                    accReg[i] = fma(accReg[i], corr, p * V[vRow + d]);
+                    accReg[i] = fma(accReg[i], prevScale, currScale * V[vRow + d]);
                 }
             }
         }
@@ -307,14 +310,17 @@ __kernel void ocl_flash_decode_gqa(
         for (int w = 0; w < 8; ++w) {
             float lw = sL[w];
             if (lw > 0.0f) {
-                float ww = exp(sM[w] - globalM);
-                weights[w] = ww;
-                globalL += lw * ww;
+                float pw = lw * exp(sM[w] - globalM);
+                weights[w] = pw;
+                globalL += pw;
             } else {
                 weights[w] = 0.0f;
             }
         }
         float invL = (globalL > 0.0f) ? (1.0f / globalL) : 0.0f;
+        for (int w = 0; w < 8; ++w) {
+            weights[w] *= invL;
+        }
         for (int i = 0; i < numElems; ++i) {
             int d = lane + (i << 5);
             if (d < headDim) {
@@ -324,7 +330,7 @@ __kernel void ocl_flash_decode_gqa(
                         sum = fma(sAcc[w * 256 + d], weights[w], sum);
                     }
                 }
-                O[qBase + d] = sum * invL;
+                O[qBase + d] = sum;
             }
         }
     }

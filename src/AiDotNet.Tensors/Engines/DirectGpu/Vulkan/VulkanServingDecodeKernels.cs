@@ -278,7 +278,10 @@ void main() {
             float newM = hasVal ? max(m, logit) : logit;
             float corr = hasVal ? exp(m - newM) : 0.0;
             float pr = exp(logit - newM);
-            l = l * corr + pr;
+            float newL = l * corr + pr;
+            float prevScale = (newL > 0.0) ? ((l * corr) / newL) : 0.0;
+            float currScale = (newL > 0.0) ? (pr / newL) : 0.0;
+            l = newL;
             m = newM;
             hasVal = true;
 
@@ -286,7 +289,7 @@ void main() {
             for (uint i = 0u; i < numElems; ++i) {
                 uint d = lane + (i << 5u);
                 if (d < p.headDim) {
-                    accReg[i] = fma(accReg[i], corr, pr * V[vRow + d]);
+                    accReg[i] = fma(accReg[i], prevScale, currScale * V[vRow + d]);
                 }
             }
         }
@@ -320,14 +323,17 @@ void main() {
         for (uint w = 0u; w < 8u; ++w) {
             float lw = sL[w];
             if (lw > 0.0) {
-                float ww = exp(sM[w] - globalM);
-                weights[w] = ww;
-                globalL += lw * ww;
+                float pw = lw * exp(sM[w] - globalM);
+                weights[w] = pw;
+                globalL += pw;
             } else {
                 weights[w] = 0.0;
             }
         }
         float invL = (globalL > 0.0) ? (1.0 / globalL) : 0.0;
+        for (uint w = 0u; w < 8u; ++w) {
+            weights[w] *= invL;
+        }
         for (uint i = 0u; i < numElems; ++i) {
             uint d = lane + (i << 5u);
             if (d < p.headDim) {
@@ -337,7 +343,7 @@ void main() {
                         sum = fma(sAcc[w * 256u + d], weights[w], sum);
                     }
                 }
-                O[qBase + d] = sum * invL;
+                O[qBase + d] = sum;
             }
         }
     }

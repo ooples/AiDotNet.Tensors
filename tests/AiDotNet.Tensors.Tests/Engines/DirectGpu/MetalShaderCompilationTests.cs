@@ -51,6 +51,8 @@ public sealed class MetalShaderCompilationTests
         yield return ("SpectralPerf", () => MetalKernels.SpectralPerfKernels, false);
         yield return ("FusedLinear", () => MetalKernels.FusedLinearKernels, false);
         yield return ("QuantGemm", () => MetalKernels.QuantGemmKernels, false);
+        yield return ("QuantizedGemv", () => MetalQuantizedGemvKernels.GetSource(), false);
+        yield return ("ServingDecode", () => MetalServingDecodeKernels.GetSource(), false);
         yield return ("PagedAttention", () => MetalKernels.PagedAttentionKernels, false);
         yield return ("FlashDecode", () => MetalKernels.FlashDecodeKernels, false);
         yield return ("IoULoss", () => MetalKernels.IoULossKernels, false);

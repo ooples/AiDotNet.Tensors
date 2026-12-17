@@ -130,7 +130,9 @@ public partial class DirectGpuTensorEngine
             try
             {
                 _hB = engine.GetOrAllocateBuffer(backend, hidden);
-                _wB = engine.GetWeightBufferPreferResident(backend, weight, PersistentTensorRole.Weights);
+                _wB = weight._storageOffset == 0
+                    ? engine.GetWeightBufferPreferResident(backend, weight, PersistentTensorRole.Weights)
+                    : engine.GetOrAllocateBuffer(backend, weight);
                 _dHidden = AllocateOutputBuffer(backend, checked(n * d));
                 if (computeReadoutGrads)
                 {

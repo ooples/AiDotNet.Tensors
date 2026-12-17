@@ -31777,10 +31777,12 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             var fInput = (float[])(object)inputData;
             var fGamma = (float[])(object)gammaData;
-            var rmsTensorF = AutoTensorCache.RentOrAllocate<T>(batchShape);
+            var rmsTensorF = TensorArena.Current is not null
+                ? new Tensor<T>(batchShape)
+                : AutoTensorCache.RentOrAllocate<T>(batchShape);
             var outTensorF = AutoTensorCache.RentOrAllocate<T>(input._shape);
             if (rmsTensorF.IsView || rmsTensorF._storageOffset != 0 || rmsTensorF._storage.Length != rmsTensorF.Length)
-                rmsTensorF = TensorAllocator.RentUninitialized<T>(batchShape);
+                rmsTensorF = new Tensor<T>(batchShape);
             if (outTensorF.IsView || outTensorF._storageOffset != 0 || outTensorF._storage.Length != outTensorF.Length)
                 outTensorF = TensorAllocator.RentUninitialized<T>(input._shape);
             using var keepRms = new KeepAliveScope(rmsTensorF);
@@ -31813,10 +31815,12 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             var dInput = (double[])(object)inputData;
             var dGamma = (double[])(object)gammaData;
-            var rmsTensorD = AutoTensorCache.RentOrAllocate<T>(batchShape);
+            var rmsTensorD = TensorArena.Current is not null
+                ? new Tensor<T>(batchShape)
+                : AutoTensorCache.RentOrAllocate<T>(batchShape);
             var outTensorD = AutoTensorCache.RentOrAllocate<T>(input._shape);
             if (rmsTensorD.IsView || rmsTensorD._storageOffset != 0 || rmsTensorD._storage.Length != rmsTensorD.Length)
-                rmsTensorD = TensorAllocator.RentUninitialized<T>(batchShape);
+                rmsTensorD = new Tensor<T>(batchShape);
             if (outTensorD.IsView || outTensorD._storageOffset != 0 || outTensorD._storage.Length != outTensorD.Length)
                 outTensorD = TensorAllocator.RentUninitialized<T>(input._shape);
             using var keepRms = new KeepAliveScope(rmsTensorD);

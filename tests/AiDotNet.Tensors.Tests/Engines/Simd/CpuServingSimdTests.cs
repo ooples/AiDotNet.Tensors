@@ -446,7 +446,7 @@ public sealed class CpuServingSimdTests
     {
         var engine = new CpuEngine();
         var parent = new Tensor<float>(new float[] { 10f, 20f, 30f, 40f, 50f, 60f, 70f, 80f }, new[] { 2, 4 });
-        var rowView = parent.Slice(0, 1, 1); // [1, 4] view at offset 4 sharing parent storage
+        var rowView = parent.Slice(0, 1, 2); // [1, 4] view at offset 4 sharing parent storage (end index is exclusive)
         Assert.True(rowView.IsView);
 
         // Returning the view to AutoTensorCache must be ignored so subsequent ops cannot overwrite parent.

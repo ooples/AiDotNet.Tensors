@@ -26,7 +26,10 @@ public sealed partial class VulkanBackend
         int dispatchSize,
         int workgroupSize)
     {
-        if (dispatchSize <= 0)
+        if (dispatchSize <= 0 || workgroupSize <= 0)
+            return false;
+        uint wgCount = CalculateWorkgroupCount(dispatchSize, workgroupSize);
+        if (wgCount > _device.Limits.maxComputeWorkGroupCountX)
             return false;
         uint pcSize = (uint)(pushConstants.Length * sizeof(uint));
         var pipeline = GetOrCreateGlslPipeline(glslSource, buffers.Length, pcSize);
@@ -54,6 +57,8 @@ public sealed partial class VulkanBackend
             return false;
         if (M < 1 || M > ServingDecodeGemvMaxM || K < ServingDecodeGemvMinK || N <= 0)
             return false;
+        if (!(alpha > 0f || alpha < 0f))
+            return false;
 
         var pc = new uint[]
         {
@@ -63,15 +68,19 @@ public sealed partial class VulkanBackend
 
         if (transB)
         {
-            int groups = (int)(((long)N + 3) / 4);
-            if (!TryDispatchServingGlsl(VulkanServingDecodeKernels.GemvM1Nt, new[] { A, B, C }, pc, checked(groups * 128), 128))
+            long groups = ((long)N + 3) / 4;
+            if (groups > _device.Limits.maxComputeWorkGroupCountX || groups * 128 > int.MaxValue)
+                return false;
+            if (!TryDispatchServingGlsl(VulkanServingDecodeKernels.GemvM1Nt, new[] { A, B, C }, pc, (int)(groups * 128), 128))
                 return false;
             Interlocked.Increment(ref _servingDecodeGemvDispatchCount);
             return true;
         }
 
-        int nnGroups = (int)(((long)N + 31) / 32);
-        if (!TryDispatchServingGlsl(VulkanServingDecodeKernels.GemvM1Nn, new[] { A, B, C }, pc, checked(nnGroups * 256), 256))
+        long nnGroups = ((long)N + 31) / 32;
+        if (nnGroups > _device.Limits.maxComputeWorkGroupCountX || nnGroups * 256 > int.MaxValue)
+            return false;
+        if (!TryDispatchServingGlsl(VulkanServingDecodeKernels.GemvM1Nn, new[] { A, B, C }, pc, (int)(nnGroups * 256), 256))
             return false;
         Interlocked.Increment(ref _servingDecodeGemvDispatchCount);
         return true;
@@ -114,11 +123,11 @@ public sealed partial class VulkanBackend
         IGpuBuffer kNew, IGpuBuffer vNew, IGpuBuffer kCache, IGpuBuffer vCache,
         int batch, int numKVHeads, int maxSeqLen, int seqNew, int headDim, int pos)
     {
-        if (!IsAvailable)
+        if (!ServingDecodeKernelsEnabled || !IsAvailable)
             return false;
         if (batch <= 0 || numKVHeads <= 0 || maxSeqLen <= 0 || seqNew <= 0 || headDim <= 0)
             return false;
-        if (pos < 0 || pos + seqNew > maxSeqLen)
+        if (pos < 0 || (long)pos + seqNew > maxSeqLen)
             throw new ArgumentOutOfRangeException(nameof(pos), "KV-cache scatter range exceeds maxSeqLen.");
 
         long srcElements = (long)batch * numKVHeads * seqNew * headDim;
@@ -145,7 +154,7 @@ public sealed partial class VulkanBackend
         IGpuBuffer residualOut, IGpuBuffer normOut, IGpuBuffer? saveRms,
         int batchSize, int normalizedSize, float epsilon)
     {
-        if (!IsAvailable || batchSize <= 0 || normalizedSize <= 0)
+        if (!ServingDecodeKernelsEnabled || !IsAvailable || batchSize <= 0 || normalizedSize <= 0)
             return false;
 
         long elements = (long)batchSize * normalizedSize;
@@ -188,7 +197,7 @@ public sealed partial class VulkanBackend
 
     internal bool TryFusedSwiGluSplitDecode(IGpuBuffer gate, IGpuBuffer up, IGpuBuffer output, int totalElements)
     {
-        if (!IsAvailable || totalElements <= 0)
+        if (!ServingDecodeKernelsEnabled || !IsAvailable || totalElements <= 0)
             return false;
         if (gate.Size < totalElements || up.Size < totalElements || output.Size < totalElements)
             throw new ArgumentException("Split SwiGLU decode buffers are smaller than totalElements.");

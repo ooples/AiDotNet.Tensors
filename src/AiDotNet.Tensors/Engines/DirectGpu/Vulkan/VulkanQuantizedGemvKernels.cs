@@ -182,8 +182,8 @@ void main() {
     uint n = gl_WorkGroupID.x * 4u + sg;
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-    if (n < p.N) {
-        uint groupsPerRow = (p.K + p.groupSize - 1u) / p.groupSize;
+    if (n < p.N && p.K > 0u && p.groupSize > 0u) {
+        uint groupsPerRow = 1u + (p.K - 1u) / p.groupSize;
         uint scaleRowBase = n * groupsPerRow;
         uint wBase = n * p.K;
         for (uint k = lane; k < p.K; k += 32u) {
@@ -303,8 +303,8 @@ void main() {
     uint n = gl_WorkGroupID.x * 4u + sg;
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-    if (n < p.N) {
-        uint groupsPerRow = (p.K + p.groupSize - 1u) / p.groupSize;
+    if (n < p.N && p.K > 0u && p.groupSize > 0u) {
+        uint groupsPerRow = 1u + (p.K - 1u) / p.groupSize;
         uint scaleRowBase = n * groupsPerRow;
         uint packedRowBytes = (p.K + 1u) >> 1u;
         uint wByteBase = n * packedRowBytes;
@@ -416,15 +416,10 @@ void main() {
                 if (p.M > 2u) acc2 = fma(act[2u * p.K + k], wv, acc2);
                 if (p.M > 3u) acc3 = fma(act[3u * p.K + k], wv, acc3);
             }
-            float s = scales[0];
-            acc0 *= s;
-            if (p.M > 1u) acc1 *= s;
-            if (p.M > 2u) acc2 *= s;
-            if (p.M > 3u) acc3 *= s;
         } else {
             for (uint k = ty; k < p.K; k += 8u) {
-                uint flat = k * p.N + j;
-                float wv = load_i8(flat) * scales[flat / p.groupSize];
+                uint flatIdx = k * p.N + j;
+                float wv = load_i8(flatIdx) * scales[flatIdx / p.groupSize];
                 acc0 = fma(act[k], wv, acc0);
                 if (p.M > 1u) acc1 = fma(act[p.K + k], wv, acc1);
                 if (p.M > 2u) acc2 = fma(act[2u * p.K + k], wv, acc2);
@@ -433,11 +428,13 @@ void main() {
         }
     }
 
+    float finalScale = (p.scaleCount == 1u) ? scales[0] : 1.0;
+
     smem[ty][tx] = acc0;
     barrier();
     if (ty == 0u && j < p.N) {
-        outbuf[j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                  + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+        outbuf[j] = (smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                  + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx]) * finalScale;
     }
 
     if (p.M > 1u) {
@@ -445,8 +442,8 @@ void main() {
         smem[ty][tx] = acc1;
         barrier();
         if (ty == 0u && j < p.N) {
-            outbuf[p.N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                            + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[p.N + j] = (smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                            + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx]) * finalScale;
         }
     }
 
@@ -455,8 +452,8 @@ void main() {
         smem[ty][tx] = acc2;
         barrier();
         if (ty == 0u && j < p.N) {
-            outbuf[2u * p.N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                 + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[2u * p.N + j] = (smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                                 + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx]) * finalScale;
         }
     }
 
@@ -465,8 +462,8 @@ void main() {
         smem[ty][tx] = acc3;
         barrier();
         if (ty == 0u && j < p.N) {
-            outbuf[3u * p.N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                 + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[3u * p.N + j] = (smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                                 + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx]) * finalScale;
         }
     }
 }
@@ -506,26 +503,21 @@ void main() {
     if (j < p.N) {
         if (p.scaleCount == 1u) {
             for (uint k = ty; k < p.K; k += 8u) {
-                uint flat = k * p.N + j;
-                uint b = load_u8(flat >> 1u);
-                uint nib = ((flat & 1u) != 0u) ? ((b >> 4u) & 0xFu) : (b & 0xFu);
+                uint flatIdx = k * p.N + j;
+                uint b = load_u8(flatIdx >> 1u);
+                uint nib = ((flatIdx & 1u) != 0u) ? ((b >> 4u) & 0xFu) : (b & 0xFu);
                 float wv = float(int(nib & 7u) - int(nib & 8u));
                 acc0 = fma(act[k], wv, acc0);
                 if (p.M > 1u) acc1 = fma(act[p.K + k], wv, acc1);
                 if (p.M > 2u) acc2 = fma(act[2u * p.K + k], wv, acc2);
                 if (p.M > 3u) acc3 = fma(act[3u * p.K + k], wv, acc3);
             }
-            float s = scales[0];
-            acc0 *= s;
-            if (p.M > 1u) acc1 *= s;
-            if (p.M > 2u) acc2 *= s;
-            if (p.M > 3u) acc3 *= s;
         } else {
             for (uint k = ty; k < p.K; k += 8u) {
-                uint flat = k * p.N + j;
-                uint b = load_u8(flat >> 1u);
-                uint nib = ((flat & 1u) != 0u) ? ((b >> 4u) & 0xFu) : (b & 0xFu);
-                float wv = float(int(nib & 7u) - int(nib & 8u)) * scales[flat / p.groupSize];
+                uint flatIdx = k * p.N + j;
+                uint b = load_u8(flatIdx >> 1u);
+                uint nib = ((flatIdx & 1u) != 0u) ? ((b >> 4u) & 0xFu) : (b & 0xFu);
+                float wv = float(int(nib & 7u) - int(nib & 8u)) * scales[flatIdx / p.groupSize];
                 acc0 = fma(act[k], wv, acc0);
                 if (p.M > 1u) acc1 = fma(act[p.K + k], wv, acc1);
                 if (p.M > 2u) acc2 = fma(act[2u * p.K + k], wv, acc2);
@@ -534,11 +526,13 @@ void main() {
         }
     }
 
+    float finalScale = (p.scaleCount == 1u) ? scales[0] : 1.0;
+
     smem[ty][tx] = acc0;
     barrier();
     if (ty == 0u && j < p.N) {
-        outbuf[j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                  + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+        outbuf[j] = (smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                  + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx]) * finalScale;
     }
 
     if (p.M > 1u) {
@@ -546,8 +540,8 @@ void main() {
         smem[ty][tx] = acc1;
         barrier();
         if (ty == 0u && j < p.N) {
-            outbuf[p.N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                            + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[p.N + j] = (smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                            + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx]) * finalScale;
         }
     }
 
@@ -556,8 +550,8 @@ void main() {
         smem[ty][tx] = acc2;
         barrier();
         if (ty == 0u && j < p.N) {
-            outbuf[2u * p.N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                 + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[2u * p.N + j] = (smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                                 + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx]) * finalScale;
         }
     }
 
@@ -566,8 +560,8 @@ void main() {
         smem[ty][tx] = acc3;
         barrier();
         if (ty == 0u && j < p.N) {
-            outbuf[3u * p.N + j] = smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
-                                 + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx];
+            outbuf[3u * p.N + j] = (smem[0][tx] + smem[1][tx] + smem[2][tx] + smem[3][tx]
+                                 + smem[4][tx] + smem[5][tx] + smem[6][tx] + smem[7][tx]) * finalScale;
         }
     }
 }

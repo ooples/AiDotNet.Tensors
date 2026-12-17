@@ -401,8 +401,14 @@ public sealed class CudaServingDecodeKernelTests
 
                 float silu32 = gate / (1.0f + (float)Math.Exp(-gate));
                 actualInterleaved[outIdx] = val * silu32;
-                actualSplit[outIdx] = silu32 * val;
             }
+        }
+
+        for (int i = 0; i < actualSplit.Length; i++)
+        {
+            float g = gateSplit[i];
+            float silu32 = g / (1.0f + (float)Math.Exp(-g));
+            actualSplit[i] = silu32 * upSplit[i];
         }
 
         Assert.True(MaxAbsDiff(expected, actualInterleaved) < 1e-5);
@@ -424,7 +430,16 @@ public sealed class CudaServingDecodeKernelTests
         double max = 0.0;
         for (int i = 0; i < expected.Length; i++)
         {
+            if (double.IsNaN(expected[i]) || double.IsInfinity(expected[i])
+                || float.IsNaN(actual[i]) || float.IsInfinity(actual[i]))
+            {
+                return double.PositiveInfinity;
+            }
             double diff = Math.Abs(expected[i] - actual[i]);
+            if (double.IsNaN(diff) || double.IsInfinity(diff))
+            {
+                return double.PositiveInfinity;
+            }
             if (diff > max) max = diff;
         }
         return max;

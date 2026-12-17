@@ -13,6 +13,7 @@ using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 
+[Collection("FusedLinearSparseDistillation")]
 public sealed class CudaTurboStackUnitTests
 {
     [Theory]
@@ -213,6 +214,8 @@ public sealed class CudaTurboStackUnitTests
         for (int i = 0; i < e.Length; i++)
         {
             float diff = Math.Abs(e[i] - a[i]);
+            Assert.True(!float.IsNaN(diff) && !float.IsInfinity(diff),
+                $"{name}[{i}] produced non-finite difference (expected={e[i]}, actual={a[i]})");
             if (diff > maxDiff) maxDiff = diff;
         }
         Assert.True(maxDiff < tol, $"{name} max abs diff {maxDiff} >= {tol}");

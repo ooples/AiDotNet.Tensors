@@ -278,7 +278,7 @@ internal static class AutoTensorCache
             if (counts is not null && counts.TryGetValue(key, out var cnt) && cnt > 0)
                 counts[key] = cnt - 1;
 
-            if (ShapesMatch(tensor._shape, shape) && !tensor.IsView && tensor._storageOffset == 0 && tensor._storage.Length == tensor.Length)
+            if (ShapesMatch(tensor._shape, shape) && !tensor.IsView && tensor._storageOffset == 0)
             {
                 // Clear mutable state from previous use to prevent stale metadata
                 tensor.Grad = null;
@@ -288,7 +288,7 @@ internal static class AutoTensorCache
                 tensor.UniformFillValue = null;
                 return tensor;
             }
-            if (!tensor.IsView && tensor._storageOffset == 0 && tensor._storage.Length == tensor.Length)
+            if (!tensor.IsView && tensor._storageOffset == 0)
             {
                 pool.Enqueue(obj);
                 AddPooledBytes(registration, (long)tensor.Length * System.Runtime.CompilerServices.Unsafe.SizeOf<T>());
@@ -306,9 +306,10 @@ internal static class AutoTensorCache
     /// </summary>
     internal static void Return<T>(Tensor<T> tensor)
     {
-        // Never cache views, non-zero-offset slices, or tensors whose backing storage length differs from logical length:
-        // a view shares storage with its parent, so handing it out to an unrelated op would overwrite live parent data.
-        if (!Enabled || tensor == null || !tensor.IsContiguous || tensor.IsView || tensor._storageOffset != 0 || tensor._storage.Length != tensor.Length)
+        // Never cache views or non-zero-offset slices: a view shares storage with its parent, so
+        // handing it out to an unrelated op would overwrite live parent data. Oversized ArrayPool
+        // backing arrays (_storage.Length >= Length, _storageOffset == 0, !IsView) are independently owned.
+        if (!Enabled || tensor == null || !tensor.IsContiguous || tensor.IsView || tensor._storageOffset != 0)
             return;
 
         // Tape-pinning safety check: when a tensor has a live GradFn, it

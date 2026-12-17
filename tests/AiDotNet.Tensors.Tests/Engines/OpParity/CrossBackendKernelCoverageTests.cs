@@ -104,6 +104,11 @@ public sealed class CrossBackendKernelCoverageTests
         "tensor_sum_squares_accumulate",                       // -> multi_tensor_sum_squares (CudaOptimizerKernels.cs,
                                                                // HipBackend.MultiTensor.cs); OpenCL launches per tensor
         "scale_by_device_scalar_inplace",                      // -> multi_tensor_scale_by_device_scalar (same homes)
+        // Serving decode & quantized GEMV kernels: OpenCL uses ocl_* prefix while CUDA/HIP use cuda_*/hip_*
+        // (CudaServingDecodeKernels.cs, CudaQuantizedGemvKernels.cs, HipServingDecodeKernels.cs, HipQuantizedGemvKernels.cs).
+        "ocl_flash_decode_gqa", "ocl_fused_residual_rmsnorm", "ocl_gemv_m1_nn", "ocl_gemv_m1_nt",
+        "ocl_gemv_w4a32_group", "ocl_gemv_w4a32_nn", "ocl_gemv_w8a32_group", "ocl_gemv_w8a32_nn",
+        "ocl_gemv_w8a32_per_row", "ocl_kv_cache_scatter_pair", "ocl_swiglu_decode_vec4", "ocl_swiglu_split_decode",
     };
 
     // (Five dead OpenCL kernels that used to be reconciled here — create_hann_window, create_hamming_window,

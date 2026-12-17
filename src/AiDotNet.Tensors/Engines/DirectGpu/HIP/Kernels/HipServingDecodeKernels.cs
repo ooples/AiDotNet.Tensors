@@ -362,13 +362,16 @@ extern ""C"" __global__ __launch_bounds__(256) void hip_flash_decode_gqa(
         float newM = fmaxf(m, logit);
         float corr = (m == -INFINITY) ? 0.0f : expf(m - newM);
         float p = expf(logit - newM);
-        l = l * corr + p;
+        float newL = l * corr + p;
+        float prevScale = (newL > 0.0f) ? ((l * corr) / newL) : 0.0f;
+        float currScale = (newL > 0.0f) ? (p / newL) : 0.0f;
+        l = newL;
         m = newM;
 
         for (int i = 0; i < numElems; ++i) {
             int d = lane + (i << 5);
             if (d < headDim) {
-                accReg[i] = fmaf(accReg[i], corr, p * V[kRow + d]);
+                accReg[i] = fmaf(accReg[i], prevScale, currScale * V[kRow + d]);
             }
         }
     }
@@ -399,15 +402,18 @@ extern ""C"" __global__ __launch_bounds__(256) void hip_flash_decode_gqa(
         for (int w = 0; w < HIP_SD_FD_NUM_WARPS; ++w) {
             float lw = sL[w];
             if (lw > 0.0f) {
-                float ww = expf(sM[w] - globalM);
-                weights[w] = ww;
-                globalL += lw * ww;
+                float pw = lw * expf(sM[w] - globalM);
+                weights[w] = pw;
+                globalL += pw;
             } else {
                 weights[w] = 0.0f;
             }
         }
 
         float invL = (globalL > 0.0f) ? (1.0f / globalL) : 0.0f;
+        for (int w = 0; w < HIP_SD_FD_NUM_WARPS; ++w) {
+            weights[w] *= invL;
+        }
         for (int i = 0; i < numElems; ++i) {
             int d = lane + (i << 5);
             if (d < headDim) {
@@ -417,7 +423,7 @@ extern ""C"" __global__ __launch_bounds__(256) void hip_flash_decode_gqa(
                         sum = fmaf(sAcc[w * headDim + d], weights[w], sum);
                     }
                 }
-                O[qBase + d] = sum * invL;
+                O[qBase + d] = sum;
             }
         }
     }

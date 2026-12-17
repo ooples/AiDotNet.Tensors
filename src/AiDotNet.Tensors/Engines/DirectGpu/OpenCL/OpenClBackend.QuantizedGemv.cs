@@ -70,7 +70,8 @@ public sealed partial class OpenClBackend
             || C.SizeInBytes < (long)M * N * sizeof(float))
             return false;
 
-        if (!_kernelCache.TryGetValue("ocl_gemv_w8a32_per_row", out var kernel))
+        if (!_kernelCache.TryGetValue("ocl_gemv_w8a32_per_row", out var kernel)
+            || !FitsFixedWorkGroup(kernel, 128))
             return false;
 
         kernel.SetArg(0, A.Handle);
@@ -120,7 +121,8 @@ public sealed partial class OpenClBackend
             || C.SizeInBytes < (long)M * N * sizeof(float))
             return false;
 
-        if (!_kernelCache.TryGetValue("ocl_gemv_w8a32_group", out var kernel))
+        if (!_kernelCache.TryGetValue("ocl_gemv_w8a32_group", out var kernel)
+            || !FitsFixedWorkGroup(kernel, 128))
             return false;
 
         kernel.SetArg(0, A.Handle);
@@ -175,7 +177,8 @@ public sealed partial class OpenClBackend
             || C.SizeInBytes < (long)M * N * sizeof(float))
             return false;
 
-        if (!_kernelCache.TryGetValue("ocl_gemv_w4a32_group", out var kernel))
+        if (!_kernelCache.TryGetValue("ocl_gemv_w4a32_group", out var kernel)
+            || !FitsFixedWorkGroup(kernel, 128))
             return false;
 
         kernel.SetArg(0, A.Handle);
@@ -236,7 +239,8 @@ public sealed partial class OpenClBackend
             return false;
         if (M < 1 || M > QuantizedGemvMaxM || K < QuantizedGemvMinKForNN || N <= 0)
             return false;
-        if (!_kernelCache.TryGetValue(kernelName, out var kernel))
+        if (!_kernelCache.TryGetValue(kernelName, out var kernel)
+            || !FitsFixedWorkGroup(kernel, 32, 8))
             return false;
 
         kernel.SetArg(0, activations.Handle);

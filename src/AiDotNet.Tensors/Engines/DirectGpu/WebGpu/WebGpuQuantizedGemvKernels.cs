@@ -200,8 +200,8 @@ fn webgpu_gemv_w8a32_group(
     var acc1: f32 = 0.0;
     var acc2: f32 = 0.0;
     var acc3: f32 = 0.0;
-    if (n < p.N) {
-        let groupsPerRow = (p.K + p.groupSize - 1u) / p.groupSize;
+    if (n < p.N && p.K > 0u && p.groupSize > 0u) {
+        let groupsPerRow = 1u + (p.K - 1u) / p.groupSize;
         let scaleRowBase = n * groupsPerRow;
         let wBase = n * p.K;
         for (var k: u32 = lane; k < p.K; k = k + 32u) {
@@ -334,8 +334,8 @@ fn webgpu_gemv_w4a32_group(
     var acc1: f32 = 0.0;
     var acc2: f32 = 0.0;
     var acc3: f32 = 0.0;
-    if (n < p.N) {
-        let groupsPerRow = (p.K + p.groupSize - 1u) / p.groupSize;
+    if (n < p.N && p.K > 0u && p.groupSize > 0u) {
+        let groupsPerRow = 1u + (p.K - 1u) / p.groupSize;
         let scaleRowBase = n * groupsPerRow;
         let packedRowBytes = (p.K + 1u) >> 1u;
         let wByteBase = n * packedRowBytes;
@@ -460,11 +460,6 @@ fn webgpu_gemv_w8a32_nn(
                 if (p.M > 2u) { acc2 = fma(act[2u * p.K + k], wv, acc2); }
                 if (p.M > 3u) { acc3 = fma(act[3u * p.K + k], wv, acc3); }
             }
-            let s = scales[0];
-            acc0 = acc0 * s;
-            if (p.M > 1u) { acc1 = acc1 * s; }
-            if (p.M > 2u) { acc2 = acc2 * s; }
-            if (p.M > 3u) { acc3 = acc3 * s; }
         } else {
             for (var k: u32 = ty; k < p.K; k = k + 8u) {
                 let flat = k * p.N + j;
@@ -477,11 +472,14 @@ fn webgpu_gemv_w8a32_nn(
         }
     }
 
+    let outScale = select(1.0, scales[0], p.scaleCount == 1u);
+
     smem[ty * 32u + tx] = acc0;
     workgroupBarrier();
     if (ty == 0u && j < p.N) {
-        outbuf[j] = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
-                  + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+        let sum0 = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
+                 + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+        outbuf[j] = sum0 * outScale;
     }
 
     if (p.M > 1u) {
@@ -489,8 +487,9 @@ fn webgpu_gemv_w8a32_nn(
         smem[ty * 32u + tx] = acc1;
         workgroupBarrier();
         if (ty == 0u && j < p.N) {
-            outbuf[p.N + j] = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
-                            + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+            let sum1 = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
+                     + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+            outbuf[p.N + j] = sum1 * outScale;
         }
     }
 
@@ -499,8 +498,9 @@ fn webgpu_gemv_w8a32_nn(
         smem[ty * 32u + tx] = acc2;
         workgroupBarrier();
         if (ty == 0u && j < p.N) {
-            outbuf[2u * p.N + j] = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
-                                 + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+            let sum2 = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
+                     + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+            outbuf[2u * p.N + j] = sum2 * outScale;
         }
     }
 
@@ -509,8 +509,9 @@ fn webgpu_gemv_w8a32_nn(
         smem[ty * 32u + tx] = acc3;
         workgroupBarrier();
         if (ty == 0u && j < p.N) {
-            outbuf[3u * p.N + j] = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
-                                 + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+            let sum3 = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
+                     + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+            outbuf[3u * p.N + j] = sum3 * outScale;
         }
     }
 }
@@ -567,11 +568,6 @@ fn webgpu_gemv_w4a32_nn(
                 if (p.M > 2u) { acc2 = fma(act[2u * p.K + k], wv, acc2); }
                 if (p.M > 3u) { acc3 = fma(act[3u * p.K + k], wv, acc3); }
             }
-            let s = scales[0];
-            acc0 = acc0 * s;
-            if (p.M > 1u) { acc1 = acc1 * s; }
-            if (p.M > 2u) { acc2 = acc2 * s; }
-            if (p.M > 3u) { acc3 = acc3 * s; }
         } else {
             for (var k: u32 = ty; k < p.K; k = k + 8u) {
                 let flat = k * p.N + j;
@@ -586,11 +582,14 @@ fn webgpu_gemv_w4a32_nn(
         }
     }
 
+    let outScale = select(1.0, scales[0], p.scaleCount == 1u);
+
     smem[ty * 32u + tx] = acc0;
     workgroupBarrier();
     if (ty == 0u && j < p.N) {
-        outbuf[j] = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
-                  + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+        let sum0 = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
+                 + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+        outbuf[j] = sum0 * outScale;
     }
 
     if (p.M > 1u) {
@@ -598,8 +597,9 @@ fn webgpu_gemv_w4a32_nn(
         smem[ty * 32u + tx] = acc1;
         workgroupBarrier();
         if (ty == 0u && j < p.N) {
-            outbuf[p.N + j] = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
-                            + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+            let sum1 = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
+                     + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+            outbuf[p.N + j] = sum1 * outScale;
         }
     }
 
@@ -608,8 +608,9 @@ fn webgpu_gemv_w4a32_nn(
         smem[ty * 32u + tx] = acc2;
         workgroupBarrier();
         if (ty == 0u && j < p.N) {
-            outbuf[2u * p.N + j] = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
-                                 + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+            let sum2 = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
+                     + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+            outbuf[2u * p.N + j] = sum2 * outScale;
         }
     }
 
@@ -618,8 +619,9 @@ fn webgpu_gemv_w4a32_nn(
         smem[ty * 32u + tx] = acc3;
         workgroupBarrier();
         if (ty == 0u && j < p.N) {
-            outbuf[3u * p.N + j] = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
-                                 + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+            let sum3 = smem[tx] + smem[32u + tx] + smem[64u + tx] + smem[96u + tx]
+                     + smem[128u + tx] + smem[160u + tx] + smem[192u + tx] + smem[224u + tx];
+            outbuf[3u * p.N + j] = sum3 * outScale;
         }
     }
 }

@@ -49,6 +49,20 @@ public sealed partial class OpenClBackend
         }
     }
 
+    private bool FitsFixedWorkGroup(DirectOpenClKernel kernel, int localX, int localY = 1)
+    {
+        ulong total = (ulong)localX * (ulong)localY;
+        if (total > kernel.MaxWorkGroupSize)
+            return false;
+        if (_maxWorkGroupSize > 0 && total > _maxWorkGroupSize)
+            return false;
+        if (_maxWorkItemSizes.Length > 0 && (ulong)localX > _maxWorkItemSizes[0])
+            return false;
+        if (localY > 1 && (_maxWorkItemSizes.Length < 2 || (ulong)localY > _maxWorkItemSizes[1]))
+            return false;
+        return true;
+    }
+
     internal bool TryServingDecodeGemv(
         IGpuBuffer A, IGpuBuffer B, IGpuBuffer C,
         int M, int N, int K, bool transB, float alpha, float beta)
@@ -57,10 +71,13 @@ public sealed partial class OpenClBackend
             return false;
         if (M < 1 || M > ServingDecodeGemvMaxM || K < ServingDecodeGemvMinK || N <= 0)
             return false;
+        if (!(alpha > 0f || alpha < 0f))
+            return false;
 
         if (transB)
         {
-            if (!_kernelCache.TryGetValue("ocl_gemv_m1_nt", out var ntKernel))
+            if (!_kernelCache.TryGetValue("ocl_gemv_m1_nt", out var ntKernel)
+                || !FitsFixedWorkGroup(ntKernel, 128))
                 return false;
             ntKernel.SetArg(0, A.Handle);
             ntKernel.SetArg(1, B.Handle);
@@ -77,7 +94,8 @@ public sealed partial class OpenClBackend
             return true;
         }
 
-        if (!_kernelCache.TryGetValue("ocl_gemv_m1_nn", out var nnKernel))
+        if (!_kernelCache.TryGetValue("ocl_gemv_m1_nn", out var nnKernel)
+            || !FitsFixedWorkGroup(nnKernel, 32, 8))
             return false;
         nnKernel.SetArg(0, A.Handle);
         nnKernel.SetArg(1, B.Handle);
@@ -109,7 +127,8 @@ public sealed partial class OpenClBackend
         if (totalHeads * 256 > int.MaxValue)
             return false;
 
-        if (!_kernelCache.TryGetValue("ocl_flash_decode_gqa", out var kernel))
+        if (!_kernelCache.TryGetValue("ocl_flash_decode_gqa", out var kernel)
+            || !FitsFixedWorkGroup(kernel, 256))
             return false;
 
         kernel.SetArg(0, query.Handle);
@@ -133,11 +152,11 @@ public sealed partial class OpenClBackend
         IGpuBuffer kNew, IGpuBuffer vNew, IGpuBuffer kCache, IGpuBuffer vCache,
         int batch, int numKVHeads, int maxSeqLen, int seqNew, int headDim, int pos)
     {
-        if (_context is null || !IsAvailable || !_servingDecodeLoaded)
+        if (_context is null || !ServingDecodeKernelsEnabled || !IsAvailable || !_servingDecodeLoaded)
             return false;
         if (batch <= 0 || numKVHeads <= 0 || maxSeqLen <= 0 || seqNew <= 0 || headDim <= 0)
             return false;
-        if (pos < 0 || pos + seqNew > maxSeqLen)
+        if (pos < 0 || (long)pos + seqNew > maxSeqLen)
             throw new ArgumentOutOfRangeException(nameof(pos), "KV-cache scatter range exceeds maxSeqLen.");
 
         long srcElements = (long)batch * numKVHeads * seqNew * headDim;
@@ -171,7 +190,7 @@ public sealed partial class OpenClBackend
         IGpuBuffer residualOut, IGpuBuffer normOut, IGpuBuffer? saveRms,
         int batchSize, int normalizedSize, float epsilon)
     {
-        if (_context is null || !IsAvailable || !_servingDecodeLoaded)
+        if (_context is null || !ServingDecodeKernelsEnabled || !IsAvailable || !_servingDecodeLoaded)
             return false;
         if (batchSize <= 0 || normalizedSize <= 0)
             return false;
@@ -182,7 +201,8 @@ public sealed partial class OpenClBackend
             || (saveRms is not null && saveRms.Size < batchSize))
             throw new ArgumentException("Fused residual RMSNorm buffers are smaller than the requested extents.");
 
-        if (!_kernelCache.TryGetValue("ocl_fused_residual_rmsnorm", out var kernel))
+        if (!_kernelCache.TryGetValue("ocl_fused_residual_rmsnorm", out var kernel)
+            || !FitsFixedWorkGroup(kernel, 256))
             return false;
 
         kernel.SetArg(0, residual.Handle);
@@ -223,7 +243,7 @@ public sealed partial class OpenClBackend
 
     internal bool TryFusedSwiGluSplitDecode(IGpuBuffer gate, IGpuBuffer up, IGpuBuffer output, int totalElements)
     {
-        if (_context is null || !IsAvailable || !_servingDecodeLoaded || totalElements <= 0)
+        if (_context is null || !ServingDecodeKernelsEnabled || !IsAvailable || !_servingDecodeLoaded || totalElements <= 0)
             return false;
         if (gate.Size < totalElements || up.Size < totalElements || output.Size < totalElements)
             throw new ArgumentException("Split SwiGLU decode buffers are smaller than totalElements.");

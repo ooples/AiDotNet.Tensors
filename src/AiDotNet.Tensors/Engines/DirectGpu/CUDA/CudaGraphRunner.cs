@@ -101,7 +101,7 @@ internal sealed class CudaGraphRunner : IDisposable
             if (_cudaBackend.TryUpdateCapturedGraph(_graphExec, step))
             {
                 _lastFailure = null;
-                _lastNodeCounts = _capture.LastCaptureNodeCounts;
+                _lastNodeCounts = null;
                 return true;
             }
         }

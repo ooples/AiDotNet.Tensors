@@ -56,7 +56,7 @@ public sealed class CudaQuantizedGemvKernelTests
         foreach (ushort bits in testBits)
         {
             float simulated = SimulateFp16ToFp32(bits);
-            float expected = (float)BitConverter.UInt16BitsToHalf(bits);
+            float expected = UInt16BitsToHalfFloatCompat(bits);
 
             if (float.IsNaN(expected))
             {
@@ -64,7 +64,7 @@ public sealed class CudaQuantizedGemvKernelTests
             }
             else
             {
-                Assert.Equal(BitConverter.SingleToInt32Bits(expected), BitConverter.SingleToInt32Bits(simulated));
+                Assert.Equal(SingleToInt32BitsCompat(expected), SingleToInt32BitsCompat(simulated));
             }
         }
     }
@@ -589,7 +589,7 @@ public sealed class CudaQuantizedGemvKernelTests
         uint mant = (uint)(h & 0x03FFu);
         if (exp == 0)
         {
-            if (mant == 0u) return BitConverter.Int32BitsToSingle(unchecked((int)sign));
+            if (mant == 0u) return Int32BitsToSingleCompat(unchecked((int)sign));
             while ((mant & 0x0400u) == 0u)
             {
                 mant <<= 1;
@@ -598,15 +598,15 @@ public sealed class CudaQuantizedGemvKernelTests
             exp++;
             mant &= ~0x0400u;
             uint subBits = sign | ((uint)(exp + 112) << 23) | (mant << 13);
-            return BitConverter.Int32BitsToSingle(unchecked((int)subBits));
+            return Int32BitsToSingleCompat(unchecked((int)subBits));
         }
         if (exp == 31)
         {
             uint specBits = sign | 0x7F800000u | (mant << 13);
-            return BitConverter.Int32BitsToSingle(unchecked((int)specBits));
+            return Int32BitsToSingleCompat(unchecked((int)specBits));
         }
         uint bits = sign | ((uint)(exp + 112) << 23) | (mant << 13);
-        return BitConverter.Int32BitsToSingle(unchecked((int)bits));
+        return Int32BitsToSingleCompat(unchecked((int)bits));
     }
 
     private static float SimulateUnpackNibble(uint packed, int shift, bool isSigned)
@@ -666,9 +666,45 @@ public sealed class CudaQuantizedGemvKernelTests
         var arr = new ushort[values.Length];
         for (int i = 0; i < values.Length; i++)
         {
-            arr[i] = BitConverter.HalfToUInt16Bits((Half)values[i]);
+            arr[i] = FloatToHalfUInt16BitsCompat(values[i]);
         }
         return arr;
+    }
+
+    private static int SingleToInt32BitsCompat(float value)
+    {
+#if NET5_0_OR_GREATER
+        return BitConverter.SingleToInt32Bits(value);
+#else
+        return BitConverter.ToInt32(BitConverter.GetBytes(value), 0);
+#endif
+    }
+
+    private static float Int32BitsToSingleCompat(int bits)
+    {
+#if NET5_0_OR_GREATER
+        return BitConverter.Int32BitsToSingle(bits);
+#else
+        return BitConverter.ToSingle(BitConverter.GetBytes(bits), 0);
+#endif
+    }
+
+    private static float UInt16BitsToHalfFloatCompat(ushort bits)
+    {
+#if NET6_0_OR_GREATER
+        return (float)BitConverter.UInt16BitsToHalf(bits);
+#else
+        return (float)Half.FromRawBits(bits);
+#endif
+    }
+
+    private static ushort FloatToHalfUInt16BitsCompat(float value)
+    {
+#if NET6_0_OR_GREATER
+        return BitConverter.HalfToUInt16Bits((Half)value);
+#else
+        return ((Half)value).RawValue;
+#endif
     }
 
     private static double MaxAbsDiff(double[] expected, float[] actual)
@@ -676,7 +712,16 @@ public sealed class CudaQuantizedGemvKernelTests
         double max = 0.0;
         for (int i = 0; i < expected.Length; i++)
         {
+            if (double.IsNaN(expected[i]) || double.IsInfinity(expected[i])
+                || float.IsNaN(actual[i]) || float.IsInfinity(actual[i]))
+            {
+                return double.PositiveInfinity;
+            }
             double diff = Math.Abs(expected[i] - actual[i]);
+            if (double.IsNaN(diff) || double.IsInfinity(diff))
+            {
+                return double.PositiveInfinity;
+            }
             if (diff > max) max = diff;
         }
         return max;

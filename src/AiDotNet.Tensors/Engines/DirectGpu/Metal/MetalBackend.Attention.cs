@@ -28,6 +28,7 @@ public sealed partial class MetalBackend
         if (mask is not null && mask.Size < sharedMaskCount)
             throw new ArgumentException("The attention mask must contain at least seqQ * seqK elements.", nameof(mask));
         if (seqQ == 1 && attentionWeights is null && mask is null &&
+            !BuffersOverlap(output, query) && !BuffersOverlap(output, key) && !BuffersOverlap(output, value) &&
             TryFlashDecodeGqa(query, key, value, output, batch, numHeads, kvHeads, seqK, headDim, scale, softcap))
             return;
         uint maskMode = mask is null ? 0u : mask.Size >= weightCount ? 2u : 1u;
@@ -159,6 +160,7 @@ public sealed partial class MetalBackend
         int weightCount = checked(batch * numQHeads * seqQ * seqK);
         if (outputCount <= 0) return;
         if (seqQ == 1 && attentionWeights is null &&
+            !BuffersOverlap(output, query) && !BuffersOverlap(output, key) && !BuffersOverlap(output, value) &&
             TryFlashDecodeGqa(query, key, value, output, batch, numQHeads, numKVHeads, seqK, headDim, scale, 0.0f))
             return;
         using var outputTemporary = AllocateBuffer(outputCount);
@@ -318,6 +320,23 @@ public sealed partial class MetalBackend
 
         int idx = b * channels * height * width + c * height * width + h * width + w;
         gradInput[idx] += grad;
+    }
+
+    private static bool BuffersOverlap(IGpuBuffer a, IGpuBuffer b)
+    {
+        if (ReferenceEquals(a, b))
+            return true;
+        if (a.Handle == IntPtr.Zero || b.Handle == IntPtr.Zero || a.Handle != b.Handle)
+            return false;
+        if (a is MetalGpuBuffer ma && b is MetalGpuBuffer mb)
+        {
+            long aStart = ma.ByteOffset;
+            long aEnd = aStart + ma.SizeInBytes;
+            long bStart = mb.ByteOffset;
+            long bEnd = bStart + mb.SizeInBytes;
+            return aStart < bEnd && bStart < aEnd;
+        }
+        return true;
     }
 
     #endregion

@@ -70,6 +70,8 @@ public sealed partial class CudaBackend
             return false;
         if (M < 1 || M > ServingDecodeGemvMaxM || K < ServingDecodeGemvMinK || N <= 0)
             return false;
+        if (!(alpha > 0f || alpha < 0f))
+            return false;
 
         IntPtr aPtr = A.Handle;
         IntPtr bPtr = B.Handle;
@@ -170,11 +172,11 @@ public sealed partial class CudaBackend
         IGpuBuffer kNew, IGpuBuffer vNew, IGpuBuffer kCache, IGpuBuffer vCache,
         int batch, int numKVHeads, int maxSeqLen, int seqNew, int headDim, int pos)
     {
-        if (!IsAvailable || _servingDecodeModule == IntPtr.Zero)
+        if (!ServingDecodeKernelsEnabled || !IsAvailable || _servingDecodeModule == IntPtr.Zero)
             return false;
         if (batch <= 0 || numKVHeads <= 0 || maxSeqLen <= 0 || seqNew <= 0 || headDim <= 0)
             return false;
-        if (pos < 0 || pos + seqNew > maxSeqLen)
+        if (pos < 0 || (long)pos + seqNew > maxSeqLen)
             throw new ArgumentOutOfRangeException(nameof(pos), "KV-cache scatter range exceeds maxSeqLen.");
 
         long srcElements = (long)batch * numKVHeads * seqNew * headDim;
@@ -215,7 +217,7 @@ public sealed partial class CudaBackend
         IGpuBuffer residualOut, IGpuBuffer normOut, IGpuBuffer? saveRms,
         int batchSize, int normalizedSize, float epsilon)
     {
-        if (!IsAvailable || _servingDecodeModule == IntPtr.Zero)
+        if (!ServingDecodeKernelsEnabled || !IsAvailable || _servingDecodeModule == IntPtr.Zero)
             return false;
         if (batchSize <= 0 || normalizedSize <= 0)
             return false;
@@ -282,7 +284,7 @@ public sealed partial class CudaBackend
     /// </summary>
     internal unsafe bool TryFusedSwiGluSplitDecode(IGpuBuffer gate, IGpuBuffer up, IGpuBuffer output, int totalElements)
     {
-        if (!IsAvailable || _servingDecodeModule == IntPtr.Zero || totalElements <= 0)
+        if (!ServingDecodeKernelsEnabled || !IsAvailable || _servingDecodeModule == IntPtr.Zero || totalElements <= 0)
             return false;
         if (gate.Size < totalElements || up.Size < totalElements || output.Size < totalElements)
             throw new ArgumentException("Split SwiGLU decode buffers are smaller than totalElements.");
