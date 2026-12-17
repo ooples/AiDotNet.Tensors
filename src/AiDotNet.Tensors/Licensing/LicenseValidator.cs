@@ -99,9 +99,10 @@ public sealed class LicenseValidator
                 capabilities: null));
         }
 
-        // Explicit offline-only mode (ServerUrl == "")
+        // Explicit offline-only mode (ServerUrl == ""), or the process-wide AIDOTNET_LICENSE_OFFLINE switch.
         bool explicitOfflineOnly =
-            _licenseKey.ServerUrl is not null && _licenseKey.ServerUrl.Trim().Length == 0;
+            (_licenseKey.ServerUrl is not null && _licenseKey.ServerUrl.Trim().Length == 0)
+            || LicensingOfflineMode.IsEnabled;
 
         if (explicitOfflineOnly)
         {
@@ -312,6 +313,7 @@ public sealed class LicenseValidator
     private LicenseValidationResult ValidateOnline()
     {
         string url = _licenseKey.ServerUrl ?? DefaultServerUrl;
+        LicensingOfflineMode.ThrowIfEnabled(url);
 
         // Per-request nonce: the server binds it into its signed response so a
         // captured/spoofed response can't be replayed (the nonce won't match the
