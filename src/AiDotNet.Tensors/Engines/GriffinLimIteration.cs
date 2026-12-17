@@ -26,13 +26,21 @@ internal static class GriffinLimIteration
     /// <summary>The deterministic initial phases every engine starts from (uniform in [-pi, pi), seed 42).</summary>
     internal static Tensor<T> SeededInitialPhase<T>(int[] shape)
     {
-        var numOps = MathHelper.GetNumericOperations<T>();
         int count = 1;
         foreach (int d in shape) count *= d;
         var random = RandomHelper.CreateSeededRandom(42);
-        var values = new T[count];
+        var phases = new double[count];
         for (int i = 0; i < count; i++)
-            values[i] = numOps.FromDouble(random.NextDouble() * 2.0 * Math.PI - Math.PI);
+            phases[i] = random.NextDouble() * 2.0 * Math.PI - Math.PI;
+        if (typeof(T) == typeof(double))
+            return new Tensor<T>((T[])(object)phases, shape);
+
+        // Other element types take the phases through one span conversion (float precision suffices for a start).
+        var narrowed = new float[count];
+        for (int i = 0; i < count; i++)
+            narrowed[i] = (float)phases[i];
+        var values = new T[count];
+        MathHelper.GetNumericOperations<T>().FromFloatSpan(new ReadOnlySpan<float>(narrowed), new Span<T>(values));
         return new Tensor<T>(values, shape);
     }
 
