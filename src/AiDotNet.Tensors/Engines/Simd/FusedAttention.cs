@@ -557,7 +557,10 @@ internal static class FusedAttention
             if (postScale)
             {
                 for (int c = 0; c < cols; c++)
-                    scores[c] = (scores[c] > 0f || scores[c] < 0f) ? scores[c] * scale : 0f;
+                {
+                    float s = scores[c];
+                    scores[c] = (float.IsNaN(s) || s > 0f || s < 0f) ? s * scale : 0f;
+                }
             }
 
             if (useSoftcap)
@@ -585,11 +588,26 @@ internal static class FusedAttention
 
             if (newRowSum > 0f)
             {
-                float prevWeight = scaledPrevSum / newRowSum;
+                double safeDenom = scaledPrevSum;
+                for (int c = 0; c < cols; c++)
+                    safeDenom += scores[c];
+                float prevWeight = (float)((double)scaledPrevSum / safeDenom);
+                double weightSum = prevWeight;
+                for (int c = 0; c < cols; c++)
+                {
+                    float w = (float)((double)scores[c] / safeDenom);
+                    scores[c] = w;
+                    weightSum += w;
+                }
+                if (weightSum > 1.0)
+                {
+                    double shrink = 1.0 / (weightSum * (1.0 + 1e-6));
+                    prevWeight = (float)(prevWeight * shrink);
+                    for (int c = 0; c < cols; c++)
+                        scores[c] = (float)(scores[c] * shrink);
+                }
                 if (prevWeight < 1f || prevWeight > 1f)
                     RescaleRowSimd(acc, prevWeight, valueDim);
-                float invNewSum = 1f / newRowSum;
-                RescaleRowSimd(scores, invNewSum, cols);
 
                 // Step 5: 4-way unrolled normalized V accumulation: acc += sum_c (p_c / newRowSum) * v_c.
                 float* vTile = vHead + j0 * vRowStride;
@@ -706,7 +724,10 @@ internal static class FusedAttention
             if (postScale)
             {
                 for (int ki = 0; ki < validKeys; ki++)
-                    wRow[ki] = (wRow[ki] > 0f || wRow[ki] < 0f) ? wRow[ki] * scale : 0f;
+                {
+                    float s = wRow[ki];
+                    wRow[ki] = (float.IsNaN(s) || s > 0f || s < 0f) ? s * scale : 0f;
+                }
             }
 
             float maxScore = FindMaxSimd(wRow, validKeys);

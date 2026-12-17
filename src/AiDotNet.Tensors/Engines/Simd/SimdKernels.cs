@@ -10056,7 +10056,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     for (; i < simdLen; i += 8)
                     {
                         var t = Avx.LoadVector256(targets + i);
-                        if (Avx.MoveMask(Avx.Compare(t, vZero, FloatComparisonMode.OrderedNotEqualNonSignaling)) == 0)
+                        if (Avx.MoveMask(Avx.Compare(t, vZero, FloatComparisonMode.UnorderedNotEqualNonSignaling)) == 0)
                         {
                             Avx.Store(grad + i, Avx.Multiply(Avx.LoadVector256(grad + i), vInvScale));
                         }
