@@ -18532,57 +18532,13 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         try
         {
-            // Initialize with random phase
-            var random = new Random(42);
-            var initialPhase = new float[magnitude.Length];
-            for (int i = 0; i < initialPhase.Length; i++)
-            {
-                initialPhase[i] = (float)(random.NextDouble() * 2 * Math.PI - Math.PI);
-            }
-
-            IEngine engine = this;
-
-            // GriffinLim is an iterative ALGORITHM and sits in OpRegistry.NonDifferentiableOps, so
-            // none of its internals should reach the tape. Two things would otherwise put them
-            // there: ISTFT now records (issue #905 item 2), and the momentum arithmetic below is
-            // built from TensorSubtract/TensorAdd/TensorMultiplyScalar, which have always recorded
-            // -- so on this engine a tape-active GriffinLim was already accumulating nodes for the
-            // momentum path while the CPU engine recorded nothing. One scope settles both, and
-            // makes the two engines agree.
+            // GriffinLim is an iterative ALGORITHM and sits in OpRegistry.NonDifferentiableOps, so none of its
+            // internals may reach the tape (ISTFT records, issue #905 item 2). The iteration is the engine-shared
+            // fast Griffin-Lim, so this engine and the CPU engine run the same algorithm from the same phases.
             using var noGrad = new Autodiff.NoGradScope<T>();
-
-            var phase = new Tensor<T>(DirectGpuEngine.FromFloatArray<T>(initialPhase), magnitude.Shape.ToArray());
-            Tensor<T>? previousPhase = null;
-            float momentumF = (float)momentum;
-            T twoPi = (T)(object)(2f * MathF.PI);
-            T acceleration = (T)(object)(1f + momentumF);
-
-            for (int iter = 0; iter < iterations; iter++)
-            {
-                var reconstructed = engine.ISTFT(
-                    magnitude, phase, nFft, hopLength, window, center: true, length);
-
-                engine.STFT(reconstructed, nFft, hopLength, window, center: true,
-                    out _, out var newPhase);
-
-                if (previousPhase is not null && momentumF > 0f)
-                {
-                    var difference = engine.TensorSubtract(newPhase, previousPhase);
-                    var turns = engine.TensorRound(engine.TensorDivideScalar(difference, twoPi));
-                    var wrapped = engine.TensorSubtract(
-                        difference, engine.TensorMultiplyScalar(turns, twoPi));
-                    phase = engine.TensorAdd(
-                        previousPhase, engine.TensorMultiplyScalar(wrapped, acceleration));
-                }
-                else
-                {
-                    phase = newPhase;
-                }
-
-                previousPhase = newPhase;
-            }
-
-            return engine.ISTFT(magnitude, phase, nFft, hopLength, window, center: true, length);
+            return GriffinLimIteration.Run(
+                this, magnitude, GriffinLimIteration.SeededInitialPhase<T>(magnitude.Shape.ToArray()),
+                nFft, hopLength, window, iterations, momentum, length);
         }
         catch
         {
