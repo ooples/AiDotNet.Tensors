@@ -418,6 +418,15 @@ public sealed class CpuSimdGeneralOpsTests
         }
     }
 
+    private static long GetAllocatedBytesCompat()
+    {
+#if NET5_0_OR_GREATER
+        return GC.GetAllocatedBytesForCurrentThread();
+#else
+        return 0L;
+#endif
+    }
+
     private void Measure(string name, Action action, int warmup = 3, int iters = 11)
     {
         for (int i = 0; i < warmup; i++) action();
@@ -425,11 +434,11 @@ public sealed class CpuSimdGeneralOpsTests
         long allocSum = 0;
         for (int i = 0; i < iters; i++)
         {
-            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            long allocBefore = GetAllocatedBytesCompat();
             long t0 = Stopwatch.GetTimestamp();
             action();
             long t1 = Stopwatch.GetTimestamp();
-            long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+            long allocAfter = GetAllocatedBytesCompat();
             timesMs[i] = (t1 - t0) * 1000.0 / Stopwatch.Frequency;
             allocSum += Math.Max(0, allocAfter - allocBefore);
         }

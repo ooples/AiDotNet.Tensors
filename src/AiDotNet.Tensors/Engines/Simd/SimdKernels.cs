@@ -6989,19 +6989,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 vsum0 = Avx512F.Add(vsum0, vsum1);
                 var hi256 = vsum0.GetUpper();
                 var lo256 = vsum0.GetLower();
-                var vsum256 = Avx.Add(hi256, lo256);
-                if (Avx2.IsSupported && Fma.IsSupported)
-                {
-                    var vmax256 = Vector256.Create(maxVal);
-                    int simd8 = length & ~7;
-                    for (; i < simd8; i += 8)
-                    {
-                        var e = FastExp256ForSoftmax(Avx.Subtract(Avx.LoadVector256(input + i), vmax256));
-                        Avx.Store(output + i, e);
-                        vsum256 = Avx.Add(vsum256, e);
-                    }
-                }
-                sumExp = HorizontalSum(vsum256);
+                sumExp = HorizontalSum(Avx.Add(hi256, lo256));
             }
             else
 #endif
@@ -7031,13 +7019,6 @@ namespace AiDotNet.Tensors.Engines.Simd
                 // The AVX-512 path's grouping: its two accumulators pair group 0 with 2 and 1 with 3, so the two
                 // paths give the same bits.
                 vsum0 = Avx.Add(Avx.Add(vsum0, vsum2), Avx.Add(vsum1, vsum3));
-                int simd8 = length & ~7;
-                for (; i < simd8; i += 8)
-                {
-                    var e = FastExp256ForSoftmax(Avx.Subtract(Avx.LoadVector256(input + i), vmaxBcast));
-                    Avx.Store(output + i, e);
-                    vsum0 = Avx.Add(vsum0, e);
-                }
                 sumExp = HorizontalSum(vsum0);
             }
             else if (Avx2.IsSupported && Fma.IsSupported && length >= 8)

@@ -198,7 +198,7 @@ public class CpuFlashDecodeAttentionTests
             var dstArr = dst.GetDataArray();
             engine.ScaledDotProductAttentionInto(dst, q, k, v, scale);
 
-            long beforeDirect = GC.GetAllocatedBytesForCurrentThread();
+            long beforeDirect = GetAllocatedBytesCompat();
             FusedAttention.FlashDecodeGqaFloat(
                 qArr, 0, heads * headDim, headDim,
                 kArr, 0, heads * seqK * headDim, seqK * headDim, headDim,
@@ -206,11 +206,11 @@ public class CpuFlashDecodeAttentionTests
                 dstArr, 0, heads * headDim, headDim,
                 lse: null, lseOffset: 0,
                 batch, heads, heads, seqK, seqK, headDim, headDim, (float)scale, softcap: 0f);
-            long directAllocBytes = GC.GetAllocatedBytesForCurrentThread() - beforeDirect;
+            long directAllocBytes = GetAllocatedBytesCompat() - beforeDirect;
 
-            long beforeBytes = GC.GetAllocatedBytesForCurrentThread();
+            long beforeBytes = GetAllocatedBytesCompat();
             engine.ScaledDotProductAttentionInto(dst, q, k, v, scale);
-            long allocBytes = GC.GetAllocatedBytesForCurrentThread() - beforeBytes;
+            long allocBytes = GetAllocatedBytesCompat() - beforeBytes;
 
             var expected = ReferenceGqaDecodeFp64(qArr, kArr, vArr, batch, heads, heads, seqK, seqK, headDim, headDim, scale, 0.0);
             float maxDiff = MaxAbsDiff(dstArr, expected);
@@ -459,23 +459,23 @@ public class CpuFlashDecodeAttentionTests
             var legacyMs = new double[iters];
             var flashMs = new double[iters];
 
-            long legacyAllocStart = GC.GetAllocatedBytesForCurrentThread();
+            long legacyAllocStart = GetAllocatedBytesCompat();
             for (int i = 0; i < iters; i++)
             {
                 long t0 = Stopwatch.GetTimestamp();
                 _ = LegacyBroadcastAndSdpa(engine, q, k, v, scale);
                 legacyMs[i] = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
             }
-            long legacyBytesPerCall = (GC.GetAllocatedBytesForCurrentThread() - legacyAllocStart) / iters;
+            long legacyBytesPerCall = (GetAllocatedBytesCompat() - legacyAllocStart) / iters;
 
-            long flashAllocStart = GC.GetAllocatedBytesForCurrentThread();
+            long flashAllocStart = GetAllocatedBytesCompat();
             for (int i = 0; i < iters; i++)
             {
                 long t0 = Stopwatch.GetTimestamp();
                 _ = engine.ScaledDotProductAttentionGqa(q, k, v, scale, isCausal: true);
                 flashMs[i] = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
             }
-            long flashBytesPerCall = (GC.GetAllocatedBytesForCurrentThread() - flashAllocStart) / iters;
+            long flashBytesPerCall = (GetAllocatedBytesCompat() - flashAllocStart) / iters;
 
             Array.Sort(legacyMs);
             Array.Sort(flashMs);
@@ -544,5 +544,14 @@ public class CpuFlashDecodeAttentionTests
         {
             CpuParallelSettings.MaxDegreeOfParallelism = prevDop;
         }
+    }
+
+    private static long GetAllocatedBytesCompat()
+    {
+#if NET5_0_OR_GREATER
+        return GC.GetAllocatedBytesForCurrentThread();
+#else
+        return 0L;
+#endif
     }
 }
