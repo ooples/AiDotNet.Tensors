@@ -2135,8 +2135,6 @@ class Program
             return;
         }
 
-        // Conv3D backward at four-frame video-diffusion temporal-block shapes.
-        // This is the regression surface for the im2col/GEMM dInput and dKernel paths.
         // #1622 K1/K2: int4 integer GEMM on each instruction set (BenchmarkDotNet, then a plain ABBA run).
         if (args[0] == "--integer-gemm-paths")
         {
@@ -2150,6 +2148,8 @@ class Program
             return;
         }
 
+        // Conv3D backward at four-frame video-diffusion temporal-block shapes.
+        // This is the regression surface for the im2col/GEMM dInput and dKernel paths.
         if (args[0] == "--conv3d-backward")
         {
             BenchmarkRunner.Run<Conv3DBackwardBenchmarks>(BenchConfig);
