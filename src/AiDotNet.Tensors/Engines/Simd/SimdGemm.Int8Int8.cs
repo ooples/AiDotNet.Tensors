@@ -196,6 +196,87 @@ internal static partial class SimdGemm
     }
 #endif
 
+#if NET8_0_OR_GREATER
+    /// <summary>
+    /// True when the AVX-512BW int8×int8 path can run (64-lane <c>VPMADDUBSW</c> + <c>VPMADDWD</c>).
+    /// </summary>
+    internal static bool Int8Int8Avx512BWAvailable => Avx512BW.IsSupported;
+
+    /// <summary>
+    /// #1622 K2: the AVX-512 rung for hosts without AVX-VNNI (Skylake-SP, Cascade Lake and Ice Lake servers, Zen 4),
+    /// which otherwise ran the 32-lane AVX2 kernel. Same contract as <see cref="MatMulInt8Int8Avx2"/>, 64 lanes per
+    /// step. .NET 10 exposes no 512-bit <c>VPDPBUSD</c> intrinsic, so this uses the same two-instruction form as AVX2.
+    /// </summary>
+    /// <remarks>
+    /// The result is bit-identical to <see cref="MatMulInt8Int8Avx2"/>. <c>VPMADDUBSW</c> saturates each adjacent pair
+    /// in int16 in exactly the same way at either width, because the pairs are the same element pairs. The 32-lane
+    /// remainder runs the AVX2 step and only the last <c>k % 32</c> elements go scalar, as in the AVX2 kernel. Where no
+    /// pair saturates (|pair| ≤ 32767, e.g. weights within ±64), the result also equals the scalar reference.
+    /// </remarks>
+    [MethodImpl(Hot)]
+    internal static unsafe void MatMulInt8Int8Avx512BW(
+        ReadOnlySpan<byte> aU8, ReadOnlySpan<sbyte> bI8,
+        ReadOnlySpan<int> bRowSum,
+        ReadOnlySpan<float> actScale, ReadOnlySpan<float> wScale,
+        Span<float> c, int m, int k, int n)
+    {
+        if (!Avx512BW.IsSupported)
+        {
+            MatMulInt8Int8Avx2(aU8, bI8, bRowSum, actScale, wScale, c, m, k, n);
+            return;
+        }
+
+        int kVec512 = k & ~63;              // 64 int8 lanes per 512-bit VPMADDUBSW
+        int kVec256 = k & ~31;
+        var ones512 = Vector512.Create((short)1);
+        var ones256 = Vector256.Create((short)1);
+
+        fixed (byte* pa0 = aU8)
+        fixed (sbyte* pb0 = bI8)
+        fixed (float* pc0 = c)
+        {
+            byte* pa = pa0; sbyte* pb = pb0; float* pc = pc0;
+            for (int i = 0; i < m; i++)
+            {
+                byte* aRow = pa + (long)i * k;
+                float aScale = actScale[i];
+                for (int j = 0; j < n; j++)
+                {
+                    sbyte* bRow = pb + (long)j * k;
+                    var acc0 = Vector512<int>.Zero;
+                    var acc1 = Vector512<int>.Zero;
+                    int t = 0;
+                    for (; t <= kVec512 - 128; t += 128)
+                    {
+                        acc0 = Avx512F.Add(acc0, Avx512BW.MultiplyAddAdjacent(
+                            Avx512BW.MultiplyAddAdjacent(Avx512BW.LoadVector512(aRow + t), Avx512BW.LoadVector512(bRow + t)), ones512));
+                        acc1 = Avx512F.Add(acc1, Avx512BW.MultiplyAddAdjacent(
+                            Avx512BW.MultiplyAddAdjacent(Avx512BW.LoadVector512(aRow + t + 64), Avx512BW.LoadVector512(bRow + t + 64)), ones512));
+                    }
+                    for (; t < kVec512; t += 64)
+                    {
+                        acc0 = Avx512F.Add(acc0, Avx512BW.MultiplyAddAdjacent(
+                            Avx512BW.MultiplyAddAdjacent(Avx512BW.LoadVector512(aRow + t), Avx512BW.LoadVector512(bRow + t)), ones512));
+                    }
+                    int raw = Vector512.Sum(Avx512F.Add(acc0, acc1));
+                    if (t < kVec256)
+                    {
+                        var acc256 = Avx2.MultiplyAddAdjacent(
+                            Avx2.MultiplyAddAdjacent(Avx.LoadVector256(aRow + t), Avx.LoadVector256(bRow + t)), ones256);
+                        raw += HorizontalSumInt32(acc256);
+                        t += 32;
+                    }
+                    for (; t < k; t++) raw += aRow[t] * bRow[t];
+                    int signed = raw - 128 * bRowSum[j];
+                    pc[(long)i * n + j] = signed * (aScale * wScale[j]);
+                }
+            }
+        }
+    }
+#else
+    internal static bool Int8Int8Avx512BWAvailable => false;
+#endif
+
 #if NET5_0_OR_GREATER
     private static int HorizontalSumInt32(Vector256<int> v)
     {
@@ -252,7 +333,7 @@ internal static partial class SimdGemm
         MatMulInt8Int8Dispatch(aU8, bInt8, bRowSum, actScale, rowScales, c, m, k, n);
     }
 
-    /// <summary>Picks the best available int8×int8 kernel: VNNI → AVX2 → scalar.</summary>
+    /// <summary>Picks the best available int8×int8 kernel: VNNI → AVX-512BW → AVX2 → scalar.</summary>
     internal static void MatMulInt8Int8Dispatch(
         ReadOnlySpan<byte> aU8, ReadOnlySpan<sbyte> bI8, ReadOnlySpan<int> bRowSum,
         ReadOnlySpan<float> actScale, ReadOnlySpan<float> wScale,
@@ -262,6 +343,13 @@ internal static partial class SimdGemm
         if (Int8Int8VnniAvailable)
         {
             MatMulInt8Int8Vnni(aU8, bI8, bRowSum, actScale, wScale, c, m, k, n);
+            return;
+        }
+#endif
+#if NET8_0_OR_GREATER
+        if (Int8Int8Avx512BWAvailable)
+        {
+            MatMulInt8Int8Avx512BW(aU8, bI8, bRowSum, actScale, wScale, c, m, k, n);
             return;
         }
 #endif
