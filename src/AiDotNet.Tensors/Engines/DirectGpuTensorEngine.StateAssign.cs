@@ -34,8 +34,15 @@ public partial class DirectGpuTensorEngine
         }
 
         var destination = PersistentBufferFor(backend, state);
-        using (var source = GetOrAllocateBuffer(backend, next))
+        var source = GetOrAllocateBuffer(backend, next);
+        try
+        {
             backend.Copy(source.Buffer, destination, state.Length);
+        }
+        finally
+        {
+            source.DisposeAfterQueuedUse(backend);
+        }
         state.IncrementVersion();
         BindResidentBuffer(state, destination, backend);
     }
@@ -80,7 +87,8 @@ public partial class DirectGpuTensorEngine
                 sources[i] = GetOrAllocateBuffer(backend, next);
                 lengths[i] = state.Length;
             }
-            var sourceBuffers = sources.Select(s => s.Buffer).ToArray();
+            var sourceBuffers = new IGpuBuffer[sources.Length];
+            for (int i = 0; i < sources.Length; i++) sourceBuffers[i] = sources[i].Buffer;
             // One launch runs its copies concurrently, so it is only equivalent to the declared-order writes when no
             // copy touches another's buffer: two states sharing one backing array, or a next that is a view of another
             // state. Those take the ordered per-state path below. A partial view resolves to a fresh gathered buffer
@@ -91,7 +99,7 @@ public partial class DirectGpuTensorEngine
         }
         finally
         {
-            foreach (var s in sources) s.Dispose();
+            for (int i = 0; i < sources.Length; i++) sources[i].DisposeAfterQueuedUse(backend);
         }
         if (ordered)
         {
@@ -368,19 +376,25 @@ public partial class DirectGpuTensorEngine
                 destBuf = PersistentBufferFor(backend, destination);
             }
 
-            using (var srcBuf = GetOrAllocateBuffer(backend, contigSource))
+            var srcBuf = GetOrAllocateBuffer(backend, contigSource);
+            try
             {
                 if (srcBuf.Buffer.Handle != destBuf.Handle)
                     backend.Copy(srcBuf.Buffer, destBuf, destination.Length);
+            }
+            finally
+            {
+                srcBuf.DisposeAfterQueuedUse(backend);
             }
 
             NoteResidentInputBinding(destination, destBuf);
             destination.IncrementVersion();
             BindResidentBuffer(destination, destBuf, backend, isDeviceModified: true);
         }
-        catch
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             if (ThrowOnGpuKernelFallback) throw;
+            GpuLaunchProbe.OnFallback("TensorCopy", ex);
             base.TensorCopy(source, destination);
         }
     }
@@ -460,13 +474,23 @@ public partial class DirectGpuTensorEngine
             {
                 if (sourceOnDevice)
                 {
-                    using var srcRaw = GetOrAllocateInt32IndexBuffer(backend, contigSource);
-                    if (srcRaw.Buffer.Handle != destBuf.Handle)
-                        backend.Copy(srcRaw.Buffer, destBuf, destination.Length);
+                    var srcRaw = GetOrAllocateInt32IndexBuffer(backend, contigSource);
+                    try
+                    {
+                        if (srcRaw.Buffer.Handle != destBuf.Handle)
+                            backend.Copy(srcRaw.Buffer, destBuf, destination.Length);
+                    }
+                    finally
+                    {
+                        srcRaw.DisposeAfterQueuedUse(backend);
+                    }
                 }
                 else
                 {
-                    backend.UploadIntBufferInPlace(contigSource.ToArray(), destBuf);
+                    var hostInts = !IsPartialView(contigSource) && contigSource.GetDataArray() is { } backing && backing.Length == destination.Length
+                        ? backing
+                        : contigSource.ToArray();
+                    backend.UploadIntBufferInPlace(hostInts, destBuf);
                 }
 
                 NoteResidentInputBinding(destination, destBuf);
@@ -477,13 +501,23 @@ public partial class DirectGpuTensorEngine
             {
                 if (sourceOnDevice)
                 {
-                    using var srcNum = GetOrAllocateNumericIndexBuffer(backend, contigSource);
-                    if (srcNum.Buffer.Handle != destBuf.Handle)
-                        backend.Copy(srcNum.Buffer, destBuf, destination.Length);
+                    var srcNum = GetOrAllocateNumericIndexBuffer(backend, contigSource);
+                    try
+                    {
+                        if (srcNum.Buffer.Handle != destBuf.Handle)
+                            backend.Copy(srcNum.Buffer, destBuf, destination.Length);
+                    }
+                    finally
+                    {
+                        srcNum.DisposeAfterQueuedUse(backend);
+                    }
                 }
                 else
                 {
-                    backend.UploadBufferInPlace(global::AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngine.ToFloatArray(contigSource.ToArray()), destBuf);
+                    var hostInts = !IsPartialView(contigSource) && contigSource.GetDataArray() is { } backing && backing.Length == destination.Length
+                        ? backing
+                        : contigSource.ToArray();
+                    backend.UploadBufferInPlace(global::AiDotNet.Tensors.Engines.DirectGpu.DirectGpuEngine.ToFloatArray(hostInts), destBuf);
                 }
 
                 destination._gpuBufferContainsRawInt32 = false;
@@ -562,9 +596,14 @@ public partial class DirectGpuTensorEngine
                 destBuf = rawBuf;
             }
 
-            using (var srcBuf = GetOrAllocateBuffer(backend, contigSrc))
+            var srcBuf = GetOrAllocateBuffer(backend, contigSrc);
+            try
             {
                 converter.ConvertIndicesToInt32(srcBuf.Buffer, destBuf, destination.Length);
+            }
+            finally
+            {
+                srcBuf.DisposeAfterQueuedUse(backend);
             }
 
             NoteResidentInputBinding(destination, destBuf);

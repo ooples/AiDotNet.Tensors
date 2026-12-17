@@ -25,10 +25,11 @@ public partial class DirectGpuTensorEngine
             {
                 int len = input.Length;
                 if (len == 0) return new Tensor<T>((int[])input._shape.Clone());
-                using var inBuf = GetOrAllocateBuffer(backend, input);
-                var outBuf = AllocateOutputBuffer(backend, len);
+                OwnedBuffer inBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, input);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, len);
                     audio.AmplitudeToDB(inBuf.Buffer, outBuf.Buffer, len,
                         minAmplitude, 0.0f, clipTopDb: false);
                     // Keeps main's deferred-download result (DeferTensorResult +
@@ -46,7 +47,11 @@ public partial class DirectGpuTensorEngine
                         new object[] { minAmplitude });
                     return result;
                 }
-                catch { outBuf.Dispose(); throw; }
+                finally
+                {
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
+                }
             }
         }
         return base.AmplitudeToDB(input, minAmplitude, topDb);
@@ -67,17 +72,22 @@ public partial class DirectGpuTensorEngine
             {
                 int len = input.Length;
                 if (len == 0) return new Tensor<int>((int[])input._shape.Clone());
-                using var inBuf = GetOrAllocateBuffer(backend, input);
-                var outBuf = AllocateOutputBuffer(backend, len);
+                OwnedBuffer inBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, input);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, len);
                     audio.MuLawEncoding(inBuf.Buffer, outBuf.Buffer, len, quantizationChannels);
                     var result = DeferTensorResult<int>(
                         backend, outBuf.Buffer, len, (int[])input._shape.Clone());
                     outBuf.RelinquishOwnership();
                     return result;
                 }
-                catch { outBuf.Dispose(); throw; }
+                finally
+                {
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
+                }
             }
         }
         return base.MuLawEncoding(input, quantizationChannels);
@@ -100,22 +110,21 @@ public partial class DirectGpuTensorEngine
                 var contiguousInput = input.IsContiguous
                     ? input
                     : (Tensor<int>)input.Contiguous();
-                using var inBuf = GetOrAllocateInt32IndexBuffer(backend, contiguousInput);
-                var outBuf = AllocateOutputBuffer(backend, len);
-                bool outputHandedOff = false;
+                OwnedBuffer inBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateInt32IndexBuffer(backend, contiguousInput);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, len);
                     audio.MuLawDecoding(inBuf.Buffer, outBuf.Buffer, len, quantizationChannels);
                     var result = DeferTensorResult<T>(
                         backend, outBuf.Buffer, len, (int[])input._shape.Clone());
                     outBuf.RelinquishOwnership();
-                    outputHandedOff = true;
                     return result;
                 }
                 finally
                 {
-                    if (!outputHandedOff)
-                        outBuf.Dispose();
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
                 }
             }
         }
@@ -138,10 +147,11 @@ public partial class DirectGpuTensorEngine
                 if (timeAxis == 0)
                     return new Tensor<T>((int[])input._shape.Clone());
                 int leading = input.Length / timeAxis;
-                using var inBuf = GetOrAllocateBuffer(backend, input);
-                var outBuf = AllocateOutputBuffer(backend, input.Length);
+                OwnedBuffer inBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, input);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, input.Length);
                     audio.ComputeDeltas(inBuf.Buffer, outBuf.Buffer, leading, timeAxis, winLength);
                     // main's deferred result + the missing tape recording — see AmplitudeToDB.
                     var result = DeferTensorResult<T>(
@@ -152,7 +162,11 @@ public partial class DirectGpuTensorEngine
                         new object[] { winLength });
                     return result;
                 }
-                catch { outBuf.Dispose(); throw; }
+                finally
+                {
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
+                }
             }
         }
         return base.ComputeDeltas(input, winLength);
@@ -182,9 +196,16 @@ public partial class DirectGpuTensorEngine
         if (typeof(T) == typeof(float) && origRate > 0 && newRate == origRate
             && TryGetBackend(out var copyBackend))
         {
-            using var inputBuffer = GetOrAllocateBuffer(copyBackend, waveform);
-            return DispatchDeferredGpuOp<T>(copyBackend, waveform.Length, waveform.Shape.ToArray(),
-                output => copyBackend.Copy(inputBuffer.Buffer, output, waveform.Length));
+            var inputBuffer = GetOrAllocateBuffer(copyBackend, waveform);
+            try
+            {
+                return DispatchDeferredGpuOp<T>(copyBackend, waveform.Length, (int[])waveform._shape.Clone(),
+                    output => copyBackend.Copy(inputBuffer.Buffer, output, waveform.Length), fullyWritten: true);
+            }
+            finally
+            {
+                inputBuffer.DisposeAfterQueuedUse(copyBackend);
+            }
         }
         if (typeof(T) == typeof(float) && waveform.Rank >= 1
             && origRate > 0 && newRate > 0 && origRate != newRate)
@@ -221,10 +242,11 @@ public partial class DirectGpuTensorEngine
                     return new Tensor<T>(emptyShape);
                 }
 
-                using var inBuf = GetOrAllocateBuffer(backend, waveform);
-                var outBuf = AllocateOutputBuffer(backend, outTotal);
+                OwnedBuffer inBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, waveform);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, outTotal);
                     audio.Resample(inBuf.Buffer, outBuf.Buffer, leading, inLen, outLen, up, down, halfWidth);
                     var outShape = (int[])waveform._shape.Clone();
                     outShape[waveform.Rank - 1] = outLen;
@@ -236,7 +258,11 @@ public partial class DirectGpuTensorEngine
                         new object[] { origRate, newRate });
                     return result;
                 }
-                catch { outBuf.Dispose(); throw; }
+                finally
+                {
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
+                }
             }
         }
         return base.Resample(waveform, origRate, newRate);
