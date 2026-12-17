@@ -29,6 +29,11 @@ env:
   COVERAGE_REGRESSION_TOLERANCE: 1.0
   COVERAGE_RATCHET_INCREMENT: 5.0
 
+# Least privilege: these jobs only read the repository. When ci.yml calls this workflow its own
+# grant is already contents: read; this also covers a direct workflow_dispatch run.
+permissions:
+  contents: read
+
 jobs:
   build:
     # SKIP entirely on the release-please Release PR ("release-please--…" head branch): it only bumps
