@@ -616,6 +616,52 @@ public static partial class WeightRegistry
         }
     }
 
+    // Set on this thread while PromoteToWritableStore decodes one weight, so Materialize decodes it into a writable
+    // floating-point owner whatever the process-wide training/inference hint says (another thread may be serving
+    // inference with the no-upcast int8/int4 forms, so the global hint is not changed).
+    [ThreadStatic]
+    private static bool t_forceWritableDecode;
+
+    /// <summary>
+    /// Moves one registered weight out of a read-only reduced-precision inference encoding (bf16, int8 or int4) into
+    /// the exact, writable lossless store, under the same pool handle and within the pool's resident budget.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The weight is decoded, re-encoded losslessly in place of its pool entry, and released back to the pool, so a
+    /// caller that promotes a model's weights one at a time holds at most one decoded weight beyond the pool's budget:
+    /// the full model never has to be resident. Later writes to the weight are accepted and survive eviction, and its
+    /// values read back exactly as the reduced-precision encoding decoded them.
+    /// </para>
+    /// <para>
+    /// A weight that is not streaming, not registered, or already stored natively or losslessly is left as it is.
+    /// The process-wide <see cref="SetStreamingExecutionTraining"/> hint is not changed, and other weights are not
+    /// touched.
+    /// </para>
+    /// </remarks>
+    /// <param name="weight">The registered streaming weight to make writable.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="weight"/> is null.</exception>
+    public static void PromoteToWritableStore<T>(Tensor<T> weight)
+    {
+        if (weight is null) throw new ArgumentNullException(nameof(weight));
+        if (weight.Lifetime != WeightLifetime.Streaming || weight.StreamingPoolHandle < 0) return;
+        if (weight.StreamingStoreEncoding == StreamingEncoding.Native
+            || weight.StreamingStoreEncoding == StreamingEncoding.Lossless) return;
+
+        bool previous = t_forceWritableDecode;
+        t_forceWritableDecode = true;
+        try
+        {
+            PromoteStoreForTraining(weight);
+        }
+        finally
+        {
+            t_forceWritableDecode = previous;
+        }
+
+        DrainOwnerDropsAfterEviction();
+    }
+
     /// <summary>
     /// Converts one already-registered quantized inference weight to the exact lossless training
     /// store under the same handle. The current execution mode must already be training so
@@ -1299,7 +1345,7 @@ public static partial class WeightRegistry
         {
             pool = StreamingPoolUnlocked();
             zeroCopyEnabled = _options.EnableZeroCopyMmapResidency;
-            inferenceMode = _streamingTrainingMode == false;
+            inferenceMode = _streamingTrainingMode == false && !t_forceWritableDecode;
         }
 
         // Zero-copy mmap fast path: alias the backing-file slice directly (no alloc, no
