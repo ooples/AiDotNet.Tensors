@@ -725,8 +725,17 @@ internal static partial class BackwardFunctions<T>
         if (TryHostUnaryBackward(HostUnaryGradient.Clamp, gradOutput, inputs[0], output, engine, grads,
                 (double)savedState[0], (double)savedState[1]))
             return;
-        var min = numOps.FromDouble((double)savedState[0]);
-        var max = numOps.FromDouble((double)savedState[1]);
+        double minDouble = (double)savedState[0];
+        double maxDouble = (double)savedState[1];
+        if (!CreatesGraph && !DifferentiableOps.IsRecording<T>()
+            && engine.TryGet<DirectGpuTensorEngine>(out var gpu)
+            && gpu.TryClampBackwardOnDevice(gradOutput, inputs[0], output, (float)minDouble, (float)maxDouble) is { } deviceGrad)
+        {
+            DifferentiableOps.AccumulateGrad(grads, inputs[0], deviceGrad, engine);
+            return;
+        }
+        var min = numOps.FromDouble(minDouble);
+        var max = numOps.FromDouble(maxDouble);
 
         // Clamp the input to [min, max], compare with original — equal means in range
         var clamped = engine.TensorClamp(inputs[0], min, max);

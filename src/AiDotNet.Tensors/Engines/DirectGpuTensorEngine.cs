@@ -27640,6 +27640,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public override Tensor<T> TensorClamp<T>(Tensor<T> tensor, T min, T max)
     {
+        if (tensor is null) throw new ArgumentNullException(nameof(tensor));
         using var __gpuOp = EnterGpuOp();
         // No bail on a plain tape: the device result records the same Clamp node as the CPU path (ClampBackward
         // reads savedState as boxed doubles). The bail downloaded the input of every clamp in a training step.
@@ -27653,14 +27654,25 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             float maxF = ToFloatScalar(max);
             using var bufferA = GetOrAllocateBuffer(backend, tensor);
             var bufferOut = AllocateFullyWrittenOutputBuffer(backend, tensor.Length);
-            backend.Clamp(bufferA.Buffer, bufferOut.Buffer, minF, maxF, tensor.Length);
-            var result = DeferTensorResult<T>(backend, bufferOut.Buffer, tensor.Length, tensor.Shape.ToArray());
-            var numOps = MathHelper.GetNumericOperations<T>();
-            Autodiff.DifferentiableOps.RecordUnary("Clamp", result, tensor,
-                Autodiff.BackwardFunctions<T>.ClampBackward, new object[] { numOps.ToDouble(min), numOps.ToDouble(max) });
-            return result;
+            try
+            {
+                backend.Clamp(bufferA.Buffer, bufferOut.Buffer, minF, maxF, tensor.Length);
+                var result = DeferTensorResult<T>(backend, bufferOut.Buffer, tensor.Length, tensor.Shape.ToArray());
+                bufferOut.RelinquishOwnership();
+                var numOps = MathHelper.GetNumericOperations<T>();
+                Autodiff.DifferentiableOps.RecordUnary("Clamp", result, tensor,
+                    Autodiff.BackwardFunctions<T>.ClampBackward, new object[] { numOps.ToDouble(min), numOps.ToDouble(max) });
+                return result;
+            }
+            finally
+            {
+                bufferOut.DisposeAfterQueuedUse(backend);
+            }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorClamp", capabilityGap);
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TensorClamp", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return base.TensorClamp(tensor, min, max);
         }
     }
@@ -34008,46 +34020,45 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 b.ReduceMean(gi, go, input.Length);
                 return (T)(object)b.DownloadBuffer(go)[0];
             }
-            catch { }
+            catch (Exception ex)
+            {
+                GpuLaunchProbe.OnFallback("TensorMean", ex);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.TensorMean(input);
     }
 
     Tensor<T> IEngine.TensorClip<T>(Tensor<T> input, T min, T max)
-    {
-        using var __gpuOp = EnterGpuOp();
-        if (IsTapeActive<T>()) return base.TensorClip(input, min, max);
-        if (TryGetBackend(out var b))
-        {
-            try
-            {
-                var gi = UploadTensorRaw(b, input);
-                var go = b.AllocateBuffer(input.Length);
-                b.ClipKernel(gi, go, Convert.ToSingle(min), Convert.ToSingle(max), input.Length);
-                return DeferTensorResult<T>(b, go, input.Length, input.Shape.ToArray());
-            }
-            catch { }
-        }
-        return base.TensorClip(input, min, max);
-    }
+        => TensorClamp(input, min, max);
 
     Tensor<T> IEngine.TensorPow<T>(Tensor<T> input, T exponent)
     {
+        if (input is null) throw new ArgumentNullException(nameof(input));
         using var __gpuOp = EnterGpuOp();
         // The base records the node under graph capture (the device path below would hand back an eager result).
-        if (IsTapeActive<T>() || Compilation.GraphMode.IsActive) return base.TensorPow(input, exponent);
-        if (TryGetBackend(out var b))
+        // A plain tape stays on the device and records the same TensorPow node as CpuEngine.
+        if (Compilation.GraphMode.IsActive) return base.TensorPow(input, exponent);
+        if (typeof(T) == typeof(float) && input.Length > 0 && TryGetBackend(out var b))
         {
             try
             {
-                var gi = UploadTensorRaw(b, input);
+                using var gi = GetOrAllocateBuffer(b, input);
                 // Pow fully overwrites its output. Reuse the compiled action's scratch just like other unary ops.
                 var outputLease = AllocateFullyWrittenOutputBuffer(b, input.Length);
                 try
                 {
-                    b.PowScalar(gi, outputLease.Buffer, Convert.ToSingle(exponent), input.Length);
+                    b.PowScalar(gi.Buffer, outputLease.Buffer, Convert.ToSingle(exponent), input.Length);
                     var result = DeferTensorResult<T>(b, outputLease.Buffer, input.Length, input.Shape.ToArray());
                     outputLease.RelinquishOwnership();
+                    if (IsTapeActive<T>())
+                    {
+                        object boxedExponent = exponent is not null
+                            ? (object)exponent
+                            : throw new InvalidOperationException("Exponent cannot be null");
+                        Autodiff.DifferentiableOps.RecordUnary("TensorPow", result, input,
+                            Autodiff.BackwardFunctions<T>.TensorPowBackward, new object[] { boxedExponent });
+                    }
                     return result;
                 }
                 finally
@@ -34055,25 +34066,45 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     outputLease.DisposeAfterQueuedUse(b);
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                GpuLaunchProbe.OnFallback("TensorPow", ex);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.TensorPow(input, exponent);
     }
 
     Tensor<T> IEngine.TensorFrac<T>(Tensor<T> input)
     {
+        if (input is null) throw new ArgumentNullException(nameof(input));
         using var __gpuOp = EnterGpuOp();
-        if (IsTapeActive<T>()) return base.TensorFrac(input);
-        if (TryGetBackend(out var b))
+        if (Compilation.GraphMode.IsActive) return base.TensorFrac(input);
+        if (typeof(T) == typeof(float) && input.Length > 0 && TryGetBackend(out var b))
         {
             try
             {
-                var gi = UploadTensorRaw(b, input);
-                var go = b.AllocateBuffer(input.Length);
-                b.FracKernel(gi, go, input.Length);
-                return DeferTensorResult<T>(b, go, input.Length, input.Shape.ToArray());
+                using var gi = GetOrAllocateBuffer(b, input);
+                var outputLease = AllocateFullyWrittenOutputBuffer(b, input.Length);
+                try
+                {
+                    b.FracKernel(gi.Buffer, outputLease.Buffer, input.Length);
+                    var result = DeferTensorResult<T>(b, outputLease.Buffer, input.Length, input.Shape.ToArray());
+                    outputLease.RelinquishOwnership();
+                    Autodiff.DifferentiableOps.RecordUnary("TensorFrac", result, input,
+                        Autodiff.BackwardFunctions<T>.FracBackward);
+                    return result;
+                }
+                finally
+                {
+                    outputLease.DisposeAfterQueuedUse(b);
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                GpuLaunchProbe.OnFallback("TensorFrac", ex);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.TensorFrac(input);
     }
@@ -34132,7 +34163,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         if (value is not null && TryScalarIntegerAny(tensor, value, global::AiDotNet.Tensors.Engines.DirectGpu.GpuIntegerBinaryOperation.Equal, "TensorEquals") is { } integerResult)
             return integerResult;
-        if (!IsTapeActive<T>() && !Compilation.GraphMode.IsActive
+        // Scalar comparisons record nothing on a tape (see comment on tensor-tensor comparisons below),
+        // so keep them on the device during training to avoid downloading padding/ignore-index masks.
+        if (!Compilation.GraphMode.IsActive
             && typeof(T) == typeof(float) && tensor.IsContiguous
             && TryGetBackend(out var backend))
         {
@@ -34156,7 +34189,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     if (!handedOff) output.Dispose();
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                GpuLaunchProbe.OnFallback("TensorEquals", ex);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.TensorEquals(tensor, value);
     }
@@ -34166,7 +34203,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         if (value is not null && TryScalarIntegerAny(tensor, value, global::AiDotNet.Tensors.Engines.DirectGpu.GpuIntegerBinaryOperation.NotEqual, "TensorNotEquals") is { } integerResult)
             return integerResult;
-        if (!IsTapeActive<T>() && !Compilation.GraphMode.IsActive
+        if (!Compilation.GraphMode.IsActive
             && typeof(T) == typeof(float) && tensor.IsContiguous
             && TryGetBackend(out var backend))
         {
@@ -34186,7 +34223,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     if (!handedOff) output.Dispose();
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                GpuLaunchProbe.OnFallback("TensorNotEquals", ex);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.TensorNotEquals(tensor, value);
     }
@@ -34208,10 +34249,24 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 var ga = UploadTensorRaw(b, a);
                 var gb = UploadTensorRaw(b, b2);
                 var go = b.AllocateBuffer(a.Length);
-                b.EqualsKernel(ga, gb, go, a.Length);
-                return DeferTensorResult<T>(b, go, a.Length, a.Shape.ToArray());
+                bool handedOff = false;
+                try
+                {
+                    b.EqualsKernel(ga, gb, go, a.Length);
+                    var result = DeferTensorResult<T>(b, go, a.Length, a.Shape.ToArray());
+                    handedOff = true;
+                    return result;
+                }
+                finally
+                {
+                    if (!handedOff) go.Dispose();
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                GpuLaunchProbe.OnFallback("TensorEquals", ex);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.TensorEquals(a, b2);
     }
@@ -34230,10 +34285,24 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 var ga = UploadTensorRaw(b, a);
                 var gb = UploadTensorRaw(b, b2);
                 var go = b.AllocateBuffer(a.Length);
-                b.NotEqualsKernel(ga, gb, go, a.Length);
-                return DeferTensorResult<T>(b, go, a.Length, a.Shape.ToArray());
+                bool handedOff = false;
+                try
+                {
+                    b.NotEqualsKernel(ga, gb, go, a.Length);
+                    var result = DeferTensorResult<T>(b, go, a.Length, a.Shape.ToArray());
+                    handedOff = true;
+                    return result;
+                }
+                finally
+                {
+                    if (!handedOff) go.Dispose();
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                GpuLaunchProbe.OnFallback("TensorNotEquals", ex);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.TensorNotEquals(a, b2);
     }
@@ -34255,10 +34324,24 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 var ga = UploadTensorRaw(b, a);
                 var gb = UploadTensorRaw(b, b2);
                 var go = b.AllocateBuffer(a.Length);
-                b.GreaterThan(ga, gb, go, a.Length);
-                return DeferTensorResult<T>(b, go, a.Length, a.Shape.ToArray());
+                bool handedOff = false;
+                try
+                {
+                    b.GreaterThan(ga, gb, go, a.Length);
+                    var result = DeferTensorResult<T>(b, go, a.Length, a.Shape.ToArray());
+                    handedOff = true;
+                    return result;
+                }
+                finally
+                {
+                    if (!handedOff) go.Dispose();
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                GpuLaunchProbe.OnFallback("TensorGreaterThan", ex);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.TensorGreaterThan(a, b2);
     }
@@ -34279,10 +34362,24 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 var scalar = scalarLease.Buffer;
                 backend.Fill(scalar, Convert.ToSingle(value), tensor.Length);
                 var output = backend.AllocateBuffer(tensor.Length);
-                backend.GreaterThan(input.Buffer, scalar, output, tensor.Length);
-                return DeferTensorResult<T>(backend, output, tensor.Length, tensor.Shape.ToArray());
+                bool handedOff = false;
+                try
+                {
+                    backend.GreaterThan(input.Buffer, scalar, output, tensor.Length);
+                    var result = DeferTensorResult<T>(backend, output, tensor.Length, tensor.Shape.ToArray());
+                    handedOff = true;
+                    return result;
+                }
+                finally
+                {
+                    if (!handedOff) output.Dispose();
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                GpuLaunchProbe.OnFallback("TensorGreaterThan", ex);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.TensorGreaterThan(tensor, value);
     }
@@ -34301,10 +34398,24 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 var ga = UploadTensorRaw(b, a);
                 var gb = UploadTensorRaw(b, b2);
                 var go = b.AllocateBuffer(a.Length);
-                b.LessThan(ga, gb, go, a.Length);
-                return DeferTensorResult<T>(b, go, a.Length, a.Shape.ToArray());
+                bool handedOff = false;
+                try
+                {
+                    b.LessThan(ga, gb, go, a.Length);
+                    var result = DeferTensorResult<T>(b, go, a.Length, a.Shape.ToArray());
+                    handedOff = true;
+                    return result;
+                }
+                finally
+                {
+                    if (!handedOff) go.Dispose();
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                GpuLaunchProbe.OnFallback("TensorLessThan", ex);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.TensorLessThan(a, b2);
     }
@@ -34325,10 +34436,24 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 var scalar = scalarLease.Buffer;
                 backend.Fill(scalar, Convert.ToSingle(value), tensor.Length);
                 var output = backend.AllocateBuffer(tensor.Length);
-                backend.LessThan(input.Buffer, scalar, output, tensor.Length);
-                return DeferTensorResult<T>(backend, output, tensor.Length, tensor.Shape.ToArray());
+                bool handedOff = false;
+                try
+                {
+                    backend.LessThan(input.Buffer, scalar, output, tensor.Length);
+                    var result = DeferTensorResult<T>(backend, output, tensor.Length, tensor.Shape.ToArray());
+                    handedOff = true;
+                    return result;
+                }
+                finally
+                {
+                    if (!handedOff) output.Dispose();
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                GpuLaunchProbe.OnFallback("TensorLessThan", ex);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.TensorLessThan(tensor, value);
     }

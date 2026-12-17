@@ -6856,6 +6856,64 @@ public partial class DirectGpuTensorEngine
     }
 
     /// <summary>
+    /// The adjoint of <c>TensorClamp</c> on the device: passes <paramref name="gradOutput"/> where
+    /// <paramref name="output"/> equals <paramref name="input"/> (i.e. <c>min &lt;= x &lt;= max</c>),
+    /// and zeros elsewhere. Replaces the 8-op engine fallback chain with 2 device kernels and 1 scratch
+    /// buffer across all backends. Null when the device path cannot take it.
+    /// </summary>
+    internal Tensor<T>? TryClampBackwardOnDevice<T>(Tensor<T> gradOutput, Tensor<T> input, Tensor<T>? output,
+        float minBound, float maxBound)
+    {
+        using var __gpuOp = EnterGpuOp();
+        if (typeof(T) != typeof(float) || Compilation.GraphMode.IsActive || !(minBound <= maxBound)
+            || output is null || input.Length == 0 || gradOutput.Length != input.Length
+            || output.Length != input.Length || !TryGetBackend(out var backend))
+            return null;
+        try
+        {
+            int n = input.Length;
+            if (ResidentStepActive)
+            {
+                var xR = ResolveResidentBufferNoUpload(backend, input, n);
+                var yR = ResolveResidentBufferNoUpload(backend, output, n);
+                var gR = ResolveResidentBufferNoUpload(backend, gradOutput, n);
+                if (xR is not null && yR is not null && gR is not null)
+                {
+                    var outTensor = CreateResidentOutput<T>(backend, input._shape.ToArray());
+                    var outBuf = GetOrCreateResidentBuffer(backend, outTensor, n, fullyWritten: true);
+                    if (outBuf.Handle != IntPtr.Zero)
+                    {
+                        using var mask = AllocateTransientScratch(backend, n, fullyWritten: true);
+                        backend.Equal(yR, xR, mask.Buffer, n);
+                        backend.Multiply(gR, mask.Buffer, outBuf, n);
+                        ResidentSyncCheck("ClampBackwardResident");
+                        BindResidentBuffer(outTensor, outBuf, backend);
+                        return outTensor;
+                    }
+                }
+            }
+            var source = input.IsContiguous ? input : input.Contiguous();
+            var clamped = output.IsContiguous ? output : output.Contiguous();
+            var upstream = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
+            using var bufX = GetOrAllocateBuffer(backend, source);
+            using var bufY = GetOrAllocateBuffer(backend, clamped);
+            using var bufG = GetOrAllocateBuffer(backend, upstream);
+            return DispatchDeferredGpuOp<T>(backend, n, input._shape.ToArray(), dst =>
+            {
+                using var mask = AllocateStreamOrderedScratch(backend, n);
+                backend.Equal(bufY.Buffer, bufX.Buffer, mask, n);
+                backend.Multiply(bufG.Buffer, mask, dst, n);
+            }, fullyWritten: true);
+        }
+        catch (Exception ex)
+        {
+            GpuLaunchProbe.OnFallback("ClampBackward", ex);
+            if (ThrowOnGpuKernelFallback) throw;
+            return null;
+        }
+    }
+
+    /// <summary>
     /// The adjoint of <c>TensorDiagonal</c> on the device: a zero [rows, cols] matrix with
     /// <paramref name="gradOutput"/> scattered onto its main diagonal (stride cols + 1). Null when the
     /// device path cannot take it, so the caller falls back to the host loop.
