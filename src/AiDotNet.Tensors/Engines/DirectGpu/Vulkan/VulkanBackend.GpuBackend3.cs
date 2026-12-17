@@ -42,6 +42,9 @@ public sealed unsafe partial class VulkanBackend
         int maskBatchStride = 0, float softcap = 0.0f, bool additiveBias = false, int? causalOffset = null,
         Autodiff.AttentionDropout dropout = default)
     {
+        if (seqQ == 1 && attentionWeights is null && mask is null && !additiveBias && dropout.Threshold == 0u &&
+            TryFlashDecodeGqa(query, key, value, output, batch, queryHeads, kvHeads, seqK, headDim, scale, softcap))
+            return;
         // The causal diagonal: null is the SDPA/GQA KV-cache alignment seqK - seqQ; FlashAttention passes 0 (top-left).
         int offset = causalOffset ?? seqK - seqQ;
         if (queryHeads <= 0 || kvHeads <= 0 || queryHeads % kvHeads != 0)

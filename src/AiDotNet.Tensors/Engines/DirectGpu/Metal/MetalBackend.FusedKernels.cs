@@ -749,7 +749,12 @@ public sealed partial class MetalBackend
     public void GluForward(IGpuBuffer i, IGpuBuffer o, int os, int hd) => RowsByColumns("GatedActivation", _gatedActivationLibrary, "glu_forward", i, null, o, os, hd, checked(os * hd));
     public void GeGluForward(IGpuBuffer i, IGpuBuffer o, int os, int hd) => RowsByColumns("GatedActivation", _gatedActivationLibrary, "geglu_forward", i, null, o, os, hd, checked(os * hd));
     public void ReGluForward(IGpuBuffer i, IGpuBuffer o, int os, int hd) => RowsByColumns("GatedActivation", _gatedActivationLibrary, "reglu_forward", i, null, o, os, hd, checked(os * hd));
-    public void SwiGluForward(IGpuBuffer i, IGpuBuffer o, int os, int hd) => RowsByColumns("GatedActivation", _gatedActivationLibrary, "swiglu_forward", i, null, o, os, hd, checked(os * hd));
+    public void SwiGluForward(IGpuBuffer i, IGpuBuffer o, int os, int hd)
+    {
+        if (TryServingDecodeSwiGlu(i, o, os, hd))
+            return;
+        RowsByColumns("GatedActivation", _gatedActivationLibrary, "swiglu_forward", i, null, o, os, hd, checked(os * hd));
+    }
     public void BceLoss(IGpuBuffer p, IGpuBuffer t, IGpuBuffer l, int sz) { SimpleBinary("Loss", _lossLibrary, "bce_loss", p, t, l, sz); }
     public void SubScalar(IGpuBuffer i, IGpuBuffer o, float sc, int sz) => ScalarUnary("sub_scalar", i, o, sc, sz);
     public void BroadcastAddLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => BroadcastLast("broadcast_add_last", a, b, o, os, isz);

@@ -722,6 +722,9 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             CompileKernelModule(Kernels.HipFlashDecodeKernels.GetSource(), "flash_decode", ref _flashDecodeModule,
                 Kernels.HipFlashDecodeKernels.GetKernelNames());
 
+            CompileServingDecodeModule();
+            CompileQuantizedGemvModule();
+
             // Compile Attention kernels (FlashAttention, GQA, ScaledDotProduct). Without fast math: the online softmax
             // starts its running max at -INFINITY and masks with it, which -ffast-math (finite-math-only) makes
             // undefined, as OpenCL builds its attention kernels with NaN/Inf-preserving flags.
@@ -1296,6 +1299,22 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         GpuKernelGuards.Capacity(activations, (long)M * K, nameof(activations), nameof(DequantGemmInt8));
         GpuKernelGuards.Capacity(weightsInt8, (long)K * N, nameof(weightsInt8), nameof(DequantGemmInt8));
         GpuKernelGuards.Capacity(scales, scaleCount, nameof(scales), nameof(DequantGemmInt8));
+        if (QuantizedGemvKernelsEnabled && _quantizedGemvModule != IntPtr.Zero
+            && M >= 1 && M <= QuantizedGemvMaxM && K >= QuantizedGemvMinKForNN)
+        {
+            var fastOutput = AllocateBuffer(M * N);
+            try
+            {
+                if (TryDequantGemvInt8NN(activations, weightsInt8, scales, fastOutput, M, K, N, groupSize, scaleCount))
+                    return fastOutput;
+                fastOutput.Dispose();
+            }
+            catch
+            {
+                fastOutput.Dispose();
+                throw;
+            }
+        }
         return LaunchDequantGemm("dequant_gemm_int8", activations, weightsInt8, scales, M, K, N, groupSize, scaleCount);
     }
 
@@ -1308,6 +1327,22 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         GpuKernelGuards.Capacity(activations, (long)M * K, nameof(activations), nameof(DequantGemmInt4));
         GpuKernelGuards.Capacity(weightsInt4Packed, ((long)K * N + 1) / 2, nameof(weightsInt4Packed), nameof(DequantGemmInt4));
         GpuKernelGuards.Capacity(scales, scaleCount, nameof(scales), nameof(DequantGemmInt4));
+        if (QuantizedGemvKernelsEnabled && _quantizedGemvModule != IntPtr.Zero
+            && M >= 1 && M <= QuantizedGemvMaxM && K >= QuantizedGemvMinKForNN)
+        {
+            var fastOutput = AllocateBuffer(M * N);
+            try
+            {
+                if (TryDequantGemvInt4NN(activations, weightsInt4Packed, scales, fastOutput, M, K, N, groupSize, scaleCount))
+                    return fastOutput;
+                fastOutput.Dispose();
+            }
+            catch
+            {
+                fastOutput.Dispose();
+                throw;
+            }
+        }
         return LaunchDequantGemm("dequant_gemm_int4", activations, weightsInt4Packed, scales, M, K, N, groupSize, scaleCount);
     }
 
@@ -1883,6 +1918,8 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
     {
         // Matmul autocast: under an open scope the operands are rounded to its 16-bit type first.
         using var autocast = _gemmAutocast.Round(this, ref A, (long)M * K, ref B, (long)K * N);
+        if (TryServingDecodeGemv(A, B, C, M, N, K, transB: false, alpha, beta))
+            return;
         if (TryExecuteHipBlasGemm(A, B, C, M, N, K, alpha, beta))
         {
             return;
@@ -1977,6 +2014,8 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
     {
         // Matmul autocast: under an open scope the operands are rounded to its 16-bit type first.
         using var autocast = _gemmAutocast.Round(this, ref A, (long)M * K, ref B, (long)K * N);
+        if (TryServingDecodeGemv(A, B, C, M, N, K, transB: true, alpha, beta))
+            return;
         if (!HipBlasReady)
         {
             // No vendor BLAS: route through Gemm with a materialized
@@ -6652,6 +6691,10 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         if (mask is not null && mask.Size < seqQ * seqK)
             throw new ArgumentException("The attention mask must contain at least seqQ * seqK elements.", nameof(mask));
 
+        if (seqQ == 1 && attentionWeights is null && mask is null &&
+            TryFlashDecodeGqa(query, key, value, output, batch, numHeads, kvHeads, seqK, headDim, scale, softcap))
+            return;
+
         IntPtr queryPtr = query.Handle;
         IntPtr keyPtr = key.Handle;
         IntPtr valuePtr = value.Handle;
@@ -6962,6 +7005,9 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         IGpuBuffer output, IGpuBuffer? attentionWeights,
         int batch, int numQHeads, int numKVHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal)
     {
+        if (seqQ == 1 && attentionWeights is null &&
+            TryFlashDecodeGqa(query, key, value, output, batch, numQHeads, numKVHeads, seqK, headDim, scale, 0.0f))
+            return;
         if (!_kernelCache.TryGetValue("grouped_query_attention", out var krnl))
             throw new GpuCapabilityUnavailableException("HIP kernel not found: grouped_query_attention");
 
@@ -12067,6 +12113,8 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             UnloadModule(_flashDecodeModule);
             _flashDecodeModule = IntPtr.Zero;
         }
+        DisposeServingDecodeModule();
+        DisposeQuantizedGemvModule();
         if (_attentionModule != IntPtr.Zero)
         {
             UnloadModule(_attentionModule);

@@ -69,12 +69,16 @@ public partial class CpuEngine
         }
 
         var result = new Tensor<float>(new[] { batch, heads, seqQ, valueDim });
-        var lseEager = new float[batch * heads * seqQ];
+        bool recording = DifferentiableOps.IsRecording<T>();
+        float[]? lseEager = (recording || seqQ != 1 || mask is not null) ? new float[batch * heads * seqQ] : null;
         FusedAttentionForwardFloat(q, k, v, result, lseEager, plan);
         var resultT = (Tensor<T>)(object)result;
-        DifferentiableOps.RecordIfActive("ScaledDotProductAttentionFused", resultT, new[] { query, key, value },
-            (BackwardFunction<T>)(object)(BackwardFunction<float>)FusedAttentionBackwardFloat,
-            new object[] { lseEager, plan });
+        if (recording && lseEager is not null)
+        {
+            DifferentiableOps.RecordIfActive("ScaledDotProductAttentionFused", resultT, new[] { query, key, value },
+                (BackwardFunction<T>)(object)(BackwardFunction<float>)FusedAttentionBackwardFloat,
+                new object[] { lseEager, plan });
+        }
         return resultT;
     }
 
@@ -230,18 +234,31 @@ public partial class CpuEngine
     /// One task per (batch, head, query block): rows are independent, so the result does not depend on the split.
     /// </summary>
     internal static void FusedAttentionForwardFloat(
-        Tensor<float> query, Tensor<float> key, Tensor<float> value, Tensor<float> output, float[] lse, FusedAttentionPlan p)
+        Tensor<float> query, Tensor<float> key, Tensor<float> value, Tensor<float> output, float[]? lse, FusedAttentionPlan p)
     {
         var q = new AttentionOperand(query);
         var k = new AttentionOperand(key);
         var v = new AttentionOperand(value);
         var oArr = output.GetCpuBackingForContiguousWrite(out int oOff)
             ?? throw new InvalidOperationException("ScaledDotProductAttention needs a host output buffer.");
+        if (p.SeqQ == 1 && p.Mask is null)
+        {
+            Simd.FusedAttention.FlashDecodeGqaFloat(
+                q.Data, q.Offset, q.BatchStride, q.HeadStride,
+                k.Data, k.Offset, k.BatchStride, k.HeadStride, k.RowStride,
+                v.Data, v.Offset, v.BatchStride, v.HeadStride, v.RowStride,
+                oArr, oOff, p.Heads * p.ValueDim, p.ValueDim,
+                lse, 0,
+                p.Batch, p.Heads, p.Heads, p.SeqK, p.KeyLimit(0),
+                p.HeadDim, p.ValueDim, p.ScaleF, p.SoftcapF);
+            return;
+        }
+        var lseBuf = lse ?? new float[p.Batch * p.Heads * p.SeqQ];
         int br = Math.Min(AttentionCoreQueryBlock, p.SeqQ), queryBlocks = (p.SeqQ + br - 1) / br;
         int tasks = p.Batch * p.Heads * queryBlocks;
         long work = (long)p.Batch * p.Heads * p.SeqQ * p.SeqK * (p.HeadDim + p.ValueDim);
         CpuParallelSettings.ParallelForOrSerial(0, tasks, work,
-            unit => FusedAttentionForwardBlock(q, k, v, oArr, oOff, lse, p, unit / queryBlocks, (unit % queryBlocks) * br),
+            unit => FusedAttentionForwardBlock(q, k, v, oArr, oOff, lseBuf, p, unit / queryBlocks, (unit % queryBlocks) * br),
             deterministicSafe: true);
     }
 

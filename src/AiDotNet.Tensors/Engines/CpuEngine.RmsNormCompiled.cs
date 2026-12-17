@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 #if NET8_0_OR_GREATER
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 #endif
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -71,9 +72,9 @@ public partial class CpuEngine
 
     [MethodImpl(Hot)]
     private static void RmsNormForwardFloatRow(
-        float[] x,
+        [ReadOnlyOperand] float[] x,
         int xRowOff,
-        float[] gamma,
+        [ReadOnlyOperand] float[] gamma,
         int gOff,
         float[] y,
         int yRowOff,
@@ -86,7 +87,34 @@ public partial class CpuEngine
         float sumSq = 0f;
         int f = 0;
 #if NET8_0_OR_GREATER
-        if (Vector256.IsHardwareAccelerated && fs >= 2 * Vector256<float>.Count)
+        if (Avx2.IsSupported && Fma.IsSupported && fs >= 32)
+        {
+            var acc0 = Vector256<float>.Zero;
+            var acc1 = Vector256<float>.Zero;
+            var acc2 = Vector256<float>.Zero;
+            var acc3 = Vector256<float>.Zero;
+            ref float xRef = ref x[xRowOff];
+            int simd32 = fs & ~31;
+            for (; f < simd32; f += 32)
+            {
+                var v0 = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f));
+                var v1 = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f + 8));
+                var v2 = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f + 16));
+                var v3 = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f + 24));
+                acc0 = Fma.MultiplyAdd(v0, v0, acc0);
+                acc1 = Fma.MultiplyAdd(v1, v1, acc1);
+                acc2 = Fma.MultiplyAdd(v2, v2, acc2);
+                acc3 = Fma.MultiplyAdd(v3, v3, acc3);
+            }
+            var acc = Avx.Add(Avx.Add(acc0, acc1), Avx.Add(acc2, acc3));
+            for (; f + 8 <= fs; f += 8)
+            {
+                var v = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f));
+                acc = Fma.MultiplyAdd(v, v, acc);
+            }
+            sumSq = Vector256.Sum(acc);
+        }
+        else if (Vector256.IsHardwareAccelerated && fs >= Vector256<float>.Count)
         {
             var acc0 = Vector256<float>.Zero;
             var acc1 = Vector256<float>.Zero;
@@ -96,6 +124,11 @@ public partial class CpuEngine
                 var v1 = Vector256.LoadUnsafe(ref x[xRowOff + f + 8]);
                 acc0 += v0 * v0;
                 acc1 += v1 * v1;
+            }
+            for (; f + Vector256<float>.Count <= fs; f += Vector256<float>.Count)
+            {
+                var v = Vector256.LoadUnsafe(ref x[xRowOff + f]);
+                acc0 += v * v;
             }
             sumSq = Vector256.Sum(acc0 + acc1);
         }
@@ -120,11 +153,112 @@ public partial class CpuEngine
         if (Vector256.IsHardwareAccelerated && fs >= Vector256<float>.Count)
         {
             var vInv = Vector256.Create(invRms);
-            for (; f + Vector256<float>.Count <= fs; f += Vector256<float>.Count)
+            ref float xRef = ref x[xRowOff];
+            ref float gRef = ref gamma[gOff];
+            ref float yRef = ref y[yRowOff];
+            int simd16 = fs & ~15;
+            for (; f < simd16; f += 16)
             {
-                var vx = Vector256.LoadUnsafe(ref x[xRowOff + f]);
-                var vg = Vector256.LoadUnsafe(ref gamma[gOff + f]);
-                (vg * (vx * vInv)).StoreUnsafe(ref y[yRowOff + f]);
+                var vx0 = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f));
+                var vg0 = Vector256.LoadUnsafe(ref Unsafe.Add(ref gRef, f));
+                var vx1 = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f + 8));
+                var vg1 = Vector256.LoadUnsafe(ref Unsafe.Add(ref gRef, f + 8));
+                (vg0 * (vx0 * vInv)).StoreUnsafe(ref Unsafe.Add(ref yRef, f));
+                (vg1 * (vx1 * vInv)).StoreUnsafe(ref Unsafe.Add(ref yRef, f + 8));
+            }
+            for (; f + 8 <= fs; f += 8)
+            {
+                var vx = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f));
+                var vg = Vector256.LoadUnsafe(ref Unsafe.Add(ref gRef, f));
+                (vg * (vx * vInv)).StoreUnsafe(ref Unsafe.Add(ref yRef, f));
+            }
+        }
+#endif
+        for (; f < fs; f++)
+        {
+            y[yRowOff + f] = gamma[gOff + f] * (x[xRowOff + f] * invRms);
+        }
+    }
+
+    [MethodImpl(Hot)]
+    private static void RmsNormForwardDoubleRow(
+        [ReadOnlyOperand] double[] x,
+        int xRowOff,
+        [ReadOnlyOperand] double[] gamma,
+        int gOff,
+        double[] y,
+        int yRowOff,
+        double[]? rmsOut,
+        int rIdx,
+        int fs,
+        double invFs,
+        double eps)
+    {
+        double sumSq = 0.0;
+        int f = 0;
+#if NET8_0_OR_GREATER
+        if (Avx2.IsSupported && Fma.IsSupported && fs >= 16)
+        {
+            var acc0 = Vector256<double>.Zero;
+            var acc1 = Vector256<double>.Zero;
+            var acc2 = Vector256<double>.Zero;
+            var acc3 = Vector256<double>.Zero;
+            ref double xRef = ref x[xRowOff];
+            int simd16 = fs & ~15;
+            for (; f < simd16; f += 16)
+            {
+                var v0 = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f));
+                var v1 = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f + 4));
+                var v2 = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f + 8));
+                var v3 = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f + 12));
+                acc0 = Fma.MultiplyAdd(v0, v0, acc0);
+                acc1 = Fma.MultiplyAdd(v1, v1, acc1);
+                acc2 = Fma.MultiplyAdd(v2, v2, acc2);
+                acc3 = Fma.MultiplyAdd(v3, v3, acc3);
+            }
+            var acc = Avx.Add(Avx.Add(acc0, acc1), Avx.Add(acc2, acc3));
+            for (; f + 4 <= fs; f += 4)
+            {
+                var v = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f));
+                acc = Fma.MultiplyAdd(v, v, acc);
+            }
+            sumSq = Vector256.Sum(acc);
+        }
+        else if (Vector256.IsHardwareAccelerated && fs >= Vector256<double>.Count)
+        {
+            var acc = Vector256<double>.Zero;
+            for (; f + Vector256<double>.Count <= fs; f += Vector256<double>.Count)
+            {
+                var v = Vector256.LoadUnsafe(ref x[xRowOff + f]);
+                acc += v * v;
+            }
+            sumSq = Vector256.Sum(acc);
+        }
+#endif
+        for (; f < fs; f++)
+        {
+            double val = x[xRowOff + f];
+            sumSq += val * val;
+        }
+
+        double rmsVal = Math.Sqrt(sumSq * invFs + eps);
+        if (rmsOut is not null)
+            rmsOut[rIdx] = rmsVal;
+
+        double invRms = 1.0 / rmsVal;
+        f = 0;
+#if NET8_0_OR_GREATER
+        if (Vector256.IsHardwareAccelerated && fs >= Vector256<double>.Count)
+        {
+            var vInv = Vector256.Create(invRms);
+            ref double xRef = ref x[xRowOff];
+            ref double gRef = ref gamma[gOff];
+            ref double yRef = ref y[yRowOff];
+            for (; f + 4 <= fs; f += 4)
+            {
+                var vx = Vector256.LoadUnsafe(ref Unsafe.Add(ref xRef, f));
+                var vg = Vector256.LoadUnsafe(ref Unsafe.Add(ref gRef, f));
+                (vg * (vx * vInv)).StoreUnsafe(ref Unsafe.Add(ref yRef, f));
             }
         }
 #endif

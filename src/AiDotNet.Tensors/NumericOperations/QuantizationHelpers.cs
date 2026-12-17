@@ -1,3 +1,8 @@
+#if NET8_0_OR_GREATER
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+#endif
+
 namespace AiDotNet.Tensors.NumericOperations;
 
 /// <summary>
@@ -155,17 +160,91 @@ public static class QuantizationHelpers
         if (src.Length < expectedSrc)
             throw new ArgumentException(
                 $"src must hold at least {expectedSrc} packed bytes.", nameof(src));
-        int groups = (n + groupSize - 1) / groupSize;
+        int groups = n == 0 ? 0 : 1 + (n - 1) / groupSize;
         if (scale.Scales.Length < groups)
             throw new ArgumentException(
                 $"scale.Scales length {scale.Scales.Length} insufficient for {groups} groups.",
                 nameof(scale));
 
-        for (int i = 0; i < n; i++)
+        if (n == 0) return;
+
+        float[] scales = scale.Scales;
+#if NET8_0_OR_GREATER
+        if (Avx2.IsSupported)
         {
-            int g = i / groupSize;
-            int nibble = (i & 1) == 0 ? src[i >> 1].LoNibble : src[i >> 1].HiNibble;
-            dst[i] = nibble * scale.Scales[g];
+            unsafe
+            {
+                fixed (PackedInt4* pSrcPacked = src)
+                fixed (float* pDst = dst)
+                {
+                    byte* pSrcBytes = (byte*)pSrcPacked;
+                    var mask0F = Vector128.Create((byte)0x0F);
+                    var v8 = Vector128.Create((byte)8);
+                    for (int g = 0; g < groups; g++)
+                    {
+                        int start = g * groupSize;
+                        int end = start + Math.Min(groupSize, n - start);
+                        float s = scales[g];
+                        var vScale = Vector256.Create(s);
+                        int i = start;
+
+                        if ((i & 1) != 0 && i < end)
+                        {
+                            int hi = (pSrcBytes[i >> 1] >> 4) & 0x0F;
+                            pDst[i] = ((hi ^ 8) - 8) * s;
+                            i++;
+                        }
+
+                        byte* pBytes = pSrcBytes + (i >> 1);
+                        int rem = end - i;
+                        int simd32End = i + (rem & ~31);
+                        for (; i < simd32End; i += 32, pBytes += 16)
+                        {
+                            var packed = Sse2.LoadVector128(pBytes);
+                            var lo = Sse2.And(packed, mask0F);
+                            var hi = Sse2.And(Sse2.ShiftRightLogical(packed.AsUInt16(), 4).AsByte(), mask0F);
+                            var nib0 = Sse2.UnpackLow(lo, hi);
+                            var nib1 = Sse2.UnpackHigh(lo, hi);
+                            var s0 = Sse2.Subtract(Sse2.Xor(nib0, v8), v8).AsSByte();
+                            var s1 = Sse2.Subtract(Sse2.Xor(nib1, v8), v8).AsSByte();
+
+                            var wf0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s0));
+                            var wf1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s0, 8)));
+                            var wf2 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s1));
+                            var wf3 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s1, 8)));
+
+                            Avx.Store(pDst + i, Avx.Multiply(wf0, vScale));
+                            Avx.Store(pDst + i + 8, Avx.Multiply(wf1, vScale));
+                            Avx.Store(pDst + i + 16, Avx.Multiply(wf2, vScale));
+                            Avx.Store(pDst + i + 24, Avx.Multiply(wf3, vScale));
+                        }
+
+                        for (; i + 1 < end; i += 2, pBytes++)
+                        {
+                            byte b = *pBytes;
+                            pDst[i] = (((b & 0x0F) ^ 8) - 8) * s;
+                            pDst[i + 1] = ((((b >> 4) & 0x0F) ^ 8) - 8) * s;
+                        }
+                        if (i < end)
+                        {
+                            pDst[i] = (((*pBytes & 0x0F) ^ 8) - 8) * s;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+#endif
+        for (int g = 0; g < groups; g++)
+        {
+            int start = g * groupSize;
+            int end = start + Math.Min(groupSize, n - start);
+            float s = scales[g];
+            for (int i = start; i < end; i++)
+            {
+                int nibble = (i & 1) == 0 ? src[i >> 1].LoNibble : src[i >> 1].HiNibble;
+                dst[i] = nibble * s;
+            }
         }
     }
 

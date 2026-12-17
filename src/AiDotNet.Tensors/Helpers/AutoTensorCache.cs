@@ -278,7 +278,11 @@ internal static class AutoTensorCache
             if (counts is not null && counts.TryGetValue(key, out var cnt) && cnt > 0)
                 counts[key] = cnt - 1;
 
-            if (ShapesMatch(tensor._shape, shape))
+            bool ownWritable = !tensor.IsView && tensor._storageOffset == 0
+                && !tensor._storage.IsReadOnlyMapped && !tensor._storage.IsWritableMmapped
+                && !tensor._storage.HasGpuBufferOwner
+                && (tensor.Length == 0 || tensor.GetBackingArrayForCacheLookupUnsafe() is not null);
+            if (ShapesMatch(tensor._shape, shape) && ownWritable)
             {
                 // Clear mutable state from previous use to prevent stale metadata
                 tensor.Grad = null;
@@ -288,10 +292,13 @@ internal static class AutoTensorCache
                 tensor.UniformFillValue = null;
                 return tensor;
             }
-            pool.Enqueue(obj);
-            AddPooledBytes(registration, (long)tensor.Length * System.Runtime.CompilerServices.Unsafe.SizeOf<T>());
-            if (counts is not null)
-                counts[key] = (counts.TryGetValue(key, out var _cv) ? _cv : 0) + 1;
+            if (ownWritable)
+            {
+                pool.Enqueue(obj);
+                AddPooledBytes(registration, (long)tensor.Length * System.Runtime.CompilerServices.Unsafe.SizeOf<T>());
+                if (counts is not null)
+                    counts[key] = (counts.TryGetValue(key, out var _cv) ? _cv : 0) + 1;
+            }
         }
 
         return TensorAllocator.RentUninitialized<T>(shape);
@@ -303,7 +310,12 @@ internal static class AutoTensorCache
     /// </summary>
     internal static void Return<T>(Tensor<T> tensor)
     {
-        if (!Enabled || tensor == null || !tensor.IsContiguous)
+        // Never cache views, non-zero-offset slices, mmap-aliased, GPU-owned, or borrowed/non-array-backed
+        // tensors: handing them out to an unrelated op would overwrite live external/parent data. Oversized
+        // ArrayPool backing arrays (_storage.Length >= Length, _storageOffset == 0, !IsView) are owned.
+        if (!Enabled || tensor == null || !tensor.IsContiguous || tensor.IsView || tensor._storageOffset != 0
+            || tensor._storage.IsReadOnlyMapped || tensor._storage.IsWritableMmapped || tensor._storage.HasGpuBufferOwner
+            || (tensor.Length > 0 && tensor.GetBackingArrayForCacheLookupUnsafe() is null))
             return;
 
         // Tape-pinning safety check: when a tensor has a live GradFn, it
