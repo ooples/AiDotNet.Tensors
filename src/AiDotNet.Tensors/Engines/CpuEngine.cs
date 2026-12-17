@@ -47787,77 +47787,16 @@ public partial class CpuEngine : ITensorLevelEngine
                 engine => engine.GriffinLim(
                     magnitude, nFft, hopLength, window, iterations, momentum, length));
 
-        var numOps = MathHelper.GetNumericOperations<T>();
-        int numFreqs = magnitude._shape[^2];
-        int numFrames = magnitude._shape[^1];
-
-        // Use the same deterministic initialization as the resident GPU path so
-        // repeated calls and CPU/GPU executions start from identical phases.
-        var random = RandomHelper.CreateSeededRandom(42);
-        var phase = AutoTensorCache.RentOrAllocate<T>(magnitude._shape);
-        var phaseData = phase.GetDataArrayUnmarked();
-        for (int i = 0; i < phase.Length; i++)
-        {
-            double randomPhase = random.NextDouble() * 2.0 * Math.PI - Math.PI;
-            phaseData[i] = numOps.FromDouble(randomPhase);
-        }
-
-        Tensor<T>? previousPhase = null;
-
-        for (int iter = 0; iter < iterations; iter++)
-        {
-            // Reconstruct signal from magnitude and estimated phase.
-            //
-            // Suppressed: ISTFT records on the tape (issue #905 item 2) but GriffinLim is an
-            // iterative ALGORITHM, not a differentiable op, and stays in NonDifferentiableOps.
-            // Without this, calling it under a tape would unroll every iteration onto that tape
-            // and pin each intermediate, making the op silently contradict its own classification.
-            Tensor<T> reconstructed;
-            Tensor<T> newPhase;
-            using (new NoGradScope<T>())
-            {
-                reconstructed = ISTFT(magnitude, phase, nFft, hopLength, window, center: true, length: length);
-
-                // Re-compute STFT to get new phase estimate
-                STFT(reconstructed, nFft, hopLength, window, center: true, out _, out newPhase);
-            }
-
-            // Apply momentum for faster convergence
-            if (previousPhase != null && momentum > 0)
-            {
-                using var newPhaseDataLease = newPhase.LeaseReadMemory();
-                var newPhaseData = ReadOnlyKernelArray.Of(newPhaseDataLease.Memory);
-                using var prevPhaseDataLease = previousPhase.LeaseReadMemory();
-                var prevPhaseData = ReadOnlyKernelArray.Of(prevPhaseDataLease.Memory);
-                phaseData = phase.GetDataArrayUnmarked();
-                for (int i = 0; i < phase.Length; i++)
-                {
-                    double currPh = numOps.ToDouble(newPhaseData[i]);
-                    double prevPh = numOps.ToDouble(prevPhaseData[i]);
-                    double diff = currPh - prevPh;
-                    // Wrap to [-pi, pi]
-                    while (diff > Math.PI) diff -= 2 * Math.PI;
-                    while (diff < -Math.PI) diff += 2 * Math.PI;
-                    double accelerated = prevPh + diff * (1 + momentum);
-                    phaseData[i] = numOps.FromDouble(accelerated);
-                }
-            }
-            else
-            {
-                TensorCopy(newPhase, phase);
-            }
-
-            previousPhase = newPhase;
-        }
-
-        // Final reconstruction, suppressed for the same reason as the iterations above.
+        // GriffinLim is an iterative ALGORITHM in NonDifferentiableOps: none of its internals may reach the tape
+        // (ISTFT records, issue #905 item 2).
         using (new NoGradScope<T>())
         {
-            return ISTFT(magnitude, phase, nFft, hopLength, window, center: true, length: length);
+            return GriffinLimIteration.Run(
+                this, magnitude, GriffinLimIteration.SeededInitialPhase<T>(magnitude._shape),
+                nFft, hopLength, window, iterations, momentum, length);
         }
     }
 
-    /// <inheritdoc/>
     public Tensor<T> CreateMelFilterbank<T>(int nMels, int nFft, int sampleRate, T fMin, T fMax)
     {
         if (nMels <= 0) throw new ArgumentException("nMels must be positive", nameof(nMels));
