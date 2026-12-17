@@ -66,26 +66,55 @@ internal static class FusedKernels
 #if NET5_0_OR_GREATER
         if (Avx2.IsSupported && Fma.IsSupported && length >= 8)
         {
+            var absMask = Vector256.Create(0x7FFFFFFF).AsSingle();
+            var limit = Vector256.Create(87.0f);
             int simdLen = length & ~7;
             for (; i < simdLen; i += 8)
             {
-                var va = Avx.LoadVector256(a + i);
                 var vb = Avx.LoadVector256(b + i);
-                var sig = SimdKernels.FastSigmoid256(vb);
-                Avx.Store(output + i, Avx.Multiply(va, Avx.Multiply(vb, sig)));
+                var absB = Avx.And(vb, absMask);
+                var outOfRange = Avx.Compare(absB, limit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
+                if (Avx.MoveMask(outOfRange) == 0)
+                {
+                    var va = Avx.LoadVector256(a + i);
+                    var sig = SimdKernels.FastSigmoid256(vb);
+                    Avx.Store(output + i, Avx.Multiply(va, Avx.Multiply(vb, sig)));
+                }
+                else
+                {
+                    for (int lane = 0; lane < 8; lane++)
+                    {
+                        float bv = b[i + lane];
+                        float sig = 1f / (1f + MathF.Exp(-bv));
+                        output[i + lane] = a[i + lane] * (bv * sig);
+                    }
+                }
             }
         }
 #else
         int lanes = System.Numerics.Vector<float>.Count;
         if (length >= lanes)
         {
+            var limit = new System.Numerics.Vector<float>(87.0f);
             int simdLen = length - (length % lanes);
             for (; i < simdLen; i += lanes)
             {
-                var va = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>((void*)(a + i));
                 var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>((void*)(b + i));
-                var sig = SystemNumericsVectorBridge.FastSigmoid(vb);
-                Unsafe.WriteUnaligned((void*)(output + i), va * (vb * sig));
+                if (System.Numerics.Vector.LessThanOrEqualAll(System.Numerics.Vector.Abs(vb), limit))
+                {
+                    var va = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>((void*)(a + i));
+                    var sig = SystemNumericsVectorBridge.FastSigmoid(vb);
+                    Unsafe.WriteUnaligned((void*)(output + i), va * (vb * sig));
+                }
+                else
+                {
+                    for (int lane = 0; lane < lanes; lane++)
+                    {
+                        float bv = b[i + lane];
+                        float sig = 1f / (1f + (float)Math.Exp(-bv));
+                        output[i + lane] = a[i + lane] * (bv * sig);
+                    }
+                }
             }
         }
 #endif

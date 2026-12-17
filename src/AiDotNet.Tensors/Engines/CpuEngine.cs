@@ -31420,6 +31420,19 @@ public partial class CpuEngine : ITensorLevelEngine
         var outShape = new int[rank];
         for (int i = 0; i < rank; i++) outShape[i] = input._shape[i];
 
+        // Validate RoPE position range against both cosine and sine table extents before pinning pointers.
+        if (startPosition < 0)
+            throw new ArgumentOutOfRangeException(nameof(startPosition), startPosition, "startPosition must be non-negative.");
+        long requiredTableElements = ((long)startPosition + seqLen) * halfDim;
+        if (requiredTableElements > cos.Length)
+            throw new ArgumentException(
+                $"Cosine table length {cos.Length} is too small for startPosition={startPosition}, seqLen={seqLen}, halfDim={halfDim} (requires {requiredTableElements}).",
+                nameof(cos));
+        if (requiredTableElements > sin.Length)
+            throw new ArgumentException(
+                $"Sine table length {sin.Length} is too small for startPosition={startPosition}, seqLen={seqLen}, halfDim={halfDim} (requires {requiredTableElements}).",
+                nameof(sin));
+
         // Matches the fused rope_interleaved kernel exactly (GPT-J / GGML interleaving): row r sits at sequence
         // position startPosition + (r % seqLen); pair (2i, 2i+1) rotates by the angle cached at [pos, i].
         // AVX2+FMA fast paths use VFMADDSUB (even lanes: xEven*c - xOdd*s; odd lanes: xOdd*c + xEven*s) to
@@ -31725,10 +31738,14 @@ public partial class CpuEngine : ITensorLevelEngine
             var fGamma = (float[])(object)gammaData;
             var rmsTensorF = AutoTensorCache.RentOrAllocate<T>(batchShape);
             var outTensorF = AutoTensorCache.RentOrAllocate<T>(input._shape);
+            if (rmsTensorF.IsView || rmsTensorF._storageOffset != 0 || rmsTensorF._storage.Length != rmsTensorF.Length)
+                rmsTensorF = TensorAllocator.RentUninitialized<T>(batchShape);
+            if (outTensorF.IsView || outTensorF._storageOffset != 0 || outTensorF._storage.Length != outTensorF.Length)
+                outTensorF = TensorAllocator.RentUninitialized<T>(input._shape);
             using var keepRms = new KeepAliveScope(rmsTensorF);
             using var keepOut = new KeepAliveScope(outTensorF);
-            var fRms = (float[])(object)rmsTensorF.GetDataArrayUnmarked();
-            var fOutput = (float[])(object)outTensorF.GetDataArrayUnmarked();
+            var fRms = System.Runtime.CompilerServices.Unsafe.As<float[]>(rmsTensorF.GetDataArrayUnmarked());
+            var fOutput = System.Runtime.CompilerServices.Unsafe.As<float[]>(outTensorF.GetDataArrayUnmarked());
             float fEps = (float)epsilon;
             int fs = featureSize;
             float invFs = 1f / fs;
@@ -31757,10 +31774,14 @@ public partial class CpuEngine : ITensorLevelEngine
             var dGamma = (double[])(object)gammaData;
             var rmsTensorD = AutoTensorCache.RentOrAllocate<T>(batchShape);
             var outTensorD = AutoTensorCache.RentOrAllocate<T>(input._shape);
+            if (rmsTensorD.IsView || rmsTensorD._storageOffset != 0 || rmsTensorD._storage.Length != rmsTensorD.Length)
+                rmsTensorD = TensorAllocator.RentUninitialized<T>(batchShape);
+            if (outTensorD.IsView || outTensorD._storageOffset != 0 || outTensorD._storage.Length != outTensorD.Length)
+                outTensorD = TensorAllocator.RentUninitialized<T>(input._shape);
             using var keepRms = new KeepAliveScope(rmsTensorD);
             using var keepOut = new KeepAliveScope(outTensorD);
-            var dRms = (double[])(object)rmsTensorD.GetDataArrayUnmarked();
-            var dOutput = (double[])(object)outTensorD.GetDataArrayUnmarked();
+            var dRms = System.Runtime.CompilerServices.Unsafe.As<double[]>(rmsTensorD.GetDataArrayUnmarked());
+            var dOutput = System.Runtime.CompilerServices.Unsafe.As<double[]>(outTensorD.GetDataArrayUnmarked());
             int fs = featureSize;
             double invFs = 1.0 / fs;
 

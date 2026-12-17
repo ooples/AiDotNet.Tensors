@@ -160,7 +160,7 @@ public static class QuantizationHelpers
         if (src.Length < expectedSrc)
             throw new ArgumentException(
                 $"src must hold at least {expectedSrc} packed bytes.", nameof(src));
-        int groups = (n + groupSize - 1) / groupSize;
+        int groups = n == 0 ? 0 : 1 + (n - 1) / groupSize;
         if (scale.Scales.Length < groups)
             throw new ArgumentException(
                 $"scale.Scales length {scale.Scales.Length} insufficient for {groups} groups.",
@@ -183,7 +183,7 @@ public static class QuantizationHelpers
                     for (int g = 0; g < groups; g++)
                     {
                         int start = g * groupSize;
-                        int end = Math.Min(start + groupSize, n);
+                        int end = start + Math.Min(groupSize, n - start);
                         float s = scales[g];
                         var vScale = Vector256.Create(s);
                         int i = start;
@@ -238,7 +238,7 @@ public static class QuantizationHelpers
         for (int g = 0; g < groups; g++)
         {
             int start = g * groupSize;
-            int end = Math.Min(start + groupSize, n);
+            int end = start + Math.Min(groupSize, n - start);
             float s = scales[g];
             for (int i = start; i < end; i++)
             {

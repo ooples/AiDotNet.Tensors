@@ -317,4 +317,164 @@ public sealed class CpuServingSimdTests
             Assert.Equal(expected, dst4[i]);
         }
     }
+
+    [Fact]
+    public void DequantizeInt4_OddGroupSize_HighNibbleStartAndOversizedGroup()
+    {
+        // 67 values with groupSize = 33 -> group 0: [0..32] (low start), group 1: [33..65] (high nibble start + 32-SIMD), group 2: [66] (tail).
+        const int n = 67;
+        const int groupSize = 33;
+        var scales = new QuantizationScale(new[] { 0.25f, 1.5f, -3.0f }, groupSize);
+        var packed = new PackedInt4[(n + 1) / 2];
+        var expectedNibbles = new int[n];
+        for (int i = 0; i < n; i++)
+        {
+            // Cover signed int4 range [-8, 7]
+            expectedNibbles[i] = (i % 16) - 8;
+        }
+        for (int b = 0; b < packed.Length; b++)
+        {
+            int lo = expectedNibbles[b * 2];
+            int hi = (b * 2 + 1 < n) ? expectedNibbles[b * 2 + 1] : 0;
+            packed[b] = PackedInt4.FromInts(lo, hi);
+        }
+
+        var dst = new float[n];
+        QuantizationHelpers.DequantizeInt4(packed, scales, dst);
+        for (int i = 0; i < n; i++)
+        {
+            float expected = expectedNibbles[i] * scales.Scales[i / groupSize];
+            Assert.Equal(expected, dst[i]);
+        }
+
+        // Oversized GroupSize = int.MaxValue must not overflow (n + groupSize - 1) / groupSize.
+        var tinyPacked = new[] { new PackedInt4(0x21) }; // lo=1, hi=2
+        var hugeGroupScale = new QuantizationScale(new[] { 2.0f }, int.MaxValue);
+        var tinyDst = new float[2];
+        QuantizationHelpers.DequantizeInt4(tinyPacked, hugeGroupScale, tinyDst);
+        Assert.Equal(2.0f, tinyDst[0]);
+        Assert.Equal(4.0f, tinyDst[1]);
+    }
+
+    [Fact]
+    public void SwiGLU_ExtremeGates_VectorLanesMatchScalarTail()
+    {
+        var engine = new CpuEngine();
+        // 9 pairs (8 SIMD lanes + 1 scalar tail) for each extreme case
+        var cases = new (float a, float b)[]
+        {
+            (1.0f, -float.MaxValue),
+            (1e38f, -100.0f),
+            (float.MaxValue, -88.5f),
+            (2.0f, 100.0f),
+        };
+
+        foreach (var (aVal, bVal) in cases)
+        {
+            var data = new float[18];
+            for (int i = 0; i < 9; i++)
+            {
+                data[i] = aVal;
+                data[9 + i] = bVal;
+            }
+            var input = new Tensor<float>(data, new[] { 18 });
+            var output = engine.SwiGLU(input);
+            float scalarTail = output[8];
+            for (int i = 0; i < 8; i++)
+            {
+                Assert.Equal(scalarTail, output[i]);
+            }
+        }
+    }
+
+    [Fact]
+    public void ApplyRoPEInterleaved_RejectsNegativeStartAndShortTables()
+    {
+        var engine = new CpuEngine();
+        var input = new Tensor<float>(new float[1 * 4 * 8], new[] { 1, 4, 8 });
+        var shortCos = new Tensor<float>(new float[2 * 4], new[] { 2, 4 });
+        var validTable = new Tensor<float>(new float[4 * 4], new[] { 4, 4 });
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.ApplyRoPEInterleaved(input, validTable, validTable, -1));
+        Assert.Throws<ArgumentException>(() => engine.ApplyRoPEInterleaved(input, shortCos, validTable, 0));
+        Assert.Throws<ArgumentException>(() => engine.ApplyRoPEInterleaved(input, validTable, shortCos, 0));
+
+        // Valid [4,4] tables succeed
+        var ok = engine.ApplyRoPEInterleaved(input, validTable, validTable, 0);
+        Assert.Equal(new[] { 1, 4, 8 }, ok.Shape.ToArray());
+    }
+
+#if NET5_0_OR_GREATER
+    [Fact]
+    public void FusedDequantMatmul_ScaleOrderOverlapAndLongBounds()
+    {
+        // Scale applied to weight before activation: 2^127 * (0 * 2) = 0 (never NaN).
+        float bigAct = MathF.Pow(2f, 127f);
+        var act = new[] { bigAct };
+        var w8 = new sbyte[] { 0 };
+        var w4 = new[] { PackedInt4.FromInts(0, 0) };
+        var scale = new QuantizationScale(new[] { 2.0f }, 0);
+        var out8 = new float[1];
+        var out4 = new float[1];
+
+        FusedDequantMatmulKernels.Q8MatMul(act, w8, scale, out8, 1, 1, 1);
+        FusedDequantMatmulKernels.Q4MatMul(act, w4, scale, out4, 1, 1, 1);
+        Assert.Equal(0.0f, out8[0]);
+        Assert.Equal(0.0f, out4[0]);
+
+        // Overlapping activation/output span (in-place 1x1 product)
+        var inplace8 = new[] { 3.0f };
+        var w8One = new sbyte[] { 4 };
+        FusedDequantMatmulKernels.Q8MatMul(inplace8, w8One, new QuantizationScale(new[] { 0.5f }, 0), inplace8, 1, 1, 1);
+        Assert.Equal(6.0f, inplace8[0]);
+
+        var inplace4 = new[] { 3.0f };
+        var w4One = new[] { PackedInt4.FromInts(4, 0) };
+        FusedDequantMatmulKernels.Q4MatMul(inplace4, w4One, new QuantizationScale(new[] { 0.5f }, 0), inplace4, 1, 1, 1);
+        Assert.Equal(6.0f, inplace4[0]);
+
+        // Dimension overflow check (65536 * 65536 wraps int32 to 0, must throw ArgumentException)
+        Assert.Throws<ArgumentException>(() =>
+            FusedDequantMatmulKernels.Q8MatMul(Array.Empty<float>(), Array.Empty<sbyte>(), scale, Array.Empty<float>(), 65536, 65536, 1));
+        Assert.Throws<ArgumentException>(() =>
+            FusedDequantMatmulKernels.Q4MatMul(Array.Empty<float>(), Array.Empty<PackedInt4>(), scale, Array.Empty<float>(), 65536, 65536, 1));
+    }
+#endif
+
+    [Fact]
+    public void AutoTensorCache_DoesNotReuseSharedStorageViewsForServingOps()
+    {
+        var engine = new CpuEngine();
+        var parent = new Tensor<float>(new float[] { 10f, 20f, 30f, 40f, 50f, 60f, 70f, 80f }, new[] { 2, 4 });
+        var rowView = parent.Slice(0, 1, 1); // [1, 4] view at offset 4 sharing parent storage
+        Assert.True(rowView.IsView);
+
+        // Returning the view to AutoTensorCache must be ignored so subsequent ops cannot overwrite parent.
+        AiDotNet.Tensors.Helpers.AutoTensorCache.Return(rowView);
+
+        // SwiGLU [1, 8] -> [1, 4]
+        var swigluIn = new Tensor<float>(new float[] { 1f, 2f, 3f, 4f, 0.5f, 0.5f, 0.5f, 0.5f }, new[] { 1, 8 });
+        var swigluOut = engine.SwiGLU(swigluIn);
+        Assert.Equal(50f, parent[1, 0]);
+        Assert.Equal(80f, parent[1, 3]);
+        Assert.True(swigluOut[0, 0] > 0f && swigluOut[0, 0] < 1f);
+
+        // RMSNorm [1, 4] -> [1, 4]
+        var rmsIn = new Tensor<float>(new float[] { 1f, 2f, 3f, 4f }, new[] { 1, 4 });
+        var gamma = new Tensor<float>(new float[] { 1f, 1f, 1f, 1f }, new[] { 4 });
+        var rmsOut = engine.RMSNorm(rmsIn, gamma, 1e-6, out var rmsStat);
+        Assert.Equal(50f, parent[1, 0]);
+        Assert.Equal(80f, parent[1, 3]);
+        Assert.True(Math.Abs(rmsOut[0, 0] - (1f / MathF.Sqrt(7.5f + 1e-6f))) < 1e-4f);
+        Assert.True(Math.Abs(rmsStat[0] - MathF.Sqrt(7.5f + 1e-6f)) < 1e-4f);
+
+        // RoPE [1, 4] -> [1, 4]
+        var cos = new Tensor<float>(new float[] { 1f, 1f }, new[] { 1, 2 });
+        var sin = new Tensor<float>(new float[] { 0f, 0f }, new[] { 1, 2 });
+        var ropeOut = engine.ApplyRoPEInterleaved(rmsIn, cos, sin, 0);
+        Assert.Equal(50f, parent[1, 0]);
+        Assert.Equal(80f, parent[1, 3]);
+        Assert.Equal(1f, ropeOut[0, 0]);
+        Assert.Equal(4f, ropeOut[0, 3]);
+    }
 }

@@ -5,6 +5,7 @@ using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 
 #if NET5_0_OR_GREATER
 using System;
+using System.Buffers;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -52,12 +53,15 @@ public static class FusedDequantMatmulKernels
         if (weightsScale is null) throw new ArgumentNullException(nameof(weightsScale));
         if (m < 0 || k < 0 || n < 0)
             throw new ArgumentException($"shapes must be non-negative; got m={m}, k={k}, n={n}");
-        if (activations.Length != m * k)
-            throw new ArgumentException($"activations length {activations.Length} != m*k {m * k}");
-        if (weightsInt8.Length != k * n)
-            throw new ArgumentException($"weights length {weightsInt8.Length} != k*n {k * n}");
-        if (output.Length != m * n)
-            throw new ArgumentException($"output length {output.Length} != m*n {m * n}");
+        long actCount = (long)m * k;
+        long weightCount = (long)k * n;
+        long outCount = (long)m * n;
+        if (activations.Length != actCount)
+            throw new ArgumentException($"activations length {activations.Length} != m*k {actCount}");
+        if (weightsInt8.Length != weightCount)
+            throw new ArgumentException($"weights length {weightsInt8.Length} != k*n {weightCount}");
+        if (output.Length != outCount)
+            throw new ArgumentException($"output length {output.Length} != m*n {outCount}");
         if (weightsScale.ZeroPoints.Length != 0)
             throw new NotSupportedException(
                 "Q8MatMul currently supports symmetric quantization only. " +
@@ -70,9 +74,9 @@ public static class FusedDequantMatmulKernels
 
         // QuantizationHelpersInt8.QuantizeInt8 emits scales over consecutive
         // groups of the FLATTENED row-major weight buffer (flat index = kk * n + j).
-        int totalElements = checked(k * n);
+        int totalElements = checked((int)weightCount);
         int groupSize = weightsScale.GroupSize <= 0 ? totalElements : weightsScale.GroupSize;
-        int totalGroups = (totalElements + groupSize - 1) / groupSize;
+        int totalGroups = 1 + (totalElements - 1) / groupSize;
         int expectedScaleCount = weightsScale.Scales.Length == 1 ? 1 : totalGroups;
         if (weightsScale.Scales.Length != expectedScaleCount)
             throw new ArgumentException(
@@ -81,68 +85,79 @@ public static class FusedDequantMatmulKernels
         bool perTensor = weightsScale.Scales.Length == 1;
         float[] scales = weightsScale.Scales;
 
-        output.Clear();
-
-        fixed (float* pAct = activations)
-        fixed (sbyte* pW = weightsInt8)
-        fixed (float* pOut = output)
+        // Preserve overlapping activation/output spans (e.g. in-place 1x1 product) by copying activations first.
+        float[]? rentedAct = null;
+        if (activations.Overlaps(output))
         {
-            if (perTensor)
+            rentedAct = ArrayPool<float>.Shared.Rent(activations.Length);
+            activations.CopyTo(rentedAct);
+            activations = rentedAct.AsSpan(0, activations.Length);
+        }
+
+        try
+        {
+            output.Clear();
+
+            fixed (float* pAct = activations)
+            fixed (sbyte* pW = weightsInt8)
+            fixed (float* pOut = output)
             {
-                float perTensorScale = scales[0];
+                if (perTensor)
+                {
+                    float perTensorScale = scales[0];
+                    for (int i = 0; i < m; i++)
+                    {
+                        float* actRow = pAct + i * k;
+                        float* outRow = pOut + i * n;
+                        for (int kk = 0; kk < k; kk++)
+                        {
+                            AxpyInt8Row(actRow[kk], perTensorScale, pW + kk * n, outRow, n);
+                        }
+                    }
+                    return;
+                }
+
+                // Per-group path: flip loop order to i -> kk -> j so both weightsInt8[kk*n + j]
+                // and output[i*n + j] stream contiguously (unit stride), and each contiguous
+                // group segment shares a single scale with zero per-element integer division.
                 for (int i = 0; i < m; i++)
                 {
                     float* actRow = pAct + i * k;
                     float* outRow = pOut + i * n;
                     for (int kk = 0; kk < k; kk++)
                     {
-                        float aScaled = actRow[kk] * perTensorScale;
-                        if (aScaled == 0f) continue;
-                        AxpyInt8Row(aScaled, pW + kk * n, outRow, n);
-                    }
-                }
-                return;
-            }
-
-            // Per-group path: flip loop order to i -> kk -> j so both weightsInt8[kk*n + j]
-            // and output[i*n + j] stream contiguously (unit stride), and each contiguous
-            // group segment shares a single scale with zero per-element integer division.
-            for (int i = 0; i < m; i++)
-            {
-                float* actRow = pAct + i * k;
-                float* outRow = pOut + i * n;
-                for (int kk = 0; kk < k; kk++)
-                {
-                    float aVal = actRow[kk];
-                    if (aVal == 0f) continue;
-                    int rowFlatStart = kk * n;
-                    int g = rowFlatStart / groupSize;
-                    int gRem = groupSize - (rowFlatStart % groupSize);
-                    int j = 0;
-                    while (j < n)
-                    {
-                        int segLen = Math.Min(n - j, gRem);
-                        float aScaled = aVal * scales[g];
-                        if (aScaled != 0f)
+                        float aVal = actRow[kk];
+                        int rowFlatStart = kk * n;
+                        int g = rowFlatStart / groupSize;
+                        int gRem = groupSize - (rowFlatStart % groupSize);
+                        int j = 0;
+                        while (j < n)
                         {
-                            AxpyInt8Row(aScaled, pW + rowFlatStart + j, outRow + j, segLen);
+                            int segLen = Math.Min(n - j, gRem);
+                            AxpyInt8Row(aVal, scales[g], pW + rowFlatStart + j, outRow + j, segLen);
+                            j += segLen;
+                            g++;
+                            gRem = groupSize;
                         }
-                        j += segLen;
-                        g++;
-                        gRem = groupSize;
                     }
                 }
             }
         }
+        finally
+        {
+            if (rentedAct is not null)
+                ArrayPool<float>.Shared.Return(rentedAct);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
-    private static unsafe void AxpyInt8Row(float aScaled, [AiDotNet.Tensors.Helpers.ReadOnlyOperand] sbyte* wRow, float* outRow, int len)
+    private static unsafe void AxpyInt8Row(float aVal, float scale, [AiDotNet.Tensors.Helpers.ReadOnlyOperand] sbyte* wRow, float* outRow, int len)
     {
         int j = 0;
         if (Avx2.IsSupported && len >= 8)
         {
-            var vA = Vector256.Create(aScaled);
+            var vA = Vector256.Create(aVal);
+            var vS = Vector256.Create(scale);
             if (Fma.IsSupported)
             {
                 int simd32 = len & ~31;
@@ -150,10 +165,10 @@ public static class FusedDequantMatmulKernels
                 {
                     var s0 = Sse2.LoadVector128(wRow + j);
                     var s1 = Sse2.LoadVector128(wRow + j + 16);
-                    var wf0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s0));
-                    var wf1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s0, 8)));
-                    var wf2 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s1));
-                    var wf3 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s1, 8)));
+                    var wf0 = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s0)), vS);
+                    var wf1 = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s0, 8))), vS);
+                    var wf2 = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s1)), vS);
+                    var wf3 = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s1, 8))), vS);
                     Avx.Store(outRow + j, Fma.MultiplyAdd(vA, wf0, Avx.LoadVector256(outRow + j)));
                     Avx.Store(outRow + j + 8, Fma.MultiplyAdd(vA, wf1, Avx.LoadVector256(outRow + j + 8)));
                     Avx.Store(outRow + j + 16, Fma.MultiplyAdd(vA, wf2, Avx.LoadVector256(outRow + j + 16)));
@@ -163,7 +178,7 @@ public static class FusedDequantMatmulKernels
                 for (; j < simd8; j += 8)
                 {
                     var s8 = Vector128.CreateScalarUnsafe(*(long*)(wRow + j)).AsSByte();
-                    var wf = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s8));
+                    var wf = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s8)), vS);
                     Avx.Store(outRow + j, Fma.MultiplyAdd(vA, wf, Avx.LoadVector256(outRow + j)));
                 }
             }
@@ -173,14 +188,14 @@ public static class FusedDequantMatmulKernels
                 for (; j < simd8; j += 8)
                 {
                     var s8 = Vector128.CreateScalarUnsafe(*(long*)(wRow + j)).AsSByte();
-                    var wf = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s8));
+                    var wf = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s8)), vS);
                     Avx.Store(outRow + j, Avx.Add(Avx.LoadVector256(outRow + j), Avx.Multiply(vA, wf)));
                 }
             }
         }
         for (; j < len; j++)
         {
-            outRow[j] += aScaled * wRow[j];
+            outRow[j] += aVal * (wRow[j] * scale);
         }
     }
 
@@ -200,13 +215,16 @@ public static class FusedDequantMatmulKernels
         if (weightsScale is null) throw new ArgumentNullException(nameof(weightsScale));
         if (m < 0 || k < 0 || n < 0)
             throw new ArgumentException($"shapes must be non-negative; got m={m}, k={k}, n={n}");
-        if (activations.Length != m * k)
-            throw new ArgumentException($"activations length {activations.Length} != m*k {m * k}");
-        int expectedPackedLen = (k * n + 1) / 2;
+        long actCount = (long)m * k;
+        long weightCount = (long)k * n;
+        long expectedPackedLen = (weightCount + 1L) / 2L;
+        long outCount = (long)m * n;
+        if (activations.Length != actCount)
+            throw new ArgumentException($"activations length {activations.Length} != m*k {actCount}");
         if (weightsInt4.Length != expectedPackedLen)
             throw new ArgumentException($"weightsInt4 length {weightsInt4.Length} != ceil(k*n/2) {expectedPackedLen}");
-        if (output.Length != m * n)
-            throw new ArgumentException($"output length {output.Length} != m*n {m * n}");
+        if (output.Length != outCount)
+            throw new ArgumentException($"output length {output.Length} != m*n {outCount}");
         if (weightsScale.ZeroPoints.Length != 0)
             throw new NotSupportedException(
                 "Q4MatMul currently supports symmetric quantization only.");
@@ -216,9 +234,9 @@ public static class FusedDequantMatmulKernels
             return;
         }
 
-        int totalElements = checked(k * n);
+        int totalElements = checked((int)weightCount);
         int groupSize = weightsScale.GroupSize <= 0 ? totalElements : weightsScale.GroupSize;
-        int totalGroups = (totalElements + groupSize - 1) / groupSize;
+        int totalGroups = 1 + (totalElements - 1) / groupSize;
         int expectedScaleCount = weightsScale.Scales.Length == 1 ? 1 : totalGroups;
         if (weightsScale.Scales.Length != expectedScaleCount)
             throw new ArgumentException(
@@ -227,61 +245,70 @@ public static class FusedDequantMatmulKernels
         bool perTensor = weightsScale.Scales.Length == 1;
         float[] scales = weightsScale.Scales;
 
-        output.Clear();
-
-        fixed (float* pAct = activations)
-        fixed (PackedInt4* pWPacked = weightsInt4)
-        fixed (float* pOut = output)
+        float[]? rentedAct = null;
+        if (activations.Overlaps(output))
         {
-            byte* pWBytes = (byte*)pWPacked;
-            if (perTensor)
+            rentedAct = ArrayPool<float>.Shared.Rent(activations.Length);
+            activations.CopyTo(rentedAct);
+            activations = rentedAct.AsSpan(0, activations.Length);
+        }
+
+        try
+        {
+            output.Clear();
+
+            fixed (float* pAct = activations)
+            fixed (PackedInt4* pWPacked = weightsInt4)
+            fixed (float* pOut = output)
             {
-                float perTensorScale = scales[0];
+                byte* pWBytes = (byte*)pWPacked;
+                if (perTensor)
+                {
+                    float perTensorScale = scales[0];
+                    for (int i = 0; i < m; i++)
+                    {
+                        float* actRow = pAct + i * k;
+                        float* outRow = pOut + i * n;
+                        for (int kk = 0; kk < k; kk++)
+                        {
+                            AxpyInt4Segment(actRow[kk], perTensorScale, pWBytes, kk * n, outRow, n);
+                        }
+                    }
+                    return;
+                }
+
                 for (int i = 0; i < m; i++)
                 {
                     float* actRow = pAct + i * k;
                     float* outRow = pOut + i * n;
                     for (int kk = 0; kk < k; kk++)
                     {
-                        float aScaled = actRow[kk] * perTensorScale;
-                        if (aScaled == 0f) continue;
-                        AxpyInt4Segment(aScaled, pWBytes, kk * n, outRow, n);
-                    }
-                }
-                return;
-            }
-
-            for (int i = 0; i < m; i++)
-            {
-                float* actRow = pAct + i * k;
-                float* outRow = pOut + i * n;
-                for (int kk = 0; kk < k; kk++)
-                {
-                    float aVal = actRow[kk];
-                    if (aVal == 0f) continue;
-                    int rowFlatStart = kk * n;
-                    int g = rowFlatStart / groupSize;
-                    int gRem = groupSize - (rowFlatStart % groupSize);
-                    int j = 0;
-                    while (j < n)
-                    {
-                        int segLen = Math.Min(n - j, gRem);
-                        float aScaled = aVal * scales[g];
-                        if (aScaled != 0f)
+                        float aVal = actRow[kk];
+                        int rowFlatStart = kk * n;
+                        int g = rowFlatStart / groupSize;
+                        int gRem = groupSize - (rowFlatStart % groupSize);
+                        int j = 0;
+                        while (j < n)
                         {
-                            AxpyInt4Segment(aScaled, pWBytes, rowFlatStart + j, outRow + j, segLen);
+                            int segLen = Math.Min(n - j, gRem);
+                            AxpyInt4Segment(aVal, scales[g], pWBytes, rowFlatStart + j, outRow + j, segLen);
+                            j += segLen;
+                            g++;
+                            gRem = groupSize;
                         }
-                        j += segLen;
-                        g++;
-                        gRem = groupSize;
                     }
                 }
             }
         }
+        finally
+        {
+            if (rentedAct is not null)
+                ArrayPool<float>.Shared.Return(rentedAct);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
-    private static unsafe void AxpyInt4Segment(float aScaled, [AiDotNet.Tensors.Helpers.ReadOnlyOperand] byte* packedBase, int flatStart, float* outPtr, int len)
+    private static unsafe void AxpyInt4Segment(float aVal, float scale, [AiDotNet.Tensors.Helpers.ReadOnlyOperand] byte* packedBase, int flatStart, float* outPtr, int len)
     {
         if (len <= 0) return;
 
@@ -290,7 +317,7 @@ public static class FusedDequantMatmulKernels
         {
             int hi = (packedBase[flatStart >> 1] >> 4) & 0x0F;
             int signedVal = (hi ^ 8) - 8;
-            outPtr[0] += aScaled * signedVal;
+            outPtr[0] += aVal * (signedVal * scale);
             flatStart++;
             outPtr++;
             len--;
@@ -300,7 +327,8 @@ public static class FusedDequantMatmulKernels
         byte* pBytes = packedBase + (flatStart >> 1);
         if (Avx2.IsSupported && len >= 32)
         {
-            var vA = Vector256.Create(aScaled);
+            var vA = Vector256.Create(aVal);
+            var vS = Vector256.Create(scale);
             var mask0F = Vector128.Create((byte)0x0F);
             var v8 = Vector128.Create((byte)8);
             int simd32 = len & ~31;
@@ -316,10 +344,10 @@ public static class FusedDequantMatmulKernels
                     var s0 = Sse2.Subtract(Sse2.Xor(nib0, v8), v8).AsSByte();
                     var s1 = Sse2.Subtract(Sse2.Xor(nib1, v8), v8).AsSByte();
 
-                    var wf0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s0));
-                    var wf1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s0, 8)));
-                    var wf2 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s1));
-                    var wf3 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s1, 8)));
+                    var wf0 = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s0)), vS);
+                    var wf1 = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s0, 8))), vS);
+                    var wf2 = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s1)), vS);
+                    var wf3 = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s1, 8))), vS);
 
                     Avx.Store(outPtr + j, Fma.MultiplyAdd(vA, wf0, Avx.LoadVector256(outPtr + j)));
                     Avx.Store(outPtr + j + 8, Fma.MultiplyAdd(vA, wf1, Avx.LoadVector256(outPtr + j + 8)));
@@ -339,10 +367,10 @@ public static class FusedDequantMatmulKernels
                     var s0 = Sse2.Subtract(Sse2.Xor(nib0, v8), v8).AsSByte();
                     var s1 = Sse2.Subtract(Sse2.Xor(nib1, v8), v8).AsSByte();
 
-                    var wf0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s0));
-                    var wf1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s0, 8)));
-                    var wf2 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s1));
-                    var wf3 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s1, 8)));
+                    var wf0 = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s0)), vS);
+                    var wf1 = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s0, 8))), vS);
+                    var wf2 = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(s1)), vS);
+                    var wf3 = Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(s1, 8))), vS);
 
                     Avx.Store(outPtr + j, Avx.Add(Avx.LoadVector256(outPtr + j), Avx.Multiply(vA, wf0)));
                     Avx.Store(outPtr + j + 8, Avx.Add(Avx.LoadVector256(outPtr + j + 8), Avx.Multiply(vA, wf1)));
@@ -358,13 +386,13 @@ public static class FusedDequantMatmulKernels
             byte b = *pBytes;
             int loVal = ((b & 0x0F) ^ 8) - 8;
             int hiVal = (((b >> 4) & 0x0F) ^ 8) - 8;
-            outPtr[j] += aScaled * loVal;
-            outPtr[j + 1] += aScaled * hiVal;
+            outPtr[j] += aVal * (loVal * scale);
+            outPtr[j + 1] += aVal * (hiVal * scale);
         }
         if (j < len)
         {
             int loVal = ((*pBytes & 0x0F) ^ 8) - 8;
-            outPtr[j] += aScaled * loVal;
+            outPtr[j] += aVal * (loVal * scale);
         }
     }
 }

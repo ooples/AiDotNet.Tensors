@@ -278,7 +278,7 @@ internal static class AutoTensorCache
             if (counts is not null && counts.TryGetValue(key, out var cnt) && cnt > 0)
                 counts[key] = cnt - 1;
 
-            if (ShapesMatch(tensor._shape, shape))
+            if (ShapesMatch(tensor._shape, shape) && !tensor.IsView && tensor._storageOffset == 0 && tensor._storage.Length == tensor.Length)
             {
                 // Clear mutable state from previous use to prevent stale metadata
                 tensor.Grad = null;
@@ -288,10 +288,13 @@ internal static class AutoTensorCache
                 tensor.UniformFillValue = null;
                 return tensor;
             }
-            pool.Enqueue(obj);
-            AddPooledBytes(registration, (long)tensor.Length * System.Runtime.CompilerServices.Unsafe.SizeOf<T>());
-            if (counts is not null)
-                counts[key] = (counts.TryGetValue(key, out var _cv) ? _cv : 0) + 1;
+            if (!tensor.IsView && tensor._storageOffset == 0 && tensor._storage.Length == tensor.Length)
+            {
+                pool.Enqueue(obj);
+                AddPooledBytes(registration, (long)tensor.Length * System.Runtime.CompilerServices.Unsafe.SizeOf<T>());
+                if (counts is not null)
+                    counts[key] = (counts.TryGetValue(key, out var _cv) ? _cv : 0) + 1;
+            }
         }
 
         return TensorAllocator.RentUninitialized<T>(shape);
@@ -303,7 +306,9 @@ internal static class AutoTensorCache
     /// </summary>
     internal static void Return<T>(Tensor<T> tensor)
     {
-        if (!Enabled || tensor == null || !tensor.IsContiguous)
+        // Never cache views, non-zero-offset slices, or tensors whose backing storage length differs from logical length:
+        // a view shares storage with its parent, so handing it out to an unrelated op would overwrite live parent data.
+        if (!Enabled || tensor == null || !tensor.IsContiguous || tensor.IsView || tensor._storageOffset != 0 || tensor._storage.Length != tensor.Length)
             return;
 
         // Tape-pinning safety check: when a tensor has a live GradFn, it
