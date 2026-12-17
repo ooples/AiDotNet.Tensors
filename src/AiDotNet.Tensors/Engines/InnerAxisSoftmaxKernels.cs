@@ -57,20 +57,16 @@ internal static class InnerAxisSoftmaxKernels
         int tile = TileFor(outerSize, innerSize);
         int tilesPerOuter = (innerSize + tile - 1) / tile;
         long work = (long)outerSize * axisSize * innerSize * 3;
-        if (typeof(T) == typeof(float))
+        if (input is float[] xf && output is float[] yf)
         {
-            var x = (float[])(object)input;
-            var y = (float[])(object)output;
             CpuParallelSettings.ParallelForOrSerial(0, outerSize * tilesPerOuter, work,
-                task => ForwardFloatTile(x, y, task / tilesPerOuter, (task % tilesPerOuter) * tile, tile, axisSize, innerSize, log));
+                task => ForwardFloatTile(xf, yf, Tile.Of(task, tilesPerOuter, tile, axisSize, innerSize), log));
             return;
         }
-        if (typeof(T) == typeof(double))
+        if (input is double[] xd && output is double[] yd)
         {
-            var x = (double[])(object)input;
-            var y = (double[])(object)output;
             CpuParallelSettings.ParallelForOrSerial(0, outerSize * tilesPerOuter, work,
-                task => ForwardDoubleTile(x, y, task / tilesPerOuter, (task % tilesPerOuter) * tile, tile, axisSize, innerSize, log));
+                task => ForwardDoubleTile(xd, yd, Tile.Of(task, tilesPerOuter, tile, axisSize, innerSize), log));
             return;
         }
         throw new NotSupportedException("Only float and double take the tiled path; see IsSupported.");
@@ -86,147 +82,180 @@ internal static class InnerAxisSoftmaxKernels
         int tile = TileFor(outerSize, innerSize);
         int tilesPerOuter = (innerSize + tile - 1) / tile;
         long work = (long)outerSize * axisSize * innerSize * 2;
-        if (typeof(T) == typeof(float))
+        if (gradOutput is float[] gf && output is float[] yf && gradInput is float[] df)
         {
-            var g = (float[])(object)gradOutput;
-            var y = (float[])(object)output;
-            var dx = (float[])(object)gradInput;
             CpuParallelSettings.ParallelForOrSerial(0, outerSize * tilesPerOuter, work,
-                task => BackwardFloatTile(g, y, dx, task / tilesPerOuter, (task % tilesPerOuter) * tile, tile, axisSize, innerSize));
+                task => BackwardFloatTile(gf, yf, df, Tile.Of(task, tilesPerOuter, tile, axisSize, innerSize)));
             return;
         }
-        if (typeof(T) == typeof(double))
+        if (gradOutput is double[] gd && output is double[] yd && gradInput is double[] dd)
         {
-            var g = (double[])(object)gradOutput;
-            var y = (double[])(object)output;
-            var dx = (double[])(object)gradInput;
             CpuParallelSettings.ParallelForOrSerial(0, outerSize * tilesPerOuter, work,
-                task => BackwardDoubleTile(g, y, dx, task / tilesPerOuter, (task % tilesPerOuter) * tile, tile, axisSize, innerSize));
+                task => BackwardDoubleTile(gd, yd, dd, Tile.Of(task, tilesPerOuter, tile, axisSize, innerSize)));
             return;
         }
         throw new NotSupportedException("Only float and double take the tiled path; see IsSupported.");
     }
 
+    /// <summary>One task's columns: <see cref="Width"/> adjacent columns starting at flat index <see cref="Start"/>.</summary>
+    private readonly struct Tile
+    {
+        public Tile(long start, int width, int axisSize, int innerSize)
+        {
+            Start = start; Width = width; AxisSize = axisSize; InnerSize = innerSize;
+        }
+
+        public long Start { get; }
+        public int Width { get; }
+        public int AxisSize { get; }
+        public int InnerSize { get; }
+
+        /// <summary>Flat index of row <paramref name="i"/> of this tile.</summary>
+        public long Row(int i) => Start + (long)i * InnerSize;
+
+        public static Tile Of(int task, int tilesPerOuter, int tile, int axisSize, int innerSize)
+        {
+            int outer = task / tilesPerOuter, j0 = (task % tilesPerOuter) * tile;
+            return new Tile((long)outer * axisSize * innerSize + j0, Math.Min(tile, innerSize - j0), axisSize, innerSize);
+        }
+    }
+
     // The float and double tiles spell out FloatOperations / DoubleOperations (a > b, a - b, (float)Math.Exp,
     // (float)Math.Log, a + b, a / b, a * b), so they give the column loop's results without its interface calls.
 
-    private static void ForwardFloatTile([ReadOnlyOperand] float[] x, float[] y, int outer, int j0, int tile, int axisSize, int innerSize, bool log)
+    private static void ForwardFloatTile([ReadOnlyOperand] float[] x, float[] y, Tile t, bool log)
     {
-        int n = Math.Min(tile, innerSize - j0);
-        var max = new float[n];
-        var sum = new float[n];
-        for (int j = 0; j < n; j++) max[j] = float.MinValue;
-        long block = (long)outer * axisSize * innerSize + j0;
-        for (int i = 0; i < axisSize; i++)
+        var max = ColumnMax(x, t);
+        var sum = new float[t.Width];
+        for (int i = 0; i < t.AxisSize; i++)
         {
-            long row = block + (long)i * innerSize;
-            for (int j = 0; j < n; j++)
-            {
-                float v = x[row + j];
-                if (v > max[j]) max[j] = v;
-            }
-        }
-        for (int i = 0; i < axisSize; i++)
-        {
-            long row = block + (long)i * innerSize;
-            for (int j = 0; j < n; j++)
+            long row = t.Row(i);
+            for (int j = 0; j < t.Width; j++)
             {
                 float e = (float)Math.Exp(x[row + j] - max[j]);
                 if (!log) y[row + j] = e;
                 sum[j] = sum[j] + e;
             }
         }
-        if (log)
-        {
-            for (int j = 0; j < n; j++) sum[j] = (float)Math.Log(sum[j]);
-            for (int i = 0; i < axisSize; i++)
-            {
-                long row = block + (long)i * innerSize;
-                for (int j = 0; j < n; j++) y[row + j] = (x[row + j] - max[j]) - sum[j];
-            }
-            return;
-        }
-        for (int i = 0; i < axisSize; i++)
-        {
-            long row = block + (long)i * innerSize;
-            for (int j = 0; j < n; j++) y[row + j] = y[row + j] / sum[j];
-        }
+        if (log) WriteLogSoftmax(x, y, t, max, sum);
+        else Normalize(y, t, sum);
     }
 
-    private static void ForwardDoubleTile([ReadOnlyOperand] double[] x, double[] y, int outer, int j0, int tile, int axisSize, int innerSize, bool log)
+    private static float[] ColumnMax([ReadOnlyOperand] float[] x, Tile t)
     {
-        int n = Math.Min(tile, innerSize - j0);
-        var max = new double[n];
-        var sum = new double[n];
-        for (int j = 0; j < n; j++) max[j] = double.MinValue;
-        long block = (long)outer * axisSize * innerSize + j0;
-        for (int i = 0; i < axisSize; i++)
+        var max = new float[t.Width];
+        for (int j = 0; j < t.Width; j++) max[j] = float.MinValue;
+        for (int i = 0; i < t.AxisSize; i++)
         {
-            long row = block + (long)i * innerSize;
-            for (int j = 0; j < n; j++)
+            long row = t.Row(i);
+            for (int j = 0; j < t.Width; j++)
             {
-                double v = x[row + j];
+                float v = x[row + j];
                 if (v > max[j]) max[j] = v;
             }
         }
-        for (int i = 0; i < axisSize; i++)
+        return max;
+    }
+
+    private static void WriteLogSoftmax([ReadOnlyOperand] float[] x, float[] y, Tile t, float[] max, float[] sum)
+    {
+        for (int j = 0; j < t.Width; j++) sum[j] = (float)Math.Log(sum[j]);
+        for (int i = 0; i < t.AxisSize; i++)
         {
-            long row = block + (long)i * innerSize;
-            for (int j = 0; j < n; j++)
+            long row = t.Row(i);
+            for (int j = 0; j < t.Width; j++) y[row + j] = (x[row + j] - max[j]) - sum[j];
+        }
+    }
+
+    private static void Normalize(float[] y, Tile t, float[] sum)
+    {
+        for (int i = 0; i < t.AxisSize; i++)
+        {
+            long row = t.Row(i);
+            for (int j = 0; j < t.Width; j++) y[row + j] = y[row + j] / sum[j];
+        }
+    }
+
+    private static void ForwardDoubleTile([ReadOnlyOperand] double[] x, double[] y, Tile t, bool log)
+    {
+        var max = ColumnMax(x, t);
+        var sum = new double[t.Width];
+        for (int i = 0; i < t.AxisSize; i++)
+        {
+            long row = t.Row(i);
+            for (int j = 0; j < t.Width; j++)
             {
                 double e = Math.Exp(x[row + j] - max[j]);
                 if (!log) y[row + j] = e;
                 sum[j] = sum[j] + e;
             }
         }
-        if (log)
+        if (log) WriteLogSoftmax(x, y, t, max, sum);
+        else Normalize(y, t, sum);
+    }
+
+    private static double[] ColumnMax([ReadOnlyOperand] double[] x, Tile t)
+    {
+        var max = new double[t.Width];
+        for (int j = 0; j < t.Width; j++) max[j] = double.MinValue;
+        for (int i = 0; i < t.AxisSize; i++)
         {
-            for (int j = 0; j < n; j++) sum[j] = Math.Log(sum[j]);
-            for (int i = 0; i < axisSize; i++)
+            long row = t.Row(i);
+            for (int j = 0; j < t.Width; j++)
             {
-                long row = block + (long)i * innerSize;
-                for (int j = 0; j < n; j++) y[row + j] = (x[row + j] - max[j]) - sum[j];
+                double v = x[row + j];
+                if (v > max[j]) max[j] = v;
             }
-            return;
         }
-        for (int i = 0; i < axisSize; i++)
+        return max;
+    }
+
+    private static void WriteLogSoftmax([ReadOnlyOperand] double[] x, double[] y, Tile t, double[] max, double[] sum)
+    {
+        for (int j = 0; j < t.Width; j++) sum[j] = Math.Log(sum[j]);
+        for (int i = 0; i < t.AxisSize; i++)
         {
-            long row = block + (long)i * innerSize;
-            for (int j = 0; j < n; j++) y[row + j] = y[row + j] / sum[j];
+            long row = t.Row(i);
+            for (int j = 0; j < t.Width; j++) y[row + j] = (x[row + j] - max[j]) - sum[j];
         }
     }
 
-    private static void BackwardFloatTile([ReadOnlyOperand] float[] g, [ReadOnlyOperand] float[] y, float[] dx, int outer, int j0, int tile, int axisSize, int innerSize)
+    private static void Normalize(double[] y, Tile t, double[] sum)
     {
-        int n = Math.Min(tile, innerSize - j0);
-        var dot = new float[n];
-        long block = (long)outer * axisSize * innerSize + j0;
-        for (int i = 0; i < axisSize; i++)
+        for (int i = 0; i < t.AxisSize; i++)
         {
-            long row = block + (long)i * innerSize;
-            for (int j = 0; j < n; j++) dot[j] = dot[j] + g[row + j] * y[row + j];
-        }
-        for (int i = 0; i < axisSize; i++)
-        {
-            long row = block + (long)i * innerSize;
-            for (int j = 0; j < n; j++) dx[row + j] = y[row + j] * (g[row + j] - dot[j]);
+            long row = t.Row(i);
+            for (int j = 0; j < t.Width; j++) y[row + j] = y[row + j] / sum[j];
         }
     }
 
-    private static void BackwardDoubleTile([ReadOnlyOperand] double[] g, [ReadOnlyOperand] double[] y, double[] dx, int outer, int j0, int tile, int axisSize, int innerSize)
+    private static void BackwardFloatTile([ReadOnlyOperand] float[] g, [ReadOnlyOperand] float[] y, float[] dx, Tile t)
     {
-        int n = Math.Min(tile, innerSize - j0);
-        var dot = new double[n];
-        long block = (long)outer * axisSize * innerSize + j0;
-        for (int i = 0; i < axisSize; i++)
+        var dot = new float[t.Width];
+        for (int i = 0; i < t.AxisSize; i++)
         {
-            long row = block + (long)i * innerSize;
-            for (int j = 0; j < n; j++) dot[j] = dot[j] + g[row + j] * y[row + j];
+            long row = t.Row(i);
+            for (int j = 0; j < t.Width; j++) dot[j] = dot[j] + g[row + j] * y[row + j];
         }
-        for (int i = 0; i < axisSize; i++)
+        for (int i = 0; i < t.AxisSize; i++)
         {
-            long row = block + (long)i * innerSize;
-            for (int j = 0; j < n; j++) dx[row + j] = y[row + j] * (g[row + j] - dot[j]);
+            long row = t.Row(i);
+            for (int j = 0; j < t.Width; j++) dx[row + j] = y[row + j] * (g[row + j] - dot[j]);
+        }
+    }
+
+    private static void BackwardDoubleTile([ReadOnlyOperand] double[] g, [ReadOnlyOperand] double[] y, double[] dx, Tile t)
+    {
+        var dot = new double[t.Width];
+        for (int i = 0; i < t.AxisSize; i++)
+        {
+            long row = t.Row(i);
+            for (int j = 0; j < t.Width; j++) dot[j] = dot[j] + g[row + j] * y[row + j];
+        }
+        for (int i = 0; i < t.AxisSize; i++)
+        {
+            long row = t.Row(i);
+            for (int j = 0; j < t.Width; j++) dx[row + j] = y[row + j] * (g[row + j] - dot[j]);
         }
     }
 }
