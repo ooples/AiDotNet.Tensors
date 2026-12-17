@@ -428,19 +428,18 @@ jobs:
         SDE_DIR="$RUNNER_TEMP/sde"
         SDE_TAR="$RUNNER_TEMP/sde.tar.xz"
         mkdir -p "$SDE_DIR"
-        # Try mirrors in order; first one that yields a valid .tar.xz with sde64 wins.
-        SDE_URLS="https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz https://downloadmirror.intel.com/843185/sde-external-9.48.0-2024-11-25-lin.tar.xz https://downloadmirror.intel.com/788820/sde-external-9.33.0-2024-01-07-lin.tar.xz"
+        # One pinned SDE release, verified by SHA-256 before it is unpacked or executed (the same
+        # release and hash as avx512-step-count.yml). The older 9.48/9.33 mirror URLs now return 403.
+        SDE_URL="https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz"
+        SDE_SHA256="f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0"
         SDE_OK=0
-        for url in $SDE_URLS; do
-          echo "Fetching Intel SDE: $url"
-          if curl -fsSL --retry 3 --retry-delay 5 "$url" -o "$SDE_TAR" \
-             && tar -tJf "$SDE_TAR" >/dev/null 2>&1 \
-             && tar -xf "$SDE_TAR" -C "$SDE_DIR" --strip-components=1 \
-             && [ -x "$SDE_DIR/sde64" ]; then
-            SDE_OK=1; break
-          fi
-          echo "  ... that mirror did not yield a usable SDE; trying the next."
-        done
+        echo "Fetching Intel SDE: $SDE_URL"
+        if curl -fsSL --retry 3 --retry-delay 5 "$SDE_URL" -o "$SDE_TAR" \
+           && echo "$SDE_SHA256  $SDE_TAR" | sha256sum --check --strict \
+           && tar -xf "$SDE_TAR" -C "$SDE_DIR" --strip-components=1 \
+           && [ -x "$SDE_DIR/sde64" ]; then
+          SDE_OK=1
+        fi
         if [ "$SDE_OK" = "1" ]; then
           echo "Under Intel SDE (-spr, emulates Sapphire Rapids AVX-512):"
           "$SDE_DIR/sde64" -spr -- dotnet "$DLL" --verify-microkernels
@@ -448,7 +447,7 @@ jobs:
           echo "kernel grants this process the tile state, AMX-BF16 against fp64 and the managed kernel:"
           "$SDE_DIR/sde64" -spr -- dotnet "$DLL" --verify-lowp --require-native
         else
-          echo "::warning::Intel SDE download/extract failed for all mirrors (Intel rotated the URL). Skipping the SDE-emulated AVX-512 verification — the native --verify-microkernels above still ran. Update SDE_URLS in .github/workflows/build.yml with a current mirror link to re-enable it."
+          echo "::warning::Intel SDE download, SHA-256 check or extract failed (Intel may have rotated the URL; a hash mismatch means the archive changed and was not run). Skipping the SDE-emulated AVX-512 verification — the native --verify-microkernels above still ran. Update SDE_URL and SDE_SHA256 in .github/workflows/build.yml to re-enable it."
         fi
 
     # #685, #1445: without AVX-512 hardware the machine-kernel GEMM tests and the AVX-512 direct-conv
