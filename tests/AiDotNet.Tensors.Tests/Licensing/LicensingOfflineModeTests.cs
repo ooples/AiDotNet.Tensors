@@ -26,6 +26,7 @@ public sealed class LicensingOfflineModeTests : IDisposable
 
     public void Dispose()
     {
+        LicensingOptions.OfflineOnlyOption.Clear();
         Environment.SetEnvironmentVariable(LicensingOfflineMode.EnvVarName, _previousOffline);
         Environment.SetEnvironmentVariable("AIDOTNET_TELEMETRY", _previousTelemetry);
     }
@@ -46,6 +47,24 @@ public sealed class LicensingOfflineModeTests : IDisposable
     public void IsEnabledValue_OnlyExplicitOffValuesDisable(string? value, bool expected)
     {
         Assert.Equal(expected, LicensingOfflineMode.IsEnabledValue(value));
+    }
+
+    [Fact]
+    public void TypedOption_TurnsOfflineOn_AndWinsOverTheVariable()
+    {
+        Environment.SetEnvironmentVariable(LicensingOfflineMode.EnvVarName, "0");
+        Assert.False(LicensingOfflineMode.IsEnabled);
+
+        LicensingOptions.OfflineOnly = true;
+        Assert.True(LicensingOfflineMode.IsEnabled);
+        Assert.Throws<InvalidOperationException>(() => LicensingOfflineMode.ThrowIfEnabled("https://example.invalid/x"));
+
+        Environment.SetEnvironmentVariable(LicensingOfflineMode.EnvVarName, "1");
+        LicensingOptions.OfflineOnly = false;
+        Assert.False(LicensingOfflineMode.IsEnabled);
+
+        LicensingOptions.OfflineOnlyOption.Clear();
+        Assert.True(LicensingOfflineMode.IsEnabled);
     }
 
     [Fact]

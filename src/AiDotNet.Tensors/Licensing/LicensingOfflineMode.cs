@@ -9,22 +9,22 @@ namespace AiDotNet.Tensors.Licensing;
 /// revocation-list download, no offline-token issue, no seat lease, no telemetry and no GPU-tuning exchange.
 /// </summary>
 /// <remarks>
-/// <para>Set <c>AIDOTNET_LICENSE_OFFLINE=1</c> on a machine that must never contact the AiDotNet license service (the
+/// <para>Set <see cref="LicensingOptions.OfflineOnly"/> (or <c>AIDOTNET_LICENSE_OFFLINE=1</c>) on a machine that must never contact the AiDotNet license service (the
 /// upstream AiDotNet SDK reads the same variable). It behaves like <see cref="AiDotNetTensorsLicenseKey.ServerUrl"/>
 /// set to an empty string, for every key. It fails closed: the tensor layer has no build key, so a server-validated
 /// or legacy <c>aidn.</c> key is never reported as valid. A machine-bound signed <c>aidn2.</c> token is still
 /// granted locally by <see cref="AsymmetricEntitlementVerifier"/>. A licensing request that is still attempted
 /// throws <see cref="InvalidOperationException"/> before a connection is opened.</para>
 /// <para>Any value other than empty, <c>0</c>, <c>false</c>, <c>no</c> or <c>off</c> turns the switch on, so a
-/// mistyped value keeps the machine offline. The variable is read on every check.</para>
+/// mistyped value keeps the machine offline. The variable is read on every check until the option is set.</para>
 /// </remarks>
 internal static class LicensingOfflineMode
 {
     /// <summary>The environment variable that turns offline-only licensing on.</summary>
     internal const string EnvVarName = "AIDOTNET_LICENSE_OFFLINE";
 
-    /// <summary>True when <c>AIDOTNET_LICENSE_OFFLINE</c> asks for offline-only licensing.</summary>
-    internal static bool IsEnabled => IsEnabledValue(Environment.GetEnvironmentVariable(EnvVarName));
+    /// <summary>True when <see cref="LicensingOptions.OfflineOnly"/> (or <c>AIDOTNET_LICENSE_OFFLINE</c>) asks for offline-only licensing.</summary>
+    internal static bool IsEnabled => LicensingOptions.OfflineOnly;
 
     /// <summary>Interprets a value of <c>AIDOTNET_LICENSE_OFFLINE</c>; unknown values count as on (fail closed).</summary>
     internal static bool IsEnabledValue(string? value)
