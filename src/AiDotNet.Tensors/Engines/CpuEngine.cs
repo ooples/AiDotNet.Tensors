@@ -5038,7 +5038,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // Swish uses ArrayPool internally for the sigmoid buffer (no GC allocation)
         using var tensorKeep1 = new KeepAliveScope(tensor);
         if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
-            SwishInto(tensor, tensor); // fused, parallel, alias-safe kernel (see SwishBlocked)
+            SwishInto(tensor, tensor); // single-pass fused, parallel, alias-safe kernel
         else
             numOps.Swish(tensor.AsSpanUnmarked(), tensor.AsWritableSpanUnmarked());
         if (!ReferenceEquals(tensor, tensorOrig)) WriteBackToView(tensorOrig, tensor);
@@ -9092,13 +9092,15 @@ public partial class CpuEngine : ITensorLevelEngine
             chunk => SumRows(src, dst, cols, chunk * perChunk, Math.Min(rows, (chunk + 1) * perChunk)), deterministicSafe: true);
     }
 
-    private static void SumRows(float[] src, float[] dst, int cols, int r0, int r1)
+    private static unsafe void SumRows(float[] src, float[] dst, int cols, int r0, int r1)
     {
-        for (int r = r0; r < r1; r++)
+        fixed (float* pSrc = src)
+        fixed (float* pDst = dst)
         {
-            float sum = 0; int offset = r * cols;
-            for (int c = 0; c < cols; c++) sum += src[offset + c];
-            dst[r] = sum;
+            for (int r = r0; r < r1; r++)
+            {
+                pDst[r] = Simd.SimdKernels.SumUnsafeCore(pSrc + r * cols, cols);
+            }
         }
     }
 
@@ -9144,13 +9146,15 @@ public partial class CpuEngine : ITensorLevelEngine
             chunk => SumRows(src, dst, cols, chunk * perChunk, Math.Min(rows, (chunk + 1) * perChunk)), deterministicSafe: true);
     }
 
-    private static void SumRows(double[] src, double[] dst, int cols, int r0, int r1)
+    private static unsafe void SumRows(double[] src, double[] dst, int cols, int r0, int r1)
     {
-        for (int r = r0; r < r1; r++)
+        fixed (double* pSrc = src)
+        fixed (double* pDst = dst)
         {
-            double sum = 0; int offset = r * cols;
-            for (int c = 0; c < cols; c++) sum += src[offset + c];
-            dst[r] = sum;
+            for (int r = r0; r < r1; r++)
+            {
+                pDst[r] = Simd.SimdKernels.SumDoubleUnsafeCore(pSrc + r * cols, cols);
+            }
         }
     }
 
@@ -9319,6 +9323,34 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // Validate and normalize axes consistently with other reducers
         var normalizedAxes = ValidateAndNormalizeAxes(axes, tensor.Rank);
+
+        // Fast path: single-axis sum along the last axis on any rank >= 2 contiguous float/double tensor.
+        // Flattens all leading dimensions into outer rows and dispatches SIMD row sums directly.
+        if (normalizedAxes.Length == 1 && tensor.Rank >= 2 && normalizedAxes[0] == tensor.Rank - 1 && tensor.IsContiguous
+            && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
+        {
+            int rank = tensor.Rank;
+            int cols = tensor._shape[rank - 1];
+            int rows = cols == 0 ? 0 : tensor.Length / cols;
+            var outShape = new int[keepDims ? rank : rank - 1];
+            for (int d = 0; d < rank - 1; d++) outShape[d] = tensor._shape[d];
+            if (keepDims) outShape[rank - 1] = 1;
+
+            var fastResult = AutoTensorCache.RentOrAllocate<T>(outShape);
+            using var srcArrLease = tensor.LeaseArray();
+            using var rArrLease = fastResult.LeaseArray();
+            if (typeof(T) == typeof(float))
+            {
+                ReduceSum2DRows((float[])(object)srcArrLease.Array, (float[])(object)rArrLease.Array, rows, cols);
+            }
+            else
+            {
+                ReduceSum2DRows((double[])(object)srcArrLease.Array, (double[])(object)rArrLease.Array, rows, cols);
+            }
+            DifferentiableOps.RecordUnary("ReduceSum", fastResult, tensorOrig, BackwardFunctions<T>.ReduceSumBackward,
+                new object[] { normalizedAxes.ToArray(), keepDims });
+            return fastResult;
+        }
 
         // Fast path: single-axis sum on 2D contiguous float tensor
         if (normalizedAxes.Length == 1 && tensor.Rank == 2 && tensor.IsContiguous && typeof(T) == typeof(float))
@@ -13612,11 +13644,20 @@ public partial class CpuEngine : ITensorLevelEngine
             using var pinDst = dstMem.Pin();
             unsafe
             {
-                float* pSrc = (float*)pinSrc.Pointer;
-                float* pDst = (float*)pinDst.Pointer;
-                // Fused swish: sigmoid(x) * x in two SIMD passes
-                SimdKernels.SigmoidUnsafe(pSrc, pDst, tensor.Length);
-                SimdKernels.VectorMultiplyUnsafe(pSrc, pDst, pDst, tensor.Length);
+                ParallelSwish((float*)pinSrc.Pointer, (float*)pinDst.Pointer, tensor.Length);
+            }
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            using var tensorDataKeep31D = new KeepAliveScope(tensor);
+            var srcMemD = AsDoubleReadOnlyMemory(tensor.ReadOnlyDataUnmarked);
+            using var resultDataKeep52D = new KeepAliveScope(result);
+            var dstMemD = AsDoubleMemory(result.DataUnmarked);
+            using var pinSrcD = srcMemD.Pin();
+            using var pinDstD = dstMemD.Pin();
+            unsafe
+            {
+                ParallelSwish((double*)pinSrcD.Pointer, (double*)pinDstD.Pointer, tensor.Length);
             }
         }
         else
@@ -36302,10 +36343,21 @@ public partial class CpuEngine : ITensorLevelEngine
         T minVal = ReduceMaxSeed(numOps);
         // The dense single-axis path initializes every cell itself, in parallel: skip the zeroing and the serial init.
         bool denseMax = normalizedAxes.Length == 1 && input.IsContiguous && (typeof(T) == typeof(float) || typeof(T) == typeof(double));
-        var outputData = denseMax ? UninitializedArray<T>(outputSize) : new T[outputSize];
-        maxIndices = denseMax ? UninitializedArray<int>(outputSize) : new int[outputSize];
-        if (denseMax && TryReduceMaxSingleAxisDense(inputData, outputData, maxIndices, inputShape, normalizedAxes[0], minVal))
-            goto maxRecord;
+        if (denseMax)
+        {
+            var denseResult = AutoTensorCache.RentOrAllocate<T>(outputShape);
+            using var denseOutLease = denseResult.LeaseArray();
+            maxIndices = UninitializedArray<int>(outputSize);
+            if (TryReduceMaxSingleAxisDense(inputData, denseOutLease.Array, maxIndices, inputShape, normalizedAxes[0], minVal))
+            {
+                DifferentiableOps.RecordUnary("ReduceMax", denseResult, input, BackwardFunctions<T>.ReduceMaxBackward, new object[] { maxIndices });
+                { var ci = input; var ca = axes; var ck = keepDims; AutoTracer.RecordOp("ReduceMax", denseResult, eng => { eng.ReduceMax(ci, ca, ck, out _); return denseResult; }); }
+                return denseResult;
+            }
+        }
+
+        var outputData = new T[outputSize];
+        maxIndices = new int[outputSize];
 
         // Initialize with minimum values
         for (int i = 0; i < outputSize; i++)
@@ -36338,7 +36390,6 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        maxRecord:
         var reduceMaxResult = TensorAllocator.Rent<T>(outputShape, outputData);
         DifferentiableOps.RecordUnary("ReduceMax", reduceMaxResult, input, BackwardFunctions<T>.ReduceMaxBackward, new object[] { maxIndices });
         { var ci = input; var ca = axes; var ck = keepDims; AutoTracer.RecordOp("ReduceMax", reduceMaxResult, eng => { eng.ReduceMax(ci, ca, ck, out _); return reduceMaxResult; }); }
@@ -36347,7 +36398,44 @@ public partial class CpuEngine : ITensorLevelEngine
 
     /// <inheritdoc/>
     public virtual Tensor<T> ReduceMax<T>(Tensor<T> input, int[] axes, bool keepDims)
-        => ReduceMax(input, axes, keepDims, out _);
+    {
+        if (!GraphMode.IsActive
+            && GradientTape<T>.Current is null
+            && !AutoTracer.ShouldRecord
+            && input.IsContiguous
+            && axes is not null
+            && axes.Length == 1
+            && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
+        {
+            int axis = axes[0] < 0 ? input.Rank + axes[0] : axes[0];
+            if (axis >= 0 && axis < input.Rank && axis == input.Rank - 1)
+            {
+                var inputShape = input._shape;
+                int rank = inputShape.Length;
+                int axisSize = inputShape[rank - 1];
+                int outer = axisSize == 0 ? 0 : input.Length / axisSize;
+                var outShape = keepDims
+                    ? new int[rank]
+                    : (rank == 1 ? new[] { 1 } : new int[rank - 1]);
+                if (keepDims)
+                {
+                    for (int d = 0; d < rank - 1; d++) outShape[d] = inputShape[d];
+                    outShape[rank - 1] = 1;
+                }
+                else if (rank > 1)
+                {
+                    for (int d = 0; d < rank - 1; d++) outShape[d] = inputShape[d];
+                }
+                var fastResult = AutoTensorCache.RentOrAllocate<T>(outShape);
+                using var srcLease = input.LeaseReadMemory();
+                using var dstLease = fastResult.LeaseArray();
+                var srcArr = ReadOnlyKernelArray.Of(srcLease.Memory);
+                ReduceMaxLastAxisValuesOnly(srcArr, dstLease.Array, outer, axisSize);
+                return fastResult;
+            }
+        }
+        return ReduceMax(input, axes ?? Array.Empty<int>(), keepDims, out _);
+    }
 
     /// <inheritdoc/>
     [MethodImpl(Hot)]
@@ -36557,15 +36645,148 @@ public partial class CpuEngine : ITensorLevelEngine
         return numOps.MinValue;
     }
 
+    private static unsafe void ReduceMaxLastAxisValuesOnly<T>([ReadOnlyOperand] T[] data, T[] outData, int outer, int axisSize)
+    {
+        long work = (long)outer * axisSize;
+        int chunks = WorkChunks(outer, work);
+        int perChunk = (outer + chunks - 1) / chunks;
+        if (typeof(T) == typeof(float))
+        {
+            var src = (float[])(object)data;
+            var dst = (float[])(object)outData;
+            if (chunks <= 1)
+            {
+                fixed (float* pSrc = src)
+                fixed (float* pDst = dst)
+                {
+                    for (int o = 0; o < outer; o++)
+                        pDst[o] = Simd.SimdKernels.MaxRowFloatUnsafe(pSrc + o * axisSize, axisSize);
+                }
+                return;
+            }
+            CpuParallelSettings.ParallelForOrSerial(0, chunks, work, chunk =>
+            {
+                int o0 = chunk * perChunk;
+                int o1 = Math.Min(outer, o0 + perChunk);
+                fixed (float* pSrc = src)
+                fixed (float* pDst = dst)
+                {
+                    for (int o = o0; o < o1; o++)
+                        pDst[o] = Simd.SimdKernels.MaxRowFloatUnsafe(pSrc + o * axisSize, axisSize);
+                }
+            }, deterministicSafe: true);
+        }
+        else
+        {
+            var src = (double[])(object)data;
+            var dst = (double[])(object)outData;
+            if (chunks <= 1)
+            {
+                fixed (double* pSrc = src)
+                fixed (double* pDst = dst)
+                {
+                    for (int o = 0; o < outer; o++)
+                        pDst[o] = Simd.SimdKernels.MaxRowDoubleUnsafe(pSrc + o * axisSize, axisSize);
+                }
+                return;
+            }
+            CpuParallelSettings.ParallelForOrSerial(0, chunks, work, chunk =>
+            {
+                int o0 = chunk * perChunk;
+                int o1 = Math.Min(outer, o0 + perChunk);
+                fixed (double* pSrc = src)
+                fixed (double* pDst = dst)
+                {
+                    for (int o = o0; o < o1; o++)
+                        pDst[o] = Simd.SimdKernels.MaxRowDoubleUnsafe(pSrc + o * axisSize, axisSize);
+                }
+            }, deterministicSafe: true);
+        }
+    }
+
     // Single-axis max over a dense row-major input (#653), fanned out over (outer, inner column block) units. Matches
     // the serial odometer exactly: each cell starts at ReduceMaxSeed with index -1, the axis is scanned in
     // increasing order and only a strictly greater value (never NaN) replaces it, recording the absolute flat index.
-    private static bool TryReduceMaxSingleAxisDense<T>([ReadOnlyOperand] T[] data, T[] outData, int[] maxIndices, int[] shape, int axis, T minValue)
+    private static unsafe bool TryReduceMaxSingleAxisDense<T>([ReadOnlyOperand] T[] data, T[] outData, int[] maxIndices, int[] shape, int axis, T minValue)
     {
         if (typeof(T) != typeof(float) && typeof(T) != typeof(double)) return false;
         int outer = 1, inner = 1, axisSize = shape[axis];
         for (int d = 0; d < axis; d++) outer *= shape[d];
         for (int d = axis + 1; d < shape.Length; d++) inner *= shape[d];
+
+        if (inner == 1)
+        {
+            long rowWork = (long)outer * axisSize;
+            int rowChunks = WorkChunks(outer, rowWork);
+            int rowsPerChunk = (outer + rowChunks - 1) / rowChunks;
+            if (typeof(T) == typeof(float))
+            {
+                var src = (float[])(object)data;
+                var dst = (float[])(object)outData;
+                if (rowChunks <= 1)
+                {
+                    fixed (float* pSrc = src)
+                    fixed (float* pDst = dst)
+                    {
+                        for (int o = 0; o < outer; o++)
+                        {
+                            int rowOff = o * axisSize;
+                            pDst[o] = Simd.SimdKernels.MaxRowWithIndexFloatUnsafe(pSrc + rowOff, axisSize, rowOff, out maxIndices[o]);
+                        }
+                    }
+                    return true;
+                }
+                CpuParallelSettings.ParallelForOrSerial(0, rowChunks, rowWork, chunk =>
+                {
+                    int o0 = chunk * rowsPerChunk;
+                    int o1 = Math.Min(outer, o0 + rowsPerChunk);
+                    fixed (float* pSrc = src)
+                    fixed (float* pDst = dst)
+                    {
+                        for (int o = o0; o < o1; o++)
+                        {
+                            int rowOff = o * axisSize;
+                            pDst[o] = Simd.SimdKernels.MaxRowWithIndexFloatUnsafe(pSrc + rowOff, axisSize, rowOff, out maxIndices[o]);
+                        }
+                    }
+                }, deterministicSafe: true);
+                return true;
+            }
+            else
+            {
+                var src = (double[])(object)data;
+                var dst = (double[])(object)outData;
+                if (rowChunks <= 1)
+                {
+                    fixed (double* pSrc = src)
+                    fixed (double* pDst = dst)
+                    {
+                        for (int o = 0; o < outer; o++)
+                        {
+                            int rowOff = o * axisSize;
+                            pDst[o] = Simd.SimdKernels.MaxRowWithIndexDoubleUnsafe(pSrc + rowOff, axisSize, rowOff, out maxIndices[o]);
+                        }
+                    }
+                    return true;
+                }
+                CpuParallelSettings.ParallelForOrSerial(0, rowChunks, rowWork, chunk =>
+                {
+                    int o0 = chunk * rowsPerChunk;
+                    int o1 = Math.Min(outer, o0 + rowsPerChunk);
+                    fixed (double* pSrc = src)
+                    fixed (double* pDst = dst)
+                    {
+                        for (int o = o0; o < o1; o++)
+                        {
+                            int rowOff = o * axisSize;
+                            pDst[o] = Simd.SimdKernels.MaxRowWithIndexDoubleUnsafe(pSrc + rowOff, axisSize, rowOff, out maxIndices[o]);
+                        }
+                    }
+                }, deterministicSafe: true);
+                return true;
+            }
+        }
+
         int block = ReductionInnerBlock(outer, inner);
         int blocks = (inner + block - 1) / block;
         long units = (long)outer * blocks;
@@ -36623,12 +36844,76 @@ public partial class CpuEngine : ITensorLevelEngine
     /// (#653: the odometer ran serially; an [8192, 1024] float mean over axis 0 took 17 ms at DOP 1 through 64).
     /// Returns false for other element types.
     /// </summary>
-    private static bool TryReduceMeanSingleAxisDense<T>([ReadOnlyOperand] T[] data, T[] outData, int[] shape, int axis)
+    private static unsafe bool TryReduceMeanSingleAxisDense<T>([ReadOnlyOperand] T[] data, T[] outData, int[] shape, int axis)
     {
         if (typeof(T) != typeof(float) && typeof(T) != typeof(double)) return false;
         int outer = 1, inner = 1, axisSize = shape[axis];
         for (int d = 0; d < axis; d++) outer *= shape[d];
         for (int d = axis + 1; d < shape.Length; d++) inner *= shape[d];
+
+        if (inner == 1)
+        {
+            long rowWork = (long)outer * axisSize;
+            int rowChunks = WorkChunks(outer, rowWork);
+            int rowsPerChunk = (outer + rowChunks - 1) / rowChunks;
+            if (typeof(T) == typeof(float))
+            {
+                var src = (float[])(object)data;
+                var dst = (float[])(object)outData;
+                float inv = 1.0f / axisSize;
+                if (rowChunks <= 1)
+                {
+                    fixed (float* pSrc = src)
+                    fixed (float* pDst = dst)
+                    {
+                        for (int o = 0; o < outer; o++)
+                            pDst[o] = Simd.SimdKernels.SumUnsafeCore(pSrc + o * axisSize, axisSize) * inv;
+                    }
+                    return true;
+                }
+                CpuParallelSettings.ParallelForOrSerial(0, rowChunks, rowWork, chunk =>
+                {
+                    int o0 = chunk * rowsPerChunk;
+                    int o1 = Math.Min(outer, o0 + rowsPerChunk);
+                    fixed (float* pSrc = src)
+                    fixed (float* pDst = dst)
+                    {
+                        for (int o = o0; o < o1; o++)
+                            pDst[o] = Simd.SimdKernels.SumUnsafeCore(pSrc + o * axisSize, axisSize) * inv;
+                    }
+                }, deterministicSafe: true);
+                return true;
+            }
+            else
+            {
+                var src = (double[])(object)data;
+                var dst = (double[])(object)outData;
+                double inv = 1.0 / axisSize;
+                if (rowChunks <= 1)
+                {
+                    fixed (double* pSrc = src)
+                    fixed (double* pDst = dst)
+                    {
+                        for (int o = 0; o < outer; o++)
+                            pDst[o] = Simd.SimdKernels.SumDoubleUnsafeCore(pSrc + o * axisSize, axisSize) * inv;
+                    }
+                    return true;
+                }
+                CpuParallelSettings.ParallelForOrSerial(0, rowChunks, rowWork, chunk =>
+                {
+                    int o0 = chunk * rowsPerChunk;
+                    int o1 = Math.Min(outer, o0 + rowsPerChunk);
+                    fixed (double* pSrc = src)
+                    fixed (double* pDst = dst)
+                    {
+                        for (int o = o0; o < o1; o++)
+                            pDst[o] = Simd.SimdKernels.SumDoubleUnsafeCore(pSrc + o * axisSize, axisSize) * inv;
+                    }
+                }, deterministicSafe: true);
+                return true;
+            }
+        }
+
         int block = ReductionInnerBlock(outer, inner);
         int blocks = (inner + block - 1) / block;
         long units = (long)outer * blocks;
@@ -36828,6 +37113,23 @@ public partial class CpuEngine : ITensorLevelEngine
         var outputShape = outputShapeList.ToArray();
 
         int outputSize = outputShape.Aggregate(1, (a, b) => a * b);
+
+        // #653: dense single-axis float/double mean into pooled output tensor (avoids per-call heap array allocation).
+        if (!IsLowPrecisionFloat<T>() && normalizedAxes.Length == 1 && input.IsContiguous
+            && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
+        {
+            var denseMeanResult = AutoTensorCache.RentOrAllocate<T>(outputShape);
+            using var denseMeanLease = denseMeanResult.LeaseArray();
+            if (TryReduceMeanSingleAxisDense(inputData, denseMeanLease.Array, inputShape, normalizedAxes[0]))
+            {
+                DifferentiableOps.RecordUnary("ReduceMean", denseMeanResult, input,
+                    BackwardFunctions<T>.ReduceMeanBackward,
+                    savedState: new object[] { normalizedAxes });
+                { var ci = input; var ca = effectiveAxes; var ck = keepDims; AutoTracer.RecordOp("ReduceMean", denseMeanResult, eng => eng.ReduceMean(ci, ca, ck)); }
+                return denseMeanResult;
+            }
+        }
+
         var outputData = new T[outputSize];
 
         // Half/BFloat16: accumulate and divide in float32, round once (the count overflows Half above 65,504).
@@ -50018,6 +50320,19 @@ public partial class CpuEngine : ITensorLevelEngine
         var predData = ReadOnlyKernelArray.Of(predictions.ReadFlattened());
         var targetData = ReadOnlyKernelArray.Of(targets.ReadFlattened());
 
+        if (inner == 1 && typeof(T) == typeof(float))
+        {
+            double meanFloat = ComputeCrossEntropyLossFastFloat(
+                (float[])(object)predData, (float[])(object)targetData, rows, numClasses, sparseTargets);
+            return numOps.FromDouble(meanFloat);
+        }
+        if (inner == 1 && typeof(T) == typeof(double))
+        {
+            double meanDouble = ComputeCrossEntropyLossFastDouble(
+                (double[])(object)predData, (double[])(object)targetData, rows, numClasses, sparseTargets);
+            return numOps.FromDouble(meanDouble);
+        }
+
         // Parallel batch processing with thread-local accumulators
         double totalLoss = 0;
 
@@ -50043,6 +50358,188 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // torch's mean reduction: over every (batch, d1..dk) position.
         return numOps.FromDouble(rows == 0 ? 0 : totalLoss / rows);
+    }
+
+    private static unsafe double ComputeCrossEntropyLossFastFloat(
+        [ReadOnlyOperand] float[] predData,
+        [ReadOnlyOperand] float[] targetData,
+        int rows,
+        int numClasses,
+        bool sparseTargets)
+    {
+        if (rows == 0) return 0.0;
+        if (sparseTargets)
+        {
+            for (int b = 0; b < rows; b++)
+            {
+                int tc = (int)targetData[b];
+                if (tc < 0 || tc >= numClasses)
+                    throw new ArgumentOutOfRangeException(nameof(targetData), $"Target class {tc} is out of range [0, {numClasses}).");
+            }
+        }
+
+        long work = (long)rows * numClasses;
+        int chunks = WorkChunks(rows, work);
+        if (chunks <= 1)
+        {
+            double total = 0.0;
+            fixed (float* pPred = predData)
+            fixed (float* pTarg = targetData)
+            {
+                for (int b = 0; b < rows; b++)
+                {
+                    float* row = pPred + b * numClasses;
+                    double lse = Simd.SimdKernels.CrossEntropyLogSumExpFloat(row, numClasses);
+                    if (sparseTargets)
+                    {
+                        int tc = (int)pTarg[b];
+                        total += lse - row[tc];
+                    }
+                    else
+                    {
+                        float* tRow = pTarg + b * numClasses;
+                        double rowLoss = 0.0;
+                        for (int c = 0; c < numClasses; c++)
+                        {
+                            double tv = tRow[c];
+                            if (tv > 0.0) rowLoss -= tv * (row[c] - lse);
+                        }
+                        total += rowLoss;
+                    }
+                }
+            }
+            return total / rows;
+        }
+
+        int perChunk = (rows + chunks - 1) / chunks;
+        double[] partials = new double[chunks];
+        CpuParallelSettings.ParallelForOrSerial(0, chunks, work, chunk =>
+        {
+            int b0 = chunk * perChunk;
+            int b1 = Math.Min(rows, b0 + perChunk);
+            double local = 0.0;
+            fixed (float* pPred = predData)
+            fixed (float* pTarg = targetData)
+            {
+                for (int b = b0; b < b1; b++)
+                {
+                    float* row = pPred + b * numClasses;
+                    double lse = Simd.SimdKernels.CrossEntropyLogSumExpFloat(row, numClasses);
+                    if (sparseTargets)
+                    {
+                        int tc = (int)pTarg[b];
+                        local += lse - row[tc];
+                    }
+                    else
+                    {
+                        float* tRow = pTarg + b * numClasses;
+                        double rowLoss = 0.0;
+                        for (int c = 0; c < numClasses; c++)
+                        {
+                            double tv = tRow[c];
+                            if (tv > 0.0) rowLoss -= tv * (row[c] - lse);
+                        }
+                        local += rowLoss;
+                    }
+                }
+            }
+            partials[chunk] = local;
+        }, deterministicSafe: true);
+
+        double sum = 0.0;
+        for (int c = 0; c < chunks; c++) sum += partials[c];
+        return sum / rows;
+    }
+
+    private static unsafe double ComputeCrossEntropyLossFastDouble(
+        [ReadOnlyOperand] double[] predData,
+        [ReadOnlyOperand] double[] targetData,
+        int rows,
+        int numClasses,
+        bool sparseTargets)
+    {
+        if (rows == 0) return 0.0;
+        if (sparseTargets)
+        {
+            for (int b = 0; b < rows; b++)
+            {
+                int tc = (int)targetData[b];
+                if (tc < 0 || tc >= numClasses)
+                    throw new ArgumentOutOfRangeException(nameof(targetData), $"Target class {tc} is out of range [0, {numClasses}).");
+            }
+        }
+
+        long work = (long)rows * numClasses;
+        int chunks = WorkChunks(rows, work);
+        if (chunks <= 1)
+        {
+            double total = 0.0;
+            fixed (double* pPred = predData)
+            fixed (double* pTarg = targetData)
+            {
+                for (int b = 0; b < rows; b++)
+                {
+                    double* row = pPred + b * numClasses;
+                    double lse = Simd.SimdKernels.CrossEntropyLogSumExpDouble(row, numClasses);
+                    if (sparseTargets)
+                    {
+                        int tc = (int)pTarg[b];
+                        total += lse - row[tc];
+                    }
+                    else
+                    {
+                        double* tRow = pTarg + b * numClasses;
+                        double rowLoss = 0.0;
+                        for (int c = 0; c < numClasses; c++)
+                        {
+                            double tv = tRow[c];
+                            if (tv > 0.0) rowLoss -= tv * (row[c] - lse);
+                        }
+                        total += rowLoss;
+                    }
+                }
+            }
+            return total / rows;
+        }
+
+        int perChunk = (rows + chunks - 1) / chunks;
+        double[] partials = new double[chunks];
+        CpuParallelSettings.ParallelForOrSerial(0, chunks, work, chunk =>
+        {
+            int b0 = chunk * perChunk;
+            int b1 = Math.Min(rows, b0 + perChunk);
+            double local = 0.0;
+            fixed (double* pPred = predData)
+            fixed (double* pTarg = targetData)
+            {
+                for (int b = b0; b < b1; b++)
+                {
+                    double* row = pPred + b * numClasses;
+                    double lse = Simd.SimdKernels.CrossEntropyLogSumExpDouble(row, numClasses);
+                    if (sparseTargets)
+                    {
+                        int tc = (int)pTarg[b];
+                        local += lse - row[tc];
+                    }
+                    else
+                    {
+                        double* tRow = pTarg + b * numClasses;
+                        double rowLoss = 0.0;
+                        for (int c = 0; c < numClasses; c++)
+                        {
+                            double tv = tRow[c];
+                            if (tv > 0.0) rowLoss -= tv * (row[c] - lse);
+                        }
+                        local += rowLoss;
+                    }
+                }
+            }
+            partials[chunk] = local;
+        }, deterministicSafe: true);
+
+        double sum = 0.0;
+        for (int c = 0; c < chunks; c++) sum += partials[c];
+        return sum / rows;
     }
 
     private static double ComputeCrossEntropyBatch<T>(INumericOperations<T> numOps, [ReadOnlyOperand] T[] predData, [ReadOnlyOperand] T[] targetData, int b, int numClasses, int inner, bool sparseTargets)
@@ -50098,10 +50595,146 @@ public partial class CpuEngine : ITensorLevelEngine
         var numOps = MathHelper.GetNumericOperations<T>();
         var predData = ReadOnlyKernelArray.Of(predictions.ReadFlattened());
         var targetData = ReadOnlyKernelArray.Of(targets.ReadFlattened());
-        var gradData = new T[predictions.Length];
         int rows = batchSize * inner;
         // torch's mean reduction: over every (batch, d1..dk) position.
         double scale = rows == 0 ? 0 : 1.0 / rows;
+
+        if (inner == 1 && typeof(T) == typeof(float))
+        {
+            var fPred = (float[])(object)predData;
+            var fTarg = (float[])(object)targetData;
+            if (sparseTargets)
+            {
+                for (int r = 0; r < rows; r++)
+                {
+                    int tc = (int)fTarg[r];
+                    if (tc < 0 || tc >= numClasses)
+                        throw new ArgumentOutOfRangeException(nameof(targets), $"Target class {tc} is out of range [0, {numClasses}).");
+                }
+            }
+            var fastGrad = AutoTensorCache.RentOrAllocate<T>(predictions._shape);
+            using var gradLease = fastGrad.LeaseArray();
+            var fGrad = (float[])(object)gradLease.Array;
+            float fScale = (float)scale;
+            long work = (long)rows * numClasses;
+            int chunks = WorkChunks(rows, work);
+            if (chunks <= 1)
+            {
+                unsafe
+                {
+                    fixed (float* pPred = fPred)
+                    fixed (float* pTarg = fTarg)
+                    fixed (float* pGrad = fGrad)
+                    {
+                        for (int r = 0; r < rows; r++)
+                        {
+                            int tc = sparseTargets ? (int)pTarg[r] : 0;
+                            Simd.SimdKernels.CrossEntropyBackwardRowFloat(
+                                pPred + r * numClasses,
+                                sparseTargets ? pTarg : pTarg + r * numClasses,
+                                pGrad + r * numClasses,
+                                numClasses, tc, sparseTargets, fScale);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                int perChunk = (rows + chunks - 1) / chunks;
+                CpuParallelSettings.ParallelForOrSerial(0, chunks, work, chunk =>
+                {
+                    int r0 = chunk * perChunk;
+                    int r1 = Math.Min(rows, r0 + perChunk);
+                    unsafe
+                    {
+                        fixed (float* pPred = fPred)
+                        fixed (float* pTarg = fTarg)
+                        fixed (float* pGrad = fGrad)
+                        {
+                            for (int r = r0; r < r1; r++)
+                            {
+                                int tc = sparseTargets ? (int)pTarg[r] : 0;
+                                Simd.SimdKernels.CrossEntropyBackwardRowFloat(
+                                    pPred + r * numClasses,
+                                    sparseTargets ? pTarg : pTarg + r * numClasses,
+                                    pGrad + r * numClasses,
+                                    numClasses, tc, sparseTargets, fScale);
+                            }
+                        }
+                    }
+                }, deterministicSafe: true);
+            }
+            return fastGrad;
+        }
+
+        if (inner == 1 && typeof(T) == typeof(double))
+        {
+            var dPred = (double[])(object)predData;
+            var dTarg = (double[])(object)targetData;
+            if (sparseTargets)
+            {
+                for (int r = 0; r < rows; r++)
+                {
+                    int tc = (int)dTarg[r];
+                    if (tc < 0 || tc >= numClasses)
+                        throw new ArgumentOutOfRangeException(nameof(targets), $"Target class {tc} is out of range [0, {numClasses}).");
+                }
+            }
+            var fastGrad = AutoTensorCache.RentOrAllocate<T>(predictions._shape);
+            using var gradLease = fastGrad.LeaseArray();
+            var dGrad = (double[])(object)gradLease.Array;
+            long work = (long)rows * numClasses;
+            int chunks = WorkChunks(rows, work);
+            if (chunks <= 1)
+            {
+                unsafe
+                {
+                    fixed (double* pPred = dPred)
+                    fixed (double* pTarg = dTarg)
+                    fixed (double* pGrad = dGrad)
+                    {
+                        for (int r = 0; r < rows; r++)
+                        {
+                            int tc = sparseTargets ? (int)pTarg[r] : 0;
+                            Simd.SimdKernels.CrossEntropyBackwardRowDouble(
+                                pPred + r * numClasses,
+                                sparseTargets ? pTarg : pTarg + r * numClasses,
+                                pGrad + r * numClasses,
+                                numClasses, tc, sparseTargets, scale);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                int perChunk = (rows + chunks - 1) / chunks;
+                CpuParallelSettings.ParallelForOrSerial(0, chunks, work, chunk =>
+                {
+                    int r0 = chunk * perChunk;
+                    int r1 = Math.Min(rows, r0 + perChunk);
+                    unsafe
+                    {
+                        fixed (double* pPred = dPred)
+                        fixed (double* pTarg = dTarg)
+                        fixed (double* pGrad = dGrad)
+                        {
+                            for (int r = r0; r < r1; r++)
+                            {
+                                int tc = sparseTargets ? (int)pTarg[r] : 0;
+                                Simd.SimdKernels.CrossEntropyBackwardRowDouble(
+                                    pPred + r * numClasses,
+                                    sparseTargets ? pTarg : pTarg + r * numClasses,
+                                    pGrad + r * numClasses,
+                                    numClasses, tc, sparseTargets, scale);
+                            }
+                        }
+                    }
+                }, deterministicSafe: true);
+            }
+            return fastGrad;
+        }
+
+        var gradData = new T[predictions.Length];
 
         // One row per (n, i) position; class c of row r = n*inner + i sits at (n*C + c)*inner + i.
         Action<int> processBatch = r =>
@@ -51327,33 +51960,6 @@ public partial class CpuEngine : ITensorLevelEngine
             view[i] = contiguous[i];
         }
     }
-    // Swish in two SIMD passes through an L1-sized stack block. The passes used to run over the whole
-    // range with sigmoid(x) written into the destination before x * sigmoid(x) was formed, so with
-    // dst == src (SwishInPlace, or SwishInto(t, t)) x was already overwritten and the result was
-    // sigmoid(x)^2. Staging sigmoid in a private block makes the kernel alias-safe.
-    private const int SwishBlock = 1024;
-
-    private static unsafe void SwishBlocked([ReadOnlyOperand] float* src, float* dst, int length)
-    {
-        float* sig = stackalloc float[SwishBlock];
-        for (int offset = 0; offset < length; offset += SwishBlock)
-        {
-            int n = Math.Min(SwishBlock, length - offset);
-            Simd.SimdKernels.SigmoidUnsafe(src + offset, sig, n);
-            Simd.SimdKernels.VectorMultiplyUnsafe(src + offset, sig, dst + offset, n);
-        }
-    }
-
-    private static unsafe void SwishBlocked([ReadOnlyOperand] double* src, double* dst, int length)
-    {
-        double* sig = stackalloc double[SwishBlock];
-        for (int offset = 0; offset < length; offset += SwishBlock)
-        {
-            int n = Math.Min(SwishBlock, length - offset);
-            Simd.SimdKernels.SigmoidUnsafe(src + offset, sig, n);
-            Simd.SimdKernels.VectorMultiplyUnsafe(src + offset, sig, dst + offset, n);
-        }
-    }
     private static unsafe void ParallelSwish([ReadOnlyOperand] float* src, float* dst, int length)
     {
         // Shared elementwise grain, as ParallelComputeBound.
@@ -51375,13 +51981,13 @@ public partial class CpuEngine : ITensorLevelEngine
                 {
                     float* s = (float*)pIn + start;
                     float* d = (float*)pOut + start;
-                    SwishBlocked(s, d, count);
+                    Simd.SimdKernels.FusedSwishUnsafe(s, d, count);
                 }
             });
         }
         else
         {
-            SwishBlocked(src, dst, length);
+            Simd.SimdKernels.FusedSwishUnsafe(src, dst, length);
         }
     }
 
@@ -51408,13 +52014,13 @@ public partial class CpuEngine : ITensorLevelEngine
                 {
                     double* s = (double*)pIn + start;
                     double* d = (double*)pOut + start;
-                    SwishBlocked(s, d, count);
+                    Simd.SimdKernels.FusedSwishUnsafe(s, d, count);
                 }
             });
         }
         else
         {
-            SwishBlocked(src, dst, length);
+            Simd.SimdKernels.FusedSwishUnsafe(src, dst, length);
         }
     }
 
@@ -51814,12 +52420,28 @@ public partial class CpuEngine : ITensorLevelEngine
         using var targetDataLease = targets.LeaseReadMemory();
         var targetData = ReadOnlyKernelArray.Of(targetDataLease.Memory);
 
-        for (int b = 0; b < batchSize; b++)
+        T mean;
+        if (typeof(T) == typeof(float))
         {
-            totalLoss = numOps.Add(totalLoss,
-                numOps.FromDouble(ComputeCrossEntropyBatch(numOps, logitData, targetData, b, numClasses, 1, sparse)));
+            double meanF = ComputeCrossEntropyLossFastFloat(
+                (float[])(object)logitData, (float[])(object)targetData, batchSize, numClasses, sparse);
+            mean = numOps.FromDouble(meanF);
         }
-        T mean = numOps.Divide(totalLoss, numOps.FromDouble(batchSize));
+        else if (typeof(T) == typeof(double))
+        {
+            double meanD = ComputeCrossEntropyLossFastDouble(
+                (double[])(object)logitData, (double[])(object)targetData, batchSize, numClasses, sparse);
+            mean = numOps.FromDouble(meanD);
+        }
+        else
+        {
+            for (int b = 0; b < batchSize; b++)
+            {
+                totalLoss = numOps.Add(totalLoss,
+                    numOps.FromDouble(ComputeCrossEntropyBatch(numOps, logitData, targetData, b, numClasses, 1, sparse)));
+            }
+            mean = numOps.Divide(totalLoss, numOps.FromDouble(batchSize));
+        }
         var result = new Tensor<T>(new[] { mean }, [1]);
         DifferentiableOps.RecordBinary("CrossEntropyLoss", result, logitsOrig, targetsOrig,
             BackwardFunctions<T>.CrossEntropyLossBackward);

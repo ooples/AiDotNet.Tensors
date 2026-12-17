@@ -7412,7 +7412,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// came out 17% high. The exponentials stay float; each 8-lane block is widened and summed in double.
         /// </remarks>
         [MethodImpl(HotInline)]
-        internal static unsafe double ExpShiftedSumUnsafe(float* input, float* output, float shift, int length)
+        internal static unsafe double ExpShiftedSumUnsafe([ReadOnlyOperand] float* input, float* output, float shift, int length)
         {
             int i = 0;
             double sum = 0.0;
@@ -9488,6 +9488,695 @@ namespace AiDotNet.Tensors.Engines.Simd
 #endif
             for (; c < cols; c++)
                 output[c] = input[c] - maxVal - logSumExp;
+        }
+
+    #endregion
+
+    #region Fused Swish, Last-Axis Reductions, and Cross-Entropy Row Kernels
+
+        /// <summary>
+        /// Single-pass alias-safe Swish/SiLU: output[i] = input[i] * sigmoid(input[i]).
+        /// Uses 4x-unrolled AVX2+FMA Pade [3,3] sigmoid (max error 1.19e-7).
+        /// </summary>
+        [MethodImpl(HotInline)]
+        internal static unsafe void FusedSwishUnsafe([ReadOnlyOperand] float* input, float* output, int length)
+        {
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (Avx2.IsSupported && Fma.IsSupported && length >= 32)
+            {
+                int simdLen = length & ~31;
+                for (; i < simdLen; i += 32)
+                {
+                    var x0 = Avx.LoadVector256(input + i);
+                    var x1 = Avx.LoadVector256(input + i + 8);
+                    var x2 = Avx.LoadVector256(input + i + 16);
+                    var x3 = Avx.LoadVector256(input + i + 24);
+
+                    Avx.Store(output + i, Avx.Multiply(x0, PadeSigmoid.Sigmoid8(x0)));
+                    Avx.Store(output + i + 8, Avx.Multiply(x1, PadeSigmoid.Sigmoid8(x1)));
+                    Avx.Store(output + i + 16, Avx.Multiply(x2, PadeSigmoid.Sigmoid8(x2)));
+                    Avx.Store(output + i + 24, Avx.Multiply(x3, PadeSigmoid.Sigmoid8(x3)));
+                }
+            }
+            if (Avx2.IsSupported && Fma.IsSupported && length - i >= 8)
+            {
+                int simdLen = i + ((length - i) & ~7);
+                for (; i < simdLen; i += 8)
+                {
+                    var x = Avx.LoadVector256(input + i);
+                    Avx.Store(output + i, Avx.Multiply(x, PadeSigmoid.Sigmoid8(x)));
+                }
+            }
+#endif
+            for (; i < length; i++)
+            {
+                float x = input[i];
+                output[i] = x * PadeSigmoid.Sigmoid(x);
+            }
+        }
+
+        /// <summary>
+        /// Single-pass alias-safe double Swish/SiLU: output[i] = input[i] / (1 + exp(-input[i])).
+        /// Uses 4x-unrolled AVX2+FMA FastExpDouble256.
+        /// </summary>
+        [MethodImpl(HotInline)]
+        internal static unsafe void FusedSwishUnsafe([ReadOnlyOperand] double* input, double* output, int length)
+        {
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (Avx2.IsSupported && Fma.IsSupported && length >= 16)
+            {
+                var one = Vector256.Create(1.0);
+                var negOne = Vector256.Create(-1.0);
+                int simdLen = length & ~15;
+                for (; i < simdLen; i += 16)
+                {
+                    var x0 = Avx.LoadVector256(input + i);
+                    var x1 = Avx.LoadVector256(input + i + 4);
+                    var x2 = Avx.LoadVector256(input + i + 8);
+                    var x3 = Avx.LoadVector256(input + i + 12);
+
+                    Avx.Store(output + i, Avx.Divide(x0, Avx.Add(one, FastExpDouble256(Avx.Multiply(negOne, x0)))));
+                    Avx.Store(output + i + 4, Avx.Divide(x1, Avx.Add(one, FastExpDouble256(Avx.Multiply(negOne, x1)))));
+                    Avx.Store(output + i + 8, Avx.Divide(x2, Avx.Add(one, FastExpDouble256(Avx.Multiply(negOne, x2)))));
+                    Avx.Store(output + i + 12, Avx.Divide(x3, Avx.Add(one, FastExpDouble256(Avx.Multiply(negOne, x3)))));
+                }
+            }
+            if (Avx2.IsSupported && Fma.IsSupported && length - i >= 4)
+            {
+                var one = Vector256.Create(1.0);
+                var negOne = Vector256.Create(-1.0);
+                int simdLen = i + ((length - i) & ~3);
+                for (; i < simdLen; i += 4)
+                {
+                    var x0 = Avx.LoadVector256(input + i);
+                    Avx.Store(output + i, Avx.Divide(x0, Avx.Add(one, FastExpDouble256(Avx.Multiply(negOne, x0)))));
+                }
+            }
+#endif
+            for (; i < length; i++)
+            {
+                double x = input[i];
+                output[i] = x / (1.0 + Math.Exp(-x));
+            }
+        }
+
+        /// <summary>
+        /// Single-threaded SIMD double sum with 4-way Vector256 accumulation.
+        /// </summary>
+        [MethodImpl(HotInline)]
+        internal static unsafe double SumDoubleUnsafeCore([ReadOnlyOperand] double* data, int length)
+        {
+            int i = 0;
+            double sum = 0.0;
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported && length >= 16)
+            {
+                var vsum0 = Vector256<double>.Zero;
+                var vsum1 = Vector256<double>.Zero;
+                var vsum2 = Vector256<double>.Zero;
+                var vsum3 = Vector256<double>.Zero;
+                int simdLen = length & ~15;
+                for (; i < simdLen; i += 16)
+                {
+                    vsum0 = Avx.Add(vsum0, Avx.LoadVector256(data + i));
+                    vsum1 = Avx.Add(vsum1, Avx.LoadVector256(data + i + 4));
+                    vsum2 = Avx.Add(vsum2, Avx.LoadVector256(data + i + 8));
+                    vsum3 = Avx.Add(vsum3, Avx.LoadVector256(data + i + 12));
+                }
+                vsum0 = Avx.Add(Avx.Add(vsum0, vsum1), Avx.Add(vsum2, vsum3));
+                var pair = Sse2.Add(vsum0.GetLower(), vsum0.GetUpper());
+                sum += pair.GetElement(0) + pair.GetElement(1);
+            }
+            if (Avx.IsSupported && length - i >= 4)
+            {
+                var vsum = Vector256<double>.Zero;
+                int simdLen = i + ((length - i) & ~3);
+                for (; i < simdLen; i += 4)
+                {
+                    vsum = Avx.Add(vsum, Avx.LoadVector256(data + i));
+                }
+                var pair = Sse2.Add(vsum.GetLower(), vsum.GetUpper());
+                sum += pair.GetElement(0) + pair.GetElement(1);
+            }
+#endif
+            for (; i < length; i++)
+            {
+                sum += data[i];
+            }
+            return sum;
+        }
+
+        /// <summary>
+        /// NaN-propagating SIMD row maximum for float. Matches scalar ReduceMax semantics:
+        /// returns -Infinity for empty/all -Infinity rows, and NaN if any element is NaN.
+        /// </summary>
+        [MethodImpl(HotInline)]
+        internal static unsafe float MaxRowFloatUnsafe([ReadOnlyOperand] float* src, int length)
+        {
+            int i = 0;
+            float maxVal = float.NegativeInfinity;
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported && length >= 32)
+            {
+                var vmax0 = Vector256.Create(float.NegativeInfinity);
+                var vmax1 = vmax0;
+                var vmax2 = vmax0;
+                var vmax3 = vmax0;
+                var vnan = Vector256<float>.Zero;
+                int simdLen = length & ~31;
+                for (; i < simdLen; i += 32)
+                {
+                    var v0 = Avx.LoadVector256(src + i);
+                    var v1 = Avx.LoadVector256(src + i + 8);
+                    var v2 = Avx.LoadVector256(src + i + 16);
+                    var v3 = Avx.LoadVector256(src + i + 24);
+                    vmax0 = Avx.Max(vmax0, v0);
+                    vmax1 = Avx.Max(vmax1, v1);
+                    vmax2 = Avx.Max(vmax2, v2);
+                    vmax3 = Avx.Max(vmax3, v3);
+                    var n01 = Avx.Or(
+                        Avx.Compare(v0, v0, FloatComparisonMode.UnorderedNonSignaling),
+                        Avx.Compare(v1, v1, FloatComparisonMode.UnorderedNonSignaling));
+                    var n23 = Avx.Or(
+                        Avx.Compare(v2, v2, FloatComparisonMode.UnorderedNonSignaling),
+                        Avx.Compare(v3, v3, FloatComparisonMode.UnorderedNonSignaling));
+                    vnan = Avx.Or(vnan, Avx.Or(n01, n23));
+                }
+                if (Avx.MoveMask(vnan) != 0)
+                    return float.NaN;
+                vmax0 = Avx.Max(Avx.Max(vmax0, vmax1), Avx.Max(vmax2, vmax3));
+                maxVal = HorizontalMax(vmax0);
+            }
+            if (Avx.IsSupported && length - i >= 8)
+            {
+                var vmax = Vector256.Create(maxVal);
+                var vnan = Vector256<float>.Zero;
+                int simdLen = i + ((length - i) & ~7);
+                for (; i < simdLen; i += 8)
+                {
+                    var v = Avx.LoadVector256(src + i);
+                    vmax = Avx.Max(vmax, v);
+                    vnan = Avx.Or(vnan, Avx.Compare(v, v, FloatComparisonMode.UnorderedNonSignaling));
+                }
+                if (Avx.MoveMask(vnan) != 0)
+                    return float.NaN;
+                maxVal = HorizontalMax(vmax);
+            }
+#endif
+            for (; i < length; i++)
+            {
+                float v = src[i];
+                if (v > maxVal || (float.IsNaN(v) && !float.IsNaN(maxVal)))
+                    maxVal = v;
+            }
+            return maxVal;
+        }
+
+        /// <summary>
+        /// NaN-propagating SIMD row maximum + first-occurrence absolute index for float.
+        /// Matches scalar ReduceMax semantics exactly: -1 if all -Infinity, first NaN index on NaN,
+        /// and first index on ties.
+        /// </summary>
+        [MethodImpl(HotInline)]
+        internal static unsafe float MaxRowWithIndexFloatUnsafe([ReadOnlyOperand] float* src, int length, int baseOffset, out int maxIdx)
+        {
+            float maxVal = MaxRowFloatUnsafe(src, length);
+            if (float.IsNaN(maxVal))
+            {
+                for (int i = 0; i < length; i++)
+                {
+                    if (float.IsNaN(src[i]))
+                    {
+                        maxIdx = baseOffset + i;
+                        return float.NaN;
+                    }
+                }
+                maxIdx = -1;
+                return float.NaN;
+            }
+            if (float.IsNegativeInfinity(maxVal))
+            {
+                maxIdx = -1;
+                return float.NegativeInfinity;
+            }
+
+            int idx = 0;
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported && length >= 8)
+            {
+                var vMax = Vector256.Create(maxVal);
+                int simdLen = length & ~7;
+                for (; idx < simdLen; idx += 8)
+                {
+                    var cmp = Avx.Compare(Avx.LoadVector256(src + idx), vMax, FloatComparisonMode.OrderedEqualNonSignaling);
+                    int mask = Avx.MoveMask(cmp);
+                    if (mask != 0)
+                    {
+                        maxIdx = baseOffset + idx + System.Numerics.BitOperations.TrailingZeroCount((uint)mask);
+                        return maxVal;
+                    }
+                }
+            }
+#endif
+            for (; idx < length; idx++)
+            {
+                if (src[idx] == maxVal)
+                {
+                    maxIdx = baseOffset + idx;
+                    return maxVal;
+                }
+            }
+            maxIdx = -1;
+            return maxVal;
+        }
+
+        /// <summary>
+        /// NaN-propagating SIMD row maximum for double.
+        /// </summary>
+        [MethodImpl(HotInline)]
+        internal static unsafe double MaxRowDoubleUnsafe([ReadOnlyOperand] double* src, int length)
+        {
+            int i = 0;
+            double maxVal = double.NegativeInfinity;
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported && length >= 16)
+            {
+                var vmax0 = Vector256.Create(double.NegativeInfinity);
+                var vmax1 = vmax0;
+                var vmax2 = vmax0;
+                var vmax3 = vmax0;
+                var vnan = Vector256<double>.Zero;
+                int simdLen = length & ~15;
+                for (; i < simdLen; i += 16)
+                {
+                    var v0 = Avx.LoadVector256(src + i);
+                    var v1 = Avx.LoadVector256(src + i + 4);
+                    var v2 = Avx.LoadVector256(src + i + 8);
+                    var v3 = Avx.LoadVector256(src + i + 12);
+                    vmax0 = Avx.Max(vmax0, v0);
+                    vmax1 = Avx.Max(vmax1, v1);
+                    vmax2 = Avx.Max(vmax2, v2);
+                    vmax3 = Avx.Max(vmax3, v3);
+                    var n01 = Avx.Or(
+                        Avx.Compare(v0, v0, FloatComparisonMode.UnorderedNonSignaling),
+                        Avx.Compare(v1, v1, FloatComparisonMode.UnorderedNonSignaling));
+                    var n23 = Avx.Or(
+                        Avx.Compare(v2, v2, FloatComparisonMode.UnorderedNonSignaling),
+                        Avx.Compare(v3, v3, FloatComparisonMode.UnorderedNonSignaling));
+                    vnan = Avx.Or(vnan, Avx.Or(n01, n23));
+                }
+                if (Avx.MoveMask(vnan) != 0)
+                    return double.NaN;
+                vmax0 = Avx.Max(Avx.Max(vmax0, vmax1), Avx.Max(vmax2, vmax3));
+                var pair = Sse2.Max(vmax0.GetLower(), vmax0.GetUpper());
+                maxVal = Math.Max(pair.GetElement(0), pair.GetElement(1));
+            }
+            if (Avx.IsSupported && length - i >= 4)
+            {
+                var vmax = Vector256.Create(maxVal);
+                var vnan = Vector256<double>.Zero;
+                int simdLen = i + ((length - i) & ~3);
+                for (; i < simdLen; i += 4)
+                {
+                    var v = Avx.LoadVector256(src + i);
+                    vmax = Avx.Max(vmax, v);
+                    vnan = Avx.Or(vnan, Avx.Compare(v, v, FloatComparisonMode.UnorderedNonSignaling));
+                }
+                if (Avx.MoveMask(vnan) != 0)
+                    return double.NaN;
+                var pair = Sse2.Max(vmax.GetLower(), vmax.GetUpper());
+                maxVal = Math.Max(pair.GetElement(0), pair.GetElement(1));
+            }
+#endif
+            for (; i < length; i++)
+            {
+                double v = src[i];
+                if (v > maxVal || (double.IsNaN(v) && !double.IsNaN(maxVal)))
+                    maxVal = v;
+            }
+            return maxVal;
+        }
+
+        /// <summary>
+        /// NaN-propagating SIMD row maximum + first-occurrence absolute index for double.
+        /// </summary>
+        [MethodImpl(HotInline)]
+        internal static unsafe double MaxRowWithIndexDoubleUnsafe([ReadOnlyOperand] double* src, int length, int baseOffset, out int maxIdx)
+        {
+            double maxVal = MaxRowDoubleUnsafe(src, length);
+            if (double.IsNaN(maxVal))
+            {
+                for (int i = 0; i < length; i++)
+                {
+                    if (double.IsNaN(src[i]))
+                    {
+                        maxIdx = baseOffset + i;
+                        return double.NaN;
+                    }
+                }
+                maxIdx = -1;
+                return double.NaN;
+            }
+            if (double.IsNegativeInfinity(maxVal))
+            {
+                maxIdx = -1;
+                return double.NegativeInfinity;
+            }
+
+            int idx = 0;
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported && length >= 4)
+            {
+                var vMax = Vector256.Create(maxVal);
+                int simdLen = length & ~3;
+                for (; idx < simdLen; idx += 4)
+                {
+                    var cmp = Avx.Compare(Avx.LoadVector256(src + idx), vMax, FloatComparisonMode.OrderedEqualNonSignaling);
+                    int mask = Avx.MoveMask(cmp);
+                    if (mask != 0)
+                    {
+                        maxIdx = baseOffset + idx + System.Numerics.BitOperations.TrailingZeroCount((uint)mask);
+                        return maxVal;
+                    }
+                }
+            }
+#endif
+            for (; idx < length; idx++)
+            {
+                if (src[idx] == maxVal)
+                {
+                    maxIdx = baseOffset + idx;
+                    return maxVal;
+                }
+            }
+            maxIdx = -1;
+            return maxVal;
+        }
+
+        /// <summary>
+        /// Zero-allocation SIMD log-sum-exp for a float logit row with FP64 sum accumulation
+        /// (prevents float32 ULP drift on large-vocabulary rows).
+        /// </summary>
+        [MethodImpl(HotInline)]
+        internal static unsafe double CrossEntropyLogSumExpFloat([ReadOnlyOperand] float* logits, int length)
+        {
+            float maxVal = MaxRowFloatUnsafe(logits, length);
+            double sumExp = 0.0;
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (Avx2.IsSupported && Fma.IsSupported && length >= 16)
+            {
+                var vMax = Vector256.Create(maxVal);
+                var acc0 = Vector256<double>.Zero;
+                var acc1 = Vector256<double>.Zero;
+                int simdLen = length & ~7;
+                for (; i < simdLen; i += 8)
+                {
+                    var e = FastExp256(Avx.Subtract(Avx.LoadVector256(logits + i), vMax));
+                    acc0 = Avx.Add(acc0, Avx.ConvertToVector256Double(e.GetLower()));
+                    acc1 = Avx.Add(acc1, Avx.ConvertToVector256Double(e.GetUpper()));
+                }
+                var acc = Avx.Add(acc0, acc1);
+                var pair = Sse2.Add(acc.GetLower(), acc.GetUpper());
+                sumExp = pair.GetElement(0) + pair.GetElement(1);
+            }
+#endif
+            for (; i < length; i++)
+            {
+                sumExp += Math.Exp((double)logits[i] - maxVal);
+            }
+            return maxVal + Math.Log(sumExp);
+        }
+
+        /// <summary>
+        /// Zero-allocation SIMD log-sum-exp for a double logit row.
+        /// </summary>
+        [MethodImpl(HotInline)]
+        internal static unsafe double CrossEntropyLogSumExpDouble([ReadOnlyOperand] double* logits, int length)
+        {
+            double maxVal = MaxRowDoubleUnsafe(logits, length);
+            double sumExp = 0.0;
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (Avx2.IsSupported && Fma.IsSupported && length >= 16)
+            {
+                var vMax = Vector256.Create(maxVal);
+                var acc0 = Vector256<double>.Zero;
+                var acc1 = Vector256<double>.Zero;
+                var acc2 = Vector256<double>.Zero;
+                var acc3 = Vector256<double>.Zero;
+                int simdLen = length & ~15;
+                for (; i < simdLen; i += 16)
+                {
+                    acc0 = Avx.Add(acc0, FastExpDouble256(Avx.Subtract(Avx.LoadVector256(logits + i), vMax)));
+                    acc1 = Avx.Add(acc1, FastExpDouble256(Avx.Subtract(Avx.LoadVector256(logits + i + 4), vMax)));
+                    acc2 = Avx.Add(acc2, FastExpDouble256(Avx.Subtract(Avx.LoadVector256(logits + i + 8), vMax)));
+                    acc3 = Avx.Add(acc3, FastExpDouble256(Avx.Subtract(Avx.LoadVector256(logits + i + 12), vMax)));
+                }
+                var acc = Avx.Add(Avx.Add(acc0, acc1), Avx.Add(acc2, acc3));
+                var pair = Sse2.Add(acc.GetLower(), acc.GetUpper());
+                sumExp = pair.GetElement(0) + pair.GetElement(1);
+            }
+            if (Avx2.IsSupported && Fma.IsSupported && length - i >= 4)
+            {
+                var vMax = Vector256.Create(maxVal);
+                var acc = Vector256<double>.Zero;
+                int simdLen = i + ((length - i) & ~3);
+                for (; i < simdLen; i += 4)
+                {
+                    acc = Avx.Add(acc, FastExpDouble256(Avx.Subtract(Avx.LoadVector256(logits + i), vMax)));
+                }
+                var pair = Sse2.Add(acc.GetLower(), acc.GetUpper());
+                sumExp += pair.GetElement(0) + pair.GetElement(1);
+            }
+#endif
+            for (; i < length; i++)
+            {
+                sumExp += Math.Exp(logits[i] - maxVal);
+            }
+            return maxVal + Math.Log(sumExp);
+        }
+
+        /// <summary>
+        /// Zero-allocation SIMD cross-entropy backward for a single contiguous float row.
+        /// Stages unnormalized exp(logits - max) directly in <paramref name="grad"/>, eliminating
+        /// per-row temporary buffer allocations.
+        /// </summary>
+        [MethodImpl(HotInline)]
+        internal static unsafe void CrossEntropyBackwardRowFloat(
+            [ReadOnlyOperand] float* logits,
+            [ReadOnlyOperand] float* targets,
+            float* grad,
+            int length,
+            int sparseTarget,
+            bool sparse,
+            float scale)
+        {
+            float maxVal = MaxRowFloatUnsafe(logits, length);
+            double sumExp = ExpShiftedSumUnsafe(logits, grad, maxVal, length);
+            float invSumScale = (float)(scale / sumExp);
+
+            int i = 0;
+            if (sparse)
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported && length >= 32)
+                {
+                    var vScale = Vector256.Create(invSumScale);
+                    int simdLen = length & ~31;
+                    for (; i < simdLen; i += 32)
+                    {
+                        Avx.Store(grad + i, Avx.Multiply(Avx.LoadVector256(grad + i), vScale));
+                        Avx.Store(grad + i + 8, Avx.Multiply(Avx.LoadVector256(grad + i + 8), vScale));
+                        Avx.Store(grad + i + 16, Avx.Multiply(Avx.LoadVector256(grad + i + 16), vScale));
+                        Avx.Store(grad + i + 24, Avx.Multiply(Avx.LoadVector256(grad + i + 24), vScale));
+                    }
+                }
+                if (Avx.IsSupported && length - i >= 8)
+                {
+                    var vScale = Vector256.Create(invSumScale);
+                    int simdLen = i + ((length - i) & ~7);
+                    for (; i < simdLen; i += 8)
+                    {
+                        Avx.Store(grad + i, Avx.Multiply(Avx.LoadVector256(grad + i), vScale));
+                    }
+                }
+#endif
+                for (; i < length; i++)
+                    grad[i] *= invSumScale;
+                grad[sparseTarget] -= scale;
+            }
+            else
+            {
+#if NET5_0_OR_GREATER
+                if (Avx2.IsSupported && Fma.IsSupported && length >= 32)
+                {
+                    var vInvScale = Vector256.Create(invSumScale);
+                    var vNegScale = Vector256.Create(-scale);
+                    int simdLen = length & ~31;
+                    for (; i < simdLen; i += 32)
+                    {
+                        var g0 = Avx.Multiply(Avx.LoadVector256(grad + i), vInvScale);
+                        var g1 = Avx.Multiply(Avx.LoadVector256(grad + i + 8), vInvScale);
+                        var g2 = Avx.Multiply(Avx.LoadVector256(grad + i + 16), vInvScale);
+                        var g3 = Avx.Multiply(Avx.LoadVector256(grad + i + 24), vInvScale);
+                        Avx.Store(grad + i, Fma.MultiplyAdd(Avx.LoadVector256(targets + i), vNegScale, g0));
+                        Avx.Store(grad + i + 8, Fma.MultiplyAdd(Avx.LoadVector256(targets + i + 8), vNegScale, g1));
+                        Avx.Store(grad + i + 16, Fma.MultiplyAdd(Avx.LoadVector256(targets + i + 16), vNegScale, g2));
+                        Avx.Store(grad + i + 24, Fma.MultiplyAdd(Avx.LoadVector256(targets + i + 24), vNegScale, g3));
+                    }
+                }
+                if (Avx2.IsSupported && Fma.IsSupported && length - i >= 8)
+                {
+                    var vInvScale = Vector256.Create(invSumScale);
+                    var vNegScale = Vector256.Create(-scale);
+                    int simdLen = i + ((length - i) & ~7);
+                    for (; i < simdLen; i += 8)
+                    {
+                        var g0 = Avx.Multiply(Avx.LoadVector256(grad + i), vInvScale);
+                        Avx.Store(grad + i, Fma.MultiplyAdd(Avx.LoadVector256(targets + i), vNegScale, g0));
+                    }
+                }
+#endif
+                for (; i < length; i++)
+                    grad[i] = grad[i] * invSumScale - targets[i] * scale;
+            }
+        }
+
+        /// <summary>
+        /// Zero-allocation SIMD cross-entropy backward for a single contiguous double row.
+        /// </summary>
+        [MethodImpl(HotInline)]
+        internal static unsafe void CrossEntropyBackwardRowDouble(
+            [ReadOnlyOperand] double* logits,
+            [ReadOnlyOperand] double* targets,
+            double* grad,
+            int length,
+            int sparseTarget,
+            bool sparse,
+            double scale)
+        {
+            double maxVal = MaxRowDoubleUnsafe(logits, length);
+            double sumExp = 0.0;
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (Avx2.IsSupported && Fma.IsSupported && length >= 16)
+            {
+                var vMax = Vector256.Create(maxVal);
+                var acc0 = Vector256<double>.Zero;
+                var acc1 = Vector256<double>.Zero;
+                var acc2 = Vector256<double>.Zero;
+                var acc3 = Vector256<double>.Zero;
+                int simdLen = length & ~15;
+                for (; i < simdLen; i += 16)
+                {
+                    var e0 = FastExpDouble256(Avx.Subtract(Avx.LoadVector256(logits + i), vMax));
+                    var e1 = FastExpDouble256(Avx.Subtract(Avx.LoadVector256(logits + i + 4), vMax));
+                    var e2 = FastExpDouble256(Avx.Subtract(Avx.LoadVector256(logits + i + 8), vMax));
+                    var e3 = FastExpDouble256(Avx.Subtract(Avx.LoadVector256(logits + i + 12), vMax));
+                    Avx.Store(grad + i, e0);
+                    Avx.Store(grad + i + 4, e1);
+                    Avx.Store(grad + i + 8, e2);
+                    Avx.Store(grad + i + 12, e3);
+                    acc0 = Avx.Add(acc0, e0);
+                    acc1 = Avx.Add(acc1, e1);
+                    acc2 = Avx.Add(acc2, e2);
+                    acc3 = Avx.Add(acc3, e3);
+                }
+                var acc = Avx.Add(Avx.Add(acc0, acc1), Avx.Add(acc2, acc3));
+                var pair = Sse2.Add(acc.GetLower(), acc.GetUpper());
+                sumExp = pair.GetElement(0) + pair.GetElement(1);
+            }
+            if (Avx2.IsSupported && Fma.IsSupported && length - i >= 4)
+            {
+                var vMax = Vector256.Create(maxVal);
+                var acc = Vector256<double>.Zero;
+                int simdLen = i + ((length - i) & ~3);
+                for (; i < simdLen; i += 4)
+                {
+                    var e0 = FastExpDouble256(Avx.Subtract(Avx.LoadVector256(logits + i), vMax));
+                    Avx.Store(grad + i, e0);
+                    acc = Avx.Add(acc, e0);
+                }
+                var pair = Sse2.Add(acc.GetLower(), acc.GetUpper());
+                sumExp += pair.GetElement(0) + pair.GetElement(1);
+            }
+#endif
+            for (; i < length; i++)
+            {
+                double e = Math.Exp(logits[i] - maxVal);
+                grad[i] = e;
+                sumExp += e;
+            }
+
+            double invSumScale = scale / sumExp;
+            i = 0;
+            if (sparse)
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported && length >= 16)
+                {
+                    var vScale = Vector256.Create(invSumScale);
+                    int simdLen = length & ~15;
+                    for (; i < simdLen; i += 16)
+                    {
+                        Avx.Store(grad + i, Avx.Multiply(Avx.LoadVector256(grad + i), vScale));
+                        Avx.Store(grad + i + 4, Avx.Multiply(Avx.LoadVector256(grad + i + 4), vScale));
+                        Avx.Store(grad + i + 8, Avx.Multiply(Avx.LoadVector256(grad + i + 8), vScale));
+                        Avx.Store(grad + i + 12, Avx.Multiply(Avx.LoadVector256(grad + i + 12), vScale));
+                    }
+                }
+                if (Avx.IsSupported && length - i >= 4)
+                {
+                    var vScale = Vector256.Create(invSumScale);
+                    int simdLen = i + ((length - i) & ~3);
+                    for (; i < simdLen; i += 4)
+                    {
+                        Avx.Store(grad + i, Avx.Multiply(Avx.LoadVector256(grad + i), vScale));
+                    }
+                }
+#endif
+                for (; i < length; i++)
+                    grad[i] *= invSumScale;
+                grad[sparseTarget] -= scale;
+            }
+            else
+            {
+#if NET5_0_OR_GREATER
+                if (Avx2.IsSupported && Fma.IsSupported && length >= 16)
+                {
+                    var vInvScale = Vector256.Create(invSumScale);
+                    var vNegScale = Vector256.Create(-scale);
+                    int simdLen = length & ~15;
+                    for (; i < simdLen; i += 16)
+                    {
+                        var g0 = Avx.Multiply(Avx.LoadVector256(grad + i), vInvScale);
+                        var g1 = Avx.Multiply(Avx.LoadVector256(grad + i + 4), vInvScale);
+                        var g2 = Avx.Multiply(Avx.LoadVector256(grad + i + 8), vInvScale);
+                        var g3 = Avx.Multiply(Avx.LoadVector256(grad + i + 12), vInvScale);
+                        Avx.Store(grad + i, Fma.MultiplyAdd(Avx.LoadVector256(targets + i), vNegScale, g0));
+                        Avx.Store(grad + i + 4, Fma.MultiplyAdd(Avx.LoadVector256(targets + i + 4), vNegScale, g1));
+                        Avx.Store(grad + i + 8, Fma.MultiplyAdd(Avx.LoadVector256(targets + i + 8), vNegScale, g2));
+                        Avx.Store(grad + i + 12, Fma.MultiplyAdd(Avx.LoadVector256(targets + i + 12), vNegScale, g3));
+                    }
+                }
+                if (Avx2.IsSupported && Fma.IsSupported && length - i >= 4)
+                {
+                    var vInvScale = Vector256.Create(invSumScale);
+                    var vNegScale = Vector256.Create(-scale);
+                    int simdLen = i + ((length - i) & ~3);
+                    for (; i < simdLen; i += 4)
+                    {
+                        var g0 = Avx.Multiply(Avx.LoadVector256(grad + i), vInvScale);
+                        Avx.Store(grad + i, Fma.MultiplyAdd(Avx.LoadVector256(targets + i), vNegScale, g0));
+                    }
+                }
+#endif
+                for (; i < length; i++)
+                    grad[i] = grad[i] * invSumScale - targets[i] * scale;
+            }
         }
 
     #endregion
