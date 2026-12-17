@@ -61,6 +61,98 @@ public sealed class GemmMathPolicyGraphTests
         }
     }
 
+    // The policy tests check graph retirement, not first-use behaviour (FirstGemmOfAFreshBackend_InsideACapture covers
+    // that): the shape runs eagerly in each math mode first, as an inference step's warmup would, so a per-shape kernel
+    // build or tuning decision cannot land inside their captures.
+    private static void WarmUp(CudaBackend backend, IGpuBuffer a, IGpuBuffer b, IGpuBuffer c)
+    {
+        bool previous = CudaDispatchPolicy.AllowTF32;
+        try
+        {
+            CudaDispatchPolicy.AllowTF32 = false;
+            backend.Gemm(a, b, c, M, N, K);
+            CudaDispatchPolicy.AllowTF32 = true;
+            backend.Gemm(a, b, c, M, N, K);
+            backend.Synchronize();
+        }
+        finally
+        {
+            CudaDispatchPolicy.AllowTF32 = previous;
+        }
+    }
+
+    // The library itself creates the cuBLAS state before a capture begins: the first GEMM of a fresh backend, issued
+    // inside a capture (through the backend's own capture and through a raw CudaGraphScope), records and replays
+    // like an eager GEMM, in either math mode. It used to fail with an internal cuBLAS error (cublasCreate inside the
+    // capture) and invalidate the capture.
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FirstGemmOfAFreshBackend_InsideACapture_RecordsAndReplays(bool tf32)
+    {
+        bool previousTf32 = CudaDispatchPolicy.AllowTF32;
+        bool? previousDeterminism = BlasProvider.GetThreadLocalDeterministicMode();
+        try
+        {
+            BlasProvider.SetThreadLocalDeterministicMode(false);
+            CudaDispatchPolicy.AllowTF32 = tf32;
+            float[] hostA = Values(M * K, 1), hostB = Values(K * N, 2);
+            using (var backend = RequireAmpereBackend())
+            {
+                using var a = backend.AllocateBuffer(hostA);
+                using var b = backend.AllocateBuffer(hostB);
+                using var c = backend.AllocateBuffer(M * N);
+                IntPtr graph = backend.CaptureGraph(() => backend.Gemm(a, b, c, M, N, K));
+                Assert.True(graph != IntPtr.Zero, "capture failed: " + ((IGpuGraphCapture)backend).LastCaptureFailure);
+                try
+                {
+                    backend.LaunchCapturedGraph(graph);
+                    float[] replayed = backend.DownloadBuffer(c);
+                    using var eager = backend.AllocateBuffer(M * N);
+                    backend.Gemm(a, b, eager, M, N, K);
+                    AssertClose(backend.DownloadBuffer(eager), replayed);
+                }
+                finally
+                {
+                    backend.DestroyCapturedGraph(graph);
+                }
+            }
+            using (var backend = RequireAmpereBackend())
+            {
+                using var a = backend.AllocateBuffer(hostA);
+                using var b = backend.AllocateBuffer(hostB);
+                using var c = backend.AllocateBuffer(M * N);
+                using var scope = new CudaGraphScope(backend, backend.DefaultStream.Handle);
+                Skip.IfNot(scope.IsSupported, "CUDA graph capture is unavailable on this driver.");
+                scope.BeginCapture();
+                try { backend.Gemm(a, b, c, M, N, K); }
+                finally { scope.EndCapture(); }
+                scope.Replay();
+                float[] replayed = backend.DownloadBuffer(c);
+                using var eager = backend.AllocateBuffer(M * N);
+                backend.Gemm(a, b, eager, M, N, K);
+                AssertClose(backend.DownloadBuffer(eager), replayed);
+            }
+        }
+        finally
+        {
+            CudaDispatchPolicy.AllowTF32 = previousTf32;
+            BlasProvider.SetThreadLocalDeterministicMode(previousDeterminism);
+        }
+    }
+
+    private static void AssertClose(float[] expected, float[] actual)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        double largest = 1e-30, worst = 0;
+        for (int i = 0; i < expected.Length; i++)
+        {
+            largest = Math.Max(largest, Math.Abs(expected[i]));
+            worst = Math.Max(worst, Math.Abs((double)actual[i] - expected[i]));
+        }
+        Assert.True(worst / largest <= 1e-4, $"replay differs from the eager GEMM by {worst / largest:G3}");
+    }
+
     [SkippableFact]
     public void RunInGemmMathMode_PinsTheMode_WhateverTheLivePolicy()
     {
@@ -90,6 +182,7 @@ public sealed class GemmMathPolicyGraphTests
             using var a = backend.AllocateBuffer(Values(M * K, 1));
             using var b = backend.AllocateBuffer(Values(K * N, 2));
             using var c = backend.AllocateBuffer(M * N);
+            WarmUp(backend, a, b, c);
 
             IntPtr tf32Graph = backend.CaptureGraph(() => backend.Gemm(a, b, c, M, N, K));
             Skip.If(tf32Graph == IntPtr.Zero, "CUDA graph capture is unavailable: " + ((IGpuGraphCapture)backend).LastCaptureFailure);
@@ -127,6 +220,7 @@ public sealed class GemmMathPolicyGraphTests
             using var a = backend.AllocateBuffer(Values(M * K, 1));
             using var b = backend.AllocateBuffer(Values(K * N, 2));
             using var c = backend.AllocateBuffer(M * N);
+            WarmUp(backend, a, b, c);
             IntPtr stream = backend.DefaultStream.Handle;
 
             using (var scope = new CudaGraphScope(backend, stream))

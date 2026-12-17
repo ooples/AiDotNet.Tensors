@@ -124,6 +124,9 @@ public sealed class CudaGraphScope : IDisposable
         // Clean up any previous graph
         CleanupGraph();
 
+        // Library state a captured GEMM would otherwise create lazily (an allocation, which invalidates the capture).
+        CudaBackend.PrepareForExternalCapture(Backend);
+
         var result = CudaNativeBindings.cuStreamBeginCapture(
             // Thread-local: other threads' engines share the device context and must keep working during capture.
             _stream, CudaNativeBindings.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);

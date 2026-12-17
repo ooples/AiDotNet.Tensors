@@ -7705,10 +7705,32 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     {
         EnsureContextCurrent();
         CuBlasNative.CheckCublasStatus(CuBlasNative.cublasCreate(out var h), "cublasCreate(per-thread)");
+        IGpuBuffer? workspace = null;
+        IGpuBuffer? skinnyCounters = null;
+        try
+        {
+            return CreateThreadCublas(h, ref workspace, ref skinnyCounters);
+        }
+        catch
+        {
+            // Registered only once every allocation succeeded, so nothing else would free these: release them here.
+            skinnyCounters?.Dispose();
+            workspace?.Dispose();
+            // Not on a context the GPU circuit breaker gave up on (a native call there can fail or block): the handle
+            // then leaks until process exit, as Dispose accepts for such a context.
+            if (!AiDotNetEngine.GpuCircuitBroken)
+                lock (CaptureGateFor(_cudaContext)) CuBlasNative.cublasDestroy(h);   // synchronizes the device
+            throw;
+        }
+    }
+
+    // The rest of CreateThreadCublas, after cublasCreate: every allocation is reported through the refs so the caller
+    // can release it if a later step throws.
+    private ThreadCublas CreateThreadCublas(IntPtr h, ref IGpuBuffer? workspace, ref IGpuBuffer? skinnyCounters)
+    {
         CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetStream(h, _stream), "cublasSetStream(per-thread)");
         int initMode = ResolveDesiredGemmMathMode();
         CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetMathMode(h, initMode), "cublasSetMathMode(per-thread)");
-        IGpuBuffer? workspace = null;
         try
         {
             // AIDOTNET_CUBLAS_WORKSPACE=0: kill switch back to cuBLAS's internal allocator (and per-slice capture GEMMs).
@@ -7736,7 +7758,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         // Zeroed: skinny_gemm_tn requires every counter at zero between launches (its last block resets one). The sized
         // allocation zero-fills on the device; uploading a zero array was a host-to-device transfer counted against
         // whichever op first used cuBLAS on this thread (a residency scope saw it as that op leaving the device).
-        IGpuBuffer? skinnyCounters = workspace is null ? null : AllocateBuffer(SkinnyCounterSlots);
+        skinnyCounters = workspace is null ? null : AllocateBuffer(SkinnyCounterSlots);
         var created = new ThreadCublas
         {
             Handle = h, ActiveMathMode = initMode, Stream = _stream, Workspace = workspace, SkinnyCounters = skinnyCounters,
