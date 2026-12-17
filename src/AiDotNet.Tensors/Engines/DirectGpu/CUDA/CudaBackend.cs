@@ -1722,6 +1722,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         {
             // Optional P2 serving kernel; its public call degrades gracefully.
         }
+        CompileServingDecodeModule(device);
+        CompileQuantizedGemvModule(device);
         _attentionModule = CompileKernelModule(device, CudaAttentionKernels.GetSource(), "attention_kernels", CudaAttentionKernels.GetKernelNames());
         CompileFusedAttentionModule(device);   // #1141: optional; on failure the engine keeps its other attention paths
         _fftModule = CompileKernelModule(device, Kernels.CudaFFTKernels.GetSource(), "fft_kernels", Kernels.CudaFFTKernels.GetKernelNames());
@@ -3417,7 +3419,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     private void GemmIncumbent(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int M, int N, int K, float alpha, float beta)
     {
         using var _ = PushContext();
-        if (TrySkinnyGemm(A, B, C, M, N, K, transB: false, alpha, beta)
+        if (TryServingDecodeGemv(A, B, C, M, N, K, transB: false, alpha, beta)
+            || TrySkinnyGemm(A, B, C, M, N, K, transB: false, alpha, beta)
             || TrySmallGemm(A, B, C, M, N, K, transA: false, transB: false, alpha, beta))
         {
             System.Threading.Volatile.Write(ref _lastGemmDispatchPath, (int)CudaGemmDispatchPath.NarrowGemm);
@@ -3471,6 +3474,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // MatMulTransposed after the declared GEMM slot: the narrow kernels, then cuBLAS. The slot's reference for this layout.
     private void MatMulTransposedIncumbent(IGpuBuffer A, IGpuBuffer B, IGpuBuffer C, int M, int N, int K, float alpha, float beta)
     {
+        if (!GemmAutocastActive && TryServingDecodeGemv(A, B, C, M, N, K, transB: true, alpha, beta)) return;
         if (!GemmAutocastActive && TrySkinnyGemm(A, B, C, M, N, K, transB: true, alpha, beta)) return;
         if (!GemmAutocastActive && TrySmallGemm(A, B, C, M, N, K, transA: false, transB: true, alpha, beta)) return;
 
@@ -4221,7 +4225,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     /// <summary>The cuBLASLt GEMM of <see cref="TryLtMatmulColumnMajor"/> itself.</summary>
     private bool TryLtMatmulCore(bool transA, bool transB, int m, int n, int k,
-        IntPtr a, int lda, IntPtr b, int ldb, IntPtr d, int ldd, float alpha, float beta, int autocastCompute = -1)
+        IntPtr a, int lda, IntPtr b, int ldb, IntPtr d, int ldd, float alpha, float beta,
+        int autocastCompute = -1, int inputType = CuBlasNative.CUDA_R_32F)
     {
         // cuBLASLt is part of cuBLAS: a caller that opted out of it (TensorCodecOptions.UseCublas) gets the generated kernels.
         if (!UsesCublas || !CurrentCublasHasWorkspace) return false;
@@ -4229,14 +4234,21 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (lt is null || _threadCublas?.Value?.Workspace is not { } workspace) return false;
         // The classic handle's fp32 mode: TF32 tensor cores where the init chose them (Ampere+) unless determinism
         // asks for strict fp32, which is what PEDANTIC gives the classic handle.
-        // Under matmul autocast the scope's compute type (CUBLAS_COMPUTE_32F_FAST_16F / _16BF).
+        // Under matmul autocast the scope's compute type (CUBLAS_COMPUTE_32F_FAST_16F / _16BF), or CUBLAS_COMPUTE_32F
+        // when operands were cast to 16-bit (CUDA_R_16BF / CUDA_R_16F) with FP32 accumulation.
         // An autocast route passes the compute type of the state it read (autocastCompute), not a second read of it.
         if (autocastCompute < 0) autocastCompute = GemmAutocastComputeType;
         var compute = autocastCompute is int autocast and not 0 ? (CublasComputeType)autocast
             : ResolveDesiredGemmMathMode() == CuBlasNative.CUBLAS_TF32_TENSOR_OP_MATH
                 ? CublasComputeType.Float32FastTf32 : CublasComputeType.Float32;
+        var ltInputType = inputType switch
+        {
+            CuBlasNative.CUDA_R_16BF => CublasDataType.BFloat16,
+            CuBlasNative.CUDA_R_16F => CublasDataType.Float16,
+            _ => CublasDataType.Float32,
+        };
         return lt.TryMatmulColumnMajor(transA, transB, m, n, k, a, lda, b, ldb, d, ldd, alpha, beta, compute,
-            workspace.Handle, (ulong)CublasWorkspaceFloats * sizeof(float), _stream) == CublasStatus.Success;
+            workspace.Handle, (ulong)CublasWorkspaceFloats * sizeof(float), _stream, ltInputType) == CublasStatus.Success;
     }
 
     /// <summary>One FP32 cuBLASLt GEMM (D = op(A) op(B), column-major) through <paramref name="lt"/>, for tests.</summary>
@@ -4480,6 +4492,22 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         GpuKernelGuards.Capacity(activations, (long)M * K, nameof(activations), nameof(DequantGemmInt8));
         GpuKernelGuards.Capacity(weightsInt8, (long)K * N, nameof(weightsInt8), nameof(DequantGemmInt8));
         GpuKernelGuards.Capacity(scales, scaleCount, nameof(scales), nameof(DequantGemmInt8));
+        if (QuantizedGemvKernelsEnabled && _quantizedGemvModule != IntPtr.Zero
+            && M >= 1 && M <= QuantizedGemvMaxM && K >= QuantizedGemvMinKForNN)
+        {
+            var fastOutput = AllocateBuffer(M * N);
+            try
+            {
+                if (TryDequantGemvInt8NN(activations, weightsInt8, scales, fastOutput, M, K, N, groupSize, scaleCount))
+                    return fastOutput;
+                fastOutput.Dispose();
+            }
+            catch
+            {
+                fastOutput.Dispose();
+                throw;
+            }
+        }
         return LaunchDequantGemm("dequant_gemm_int8", activations, weightsInt8, scales, M, K, N, groupSize, scaleCount);
     }
 
@@ -4598,6 +4626,22 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         GpuKernelGuards.Capacity(activations, (long)M * K, nameof(activations), nameof(DequantGemmInt4));
         GpuKernelGuards.Capacity(weightsInt4Packed, ((long)K * N + 1) / 2, nameof(weightsInt4Packed), nameof(DequantGemmInt4));
         GpuKernelGuards.Capacity(scales, scaleCount, nameof(scales), nameof(DequantGemmInt4));
+        if (QuantizedGemvKernelsEnabled && _quantizedGemvModule != IntPtr.Zero
+            && M >= 1 && M <= QuantizedGemvMaxM && K >= QuantizedGemvMinKForNN)
+        {
+            var fastOutput = AllocateBuffer(M * N);
+            try
+            {
+                if (TryDequantGemvInt4NN(activations, weightsInt4Packed, scales, fastOutput, M, K, N, groupSize, scaleCount))
+                    return fastOutput;
+                fastOutput.Dispose();
+            }
+            catch
+            {
+                fastOutput.Dispose();
+                throw;
+            }
+        }
         return LaunchDequantGemm("dequant_gemm_int4", activations, weightsInt4Packed, scales, M, K, N, groupSize, scaleCount);
     }
 
@@ -11285,6 +11329,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (mask is not null && mask.Size < seqQ * seqK)
             throw new ArgumentException("The attention mask must contain at least seqQ * seqK elements.", nameof(mask));
         int maskMode = mask is null ? 0 : mask.Size >= weightsSize ? 2 : 1;
+        // Single-query autoregressive decode (S_q == 1): warp-parallel Flash-Decoding GQA with online softmax
+        // and zero [B, H, 1, S_kv] score materialization (causal query position is seqK - 1, so all keys 0..seqK-1 attend).
+        if (seqQ == 1 && attentionWeights is null && mask is null &&
+            TryFlashDecodeGqa(query, key, value, output, batch, numHeads, kvHeads, seqK, headDim, scale, softcap))
+            return;
         // #890 phase 4d: the declared program (two implicit GEMMs around a row softmax) unless the logits are soft-capped.
         if (TryDeclaredAttention(query, key, value, output, attentionWeights, mask, batch, numHeads, kvHeads, seqQ, seqK,
                 headDim, scale, isCausal, maskMode, softcap))
@@ -11794,6 +11843,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         int batch, int numQHeads, int numKVHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal)
     {
         using var _ = PushContext();
+        // Single-query autoregressive decode (S_q == 1): warp-parallel Flash-Decoding GQA with online softmax.
+        if (seqQ == 1 && attentionWeights is null &&
+            TryFlashDecodeGqa(query, key, value, output, batch, numQHeads, numKVHeads, seqK, headDim, scale, 0.0f))
+            return;
         // #1440: the declared attention program, which takes grouped key/value heads (h reads h / g), the same causal
         // rule (a KV-cache offset) and stores the normalised weights when asked.
         if (TryDeclaredAttention(query, key, value, output, attentionWeights, null, batch, numQHeads, numKVHeads, seqQ, seqK,
@@ -21790,6 +21843,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             UnloadModule(_flashDecodeModule);
             _flashDecodeModule = IntPtr.Zero;
         }
+        DisposeServingDecodeModule();
+        DisposeQuantizedGemvModule();
 
         if (_fusedModule != IntPtr.Zero)
         {
@@ -22173,6 +22228,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     public void SwiGluForward(IGpuBuffer input, IGpuBuffer output, int outerSize, int halfDim)
     {
         if (TryDirectPtxSwiGluForward(input, output, outerSize, halfDim))
+            return;
+        if (TryServingDecodeSwiGlu(input, output, outerSize, halfDim))
             return;
         LaunchGatedForward("swiglu_forward", input, output, outerSize, halfDim);
     }

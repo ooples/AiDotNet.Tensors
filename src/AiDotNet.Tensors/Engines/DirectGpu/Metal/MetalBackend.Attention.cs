@@ -27,6 +27,9 @@ public sealed partial class MetalBackend
         int sharedMaskCount = checked(seqQ * seqK);
         if (mask is not null && mask.Size < sharedMaskCount)
             throw new ArgumentException("The attention mask must contain at least seqQ * seqK elements.", nameof(mask));
+        if (seqQ == 1 && attentionWeights is null && mask is null &&
+            TryFlashDecodeGqa(query, key, value, output, batch, numHeads, kvHeads, seqK, headDim, scale, softcap))
+            return;
         uint maskMode = mask is null ? 0u : mask.Size >= weightCount ? 2u : 1u;
         using var outputTemporary = AllocateBuffer(outputCount);
         using var weightsTemporary = attentionWeights is not null ? AllocateBuffer(weightCount) : null;
@@ -155,6 +158,9 @@ public sealed partial class MetalBackend
         int outputCount = checked(batch * numQHeads * seqQ * headDim);
         int weightCount = checked(batch * numQHeads * seqQ * seqK);
         if (outputCount <= 0) return;
+        if (seqQ == 1 && attentionWeights is null &&
+            TryFlashDecodeGqa(query, key, value, output, batch, numQHeads, numKVHeads, seqK, headDim, scale, 0.0f))
+            return;
         using var outputTemporary = AllocateBuffer(outputCount);
         using var weightsTemporary = attentionWeights is not null ? AllocateBuffer(weightCount) : null;
         using var unusedWeights = attentionWeights is null ? AllocateBuffer(1) : null;

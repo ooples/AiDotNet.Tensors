@@ -69,11 +69,11 @@ public sealed partial class CudaBackend
             case AutocastGemmRoute.SplitK when route.Splits > 1 && EnsureSplitKBuffers(problem, route.Splits):
                 return RunAutocastSplitK(problem, route.Splits, a, b, d, alpha, beta);
             default:
-                // cuBLASLt here reads FP32 operands; 16-bit ones (a split-K route that cannot get its buffers) take the
-                // classic GemmEx.
-                return problem.InputType == CuBlasNative.CUDA_R_32F
-                    ? TryLtMatmulCore(transA, transB, m, n, k, a, lda, b, ldb, d, ldd, alpha, beta, problem.Compute)
-                    : RunAutocastClassic(problem, a, b, d, alpha, beta);
+                // cuBLASLt serves both FP32 and 16-bit (BF16/FP16) cast operands with FP32 accumulation;
+                // fall back to classic cublasGemmEx if cuBLASLt declines a shape or is unavailable.
+                return TryLtMatmulCore(transA, transB, m, n, k, a, lda, b, ldb, d, ldd, alpha, beta,
+                    problem.Compute, problem.InputType)
+                    || RunAutocastClassic(problem, a, b, d, alpha, beta);
         }
     }
 
@@ -112,10 +112,11 @@ public sealed partial class CudaBackend
 
     private (AutocastGemmRoute, int) ChooseAutocastGemmRoute(AutocastGemmProblem p, IntPtr a, IntPtr b)
     {
-        // cuBLASLt here takes FP32 operands only, so 16-bit operands choose between the classic GemmEx and split-K.
-        bool castOperands = p.InputType != CuBlasNative.CUDA_R_32F;
-        // Without cuBLASLt the FP32-operand problem chooses between the same routes as a 16-bit one.
-        bool noLtRoute = castOperands || TryGetCuBlasLt() is null;
+        // cuBLASLt serves FP32 and 16-bit (BF16/FP16) operands with FP32 accumulation when available.
+        bool noLtRoute = TryGetCuBlasLt() is null
+            || (p.InputType != CuBlasNative.CUDA_R_32F
+                && p.InputType != CuBlasNative.CUDA_R_16BF
+                && p.InputType != CuBlasNative.CUDA_R_16F);
         var lt = noLtRoute ? (AutocastGemmRoute.Classic, 0) : (AutocastGemmRoute.Lt, 0);
         var (id, shape) = AutocastGemmKey(p);
         if (Helpers.Autotune.AutotuneCache.Lookup(id, shape) is { } recorded && ParseRoute(recorded.Variant) is { } parsed)
@@ -148,7 +149,7 @@ public sealed partial class CudaBackend
                 {
                     AutocastGemmRoute.Classic => RunAutocastClassic(p, a, b, scratch, 1f, 0f),
                     AutocastGemmRoute.SplitK => RunAutocastSplitK(p, candidate.Item2, a, b, scratch, 1f, 0f),
-                    _ => TryLtMatmulCore(p.TransA, p.TransB, p.M, p.N, p.K, a, p.Lda, b, p.Ldb, scratch, p.Ldd, 1f, 0f, p.Compute),
+                    _ => TryLtMatmulCore(p.TransA, p.TransB, p.M, p.N, p.K, a, p.Lda, b, p.Ldb, scratch, p.Ldd, 1f, 0f, p.Compute, p.InputType),
                 };
                 bool ok = Run() && Run();   // warm (cuBLASLt measures its own candidates on its first call)
                 float candidateMs = float.MaxValue;
@@ -544,7 +545,8 @@ public sealed partial class CudaBackend
             {
                 1 => RunAutocastClassic(cast, a16.Handle, b16.Handle, d.Handle, alpha, beta),
                 2 => EnsureSplitKBuffers(cast, splits) && RunAutocastSplitK(cast, splits, a16.Handle, b16.Handle, d.Handle, alpha, beta),
-                _ => false,   // cuBLASLt reads FP32 operands here
+                _ => TryLtMatmulCore(transA, transB, m, n, k, a16.Handle, lda, b16.Handle, ldb, d.Handle, ldd, alpha, beta,
+                    CuBlasNative.CUBLAS_COMPUTE_32F, castType),
             };
             Synchronize();
             return castOk;

@@ -354,7 +354,11 @@ public sealed partial class WebGpuBackend
         => DispatchGatedActivation("reglu_forward", i, o, os, hd);
 
     public void SwiGluForward(IGpuBuffer i, IGpuBuffer o, int os, int hd)
-        => DispatchGatedActivation("swiglu_forward", i, o, os, hd);
+    {
+        if (TryServingDecodeSwiGlu(i, o, os, hd))
+            return;
+        DispatchGatedActivation("swiglu_forward", i, o, os, hd);
+    }
 
     public void BceLoss(IGpuBuffer p, IGpuBuffer t, IGpuBuffer l, int sz)
     {

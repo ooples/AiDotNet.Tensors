@@ -201,6 +201,26 @@ public partial class CpuEngine
         public Tensor<T>? TeacherTopProbs;
     }
 
+    /// <summary>
+    /// Optional backend-specialized chunk gradient accumulator for <see cref="FusedLinearSparseDistillationChunks{T}"/>
+    /// that writes <c>dHidden</c> row slices in place and accumulates <c>dWeight += h_c^T * dZ</c> /
+    /// <c>dBias += 1^T * dZ</c> directly without per-chunk <c>[d, vocab]</c> temporaries or final concatenation.
+    /// </summary>
+    internal abstract class FusedSparseDistillationChunkAccumulator<T> : IDisposable
+    {
+        internal abstract void AccumulateChunk(Tensor<T> dz, int start, int rows);
+        internal abstract FusedSparseDistillationGradients<T> Complete();
+        public abstract void Dispose();
+    }
+
+    /// <summary>
+    /// Creates a backend-specialized in-place chunk gradient accumulator when available, or returns null to fall back
+    /// to the generic engine-op accumulation path.
+    /// </summary>
+    internal virtual FusedSparseDistillationChunkAccumulator<T>? TryCreateFusedSparseDistillationChunkAccumulator<T>(
+        Tensor<T> hidden, Tensor<T> weight, Tensor<T>? bias, int rowsPerChunk, bool computeReadoutGrads)
+        => null;
+
     /// <summary>What a recomputing backward needs, and the versions that prove the inputs are still the forward's.</summary>
     internal sealed class FusedSparseDistillationReplay<T>
     {
@@ -393,6 +413,9 @@ public partial class CpuEngine
             dHiddenAll = new Tensor<T>(new[] { n, width });
             if (computeReadoutGrads) dWeight = new Tensor<T>(new[] { width, vocab });
         }
+        using var gpuAccum = !hostAccumulate && needGrads && !probsGradOnly
+            ? TryCreateFusedSparseDistillationChunkAccumulator(hidden, weight, bias, rowsPerChunk, computeReadoutGrads)
+            : null;
 
         // Several chunks: every eager host id is checked before any chunk runs, and the chunks' diagnostics go to a private
         // delta published only when the whole forward succeeded, so a failing later chunk leaves the caller's
@@ -518,6 +541,10 @@ public partial class CpuEngine
                                     else TensorAddInPlace(dBias, dbc);
                                 }
                             }
+                            else if (gpuAccum is not null)
+                            {
+                                gpuAccum.AccumulateChunk(dz, start, rows);
+                            }
                             else
                             {
                                 var dhc = chunkScope.Keep(TensorMatMulTransposed(dz, weight));
@@ -567,6 +594,9 @@ public partial class CpuEngine
             using (new NoGradScope<T>())
                 return parts.Count == 1 ? parts[0] : TensorConcatenate(parts.ToArray(), 0);
         }
+
+        if (gpuAccum is not null)
+            return (loss, gpuAccum.Complete());
 
         return probsGradOnly
             ? (loss, new FusedSparseDistillationGradients<T> { TeacherTopProbs = Joined(dProbsChunks) })

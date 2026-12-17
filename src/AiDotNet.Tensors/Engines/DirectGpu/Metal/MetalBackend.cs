@@ -269,6 +269,8 @@ public sealed partial class MetalBackend : IDirectGpuBackend, IFusedAdvancedKern
             _quantGemmLibrary = _shaderLibrary.CompileLibrary("QuantGemm", MetalKernels.QuantGemmKernels);
             _pagedAttnLibrary = _shaderLibrary.CompileLibrary("PagedAttention", MetalKernels.PagedAttentionKernels);
             _flashDecodeLibrary = _shaderLibrary.CompileLibrary("FlashDecode", MetalKernels.FlashDecodeKernels);
+            CompileServingDecodeLibrary();
+            CompileQuantizedGemvLibrary();
         }
         catch (Exception ex)
         {
@@ -906,6 +908,9 @@ public sealed partial class MetalBackend : IDirectGpuBackend, IFusedAdvancedKern
         if (A is not MetalGpuBuffer aBuffer || B is not MetalGpuBuffer bBuffer || C is not MetalGpuBuffer cBuffer)
             throw new ArgumentException("Buffers must be MetalGpuBuffer");
 
+        if (TryServingDecodeGemv(A, B, C, M, N, K, transB: true, alpha, beta))
+            return;
+
         // Custom tiled kernel that reads B with the [N, K] → Bᵀ index pattern.
         // Skips the materialized transpose copy that the generic Gemm + a
         // separate transpose dispatch would do.
@@ -929,6 +934,9 @@ public sealed partial class MetalBackend : IDirectGpuBackend, IFusedAdvancedKern
         {
             throw new ArgumentException("Buffers must be MetalGpuBuffer");
         }
+
+        if (TryServingDecodeGemv(A, B, C, M, N, K, transB: false, alpha, beta))
+            return;
 
         // C = alpha * A * B + beta * C in one pass (FusedGemm's gemm_epilogue); the plain product keeps matmul_tiled.
         if (alpha == 1.0f && beta == 0.0f)
