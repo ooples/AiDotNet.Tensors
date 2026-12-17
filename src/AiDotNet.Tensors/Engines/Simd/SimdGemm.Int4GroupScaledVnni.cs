@@ -129,7 +129,7 @@ internal static partial class SimdGemm
 
     /// <summary>
     /// True when <c>a[0..length)</c> holds a NaN or an infinity. <c>x - x</c> is 0 for every finite <c>x</c> and NaN
-    /// otherwise, so the running sum of those differences stays 0 exactly when every element is finite.
+    /// otherwise, so the running sum of those differences turns NaN exactly when some element is not finite.
     /// </summary>
     internal static bool ContainsNonFinite([ReadOnlyOperand] float[] a, int length)
     {
@@ -144,12 +144,11 @@ internal static partial class SimdGemm
                 acc += x - x;
             }
             for (int lane = 0; lane < width; lane++)
-                if (acc[lane] != 0f) return true;
+                if (float.IsNaN(acc[lane])) return true;
         }
         for (; i < length; i++)
         {
-            float d = a[i] - a[i];
-            if (d != 0f) return true;
+            if (float.IsNaN(a[i]) || float.IsInfinity(a[i])) return true;
         }
         return false;
     }
