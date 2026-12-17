@@ -9092,15 +9092,14 @@ public partial class CpuEngine : ITensorLevelEngine
             chunk => SumRows(src, dst, cols, chunk * perChunk, Math.Min(rows, (chunk + 1) * perChunk)), deterministicSafe: true);
     }
 
-    private static unsafe void SumRows(float[] src, float[] dst, int cols, int r0, int r1)
+    private static void SumRows(float[] src, float[] dst, int cols, int r0, int r1)
     {
-        fixed (float* pSrc = src)
-        fixed (float* pDst = dst)
+        for (int r = r0; r < r1; r++)
         {
-            for (int r = r0; r < r1; r++)
-            {
-                pDst[r] = Simd.SimdKernels.SumUnsafeCore(pSrc + r * cols, cols);
-            }
+            // Exact sequential row-major order to stay bit-identical across thread counts and with scalar reference.
+            float sum = 0; int offset = r * cols;
+            for (int c = 0; c < cols; c++) sum += src[offset + c];
+            dst[r] = sum;
         }
     }
 
@@ -9146,15 +9145,14 @@ public partial class CpuEngine : ITensorLevelEngine
             chunk => SumRows(src, dst, cols, chunk * perChunk, Math.Min(rows, (chunk + 1) * perChunk)), deterministicSafe: true);
     }
 
-    private static unsafe void SumRows(double[] src, double[] dst, int cols, int r0, int r1)
+    private static void SumRows(double[] src, double[] dst, int cols, int r0, int r1)
     {
-        fixed (double* pSrc = src)
-        fixed (double* pDst = dst)
+        for (int r = r0; r < r1; r++)
         {
-            for (int r = r0; r < r1; r++)
-            {
-                pDst[r] = Simd.SimdKernels.SumDoubleUnsafeCore(pSrc + r * cols, cols);
-            }
+            // Exact sequential row-major order to stay bit-identical across thread counts and with scalar reference.
+            double sum = 0; int offset = r * cols;
+            for (int c = 0; c < cols; c++) sum += src[offset + c];
+            dst[r] = sum;
         }
     }
 
@@ -36889,11 +36887,11 @@ public partial class CpuEngine : ITensorLevelEngine
                 float inv = 1.0f / axisSize;
                 if (rowChunks <= 1)
                 {
-                    fixed (float* pSrc = src)
-                    fixed (float* pDst = dst)
+                    for (int o = 0; o < outer; o++)
                     {
-                        for (int o = 0; o < outer; o++)
-                            pDst[o] = Simd.SimdKernels.SumUnsafeCore(pSrc + o * axisSize, axisSize) * inv;
+                        float acc = 0; int off = o * axisSize;
+                        for (int a = 0; a < axisSize; a++) acc += src[off + a];
+                        dst[o] = acc * inv;
                     }
                     return true;
                 }
@@ -36901,11 +36899,11 @@ public partial class CpuEngine : ITensorLevelEngine
                 {
                     int o0 = chunk * rowsPerChunk;
                     int o1 = Math.Min(outer, o0 + rowsPerChunk);
-                    fixed (float* pSrc = src)
-                    fixed (float* pDst = dst)
+                    for (int o = o0; o < o1; o++)
                     {
-                        for (int o = o0; o < o1; o++)
-                            pDst[o] = Simd.SimdKernels.SumUnsafeCore(pSrc + o * axisSize, axisSize) * inv;
+                        float acc = 0; int off = o * axisSize;
+                        for (int a = 0; a < axisSize; a++) acc += src[off + a];
+                        dst[o] = acc * inv;
                     }
                 }, deterministicSafe: true);
                 return true;
@@ -36917,11 +36915,11 @@ public partial class CpuEngine : ITensorLevelEngine
                 double inv = 1.0 / axisSize;
                 if (rowChunks <= 1)
                 {
-                    fixed (double* pSrc = src)
-                    fixed (double* pDst = dst)
+                    for (int o = 0; o < outer; o++)
                     {
-                        for (int o = 0; o < outer; o++)
-                            pDst[o] = Simd.SimdKernels.SumDoubleUnsafeCore(pSrc + o * axisSize, axisSize) * inv;
+                        double acc = 0; int off = o * axisSize;
+                        for (int a = 0; a < axisSize; a++) acc += src[off + a];
+                        dst[o] = acc * inv;
                     }
                     return true;
                 }
@@ -36929,11 +36927,11 @@ public partial class CpuEngine : ITensorLevelEngine
                 {
                     int o0 = chunk * rowsPerChunk;
                     int o1 = Math.Min(outer, o0 + rowsPerChunk);
-                    fixed (double* pSrc = src)
-                    fixed (double* pDst = dst)
+                    for (int o = o0; o < o1; o++)
                     {
-                        for (int o = o0; o < o1; o++)
-                            pDst[o] = Simd.SimdKernels.SumDoubleUnsafeCore(pSrc + o * axisSize, axisSize) * inv;
+                        double acc = 0; int off = o * axisSize;
+                        for (int a = 0; a < axisSize; a++) acc += src[off + a];
+                        dst[o] = acc * inv;
                     }
                 }, deterministicSafe: true);
                 return true;
