@@ -25974,36 +25974,40 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // #1622: a non-last axis walks tiles of adjacent columns row by row (bit-identical to the column loop below).
         if (innerSize > 1 && InnerAxisSoftmaxKernels.IsSupported<T>())
-            InnerAxisSoftmaxKernels.Forward(inputData, outputDataGeneric, outerSize, axisSize, innerSize, log: false);
-        else
-        CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
         {
-            int outer = idx / innerSize;
-            int inner = idx % innerSize;
-
-            T maxVal = numOps.MinValue;
-            for (int i = 0; i < axisSize; i++)
+            InnerAxisSoftmaxKernels.Forward(inputData, outputDataGeneric, outerSize, axisSize, innerSize, log: false);
+        }
+        else
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
             {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                if (numOps.GreaterThan(inputData[flatIdx], maxVal))
-                    maxVal = inputData[flatIdx];
-            }
+                int outer = idx / innerSize;
+                int inner = idx % innerSize;
 
-            T sumExp = numOps.Zero;
-            var expVals = new T[axisSize];
-            for (int i = 0; i < axisSize; i++)
-            {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                expVals[i] = numOps.Exp(numOps.Subtract(inputData[flatIdx], maxVal));
-                sumExp = numOps.Add(sumExp, expVals[i]);
-            }
+                T maxVal = numOps.MinValue;
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    if (numOps.GreaterThan(inputData[flatIdx], maxVal))
+                        maxVal = inputData[flatIdx];
+                }
 
-            for (int i = 0; i < axisSize; i++)
-            {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                outputDataGeneric[flatIdx] = numOps.Divide(expVals[i], sumExp);
-            }
-        });
+                T sumExp = numOps.Zero;
+                var expVals = new T[axisSize];
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    expVals[i] = numOps.Exp(numOps.Subtract(inputData[flatIdx], maxVal));
+                    sumExp = numOps.Add(sumExp, expVals[i]);
+                }
+
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    outputDataGeneric[flatIdx] = numOps.Divide(expVals[i], sumExp);
+                }
+            });
+        }
 
         DifferentiableOps.RecordUnary("Softmax", result2, inputOrig, BackwardFunctions<T>.SoftmaxBackward, new object[] { axis });
         if (AutoTracer.ShouldRecord) { var c = inputOrig; int ax = axis; AutoTracer.RecordOp("Softmax", result2, eng => eng.Softmax(c, ax), paramHash: ax); }
@@ -26280,26 +26284,30 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // #1622: a non-last axis walks tiles of adjacent columns row by row (bit-identical to the column loop below).
         if (innerSize > 1 && InnerAxisSoftmaxKernels.IsSupported<T>())
-            InnerAxisSoftmaxKernels.Backward(gradOutputData, outputData, gradInputData, outerSize, axisSize, innerSize);
-        else
-        CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
         {
-            int outer = idx / innerSize;
-            int inner = idx % innerSize;
-
-            T dotProduct = numOps.Zero;
-            for (int i = 0; i < axisSize; i++)
+            InnerAxisSoftmaxKernels.Backward(gradOutputData, outputData, gradInputData, outerSize, axisSize, innerSize);
+        }
+        else
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
             {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                dotProduct = numOps.Add(dotProduct, numOps.Multiply(gradOutputData[flatIdx], outputData[flatIdx]));
-            }
+                int outer = idx / innerSize;
+                int inner = idx % innerSize;
 
-            for (int i = 0; i < axisSize; i++)
-            {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                gradInputData[flatIdx] = numOps.Multiply(outputData[flatIdx], numOps.Subtract(gradOutputData[flatIdx], dotProduct));
-            }
-        });
+                T dotProduct = numOps.Zero;
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    dotProduct = numOps.Add(dotProduct, numOps.Multiply(gradOutputData[flatIdx], outputData[flatIdx]));
+                }
+
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    gradInputData[flatIdx] = numOps.Multiply(outputData[flatIdx], numOps.Subtract(gradOutputData[flatIdx], dotProduct));
+                }
+            });
+        }
 
         return TensorAllocator.Rent<T>(output._shape, gradInputData);
     }
@@ -44058,40 +44066,44 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // #1622: a non-last axis walks tiles of adjacent columns row by row (bit-identical to the column loop below).
         if (innerSize > 1 && InnerAxisSoftmaxKernels.IsSupported<T>())
-            InnerAxisSoftmaxKernels.Forward(inputData, outputData, outerSize, axisSize, innerSize, log: true);
-        else
-        CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
         {
-            int outer = idx / innerSize;
-            int inner = idx % innerSize;
-
-            // Find max for numerical stability
-            T maxVal = numOps.MinValue;
-            for (int i = 0; i < axisSize; i++)
+            InnerAxisSoftmaxKernels.Forward(inputData, outputData, outerSize, axisSize, innerSize, log: true);
+        }
+        else
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
             {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                if (numOps.GreaterThan(inputData[flatIdx], maxVal))
-                    maxVal = inputData[flatIdx];
-            }
+                int outer = idx / innerSize;
+                int inner = idx % innerSize;
 
-            // Compute exp(x - max) and sum
-            T sumExp = numOps.Zero;
-            for (int i = 0; i < axisSize; i++)
-            {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                T shifted = numOps.Subtract(inputData[flatIdx], maxVal);
-                sumExp = numOps.Add(sumExp, numOps.Exp(shifted));
-            }
+                // Find max for numerical stability
+                T maxVal = numOps.MinValue;
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    if (numOps.GreaterThan(inputData[flatIdx], maxVal))
+                        maxVal = inputData[flatIdx];
+                }
 
-            // log_softmax = (x - max) - log(sum(exp(x - max)))
-            T logSumExp = numOps.Log(sumExp);
-            for (int i = 0; i < axisSize; i++)
-            {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                T shifted = numOps.Subtract(inputData[flatIdx], maxVal);
-                outputData[flatIdx] = numOps.Subtract(shifted, logSumExp);
-            }
-        });
+                // Compute exp(x - max) and sum
+                T sumExp = numOps.Zero;
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    T shifted = numOps.Subtract(inputData[flatIdx], maxVal);
+                    sumExp = numOps.Add(sumExp, numOps.Exp(shifted));
+                }
+
+                // log_softmax = (x - max) - log(sum(exp(x - max)))
+                T logSumExp = numOps.Log(sumExp);
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    T shifted = numOps.Subtract(inputData[flatIdx], maxVal);
+                    outputData[flatIdx] = numOps.Subtract(shifted, logSumExp);
+                }
+            });
+        }
 
         var logSoftmaxResult = TensorAllocator.Rent<T>(tensor._shape, outputData);
         DifferentiableOps.RecordUnary("LogSoftmax", logSoftmaxResult, tensorOrig,
