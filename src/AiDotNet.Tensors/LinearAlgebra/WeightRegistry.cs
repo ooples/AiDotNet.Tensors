@@ -679,8 +679,11 @@ public static partial class WeightRegistry
         byte[] bytes = SerializeLossless(weight);
         StreamingTensorPool pool;
         lock (_lock) { pool = StreamingPoolUnlocked(); }
-        pool.ReplaceEntryData(weight.StreamingPoolHandle, bytes);
-        weight.StreamingStoreEncoding = StreamingEncoding.Lossless;
+        // The encoding is published together with the bytes, before the pool pages other entries out to stay in
+        // budget: if that paging throws, the entry already holds the lossless bytes and must be read as lossless,
+        // or a later release would drop the owner without write-back and decode the lossless bytes as bf16/int8/int4.
+        pool.ReplaceEntryData(weight.StreamingPoolHandle, bytes,
+            () => weight.StreamingStoreEncoding = StreamingEncoding.Lossless);
 
         // The pool now owns the exact decoded snapshot. Drop this temporary owner before moving
         // to the next weight; a failed drop merely leaves one writable tensor resident and is

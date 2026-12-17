@@ -11,7 +11,7 @@ namespace AiDotNet.Tensors.Tests.Engines.Simd;
 /// <summary>
 /// #1622 K1/K2: the AVX2 and AVX-512BW integer paths of the int4 group-scaled GEMM. Every SIMD path is checked for
 /// exact equality with the scalar integer path on the same host. A
-/// path the host cannot run is reported in the test output and not checked here; CI runners with AVX2 (all of them)
+/// path the host cannot run is reported as skipped; CI runners with AVX2 (all of them)
 /// and with AVX-512 (the Zen 4/5 and Xeon pools) cover the rest.
 /// </summary>
 public class SimdGemmIntegerPathTests
@@ -50,16 +50,12 @@ public class SimdGemmIntegerPathTests
                 yield return new object[] { path, s[0], s[1], s[2], s[3] };
     }
 
-    [Theory]
+    [SkippableTheory]
     [MemberData(nameof(Int4Cases))]
     public void Int4IntegerPath_IsBitIdenticalToScalar(int pathId, int m, int k, int n, int groupSize)
     {
         var path = (SimdGemm.Int4IntegerPath)pathId;
-        if (!SimdGemm.IsInt4IntegerPathSupported(path))
-        {
-            _output.WriteLine($"{path} is not supported on this host; not checked here.");
-            return;
-        }
+        Skip.IfNot(SimdGemm.IsInt4IntegerPathSupported(path), $"{path} is not supported on this host.");
 
         var rng = new Rng((ulong)(m * 131 + k * 17 + n * 7 + groupSize));
         var (a, w, scales) = RandomInt4Problem(ref rng, m, k, n, groupSize);
@@ -72,18 +68,14 @@ public class SimdGemmIntegerPathTests
         AssertBitIdentical(expected, actual, path.ToString());
     }
 
-    [Theory]
+    [SkippableTheory]
     [InlineData(1)] // Avx2
     [InlineData(2)] // Avx512BW
     [InlineData(3)] // AvxVnni
     public void Int4IntegerPath_AtTheExtremes_IsBitIdenticalToScalar(int pathId)
     {
         var path = (SimdGemm.Int4IntegerPath)pathId;
-        if (!SimdGemm.IsInt4IntegerPathSupported(path))
-        {
-            _output.WriteLine($"{path} is not supported on this host; not checked here.");
-            return;
-        }
+        Skip.IfNot(SimdGemm.IsInt4IntegerPathSupported(path), $"{path} is not supported on this host.");
 
         // Activations at ±the row maximum quantize to uint8 0 and 255, and weights at -8 and 7 are the int4 extremes:
         // the largest VPMADDUBSW pair, 2·255·8, must still come out exact.
@@ -122,6 +114,49 @@ public class SimdGemmIntegerPathTests
             SimdGemm.SgemmWithInt4GroupScaledInteger(a, w, scales, groupSize, expected, m, k, n, SimdGemm.Int4IntegerPath.Scalar);
 
         AssertBitIdentical(expected, dispatched, "dispatch");
+    }
+
+    [Theory]
+    [InlineData(float.NaN)]
+    [InlineData(float.PositiveInfinity)]
+    [InlineData(float.NegativeInfinity)]
+    public void Dispatch_WithANonFiniteActivation_MatchesTheFp32Path(float bad)
+    {
+        // Rounding a NaN or an infinity to uint8 would give a finite code and a finite output; the dispatch sends such
+        // activations to the fp32 path, which propagates them as IEEE arithmetic does.
+        const int m = 3, k = 192, n = 24, groupSize = 64;
+        var rng = new Rng(91);
+        var (a, w, scales) = RandomInt4Problem(ref rng, m, k, n, groupSize);
+        a[1 * k + 5] = bad;
+        for (int j = 0; j < n; j++) w[j * k + 5] = 3; // a nonzero weight meets it in every column
+
+        var dispatched = new float[m * n];
+        SimdGemm.SgemmWithInt4GroupScaledDispatch(a, w, scales, groupSize, dispatched, m, k, n);
+        var expected = new float[m * n];
+        SimdGemm.SgemmWithInt4GroupScaled(a, w, scales, groupSize, expected, m, k, n);
+
+        AssertBitIdentical(expected, dispatched, $"dispatch with {bad}");
+        for (int j = 0; j < n; j++)
+            Assert.True(float.IsNaN(dispatched[1 * n + j]) || float.IsInfinity(dispatched[1 * n + j]), $"row 1, column {j} is finite: {dispatched[1 * n + j]:R}.");
+    }
+
+    [Fact]
+    public void ContainsNonFinite_FindsEachKindAtEveryPosition()
+    {
+        var a = new float[37];
+        for (int i = 0; i < a.Length; i++) a[i] = i - 18.5f;
+        Assert.False(SimdGemm.ContainsNonFinite(a, a.Length));
+        foreach (var bad in new[] { float.NaN, float.PositiveInfinity, float.NegativeInfinity })
+        {
+            for (int pos = 0; pos < a.Length; pos++)
+            {
+                float keep = a[pos];
+                a[pos] = bad;
+                Assert.True(SimdGemm.ContainsNonFinite(a, a.Length), $"{bad} at {pos} was not found.");
+                Assert.Equal(pos < 10, SimdGemm.ContainsNonFinite(a, 10));
+                a[pos] = keep;
+            }
+        }
     }
 
     [Fact]

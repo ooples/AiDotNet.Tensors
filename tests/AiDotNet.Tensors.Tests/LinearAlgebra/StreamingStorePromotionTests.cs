@@ -118,4 +118,45 @@ public class StreamingStorePromotionTests
         }
         finally { Cleanup(dir); }
     }
+
+    [Fact]
+    public void The_pool_publishes_a_replacement_before_it_pages_other_entries_out()
+    {
+        // Promotion sets the weight's encoding in this callback. It must run once the lossless bytes are installed and
+        // before the budget check pages anything out, so a failure while paging out cannot leave lossless bytes behind
+        // a reduced-precision encoding.
+        const int entryBytes = 1024;
+        var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-promote-pool-{Guid.NewGuid():N}");
+        try
+        {
+            using (var pool = new StreamingTensorPool(new GpuOffloadOptions
+            {
+                StreamingPoolMaxResidentBytes = 2L * entryBytes,
+                StreamingBackingStorePath = dir,
+            }))
+            {
+                long first = pool.Register(new byte[entryBytes]);
+                long second = pool.Register(new byte[entryBytes]);
+                var replacement = new byte[2 * entryBytes];   // over budget once installed, so a page-out follows
+                for (int j = 0; j < replacement.Length; j++) replacement[j] = (byte)(j * 13 + 1);
+
+                int calls = 0;
+                long residentAtCallback = -1;
+                pool.ReplaceEntryData(first, replacement, () => { calls++; residentAtCallback = pool.ResidentBytes; });
+
+                Assert.Equal(1, calls);
+                Assert.True(residentAtCallback > pool.MaxResidentBytes, $"{residentAtCallback} resident at the callback: the page-out ran first.");
+                Assert.True(pool.ResidentBytes <= pool.MaxResidentBytes, $"{pool.ResidentBytes} resident after the page-out.");
+                Assert.Equal(replacement, pool.Rehydrate(first).ToArray());
+                Assert.Equal(new byte[entryBytes], pool.Rehydrate(second).ToArray());
+
+                pool.ReplaceEntryData(first + second + 1000, new byte[4], () => calls++);
+                Assert.Equal(1, calls);   // an unknown handle installs nothing, so nothing is published
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
 }

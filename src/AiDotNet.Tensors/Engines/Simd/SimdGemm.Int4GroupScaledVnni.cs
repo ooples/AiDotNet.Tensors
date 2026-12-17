@@ -112,16 +112,45 @@ internal static partial class SimdGemm
     /// integer dot product (AVX-VNNI, AVX-512BW or AVX2; integer throughput at the cost of int8 activation rounding),
     /// otherwise to the fp32 weight-only path (exact activation, dequantized int4 weight). The int4 route is only
     /// reached for weights a model deliberately stored int4 (foundation-scale), so the activation rounding is already
-    /// opted into.
+    /// opted into. Activations holding NaN or an infinity take the fp32 path: rounding them to uint8 would turn them
+    /// into finite codes and the output would hide the NaN, where the fp32 path propagates it as IEEE arithmetic does.
     /// </summary>
     internal static void SgemmWithInt4GroupScaledDispatch(
         [ReadOnlyOperand] float[] a, sbyte[] wData, float[] groupScales, int groupSize, float[] c, int m, int k, int n)
     {
         var path = BestInt4IntegerPath;
-        if (path != Int4IntegerPath.Scalar)
+        if (path != Int4IntegerPath.Scalar && a is not null && m > 0 && k > 0
+            && !ContainsNonFinite(a, (int)Math.Min(a.Length, (long)m * k)))
             SgemmWithInt4GroupScaledInteger(a, wData, groupScales, groupSize, c, m, k, n, path);
         else
             SgemmWithInt4GroupScaled(a, wData, groupScales, groupSize, c, m, k, n);
+    }
+
+    /// <summary>
+    /// True when <c>a[0..length)</c> holds a NaN or an infinity. <c>x - x</c> is 0 for every finite <c>x</c> and NaN
+    /// otherwise, so the running sum of those differences stays 0 exactly when every element is finite.
+    /// </summary>
+    internal static bool ContainsNonFinite(float[] a, int length)
+    {
+        int i = 0;
+        if (System.Numerics.Vector.IsHardwareAccelerated)
+        {
+            int width = System.Numerics.Vector<float>.Count;
+            var acc = System.Numerics.Vector<float>.Zero;
+            for (; i <= length - width; i += width)
+            {
+                var x = new System.Numerics.Vector<float>(a, i);
+                acc += x - x;
+            }
+            for (int lane = 0; lane < width; lane++)
+                if (acc[lane] != 0f) return true;
+        }
+        for (; i < length; i++)
+        {
+            float d = a[i] - a[i];
+            if (d != 0f) return true;
+        }
+        return false;
     }
 
     /// <summary>

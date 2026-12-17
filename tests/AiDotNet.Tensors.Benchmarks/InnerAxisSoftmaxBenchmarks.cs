@@ -33,28 +33,35 @@ public class InnerAxisSoftmaxBenchmarks
     private Tensor<float> _x = new(new[] { 1 });
     private Tensor<float> _g = new(new[] { 1 });
     private Tensor<float> _y = new(new[] { 1 });
+    // The baselines read these copies, taken once here: the engine reads its backing array without copying either.
+    private float[] _xa = Array.Empty<float>();
+    private float[] _ga = Array.Empty<float>();
+    private float[] _ya = Array.Empty<float>();
 
     [GlobalSetup]
     public void Setup()
     {
         (_x, _g) = Inputs();
         _y = _engine.Softmax(_x, 0);
+        _xa = _x.ToArray();
+        _ga = _g.ToArray();
+        _ya = _y.ToArray();
     }
 
     [Benchmark(Baseline = true, Description = "softmax axis 0, before (column loop)")]
-    public float[] SoftmaxBefore() => ColumnLoopSoftmax(_x.ToArray(), log: false);
+    public float[] SoftmaxBefore() => ColumnLoopSoftmax(_xa, log: false);
 
     [Benchmark(Description = "softmax axis 0, after (engine)")]
     public Tensor<float> SoftmaxAfter() => _engine.Softmax(_x, 0);
 
     [Benchmark(Description = "log-softmax axis 0, before (column loop)")]
-    public float[] LogSoftmaxBefore() => ColumnLoopSoftmax(_x.ToArray(), log: true);
+    public float[] LogSoftmaxBefore() => ColumnLoopSoftmax(_xa, log: true);
 
     [Benchmark(Description = "log-softmax axis 0, after (engine)")]
     public Tensor<float> LogSoftmaxAfter() => _engine.TensorLogSoftmax(_x, 0);
 
     [Benchmark(Description = "softmax backward axis 0, before (column loop)")]
-    public float[] BackwardBefore() => ColumnLoopBackward(_g.ToArray(), _y.ToArray());
+    public float[] BackwardBefore() => ColumnLoopBackward(_ga, _ya);
 
     [Benchmark(Description = "softmax backward axis 0, after (engine)")]
     public Tensor<float> BackwardAfter() => _engine.SoftmaxBackward(_g, _y, 0);
