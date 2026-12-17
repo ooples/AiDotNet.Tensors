@@ -25838,7 +25838,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var outputDataGeneric = outputDataGenericLease.Array;
 
         // #1622: a non-last axis walks tiles of adjacent columns row by row (bit-identical to the column loop below).
-        if (innerSize > 1)
+        if (innerSize > 1 && InnerAxisSoftmaxKernels.IsSupported<T>())
             InnerAxisSoftmaxKernels.Forward(inputData, outputDataGeneric, outerSize, axisSize, innerSize, log: false);
         else
         CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
@@ -26144,7 +26144,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var gradInputData = new T[total];
 
         // #1622: a non-last axis walks tiles of adjacent columns row by row (bit-identical to the column loop below).
-        if (innerSize > 1)
+        if (innerSize > 1 && InnerAxisSoftmaxKernels.IsSupported<T>())
             InnerAxisSoftmaxKernels.Backward(gradOutputData, outputData, gradInputData, outerSize, axisSize, innerSize);
         else
         CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
@@ -43465,7 +43465,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var outputData = new T[tensor.Length];
 
         // #1622: a non-last axis walks tiles of adjacent columns row by row (bit-identical to the column loop below).
-        if (innerSize > 1)
+        if (innerSize > 1 && InnerAxisSoftmaxKernels.IsSupported<T>())
             InnerAxisSoftmaxKernels.Forward(inputData, outputData, outerSize, axisSize, innerSize, log: true);
         else
         CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
