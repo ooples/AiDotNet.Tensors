@@ -94,10 +94,11 @@ public class InnerAxisSoftmaxTests
         var logSoftmax = engine.TensorLogSoftmax(new Tensor<decimal>(x, shape), axis).ToArray();
         var backward = engine.SoftmaxBackward(new Tensor<decimal>(g, shape), new Tensor<decimal>(softmax, shape), axis).ToArray();
 
-        var xd = Array.ConvertAll(xf, v => (double)v);
+        // The references start from the decimal inputs: decimal(float) keeps 7 significant digits, double(float) all of them.
+        var xd = Array.ConvertAll(x, v => (double)v);
         var expectedSoftmax = ReferenceDouble(xd, outer, axisSize, inner, log: false);
         var expectedLog = ReferenceDouble(xd, outer, axisSize, inner, log: true);
-        var expectedBackward = ReferenceBackwardDouble(Array.ConvertAll(gf, v => (double)v),
+        var expectedBackward = ReferenceBackwardDouble(Array.ConvertAll(g, v => (double)v),
             Array.ConvertAll(softmax, v => (double)v), outer, axisSize, inner);
         for (int i = 0; i < x.Length; i++)
         {

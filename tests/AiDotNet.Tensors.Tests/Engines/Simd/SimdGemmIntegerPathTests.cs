@@ -140,6 +140,38 @@ public class SimdGemmIntegerPathTests
             Assert.True(float.IsNaN(dispatched[1 * n + j]) || float.IsInfinity(dispatched[1 * n + j]), $"row 1, column {j} is finite: {dispatched[1 * n + j]:R}.");
     }
 
+    [Theory]
+    [InlineData(1e-37f, 5e-38f)]     // max|x|/127 is subnormal, so 1/scale overflows to infinity
+    [InlineData(1e-44f, 4e-45f)]     // max|x|/127 rounds to 0
+    public void Dispatch_WithTinyActivations_MatchesTheFp32Path(float big, float small)
+    {
+        // Every path rounds the activations with the same per-row scale; a reciprocal that overflowed used to clamp
+        // every code to 127 and inflate the output by a third.
+        const int m = 1, k = 128, n = 2, groupSize = 128;
+        var a = new float[m * k];
+        for (int i = 0; i < k; i++) a[i] = i < 64 ? big : small;
+        var w = new sbyte[n * k];
+        for (int i = 0; i < w.Length; i++) w[i] = 7;
+        var scales = new[] { 1e36f, 1e36f };
+
+        var expected = new float[m * n];
+        SimdGemm.SgemmWithInt4GroupScaled(a, w, scales, groupSize, expected, m, k, n);
+        foreach (SimdGemm.Int4IntegerPath path in Enum.GetValues(typeof(SimdGemm.Int4IntegerPath)))
+        {
+            if (!SimdGemm.IsInt4IntegerPathSupported(path)) continue;
+            var actual = new float[m * n];
+            SimdGemm.SgemmWithInt4GroupScaledInteger(a, w, scales, groupSize, actual, m, k, n, path);
+            for (int j = 0; j < n; j++)
+                Assert.True(Math.Abs(actual[j] - expected[j]) <= 0.02 * Math.Abs(expected[j]),
+                    $"{path}, column {j}: {actual[j]:R}, the fp32 path gives {expected[j]:R}.");
+        }
+        var dispatched = new float[m * n];
+        SimdGemm.SgemmWithInt4GroupScaledDispatch(a, w, scales, groupSize, dispatched, m, k, n);
+        for (int j = 0; j < n; j++)
+            Assert.True(Math.Abs(dispatched[j] - expected[j]) <= 0.02 * Math.Abs(expected[j]),
+                $"dispatch, column {j}: {dispatched[j]:R}, the fp32 path gives {expected[j]:R}.");
+    }
+
     [Fact]
     public void ContainsNonFinite_FindsEachKindAtEveryPosition()
     {
