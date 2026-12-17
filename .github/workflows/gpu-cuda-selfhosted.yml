@@ -137,11 +137,11 @@ jobs:
     # parts at their full watchdogs with the diagnostics between them (about 5 minutes), and the 30-minute reserve:
     # 20 + 15 + 140 + 5 + 90 + 30 = 300 on the slowest cuda-pr runner, 20 + 30 + 130 + 5 + 85 + 30 = 300 on sm75/sm89.
     # A DirectGpu overrun then still leaves the second part its whole watchdog, so it keeps its TRX.
-    # pr-models: setup (20), the quiet-GPU wait (15), AiDotNet's build (30) and the model families (20): 85.
+    # pr-models: setup (20), the quiet-GPU wait (15), AiDotNet's build (60) and the model families (20): 115.
     # sm86: setup (20), the quiet-GPU wait before the suites (60), the suite parts (115 + 50) with diagnostics (5), torch
-    # interop (5), AiDotNet's build (30), the model families (20), the quiet-GPU wait before the timings (60) and the
-    # nightly ratchet (360): 725, so 750.
-    timeout-minutes: ${{ (matrix.arch == 'pr' || matrix.arch == 'sm75' || matrix.arch == 'sm89') && 305 || matrix.arch == 'pr-models' && 85 || 750 }}
+    # interop (5), AiDotNet's build (60), the model families (20), the quiet-GPU wait before the timings (60) and the
+    # nightly ratchet (360): 755, so 780.
+    timeout-minutes: ${{ (matrix.arch == 'pr' || matrix.arch == 'sm75' || matrix.arch == 'sm89') && 305 || matrix.arch == 'pr-models' && 115 || 780 }}
     env:
       # The tests this lane runs. It selects by name, so a GPU test outside these terms never runs on CUDA; the
       # coverage check below fails the lane when a test class that drives the GPU engine is not selected. A term
@@ -685,7 +685,7 @@ jobs:
         SUITE_WATCHDOG_DIRECTGPU_MINUTES: ${{ (matrix.arch == 'sm86' || (matrix.arch == 'pr' && steps.gpu.outputs.sm == 'sm86')) && '115' || matrix.arch == 'pr' && '140' || '130' }}
         SUITE_WATCHDOG_REST_MINUTES: ${{ (matrix.arch == 'sm86' || (matrix.arch == 'pr' && steps.gpu.outputs.sm == 'sm86')) && '50' || matrix.arch == 'pr' && '90' || '85' }}
         # Must equal the job's timeout-minutes.
-        JOB_LIMIT_MINUTES: ${{ (matrix.arch == 'pr' || matrix.arch == 'sm75' || matrix.arch == 'sm89') && 305 || 750 }}
+        JOB_LIMIT_MINUTES: ${{ (matrix.arch == 'pr' || matrix.arch == 'sm75' || matrix.arch == 'sm89') && 305 || 780 }}
         DIAGNOSTICS_RESERVE_MINUTES: '30'
         # Coverage on a pull request's suites and on the nightly SM86 lane; the slower SM75/SM89 lanes run near their
         # watchdogs without it, and their lines are the same.
@@ -1108,8 +1108,9 @@ jobs:
       if: (matrix.arch == 'sm86' || matrix.arch == 'pr-models') && !inputs.ratchets_only && !inputs.suite_filter
       # Its own step and budget: the build took 6 minutes when the model watchdog was sized and 18 by 2026-11-21, which
       # left the six families (8 to 20 seconds each) two minutes of a 20-minute watchdog and failed the job on the
-      # build's duration (#1797). A slow build now fails here, named as a build.
-      timeout-minutes: 30
+      # build's duration (#1797). A slow build now fails here, named as a build. Raised to 60 on 2026-12-16: the cold
+      # build grew past 30 (28 minutes on 2026-12-15 05:00, then five builds in a row stopped at 30, on #1961 and #1963).
+      timeout-minutes: 60
       # Builds AiDotNet against this checkout (UseLocalTensors resolves ../../AiDotNet.Tensors from aidn/src), so the
       # model families exercise exactly this commit's kernels; the families were checked at the start of the job.
       run: |
