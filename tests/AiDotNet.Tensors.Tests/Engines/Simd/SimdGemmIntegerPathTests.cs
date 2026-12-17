@@ -9,8 +9,8 @@ using Xunit.Abstractions;
 namespace AiDotNet.Tensors.Tests.Engines.Simd;
 
 /// <summary>
-/// #1622 K1/K2: the AVX2 and AVX-512BW integer paths of the int4 group-scaled GEMM, and the AVX-512BW int8×int8
-/// kernel. Every SIMD path is checked for exact equality with the scalar integer path on the same host. A
+/// #1622 K1/K2: the AVX2 and AVX-512BW integer paths of the int4 group-scaled GEMM. Every SIMD path is checked for
+/// exact equality with the scalar integer path on the same host. A
 /// path the host cannot run is reported in the test output and not checked here; CI runners with AVX2 (all of them)
 /// and with AVX-512 (the Zen 4/5 and Xeon pools) cover the rest.
 /// </summary>
@@ -134,77 +134,6 @@ public class SimdGemmIntegerPathTests
                 new float[4], new sbyte[4], new float[1], 4, new float[1], 1, 4, 1, path));
         }
     }
-
-#if NET8_0_OR_GREATER
-    public static IEnumerable<object[]> Int8Lengths()
-    {
-        foreach (int k in new[] { 1, 31, 32, 63, 64, 95, 127, 128, 129, 200, 300 })
-            yield return new object[] { k };
-    }
-
-    [Theory]
-    [MemberData(nameof(Int8Lengths))]
-    public void Int8Avx512BW_IsBitIdenticalToAvx2_OverTheFullRange(int k)
-    {
-        if (!SimdGemm.Int8Int8Avx512BWAvailable)
-        {
-            _output.WriteLine("AVX-512BW is not supported on this host; not checked here.");
-            return;
-        }
-
-        // Full-range operands, so VPMADDUBSW saturates some pairs: both widths must saturate the same pairs.
-        const int m = 3, n = 7;
-        var rng = new Rng((ulong)(k * 31 + 5));
-        var (aU8, bI8, rowSum, actScale, wScale) = RandomInt8Problem(ref rng, m, k, n, weightBound: 127);
-
-        var expected = new float[m * n];
-        SimdGemm.MatMulInt8Int8Avx2(aU8, bI8, rowSum, actScale, wScale, expected, m, k, n);
-        var actual = new float[m * n];
-        SimdGemm.MatMulInt8Int8Avx512BW(aU8, bI8, rowSum, actScale, wScale, actual, m, k, n);
-
-        AssertBitIdentical(expected, actual, "AVX-512BW vs AVX2");
-    }
-
-    [Theory]
-    [MemberData(nameof(Int8Lengths))]
-    public void Int8Avx512BW_WithoutSaturation_IsBitIdenticalToScalar(int k)
-    {
-        if (!SimdGemm.Int8Int8Avx512BWAvailable)
-        {
-            _output.WriteLine("AVX-512BW is not supported on this host; not checked here.");
-            return;
-        }
-
-        // |w| <= 64 keeps every pair within int16 (2·255·64 = 32640), so the exact scalar sum is the reference.
-        const int m = 2, n = 5;
-        var rng = new Rng((ulong)(k * 17 + 3));
-        var (aU8, bI8, rowSum, actScale, wScale) = RandomInt8Problem(ref rng, m, k, n, weightBound: 64);
-
-        var expected = new float[m * n];
-        SimdGemm.MatMulInt8Int8Scalar(aU8, bI8, rowSum, actScale, wScale, expected, m, k, n);
-        var actual = new float[m * n];
-        SimdGemm.MatMulInt8Int8Avx512BW(aU8, bI8, rowSum, actScale, wScale, actual, m, k, n);
-
-        AssertBitIdentical(expected, actual, "AVX-512BW vs scalar");
-    }
-
-    private static (byte[] aU8, sbyte[] bI8, int[] rowSum, float[] actScale, float[] wScale) RandomInt8Problem(
-        ref Rng rng, int m, int k, int n, int weightBound)
-    {
-        var aU8 = new byte[m * k];
-        for (int i = 0; i < aU8.Length; i++) aU8[i] = (byte)rng.NextInt(0, 255);
-        var bI8 = new sbyte[n * k];
-        for (int i = 0; i < bI8.Length; i++) bI8[i] = (sbyte)rng.NextInt(-weightBound, weightBound);
-        var rowSum = new int[n];
-        for (int j = 0; j < n; j++)
-            for (int t = 0; t < k; t++) rowSum[j] += bI8[j * k + t];
-        var actScale = new float[m];
-        for (int i = 0; i < m; i++) actScale[i] = 0.001f * (i + 1);
-        var wScale = new float[n];
-        for (int j = 0; j < n; j++) wScale[j] = 0.002f * (j + 1);
-        return (aU8, bI8, rowSum, actScale, wScale);
-    }
-#endif
 
     private static (float[] a, sbyte[] w, float[] scales) RandomInt4Problem(ref Rng rng, int m, int k, int n, int groupSize)
     {

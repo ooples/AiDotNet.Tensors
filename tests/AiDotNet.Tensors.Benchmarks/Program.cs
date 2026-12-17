@@ -2137,7 +2137,7 @@ class Program
 
         // Conv3D backward at four-frame video-diffusion temporal-block shapes.
         // This is the regression surface for the im2col/GEMM dInput and dKernel paths.
-        // #1622 K1/K2: int4 and int8 integer GEMM on each instruction set (BenchmarkDotNet, then a plain ABBA run).
+        // #1622 K1/K2: int4 integer GEMM on each instruction set (BenchmarkDotNet, then a plain ABBA run).
         if (args[0] == "--integer-gemm-paths")
         {
             BenchmarkRunner.Run<IntegerGemmPathBenchmarks>(BenchConfig);
@@ -2398,7 +2398,7 @@ class Program
         Console.WriteLine("  --fused-attention : #889 attention training step, materialising SDPA vs weightless fused FlashAttention-2 (time + bytes)");
         Console.WriteLine("  --conv2d-backward-double : FP64 Conv2DBackward dW+dX across cluster-#6 shapes; Stage 0 baseline");
         Console.WriteLine("  --conv3d-backward : FP32 Conv3D dInput+dKernel at video-diffusion temporal-block shapes");
-        Console.WriteLine("  --integer-gemm-paths : int4/int8 integer GEMM per instruction set (AVX2, AVX-512BW, AVX-VNNI) vs the fp32 int4 fallback");
+        Console.WriteLine("  --integer-gemm-paths : int4 integer GEMM per instruction set (AVX2, AVX-512BW, AVX-VNNI) vs the fp32 int4 fallback");
         Console.WriteLine("  --integer-gemm-paths-abba : the same pairs timed ABBA (A,B,B,A windows), median A/B ratio");
         Console.WriteLine("  --fp64-primitives   : FP64 BN/LN/Softmax/activations/pools; Stage 0 baseline for Stage 4");
         Console.WriteLine("  --dit-xl-sdpa       : ScaledDotProductAttention at DiT-XL shape [4,16,256,72] (Issue #162 SDPA fix)");

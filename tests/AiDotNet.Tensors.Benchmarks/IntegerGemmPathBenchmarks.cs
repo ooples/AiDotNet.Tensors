@@ -11,8 +11,8 @@ namespace AiDotNet.Tensors.Benchmarks;
 
 /// <summary>
 /// #1622 K1/K2: the int4 group-scaled GEMM on each instruction set this host supports, against the fp32
-/// weight-only int4 kernel the dispatcher used before on hosts without AVX-VNNI. The int8×int8 kernel at both
-/// widths is benchmarked too. Shapes are a decoder projection at batch 1 and at batch 8.
+/// weight-only int4 kernel the dispatcher used before on hosts without AVX-VNNI. Shapes are a decoder projection at
+/// batch 1 and at batch 8.
 ///
 /// Run:
 ///   dotnet run -c Release --project tests/AiDotNet.Tensors.Benchmarks -- --integer-gemm-paths
@@ -34,18 +34,12 @@ public class IntegerGemmPathBenchmarks
     private sbyte[] _w4 = Array.Empty<sbyte>();
     private float[] _scales = Array.Empty<float>();
     private float[] _c = Array.Empty<float>();
-    private byte[] _aU8 = Array.Empty<byte>();
-    private sbyte[] _w8 = Array.Empty<sbyte>();
-    private int[] _rowSum = Array.Empty<int>();
-    private float[] _actScale = Array.Empty<float>();
-    private float[] _wScale = Array.Empty<float>();
 
     [GlobalSetup]
     public void Setup()
     {
         var problem = Problem.Create(M);
         _a = problem.A; _w4 = problem.W4; _scales = problem.Scales; _c = new float[M * N];
-        _aU8 = problem.AU8; _w8 = problem.W8; _rowSum = problem.RowSum; _actScale = problem.ActScale; _wScale = problem.WScale;
     }
 
     [Benchmark(Baseline = true, Description = "int4 fp32 weight-only (previous non-VNNI fallback)")]
@@ -63,16 +57,6 @@ public class IntegerGemmPathBenchmarks
     [Benchmark(Description = "int4 integer, AVX-VNNI")]
     public void Int4AvxVnni() => RunInt4(SimdGemm.Int4IntegerPath.AvxVnni);
 
-    [Benchmark(Description = "int8 x int8, AVX2")]
-    public void Int8Avx2() => SimdGemm.MatMulInt8Int8Avx2(_aU8, _w8, _rowSum, _actScale, _wScale, _c, M, K, N);
-
-    [Benchmark(Description = "int8 x int8, AVX-512BW (K2)")]
-    public void Int8Avx512BW()
-    {
-        // Not supported here: the kernel falls back to AVX2, so its time equals the AVX2 row.
-        SimdGemm.MatMulInt8Int8Avx512BW(_aU8, _w8, _rowSum, _actScale, _wScale, _c, M, K, N);
-    }
-
     private void RunInt4(SimdGemm.Int4IntegerPath path)
     {
         // An unsupported path is skipped (BenchmarkDotNet then reports a near-zero time; ignore that row).
@@ -81,9 +65,8 @@ public class IntegerGemmPathBenchmarks
     }
 
     /// <summary>
-    /// ABBA comparison of every supported integer path (B) against the fp32 weight-only int4 kernel (A), and of the
-    /// AVX-512BW int8 kernel against the AVX2 one. Each window times A, B, B, A for <paramref name="iterations"/> calls
-    /// each. The reported ratio is the median over <paramref name="windows"/> windows of A / B, so above 1 means B is
+    /// ABBA comparison of every supported integer path (B) against the fp32 weight-only int4 kernel (A). Each window
+    /// times A, B, B, A for <paramref name="iterations"/> calls each. The reported ratio is the median over <paramref name="windows"/> windows of A / B, so above 1 means B is
     /// faster.
     /// </summary>
     public static void RunAbba(int windows = 7, int iterations = 20)
@@ -101,13 +84,6 @@ public class IntegerGemmPathBenchmarks
                 var captured = path;
                 Action integer = () => SimdGemm.SgemmWithInt4GroupScaledInteger(p.A, p.W4, p.Scales, GroupSize, c, m, K, N, captured);
                 Report($"M={m} int4 {path} vs fp32 weight-only", fp32, integer, windows, iterations);
-            }
-
-            if (SimdGemm.Int8Int8Avx512BWAvailable)
-            {
-                Action avx2 = () => SimdGemm.MatMulInt8Int8Avx2(p.AU8, p.W8, p.RowSum, p.ActScale, p.WScale, c, m, K, N);
-                Action avx512 = () => SimdGemm.MatMulInt8Int8Avx512BW(p.AU8, p.W8, p.RowSum, p.ActScale, p.WScale, c, m, K, N);
-                Report($"M={m} int8 AVX-512BW vs AVX2", avx2, avx512, windows, iterations);
             }
         }
     }
@@ -146,11 +122,6 @@ public class IntegerGemmPathBenchmarks
         public float[] A = Array.Empty<float>();
         public sbyte[] W4 = Array.Empty<sbyte>();
         public float[] Scales = Array.Empty<float>();
-        public byte[] AU8 = Array.Empty<byte>();
-        public sbyte[] W8 = Array.Empty<sbyte>();
-        public int[] RowSum = Array.Empty<int>();
-        public float[] ActScale = Array.Empty<float>();
-        public float[] WScale = Array.Empty<float>();
 
         public static Problem Create(int m)
         {
@@ -160,21 +131,10 @@ public class IntegerGemmPathBenchmarks
                 A = new float[m * K],
                 W4 = new sbyte[N * K],
                 Scales = new float[N * K / GroupSize],
-                AU8 = new byte[m * K],
-                W8 = new sbyte[N * K],
-                RowSum = new int[N],
-                ActScale = new float[m],
-                WScale = new float[N],
             };
             for (int i = 0; i < p.A.Length; i++) p.A[i] = (float)(rng.NextDouble() * 2 - 1);
             for (int i = 0; i < p.W4.Length; i++) p.W4[i] = (sbyte)rng.Next(-8, 8);
             for (int i = 0; i < p.Scales.Length; i++) p.Scales[i] = 0.01f;
-            for (int i = 0; i < p.AU8.Length; i++) p.AU8[i] = (byte)rng.Next(0, 256);
-            for (int i = 0; i < p.W8.Length; i++) p.W8[i] = (sbyte)rng.Next(-127, 128);
-            for (int j = 0; j < N; j++)
-                for (int t = 0; t < K; t++) p.RowSum[j] += p.W8[j * K + t];
-            for (int i = 0; i < m; i++) p.ActScale[i] = 0.01f;
-            for (int j = 0; j < N; j++) p.WScale[j] = 0.01f;
             return p;
         }
     }
