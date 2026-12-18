@@ -60,26 +60,32 @@ public partial class DirectGpuTensorEngine
 
         int count = (int)countL;
         var (scale, shift) = BatchNormAffineFold<T>.Get(this, preGamma, preBeta, preMean, preVariance, preEpsilon, ReleaseFolded);
-        using var inputBuffer = GetOrAllocateBuffer(backend, input);
-        using var kernelBuffer = GetWeightBufferPreferResident(backend, kernel, PersistentTensorRole.Weights);
-        using var scaleBuffer = GetWeightBufferPreferResident(backend, scale, PersistentTensorRole.Biases);
-        using var shiftBuffer = GetWeightBufferPreferResident(backend, shift, PersistentTensorRole.Biases);
-        using var biasBuffer = bias is null ? default : GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
+        using var inputBuffer = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+        using var kernelBuffer = new QueuedLease(backend, GetWeightBufferPreferResident(backend, kernel, PersistentTensorRole.Weights));
+        using var scaleBuffer = new QueuedLease(backend, GetWeightBufferPreferResident(backend, scale, PersistentTensorRole.Biases));
+        using var shiftBuffer = new QueuedLease(backend, GetWeightBufferPreferResident(backend, shift, PersistentTensorRole.Biases));
+        using var biasBuffer = new QueuedLease(backend, bias is null ? default : GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases));
         // The engine's kernels store the whole output.
-        using var outputBuffer = AllocateFullyWrittenOutputBuffer(backend, count);
-        if (!pre.TryConv2DPreActivatedBiasActivation(inputBuffer.Buffer, scaleBuffer.Buffer, shiftBuffer.Buffer,
-                kernelBuffer.Buffer, bias is null ? null : biasBuffer.Buffer, outputBuffer.Buffer, batch, inChannels, inHeight,
-                inWidth, outChannels, outHeight, outWidth, kernelH, kernelW, strideH, strideW, padH, padW, dilationH,
-                dilationW, activation))
+        var outputBuffer = AllocateFullyWrittenOutputBuffer(backend, count);
+        try
         {
-            outputBuffer.Dispose();
-            return base.BatchNormActivationConv2D(input, preGamma, preBeta, preMean, preVariance, preEpsilon, kernel, bias,
-                strideH, strideW, padH, padW, dilationH, dilationW, activation);
+            if (!pre.TryConv2DPreActivatedBiasActivation(inputBuffer.Buffer, scaleBuffer.Buffer, shiftBuffer.Buffer,
+                    kernelBuffer.Buffer, bias is null ? null : biasBuffer.Buffer, outputBuffer.Buffer, batch, inChannels, inHeight,
+                    inWidth, outChannels, outHeight, outWidth, kernelH, kernelW, strideH, strideW, padH, padW, dilationH,
+                    dilationW, activation))
+            {
+                return base.BatchNormActivationConv2D(input, preGamma, preBeta, preMean, preVariance, preEpsilon, kernel, bias,
+                    strideH, strideW, padH, padW, dilationH, dilationW, activation);
+            }
+            var result = DeferTensorResult<T>(backend, outputBuffer.Buffer, count, new[] { batch, outChannels, outHeight, outWidth });
+            if (ResidentStepActive) BindResidentBuffer(result, outputBuffer.Buffer, backend);
+            outputBuffer.RelinquishOwnership();
+            return result;
         }
-        var result = DeferTensorResult<T>(backend, outputBuffer.Buffer, count, new[] { batch, outChannels, outHeight, outWidth });
-        if (ResidentStepActive) BindResidentBuffer(result, outputBuffer.Buffer, backend);
-        outputBuffer.RelinquishOwnership();
-        return result;
+        finally
+        {
+            outputBuffer.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>

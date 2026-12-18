@@ -21,29 +21,25 @@ public partial class DirectGpuTensorEngine
             || !TryChannelLayout(z, bias, scale, shift, channelsLast, out int batch, out int channels, out int spatial)
             || !AiDotNet.Tensors.Engines.DirectGpu.ChannelEpilogueActivation.Accepts(activation, slope))
             return null;
-        using var bufZ = GetOrAllocateBuffer(backend, z);
-        using var bufBias = bias is null ? default : GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
-        using var bufScale = scale is null ? default : GetWeightBufferPreferResident(backend, scale, PersistentTensorRole.NormalizationParams);
-        using var bufShift = shift is null ? default : GetWeightBufferPreferResident(backend, shift, PersistentTensorRole.NormalizationParams);
+        using var bufZ = new QueuedLease(backend, GetOrAllocateBuffer(backend, z));
+        using var bufBias = new QueuedLease(backend, bias is null ? default : GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases));
+        using var bufScale = new QueuedLease(backend, scale is null ? default : GetWeightBufferPreferResident(backend, scale, PersistentTensorRole.NormalizationParams));
+        using var bufShift = new QueuedLease(backend, shift is null ? default : GetWeightBufferPreferResident(backend, shift, PersistentTensorRole.NormalizationParams));
         var bufOut = AllocateFullyWrittenOutputBuffer(backend, z.Length);
-        bool ran;
         try
         {
-            ran = epilogue.TryChannelEpilogue(bufZ.Buffer, bias is null ? null : bufBias.Buffer,
+            bool ran = epilogue.TryChannelEpilogue(bufZ.Buffer, bias is null ? null : bufBias.Buffer,
                 scale is null ? null : bufScale.Buffer, shift is null ? null : bufShift.Buffer, bufOut.Buffer,
                 batch, channels, spatial, activation, slope);
+            if (!ran) return null;
+            var result = DeferTensorResult<float>(backend, bufOut.Buffer, z.Length, z.Shape.ToArray());
+            bufOut.RelinquishOwnership();
+            return result;
         }
-        catch
+        finally
         {
-            bufOut.Dispose();   // a launch that threw leaves its outputs to no one
-            throw;
+            bufOut.DisposeAfterQueuedUse(backend);
         }
-        if (!ran)
-        {
-            bufOut.Dispose();
-            return null;
-        }
-        return DeferTensorResult<float>(backend, bufOut.Buffer, z.Length, z.Shape.ToArray());
     }
 
     /// <summary>
@@ -59,27 +55,23 @@ public partial class DirectGpuTensorEngine
             || !TryChannelLayout(output, null, scale, null, channelsLast, out int batch, out int channels, out int spatial)
             || !AiDotNet.Tensors.Engines.DirectGpu.ChannelEpilogueActivation.Accepts(activation, slope))
             return null;
-        using var bufDy = GetOrAllocateBuffer(backend, gradOutput);
-        using var bufY = GetOrAllocateBuffer(backend, output);
-        using var bufScale = scale is null ? default : GetWeightBufferPreferResident(backend, scale, PersistentTensorRole.NormalizationParams);
+        using var bufDy = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput));
+        using var bufY = new QueuedLease(backend, GetOrAllocateBuffer(backend, output));
+        using var bufScale = new QueuedLease(backend, scale is null ? default : GetWeightBufferPreferResident(backend, scale, PersistentTensorRole.NormalizationParams));
         var bufDz = AllocateFullyWrittenOutputBuffer(backend, output.Length);
-        bool ran;
         try
         {
-            ran = epilogue.TryChannelEpilogueBackward(bufDy.Buffer, bufY.Buffer, scale is null ? null : bufScale.Buffer,
+            bool ran = epilogue.TryChannelEpilogueBackward(bufDy.Buffer, bufY.Buffer, scale is null ? null : bufScale.Buffer,
                 bufDz.Buffer, batch, channels, spatial, activation, slope);
+            if (!ran) return null;
+            var result = DeferTensorResult<float>(backend, bufDz.Buffer, output.Length, output.Shape.ToArray());
+            bufDz.RelinquishOwnership();
+            return result;
         }
-        catch
+        finally
         {
-            bufDz.Dispose();   // a launch that threw leaves its outputs to no one
-            throw;
+            bufDz.DisposeAfterQueuedUse(backend);
         }
-        if (!ran)
-        {
-            bufDz.Dispose();
-            return null;
-        }
-        return DeferTensorResult<float>(backend, bufDz.Buffer, output.Length, output.Shape.ToArray());
     }
 
     // A contiguous rank-4 activation and per-channel operands of exactly C values each. NCHW: [batch, channels, spatial];
