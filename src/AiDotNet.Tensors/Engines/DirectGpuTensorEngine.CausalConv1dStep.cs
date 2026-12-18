@@ -23,13 +23,22 @@ public partial class DirectGpuTensorEngine
             return base.CausalConv1dStep(history, input, weight, bias, silu);
         // The history's own persistent buffer, holding its current value: the kernel shifts it in place.
         var historyBuffer = PinInputResident(history) ?? throw new InvalidOperationException("The history could not be made device-resident.");
-        using var x = GetOrAllocateBuffer(backend, input);
-        using var w = GetWeightBufferPreferResident(backend, weight, PersistentTensorRole.Weights);
-        using OwnedBuffer? b = bias is null ? null : GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
+        using var x = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+        using var w = new QueuedLease(backend, GetWeightBufferPreferResident(backend, weight, PersistentTensorRole.Weights));
+        using var b = new QueuedLease(backend, bias is null ? default : GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases));
         var output = AllocateFullyWrittenOutputBuffer(backend, batch * channels);   // every element written
-        step.CausalConv1dStep(historyBuffer, x.Buffer, w.Buffer, b?.Buffer, output.Buffer, taps, batch, channels, silu);
-        history.IncrementVersion();
-        BindResidentBuffer(history, historyBuffer, backend);
-        return DeferTensorResult<T>(backend, output.Buffer, batch * channels, new[] { batch, channels });
+        try
+        {
+            step.CausalConv1dStep(historyBuffer, x.Buffer, w.Buffer, bias is null ? null : b.Buffer, output.Buffer, taps, batch, channels, silu);
+            history.IncrementVersion();
+            BindResidentBuffer(history, historyBuffer, backend);
+            var result = DeferTensorResult<T>(backend, output.Buffer, batch * channels, new[] { batch, channels });
+            output.RelinquishOwnership();
+            return result;
+        }
+        finally
+        {
+            output.DisposeAfterQueuedUse(backend);
+        }
     }
 }

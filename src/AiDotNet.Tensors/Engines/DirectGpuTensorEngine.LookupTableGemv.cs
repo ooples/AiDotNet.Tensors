@@ -184,16 +184,16 @@ public partial class DirectGpuTensorEngine
 
         try
         {
-            using var inputBuf = GetOrAllocateBuffer(backend, input);
-            using var codebookBuf = GetOrAllocateBuffer(backend, codebook);
-            using var scalesBuf = GetOrAllocateBuffer(backend, rowScales);
+            using var inputBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+            using var codebookBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, codebook));
+            using var scalesBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, rowScales));
             // Validates every index against the codebook (the kernels cannot report one past it) before any launch. The
             // lease holds the buffer until this call's launch is queued, on every path including a failed output
             // allocation: a cached upload another call replaces meanwhile is freed only after it is returned.
             using var indicesLease = AcquireLookupIndices(backend, packedIndices, codebookSize);
             var indicesBuf = indicesLease.Buffer;
             Tensor<T> result;
-            var output = AllocateOutputBuffer(backend, outFeatures);
+            var output = AllocateFullyWrittenOutputBuffer(backend, outFeatures);
             try
             {
                 lut.LookupTableGemv(
@@ -202,10 +202,9 @@ public partial class DirectGpuTensorEngine
                 result = DeferTensorResult<T>(backend, output.Buffer, outFeatures, outShape);
                 output.RelinquishOwnership();
             }
-            catch
+            finally
             {
-                output.Dispose();
-                throw;
+                output.DisposeAfterQueuedUse(backend);
             }
 
             if (DifferentiableOps.IsRecording<T>())
@@ -218,6 +217,7 @@ public partial class DirectGpuTensorEngine
         catch (NotSupportedException capabilityGap) when (!IsCapturing(backend))
         {
             GpuLaunchProbe.OnFallback("TensorLookupTableGemv", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return base.TensorLookupTableGemv(input, packedIndices, codebook, rowScales, outFeatures, inFeatures, vecDim);
         }
     }
