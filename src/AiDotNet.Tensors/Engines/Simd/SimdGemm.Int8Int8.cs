@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 #if NET5_0_OR_GREATER
@@ -243,13 +244,24 @@ internal static partial class SimdGemm
         if (c.Length < m * n) throw new ArgumentException("c.Length must be >= m*n", nameof(c));
 
         // Quantize activations → uint8 + per-row scale (dynamic, per call).
-        var aU8 = new byte[m * k];
-        var actScale = new float[m];
-        Int8Quantizer.QuantizeActivationsPerRowToUint8(a, m, k, aU8, actScale);
+        int actLen = m * k;
+        var aU8 = ArrayPool<byte>.Shared.Rent(actLen);
+        var actScale = ArrayPool<float>.Shared.Rent(m);
+        try
+        {
+            var aU8Span = aU8.AsSpan(0, actLen);
+            var actScaleSpan = actScale.AsSpan(0, m);
+            Int8Quantizer.QuantizeActivationsPerRowToUint8(a, m, k, aU8Span, actScaleSpan);
 
-        int[] bRowSum = GetOrBuildBRowSum(bInt8, n, k);
+            int[] bRowSum = GetOrBuildBRowSum(bInt8, n, k);
 
-        MatMulInt8Int8Dispatch(aU8, bInt8, bRowSum, actScale, rowScales, c, m, k, n);
+            MatMulInt8Int8Dispatch(aU8Span, bInt8, bRowSum, actScaleSpan, rowScales, c, m, k, n);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(aU8);
+            ArrayPool<float>.Shared.Return(actScale);
+        }
     }
 
     /// <summary>Picks the best available int8×int8 kernel: VNNI → AVX2 → scalar.</summary>

@@ -15,6 +15,7 @@
 // the machine. Correct for any m.
 
 using System;
+using System.Buffers;
 using System.Numerics;
 using AiDotNet.Tensors.Helpers;
 using System.Runtime.CompilerServices;
@@ -65,20 +66,29 @@ internal static partial class SimdGemm
             for (int j = j0; j < j1; j++)
             {
                 long baseFlat = (long)j * k;
-                for (int p = 0; p < k; p++)
+                int p = 0;
+                while (p < k)
                 {
                     long fi = baseFlat + p;
-                    wf[p] = wData[fi] * groupScales[(int)(fi / groupSize)];
+                    int g = (int)(fi / groupSize);
+                    float scale = groupScales[g];
+                    int remInGroup = (int)((long)(g + 1) * groupSize - fi);
+                    int end = Math.Min(k, p + remInGroup);
+                    for (; p < end; p++)
+                        wf[p] = wData[baseFlat + p] * scale;
                 }
                 for (int i = 0; i < m; i++)
                     c[(long)i * n + j] = Dot(a, (long)i * k, wf, k);
             }
         }
 
+        var pool = ArrayPool<float>.Shared;
         bool parallel = UseParallelGemm && (long)m * k * n >= ParallelWorkThreshold && n >= 2;
         if (!parallel)
         {
-            ComputeRange(0, n, new float[k]);
+            var wf = pool.Rent(k);
+            try { ComputeRange(0, n, wf); }
+            finally { pool.Return(wf); }
             return;
         }
 
@@ -90,7 +100,9 @@ internal static partial class SimdGemm
             int j0 = chunk * per;
             if (j0 >= n) return;
             int j1 = Math.Min(n, j0 + per);
-            ComputeRange(j0, j1, new float[k]); // per-chunk scratch (one alloc per task, not per row)
+            var wf = pool.Rent(k);
+            try { ComputeRange(j0, j1, wf); }
+            finally { pool.Return(wf); }
         });
     }
 
