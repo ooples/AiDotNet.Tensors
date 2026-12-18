@@ -6959,7 +6959,9 @@ namespace AiDotNet.Tensors.Engines.Simd
                 sumExp += e;
             }
 
-            if (sumExp == 0.0) return;
+            // Every exp is >= 0, so the sum is positive, zero (an all -inf row) or NaN. Only zero skips normalization;
+            // a NaN sum must still reach every element.
+            if (sumExp <= 0.0) return;
             float invSum = (float)(1.0 / sumExp);
             i = 0;
 #if NET5_0_OR_GREATER
