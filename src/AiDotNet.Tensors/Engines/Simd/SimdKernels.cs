@@ -9629,6 +9629,36 @@ namespace AiDotNet.Tensors.Engines.Simd
         }
 
         /// <summary>
+        /// Rows longer than this many elements are summed in segments of this length (the last one shorter), each in
+        /// <see cref="FixedTreeSum(float*, int)"/>'s tree, and the segment sums are then added in segment order
+        /// (<see cref="CombineRowSegments(float*, int, float[], int, int)"/>). The segments depend only on the row length,
+        /// so a long row splits across threads and still gives the same bits at any thread count. A multiple of the
+        /// trees' 64-element (16 for double) blocks.
+        /// </summary>
+        internal const int RowSegmentLength = 64 * 1024;
+
+        /// <summary>
+        /// A long row's sum from its segment sums <paramref name="partials"/>[<paramref name="offset"/> ..
+        /// <paramref name="offset"/> + <paramref name="count"/>), added in segment order. Segment sums that are finite can
+        /// still overflow when added; a total that is not finite is then summed again over the whole row as
+        /// <see cref="FixedTreeSum(float*, int)"/> does for an overflowed tree.
+        /// </summary>
+        internal static unsafe float CombineRowSegments([ReadOnlyOperand] float* row, int length, [ReadOnlyOperand] float[] partials, int offset, int count)
+        {
+            float sum = partials[offset];
+            for (int k = 1; k < count; k++) sum += partials[offset + k];
+            return float.IsNaN(sum) || float.IsInfinity(sum) ? OverflowSafeSum(row, length, sum) : sum;
+        }
+
+        /// <summary>The double counterpart of <see cref="CombineRowSegments(float*, int, float[], int, int)"/>.</summary>
+        internal static unsafe double CombineRowSegments([ReadOnlyOperand] double* row, int length, [ReadOnlyOperand] double[] partials, int offset, int count)
+        {
+            double sum = partials[offset];
+            for (int k = 1; k < count; k++) sum += partials[offset + k];
+            return double.IsNaN(sum) || double.IsInfinity(sum) ? OverflowSafeSum(row, length, sum) : sum;
+        }
+
+        /// <summary>
         /// A row's sum in one fixed summation tree, so every path and every platform returns the same bits.
         /// The tree depends only on the length. It does not depend on thread count, partitioning or instruction set.
         /// <list type="number">
