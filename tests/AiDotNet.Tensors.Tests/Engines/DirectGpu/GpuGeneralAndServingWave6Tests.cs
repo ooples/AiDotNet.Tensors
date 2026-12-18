@@ -113,7 +113,7 @@ public sealed class GpuGeneralAndServingWave6Tests : IClassFixture<DirectGpuTens
                 _ = warmTape.ComputeGradients(gpu.ReduceSum(wy, null), new[] { x });
             }
 
-            using (var tape = new GradientTape<float>())
+            using (var tape = new GradientTape<float>(new GradientTapeOptions { Persistent = true }))
             {
                 GpuLaunchProbe.Reset();
                 long beforeAlloc = ManagedAllocationCounter.CurrentThread();
@@ -134,38 +134,135 @@ public sealed class GpuGeneralAndServingWave6Tests : IClassFixture<DirectGpuTens
                 // Previously FinishGpuOp allocated 1 MB host T[] for each scale/offset (5 MB total across the 3 dropouts).
                 Assert.True(allocBytes < hostArrayBytes, $"Expected < {hostArrayBytes} bytes allocated (no host mask arrays), got {allocBytes}.");
 
-                // Verify perm is a valid permutation of 0..1023.
+                // TensorUniform: length, bounds and U(-1, 1) moments (mean 0, variance 1/3).
+                var uArr = u.ToArray();
+                Assert.Equal(4096, uArr.Length);
+                double uSum = 0, uSq = 0;
+                for (int i = 0; i < uArr.Length; i++)
+                {
+                    Assert.True(uArr[i] >= -1f && uArr[i] <= 1f, $"Uniform sample [{i}] = {uArr[i]} outside [-1, 1].");
+                    uSum += uArr[i];
+                    uSq += (double)uArr[i] * uArr[i];
+                }
+                double uMean = uSum / uArr.Length, uVar = uSq / uArr.Length - uMean * uMean;
+                Assert.True(Math.Abs(uMean) < 0.05, $"Uniform mean {uMean} not ~0.");
+                Assert.True(Math.Abs(uVar - 1.0 / 3.0) < 0.03, $"Uniform variance {uVar} not ~1/3.");
+
+                // TensorRandnLike: shape and N(0, 1) moments.
+                Assert.Equal(x.Shape.ToArray(), rn.Shape.ToArray());
+                var rnArr = rn.ToArray();
+                double rSum = 0, rSq = 0;
+                int rWithin1 = 0;
+                for (int i = 0; i < rnArr.Length; i++)
+                {
+                    Assert.False(float.IsNaN(rnArr[i]) || float.IsInfinity(rnArr[i]), $"Randn sample [{i}] is not finite.");
+                    rSum += rnArr[i];
+                    rSq += (double)rnArr[i] * rnArr[i];
+                    if (Math.Abs(rnArr[i]) <= 1f) rWithin1++;
+                }
+                double rMean = rSum / rnArr.Length, rVar = rSq / rnArr.Length - rMean * rMean;
+                Assert.True(Math.Abs(rMean) < 0.01, $"Randn mean {rMean} not ~0.");
+                Assert.True(Math.Abs(rVar - 1.0) < 0.02, $"Randn variance {rVar} not ~1.");
+                double within1 = (double)rWithin1 / rnArr.Length;
+                Assert.True(Math.Abs(within1 - 0.6827) < 0.01, $"Randn P(|z| <= 1) = {within1}, expected ~0.6827.");
+
+                // TensorRandperm: exact length, integral values, then a valid permutation of 0..1023.
                 var permArr = perm.ToArray();
+                Assert.Equal(1024, permArr.Length);
                 var seen = new bool[1024];
                 for (int i = 0; i < permArr.Length; i++)
                 {
-                    int idx = (int)Math.Round(permArr[i]);
+                    float v = permArr[i];
+                    Assert.True(v == (float)Math.Floor(v), $"randperm[{i}] = {v} is not integral.");
+                    int idx = (int)v;
                     Assert.InRange(idx, 0, 1023);
                     Assert.False(seen[idx], $"Duplicate randperm index {idx}.");
                     seen[idx] = true;
                 }
-                _ = u[0];
-                _ = rn[0];
-                _ = dropFeat[0];
 
+                var xArr = x.ToArray();
+                const int block = 32 * 32; // spatial block for [16, 16, 32, 32] with two spatial dims
+                const double p = 0.25;
+                const double seluSat = -1.7580993408473766; // -lambda * alpha
+                double a = 1 / Math.Sqrt((1 - p) * (1 + p * seluSat * seluSat));
+                double b = -a * seluSat * p;
+                float droppedValue = (float)(a * seluSat + b);
+
+                // Alpha dropout (elementwise mask): forward is a*x + b where kept and a*alpha' + b where dropped; d/dx is a*mask.
+                var alphaKeep = CheckAlphaDropout(dropAlpha, xArr, a, b, droppedValue, blockSize: 1, "AlphaDropout");
+                Assert.InRange(alphaKeep, (int)(n * 0.73), (int)(n * 0.77));
+                CheckMaskGradient(tape.ComputeGradients(gpu.ReduceSum(dropAlpha, null), new[] { x }), x, dropAlpha, droppedValue, (float)a, "AlphaDropout");
+
+                // Feature alpha dropout: one mask draw per (n, c) channel, shared across the 32x32 spatial block.
+                var featKeep = CheckAlphaDropout(dropFeat, xArr, a, b, droppedValue, block, "FeatureAlphaDropout");
+                Assert.InRange(featKeep / block, (int)(256 * 0.6), (int)(256 * 0.9));
+                CheckMaskGradient(tape.ComputeGradients(gpu.ReduceSum(dropFeat, null), new[] { x }), x, dropFeat, droppedValue, (float)a, "FeatureAlphaDropout");
+
+                // Channel dropout: forward x/(1-p) or 0, gradient 1/(1-p) or 0, mask constant over each spatial block.
+                float expectedScale = (float)(1 / (1 - p));
+                var chanArr = dropChan.ToArray();
                 var grads = tape.ComputeGradients(gpu.ReduceSum(dropChan, null), new[] { x });
                 Assert.True(grads.ContainsKey(x));
                 var gChan = grads[x].ToArray();
-                float expectedScale = 1f / (1f - 0.25f);
+                Assert.Equal(n, gChan.Length);
                 int nonzero = 0;
-                for (int i = 0; i < gChan.Length; i++)
+                for (int start = 0; start < n; start += block)
                 {
-                    bool isZero = gChan[i] == 0f;
-                    bool isScaled = Math.Abs(gChan[i] - expectedScale) <= 1e-4f;
-                    Assert.True(isZero || isScaled, $"Unexpected channel dropout grad[{i}] = {gChan[i]}.");
-                    if (isScaled) nonzero++;
+                    bool kept = Math.Abs(gChan[start] - expectedScale) <= 1e-4f;
+                    Assert.True(kept || gChan[start] == 0f, $"Unexpected channel dropout grad[{start}] = {gChan[start]}.");
+                    for (int i = start; i < start + block; i++)
+                    {
+                        float expectedGrad = kept ? expectedScale : 0f;
+                        Assert.True(Math.Abs(gChan[i] - expectedGrad) <= 1e-4f,
+                            $"Channel dropout grad[{i}] = {gChan[i]} breaks the per-channel mask (block starts {start}, kept={kept}).");
+                        float expectedOut = kept ? xArr[i] * expectedScale : 0f;
+                        Assert.True(Math.Abs(chanArr[i] - expectedOut) <= 1e-5f,
+                            $"Channel dropout out[{i}] = {chanArr[i]}, expected {expectedOut}.");
+                    }
+                    if (kept) nonzero += block;
                 }
-                Assert.InRange(nonzero, (int)(n * 0.65), (int)(n * 0.85));
+                Assert.InRange(nonzero, (int)(n * 0.6), (int)(n * 0.9));
             }
         }
         finally
         {
             AiDotNetEngine.Current = prior;
+        }
+    }
+
+    // Checks an alpha-dropout output against a*x + b (kept) / droppedValue (dropped), with the keep decision constant over
+    // each blockSize run. Returns the number of kept elements.
+    private static int CheckAlphaDropout(Tensor<float> y, float[] xArr, double a, double b, float droppedValue, int blockSize, string label)
+    {
+        var yArr = y.ToArray();
+        Assert.Equal(xArr.Length, yArr.Length);
+        int kept = 0;
+        for (int start = 0; start < yArr.Length; start += blockSize)
+        {
+            bool blockKept = Math.Abs(yArr[start] - droppedValue) > 1e-4f;
+            for (int i = start; i < start + blockSize; i++)
+            {
+                float expected = blockKept ? (float)(a * xArr[i] + b) : droppedValue;
+                Assert.True(Math.Abs(yArr[i] - expected) <= 1e-4f,
+                    $"{label} out[{i}] = {yArr[i]}, expected {expected} (block starts {start}, kept={blockKept}).");
+            }
+            if (blockKept) kept += blockSize;
+        }
+        return kept;
+    }
+
+    // d(sum y)/dx for alpha dropout is a where the element was kept and 0 where it was dropped.
+    private static void CheckMaskGradient(System.Collections.Generic.IReadOnlyDictionary<Tensor<float>, Tensor<float>> grads,
+        Tensor<float> x, Tensor<float> y, float droppedValue, float a, string label)
+    {
+        Assert.True(grads.ContainsKey(x), $"{label}: no gradient for x.");
+        var g = grads[x].ToArray();
+        var yArr = y.ToArray();
+        Assert.Equal(yArr.Length, g.Length);
+        for (int i = 0; i < g.Length; i++)
+        {
+            float expected = Math.Abs(yArr[i] - droppedValue) > 1e-4f ? a : 0f;
+            Assert.True(Math.Abs(g[i] - expected) <= 1e-4f, $"{label} grad[{i}] = {g[i]}, expected {expected}.");
         }
     }
 

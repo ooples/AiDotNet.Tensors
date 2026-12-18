@@ -3,6 +3,8 @@ using System.Diagnostics;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.DirectGpu;
+using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
+using AiDotNet.Tensors.Engines.DirectGpu.CUDA.Ptx;
 using AiDotNet.Tensors.LinearAlgebra;
 using AiDotNet.Tensors.Tests.TestHelpers;
 using Xunit;
@@ -171,9 +173,29 @@ public sealed class GpuGeneralAndServingWave8Tests : IClassFixture<DirectGpuTens
             }
         }
 
-        // Also check 4x4 extended linalg routes stay resident with zero LOH alloc when supported.
-        if (backend is IExtendedLinalgBackend)
+        _output.WriteLine($"Linalg (Chol+QR+Eigh, 32x32x32): alloc={allocBytes} B (vs >=528384 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMilliseconds * 1000.0:F1} us");
+    }
+
+    [SkippableFact]
+    public void TriangularSolveVector4x4_StaysResidentWithoutLohAllocAndMatchesBackSubstitution()
+    {
+        var gpu = RequireBackend<IExtendedLinalgBackend>("IExtendedLinalgBackend");
+        var backend = gpu.GetBackend();
+        Skip.If(backend is null, "No GPU backend available.");
+
+        bool? priorGate = DirectPtxFeatureGate.Solver4x4ExperimentOverride;
+        try
         {
+            // On CUDA the 4x4 triangular solve is a feature-gated Direct-PTX specialization (off by default): enable it for
+            // this thread and skip only when the device architecture has no implementation. Every other outcome must pass.
+            if (backend is CudaBackend cuda)
+            {
+                DirectPtxFeatureGate.Solver4x4ExperimentOverride = true;
+                Skip.IfNot(cuda.IsDirectPtxSolver4x4Enabled(DirectPtxSolver4x4Operation.TriangularSolveVectorUpper),
+                    "Direct-PTX 4x4 triangular solve is not implemented for this CUDA architecture.");
+            }
+
+            var rng = new Random(803);
             const int b4 = 4096; // 4096 * 16 * 4 = 256 KB
             var m4Host = new Tensor<float>(new[] { b4, 4, 4 });
             var rhsHost = new Tensor<float>(new[] { b4, 4 });
@@ -185,38 +207,58 @@ public sealed class GpuGeneralAndServingWave8Tests : IClassFixture<DirectGpuTens
                 {
                     rhsArr[b * 4 + r] = (float)(rng.NextDouble() * 2.0 - 1.0);
                     for (int c = 0; c < 4; c++)
-                        m4Arr[b * 16 + r * 4 + c] = r == c ? 4f : (c > r ? 0.1f : 0f);
+                        m4Arr[b * 16 + r * 4 + c] = r == c
+                            ? 2f + (float)rng.NextDouble() * 2f
+                            : (c > r ? (float)(rng.NextDouble() * 0.5 - 0.25) : 0f);
                 }
             }
             var m4Gpu = gpu.TensorAddScalar(m4Host, 0f);
             var rhsGpu = gpu.TensorAddScalar(rhsHost, 0f);
-            Tensor<float>? warmTri = null;
-            try
+
+            // Warmup (JIT and lazy caches). Any exception or decline here fails the test.
+            var warmTri = gpu.TryGpuTriangularSolveVector(m4Gpu, rhsGpu, upper: true, unitDiagonal: false);
+            Assert.NotNull(warmTri);
+            warmTri!.Dispose();
+            backend!.Synchronize();
+
+            GpuLaunchProbe.Reset();
+            long triBefore = ManagedAllocationCounter.CurrentThread();
+            using var tri = gpu.TryGpuTriangularSolveVector(m4Gpu, rhsGpu, upper: true, unitDiagonal: false);
+            long triAlloc = ManagedAllocationCounter.CurrentThread() - triBefore;
+            long readbacks = GpuLaunchProbe.ReadbackBytes;
+            string[] fallbacks = GpuLaunchProbe.Fallbacks;
+
+            Assert.NotNull(tri);
+            AssertResident(tri!, "TryGpuTriangularSolveVector");
+            Assert.Equal(0, readbacks);
+            Assert.Empty(fallbacks);
+            Assert.True(triAlloc < 32768,
+                $"TryGpuTriangularSolveVector allocated {triAlloc} B; expected < 32768 B (vs >= 65536 B prior).");
+            Assert.Equal(new[] { b4, 4 }, tri!.Shape.ToArray());
+
+            // Upper-triangular back substitution reference, in double.
+            var xArr = tri.ToArray();
+            for (int b = 0; b < b4; b++)
             {
-                warmTri = gpu.TryGpuTriangularSolveVector(m4Gpu, rhsGpu, upper: true, unitDiagonal: false);
-            }
-            catch (InvalidOperationException)
-            {
-                // Direct-PTX 4x4 triangular solve is feature-gated off by default on CUDA.
-            }
-            if (warmTri is not null)
-            {
-                warmTri.Dispose();
-                backend.Synchronize();
-                GpuLaunchProbe.Reset();
-                long triBefore = ManagedAllocationCounter.CurrentThread();
-                using var tri = gpu.TryGpuTriangularSolveVector(m4Gpu, rhsGpu, upper: true, unitDiagonal: false);
-                long triAlloc = ManagedAllocationCounter.CurrentThread() - triBefore;
-                Assert.NotNull(tri);
-                AssertResident(tri, "TryGpuTriangularSolveVector");
-                Assert.Equal(0, GpuLaunchProbe.ReadbackBytes);
-                Assert.Empty(GpuLaunchProbe.Fallbacks);
-                Assert.True(triAlloc < 32768,
-                    $"TryGpuTriangularSolveVector allocated {triAlloc} B; expected < 32768 B (vs >= 65536 B prior).");
+                var x = new double[4];
+                for (int r = 3; r >= 0; r--)
+                {
+                    double acc = rhsArr[b * 4 + r];
+                    for (int c = r + 1; c < 4; c++) acc -= m4Arr[b * 16 + r * 4 + c] * x[c];
+                    x[r] = acc / m4Arr[b * 16 + r * 4 + r];
+                }
+                for (int r = 0; r < 4; r++)
+                {
+                    float got = xArr[b * 4 + r];
+                    Assert.True(Math.Abs(got - x[r]) <= 1e-4,
+                        $"Triangular solve mismatch at batch {b}, row {r}: {got} vs {x[r]}.");
+                }
             }
         }
-
-        _output.WriteLine($"Linalg (Chol+QR+Eigh, 32x32x32): alloc={allocBytes} B (vs >=528384 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMilliseconds * 1000.0:F1} us");
+        finally
+        {
+            DirectPtxFeatureGate.Solver4x4ExperimentOverride = priorGate;
+        }
     }
 
     [SkippableFact]

@@ -381,27 +381,24 @@ public sealed class GpuGeneralAndServingWave9Tests : IClassFixture<DirectGpuTens
         var states = new[] { s0, s1 };
         var nexts = new[] { n0, n1 };
 
-        // 256 KB int32 tensor (above LOH 85 KB threshold): test both raw-int32 resident and numeric-pinned destinations.
+        // 256 KB int32 tensor (above LOH 85 KB threshold) into a numeric-pinned destination. The raw-int32 destination
+        // path is covered by Int32CopyIntoRawInt32ResidentDestination_AvoidsHostArrayAlloc_AndKeepsRawRepresentation.
         const int intLen = 65536;
         var intSrc = new Tensor<int>(new[] { intLen });
         var intArr = intSrc.GetDataArray();
         for (int i = 0; i < intLen; i++) intArr[i] = (i * 17) & 1023;
         var intDstNumeric = new Tensor<int>(new[] { intLen });
         gpu.PinLeafResident(intDstNumeric);
-        var intDstRaw = gpu.GetBackend() is IAudioBackend
-            ? gpu.MuLawEncoding(gpu.TensorAddScalar(RandomTensor(rng, new[] { intLen }, -1f, 1f), 0f), 256)
-            : null;
 
         // Warmup
         gpu.AssignStateInPlace(s0, n0);
         gpu.AssignStatesInPlace(states, nexts);
         gpu.TensorCopy(intSrc, intDstNumeric);
-        if (intDstRaw is not null) gpu.TensorCopy(intSrc, intDstRaw);
         backend.Synchronize();
 
         bool prevThrow = DirectGpuTensorEngine.ThrowOnGpuKernelFallback;
         DirectGpuTensorEngine.ThrowOnGpuKernelFallback = true;
-        long assignAlloc, intCopyNumericAlloc, intCopyRawAlloc = -1, readbacks;
+        long assignAlloc, intCopyNumericAlloc, readbacks;
         string[] fallbacks;
         try
         {
@@ -415,13 +412,6 @@ public sealed class GpuGeneralAndServingWave9Tests : IClassFixture<DirectGpuTens
             gpu.TensorCopy(intSrc, intDstNumeric);
             intCopyNumericAlloc = ManagedAllocationCounter.CurrentThread() - b2;
 
-            if (intDstRaw is not null)
-            {
-                long b3 = ManagedAllocationCounter.CurrentThread();
-                gpu.TensorCopy(intSrc, intDstRaw);
-                intCopyRawAlloc = ManagedAllocationCounter.CurrentThread() - b3;
-            }
-
             readbacks = GpuLaunchProbe.ReadbackBytes;
             fallbacks = GpuLaunchProbe.Fallbacks;
         }
@@ -430,7 +420,7 @@ public sealed class GpuGeneralAndServingWave9Tests : IClassFixture<DirectGpuTens
             DirectGpuTensorEngine.ThrowOnGpuKernelFallback = prevThrow;
         }
 
-        _output.WriteLine($"StateAssign alloc={assignAlloc} B; Int32 TensorCopy numeric={intCopyNumericAlloc} B; raw={intCopyRawAlloc} B; readbacks={readbacks} B");
+        _output.WriteLine($"StateAssign alloc={assignAlloc} B; Int32 TensorCopy numeric={intCopyNumericAlloc} B; readbacks={readbacks} B");
 
         AssertResident(s0, "state0");
         AssertResident(s1, "state1");
@@ -440,15 +430,70 @@ public sealed class GpuGeneralAndServingWave9Tests : IClassFixture<DirectGpuTens
         // Numeric upload still converts int[] -> float[] (262,144 B), avoiding the extra 262,144 B ToArray() copy (was ~524 KB).
         Assert.True(intCopyNumericAlloc < 327680,
             $"Int32 numeric TensorCopy of 262144 B allocated {intCopyNumericAlloc} B; expected < 327680 B (avoiding extra ToArray LOH copy).");
-        if (intDstRaw is not null && intDstRaw._gpuBufferContainsRawInt32)
-        {
-            Assert.True(intCopyRawAlloc < 65536,
-                $"Int32 raw TensorCopy of 262144 B allocated {intCopyRawAlloc} B; expected < 65536 B (avoiding ToArray LOH copy).");
-            Assert.Equal(intArr, intDstRaw.GetDataArray());
-        }
+        Assert.False(intDstNumeric._gpuBufferContainsRawInt32, "Numeric-pinned destination must stay float-encoded.");
 
         AssertClose(n0Host, s0, 0f, "state0");
         AssertClose(n1Host, s1, 0f, "state1");
         Assert.Equal(intArr, intDstNumeric.GetDataArray());
+    }
+
+    [SkippableFact]
+    public void Int32CopyIntoRawInt32ResidentDestination_AvoidsHostArrayAlloc_AndKeepsRawRepresentation()
+    {
+        // TryCopyFloatIndicesToInt32OnDevice is the engine path that binds a genuinely raw-int32 device buffer
+        // (bufferContainsRawInt32) to a Tensor<int>; it needs the resident index-conversion kernel.
+        var gpu = RequireBackend<IResidentIndexBackend>("IResidentIndexBackend");
+        var backend = gpu.GetBackend();
+        Skip.If(backend is null, "No active backend.");
+
+        const int intLen = 65536; // 256 KB int32 (above the 85 KB LOH threshold)
+        var seedHost = new Tensor<float>(new[] { intLen });
+        for (int i = 0; i < intLen; i++) seedHost[i] = (i * 31) & 2047;
+        var seedGpu = gpu.TensorAddScalar(seedHost, 0f);
+        var intDstRaw = new Tensor<int>(new[] { intLen });
+        Assert.True(gpu.TryCopyFloatIndicesToInt32OnDevice(seedGpu, intDstRaw),
+            "TryCopyFloatIndicesToInt32OnDevice must bind a raw-int32 device buffer on an IResidentIndexBackend.");
+        Assert.True(intDstRaw._gpuBufferContainsRawInt32, "Destination must hold a raw-int32 device buffer before the copy.");
+        var seedExpected = new int[intLen];
+        for (int i = 0; i < intLen; i++) seedExpected[i] = (i * 31) & 2047;
+        Assert.Equal(seedExpected, intDstRaw.ToArray());
+
+        var intSrc = new Tensor<int>(new[] { intLen });
+        var intArr = intSrc.GetDataArray();
+        for (int i = 0; i < intLen; i++) intArr[i] = (i * 17) & 1023;
+
+        // Warmup (JIT and lazy caches), then restore the raw binding with fresh seed content for the measured copy.
+        gpu.TensorCopy(intSrc, intDstRaw);
+        backend!.Synchronize();
+        Assert.True(gpu.TryCopyFloatIndicesToInt32OnDevice(seedGpu, intDstRaw));
+        Assert.True(intDstRaw._gpuBufferContainsRawInt32, "Destination must hold a raw-int32 device buffer before the measured copy.");
+        backend.Synchronize();
+
+        bool prevThrow = DirectGpuTensorEngine.ThrowOnGpuKernelFallback;
+        DirectGpuTensorEngine.ThrowOnGpuKernelFallback = true;
+        long rawAlloc, readbacks;
+        string[] fallbacks;
+        try
+        {
+            GpuLaunchProbe.Reset();
+            long before = ManagedAllocationCounter.CurrentThread();
+            gpu.TensorCopy(intSrc, intDstRaw);
+            rawAlloc = ManagedAllocationCounter.CurrentThread() - before;
+            readbacks = GpuLaunchProbe.ReadbackBytes;
+            fallbacks = GpuLaunchProbe.Fallbacks;
+        }
+        finally
+        {
+            DirectGpuTensorEngine.ThrowOnGpuKernelFallback = prevThrow;
+        }
+
+        _output.WriteLine($"Int32 raw TensorCopy alloc={rawAlloc} B; readbacks={readbacks} B");
+
+        Assert.True(intDstRaw._gpuBufferContainsRawInt32, "Destination must keep its raw-int32 device representation after the copy.");
+        Assert.Equal(0, readbacks);
+        Assert.Empty(fallbacks);
+        Assert.True(rawAlloc < 65536,
+            $"Int32 raw TensorCopy of 262144 B allocated {rawAlloc} B; expected < 65536 B (avoiding ToArray LOH copy).");
+        Assert.Equal(intArr, intDstRaw.ToArray());
     }
 }
