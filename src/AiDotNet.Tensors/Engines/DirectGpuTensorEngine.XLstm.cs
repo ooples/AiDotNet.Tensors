@@ -29,19 +29,35 @@ public partial class DirectGpuTensorEngine
         if (typeof(T) != typeof(float) || backend is not IFusedLstmSequenceTraining fused)
             throw new NotSupportedException($"{backend.GetType().Name} xLSTM requires float tensors and a fused kernel launcher; requested {typeof(T).Name}.");
         GradientTape<T>.Current?.BindEngineIfUnset(this);
-        using var q = GetOrAllocateBuffer(backend, qProj);
-        using var k = GetOrAllocateBuffer(backend, kProj);
-        using var v = GetOrAllocateBuffer(backend, vProj);
-        using var ig = GetOrAllocateBuffer(backend, iGate);
-        using var fg = GetOrAllocateBuffer(backend, fGate);
-        using var og = GetOrAllocateBuffer(backend, oGate);
-        using var state = AllocateFullyWrittenOutputBuffer(backend, checked(b * numHeads * (t + 1) * (d * d + d + 1)));
-        using var y = AllocateFullyWrittenOutputBuffer(backend, qProj.Length);
-        fused.StatefulLstmLauncher(BatchExecutionCudaKernels.XLstmTrainingForward, b * numHeads,
-            q.Buffer, k.Buffer, v.Buffer, ig.Buffer, fg.Buffer, og.Buffer, y.Buffer, state.Buffer, b, t, m, numHeads);
-        backend.Synchronize();
-        var result = DeferTensorResult<T>(backend, y.Buffer, qProj.Length, qProj.Shape.ToArray());
-        y.RelinquishOwnership();
+        OwnedBuffer q = default, k = default, v = default, ig = default, fg = default, og = default;
+        OwnedBuffer state = default, y = default;
+        Tensor<T> result;
+        try
+        {
+            q = GetOrAllocateBuffer(backend, qProj);
+            k = GetOrAllocateBuffer(backend, kProj);
+            v = GetOrAllocateBuffer(backend, vProj);
+            ig = GetOrAllocateBuffer(backend, iGate);
+            fg = GetOrAllocateBuffer(backend, fGate);
+            og = GetOrAllocateBuffer(backend, oGate);
+            state = AllocateTransientScratch(backend, checked(b * numHeads * (t + 1) * (d * d + d + 1)), fullyWritten: true);
+            y = AllocateFullyWrittenOutputBuffer(backend, qProj.Length);
+            fused.StatefulLstmLauncher(BatchExecutionCudaKernels.XLstmTrainingForward, b * numHeads,
+                q.Buffer, k.Buffer, v.Buffer, ig.Buffer, fg.Buffer, og.Buffer, y.Buffer, state.Buffer, b, t, m, numHeads);
+            result = DeferTensorResult<T>(backend, y.Buffer, qProj.Length, (int[])qProj._shape.Clone());
+            y.RelinquishOwnership();
+        }
+        finally
+        {
+            y.DisposeAfterQueuedUse(backend);
+            state.DisposeAfterQueuedUse(backend);
+            og.DisposeAfterQueuedUse(backend);
+            fg.DisposeAfterQueuedUse(backend);
+            ig.DisposeAfterQueuedUse(backend);
+            v.DisposeAfterQueuedUse(backend);
+            k.DisposeAfterQueuedUse(backend);
+            q.DisposeAfterQueuedUse(backend);
+        }
         DifferentiableOps.RecordIfActive("XLstmScan", result, inputs, XLstmScanBackward<T>, savedState: new object[] { numHeads });
         return result;
     }
@@ -56,29 +72,48 @@ public partial class DirectGpuTensorEngine
             throw new NotSupportedException($"{backend.GetType().Name} xLSTM backward requires float tensors and a fused kernel launcher; requested {typeof(T).Name}.");
         int b = inputs[0].Shape[0], t = inputs[0].Shape[1], m = inputs[0].Shape[2], d = m / heads;
         int n = inputs[0].Length, ng = inputs[3].Length;
-        using var q = GetOrAllocateBuffer(backend, inputs[0]);
-        using var k = GetOrAllocateBuffer(backend, inputs[1]);
-        using var v = GetOrAllocateBuffer(backend, inputs[2]);
-        using var ig = GetOrAllocateBuffer(backend, inputs[3]);
-        using var fg = GetOrAllocateBuffer(backend, inputs[4]);
-        using var og = GetOrAllocateBuffer(backend, inputs[5]);
-        using var dy = GetOrAllocateBuffer(backend, gradient);
-        using var state = AllocateFullyWrittenOutputBuffer(backend, checked(b * heads * (t + 1) * (d * d + d + 1)));
-        using var adjoint = AllocateFullyWrittenOutputBuffer(backend, checked(b * heads * (d * d + d + 1)));
-        using var y = AllocateFullyWrittenOutputBuffer(backend, n);
-        using var g = AllocateFullyWrittenOutputBuffer(backend, checked(3 * n + 3 * ng));
-        // Recompute on device from the current replay inputs rather than retaining stale forward caches.
-        fused.StatefulLstmLauncher(BatchExecutionCudaKernels.XLstmTrainingForward, b * heads,
-            q.Buffer, k.Buffer, v.Buffer, ig.Buffer, fg.Buffer, og.Buffer, y.Buffer, state.Buffer, b, t, m, heads);
-        fused.StatefulLstmLauncher(BatchExecutionCudaKernels.XLstmTrainingBackward, b * heads,
-            q.Buffer, k.Buffer, v.Buffer, ig.Buffer, fg.Buffer, og.Buffer, dy.Buffer, state.Buffer,
-            adjoint.Buffer, g.Buffer, b, t, m, heads);
-        backend.Synchronize();
-        var packet = DeferTensorResult<T>(backend, g.Buffer, 3 * n + 3 * ng, new[] { 3 * n + 3 * ng });
-        g.RelinquishOwnership();
+        OwnedBuffer q = default, k = default, v = default, ig = default, fg = default, og = default, dy = default;
+        OwnedBuffer state = default, adjoint = default, y = default, g = default;
+        Tensor<T> packet;
+        try
+        {
+            q = GetOrAllocateBuffer(backend, inputs[0]);
+            k = GetOrAllocateBuffer(backend, inputs[1]);
+            v = GetOrAllocateBuffer(backend, inputs[2]);
+            ig = GetOrAllocateBuffer(backend, inputs[3]);
+            fg = GetOrAllocateBuffer(backend, inputs[4]);
+            og = GetOrAllocateBuffer(backend, inputs[5]);
+            dy = GetOrAllocateBuffer(backend, gradient);
+            state = AllocateTransientScratch(backend, checked(b * heads * (t + 1) * (d * d + d + 1)), fullyWritten: true);
+            adjoint = AllocateTransientScratch(backend, checked(b * heads * (d * d + d + 1)), fullyWritten: true);
+            y = AllocateTransientScratch(backend, n, fullyWritten: true);
+            g = AllocateFullyWrittenOutputBuffer(backend, checked(3 * n + 3 * ng));
+            // Recompute on device from the current replay inputs rather than retaining stale forward caches.
+            fused.StatefulLstmLauncher(BatchExecutionCudaKernels.XLstmTrainingForward, b * heads,
+                q.Buffer, k.Buffer, v.Buffer, ig.Buffer, fg.Buffer, og.Buffer, y.Buffer, state.Buffer, b, t, m, heads);
+            fused.StatefulLstmLauncher(BatchExecutionCudaKernels.XLstmTrainingBackward, b * heads,
+                q.Buffer, k.Buffer, v.Buffer, ig.Buffer, fg.Buffer, og.Buffer, dy.Buffer, state.Buffer,
+                adjoint.Buffer, g.Buffer, b, t, m, heads);
+            packet = DeferTensorResult<T>(backend, g.Buffer, 3 * n + 3 * ng, new[] { 3 * n + 3 * ng });
+            g.RelinquishOwnership();
+        }
+        finally
+        {
+            g.DisposeAfterQueuedUse(backend);
+            y.DisposeAfterQueuedUse(backend);
+            adjoint.DisposeAfterQueuedUse(backend);
+            state.DisposeAfterQueuedUse(backend);
+            dy.DisposeAfterQueuedUse(backend);
+            og.DisposeAfterQueuedUse(backend);
+            fg.DisposeAfterQueuedUse(backend);
+            ig.DisposeAfterQueuedUse(backend);
+            v.DisposeAfterQueuedUse(backend);
+            k.DisposeAfterQueuedUse(backend);
+            q.DisposeAfterQueuedUse(backend);
+        }
         for (int j = 0, offset = 0; j < inputs.Length; j++)
         {
-            var value = Reshape(TensorNarrow(packet, 0, offset, inputs[j].Length), inputs[j].Shape.ToArray());
+            var value = Reshape(TensorNarrow(packet, 0, offset, inputs[j].Length), (int[])inputs[j]._shape.Clone());
             DifferentiableOps.AccumulateGrad(grads, inputs[j], value, this);
             offset += inputs[j].Length;
         }

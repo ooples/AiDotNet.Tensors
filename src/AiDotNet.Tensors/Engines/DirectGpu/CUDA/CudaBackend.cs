@@ -14693,7 +14693,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// <summary>True when the float-id embedding gather/scatter kernels (atomic and deterministic) compiled.</summary>
     internal bool HasFloatIdEmbeddingKernels =>
         _kernelCache.ContainsKey("embedding_forward_float_ids") && _kernelCache.ContainsKey("embedding_backward_float_ids")
-        && _kernelCache.ContainsKey("embedding_float_ids_links") && _kernelCache.ContainsKey("embedding_backward_float_ids_det");
+        && _kernelCache.ContainsKey("embedding_float_ids_sort_init") && _kernelCache.ContainsKey("embedding_float_ids_sort_step")
+        && _kernelCache.ContainsKey("embedding_float_ids_links_from_sorted") && _kernelCache.ContainsKey("embedding_backward_float_ids_det");
 
     /// <summary>output[i, d] = table[round(ids[i]), d]; 0 for an id outside [0, vocabSize) or NaN.</summary>
     internal unsafe void EmbeddingFromFloatIds(IGpuBuffer ids, IGpuBuffer table, IGpuBuffer output, int numIndices, int embeddingDim, int vocabSize)
@@ -14705,14 +14706,18 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     /// <summary>
     /// Bit-deterministic form of <see cref="EmbeddingBackwardFromFloatIds"/>: each id's positions are summed in
-    /// ascending order by one thread (no atomics). <paramref name="links"/> is int scratch of 2 * numIndices
-    /// elements; gradTable must be zeroed by the caller.
+    /// ascending order by one thread (no atomics). <paramref name="links"/> is int scratch of
+    /// <see cref="FloatIdEmbeddingLinks.Length"/>(numIndices) elements; gradTable must be zeroed by the caller.
     /// </summary>
     internal unsafe void EmbeddingBackwardFromFloatIdsDeterministic(IGpuBuffer gradOutput, IGpuBuffer ids, IGpuBuffer links,
         IGpuBuffer gradTable, int numIndices, int embeddingDim, int vocabSize)
     {
-        if (!_kernelCache.TryGetValue("embedding_float_ids_links", out var linkKernel))
-            throw new GpuCapabilityUnavailableException("CUDA kernel not found: embedding_float_ids_links");
+        if (!_kernelCache.TryGetValue("embedding_float_ids_sort_init", out var initKernel))
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: embedding_float_ids_sort_init");
+        if (!_kernelCache.TryGetValue("embedding_float_ids_sort_step", out var stepKernel))
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: embedding_float_ids_sort_step");
+        if (!_kernelCache.TryGetValue("embedding_float_ids_links_from_sorted", out var linkKernel))
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: embedding_float_ids_links_from_sorted");
         if (!_kernelCache.TryGetValue("embedding_backward_float_ids_det", out var sumKernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: embedding_backward_float_ids_det");
         long total = (long)numIndices * embeddingDim;
@@ -14723,6 +14728,28 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         IntPtr idsPtr = ids.Handle;
         IntPtr linksPtr = links.Handle;
         IntPtr tablePtr = gradTable.Handle;
+        // Sort positions by (id, position) with a bitonic network (launches on one stream run in order), then
+        // link each id's run of the sorted permutation.
+        int sortSize = FloatIdEmbeddingLinks.SortSize(numIndices);
+        uint sortGrid = (uint)((sortSize + DefaultBlockSize - 1) / DefaultBlockSize);
+        void** initArgs = stackalloc void*[3];
+        initArgs[0] = &linksPtr;
+        initArgs[1] = &numIndices;
+        initArgs[2] = &sortSize;
+        LaunchKernel(initKernel, sortGrid, DefaultBlockSize, initArgs);
+
+        int stepJ = 0, stepK = 0;
+        void** stepArgs = stackalloc void*[6];
+        stepArgs[0] = &idsPtr;
+        stepArgs[1] = &linksPtr;
+        stepArgs[2] = &numIndices;
+        stepArgs[3] = &sortSize;
+        stepArgs[4] = &stepJ;
+        stepArgs[5] = &stepK;
+        for (stepK = 2; stepK <= sortSize; stepK <<= 1)
+            for (stepJ = stepK >> 1; stepJ > 0; stepJ >>= 1)
+                LaunchKernel(stepKernel, sortGrid, DefaultBlockSize, stepArgs);
+
         void** linkArgs = stackalloc void*[3];
         linkArgs[0] = &idsPtr;
         linkArgs[1] = &linksPtr;

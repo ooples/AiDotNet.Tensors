@@ -52,18 +52,28 @@ public partial class DirectGpuTensorEngine
             {
                 int n = boxes._shape[0];
                 if (n == 0) return base.BoxArea(boxes);
-                using var inBuf = GetOrAllocateBuffer(backend, boxes);
-                var outBuf = AllocateOutputBuffer(backend, n);
+                OwnedBuffer inBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, boxes);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, n);
                     det.BoxArea(inBuf.Buffer, outBuf.Buffer, n);
-                    var arr = FinishGpuOp<T>(backend, outBuf, n);
-                    return new Tensor<T>(arr, new[] { n });
+                    var result = DeferTensorResult<T>(backend, outBuf.Buffer, n, new[] { n });
+                    outBuf.RelinquishOwnership();
+                    return result;
                 }
-                catch { outBuf.Dispose(); throw; }
+                finally
+                {
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
+                }
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BoxArea", capabilityGap); }
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("BoxArea", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
+        }
         return base.BoxArea(boxes);
     }
 
@@ -80,18 +90,28 @@ public partial class DirectGpuTensorEngine
             {
                 int n = boxes.Length / 4;
                 if (n == 0) return base.BoxConvert(boxes, from, to);
-                using var inBuf = GetOrAllocateBuffer(backend, boxes);
-                var outBuf = AllocateOutputBuffer(backend, boxes.Length);
+                OwnedBuffer inBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, boxes);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, boxes.Length);
                     det.BoxConvert(inBuf.Buffer, outBuf.Buffer, n, (int)from, (int)to);
-                    var arr = FinishGpuOp<T>(backend, outBuf, boxes.Length);
-                    return new Tensor<T>(arr, (int[])boxes._shape.Clone());
+                    var result = DeferTensorResult<T>(backend, outBuf.Buffer, boxes.Length, (int[])boxes._shape.Clone());
+                    outBuf.RelinquishOwnership();
+                    return result;
                 }
-                catch { outBuf.Dispose(); throw; }
+                finally
+                {
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
+                }
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BoxConvert", capabilityGap); }
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("BoxConvert", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
+        }
         return base.BoxConvert(boxes, from, to);
     }
 
@@ -136,23 +156,45 @@ public partial class DirectGpuTensorEngine
             using var __gpuOp = EnterGpuOp();
             if (TryGetBackend(out var backend) && backend is IDetectionBackend det)
             {
-                using var goBuf = GetOrAllocateBuffer(backend, gradOutput);
-                using var aBuf = GetOrAllocateBuffer(backend, boxesA);
-                using var bBuf = GetOrAllocateBuffer(backend, boxesB);
-                var gABuf = AllocateOutputBuffer(backend, n * 4);
-                var gBBuf = AllocateOutputBuffer(backend, m * 4);
+                OwnedBuffer goBuf = default, aBuf = default, bBuf = default, gABuf = default, gBBuf = default;
                 try
                 {
+                    goBuf = GetOrAllocateBuffer(backend, gradOutput);
+                    aBuf = GetOrAllocateBuffer(backend, boxesA);
+                    bBuf = GetOrAllocateBuffer(backend, boxesB);
+                    gABuf = AllocateFullyWrittenOutputBuffer(backend, n * 4);
+                    gBBuf = AllocateFullyWrittenOutputBuffer(backend, m * 4);
                     det.IouFamilyBackward(goBuf.Buffer, aBuf.Buffer, bBuf.Buffer,
                         gABuf.Buffer, gBBuf.Buffer, n, m, variant);
-                    var arrA = FinishGpuOp<T>(backend, gABuf, n * 4);
-                    var arrB = FinishGpuOp<T>(backend, gBBuf, m * 4);
-                    return (new Tensor<T>(arrA, new[] { n, 4 }), new Tensor<T>(arrB, new[] { m, 4 }));
+                    var gradA = DeferTensorResult<T>(backend, gABuf.Buffer, n * 4, new[] { n, 4 });
+                    gABuf.RelinquishOwnership();
+                    var gradB = DeferTensorResult<T>(backend, gBBuf.Buffer, m * 4, new[] { m, 4 });
+                    gBBuf.RelinquishOwnership();
+                    return (gradA, gradB);
                 }
-                catch { gABuf.Dispose(); gBBuf.Dispose(); throw; }
+                finally
+                {
+                    gBBuf.DisposeAfterQueuedUse(backend);
+                    gABuf.DisposeAfterQueuedUse(backend);
+                    bBuf.DisposeAfterQueuedUse(backend);
+                    aBuf.DisposeAfterQueuedUse(backend);
+                    goBuf.DisposeAfterQueuedUse(backend);
+                }
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BoxConvert", capabilityGap); }
+        catch (NotSupportedException capabilityGap)
+        {
+            string opName = variant switch
+            {
+                0 => "BoxIouBackward",
+                1 => "GeneralizedBoxIouBackward",
+                2 => "DistanceBoxIouBackward",
+                3 => "CompleteBoxIouBackward",
+                _ => "IouFamilyBackward"
+            };
+            GpuLaunchProbe.OnFallback(opName, capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
+        }
         return null;
     }
 
@@ -181,23 +223,33 @@ public partial class DirectGpuTensorEngine
                 int n = boxesA._shape[0];
                 int m = boxesB._shape[0];
                 if (n == 0 || m == 0) return null;
-                using var aBuf = GetOrAllocateBuffer(backend, boxesA);
-                using var bBuf = GetOrAllocateBuffer(backend, boxesB);
-                var outBuf = AllocateOutputBuffer(backend, n * m);
+                OwnedBuffer aBuf = default, bBuf = default, outBuf = default;
                 try
                 {
+                    aBuf = GetOrAllocateBuffer(backend, boxesA);
+                    bBuf = GetOrAllocateBuffer(backend, boxesB);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, n * m);
                     kernel(det, aBuf.Buffer, bBuf.Buffer, outBuf.Buffer, n, m);
-                    var arr = FinishGpuOp<T>(backend, outBuf, n * m);
-                    var result = new Tensor<T>(arr, new[] { n, m });
+                    var result = DeferTensorResult<T>(backend, outBuf.Buffer, n * m, new[] { n, m });
+                    outBuf.RelinquishOwnership();
                     // The CPU op's tape edge: without it every box got a zero gradient on the GPU engine.
                     BindTapeIfRecording<T>();
                     Autodiff.DifferentiableOps.RecordBinary(opName, result, boxesA, boxesB, backward);
                     return result;
                 }
-                catch { outBuf.Dispose(); throw; }
+                finally
+                {
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    bBuf.DisposeAfterQueuedUse(backend);
+                    aBuf.DisposeAfterQueuedUse(backend);
+                }
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuBoxIou", capabilityGap); }
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback(opName, capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
+        }
         return null;
     }
 }

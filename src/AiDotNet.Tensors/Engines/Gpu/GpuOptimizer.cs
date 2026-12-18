@@ -1120,7 +1120,7 @@ public static partial class GpuOptimizer
     /// <summary>
     /// GPU-resident Muon step for a 2-D parameter matrix: momentum + optional Nesterov,
     /// Frobenius normalization, quintic Newton-Schulz orthogonalization via device GEMMs,
-    /// and decoupled weight decay + update, with zero host transfers of matrix buffers.
+    /// and decoupled weight decay + update, with zero host transfers or scalar readbacks.
     /// </summary>
     internal static bool TryMuonStep(
         Tensor<float> parameter, Tensor<float> gradient, Tensor<float> momentumBuffer,
@@ -1182,10 +1182,18 @@ public static partial class GpuOptimizer
                 backend.Copy(nextMom, xBuf, n);
             }
 
-            // Frobenius normalization: X = X / max(||X||_F, eps).
-            float norm = backend.L2Norm(xBuf, n);
-            float inv = (float)(1.0 / Math.Max((double)norm, eps));
-            backend.Scale(xBuf, xBuf, inv, n);
+            // Frobenius normalization: X = X / max(||X||_F, eps) entirely on device (zero host readback / sync).
+            // Reuse xNextBuf for squared elements and slot 0 of gramBuf/polyBuf (gramSize = r * r >= 1)
+            // for the scalar norm so every op uses disjoint buffers and allocates no extra scratch.
+            backend.Multiply(xBuf, xBuf, xNextBuf, n);
+            backend.SumAxis(xNextBuf, gramBuf, 1, n);
+            backend.Sqrt(gramBuf, polyBuf, 1);
+            backend.Clamp(polyBuf, gramBuf, (float)eps, float.MaxValue, 1);
+            backend.Reciprocal(gramBuf, polyBuf, 1);
+            backend.BroadcastMultiplyLastAxis(xBuf, polyBuf, xNextBuf, n, 1);
+            var normSwap = xBuf;
+            xBuf = xNextBuf;
+            xNextBuf = normSwap;
 
             // Quintic Newton-Schulz iterations: X <- a * X + (b * A + c * A^2) * X, A = X * X^T.
             for (int s = 0; s < nsSteps; s++)

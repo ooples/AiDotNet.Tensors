@@ -3032,7 +3032,8 @@ namespace AiDotNet.Tensors.Engines.Simd
 #if NET8_0_OR_GREATER
         /// <summary>
         /// AVX-512 16-wide exp for softmax: the same range reduction and degree-6 Estrin polynomial as
-        /// <see cref="FastExp256"/> (relative error about 1e-7, within a few ulp of MathF.Exp), on 16 lanes.
+        /// <see cref="FastExp256"/> (relative error about 1e-7, within a few ulp of MathF.Exp, for x from -87.3 up to
+        /// 88.72; from -104 to -87.3 the result is the subnormal, within one subnormal step; below -104 it is 0), on 16 lanes.
         /// It used a 4-term Taylor polynomial whose relative error reaches r^4/24, about 6e-4 at |r| = ln2/2.
         /// Normalisation does not cancel that error, because it differs from element to element, so softmax
         /// and softmin drifted thousands of ulp from the reference.
@@ -3077,7 +3078,7 @@ namespace AiDotNet.Tensors.Engines.Simd
 
         /// <summary>
         /// Exp for the softmax kernels: <see cref="FastExp256"/> (degree-6 polynomial, relative error about
-        /// 1e-7). It used a 4-term Taylor polynomial whose relative error reaches r^4/24, about 6e-4 at
+        /// 1e-7 for x from -87.3 up to 88.72; from -104 to -87.3 the subnormal within one subnormal step; 0 below -104). It used a 4-term Taylor polynomial whose relative error reaches r^4/24, about 6e-4 at
         /// |r| = ln2/2. Normalisation does not cancel that error, because it differs from element to element,
         /// so softmax and softmin drifted thousands of ulp from the reference (#1967 sent 16-wide rows here).
         /// </summary>
@@ -9741,7 +9742,9 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// <list type="number">
         /// <item>Full 256-element groups: eight 8-lane float accumulators start at zero, F_u[l] += x[256g + 64b + 8u + l]
         /// for b = 0..3. Each F_u is then widened to doubles, its lanes 0..3 (half h = 0) and 4..7 (h = 1), and added
-        /// to the 4-lane double accumulator D[(2u + h) mod 4], in increasing u then h.</item>
+        /// to the 4-lane double accumulator D[(2u + h) mod 4], in increasing u then h. If any float partial of the group
+        /// is not finite (an overflow, or an infinity or NaN input), the group's partials are recomputed in double from
+        /// its inputs in the same order and added the same way, so finite rows that cancel stay finite.</item>
         /// <item>After the groups, V = (D0 + D1) + (D2 + D3) lane by lane. The 4-element chunks left go into one 4-lane
         /// double accumulator B, widened from floats.</item>
         /// <item>Each 4-lane vector v folds as (v0 + v2) + (v1 + v3). The double result is 0 + fold(V) + fold(B),
@@ -9758,8 +9761,8 @@ namespace AiDotNet.Tensors.Engines.Simd
         {
             if (length <= FixedTreeSegment) return (float)FixedTreeBlock(data, length);
             double sum = 0.0;
-            for (int s = 0; s < length; s += FixedTreeSegment)
-                sum += FixedTreeBlock(data + s, Math.Min(FixedTreeSegment, length - s));
+            for (long s = 0; s < length; s += FixedTreeSegment)
+                sum += FixedTreeBlock(data + s, (int)Math.Min(FixedTreeSegment, length - s));
             return (float)sum;
         }
 
@@ -9784,8 +9787,8 @@ namespace AiDotNet.Tensors.Engines.Simd
         {
             double sum = 0.0;
             if (length <= FixedTreeSegment) return (float)FixedTreeBlockScalar(data, length);
-            for (int s = 0; s < length; s += FixedTreeSegment)
-                sum += FixedTreeBlockScalar(data + s, Math.Min(FixedTreeSegment, length - s));
+            for (long s = 0; s < length; s += FixedTreeSegment)
+                sum += FixedTreeBlockScalar(data + s, (int)Math.Min(FixedTreeSegment, length - s));
             return (float)sum;
         }
 
@@ -9796,14 +9799,17 @@ namespace AiDotNet.Tensors.Engines.Simd
         internal static unsafe float FixedTreeSumParallel([ReadOnlyOperand] float* data, int length)
         {
             int segments = (int)(((long)length + FixedTreeSegment - 1) / FixedTreeSegment);
-            if (segments <= 1 || CpuParallelSettings.MaxDegreeOfParallelism <= 1) return FixedTreeSum(data, length);
+            // Read the degree once: a concurrent setter storing 0 would otherwise reach the explicit-cap overload as an
+            // invalid cap. The planner still checks the current global degree and runs serially if it dropped.
+            int dop = CpuParallelSettings.MaxDegreeOfParallelism;
+            if (segments <= 1 || dop <= 1) return FixedTreeSum(data, length);
             var partial = new double[segments];
             var basePtr = (IntPtr)data;
             CpuParallelSettings.ParallelForOrSerial(0, segments, length, s =>
             {
                 long start = (long)s * FixedTreeSegment;
                 partial[s] = FixedTreeBlock((float*)basePtr + start, (int)Math.Min(FixedTreeSegment, length - start));
-            }, deterministicSafe: true);
+            }, dop, deterministicSafe: true);
             double sum = 0.0;
             for (int s = 0; s < segments; s++) sum += partial[s];
             return (float)sum;
@@ -9818,20 +9824,25 @@ namespace AiDotNet.Tensors.Engines.Simd
         [MethodImpl(HotInline)]
         internal static unsafe double FixedTreeSum([ReadOnlyOperand] double* data, int length)
         {
-            double sum;
-#if NET5_0_OR_GREATER
-            if (Avx.IsSupported) sum = FixedTreeSumAvx(data, length);
-            else
-#endif
-            sum = FixedTreeSumScalar(data, length);
+            double sum = FixedTreeDouble(data, length);
             return double.IsNaN(sum) || double.IsInfinity(sum) ? OverflowSafeSum(data, length, sum) : sum;
         }
 
+        [MethodImpl(HotInline)]
+        private static unsafe double FixedTreeDouble([ReadOnlyOperand] double* data, int length)
+        {
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported) return FixedTreeSumAvx(data, length);
+#endif
+            return FixedTreeSumScalar(data, length);
+        }
+
         /// <summary>
-        /// The double counterpart of float row's overflow handling (a float row needs none: its double accumulation cannot overflow). Here. Wider precision is not
-        /// available, so the row is summed in index order in two parts that cannot overflow: the values of magnitude
-        /// at least 2^(s - 1022), scaled exactly by 2^-s with 2^s at least twice the length, and the smaller values
-        /// unscaled. Their total is 2^s times the first plus the second, which overflows only if the true sum does.
+        /// The tree adds like-signed partial sums first, so finite double rows that cancel can overflow to opposite
+        /// infinities and give NaN; when every input is finite the row is summed again. (A float row needs none of
+        /// this: its double accumulation cannot overflow.) Wider precision is not available, so the row is summed in
+        /// index order in two parts that cannot overflow: the values of magnitude at least 2^(s - 1022), scaled exactly
+        /// by 2^-s with 2^s at least twice the length and added with compensation, and the smaller values unscaled. Their total is 2^s times the first plus the second, which overflows only if the true sum does.
         /// </summary>
         private static unsafe double OverflowSafeSum([ReadOnlyOperand] double* data, int length, double treeSum)
         {
@@ -9840,7 +9851,9 @@ namespace AiDotNet.Tensors.Engines.Simd
             double down = 1.0, up = 1.0;
             for (int k = 0; k < s; k++) { down *= 0.5; up *= 2.0; }
             double threshold = up * 2.2250738585072014E-308; // 2^(s - 1022): x * 2^-s stays normal, so exact
-            double large = 0, small = 0;
+            // The scaled values are added with Neumaier's compensation (TwoSum error terms carried in lo), so the low
+            // bits that decide the final rounding survive: [Max, 2^970, -2^969] rounds to Max, not +inf.
+            double hi = 0, lo = 0, small = 0;
             bool posInf = false, negInf = false;
             for (int i = 0; i < length; i++)
             {
@@ -9848,11 +9861,16 @@ namespace AiDotNet.Tensors.Engines.Simd
                 if (double.IsNaN(v)) return treeSum;
                 if (double.IsPositiveInfinity(v)) posInf = true;
                 else if (double.IsNegativeInfinity(v)) negInf = true;
-                else if (Math.Abs(v) >= threshold) large += v * down;
+                else if (Math.Abs(v) >= threshold)
+                {
+                    double x = v * down, t = hi + x;
+                    lo += Math.Abs(hi) >= Math.Abs(x) ? (hi - t) + x : (x - t) + hi;
+                    hi = t;
+                }
                 else small += v;
             }
             if (posInf || negInf) return posInf && negInf ? double.NaN : posInf ? double.PositiveInfinity : double.NegativeInfinity;
-            return large * up + small;
+            return (hi + lo) * up + small;
         }
 
 #if NET5_0_OR_GREATER
@@ -9878,6 +9896,17 @@ namespace AiDotNet.Tensors.Engines.Simd
                         f2 = Avx.Add(f2, Avx.LoadVector256(g + b + 16)); f3 = Avx.Add(f3, Avx.LoadVector256(g + b + 24));
                         f4 = Avx.Add(f4, Avx.LoadVector256(g + b + 32)); f5 = Avx.Add(f5, Avx.LoadVector256(g + b + 40));
                         f6 = Avx.Add(f6, Avx.LoadVector256(g + b + 48)); f7 = Avx.Add(f7, Avx.LoadVector256(g + b + 56));
+                    }
+                    // A float partial that overflowed (or met an infinity or NaN) is not widened: the group is redone in
+                    // double from its inputs, the same adds at double width, so finite inputs that cancel stay finite.
+                    var bad = Avx.Or(Avx.Or(Avx.Or(Avx.Subtract(f0, f0), Avx.Subtract(f1, f1)),
+                                            Avx.Or(Avx.Subtract(f2, f2), Avx.Subtract(f3, f3))),
+                                     Avx.Or(Avx.Or(Avx.Subtract(f4, f4), Avx.Subtract(f5, f5)),
+                                            Avx.Or(Avx.Subtract(f6, f6), Avx.Subtract(f7, f7))));
+                    if (Avx.MoveMask(Avx.Compare(bad, bad, FloatComparisonMode.UnorderedNonSignaling)) != 0)
+                    {
+                        AddGroupInDouble(g, ref d0, ref d1, ref d2, ref d3);
+                        continue;
                     }
                     // F_u starts at zero, so loading block 0 is the same as 0 + block 0. Widen: half h of F_u -> D[(2u+h)%4].
                     d0 = Avx.Add(d0, Avx.ConvertToVector256Double(f0.GetLower()));
@@ -9908,6 +9937,31 @@ namespace AiDotNet.Tensors.Engines.Simd
             }
             for (; i < length; i++) sum += data[i];
             return sum;
+        }
+
+        /// <summary>
+        /// A 256-element group whose float partials are not finite, redone in double: each partial's four values
+        /// widened and added in the same order (block 0, then 1, 2, 3), then added to D[(2u + h) mod 4] in increasing u
+        /// then h, as the float path does. Genuine infinities and NaNs still propagate.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe void AddGroupInDouble([ReadOnlyOperand] float* g, ref Vector256<double> d0,
+            ref Vector256<double> d1, ref Vector256<double> d2, ref Vector256<double> d3)
+        {
+            for (int u = 0; u < 8; u++)
+                for (int h = 0; h < 2; h++)
+                {
+                    int o = 8 * u + 4 * h;
+                    var w = Avx.ConvertToVector256Double(Sse.LoadVector128(g + o));
+                    for (int b = 64; b < 256; b += 64) w = Avx.Add(w, Avx.ConvertToVector256Double(Sse.LoadVector128(g + b + o)));
+                    switch ((2 * u + h) & 3)
+                    {
+                        case 0: d0 = Avx.Add(d0, w); break;
+                        case 1: d1 = Avx.Add(d1, w); break;
+                        case 2: d2 = Avx.Add(d2, w); break;
+                        default: d3 = Avx.Add(d3, w); break;
+                    }
+                }
         }
 
         [MethodImpl(HotInline)]
@@ -9964,6 +10018,25 @@ namespace AiDotNet.Tensors.Engines.Simd
                     for (int k = 0; k < 64; k++) f[k] = data[i + k];
                     for (int b = 64; b < 256; b += 64)
                         for (int k = 0; k < 64; k++) f[k] += data[i + b + k];
+                    bool finite = true;
+                    for (int k = 0; k < 64; k++) finite &= !float.IsNaN(f[k] - f[k]);
+                    if (!finite)
+                    {
+                        // As the AVX path: the group redone in double from its inputs, in the same order.
+                        for (int u = 0; u < 8; u++)
+                            for (int h = 0; h < 2; h++)
+                            {
+                                int dk = ((2 * u + h) & 3) * 4;
+                                for (int l = 0; l < 4; l++)
+                                {
+                                    int o = 8 * u + 4 * h + l;
+                                    double w = data[i + o];
+                                    for (int b = 64; b < 256; b += 64) w += data[i + b + o];
+                                    d[dk + l] += w;
+                                }
+                            }
+                        continue;
+                    }
                     for (int u = 0; u < 8; u++)
                         for (int h = 0; h < 2; h++)
                         {

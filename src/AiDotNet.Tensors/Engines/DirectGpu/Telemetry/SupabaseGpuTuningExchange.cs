@@ -50,7 +50,12 @@ public sealed class SupabaseGpuTuningExchange : IGpuTuningExchange, IDisposable
     private readonly bool _ownsHttp;
     private bool _disposed;
 
-    public bool IsEnabled { get; }
+    // Whether the exchange was configured and opted in when it was created.
+    private readonly bool _configured;
+
+    /// <summary>Whether Fetch and Publish reach the network. It is checked before every request, so
+    /// AIDOTNET_LICENSE_OFFLINE turned on after creation still stops them.</summary>
+    public bool IsEnabled => _configured && !Licensing.LicensingOfflineMode.IsEnabled;
 
     public SupabaseGpuTuningExchange(
         bool enabled = false,
@@ -64,7 +69,7 @@ public sealed class SupabaseGpuTuningExchange : IGpuTuningExchange, IDisposable
 
         bool optedIn = TelemetryOptions.Enabled;
 
-        IsEnabled = enabled
+        _configured = enabled
             && optedIn
             && !string.IsNullOrWhiteSpace(_url)
             && !string.IsNullOrWhiteSpace(_key)

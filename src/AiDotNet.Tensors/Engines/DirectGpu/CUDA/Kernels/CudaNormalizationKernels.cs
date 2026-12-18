@@ -1353,7 +1353,8 @@ extern ""C"" __global__ __launch_bounds__(256) void column_sum_finish(
 }
 
 // Soft-target softmax cross-entropy (IEngine.TensorSoftmaxCrossEntropy), forward pass 1: one warp per row of [rows, cols]
-// writes rowStats[0..rows) = log-sum-exp, [rows..2rows) = sum of targets, [2rows..3rows) = sum target * logSoftmax,
+// writes rowStats[0..rows) = row max, [rows..2rows) = sum of targets / sum exp(z - max) (kept apart from the max so
+// large equal logits do not lose log(sum) to float rounding), [2rows..3rows) = sum target * logSoftmax,
 // [3rows..4rows) = 1 when the target row has mass. Lane-strided sums then a fixed xor-shuffle tree: deterministic.
 extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_rows(
     const float* __restrict__ logits, const float* __restrict__ target, float* __restrict__ rowStats, int rows, int cols)
@@ -1369,13 +1370,13 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_rows(
     float s = 0.0f;
     for (int c = lane; c < cols; c += 32) s += expf(z[c] - m);
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
-    float lse = m + logf(s);
+    float logS = logf(s);
     float sum = 0.0f, dot = 0.0f, mass = 0.0f;
     for (int c = lane; c < cols; c += 32)
     {
         float tv = t[c];
         sum += tv;
-        dot += tv * (z[c] - lse);
+        if (tv != 0.0f) dot += tv * ((z[c] - m) - logS);
         mass += fabsf(tv);
     }
     for (int o = 16; o > 0; o >>= 1)
@@ -1386,8 +1387,8 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_rows(
     }
     if (lane == 0)
     {
-        rowStats[row] = lse;
-        rowStats[rows + row] = sum;
+        rowStats[row] = m;
+        rowStats[rows + row] = mass > 0.0f ? sum / s : 0.0f;
         rowStats[2 * rows + row] = dot;
         rowStats[3 * rows + row] = mass > 0.0f ? 1.0f : 0.0f;
     }
@@ -1429,7 +1430,8 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_backward(
     if (i >= n) return;
     int row = (int)(i / cols);
     float g = gradOut[0] / count[0];
-    float v = g * (expf(logits[i] - rowStats[row]) * rowStats[rows + row] - target[i]);
+    float w = rowStats[rows + row];
+        float v = g * ((w != 0.0f ? expf(logits[i] - rowStats[row]) * w : 0.0f) - target[i]);
     gradLogits[i] = add ? gradLogits[i] + v : v;
 }
 " + KernelSourceResources.Read("CudaBatchNormChannels.c");
