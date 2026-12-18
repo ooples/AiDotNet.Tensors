@@ -145,6 +145,23 @@ public class FastExp256ForSoftmaxTests
         }
     }
 
+    // A NaN in a wide (> 2048) row makes the exp sum NaN; normalization must still run so the NaN reaches every
+    // element. Returning early on a non-positive sum left the finite exps unnormalized (2048 ones, then NaN).
+    [Theory]
+    [InlineData(2049, 2048)]
+    [InlineData(4096, 0)]
+    [InlineData(4100, 4099)]
+    public unsafe void SoftmaxRow_WideRowWithNaN_PropagatesNaNToEveryElement(int length, int nanIndex)
+    {
+        var input = new float[length];
+        input[nanIndex] = float.NaN;
+        var output = new float[length];
+        fixed (float* pi = input, po = output) SimdKernels.SoftmaxRowUnsafe(pi, po, length);
+        for (int i = 0; i < length; i++)
+            if (!float.IsNaN(output[i]))
+                Assert.Fail($"element {i}: expected NaN, got {output[i]:R}");
+    }
+
 #if NET8_0_OR_GREATER
     // The two softmax exps must agree bit for bit lane for lane, so the AVX-512 and AVX2 rows can differ only in how
     // they reduce (pinned above). Covers the clamps, both rounding directions and the subnormal-free range.
