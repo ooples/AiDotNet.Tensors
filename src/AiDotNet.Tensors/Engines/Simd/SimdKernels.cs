@@ -9708,11 +9708,11 @@ namespace AiDotNet.Tensors.Engines.Simd
                     maxVal = v;
             }
             // Max does not order -0 and +0, so the vector lanes may keep either. The scalar contract keeps the first of
-            // equal maxima, so a zero maximum takes the bits of the row's first zero.
-            if (maxVal == 0)
+            // equal maxima, so a zero maximum takes the bits of the row's first zero. (|x| < float.Epsilon holds only for ±0.)
+            if (Math.Abs(maxVal) < float.Epsilon)
             {
                 for (int z = 0; z < length; z++)
-                    if (src[z] == 0) return src[z];
+                    if (Math.Abs(src[z]) < float.Epsilon) return src[z];
             }
             return maxVal;
         }
@@ -9840,11 +9840,11 @@ namespace AiDotNet.Tensors.Engines.Simd
                     maxVal = v;
             }
             // Max does not order -0 and +0, so the vector lanes may keep either. The scalar contract keeps the first of
-            // equal maxima, so a zero maximum takes the bits of the row's first zero.
-            if (maxVal == 0)
+            // equal maxima, so a zero maximum takes the bits of the row's first zero. (|x| < double.Epsilon holds only for ±0.)
+            if (Math.Abs(maxVal) < double.Epsilon)
             {
                 for (int z = 0; z < length; z++)
-                    if (src[z] == 0) return src[z];
+                    if (Math.Abs(src[z]) < double.Epsilon) return src[z];
             }
             return maxVal;
         }
