@@ -120,7 +120,10 @@ internal static class AxisReductionKernels
         int w = Vector<float>.Count;
         int vecLen = length - length % w;
         var init = new Vector<float>(seed);
-        var nan = Vector<int>.Zero;
+        // Every value read is also added into a running sum, which is NaN if a NaN was read (or if the sum overflowed
+        // or met infinities of both signs: then the rule rescans a range it need not have, which is still exact). One
+        // add an element instead of a compare and two logic ops.
+        Vector<float> s0 = Vector<float>.Zero, s1 = s0, s2 = s0, s3 = s0;
         if (vecLen <= 256)
         {
             int j = 0;
@@ -135,7 +138,7 @@ internal static class AxisReductionKernels
                     var v2 = Unsafe.ReadUnaligned<Vector<float>>(p + 2 * w);
                     var v3 = Unsafe.ReadUnaligned<Vector<float>>(p + 3 * w);
                     h0 = NativeMax(h0, v0); h1 = NativeMax(h1, v1); h2 = NativeMax(h2, v2); h3 = NativeMax(h3, v3);
-                    nan |= Vector.OnesComplement(Vector.Equals(v0, v0) & Vector.Equals(v1, v1) & Vector.Equals(v2, v2) & Vector.Equals(v3, v3));
+                    s0 += v0; s1 += v1; s2 += v2; s3 += v3;
                 }
                 Unsafe.WriteUnaligned(dst + j, h0);
                 Unsafe.WriteUnaligned(dst + j + w, h1);
@@ -150,7 +153,7 @@ internal static class AxisReductionKernels
                 {
                     var v0 = Unsafe.ReadUnaligned<Vector<float>>(p);
                     h0 = NativeMax(h0, v0);
-                    nan |= Vector.OnesComplement(Vector.Equals(v0, v0));
+                    s0 += v0;
                 }
                 Unsafe.WriteUnaligned(dst + j, h0);
             }
@@ -164,16 +167,30 @@ internal static class AxisReductionKernels
                 float* row = src;
                 for (int a = 0; a < count; a++, row += stride)
                 {
-                    for (int j = j0; j < j1; j += w)
+                    int j = j0;
+                    for (; j + 4 * w <= j1; j += 4 * w)
+                    {
+                        var v0 = Unsafe.ReadUnaligned<Vector<float>>(row + j);
+                        var v1 = Unsafe.ReadUnaligned<Vector<float>>(row + j + w);
+                        var v2 = Unsafe.ReadUnaligned<Vector<float>>(row + j + 2 * w);
+                        var v3 = Unsafe.ReadUnaligned<Vector<float>>(row + j + 3 * w);
+                        Unsafe.WriteUnaligned(dst + j, NativeMax(Unsafe.ReadUnaligned<Vector<float>>(dst + j), v0));
+                        Unsafe.WriteUnaligned(dst + j + w, NativeMax(Unsafe.ReadUnaligned<Vector<float>>(dst + j + w), v1));
+                        Unsafe.WriteUnaligned(dst + j + 2 * w, NativeMax(Unsafe.ReadUnaligned<Vector<float>>(dst + j + 2 * w), v2));
+                        Unsafe.WriteUnaligned(dst + j + 3 * w, NativeMax(Unsafe.ReadUnaligned<Vector<float>>(dst + j + 3 * w), v3));
+                        s0 += v0; s1 += v1; s2 += v2; s3 += v3;
+                    }
+                    for (; j < j1; j += w)
                     {
                         var v = Unsafe.ReadUnaligned<Vector<float>>(row + j);
                         Unsafe.WriteUnaligned(dst + j, NativeMax(Unsafe.ReadUnaligned<Vector<float>>(dst + j), v));
-                        nan |= Vector.OnesComplement(Vector.Equals(v, v));
+                        s0 += v;
                     }
                 }
             }
         }
-        if (nan != Vector<int>.Zero)
+        var all = (s0 + s1) + (s2 + s3);
+        if (!Vector.EqualsAll(all, all))
         {
             MaxColumnsExact(src, stride, count, dst, length, seed);
             return;
@@ -205,7 +222,10 @@ internal static class AxisReductionKernels
         int w = Vector<double>.Count;
         int vecLen = length - length % w;
         var init = new Vector<double>(seed);
-        var nan = Vector<long>.Zero;
+        // Every value read is also added into a running sum, which is NaN if a NaN was read (or if the sum overflowed
+        // or met infinities of both signs: then the rule rescans a range it need not have, which is still exact). One
+        // add an element instead of a compare and two logic ops.
+        Vector<double> s0 = Vector<double>.Zero, s1 = s0, s2 = s0, s3 = s0;
         if (vecLen <= 256)
         {
             int j = 0;
@@ -220,7 +240,7 @@ internal static class AxisReductionKernels
                     var v2 = Unsafe.ReadUnaligned<Vector<double>>(p + 2 * w);
                     var v3 = Unsafe.ReadUnaligned<Vector<double>>(p + 3 * w);
                     h0 = NativeMax(h0, v0); h1 = NativeMax(h1, v1); h2 = NativeMax(h2, v2); h3 = NativeMax(h3, v3);
-                    nan |= Vector.OnesComplement(Vector.Equals(v0, v0) & Vector.Equals(v1, v1) & Vector.Equals(v2, v2) & Vector.Equals(v3, v3));
+                    s0 += v0; s1 += v1; s2 += v2; s3 += v3;
                 }
                 Unsafe.WriteUnaligned(dst + j, h0);
                 Unsafe.WriteUnaligned(dst + j + w, h1);
@@ -235,7 +255,7 @@ internal static class AxisReductionKernels
                 {
                     var v0 = Unsafe.ReadUnaligned<Vector<double>>(p);
                     h0 = NativeMax(h0, v0);
-                    nan |= Vector.OnesComplement(Vector.Equals(v0, v0));
+                    s0 += v0;
                 }
                 Unsafe.WriteUnaligned(dst + j, h0);
             }
@@ -249,16 +269,30 @@ internal static class AxisReductionKernels
                 double* row = src;
                 for (int a = 0; a < count; a++, row += stride)
                 {
-                    for (int j = j0; j < j1; j += w)
+                    int j = j0;
+                    for (; j + 4 * w <= j1; j += 4 * w)
+                    {
+                        var v0 = Unsafe.ReadUnaligned<Vector<double>>(row + j);
+                        var v1 = Unsafe.ReadUnaligned<Vector<double>>(row + j + w);
+                        var v2 = Unsafe.ReadUnaligned<Vector<double>>(row + j + 2 * w);
+                        var v3 = Unsafe.ReadUnaligned<Vector<double>>(row + j + 3 * w);
+                        Unsafe.WriteUnaligned(dst + j, NativeMax(Unsafe.ReadUnaligned<Vector<double>>(dst + j), v0));
+                        Unsafe.WriteUnaligned(dst + j + w, NativeMax(Unsafe.ReadUnaligned<Vector<double>>(dst + j + w), v1));
+                        Unsafe.WriteUnaligned(dst + j + 2 * w, NativeMax(Unsafe.ReadUnaligned<Vector<double>>(dst + j + 2 * w), v2));
+                        Unsafe.WriteUnaligned(dst + j + 3 * w, NativeMax(Unsafe.ReadUnaligned<Vector<double>>(dst + j + 3 * w), v3));
+                        s0 += v0; s1 += v1; s2 += v2; s3 += v3;
+                    }
+                    for (; j < j1; j += w)
                     {
                         var v = Unsafe.ReadUnaligned<Vector<double>>(row + j);
                         Unsafe.WriteUnaligned(dst + j, NativeMax(Unsafe.ReadUnaligned<Vector<double>>(dst + j), v));
-                        nan |= Vector.OnesComplement(Vector.Equals(v, v));
+                        s0 += v;
                     }
                 }
             }
         }
-        if (nan != Vector<long>.Zero)
+        var all = (s0 + s1) + (s2 + s3);
+        if (!Vector.EqualsAll(all, all))
         {
             MaxColumnsExact(src, stride, count, dst, length, seed);
             return;
