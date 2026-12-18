@@ -12,6 +12,8 @@
 // Result: numerically identical to a direct Conv1d/Conv2d loop.
 
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using AiDotNet.Tensors.Helpers;
 
@@ -139,85 +141,166 @@ public static class FftConv
         // Pre-transform all weight kernels: shape [Cout, Cin, Lh, 2·(Lw/2+1)] complex
         //    (RFft along last spatial dim; FFT along the second spatial dim.)
         int freqW = Lw / 2 + 1;
-        var weightSpec = ComputeWeight2DSpectra(weight, Lh, Lw, freqW);
-
-        // For each input [N, Cin] pad to [N, Cin, Lh, Lw], FFT, multiply+sum over Cin
-        // per output channel, IFFT, crop to H×W.
-        var output = new Tensor<T>(new[] { N, Cout, H, W });
-        using var outDLease = output.LeaseArray();
-        var outD = outDLease.Array;
-        using var inDLease = input.LeaseReadMemory();
-        var inD = ReadOnlyKernelArray.Of(inDLease.Memory);
-
+        int sliceSpecLen = Lh * 2 * freqW;
+        int weightSpecLen = Cout * Cin * sliceSpecLen;
+        double[] weightSpec = ComputeWeight2DSpectra(weight, Lh, Lw, freqW);
         double[]? biasD = null;
-        if (bias is not null)
+        try
         {
-            if (bias.Rank != 1 || bias.Shape[0] != Cout)
-                throw new ArgumentException($"bias must be 1D with length {Cout}.", nameof(bias));
-            biasD = new double[Cout];
-            using var bLease = bias.LeaseReadMemory();
-            var b = ReadOnlyKernelArray.Of(bLease.Memory);
-            for (int i = 0; i < Cout; i++) biasD[i] = ops.ToDouble(b[i]);
-        }
+            // For each input [N, Cin] pad to [N, Cin, Lh, Lw], FFT, multiply+sum over Cin
+            // per output channel, IFFT, crop to H×W.
+            var output = new Tensor<T>(new[] { N, Cout, H, W });
+            using var outDLease = output.LeaseArray();
+            var outD = outDLease.Array;
+            using var inDLease = input.LeaseReadMemory();
+            var inD = ReadOnlyKernelArray.Of(inDLease.Memory);
 
-        // Batch loop parallelized.
-        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, N, (long)N * Cin * Lh * 2 * freqW, n =>
-        {
-            // Transform input for this batch: pad each input channel to [Lh, Lw], 2D-RFft.
-            var inputSpec = new double[Cin * Lh * 2 * freqW];
-            for (int cin = 0; cin < Cin; cin++)
+            if (bias is not null)
             {
-                var spatial = new double[Lh * Lw];
-                for (int y = 0; y < H; y++)
-                    for (int x = 0; x < W; x++)
-                        spatial[y * Lw + x] = ops.ToDouble(inD[((n * Cin + cin) * H + y) * W + x]);
-                var specSlice = Transform2DForward(spatial, Lh, Lw, freqW);
-                Array.Copy(specSlice, 0, inputSpec, cin * Lh * 2 * freqW, Lh * 2 * freqW);
+                if (bias.Rank != 1 || bias.Shape[0] != Cout)
+                    throw new ArgumentException($"bias must be 1D with length {Cout}.", nameof(bias));
+                biasD = ArrayPool<double>.Shared.Rent(Cout);
+                using var bLease = bias.LeaseReadMemory();
+                var b = ReadOnlyKernelArray.Of(bLease.Memory);
+                for (int i = 0; i < Cout; i++) biasD[i] = ops.ToDouble(b[i]);
             }
 
-            // For each output channel: sum over Cin of (inputSpec[cin] .* weightSpec[cout, cin]),
-            // then IFFT2 and crop.
-            for (int cout = 0; cout < Cout; cout++)
+            bool isFloat = typeof(T) == typeof(float);
+            bool isDouble = typeof(T) == typeof(double);
+            int yOff = Kh / 2;
+            int xOff = Kw / 2;
+
+            // Batch loop parallelized; each batch rents pooled scratch once and reuses across channels.
+            AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, N, (long)N * Cin * sliceSpecLen, n =>
             {
-                var accum = new double[Lh * 2 * freqW];
-                for (int cin = 0; cin < Cin; cin++)
+                double[] inputSpec = ArrayPool<double>.Shared.Rent(Cin * sliceSpecLen);
+                double[] spatial = Array.Empty<double>();
+                double[] accum = Array.Empty<double>();
+                double[] rowBuf = Array.Empty<double>();
+                double[] colBuf = Array.Empty<double>();
+                try
                 {
-                    int inBase = cin * Lh * 2 * freqW;
-                    int wBase = (cout * Cin + cin) * Lh * 2 * freqW;
-                    for (int i = 0; i < Lh; i++)
+                    spatial = ArrayPool<double>.Shared.Rent(Lh * Lw);
+                    accum = ArrayPool<double>.Shared.Rent(sliceSpecLen);
+                    rowBuf = ArrayPool<double>.Shared.Rent(2 * Lw);
+                    colBuf = ArrayPool<double>.Shared.Rent(2 * Lh);
+
+                    for (int cin = 0; cin < Cin; cin++)
                     {
-                        for (int k = 0; k < freqW; k++)
+                        Array.Clear(spatial, 0, Lh * Lw);
+                        int inChanBase = (n * Cin + cin) * H * W;
+                        if (isFloat)
                         {
-                            double xRe = inputSpec[inBase + i * 2 * freqW + 2 * k];
-                            double xIm = inputSpec[inBase + i * 2 * freqW + 2 * k + 1];
-                            double kRe = weightSpec[wBase + i * 2 * freqW + 2 * k];
-                            double kIm = weightSpec[wBase + i * 2 * freqW + 2 * k + 1];
-                            accum[i * 2 * freqW + 2 * k] += xRe * kRe - xIm * kIm;
-                            accum[i * 2 * freqW + 2 * k + 1] += xRe * kIm + xIm * kRe;
+                            for (int y = 0; y < H; y++)
+                                for (int x = 0; x < W; x++)
+                                {
+                                    T val = inD[inChanBase + y * W + x];
+                                    spatial[y * Lw + x] = Unsafe.As<T, float>(ref val);
+                                }
+                        }
+                        else if (isDouble)
+                        {
+                            for (int y = 0; y < H; y++)
+                                for (int x = 0; x < W; x++)
+                                {
+                                    T val = inD[inChanBase + y * W + x];
+                                    spatial[y * Lw + x] = Unsafe.As<T, double>(ref val);
+                                }
+                        }
+                        else
+                        {
+                            for (int y = 0; y < H; y++)
+                                for (int x = 0; x < W; x++)
+                                    spatial[y * Lw + x] = ops.ToDouble(inD[inChanBase + y * W + x]);
+                        }
+                        Transform2DForwardInto(spatial, inputSpec, cin * sliceSpecLen, Lh, Lw, freqW, rowBuf, colBuf);
+                    }
+
+                    // For each output channel: sum over Cin of (inputSpec[cin] .* weightSpec[cout, cin]),
+                    // then IFFT2 and crop.
+                    for (int cout = 0; cout < Cout; cout++)
+                    {
+                        Array.Clear(accum, 0, sliceSpecLen);
+                        for (int cin = 0; cin < Cin; cin++)
+                        {
+                            int inBase = cin * sliceSpecLen;
+                            int wBase = (cout * Cin + cin) * sliceSpecLen;
+                            for (int idx = 0; idx < sliceSpecLen; idx += 2)
+                            {
+                                double xRe = inputSpec[inBase + idx];
+                                double xIm = inputSpec[inBase + idx + 1];
+                                double kRe = weightSpec[wBase + idx];
+                                double kIm = weightSpec[wBase + idx + 1];
+                                accum[idx] += xRe * kRe - xIm * kIm;
+                                accum[idx + 1] += xRe * kIm + xIm * kRe;
+                            }
+                        }
+                        // Inverse 2D RFFT: IFFT along rows (complex), then IRFft along cols.
+                        Transform2DInverseInto(accum, spatial, Lh, Lw, freqW, rowBuf, colBuf);
+                        // Crop to H×W with 'same' offset.
+                        double biasVal = biasD is null ? 0.0 : biasD[cout];
+                        int outChanBase = (n * Cout + cout) * H * W;
+                        if (isFloat)
+                        {
+                            for (int y = 0; y < H; y++)
+                            {
+                                int sRow = (y + yOff) * Lw + xOff;
+                                int oRow = outChanBase + y * W;
+                                for (int x = 0; x < W; x++)
+                                {
+                                    float fv = (float)(spatial[sRow + x] + biasVal);
+                                    outD[oRow + x] = Unsafe.As<float, T>(ref fv);
+                                }
+                            }
+                        }
+                        else if (isDouble)
+                        {
+                            for (int y = 0; y < H; y++)
+                            {
+                                int sRow = (y + yOff) * Lw + xOff;
+                                int oRow = outChanBase + y * W;
+                                for (int x = 0; x < W; x++)
+                                {
+                                    double dv = spatial[sRow + x] + biasVal;
+                                    outD[oRow + x] = Unsafe.As<double, T>(ref dv);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (int y = 0; y < H; y++)
+                            {
+                                int sRow = (y + yOff) * Lw + xOff;
+                                int oRow = outChanBase + y * W;
+                                for (int x = 0; x < W; x++)
+                                {
+                                    double v = spatial[sRow + x] + biasVal;
+                                    outD[oRow + x] = ops.FromDouble(v);
+                                }
+                            }
                         }
                     }
                 }
-                // Inverse 2D RFFT: IFFT along rows (complex), then IRFft along cols.
-                var spatial = Transform2DInverse(accum, Lh, Lw, freqW);
-                // Crop to H×W with 'same' offset.
-                int yOff = Kh / 2;
-                int xOff = Kw / 2;
-                double biasVal = biasD is null ? 0.0 : biasD[cout];
-                for (int y = 0; y < H; y++)
+                finally
                 {
-                    for (int x = 0; x < W; x++)
-                    {
-                        double v = spatial[(y + yOff) * Lw + (x + xOff)] + biasVal;
-                        outD[((n * Cout + cout) * H + y) * W + x] = ops.FromDouble(v);
-                    }
+                    if (colBuf.Length > 0) ArrayPool<double>.Shared.Return(colBuf);
+                    if (rowBuf.Length > 0) ArrayPool<double>.Shared.Return(rowBuf);
+                    if (accum.Length > 0) ArrayPool<double>.Shared.Return(accum);
+                    if (spatial.Length > 0) ArrayPool<double>.Shared.Return(spatial);
+                    ArrayPool<double>.Shared.Return(inputSpec);
                 }
-            }
-        });
+            });
 
-        return output;
+            return output;
+        }
+        finally
+        {
+            if (biasD is not null) ArrayPool<double>.Shared.Return(biasD);
+            if (weightSpecLen > 0) ArrayPool<double>.Shared.Return(weightSpec);
+        }
     }
 
-    // ── Internal 2D transform helpers (direct double[] scratch) ─────────────
+    // ── Internal 2D transform helpers (pooled double[] scratch) ─────────────
     private static double[] ComputeWeight2DSpectra<T>(Tensor<T> weight, int Lh, int Lw, int freqW)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
@@ -228,98 +311,134 @@ public static class FftConv
         var ops = MathHelper.GetNumericOperations<T>();
         using var wDLease = weight.LeaseReadMemory();
         var wD = ReadOnlyKernelArray.Of(wDLease.Memory);
-        var result = new double[Cout * Cin * Lh * 2 * freqW];
-        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, Cout * Cin, result.Length, idx =>
+        int sliceSpecLen = Lh * 2 * freqW;
+        int totalLen = Cout * Cin * sliceSpecLen;
+        if (totalLen == 0) return Array.Empty<double>();
+        double[] result = ArrayPool<double>.Shared.Rent(totalLen);
+        bool isFloat = typeof(T) == typeof(float);
+        bool isDouble = typeof(T) == typeof(double);
+        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, Cout * Cin, totalLen, idx =>
         {
             int cout = idx / Cin;
             int cin = idx % Cin;
-            var spatial = new double[Lh * Lw];
-            // Flip kernel along both spatial axes so the FFT product
-            // realizes cross-correlation (ML conv) rather than pure math
-            // convolution.
-            for (int y = 0; y < Kh; y++)
-                for (int x = 0; x < Kw; x++)
-                    spatial[y * Lw + x] = ops.ToDouble(wD[((cout * Cin + cin) * Kh + (Kh - 1 - y)) * Kw + (Kw - 1 - x)]);
-            var spec = Transform2DForward(spatial, Lh, Lw, freqW);
-            Array.Copy(spec, 0, result, (cout * Cin + cin) * Lh * 2 * freqW, Lh * 2 * freqW);
+            double[] spatial = ArrayPool<double>.Shared.Rent(Lh * Lw);
+            double[] rowBuf = Array.Empty<double>();
+            double[] colBuf = Array.Empty<double>();
+            try
+            {
+                rowBuf = ArrayPool<double>.Shared.Rent(2 * Lw);
+                colBuf = ArrayPool<double>.Shared.Rent(2 * Lh);
+                Array.Clear(spatial, 0, Lh * Lw);
+                // Flip kernel along both spatial axes so the FFT product
+                // realizes cross-correlation (ML conv) rather than pure math
+                // convolution.
+                int wChanBase = (cout * Cin + cin) * Kh * Kw;
+                if (isFloat)
+                {
+                    for (int y = 0; y < Kh; y++)
+                        for (int x = 0; x < Kw; x++)
+                        {
+                            T val = wD[wChanBase + (Kh - 1 - y) * Kw + (Kw - 1 - x)];
+                            spatial[y * Lw + x] = Unsafe.As<T, float>(ref val);
+                        }
+                }
+                else if (isDouble)
+                {
+                    for (int y = 0; y < Kh; y++)
+                        for (int x = 0; x < Kw; x++)
+                        {
+                            T val = wD[wChanBase + (Kh - 1 - y) * Kw + (Kw - 1 - x)];
+                            spatial[y * Lw + x] = Unsafe.As<T, double>(ref val);
+                        }
+                }
+                else
+                {
+                    for (int y = 0; y < Kh; y++)
+                        for (int x = 0; x < Kw; x++)
+                            spatial[y * Lw + x] = ops.ToDouble(wD[wChanBase + (Kh - 1 - y) * Kw + (Kw - 1 - x)]);
+                }
+                Transform2DForwardInto(spatial, result, (cout * Cin + cin) * sliceSpecLen, Lh, Lw, freqW, rowBuf, colBuf);
+            }
+            finally
+            {
+                if (colBuf.Length > 0) ArrayPool<double>.Shared.Return(colBuf);
+                if (rowBuf.Length > 0) ArrayPool<double>.Shared.Return(rowBuf);
+                ArrayPool<double>.Shared.Return(spatial);
+            }
         });
         return result;
     }
 
-    // 2D RFFT: real [Lh, Lw] → packed complex [Lh, 2·freqW].
-    private static double[] Transform2DForward(double[] spatial, int Lh, int Lw, int freqW)
+    // 2D RFFT: real [Lh, Lw] → packed complex [Lh, 2·freqW] written into dst[dstOff..].
+    private static void Transform2DForwardInto(
+        double[] spatial, double[] dst, int dstOff, int Lh, int Lw, int freqW, double[] rowBuf, double[] colBuf)
     {
-        // Row-wise RFft: result layout [Lh, 2·freqW].
-        var rows = new double[Lh * 2 * freqW];
+        int rowSpecLen = 2 * freqW;
         for (int y = 0; y < Lh; y++)
         {
-            var row = new double[2 * Lw];
-            for (int x = 0; x < Lw; x++) row[2 * x] = spatial[y * Lw + x];
-            FftKernels.Transform1D(row, Lw, inverse: false, FftNorm.Backward);
-            // Keep first freqW complex bins (the RFft half).
-            for (int k = 0; k < freqW; k++)
-            {
-                rows[y * 2 * freqW + 2 * k] = row[2 * k];
-                rows[y * 2 * freqW + 2 * k + 1] = row[2 * k + 1];
-            }
+            Array.Clear(rowBuf, 0, 2 * Lw);
+            int sRow = y * Lw;
+            for (int x = 0; x < Lw; x++) rowBuf[2 * x] = spatial[sRow + x];
+            FftKernels.Transform1D(rowBuf.AsSpan(0, 2 * Lw), Lw, inverse: false, FftNorm.Backward);
+            Array.Copy(rowBuf, 0, dst, dstOff + y * rowSpecLen, rowSpecLen);
         }
         // Column-wise complex FFT along the first axis.
         for (int k = 0; k < freqW; k++)
         {
-            var col = new double[2 * Lh];
+            int colOff = 2 * k;
             for (int y = 0; y < Lh; y++)
             {
-                col[2 * y] = rows[y * 2 * freqW + 2 * k];
-                col[2 * y + 1] = rows[y * 2 * freqW + 2 * k + 1];
+                int idx = dstOff + y * rowSpecLen + colOff;
+                colBuf[2 * y] = dst[idx];
+                colBuf[2 * y + 1] = dst[idx + 1];
             }
-            FftKernels.Transform1D(col, Lh, inverse: false, FftNorm.Backward);
+            FftKernels.Transform1D(colBuf.AsSpan(0, 2 * Lh), Lh, inverse: false, FftNorm.Backward);
             for (int y = 0; y < Lh; y++)
             {
-                rows[y * 2 * freqW + 2 * k] = col[2 * y];
-                rows[y * 2 * freqW + 2 * k + 1] = col[2 * y + 1];
+                int idx = dstOff + y * rowSpecLen + colOff;
+                dst[idx] = colBuf[2 * y];
+                dst[idx + 1] = colBuf[2 * y + 1];
             }
         }
-        return rows;
     }
 
-    // 2D inverse RFFT: packed complex [Lh, 2·freqW] → real [Lh, Lw].
-    private static double[] Transform2DInverse(double[] rows, int Lh, int Lw, int freqW)
+    // 2D inverse RFFT: packed complex [Lh, 2·freqW] (modified in-place) → real [Lh, Lw] in spatial.
+    private static void Transform2DInverseInto(
+        double[] rows, double[] spatial, int Lh, int Lw, int freqW, double[] rowBuf, double[] colBuf)
     {
+        int rowSpecLen = 2 * freqW;
         // Column-wise inverse complex FFT first.
         for (int k = 0; k < freqW; k++)
         {
-            var col = new double[2 * Lh];
+            int colOff = 2 * k;
             for (int y = 0; y < Lh; y++)
             {
-                col[2 * y] = rows[y * 2 * freqW + 2 * k];
-                col[2 * y + 1] = rows[y * 2 * freqW + 2 * k + 1];
+                int idx = y * rowSpecLen + colOff;
+                colBuf[2 * y] = rows[idx];
+                colBuf[2 * y + 1] = rows[idx + 1];
             }
-            FftKernels.Transform1D(col, Lh, inverse: true, FftNorm.Backward);
+            FftKernels.Transform1D(colBuf.AsSpan(0, 2 * Lh), Lh, inverse: true, FftNorm.Backward);
             for (int y = 0; y < Lh; y++)
             {
-                rows[y * 2 * freqW + 2 * k] = col[2 * y];
-                rows[y * 2 * freqW + 2 * k + 1] = col[2 * y + 1];
+                int idx = y * rowSpecLen + colOff;
+                rows[idx] = colBuf[2 * y];
+                rows[idx + 1] = colBuf[2 * y + 1];
             }
         }
         // Row-wise inverse RFft.
-        var spatial = new double[Lh * Lw];
+        int mirrorEnd = freqW - (Lw % 2 == 0 ? 1 : 0);
         for (int y = 0; y < Lh; y++)
         {
-            var buf = new double[2 * Lw];
-            for (int k = 0; k < freqW; k++)
-            {
-                buf[2 * k] = rows[y * 2 * freqW + 2 * k];
-                buf[2 * k + 1] = rows[y * 2 * freqW + 2 * k + 1];
-            }
+            Array.Copy(rows, y * rowSpecLen, rowBuf, 0, rowSpecLen);
             // Hermitian-mirror for conjugate bins.
-            for (int k = 1; k < freqW - (Lw % 2 == 0 ? 1 : 0); k++)
+            for (int k = 1; k < mirrorEnd; k++)
             {
-                buf[2 * (Lw - k)] = buf[2 * k];
-                buf[2 * (Lw - k) + 1] = -buf[2 * k + 1];
+                rowBuf[2 * (Lw - k)] = rowBuf[2 * k];
+                rowBuf[2 * (Lw - k) + 1] = -rowBuf[2 * k + 1];
             }
-            FftKernels.Transform1D(buf, Lw, inverse: true, FftNorm.Backward);
-            for (int x = 0; x < Lw; x++) spatial[y * Lw + x] = buf[2 * x];
+            FftKernels.Transform1D(rowBuf.AsSpan(0, 2 * Lw), Lw, inverse: true, FftNorm.Backward);
+            int sRow = y * Lw;
+            for (int x = 0; x < Lw; x++) spatial[sRow + x] = rowBuf[2 * x];
         }
-        return spatial;
     }
 }

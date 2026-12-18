@@ -25,12 +25,14 @@ public partial class CpuEngine
         if (runningVariance is null) throw new ArgumentNullException(nameof(runningVariance));
         if (kernel.Rank != 4) throw new ArgumentException($"FusedConv2DBatchNorm requires a rank-4 kernel, got rank {kernel.Rank}.", nameof(kernel));
         int outChannels = kernel.Shape[0];
-        foreach (var (name, channel) in new[] { (nameof(gamma), gamma), (nameof(beta), beta),
-                     (nameof(runningMean), runningMean), (nameof(runningVariance), runningVariance) })
-        {
-            if (channel.Length != outChannels)
-                throw new ArgumentException($"{name} has {channel.Length} elements; the kernel has {outChannels} output channels.", name);
-        }
+        if (gamma.Length != outChannels)
+            throw new ArgumentException($"{nameof(gamma)} has {gamma.Length} elements; the kernel has {outChannels} output channels.", nameof(gamma));
+        if (beta.Length != outChannels)
+            throw new ArgumentException($"{nameof(beta)} has {beta.Length} elements; the kernel has {outChannels} output channels.", nameof(beta));
+        if (runningMean.Length != outChannels)
+            throw new ArgumentException($"{nameof(runningMean)} has {runningMean.Length} elements; the kernel has {outChannels} output channels.", nameof(runningMean));
+        if (runningVariance.Length != outChannels)
+            throw new ArgumentException($"{nameof(runningVariance)} has {runningVariance.Length} elements; the kernel has {outChannels} output channels.", nameof(runningVariance));
         if (bias is not null && bias.Length != outChannels)
             throw new ArgumentException($"bias has {bias.Length} elements; the kernel has {outChannels} output channels.", nameof(bias));
 
@@ -63,36 +65,37 @@ public partial class CpuEngine
         private sealed class Entry
         {
             internal Tensor<T>? Bias, Gamma, Beta, Mean, Variance;
-            internal int[] Versions = Array.Empty<int>();
+            internal int KernelVer, KernelGpuVer, BiasVer, BiasGpuVer;
+            internal int GammaVer, GammaGpuVer, BetaVer, BetaGpuVer;
+            internal int MeanVer, MeanGpuVer, VarianceVer, VarianceGpuVer;
             internal double Epsilon;
             internal Tensor<T> Kernel = new(new[] { 0 });
             internal Tensor<T> FoldedBias = new(new[] { 0 });
+
+            internal bool MatchesVersions(Tensor<T> kernel, Tensor<T>? bias, Tensor<T> gamma, Tensor<T> beta,
+                Tensor<T> mean, Tensor<T> variance)
+                => KernelVer == kernel.Version && KernelGpuVer == kernel.GpuCacheVersion
+                    && BiasVer == (bias?.Version ?? -1) && BiasGpuVer == (bias?.GpuCacheVersion ?? -1)
+                    && GammaVer == gamma.Version && GammaGpuVer == gamma.GpuCacheVersion
+                    && BetaVer == beta.Version && BetaGpuVer == beta.GpuCacheVersion
+                    && MeanVer == mean.Version && MeanGpuVer == mean.GpuCacheVersion
+                    && VarianceVer == variance.Version && VarianceGpuVer == variance.GpuCacheVersion;
         }
 
         private static readonly ConditionalWeakTable<Tensor<T>, Entry> s_entries = new();
-
-        private static int[] VersionsOf(Tensor<T> kernel, Tensor<T>? bias, Tensor<T> gamma, Tensor<T> beta,
-            Tensor<T> mean, Tensor<T> variance)
-            => new[]
-            {
-                kernel.Version, kernel.GpuCacheVersion, bias?.Version ?? -1, bias?.GpuCacheVersion ?? -1,
-                gamma.Version, gamma.GpuCacheVersion, beta.Version, beta.GpuCacheVersion,
-                mean.Version, mean.GpuCacheVersion, variance.Version, variance.GpuCacheVersion,
-            };
 
         internal static (Tensor<T> Kernel, Tensor<T> Bias) Get(Tensor<T> kernel, Tensor<T>? bias, Tensor<T> gamma,
             Tensor<T> beta, Tensor<T> mean, Tensor<T> variance, double epsilon,
             Func<Tensor<T>, Tensor<T>?, Tensor<T>, Tensor<T>, Tensor<T>, Tensor<T>, double, (Tensor<T>, Tensor<T>)> fold,
             Action<Tensor<T>>? releaseReplaced = null)
         {
-            var versions = VersionsOf(kernel, bias, gamma, beta, mean, variance);
             lock (s_entries)
             {
                 if (s_entries.TryGetValue(kernel, out var entry)
                     && ReferenceEquals(entry.Bias, bias) && ReferenceEquals(entry.Gamma, gamma)
                     && ReferenceEquals(entry.Beta, beta) && ReferenceEquals(entry.Mean, mean)
                     && ReferenceEquals(entry.Variance, variance) && entry.Epsilon.Equals(epsilon)
-                    && entry.Versions.AsSpan().SequenceEqual(versions))
+                    && entry.MatchesVersions(kernel, bias, gamma, beta, mean, variance))
                     return (entry.Kernel, entry.FoldedBias);
 
                 // The folded tensors are a cache, not results of the caller's call: a TensorScope must not free them.
@@ -103,7 +106,13 @@ public partial class CpuEngine
                 var created = new Entry
                 {
                     Bias = bias, Gamma = gamma, Beta = beta, Mean = mean, Variance = variance,
-                    Versions = versions, Epsilon = epsilon, Kernel = foldedKernel, FoldedBias = foldedBias,
+                    KernelVer = kernel.Version, KernelGpuVer = kernel.GpuCacheVersion,
+                    BiasVer = bias?.Version ?? -1, BiasGpuVer = bias?.GpuCacheVersion ?? -1,
+                    GammaVer = gamma.Version, GammaGpuVer = gamma.GpuCacheVersion,
+                    BetaVer = beta.Version, BetaGpuVer = beta.GpuCacheVersion,
+                    MeanVer = mean.Version, MeanGpuVer = mean.GpuCacheVersion,
+                    VarianceVer = variance.Version, VarianceGpuVer = variance.GpuCacheVersion,
+                    Epsilon = epsilon, Kernel = foldedKernel, FoldedBias = foldedBias,
                 };
                 // A fold made while the weights are training is replaced at every evaluation; its folded tensors are
                 // the cache's own, so the engine frees their device memory now rather than at their finalizers.
@@ -137,25 +146,72 @@ public partial class CpuEngine
         internal static (Tensor<T> Kernel, Tensor<T> Bias) FoldOnHost(Tensor<T> kernel, Tensor<T>? bias, Tensor<T> gamma,
             Tensor<T> beta, Tensor<T> mean, Tensor<T> variance, double epsilon)
         {
-            var ops = MathHelper.GetNumericOperations<T>();
             int outChannels = kernel.Shape[0];
             int perChannel = kernel.Length / outChannels;
-            var w = kernel.ToArray();
-            var g = gamma.ToArray();
-            var b = beta.ToArray();
-            var m = mean.ToArray();
-            var v = variance.ToArray();
-            var c = bias?.ToArray();
-            var foldedW = new T[w.Length];
+            var wSpan = kernel.ReadFlattened().Span;
+            var gSpan = gamma.ReadFlattened().Span;
+            var bSpan = beta.ReadFlattened().Span;
+            var mSpan = mean.ReadFlattened().Span;
+            var vSpan = variance.ReadFlattened().Span;
+            var cSpan = bias is null ? ReadOnlySpan<T>.Empty : bias.ReadFlattened().Span;
+            var foldedW = new T[wSpan.Length];
             var foldedB = new T[outChannels];
+
+            if (typeof(T) == typeof(float))
+            {
+                var wf = (float[])(object)foldedW;
+                var bf = (float[])(object)foldedB;
+                var wSrc = ((Tensor<float>)(object)kernel).ReadFlattened().Span;
+                var gSrc = ((Tensor<float>)(object)gamma).ReadFlattened().Span;
+                var bSrc = ((Tensor<float>)(object)beta).ReadFlattened().Span;
+                var mSrc = ((Tensor<float>)(object)mean).ReadFlattened().Span;
+                var vSrc = ((Tensor<float>)(object)variance).ReadFlattened().Span;
+                var cSrc = bias is null ? ReadOnlySpan<float>.Empty : ((Tensor<float>)(object)bias).ReadFlattened().Span;
+                for (int o = 0; o < outChannels; o++)
+                {
+                    double s = gSrc[o] / Math.Sqrt(vSrc[o] + epsilon);
+                    double convBias = cSrc.IsEmpty ? 0.0 : cSrc[o];
+                    bf[o] = (float)(bSrc[o] + (convBias - mSrc[o]) * s);
+                    int start = o * perChannel;
+                    int end = start + perChannel;
+                    for (int i = start; i < end; i++)
+                        wf[i] = (float)(wSrc[i] * s);
+                }
+                return (new Tensor<T>(foldedW, kernel.Shape.ToArray()), new Tensor<T>(foldedB, new[] { outChannels }));
+            }
+
+            if (typeof(T) == typeof(double))
+            {
+                var wd = (double[])(object)foldedW;
+                var bd = (double[])(object)foldedB;
+                var wSrc = ((Tensor<double>)(object)kernel).ReadFlattened().Span;
+                var gSrc = ((Tensor<double>)(object)gamma).ReadFlattened().Span;
+                var bSrc = ((Tensor<double>)(object)beta).ReadFlattened().Span;
+                var mSrc = ((Tensor<double>)(object)mean).ReadFlattened().Span;
+                var vSrc = ((Tensor<double>)(object)variance).ReadFlattened().Span;
+                var cSrc = bias is null ? ReadOnlySpan<double>.Empty : ((Tensor<double>)(object)bias).ReadFlattened().Span;
+                for (int o = 0; o < outChannels; o++)
+                {
+                    double s = gSrc[o] / Math.Sqrt(vSrc[o] + epsilon);
+                    double convBias = cSrc.IsEmpty ? 0.0 : cSrc[o];
+                    bd[o] = bSrc[o] + (convBias - mSrc[o]) * s;
+                    int start = o * perChannel;
+                    int end = start + perChannel;
+                    for (int i = start; i < end; i++)
+                        wd[i] = wSrc[i] * s;
+                }
+                return (new Tensor<T>(foldedW, kernel.Shape.ToArray()), new Tensor<T>(foldedB, new[] { outChannels }));
+            }
+
+            var ops = MathHelper.GetNumericOperations<T>();
             for (int o = 0; o < outChannels; o++)
             {
-                double s = ops.ToDouble(g[o]) / Math.Sqrt(ops.ToDouble(v[o]) + epsilon);
-                double convBias = c is null ? 0.0 : ops.ToDouble(c[o]);
-                foldedB[o] = ops.FromDouble(ops.ToDouble(b[o]) + (convBias - ops.ToDouble(m[o])) * s);
+                double s = ops.ToDouble(gSpan[o]) / Math.Sqrt(ops.ToDouble(vSpan[o]) + epsilon);
+                double convBias = cSpan.IsEmpty ? 0.0 : ops.ToDouble(cSpan[o]);
+                foldedB[o] = ops.FromDouble(ops.ToDouble(bSpan[o]) + (convBias - ops.ToDouble(mSpan[o])) * s);
                 int start = o * perChannel;
                 for (int i = start; i < start + perChannel; i++)
-                    foldedW[i] = ops.FromDouble(ops.ToDouble(w[i]) * s);
+                    foldedW[i] = ops.FromDouble(ops.ToDouble(wSpan[i]) * s);
             }
             return (new Tensor<T>(foldedW, kernel.Shape.ToArray()), new Tensor<T>(foldedB, new[] { outChannels }));
         }

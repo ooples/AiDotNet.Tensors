@@ -1,5 +1,6 @@
 #pragma warning disable CS0618 // SimdGemm.Sgemm (no-trans shim) is [Obsolete] — pending migration to BlasManaged.Gemm<T> in a later K task.
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines.Simd;
 using AiDotNet.Tensors.Helpers;
@@ -37,66 +38,75 @@ internal static class SvdDecomposition
         int minDim = Math.Min(m, n);
         if (minDim < 2) return null;
 
-        // Compute full SVD via one-sided Jacobi
+        // Compute full SVD via one-sided Jacobi using pooled scratch for u and vt.
         var sigma = new float[minDim];
-        var u = new float[m * minDim];
-        var vt = new float[minDim * n];
-
-        JacobiSVD(matrix, m, n, u, sigma, vt);
-
-        // Determine rank by energy threshold
-        double totalEnergy = 0;
-        for (int i = 0; i < minDim; i++)
-            totalEnergy += (double)sigma[i] * sigma[i];
-
-        if (totalEnergy < 1e-12) return null;
-
-        int rank = minDim;
-        if (maxRank > 0) rank = Math.Min(rank, maxRank);
-
-        double retainedEnergy = 0;
-        for (int i = 0; i < rank; i++)
+        float[] u = ArrayPool<float>.Shared.Rent(m * minDim);
+        float[] vt = Array.Empty<float>();
+        try
         {
-            retainedEnergy += (double)sigma[i] * sigma[i];
-            if (retainedEnergy / totalEnergy >= energyThreshold)
+            vt = ArrayPool<float>.Shared.Rent(minDim * n);
+            Array.Clear(u, 0, m * minDim);
+            JacobiSVD(matrix, m, n, u, sigma, vt);
+
+            // Determine rank by energy threshold
+            double totalEnergy = 0;
+            for (int i = 0; i < minDim; i++)
+                totalEnergy += (double)sigma[i] * sigma[i];
+
+            if (totalEnergy < 1e-12) return null;
+
+            int rank = minDim;
+            if (maxRank > 0) rank = Math.Min(rank, maxRank);
+
+            double retainedEnergy = 0;
+            for (int i = 0; i < rank; i++)
             {
-                rank = i + 1;
-                break;
+                retainedEnergy += (double)sigma[i] * sigma[i];
+                if (retainedEnergy / totalEnergy >= energyThreshold)
+                {
+                    rank = i + 1;
+                    break;
+                }
             }
+
+            // Check if rank reduction is beneficial (at least 2x reduction)
+            if (rank >= minDim / 2) return null; // Not enough compression
+
+            // Build left factor: (U_r @ diag(σ_r))^T = diag(σ_r) @ U_r^T → [r, M]
+            // Actually for y = x @ W = x @ U @ Σ @ V^T:
+            //   y = (x @ U_r @ diag(σ_r)) @ V_r^T
+            //   leftFactor = U_r @ diag(σ_r): [M, r]
+            //   rightFactor = V_r^T: [r, N]
+            var leftFactor = new float[m * rank];
+            for (int i = 0; i < m; i++)
+                for (int j = 0; j < rank; j++)
+                    leftFactor[i * rank + j] = u[i * minDim + j] * sigma[j];
+
+            var rightFactor = new float[rank * n];
+            Array.Copy(vt, 0, rightFactor, 0, rank * n);
+
+            // Compute approximation error
+            double error = 0;
+            for (int i = rank; i < minDim; i++)
+                error += (double)sigma[i] * sigma[i];
+            error = Math.Sqrt(error / totalEnergy);
+
+            return new SpectralFactors
+            {
+                LeftFactor = leftFactor,
+                RightFactor = rightFactor,
+                Rank = rank,
+                OriginalM = m,
+                OriginalN = n,
+                ApproximationError = error,
+                SingularValues = sigma
+            };
         }
-
-        // Check if rank reduction is beneficial (at least 2x reduction)
-        if (rank >= minDim / 2) return null; // Not enough compression
-
-        // Build left factor: (U_r @ diag(σ_r))^T = diag(σ_r) @ U_r^T → [r, M]
-        // Actually for y = x @ W = x @ U @ Σ @ V^T:
-        //   y = (x @ U_r @ diag(σ_r)) @ V_r^T
-        //   leftFactor = U_r @ diag(σ_r): [M, r]
-        //   rightFactor = V_r^T: [r, N]
-        var leftFactor = new float[m * rank];
-        for (int i = 0; i < m; i++)
-            for (int j = 0; j < rank; j++)
-                leftFactor[i * rank + j] = u[i * minDim + j] * sigma[j];
-
-        var rightFactor = new float[rank * n];
-        Array.Copy(vt, 0, rightFactor, 0, rank * n);
-
-        // Compute approximation error
-        double error = 0;
-        for (int i = rank; i < minDim; i++)
-            error += (double)sigma[i] * sigma[i];
-        error = Math.Sqrt(error / totalEnergy);
-
-        return new SpectralFactors
+        finally
         {
-            LeftFactor = leftFactor,
-            RightFactor = rightFactor,
-            Rank = rank,
-            OriginalM = m,
-            OriginalN = n,
-            ApproximationError = error,
-            SingularValues = sigma
-        };
+            if (vt.Length > 0) ArrayPool<float>.Shared.Return(vt);
+            ArrayPool<float>.Shared.Return(u);
+        }
     }
 
     /// <summary>
@@ -107,119 +117,129 @@ internal static class SvdDecomposition
     {
         int minDim = Math.Min(m, n);
 
-        // Work on a copy
-        var work = new float[m * n];
-        Array.Copy(matrix, work, m * n);
-
-        // Initialize V = I
-        var v = new float[n * n];
-        for (int i = 0; i < n; i++) v[i * n + i] = 1f;
-
-        // Jacobi iterations: rotate columns of work to diagonalize W^T @ W
-        int maxIter = 100;
-        for (int iter = 0; iter < maxIter; iter++)
+        // Work on a pooled copy
+        float[] work = ArrayPool<float>.Shared.Rent(m * n);
+        float[] v = Array.Empty<float>();
+        try
         {
-            double offDiag = 0;
+            v = ArrayPool<float>.Shared.Rent(n * n);
+            Array.Copy(matrix, work, m * n);
 
-            for (int p = 0; p < n - 1; p++)
+            // Initialize V = I
+            Array.Clear(v, 0, n * n);
+            for (int i = 0; i < n; i++) v[i * n + i] = 1f;
+
+            // Jacobi iterations: rotate columns of work to diagonalize W^T @ W
+            int maxIter = 100;
+            for (int iter = 0; iter < maxIter; iter++)
             {
-                for (int q = p + 1; q < n; q++)
+                double offDiag = 0;
+
+                for (int p = 0; p < n - 1; p++)
                 {
-                    // Compute 2x2 subproblem: columns p and q
-                    double app = 0, aqq = 0, apq = 0;
+                    for (int q = p + 1; q < n; q++)
+                    {
+                        // Compute 2x2 subproblem: columns p and q
+                        double app = 0, aqq = 0, apq = 0;
+                        for (int i = 0; i < m; i++)
+                        {
+                            double wp = work[i * n + p];
+                            double wq = work[i * n + q];
+                            app += wp * wp;
+                            aqq += wq * wq;
+                            apq += wp * wq;
+                        }
+
+                        offDiag += apq * apq;
+
+                        if (Math.Abs(apq) < 1e-12 * Math.Sqrt(app * aqq))
+                            continue;
+
+                        // Compute Jacobi rotation angle.
+                        // When app == aqq, tau = 0 and the standard formula gives t = 0
+                        // (no rotation). For correlated equal-norm columns we must rotate
+                        // by pi/4 to diagonalize the 2x2 block (t = sign(apq) * 1).
+                        double tau = (aqq - app) / (2.0 * apq);
+                        double t;
+                        if (Math.Abs(tau) < 1e-15)
+                            t = Math.Sign(apq);  // pi/4 rotation
+                        else
+                            t = Math.Sign(tau) / (Math.Abs(tau) + Math.Sqrt(1.0 + tau * tau));
+                        double cos = 1.0 / Math.Sqrt(1.0 + t * t);
+                        double sin = t * cos;
+
+                        // Apply rotation to work columns p, q
+                        for (int i = 0; i < m; i++)
+                        {
+                            double wp = work[i * n + p];
+                            double wq = work[i * n + q];
+                            work[i * n + p] = (float)(cos * wp - sin * wq);
+                            work[i * n + q] = (float)(sin * wp + cos * wq);
+                        }
+
+                        // Apply rotation to V columns p, q
+                        for (int i = 0; i < n; i++)
+                        {
+                            double vp = v[i * n + p];
+                            double vq = v[i * n + q];
+                            v[i * n + p] = (float)(cos * vp - sin * vq);
+                            v[i * n + q] = (float)(sin * vp + cos * vq);
+                        }
+                    }
+                }
+
+                if (offDiag < 1e-20) break;
+            }
+
+            // Extract singular values and U
+            for (int j = 0; j < minDim; j++)
+            {
+                double norm = 0;
+                for (int i = 0; i < m; i++)
+                    norm += (double)work[i * n + j] * work[i * n + j];
+                norm = Math.Sqrt(norm);
+
+                sigma[j] = (float)norm;
+
+                if (norm > 1e-10)
+                {
                     for (int i = 0; i < m; i++)
-                    {
-                        double wp = work[i * n + p];
-                        double wq = work[i * n + q];
-                        app += wp * wp;
-                        aqq += wq * wq;
-                        apq += wp * wq;
-                    }
-
-                    offDiag += apq * apq;
-
-                    if (Math.Abs(apq) < 1e-12 * Math.Sqrt(app * aqq))
-                        continue;
-
-                    // Compute Jacobi rotation angle.
-                    // When app == aqq, tau = 0 and the standard formula gives t = 0
-                    // (no rotation). For correlated equal-norm columns we must rotate
-                    // by pi/4 to diagonalize the 2x2 block (t = sign(apq) * 1).
-                    double tau = (aqq - app) / (2.0 * apq);
-                    double t;
-                    if (Math.Abs(tau) < 1e-15)
-                        t = Math.Sign(apq);  // pi/4 rotation
-                    else
-                        t = Math.Sign(tau) / (Math.Abs(tau) + Math.Sqrt(1.0 + tau * tau));
-                    double cos = 1.0 / Math.Sqrt(1.0 + t * t);
-                    double sin = t * cos;
-
-                    // Apply rotation to work columns p, q
-                    for (int i = 0; i < m; i++)
-                    {
-                        double wp = work[i * n + p];
-                        double wq = work[i * n + q];
-                        work[i * n + p] = (float)(cos * wp - sin * wq);
-                        work[i * n + q] = (float)(sin * wp + cos * wq);
-                    }
-
-                    // Apply rotation to V columns p, q
-                    for (int i = 0; i < n; i++)
-                    {
-                        double vp = v[i * n + p];
-                        double vq = v[i * n + q];
-                        v[i * n + p] = (float)(cos * vp - sin * vq);
-                        v[i * n + q] = (float)(sin * vp + cos * vq);
-                    }
+                        u[i * minDim + j] = (float)(work[i * n + j] / norm);
                 }
             }
 
-            if (offDiag < 1e-20) break;
-        }
-
-        // Extract singular values and U
-        for (int j = 0; j < minDim; j++)
-        {
-            double norm = 0;
-            for (int i = 0; i < m; i++)
-                norm += (double)work[i * n + j] * work[i * n + j];
-            norm = Math.Sqrt(norm);
-
-            sigma[j] = (float)norm;
-
-            if (norm > 1e-10)
+            // Sort by descending singular value
+            for (int i = 0; i < minDim - 1; i++)
             {
-                for (int i = 0; i < m; i++)
-                    u[i * minDim + j] = (float)(work[i * n + j] / norm);
-            }
-        }
+                int maxIdx = i;
+                for (int j = i + 1; j < minDim; j++)
+                    if (sigma[j] > sigma[maxIdx]) maxIdx = j;
 
-        // Sort by descending singular value
-        for (int i = 0; i < minDim - 1; i++)
+                if (maxIdx != i)
+                {
+                    // Swap sigma
+                    (sigma[i], sigma[maxIdx]) = (sigma[maxIdx], sigma[i]);
+
+                    // Swap U columns
+                    for (int row = 0; row < m; row++)
+                        (u[row * minDim + i], u[row * minDim + maxIdx]) = (u[row * minDim + maxIdx], u[row * minDim + i]);
+
+                    // Swap V columns (rows of V^T)
+                    for (int row = 0; row < n; row++)
+                        (v[row * n + i], v[row * n + maxIdx]) = (v[row * n + maxIdx], v[row * n + i]);
+                }
+            }
+
+            // V^T = transpose of V
+            for (int i = 0; i < minDim; i++)
+                for (int j = 0; j < n; j++)
+                    vt[i * n + j] = v[j * n + i];
+        }
+        finally
         {
-            int maxIdx = i;
-            for (int j = i + 1; j < minDim; j++)
-                if (sigma[j] > sigma[maxIdx]) maxIdx = j;
-
-            if (maxIdx != i)
-            {
-                // Swap sigma
-                (sigma[i], sigma[maxIdx]) = (sigma[maxIdx], sigma[i]);
-
-                // Swap U columns
-                for (int row = 0; row < m; row++)
-                    (u[row * minDim + i], u[row * minDim + maxIdx]) = (u[row * minDim + maxIdx], u[row * minDim + i]);
-
-                // Swap V columns (rows of V^T)
-                for (int row = 0; row < n; row++)
-                    (v[row * n + i], v[row * n + maxIdx]) = (v[row * n + maxIdx], v[row * n + i]);
-            }
+            if (v.Length > 0) ArrayPool<float>.Shared.Return(v);
+            ArrayPool<float>.Shared.Return(work);
         }
-
-        // V^T = transpose of V
-        for (int i = 0; i < minDim; i++)
-            for (int j = 0; j < n; j++)
-                vt[i * n + j] = v[j * n + i];
     }
 
     /// <summary>
@@ -242,16 +262,31 @@ internal static class SvdDecomposition
         int r = factors.Rank;
         int n = factors.OriginalN;
 
-        // Reuse caller-provided workspace to avoid per-call allocation on hot paths.
-        // Caller can pre-allocate: workspace = new float[xRows * factors.Rank]
-        var temp = workspace != null && workspace.Length >= xRows * r
-            ? workspace
-            : new float[xRows * r];
-        Array.Clear(temp, 0, xRows * r);
-        BlasProvider.Gemm(xRows, r, xCols, x, 0, xCols, factors.LeftFactor, 0, r, temp, 0, r);
+        // Reuse caller-provided workspace or rent from ArrayPool to avoid per-call allocation.
+        int needed = xRows * r;
+        float[]? rented = null;
+        float[] temp;
+        if (workspace != null && workspace.Length >= needed)
+        {
+            temp = workspace;
+        }
+        else
+        {
+            rented = needed == 0 ? Array.Empty<float>() : ArrayPool<float>.Shared.Rent(needed);
+            temp = rented;
+        }
+        try
+        {
+            Array.Clear(temp, 0, needed);
+            BlasProvider.Gemm(xRows, r, xCols, x, 0, xCols, factors.LeftFactor, 0, r, temp, 0, r);
 
-        // Step 2: output = temp[xRows, r] @ rightFactor[r, N] → [xRows, N]
-        BlasProvider.Gemm(xRows, n, r, temp, 0, r, factors.RightFactor, 0, n, output, 0, n);
+            // Step 2: output = temp[xRows, r] @ rightFactor[r, N] → [xRows, N]
+            BlasProvider.Gemm(xRows, n, r, temp, 0, r, factors.RightFactor, 0, n, output, 0, n);
+        }
+        finally
+        {
+            if (rented is not null && rented.Length > 0) ArrayPool<float>.Shared.Return(rented);
+        }
     }
 }
 
