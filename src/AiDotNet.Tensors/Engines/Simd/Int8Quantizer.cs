@@ -226,8 +226,14 @@ public static class Int8Quantizer
         {
             var row = a.Slice(i * k, k);
             float scale = ComputeSymmetricScale(row);
+            // max|x|/127 can be subnormal for a row of tiny values: 1/scale then overflows to infinity and every code
+            // would clamp to ±127, so such rows divide by the scale instead. Below about 8.9e-44 the scale rounds to
+            // 0; float.Epsilon takes its place, and since every subnormal is a whole multiple of it those rows
+            // quantize exactly.
+            if (scale < float.Epsilon) scale = float.Epsilon;
             outScale[i] = scale;
             float inv = 1f / scale;
+            bool divide = float.IsInfinity(inv);
             var rowOut = outU8.Slice(i * k, k);
 #if NET5_0_OR_GREATER
             if (Avx.IsSupported && k >= 8)
@@ -238,12 +244,14 @@ public static class Int8Quantizer
                     fixed (byte* pOut = rowOut)
                     {
                         var vInv = Vector256.Create(inv);
+                        var vScale = Vector256.Create(scale);
                         var vMin = Vector256.Create(-127f);
                         var vMax = Vector256.Create(127f);
                         int t = 0, simd = k & ~7;
                         for (; t < simd; t += 8)
                         {
-                            var v = Avx.Multiply(Avx.LoadVector256(pIn + t), vInv);
+                            var x = Avx.LoadVector256(pIn + t);
+                            var v = divide ? Avx.Divide(x, vScale) : Avx.Multiply(x, vInv);
                             v = Avx.RoundToNearestInteger(v);            // round-to-even (ONNX)
                             v = Avx.Min(Avx.Max(v, vMin), vMax);
                             var vi = Avx.ConvertToVector256Int32(v);
@@ -252,7 +260,7 @@ public static class Int8Quantizer
                         }
                         for (; t < k; t++)
                         {
-                            float q = MathF.Round(pIn[t] * inv);
+                            float q = MathF.Round(divide ? pIn[t] / scale : pIn[t] * inv);
                             if (q < -127f) q = -127f; if (q > 127f) q = 127f;
                             pOut[t] = (byte)((int)q + 128);
                         }
@@ -263,7 +271,7 @@ public static class Int8Quantizer
 #endif
             for (int t = 0; t < k; t++)
             {
-                float q = (float)Math.Round(row[t] * inv, MidpointRounding.ToEven);
+                float q = (float)Math.Round(divide ? row[t] / scale : row[t] * inv, MidpointRounding.ToEven);
                 if (q < -127f) q = -127f; if (q > 127f) q = 127f;
                 rowOut[t] = (byte)((int)q + 128);
             }

@@ -108,39 +108,62 @@ public class CoreSaturationFanOutTests
     }
 
     /// <summary>
-    /// The fixed summation tree, written from its description on SimdKernels.FixedTreeSum. Full blocks of
-    /// 8 x lanes elements go into eight lane-wide accumulators, combined as ((A0+A1)+(A2+A3))+((A4+A5)+(A6+A7)).
-    /// Leftover lane-wide chunks go into one more accumulator. Each lane vector folds in halves: w_j = v_j + v_(j+half),
-    /// then recursively. The result is 0 + fold(blocks) + fold(chunks), then the remaining elements in order.
+    /// The float fixed tree, written from its description on SimdKernels.FixedTreeSum. Full 256-element groups: eight
+    /// 8-lane float accumulators from zero, F_u[l] += x[256g + 64b + 8u + l] for b = 0..3, then each F_u's halves
+    /// (lanes 0..3, 4..7) widened and added to double accumulator D[(2u + h) mod 4]. V = (D0+D1)+(D2+D3); leftover
+    /// 4-element chunks go into a double accumulator B; each 4-lane vector folds as (v0+v2)+(v1+v3). The double result is
+    /// 0 + fold(V) + fold(B), then the remaining elements in order, rounded to float once.
     /// </summary>
     private static float FixedTreeReference(float[] x)
     {
-        const int lanes = 8, accs = 8;
-        int i = 0; float sum = 0f;
-        if (x.Length >= lanes * accs)
+        // Rows longer than SimdKernels.FixedTreeSegment: consecutive segments, each a block tree, added in order in double.
+        const int segment = 1 << 16;
+        if (x.Length <= segment) return (float)FixedTreeBlockReference(x);
+        double total = 0.0;
+        for (int s = 0; s < x.Length; s += segment)
+            { int len = Math.Min(segment, x.Length - s); var seg = new float[len]; Array.Copy(x, s, seg, 0, len); total += FixedTreeBlockReference(seg); }
+        return (float)total;
+    }
+
+    private static double FixedTreeBlockReference(float[] x)
+    {
+        int i = 0; double sum = 0.0;
+        if (x.Length >= 256)
         {
-            var a = new float[accs, lanes];
-            for (; i + lanes * accs <= x.Length; i += lanes * accs)
-                for (int u = 0; u < accs; u++) for (int l = 0; l < lanes; l++) a[u, l] += x[i + u * lanes + l];
-            var v = new float[lanes];
-            for (int l = 0; l < lanes; l++)
-                v[l] = ((a[0, l] + a[1, l]) + (a[2, l] + a[3, l])) + ((a[4, l] + a[5, l]) + (a[6, l] + a[7, l]));
-            sum += Fold(v);
+            var d = new double[4, 4];
+            for (; i + 256 <= x.Length; i += 256)
+            {
+                var f = new float[8, 8];
+                for (int b = 0; b < 4; b++)
+                    for (int u = 0; u < 8; u++) for (int l = 0; l < 8; l++) f[u, l] += x[i + 64 * b + 8 * u + l];
+                bool finite = true;
+                foreach (float p in f) finite &= !float.IsNaN(p - p);
+                for (int u = 0; u < 8; u++)
+                    for (int h = 0; h < 2; h++)
+                        for (int l = 0; l < 4; l++)
+                        {
+                            // A group with a non-finite float partial is redone in double from its inputs.
+                            double w = f[u, 4 * h + l];
+                            if (!finite)
+                            {
+                                w = 0.0;
+                                for (int b = 0; b < 4; b++) w += x[i + 64 * b + 8 * u + 4 * h + l];
+                            }
+                            d[(2 * u + h) % 4, l] += w;
+                        }
+            }
+            var v = new double[4];
+            for (int l = 0; l < 4; l++) v[l] = (d[0, l] + d[1, l]) + (d[2, l] + d[3, l]);
+            sum += (v[0] + v[2]) + (v[1] + v[3]);
         }
-        if (x.Length - i >= lanes)
+        if (x.Length - i >= 4)
         {
-            var b = new float[lanes];
-            for (; i + lanes <= x.Length; i += lanes) for (int l = 0; l < lanes; l++) b[l] += x[i + l];
-            sum += Fold(b);
+            var b = new double[4];
+            for (; i + 4 <= x.Length; i += 4) for (int l = 0; l < 4; l++) b[l] += x[i + l];
+            sum += (b[0] + b[2]) + (b[1] + b[3]);
         }
         for (; i < x.Length; i++) sum += x[i];
         return sum;
-
-        static float Fold(float[] v)
-        {
-            float w0 = v[0] + v[4], w1 = v[1] + v[5], w2 = v[2] + v[6], w3 = v[3] + v[7];
-            return (w0 + w1) + (w2 + w3);
-        }
     }
 
     /// <summary>The double fixed tree: 4 lanes, four accumulators combined as (A0+A1)+(A2+A3), fold (v0+v2)+(v1+v3).</summary>
@@ -173,7 +196,8 @@ public class CoreSaturationFanOutTests
         // Every length class: below one chunk, chunks only, blocks plus chunks plus a tail, and long rows. The
         // dispatching kernel (AVX where present) and the scalar emulation must both equal the reference bit for bit,
         // so the same row sums to the same bits on any instruction set.
-        int[] lengths = { 0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 63, 64, 65, 71, 72, 127, 128, 129, 300, 2048, 4097 };
+        int[] lengths = { 0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 63, 64, 65, 71, 72, 127, 128, 129, 255, 256, 257, 260, 300, 2048, 4097,
+            65536, 65537, 200003 };
         var rng = RandomHelper.CreateSeededRandom(653);
         foreach (int n in lengths)
         {
@@ -185,6 +209,8 @@ public class CoreSaturationFanOutTests
             {
                 Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(ef), TestHelpers.MathCompat.SingleToInt32Bits(SimdKernels.FixedTreeSum(pf, n)));
                 Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(ef), TestHelpers.MathCompat.SingleToInt32Bits(SimdKernels.FixedTreeSumScalar(pf, n)));
+                // A long row's segments summed across threads give the same bits as one thread.
+                Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(ef), TestHelpers.MathCompat.SingleToInt32Bits(SimdKernels.FixedTreeSumParallel(pf, n)));
                 Assert.Equal(BitConverter.DoubleToInt64Bits(ed), BitConverter.DoubleToInt64Bits(SimdKernels.FixedTreeSum(pd, n)));
                 Assert.Equal(BitConverter.DoubleToInt64Bits(ed), BitConverter.DoubleToInt64Bits(SimdKernels.FixedTreeSumScalar(pd, n)));
             }
@@ -393,31 +419,48 @@ public class CoreSaturationFanOutTests
         Assert.Equal(0.0, engine.ReduceSum(xd, new[] { 1 }).ToArray()[0]);
         var inf = new Tensor<float>(new[] { m, -m, 0, 0, float.PositiveInfinity, -m, 0, 0 }, new[] { 1, 8 });
         Assert.Equal(float.PositiveInfinity, engine.ReduceSum(inf, new[] { 1 }).ToArray()[0]);
+
+        // In the 256-element group path a float partial adds four values: x[256] + x[320] = M + M overflows before it
+        // is widened, unless the group is redone in double. Also through a long row's parallel segments.
+        foreach (int length in new[] { 512, 131072 })
+        {
+            var row = new float[length];
+            row[0] = -m; row[256] = m; row[320] = m; row[384] = -m;
+            var xr = new Tensor<float>(row, new[] { 1, length });
+            Assert.Equal(0f, engine.ReduceSum(xr, new[] { 1 }).ToArray()[0]);
+            Assert.Equal(0f, engine.ReduceMean(xr, new[] { 1 }, keepDims: false).ToArray()[0]);
+            var row1 = new Tensor<float>(row, new[] { length });
+            Assert.Equal(0f, engine.ReduceMean(row1, new[] { 0 }, keepDims: false).ToArray()[0]);
+        }
+
+        // The double retry keeps the low bits that decide its rounding: the exact sum rounds to MaxValue, not +inf.
+        var xc = new Tensor<double>(new[] { d, Math.Pow(2, 970), -Math.Pow(2, 969), 0 }, new[] { 1, 4 });
+        Assert.Equal(double.MaxValue, engine.ReduceSum(xc, new[] { 1 }).ToArray()[0]);
     }
 
-    // Rows longer than SimdKernels.RowSegmentLength split into fixed segments, each in the fixed tree, added in segment
-    // order; the segments depend only on the length, so a row sum, a last-axis mean and a rank-one mean are the same
-    // bits at any thread count (a [1, 16M] row used to run on one thread).
+    // Rows longer than SimdKernels.FixedTreeSegment are summed as (row, segment) blocks in parallel and added per row
+    // in order: the same bits as SimdKernels.FixedTreeSum on one thread, for a row sum, a last-axis mean and a rank-one
+    // mean, at any thread count (a [1, 16M] row used to run on one thread).
     [Theory]
     [InlineData(1, 3 * 65536 + 100)]
     [InlineData(3, 65537)]
-    public void LongRows_SumInFixedSegments_BitIdenticalAtAnyThreadCount(int rows, int cols)
+    [InlineData(40, 2 * 65536)]
+    public unsafe void LongRows_SumInFixedSegments_BitIdenticalAtAnyThreadCount(int rows, int cols)
     {
         var engine = new CpuEngine();
         var xf = Filled<float>(21, rows, cols);
         var xd = Filled<double>(22, rows, cols);
         var sf = AtDop(16, () => engine.ReduceSum(xf, new[] { 1 }));
         AssertBitIdentical(AtDop(1, () => engine.ReduceSum(xf, new[] { 1 })), sf, "float long-row sum");
-        var sd = AtDop(16, () => engine.ReduceSum(xd, new[] { 1 }));
-        AssertBitIdentical(AtDop(1, () => engine.ReduceSum(xd, new[] { 1 })), sd, "double long-row sum");
+        AssertBitIdentical(AtDop(1, () => engine.ReduceSum(xd, new[] { 1 })), AtDop(16, () => engine.ReduceSum(xd, new[] { 1 })), "double long-row sum");
         var mf = AtDop(16, () => engine.ReduceMean(xf, new[] { 1 }, keepDims: false));
         AssertBitIdentical(AtDop(1, () => engine.ReduceMean(xf, new[] { 1 }, keepDims: false)), mf, "float long-row mean");
         for (int r = 0; r < rows; r++)
         {
-            float ef = SegmentedReference(Row(xf, r * cols, cols));
-            Assert.Equal(ef, sf[r]);
-            Assert.Equal(ef * (1.0f / cols), mf[r]);
-            Assert.Equal(SegmentedReference(Row(xd, r * cols, cols)), sd[r]);
+            float ef;
+            fixed (float* p = Row(xf, r * cols, cols)) ef = SimdKernels.FixedTreeSum(p, cols);
+            Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(ef), TestHelpers.MathCompat.SingleToInt32Bits(sf[r]));
+            Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(ef * (1.0f / cols)), TestHelpers.MathCompat.SingleToInt32Bits(mf[r]));
         }
         if (rows == 1)
         {
@@ -427,28 +470,6 @@ public class CoreSaturationFanOutTests
             Assert.Equal(sf[0] / cols, m1[0]);
             Assert.Equal(sf[0] / cols, m16[0]);
         }
-    }
-
-    private static float SegmentedReference(float[] row)
-    {
-        float sum = 0f;
-        for (int s = 0; s < row.Length; s += SimdKernels.RowSegmentLength)
-        {
-            float seg = FixedTreeReference(row.AsSpan(s, Math.Min(SimdKernels.RowSegmentLength, row.Length - s)).ToArray());
-            sum = s == 0 ? seg : sum + seg;
-        }
-        return sum;
-    }
-
-    private static double SegmentedReference(double[] row)
-    {
-        double sum = 0.0;
-        for (int s = 0; s < row.Length; s += SimdKernels.RowSegmentLength)
-        {
-            double seg = FixedTreeReference(row.AsSpan(s, Math.Min(SimdKernels.RowSegmentLength, row.Length - s)).ToArray());
-            sum = s == 0 ? seg : sum + seg;
-        }
-        return sum;
     }
 
     // A long row's maximum is taken per segment in parallel and the segment maxima combined by the scan's rule, which is

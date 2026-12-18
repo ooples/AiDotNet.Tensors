@@ -1328,7 +1328,7 @@ fn lstm_sig(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
         new[] { "r:Q", "r:K", "r:V", "r:I", "r:F", "r:O", "rw:Y", "rw:S" }, "B: i32, T: i32, M: i32, H: i32", Main + @"
 
     var bh: i32 = i; if (bh >= p.B * p.H) { return; }
-    var D: i32 = p.M / p.H; var W: i32 = D * D + D; var z: i32 = bh * (p.T + 1) * W;
+    var D: i32 = p.M / p.H; var W: i32 = D * D + D + 1; var z: i32 = bh * (p.T + 1) * W;
     var scale: f32 = 1.0 / sqrt(f32(D));
     for (var j: i32 = 0; j < W; j++) { S[z + j] = 0.0; }
     for (var t: i32 = 0; t < p.T; t++) {
@@ -1340,9 +1340,10 @@ fn lstm_sig(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
             S[c + D * D + j] = f * S[a + D * D + j] + iv * K[x + j] * scale;
             for (var r: i32 = 0; r < D; r++) { S[c + r * D + j] = f * S[a + r * D + j] + iv * V[x + r] * K[x + j] * scale; }
         }
+        S[c + W - 1] = max(f * S[a + W - 1], iv);
         var nq: f32 = 0.0;
         for (var j: i32 = 0; j < D; j++) { nq += S[c + D * D + j] * Q[x + j]; }
-        var nf: f32 = max(abs(nq), 1.0);
+        var nf: f32 = max(abs(nq), 1.0) + 1e-6 * S[c + W - 1];
         for (var r: i32 = 0; r < D; r++) {
             var v: f32 = 0.0;
             for (var j: i32 = 0; j < D; j++) { v += S[c + r * D + j] * Q[x + j]; }
@@ -1355,7 +1356,7 @@ fn lstm_sig(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
         new[] { "r:Q", "r:K", "r:V", "r:IFO", "r:DY", "r:S", "rw:A", "rw:G" }, "B: i32, T: i32, M: i32, H: i32", Main + @"
 
     var bh: i32 = i; if (bh >= p.B * p.H) { return; }
-    var D: i32 = p.M / p.H; var W: i32 = D * D + D; var z: i32 = bh * (p.T + 1) * W; var az: i32 = bh * W;
+    var D: i32 = p.M / p.H; var W: i32 = D * D + D + 1; var z: i32 = bh * (p.T + 1) * W; var az: i32 = bh * W;
     var N: i32 = p.B * p.T * p.M; var NG: i32 = p.B * p.T * p.H;
     var scale: f32 = 1.0 / sqrt(f32(D));
     for (var j: i32 = 0; j < W; j++) { A[az + j] = 0.0; }
@@ -1366,7 +1367,7 @@ fn lstm_sig(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
         var iv: f32 = min(IFO[g], 4.85e8); var f: f32 = IFO[NG + g]; var o: f32 = IFO[2 * NG + g];
         var nq: f32 = 0.0;
         for (var j: i32 = 0; j < D; j++) { nq += S[c + D * D + j] * Q[x + j]; G[x + j] = 0.0; }
-        var nf: f32 = max(abs(nq), 1.0); var dnf: f32 = 0.0; var doGate: f32 = 0.0;
+        var nf: f32 = max(abs(nq), 1.0) + 1e-6 * S[c + W - 1]; var dnf: f32 = 0.0; var doGate: f32 = 0.0;
         for (var r: i32 = 0; r < D; r++) {
             var v: f32 = 0.0;
             for (var j: i32 = 0; j < D; j++) { v += S[c + r * D + j] * Q[x + j]; }
@@ -1380,6 +1381,8 @@ fn lstm_sig(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
         }
         var dnq: f32 = select(0.0, dnf * select(-1.0, 1.0, nq > 0.0), abs(nq) > 1.0);
         var di: f32 = 0.0; var df: f32 = 0.0;
+        var gE: f32 = A[az + W - 1] + 1e-6 * dnf; var ePrev: f32 = S[a + W - 1];
+        if (f * ePrev >= iv) { df += gE * ePrev; A[az + W - 1] = gE; } else { di += gE; A[az + W - 1] = 0.0; }
         for (var j: i32 = 0; j < D; j++) {
             A[az + D * D + j] += dnq * Q[x + j];
             G[x + j] += dnq * S[c + D * D + j];

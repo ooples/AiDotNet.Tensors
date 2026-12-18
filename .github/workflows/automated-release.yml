@@ -259,7 +259,7 @@ jobs:
 
       - name: Restore dependencies
         if: steps.version.outputs.should_release == 'true'
-        run: dotnet restore
+        run: dotnet restore --locked-mode
 
       - name: Build (both targets - validation only, no secrets)
         if: steps.version.outputs.should_release == 'true'
@@ -298,7 +298,7 @@ jobs:
 
       - name: Restore and Build
         run: |
-          dotnet restore
+          dotnet restore --locked-mode
           dotnet build -c Release --no-restore -p:TelemetryUrl="${{ secrets.AIDOTNET_TELEMETRY_URL }}" -p:TelemetryKey="${{ secrets.AIDOTNET_TELEMETRY_KEY }}"
 
       # CycloneDX SBOM of the AiDotNet.Tensors package's NuGet dependency graph (all target
@@ -401,7 +401,7 @@ jobs:
           $rocmProj = "src/AiDotNet.Native.ROCm/AiDotNet.Native.ROCm.csproj"
           if ((Test-Path $rocmProj) -and (Test-Path "src/AiDotNet.Native.ROCm/runtimes/win-x64/native/rocblas.dll")) {
             Write-Host "Packing AiDotNet.Native.ROCm..."
-            dotnet restore $rocmProj
+            dotnet restore --locked-mode $rocmProj
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             dotnet build $rocmProj -c Release --no-restore
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -448,7 +448,7 @@ jobs:
           $allPresent = (Test-Path $moltenVKProj) -and ($moltenVKFiles | ForEach-Object { Test-Path $_ }) -notcontains $false
           if ($allPresent) {
             Write-Host "Restoring and building AiDotNet.Native.MoltenVK..."
-            dotnet restore $moltenVKProj
+            dotnet restore --locked-mode $moltenVKProj
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             dotnet build $moltenVKProj -c Release --no-restore
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

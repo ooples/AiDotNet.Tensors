@@ -70,7 +70,9 @@ public sealed class SupabaseTelemetryClient : ITelemetryClient
     private static int _noticeShown;
 
     /// <inheritdoc/>
-    public bool IsEnabled => _isEnabled && !_disposed;
+    /// <remarks>Checked before every request. AIDOTNET_LICENSE_OFFLINE, turned on after the client was created, still
+    /// stops the requests that follow it.</remarks>
+    public bool IsEnabled => _isEnabled && !_disposed && !Licensing.LicensingOfflineMode.IsEnabled;
 
     /// <summary>
     /// Creates a new Supabase telemetry client.
@@ -395,8 +397,9 @@ public sealed class SupabaseTelemetryClient : ITelemetryClient
         _isEnabled = false;
         _optedOut = true;
 
-        // Skip the network call if telemetry was already disabled (no credentials configured)
-        if (!wasEnabled)
+        // Skip the network call if telemetry was already disabled (no credentials configured), or while offline mode
+        // keeps the machine off the network: the opt-out still holds locally.
+        if (!wasEnabled || Licensing.LicensingOfflineMode.IsEnabled)
         {
             return;
         }

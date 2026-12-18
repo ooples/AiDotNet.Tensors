@@ -36,12 +36,14 @@ extern ""C"" __global__ void xlstm_scan_forward(
     float n[XLSTM_MAX_HEADDIM];
     for (int i = 0; i < hh; i++) C[i] = 0.0f;
     for (int i = 0; i < headDim; i++) n[i] = 0.0f;
+    float stab = 0.0f; // exp(m_t), the stabilizer of the official stabilized form
 
     for (int t = 0; t < seqLen; t++) {
         int baseOff = (b * seqLen + t) * modelDim + hOff;
         int gOff = (b * seqLen + t) * numHeads + h;
         float iv = I[gOff]; if (iv > XLSTM_IGATE_CLAMP) iv = XLSTM_IGATE_CLAMP;
         float f = F[gOff], o = O[gOff];
+        stab = fmaxf(f * stab, iv);
         for (int di = 0; di < headDim; di++) {
             n[di] = f * n[di] + iv * (K[baseOff + di] * kappa);
             float vv = V[baseOff + di];
@@ -51,7 +53,7 @@ extern ""C"" __global__ void xlstm_scan_forward(
         }
         float nq = 0.0f;
         for (int j = 0; j < headDim; j++) nq += n[j] * Q[baseOff + j];
-        float nf = fabsf(nq); if (nf < 1.0f) nf = 1.0f;
+        float nf = fabsf(nq); if (nf < 1.0f) nf = 1.0f; nf += 1e-6f * stab;
         for (int di = 0; di < headDim; di++) {
             int srow = di * headDim;
             float num = 0.0f;

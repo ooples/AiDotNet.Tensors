@@ -14808,8 +14808,7 @@ KERNEL VARIANTS (A/B testing):
             // Snapshotting decouples iteration from any such mutation, then we
             // clear the originals once.
             ReleaseIntegerKernels();
-            var kernels = new DirectOpenClKernel[_kernelCache.Count];
-            _kernelCache.Values.CopyTo(kernels, 0);
+            var kernels = new List<DirectOpenClKernel>(_kernelCache.Values);
             foreach (var kernel in kernels)
             {
                 kernel.Dispose();

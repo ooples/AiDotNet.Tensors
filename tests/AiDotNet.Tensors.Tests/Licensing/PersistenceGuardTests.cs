@@ -277,6 +277,77 @@ public class PersistenceGuardTests
     }
 
     [Fact]
+    public void ValidationPending_Allowance_IsOnePerProcess_NotOnePerKeyString()
+    {
+        // Per key string, every fabricated well-formed key earned one more free operation during an outage.
+        PersistenceGuard.ClearValidatorCacheForTesting();
+        AiDotNetTensorsLicenseKey Unreachable(string id) => new("aidn." + id + ".signaturePARTabc")
+        {
+            ServerUrl = "https://0.0.0.0:1/never-resolves",
+            OfflineGracePeriod = TimeSpan.FromMinutes(5),
+        };
+        try
+        {
+            using (PersistenceGuard.SetActiveLicenseKey(Unreachable("first01")))
+                PersistenceGuard.EnforceBeforeLoad();   // the process's one allowance
+
+            using (PersistenceGuard.SetActiveLicenseKey(Unreachable("second02")))
+            {
+                var ex = Assert.Throws<LicenseRequiredException>(() => PersistenceGuard.EnforceBeforeLoad());
+                Assert.Equal(LicenseKeyStatus.ValidationPending, ex.KeyStatus);
+            }
+        }
+        finally
+        {
+            PersistenceGuard.ClearValidatorCacheForTesting();
+        }
+    }
+
+    [Fact]
+    public void DeliberateOffline_IsDenied_WithoutConsumingThePendingAllowance()
+    {
+        // Offline mode never checks the key, so it gets no pending allowance: not for the first call, not for a new
+        // key string. The outage allowance stays intact for a genuine outage once offline mode is off.
+        PersistenceGuard.ClearValidatorCacheForTesting();
+        string? previous = Environment.GetEnvironmentVariable(LicensingOfflineMode.EnvVarName);
+        try
+        {
+            var emptyServer = new AiDotNetTensorsLicenseKey("aidn.offline01.signaturePARTabc") { ServerUrl = "" };
+            using (PersistenceGuard.SetActiveLicenseKey(emptyServer))
+            {
+                var ex = Assert.Throws<LicenseRequiredException>(() => PersistenceGuard.EnforceBeforeLoad());
+                Assert.Equal(LicenseKeyStatus.ValidationPending, ex.KeyStatus);
+            }
+
+            Environment.SetEnvironmentVariable(LicensingOfflineMode.EnvVarName, "1");
+            foreach (string id in new[] { "offline02", "offline03" })
+            {
+                var key = new AiDotNetTensorsLicenseKey("aidn." + id + ".signaturePARTabc")
+                {
+                    ServerUrl = "https://0.0.0.0:1/never-resolves",
+                };
+                using (PersistenceGuard.SetActiveLicenseKey(key))
+                    Assert.Throws<LicenseRequiredException>(() => PersistenceGuard.EnforceBeforeLoad());
+            }
+
+            Environment.SetEnvironmentVariable(LicensingOfflineMode.EnvVarName, previous);
+            PersistenceGuard.ClearValidatorCacheForTesting();
+            var outage = new AiDotNetTensorsLicenseKey("aidn.outage01.signaturePARTabc")
+            {
+                ServerUrl = "https://0.0.0.0:1/never-resolves",
+                OfflineGracePeriod = TimeSpan.FromMinutes(5),
+            };
+            using (PersistenceGuard.SetActiveLicenseKey(outage))
+                PersistenceGuard.EnforceBeforeLoad();   // a genuine outage still gets its one allowance
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(LicensingOfflineMode.EnvVarName, previous);
+            PersistenceGuard.ClearValidatorCacheForTesting();
+        }
+    }
+
+    [Fact]
     public void Capabilities_TensorsLoad_AcceptedBy_HasCapability()
     {
         // Direct test of the capability convention — server returns

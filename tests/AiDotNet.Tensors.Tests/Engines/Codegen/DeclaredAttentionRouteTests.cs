@@ -270,6 +270,33 @@ public class DeclaredAttentionRouteTests
     }
 
     /// <summary>
+    /// Two decoder layers that share a geometry call each new length twice per token. The second layer's call is not
+    /// evidence that the length recurs, so decoding still compiles no program after the first length; a length that
+    /// stays for more calls than a token's worth is then served declared.
+    /// </summary>
+    [SkippableFact]
+    public void ADecodeLoopWithTwoLayersOfOneGeometryCompilesNoProgramPerToken()
+    {
+        using var backend = OpenBackendOrSkip();
+        const int heads = 2, dim = 16, capacity = 12;
+        using var q = backend.AllocateBuffer(Fill(heads * dim, 1));
+        using var k = backend.AllocateBuffer(Fill(heads * capacity * dim, 2));
+        using var v = backend.AllocateBuffer(Fill(heads * capacity * dim, 3));
+        using var o = backend.AllocateBuffer(heads * dim);
+        long before = backend.DeclaredProgramLaunches;
+        for (int seqK = 1; seqK <= 8; seqK++)
+            for (int layer = 0; layer < 2; layer++)
+                backend.ScaledDotProductAttention(q, k, v, o, null, null, 1, heads, 1, seqK, dim, 0.25f, true);
+        backend.Synchronize();
+        // Both layers of the first token run the first length's program; no later token builds one.
+        Assert.Equal(before + 2, backend.DeclaredProgramLaunches);
+        // A third call at the last length outlasts the token: the length stayed, so it is served declared.
+        backend.ScaledDotProductAttention(q, k, v, o, null, null, 1, heads, 1, 8, dim, 0.25f, true);
+        backend.Synchronize();
+        Assert.Equal(before + 3, backend.DeclaredProgramLaunches);
+    }
+
+    /// <summary>
     /// #1529: a shape is declared from its first call, so two identical calls take the same route and agree bit for
     /// bit. Built only from the second sighting, the first ran the hand-written kernel and the second the program.
     /// </summary>

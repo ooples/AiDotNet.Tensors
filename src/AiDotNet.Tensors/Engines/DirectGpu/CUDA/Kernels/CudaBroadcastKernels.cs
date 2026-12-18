@@ -56,7 +56,7 @@ extern ""C"" __global__ __launch_bounds__(256) void broadcast_div_last(
     output[idx] = a[idx] / (b[idx % innerSize] + 1e-12f);
 }
 
-// First-axis broadcast: a[1, inner] op b[outer, inner]
+// First-axis broadcast: a[outer] op b[outer, inner]
 extern ""C"" __global__ __launch_bounds__(256) void broadcast_add_first(
     const float* __restrict__ a, const float* __restrict__ b,
     float* __restrict__ output, int outerSize, int innerSize)

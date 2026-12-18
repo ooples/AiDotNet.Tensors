@@ -9044,7 +9044,9 @@ public partial class CpuEngine : ITensorLevelEngine
 
     internal static void ReduceSum2DRows(float[] src, float[] dst, int rows, int cols)
     {
-        if (cols > Simd.SimdKernels.RowSegmentLength) { SumLongRows(src, dst, rows, cols, 1f, mean: false); return; }
+        // Rows of more than one tree segment: every (row, segment) in parallel (the same bits, as the segments depend
+        // only on the length).
+        if (cols > Simd.SimdKernels.FixedTreeSegment) { SumLongRows(src, dst, rows, cols, 1f, mean: false); return; }
         // Chunks of rows, about four per thread: a delegate call per row cost more than a short row's sum. The loop
         // lives in a static method so its arrays are locals (a closure's captured fields kept the JIT from hoisting).
         int chunks = WorkChunks(rows, (long)rows * cols);
@@ -9054,67 +9056,51 @@ public partial class CpuEngine : ITensorLevelEngine
             chunk => SumRows(src, dst, cols, chunk * perChunk, Math.Min(rows, (chunk + 1) * perChunk)), deterministicSafe: true);
     }
 
-    // Rows longer than SimdKernels.RowSegmentLength ([1, 16M] was one row on one thread): every (row, segment) sum
-    // runs in parallel, then each row adds its segment sums in segment order. The segments depend only on the row
-    // length, so the bits do not depend on the thread count. A mean scales the row sum by inv afterwards.
+    // Rows longer than SimdKernels.FixedTreeSegment: every (row, segment) block sum of the float tree runs in parallel
+    // (a [1, 16M] row ran on one thread, and FixedTreeSumParallel split only rows fewer than the threads), then each
+    // row adds its segment sums in order in double and rounds once, as SimdKernels.FixedTreeSum does, so the bits do
+    // not depend on the thread count. A mean scales the row sum by inv afterwards, as the short-row path does.
     private static unsafe void SumLongRows([ReadOnlyOperand] float[] src, float[] dst, int rows, int cols, float inv, bool mean)
     {
-        int segs = (cols + Simd.SimdKernels.RowSegmentLength - 1) / Simd.SimdKernels.RowSegmentLength;
+        const int seg = Simd.SimdKernels.FixedTreeSegment;
+        int segs = (cols + seg - 1) / seg;
         int units = checked(rows * segs);
-        var partials = new float[units];
+        var partials = new double[units];
         long work = (long)rows * cols;
         int chunks = WorkChunks(units, work), perChunk = (units + chunks - 1) / chunks;
         if (chunks <= 1) SumRowSegments(src, partials, cols, segs, 0, units);
         else
             CpuParallelSettings.ParallelForOrSerial(0, chunks, work,
                 chunk => SumRowSegments(src, partials, cols, segs, chunk * perChunk, Math.Min(units, (chunk + 1) * perChunk)), deterministicSafe: true);
-        fixed (float* pSrc = src)
+        for (int r = 0; r < rows; r++)
         {
-            for (int r = 0; r < rows; r++)
-            {
-                float sum = Simd.SimdKernels.CombineRowSegments(pSrc + r * cols, cols, partials, r * segs, segs);
-                dst[r] = mean ? sum * inv : sum;
-            }
+            double total = 0.0;
+            for (int k = r * segs, end = k + segs; k < end; k++) total += partials[k];
+            float sum = (float)total;
+            dst[r] = mean ? sum * inv : sum;
         }
     }
 
-    // One row's sum as the last-axis paths take it (a rank-one mean): SimdKernels.FixedTreeSum's tree, or past
-    // SimdKernels.RowSegmentLength its segments summed in parallel and added in segment order.
-    private static unsafe float SumOneRow([ReadOnlyOperand] float* data, int length)
+    // Block sums of the float tree for the (row, segment) units [u0, u1).
+    private static unsafe void SumRowSegments([ReadOnlyOperand] float[] src, double[] partials, int cols, int segs, int u0, int u1)
     {
-        const int seg = Simd.SimdKernels.RowSegmentLength;
-        if (length <= seg) return Simd.SimdKernels.FixedTreeSum(data, length);
-        int segs = (length + seg - 1) / seg;
-        var partials = new float[segs];
-        IntPtr pData = (IntPtr)data;
-        int chunks = WorkChunks(segs, length), perChunk = (segs + chunks - 1) / chunks;
-        CpuParallelSettings.ParallelForOrSerial(0, chunks, length, chunk =>
-        {
-            for (int k = chunk * perChunk, end = Math.Min(segs, (chunk + 1) * perChunk); k < end; k++)
-                partials[k] = Simd.SimdKernels.FixedTreeSum((float*)pData + k * seg, Math.Min(seg, length - k * seg));
-        }, deterministicSafe: true);
-        return Simd.SimdKernels.CombineRowSegments(data, length, partials, 0, segs);
-    }
-
-    // Segment sums for the (row, segment) units [u0, u1), each in SimdKernels.FixedTreeSum's tree.
-    private static unsafe void SumRowSegments([ReadOnlyOperand] float[] src, float[] partials, int cols, int segs, int u0, int u1)
-    {
+        const int seg = Simd.SimdKernels.FixedTreeSegment;
         fixed (float* pSrc = src)
         {
             for (int u = u0; u < u1; u++)
             {
-                int r = u / segs, start = (u - r * segs) * Simd.SimdKernels.RowSegmentLength;
-                partials[u] = Simd.SimdKernels.FixedTreeSum(pSrc + r * cols + start, Math.Min(Simd.SimdKernels.RowSegmentLength, cols - start));
+                int r = u / segs, start = (u - r * segs) * seg;
+                partials[u] = Simd.SimdKernels.FixedTreeBlock(pSrc + (long)r * cols + start, Math.Min(seg, cols - start));
             }
         }
     }
 
-    // Row maxima of rows longer than SimdKernels.RowSegmentLength: every (row, segment) maximum in parallel, then each
+    // Row maxima of rows longer than SimdKernels.FixedTreeSegment: every (row, segment) maximum in parallel, then each
     // row takes its segments' maxima in segment order by the scan's rule (greater, or the first NaN). That is the
     // whole row's scan result bit for bit: the first NaN if there is one, else the first of the equal maxima.
     private static unsafe void MaxLongRows([ReadOnlyOperand] float[] src, float[] dst, int rows, int cols)
     {
-        int segs = (cols + Simd.SimdKernels.RowSegmentLength - 1) / Simd.SimdKernels.RowSegmentLength;
+        int segs = (cols + Simd.SimdKernels.FixedTreeSegment - 1) / Simd.SimdKernels.FixedTreeSegment;
         int units = checked(rows * segs);
         var partials = new float[units];
         long work = (long)rows * cols;
@@ -9141,8 +9127,8 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             for (int u = u0; u < u1; u++)
             {
-                int r = u / segs, start = (u - r * segs) * Simd.SimdKernels.RowSegmentLength;
-                partials[u] = Simd.SimdKernels.MaxRowFloatUnsafe(pSrc + r * cols + start, Math.Min(Simd.SimdKernels.RowSegmentLength, cols - start));
+                int r = u / segs, start = (u - r * segs) * Simd.SimdKernels.FixedTreeSegment;
+                partials[u] = Simd.SimdKernels.MaxRowFloatUnsafe(pSrc + r * cols + start, Math.Min(Simd.SimdKernels.FixedTreeSegment, cols - start));
             }
         }
     }
@@ -9218,7 +9204,6 @@ public partial class CpuEngine : ITensorLevelEngine
 
     internal static void ReduceSum2DRows(double[] src, double[] dst, int rows, int cols)
     {
-        if (cols > Simd.SimdKernels.RowSegmentLength) { SumLongRows(src, dst, rows, cols, 1d, mean: false); return; }
         // Chunks of rows, about four per thread: a delegate call per row cost more than a short row's sum. The loop
         // lives in a static method so its arrays are locals (a closure's captured fields kept the JIT from hoisting).
         int chunks = WorkChunks(rows, (long)rows * cols);
@@ -9228,67 +9213,12 @@ public partial class CpuEngine : ITensorLevelEngine
             chunk => SumRows(src, dst, cols, chunk * perChunk, Math.Min(rows, (chunk + 1) * perChunk)), deterministicSafe: true);
     }
 
-    // Rows longer than SimdKernels.RowSegmentLength ([1, 16M] was one row on one thread): every (row, segment) sum
-    // runs in parallel, then each row adds its segment sums in segment order. The segments depend only on the row
-    // length, so the bits do not depend on the thread count. A mean scales the row sum by inv afterwards.
-    private static unsafe void SumLongRows([ReadOnlyOperand] double[] src, double[] dst, int rows, int cols, double inv, bool mean)
-    {
-        int segs = (cols + Simd.SimdKernels.RowSegmentLength - 1) / Simd.SimdKernels.RowSegmentLength;
-        int units = checked(rows * segs);
-        var partials = new double[units];
-        long work = (long)rows * cols;
-        int chunks = WorkChunks(units, work), perChunk = (units + chunks - 1) / chunks;
-        if (chunks <= 1) SumRowSegments(src, partials, cols, segs, 0, units);
-        else
-            CpuParallelSettings.ParallelForOrSerial(0, chunks, work,
-                chunk => SumRowSegments(src, partials, cols, segs, chunk * perChunk, Math.Min(units, (chunk + 1) * perChunk)), deterministicSafe: true);
-        fixed (double* pSrc = src)
-        {
-            for (int r = 0; r < rows; r++)
-            {
-                double sum = Simd.SimdKernels.CombineRowSegments(pSrc + r * cols, cols, partials, r * segs, segs);
-                dst[r] = mean ? sum * inv : sum;
-            }
-        }
-    }
-
-    // One row's sum as the last-axis paths take it (a rank-one mean): SimdKernels.FixedTreeSum's tree, or past
-    // SimdKernels.RowSegmentLength its segments summed in parallel and added in segment order.
-    private static unsafe double SumOneRow([ReadOnlyOperand] double* data, int length)
-    {
-        const int seg = Simd.SimdKernels.RowSegmentLength;
-        if (length <= seg) return Simd.SimdKernels.FixedTreeSum(data, length);
-        int segs = (length + seg - 1) / seg;
-        var partials = new double[segs];
-        IntPtr pData = (IntPtr)data;
-        int chunks = WorkChunks(segs, length), perChunk = (segs + chunks - 1) / chunks;
-        CpuParallelSettings.ParallelForOrSerial(0, chunks, length, chunk =>
-        {
-            for (int k = chunk * perChunk, end = Math.Min(segs, (chunk + 1) * perChunk); k < end; k++)
-                partials[k] = Simd.SimdKernels.FixedTreeSum((double*)pData + k * seg, Math.Min(seg, length - k * seg));
-        }, deterministicSafe: true);
-        return Simd.SimdKernels.CombineRowSegments(data, length, partials, 0, segs);
-    }
-
-    // Segment sums for the (row, segment) units [u0, u1), each in SimdKernels.FixedTreeSum's tree.
-    private static unsafe void SumRowSegments([ReadOnlyOperand] double[] src, double[] partials, int cols, int segs, int u0, int u1)
-    {
-        fixed (double* pSrc = src)
-        {
-            for (int u = u0; u < u1; u++)
-            {
-                int r = u / segs, start = (u - r * segs) * Simd.SimdKernels.RowSegmentLength;
-                partials[u] = Simd.SimdKernels.FixedTreeSum(pSrc + r * cols + start, Math.Min(Simd.SimdKernels.RowSegmentLength, cols - start));
-            }
-        }
-    }
-
-    // Row maxima of rows longer than SimdKernels.RowSegmentLength: every (row, segment) maximum in parallel, then each
+    // Row maxima of rows longer than SimdKernels.FixedTreeSegment: every (row, segment) maximum in parallel, then each
     // row takes its segments' maxima in segment order by the scan's rule (greater, or the first NaN). That is the
     // whole row's scan result bit for bit: the first NaN if there is one, else the first of the equal maxima.
     private static unsafe void MaxLongRows([ReadOnlyOperand] double[] src, double[] dst, int rows, int cols)
     {
-        int segs = (cols + Simd.SimdKernels.RowSegmentLength - 1) / Simd.SimdKernels.RowSegmentLength;
+        int segs = (cols + Simd.SimdKernels.FixedTreeSegment - 1) / Simd.SimdKernels.FixedTreeSegment;
         int units = checked(rows * segs);
         var partials = new double[units];
         long work = (long)rows * cols;
@@ -9315,8 +9245,8 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             for (int u = u0; u < u1; u++)
             {
-                int r = u / segs, start = (u - r * segs) * Simd.SimdKernels.RowSegmentLength;
-                partials[u] = Simd.SimdKernels.MaxRowDoubleUnsafe(pSrc + r * cols + start, Math.Min(Simd.SimdKernels.RowSegmentLength, cols - start));
+                int r = u / segs, start = (u - r * segs) * Simd.SimdKernels.FixedTreeSegment;
+                partials[u] = Simd.SimdKernels.MaxRowDoubleUnsafe(pSrc + r * cols + start, Math.Min(Simd.SimdKernels.FixedTreeSegment, cols - start));
             }
         }
     }
@@ -26219,34 +26149,42 @@ public partial class CpuEngine : ITensorLevelEngine
         using var outputDataGenericLease = result2.LeaseArray();
         var outputDataGeneric = outputDataGenericLease.Array;
 
-        CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
+        // #1622: a non-last axis walks tiles of adjacent columns row by row (bit-identical to the column loop below).
+        if (innerSize > 1 && InnerAxisSoftmaxKernels.IsSupported<T>())
         {
-            int outer = idx / innerSize;
-            int inner = idx % innerSize;
-
-            T maxVal = numOps.MinValue;
-            for (int i = 0; i < axisSize; i++)
+            InnerAxisSoftmaxKernels.Forward(inputData, outputDataGeneric, outerSize, axisSize, innerSize, log: false);
+        }
+        else
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
             {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                if (numOps.GreaterThan(inputData[flatIdx], maxVal))
-                    maxVal = inputData[flatIdx];
-            }
+                int outer = idx / innerSize;
+                int inner = idx % innerSize;
 
-            T sumExp = numOps.Zero;
-            var expVals = new T[axisSize];
-            for (int i = 0; i < axisSize; i++)
-            {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                expVals[i] = numOps.Exp(numOps.Subtract(inputData[flatIdx], maxVal));
-                sumExp = numOps.Add(sumExp, expVals[i]);
-            }
+                T maxVal = numOps.MinValue;
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    if (numOps.GreaterThan(inputData[flatIdx], maxVal))
+                        maxVal = inputData[flatIdx];
+                }
 
-            for (int i = 0; i < axisSize; i++)
-            {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                outputDataGeneric[flatIdx] = numOps.Divide(expVals[i], sumExp);
-            }
-        });
+                T sumExp = numOps.Zero;
+                var expVals = new T[axisSize];
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    expVals[i] = numOps.Exp(numOps.Subtract(inputData[flatIdx], maxVal));
+                    sumExp = numOps.Add(sumExp, expVals[i]);
+                }
+
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    outputDataGeneric[flatIdx] = numOps.Divide(expVals[i], sumExp);
+                }
+            });
+        }
 
         DifferentiableOps.RecordUnary("Softmax", result2, inputOrig, BackwardFunctions<T>.SoftmaxBackward, new object[] { axis });
         if (AutoTracer.ShouldRecord) { var c = inputOrig; int ax = axis; AutoTracer.RecordOp("Softmax", result2, eng => eng.Softmax(c, ax), paramHash: ax); }
@@ -26521,24 +26459,32 @@ public partial class CpuEngine : ITensorLevelEngine
         if (outputData.Length != total) outputData = output.ToArray();
         var gradInputData = new T[total];
 
-        CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
+        // #1622: a non-last axis walks tiles of adjacent columns row by row (bit-identical to the column loop below).
+        if (innerSize > 1 && InnerAxisSoftmaxKernels.IsSupported<T>())
         {
-            int outer = idx / innerSize;
-            int inner = idx % innerSize;
-
-            T dotProduct = numOps.Zero;
-            for (int i = 0; i < axisSize; i++)
+            InnerAxisSoftmaxKernels.Backward(gradOutputData, outputData, gradInputData, outerSize, axisSize, innerSize);
+        }
+        else
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
             {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                dotProduct = numOps.Add(dotProduct, numOps.Multiply(gradOutputData[flatIdx], outputData[flatIdx]));
-            }
+                int outer = idx / innerSize;
+                int inner = idx % innerSize;
 
-            for (int i = 0; i < axisSize; i++)
-            {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                gradInputData[flatIdx] = numOps.Multiply(outputData[flatIdx], numOps.Subtract(gradOutputData[flatIdx], dotProduct));
-            }
-        });
+                T dotProduct = numOps.Zero;
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    dotProduct = numOps.Add(dotProduct, numOps.Multiply(gradOutputData[flatIdx], outputData[flatIdx]));
+                }
+
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    gradInputData[flatIdx] = numOps.Multiply(outputData[flatIdx], numOps.Subtract(gradOutputData[flatIdx], dotProduct));
+                }
+            });
+        }
 
         return TensorAllocator.Rent<T>(output._shape, gradInputData);
     }
@@ -36967,7 +36913,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
     private static unsafe void ReduceMaxLastAxisValuesOnly<T>([ReadOnlyOperand] T[] data, T[] outData, int outer, int axisSize)
     {
-        if (axisSize > Simd.SimdKernels.RowSegmentLength)
+        if (axisSize > Simd.SimdKernels.FixedTreeSegment)
         {
             if (typeof(T) == typeof(float)) MaxLongRows((float[])(object)data, (float[])(object)outData, outer, axisSize);
             else MaxLongRows((double[])(object)data, (double[])(object)outData, outer, axisSize);
@@ -37188,7 +37134,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 var src = (float[])(object)data;
                 var dst = (float[])(object)outData;
                 float inv = 1.0f / axisSize;
-                if (axisSize > Simd.SimdKernels.RowSegmentLength)
+                if (axisSize > Simd.SimdKernels.FixedTreeSegment)
                 {
                     SumLongRows(src, dst, outer, axisSize, inv, mean: true);
                     return true;
@@ -37221,11 +37167,6 @@ public partial class CpuEngine : ITensorLevelEngine
                 var src = (double[])(object)data;
                 var dst = (double[])(object)outData;
                 double inv = 1.0 / axisSize;
-                if (axisSize > Simd.SimdKernels.RowSegmentLength)
-                {
-                    SumLongRows(src, dst, outer, axisSize, inv, mean: true);
-                    return true;
-                }
                 if (rowChunks <= 1)
                 {
                     fixed (double* pSrc = src)
@@ -37392,7 +37333,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 double dSum;
                 if (input.Rank == 1)
                 {
-                    unsafe { fixed (double* pd = dSpan) dSum = SumOneRow(pd, input.Length); }
+                    unsafe { fixed (double* pd = dSpan) dSum = SimdKernels.FixedTreeSum(pd, input.Length); }
                 }
                 else dSum = SimdKernels.Sum(dSpan);
                 double dMean = dSum / input.Length;
@@ -37417,10 +37358,10 @@ public partial class CpuEngine : ITensorLevelEngine
                     using var inputDataKeep33 = new KeepAliveScope(input);
                     var mem = AsFloatReadOnlyMemory(input.ReadOnlyDataUnmarked);
                     using var pin = mem.Pin();
-                    // A rank-one mean is a last-axis mean: the fixed tree, as the axis path (see the double case). Any
-                    // other full mean is TensorMean's sum, in chunks fixed by the length.
+                    // A rank-one mean is a last-axis mean: the fixed tree, as the axis path (see the double case), its
+                    // segments in parallel. Any other full mean is TensorMean's sum, in chunks fixed by the length.
                     float fSum = input.Rank == 1
-                        ? SumOneRow((float*)pin.Pointer, input.Length)
+                        ? SimdKernels.FixedTreeSumParallel((float*)pin.Pointer, input.Length)
                         : SumFloatFixedChunks((float*)pin.Pointer, input.Length);
                     float fMean = fSum / input.Length;
                     var scalarResult = AutoTensorCache.RentOrAllocate<T>(FullReductionShape(input.Rank, keepDims));
@@ -44208,8 +44149,10 @@ public partial class CpuEngine : ITensorLevelEngine
         var sourceOrig = source;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!source.IsContiguous) source = source.Contiguous();
 
-        using var dstDataLease = destination.LeaseArray();
-        var dstData = dstDataLease.Array;
+        // Write through the destination's own storage (DataUnmarked realizes it on the host first). LeaseArray hands a
+        // device-resident destination a ToArray snapshot, so the slice landed in a copy and was lost.
+        using var dstKeep = new KeepAliveScope(destination);
+        var dstData = destination.DataUnmarked;
         using var srcDataLease = source.LeaseReadMemory();
         var srcData = ReadOnlyKernelArray.Of(srcDataLease.Memory);
 
@@ -44231,7 +44174,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 int dstOffset = outer * axisSize * stride + index * stride;
                 int srcOffset = outer * stride;
-                Array.Copy(srcData, srcOffset, dstData, dstOffset, stride);
+                new ReadOnlySpan<T>(srcData, srcOffset, stride).CopyTo(dstData.Span.Slice(dstOffset, stride));
             });
         }
         else
@@ -44240,9 +44183,11 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 int dstOffset = outer * axisSize * stride + index * stride;
                 int srcOffset = outer * stride;
-                Array.Copy(srcData, srcOffset, dstData, dstOffset, stride);
+                new ReadOnlySpan<T>(srcData, srcOffset, stride).CopyTo(dstData.Span.Slice(dstOffset, stride));
             }
         }
+        // After the host write: a device copy of the destination is now stale.
+        destination.IncrementVersion();
     }
 
     /// <inheritdoc/>
@@ -44370,38 +44315,46 @@ public partial class CpuEngine : ITensorLevelEngine
         var inputData = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
         var outputData = new T[tensor.Length];
 
-        CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
+        // #1622: a non-last axis walks tiles of adjacent columns row by row (bit-identical to the column loop below).
+        if (innerSize > 1 && InnerAxisSoftmaxKernels.IsSupported<T>())
         {
-            int outer = idx / innerSize;
-            int inner = idx % innerSize;
-
-            // Find max for numerical stability
-            T maxVal = numOps.MinValue;
-            for (int i = 0; i < axisSize; i++)
+            InnerAxisSoftmaxKernels.Forward(inputData, outputData, outerSize, axisSize, innerSize, log: true);
+        }
+        else
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)outerSize * innerSize * axisSize, idx =>
             {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                if (numOps.GreaterThan(inputData[flatIdx], maxVal))
-                    maxVal = inputData[flatIdx];
-            }
+                int outer = idx / innerSize;
+                int inner = idx % innerSize;
 
-            // Compute exp(x - max) and sum
-            T sumExp = numOps.Zero;
-            for (int i = 0; i < axisSize; i++)
-            {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                T shifted = numOps.Subtract(inputData[flatIdx], maxVal);
-                sumExp = numOps.Add(sumExp, numOps.Exp(shifted));
-            }
+                // Find max for numerical stability
+                T maxVal = numOps.MinValue;
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    if (numOps.GreaterThan(inputData[flatIdx], maxVal))
+                        maxVal = inputData[flatIdx];
+                }
 
-            // log_softmax = (x - max) - log(sum(exp(x - max)))
-            T logSumExp = numOps.Log(sumExp);
-            for (int i = 0; i < axisSize; i++)
-            {
-                int flatIdx = (outer * axisSize + i) * innerSize + inner;
-                T shifted = numOps.Subtract(inputData[flatIdx], maxVal);
-                outputData[flatIdx] = numOps.Subtract(shifted, logSumExp);
-            }
-        });
+                // Compute exp(x - max) and sum
+                T sumExp = numOps.Zero;
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    T shifted = numOps.Subtract(inputData[flatIdx], maxVal);
+                    sumExp = numOps.Add(sumExp, numOps.Exp(shifted));
+                }
+
+                // log_softmax = (x - max) - log(sum(exp(x - max)))
+                T logSumExp = numOps.Log(sumExp);
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int flatIdx = (outer * axisSize + i) * innerSize + inner;
+                    T shifted = numOps.Subtract(inputData[flatIdx], maxVal);
+                    outputData[flatIdx] = numOps.Subtract(shifted, logSumExp);
+                }
+            });
+        }
 
         var logSoftmaxResult = TensorAllocator.Rent<T>(tensor._shape, outputData);
         DifferentiableOps.RecordUnary("LogSoftmax", logSoftmaxResult, tensorOrig,
@@ -48701,77 +48654,16 @@ public partial class CpuEngine : ITensorLevelEngine
                 engine => engine.GriffinLim(
                     magnitude, nFft, hopLength, window, iterations, momentum, length));
 
-        var numOps = MathHelper.GetNumericOperations<T>();
-        int numFreqs = magnitude._shape[^2];
-        int numFrames = magnitude._shape[^1];
-
-        // Use the same deterministic initialization as the resident GPU path so
-        // repeated calls and CPU/GPU executions start from identical phases.
-        var random = RandomHelper.CreateSeededRandom(42);
-        var phase = AutoTensorCache.RentOrAllocate<T>(magnitude._shape);
-        var phaseData = phase.GetDataArrayUnmarked();
-        for (int i = 0; i < phase.Length; i++)
-        {
-            double randomPhase = random.NextDouble() * 2.0 * Math.PI - Math.PI;
-            phaseData[i] = numOps.FromDouble(randomPhase);
-        }
-
-        Tensor<T>? previousPhase = null;
-
-        for (int iter = 0; iter < iterations; iter++)
-        {
-            // Reconstruct signal from magnitude and estimated phase.
-            //
-            // Suppressed: ISTFT records on the tape (issue #905 item 2) but GriffinLim is an
-            // iterative ALGORITHM, not a differentiable op, and stays in NonDifferentiableOps.
-            // Without this, calling it under a tape would unroll every iteration onto that tape
-            // and pin each intermediate, making the op silently contradict its own classification.
-            Tensor<T> reconstructed;
-            Tensor<T> newPhase;
-            using (new NoGradScope<T>())
-            {
-                reconstructed = ISTFT(magnitude, phase, nFft, hopLength, window, center: true, length: length);
-
-                // Re-compute STFT to get new phase estimate
-                STFT(reconstructed, nFft, hopLength, window, center: true, out _, out newPhase);
-            }
-
-            // Apply momentum for faster convergence
-            if (previousPhase != null && momentum > 0)
-            {
-                using var newPhaseDataLease = newPhase.LeaseReadMemory();
-                var newPhaseData = ReadOnlyKernelArray.Of(newPhaseDataLease.Memory);
-                using var prevPhaseDataLease = previousPhase.LeaseReadMemory();
-                var prevPhaseData = ReadOnlyKernelArray.Of(prevPhaseDataLease.Memory);
-                phaseData = phase.GetDataArrayUnmarked();
-                for (int i = 0; i < phase.Length; i++)
-                {
-                    double currPh = numOps.ToDouble(newPhaseData[i]);
-                    double prevPh = numOps.ToDouble(prevPhaseData[i]);
-                    double diff = currPh - prevPh;
-                    // Wrap to [-pi, pi]
-                    while (diff > Math.PI) diff -= 2 * Math.PI;
-                    while (diff < -Math.PI) diff += 2 * Math.PI;
-                    double accelerated = prevPh + diff * (1 + momentum);
-                    phaseData[i] = numOps.FromDouble(accelerated);
-                }
-            }
-            else
-            {
-                TensorCopy(newPhase, phase);
-            }
-
-            previousPhase = newPhase;
-        }
-
-        // Final reconstruction, suppressed for the same reason as the iterations above.
+        // GriffinLim is an iterative ALGORITHM in NonDifferentiableOps: none of its internals may reach the tape
+        // (ISTFT records, issue #905 item 2).
         using (new NoGradScope<T>())
         {
-            return ISTFT(magnitude, phase, nFft, hopLength, window, center: true, length: length);
+            return GriffinLimIteration.Run(
+                this, magnitude, GriffinLimIteration.SeededInitialPhase<T>(magnitude._shape),
+                nFft, hopLength, window, iterations, momentum, length);
         }
     }
 
-    /// <inheritdoc/>
     public Tensor<T> CreateMelFilterbank<T>(int nMels, int nFft, int sampleRate, T fMin, T fMax)
     {
         if (nMels <= 0) throw new ArgumentException("nMels must be positive", nameof(nMels));

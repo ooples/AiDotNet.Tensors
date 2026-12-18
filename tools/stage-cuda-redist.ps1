@@ -32,7 +32,10 @@ param(
     [string]$LocalSourceVersion = "",
     # Inventory of the staged files (vendor version, licence, SHA-256), packed into the
     # AiDotNet.Native.CUDA meta package. Generated here because the DLLs are not in git.
-    [string]$ManifestPath = "$PSScriptRoot/../src/AiDotNet.Native.CUDA/NATIVE-MANIFEST.json"
+    [string]$ManifestPath = "$PSScriptRoot/../src/AiDotNet.Native.CUDA/NATIVE-MANIFEST.json",
+    # SHA-256 of redistrib_<CudaVersion>.json. Known releases are pinned below; for any other release
+    # pass the hash explicitly after checking it, so the archive hashes are never trusted blind.
+    [string]$RedistribSha256 = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -98,10 +101,23 @@ if ($LocalSource) {
 }
 
 $base = "https://developer.download.nvidia.com/compute/cuda/redist"
-$manifest = Invoke-RestMethod "$base/redistrib_$CudaVersion.json"
-$components = @("cuda_cudart", "libcublas", "cuda_nvrtc")
+# The archive hashes come from NVIDIA's redistrib JSON, so that JSON is itself pinned: a changed or
+# substituted manifest cannot vouch for substituted archives.
+$pinnedRedistrib = @{
+    "12.6.3" = "9c598598457a6463eb92889080c16b2b9dc04150e501b8bfc1536d403ba70aaf"
+}
+$expectedRedistrib = if ($RedistribSha256) { $RedistribSha256.ToLowerInvariant() } elseif ($pinnedRedistrib.ContainsKey($CudaVersion)) { $pinnedRedistrib[$CudaVersion] } else { "" }
+if (-not $expectedRedistrib) { throw "No pinned SHA-256 for redistrib_$CudaVersion.json; add it to `$pinnedRedistrib or pass -RedistribSha256." }
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) "cuda-redist-$CudaVersion"
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+$redistribFile = Join-Path $tmp "redistrib_$CudaVersion.json"
+Invoke-WebRequest "$base/redistrib_$CudaVersion.json" -OutFile $redistribFile
+$redistribActual = Get-Sha256 $redistribFile
+if ($redistribActual -ne $expectedRedistrib) {
+    throw "SHA-256 mismatch for redistrib_$CudaVersion.json: expected $expectedRedistrib, got $redistribActual"
+}
+$manifest = Get-Content -LiteralPath $redistribFile -Raw | ConvertFrom-Json
+$components = @("cuda_cudart", "libcublas", "cuda_nvrtc")
 $committedLicense = Get-Sha256 $licenseFile
 $entries = @()
 
