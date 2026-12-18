@@ -16,6 +16,17 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <RestoreLockedMode Condition="'$(CI)' == 'true'">true</RestoreLockedMode>
   </PropertyGroup>
+  <!--
+    .NET Framework reference assemblies always come from NuGet. The SDK otherwise adds this package only on a
+    host that lacks the targeting pack, so the locked graph depended on the machine: a Windows host with the 4.6.2
+    pack locked net462 without it, and a Linux runner, which needs it, then failed the locked restore (NU1004).
+  -->
+  <PropertyGroup Condition="$(TargetFramework.StartsWith('net4'))">
+    <AutomaticallyUseReferenceAssemblyPackages>false</AutomaticallyUseReferenceAssemblyPackages>
+  </PropertyGroup>
+  <ItemGroup Condition="$(TargetFramework.StartsWith('net4'))">
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
   <PropertyGroup Condition="'$(UseLocalEvolution)' == 'true'">
     <NuGetLockFilePath>$(MSBuildProjectDirectory)/obj/packages.local-evolution.lock.json</NuGetLockFilePath>
     <RestoreLockedMode>false</RestoreLockedMode>
