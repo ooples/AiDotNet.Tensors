@@ -72,18 +72,23 @@ public sealed partial class WebGpuBackend : IFusedIndexKernels
             PortableFusedIndexKernels.EmbeddingBackwardFromFloatIds(this, gradOutput, ids, gradTable, numIndices, embeddingDim, vocabSize);
             return;
         }
-        // Bitonic sort of positions by (id, position) into links[2N, 2N + P); each dispatch completes before the next.
+        // Bitonic sort of positions by (id, position) into links[2N, 2N + P), then the links and the ordered sums:
+        // every stage is recorded in one pass and submitted once (each (j, k) step keeps its own uniforms), so the
+        // sort's ~log^2(P)/2 dependent steps cost GPU ordering only, not a host wait each.
         int sortSize = FloatIdEmbeddingLinks.SortSize(numIndices);
-        DispatchWebGpuGeneralGroups("embedding_float_ids_sort_init", WebGpuGeneralGroups1D(sortSize),
-            new[] { links }, numIndices, sortSize);
+        var stages = new System.Collections.Generic.List<WebGpuGeneralStage>
+        {
+            new("embedding_float_ids_sort_init", WebGpuGeneralGroups1D(sortSize), new[] { links }, numIndices, sortSize),
+        };
         for (int k = 2; k <= sortSize; k <<= 1)
             for (int j = k >> 1; j > 0; j >>= 1)
-                DispatchWebGpuGeneralGroups("embedding_float_ids_sort_step", WebGpuGeneralGroups1D(sortSize),
-                    new[] { ids, links }, numIndices, sortSize, j, k);
-        DispatchWebGpuGeneralGroups("embedding_float_ids_links_from_sorted", WebGpuGeneralGroups1D(numIndices),
-            new[] { ids, links }, numIndices);
-        DispatchWebGpuGeneralGroups("embedding_backward_float_ids_det", WebGpuGeneralGroups1D(total),
-            new[] { gradOutput, ids, links, gradTable }, numIndices, embeddingDim, vocabSize);
+                stages.Add(new("embedding_float_ids_sort_step", WebGpuGeneralGroups1D(sortSize),
+                    new[] { ids, links }, numIndices, sortSize, j, k));
+        stages.Add(new("embedding_float_ids_links_from_sorted", WebGpuGeneralGroups1D(numIndices),
+            new[] { ids, links }, numIndices));
+        stages.Add(new("embedding_backward_float_ids_det", WebGpuGeneralGroups1D(total),
+            new[] { gradOutput, ids, links, gradTable }, numIndices, embeddingDim, vocabSize));
+        DispatchWebGpuGeneralChain(stages);
     }
 }
 #endif

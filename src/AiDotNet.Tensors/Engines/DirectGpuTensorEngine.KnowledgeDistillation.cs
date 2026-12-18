@@ -1232,6 +1232,54 @@ public partial class DirectGpuTensorEngine
     // Fused TemperatureSoftmaxTopK (GraphMode + Eager GPU)
     // =====================================================================
 
+    /// <summary>
+    /// Backward of the fused graph TemperatureSoftmaxTopK node, gathering at the indices the fused forward selected so
+    /// ties route the gradient to the classes the forward returned. First order replays the differentiable
+    /// decomposition under a tape. Under createGraph that replay's inner tape is not the outer one, so the gradient had
+    /// no edges and a second derivative read zero: the vector-Jacobian product is instead composed from recorded ops,
+    /// dL/dz = p * (G - sum_j g_j * p[idx_j]) / T with p = softmax(z / T) and G = onehot(idx)^T g.
+    /// </summary>
+    internal static Autodiff.BackwardFunction<T> TemperatureSoftmaxTopKBackward<T>(
+        Tensor<T> logits, Tensor<int> indices, double temperature)
+    {
+        Tensor<T> Probabilities(IEngine eng, Tensor<T> z)
+        {
+            int classAxis = z.Rank - 1;
+            var numOps = Helpers.MathHelper.GetNumericOperations<T>();
+            var rowMax = eng.StopGradient(eng.ReduceMax(z, new[] { classAxis }, keepDims: true));
+            var shifted = eng.TensorSubtract(z, eng.TensorBroadcastTo(rowMax, (int[])z._shape.Clone()));
+            return eng.Softmax(eng.TensorMultiplyScalar(shifted, numOps.FromDouble(1.0 / temperature)), classAxis);
+        }
+
+        var replay = Autodiff.BackwardFunctions<T>.ReplayUnderTape(
+            eng => eng.TensorTakeAlongDim(Probabilities(eng, logits), indices, logits.Rank - 1));
+        return (gradOutput, inputs, output, savedState, engine, grads) =>
+        {
+            if (!Autodiff.BackwardFunctions<T>.CreatesGraph)
+            {
+                replay(gradOutput, inputs, output, savedState, engine, grads);
+                return;
+            }
+            var z = inputs[0];
+            if (!Autodiff.DifferentiableOps.IsGradientRequired(z)) return;
+            int classAxis = z.Rank - 1;
+            int vocab = z._shape[classAxis];
+            var numOps = Helpers.MathHelper.GetNumericOperations<T>();
+            var p = Probabilities(engine, z);
+            var selected = engine.TensorTakeAlongDim(p, indices, classAxis);
+            var dot = engine.ReduceSum(engine.TensorMultiply(gradOutput, selected), new[] { classAxis }, keepDims: true);
+            // G[.., v] = sum_j g[.., j] * [idx[.., j] == v]: the upstream gradient scattered back onto the vocabulary.
+            // TensorOneHot flattens the indices to [count, depth]: reshape it to the indices' shape plus the vocabulary.
+            var oneHot = engine.Reshape(engine.TensorOneHot<T>(indices, vocab), indices._shape.Concat(new[] { vocab }).ToArray());
+            var gCol = engine.Reshape(gradOutput, gradOutput._shape.Concat(new[] { 1 }).ToArray());
+            var scattered = engine.ReduceSum(
+                engine.TensorMultiply(oneHot, engine.TensorBroadcastTo(gCol, (int[])oneHot._shape.Clone())),
+                new[] { classAxis }, keepDims: false);
+            var centered = engine.TensorSubtract(scattered, engine.TensorBroadcastTo(dot, (int[])z._shape.Clone()));
+            var dz = engine.TensorMultiplyScalar(engine.TensorMultiply(p, centered), numOps.FromDouble(1.0 / temperature));
+            Autodiff.DifferentiableOps.AccumulateGrad(grads, z, dz, engine);
+        };
+    }
     private (Tensor<T> TopProbs, Tensor<int> TopIndices)? TryRecordTemperatureSoftmaxTopKGpu<T>(
         Tensor<T> logits,
         int rows,
@@ -1306,18 +1354,8 @@ public partial class DirectGpuTensorEngine
                 CopyResultInto(eng, pTensor, output);
             },
             // The fused kernel has no hand-written adjoint. A null backward made the compiled plan skip the node, so
-            // trainable logits silently got no gradient from TopProbs. Replay the differentiable decomposition under a
-            // tape instead, gathering at the indices the fused forward selected so ties route the gradient to the same
-            // classes the forward returned.
-            Autodiff.BackwardFunctions<T>.ReplayUnderTape(eng =>
-            {
-                int classAxis = logits.Rank - 1;
-                var numOps = Helpers.MathHelper.GetNumericOperations<T>();
-                var rowMax = eng.StopGradient(eng.ReduceMax(logits, new[] { classAxis }, keepDims: true));
-                var shifted = eng.TensorSubtract(logits, eng.TensorBroadcastTo(rowMax, (int[])logits._shape.Clone()));
-                var probsAll = eng.Softmax(eng.TensorMultiplyScalar(shifted, numOps.FromDouble(1.0 / temperature)), classAxis);
-                return eng.TensorTakeAlongDim(probsAll, indicesHolder, classAxis);
-            }),
+            // trainable logits silently got no gradient from TopProbs.
+            TemperatureSoftmaxTopKBackward(logits, indicesHolder, temperature),
             new object[] { temperature, k });
 
         scope.RegisterAuxiliaryOutput(indicesHolder, probs);

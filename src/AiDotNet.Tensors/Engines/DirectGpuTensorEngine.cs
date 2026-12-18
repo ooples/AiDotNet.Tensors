@@ -28567,6 +28567,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 // else register the download on the output's live host array. A device-resident output has no live
                 // host array: LeaseArray handed back a ToArray snapshot, so the result was downloaded into that copy
                 // and the output kept its old values. Such an output takes the host strided copy instead.
+                // Privatize a copy-on-write output first: until then its host array (and any device buffer) is the
+                // peer's too, and the result registered on it below would show through the peer.
+                output.PrepareForInPlaceWrite();
                 bool deferredOutput = IsUnboundDeferredHostDestination(output, output.Length);
                 bool boundDeferredOutput = !deferredOutput && IsBoundDeferredHostDestination(output, output.Length, backend);
                 T[] dst = null!;
@@ -28582,6 +28585,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 {
                     backend.Permute(bufIn.Buffer, output._gpuBuffer!, tensor.Shape._dims, axes);
                     RebindDeferredHostResult(backend, output);
+                    // The queued kernel still reads an owned input: release it in stream order, not to the pool now.
+                    bufIn.DisposeAfterQueuedUse(backend);
                     return;
                 }
                 if (boundDeferredOutput && !TryGetSimpleCpuDestinationArray(output, output.Length, out dst))
@@ -28592,11 +28597,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 var bufOut = AllocateOutputBuffer(backend, tensor.Length);
                 backend.Permute(bufIn.Buffer, bufOut.Buffer, tensor.Shape._dims, axes);
                 if (deferredOutput)
-                {
                     BindDeferredHostResult(backend, bufOut, output);
-                    return;
-                }
-                DownloadGpuBufferInto(backend, bufOut, output, dst, output.Length);
+                else
+                    DownloadGpuBufferInto(backend, bufOut, output, dst, output.Length);
+                bufIn.DisposeAfterQueuedUse(backend);
             }
         }
         catch (Exception)

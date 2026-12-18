@@ -94,7 +94,7 @@ void softmax_xent_rows(
             {
                 float tv = target[rowOff + c];
                 tsum += tv;
-                dot += tv * (logits[rowOff + c] - rowMax);
+                if (tv != 0.0f) dot += tv * ((logits[rowOff + c] - rowMax) - logS);
                 mass += fabs(tv);
             }
         }
@@ -115,7 +115,7 @@ void softmax_xent_rows(
             if (lane < o) sm[tid] += sm[tid + o];
             barrier(CLK_LOCAL_MEM_FENCE);
         }
-        float rowDot = sm[baseSlot] - rowSum * logS;
+        float rowDot = sm[baseSlot];
         barrier(CLK_LOCAL_MEM_FENCE);
 
         sm[tid] = mass;
@@ -131,7 +131,7 @@ void softmax_xent_rows(
         if (active != 0 && lane == 0)
         {
             rowStats[row] = rowMax;
-            rowStats[rows + row] = rowSum * invS;
+            rowStats[rows + row] = rowMass > 0.0f ? rowSum * invS : 0.0f;
             rowStats[2 * rows + row] = rowDot;
             rowStats[3 * rows + row] = rowMass > 0.0f ? 1.0f : 0.0f;
         }
@@ -184,7 +184,8 @@ void softmax_xent_backward(
     for (long i = (long)get_global_id(0); i < n; i += stride)
     {
         int row = (int)(i / (long)cols);
-        float v = g * (exp(logits[i] - rowStats[row]) * rowStats[rows + row] - target[i]);
+        float w = rowStats[rows + row];
+        float v = g * ((w != 0.0f ? exp(logits[i] - rowStats[row]) * w : 0.0f) - target[i]);
         gradLogits[i] = add != 0 ? gradLogits[i] + v : v;
     }
 }

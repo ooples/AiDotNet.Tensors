@@ -91,14 +91,16 @@ public sealed partial class OpenClBackend : IFusedIndexKernels
         initKernel.Execute1D(GeneralOpsGlobalSize1D(sortSize), OpenClGeneralLossAndIndexKernels.GroupSize);
 
         var stepKernel = _kernelCache["embedding_float_ids_sort_step"];
-        stepKernel.SetArg(0, BufferHandle(ids));
-        stepKernel.SetArg(1, BufferHandle(links));
-        stepKernel.SetArg(2, numIndices);
-        stepKernel.SetArg(3, sortSize);
         for (int k = 2; k <= sortSize; k <<= 1)
         {
             for (int j = k >> 1; j > 0; j >>= 1)
             {
+                // Every argument is bound right before each launch, as every other launch here does: the kernel
+                // object is shared, so arguments left over from an earlier step may be another call's.
+                stepKernel.SetArg(0, BufferHandle(ids));
+                stepKernel.SetArg(1, BufferHandle(links));
+                stepKernel.SetArg(2, numIndices);
+                stepKernel.SetArg(3, sortSize);
                 stepKernel.SetArg(4, j);
                 stepKernel.SetArg(5, k);
                 stepKernel.Execute1D(GeneralOpsGlobalSize1D(sortSize), OpenClGeneralLossAndIndexKernels.GroupSize);

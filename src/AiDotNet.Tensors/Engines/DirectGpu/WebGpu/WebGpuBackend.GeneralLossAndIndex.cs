@@ -57,6 +57,60 @@ public sealed partial class WebGpuBackend : ISoftmaxCrossEntropyBackend, IFusedM
             buffers, uniforms, groups * WebGpuGeneralLossAndIndexKernels.GroupSize).GetAwaiter().GetResult();
     }
 
+    /// <summary>One dispatch of <see cref="DispatchWebGpuGeneralChain"/>.</summary>
+    private readonly record struct WebGpuGeneralStage(string KernelName, int Groups, IGpuBuffer[] Buffers, int A, int B = 0, int C = 0, int D = 0);
+
+    /// <summary>
+    /// Dependent dispatches recorded in order in one compute pass and submitted once. Each dispatch keeps its own
+    /// uniform buffer, and the pass orders their storage writes, so a stage reads the writes of the stages before it
+    /// without a host wait between them.
+    /// </summary>
+    private void DispatchWebGpuGeneralChain(System.Collections.Generic.IReadOnlyList<WebGpuGeneralStage> stages)
+        => DispatchWebGpuGeneralChainAsync(stages).GetAwaiter().GetResult();
+
+    private async System.Threading.Tasks.Task DispatchWebGpuGeneralChainAsync(System.Collections.Generic.IReadOnlyList<WebGpuGeneralStage> stages)
+    {
+        ThrowIfNotInitialized();
+        int count = stages.Count;
+        var pipelines = new int[count];
+        var groups = new int[count];
+        var uniformIds = new int[count];
+        var workgroups = new int[count];
+        var held = new System.Collections.Generic.List<IDisposable>(2 * count);
+        try
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var stage = stages[i];
+                string module = GeneralLossAndIndexModulePrefix + stage.KernelName;
+                string source = WebGpuGeneralLossAndIndexKernels.SourceFor(stage.KernelName);
+                var uniforms = new float[WebGpuGeneralLossAndIndexKernels.UniformWords];
+                uniforms[0] = BitConverter.Int32BitsToSingle(stage.A);
+                uniforms[1] = BitConverter.Int32BitsToSingle(stage.B);
+                uniforms[2] = BitConverter.Int32BitsToSingle(stage.C);
+                uniforms[3] = BitConverter.Int32BitsToSingle(stage.D);
+                int pipeline = await GetOrCreatePipelineAsync(module, source, stage.KernelName);
+                var wbufs = new WebGpuBuffer[stage.Buffers.Length];
+                for (int b = 0; b < wbufs.Length; b++) wbufs[b] = (WebGpuBuffer)stage.Buffers[b];
+                var uniformBuffer = new WebGpuBuffer(uniforms, WebGpuBufferUsage.Uniform | WebGpuBufferUsage.CopyDst);
+                held.Add(uniformBuffer);
+                var bindGroup = new WebGpuBindGroup(pipeline, wbufs);
+                held.Add(bindGroup);
+                pipelines[i] = pipeline;
+                groups[i] = bindGroup.BindGroupId;
+                uniformIds[i] = uniformBuffer.BufferId;
+                workgroups[i] = _device.CalculateWorkgroups1D(stage.Groups * WebGpuGeneralLossAndIndexKernels.GroupSize,
+                    WebGpuShaderModule.WorkgroupSizeX(module, source, stage.KernelName)).Workgroups;
+            }
+            await WebGpuNativeBindings.DispatchComputeChainWithUniformsAsync(pipelines, groups, uniformIds, workgroups);
+            await WebGpuNativeBindings.SubmitAndWaitAsync();
+        }
+        finally
+        {
+            foreach (var resource in held) resource.Dispose();
+        }
+    }
+
     private static int WebGpuGeneralGroups1D(long totalElements)
         => (int)Math.Min(GeneralOpsMaxGroups, Math.Max(1L,
             (totalElements + WebGpuGeneralLossAndIndexKernels.GroupSize - 1) / WebGpuGeneralLossAndIndexKernels.GroupSize));

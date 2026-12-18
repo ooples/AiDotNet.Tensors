@@ -74,7 +74,7 @@ void main() {
             for (int c = int(lane); c < pm.cols; c += 32) {
                 float tv = t_buf[rowOff + uint(c)];
                 tsum += tv;
-                dotv += tv * (z_buf[rowOff + uint(c)] - rowMax);
+                if (tv != 0.0) dotv += tv * ((z_buf[rowOff + uint(c)] - rowMax) - logS);
                 mass += abs(tv);
             }
         }
@@ -98,7 +98,7 @@ void main() {
             memoryBarrierShared();
             barrier();
         }
-        float rowDot = sm[baseSlot] - rowSum * logS;
+        float rowDot = sm[baseSlot];
         memoryBarrierShared();
         barrier();
 
@@ -118,7 +118,7 @@ void main() {
             uint ur = uint(row);
             uint urows = uint(pm.rows);
             st_buf[ur] = rowMax;
-            st_buf[urows + ur] = rowSum * invS;
+            st_buf[urows + ur] = rowMass > 0.0 ? rowSum * invS : 0.0;
             st_buf[2u * urows + ur] = rowDot;
             st_buf[3u * urows + ur] = rowMass > 0.0 ? 1.0 : 0.0;
         }
@@ -180,7 +180,8 @@ void main() {
     float g = go_buf[0] / cnt_buf[0];
     for (uint i = gl_GlobalInvocationID.x; i < n; i += stride) {
         uint row = i / ucols;
-        float v = g * (exp(z_buf[i] - st_buf[row]) * st_buf[urows + row] - t_buf[i]);
+        float w = st_buf[urows + row];
+        float v = g * ((w != 0.0 ? exp(z_buf[i] - st_buf[row]) * w : 0.0) - t_buf[i]);
         dz_buf[i] = pm.addFlag != 0 ? (dz_buf[i] + v) : v;
     }
 }

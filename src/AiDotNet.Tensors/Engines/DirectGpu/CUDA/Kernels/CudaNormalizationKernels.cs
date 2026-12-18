@@ -1376,7 +1376,7 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_rows(
     {
         float tv = t[c];
         sum += tv;
-        dot += tv * (z[c] - m);
+        if (tv != 0.0f) dot += tv * ((z[c] - m) - logS);
         mass += fabsf(tv);
     }
     for (int o = 16; o > 0; o >>= 1)
@@ -1388,8 +1388,8 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_rows(
     if (lane == 0)
     {
         rowStats[row] = m;
-        rowStats[rows + row] = sum / s;
-        rowStats[2 * rows + row] = dot - sum * logS;
+        rowStats[rows + row] = mass > 0.0f ? sum / s : 0.0f;
+        rowStats[2 * rows + row] = dot;
         rowStats[3 * rows + row] = mass > 0.0f ? 1.0f : 0.0f;
     }
 }
@@ -1430,7 +1430,8 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_backward(
     if (i >= n) return;
     int row = (int)(i / cols);
     float g = gradOut[0] / count[0];
-    float v = g * (expf(logits[i] - rowStats[row]) * rowStats[rows + row] - target[i]);
+    float w = rowStats[rows + row];
+        float v = g * ((w != 0.0f ? expf(logits[i] - rowStats[row]) * w : 0.0f) - target[i]);
     gradLogits[i] = add ? gradLogits[i] + v : v;
 }
 " + KernelSourceResources.Read("CudaBatchNormChannels.c");

@@ -90,7 +90,7 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_rows(
             {
                 float tv = t[c];
                 tsum += tv;
-                dot += tv * (z[c] - rowMax);
+                if (tv != 0.0f) dot += tv * ((z[c] - rowMax) - logS);
                 mass += fabsf(tv);
             }
         }
@@ -111,7 +111,7 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_rows(
             if (lane < o) sm[tid] += sm[tid + o];
             __syncthreads();
         }
-        float rowDot = sm[baseSlot] - rowSum * logS;
+        float rowDot = sm[baseSlot];
         __syncthreads();
 
         sm[tid] = mass;
@@ -127,7 +127,7 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_rows(
         if (active && lane == 0)
         {
             rowStats[row] = rowMax;
-            rowStats[rows + row] = rowSum * invS;
+            rowStats[rows + row] = rowMass > 0.0f ? rowSum * invS : 0.0f;
             rowStats[2 * rows + row] = rowDot;
             rowStats[3 * rows + row] = rowMass > 0.0f ? 1.0f : 0.0f;
         }
@@ -180,7 +180,8 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_backward(
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
     {
         int row = (int)(i / cols);
-        float v = g * (expf(logits[i] - rowStats[row]) * rowStats[rows + row] - target[i]);
+        float w = rowStats[rows + row];
+        float v = g * ((w != 0.0f ? expf(logits[i] - rowStats[row]) * w : 0.0f) - target[i]);
         gradLogits[i] = add != 0 ? gradLogits[i] + v : v;
     }
 }

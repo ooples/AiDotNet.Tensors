@@ -99,7 +99,7 @@ fn softmax_xent_rows(
             for (var c = i32(lane); c < cols; c = c + 32) {
                 let tv = t_buf[rowOff + u32(c)];
                 tsum = tsum + tv;
-                dotv = dotv + tv * (z_buf[rowOff + u32(c)] - rowMax);
+                if (tv != 0.0) { dotv = dotv + tv * ((z_buf[rowOff + u32(c)] - rowMax) - logS); }
                 mass = mass + abs(tv);
             }
         }
@@ -118,7 +118,7 @@ fn softmax_xent_rows(
             if (lane < o) { sm[tid] = sm[tid] + sm[tid + o]; }
             workgroupBarrier();
         }
-        let rowDot = sm[baseSlot] - rowSum * logS;
+        let rowDot = sm[baseSlot];
         workgroupBarrier();
 
         sm[tid] = mass;
@@ -134,7 +134,7 @@ fn softmax_xent_rows(
             let ur = u32(row);
             let urows = u32(rows);
             st_buf[ur] = rowMax;
-            st_buf[urows + ur] = rowSum * invS;
+            st_buf[urows + ur] = select(0.0, rowSum * invS, rowMass > 0.0);
             st_buf[2u * urows + ur] = rowDot;
             st_buf[3u * urows + ur] = select(0.0, 1.0, rowMass > 0.0);
         }
@@ -199,7 +199,8 @@ fn softmax_xent_backward(
     let g = go_buf[0] / cnt_buf[0];
     for (var i = gidv.x; i < n; i = i + stride) {
         let row = i / ucols;
-        let v = g * (exp(z_buf[i] - st_buf[row]) * st_buf[urows + row] - t_buf[i]);
+        let w = st_buf[urows + row];
+        let v = g * (select(0.0, exp(z_buf[i] - st_buf[row]) * w, w != 0.0) - t_buf[i]);
         dz_buf[i] = select(v, dz_buf[i] + v, addFlag != 0);
     }
 }

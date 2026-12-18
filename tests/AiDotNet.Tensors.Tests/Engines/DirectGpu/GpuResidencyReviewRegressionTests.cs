@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -172,5 +173,99 @@ public sealed class GpuResidencyReviewRegressionTests : IClassFixture<DirectGpuT
             Assert.Equal(0.5f, dz[1], 5);
         }
         finally { AiDotNetEngine.Current = prev; }
+    }
+
+    [SkippableFact]
+    public void SoftmaxCrossEntropy_HugeTargets_LossStaysFinite()
+    {
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        var gpu = _fixture.Engine!;
+        var prev = AiDotNetEngine.Current;
+        try
+        {
+            AiDotNetEngine.Current = gpu;
+            // sum(t) overflows to +inf at 4e38, but each t * log_softmax term (2e38 * -log 2) and their sum fit in FP32.
+            var z = new Tensor<float>(new float[] { 0f, 0f }, new[] { 1, 2 });
+            var t = new Tensor<float>(new float[] { 2e38f, 2e38f }, new[] { 1, 2 });
+            float loss = gpu.TensorSoftmaxCrossEntropy(z, t).ToArray()[0];
+            Assert.False(float.IsInfinity(loss) || float.IsNaN(loss), $"loss {loss}");
+            double expected = 4e38 * Math.Log(2.0);
+            Assert.True(Math.Abs(loss - expected) <= 1e-5 * expected, $"loss {loss} vs {expected}");
+        }
+        finally { AiDotNetEngine.Current = prev; }
+    }
+
+    [SkippableFact]
+    public void SoftmaxCrossEntropy_IgnoredRowOfNegativeInfinity_HasNoLossOrGradient()
+    {
+        Skip.IfNot(_fixture.IsAvailable, "No GPU device.");
+        var gpu = _fixture.Engine!;
+        var prev = AiDotNetEngine.Current;
+        try
+        {
+            AiDotNetEngine.Current = gpu;
+            // A row whose targets are all zero is ignored: it adds nothing to the loss or the count, and its logits get
+            // a zero gradient even when they are -inf (where exp(z - rowMax) is NaN).
+            var z = new Tensor<float>(new[] { 0f, 0f, float.NegativeInfinity, float.NegativeInfinity }, new[] { 2, 2 });
+            var t = new Tensor<float>(new[] { 1f, 0f, 0f, 0f }, new[] { 2, 2 });
+            using var tape = new GradientTape<float>();
+            var loss = gpu.TensorSoftmaxCrossEntropy(z, t);
+            Assert.Equal((float)Math.Log(2.0), loss.ToArray()[0], 5);
+            var dz = tape.ComputeGradients(loss, new[] { z })[z].ToArray();
+            Assert.Equal(-0.5f, dz[0], 5);
+            Assert.Equal(0.5f, dz[1], 5);
+            Assert.Equal(0f, dz[2]);
+            Assert.Equal(0f, dz[3]);
+        }
+        finally { AiDotNetEngine.Current = prev; }
+    }
+
+    [Fact]
+    public void TemperatureSoftmaxTopKGraphBackward_UnderCreateGraph_KeepsSecondOrderEdges()
+    {
+        // The graph node's backward, recorded against the CPU forward: under createGraph its gradient must carry edges
+        // to the logits, so the Hessian-vector product matches the CPU op's own recorded backward.
+        var engine = new CpuEngine();
+        var xData = new[] { -1.2, 0.4, 1.9, -0.3, 0.9, 2.5, -0.8, 1.4, 0.1, -1.7 };
+        var weights = new Tensor<double>(new[] { 1.3, -0.7, 0.5, 0.9, -1.1, 0.4 }, new[] { 2, 3 });
+        var dir = new Tensor<double>(Enumerable.Range(0, 10).Select(i => 0.1 * (i + 1)).ToArray(), new[] { 2, 5 });
+        const double temperature = 1.7;
+
+        double[] Run(bool viaNodeBackward, out double[] grad1)
+        {
+            var x = new Tensor<double>((double[])xData.Clone(), new[] { 2, 5 });
+            using var outer = new GradientTape<double>();
+            Tensor<double> g1;
+            using (var inner = new GradientTape<double>())
+            {
+                Tensor<double> tp;
+                if (viaNodeBackward)
+                {
+                    Tensor<int> idx;
+                    using (new NoGradScope<double>())
+                        (tp, idx) = engine.TensorTemperatureSoftmaxTopK(x, temperature, 3);
+                    DifferentiableOps.RecordUnary("TemperatureSoftmaxTopK", tp, x,
+                        DirectGpuTensorEngine.TemperatureSoftmaxTopKBackward(x, idx, temperature));
+                }
+                else
+                {
+                    (tp, _) = engine.TensorTemperatureSoftmaxTopK(x, temperature, 3);
+                }
+                var loss = engine.ReduceSum(engine.TensorMultiply(tp, weights), null);
+                g1 = inner.ComputeGradients(loss, new[] { x }, createGraph: true)[x];
+            }
+            grad1 = g1.ToArray();
+            var dot = engine.ReduceSum(engine.TensorMultiply(g1, dir), null);
+            return outer.ComputeGradients(dot, new[] { x })[x].ToArray();
+        }
+
+        var hvpRef = Run(false, out var g1Ref);
+        var hvp = Run(true, out var g1Node);
+        for (int i = 0; i < xData.Length; i++)
+        {
+            Assert.True(Math.Abs(g1Ref[i] - g1Node[i]) <= 1e-9, $"grad {i}: {g1Node[i]} vs {g1Ref[i]}");
+            Assert.True(Math.Abs(hvpRef[i] - hvp[i]) <= 1e-9, $"hvp {i}: {hvp[i]} vs {hvpRef[i]}");
+        }
+        Assert.Contains(hvp, v => v != 0.0);
     }
 }
