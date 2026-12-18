@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using AiDotNet.Tensors.Engines.Autodiff;
@@ -48,16 +49,17 @@ public partial class CpuEngine
                 nameof(transformed));
 
         bool dropout = dropoutRate > 0.0 && dropoutRandom is not null;
-        var state = new GraphAttentionDropoutState(dropout ? dropoutRandom : null);
-        var saved = new object[] { graph, negativeSlope, dropout ? dropoutRate : 0.0, state };
+        double effectiveRate = dropout ? dropoutRate : 0.0;
 
         var scope = GraphMode.Current;
         if (scope != null)
         {
+            var state = new GraphAttentionDropoutState(dropout ? dropoutRandom : null);
+            var saved = new object[] { graph, negativeSlope, effectiveRate, state };
             scope.BindEngineIfUnset(this);
             var capturedWh = transformed;
             var capturedAttn = attention;
-            double capturedSlope = negativeSlope, capturedRate = dropout ? dropoutRate : 0.0;
+            double capturedSlope = negativeSlope, capturedRate = effectiveRate;
             return scope.RecordBinary(LazyNodeType.Custom, "GraphAttentionCsr", transformed, attention, transformed._shape,
                 (eng, output) =>
                 {
@@ -69,9 +71,21 @@ public partial class CpuEngine
                 GraphAttentionCsrBackwardFn<T>, saved);
         }
 
-        uint s = state.Draw();
-        var result = GraphAttentionCsrForward(transformed, attention, graph, negativeSlope, dropout ? dropoutRate : 0.0, s);
-        DifferentiableOps.RecordBinary("GraphAttentionCsr", result, transformed, attention, GraphAttentionCsrBackwardFn<T>, saved);
+        if (!DifferentiableOps.IsRecording<T>())
+        {
+            uint seed = 0u;
+            if (dropout && dropoutRandom is not null)
+            {
+                lock (dropoutRandom) seed = unchecked((uint)dropoutRandom.Next() ^ ((uint)dropoutRandom.Next() << 16));
+            }
+            return GraphAttentionCsrForward(transformed, attention, graph, negativeSlope, effectiveRate, seed);
+        }
+
+        var eagerState = new GraphAttentionDropoutState(dropout ? dropoutRandom : null);
+        uint s = eagerState.Draw();
+        var result = GraphAttentionCsrForward(transformed, attention, graph, negativeSlope, effectiveRate, s);
+        DifferentiableOps.RecordBinary("GraphAttentionCsr", result, transformed, attention, GraphAttentionCsrBackwardFn<T>,
+            new object[] { graph, negativeSlope, effectiveRate, eagerState });
         return result;
     }
 
@@ -117,17 +131,26 @@ public partial class CpuEngine
     {
         int heads = attention.Shape[0], features = attention.Shape[1] / 2;
         int n = graph.NodeCount, rowWidth = heads * features;
-        int batch = transformed.Length / (rowWidth * n);
-        var wh = GatToDoubles(transformed);
-        var a = GatToDoubles(attention);
-        var (sSelf, sNeigh) = GraphAttentionScores(wh, a, batch * n, heads, features);
-        var outD = new double[wh.Length];
+        int whLen = transformed.Length;
+        int batch = whLen / (rowWidth * n);
+        int scoreLen = checked(batch * n * heads);
+        var pool = ArrayPool<double>.Shared;
+        double[]? wh = null, a = null, sSelf = null, sNeigh = null, outD = null;
+        try
+        {
+        wh = RentGatDoubles(transformed);
+        a = RentGatDoubles(attention);
+        sSelf = pool.Rent(scoreLen);
+        sNeigh = pool.Rent(scoreLen);
+        ComputeGraphAttentionScores(wh, a, batch * n, heads, features, sSelf, sNeigh);
+        outD = pool.Rent(whLen);
+        Array.Clear(outD, 0, whLen);
         int edges = graph.EdgeCount;
         var rowPtr = graph.RowOffsets; var col = graph.Columns;
         double keep = rate > 0 ? 1.0 / (1.0 - rate) : 1.0;
         int maxDegree = MaxDegree(graph);
 
-        Parallel.For(0, batch * n, new ParallelOptions { MaxDegreeOfParallelism = CpuParallelSettings.MaxDegreeOfParallelism }, () => new double[maxDegree],
+        Parallel.For(0, batch * n, new ParallelOptions { MaxDegreeOfParallelism = CpuParallelSettings.MaxDegreeOfParallelism }, () => pool.Rent(maxDegree),
             (bi, _, scratch) =>
             {
                 int b = bi / n, i = bi % n;
@@ -157,9 +180,18 @@ public partial class CpuEngine
                     }
                 }
                 return scratch;
-            }, _ => { });
+            }, scratch => pool.Return(scratch));
 
-        return GatFromDoubles<T>(outD, transformed._shape);
+        return GatFromDoubles<T>(outD, whLen, transformed._shape);
+        }
+        finally
+        {
+            if (wh is not null) pool.Return(wh);
+            if (a is not null) pool.Return(a);
+            if (sSelf is not null) pool.Return(sSelf);
+            if (sNeigh is not null) pool.Return(sNeigh);
+            if (outD is not null) pool.Return(outD);
+        }
     }
 
     /// <summary>The backward's (d transformed, d attention) without tape recording; overridden by the GPU engine.</summary>
@@ -168,23 +200,37 @@ public partial class CpuEngine
     {
         int heads = attention.Shape[0], features = attention.Shape[1] / 2;
         int n = graph.NodeCount, rowWidth = heads * features;
-        int batch = transformed.Length / (rowWidth * n);
-        var wh = GatToDoubles(transformed);
-        var a = GatToDoubles(attention);
-        var go = GatToDoubles(gradOutput);
-        var (sSelf, sNeigh) = GraphAttentionScores(wh, a, batch * n, heads, features);
+        int whLen = transformed.Length, aLen = attention.Length;
+        int batch = whLen / (rowWidth * n);
         int edges = graph.EdgeCount;
+        int edgeLen = checked(batch * edges * heads);
+        int scoreLen = checked(batch * n * heads);
+        var pool = ArrayPool<double>.Shared;
+        double[]? wh = null, a = null, go = null, sSelf = null, sNeigh = null;
+        double[]? gz = null, cp = null, gSelf = null, gNeigh = null, gWh = null, gA = null;
+        try
+        {
+        wh = RentGatDoubles(transformed);
+        a = RentGatDoubles(attention);
+        go = RentGatDoubles(gradOutput);
+        sSelf = pool.Rent(scoreLen);
+        sNeigh = pool.Rent(scoreLen);
+        ComputeGraphAttentionScores(wh, a, batch * n, heads, features, sSelf, sNeigh);
         var rowPtr = graph.RowOffsets; var col = graph.Columns;
         double keep = rate > 0 ? 1.0 / (1.0 - rate) : 1.0;
         int maxDegree = MaxDegree(graph);
-        var gz = new double[(long)batch * edges * heads];
-        var cp = new double[gz.Length];
-        var gSelf = new double[(long)batch * n * heads];
-        var gNeigh = new double[gSelf.Length];
+        gz = pool.Rent(edgeLen);
+        cp = pool.Rent(edgeLen);
+        gSelf = pool.Rent(scoreLen);
+        gNeigh = pool.Rent(scoreLen);
+        Array.Clear(gz, 0, edgeLen);
+        Array.Clear(cp, 0, edgeLen);
+        Array.Clear(gSelf, 0, scoreLen);
+        Array.Clear(gNeigh, 0, scoreLen);
         var options = new ParallelOptions { MaxDegreeOfParallelism = CpuParallelSettings.MaxDegreeOfParallelism };
 
         // Rows: recompute the coefficients, then the softmax and LeakyReLU backward per edge.
-        Parallel.For(0, batch * n, options, () => new double[maxDegree * 2],
+        Parallel.For(0, batch * n, options, () => pool.Rent(maxDegree * 2),
             (bi, _, scratch) =>
             {
                 int b = bi / n, i = bi % n;
@@ -234,12 +280,13 @@ public partial class CpuEngine
                     gSelf[bi * heads + h] = gs;
                 }
                 return scratch;
-            }, _ => { });
+            }, scratch => pool.Return(scratch));
 
         // Columns: gather the aggregation's transpose and the neighbour-score gradient into each node.
         var colPtr = graph.ColumnPointers; var tRow = graph.TransposeRowIndices; var tEdge = graph.TransposeEdgeIndices;
         int aw = 2 * features;
-        var gWh = new double[wh.Length];
+        gWh = pool.Rent(whLen);
+        Array.Clear(gWh, 0, whLen);
         Parallel.For(0, batch * n, options, bj =>
         {
             int b = bj / n, j = bj % n;
@@ -263,7 +310,8 @@ public partial class CpuEngine
             }
         });
 
-        var gA = new double[a.Length];
+        gA = pool.Rent(aLen);
+        Array.Clear(gA, 0, aLen);
         for (int h = 0; h < heads; h++)
         {
             for (int bn = 0; bn < batch * n; bn++)
@@ -279,13 +327,34 @@ public partial class CpuEngine
             }
         }
 
-        return (GatFromDoubles<T>(gWh, transformed._shape), GatFromDoubles<T>(gA, attention._shape));
+        return (GatFromDoubles<T>(gWh, whLen, transformed._shape), GatFromDoubles<T>(gA, aLen, attention._shape));
+        }
+        finally
+        {
+            if (wh is not null) pool.Return(wh);
+            if (a is not null) pool.Return(a);
+            if (go is not null) pool.Return(go);
+            if (sSelf is not null) pool.Return(sSelf);
+            if (sNeigh is not null) pool.Return(sNeigh);
+            if (gz is not null) pool.Return(gz);
+            if (cp is not null) pool.Return(cp);
+            if (gSelf is not null) pool.Return(gSelf);
+            if (gNeigh is not null) pool.Return(gNeigh);
+            if (gWh is not null) pool.Return(gWh);
+            if (gA is not null) pool.Return(gA);
+        }
     }
 
     internal static (double[] Self, double[] Neigh) GraphAttentionScores(double[] wh, double[] a, int rows, int heads, int features)
     {
         var self = new double[(long)rows * heads];
         var neigh = new double[self.Length];
+        ComputeGraphAttentionScores(wh, a, rows, heads, features, self, neigh);
+        return (self, neigh);
+    }
+
+    private static void ComputeGraphAttentionScores(double[] wh, double[] a, int rows, int heads, int features, double[] self, double[] neigh)
+    {
         int aw = 2 * features;
         for (int r = 0; r < rows; r++)
         {
@@ -302,7 +371,6 @@ public partial class CpuEngine
                 neigh[r * heads + h] = t;
             }
         }
-        return (self, neigh);
     }
 
     private static int MaxDegree(CsrGraph graph)
@@ -314,30 +382,44 @@ public partial class CpuEngine
     }
 
     [ScalarKernel("Conversion fallback for element types other than float and double, which take the array paths.")]
-    private static double[] GatToDoubles<T>(Tensor<T> tensor)
+    private static double[] RentGatDoubles<T>(Tensor<T> tensor)
     {
-        var data = tensor.ToArray();
-        var result = new double[data.Length];
-        if (data is float[] f) { for (int i = 0; i < f.Length; i++) result[i] = f[i]; }
-        else if (data is double[] d) { Array.Copy(d, result, d.Length); }
+        var contig = tensor.IsContiguous ? tensor : tensor.Contiguous();
+        using var lease = contig.Lease();
+        var span = lease.Span;
+        int len = span.Length;
+        var result = ArrayPool<double>.Shared.Rent(len);
+        if (len == 0) return result;
+        if (typeof(T) == typeof(float))
+        {
+            ref float fRef = ref System.Runtime.CompilerServices.Unsafe.As<T, float>(
+                ref System.Runtime.InteropServices.MemoryMarshal.GetReference(span));
+            for (int i = 0; i < len; i++) result[i] = System.Runtime.CompilerServices.Unsafe.Add(ref fRef, i);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            ref double dRef = ref System.Runtime.CompilerServices.Unsafe.As<T, double>(
+                ref System.Runtime.InteropServices.MemoryMarshal.GetReference(span));
+            for (int i = 0; i < len; i++) result[i] = System.Runtime.CompilerServices.Unsafe.Add(ref dRef, i);
+        }
         else
         {
             var ops = MathHelper.GetNumericOperations<T>();
-            for (int i = 0; i < data.Length; i++) result[i] = ops.ToDouble(data[i]);
+            for (int i = 0; i < len; i++) result[i] = ops.ToDouble(span[i]);
         }
         return result;
     }
 
     [ScalarKernel("Conversion fallback for element types other than float and double, which take the array paths.")]
-    private static Tensor<T> GatFromDoubles<T>(double[] values, int[] shape)
+    private static Tensor<T> GatFromDoubles<T>(double[] values, int length, int[] shape)
     {
-        var data = new T[values.Length];
-        if (data is float[] f) { for (int i = 0; i < f.Length; i++) f[i] = (float)values[i]; }
-        else if (data is double[] d) { Array.Copy(values, d, values.Length); }
+        var data = new T[length];
+        if (data is float[] f) { for (int i = 0; i < length; i++) f[i] = (float)values[i]; }
+        else if (data is double[] d) { Array.Copy(values, d, length); }
         else
         {
             var ops = MathHelper.GetNumericOperations<T>();
-            for (int i = 0; i < data.Length; i++) data[i] = ops.FromDouble(values[i]);
+            for (int i = 0; i < length; i++) data[i] = ops.FromDouble(values[i]);
         }
         return new Tensor<T>(data, (int[])shape.Clone());
     }

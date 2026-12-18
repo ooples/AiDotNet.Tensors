@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -65,15 +66,18 @@ public partial class CpuEngine
             outputMapReal.GetDataArray()!, outputMapImag.GetDataArray()!, skip.GetDataArray()!,
             output.GetDataArray()!, batch, time, groups, width, state);
 
-        DifferentiableOps.RecordIfActive<T>(
-            "ComplexDiagonalSsmScan", output,
-            new[]
-            {
-                input, transitionReal, transitionImag, inputMapReal, inputMapImag,
-                outputMapReal, outputMapImag, skip
-            },
-            ComplexDiagonalSsmScanBackward<T>,
-            savedState: null);
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            DifferentiableOps.RecordIfActive<T>(
+                "ComplexDiagonalSsmScan", output,
+                new[]
+                {
+                    input, transitionReal, transitionImag, inputMapReal, inputMapImag,
+                    outputMapReal, outputMapImag, skip
+                },
+                ComplexDiagonalSsmScanBackward<T>,
+                savedState: null);
+        }
 
         return output;
     }
@@ -145,8 +149,16 @@ public partial class CpuEngine
         int batch, int time, int groups, int width, int state)
     {
         var ops = MathHelper.GetNumericOperations<T>();
-        var hr = new T[state];
-        var hi = new T[state];
+        var pool = ArrayPool<T>.Shared;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        bool clear = !typeof(T).IsValueType;
+#endif
+        var hr = pool.Rent(state);
+        var hi = pool.Rent(state);
+        try
+        {
 
         for (int b = 0; b < batch; b++)
         {
@@ -197,6 +209,12 @@ public partial class CpuEngine
                     }
                 }
             }
+        }
+        }
+        finally
+        {
+            pool.Return(hr, clear);
+            pool.Return(hi, clear);
         }
     }
 
@@ -287,17 +305,26 @@ public partial class CpuEngine
         int batch, int time, int groups, int width, int state)
     {
         var ops = MathHelper.GetNumericOperations<T>();
-        var statesR = new T[(time + 1) * state];
-        var statesI = new T[(time + 1) * state];
-        var adjR = new T[state];
-        var adjI = new T[state];
+        var pool = ArrayPool<T>.Shared;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        bool clear = !typeof(T).IsValueType;
+#endif
+        int statesLen = (time + 1) * state;
+        var statesR = pool.Rent(statesLen);
+        var statesI = pool.Rent(statesLen);
+        var adjR = pool.Rent(state);
+        var adjI = pool.Rent(state);
+        try
+        {
 
         for (int b = 0; b < batch; b++)
         {
             for (int g = 0; g < groups; g++)
             {
-                Array.Clear(statesR, 0, statesR.Length);
-                Array.Clear(statesI, 0, statesI.Length);
+                Array.Clear(statesR, 0, statesLen);
+                Array.Clear(statesI, 0, statesLen);
                 Array.Clear(adjR, 0, state);
                 Array.Clear(adjI, 0, state);
                 int aBase = g * state;
@@ -376,6 +403,14 @@ public partial class CpuEngine
                     }
                 }
             }
+        }
+        }
+        finally
+        {
+            pool.Return(statesR, clear);
+            pool.Return(statesI, clear);
+            pool.Return(adjR, clear);
+            pool.Return(adjI, clear);
         }
     }
 }
