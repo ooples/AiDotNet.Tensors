@@ -1,11 +1,13 @@
 using System;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AiDotNet.Tensors.Engines.DirectGpu.Telemetry;
+using AiDotNet.Tensors.Helpers.Autotune;
 using AiDotNet.Tensors.Licensing;
 using Xunit;
 
@@ -136,6 +138,57 @@ public sealed class LicensingOfflineModeTests : IDisposable
 
         Environment.SetEnvironmentVariable(LicensingOfflineMode.EnvVarName, null);
         Assert.Equal(before, TelemetryOptions.Enabled);
+    }
+
+    [Fact]
+    public void TuningExchange_CreatedOnline_StopsRequestingOnceOfflineIsOn()
+    {
+        // The exchange reads the opt-in when it is created; offline mode turned on later must still stop every request.
+        Environment.SetEnvironmentVariable("AIDOTNET_TELEMETRY", "true");
+        Environment.SetEnvironmentVariable(LicensingOfflineMode.EnvVarName, null);
+        var handler = new CountingHandler();
+        using var exchange = new SupabaseGpuTuningExchange(enabled: true, url: "https://tuning.invalid",
+            key: "test-key", clientHash: "hash", httpClient: new HttpClient(handler));
+        Assert.True(exchange.IsEnabled);
+        exchange.Fetch("model", "gemm", "kernel", "shape");
+        Assert.Equal(1, handler.Requests);
+
+        Environment.SetEnvironmentVariable(LicensingOfflineMode.EnvVarName, "1");
+        Assert.False(exchange.IsEnabled);
+        Assert.Empty(exchange.Fetch("model", "gemm", "kernel", "shape"));
+        exchange.Publish(new GpuTuningProfile { ModelKey = "model", Category = "gemm" });
+        Assert.Equal(1, handler.Requests);
+    }
+
+    [Fact]
+    public void TelemetryClient_CreatedOnline_IsDisabledOnceOfflineIsOn()
+    {
+        // Every request path (tuning results, profiles, exceptions, opt-out status) checks IsEnabled first.
+        Environment.SetEnvironmentVariable("AIDOTNET_TELEMETRY", "true");
+        Environment.SetEnvironmentVariable(LicensingOfflineMode.EnvVarName, null);
+        using var client = new SupabaseTelemetryClient(enabled: true, supabaseUrl: "https://telemetry.invalid",
+            supabaseKey: "test-key");
+        Assert.True(client.IsEnabled);
+
+        Environment.SetEnvironmentVariable(LicensingOfflineMode.EnvVarName, "1");
+        Assert.False(client.IsEnabled);
+    }
+
+    /// <summary>Counts requests and answers each with an empty JSON array, without touching the network.</summary>
+    private sealed class CountingHandler : HttpMessageHandler
+    {
+        private int _requests;
+
+        public int Requests => Volatile.Read(ref _requests);
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _requests);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("[]", Encoding.UTF8, "application/json"),
+            });
+        }
     }
 
     /// <summary>A loopback HTTP endpoint that counts accepted connections and answers each with a valid-license body.</summary>
