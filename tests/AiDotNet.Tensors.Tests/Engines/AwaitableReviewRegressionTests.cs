@@ -748,7 +748,9 @@ public sealed class AwaitableReviewRegressionTests
         using var plan = suffix is null ? (ICompiledPlan<float>)prefix : prefix.Stitch(suffix);
         var backend = new HostAwaitableBackend();
         using var engine = new AwaitableGpuTensorEngine(backend);
-        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Opening the gate finishes the step in flight, and the execution's refusal of the next one, on this thread:
+        // the plan adds no hop of its own, so the outcome must not wait for a thread pool the parallel suite saturates.
+        var gate = new TaskCompletionSource<bool>();
         backend.Gate = gate.Task;
         plan.SetInputs(new[] { x });
         var running = plan.ExecuteAsync(engine).AsTask();
