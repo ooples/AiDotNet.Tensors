@@ -37,6 +37,7 @@ internal static class EphemeralSeatRenewal
         if (licenseKey is null) throw new ArgumentNullException(nameof(licenseKey));
         if (LicenseSeatIdentity.GetSeatMode() != LicenseSeatMode.Ephemeral) return;
         if (licenseKey.ServerUrl is { } url && url.Trim().Length == 0) return; // offline-only: no server seat
+        if (LicensingOfflineMode.IsEnabled) return; // AIDOTNET_LICENSE_OFFLINE: no server seat either
 
         // A fresh validator per renewal, so its cached result cannot answer instead of the server.
         Track(RenewalIdFor(licenseKey), () => new LicenseValidator(licenseKey).Validate().Status, RenewalInterval);

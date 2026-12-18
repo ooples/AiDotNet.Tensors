@@ -135,9 +135,21 @@ public class CoreSaturationFanOutTests
                 var f = new float[8, 8];
                 for (int b = 0; b < 4; b++)
                     for (int u = 0; u < 8; u++) for (int l = 0; l < 8; l++) f[u, l] += x[i + 64 * b + 8 * u + l];
+                bool finite = true;
+                foreach (float p in f) finite &= !float.IsNaN(p - p);
                 for (int u = 0; u < 8; u++)
                     for (int h = 0; h < 2; h++)
-                        for (int l = 0; l < 4; l++) d[(2 * u + h) % 4, l] += f[u, 4 * h + l];
+                        for (int l = 0; l < 4; l++)
+                        {
+                            // A group with a non-finite float partial is redone in double from its inputs.
+                            double w = f[u, 4 * h + l];
+                            if (!finite)
+                            {
+                                w = 0.0;
+                                for (int b = 0; b < 4; b++) w += x[i + 64 * b + 8 * u + 4 * h + l];
+                            }
+                            d[(2 * u + h) % 4, l] += w;
+                        }
             }
             var v = new double[4];
             for (int l = 0; l < 4; l++) v[l] = (d[0, l] + d[1, l]) + (d[2, l] + d[3, l]);
@@ -406,5 +418,22 @@ public class CoreSaturationFanOutTests
         Assert.Equal(0.0, engine.ReduceSum(xd, new[] { 1 }).ToArray()[0]);
         var inf = new Tensor<float>(new[] { m, -m, 0, 0, float.PositiveInfinity, -m, 0, 0 }, new[] { 1, 8 });
         Assert.Equal(float.PositiveInfinity, engine.ReduceSum(inf, new[] { 1 }).ToArray()[0]);
+
+        // In the 256-element group path a float partial adds four values: x[256] + x[320] = M + M overflows before it
+        // is widened, unless the group is redone in double. Also through a long row's parallel segments.
+        foreach (int length in new[] { 512, 131072 })
+        {
+            var row = new float[length];
+            row[0] = -m; row[256] = m; row[320] = m; row[384] = -m;
+            var xr = new Tensor<float>(row, new[] { 1, length });
+            Assert.Equal(0f, engine.ReduceSum(xr, new[] { 1 }).ToArray()[0]);
+            Assert.Equal(0f, engine.ReduceMean(xr, new[] { 1 }, keepDims: false).ToArray()[0]);
+            var row1 = new Tensor<float>(row, new[] { length });
+            Assert.Equal(0f, engine.ReduceMean(row1, new[] { 0 }, keepDims: false).ToArray()[0]);
+        }
+
+        // The double retry keeps the low bits that decide its rounding: the exact sum rounds to MaxValue, not +inf.
+        var xc = new Tensor<double>(new[] { d, Math.Pow(2, 970), -Math.Pow(2, 969), 0 }, new[] { 1, 4 });
+        Assert.Equal(double.MaxValue, engine.ReduceSum(xc, new[] { 1 }).ToArray()[0]);
     }
 }

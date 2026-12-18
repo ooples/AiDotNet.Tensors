@@ -124,6 +124,7 @@ public sealed class MetalShaderCompilationTests
         // The Int32 kernels (MetalBackend.Integer), compiled by the two-argument overload as well.
         yield return ("Int32", () => MetalInt32Kernels.Source, false);
         yield return ("Packed", () => GpuPackedKernelSource.MetalLibrary, false);
+        yield return ("GeneralLossAndIndex", () => MetalGeneralLossAndIndexKernels.GetSource(), true);
     }
 
     internal static string? FindCompiler()

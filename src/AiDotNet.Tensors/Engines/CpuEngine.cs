@@ -43912,8 +43912,10 @@ public partial class CpuEngine : ITensorLevelEngine
         var sourceOrig = source;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!source.IsContiguous) source = source.Contiguous();
 
-        using var dstDataLease = destination.LeaseArray();
-        var dstData = dstDataLease.Array;
+        // Write through the destination's own storage (DataUnmarked realizes it on the host first). LeaseArray hands a
+        // device-resident destination a ToArray snapshot, so the slice landed in a copy and was lost.
+        using var dstKeep = new KeepAliveScope(destination);
+        var dstData = destination.DataUnmarked;
         using var srcDataLease = source.LeaseReadMemory();
         var srcData = ReadOnlyKernelArray.Of(srcDataLease.Memory);
 
@@ -43935,7 +43937,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 int dstOffset = outer * axisSize * stride + index * stride;
                 int srcOffset = outer * stride;
-                Array.Copy(srcData, srcOffset, dstData, dstOffset, stride);
+                new ReadOnlySpan<T>(srcData, srcOffset, stride).CopyTo(dstData.Span.Slice(dstOffset, stride));
             });
         }
         else
@@ -43944,9 +43946,11 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 int dstOffset = outer * axisSize * stride + index * stride;
                 int srcOffset = outer * stride;
-                Array.Copy(srcData, srcOffset, dstData, dstOffset, stride);
+                new ReadOnlySpan<T>(srcData, srcOffset, stride).CopyTo(dstData.Span.Slice(dstOffset, stride));
             }
         }
+        // After the host write: a device copy of the destination is now stale.
+        destination.IncrementVersion();
     }
 
     /// <inheritdoc/>

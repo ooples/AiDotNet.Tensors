@@ -771,26 +771,61 @@ extern ""C"" __global__ __launch_bounds__(256) void embedding_backward_float_ids
     if (id >= 0 && id < vocabSize) atomicAdd(&gradTable[(long long)id * embeddingDim + d], gradOutput[i]);
 }
 
-// Deterministic float-id embedding backward, pass 1: for each id position i, links[i] = the next position j > i with
-// the same id (or -1), and links[numIndices + i] = 1 when i is the id's FIRST position. O(numIndices^2) id compares.
-extern ""C"" __global__ __launch_bounds__(256) void embedding_float_ids_links(
+// Deterministic float-id embedding backward, pass 1: bitonic-sort positions by (id, position) into
+// perm = links + 2 * numIndices (sortSize = next power of two >= numIndices slots), then link each id's run.
+// O(N log^2 N) instead of an all-pairs scan; positions are distinct, so the order is total and deterministic.
+__device__ __forceinline__ int emb_sort_id(const float* ids, int pos)
+{
+    float f = ids[pos];
+    return isnan(f) ? -1 : (int)rintf(f);
+}
+
+// True when slot position a sorts strictly before b; padding slots (pos >= numIndices) sort after every real one.
+__device__ __forceinline__ bool emb_sort_before(const float* ids, int a, int b, int numIndices)
+{
+    bool padA = a >= numIndices, padB = b >= numIndices;
+    if (padA != padB) return padB;
+    if (!padA)
+    {
+        int ia = emb_sort_id(ids, a), ib = emb_sort_id(ids, b);
+        if (ia != ib) return ia < ib;
+    }
+    return a < b;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void embedding_float_ids_sort_init(
+    int* links, int numIndices, int sortSize)
+{
+    int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= sortSize) return;
+    links[2 * (long long)numIndices + s] = s;
+}
+
+// One bitonic compare-exchange step (j, k); each pair is owned by its lower slot.
+extern ""C"" __global__ __launch_bounds__(256) void embedding_float_ids_sort_step(
+    const float* ids, int* links, int numIndices, int sortSize, int j, int k)
+{
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= sortSize) return;
+    int partner = t ^ j;
+    if (partner <= t) return;
+    int* perm = links + 2 * (long long)numIndices;
+    int a = perm[t], b = perm[partner];
+    bool swap = (t & k) == 0 ? emb_sort_before(ids, b, a, numIndices) : emb_sort_before(ids, a, b, numIndices);
+    if (swap) { perm[t] = b; perm[partner] = a; }
+}
+
+// links[i] = the next position with i's id (or -1); links[numIndices + i] = 1 when i is the id's first position.
+extern ""C"" __global__ __launch_bounds__(256) void embedding_float_ids_links_from_sorted(
     const float* ids, int* links, int numIndices)
 {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= numIndices) return;
-    float fi = ids[i];
-    int id = isnan(fi) ? -1 : (int)rintf(fi);
-    int next = -1, first = 1;
-    for (int j = 0; j < numIndices; j++)
-    {
-        float fj = ids[j];
-        int other = isnan(fj) ? -1 : (int)rintf(fj);
-        if (other != id) continue;
-        if (j < i) first = 0;
-        else if (j > i) { next = j; break; }
-    }
-    links[i] = next;
-    links[numIndices + i] = first;
+    int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= numIndices) return;
+    const int* perm = links + 2 * (long long)numIndices;
+    int i = perm[s];
+    int id = emb_sort_id(ids, i);
+    links[i] = (s + 1 < numIndices && emb_sort_id(ids, perm[s + 1]) == id) ? perm[s + 1] : -1;
+    links[numIndices + i] = (s == 0 || emb_sort_id(ids, perm[s - 1]) != id) ? 1 : 0;
 }
 
 // Pass 2: one thread per (first position, d) sums gradOut over that id's positions in ascending order and writes the
@@ -3011,7 +3046,9 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_avgpool_backward(
                 "scatter_class_grad",
                 "embedding_forward_float_ids",
                 "embedding_backward_float_ids",
-                "embedding_float_ids_links",
+                "embedding_float_ids_sort_init",
+                "embedding_float_ids_sort_step",
+                "embedding_float_ids_links_from_sorted",
                 "embedding_backward_float_ids_det",
                 "l2_norm_squared",
                 "scale",

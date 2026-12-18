@@ -293,7 +293,9 @@ kernel void sqrt_kernel(
     }
 }
 
-// Reciprocal: B = 1/A
+// Reciprocal: B = 1/A, exactly as the CUDA, HIP, OpenCL and WebGPU kernels compute it. safe_divide's 1/(A + EPSILON) is
+// not 1/A: it halves the reciprocal of an operand already clamped to 1e-7 (Muon's 1/max(||X||, eps)) and returned 1e7
+// where the CPU gives inf for 1/0.
 kernel void reciprocal_kernel(
     device const float* A [[buffer(0)]],
     device float* B [[buffer(1)]],
@@ -301,7 +303,7 @@ kernel void reciprocal_kernel(
     uint gid [[thread_position_in_grid]])
 {
     if (gid < size) {
-        B[gid] = safe_divide(1.0f, A[gid]);
+        B[gid] = 1.0f / A[gid];
     }
 }
 

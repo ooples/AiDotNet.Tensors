@@ -96,7 +96,9 @@ public partial class DirectGpuTensorEngine
     {
         using var __gpuOp = EnterGpuOp();
         if (n == 0) return new Tensor<T>(shape);
-        if (IsTapeActive<T>(opName) || !TryGetBackend(out var backend) || backend is not ITorchParityElementwiseBackend kernels
+        // Creation ops produce constants with no gradient on any input, so they stay on the device under an active tape.
+        if (AnomalyModeScope.IsActive || Compilation.GraphMode.IsActive || !TryGetBackend(out var backend)
+            || backend is not ITorchParityElementwiseBackend kernels
             || DirectGpuEngine.ShouldFallbackForPrecision<T>())
             return null;
         try
@@ -146,14 +148,14 @@ public partial class DirectGpuTensorEngine
     // gradient, as on the CPU).
     private Tensor<T>? TryTruthinessOnDevice<T>(string opName, Tensor<T> tensor, int[]? axes, bool keepDims, bool all)
     {
-        if (tensor is null || tensor.Length == 0) return null;
-        var indicator = TryParityUnaryOnDevice(tensor, TorchParityUnaryOp.NonZero, 0f, 0f);
-        if (indicator is null) return null;
-        var reduceAxes = axes ?? AllAxes(tensor.Rank);
-        Tensor<T> reduced;
+        if (tensor is null || tensor.Length == 0 || AnomalyModeScope.IsActive || Compilation.GraphMode.IsActive) return null;
         using (new NoGradScope<T>())
-            reduced = all ? TensorAmin(indicator, reduceAxes, keepDims) : ReduceMax(indicator, reduceAxes, keepDims);
-        return reduced;
+        {
+            var indicator = TryParityUnaryOnDevice(tensor, TorchParityUnaryOp.NonZero, 0f, 0f);
+            if (indicator is null) return null;
+            var reduceAxes = axes ?? AllAxes(tensor.Rank);
+            return all ? TensorAmin(indicator, reduceAxes, keepDims) : ReduceMax(indicator, reduceAxes, keepDims);
+        }
     }
 
     private Tensor<T>? TryDiagflatOnDevice<T>(Tensor<T> tensor, int offset)
@@ -192,9 +194,18 @@ public partial class DirectGpuTensorEngine
         var strides = new int[rank];
         for (int k = rank - 1, s = 1; k >= 0; s *= shape[k], k--) strides[k] = s;
         int diagonal = Math.Max(0, Math.Min(shape[d1] - Math.Max(0, -offset), shape[d2] - Math.Max(0, offset)));
-        var others = System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Where(System.Linq.Enumerable.Range(0, rank), k => k != d1 && k != d2));
+        int otherRank = rank - 2;
+        var otherExtents = new int[otherRank];
+        var otherStrides = new int[otherRank];
         int otherCount = 1;
-        foreach (int k in others) otherCount *= shape[k];
+        for (int k = 0, p = 0; k < rank; k++)
+        {
+            if (k == d1 || k == d2) continue;
+            otherExtents[p] = shape[k];
+            otherStrides[p] = strides[k];
+            otherCount *= shape[k];
+            p++;
+        }
         if (src.Length != otherCount * diagonal || input.Length == 0) return null;
         if (!TryGetBackend(out var backend) || backend is not ITorchParityElementwiseBackend kernels
             || DirectGpuEngine.ShouldFallbackForPrecision<T>())
@@ -206,8 +217,6 @@ public partial class DirectGpuTensorEngine
             using var x = GetOrAllocateBuffer(backend, inputSource);
             using var s = GetOrAllocateBuffer(backend, srcSource);
             int n = input.Length, count = src.Length;
-            var otherExtents = System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Select(others, k => shape[k]));
-            var otherStrides = System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Select(others, k => strides[k]));
             return DispatchDeferredGpuOp<T>(backend, n, (int[])shape.Clone(), output =>
             {
                 backend.Copy(x.Buffer, output, n);
@@ -233,7 +242,7 @@ public partial class DirectGpuTensorEngine
             int extent = tensor._shape[0], inner = tensor.Length / extent;
             var source = tensor.IsContiguous ? tensor : tensor.Contiguous();
             using var x = GetOrAllocateBuffer(backend, source);
-            using var rows = AllocateOutputBuffer(backend, tensor.Length);
+            using var rows = AllocateTransientScratch(backend, tensor.Length, fullyWritten: true);
             backend.Transpose(x.Buffer, rows.Buffer, extent, inner);
             var (sorted, indices) = BitonicSortRowsToBuffers(backend, rows.Buffer, inner, extent, descending: false);
             using (sorted)
@@ -268,15 +277,33 @@ public partial class DirectGpuTensorEngine
         for (int k = 0; k < d; k++) outer *= shape[k];
         for (int k = d + 1; k < shape.Length; k++) inner *= shape[k];
         int rowsCount = outer * inner;
-        int[] outShape = keepDim
-            ? (dim is null ? System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Repeat(1, tensor.Rank))
-                : System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Select(shape, (s, k) => k == d ? 1 : s)))
-            : System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Where(shape, (_, k) => k != d));
+        int[] outShape;
+        if (keepDim)
+        {
+            if (dim is null)
+            {
+                outShape = new int[tensor.Rank];
+                for (int k = 0; k < outShape.Length; k++) outShape[k] = 1;
+            }
+            else
+            {
+                outShape = (int[])shape.Clone();
+                outShape[d] = 1;
+            }
+        }
+        else
+        {
+            outShape = new int[shape.Length - 1];
+            for (int k = 0, p = 0; k < shape.Length; k++)
+            {
+                if (k != d) outShape[p++] = shape[k];
+            }
+        }
         try
         {
             var source = tensor.IsContiguous ? tensor : tensor.Contiguous();
             using var x = GetOrAllocateBuffer(backend, source);
-            using var rows = AllocateFullyWrittenOutputBuffer(backend, tensor.Length);
+            using var rows = AllocateTransientScratch(backend, tensor.Length, fullyWritten: true);
             if (inner == 1) backend.Copy(x.Buffer, rows.Buffer, tensor.Length);
             else backend.Permute(x.Buffer, rows.Buffer, new[] { outer, extent, inner }, new[] { 0, 2, 1 });
             var (sorted, indices) = BitonicSortRowsToBuffers(backend, rows.Buffer, rowsCount, extent, descending: false);

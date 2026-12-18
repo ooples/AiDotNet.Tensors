@@ -96,6 +96,7 @@ public partial class DirectGpuTensorEngine
                 ex is not GenericFftRecoveryException &&
                 (ex is InvalidOperationException or NotSupportedException or ArgumentException))
             {
+                GpuLaunchProbe.OnFallback("FftGeneric", ex);
                 if (ThrowOnGpuKernelFallback) throw;
                 System.Diagnostics.Trace.TraceWarning(
                     $"{backend.BackendName} generic FFT fallback: {ex.GetType().Name}: {ex.Message}");
@@ -107,13 +108,7 @@ public partial class DirectGpuTensorEngine
         // Path A: IFftBackend (Metal / Vulkan — interleaved layout, single buffer).
         if (backend is IFftBackend fftBackend)
         {
-            using var buf = GetOrAllocateBuffer(backend, interleaved);
-            // Kernel is in-place; allocate a separate output buffer so we can
-            // preserve the input (some call paths expect the input tensor to
-            // still contain its original data — GetOrAllocateBuffer returns
-            // a buffer that may be cached).
-            using var outBuf = AllocateOutputBuffer(backend, interleaved.Length);
-
+            OwnedBuffer buf = default, outBuf = default;
             // Pre-handoff phase: outBuf still owned by us. Narrow the catch
             // to the exceptions GPU dispatch is expected to throw when a
             // kernel isn't supported on this hardware (InvalidOperation for
@@ -122,6 +117,12 @@ public partial class DirectGpuTensorEngine
             // real bugs and should propagate.
             try
             {
+                buf = GetOrAllocateBuffer(backend, interleaved);
+                // Kernel is in-place; allocate a separate output buffer so we can
+                // preserve the input (some call paths expect the input tensor to
+                // still contain its original data — GetOrAllocateBuffer returns
+                // a buffer that may be cached).
+                outBuf = AllocateFullyWrittenOutputBuffer(backend, interleaved.Length);
                 backend.CopyBuffer(buf.Buffer, outBuf.Buffer, interleaved.Length);
                 fftBackend.LaunchFft(outBuf.Buffer, batch, n, inverse);
                 var result = DeferTensorResult<float>(backend, outBuf.Buffer,
@@ -134,43 +135,45 @@ public partial class DirectGpuTensorEngine
                    or NotSupportedException
                    or ArgumentException)
             {
+                GpuLaunchProbe.OnFallback("LaunchFft", ex);
                 if (ThrowOnGpuKernelFallback) throw;
+            }
+            finally
+            {
+                outBuf.DisposeAfterQueuedUse(backend);
+                buf.DisposeAfterQueuedUse(backend);
             }
         }
 
         // Path B: split real/imag FFT. Deinterleave and reassemble with strided
         // device copies so the public FFT module never materializes an intermediate.
-        IGpuBuffer? realInput = null;
-        IGpuBuffer? imaginaryInput = null;
-        IGpuBuffer? realOutput = null;
-        IGpuBuffer? imaginaryOutput = null;
-        IGpuBuffer? interleavedOutput = null;
-        bool outputHandedOff = false;
+        OwnedBuffer input = default, realInput = default, imaginaryInput = default;
+        OwnedBuffer realOutput = default, imaginaryOutput = default, interleavedOutput = default;
         try
         {
-            using var input = GetOrAllocateBuffer(backend, interleaved);
+            input = GetOrAllocateBuffer(backend, interleaved);
             int complexCount = checked(batch * n);
-            realInput = backend.AllocateBuffer(complexCount);
-            imaginaryInput = backend.AllocateBuffer(complexCount);
-            realOutput = backend.AllocateBuffer(complexCount);
-            imaginaryOutput = backend.AllocateBuffer(complexCount);
-            interleavedOutput = backend.AllocateBuffer(interleaved.Length);
+            realInput = AllocateTransientScratch(backend, complexCount, fullyWritten: true);
+            imaginaryInput = AllocateTransientScratch(backend, complexCount, fullyWritten: true);
+            realOutput = AllocateTransientScratch(backend, complexCount, fullyWritten: true);
+            imaginaryOutput = AllocateTransientScratch(backend, complexCount, fullyWritten: true);
+            interleavedOutput = AllocateFullyWrittenOutputBuffer(backend, interleaved.Length);
 
-            backend.StridedGather(input.Buffer, realInput, 0, 2, complexCount);
-            backend.StridedGather(input.Buffer, imaginaryInput, 1, 2, complexCount);
-            backend.BatchedFFT(realInput, imaginaryInput, realOutput, imaginaryOutput,
+            backend.StridedGather(input.Buffer, realInput.Buffer, 0, 2, complexCount);
+            backend.StridedGather(input.Buffer, imaginaryInput.Buffer, 1, 2, complexCount);
+            backend.BatchedFFT(realInput.Buffer, imaginaryInput.Buffer, realOutput.Buffer, imaginaryOutput.Buffer,
                 batch, n, inverse);
-            backend.StridedScatter(realOutput, interleavedOutput, 0, 2, complexCount);
-            backend.StridedScatter(imaginaryOutput, interleavedOutput, 1, 2, complexCount);
-            backend.Synchronize();
+            backend.StridedScatter(realOutput.Buffer, interleavedOutput.Buffer, 0, 2, complexCount);
+            backend.StridedScatter(imaginaryOutput.Buffer, interleavedOutput.Buffer, 1, 2, complexCount);
 
-            var result = DeferTensorResult<float>(backend, interleavedOutput,
+            var result = DeferTensorResult<float>(backend, interleavedOutput.Buffer,
                 interleaved.Length, (int[])interleaved._shape.Clone());
-            outputHandedOff = true;
+            interleavedOutput.RelinquishOwnership();
             return result;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            GpuLaunchProbe.OnFallback("BatchedFFT", ex);
             if (ThrowOnGpuKernelFallback) throw;
             System.Diagnostics.Trace.TraceWarning(
                 $"GPU interleaved FFT fallback: {ex.GetType().Name}: {ex.Message}");
@@ -178,11 +181,12 @@ public partial class DirectGpuTensorEngine
         }
         finally
         {
-            realInput?.Dispose();
-            imaginaryInput?.Dispose();
-            realOutput?.Dispose();
-            imaginaryOutput?.Dispose();
-            if (!outputHandedOff) interleavedOutput?.Dispose();
+            interleavedOutput.DisposeAfterQueuedUse(backend);
+            imaginaryOutput.DisposeAfterQueuedUse(backend);
+            realOutput.DisposeAfterQueuedUse(backend);
+            imaginaryInput.DisposeAfterQueuedUse(backend);
+            realInput.DisposeAfterQueuedUse(backend);
+            input.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -212,53 +216,56 @@ public partial class DirectGpuTensorEngine
         int batch = interleaved.Length / last;
         int complexCount = checked(batch * n);
 
-        IGpuBuffer? realFloat = null;
-        IGpuBuffer? imaginaryFloat = null;
-        IGpuBuffer? realStorage = null;
-        IGpuBuffer? imaginaryStorage = null;
-        IGpuBuffer? interleavedOutput = null;
+        OwnedBuffer input = default, realFloat = default, imaginaryFloat = default;
+        OwnedBuffer realStorage = default, imaginaryStorage = default, interleavedOutput = default;
+        bool ownsSeparateStorage = false;
         bool outputHandedOff = false;
         bool deviceWorkMayBePending = false;
         Exception? dispatchFailure = null;
         try
         {
-            using var input = GetOrAllocateBuffer(device, interleaved);
-            realFloat = device.AllocateBuffer(complexCount);
-            imaginaryFloat = device.AllocateBuffer(complexCount);
+            input = GetOrAllocateBuffer(device, interleaved);
+            realFloat = AllocateTransientScratch(device, complexCount, fullyWritten: true);
+            imaginaryFloat = AllocateTransientScratch(device, complexCount, fullyWritten: true);
             deviceWorkMayBePending = true;
-            device.StridedGather(input.Buffer, realFloat, 0, 2, complexCount);
-            device.StridedGather(input.Buffer, imaginaryFloat, 1, 2, complexCount);
+            device.StridedGather(input.Buffer, realFloat.Buffer, 0, 2, complexCount);
+            device.StridedGather(input.Buffer, imaginaryFloat.Buffer, 1, 2, complexCount);
 
+            IGpuBuffer realStorageBuf;
+            IGpuBuffer imaginaryStorageBuf;
             if (elementType == FftElementType.Float32)
             {
-                realStorage = realFloat;
-                imaginaryStorage = imaginaryFloat;
+                realStorageBuf = realFloat.Buffer;
+                imaginaryStorageBuf = imaginaryFloat.Buffer;
             }
             else
             {
                 // Whole 32-bit words: several backends pack two 16-bit values per word.
                 int storageBytes = checked((complexCount * elementType.ByteSize() + 3) & ~3);
-                realStorage = device.AllocateByteBuffer(storageBytes);
-                imaginaryStorage = device.AllocateByteBuffer(storageBytes);
-                generic.ConvertFloatToFftStorage(realFloat, realStorage, complexCount, elementType);
-                generic.ConvertFloatToFftStorage(imaginaryFloat, imaginaryStorage, complexCount, elementType);
+                realStorage = new OwnedBuffer(device.AllocateByteBuffer(storageBytes), ownsBuffer: true);
+                imaginaryStorage = new OwnedBuffer(device.AllocateByteBuffer(storageBytes), ownsBuffer: true);
+                ownsSeparateStorage = true;
+                realStorageBuf = realStorage.Buffer;
+                imaginaryStorageBuf = imaginaryStorage.Buffer;
+                generic.ConvertFloatToFftStorage(realFloat.Buffer, realStorageBuf, complexCount, elementType);
+                generic.ConvertFloatToFftStorage(imaginaryFloat.Buffer, imaginaryStorageBuf, complexCount, elementType);
             }
 
-            generic.LaunchFftGeneric(realStorage, imaginaryStorage, batch, n, inverse, elementType);
+            generic.LaunchFftGeneric(realStorageBuf, imaginaryStorageBuf, batch, n, inverse, elementType);
 
-            if (elementType != FftElementType.Float32)
+            if (ownsSeparateStorage)
             {
-                generic.ConvertFftStorageToFloat(realStorage, realFloat, complexCount, elementType);
-                generic.ConvertFftStorageToFloat(imaginaryStorage, imaginaryFloat, complexCount, elementType);
+                generic.ConvertFftStorageToFloat(realStorageBuf, realFloat.Buffer, complexCount, elementType);
+                generic.ConvertFftStorageToFloat(imaginaryStorageBuf, imaginaryFloat.Buffer, complexCount, elementType);
             }
 
-            interleavedOutput = device.AllocateBuffer(interleaved.Length);
-            device.StridedScatter(realFloat, interleavedOutput, 0, 2, complexCount);
-            device.StridedScatter(imaginaryFloat, interleavedOutput, 1, 2, complexCount);
-            device.Synchronize();
+            interleavedOutput = AllocateFullyWrittenOutputBuffer(device, interleaved.Length);
+            device.StridedScatter(realFloat.Buffer, interleavedOutput.Buffer, 0, 2, complexCount);
+            device.StridedScatter(imaginaryFloat.Buffer, interleavedOutput.Buffer, 1, 2, complexCount);
 
-            var result = DeferTensorResult<float>(device, interleavedOutput,
+            var result = DeferTensorResult<float>(device, interleavedOutput.Buffer,
                 interleaved.Length, (int[])interleaved._shape.Clone());
+            interleavedOutput.RelinquishOwnership();
             outputHandedOff = true;
             return result;
         }
@@ -284,13 +291,25 @@ public partial class DirectGpuTensorEngine
                 {
                     throw new GenericFftRecoveryException(device.BackendName, dispatchFailure, synchronizationFailure);
                 }
-            }
 
-            if (!ReferenceEquals(realStorage, realFloat)) realStorage?.Dispose();
-            if (!ReferenceEquals(imaginaryStorage, imaginaryFloat)) imaginaryStorage?.Dispose();
-            realFloat?.Dispose();
-            imaginaryFloat?.Dispose();
-            if (!outputHandedOff) interleavedOutput?.Dispose();
+                // Each storage token is released on its own: the real one may be allocated when the imaginary
+                // allocation then throws, before ownsSeparateStorage is set. An unset token is a no-op.
+                imaginaryStorage.Dispose();
+                realStorage.Dispose();
+                interleavedOutput.Dispose();
+                imaginaryFloat.Dispose();
+                realFloat.Dispose();
+                input.Dispose();
+            }
+            else
+            {
+                imaginaryStorage.DisposeAfterQueuedUse(device);
+                realStorage.DisposeAfterQueuedUse(device);
+                interleavedOutput.DisposeAfterQueuedUse(device);
+                imaginaryFloat.DisposeAfterQueuedUse(device);
+                realFloat.DisposeAfterQueuedUse(device);
+                input.DisposeAfterQueuedUse(device);
+            }
         }
     }
 

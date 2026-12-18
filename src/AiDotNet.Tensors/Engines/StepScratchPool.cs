@@ -236,7 +236,7 @@ internal sealed partial class StepScratchPool
             Track(shared);
             return shared;
         }
-        var fresh = backend.AllocateBuffer(length);
+        var fresh = fullyWritten ? backend.AllocateBuffer(length) : DirectGpuTensorEngine.AllocateZeroedScratch(backend, length);
         Track(fresh);
         return fresh;
     }

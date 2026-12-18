@@ -34,21 +34,32 @@ public partial class DirectGpuTensorEngine
                     int N = input._shape[0], C = input._shape[1];
                     int Hin = input._shape[2], Win = input._shape[3];
                     int Hout = sizes[0], Wout = sizes[1];
-                    if (N * C * Hout * Wout == 0)
+                    int outLen = N * C * Hout * Wout;
+                    if (outLen == 0)
                         return new Tensor<T>(new[] { N, C, Hout, Wout });
-                    using var inBuf = GetOrAllocateBuffer(backend, input);
-                    var outBuf = AllocateOutputBuffer(backend, N * C * Hout * Wout);
+                    OwnedBuffer inBuf = default, outBuf = default;
                     try
                     {
+                        inBuf = GetOrAllocateBuffer(backend, input);
+                        outBuf = AllocateFullyWrittenOutputBuffer(backend, outLen);
                         geom.Interpolate2D(inBuf.Buffer, outBuf.Buffer,
                             N, C, Hin, Win, Hout, Wout, (int)mode, alignCorners);
-                        var arr = FinishGpuOp<T>(backend, outBuf, N * C * Hout * Wout);
-                        return new Tensor<T>(arr, new[] { N, C, Hout, Wout });
+                        var result = DeferTensorResult<T>(backend, outBuf.Buffer, outLen, new[] { N, C, Hout, Wout });
+                        outBuf.RelinquishOwnership();
+                        return result;
                     }
-                    catch { outBuf.Dispose(); throw; }
+                    finally
+                    {
+                        outBuf.DisposeAfterQueuedUse(backend);
+                        inBuf.DisposeAfterQueuedUse(backend);
+                    }
                 }
             }
-            catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("Interpolate", capabilityGap); }
+            catch (NotSupportedException capabilityGap)
+            {
+                GpuLaunchProbe.OnFallback("Interpolate", capabilityGap);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.Interpolate(input, sizes, mode, alignCorners);
     }
@@ -207,15 +218,16 @@ public partial class DirectGpuTensorEngine
                     int outH = grid._shape[1], outW = grid._shape[2];
                     int outLen = N * outH * outW * C;
                     if (outLen == 0) return new Tensor<T>(new[] { N, C, outH, outW });
-                    using var inBuf = GetOrAllocateBuffer(backend, input);
-                    using var grBuf = GetOrAllocateBuffer(backend, grid);
-                    var outBuf = AllocateOutputBuffer(backend, outLen);
+                    OwnedBuffer inBuf = default, grBuf = default, outBuf = default;
                     try
                     {
+                        inBuf = GetOrAllocateBuffer(backend, input);
+                        grBuf = GetOrAllocateBuffer(backend, grid);
+                        outBuf = AllocateFullyWrittenOutputBuffer(backend, outLen);
                         geom.GridSample2D(inBuf.Buffer, grBuf.Buffer, outBuf.Buffer,
                             N, H, W, C, outH, outW, (int)mode, (int)padding, alignCorners);
-                        var arr = FinishGpuOp<T>(backend, outBuf, outLen);
-                        var sampled = new Tensor<T>(arr, new[] { N, C, outH, outW });
+                        var sampled = DeferTensorResult<T>(backend, outBuf.Buffer, outLen, new[] { N, C, outH, outW });
+                        outBuf.RelinquishOwnership();
                         // The device result needs the same input/grid edges the CPU path records, or a tape
                         // around a GPU GridSample (a spatial transformer, a flow warp) got no gradient.
                         Autodiff.DifferentiableOps.RecordBinary("GridSample", sampled, input, grid,
@@ -223,10 +235,19 @@ public partial class DirectGpuTensorEngine
                             new object[] { (int)mode, (int)padding, alignCorners });
                         return sampled;
                     }
-                    catch { outBuf.Dispose(); throw; }
+                    finally
+                    {
+                        outBuf.DisposeAfterQueuedUse(backend);
+                        grBuf.DisposeAfterQueuedUse(backend);
+                        inBuf.DisposeAfterQueuedUse(backend);
+                    }
                 }
             }
-            catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("GridSample", capabilityGap); }
+            catch (NotSupportedException capabilityGap)
+            {
+                GpuLaunchProbe.OnFallback("GridSample", capabilityGap);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.GridSample(input, grid, mode, padding, alignCorners);
     }
@@ -245,23 +266,32 @@ public partial class DirectGpuTensorEngine
                     int N = theta._shape[0];
                     int outLen = N * outputDepth * outputHeight * outputWidth * 3;
                     if (outLen == 0) return new Tensor<T>(new[] { N, outputDepth, outputHeight, outputWidth, 3 });
-                    using var tBuf = GetOrAllocateBuffer(backend, theta);
-                    var gBuf = AllocateOutputBuffer(backend, outLen);
+                    OwnedBuffer tBuf = default, gBuf = default;
                     try
                     {
+                        tBuf = GetOrAllocateBuffer(backend, theta);
+                        gBuf = AllocateFullyWrittenOutputBuffer(backend, outLen);
                         geom.AffineGrid3D(tBuf.Buffer, gBuf.Buffer,
                             N, outputDepth, outputHeight, outputWidth, alignCorners);
-                        var arr = FinishGpuOp<T>(backend, gBuf, outLen);
-                        var grid = new Tensor<T>(arr, new[] { N, outputDepth, outputHeight, outputWidth, 3 });
+                        var grid = DeferTensorResult<T>(backend, gBuf.Buffer, outLen, new[] { N, outputDepth, outputHeight, outputWidth, 3 });
+                        gBuf.RelinquishOwnership();
                         Autodiff.DifferentiableOps.RecordUnary("AffineGrid3D", grid, theta,
                             Autodiff.BackwardFunctions<T>.AffineGrid3DBackward,
                             new object[] { outputDepth, outputHeight, outputWidth, alignCorners });
                         return grid;
                     }
-                    catch { gBuf.Dispose(); throw; }
+                    finally
+                    {
+                        gBuf.DisposeAfterQueuedUse(backend);
+                        tBuf.DisposeAfterQueuedUse(backend);
+                    }
                 }
             }
-            catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("AffineGrid3D", capabilityGap); }
+            catch (NotSupportedException capabilityGap)
+            {
+                GpuLaunchProbe.OnFallback("AffineGrid3D", capabilityGap);
+                if (ThrowOnGpuKernelFallback) throw;
+            }
         }
         return base.AffineGrid3D(theta, outputDepth, outputHeight, outputWidth, alignCorners);
     }
