@@ -2,8 +2,9 @@
 
   <!-- TorchSharp-cuda-windows is referenced only on Windows, so the package graph differs by OS. Each
        OS family has its own committed lock file: packages.lock.json (Windows) and
-       packages.nonwindows.lock.json (Linux and macOS, the same graph without TorchSharp-cuda-windows). -->
-  <PropertyGroup Condition="!$([MSBuild]::IsOSPlatform('Windows'))">
+       packages.nonwindows.lock.json (Linux and macOS, the same graph without TorchSharp-cuda-windows).
+       UseLocalEvolution keeps the uncommitted obj/ lock path Directory.Build.props gives it. -->
+  <PropertyGroup Condition="!$([MSBuild]::IsOSPlatform('Windows')) and '$(UseLocalEvolution)' != 'true'">
     <NuGetLockFilePath>packages.nonwindows.lock.json</NuGetLockFilePath>
   </PropertyGroup>
 
