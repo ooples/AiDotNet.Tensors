@@ -1,7 +1,9 @@
 using System;
 using System.IO;
 using System.Net;
+#if NET5_0_OR_GREATER
 using System.Net.Http;
+#endif
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -140,6 +142,7 @@ public sealed class LicensingOfflineModeTests : IDisposable
         Assert.Equal(before, TelemetryOptions.Enabled);
     }
 
+#if NET5_0_OR_GREATER // SupabaseGpuTuningExchange and SupabaseTelemetryClient are compiled only for .NET 5+.
     [Fact]
     public void TuningExchange_CreatedOnline_StopsRequestingOnceOfflineIsOn()
     {
@@ -190,6 +193,7 @@ public sealed class LicensingOfflineModeTests : IDisposable
             });
         }
     }
+#endif
 
     /// <summary>A loopback HTTP endpoint that counts accepted connections and answers each with a valid-license body.</summary>
     private sealed class CountingServer : IDisposable
