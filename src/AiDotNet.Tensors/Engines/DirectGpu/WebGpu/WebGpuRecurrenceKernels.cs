@@ -53,17 +53,19 @@ struct P { batch: i32, seqLen: i32, modelDim: i32, numHeads: i32, headDim: i32 }
     var n: array<f32, 64>;
     for (var i: i32 = 0; i < hh; i = i+1) { C[i] = 0.0; }
     for (var i: i32 = 0; i < HD; i = i+1) { n[i] = 0.0; }
+    var stab: f32 = 0.0;
     for (var t: i32 = 0; t < SL; t = t+1) {
         let baseOff = (b*SL+t)*MD + hOff; let gOff = (b*SL+t)*NH + h;
         var iv = Ig[gOff]; if (iv > 4.85e8) { iv = 4.85e8; }
         let f = Fg[gOff]; let o = Og[gOff];
+        stab = max(f*stab, iv);
         for (var di: i32 = 0; di < HD; di = di+1) {
             n[di] = f*n[di] + iv*(K[baseOff+di]*kappa);
             let vv = Vd[baseOff+di]; let srow = di*HD;
             for (var ki: i32 = 0; ki < HD; ki = ki+1) { C[srow+ki] = f*C[srow+ki] + iv*vv*(K[baseOff+ki]*kappa); }
         }
         var nq: f32 = 0.0; for (var j: i32 = 0; j < HD; j = j+1) { nq = nq + n[j]*Q[baseOff+j]; }
-        var nf = abs(nq); if (nf < 1.0) { nf = 1.0; }
+        var nf = abs(nq); if (nf < 1.0) { nf = 1.0; } nf = nf + 1e-6*stab;
         for (var di: i32 = 0; di < HD; di = di+1) {
             let srow = di*HD; var num: f32 = 0.0;
             for (var ki: i32 = 0; ki < HD; ki = ki+1) { num = num + C[srow+ki]*Q[baseOff+ki]; }

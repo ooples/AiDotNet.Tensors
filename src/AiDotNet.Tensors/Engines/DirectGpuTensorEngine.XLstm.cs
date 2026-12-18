@@ -35,7 +35,7 @@ public partial class DirectGpuTensorEngine
         using var ig = GetOrAllocateBuffer(backend, iGate);
         using var fg = GetOrAllocateBuffer(backend, fGate);
         using var og = GetOrAllocateBuffer(backend, oGate);
-        using var state = AllocateFullyWrittenOutputBuffer(backend, checked(b * numHeads * (t + 1) * (d * d + d)));
+        using var state = AllocateFullyWrittenOutputBuffer(backend, checked(b * numHeads * (t + 1) * (d * d + d + 1)));
         using var y = AllocateFullyWrittenOutputBuffer(backend, qProj.Length);
         fused.StatefulLstmLauncher(BatchExecutionCudaKernels.XLstmTrainingForward, b * numHeads,
             q.Buffer, k.Buffer, v.Buffer, ig.Buffer, fg.Buffer, og.Buffer, y.Buffer, state.Buffer, b, t, m, numHeads);
@@ -63,8 +63,8 @@ public partial class DirectGpuTensorEngine
         using var fg = GetOrAllocateBuffer(backend, inputs[4]);
         using var og = GetOrAllocateBuffer(backend, inputs[5]);
         using var dy = GetOrAllocateBuffer(backend, gradient);
-        using var state = AllocateFullyWrittenOutputBuffer(backend, checked(b * heads * (t + 1) * (d * d + d)));
-        using var adjoint = AllocateFullyWrittenOutputBuffer(backend, checked(b * heads * (d * d + d)));
+        using var state = AllocateFullyWrittenOutputBuffer(backend, checked(b * heads * (t + 1) * (d * d + d + 1)));
+        using var adjoint = AllocateFullyWrittenOutputBuffer(backend, checked(b * heads * (d * d + d + 1)));
         using var y = AllocateFullyWrittenOutputBuffer(backend, n);
         using var g = AllocateFullyWrittenOutputBuffer(backend, checked(3 * n + 3 * ng));
         // Recompute on device from the current replay inputs rather than retaining stale forward caches.

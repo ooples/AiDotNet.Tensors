@@ -54,17 +54,19 @@ void main() {
     float C[4096]; float n[64];
     for (int i=0;i<hh;i++) C[i]=0.0;
     for (int i=0;i<HD;i++) n[i]=0.0;
+    float stab=0.0;
     for (int t=0;t<SL;t++) {
         int baseOff=(b*SL+t)*MD+hOff; int gOff=(b*SL+t)*NH+h;
         float iv=Ig[gOff]; if (iv>4.85e8) iv=4.85e8;
         float f=Fg[gOff], o=Og[gOff];
+        stab=max(f*stab, iv);
         for (int di=0;di<HD;di++) {
             n[di]=f*n[di]+iv*(K[baseOff+di]*kappa);
             float vv=Vd[baseOff+di]; int srow=di*HD;
             for (int ki=0;ki<HD;ki++) C[srow+ki]=f*C[srow+ki]+iv*vv*(K[baseOff+ki]*kappa);
         }
         float nq=0.0; for (int j=0;j<HD;j++) nq+=n[j]*Q[baseOff+j];
-        float nf=abs(nq); if (nf<1.0) nf=1.0;
+        float nf=abs(nq); if (nf<1.0) nf=1.0; nf+=1e-6*stab;
         for (int di=0;di<HD;di++) {
             int srow=di*HD; float num=0.0;
             for (int ki=0;ki<HD;ki++) num+=C[srow+ki]*Q[baseOff+ki];

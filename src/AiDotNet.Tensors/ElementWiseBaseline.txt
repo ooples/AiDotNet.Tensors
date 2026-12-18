@@ -806,8 +806,6 @@
 2	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.VarBackward<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>, AiDotNet.Tensors.LinearAlgebra.Tensor<T>, AiDotNet.Tensors.LinearAlgebra.Tensor<T>, int[])
 1	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.WindowPool<T>(string, AiDotNet.Tensors.LinearAlgebra.Tensor<T>, int[], System.Func<int, int, int, AiDotNet.Tensors.Engines.CpuEngine.PoolWindow>, AiDotNet.Tensors.Engines.CpuEngine.WindowReduce, double)
 3	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.WindowPoolBackward<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>, AiDotNet.Tensors.LinearAlgebra.Tensor<T>[], AiDotNet.Tensors.LinearAlgebra.Tensor<T>, object[], AiDotNet.Tensors.Engines.IEngine, System.Collections.Generic.Dictionary<AiDotNet.Tensors.LinearAlgebra.Tensor<T>, AiDotNet.Tensors.LinearAlgebra.Tensor<T>>)
-77	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.XLstmBackwardGeneric<T>(T[], T[], T[], T[], T[], T[], T[], T[], T[], T[], T[], T[], T[], int, int, int, int, int)
-18	TENS0011|AiDotNet.Tensors.Engines.CpuEngine.XLstmForwardGeneric<T>(T[], T[], T[], T[], T[], T[], T[], int, int, int, int, int)
 1	TENS0011|AiDotNet.Tensors.Engines.CpuHyperbolicManifoldEngine.FromDoubleArray<T>(double[], AiDotNet.Tensors.Interfaces.INumericOperations<T>)
 1	TENS0011|AiDotNet.Tensors.Engines.CpuHyperbolicManifoldEngine.ToDoubleArray<T>(AiDotNet.Tensors.LinearAlgebra.Vector<T>, AiDotNet.Tensors.Interfaces.INumericOperations<T>)
 1	TENS0011|AiDotNet.Tensors.Engines.CpuSparseEngine.AddSparseDense<T>(AiDotNet.Tensors.LinearAlgebra.SparseTensor<T>, AiDotNet.Tensors.LinearAlgebra.Matrix<T>)
