@@ -9077,9 +9077,10 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     // #653: the 2-D ReduceSum fast paths ran one serial scalar loop at every size (an [8192, 1024] float row-sum took
-    // 6.6 ms at DOP 1 through 64). Rows / column ranges are now split across threads WITHOUT changing any element's
-    // summation order -- every output is accumulated by one thread in the same sequence as before -- so the result is
-    // bit-identical to the serial loop at any thread count.
+    // 6.6 ms at DOP 1 through 64). Rows / column ranges are now split across threads, and each output is still
+    // accumulated by one thread in an order fixed by the shape alone, so the result is bit-identical at any thread
+    // count. A contiguous row (a row sum, a last-axis mean) is summed in SimdKernels.FixedTreeSum's fixed SIMD tree,
+    // the same tree on every instruction set. A strided axis (a column sum) is accumulated in increasing index order.
 
     internal static void ReduceSum2DRows(float[] src, float[] dst, int rows, int cols)
     {
@@ -9099,7 +9100,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             for (int r = r0; r < r1; r++)
             {
-                pDst[r] = Simd.SimdKernels.SumUnsafeCore(pSrc + r * cols, cols);
+                pDst[r] = Simd.SimdKernels.FixedTreeSum(pSrc + r * cols, cols);
             }
         }
     }
@@ -9153,7 +9154,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             for (int r = r0; r < r1; r++)
             {
-                pDst[r] = Simd.SimdKernels.SumDoubleUnsafeCore(pSrc + r * cols, cols);
+                pDst[r] = Simd.SimdKernels.FixedTreeSum(pSrc + r * cols, cols);
             }
         }
     }
@@ -36865,8 +36866,9 @@ public partial class CpuEngine : ITensorLevelEngine
     /// Mean over ONE axis of a dense row-major float/double array: work units are (outer index, inner column block),
     /// split across threads, so it parallelizes whether the reduced axis is the last one (many outer rows) or the first
     /// (one outer row, many inner columns); a chunk's units under one outer index are accumulated as one contiguous
-    /// column range, row by row. Each output accumulates over the reduced axis in increasing order and is then scaled
-    /// by 1/axisSize -- exactly the odometer's sequence -- so the result is bit-identical to it at any thread count
+    /// column range, row by row. Each output is summed over the reduced axis in an order fixed by the shape alone, then
+    /// scaled by 1/axisSize. For the last axis that order is SimdKernels.FixedTreeSum's fixed SIMD tree; for any other axis
+    /// it is increasing index order. The result is therefore bit-identical at any thread count
     /// (#653: the odometer ran serially; an [8192, 1024] float mean over axis 0 took 17 ms at DOP 1 through 64).
     /// Returns false for other element types.
     /// </summary>
@@ -36893,7 +36895,7 @@ public partial class CpuEngine : ITensorLevelEngine
                     fixed (float* pDst = dst)
                     {
                         for (int o = 0; o < outer; o++)
-                            pDst[o] = Simd.SimdKernels.SumUnsafeCore(pSrc + o * axisSize, axisSize) * inv;
+                            pDst[o] = Simd.SimdKernels.FixedTreeSum(pSrc + o * axisSize, axisSize) * inv;
                     }
                     return true;
                 }
@@ -36905,7 +36907,7 @@ public partial class CpuEngine : ITensorLevelEngine
                     fixed (float* pDst = dst)
                     {
                         for (int o = o0; o < o1; o++)
-                            pDst[o] = Simd.SimdKernels.SumUnsafeCore(pSrc + o * axisSize, axisSize) * inv;
+                            pDst[o] = Simd.SimdKernels.FixedTreeSum(pSrc + o * axisSize, axisSize) * inv;
                     }
                 }, deterministicSafe: true);
                 return true;
@@ -36921,7 +36923,7 @@ public partial class CpuEngine : ITensorLevelEngine
                     fixed (double* pDst = dst)
                     {
                         for (int o = 0; o < outer; o++)
-                            pDst[o] = Simd.SimdKernels.SumDoubleUnsafeCore(pSrc + o * axisSize, axisSize) * inv;
+                            pDst[o] = Simd.SimdKernels.FixedTreeSum(pSrc + o * axisSize, axisSize) * inv;
                     }
                     return true;
                 }
@@ -36933,7 +36935,7 @@ public partial class CpuEngine : ITensorLevelEngine
                     fixed (double* pDst = dst)
                     {
                         for (int o = o0; o < o1; o++)
-                            pDst[o] = Simd.SimdKernels.SumDoubleUnsafeCore(pSrc + o * axisSize, axisSize) * inv;
+                            pDst[o] = Simd.SimdKernels.FixedTreeSum(pSrc + o * axisSize, axisSize) * inv;
                     }
                 }, deterministicSafe: true);
                 return true;
