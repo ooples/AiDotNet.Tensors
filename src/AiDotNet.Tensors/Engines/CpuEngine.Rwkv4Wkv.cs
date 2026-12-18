@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -108,11 +109,14 @@ public partial class CpuEngine
         }
 
         // Record ONE tape node for the whole recurrence with a custom BPTT backward.
-        DifferentiableOps.RecordIfActive<T>(
-            "Rwkv4Wkv", output,
-            new[] { rProj, kProj, vProj, timeDecay, timeFirst },
-            Rwkv4WkvBackward<T>,
-            savedState: null);
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            DifferentiableOps.RecordIfActive<T>(
+                "Rwkv4Wkv", output,
+                new[] { rProj, kProj, vProj, timeDecay, timeFirst },
+                Rwkv4WkvBackward<T>,
+                savedState: null);
+        }
 
         return output;
     }
@@ -123,7 +127,10 @@ public partial class CpuEngine
         double[] R, double[] K, double[] V, double[] timeDecay, double[] timeFirst, double[] outp,
         int batch, int seqLen, int modelDim)
     {
-        var w = new double[modelDim];
+        var pool = ArrayPool<double>.Shared;
+        var w = pool.Rent(modelDim);
+        try
+        {
         for (int c = 0; c < modelDim; c++) w[c] = -Math.Exp(timeDecay[c]);
         // u = timeFirst (used directly).
 
@@ -166,6 +173,11 @@ public partial class CpuEngine
                 }
             });
         }
+        }
+        finally
+        {
+            pool.Return(w);
+        }
     }
 
     [MethodImpl(Hot)]
@@ -174,11 +186,14 @@ public partial class CpuEngine
         double[] dR, double[] dK, double[] dV, double[] dTimeDecay, double[] dTimeFirst,
         int batch, int seqLen, int modelDim)
     {
-        var w = new double[modelDim];
-        for (int c = 0; c < modelDim; c++) w[c] = -Math.Exp(timeDecay[c]);
-
+        var pool = ArrayPool<double>.Shared;
+        var w = pool.Rent(modelDim);
         // dw accumulates the grad of w[c] = -exp(timeDecay[c]); converted to dTimeDecay at the end.
-        var dw = new double[modelDim]; // one slot per channel — disjoint across c-threads
+        var dw = pool.Rent(modelDim); // one slot per channel — disjoint across c-threads
+        try
+        {
+        for (int c = 0; c < modelDim; c++) w[c] = -Math.Exp(timeDecay[c]);
+        Array.Clear(dw, 0, modelDim);
 
         // Parallelize over channel c (independent (aa,bb,pp) recurrence); keep b outer so dw/dTimeFirst
         // accumulate across batch serially. Each c owns private scalar state + private seqLen trajectories.
@@ -187,9 +202,11 @@ public partial class CpuEngine
             int bIdx = b;
             CpuParallelSettings.ParallelForChunks(modelDim, RgLruChannelGrain, [MethodImpl(Hot)] (cStart, cCount) =>
             {
-                var aaTrajC = new double[seqLen];
-                var bbTrajC = new double[seqLen];
-                var ppTrajC = new double[seqLen];
+                var aaTrajC = pool.Rent(seqLen);
+                var bbTrajC = pool.Rent(seqLen);
+                var ppTrajC = pool.Rent(seqLen);
+                try
+                {
                 int cEnd = cStart + cCount;
                 for (int c = cStart; c < cEnd; c++)
                 {
@@ -272,12 +289,25 @@ public partial class CpuEngine
                         dBbc = dBt * e1b + dBbFromOut;
                     }
                 }
+                }
+                finally
+                {
+                    pool.Return(aaTrajC);
+                    pool.Return(bbTrajC);
+                    pool.Return(ppTrajC);
+                }
             });
         }
 
         // Chain w = -exp(timeDecay) -> dTimeDecay = dw * dw/dTimeDecay = dw * (-exp(timeDecay)) = dw * w.
         for (int c = 0; c < modelDim; c++)
             dTimeDecay[c] += dw[c] * w[c];
+        }
+        finally
+        {
+            pool.Return(w);
+            pool.Return(dw);
+        }
     }
 
     // ── Generic-T path (correct for any numeric T; used for non-double) ──────────────────
@@ -286,7 +316,15 @@ public partial class CpuEngine
         int batch, int seqLen, int modelDim)
     {
         var ops = MathHelper.GetNumericOperations<T>();
-        var w = new T[modelDim];
+        var pool = ArrayPool<T>.Shared;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        bool clear = !typeof(T).IsValueType;
+#endif
+        var w = pool.Rent(modelDim);
+        try
+        {
         for (int c = 0; c < modelDim; c++) w[c] = ops.Negate(ops.Exp(timeDecay[c]));
         T negInf = ops.FromDouble(-1e38);
 
@@ -326,6 +364,11 @@ public partial class CpuEngine
                 }
             });
         }
+        }
+        finally
+        {
+            pool.Return(w, clear);
+        }
     }
 
     private static void Rwkv4BackwardGeneric<T>(
@@ -334,12 +377,20 @@ public partial class CpuEngine
         int batch, int seqLen, int modelDim)
     {
         var ops = MathHelper.GetNumericOperations<T>();
+        var pool = ArrayPool<T>.Shared;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        bool clear = !typeof(T).IsValueType;
+#endif
         T one = ops.One;
-        var w = new T[modelDim];
+        var w = pool.Rent(modelDim);
+        var dw = pool.Rent(modelDim);
+        try
+        {
         for (int c = 0; c < modelDim; c++) w[c] = ops.Negate(ops.Exp(timeDecay[c]));
         T negInf = ops.FromDouble(-1e38);
 
-        var dw = new T[modelDim];
         for (int c = 0; c < modelDim; c++) dw[c] = ops.Zero;
 
         // Channel-parallel with b outer; per-channel local state + private trajectories. See double path.
@@ -348,9 +399,11 @@ public partial class CpuEngine
             int bIdx = b;
             CpuParallelSettings.ParallelForChunks(modelDim, RgLruChannelGrain, (cStart, cCount) =>
             {
-                var aaTrajC = new T[seqLen];
-                var bbTrajC = new T[seqLen];
-                var ppTrajC = new T[seqLen];
+                var aaTrajC = pool.Rent(seqLen);
+                var bbTrajC = pool.Rent(seqLen);
+                var ppTrajC = pool.Rent(seqLen);
+                try
+                {
                 int cEnd = cStart + cCount;
                 for (int c = cStart; c < cEnd; c++)
                 {
@@ -422,11 +475,24 @@ public partial class CpuEngine
                         dBbc = ops.Add(ops.Multiply(dBt, e1b), dBbFromOut);
                     }
                 }
+                }
+                finally
+                {
+                    pool.Return(aaTrajC, clear);
+                    pool.Return(bbTrajC, clear);
+                    pool.Return(ppTrajC, clear);
+                }
             });
         }
 
         for (int c = 0; c < modelDim; c++)
             dTimeDecay[c] = ops.Add(dTimeDecay[c], ops.Multiply(dw[c], w[c]));
+        }
+        finally
+        {
+            pool.Return(w, clear);
+            pool.Return(dw, clear);
+        }
     }
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]

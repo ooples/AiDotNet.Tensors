@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -118,11 +119,14 @@ public partial class CpuEngine
                 batch, seqLen, modelDim, numHeads, headDim, numSlots, slotInitScale);
         }
 
-        DifferentiableOps.RecordIfActive<T>(
-            "AbcScan", output,
-            new[] { qProj, kProj, vProj, forgetGate, slotKeys },
-            AbcScanBackward<T>,
-            savedState: new object[] { numHeads, slotInitScale });
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            DifferentiableOps.RecordIfActive<T>(
+                "AbcScan", output,
+                new[] { qProj, kProj, vProj, forgetGate, slotKeys },
+                AbcScanBackward<T>,
+                savedState: new object[] { numHeads, slotInitScale });
+        }
 
         return output;
     }
@@ -140,11 +144,14 @@ public partial class CpuEngine
         double scale = 1.0 / Math.Sqrt(headDim);
         // Every (batch, head) pair is fully independent (private slot state, disjoint output region),
         // so the combined (b*numHeads) axis is embarrassingly parallel with no cross-channel reduction.
+        var pool = ArrayPool<double>.Shared;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, AbcBhGrain, [MethodImpl(Hot)] (bhStart, bhCount) =>
         {
-            var slot = new double[sd];
-            var w = new double[numSlots];
-            var r = new double[numSlots];
+            var slot = pool.Rent(sd);
+            var w = pool.Rent(numSlots);
+            var r = pool.Rent(numSlots);
+            try
+            {
             int bhEnd = bhStart + bhCount;
             for (int bh = bhStart; bh < bhEnd; bh++)
             {
@@ -197,6 +204,13 @@ public partial class CpuEngine
                     }
                 }
             }
+            }
+            finally
+            {
+                pool.Return(slot);
+                pool.Return(w);
+                pool.Return(r);
+            }
         });
     }
 
@@ -231,15 +245,20 @@ public partial class CpuEngine
         double scale = 1.0 / Math.Sqrt(headDim);
         // Parallelize over HEADS only, not (batch*head): dSK[h] is shared by every batch element, so
         // the batch loop stays sequential inside a head to keep the accumulation lock-free.
+        var pool = ArrayPool<double>.Shared;
+        int slotTrajLen = seqLen * sd;
+        int wrTrajLen = seqLen * numSlots;
         CpuParallelSettings.ParallelForChunks(numHeads, AbcBhGrain, [MethodImpl(Hot)] (hStart, hCount) =>
         {
-            var slot = new double[sd];
-            var slotTraj = new double[seqLen * sd];
-            var wTraj = new double[seqLen * numSlots];
-            var rTraj = new double[seqLen * numSlots];
-            var dSlot = new double[sd];
-            var dw = new double[numSlots];
-            var dr = new double[numSlots];
+            var slot = pool.Rent(sd);
+            var slotTraj = pool.Rent(slotTrajLen);
+            var wTraj = pool.Rent(wrTrajLen);
+            var rTraj = pool.Rent(wrTrajLen);
+            var dSlot = pool.Rent(sd);
+            var dw = pool.Rent(numSlots);
+            var dr = pool.Rent(numSlots);
+            try
+            {
             int hEnd = hStart + hCount;
             for (int h = hStart; h < hEnd; h++)
             {
@@ -361,6 +380,17 @@ public partial class CpuEngine
                     for (int i = 0; i < sd; i++) dSK[skOff + i] += initScale * dSlot[i];
                 }
             }
+            }
+            finally
+            {
+                pool.Return(slot);
+                pool.Return(slotTraj);
+                pool.Return(wTraj);
+                pool.Return(rTraj);
+                pool.Return(dSlot);
+                pool.Return(dw);
+                pool.Return(dr);
+            }
         });
     }
 
@@ -374,11 +404,19 @@ public partial class CpuEngine
         T scale = ops.FromDouble(1.0 / Math.Sqrt(headDim));
         T init = ops.FromDouble(initScale);
         // Parallelize lock-free over the independent (b*numHeads) axis; see the double path.
+        var pool = ArrayPool<T>.Shared;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        bool clear = !typeof(T).IsValueType;
+#endif
         CpuParallelSettings.ParallelForChunks(batch * numHeads, AbcBhGrain, (bhStart, bhCount) =>
         {
-            var slot = new T[sd];
-            var w = new T[numSlots];
-            var r = new T[numSlots];
+            var slot = pool.Rent(sd);
+            var w = pool.Rent(numSlots);
+            var r = pool.Rent(numSlots);
+            try
+            {
             int bhEnd = bhStart + bhCount;
             for (int bh = bhStart; bh < bhEnd; bh++)
             {
@@ -431,6 +469,13 @@ public partial class CpuEngine
                     }
                 }
             }
+            }
+            finally
+            {
+                pool.Return(slot, clear);
+                pool.Return(w, clear);
+                pool.Return(r, clear);
+            }
         });
     }
 
@@ -461,15 +506,25 @@ public partial class CpuEngine
         T scale = ops.FromDouble(1.0 / Math.Sqrt(headDim));
         T init = ops.FromDouble(initScale);
         // Parallelize over HEADS only; dSK[h] is shared across the batch. See the double path.
+        var pool = ArrayPool<T>.Shared;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        bool clear = !typeof(T).IsValueType;
+#endif
+        int slotTrajLen = seqLen * sd;
+        int wrTrajLen = seqLen * numSlots;
         CpuParallelSettings.ParallelForChunks(numHeads, AbcBhGrain, (hStart, hCount) =>
         {
-            var slot = new T[sd];
-            var slotTraj = new T[seqLen * sd];
-            var wTraj = new T[seqLen * numSlots];
-            var rTraj = new T[seqLen * numSlots];
-            var dSlot = new T[sd];
-            var dw = new T[numSlots];
-            var dr = new T[numSlots];
+            var slot = pool.Rent(sd);
+            var slotTraj = pool.Rent(slotTrajLen);
+            var wTraj = pool.Rent(wrTrajLen);
+            var rTraj = pool.Rent(wrTrajLen);
+            var dSlot = pool.Rent(sd);
+            var dw = pool.Rent(numSlots);
+            var dr = pool.Rent(numSlots);
+            try
+            {
             int hEnd = hStart + hCount;
             for (int h = hStart; h < hEnd; h++)
             {
@@ -585,6 +640,17 @@ public partial class CpuEngine
                     for (int i = 0; i < sd; i++)
                         dSK[skOff + i] = ops.Add(dSK[skOff + i], ops.Multiply(init, dSlot[i]));
                 }
+            }
+            }
+            finally
+            {
+                pool.Return(slot, clear);
+                pool.Return(slotTraj, clear);
+                pool.Return(wTraj, clear);
+                pool.Return(rTraj, clear);
+                pool.Return(dSlot, clear);
+                pool.Return(dw, clear);
+                pool.Return(dr, clear);
             }
         });
     }

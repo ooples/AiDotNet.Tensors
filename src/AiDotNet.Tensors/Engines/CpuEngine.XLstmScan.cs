@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -110,11 +111,14 @@ public partial class CpuEngine
                 output.GetDataArray()!, batch, seqLen, modelDim, numHeads, headDim);
         }
 
-        DifferentiableOps.RecordIfActive<T>(
-            "XLstmScan", output,
-            new[] { qProj, kProj, vProj, iGate, fGate, oGate },
-            XLstmScanBackward<T>,
-            savedState: new object[] { numHeads });
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            DifferentiableOps.RecordIfActive<T>(
+                "XLstmScan", output,
+                new[] { qProj, kProj, vProj, iGate, fGate, oGate },
+                XLstmScanBackward<T>,
+                savedState: new object[] { numHeads });
+        }
 
         return output;
     }
@@ -129,10 +133,13 @@ public partial class CpuEngine
         double kappa = 1.0 / Math.Sqrt(headDim);
         // Each (batch, head) pair is independent (private state/scratch, disjoint outputs); parallelize
         // lock-free over the combined (b*numHeads) axis. See GlaForwardDouble.
+        var pool = ArrayPool<double>.Shared;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, [MethodImpl(Hot)] (bhStart, bhCount) =>
         {
-            var C = new double[hh];
-            var n = new double[headDim];
+            var C = pool.Rent(hh);
+            var n = pool.Rent(headDim);
+            try
+            {
             int bhEnd = bhStart + bhCount;
             for (int bh = bhStart; bh < bhEnd; bh++)
             {
@@ -168,6 +175,12 @@ public partial class CpuEngine
                     }
                 }
             }
+            }
+            finally
+            {
+                pool.Return(C);
+                pool.Return(n);
+            }
         });
     }
 
@@ -180,18 +193,23 @@ public partial class CpuEngine
         int hh = headDim * headDim;
         double kappa = 1.0 / Math.Sqrt(headDim);
         // Lock-free over the independent (b*numHeads) axis with per-chunk scratch; see GlaBackwardDouble.
+        var pool = ArrayPool<double>.Shared;
+        int cTrajLen = seqLen * hh;
+        int nTrajLen = seqLen * headDim;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, [MethodImpl(Hot)] (bhStart, bhCount) =>
         {
-            var Ctraj = new double[seqLen * hh];        // pre-update C entering step t
-            var ntraj = new double[seqLen * headDim];   // pre-update n entering step t
-            var C = new double[hh];
-            var n = new double[headDim];
-            var dC = new double[hh];
-            var dN = new double[headDim];
-            var dKS = new double[headDim];
+            var Ctraj = pool.Rent(cTrajLen);        // pre-update C entering step t
+            var ntraj = pool.Rent(nTrajLen);        // pre-update n entering step t
+            var C = pool.Rent(hh);
+            var n = pool.Rent(headDim);
+            var dC = pool.Rent(hh);
+            var dN = pool.Rent(headDim);
+            var dKS = pool.Rent(headDim);
             // Both dCp/dNp are fully overwritten each step before being read (per-step scratch).
-            var dCp = new double[hh];
-            var dNp = new double[headDim];
+            var dCp = pool.Rent(hh);
+            var dNp = pool.Rent(headDim);
+            try
+            {
             int bhEnd = bhStart + bhCount;
             for (int bh = bhStart; bh < bhEnd; bh++)
             {
@@ -320,6 +338,19 @@ public partial class CpuEngine
                     Array.Copy(dNp, 0, dN, 0, headDim);
                 }
             }
+            }
+            finally
+            {
+                pool.Return(Ctraj);
+                pool.Return(ntraj);
+                pool.Return(C);
+                pool.Return(n);
+                pool.Return(dC);
+                pool.Return(dN);
+                pool.Return(dKS);
+                pool.Return(dCp);
+                pool.Return(dNp);
+            }
         });
     }
 
@@ -333,10 +364,18 @@ public partial class CpuEngine
         T kappa = ops.FromDouble(1.0 / Math.Sqrt(headDim));
         T clamp = ops.FromDouble(XLstmIGateClamp);
         T one = ops.One;
+        var pool = ArrayPool<T>.Shared;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        bool clear = !typeof(T).IsValueType;
+#endif
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, (bhStart, bhCount) =>
         {
-            var C = new T[hh];
-            var n = new T[headDim];
+            var C = pool.Rent(hh);
+            var n = pool.Rent(headDim);
+            try
+            {
             int bhEnd = bhStart + bhCount;
             for (int bh = bhStart; bh < bhEnd; bh++)
             {
@@ -374,6 +413,12 @@ public partial class CpuEngine
                     }
                 }
             }
+            }
+            finally
+            {
+                pool.Return(C, clear);
+                pool.Return(n, clear);
+            }
         });
     }
 
@@ -387,17 +432,27 @@ public partial class CpuEngine
         T kappa = ops.FromDouble(1.0 / Math.Sqrt(headDim));
         T clamp = ops.FromDouble(XLstmIGateClamp);
         T one = ops.One, zero = ops.Zero;
+        var pool = ArrayPool<T>.Shared;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        bool clear = !typeof(T).IsValueType;
+#endif
+        int cTrajLen = seqLen * hh;
+        int nTrajLen = seqLen * headDim;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, (bhStart, bhCount) =>
         {
-            var Ctraj = new T[seqLen * hh];
-            var ntraj = new T[seqLen * headDim];
-            var C = new T[hh];
-            var n = new T[headDim];
-            var dC = new T[hh];
-            var dN = new T[headDim];
-            var dKS = new T[headDim];
-            var dCp = new T[hh];
-            var dNp = new T[headDim];
+            var Ctraj = pool.Rent(cTrajLen);
+            var ntraj = pool.Rent(nTrajLen);
+            var C = pool.Rent(hh);
+            var n = pool.Rent(headDim);
+            var dC = pool.Rent(hh);
+            var dN = pool.Rent(headDim);
+            var dKS = pool.Rent(headDim);
+            var dCp = pool.Rent(hh);
+            var dNp = pool.Rent(headDim);
+            try
+            {
             int bhEnd = bhStart + bhCount;
             for (int bh = bhStart; bh < bhEnd; bh++)
             {
@@ -519,6 +574,19 @@ public partial class CpuEngine
                     Array.Copy(dCp, 0, dC, 0, hh);
                     Array.Copy(dNp, 0, dN, 0, headDim);
                 }
+            }
+            }
+            finally
+            {
+                pool.Return(Ctraj, clear);
+                pool.Return(ntraj, clear);
+                pool.Return(C, clear);
+                pool.Return(n, clear);
+                pool.Return(dC, clear);
+                pool.Return(dN, clear);
+                pool.Return(dKS, clear);
+                pool.Return(dCp, clear);
+                pool.Return(dNp, clear);
             }
         });
     }
