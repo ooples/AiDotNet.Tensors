@@ -88,6 +88,46 @@ public sealed class PersistentExecutorClaimedChunksTests
         }
     }
 
+    [SkippableFact]
+    public void WarmWorkers_AWorkerDoneWithItsSetTakesALateWorkersChunk()
+    {
+        // The same with a warm team, whose dispatches give the late worker the caller's grace period: a worker held
+        // back (another process on its core, an efficiency core) used to keep its chunk until the calling thread had
+        // finished its own and taken it, so on a full-width team the caller ran every late worker's chunk in a row.
+        // A worker done with its own set now takes it.
+        Skip.If(Environment.GetEnvironmentVariable("AIDOTNET_COOP_POOL") == "0", "AIDOTNET_COOP_POOL=0: no persistent workers.");
+        Skip.If(Math.Min(Environment.ProcessorCount, PersistentParallelExecutor.Instance.WorkerCount + 1) < 4, "Needs a team of three workers.");
+        int priorDop = CpuParallelSettings.MaxDegreeOfParallelism;
+        var priorWarm = PersistentParallelExecutor.WarmWindow;
+        try
+        {
+            CpuParallelSettings.MaxDegreeOfParallelism = 4;
+            PersistentParallelExecutor.WarmWindow = TimeSpan.FromSeconds(5);
+            PersistentParallelExecutor.Instance.Execute(4, _ => Thread.SpinWait(20_000)); // the team runs, then spins
+            PersistentParallelExecutor.TestWorkerStartDelay = slot => { if (slot == 0) Thread.Sleep(200); };
+            int caller = Environment.CurrentManagedThreadId;
+            var ranOn = new int[4];
+            var hits = new int[4];
+            PersistentParallelExecutor.Instance.Execute(4, c =>
+            {
+                if (c == 0) Thread.Sleep(100);
+                ranOn[c] = Environment.CurrentManagedThreadId;
+                Interlocked.Increment(ref hits[c]);
+            });
+            Skip.If(PersistentParallelExecutor.Instance.LastDispatchStoleEagerly, "The team had parked (a busy host): see the parked test.");
+            Assert.All(hits, h => Assert.Equal(1, h));
+            Assert.NotEqual(caller, ranOn[1]);
+        }
+        finally
+        {
+            PersistentParallelExecutor.TestWorkerStartDelay = null;
+            PersistentParallelExecutor.WarmWindow = priorWarm;
+            CpuParallelSettings.MaxDegreeOfParallelism = priorDop;
+            // Let the delayed worker finish its sleep and find its set taken before other tests dispatch.
+            Thread.Sleep(250);
+        }
+    }
+
     [Fact]
     public void ParkedWorkers_AWorkerDoneWithItsSetTakesALateWorkersChunk()
     {

@@ -73,6 +73,7 @@ public class CoreSaturationFanOutTests
     [InlineData(0, 3000, 300)]
     [InlineData(1, 3000, 300)]
     [InlineData(0, 40, 4500)]   // wider than one accumulation range (2048 columns), ragged
+    [InlineData(0, 513, 1000)]  // split into narrow column ranges (whole 32-column units), ragged
     public void ReduceSum2D_FansOut_BitIdenticalToFixedOrder(int axis, int rows, int cols)
     {
         var engine = new CpuEngine();
@@ -435,5 +436,118 @@ public class CoreSaturationFanOutTests
         // The double retry keeps the low bits that decide its rounding: the exact sum rounds to MaxValue, not +inf.
         var xc = new Tensor<double>(new[] { d, Math.Pow(2, 970), -Math.Pow(2, 969), 0 }, new[] { 1, 4 });
         Assert.Equal(double.MaxValue, engine.ReduceSum(xc, new[] { 1 }).ToArray()[0]);
+    }
+
+    // Rows longer than SimdKernels.FixedTreeSegment are summed as (row, segment) blocks in parallel and added per row
+    // in order: the same bits as SimdKernels.FixedTreeSum on one thread, for a row sum, a last-axis mean and a rank-one
+    // mean, at any thread count (a [1, 16M] row used to run on one thread).
+    [Theory]
+    [InlineData(1, 3 * 65536 + 100)]
+    [InlineData(3, 65537)]
+    [InlineData(40, 2 * 65536)]
+    public unsafe void LongRows_SumInFixedSegments_BitIdenticalAtAnyThreadCount(int rows, int cols)
+    {
+        var engine = new CpuEngine();
+        var xf = Filled<float>(21, rows, cols);
+        var xd = Filled<double>(22, rows, cols);
+        var sf = AtDop(16, () => engine.ReduceSum(xf, new[] { 1 }));
+        AssertBitIdentical(AtDop(1, () => engine.ReduceSum(xf, new[] { 1 })), sf, "float long-row sum");
+        AssertBitIdentical(AtDop(1, () => engine.ReduceSum(xd, new[] { 1 })), AtDop(16, () => engine.ReduceSum(xd, new[] { 1 })), "double long-row sum");
+        var mf = AtDop(16, () => engine.ReduceMean(xf, new[] { 1 }, keepDims: false));
+        AssertBitIdentical(AtDop(1, () => engine.ReduceMean(xf, new[] { 1 }, keepDims: false)), mf, "float long-row mean");
+        for (int r = 0; r < rows; r++)
+        {
+            float ef;
+            fixed (float* p = Row(xf, r * cols, cols)) ef = SimdKernels.FixedTreeSum(p, cols);
+            Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(ef), TestHelpers.MathCompat.SingleToInt32Bits(sf[r]));
+            Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(ef * (1.0f / cols)), TestHelpers.MathCompat.SingleToInt32Bits(mf[r]));
+        }
+        if (rows == 1)
+        {
+            var flat = xf.Reshape(cols);
+            var m1 = AtDop(1, () => engine.ReduceMean(flat, new[] { 0 }, keepDims: false));
+            var m16 = AtDop(16, () => engine.ReduceMean(flat, new[] { 0 }, keepDims: false));
+            Assert.Equal(sf[0] / cols, m1[0]);
+            Assert.Equal(sf[0] / cols, m16[0]);
+        }
+    }
+
+    // A long row's maximum is taken per segment in parallel and the segment maxima combined by the scan's rule, which is
+    // the whole-row scan bit for bit: the first NaN with its payload, else the first of equal maxima (-0 before +0).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LongRows_Max_IsTheWholeRowScan(bool withNaN)
+    {
+        var engine = new CpuEngine();
+        int n = 200_000;
+        var x = new float[2 * n];
+        for (int i = 0; i < x.Length; i++) x[i] = -1f - (i % 97);
+        x[70_000] = -0f; x[140_000] = 0f;               // row 0: a zero maximum, -0 first
+        x[n + 150_000] = 5f; x[n + 80_000] = 5f;         // row 1: a tied maximum
+        if (withNaN)
+        {
+            x[130_000] = TestHelpers.MathCompat.Int32BitsToSingle(unchecked((int)0xFFC00123));
+            x[100_000] = TestHelpers.MathCompat.Int32BitsToSingle(0x7FC00456);   // the first NaN of row 0
+        }
+        var t = new Tensor<float>(x, new[] { 2, n });
+        foreach (int dop in new[] { 1, 16 })
+        {
+            var r = AtDop(dop, () => engine.ReduceMax(t, new[] { 1 }, keepDims: false));
+            for (int row = 0; row < 2; row++)
+            {
+                float held = float.NegativeInfinity;
+                for (int i = 0; i < n; i++)
+                {
+                    float v = x[row * n + i];
+                    if (v > held || (float.IsNaN(v) && !float.IsNaN(held))) held = v;
+                }
+                Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(held), TestHelpers.MathCompat.SingleToInt32Bits(r[row]));
+            }
+        }
+    }
+
+    // A values-only max over a leading axis scans each column in registers; its values are the indexed path's bit for
+    // bit (NaN first and kept, ties and -0/+0 keep the first) at any thread count.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void ReduceMaxValuesOnly_LeadingAxis_EqualsTheIndexedValues(int axis)
+    {
+        var engine = new CpuEngine();
+        var x = Filled<float>(9, 7, 300, 70);
+        for (int i = 0; i < x.Length; i += 41) x[i] = float.NaN;
+        for (int i = 5; i < x.Length; i += 59) x[i] = 2.0f;
+        for (int i = 0; i < 70; i++) { x[i] = -0f; x[70 + i] = 0f; x[140 + i] = -0f; }
+        var xd = Filled<double>(10, 7, 300, 70);
+        for (int i = 0; i < xd.Length; i += 43) xd[i] = double.NaN;
+        foreach (int dop in new[] { 1, 16 })
+        {
+            var v = AtDop(dop, () => engine.ReduceMax(x, new[] { axis }, keepDims: false));
+            var withIdx = AtDop(dop, () => engine.ReduceMax(x, new[] { axis }, false, out _));
+            Assert.Equal(withIdx._shape, v._shape);
+            for (int i = 0; i < v.Length; i++)
+                Assert.True(TestHelpers.MathCompat.SingleToInt32Bits(withIdx[i]) == TestHelpers.MathCompat.SingleToInt32Bits(v[i]), $"float max[{i}] at DOP {dop}: {v[i]} vs {withIdx[i]}");
+            var vd = AtDop(dop, () => engine.ReduceMax(xd, new[] { axis }, keepDims: true));
+            var withIdxD = AtDop(dop, () => engine.ReduceMax(xd, new[] { axis }, true, out _));
+            Assert.Equal(withIdxD._shape, vd._shape);
+            for (int i = 0; i < vd.Length; i++)
+                Assert.True(BitConverter.DoubleToInt64Bits(withIdxD[i]) == BitConverter.DoubleToInt64Bits(vd[i]), $"double max[{i}] at DOP {dop}");
+        }
+    }
+
+    // A float full sum and mean take chunks fixed by the length at every thread count: one thread used to sum the whole
+    // array in another split, so TensorSum changed with MaxDegreeOfParallelism.
+    [Fact]
+    public void FullSumAndMean_SameBitsAtAnyThreadCount()
+    {
+        var engine = new CpuEngine();
+        var x = Filled<float>(33, 1003, 1001);
+        float Sum(int dop) => AtDop(dop, () => new Tensor<float>(new[] { engine.TensorSum(x) }, new[] { 1 }))[0];
+        float Mean(int dop) => AtDop(dop, () => new Tensor<float>(new[] { engine.TensorMean(x) }, new[] { 1 }))[0];
+        float MeanAll(int dop) => AtDop(dop, () => engine.ReduceMean(x, new[] { 0, 1 }, keepDims: false))[0];
+        Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(Sum(1)), TestHelpers.MathCompat.SingleToInt32Bits(Sum(16)));
+        Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(Mean(1)), TestHelpers.MathCompat.SingleToInt32Bits(Mean(16)));
+        Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(Mean(1)), TestHelpers.MathCompat.SingleToInt32Bits(MeanAll(16)));
     }
 }

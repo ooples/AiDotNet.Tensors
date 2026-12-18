@@ -142,8 +142,8 @@ internal sealed class PersistentParallelExecutor
         public int Pending;
         /// <summary>
         /// Plain mode: the workers this dispatch woke were parked, not spinning, so their chunks wait out an OS wake-up.
-        /// Every participant then takes the unstarted chunks of the others as soon as its own set is done, rather than
-        /// the dispatcher alone after the steal grace.
+        /// The dispatcher then takes the unstarted chunks of the others as soon as its own set is done, without the
+        /// steal grace. (A worker always does, see <see cref="JoinDispatch"/>.)
         /// </summary>
         public bool StealEagerly;
 
@@ -1034,8 +1034,13 @@ internal sealed class PersistentParallelExecutor
             // before the chunk counts as finished.
             TestWorkerStartDelay?.Invoke(slot);
             _ = RunSet(in job, slot + 1, publish: true);
-            if (job.StealEagerly)
-                StealUnstarted(in job, slot + 1);
+            // Then the unstarted chunks of the others, warm team or not. A worker held back by the OS (another process
+            // on its core, an efficiency core, a late wake-up) otherwise kept its chunks until the dispatcher's grace ran
+            // out, and the dispatcher then ran them all alone: on a 28-thread hybrid laptop a full-width dispatch of 28
+            // empty chunks took ~100 us (5 us with this), and a [4096, 4096] row sum ran seven of its 28 chunks in a
+            // row on the dispatching thread (1.16 ms; 0.49 ms with this and finer chunks). A chunk still runs once:
+            // stealing claims on the owner's cursor, as the owner does, so a busy owner loses only chunks it has not started.
+            StealUnstarted(in job, slot + 1);
             return false;
         }
         lastJobId = job.Id;

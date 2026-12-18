@@ -9004,48 +9004,8 @@ public partial class CpuEngine : ITensorLevelEngine
             int baseOffset = tensor._storageOffset;
             int length = tensor.Length;
             float result;
-
-            // Compute numChunks purely from length so chunk boundaries (and therefore
-            // FP summation order) are deterministic regardless of MaxDegreeOfParallelism.
-            // Concurrency is limited separately by the LightweightParallel executor's
-            // fixed thread pool; chunks exceeding the thread count are simply queued.
-            int numChunks = length >= 200_000 ? Math.Max(2, length / 50_000) : 1;
-            if (numChunks >= 2 && CpuParallelSettings.MaxDegreeOfParallelism > 1)
-            {
-                var handle = System.Runtime.InteropServices.GCHandle.Alloc(fArr, System.Runtime.InteropServices.GCHandleType.Pinned);
-                try
-                {
-                    float* p = (float*)handle.AddrOfPinnedObject() + baseOffset;
-                    int chunkSize = (length + numChunks - 1) / numChunks;
-                    chunkSize = (chunkSize + 31) & ~31; // Align to 32 floats for AVX
-                    float[] partials = new float[numChunks];
-
-                    CpuParallelSettings.LightweightParallel(numChunks, chunk =>
-                    {
-                        int start = chunk * chunkSize;
-                        int count = Math.Min(chunkSize, length - start);
-                        if (count > 0)
-                        {
-                            partials[chunk] = SimdKernels.SumUnsafe(p + start, count);
-                        }
-                    });
-
-                    result = 0f;
-                    for (int c = 0; c < numChunks; c++)
-                        result += partials[c];
-                }
-                finally
-                {
-                    handle.Free();
-                }
-            }
-            else
-            {
-                fixed (float* ptr = fArr)
-                {
-                    result = SimdKernels.SumUnsafe(ptr + baseOffset, length);
-                }
-            }
+            fixed (float* ptr = fArr)
+                result = SumFloatFixedChunks(ptr + baseOffset, length);
             return Unsafe.As<float, T>(ref result);
         }
 
@@ -9084,15 +9044,11 @@ public partial class CpuEngine : ITensorLevelEngine
 
     internal static void ReduceSum2DRows(float[] src, float[] dst, int rows, int cols)
     {
+        // Rows of more than one tree segment: every (row, segment) in parallel (the same bits, as the segments depend
+        // only on the length).
+        if (cols > Simd.SimdKernels.FixedTreeSegment) { SumLongRows(src, dst, rows, cols, 1f, mean: false); return; }
         // Chunks of rows, about four per thread: a delegate call per row cost more than a short row's sum. The loop
         // lives in a static method so its arrays are locals (a closure's captured fields kept the JIT from hoisting).
-        // Fewer long rows than threads: split each row into the tree's fixed segments across threads instead (the same
-        // bits, as the segments depend only on the length).
-        if (rows < CpuParallelSettings.MaxDegreeOfParallelism && cols >= 2 * Simd.SimdKernels.FixedTreeSegment)
-        {
-            SumLongRows(src, dst, rows, cols);
-            return;
-        }
         int chunks = WorkChunks(rows, (long)rows * cols);
         if (chunks <= 1) { SumRows(src, dst, cols, 0, rows); return; }
         int perChunk = (rows + chunks - 1) / chunks;
@@ -9100,11 +9056,99 @@ public partial class CpuEngine : ITensorLevelEngine
             chunk => SumRows(src, dst, cols, chunk * perChunk, Math.Min(rows, (chunk + 1) * perChunk)), deterministicSafe: true);
     }
 
-    private static unsafe void SumLongRows(float[] src, float[] dst, int rows, int cols)
+    // Rows longer than SimdKernels.FixedTreeSegment: every (row, segment) block sum of the float tree runs in parallel
+    // (a [1, 16M] row ran on one thread, and FixedTreeSumParallel split only rows fewer than the threads), then each
+    // row adds its segment sums in order in double and rounds once, as SimdKernels.FixedTreeSum does, so the bits do
+    // not depend on the thread count. A mean scales the row sum by inv afterwards, as the short-row path does.
+    private static unsafe void SumLongRows([ReadOnlyOperand] float[] src, float[] dst, int rows, int cols, float inv, bool mean)
+    {
+        const int seg = Simd.SimdKernels.FixedTreeSegment;
+        int segs = (cols + seg - 1) / seg;
+        int units = checked(rows * segs);
+        var partials = new double[units];
+        long work = (long)rows * cols;
+        int chunks = WorkChunks(units, work), perChunk = (units + chunks - 1) / chunks;
+        if (chunks <= 1) SumRowSegments(src, partials, cols, segs, 0, units);
+        else
+            CpuParallelSettings.ParallelForOrSerial(0, chunks, work,
+                chunk => SumRowSegments(src, partials, cols, segs, chunk * perChunk, Math.Min(units, (chunk + 1) * perChunk)), deterministicSafe: true);
+        for (int r = 0; r < rows; r++)
+        {
+            double total = 0.0;
+            for (int k = r * segs, end = k + segs; k < end; k++) total += partials[k];
+            float sum = (float)total;
+            dst[r] = mean ? sum * inv : sum;
+        }
+    }
+
+    // Block sums of the float tree for the (row, segment) units [u0, u1).
+    private static unsafe void SumRowSegments([ReadOnlyOperand] float[] src, double[] partials, int cols, int segs, int u0, int u1)
+    {
+        const int seg = Simd.SimdKernels.FixedTreeSegment;
+        fixed (float* pSrc = src)
+        {
+            for (int u = u0; u < u1; u++)
+            {
+                int r = u / segs, start = (u - r * segs) * seg;
+                partials[u] = Simd.SimdKernels.FixedTreeBlock(pSrc + (long)r * cols + start, Math.Min(seg, cols - start));
+            }
+        }
+    }
+
+    // Row maxima of rows longer than SimdKernels.FixedTreeSegment: every (row, segment) maximum in parallel, then each
+    // row takes its segments' maxima in segment order by the scan's rule (greater, or the first NaN). That is the
+    // whole row's scan result bit for bit: the first NaN if there is one, else the first of the equal maxima.
+    private static unsafe void MaxLongRows([ReadOnlyOperand] float[] src, float[] dst, int rows, int cols)
+    {
+        int segs = (cols + Simd.SimdKernels.FixedTreeSegment - 1) / Simd.SimdKernels.FixedTreeSegment;
+        int units = checked(rows * segs);
+        var partials = new float[units];
+        long work = (long)rows * cols;
+        int chunks = WorkChunks(units, work), perChunk = (units + chunks - 1) / chunks;
+        if (chunks <= 1) MaxRowSegments(src, partials, cols, segs, 0, units);
+        else
+            CpuParallelSettings.ParallelForOrSerial(0, chunks, work,
+                chunk => MaxRowSegments(src, partials, cols, segs, chunk * perChunk, Math.Min(units, (chunk + 1) * perChunk)), deterministicSafe: true);
+        for (int r = 0; r < rows; r++)
+        {
+            float held = float.NegativeInfinity;
+            for (int k = r * segs, end = k + segs; k < end; k++)
+            {
+                float v = partials[k];
+                if (v > held || (float.IsNaN(v) && !float.IsNaN(held))) held = v;
+            }
+            dst[r] = held;
+        }
+    }
+
+    private static unsafe void MaxRowSegments([ReadOnlyOperand] float[] src, float[] partials, int cols, int segs, int u0, int u1)
     {
         fixed (float* pSrc = src)
-            for (int r = 0; r < rows; r++)
-                dst[r] = Simd.SimdKernels.FixedTreeSumParallel(pSrc + (long)r * cols, cols);
+        {
+            for (int u = u0; u < u1; u++)
+            {
+                int r = u / segs, start = (u - r * segs) * Simd.SimdKernels.FixedTreeSegment;
+                partials[u] = Simd.SimdKernels.MaxRowFloatUnsafe(pSrc + r * cols + start, Math.Min(Simd.SimdKernels.FixedTreeSegment, cols - start));
+            }
+        }
+    }
+
+    // Column maxima over the axis for the (outer, block) units [u0, u1) of a values-only ReduceMax (see
+    // TryReduceMaxValuesDense): per outer index, one contiguous inner range scanned in axis order.
+    private static unsafe void MaxUnits([ReadOnlyOperand] float[] src, float[] dst, int inner, int axisSize, int blocks, int block, long u0, long u1)
+    {
+        fixed (float* pSrc = src)
+        fixed (float* pDst = dst)
+        {
+            for (long u = u0; u < u1;)
+            {
+                int o = (int)(u / blocks);
+                long uEnd = Math.Min(u1, (long)(o + 1) * blocks);
+                int j0 = (int)(u - (long)o * blocks) * block, j1 = (int)Math.Min(inner, (uEnd - (long)o * blocks) * block);
+                Simd.AxisReductionKernels.MaxColumns(pSrc + o * axisSize * inner + j0, inner, axisSize, pDst + o * inner + j0, j1 - j0, float.NegativeInfinity);
+                u = uEnd;
+            }
+        }
     }
 
     private static unsafe void SumRows(float[] src, float[] dst, int cols, int r0, int r1)
@@ -9121,13 +9165,13 @@ public partial class CpuEngine : ITensorLevelEngine
 
     private static void ReduceSum2DColumns(float[] src, float[] dst, int rows, int cols)
     {
-        // Contiguous column ranges, about four per thread (the whole width on one thread), each accumulated row by row.
-        int chunks = (int)Math.Min(WorkChunks(cols, (long)rows * cols), (cols + ReductionMinParallelBlock - 1) / ReductionMinParallelBlock);
+        // Contiguous column ranges of whole 128-byte units, about four per thread (the whole width on one thread), each
+        // accumulated row by row.
+        int chunks = ColumnChunks(cols, (long)rows * cols, ColumnUnitFloats, out int width);
         if (chunks <= 1) { AccumulateAxisRows(src, 0, cols, rows, dst, 0, cols); return; }
-        int perChunk = (cols + chunks - 1) / chunks;
         CpuParallelSettings.ParallelForOrSerial(0, chunks, (long)rows * cols, chunk =>
         {
-            int c0 = chunk * perChunk, c1 = Math.Min(cols, c0 + perChunk);
+            int c0 = chunk * width, c1 = Math.Min(cols, c0 + width);
             if (c1 > c0) AccumulateAxisRows(src, c0, cols, rows, dst, c0, c1 - c0);
         }, deterministicSafe: true);
     }
@@ -9138,8 +9182,16 @@ public partial class CpuEngine : ITensorLevelEngine
     /// most <see cref="AxisAccumulateRange"/> elements: long contiguous reads instead of narrow strided ones (a
     /// 64-column block walked a new page per row), with the accumulator range kept in L1.
     /// </summary>
-    private static void AccumulateAxisRows([ReadOnlyOperand] float[] src, int srcBase, int stride, int count, float[] dst, int dstBase, int length)
+    private static unsafe void AccumulateAxisRows([ReadOnlyOperand] float[] src, int srcBase, int stride, int count, float[] dst, int dstBase, int length)
     {
+        if (length <= NarrowAxisRange)
+        {
+            // A thread's narrow column range: the sums stay in registers for the whole axis.
+            fixed (float* pSrc = src)
+            fixed (float* pDst = dst)
+                Simd.AxisReductionKernels.SumColumns(pSrc + srcBase, stride, count, pDst + dstBase, length);
+            return;
+        }
         for (int j0 = 0; j0 < length; j0 += AxisAccumulateRange)
         {
             int len = Math.Min(AxisAccumulateRange, length - j0);
@@ -9161,6 +9213,62 @@ public partial class CpuEngine : ITensorLevelEngine
             chunk => SumRows(src, dst, cols, chunk * perChunk, Math.Min(rows, (chunk + 1) * perChunk)), deterministicSafe: true);
     }
 
+    // Row maxima of rows longer than SimdKernels.FixedTreeSegment: every (row, segment) maximum in parallel, then each
+    // row takes its segments' maxima in segment order by the scan's rule (greater, or the first NaN). That is the
+    // whole row's scan result bit for bit: the first NaN if there is one, else the first of the equal maxima.
+    private static unsafe void MaxLongRows([ReadOnlyOperand] double[] src, double[] dst, int rows, int cols)
+    {
+        int segs = (cols + Simd.SimdKernels.FixedTreeSegment - 1) / Simd.SimdKernels.FixedTreeSegment;
+        int units = checked(rows * segs);
+        var partials = new double[units];
+        long work = (long)rows * cols;
+        int chunks = WorkChunks(units, work), perChunk = (units + chunks - 1) / chunks;
+        if (chunks <= 1) MaxRowSegments(src, partials, cols, segs, 0, units);
+        else
+            CpuParallelSettings.ParallelForOrSerial(0, chunks, work,
+                chunk => MaxRowSegments(src, partials, cols, segs, chunk * perChunk, Math.Min(units, (chunk + 1) * perChunk)), deterministicSafe: true);
+        for (int r = 0; r < rows; r++)
+        {
+            double held = double.NegativeInfinity;
+            for (int k = r * segs, end = k + segs; k < end; k++)
+            {
+                double v = partials[k];
+                if (v > held || (double.IsNaN(v) && !double.IsNaN(held))) held = v;
+            }
+            dst[r] = held;
+        }
+    }
+
+    private static unsafe void MaxRowSegments([ReadOnlyOperand] double[] src, double[] partials, int cols, int segs, int u0, int u1)
+    {
+        fixed (double* pSrc = src)
+        {
+            for (int u = u0; u < u1; u++)
+            {
+                int r = u / segs, start = (u - r * segs) * Simd.SimdKernels.FixedTreeSegment;
+                partials[u] = Simd.SimdKernels.MaxRowDoubleUnsafe(pSrc + r * cols + start, Math.Min(Simd.SimdKernels.FixedTreeSegment, cols - start));
+            }
+        }
+    }
+
+    // Column maxima over the axis for the (outer, block) units [u0, u1) of a values-only ReduceMax (see
+    // TryReduceMaxValuesDense): per outer index, one contiguous inner range scanned in axis order.
+    private static unsafe void MaxUnits([ReadOnlyOperand] double[] src, double[] dst, int inner, int axisSize, int blocks, int block, long u0, long u1)
+    {
+        fixed (double* pSrc = src)
+        fixed (double* pDst = dst)
+        {
+            for (long u = u0; u < u1;)
+            {
+                int o = (int)(u / blocks);
+                long uEnd = Math.Min(u1, (long)(o + 1) * blocks);
+                int j0 = (int)(u - (long)o * blocks) * block, j1 = (int)Math.Min(inner, (uEnd - (long)o * blocks) * block);
+                Simd.AxisReductionKernels.MaxColumns(pSrc + o * axisSize * inner + j0, inner, axisSize, pDst + o * inner + j0, j1 - j0, double.NegativeInfinity);
+                u = uEnd;
+            }
+        }
+    }
+
     private static unsafe void SumRows(double[] src, double[] dst, int cols, int r0, int r1)
     {
         fixed (double* pSrc = src)
@@ -9175,13 +9283,13 @@ public partial class CpuEngine : ITensorLevelEngine
 
     private static void ReduceSum2DColumns(double[] src, double[] dst, int rows, int cols)
     {
-        // Contiguous column ranges, about four per thread (the whole width on one thread), each accumulated row by row.
-        int chunks = (int)Math.Min(WorkChunks(cols, (long)rows * cols), (cols + ReductionMinParallelBlock - 1) / ReductionMinParallelBlock);
+        // Contiguous column ranges of whole 128-byte units, about four per thread (the whole width on one thread), each
+        // accumulated row by row.
+        int chunks = ColumnChunks(cols, (long)rows * cols, ColumnUnitDoubles, out int width);
         if (chunks <= 1) { AccumulateAxisRows(src, 0, cols, rows, dst, 0, cols); return; }
-        int perChunk = (cols + chunks - 1) / chunks;
         CpuParallelSettings.ParallelForOrSerial(0, chunks, (long)rows * cols, chunk =>
         {
-            int c0 = chunk * perChunk, c1 = Math.Min(cols, c0 + perChunk);
+            int c0 = chunk * width, c1 = Math.Min(cols, c0 + width);
             if (c1 > c0) AccumulateAxisRows(src, c0, cols, rows, dst, c0, c1 - c0);
         }, deterministicSafe: true);
     }
@@ -9192,8 +9300,16 @@ public partial class CpuEngine : ITensorLevelEngine
     /// most <see cref="AxisAccumulateRange"/> elements: long contiguous reads instead of narrow strided ones (a
     /// 64-column block walked a new page per row), with the accumulator range kept in L1.
     /// </summary>
-    private static void AccumulateAxisRows([ReadOnlyOperand] double[] src, int srcBase, int stride, int count, double[] dst, int dstBase, int length)
+    private static unsafe void AccumulateAxisRows([ReadOnlyOperand] double[] src, int srcBase, int stride, int count, double[] dst, int dstBase, int length)
     {
+        if (length <= NarrowAxisRange)
+        {
+            // A thread's narrow column range: the sums stay in registers for the whole axis.
+            fixed (double* pSrc = src)
+            fixed (double* pDst = dst)
+                Simd.AxisReductionKernels.SumColumns(pSrc + srcBase, stride, count, pDst + dstBase, length);
+            return;
+        }
         for (int j0 = 0; j0 < length; j0 += AxisAccumulateRange)
         {
             int len = Math.Min(AxisAccumulateRange, length - j0);
@@ -9206,6 +9322,24 @@ public partial class CpuEngine : ITensorLevelEngine
 
     // Column range per accumulation pass in AccumulateAxisRows: 8-16 KB of accumulator.
     private const int AxisAccumulateRange = 2048;
+
+    // Column ranges up to this wide are reduced with the column sums in registers (AxisReductionKernels).
+    private const int NarrowAxisRange = 256;
+
+    // The column unit a column reduction splits on: 128 bytes (two cache lines) of each row.
+    private const int ColumnUnitFloats = 32;
+    private const int ColumnUnitDoubles = 16;
+
+    // Column ranges for a reduction over rows: whole units of `unit` columns, about four ranges per thread. Ranges of
+    // at least 256 columns left a [24576, 1024] column sum four ranges, so four threads, at any thread count (9.8 ms at
+    // 28 threads against PyTorch's 2.6 ms); each column is still summed by one thread in row order.
+    private static int ColumnChunks(int cols, long work, int unit, out int width)
+    {
+        int units = (cols + unit - 1) / unit;
+        int chunks = WorkChunks(units, work);
+        width = (int)Math.Min(cols, (long)((units + chunks - 1) / chunks) * unit);
+        return width == 0 ? 1 : (cols + width - 1) / width;
+    }
 
     /// <inheritdoc/>
     public virtual Tensor<T> ReduceSum<T>(Tensor<T> tensor, int[]? axes = null, bool keepDims = false)
@@ -9575,6 +9709,34 @@ public partial class CpuEngine : ITensorLevelEngine
     private delegate double DoubleSpanReductionKernel(ReadOnlySpan<double> data);
 
     /// <summary>
+    /// A float full sum (TensorSum, TensorMean) in chunks fixed by the length alone, ~50K elements aligned to 32, run
+    /// in parallel and added in chunk order, so the bits do not depend on the thread count. One thread runs the same
+    /// chunks: it used to sum the whole array in SumUnsafe's split instead (16 chunks, or fewer on a smaller host),
+    /// so a sum changed with MaxDegreeOfParallelism, and TensorMean used that split at any thread count (16 of 28
+    /// threads busy).
+    /// </summary>
+    private static unsafe float SumFloatFixedChunks([ReadOnlyOperand] float* data, int length)
+    {
+        int numChunks = length >= 200_000 ? Math.Max(2, length / 50_000) : 1;
+        if (numChunks < 2)
+            return SimdKernels.SumUnsafe(data, length);
+        int chunkSize = ((length + numChunks - 1) / numChunks + 31) & ~31; // aligned to 32 floats for AVX
+        float[] partials = new float[numChunks];
+        IntPtr pData = (IntPtr)data;
+        CpuParallelSettings.ParallelForOrSerial(0, numChunks, length, chunk =>
+        {
+            int start = chunk * chunkSize;
+            int count = Math.Min(chunkSize, length - start);
+            if (count > 0)
+                partials[chunk] = SimdKernels.SumUnsafe((float*)pData + start, count);
+        }, deterministicSafe: true);
+        float result = 0f;
+        for (int c = 0; c < numChunks; c++)
+            result += partials[c];
+        return result;
+    }
+
+    /// <summary>
     /// Chunk size for <see cref="ParallelReduceDouble"/>. Fixed, so chunk boundaries and therefore the
     /// floating-point combine order depend only on the length, never on the thread count.
     /// </summary>
@@ -9665,13 +9827,13 @@ public partial class CpuEngine : ITensorLevelEngine
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (tensor.Length == 0) throw new ArgumentException("Cannot compute mean of empty tensor.", nameof(tensor));
 
-        // Float fast path: direct Pin + SumUnsafe (avoids TensorSum's GCHandle overhead)
+        // Float fast path: TensorSum's fixed chunks over the pinned data, then divide.
         if (typeof(T) == typeof(float) && tensor.IsContiguous)
         {
             using var tensorDataKeep18 = new KeepAliveScope(tensor);
             var mem = AsFloatReadOnlyMemory(tensor.ReadOnlyDataUnmarked);
             using var pin = mem.Pin();
-            float fSum = SimdKernels.SumUnsafe((float*)pin.Pointer, tensor.Length);
+            float fSum = SumFloatFixedChunks((float*)pin.Pointer, tensor.Length);
             float result = fSum / tensor.Length;
             return Unsafe.As<float, T>(ref result);
         }
@@ -36490,8 +36652,53 @@ public partial class CpuEngine : ITensorLevelEngine
                 }
                 return fastResult;
             }
+            if (axis >= 0 && axis < input.Rank - 1 && input._shape[axis] > 0)
+            {
+                // Values only over a leading axis: the column maxima in registers over (outer, block) units, as the
+                // mean does. The indexed path scanned every element in a scalar loop to record indices nobody asked
+                // for (a [4096, 4096] max over axis 0: 47 ms on one thread, 10 ms on 28).
+                var outShape = GetReductionOutputShape(input._shape, new[] { axis }, keepDims);
+                var dstArr = RentLiveWritableOutput<T>(outShape, out var fastResult);
+                using var keepDst = new KeepAliveScope(fastResult);
+                using var srcLease = input.LeaseReadMemory();
+                ReduceMaxValuesDense(ReadOnlyKernelArray.Of(srcLease.Memory), dstArr, input._shape, axis);
+                return fastResult;
+            }
         }
         return ReduceMax(input, axes ?? Array.Empty<int>(), keepDims, out _);
+    }
+
+    // Values-only maximum over a leading axis of a dense float/double tensor (inner > 1), fanned out over (outer, inner
+    // column block) units like TryReduceMeanSingleAxisDense. Each column is scanned in axis order by the scalar rule,
+    // so the values are the indexed path's bit for bit, at any thread count.
+    private static void ReduceMaxValuesDense<T>([ReadOnlyOperand] T[] data, T[] outData, int[] shape, int axis)
+    {
+        int outer = 1, inner = 1, axisSize = shape[axis];
+        for (int d = 0; d < axis; d++) outer *= shape[d];
+        for (int d = axis + 1; d < shape.Length; d++) inner *= shape[d];
+        if (outer == 0 || inner == 0) return;
+        int block = ReductionInnerBlock(outer, inner);
+        int blocks = (inner + block - 1) / block;
+        long units = (long)outer * blocks;
+        long work = (long)outer * axisSize * inner;
+        int chunks = WorkChunks(units, work);
+        long perChunk = (units + chunks - 1) / chunks;
+        if (typeof(T) == typeof(float))
+        {
+            var src = (float[])(object)data; var dst = (float[])(object)outData;
+            if (chunks <= 1) { MaxUnits(src, dst, inner, axisSize, blocks, block, 0, units); return; }
+            CpuParallelSettings.ParallelForOrSerial(0, chunks, work, chunk =>
+                MaxUnits(src, dst, inner, axisSize, blocks, block, chunk * perChunk, Math.Min(units, (chunk + 1) * perChunk)),
+                deterministicSafe: true);
+        }
+        else
+        {
+            var src = (double[])(object)data; var dst = (double[])(object)outData;
+            if (chunks <= 1) { MaxUnits(src, dst, inner, axisSize, blocks, block, 0, units); return; }
+            CpuParallelSettings.ParallelForOrSerial(0, chunks, work, chunk =>
+                MaxUnits(src, dst, inner, axisSize, blocks, block, chunk * perChunk, Math.Min(units, (chunk + 1) * perChunk)),
+                deterministicSafe: true);
+        }
     }
 
     /// <inheritdoc/>
@@ -36643,21 +36850,23 @@ public partial class CpuEngine : ITensorLevelEngine
     // Inner-axis block a ReduceMean work unit covers (see TryReduceMeanSingleAxisDense).
     private const int ReduceMeanInnerBlock = 64;
 
-    // Inner columns per work unit on several threads: enough blocks per outer index for about four units per thread,
-    // but never narrower than ReductionMinParallelBlock columns. Every unit re-walks the whole axis, one row segment per
-    // page of input, so narrow blocks (16 columns: 64 bytes per page touched) ran SLOWER on 64 threads than one thread's
-    // single pass. On one thread: 64. Each column is still summed / scanned in axis order, so the result does not
-    // depend on the block.
+    // Inner columns per work unit on several threads: enough blocks per outer index for about four units per thread, in
+    // whole multiples of ReductionMinParallelBlock columns (128 bytes of float). A unit re-walks the whole axis, so a
+    // narrow one reads a short segment of each row; with the column sums held in registers (AxisReductionKernels) a
+    // 32-column unit is still bandwidth-bound, while the old 256-column floor left a [4096, 4096] column mean 16 units
+    // (16 threads) and a [24576, 1024] one 4. On one thread: 64. Each column is still summed / scanned in axis order,
+    // so the result does not depend on the block.
     private static int ReductionInnerBlock(int outer, int inner)
     {
         int dop = CpuParallelSettings.MaxDegreeOfParallelism;
         if (dop <= 1) return ReduceMeanInnerBlock;
         long perOuter = Math.Max(1, (4L * dop + outer - 1) / outer);
-        long block = Math.Max(ReductionMinParallelBlock, (inner + perOuter - 1) / perOuter);
+        long block = (inner + perOuter - 1) / perOuter;
+        block = Math.Max(1, (block + ReductionMinParallelBlock - 1) / ReductionMinParallelBlock) * ReductionMinParallelBlock;
         return (int)Math.Max(1, Math.Min(block, inner));
     }
 
-    private const int ReductionMinParallelBlock = 256;
+    private const int ReductionMinParallelBlock = 32;
 
     // Work chunks for a loop of `units` independent items costing `work` elements in all: about four per thread, but
     // none smaller than ReductionMinChunkWork elements (a [6144, 32] row sum split 256 ways took 182 us against 107 us
@@ -36704,6 +36913,12 @@ public partial class CpuEngine : ITensorLevelEngine
 
     private static unsafe void ReduceMaxLastAxisValuesOnly<T>([ReadOnlyOperand] T[] data, T[] outData, int outer, int axisSize)
     {
+        if (axisSize > Simd.SimdKernels.FixedTreeSegment)
+        {
+            if (typeof(T) == typeof(float)) MaxLongRows((float[])(object)data, (float[])(object)outData, outer, axisSize);
+            else MaxLongRows((double[])(object)data, (double[])(object)outData, outer, axisSize);
+            return;
+        }
         long work = (long)outer * axisSize;
         int chunks = WorkChunks(outer, work);
         int perChunk = (outer + chunks - 1) / chunks;
@@ -36919,6 +37134,11 @@ public partial class CpuEngine : ITensorLevelEngine
                 var src = (float[])(object)data;
                 var dst = (float[])(object)outData;
                 float inv = 1.0f / axisSize;
+                if (axisSize > Simd.SimdKernels.FixedTreeSegment)
+                {
+                    SumLongRows(src, dst, outer, axisSize, inv, mean: true);
+                    return true;
+                }
                 if (rowChunks <= 1)
                 {
                     fixed (float* pSrc = src)
@@ -37138,10 +37358,11 @@ public partial class CpuEngine : ITensorLevelEngine
                     using var inputDataKeep33 = new KeepAliveScope(input);
                     var mem = AsFloatReadOnlyMemory(input.ReadOnlyDataUnmarked);
                     using var pin = mem.Pin();
-                    // A rank-one mean is a last-axis mean: the fixed tree, as the axis path (see the double case).
+                    // A rank-one mean is a last-axis mean: the fixed tree, as the axis path (see the double case), its
+                    // segments in parallel. Any other full mean is TensorMean's sum, in chunks fixed by the length.
                     float fSum = input.Rank == 1
-                        ? SimdKernels.FixedTreeSum((float*)pin.Pointer, input.Length)
-                        : SimdKernels.SumUnsafe((float*)pin.Pointer, input.Length);
+                        ? SimdKernels.FixedTreeSumParallel((float*)pin.Pointer, input.Length)
+                        : SumFloatFixedChunks((float*)pin.Pointer, input.Length);
                     float fMean = fSum / input.Length;
                     var scalarResult = AutoTensorCache.RentOrAllocate<T>(FullReductionShape(input.Rank, keepDims));
                     ((float[])(object)scalarResult.GetDataArrayUnmarked())[0] = fMean;

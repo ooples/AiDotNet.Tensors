@@ -9774,7 +9774,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         internal const int FixedTreeSegment = 1 << 16;
 
         [MethodImpl(HotInline)]
-        private static unsafe double FixedTreeBlock([ReadOnlyOperand] float* data, int length)
+        internal static unsafe double FixedTreeBlock([ReadOnlyOperand] float* data, int length)
         {
 #if NET5_0_OR_GREATER
             if (Avx.IsSupported) return FixedTreeBlockAvx(data, length);
