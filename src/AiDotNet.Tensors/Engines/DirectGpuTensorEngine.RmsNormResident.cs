@@ -40,17 +40,17 @@ public partial class DirectGpuTensorEngine
             output.EnsureOwnedForDeviceWrite();
             capturedRms?.EnsureOwnedForDeviceWrite();
 
-            using var sourceInput = ResidentStepActive
+            using var sourceInput = new QueuedLease(backend, ResidentStepActive
                 ? GetResidentOrPersistentInputBuffer(backend, input)
-                : GetOrAllocateContiguousInputBuffer(backend, input);
-            using var sourceGamma = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.Weights);
+                : GetOrAllocateContiguousInputBuffer(backend, input));
+            using var sourceGamma = new QueuedLease(backend, GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.Weights));
             var outBuf = GetOrCreateResidentBuffer(backend, output, input.Length, fullyWritten: true);
 
             if (capturedRms is not null)
             {
                 var rmsBuf = GetOrCreateResidentBuffer(backend, capturedRms, outerSize, fullyWritten: true);
-                using var savedInput = SnapshotWeightNormAlias(backend, sourceInput.Buffer, input.Length, outBuf, rmsBuf);
-                using var savedGamma = SnapshotWeightNormAlias(backend, sourceGamma.Buffer, gamma.Length, outBuf, rmsBuf);
+                using var savedInput = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceInput.Buffer, input.Length, outBuf, rmsBuf));
+                using var savedGamma = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceGamma.Buffer, gamma.Length, outBuf, rmsBuf));
                 backend.RmsNorm(savedInput.Buffer, outBuf, savedGamma.Buffer, rmsBuf, outerSize, normSize, (float)epsilon);
                 ResidentSyncCheck("RMSNorm");
                 output.IncrementVersion();
@@ -60,9 +60,9 @@ public partial class DirectGpuTensorEngine
             }
             else
             {
-                using var scratchRms = AllocateTransientScratch(backend, outerSize, fullyWritten: true);
-                using var savedInput = SnapshotWeightNormAlias(backend, sourceInput.Buffer, input.Length, outBuf, scratchRms.Buffer);
-                using var savedGamma = SnapshotWeightNormAlias(backend, sourceGamma.Buffer, gamma.Length, outBuf, scratchRms.Buffer);
+                using var scratchRms = new QueuedLease(backend, AllocateTransientScratch(backend, outerSize, fullyWritten: true));
+                using var savedInput = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceInput.Buffer, input.Length, outBuf, scratchRms.Buffer));
+                using var savedGamma = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceGamma.Buffer, gamma.Length, outBuf, scratchRms.Buffer));
                 backend.RmsNorm(savedInput.Buffer, outBuf, savedGamma.Buffer, scratchRms.Buffer, outerSize, normSize, (float)epsilon);
                 ResidentSyncCheck("RMSNorm");
                 output.IncrementVersion();
@@ -107,17 +107,17 @@ public partial class DirectGpuTensorEngine
             int outerSize = input.Length / normSize;
             output.EnsureOwnedForDeviceWrite();
 
-            using var sourceInput = ResidentStepActive
+            using var sourceInput = new QueuedLease(backend, ResidentStepActive
                 ? GetResidentOrPersistentInputBuffer(backend, input)
-                : GetOrAllocateContiguousInputBuffer(backend, input);
-            using var sourceGamma = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.Weights);
-            using var sourceBeta = GetWeightBufferPreferResident(backend, beta, PersistentTensorRole.Biases);
+                : GetOrAllocateContiguousInputBuffer(backend, input));
+            using var sourceGamma = new QueuedLease(backend, GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.Weights));
+            using var sourceBeta = new QueuedLease(backend, GetWeightBufferPreferResident(backend, beta, PersistentTensorRole.Biases));
             var outBuf = GetOrCreateResidentBuffer(backend, output, input.Length, fullyWritten: true);
-            using var scratchMean = AllocateTransientScratch(backend, outerSize, fullyWritten: true);
-            using var scratchInvStd = AllocateTransientScratch(backend, outerSize, fullyWritten: true);
-            using var savedInput = SnapshotWeightNormAlias(backend, sourceInput.Buffer, input.Length, outBuf, scratchMean.Buffer);
-            using var savedGamma = SnapshotWeightNormAlias(backend, sourceGamma.Buffer, gamma.Length, outBuf, scratchMean.Buffer);
-            using var savedBeta = SnapshotWeightNormAlias(backend, sourceBeta.Buffer, beta.Length, outBuf, scratchMean.Buffer);
+            using var scratchMean = new QueuedLease(backend, AllocateTransientScratch(backend, outerSize, fullyWritten: true));
+            using var scratchInvStd = new QueuedLease(backend, AllocateTransientScratch(backend, outerSize, fullyWritten: true));
+            using var savedInput = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceInput.Buffer, input.Length, outBuf, scratchMean.Buffer));
+            using var savedGamma = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceGamma.Buffer, gamma.Length, outBuf, scratchMean.Buffer));
+            using var savedBeta = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceBeta.Buffer, beta.Length, outBuf, scratchMean.Buffer));
 
             backend.LayerNorm(
                 savedInput.Buffer,
@@ -169,12 +169,12 @@ public partial class DirectGpuTensorEngine
         {
             int outerSize = output.Length / features;
             gradInput.EnsureOwnedForDeviceWrite();
-            using var gBuf = ResidentStepActive
+            using var gBuf = new QueuedLease(backend, ResidentStepActive
                 ? GetResidentOrPersistentInputBuffer(backend, gradOutput)
-                : GetOrAllocateContiguousInputBuffer(backend, gradOutput);
-            using var oBuf = ResidentStepActive
+                : GetOrAllocateContiguousInputBuffer(backend, gradOutput));
+            using var oBuf = new QueuedLease(backend, ResidentStepActive
                 ? GetResidentOrPersistentInputBuffer(backend, output)
-                : GetOrAllocateContiguousInputBuffer(backend, output);
+                : GetOrAllocateContiguousInputBuffer(backend, output));
             var dstBuf = GetOrCreateResidentBuffer(backend, gradInput, output.Length, fullyWritten: !accumulate);
             if (dstBuf.Handle == System.IntPtr.Zero || dstBuf.Size < output.Length)
                 return false;
@@ -187,13 +187,13 @@ public partial class DirectGpuTensorEngine
             }
             else if (accumulate)
             {
-                using var scratch = AllocateTransientScratch(backend, output.Length, fullyWritten: true);
+                using var scratch = new QueuedLease(backend, AllocateTransientScratch(backend, output.Length, fullyWritten: true));
                 backend.SoftmaxBackward(gBuf.Buffer, oBuf.Buffer, scratch.Buffer, outerSize, features);
                 backend.Add(dstBuf, scratch.Buffer, dstBuf, output.Length);
             }
             else
             {
-                using var scratch = AllocateTransientScratch(backend, output.Length, fullyWritten: true);
+                using var scratch = new QueuedLease(backend, AllocateTransientScratch(backend, output.Length, fullyWritten: true));
                 backend.SoftmaxBackward(gBuf.Buffer, oBuf.Buffer, scratch.Buffer, outerSize, features);
                 backend.Copy(scratch.Buffer, 0, dstBuf, 0, output.Length);
             }
@@ -227,9 +227,9 @@ public partial class DirectGpuTensorEngine
         {
             int len = source.Length;
             destination.EnsureOwnedForDeviceWrite();
-            using var sBuf = ResidentStepActive
+            using var sBuf = new QueuedLease(backend, ResidentStepActive
                 ? GetResidentOrPersistentInputBuffer(backend, source)
-                : GetOrAllocateContiguousInputBuffer(backend, source);
+                : GetOrAllocateContiguousInputBuffer(backend, source));
             var dstBuf = GetOrCreateResidentBuffer(backend, destination, len, fullyWritten: !accumulate);
             if (dstBuf.Handle == System.IntPtr.Zero || dstBuf.Size < len)
                 return false;
@@ -283,12 +283,12 @@ public partial class DirectGpuTensorEngine
 
         try
         {
-            using var gB = GetOrAllocateContiguousInputBuffer(backend, gradOutput);
-            using var xB = GetOrAllocateContiguousInputBuffer(backend, x);
-            using var rB = GetOrAllocateContiguousInputBuffer(backend, residual);
-            using var gamB = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.Weights);
-            using var meanB = GetOrAllocateContiguousInputBuffer(backend, mean);
-            using var invStdB = GetOrAllocateContiguousInputBuffer(backend, invStd);
+            using var gB = new QueuedLease(backend, GetOrAllocateContiguousInputBuffer(backend, gradOutput));
+            using var xB = new QueuedLease(backend, GetOrAllocateContiguousInputBuffer(backend, x));
+            using var rB = new QueuedLease(backend, GetOrAllocateContiguousInputBuffer(backend, residual));
+            using var gamB = new QueuedLease(backend, GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.Weights));
+            using var meanB = new QueuedLease(backend, GetOrAllocateContiguousInputBuffer(backend, mean));
+            using var invStdB = new QueuedLease(backend, GetOrAllocateContiguousInputBuffer(backend, invStd));
             if (gB.Buffer.Handle == System.IntPtr.Zero || xB.Buffer.Handle == System.IntPtr.Zero
                 || rB.Buffer.Handle == System.IntPtr.Zero || gamB.Buffer.Handle == System.IntPtr.Zero
                 || meanB.Buffer.Handle == System.IntPtr.Zero || invStdB.Buffer.Handle == System.IntPtr.Zero)
@@ -296,7 +296,7 @@ public partial class DirectGpuTensorEngine
                 return false;
             }
 
-            using var sumScratch = AllocateTransientScratch(backend, total, fullyWritten: true);
+            using var sumScratch = new QueuedLease(backend, AllocateTransientScratch(backend, total, fullyWritten: true));
             backend.Add(xB.Buffer, rB.Buffer, sumScratch.Buffer, total);
 
             var giT = Tensor<float>.CreateGpuResident((int[])x._shape.Clone(), backend.DeviceType);
@@ -311,13 +311,6 @@ public partial class DirectGpuTensorEngine
             backend.LayerNormBackward(
                 gB.Buffer, sumScratch.Buffer, gamB.Buffer, meanB.Buffer, invStdB.Buffer, giBuf, ggBuf, gbBuf,
                 batchSize, normalizedSize, epsilon);
-            gB.DisposeAfterQueuedUse(backend);
-            xB.DisposeAfterQueuedUse(backend);
-            rB.DisposeAfterQueuedUse(backend);
-            gamB.DisposeAfterQueuedUse(backend);
-            meanB.DisposeAfterQueuedUse(backend);
-            invStdB.DisposeAfterQueuedUse(backend);
-            sumScratch.DisposeAfterQueuedUse(backend);
             ResidentSyncCheck("LayerNormBackwardFromInvStd");
             BindResidentBuffer(giT, giBuf, backend);
             BindResidentBuffer(ggT, ggBuf, backend);
@@ -488,8 +481,8 @@ public partial class DirectGpuTensorEngine
         }
         finally
         {
-            scratchGi.Dispose();
-            scratchGg.Dispose();
+            scratchGi.DisposeAfterQueuedUse(backend);
+            scratchGg.DisposeAfterQueuedUse(backend);
         }
     }
 }

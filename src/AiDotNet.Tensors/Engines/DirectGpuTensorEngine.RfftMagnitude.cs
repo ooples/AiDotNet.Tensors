@@ -20,8 +20,9 @@ public partial class DirectGpuTensorEngine
         shape[shape.Length - 1] = bins;
         var output = rows == 0 ? TensorAllocator.RentUninitialized<T>(shape) : CreateResidentOutput<T>(backend, shape);
         TensorRfftMagnitudeInto(output, input, epsilon);
-        DifferentiableOps.RecordUnary("TensorRfftMagnitude", output, input,
-            BackwardFunctions<T>.RfftMagnitudeBackward, new object[] { epsilon });
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordUnary("TensorRfftMagnitude", output, input,
+                BackwardFunctions<T>.RfftMagnitudeBackward, new object[] { epsilon });
         return output;
     }
 
@@ -35,10 +36,10 @@ public partial class DirectGpuTensorEngine
         RequireRfftDestination(output);
         output.EnsureOwnedForDeviceWrite();
         if (rows == 0) return;
-        using var source = GetRfftInputBuffer(backend, input);
+        using var source = new QueuedLease(backend, GetRfftInputBuffer(backend, input));
         // All input reads finish before the output is written, including actual
         // overlapping input/output views. The spectrum is action-local scratch.
-        using var spectrum = RfftSpectrum(backend, source.Buffer, rows, n, out int stride);
+        using var spectrum = new QueuedLease(backend, RfftSpectrum(backend, source.Buffer, rows, n, out int stride));
         var destination = GetOrCreateResidentBuffer(backend, output, output.Length, fullyWritten: true);
         ((IRfftMagnitudeKernels)backend).RfftMagnitude(spectrum.Buffer, destination, rows, n, stride, deviceEpsilon);
         ResidentSyncCheck("RfftMagnitude");
@@ -58,20 +59,20 @@ public partial class DirectGpuTensorEngine
         RequireRfftDestination(gradInput);
         gradInput.EnsureOwnedForDeviceWrite();
         if (rows == 0) return;
-        using var source = GetRfftInputBuffer(backend, input);
-        using var upstream = GetRfftInputBuffer(backend, gradOutput);
-        using var spectrum = RfftSpectrum(backend, source.Buffer, rows, n, out int stride);
-        using var seed = AllocateTransientScratch(backend, checked(rows * n * 2), fullyWritten: true);
+        using var source = new QueuedLease(backend, GetRfftInputBuffer(backend, input));
+        using var upstream = new QueuedLease(backend, GetRfftInputBuffer(backend, gradOutput));
+        using var spectrum = new QueuedLease(backend, RfftSpectrum(backend, source.Buffer, rows, n, out int stride));
+        using var seed = new QueuedLease(backend, AllocateTransientScratch(backend, checked(rows * n * 2), fullyWritten: true));
         var kernels = (IRfftMagnitudeKernels)backend;
         kernels.RfftMagnitudeSeed(spectrum.Buffer, upstream.Buffer, seed.Buffer, rows, n, stride, deviceEpsilon);
         // Real-input one-sided FFT adjoint: zero-pad the negative bins and
         // take Re(IFFT(seed)). cuFFT is unnormalized; portable inverse is 1/N.
-        using var transformed = AllocateTransientScratch(backend, checked(rows * n * 2), fullyWritten: true);
+        using var transformed = new QueuedLease(backend, AllocateTransientScratch(backend, checked(rows * n * 2), fullyWritten: true));
         float scale;
         var plan = kernels.GetOptimizedRealFftPlan(n, rows, inverse: true);
         if (plan is not null)
         {
-            using var workspace = plan.WorkspaceFloats == 0 ? default : AllocateTransientScratch(backend, plan.WorkspaceFloats, fullyWritten: true);
+            using var workspace = plan.WorkspaceFloats == 0 ? default : new QueuedLease(backend, AllocateTransientScratch(backend, plan.WorkspaceFloats, fullyWritten: true));
             plan.Execute(seed.Buffer, transformed.Buffer, plan.WorkspaceFloats == 0 ? null : workspace.Buffer);
             scale = 1;
         }
@@ -82,14 +83,21 @@ public partial class DirectGpuTensorEngine
         }
         // Resolve a read-modify-write destination only after every primal and
         // upstream read, so in-place VJPs preserve alias semantics.
-        using var old = accumulate ? GetRfftInputBuffer(backend, gradInput) : default;
-        var destination = accumulate ? old.Buffer : GetOrCreateResidentBuffer(backend, gradInput, gradInput.Length, fullyWritten: true);
-        kernels.RfftRealGradient(transformed.Buffer, destination, gradInput.Length, scale, accumulate);
-        ResidentSyncCheck("RfftMagnitudeBackward");
-        gradInput.IncrementVersion();
-        BindResidentBuffer(gradInput, destination, backend);
-        if (accumulate) AdoptAccumulationUpload(gradInput, old, backend);
-        MarkCallerOwnedDestination(gradInput);
+        var old = accumulate ? GetRfftInputBuffer(backend, gradInput) : default;
+        try
+        {
+            var destination = accumulate ? old.Buffer : GetOrCreateResidentBuffer(backend, gradInput, gradInput.Length, fullyWritten: true);
+            kernels.RfftRealGradient(transformed.Buffer, destination, gradInput.Length, scale, accumulate);
+            ResidentSyncCheck("RfftMagnitudeBackward");
+            gradInput.IncrementVersion();
+            BindResidentBuffer(gradInput, destination, backend);
+            if (accumulate) AdoptAccumulationUpload(gradInput, old, backend);
+            MarkCallerOwnedDestination(gradInput);
+        }
+        finally
+        {
+            old.DisposeAfterQueuedUse(backend);
+        }
     }
 
     private IDirectGpuBackend RequireRfftBackend<T>()
@@ -141,13 +149,13 @@ public partial class DirectGpuTensorEngine
         {
             if (plan is not null)
             {
-                using var workspace = plan.WorkspaceFloats == 0 ? default : AllocateTransientScratch(backend, plan.WorkspaceFloats, fullyWritten: true);
+                using var workspace = plan.WorkspaceFloats == 0 ? default : new QueuedLease(backend, AllocateTransientScratch(backend, plan.WorkspaceFloats, fullyWritten: true));
                 plan.Execute(input, spectrum.Buffer, plan.WorkspaceFloats == 0 ? null : workspace.Buffer);
             }
             else
             {
                 int complexLength = checked(rows * n * 2);
-                using var complex = AllocateTransientScratch(backend, complexLength, fullyWritten: true);
+                using var complex = new QueuedLease(backend, AllocateTransientScratch(backend, complexLength, fullyWritten: true));
                 // StridedScatter fills only the real lanes. Reused native storage can hold a prior spectrum.
                 if (backend is IDeviceZeroFill zero) zero.ZeroBuffer(complex.Buffer, complexLength);
                 else backend.Fill(complex.Buffer, 0f, complexLength);
@@ -156,14 +164,14 @@ public partial class DirectGpuTensorEngine
             }
             return spectrum;
         }
-        catch { spectrum.Dispose(); throw; }
+        catch { spectrum.DisposeAfterQueuedUse(backend); throw; }
     }
 
     private static void PortableRfftTransform(IDirectGpuBackend backend, IGpuBuffer input, IGpuBuffer output, int rows, int n, bool inverse)
     {
         int count = checked(rows * n);
-        using var re = AllocateTransientScratch(backend, count, fullyWritten: true);
-        using var im = AllocateTransientScratch(backend, count, fullyWritten: true);
+        using var re = new QueuedLease(backend, AllocateTransientScratch(backend, count, fullyWritten: true));
+        using var im = new QueuedLease(backend, AllocateTransientScratch(backend, count, fullyWritten: true));
         backend.StridedGather(input, re.Buffer, 0, 2, count);
         backend.StridedGather(input, im.Buffer, 1, 2, count);
         if ((n & (n - 1)) != 0)
@@ -175,8 +183,8 @@ public partial class DirectGpuTensorEngine
             backend.StridedScatter(im.Buffer, output, 1, 2, count);
             return;
         }
-        using var outRe = AllocateTransientScratch(backend, count, fullyWritten: true);
-        using var outIm = AllocateTransientScratch(backend, count, fullyWritten: true);
+        using var outRe = new QueuedLease(backend, AllocateTransientScratch(backend, count, fullyWritten: true));
+        using var outIm = new QueuedLease(backend, AllocateTransientScratch(backend, count, fullyWritten: true));
         backend.BatchedFFT(re.Buffer, im.Buffer, outRe.Buffer, outIm.Buffer, rows, n, inverse);
         backend.StridedScatter(outRe.Buffer, output, 0, 2, count);
         backend.StridedScatter(outIm.Buffer, output, 1, 2, count);

@@ -48,7 +48,6 @@ public partial class DirectGpuTensorEngine
         var ownedInputs = new OwnedBuffer[inputs.Count];
         var rawInputs = new IGpuBuffer[inputs.Count];
         var outBuf = default(OwnedBuffer);
-        bool ownershipTransferred = false;
         try
         {
             for (int i = 0; i < inputs.Count; i++)
@@ -72,24 +71,21 @@ public partial class DirectGpuTensorEngine
                 .GetResult();
 
             var wrapped = DeferTensorResult<float>(backend, outBuf.Buffer, destination.Length, (int[])destination._shape.Clone());
-            ownershipTransferred = true;
+            outBuf.RelinquishOwnership();
             CopyResultInto(this, wrapped, destination);
             return true;
         }
         catch
         {
-            if (!ownershipTransferred)
-            {
-                outBuf.Dispose();
-            }
             if (ThrowOnGpuKernelFallback) throw;
             return false;
         }
         finally
         {
+            outBuf.DisposeAfterQueuedUse(backend);
             for (int i = 0; i < ownedInputs.Length; i++)
             {
-                ownedInputs[i].Dispose();
+                ownedInputs[i].DisposeAfterQueuedUse(backend);
             }
         }
     }
@@ -110,13 +106,11 @@ public partial class DirectGpuTensorEngine
 
         var bufOut = default(OwnedBuffer);
         var bufRms = default(OwnedBuffer);
-        bool transferredOut = false;
-        bool transferredRms = false;
         try
         {
-            using var bufX = GetOrAllocateBuffer(backend, input);
-            using var bufRes = GetOrAllocateBuffer(backend, residual);
-            using var bufGamma = GetOrAllocateBuffer(backend, gamma);
+            using var bufX = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+            using var bufRes = new QueuedLease(backend, GetOrAllocateBuffer(backend, residual));
+            using var bufGamma = new QueuedLease(backend, GetOrAllocateBuffer(backend, gamma));
 
             var inputHandles = new[] { bufX.Buffer, bufRes.Buffer, bufGamma.Buffer };
             IGpuBuffer? directOut = null;
@@ -144,25 +138,26 @@ public partial class DirectGpuTensorEngine
             if (!fusedBackend.TryFusedRmsNormResidual(
                     bufX.Buffer, bufRes.Buffer, bufGamma.Buffer, bufOut.Buffer, bufRms.Buffer, rows, cols, epsilon))
             {
-                bufOut.Dispose();
-                bufRms.Dispose();
                 return false;
             }
 
             var outTensor = DeferTensorResult<float>(backend, bufOut.Buffer, output.Length, (int[])output._shape.Clone());
-            transferredOut = true;
+            bufOut.RelinquishOwnership();
             var rmsTensor = DeferTensorResult<float>(backend, bufRms.Buffer, rows, (int[])rmsOut._shape.Clone());
-            transferredRms = true;
+            bufRms.RelinquishOwnership();
             CopyResultInto(this, outTensor, output);
             CopyResultInto(this, rmsTensor, rmsOut);
             return true;
         }
         catch
         {
-            if (!transferredOut) bufOut.Dispose();
-            if (!transferredRms) bufRms.Dispose();
             if (ThrowOnGpuKernelFallback) throw;
             return false;
+        }
+        finally
+        {
+            bufOut.DisposeAfterQueuedUse(backend);
+            bufRms.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -185,15 +180,12 @@ public partial class DirectGpuTensorEngine
         var bufOut = default(OwnedBuffer);
         var bufMean = default(OwnedBuffer);
         var bufInvStd = default(OwnedBuffer);
-        bool transferredOut = false;
-        bool transferredMean = false;
-        bool transferredInvStd = false;
         try
         {
-            using var bufX = GetOrAllocateBuffer(backend, input);
-            using var bufRes = GetOrAllocateBuffer(backend, residual);
-            using var bufGamma = GetOrAllocateBuffer(backend, gamma);
-            using var bufBeta = GetOrAllocateBuffer(backend, beta);
+            using var bufX = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+            using var bufRes = new QueuedLease(backend, GetOrAllocateBuffer(backend, residual));
+            using var bufGamma = new QueuedLease(backend, GetOrAllocateBuffer(backend, gamma));
+            using var bufBeta = new QueuedLease(backend, GetOrAllocateBuffer(backend, beta));
 
             var inputHandles = new[] { bufX.Buffer, bufRes.Buffer, bufGamma.Buffer, bufBeta.Buffer };
             if (TryGetNonAliasingResidentDestBuffer(backend, output, inputHandles, out var directOut)
@@ -226,18 +218,15 @@ public partial class DirectGpuTensorEngine
                     bufX.Buffer, bufRes.Buffer, bufGamma.Buffer, bufBeta.Buffer,
                     bufOut.Buffer, bufMean.Buffer, bufInvStd.Buffer, rows, cols, epsilon))
             {
-                bufOut.Dispose();
-                bufMean.Dispose();
-                bufInvStd.Dispose();
                 return false;
             }
 
             var outTensor = DeferTensorResult<float>(backend, bufOut.Buffer, output.Length, (int[])output._shape.Clone());
-            transferredOut = true;
+            bufOut.RelinquishOwnership();
             var meanTensor = DeferTensorResult<float>(backend, bufMean.Buffer, rows, (int[])meanOut._shape.Clone());
-            transferredMean = true;
+            bufMean.RelinquishOwnership();
             var invStdTensor = DeferTensorResult<float>(backend, bufInvStd.Buffer, rows, (int[])invStdOut._shape.Clone());
-            transferredInvStd = true;
+            bufInvStd.RelinquishOwnership();
             CopyResultInto(this, outTensor, output);
             CopyResultInto(this, meanTensor, meanOut);
             CopyResultInto(this, invStdTensor, invStdOut);
@@ -245,11 +234,14 @@ public partial class DirectGpuTensorEngine
         }
         catch
         {
-            if (!transferredOut) bufOut.Dispose();
-            if (!transferredMean) bufMean.Dispose();
-            if (!transferredInvStd) bufInvStd.Dispose();
             if (ThrowOnGpuKernelFallback) throw;
             return false;
+        }
+        finally
+        {
+            bufOut.DisposeAfterQueuedUse(backend);
+            bufMean.DisposeAfterQueuedUse(backend);
+            bufInvStd.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -266,11 +258,10 @@ public partial class DirectGpuTensorEngine
             return false;
 
         var bufOut = default(OwnedBuffer);
-        bool transferred = false;
         try
         {
-            using var bufX = GetOrAllocateBuffer(backend, input);
-            using var bufBias = GetOrAllocateBuffer(backend, bias);
+            using var bufX = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+            using var bufBias = new QueuedLease(backend, GetOrAllocateBuffer(backend, bias));
 
             var biasInputs = new[] { bufX.Buffer, bufBias.Buffer };
             if (TryGetNonAliasingResidentDestBuffer(backend, output, biasInputs, out var directOut)
@@ -290,20 +281,22 @@ public partial class DirectGpuTensorEngine
             if (!fusedBackend.TryFusedBiasActivationRow(
                     bufX.Buffer, bufBias.Buffer, bufOut.Buffer, rows, cols, activationKind))
             {
-                bufOut.Dispose();
                 return false;
             }
 
             var outTensor = DeferTensorResult<float>(backend, bufOut.Buffer, output.Length, (int[])output._shape.Clone());
-            transferred = true;
+            bufOut.RelinquishOwnership();
             CopyResultInto(this, outTensor, output);
             return true;
         }
         catch
         {
-            if (!transferred) bufOut.Dispose();
             if (ThrowOnGpuKernelFallback) throw;
             return false;
+        }
+        finally
+        {
+            bufOut.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -364,12 +357,11 @@ public partial class DirectGpuTensorEngine
             return false;
 
         var bufOut = default(OwnedBuffer);
-        bool transferred = false;
         try
         {
-            using var bufX = GetOrAllocateBuffer(backend, input);
-            using var bufCos = GetOrAllocateBuffer(backend, cos);
-            using var bufSin = GetOrAllocateBuffer(backend, sin);
+            using var bufX = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+            using var bufCos = new QueuedLease(backend, GetOrAllocateBuffer(backend, cos));
+            using var bufSin = new QueuedLease(backend, GetOrAllocateBuffer(backend, sin));
 
             var ropeInputs = new[] { bufX.Buffer, bufCos.Buffer, bufSin.Buffer };
             IGpuBuffer? directOut = null;
@@ -395,20 +387,22 @@ public partial class DirectGpuTensorEngine
                     bufX.Buffer, bufCos.Buffer, bufSin.Buffer, bufOut.Buffer,
                     outerCount, seqLen, headDim, trigStride, inverseAdjoint))
             {
-                bufOut.Dispose();
                 return false;
             }
 
             var outTensor = DeferTensorResult<float>(backend, bufOut.Buffer, output.Length, (int[])output._shape.Clone());
-            transferred = true;
+            bufOut.RelinquishOwnership();
             CopyResultInto(this, outTensor, output);
             return true;
         }
         catch
         {
-            if (!transferred) bufOut.Dispose();
             if (ThrowOnGpuKernelFallback) throw;
             return false;
+        }
+        finally
+        {
+            bufOut.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -430,14 +424,13 @@ public partial class DirectGpuTensorEngine
             return false;
 
         var bufOut = default(OwnedBuffer);
-        bool transferred = false;
         try
         {
-            using var bufX = GetOrAllocateBuffer(backend, input);
-            using var bufRes = GetOrAllocateBuffer(backend, residual);
-            using var bufGamma = GetOrAllocateBuffer(backend, gamma);
-            using var bufCos = GetOrAllocateBuffer(backend, cos);
-            using var bufSin = GetOrAllocateBuffer(backend, sin);
+            using var bufX = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+            using var bufRes = new QueuedLease(backend, GetOrAllocateBuffer(backend, residual));
+            using var bufGamma = new QueuedLease(backend, GetOrAllocateBuffer(backend, gamma));
+            using var bufCos = new QueuedLease(backend, GetOrAllocateBuffer(backend, cos));
+            using var bufSin = new QueuedLease(backend, GetOrAllocateBuffer(backend, sin));
 
             if (TryGetNonAliasingResidentDestBuffer(
                     backend,
@@ -462,20 +455,22 @@ public partial class DirectGpuTensorEngine
                     bufX.Buffer, bufRes.Buffer, bufGamma.Buffer, bufCos.Buffer, bufSin.Buffer,
                     bufOut.Buffer, outerCount, seqLen, headDim, trigStride, epsilon))
             {
-                bufOut.Dispose();
                 return false;
             }
 
             var outTensor = DeferTensorResult<float>(backend, bufOut.Buffer, output.Length, (int[])output._shape.Clone());
-            transferred = true;
+            bufOut.RelinquishOwnership();
             CopyResultInto(this, outTensor, output);
             return true;
         }
         catch
         {
-            if (!transferred) bufOut.Dispose();
             if (ThrowOnGpuKernelFallback) throw;
             return false;
+        }
+        finally
+        {
+            bufOut.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -586,9 +581,18 @@ public partial class DirectGpuTensorEngine
         }
 
         holder?.Dispose();
-        var buf = backend.AllocateBuffer(length);
-        holder = Tensor<float>.FromGpuBuffer(backend, buf, new[] { length }, Gpu.GpuTensorRole.Intermediate, ownsBuffer: true);
-        return buf;
+        var owned = AllocateFullyWrittenOutputBuffer(backend, length);
+        try
+        {
+            var buf = owned.Buffer;
+            holder = Tensor<float>.FromGpuBuffer(backend, buf, new[] { length }, Gpu.GpuTensorRole.Intermediate, ownsBuffer: true);
+            owned.RelinquishOwnership();
+            return buf;
+        }
+        finally
+        {
+            owned.DisposeAfterQueuedUse(backend);
+        }
     }
 
     internal bool TryExecuteFusedLogSoftmaxCrossEntropyForwardInto(
@@ -606,8 +610,8 @@ public partial class DirectGpuTensorEngine
 
         try
         {
-            using var bufZ = GetOrAllocateBuffer(backend, logits);
-            using var bufT = GetOrAllocateBuffer(backend, target);
+            using var bufZ = new QueuedLease(backend, GetOrAllocateBuffer(backend, logits));
+            using var bufT = new QueuedLease(backend, GetOrAllocateBuffer(backend, target));
 
             var bMax = EnsureNodeOwnedDeviceBuffer(backend, ref state.RowMax, rows);
             var bLse = EnsureNodeOwnedDeviceBuffer(backend, ref state.RowShiftedLse, rows);
@@ -635,12 +639,19 @@ public partial class DirectGpuTensorEngine
                 return true;
             }
 
-            using var bufOut = AllocateFullyWrittenOutputBuffer(backend, 1);
-            backend.Scale(bSum, bufOut.Buffer, overallScale, 1);
-            var outTensor = DeferTensorResult<float>(backend, bufOut.Buffer, 1, (int[])output._shape.Clone());
-            bufOut.RelinquishOwnership();
-            CopyResultInto(this, outTensor, output);
-            return true;
+            var bufOut = AllocateFullyWrittenOutputBuffer(backend, 1);
+            try
+            {
+                backend.Scale(bSum, bufOut.Buffer, overallScale, 1);
+                var outTensor = DeferTensorResult<float>(backend, bufOut.Buffer, 1, (int[])output._shape.Clone());
+                bufOut.RelinquishOwnership();
+                CopyResultInto(this, outTensor, output);
+                return true;
+            }
+            finally
+            {
+                bufOut.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -674,9 +685,9 @@ public partial class DirectGpuTensorEngine
 
         try
         {
-            using var gBuf = GetOrAllocateBuffer(backend, gradOutput);
-            using var zBuf = GetOrAllocateBuffer(backend, logits);
-            using var tBuf = GetOrAllocateBuffer(backend, target);
+            using var gBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput));
+            using var zBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, logits));
+            using var tBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, target));
 
             var into = Autodiff.DifferentiableOps.PeekDirectDeviceGradTarget(grads, logits, this, out bool add);
             var directTarget = ResolveDirectGradTarget(backend, into, logits.Length, gBuf.Buffer, zBuf.Buffer, tBuf.Buffer);
@@ -700,7 +711,7 @@ public partial class DirectGpuTensorEngine
                     return true;
                 }
 
-                using var dzAdd = AllocateFullyWrittenOutputBuffer(backend, logits.Length);
+                using var dzAdd = new QueuedLease(backend, AllocateFullyWrittenOutputBuffer(backend, logits.Length));
                 if (!fusedBackend.TryFusedLogSoftmaxCrossEntropyBackward(
                         gBuf.Buffer, zBuf.Buffer, tBuf.Buffer, maxBuf, lseBuf,
                         dzAdd.Buffer, rows, cols, overallScale))
@@ -715,18 +726,25 @@ public partial class DirectGpuTensorEngine
                 return true;
             }
 
-            using var dz = AllocateFullyWrittenOutputBuffer(backend, logits.Length);
-            if (!fusedBackend.TryFusedLogSoftmaxCrossEntropyBackward(
-                    gBuf.Buffer, zBuf.Buffer, tBuf.Buffer, maxBuf, lseBuf,
-                    dz.Buffer, rows, cols, overallScale))
+            var dz = AllocateFullyWrittenOutputBuffer(backend, logits.Length);
+            try
             {
-                return false;
-            }
+                if (!fusedBackend.TryFusedLogSoftmaxCrossEntropyBackward(
+                        gBuf.Buffer, zBuf.Buffer, tBuf.Buffer, maxBuf, lseBuf,
+                        dz.Buffer, rows, cols, overallScale))
+                {
+                    return false;
+                }
 
-            var gradTensor = DeferTensorResult<float>(backend, dz.Buffer, logits.Length, (int[])logits._shape.Clone());
-            dz.RelinquishOwnership();
-            Autodiff.DifferentiableOps.AccumulateGrad(grads, logits, gradTensor, this);
-            return true;
+                var gradTensor = DeferTensorResult<float>(backend, dz.Buffer, logits.Length, (int[])logits._shape.Clone());
+                dz.RelinquishOwnership();
+                Autodiff.DifferentiableOps.AccumulateGrad(grads, logits, gradTensor, this);
+                return true;
+            }
+            finally
+            {
+                dz.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
