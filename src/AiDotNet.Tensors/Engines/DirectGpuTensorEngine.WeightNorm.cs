@@ -107,11 +107,11 @@ public partial class DirectGpuTensorEngine
             using var savedGain = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceGain.Buffer, gain.Length, targetDirection, targetGain));
             using var stats = new QueuedLease(backend, AllocateTransientScratch(backend, checked(rows * 2), fullyWritten: true));
             native.WeightNormStats(savedOutput.Buffer, savedDirection.Buffer, stats.Buffer, rows, columns, (float)epsilon);
-            if (targetDirection is not null && gradDirection is not null)
+            if (targetDirection is not null)   // non-null exactly when gradDirection is
             {
                 native.WeightNormDirectionGradient(savedOutput.Buffer, savedDirection.Buffer, savedGain.Buffer,
                     stats.Buffer, targetDirection, rows, columns, accumulateDirection);
-                gradDirection.IncrementVersion();
+                gradDirection!.IncrementVersion();
                 BindResidentBuffer(gradDirection, targetDirection, backend);
                 if (accumulateDirection) AdoptAccumulationUpload(gradDirection, oldDirection, backend);
                 MarkCallerOwnedDestination(gradDirection);

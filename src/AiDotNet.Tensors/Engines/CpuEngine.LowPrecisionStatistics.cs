@@ -291,7 +291,7 @@ public partial class CpuEngine
             Array.Clear(mean, 0, outputSize);
             AccumulateSlots(x, length, shape, strideForDim, mean, outputSize, null);
             for (int o = 0; o < outputSize; o++) mean[o] /= reduceCount;
-            if (!variance || sumSq is null)
+            if (sumSq is null)   // allocated exactly when variance is requested
             {
                 var meanResult = new T[outputSize];
                 NarrowInto(mean, 0, meanResult, 0, outputSize);

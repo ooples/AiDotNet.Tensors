@@ -222,17 +222,12 @@ public partial class CpuEngine
             y = dPool.Rent(yLen);
             ComputeSwiGluExpertProjectionsHost(X, W1, W3, W2, perm, ids, pos, gates, n, d, topK, f, h13, o, y);
 
-            if (keepSaved)
-            {
-                saved = new MoeSaved(n, d, g, topK, f, sequences)
+            saved = keepSaved
+                ? new MoeSaved(n, d, g, topK, f, sequences)
                 {
                     Ids = ids, Gates = gates, Ssum = ssum, Perm = perm, Pos = pos, Ends = ends, H13 = h13, O = o,
-                };
-            }
-            else
-            {
-                saved = null;
-            }
+                }
+                : null;
             loads = MoeTensor(load, loadLen, new[] { sequences, g }, ops);
             return MoeTensor(y, yLen, new[] { n, d }, ops);
         }

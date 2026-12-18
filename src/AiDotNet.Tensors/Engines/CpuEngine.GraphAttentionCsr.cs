@@ -74,9 +74,10 @@ public partial class CpuEngine
         if (!DifferentiableOps.IsRecording<T>())
         {
             uint seed = 0u;
-            if (dropout && dropoutRandom is not null)
+            if (dropout)
             {
-                lock (dropoutRandom) seed = unchecked((uint)dropoutRandom.Next() ^ ((uint)dropoutRandom.Next() << 16));
+                var rng = dropoutRandom!;   // dropout is only set with a non-null dropoutRandom
+                lock (rng) seed = unchecked((uint)rng.Next() ^ ((uint)rng.Next() << 16));
             }
             return GraphAttentionCsrForward(transformed, attention, graph, negativeSlope, effectiveRate, seed);
         }
