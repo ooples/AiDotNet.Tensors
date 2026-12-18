@@ -156,10 +156,10 @@ public partial class DirectGpuTensorEngine
 
             if (uploads > downloads) return null;
 
-            using var a = ResolveResidentOperand(backend, left, GpuElementType.Float64);
-            using var b = ReferenceEquals(left, right)
+            using var a = new QueuedLease(backend, ResolveResidentOperand(backend, left, GpuElementType.Float64));
+            using var b = new QueuedLease(backend, ReferenceEquals(left, right)
                 ? new OwnedBuffer(a.Buffer, ownsBuffer: false)
-                : ResolveResidentOperand(backend, right, GpuElementType.Float64, left.DataVector);
+                : ResolveResidentOperand(backend, right, GpuElementType.Float64, left.DataVector));
             var output = RentResidentBuffer(backend, GpuElementType.Float64, length, left.DataVector, right.DataVector);
             try
             {
@@ -171,13 +171,14 @@ public partial class DirectGpuTensorEngine
             }
             catch (NotSupportedException capabilityGap)
             {
-                output.Dispose();
+                DisposeBufferAfterQueuedUse(backend, output);
+                if (ThrowOnGpuKernelFallback) throw;
                 GpuLaunchProbe.OnFallback(callerName, capabilityGap);
                 return null;
             }
             catch
             {
-                output.Dispose();
+                DisposeBufferAfterQueuedUse(backend, output);
                 throw;
             }
         }
@@ -235,7 +236,7 @@ public partial class DirectGpuTensorEngine
             CountResidentTransfers(input, out int uploads, out int downloads);
             if (uploads > downloads) return null;
 
-            using var a = ResolveResidentOperand(backend, input, GpuElementType.Float64);
+            using var a = new QueuedLease(backend, ResolveResidentOperand(backend, input, GpuElementType.Float64));
             var output = RentResidentBuffer(backend, GpuElementType.Float64, length, input.DataVector, input.DataVector);
             try
             {
@@ -248,13 +249,14 @@ public partial class DirectGpuTensorEngine
             }
             catch (NotSupportedException capabilityGap)
             {
-                output.Dispose();
+                DisposeBufferAfterQueuedUse(backend, output);
+                if (ThrowOnGpuKernelFallback) throw;
                 GpuLaunchProbe.OnFallback(callerName, capabilityGap);
                 return null;
             }
             catch
             {
-                output.Dispose();
+                DisposeBufferAfterQueuedUse(backend, output);
                 throw;
             }
         }
@@ -355,6 +357,7 @@ public partial class DirectGpuTensorEngine
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("TensorMatMulFloat64", capabilityGap);
             return null;
         }
@@ -375,22 +378,21 @@ public partial class DirectGpuTensorEngine
     private Tensor<double> MatMulFloat64OnDevice(IDirectGpuBackend backend, IGpuFloat64MatrixMultiply multiply,
         Tensor<double> left, Tensor<double> right, int m, int n, int k, int[] shape)
     {
-        using var operandA = ResolveResidentOperand(backend, left, GpuElementType.Float64);
-        using var operandB = ReferenceEquals(left, right)
+        using var operandA = new QueuedLease(backend, ResolveResidentOperand(backend, left, GpuElementType.Float64));
+        using var operandB = new QueuedLease(backend, ReferenceEquals(left, right)
             ? new OwnedBuffer(operandA.Buffer, ownsBuffer: false)
-            : ResolveResidentOperand(backend, right, GpuElementType.Float64, left.DataVector);
+            : ResolveResidentOperand(backend, right, GpuElementType.Float64, left.DataVector));
         var output = RentResidentBuffer(backend, GpuElementType.Float64, m * n, left.DataVector, right.DataVector);
         try
         {
             multiply.MatrixMultiplyFloat64(operandA.Buffer, operandB.Buffer, output, m, n, k);
+            return RegisterResidentResult<double>(backend, output, m * n, shape, GpuElementType.Float64);
         }
         catch
         {
-            output.Dispose();
+            DisposeBufferAfterQueuedUse(backend, output);
             throw;
         }
-
-        return RegisterResidentResult<double>(backend, output, m * n, shape, GpuElementType.Float64);
     }
 
     /// <summary>The sum of a double tensor computed on the device, when that is the cheaper route.</summary>
@@ -410,7 +412,7 @@ public partial class DirectGpuTensorEngine
                 // tensor pays an upload, which only the vector threshold's sizes recover.
                 CountResidentTransfers(tensor, out int uploads, out _);
                 if (length < (uploads == 0 ? Float64ElementwiseMinLength : Float64ReductionMinLength)) return false;
-                using var operand = ResolveResidentOperand(backend, tensor, GpuElementType.Float64);
+                using var operand = new QueuedLease(backend, ResolveResidentOperand(backend, tensor, GpuElementType.Float64));
                 sum = reduction switch
                 {
                     GpuFloat64Reduction.Max => reductions.MaxFloat64(operand.Buffer, length),
@@ -422,6 +424,7 @@ public partial class DirectGpuTensorEngine
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("TensorSumFloat64", capabilityGap);
             return false;
         }

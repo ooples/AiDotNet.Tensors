@@ -117,11 +117,11 @@ public partial class DirectGpuTensorEngine
 
         // Only where the dividend holds the most negative value at all, which one reduction tells.
         if (OverflowingDividend(type) is not { } lowest || reductions.MinInteger(a, size) != lowest) return false;
-        using var dividendIsLowest = backend.AllocateBuffer(size, type);
-        using var divisorIsMinusOne = backend.AllocateBuffer(size, type);
-        elementwise.ScalarInteger(GpuIntegerBinaryOperation.Equal, a, lowest, dividendIsLowest, size);
-        elementwise.ScalarInteger(GpuIntegerBinaryOperation.Equal, b, -1, divisorIsMinusOne, size);
-        elementwise.BinaryInteger(GpuIntegerBinaryOperation.And, dividendIsLowest, divisorIsMinusOne, scratch, size);
+        using var dividendIsLowest = new QueuedLease(backend, new OwnedBuffer(backend.AllocateBuffer(size, type), ownsBuffer: true));
+        using var divisorIsMinusOne = new QueuedLease(backend, new OwnedBuffer(backend.AllocateBuffer(size, type), ownsBuffer: true));
+        elementwise.ScalarInteger(GpuIntegerBinaryOperation.Equal, a, lowest, dividendIsLowest.Buffer, size);
+        elementwise.ScalarInteger(GpuIntegerBinaryOperation.Equal, b, -1, divisorIsMinusOne.Buffer, size);
+        elementwise.BinaryInteger(GpuIntegerBinaryOperation.And, dividendIsLowest.Buffer, divisorIsMinusOne.Buffer, scratch, size);
         return reductions.MaxInteger(scratch, size) != 0;
     }
 
@@ -306,30 +306,28 @@ public partial class DirectGpuTensorEngine
 
             if (uploads > downloads) return null;
 
-            using var a = ResolveResidentOperand(backend, left, type);
-            using var b = ReferenceEquals(left, right)
+            using var a = new QueuedLease(backend, ResolveResidentOperand(backend, left, type));
+            using var b = new QueuedLease(backend, ReferenceEquals(left, right)
                 ? new OwnedBuffer(a.Buffer, ownsBuffer: false)
-                : ResolveResidentOperand(backend, right, type, left.DataVector);
+                : ResolveResidentOperand(backend, right, type, left.DataVector));
             var output = RentResidentBuffer(backend, type, length, left.DataVector, right.DataVector);
             try
             {
                 kernel(a.Buffer, b.Buffer, output, length);
-                // An operand uploaded for this launch is still being read by it: released in queue order, not now.
-                a.DisposeAfterQueuedUse(backend);
-                b.DisposeAfterQueuedUse(backend);
                 var result = RegisterResidentResult<T>(backend, output, length, left.Shape.ToArray(), type);
                 result.Layout = left.Layout;
                 return result;
             }
             catch (NotSupportedException capabilityGap)
             {
-                output.Dispose();
+                DisposeBufferAfterQueuedUse(backend, output);
+                if (ThrowOnGpuKernelFallback && capabilityGap is not IntegerHostRaisesException) throw;
                 GpuLaunchProbe.OnFallback(callerName, capabilityGap);
                 return null;
             }
             catch
             {
-                output.Dispose();
+                DisposeBufferAfterQueuedUse(backend, output);
                 throw;
             }
         }
@@ -426,12 +424,11 @@ public partial class DirectGpuTensorEngine
             CountResidentTransfers(input, out int uploads, out int downloads);
             if (uploads > downloads) return null;
 
-            using var a = ResolveResidentOperand(backend, input, type);
+            using var a = new QueuedLease(backend, ResolveResidentOperand(backend, input, type));
             var output = RentResidentBuffer(backend, type, length, input.DataVector, input.DataVector);
             try
             {
                 kernel(a.Buffer, output, length);
-                a.DisposeAfterQueuedUse(backend);
                 var result = RegisterResidentResult<T>(backend, output, length, input.Shape.ToArray(), type);
                 // The kernel maps the elements in storage order, so the result is laid out as its input is.
                 result.Layout = input.Layout;
@@ -439,13 +436,14 @@ public partial class DirectGpuTensorEngine
             }
             catch (NotSupportedException capabilityGap)
             {
-                output.Dispose();
+                DisposeBufferAfterQueuedUse(backend, output);
+                if (ThrowOnGpuKernelFallback && capabilityGap is not IntegerHostRaisesException) throw;
                 GpuLaunchProbe.OnFallback(callerName, capabilityGap);
                 return null;
             }
             catch
             {
-                output.Dispose();
+                DisposeBufferAfterQueuedUse(backend, output);
                 throw;
             }
         }
@@ -515,6 +513,7 @@ public partial class DirectGpuTensorEngine
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("TensorSumNarrowFloat", capabilityGap);
             return false;
         }
@@ -546,6 +545,7 @@ public partial class DirectGpuTensorEngine
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("TensorSumInteger", capabilityGap);
             return false;
         }
