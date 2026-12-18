@@ -266,3 +266,6 @@ static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAvx512F.get -> bool
 static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasAvx512Fp16.get -> bool
 static AiDotNet.Tensors.Engines.CpuReducedPrecision.HasF16c.get -> bool
 static AiDotNet.Tensors.Engines.CpuReducedPrecision.IsFasterThanFloat32(AiDotNet.Tensors.Engines.Gpu.PrecisionMode precision) -> bool
+AiDotNet.Tensors.Engines.DirectGpu.WebGpu.WebGpuBackend.CausalDepthwiseConv1dSilu(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! input, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! weight, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! output, int batch, int seqLen, int channels, int kernelSize) -> void
+AiDotNet.Tensors.Engines.DirectGpu.WebGpu.WebGpuBackend.DequantFp8E4M3Scaled2DToFp32(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! weightsFp8, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! scales2DFp32, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! outFp32, int rows, int cols, int blockRows, int blockCols) -> void
+AiDotNet.Tensors.Engines.DirectGpu.WebGpu.WebGpuBackend.DequantInt4ToFp32(AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! weightsInt4Packed, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! scalesFp32, AiDotNet.Tensors.Engines.DirectGpu.IGpuBuffer! outFp32, int numElements, int groupSize) -> void

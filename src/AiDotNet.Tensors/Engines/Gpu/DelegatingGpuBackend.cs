@@ -2138,4 +2138,19 @@ public class DelegatingGpuBackend : IDirectGpuBackend, IIndexConversionBackend, 
     public virtual void PacPhaseBinMi(IGpuBuffer thetaPhase, IGpuBuffer gammaAmp, IGpuBuffer output,
         int batch, int numSamples, int numGammaBands, int gammaIdx)
         => Inner.PacPhaseBinMi(thetaPhase, gammaAmp, output, batch, numSamples, numGammaBands, gammaIdx);
+
+    /// <inheritdoc />
+    public virtual void DequantInt4ToFp32(IGpuBuffer weightsInt4Packed, IGpuBuffer scalesFp32, IGpuBuffer outFp32,
+        int numElements, int groupSize)
+        => Inner.DequantInt4ToFp32(weightsInt4Packed, scalesFp32, outFp32, numElements, groupSize);
+
+    /// <inheritdoc />
+    public virtual void DequantFp8E4M3Scaled2DToFp32(IGpuBuffer weightsFp8, IGpuBuffer scales2DFp32, IGpuBuffer outFp32,
+        int rows, int cols, int blockRows, int blockCols)
+        => Inner.DequantFp8E4M3Scaled2DToFp32(weightsFp8, scales2DFp32, outFp32, rows, cols, blockRows, blockCols);
+
+    /// <inheritdoc />
+    public virtual void CausalDepthwiseConv1dSilu(IGpuBuffer input, IGpuBuffer weight, IGpuBuffer output,
+        int batch, int seqLen, int channels, int kernelSize)
+        => Inner.CausalDepthwiseConv1dSilu(input, weight, output, batch, seqLen, channels, kernelSize);
 }
