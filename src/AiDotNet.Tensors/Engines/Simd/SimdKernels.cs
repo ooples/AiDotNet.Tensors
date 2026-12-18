@@ -3031,11 +3031,11 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Range reduction: x = n*ln2 + r, then exp(x) = 2^n * exp(r).
 #if NET8_0_OR_GREATER
         /// <summary>
-        /// AVX-512 16-wide exp for softmax: same 4-term Horner polynomial
-        /// as <see cref="FastExp256ForSoftmax"/>, but operates on 16 float
-        /// lanes per op instead of 8. On Zen 5 / Intel Ice Lake+ / Sapphire
-        /// Rapids this doubles throughput over the AVX2 path at the same
-        /// precision (~1e-4 relative error, sufficient for softmax).
+        /// AVX-512 16-wide exp for softmax: the same range reduction and degree-6 Estrin polynomial as
+        /// <see cref="FastExp256"/> (relative error about 1e-7, within a few ulp of MathF.Exp), on 16 lanes.
+        /// It used a 4-term Taylor polynomial whose relative error reaches r^4/24, about 6e-4 at |r| = ln2/2.
+        /// Normalisation does not cancel that error, because it differs from element to element, so softmax
+        /// and softmin drifted thousands of ulp from the reference.
         /// </summary>
         [MethodImpl(HotInline)]
         internal static Vector512<float> FastExp512ForSoftmax(Vector512<float> x)
@@ -3053,13 +3053,16 @@ namespace AiDotNet.Tensors.Engines.Simd
             var r = Avx512F.FusedMultiplyAddNegated(n, ln2hi, x);
             r = Avx512F.FusedMultiplyAddNegated(n, ln2lo, r);
 
-            // 4-term Horner: exp(r) ≈ 1 + r·(1 + r·(0.5 + r·(1/6)))
-            var c3 = Vector512.Create(0.166666666666f);
-            var c2 = Vector512.Create(0.5f);
+            // Degree-6 Estrin, as FastExp256: (1 + r) + (1/2 + r/6)·r² + ((1/24 + r/120) + r²/720)·r⁴
             var one = Vector512.Create(1.0f);
-            var poly = Avx512F.FusedMultiplyAdd(c3, r, c2);   // 1/6·r + 1/2
-            poly = Avx512F.FusedMultiplyAdd(poly, r, one);    // (1/6·r + 1/2)·r + 1
-            poly = Avx512F.FusedMultiplyAdd(poly, r, one);    // ((..)·r + 1)·r + 1
+            var r2 = Avx512F.Multiply(r, r);
+            var r4 = Avx512F.Multiply(r2, r2);
+            var p01 = Avx512F.FusedMultiplyAdd(one, r, one);
+            var p23 = Avx512F.FusedMultiplyAdd(Vector512.Create(0.166666666666f), r, Vector512.Create(0.5f));
+            var p45 = Avx512F.FusedMultiplyAdd(Vector512.Create(0.008333333333f), r, Vector512.Create(0.041666666666f));
+            var lo = Avx512F.FusedMultiplyAdd(p23, r2, p01);
+            var hi = Avx512F.FusedMultiplyAdd(Vector512.Create(0.001388888888f), r2, p45);
+            var poly = Avx512F.FusedMultiplyAdd(hi, r4, lo);
 
             // 2^n via IEEE 754 exponent bits.
             var nInt = Avx512F.ConvertToVector512Int32(n);
@@ -3069,55 +3072,19 @@ namespace AiDotNet.Tensors.Engines.Simd
         }
 #endif
 
-        /// Lower-precision exp for softmax: 4-term Taylor polynomial after
-        /// range reduction. ~1e-4 relative error vs FastExp256's ~1e-6.
-        /// Critical-path FMA chain drops from 4 (Estrin pairs) to 3 (linear
-        /// Horner), and the inner loop has 3 fewer load operations for the
-        /// dropped coefficients — measured ~30% faster per call on AMD Zen 2.
-        ///
-        /// <para>Softmax output is normalised to sum=1, so per-element exp
-        /// error of 1e-4 contributes &lt;&lt;1 ULP to the normalised result.
-        /// Verified equivalent to FastExp256 within 1e-3 absolute on the
-        /// final softmax output for typical attention-score distributions
-        /// (mean 0, std ~5).</para>
+        /// <summary>
+        /// Exp for the softmax kernels: <see cref="FastExp256"/> (degree-6 polynomial, relative error about
+        /// 1e-7). It used a 4-term Taylor polynomial whose relative error reaches r^4/24, about 6e-4 at
+        /// |r| = ln2/2. Normalisation does not cancel that error, because it differs from element to element,
+        /// so softmax and softmin drifted thousands of ulp from the reference (#1967 sent 16-wide rows here).
         /// </summary>
         [MethodImpl(HotInline)]
-        internal static Vector256<float> FastExp256ForSoftmax(Vector256<float> x)
-        {
-            var clampMin = Vector256.Create(-87.3365f);
-            var clampMax = Vector256.Create(88.7228f);
-            x = Avx.Max(clampMin, Avx.Min(clampMax, x));
-
-            var log2e = Vector256.Create(1.44269504088896341f);
-            var ln2hi = Vector256.Create(0.693359375f);
-            var ln2lo = Vector256.Create(-2.12194440e-4f);
-
-            var n = Avx.RoundToNearestInteger(Avx.Multiply(x, log2e));
-            var r = Fma.MultiplyAddNegated(n, ln2hi, x);
-            r = Fma.MultiplyAddNegated(n, ln2lo, r);
-
-            // 4-term Horner: exp(r) ≈ 1 + r·(1 + r·(0.5 + r·(1/6)))
-            // Critical path is 3 FMAs (vs 4 Estrin levels in FastExp256).
-            var c3 = Vector256.Create(0.166666666666f);
-            var c2 = Vector256.Create(0.5f);
-            var one = Vector256.Create(1.0f);
-            var poly = Fma.MultiplyAdd(c3, r, c2);   // 1/6·r + 1/2
-            poly = Fma.MultiplyAdd(poly, r, one);    // (1/6·r + 1/2)·r + 1
-            poly = Fma.MultiplyAdd(poly, r, one);    // ((..)·r + 1)·r + 1
-
-            // 2^n via IEEE 754 exponent manipulation.
-            var nInt = Avx.ConvertToVector256Int32(n);
-            var pow2n = Avx2.Add(nInt, Vector256.Create(127));
-            pow2n = Avx2.ShiftLeftLogical(pow2n, 23);
-            return Avx.Multiply(poly, pow2n.AsSingle());
-        }
+        internal static Vector256<float> FastExp256ForSoftmax(Vector256<float> x) => FastExp256(x);
 
         /// <summary>
         /// Cephes-style fast exp for Vector256&lt;float&gt;: range reduction +
         /// 6-term Estrin polynomial. Relative error ~1e-6, suitable for any
-        /// general-purpose vectorised exp. For softmax specifically, use
-        /// <see cref="FastExp256ForSoftmax"/> which trades precision for
-        /// ~30% speedup on the critical path.
+        /// general-purpose vectorised exp, including softmax.
         /// </summary>
         [MethodImpl(HotInline)]
         internal static Vector256<float> FastExp256(Vector256<float> x)
