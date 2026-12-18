@@ -20,6 +20,11 @@ env:
   NVDISASM_VERSION: '13.3.73'
   NVDISASM_SHA256: '38b2eca90c0ffa2ce815bd392077f68b7fe94992ea0ec0f8e85df30ca01fc4e9'
 
+# Least privilege: these jobs only read the repository. When ci.yml calls this workflow its own
+# grant is already contents: read; this also covers a direct workflow_dispatch run.
+permissions:
+  contents: read
+
 jobs:
   cubin-sass-audit:
     runs-on: ubuntu-latest
@@ -34,8 +39,8 @@ jobs:
 
       - name: Restore audit target
         run: |
-          dotnet restore tests/AiDotNet.Tensors.Benchmarks/AiDotNet.Tensors.Benchmarks.csproj
-          dotnet restore tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj
+          dotnet restore --locked-mode tests/AiDotNet.Tensors.Benchmarks/AiDotNet.Tensors.Benchmarks.csproj
+          dotnet restore --locked-mode tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj
 
       - name: Build audit target
         run: >-

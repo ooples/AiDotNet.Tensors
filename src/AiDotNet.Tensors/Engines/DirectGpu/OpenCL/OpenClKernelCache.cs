@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
@@ -12,10 +13,13 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
     /// runs one op, and an op with zero launches AND a recorded miss is a hollow-override bug (vs a
     /// legitimately zero-compute view, which misses nothing). <see cref="TryGetValue"/> is a CHECKED access
     /// whose misses the caller handles, so it does NOT record — only the throwing indexer does.
+    /// Thread-safe: programs are compiled and registered lazily (under the backend's compile locks) while other
+    /// threads look kernels up without any lock, so the map is concurrent and every write takes <c>_writeLock</c>.
     /// </summary>
     internal sealed class OpenClKernelCache
     {
-        private readonly Dictionary<string, DirectOpenClKernel> _map = new();
+        private readonly ConcurrentDictionary<string, DirectOpenClKernel> _map = new();
+        private readonly object _writeLock = new();
 
         public DirectOpenClKernel this[string name]
         {
@@ -30,8 +34,11 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 // A second program defining the same kernel name silently replaced the first, so a host call written
                 // for one signature launched the other (mse_loss: 4 arguments set on a 5-argument kernel, -52 at
                 // launch). Every name must come from exactly one program; the duplicates are recorded for the test.
-                if (_map.ContainsKey(name)) _reregistered.Add(name);
-                _map[name] = value;
+                lock (_writeLock)
+                {
+                    if (_map.ContainsKey(name)) _reregistered.Add(name);
+                    _map[name] = value;
+                }
             }
         }
 
@@ -47,16 +54,23 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 #endif
         public bool ContainsKey(string name) => _map.ContainsKey(name);
         public int Count => _map.Count;
-        public Dictionary<string, DirectOpenClKernel>.ValueCollection Values => _map.Values;
+        /// <summary>A point-in-time copy of the registered kernels.</summary>
+        public ICollection<DirectOpenClKernel> Values => _map.Values;
         public void Clear()
         {
-            _map.Clear();
-            _reregistered.Clear();
+            lock (_writeLock)
+            {
+                _map.Clear();
+                _reregistered.Clear();
+            }
         }
 
         /// <summary>Kernel names registered more than once since the last <see cref="Clear"/>: each one replaced an
         /// earlier program's kernel of the same name.</summary>
-        internal IReadOnlyCollection<string> ReregisteredNames => _reregistered;
+        internal IReadOnlyCollection<string> ReregisteredNames
+        {
+            get { lock (_writeLock) return new List<string>(_reregistered); }
+        }
 
         private readonly HashSet<string> _reregistered = new();
     }

@@ -177,6 +177,9 @@ public sealed partial class MetalBackend : IGpuBatchExecution
         => Portable.ReduceVarianceBackward(gradOutput, input, means, gradInput, outerSize, reduceSize);
     public void ReduceLogVarianceBackward(IGpuBuffer gradOutput, IGpuBuffer input, IGpuBuffer means, IGpuBuffer variances, IGpuBuffer gradInput, int outerSize, int reduceSize)
         => Portable.ReduceLogVarianceBackward(gradOutput, input, means, variances, gradInput, outerSize, reduceSize);
+    // Dispatches via Portable (output[i, j] = a[i] + b[i, j]); the unused legacy `broadcast_add_first`
+    // in MetalKernels.ElementWiseKernels has reversed operands and is retained only because that field
+    // is a shipped `public const string`.
     public void BroadcastAddFirst(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int innerSize)
         => Portable.BroadcastAddFirst(a, b, output, outerSize, innerSize);
     public void BroadcastMulFirst(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int innerSize)

@@ -725,8 +725,17 @@ internal static partial class BackwardFunctions<T>
         if (TryHostUnaryBackward(HostUnaryGradient.Clamp, gradOutput, inputs[0], output, engine, grads,
                 (double)savedState[0], (double)savedState[1]))
             return;
-        var min = numOps.FromDouble((double)savedState[0]);
-        var max = numOps.FromDouble((double)savedState[1]);
+        double minDouble = (double)savedState[0];
+        double maxDouble = (double)savedState[1];
+        if (!CreatesGraph && !DifferentiableOps.IsRecording<T>()
+            && engine.TryGet<DirectGpuTensorEngine>(out var gpu)
+            && gpu.TryClampBackwardOnDevice(gradOutput, inputs[0], output, (float)minDouble, (float)maxDouble) is { } deviceGrad)
+        {
+            DifferentiableOps.AccumulateGrad(grads, inputs[0], deviceGrad, engine);
+            return;
+        }
+        var min = numOps.FromDouble(minDouble);
+        var max = numOps.FromDouble(maxDouble);
 
         // Clamp the input to [min, max], compare with original — equal means in range
         var clamped = engine.TensorClamp(inputs[0], min, max);
@@ -1735,12 +1744,23 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
+        bool hasBroadcast = engine.TryGet<CpuEngine>(out var broadcast) && broadcast is not null;
         if (DifferentiableOps.IsGradientRequired(inputs[0]))
+        {
+            var prod = hasBroadcast && broadcast is not null
+                ? broadcast.TensorBroadcastMultiply(gradOutput, inputs[1])
+                : engine.TensorMultiply(gradOutput, inputs[1]);
             DifferentiableOps.AccumulateGrad(grads, inputs[0],
-                ReduceGradToShape(engine.TensorMultiply(gradOutput, inputs[1]), inputs[0]._shape, engine), engine);
+                ReduceGradToShape(prod, inputs[0]._shape, engine), engine);
+        }
         if (DifferentiableOps.IsGradientRequired(inputs[1]))
+        {
+            var prod = hasBroadcast && broadcast is not null
+                ? broadcast.TensorBroadcastMultiply(gradOutput, inputs[0])
+                : engine.TensorMultiply(gradOutput, inputs[0]);
             DifferentiableOps.AccumulateGrad(grads, inputs[1],
-                ReduceGradToShape(engine.TensorMultiply(gradOutput, inputs[0]), inputs[1]._shape, engine), engine);
+                ReduceGradToShape(prod, inputs[1]._shape, engine), engine);
+        }
     }
 
     /// <summary>d(broadcast_div(a,b))/da = reduce(grad/b), d/db = reduce(-grad*a/b^2)</summary>
@@ -1748,15 +1768,26 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
+        bool hasBroadcast = engine.TryGet<CpuEngine>(out var broadcast) && broadcast is not null;
         if (DifferentiableOps.IsGradientRequired(inputs[0]))
+        {
+            var quot = hasBroadcast && broadcast is not null
+                ? broadcast.TensorBroadcastDivide(gradOutput, inputs[1])
+                : engine.TensorDivide(gradOutput, inputs[1]);
             DifferentiableOps.AccumulateGrad(grads, inputs[0],
-                ReduceGradToShape(engine.TensorDivide(gradOutput, inputs[1]), inputs[0]._shape, engine), engine);
+                ReduceGradToShape(quot, inputs[0]._shape, engine), engine);
+        }
 
         if (DifferentiableOps.IsGradientRequired(inputs[1]))
         {
             var bSquared = engine.TensorMultiply(inputs[1], inputs[1]);
-            var negGradA = engine.TensorNegate(engine.TensorMultiply(gradOutput, inputs[0]));
-            var fullGradB = engine.TensorDivide(negGradA, bSquared);
+            var gradA = hasBroadcast && broadcast is not null
+                ? broadcast.TensorBroadcastMultiply(gradOutput, inputs[0])
+                : engine.TensorMultiply(gradOutput, inputs[0]);
+            var negGradA = engine.TensorNegate(gradA);
+            var fullGradB = hasBroadcast && broadcast is not null
+                ? broadcast.TensorBroadcastDivide(negGradA, bSquared)
+                : engine.TensorDivide(negGradA, bSquared);
             DifferentiableOps.AccumulateGrad(grads, inputs[1], ReduceGradToShape(fullGradB, inputs[1]._shape, engine), engine);
         }
     }
