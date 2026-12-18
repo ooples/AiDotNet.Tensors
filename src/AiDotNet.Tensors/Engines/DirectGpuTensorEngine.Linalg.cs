@@ -88,53 +88,38 @@ public partial class DirectGpuTensorEngine
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
         if (batch == 0) return (null, null);
 
-        // Split the try block at the ownership handoff to FinishGpuOp: any throw
-        // BEFORE the handoff disposes outBuf (we still own it); throws AFTER
-        // never run outBuf.Dispose (the activation cache owns it, disposing
-        // would double-free). infoBuf is sync-downloaded and `using`-scoped.
-        using var inBuf = GetOrAllocateBuffer(backend, input);
-        // An info that is never read needs no host-zeroed upload: a device allocation the kernel writes is enough, and
-        // keeps the factorization free of host transfers (so it records into a graph).
-        using var infoBuf = readInfo ? AllocateInt32Buffer(backend, batch) : AllocateOutputBuffer(backend, Math.Max(1, batch));
-        var outBuf = AllocateOutputBuffer(backend, batch * n * n);
-        float[] factorArr;
+        // An info that is never read needs no zero-fill: a transient device scratch buffer is enough and keeps the
+        // factorization free of host transfers (so it records into a graph).
+        OwnedBuffer inBuf = default, infoBuf = default, outBuf = default;
         try
         {
-            return CholeskyLaunched();
-        }
-        finally
-        {
-            // Without the info read nothing waits for the kernel: release the input copy and the status buffer only
-            // after it (CUDA's legacy allocator can free a buffer the queued kernel still reads). After the info read
-            // the kernel is done and this is a plain release.
-            inBuf.DisposeAfterQueuedUse(backend);
-            infoBuf.DisposeAfterQueuedUse(backend);
-        }
-
-        (Tensor<float>? Factor, Tensor<int>? Info) CholeskyLaunched()
-        {
-        try
-        {
+            inBuf = GetOrAllocateBuffer(backend, input);
+            infoBuf = readInfo
+                ? AllocateInt32Buffer(backend, batch)
+                : AllocateTransientScratch(backend, Math.Max(1, batch), fullyWritten: true);
+            outBuf = AllocateFullyWrittenOutputBuffer(backend, batch * n * n);
             lin.LinalgCholesky(inBuf.Buffer, outBuf.Buffer, infoBuf.Buffer, batch, n, upper);
-            factorArr = FinishGpuOp<float>(backend, outBuf, batch * n * n);
-            // Ownership of outBuf is now in the activation/deferred-download
-            // caches — do NOT Dispose it below.
-        }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap);
-            outBuf.Dispose();
-            return (null, null);
-        }
-        try
-        {
-            var factor = new Tensor<float>(factorArr, (int[])input._shape.Clone());
+            var factor = DeferTensorResult<float>(backend, outBuf.Buffer, batch * n * n, (int[])input._shape.Clone());
+            outBuf.RelinquishOwnership();
             if (!readInfo) return (factor, new Tensor<int>(new[] { 0 }));
             var infoArr = DownloadInt32(backend, infoBuf.Buffer, batch);
             var infoTensor = BuildInfoTensor(input._shape, infoArr);
             return (factor, infoTensor);
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap);
-            return (null, null); // outBuf already owned by caches; don't touch it.
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TryGpuCholesky", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
+            return (null, null);
         }
+        finally
+        {
+            // Without the info read nothing waits for the kernel: release owned buffers only after queued work
+            // (CUDA's legacy allocator can free a buffer the queued kernel still reads). After the info read
+            // the kernel is done and this is a plain release.
+            outBuf.DisposeAfterQueuedUse(backend);
+            infoBuf.DisposeAfterQueuedUse(backend);
+            inBuf.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -246,31 +231,30 @@ public partial class DirectGpuTensorEngine
         using var lease = EnterGpuOp();
         if (!lease.Held) return null;
         if (!TryGetBackend(out var backend) || backend is not DirectGpu.ITriangularInverseBackend triangular) return null;
-        // `using` covers a throw from the output allocation; on the normal paths the finally below releases it after the
-        // queued kernel, and the shared ownership token makes this dispose a no-op.
-        using var inBuf = GetOrAllocateBuffer(backend, lower);
-        var outBuf = AllocateOutputBuffer(backend, batch * n * n);
-        float[]? data = null;
+        OwnedBuffer inBuf = default, outBuf = default;
         try
         {
+            inBuf = GetOrAllocateBuffer(backend, lower);
+            outBuf = AllocateFullyWrittenOutputBuffer(backend, batch * n * n);
             if (!triangular.TryLinalgLowerTriangularInverse(inBuf.Buffer, outBuf.Buffer, batch, n)) return null;
-            // FinishGpuOp takes ownership of the buffer: it backs the result's deferred download from here on.
-            data = FinishGpuOp<float>(backend, outBuf, batch * n * n);
+            var result = DeferTensorResult<float>(backend, outBuf.Buffer, batch * n * n, (int[])shape.Clone());
+            outBuf.RelinquishOwnership();
+            return result;
         }
         catch (NotSupportedException capabilityGap)
         {
             // A kernel the device cannot build or bind: the caller takes its CPU path.
             GpuLaunchProbe.OnFallback("LinalgLowerTriangularInverse", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
         finally
         {
-            if (data is null) outBuf.Dispose();
-            // The result's readback is deferred, so nothing has waited for the kernel: an owned input copy is released
-            // only after it has run.
+            // The result's readback is deferred, so nothing has waited for the kernel: owned buffers are released
+            // only after queued work completes.
+            outBuf.DisposeAfterQueuedUse(backend);
             inBuf.DisposeAfterQueuedUse(backend);
         }
-        return new Tensor<float>(data, (int[])shape.Clone());
     }
 
     /// <summary>GPU-accelerated LU factor. See <see cref="TryGpuCholesky"/> for semantics.</summary>
@@ -293,33 +277,33 @@ public partial class DirectGpuTensorEngine
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
         if (batch == 0) return (null, null);
 
-        using var inBuf = GetOrAllocateBuffer(backend, input);
-        using var pivBuf = AllocateInt32Buffer(backend, batch * k);
-        var outBuf = AllocateOutputBuffer(backend, batch * m * n);
-        float[] luArr;
+        OwnedBuffer inBuf = default, pivBuf = default, outBuf = default;
         try
         {
+            inBuf = GetOrAllocateBuffer(backend, input);
+            pivBuf = AllocateInt32Buffer(backend, batch * k);
+            outBuf = AllocateFullyWrittenOutputBuffer(backend, batch * m * n);
             lin.LinalgLuFactor(inBuf.Buffer, outBuf.Buffer, pivBuf.Buffer, batch, m, n);
-            luArr = FinishGpuOp<float>(backend, outBuf, batch * m * n);
-            // Ownership transferred — do not dispose outBuf below.
-        }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap);
-            outBuf.Dispose();
-            return (null, null);
-        }
-        try
-        {
+            var lu = DeferTensorResult<float>(backend, outBuf.Buffer, batch * m * n, (int[])input._shape.Clone());
+            outBuf.RelinquishOwnership();
             var pivArr = DownloadInt32(backend, pivBuf.Buffer, batch * k);
-            var lu = new Tensor<float>(luArr, (int[])input._shape.Clone());
             var pivShape = new int[rank - 1];
             for (int i = 0; i < rank - 2; i++) pivShape[i] = input._shape[i];
             pivShape[rank - 2] = k;
-            var pivots = new Tensor<int>(pivShape);
-            Array.Copy(pivArr, pivots.GetDataArray(), pivArr.Length);
+            var pivots = new Tensor<int>(pivArr, pivShape);
             return (lu, pivots);
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap);
-            return (null, null); // outBuf owned by caches; don't touch it.
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TryGpuLuFactor", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
+            return (null, null);
+        }
+        finally
+        {
+            outBuf.DisposeAfterQueuedUse(backend);
+            pivBuf.DisposeAfterQueuedUse(backend);
+            inBuf.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -344,63 +328,49 @@ public partial class DirectGpuTensorEngine
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
         if (batch == 0) return (null, null);
 
-        using var inBuf = GetOrAllocateBuffer(backend, input);
-        var qBuf = AllocateOutputBuffer(backend, batch * m * k);
-        var rBuf = AllocateOutputBuffer(backend, batch * k * n);
+        if (directOnly && backend is not IExtendedLinalgBackend)
+            return (null, null);
 
-        // Pre-handoff phase: both qBuf and rBuf are owned by us, dispose on throw.
-        float[] qArr;
+        OwnedBuffer inBuf = default, qBuf = default, rBuf = default;
         try
         {
-            if (directOnly)
-            {
-                if (backend is not IExtendedLinalgBackend extended)
-                    throw new NotSupportedException("The active backend has no direct-PTX QR route.");
+            inBuf = GetOrAllocateBuffer(backend, input);
+            qBuf = AllocateFullyWrittenOutputBuffer(backend, batch * m * k);
+            // Keep rBuf zero-initialized in case a backend kernel writes only the upper triangle of R.
+            rBuf = AllocateOutputBuffer(backend, batch * k * n);
+            if (directOnly && backend is IExtendedLinalgBackend extended)
                 extended.LinalgQrReducedDirect(inBuf.Buffer, qBuf.Buffer, rBuf.Buffer, batch, m, n);
-            }
-            else lin.LinalgQrReduced(inBuf.Buffer, qBuf.Buffer, rBuf.Buffer, batch, m, n);
-            qArr = FinishGpuOp<float>(backend, qBuf, batch * m * k);
-            // qBuf ownership now in caches. rBuf still owned by us.
-        }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap);
-            qBuf.Dispose();
-            rBuf.Dispose();
-            return (null, null);
-        }
-
-        // Partial-handoff phase: qBuf is cache-owned, rBuf is ours.
-        float[] rArr;
-        try
-        {
-            rArr = FinishGpuOp<float>(backend, rBuf, batch * k * n);
-            // Now both qBuf and rBuf ownership lives in the caches.
-        }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap);
-            rBuf.Dispose(); // qBuf is already in the cache — don't touch it.
-            return (null, null);
-        }
-
-        // Post-handoff phase: neither qBuf nor rBuf belongs to us anymore.
-        try
-        {
+            else
+                lin.LinalgQrReduced(inBuf.Buffer, qBuf.Buffer, rBuf.Buffer, batch, m, n);
             var qShape = (int[])input._shape.Clone();
             qShape[rank - 1] = k;
             var rShape = (int[])input._shape.Clone();
             rShape[rank - 2] = k;
-            return (new Tensor<float>(qArr, qShape), new Tensor<float>(rArr, rShape));
+            var q = DeferTensorResult<float>(backend, qBuf.Buffer, batch * m * k, qShape);
+            qBuf.RelinquishOwnership();
+            var r = DeferTensorResult<float>(backend, rBuf.Buffer, batch * k * n, rShape);
+            rBuf.RelinquishOwnership();
+            return (q, r);
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap);
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TryGpuQrReduced", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return (null, null);
+        }
+        finally
+        {
+            rBuf.DisposeAfterQueuedUse(backend);
+            qBuf.DisposeAfterQueuedUse(backend);
+            inBuf.DisposeAfterQueuedUse(backend);
         }
     }
 
-    // NOTE on buffer lifetimes in this file: each "output" buffer passed to
-    // FinishGpuOp has its IGpuBuffer reference registered in the activation
-    // cache and the deferred-download map — ownership transfers, so the
-    // OwnedBuffer struct going out of scope without Dispose() is intentional
-    // (calling Dispose on success would double-free the GPU handle). Buffers
-    // that we download synchronously (info/pivots) use `using` and are
-    // released right after the download.
+    // NOTE on buffer lifetimes in this file: each output buffer is handed to
+    // DeferTensorResult<float> (zero eager host-array allocation) followed by
+    // RelinquishOwnership(). Remaining owned input/scratch/unhanded-off buffers
+    // are released via DisposeAfterQueuedUse(backend) in finally so queued
+    // kernels never race with immediate device-memory frees.
 
     /// <summary>GPU-accelerated symmetric eigendecomposition.</summary>
     internal (Tensor<float>? Eigenvalues, Tensor<float>? Eigenvectors) TryGpuEigh(
@@ -425,49 +395,39 @@ public partial class DirectGpuTensorEngine
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
         if (batch == 0) return (null, null);
 
-        using var inBuf = GetOrAllocateBuffer(backend, input);
-        var wBuf = AllocateOutputBuffer(backend, batch * n);
-        var vBuf = AllocateOutputBuffer(backend, batch * n * n);
+        if (!upper && backend is not IExtendedLinalgBackend)
+            return (null, null);
 
-        // Pre-handoff: both buffers owned by us.
-        float[] wArr;
+        OwnedBuffer inBuf = default, wBuf = default, vBuf = default;
         try
         {
+            inBuf = GetOrAllocateBuffer(backend, input);
+            wBuf = AllocateFullyWrittenOutputBuffer(backend, batch * n);
+            vBuf = AllocateFullyWrittenOutputBuffer(backend, batch * n * n);
             if (backend is IExtendedLinalgBackend extended)
                 extended.LinalgEighSymmetric(inBuf.Buffer, wBuf.Buffer, vBuf.Buffer, batch, n, upper);
-            else if (upper)
-                lin.LinalgEigh(inBuf.Buffer, wBuf.Buffer, vBuf.Buffer, batch, n);
             else
-                throw new NotSupportedException("The established GPU Eigh backend is upper-triangle only.");
-            wArr = FinishGpuOp<float>(backend, wBuf, batch * n);
-            // wBuf ownership handed off; vBuf still ours.
-        }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap);
-            wBuf.Dispose();
-            vBuf.Dispose();
-            return (null, null);
-        }
-
-        float[] vArr;
-        try
-        {
-            vArr = FinishGpuOp<float>(backend, vBuf, batch * n * n);
-            // Both buffers now cache-owned.
-        }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap);
-            vBuf.Dispose(); // wBuf is cache-owned — don't touch.
-            return (null, null);
-        }
-
-        try
-        {
+                lin.LinalgEigh(inBuf.Buffer, wBuf.Buffer, vBuf.Buffer, batch, n);
             var wShape = new int[rank - 1];
             for (int i = 0; i < rank - 2; i++) wShape[i] = input._shape[i];
             wShape[rank - 2] = n;
-            return (new Tensor<float>(wArr, wShape), new Tensor<float>(vArr, (int[])input._shape.Clone()));
+            var w = DeferTensorResult<float>(backend, wBuf.Buffer, batch * n, wShape);
+            wBuf.RelinquishOwnership();
+            var v = DeferTensorResult<float>(backend, vBuf.Buffer, batch * n * n, (int[])input._shape.Clone());
+            vBuf.RelinquishOwnership();
+            return (w, v);
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap);
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TryGpuEigh", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return (null, null);
+        }
+        finally
+        {
+            vBuf.DisposeAfterQueuedUse(backend);
+            wBuf.DisposeAfterQueuedUse(backend);
+            inBuf.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -489,37 +449,40 @@ public partial class DirectGpuTensorEngine
         for (int i = 0; i < rank - 2; i++) batch = checked(batch * input._shape[i]);
         if (batch == 0) return (null, null, null);
 
-        using var inBuf = GetOrAllocateBuffer(backend, input);
-        var uBuf = AllocateOutputBuffer(backend, batch * 16);
-        var sBuf = AllocateOutputBuffer(backend, batch * 4);
-        var vhBuf = AllocateOutputBuffer(backend, batch * 16);
-        float[] u;
+        OwnedBuffer inBuf = default, uBuf = default, sBuf = default, vhBuf = default;
         try
         {
+            inBuf = GetOrAllocateBuffer(backend, input);
+            uBuf = AllocateFullyWrittenOutputBuffer(backend, batch * 16);
+            sBuf = AllocateFullyWrittenOutputBuffer(backend, batch * 4);
+            vhBuf = AllocateFullyWrittenOutputBuffer(backend, batch * 16);
             lin.LinalgSvdReduced(inBuf.Buffer, uBuf.Buffer, sBuf.Buffer, vhBuf.Buffer, batch, m, n);
-            u = FinishGpuOp<float>(backend, uBuf, batch * 16);
-        }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap);
-            uBuf.Dispose(); sBuf.Dispose(); vhBuf.Dispose();
-            return (null, null, null);
-        }
-        float[] s;
-        try { s = FinishGpuOp<float>(backend, sBuf, batch * 4); }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap); sBuf.Dispose(); vhBuf.Dispose(); return (null, null, null); }
-        float[] vh;
-        try { vh = FinishGpuOp<float>(backend, vhBuf, batch * 16); }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap); vhBuf.Dispose(); return (null, null, null); }
-
-        try
-        {
-            int[] matrixShape = (int[])input._shape.Clone();
+            int[] uShape = (int[])input._shape.Clone();
+            int[] vhShape = (int[])input._shape.Clone();
             int[] singularShape = new int[rank - 1];
             for (int i = 0; i < rank - 2; i++) singularShape[i] = input._shape[i];
             singularShape[rank - 2] = 4;
-            return (new Tensor<float>(u, matrixShape), new Tensor<float>(s, singularShape),
-                new Tensor<float>(vh, matrixShape));
+            var u = DeferTensorResult<float>(backend, uBuf.Buffer, batch * 16, uShape);
+            uBuf.RelinquishOwnership();
+            var s = DeferTensorResult<float>(backend, sBuf.Buffer, batch * 4, singularShape);
+            sBuf.RelinquishOwnership();
+            var vh = DeferTensorResult<float>(backend, vhBuf.Buffer, batch * 16, vhShape);
+            vhBuf.RelinquishOwnership();
+            return (u, s, vh);
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("BackendEighMaxN", capabilityGap); return (null, null, null); }
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TryGpuSvdReduced", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
+            return (null, null, null);
+        }
+        finally
+        {
+            vhBuf.DisposeAfterQueuedUse(backend);
+            sBuf.DisposeAfterQueuedUse(backend);
+            uBuf.DisposeAfterQueuedUse(backend);
+            inBuf.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>GPU exact-shape LU solve for one vector RHS per 4x4 factor.</summary>
@@ -540,29 +503,32 @@ public partial class DirectGpuTensorEngine
         for (int i = 0; i < rank - 2; i++) batch = checked(batch * lu._shape[i]);
         if (batch == 0 || pivots.Length != batch * 4 || rhs.Length != batch * 4) return null;
 
-        using var luBuf = GetOrAllocateBuffer(backend, lu);
-        using var rhsBuf = GetOrAllocateBuffer(backend, rhs);
-        float[] pivotBits = new float[pivots.Length];
-        Buffer.BlockCopy(ReadOnlyKernelArray.Of(pivots.ReadFlattened()), 0, pivotBits, 0, pivots.Length * sizeof(int));
-        using var pivBuf = new OwnedBuffer(backend.AllocateBuffer(pivotBits), ownsBuffer: true);
-        var outBuf = AllocateOutputBuffer(backend, rhs.Length);
-        float[] result;
+        OwnedBuffer luBuf = default, rhsBuf = default, pivBuf = default, outBuf = default;
         try
         {
+            luBuf = GetOrAllocateBuffer(backend, lu);
+            rhsBuf = GetOrAllocateBuffer(backend, rhs);
+            pivBuf = UploadInt32(backend, pivots);
+            outBuf = AllocateFullyWrittenOutputBuffer(backend, rhs.Length);
             lin.LinalgLuSolve(luBuf.Buffer, pivBuf.Buffer, rhsBuf.Buffer, outBuf.Buffer,
                 batch, 4, 1, rhsIsVector: true);
-            result = FinishGpuOp<float>(backend, outBuf, rhs.Length);
+            var result = DeferTensorResult<float>(backend, outBuf.Buffer, rhs.Length, (int[])rhs._shape.Clone());
+            outBuf.RelinquishOwnership();
+            return result;
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuLuSolve", capabilityGap);
-            outBuf.Dispose();
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TryGpuLuSolve", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
-
-        // FinishGpuOp transfers the output buffer to the backend cache. Keep
-        // tensor materialization outside the buffer-owned failure region so a
-        // constructor failure cannot return the same buffer twice.
-        try { return new Tensor<float>(result, (int[])rhs._shape.Clone()); }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuLuSolve", capabilityGap); return null; }
+        finally
+        {
+            outBuf.DisposeAfterQueuedUse(backend);
+            pivBuf.DisposeAfterQueuedUse(backend);
+            rhsBuf.DisposeAfterQueuedUse(backend);
+            luBuf.DisposeAfterQueuedUse(backend);
+        }
     }
 
     // ── Small helpers specific to linalg buffer plumbing ────────────────────
@@ -579,30 +545,34 @@ public partial class DirectGpuTensorEngine
             return (null, null);
         int batch = Batch4x4(input);
         if (batch == 0) return (null, null);
-        using var inputBuffer = GetOrAllocateBuffer(backend, input);
-        using var pivotBuffer = AllocateInt32Buffer(backend, batch * 4);
-        var outputBuffer = AllocateOutputBuffer(backend, batch * 16);
-        float[] ld;
+        OwnedBuffer inputBuffer = default, pivotBuffer = default, outputBuffer = default;
         try
         {
+            inputBuffer = GetOrAllocateBuffer(backend, input);
+            pivotBuffer = AllocateInt32Buffer(backend, batch * 4);
+            outputBuffer = AllocateOutputBuffer(backend, batch * 16);
             lin.LinalgLdlFactor(inputBuffer.Buffer, outputBuffer.Buffer, pivotBuffer.Buffer,
                 batch, 4, upper);
-            ld = FinishGpuOp<float>(backend, outputBuffer, batch * 16);
-        }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuLuSolve", capabilityGap);
-            outputBuffer.Dispose();
-            return (null, null);
-        }
-        try
-        {
+            var ld = DeferTensorResult<float>(backend, outputBuffer.Buffer, batch * 16, (int[])input._shape.Clone());
+            outputBuffer.RelinquishOwnership();
             int[] pivots = DownloadInt32(backend, pivotBuffer.Buffer, batch * 4);
             int[] pivotShape = new int[rank - 1];
             for (int i = 0; i < rank - 2; i++) pivotShape[i] = input._shape[i];
             pivotShape[rank - 2] = 4;
-            return (new Tensor<float>(ld, (int[])input._shape.Clone()),
-                new Tensor<int>(pivots, pivotShape));
+            return (ld, new Tensor<int>(pivots, pivotShape));
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuLuSolve", capabilityGap); return (null, null); }
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TryGpuLdlFactor", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
+            return (null, null);
+        }
+        finally
+        {
+            outputBuffer.DisposeAfterQueuedUse(backend);
+            pivotBuffer.DisposeAfterQueuedUse(backend);
+            inputBuffer.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>Exact-shape lower LDL vector solve through direct PTX.</summary>
@@ -617,23 +587,32 @@ public partial class DirectGpuTensorEngine
         if (batch == 0 || rhs.Rank != rank - 1 || rhs.Shape[rhs.Rank - 1] != 4 ||
             pivots.Length != batch * 4 || rhs.Length != batch * 4)
             return null;
-        using var ldBuffer = GetOrAllocateBuffer(backend, ld);
-        using var rhsBuffer = GetOrAllocateBuffer(backend, rhs);
-        using var pivotBuffer = UploadInt32(backend, pivots);
-        var outputBuffer = AllocateOutputBuffer(backend, batch * 4);
-        float[] output;
+        OwnedBuffer ldBuffer = default, rhsBuffer = default, pivotBuffer = default, outputBuffer = default;
         try
         {
+            ldBuffer = GetOrAllocateBuffer(backend, ld);
+            rhsBuffer = GetOrAllocateBuffer(backend, rhs);
+            pivotBuffer = UploadInt32(backend, pivots);
+            outputBuffer = AllocateFullyWrittenOutputBuffer(backend, batch * 4);
             lin.LinalgLdlSolve(ldBuffer.Buffer, pivotBuffer.Buffer, rhsBuffer.Buffer,
                 outputBuffer.Buffer, batch, 4, upper, rhsIsVector: true);
-            output = FinishGpuOp<float>(backend, outputBuffer, batch * 4);
+            var output = DeferTensorResult<float>(backend, outputBuffer.Buffer, batch * 4, (int[])rhs._shape.Clone());
+            outputBuffer.RelinquishOwnership();
+            return output;
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuLdlSolve", capabilityGap);
-            outputBuffer.Dispose();
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TryGpuLdlSolve", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
-        try { return new Tensor<float>(output, (int[])rhs._shape.Clone()); }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuLdlSolve", capabilityGap); return null; }
+        finally
+        {
+            outputBuffer.DisposeAfterQueuedUse(backend);
+            pivotBuffer.DisposeAfterQueuedUse(backend);
+            rhsBuffer.DisposeAfterQueuedUse(backend);
+            ldBuffer.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>Fused exact-shape general vector solve, optionally returning info.</summary>
@@ -648,27 +627,32 @@ public partial class DirectGpuTensorEngine
         if (batch == 0 || rhs.Rank != rank - 1 || rhs.Shape[rhs.Rank - 1] != 4 ||
             rhs.Length != batch * 4)
             return (null, null);
-        using var inputBuffer = GetOrAllocateBuffer(backend, input);
-        using var rhsBuffer = GetOrAllocateBuffer(backend, rhs);
-        using var infoBuffer = AllocateInt32Buffer(backend, batch);
-        var outputBuffer = AllocateOutputBuffer(backend, batch * 4);
-        float[] output;
+        OwnedBuffer inputBuffer = default, rhsBuffer = default, infoBuffer = default, outputBuffer = default;
         try
         {
+            inputBuffer = GetOrAllocateBuffer(backend, input);
+            rhsBuffer = GetOrAllocateBuffer(backend, rhs);
+            infoBuffer = AllocateInt32Buffer(backend, batch);
+            outputBuffer = AllocateFullyWrittenOutputBuffer(backend, batch * 4);
             lin.LinalgSolveVector(inputBuffer.Buffer, rhsBuffer.Buffer, outputBuffer.Buffer,
                 infoBuffer.Buffer, batch, 4);
-            output = FinishGpuOp<float>(backend, outputBuffer, batch * 4);
+            var output = DeferTensorResult<float>(backend, outputBuffer.Buffer, batch * 4, (int[])rhs._shape.Clone());
+            outputBuffer.RelinquishOwnership();
+            return (output, BuildInfoTensor(input._shape, DownloadInt32(backend, infoBuffer.Buffer, batch)));
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuLdlSolve", capabilityGap);
-            outputBuffer.Dispose();
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TryGpuSolveVector", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return (null, null);
         }
-        try
+        finally
         {
-            return (new Tensor<float>(output, (int[])rhs._shape.Clone()),
-                BuildInfoTensor(input._shape, DownloadInt32(backend, infoBuffer.Buffer, batch)));
+            outputBuffer.DisposeAfterQueuedUse(backend);
+            infoBuffer.DisposeAfterQueuedUse(backend);
+            rhsBuffer.DisposeAfterQueuedUse(backend);
+            inputBuffer.DisposeAfterQueuedUse(backend);
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuLdlSolve", capabilityGap); return (null, null); }
     }
 
     /// <summary>Exact-shape non-unit triangular vector solve through direct PTX.</summary>
@@ -683,22 +667,30 @@ public partial class DirectGpuTensorEngine
         if (batch == 0 || rhs.Rank != rank - 1 || rhs.Shape[rhs.Rank - 1] != 4 ||
             rhs.Length != batch * 4)
             return null;
-        using var inputBuffer = GetOrAllocateBuffer(backend, input);
-        using var rhsBuffer = GetOrAllocateBuffer(backend, rhs);
-        var outputBuffer = AllocateOutputBuffer(backend, batch * 4);
-        float[] output;
+        OwnedBuffer inputBuffer = default, rhsBuffer = default, outputBuffer = default;
         try
         {
+            inputBuffer = GetOrAllocateBuffer(backend, input);
+            rhsBuffer = GetOrAllocateBuffer(backend, rhs);
+            outputBuffer = AllocateFullyWrittenOutputBuffer(backend, batch * 4);
             lin.LinalgTriangularSolveVector(inputBuffer.Buffer, rhsBuffer.Buffer,
                 outputBuffer.Buffer, batch, 4, upper, unitDiagonal);
-            output = FinishGpuOp<float>(backend, outputBuffer, batch * 4);
+            var output = DeferTensorResult<float>(backend, outputBuffer.Buffer, batch * 4, (int[])rhs._shape.Clone());
+            outputBuffer.RelinquishOwnership();
+            return output;
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuTriangularSolveVector", capabilityGap);
-            outputBuffer.Dispose();
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TryGpuTriangularSolveVector", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
-        try { return new Tensor<float>(output, (int[])rhs._shape.Clone()); }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuTriangularSolveVector", capabilityGap); return null; }
+        finally
+        {
+            outputBuffer.DisposeAfterQueuedUse(backend);
+            rhsBuffer.DisposeAfterQueuedUse(backend);
+            inputBuffer.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>Fused lower-Cholesky gradient specialization.</summary>
@@ -709,22 +701,30 @@ public partial class DirectGpuTensorEngine
         if (!SameExactMatrix4x4Shape(factor, gradOutput, out int batch) ||
             !TryGetBackend(out var backend) || backend is not IExtendedLinalgBackend lin)
             return null;
-        using var factorBuffer = GetOrAllocateBuffer(backend, factor);
-        using var gradBuffer = GetOrAllocateBuffer(backend, gradOutput);
-        var outputBuffer = AllocateOutputBuffer(backend, batch * 16);
-        float[] output;
+        OwnedBuffer factorBuffer = default, gradBuffer = default, outputBuffer = default;
         try
         {
+            factorBuffer = GetOrAllocateBuffer(backend, factor);
+            gradBuffer = GetOrAllocateBuffer(backend, gradOutput);
+            outputBuffer = AllocateOutputBuffer(backend, batch * 16);
             lin.LinalgCholeskyBackwardLower(factorBuffer.Buffer, gradBuffer.Buffer,
                 outputBuffer.Buffer, batch, 4);
-            output = FinishGpuOp<float>(backend, outputBuffer, batch * 16);
+            var output = DeferTensorResult<float>(backend, outputBuffer.Buffer, batch * 16, (int[])factor._shape.Clone());
+            outputBuffer.RelinquishOwnership();
+            return output;
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuCholeskyBackwardLower", capabilityGap);
-            outputBuffer.Dispose();
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TryGpuCholeskyBackwardLower", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
-        try { return new Tensor<float>(output, (int[])factor._shape.Clone()); }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuCholeskyBackwardLower", capabilityGap); return null; }
+        finally
+        {
+            outputBuffer.DisposeAfterQueuedUse(backend);
+            gradBuffer.DisposeAfterQueuedUse(backend);
+            factorBuffer.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>Fused exact-shape vector-solve gradient specialization.</summary>
@@ -738,31 +738,36 @@ public partial class DirectGpuTensorEngine
             solution.Length != batch * 4 || gradOutput.Length != batch * 4 ||
             !TryGetBackend(out var backend) || backend is not IExtendedLinalgBackend lin)
             return (null, null);
-        using var inputBuffer = GetOrAllocateBuffer(backend, input);
-        using var solutionBuffer = GetOrAllocateBuffer(backend, solution);
-        using var gradBuffer = GetOrAllocateBuffer(backend, gradOutput);
-        var gradInputBuffer = AllocateOutputBuffer(backend, batch * 16);
-        var gradRhsBuffer = AllocateOutputBuffer(backend, batch * 4);
-        float[] gradInput;
+        OwnedBuffer inputBuffer = default, solutionBuffer = default, gradBuffer = default, gradInputBuffer = default, gradRhsBuffer = default;
         try
         {
+            inputBuffer = GetOrAllocateBuffer(backend, input);
+            solutionBuffer = GetOrAllocateBuffer(backend, solution);
+            gradBuffer = GetOrAllocateBuffer(backend, gradOutput);
+            gradInputBuffer = AllocateFullyWrittenOutputBuffer(backend, batch * 16);
+            gradRhsBuffer = AllocateFullyWrittenOutputBuffer(backend, batch * 4);
             lin.LinalgSolveBackwardVector(inputBuffer.Buffer, solutionBuffer.Buffer,
                 gradBuffer.Buffer, gradInputBuffer.Buffer, gradRhsBuffer.Buffer, batch, 4);
-            gradInput = FinishGpuOp<float>(backend, gradInputBuffer, batch * 16);
+            var gradInput = DeferTensorResult<float>(backend, gradInputBuffer.Buffer, batch * 16, (int[])input._shape.Clone());
+            gradInputBuffer.RelinquishOwnership();
+            var gradRhs = DeferTensorResult<float>(backend, gradRhsBuffer.Buffer, batch * 4, (int[])solution._shape.Clone());
+            gradRhsBuffer.RelinquishOwnership();
+            return (gradInput, gradRhs);
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuCholeskyBackwardLower", capabilityGap);
-            gradInputBuffer.Dispose(); gradRhsBuffer.Dispose();
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("TryGpuSolveBackwardVector", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return (null, null);
         }
-        float[] gradRhs;
-        try { gradRhs = FinishGpuOp<float>(backend, gradRhsBuffer, batch * 4); }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuCholeskyBackwardLower", capabilityGap); gradRhsBuffer.Dispose(); return (null, null); }
-        try
+        finally
         {
-            return (new Tensor<float>(gradInput, (int[])input._shape.Clone()),
-                new Tensor<float>(gradRhs, (int[])solution._shape.Clone()));
+            gradRhsBuffer.DisposeAfterQueuedUse(backend);
+            gradInputBuffer.DisposeAfterQueuedUse(backend);
+            gradBuffer.DisposeAfterQueuedUse(backend);
+            solutionBuffer.DisposeAfterQueuedUse(backend);
+            inputBuffer.DisposeAfterQueuedUse(backend);
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TryGpuCholeskyBackwardLower", capabilityGap); return (null, null); }
     }
 
     private static int Batch4x4(Tensor<float> input)
@@ -792,11 +797,10 @@ public partial class DirectGpuTensorEngine
 
     private static OwnedBuffer AllocateInt32Buffer(IDirectGpuBackend backend, int count)
     {
-        // Int32 buffers use 4 bytes per element — same as float, so we reuse
-        // AllocateBuffer with a float[]-sized allocation and interpret the
-        // handle as int32 on the device side. This avoids an int-specific
-        // allocator on every backend.
-        return new OwnedBuffer(backend.AllocateBuffer(new float[Math.Max(1, count)]), ownsBuffer: true);
+        // Int32 buffers use 4 bytes per element — same as float, so reuse a
+        // zero-filled transient scratch buffer instead of allocating a host
+        // float[] and uploading zeros over PCIe.
+        return AllocateTransientScratch(backend, Math.Max(1, count), fullyWritten: false);
     }
 
     private static int[] DownloadInt32(IDirectGpuBackend backend, IGpuBuffer buffer, int count)

@@ -3700,7 +3700,9 @@ public interface IGpuBatchExecution : IDirectGpuBackend
     // =====================================================================
     // Fused Broadcast / Scalar Kernels
     // =====================================================================
+    /// <summary>Computes <c>output[i, j] = a[i] + b[i, j]</c> for vector <paramref name="a"/> of length <paramref name="outerSize"/> and matrix <paramref name="b"/> of shape <c>[outerSize, innerSize]</c>.</summary>
     void BroadcastAddFirst(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int innerSize);
+    /// <summary>Computes <c>output[i, j] = a[i] * b[i, j]</c> for vector <paramref name="a"/> of length <paramref name="outerSize"/> and matrix <paramref name="b"/> of shape <c>[outerSize, innerSize]</c>.</summary>
     void BroadcastMulFirst(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int innerSize);
     void DivScalar(IGpuBuffer input, IGpuBuffer output, float scalar, int size);
     void RsqrtKernel(IGpuBuffer input, IGpuBuffer output, int size);
