@@ -9733,50 +9733,79 @@ namespace AiDotNet.Tensors.Engines.Simd
         }
 
         /// <summary>
-        /// A row's sum in one fixed summation tree, so every path and every platform returns the same bits.
-        /// The tree depends only on the length. It does not depend on thread count, partitioning or instruction set.
+        /// A float row's sum in one fixed summation tree, accumulated in double across blocks and rounded to float once, so
+        /// every path and every platform returns the same bits. The tree depends only on the length, not on thread count,
+        /// partitioning or instruction set. Float partials only ever add four values, and every float is exact in double,
+        /// so the result stays within about half an ulp of the exact sum on ordinary rows (and well inside PyTorch's
+        /// error on ill-conditioned ones), while most adds still run at float width.
         /// <list type="number">
-        /// <item>Full 64-element blocks go into eight 8-lane accumulators, A_u[l] += x[64b + 8u + l]. The
-        /// accumulators then combine lane by lane as ((A0 + A1) + (A2 + A3)) + ((A4 + A5) + (A6 + A7)).</item>
-        /// <item>The 8-element chunks left after the blocks go into one 8-lane accumulator B.</item>
-        /// <item>Each 8-lane vector v folds as ((v0 + v4) + (v1 + v5)) + ((v2 + v6) + (v3 + v7)). The result is
-        /// 0 + fold(V) + fold(B), followed by the remaining elements one by one.</item>
+        /// <item>Full 256-element groups: eight 8-lane float accumulators start at zero, F_u[l] += x[256g + 64b + 8u + l]
+        /// for b = 0..3. Each F_u is then widened to doubles, its lanes 0..3 (half h = 0) and 4..7 (h = 1), and added
+        /// to the 4-lane double accumulator D[(2u + h) mod 4], in increasing u then h.</item>
+        /// <item>After the groups, V = (D0 + D1) + (D2 + D3) lane by lane. The 4-element chunks left go into one 4-lane
+        /// double accumulator B, widened from floats.</item>
+        /// <item>Each 4-lane vector v folds as (v0 + v2) + (v1 + v3). The double result is 0 + fold(V) + fold(B),
+        /// followed by the remaining elements one by one.</item>
+        /// <item>A row longer than <see cref="FixedTreeSegment"/> is split into consecutive segments of that length; each
+        /// segment is summed as above, and the segment sums are added in order, in double. The total is rounded to float
+        /// once.</item>
         /// </list>
-        /// On AVX this is the tree SumUnsafeCore uses on x64. Elsewhere (no AVX, ARM, net471) the scalar
-        /// emulation adds in the same order. Plain IEEE adds round the same everywhere, so the results match.
+        /// On AVX these are Vector256 adds. Elsewhere (no AVX, ARM, net471) the scalar emulation adds in the same order.
+        /// Plain IEEE adds round the same everywhere, so the results match.
         /// </summary>
         [MethodImpl(HotInline)]
         internal static unsafe float FixedTreeSum([ReadOnlyOperand] float* data, int length)
         {
-            float sum;
-#if NET5_0_OR_GREATER
-            if (Avx.IsSupported) sum = FixedTreeSumAvx(data, length);
-            else
-#endif
-            sum = FixedTreeSumScalar(data, length);
-            return float.IsNaN(sum) || float.IsInfinity(sum) ? OverflowSafeSum(data, length, sum) : sum;
+            if (length <= FixedTreeSegment) return (float)FixedTreeBlock(data, length);
+            double sum = 0.0;
+            for (int s = 0; s < length; s += FixedTreeSegment)
+                sum += FixedTreeBlock(data + s, Math.Min(FixedTreeSegment, length - s));
+            return (float)sum;
         }
 
         /// <summary>
-        /// The tree adds like-signed partial sums first, so finite rows that cancel ([Max, -Max, 0, 0, Max, -Max, ...])
-        /// can overflow to opposite infinities and give NaN. When the tree's sum is not finite and every input is,
-        /// the row is summed again in index order in double, which a float row cannot overflow. Infinities give the
-        /// true sum's sign (+inf, -inf, or NaN when both occur) instead of the NaN an overflowed partial makes against
-        /// them; a row holding a NaN keeps the tree's NaN. The same on every path, so the bits do not depend on the ISA.
+        /// Rows longer than this are summed as consecutive segments of this many elements, each in the block tree, and
+        /// the segments' double sums are added in order. The split depends only on the length, so a long row's segments
+        /// can be summed on several threads (<see cref="FixedTreeSumParallel"/>) with the same bits as one thread.
         /// </summary>
-        private static unsafe float OverflowSafeSum([ReadOnlyOperand] float* data, int length, float treeSum)
+        internal const int FixedTreeSegment = 1 << 16;
+
+        [MethodImpl(HotInline)]
+        private static unsafe double FixedTreeBlock([ReadOnlyOperand] float* data, int length)
         {
-            double sum = 0;
-            bool posInf = false, negInf = false;
-            for (int i = 0; i < length; i++)
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported) return FixedTreeBlockAvx(data, length);
+#endif
+            return FixedTreeBlockScalar(data, length);
+        }
+
+        /// <summary>The fixed tree of <see cref="FixedTreeSum(float*, int)"/> in scalar adds, in the same order.</summary>
+        internal static unsafe float FixedTreeSumScalar([ReadOnlyOperand] float* data, int length)
+        {
+            double sum = 0.0;
+            if (length <= FixedTreeSegment) return (float)FixedTreeBlockScalar(data, length);
+            for (int s = 0; s < length; s += FixedTreeSegment)
+                sum += FixedTreeBlockScalar(data + s, Math.Min(FixedTreeSegment, length - s));
+            return (float)sum;
+        }
+
+        /// <summary>
+        /// <see cref="FixedTreeSum(float*, int)"/> with a long row's segments summed in parallel; the same bits at any
+        /// thread count, since each segment's sum and their in-order addition are fixed by the length.
+        /// </summary>
+        internal static unsafe float FixedTreeSumParallel([ReadOnlyOperand] float* data, int length)
+        {
+            int segments = (int)(((long)length + FixedTreeSegment - 1) / FixedTreeSegment);
+            if (segments <= 1 || CpuParallelSettings.MaxDegreeOfParallelism <= 1) return FixedTreeSum(data, length);
+            var partial = new double[segments];
+            var basePtr = (IntPtr)data;
+            CpuParallelSettings.ParallelForOrSerial(0, segments, length, s =>
             {
-                float v = data[i];
-                if (float.IsNaN(v)) return treeSum;
-                if (float.IsPositiveInfinity(v)) posInf = true;
-                else if (float.IsNegativeInfinity(v)) negInf = true;
-                else sum += v;
-            }
-            if (posInf || negInf) return posInf && negInf ? float.NaN : posInf ? float.PositiveInfinity : float.NegativeInfinity;
+                long start = (long)s * FixedTreeSegment;
+                partial[s] = FixedTreeBlock((float*)basePtr + start, (int)Math.Min(FixedTreeSegment, length - start));
+            }, deterministicSafe: true);
+            double sum = 0.0;
+            for (int s = 0; s < segments; s++) sum += partial[s];
             return (float)sum;
         }
 
@@ -9799,7 +9828,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         }
 
         /// <summary>
-        /// The double counterpart of <see cref="OverflowSafeSum(float*, int, float)"/>. Wider precision is not
+        /// The double counterpart of float row's overflow handling (a float row needs none: its double accumulation cannot overflow). Here. Wider precision is not
         /// available, so the row is summed in index order in two parts that cannot overflow: the values of magnitude
         /// at least 2^(s - 1022), scaled exactly by 2^-s with 2^s at least twice the length, and the smaller values
         /// unscaled. Their total is 2^s times the first plus the second, which overflows only if the true sum does.
@@ -9828,34 +9857,53 @@ namespace AiDotNet.Tensors.Engines.Simd
 
 #if NET5_0_OR_GREATER
         [MethodImpl(HotInline)]
-        private static unsafe float FixedTreeSumAvx([ReadOnlyOperand] float* data, int length)
+        private static unsafe double FixedTreeBlockAvx([ReadOnlyOperand] float* data, int length)
         {
             int i = 0;
-            float sum = 0f;
-            if (length >= 64)
+            double sum = 0.0;
+            if (length >= 256)
             {
-                var a0 = Vector256<float>.Zero; var a1 = a0; var a2 = a0; var a3 = a0;
-                var a4 = a0; var a5 = a0; var a6 = a0; var a7 = a0;
-                int blocks = length & ~63;
-                for (; i < blocks; i += 64)
+                var d0 = Vector256<double>.Zero; var d1 = d0; var d2 = d0; var d3 = d0;
+                int groups = length & ~255;
+                for (; i < groups; i += 256)
                 {
-                    a0 = Avx.Add(a0, Avx.LoadVector256(data + i));
-                    a1 = Avx.Add(a1, Avx.LoadVector256(data + i + 8));
-                    a2 = Avx.Add(a2, Avx.LoadVector256(data + i + 16));
-                    a3 = Avx.Add(a3, Avx.LoadVector256(data + i + 24));
-                    a4 = Avx.Add(a4, Avx.LoadVector256(data + i + 32));
-                    a5 = Avx.Add(a5, Avx.LoadVector256(data + i + 40));
-                    a6 = Avx.Add(a6, Avx.LoadVector256(data + i + 48));
-                    a7 = Avx.Add(a7, Avx.LoadVector256(data + i + 56));
+                    float* g = data + i;
+                    var f0 = Avx.LoadVector256(g); var f1 = Avx.LoadVector256(g + 8);
+                    var f2 = Avx.LoadVector256(g + 16); var f3 = Avx.LoadVector256(g + 24);
+                    var f4 = Avx.LoadVector256(g + 32); var f5 = Avx.LoadVector256(g + 40);
+                    var f6 = Avx.LoadVector256(g + 48); var f7 = Avx.LoadVector256(g + 56);
+                    for (int b = 64; b < 256; b += 64)
+                    {
+                        f0 = Avx.Add(f0, Avx.LoadVector256(g + b)); f1 = Avx.Add(f1, Avx.LoadVector256(g + b + 8));
+                        f2 = Avx.Add(f2, Avx.LoadVector256(g + b + 16)); f3 = Avx.Add(f3, Avx.LoadVector256(g + b + 24));
+                        f4 = Avx.Add(f4, Avx.LoadVector256(g + b + 32)); f5 = Avx.Add(f5, Avx.LoadVector256(g + b + 40));
+                        f6 = Avx.Add(f6, Avx.LoadVector256(g + b + 48)); f7 = Avx.Add(f7, Avx.LoadVector256(g + b + 56));
+                    }
+                    // F_u starts at zero, so loading block 0 is the same as 0 + block 0. Widen: half h of F_u -> D[(2u+h)%4].
+                    d0 = Avx.Add(d0, Avx.ConvertToVector256Double(f0.GetLower()));
+                    d1 = Avx.Add(d1, Avx.ConvertToVector256Double(f0.GetUpper()));
+                    d2 = Avx.Add(d2, Avx.ConvertToVector256Double(f1.GetLower()));
+                    d3 = Avx.Add(d3, Avx.ConvertToVector256Double(f1.GetUpper()));
+                    d0 = Avx.Add(d0, Avx.ConvertToVector256Double(f2.GetLower()));
+                    d1 = Avx.Add(d1, Avx.ConvertToVector256Double(f2.GetUpper()));
+                    d2 = Avx.Add(d2, Avx.ConvertToVector256Double(f3.GetLower()));
+                    d3 = Avx.Add(d3, Avx.ConvertToVector256Double(f3.GetUpper()));
+                    d0 = Avx.Add(d0, Avx.ConvertToVector256Double(f4.GetLower()));
+                    d1 = Avx.Add(d1, Avx.ConvertToVector256Double(f4.GetUpper()));
+                    d2 = Avx.Add(d2, Avx.ConvertToVector256Double(f5.GetLower()));
+                    d3 = Avx.Add(d3, Avx.ConvertToVector256Double(f5.GetUpper()));
+                    d0 = Avx.Add(d0, Avx.ConvertToVector256Double(f6.GetLower()));
+                    d1 = Avx.Add(d1, Avx.ConvertToVector256Double(f6.GetUpper()));
+                    d2 = Avx.Add(d2, Avx.ConvertToVector256Double(f7.GetLower()));
+                    d3 = Avx.Add(d3, Avx.ConvertToVector256Double(f7.GetUpper()));
                 }
-                var v = Avx.Add(Avx.Add(Avx.Add(a0, a1), Avx.Add(a2, a3)), Avx.Add(Avx.Add(a4, a5), Avx.Add(a6, a7)));
-                sum += FoldFixedTree(v);
+                sum += FoldFixedTree(Avx.Add(Avx.Add(d0, d1), Avx.Add(d2, d3)));
             }
-            if (length - i >= 8)
+            if (length - i >= 4)
             {
-                var b = Vector256<float>.Zero;
-                int chunks = i + ((length - i) & ~7);
-                for (; i < chunks; i += 8) b = Avx.Add(b, Avx.LoadVector256(data + i));
+                var b = Vector256<double>.Zero;
+                int chunks = i + ((length - i) & ~3);
+                for (; i < chunks; i += 4) b = Avx.Add(b, Avx.ConvertToVector256Double(Sse.LoadVector128(data + i)));
                 sum += FoldFixedTree(b);
             }
             for (; i < length; i++) sum += data[i];
@@ -9892,13 +9940,6 @@ namespace AiDotNet.Tensors.Engines.Simd
         }
 
         [MethodImpl(HotInline)]
-        private static float FoldFixedTree(Vector256<float> v)
-        {
-            var w = Sse.Add(v.GetLower(), v.GetUpper()); // w_j = v_j + v_(j+4)
-            return (w.GetElement(0) + w.GetElement(1)) + (w.GetElement(2) + w.GetElement(3));
-        }
-
-        [MethodImpl(HotInline)]
         private static double FoldFixedTree(Vector256<double> v)
         {
             var w = Sse2.Add(v.GetLower(), v.GetUpper()); // w_j = v_j + v_(j+2)
@@ -9906,30 +9947,40 @@ namespace AiDotNet.Tensors.Engines.Simd
         }
 #endif
 
-        /// <summary>The fixed tree of <see cref="FixedTreeSum(float*, int)"/> in scalar adds, in the same order.</summary>
-        internal static unsafe float FixedTreeSumScalar([ReadOnlyOperand] float* data, int length)
+        /// <summary>One segment of the float tree in scalar adds, in the same order as <see cref="FixedTreeBlockAvx"/>.</summary>
+        private static unsafe double FixedTreeBlockScalar([ReadOnlyOperand] float* data, int length)
         {
             int i = 0;
-            float sum = 0f;
-            float* v = stackalloc float[8];
-            if (length >= 64)
+            double sum = 0.0;
+            double* v = stackalloc double[4];
+            if (length >= 256)
             {
-                float* a = stackalloc float[64];
-                for (int k = 0; k < 64; k++) a[k] = 0f;
-                int blocks = length & ~63;
-                for (; i < blocks; i += 64)
-                    for (int k = 0; k < 64; k++) a[k] += data[i + k];
-                for (int l = 0; l < 8; l++)
-                    v[l] = ((a[l] + a[8 + l]) + (a[16 + l] + a[24 + l])) + ((a[32 + l] + a[40 + l]) + (a[48 + l] + a[56 + l]));
-                sum += FoldFixedTreeScalar(v);
+                float* f = stackalloc float[64];
+                double* d = stackalloc double[16]; // D[k] lane l at d[4k + l]
+                for (int k = 0; k < 16; k++) d[k] = 0.0;
+                int groups = length & ~255;
+                for (; i < groups; i += 256)
+                {
+                    for (int k = 0; k < 64; k++) f[k] = data[i + k];
+                    for (int b = 64; b < 256; b += 64)
+                        for (int k = 0; k < 64; k++) f[k] += data[i + b + k];
+                    for (int u = 0; u < 8; u++)
+                        for (int h = 0; h < 2; h++)
+                        {
+                            int dk = ((2 * u + h) & 3) * 4;
+                            for (int l = 0; l < 4; l++) d[dk + l] += f[8 * u + 4 * h + l];
+                        }
+                }
+                for (int l = 0; l < 4; l++) v[l] = (d[l] + d[4 + l]) + (d[8 + l] + d[12 + l]);
+                sum += (v[0] + v[2]) + (v[1] + v[3]);
             }
-            if (length - i >= 8)
+            if (length - i >= 4)
             {
-                for (int l = 0; l < 8; l++) v[l] = 0f;
-                int chunks = i + ((length - i) & ~7);
-                for (; i < chunks; i += 8)
-                    for (int l = 0; l < 8; l++) v[l] += data[i + l];
-                sum += FoldFixedTreeScalar(v);
+                for (int l = 0; l < 4; l++) v[l] = 0.0;
+                int chunks = i + ((length - i) & ~3);
+                for (; i < chunks; i += 4)
+                    for (int l = 0; l < 4; l++) v[l] += data[i + l];
+                sum += (v[0] + v[2]) + (v[1] + v[3]);
             }
             for (; i < length; i++) sum += data[i];
             return sum;
@@ -9963,10 +10014,6 @@ namespace AiDotNet.Tensors.Engines.Simd
             for (; i < length; i++) sum += data[i];
             return sum;
         }
-
-        [MethodImpl(HotInline)]
-        private static unsafe float FoldFixedTreeScalar(float* v)
-            => ((v[0] + v[4]) + (v[1] + v[5])) + ((v[2] + v[6]) + (v[3] + v[7]));
 
         /// <summary>
         /// The first NaN in a row, bit for bit. A SIMD scan only learns that the row holds a NaN; returning

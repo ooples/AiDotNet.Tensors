@@ -107,39 +107,50 @@ public class CoreSaturationFanOutTests
     }
 
     /// <summary>
-    /// The fixed summation tree, written from its description on SimdKernels.FixedTreeSum. Full blocks of
-    /// 8 x lanes elements go into eight lane-wide accumulators, combined as ((A0+A1)+(A2+A3))+((A4+A5)+(A6+A7)).
-    /// Leftover lane-wide chunks go into one more accumulator. Each lane vector folds in halves: w_j = v_j + v_(j+half),
-    /// then recursively. The result is 0 + fold(blocks) + fold(chunks), then the remaining elements in order.
+    /// The float fixed tree, written from its description on SimdKernels.FixedTreeSum. Full 256-element groups: eight
+    /// 8-lane float accumulators from zero, F_u[l] += x[256g + 64b + 8u + l] for b = 0..3, then each F_u's halves
+    /// (lanes 0..3, 4..7) widened and added to double accumulator D[(2u + h) mod 4]. V = (D0+D1)+(D2+D3); leftover
+    /// 4-element chunks go into a double accumulator B; each 4-lane vector folds as (v0+v2)+(v1+v3). The double result is
+    /// 0 + fold(V) + fold(B), then the remaining elements in order, rounded to float once.
     /// </summary>
     private static float FixedTreeReference(float[] x)
     {
-        const int lanes = 8, accs = 8;
-        int i = 0; float sum = 0f;
-        if (x.Length >= lanes * accs)
+        // Rows longer than SimdKernels.FixedTreeSegment: consecutive segments, each a block tree, added in order in double.
+        const int segment = 1 << 16;
+        if (x.Length <= segment) return (float)FixedTreeBlockReference(x);
+        double total = 0.0;
+        for (int s = 0; s < x.Length; s += segment)
+            { int len = Math.Min(segment, x.Length - s); var seg = new float[len]; Array.Copy(x, s, seg, 0, len); total += FixedTreeBlockReference(seg); }
+        return (float)total;
+    }
+
+    private static double FixedTreeBlockReference(float[] x)
+    {
+        int i = 0; double sum = 0.0;
+        if (x.Length >= 256)
         {
-            var a = new float[accs, lanes];
-            for (; i + lanes * accs <= x.Length; i += lanes * accs)
-                for (int u = 0; u < accs; u++) for (int l = 0; l < lanes; l++) a[u, l] += x[i + u * lanes + l];
-            var v = new float[lanes];
-            for (int l = 0; l < lanes; l++)
-                v[l] = ((a[0, l] + a[1, l]) + (a[2, l] + a[3, l])) + ((a[4, l] + a[5, l]) + (a[6, l] + a[7, l]));
-            sum += Fold(v);
+            var d = new double[4, 4];
+            for (; i + 256 <= x.Length; i += 256)
+            {
+                var f = new float[8, 8];
+                for (int b = 0; b < 4; b++)
+                    for (int u = 0; u < 8; u++) for (int l = 0; l < 8; l++) f[u, l] += x[i + 64 * b + 8 * u + l];
+                for (int u = 0; u < 8; u++)
+                    for (int h = 0; h < 2; h++)
+                        for (int l = 0; l < 4; l++) d[(2 * u + h) % 4, l] += f[u, 4 * h + l];
+            }
+            var v = new double[4];
+            for (int l = 0; l < 4; l++) v[l] = (d[0, l] + d[1, l]) + (d[2, l] + d[3, l]);
+            sum += (v[0] + v[2]) + (v[1] + v[3]);
         }
-        if (x.Length - i >= lanes)
+        if (x.Length - i >= 4)
         {
-            var b = new float[lanes];
-            for (; i + lanes <= x.Length; i += lanes) for (int l = 0; l < lanes; l++) b[l] += x[i + l];
-            sum += Fold(b);
+            var b = new double[4];
+            for (; i + 4 <= x.Length; i += 4) for (int l = 0; l < 4; l++) b[l] += x[i + l];
+            sum += (b[0] + b[2]) + (b[1] + b[3]);
         }
         for (; i < x.Length; i++) sum += x[i];
         return sum;
-
-        static float Fold(float[] v)
-        {
-            float w0 = v[0] + v[4], w1 = v[1] + v[5], w2 = v[2] + v[6], w3 = v[3] + v[7];
-            return (w0 + w1) + (w2 + w3);
-        }
     }
 
     /// <summary>The double fixed tree: 4 lanes, four accumulators combined as (A0+A1)+(A2+A3), fold (v0+v2)+(v1+v3).</summary>
@@ -172,7 +183,8 @@ public class CoreSaturationFanOutTests
         // Every length class: below one chunk, chunks only, blocks plus chunks plus a tail, and long rows. The
         // dispatching kernel (AVX where present) and the scalar emulation must both equal the reference bit for bit,
         // so the same row sums to the same bits on any instruction set.
-        int[] lengths = { 0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 63, 64, 65, 71, 72, 127, 128, 129, 300, 2048, 4097 };
+        int[] lengths = { 0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 63, 64, 65, 71, 72, 127, 128, 129, 255, 256, 257, 260, 300, 2048, 4097,
+            65536, 65537, 200003 };
         var rng = RandomHelper.CreateSeededRandom(653);
         foreach (int n in lengths)
         {
@@ -184,6 +196,8 @@ public class CoreSaturationFanOutTests
             {
                 Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(ef), TestHelpers.MathCompat.SingleToInt32Bits(SimdKernels.FixedTreeSum(pf, n)));
                 Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(ef), TestHelpers.MathCompat.SingleToInt32Bits(SimdKernels.FixedTreeSumScalar(pf, n)));
+                // A long row's segments summed across threads give the same bits as one thread.
+                Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(ef), TestHelpers.MathCompat.SingleToInt32Bits(SimdKernels.FixedTreeSumParallel(pf, n)));
                 Assert.Equal(BitConverter.DoubleToInt64Bits(ed), BitConverter.DoubleToInt64Bits(SimdKernels.FixedTreeSum(pd, n)));
                 Assert.Equal(BitConverter.DoubleToInt64Bits(ed), BitConverter.DoubleToInt64Bits(SimdKernels.FixedTreeSumScalar(pd, n)));
             }
