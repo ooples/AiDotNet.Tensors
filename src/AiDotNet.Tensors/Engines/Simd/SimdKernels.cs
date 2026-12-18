@@ -9662,6 +9662,28 @@ namespace AiDotNet.Tensors.Engines.Simd
         }
 
         /// <summary>
+        /// The first NaN in a row, bit for bit. A SIMD scan only learns that the row holds a NaN; returning
+        /// float.NaN there replaced the input's sign and payload with the canonical NaN, whereas NumPy, PyTorch
+        /// and the device kernels return the first NaN itself. Called only once a NaN is known to be present.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe float FirstNaN([ReadOnlyOperand] float* src, int length)
+        {
+            for (int i = 0; i < length; i++)
+                if (float.IsNaN(src[i])) return src[i];
+            return float.NaN;
+        }
+
+        /// <summary>The first NaN in a row, bit for bit (see the float overload).</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe double FirstNaN([ReadOnlyOperand] double* src, int length)
+        {
+            for (int i = 0; i < length; i++)
+                if (double.IsNaN(src[i])) return src[i];
+            return double.NaN;
+        }
+
+        /// <summary>
         /// NaN-propagating SIMD row maximum for float. Matches scalar ReduceMax semantics:
         /// returns -Infinity for empty/all -Infinity rows, and NaN if any element is NaN.
         /// </summary>
@@ -9698,7 +9720,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     vnan = Avx.Or(vnan, Avx.Or(n01, n23));
                 }
                 if (Avx.MoveMask(vnan) != 0)
-                    return float.NaN;
+                    return FirstNaN(src, length);
                 vmax0 = Avx.Max(Avx.Max(vmax0, vmax1), Avx.Max(vmax2, vmax3));
                 maxVal = HorizontalMax(vmax0);
             }
@@ -9714,7 +9736,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     vnan = Avx.Or(vnan, Avx.Compare(v, v, FloatComparisonMode.UnorderedNonSignaling));
                 }
                 if (Avx.MoveMask(vnan) != 0)
-                    return float.NaN;
+                    return FirstNaN(src, length);
                 maxVal = HorizontalMax(vmax);
             }
 #endif
@@ -9743,7 +9765,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     if (float.IsNaN(src[i]))
                     {
                         maxIdx = baseOffset + i;
-                        return float.NaN;
+                        return src[i];
                     }
                 }
                 maxIdx = -1;
@@ -9821,7 +9843,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     vnan = Avx.Or(vnan, Avx.Or(n01, n23));
                 }
                 if (Avx.MoveMask(vnan) != 0)
-                    return double.NaN;
+                    return FirstNaN(src, length);
                 vmax0 = Avx.Max(Avx.Max(vmax0, vmax1), Avx.Max(vmax2, vmax3));
                 var pair = Sse2.Max(vmax0.GetLower(), vmax0.GetUpper());
                 maxVal = Math.Max(pair.GetElement(0), pair.GetElement(1));
@@ -9838,7 +9860,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     vnan = Avx.Or(vnan, Avx.Compare(v, v, FloatComparisonMode.UnorderedNonSignaling));
                 }
                 if (Avx.MoveMask(vnan) != 0)
-                    return double.NaN;
+                    return FirstNaN(src, length);
                 var pair = Sse2.Max(vmax.GetLower(), vmax.GetUpper());
                 maxVal = Math.Max(pair.GetElement(0), pair.GetElement(1));
             }
@@ -9866,7 +9888,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     if (double.IsNaN(src[i]))
                     {
                         maxIdx = baseOffset + i;
-                        return double.NaN;
+                        return src[i];
                     }
                 }
                 maxIdx = -1;
