@@ -9077,9 +9077,10 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     // #653: the 2-D ReduceSum fast paths ran one serial scalar loop at every size (an [8192, 1024] float row-sum took
-    // 6.6 ms at DOP 1 through 64). Rows / column ranges are now split across threads WITHOUT changing any element's
-    // summation order -- every output is accumulated by one thread in the same sequence as before -- so the result is
-    // bit-identical to the serial loop at any thread count.
+    // 6.6 ms at DOP 1 through 64). Rows / column ranges are now split across threads, and each output is still
+    // accumulated by one thread in an order fixed by the shape alone, so the result is bit-identical at any thread
+    // count. A contiguous row (a row sum, a last-axis mean) is summed in SimdKernels.FixedTreeSum's fixed SIMD tree,
+    // the same tree on every instruction set. A strided axis (a column sum) is accumulated in increasing index order.
 
     internal static void ReduceSum2DRows(float[] src, float[] dst, int rows, int cols)
     {
@@ -9092,14 +9093,15 @@ public partial class CpuEngine : ITensorLevelEngine
             chunk => SumRows(src, dst, cols, chunk * perChunk, Math.Min(rows, (chunk + 1) * perChunk)), deterministicSafe: true);
     }
 
-    private static void SumRows(float[] src, float[] dst, int cols, int r0, int r1)
+    private static unsafe void SumRows(float[] src, float[] dst, int cols, int r0, int r1)
     {
-        for (int r = r0; r < r1; r++)
+        fixed (float* pSrc = src)
+        fixed (float* pDst = dst)
         {
-            // Exact sequential row-major order to stay bit-identical across thread counts and with scalar reference.
-            float sum = 0; int offset = r * cols;
-            for (int c = 0; c < cols; c++) sum += src[offset + c];
-            dst[r] = sum;
+            for (int r = r0; r < r1; r++)
+            {
+                pDst[r] = Simd.SimdKernels.FixedTreeSum(pSrc + r * cols, cols);
+            }
         }
     }
 
@@ -9145,14 +9147,15 @@ public partial class CpuEngine : ITensorLevelEngine
             chunk => SumRows(src, dst, cols, chunk * perChunk, Math.Min(rows, (chunk + 1) * perChunk)), deterministicSafe: true);
     }
 
-    private static void SumRows(double[] src, double[] dst, int cols, int r0, int r1)
+    private static unsafe void SumRows(double[] src, double[] dst, int cols, int r0, int r1)
     {
-        for (int r = r0; r < r1; r++)
+        fixed (double* pSrc = src)
+        fixed (double* pDst = dst)
         {
-            // Exact sequential row-major order to stay bit-identical across thread counts and with scalar reference.
-            double sum = 0; int offset = r * cols;
-            for (int c = 0; c < cols; c++) sum += src[offset + c];
-            dst[r] = sum;
+            for (int r = r0; r < r1; r++)
+            {
+                pDst[r] = Simd.SimdKernels.FixedTreeSum(pSrc + r * cols, cols);
+            }
         }
     }
 
@@ -36863,8 +36866,9 @@ public partial class CpuEngine : ITensorLevelEngine
     /// Mean over ONE axis of a dense row-major float/double array: work units are (outer index, inner column block),
     /// split across threads, so it parallelizes whether the reduced axis is the last one (many outer rows) or the first
     /// (one outer row, many inner columns); a chunk's units under one outer index are accumulated as one contiguous
-    /// column range, row by row. Each output accumulates over the reduced axis in increasing order and is then scaled
-    /// by 1/axisSize -- exactly the odometer's sequence -- so the result is bit-identical to it at any thread count
+    /// column range, row by row. Each output is summed over the reduced axis in an order fixed by the shape alone, then
+    /// scaled by 1/axisSize. For the last axis that order is SimdKernels.FixedTreeSum's fixed SIMD tree; for any other axis
+    /// it is increasing index order. The result is therefore bit-identical at any thread count
     /// (#653: the odometer ran serially; an [8192, 1024] float mean over axis 0 took 17 ms at DOP 1 through 64).
     /// Returns false for other element types.
     /// </summary>
@@ -36887,11 +36891,11 @@ public partial class CpuEngine : ITensorLevelEngine
                 float inv = 1.0f / axisSize;
                 if (rowChunks <= 1)
                 {
-                    for (int o = 0; o < outer; o++)
+                    fixed (float* pSrc = src)
+                    fixed (float* pDst = dst)
                     {
-                        float acc = 0; int off = o * axisSize;
-                        for (int a = 0; a < axisSize; a++) acc += src[off + a];
-                        dst[o] = acc * inv;
+                        for (int o = 0; o < outer; o++)
+                            pDst[o] = Simd.SimdKernels.FixedTreeSum(pSrc + o * axisSize, axisSize) * inv;
                     }
                     return true;
                 }
@@ -36899,11 +36903,11 @@ public partial class CpuEngine : ITensorLevelEngine
                 {
                     int o0 = chunk * rowsPerChunk;
                     int o1 = Math.Min(outer, o0 + rowsPerChunk);
-                    for (int o = o0; o < o1; o++)
+                    fixed (float* pSrc = src)
+                    fixed (float* pDst = dst)
                     {
-                        float acc = 0; int off = o * axisSize;
-                        for (int a = 0; a < axisSize; a++) acc += src[off + a];
-                        dst[o] = acc * inv;
+                        for (int o = o0; o < o1; o++)
+                            pDst[o] = Simd.SimdKernels.FixedTreeSum(pSrc + o * axisSize, axisSize) * inv;
                     }
                 }, deterministicSafe: true);
                 return true;
@@ -36915,11 +36919,11 @@ public partial class CpuEngine : ITensorLevelEngine
                 double inv = 1.0 / axisSize;
                 if (rowChunks <= 1)
                 {
-                    for (int o = 0; o < outer; o++)
+                    fixed (double* pSrc = src)
+                    fixed (double* pDst = dst)
                     {
-                        double acc = 0; int off = o * axisSize;
-                        for (int a = 0; a < axisSize; a++) acc += src[off + a];
-                        dst[o] = acc * inv;
+                        for (int o = 0; o < outer; o++)
+                            pDst[o] = Simd.SimdKernels.FixedTreeSum(pSrc + o * axisSize, axisSize) * inv;
                     }
                     return true;
                 }
@@ -36927,11 +36931,11 @@ public partial class CpuEngine : ITensorLevelEngine
                 {
                     int o0 = chunk * rowsPerChunk;
                     int o1 = Math.Min(outer, o0 + rowsPerChunk);
-                    for (int o = o0; o < o1; o++)
+                    fixed (double* pSrc = src)
+                    fixed (double* pDst = dst)
                     {
-                        double acc = 0; int off = o * axisSize;
-                        for (int a = 0; a < axisSize; a++) acc += src[off + a];
-                        dst[o] = acc * inv;
+                        for (int o = o0; o < o1; o++)
+                            pDst[o] = Simd.SimdKernels.FixedTreeSum(pSrc + o * axisSize, axisSize) * inv;
                     }
                 }, deterministicSafe: true);
                 return true;
@@ -37074,7 +37078,14 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 using var inputDataKeep32 = new KeepAliveScope(input);
                 var dSpan = AsDoubleReadOnlyMemory(input.ReadOnlyDataUnmarked).Span;
-                double dSum = SimdKernels.Sum(dSpan);
+                // A rank-one mean is a last-axis mean, so it is summed in the same fixed tree as the axis path and
+                // gives the same bits on every instruction set.
+                double dSum;
+                if (input.Rank == 1)
+                {
+                    unsafe { fixed (double* pd = dSpan) dSum = SimdKernels.FixedTreeSum(pd, input.Length); }
+                }
+                else dSum = SimdKernels.Sum(dSpan);
                 double dMean = dSum / input.Length;
                 var scalarResult = AutoTensorCache.RentOrAllocate<T>(FullReductionShape(input.Rank, keepDims));
                 ((double[])(object)scalarResult.GetDataArrayUnmarked())[0] = dMean;
@@ -37097,7 +37108,10 @@ public partial class CpuEngine : ITensorLevelEngine
                     using var inputDataKeep33 = new KeepAliveScope(input);
                     var mem = AsFloatReadOnlyMemory(input.ReadOnlyDataUnmarked);
                     using var pin = mem.Pin();
-                    float fSum = SimdKernels.SumUnsafe((float*)pin.Pointer, input.Length);
+                    // A rank-one mean is a last-axis mean: the fixed tree, as the axis path (see the double case).
+                    float fSum = input.Rank == 1
+                        ? SimdKernels.FixedTreeSum((float*)pin.Pointer, input.Length)
+                        : SimdKernels.SumUnsafe((float*)pin.Pointer, input.Length);
                     float fMean = fSum / input.Length;
                     var scalarResult = AutoTensorCache.RentOrAllocate<T>(FullReductionShape(input.Rank, keepDims));
                     ((float[])(object)scalarResult.GetDataArrayUnmarked())[0] = fMean;

@@ -10,8 +10,10 @@ namespace AiDotNet.Tensors.Tests.Engines;
 /// <summary>
 /// #653 phase 2: the ops that ran on one thread at every size now fan out -- trailing-repeat broadcast add/multiply,
 /// 2-D ReduceSum, single-axis ReduceMean and large strided Contiguous() copies. The issue's correctness gate is
-/// bit-identical output versus serial, so every case runs at DOP 1 and DOP 16 and the results must match exactly, and
-/// against an independent element-by-element reference.
+/// bit-identical output at any thread count, so every case runs at DOP 1 and DOP 16 and the results must match exactly,
+/// and against an independent element-by-element reference. A reduction over a contiguous row follows the fixed SIMD
+/// summation tree documented on SimdKernels.FixedTreeSum (re-implemented here from that description); a reduction over
+/// a strided axis follows increasing index order.
 /// </summary>
 [Collection("EngineCurrentGlobalState")]
 public class CoreSaturationFanOutTests
@@ -71,21 +73,120 @@ public class CoreSaturationFanOutTests
     [InlineData(0, 3000, 300)]
     [InlineData(1, 3000, 300)]
     [InlineData(0, 40, 4500)]   // wider than one accumulation range (2048 columns), ragged
-    public void ReduceSum2D_FansOut_BitIdenticalToSequentialOrder(int axis, int rows, int cols)
+    public void ReduceSum2D_FansOut_BitIdenticalToFixedOrder(int axis, int rows, int cols)
     {
         var engine = new CpuEngine();
         var xd = Filled<double>(3, rows, cols); var xf = Filled<float>(3, rows, cols);
         AssertBitIdentical(AtDop(1, () => engine.ReduceSum(xd, new[] { axis })), AtDop(16, () => engine.ReduceSum(xd, new[] { axis })), "double sum");
         var pf = AtDop(16, () => engine.ReduceSum(xf, new[] { axis }));
         AssertBitIdentical(AtDop(1, () => engine.ReduceSum(xf, new[] { axis })), pf, "float sum");
-        // Independent reference in the historical sequential order (row-major accumulation).
+        // Independent references: a column sum accumulates down the rows in order; a row sum follows the fixed tree.
+        var pd = AtDop(16, () => engine.ReduceSum(xd, new[] { axis }));
         int outLen = axis == 0 ? cols : rows;
         for (int k = 0; k < outLen; k++)
         {
-            float acc = 0;
-            if (axis == 0) for (int r = 0; r < rows; r++) acc += xf[r * cols + k];
-            else for (int c = 0; c < cols; c++) acc += xf[k * cols + c];
-            Assert.Equal(acc, pf[k]);
+            if (axis == 0)
+            {
+                float acc = 0;
+                for (int r = 0; r < rows; r++) acc += xf[r * cols + k];
+                Assert.Equal(acc, pf[k]);
+            }
+            else
+            {
+                Assert.Equal(FixedTreeReference(Row(xf, k * cols, cols)), pf[k]);
+                Assert.Equal(FixedTreeReference(Row(xd, k * cols, cols)), pd[k]);
+            }
+        }
+    }
+
+    private static T[] Row<T>(Tensor<T> x, int start, int length)
+    {
+        var row = new T[length];
+        for (int c = 0; c < length; c++) row[c] = x[start + c];
+        return row;
+    }
+
+    /// <summary>
+    /// The fixed summation tree, written from its description on SimdKernels.FixedTreeSum. Full blocks of
+    /// 8 x lanes elements go into eight lane-wide accumulators, combined as ((A0+A1)+(A2+A3))+((A4+A5)+(A6+A7)).
+    /// Leftover lane-wide chunks go into one more accumulator. Each lane vector folds in halves: w_j = v_j + v_(j+half),
+    /// then recursively. The result is 0 + fold(blocks) + fold(chunks), then the remaining elements in order.
+    /// </summary>
+    private static float FixedTreeReference(float[] x)
+    {
+        const int lanes = 8, accs = 8;
+        int i = 0; float sum = 0f;
+        if (x.Length >= lanes * accs)
+        {
+            var a = new float[accs, lanes];
+            for (; i + lanes * accs <= x.Length; i += lanes * accs)
+                for (int u = 0; u < accs; u++) for (int l = 0; l < lanes; l++) a[u, l] += x[i + u * lanes + l];
+            var v = new float[lanes];
+            for (int l = 0; l < lanes; l++)
+                v[l] = ((a[0, l] + a[1, l]) + (a[2, l] + a[3, l])) + ((a[4, l] + a[5, l]) + (a[6, l] + a[7, l]));
+            sum += Fold(v);
+        }
+        if (x.Length - i >= lanes)
+        {
+            var b = new float[lanes];
+            for (; i + lanes <= x.Length; i += lanes) for (int l = 0; l < lanes; l++) b[l] += x[i + l];
+            sum += Fold(b);
+        }
+        for (; i < x.Length; i++) sum += x[i];
+        return sum;
+
+        static float Fold(float[] v)
+        {
+            float w0 = v[0] + v[4], w1 = v[1] + v[5], w2 = v[2] + v[6], w3 = v[3] + v[7];
+            return (w0 + w1) + (w2 + w3);
+        }
+    }
+
+    /// <summary>The double fixed tree: 4 lanes, four accumulators combined as (A0+A1)+(A2+A3), fold (v0+v2)+(v1+v3).</summary>
+    private static double FixedTreeReference(double[] x)
+    {
+        const int lanes = 4, accs = 4;
+        int i = 0; double sum = 0.0;
+        if (x.Length >= lanes * accs)
+        {
+            var a = new double[accs, lanes];
+            for (; i + lanes * accs <= x.Length; i += lanes * accs)
+                for (int u = 0; u < accs; u++) for (int l = 0; l < lanes; l++) a[u, l] += x[i + u * lanes + l];
+            var v = new double[lanes];
+            for (int l = 0; l < lanes; l++) v[l] = (a[0, l] + a[1, l]) + (a[2, l] + a[3, l]);
+            sum += (v[0] + v[2]) + (v[1] + v[3]);
+        }
+        if (x.Length - i >= lanes)
+        {
+            var b = new double[lanes];
+            for (; i + lanes <= x.Length; i += lanes) for (int l = 0; l < lanes; l++) b[l] += x[i + l];
+            sum += (b[0] + b[2]) + (b[1] + b[3]);
+        }
+        for (; i < x.Length; i++) sum += x[i];
+        return sum;
+    }
+
+    [Fact]
+    public unsafe void FixedTreeSum_IsTheDocumentedTree_OnEveryPath()
+    {
+        // Every length class: below one chunk, chunks only, blocks plus chunks plus a tail, and long rows. The
+        // dispatching kernel (AVX where present) and the scalar emulation must both equal the reference bit for bit,
+        // so the same row sums to the same bits on any instruction set.
+        int[] lengths = { 0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 63, 64, 65, 71, 72, 127, 128, 129, 300, 2048, 4097 };
+        var rng = RandomHelper.CreateSeededRandom(653);
+        foreach (int n in lengths)
+        {
+            var f = new float[n]; var d = new double[n];
+            for (int k = 0; k < n; k++) { d[k] = (rng.NextDouble() - 0.5) * Math.Pow(10, rng.Next(-3, 4)); f[k] = (float)d[k]; }
+            float ef = FixedTreeReference(f); double ed = FixedTreeReference(d);
+            fixed (float* pf = f)
+            fixed (double* pd = d)
+            {
+                Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(ef), TestHelpers.MathCompat.SingleToInt32Bits(SimdKernels.FixedTreeSum(pf, n)));
+                Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(ef), TestHelpers.MathCompat.SingleToInt32Bits(SimdKernels.FixedTreeSumScalar(pf, n)));
+                Assert.Equal(BitConverter.DoubleToInt64Bits(ed), BitConverter.DoubleToInt64Bits(SimdKernels.FixedTreeSum(pd, n)));
+                Assert.Equal(BitConverter.DoubleToInt64Bits(ed), BitConverter.DoubleToInt64Bits(SimdKernels.FixedTreeSumScalar(pd, n)));
+            }
         }
     }
 
@@ -96,7 +197,7 @@ public class CoreSaturationFanOutTests
     [InlineData(new[] { 16, 64, 96 }, 2)]
     [InlineData(new[] { 40, 4500 }, 0)]       // one outer row wider than an accumulation range (2048), ragged
     [InlineData(new[] { 3, 50, 2100 }, 1)]    // several outer rows, each just past one range
-    public void ReduceMeanSingleAxis_FansOut_BitIdenticalToOdometerOrder(int[] shape, int axis)
+    public void ReduceMeanSingleAxis_FansOut_BitIdenticalToFixedOrder(int[] shape, int axis)
     {
         var engine = new CpuEngine();
         var x = Filled<float>(5, shape);
@@ -108,8 +209,14 @@ public class CoreSaturationFanOutTests
         for (int o = 0; o < outer; o++)
             for (int j = 0; j < inner; j++)
             {
-                float acc = 0;
-                for (int a = 0; a < shape[axis]; a++) acc += x[(o * shape[axis] + a) * inner + j];
+                // The last axis is a contiguous row: the fixed tree. Any other axis is strided: increasing order.
+                float acc;
+                if (inner == 1) acc = FixedTreeReference(Row(x, o * shape[axis], shape[axis]));
+                else
+                {
+                    acc = 0;
+                    for (int a = 0; a < shape[axis]; a++) acc += x[(o * shape[axis] + a) * inner + j];
+                }
                 Assert.Equal(acc * (1.0f / shape[axis]), p[o * inner + j]);
             }
     }
@@ -257,5 +364,33 @@ public class CoreSaturationFanOutTests
                     Assert.Equal(bi, idx[o * inner + j]);
                 }
         }
+    }
+    // A rank-one mean is a last-axis mean, so it takes the same fixed tree on every instruction set: the tree pairs
+    // 2^30 with -2^30 before the 1 is added, so the sum is 1 (index order loses the 1 to 2^30's rounding and gives 0).
+    [Fact]
+    public void RankOneMean_UsesTheFixedTree_OnEveryInstructionSet()
+    {
+        var engine = new CpuEngine();
+        var xf = new Tensor<float>(new float[] { 1 << 30, 1, 0, 0, -(1 << 30), 0, 0, 0 }, new[] { 8 });
+        Assert.Equal(0.125f, engine.ReduceMean(xf, new[] { 0 }, keepDims: false).ToArray()[0]);
+        var xd = new Tensor<double>(new double[] { 1e300, 1, 0, 0, -1e300, 0, 0, 0 }, new[] { 8 });
+        Assert.Equal(0.125, engine.ReduceMean(xd, new[] { 0 }, keepDims: false).ToArray()[0]);
+    }
+
+    // The tree adds like-signed pairs first, so finite rows that cancel would overflow to +inf and -inf and give NaN;
+    // they must sum to their true total, 0, as a plain index-order sum does. A genuine infinity still propagates.
+    [Fact]
+    public void FiniteRowsThatCancel_DoNotOverflowToNaN()
+    {
+        var engine = new CpuEngine();
+        float m = float.MaxValue;
+        var xf = new Tensor<float>(new[] { m, -m, 0, 0, m, -m, 0, 0 }, new[] { 1, 8 });
+        Assert.Equal(0f, engine.ReduceSum(xf, new[] { 1 }).ToArray()[0]);
+        Assert.Equal(0f, engine.ReduceMean(xf, new[] { 1 }, keepDims: false).ToArray()[0]);
+        double d = double.MaxValue;
+        var xd = new Tensor<double>(new[] { d, -d, d, -d }, new[] { 1, 4 });
+        Assert.Equal(0.0, engine.ReduceSum(xd, new[] { 1 }).ToArray()[0]);
+        var inf = new Tensor<float>(new[] { m, -m, 0, 0, float.PositiveInfinity, -m, 0, 0 }, new[] { 1, 8 });
+        Assert.Equal(float.PositiveInfinity, engine.ReduceSum(inf, new[] { 1 }).ToArray()[0]);
     }
 }
