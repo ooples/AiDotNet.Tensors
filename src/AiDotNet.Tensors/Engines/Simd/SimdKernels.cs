@@ -6885,7 +6885,102 @@ namespace AiDotNet.Tensors.Engines.Simd
         internal static unsafe void SoftmaxRowUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             if (length <= 0) return;
-            SoftmaxRowVectorized(input, output, length);
+            if (length <= 2048)
+            {
+                SoftmaxRowVectorized(input, output, length);
+                return;
+            }
+            SoftmaxRowLargeVectorized(input, output, length);
+        }
+
+        /// <summary>
+        /// High-accuracy vectorized softmax for large (vocab-sized, &gt; 2048) rows.
+        /// Uses <see cref="FastExp256"/> (~1e-6 relative error)
+        /// with FP64 sum accumulation so normalized probabilities stay within ~1e-6 of exact MathF.Exp
+        /// across wide vocabularies while remaining AVX2+FMA vectorized.
+        /// </summary>
+        [MethodImpl(Hot)]
+        private static unsafe void SoftmaxRowLargeVectorized([ReadOnlyOperand] float* input, float* output, int length)
+        {
+            float maxVal = float.NegativeInfinity;
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported && length >= 32)
+            {
+                var vmax0 = Vector256.Create(float.NegativeInfinity);
+                var vmax1 = vmax0; var vmax2 = vmax0; var vmax3 = vmax0;
+                int simdLen = length & ~31;
+                for (; i < simdLen; i += 32)
+                {
+                    vmax0 = Avx.Max(vmax0, Avx.LoadVector256(input + i));
+                    vmax1 = Avx.Max(vmax1, Avx.LoadVector256(input + i + 8));
+                    vmax2 = Avx.Max(vmax2, Avx.LoadVector256(input + i + 16));
+                    vmax3 = Avx.Max(vmax3, Avx.LoadVector256(input + i + 24));
+                }
+                vmax0 = Avx.Max(Avx.Max(vmax0, vmax1), Avx.Max(vmax2, vmax3));
+                int simd8 = length & ~7;
+                for (; i < simd8; i += 8)
+                    vmax0 = Avx.Max(vmax0, Avx.LoadVector256(input + i));
+                maxVal = HorizontalMax(vmax0);
+            }
+#endif
+            for (; i < length; i++)
+                if (input[i] > maxVal) maxVal = input[i];
+
+            double sumExp = 0.0;
+            i = 0;
+#if NET5_0_OR_GREATER
+            if (Avx2.IsSupported && Fma.IsSupported && length >= 8)
+            {
+                var vmaxBcast = Vector256.Create(maxVal);
+                var vNegInf = Vector256.Create(float.NegativeInfinity);
+                var vsum0 = Vector256<double>.Zero;
+                var vsum1 = Vector256<double>.Zero;
+                int simd8 = length & ~7;
+                for (; i < simd8; i += 8)
+                {
+                    var x = Avx.LoadVector256(input + i);
+                    var e = FastExp256(Avx.Subtract(x, vmaxBcast));
+                    e = Avx.AndNot(Avx.Compare(x, vNegInf, FloatComparisonMode.OrderedEqualNonSignaling), e);
+                    Avx.Store(output + i, e);
+                    vsum0 = Avx.Add(vsum0, Avx.ConvertToVector256Double(e.GetLower()));
+                    vsum1 = Avx.Add(vsum1, Avx.ConvertToVector256Double(e.GetUpper()));
+                }
+                var vsum = Avx.Add(vsum0, vsum1);
+                var pair = Sse2.Add(vsum.GetLower(), vsum.GetUpper());
+                sumExp = pair.GetElement(0) + pair.GetElement(1);
+            }
+#endif
+            for (; i < length; i++)
+            {
+                float xi = input[i];
+                float e = float.IsNegativeInfinity(xi) ? 0f : (float)Math.Exp((double)xi - maxVal);
+                output[i] = e;
+                sumExp += e;
+            }
+
+            if (sumExp == 0.0) return;
+            float invSum = (float)(1.0 / sumExp);
+            i = 0;
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported && length >= 32)
+            {
+                var vInvSum = Vector256.Create(invSum);
+                int simdLen = length & ~31;
+                for (; i < simdLen; i += 32)
+                {
+                    Avx.Store(output + i, Avx.Multiply(Avx.LoadVector256(output + i), vInvSum));
+                    Avx.Store(output + i + 8, Avx.Multiply(Avx.LoadVector256(output + i + 8), vInvSum));
+                    Avx.Store(output + i + 16, Avx.Multiply(Avx.LoadVector256(output + i + 16), vInvSum));
+                    Avx.Store(output + i + 24, Avx.Multiply(Avx.LoadVector256(output + i + 24), vInvSum));
+                }
+                int simd8 = length & ~7;
+                for (; i < simd8; i += 8)
+                    Avx.Store(output + i, Avx.Multiply(Avx.LoadVector256(output + i), vInvSum));
+            }
+#endif
+            for (; i < length; i++)
+                output[i] *= invSum;
         }
 
         [MethodImpl(Hot)]
