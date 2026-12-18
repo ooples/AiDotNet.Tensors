@@ -6992,7 +6992,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 sumExp += e;
             }
 
-            if (!(sumExp > 0.0)) return;
+            if (sumExp == 0.0) return;
             float invSum = (float)(1.0 / sumExp);
             i = 0;
 #if NET5_0_OR_GREATER
