@@ -113,7 +113,7 @@ public sealed partial class MetalBackend : ISoftmaxCrossEntropyBackend, IFusedMs
             || !GeneralLossAndIndexReady)
             return false;
 
-        DispatchGeneralLossAndIndex("mse_loss_backward", GeneralOpsGroups1D(length),
+        DispatchGeneralLossAndIndex("mse_loss_backward_fused", GeneralOpsGroups1D(length),
             new[] { predictions, targets, gradLoss, gradPredictions, gradTargets ?? gradPredictions },
             new[] { length, gradTargets is not null ? 1 : 0 });
         return true;

@@ -75,7 +75,18 @@ public sealed unsafe partial class VulkanBackend : IFusedIndexKernels
             PortableFusedIndexKernels.EmbeddingBackwardFromFloatIds(this, gradOutput, ids, gradTable, numIndices, embeddingDim, vocabSize);
             return;
         }
-        DispatchVulkanGeneral1D(VulkanGeneralLossAndIndexKernels.EmbeddingFloatIdsLinks,
+        // Bitonic sort of positions by (id, position) into links[2N, 2N + P); each dispatch is ordered after the
+        // previous one (a compute barrier when recorded together, otherwise a separate in-order submit).
+        int sortSize = FloatIdEmbeddingLinks.SortSize(numIndices);
+        DispatchVulkanGeneral1D(VulkanGeneralLossAndIndexKernels.EmbeddingFloatIdsSortInit,
+            new[] { unchecked((uint)numIndices), unchecked((uint)sortSize) },
+            sortSize, links);
+        for (int k = 2; k <= sortSize; k <<= 1)
+            for (int j = k >> 1; j > 0; j >>= 1)
+                DispatchVulkanGeneral1D(VulkanGeneralLossAndIndexKernels.EmbeddingFloatIdsSortStep,
+                    new[] { unchecked((uint)numIndices), unchecked((uint)sortSize), unchecked((uint)j), unchecked((uint)k) },
+                    sortSize, ids, links);
+        DispatchVulkanGeneral1D(VulkanGeneralLossAndIndexKernels.EmbeddingFloatIdsLinksFromSorted,
             new[] { unchecked((uint)numIndices) },
             numIndices, ids, links);
         DispatchVulkanGeneral1D(VulkanGeneralLossAndIndexKernels.EmbeddingBackwardFloatIdsDet,

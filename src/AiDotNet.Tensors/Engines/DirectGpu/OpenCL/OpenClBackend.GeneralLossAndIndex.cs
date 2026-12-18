@@ -15,7 +15,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         // 0 not yet asked, 1 ready, 2 declined.
         private int _generalLossAndIndexReady;
 
-        private bool GeneralLossAndIndexReady
+        internal bool GeneralLossAndIndexReady
         {
             get
             {
@@ -150,7 +150,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 || !GeneralLossAndIndexReady)
                 return false;
 
-            var kernel = _kernelCache["mse_loss_backward"];
+            var kernel = _kernelCache["mse_loss_backward_fused"];
             kernel.SetArg(0, BufferHandle(predictions));
             kernel.SetArg(1, BufferHandle(targets));
             kernel.SetArg(2, BufferHandle(gradLoss));

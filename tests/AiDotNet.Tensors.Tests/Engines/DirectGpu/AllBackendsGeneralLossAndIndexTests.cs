@@ -26,12 +26,14 @@ public sealed class AllBackendsGeneralLossAndIndexTests
         "softmax_xent_total",
         "softmax_xent_backward",
         "mse_loss_mean",
-        "mse_loss_backward",
+        "mse_loss_backward_fused",
         "gather_class_values",
         "scatter_class_grad",
         "embedding_forward_float_ids",
         "embedding_backward_float_ids",
-        "embedding_float_ids_links",
+        "embedding_float_ids_sort_init",
+        "embedding_float_ids_sort_step",
+        "embedding_float_ids_links_from_sorted",
         "embedding_backward_float_ids_det",
     };
 
@@ -260,7 +262,7 @@ public sealed class AllBackendsGeneralLossAndIndexTests
             using var dOutBuf = backend.AllocateBuffer(dOut);
             using var gtAtom = backend.AllocateBuffer(new float[vocab * dim]);
             using var gtDet = backend.AllocateBuffer(new float[vocab * dim]);
-            using var links = backend.AllocateIntBuffer(2 * ids.Length);
+            using var links = backend.AllocateIntBuffer(FloatIdEmbeddingLinks.Length(ids.Length));
 
             fused.EmbeddingFromFloatIds(idBuf, tblBuf, embBuf, ids.Length, dim, vocab);
             float[] gotEmb = backend.DownloadBuffer(embBuf);
@@ -281,6 +283,63 @@ public sealed class AllBackendsGeneralLossAndIndexTests
                 Assert.True(Math.Abs(expGt[i] - gotGtAtom[i]) < 1e-5f);
                 Assert.Equal(expGt[i], gotGtDet[i]);
             }
+        }
+        finally
+        {
+            backend?.Dispose();
+        }
+    }
+
+    [SkippableFact]
+    public void OpenClBackend_WhenAvailable_DeterministicFloatIdEmbeddingBackward_ManyIds_MatchesAscendingCpuSum()
+    {
+        Skip.If(string.Equals(Environment.GetEnvironmentVariable("CUDA_VISIBLE_DEVICES"), string.Empty, StringComparison.Ordinal),
+            "GPU backends disabled via empty CUDA_VISIBLE_DEVICES.");
+        OpenClBackend? backend = null;
+        try
+        {
+            backend = new OpenClBackend();
+            Skip.If(!backend.IsAvailable, "OpenCL backend is not available on this host.");
+            var fused = (IFusedIndexKernels)backend;
+            Assert.True(fused.HasFloatIdEmbeddingKernels);
+
+            // N is not a power of two (padding slots in the sort), ids span many distinct values with repeats, and
+            // NaN / negative / out-of-vocab ids share runs that must contribute nothing.
+            const int n = 5000, vocab = 1700, dim = 3;
+            var rng = new Random(1978);
+            var ids = new float[n];
+            for (int i = 0; i < n; i++) ids[i] = i % 1777;
+            for (int i = n - 1; i > 0; i--)
+            {
+                int r = rng.Next(i + 1);
+                (ids[i], ids[r]) = (ids[r], ids[i]);
+            }
+            for (int i = 0; i < n; i += 97) ids[i] = float.NaN;
+            for (int i = 13; i < n; i += 131) ids[i] = -3f;
+            for (int i = 29; i < n; i += 211) ids[i] += 0.3f; // still rounds to the same id
+            var dOut = new float[n * dim];
+            for (int i = 0; i < dOut.Length; i++) dOut[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+
+            // Reference: each id's rows summed in ascending position order, in float, as the device sums them.
+            var expected = new float[vocab * dim];
+            for (int i = 0; i < n; i++)
+            {
+                float f = ids[i];
+                if (float.IsNaN(f)) continue;
+                int id = (int)Math.Round(f, MidpointRounding.ToEven);
+                if (id < 0 || id >= vocab) continue;
+                for (int d = 0; d < dim; d++) expected[id * dim + d] += dOut[i * dim + d];
+            }
+
+            using var idBuf = backend.AllocateBuffer(ids);
+            using var dOutBuf = backend.AllocateBuffer(dOut);
+            using var gt = backend.AllocateBuffer(new float[vocab * dim]);
+            using var links = backend.AllocateIntBuffer(FloatIdEmbeddingLinks.Length(n));
+            fused.EmbeddingBackwardFromFloatIdsDeterministic(dOutBuf, idBuf, links, gt, n, dim, vocab);
+            float[] got = backend.DownloadBuffer(gt);
+            for (int i = 0; i < expected.Length; i++)
+                Assert.True(BitConverter.DoubleToInt64Bits(expected[i]) == BitConverter.DoubleToInt64Bits(got[i]),
+                    $"gradTable[{i}]: expected {expected[i]:R}, got {got[i]:R}");
         }
         finally
         {

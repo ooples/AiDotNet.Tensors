@@ -71,7 +71,15 @@ public sealed partial class MetalBackend : IFusedIndexKernels
             PortableFusedIndexKernels.EmbeddingBackwardFromFloatIds(this, gradOutput, ids, gradTable, numIndices, embeddingDim, vocabSize);
             return;
         }
-        DispatchGeneralLossAndIndex("embedding_float_ids_links", GeneralOpsGroups1D(numIndices),
+        // Bitonic sort of positions by (id, position) into links[2N, 2N + P); encoders on one queue run in order.
+        int sortSize = FloatIdEmbeddingLinks.SortSize(numIndices);
+        DispatchGeneralLossAndIndex("embedding_float_ids_sort_init", GeneralOpsGroups1D(sortSize),
+            new[] { links }, new[] { numIndices, sortSize });
+        for (int k = 2; k <= sortSize; k <<= 1)
+            for (int j = k >> 1; j > 0; j >>= 1)
+                DispatchGeneralLossAndIndex("embedding_float_ids_sort_step", GeneralOpsGroups1D(sortSize),
+                    new[] { ids, links }, new[] { numIndices, sortSize, j, k });
+        DispatchGeneralLossAndIndex("embedding_float_ids_links_from_sorted", GeneralOpsGroups1D(numIndices),
             new[] { ids, links }, new[] { numIndices });
         DispatchGeneralLossAndIndex("embedding_backward_float_ids_det", GeneralOpsGroups1D(total),
             new[] { gradOutput, ids, links, gradTable }, new[] { numIndices, embeddingDim, vocabSize });

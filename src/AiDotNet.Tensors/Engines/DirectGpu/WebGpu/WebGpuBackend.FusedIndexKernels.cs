@@ -72,7 +72,15 @@ public sealed partial class WebGpuBackend : IFusedIndexKernels
             PortableFusedIndexKernels.EmbeddingBackwardFromFloatIds(this, gradOutput, ids, gradTable, numIndices, embeddingDim, vocabSize);
             return;
         }
-        DispatchWebGpuGeneralGroups("embedding_float_ids_links", WebGpuGeneralGroups1D(numIndices),
+        // Bitonic sort of positions by (id, position) into links[2N, 2N + P); each dispatch completes before the next.
+        int sortSize = FloatIdEmbeddingLinks.SortSize(numIndices);
+        DispatchWebGpuGeneralGroups("embedding_float_ids_sort_init", WebGpuGeneralGroups1D(sortSize),
+            new[] { links }, numIndices, sortSize);
+        for (int k = 2; k <= sortSize; k <<= 1)
+            for (int j = k >> 1; j > 0; j >>= 1)
+                DispatchWebGpuGeneralGroups("embedding_float_ids_sort_step", WebGpuGeneralGroups1D(sortSize),
+                    new[] { ids, links }, numIndices, sortSize, j, k);
+        DispatchWebGpuGeneralGroups("embedding_float_ids_links_from_sorted", WebGpuGeneralGroups1D(numIndices),
             new[] { ids, links }, numIndices);
         DispatchWebGpuGeneralGroups("embedding_backward_float_ids_det", WebGpuGeneralGroups1D(total),
             new[] { gradOutput, ids, links, gradTable }, numIndices, embeddingDim, vocabSize);

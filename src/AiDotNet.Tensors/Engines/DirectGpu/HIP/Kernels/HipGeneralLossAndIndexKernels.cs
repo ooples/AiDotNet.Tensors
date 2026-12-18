@@ -77,7 +77,8 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_rows(
             if (lane < o) sm[tid] += sm[tid + o];
             __syncthreads();
         }
-        float lse = rowMax + logf(sm[baseSlot]);
+        float logS = logf(sm[baseSlot]);
+        float invS = 1.0f / sm[baseSlot];
         __syncthreads();
 
         float tsum = 0.0f;
@@ -89,7 +90,7 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_rows(
             {
                 float tv = t[c];
                 tsum += tv;
-                dot += tv * (z[c] - lse);
+                dot += tv * (z[c] - rowMax);
                 mass += fabsf(tv);
             }
         }
@@ -110,7 +111,7 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_rows(
             if (lane < o) sm[tid] += sm[tid + o];
             __syncthreads();
         }
-        float rowDot = sm[baseSlot];
+        float rowDot = sm[baseSlot] - rowSum * logS;
         __syncthreads();
 
         sm[tid] = mass;
@@ -125,8 +126,8 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_rows(
 
         if (active && lane == 0)
         {
-            rowStats[row] = lse;
-            rowStats[rows + row] = rowSum;
+            rowStats[row] = rowMax;
+            rowStats[rows + row] = rowSum * invS;
             rowStats[2 * rows + row] = rowDot;
             rowStats[3 * rows + row] = rowMass > 0.0f ? 1.0f : 0.0f;
         }
@@ -207,7 +208,7 @@ extern ""C"" __global__ __launch_bounds__(256) void mse_loss_mean(
 }
 
 // Fused MSE loss backward. dy may alias dp when hasDy == 0.
-extern ""C"" __global__ __launch_bounds__(256) void mse_loss_backward(
+extern ""C"" __global__ __launch_bounds__(256) void mse_loss_backward_fused(
     const float* __restrict__ p, const float* __restrict__ y, const float* __restrict__ gradLoss,
     float* dp, float* dy, int n, int hasDy)
 {
@@ -280,25 +281,58 @@ extern ""C"" __global__ __launch_bounds__(256) void embedding_backward_float_ids
     }
 }
 
-// Deterministic float-ID embedding backward, pass 1: build per-id next-occurrence linked list.
-extern ""C"" __global__ __launch_bounds__(256) void embedding_float_ids_links(
+// Deterministic float-ID embedding backward, pass 1: bitonic-sort positions by (id, position) into
+// perm = links + 2 * numIndices (sortSize = next power of two >= numIndices), then link each id's run.
+// O(N log^2 N) rather than an all-pairs scan; positions are distinct, so the order is total and deterministic.
+// Padding slots (pos >= numIndices) sort after every real slot.
+__device__ __forceinline__ bool gli_sort_before(const float* __restrict__ ids, int a, int b, int numIndices)
+{
+    bool padA = a >= numIndices, padB = b >= numIndices;
+    if (padA != padB) return padB;
+    if (!padA)
+    {
+        int ia = gli_float_to_id_unbounded(ids[a]), ib = gli_float_to_id_unbounded(ids[b]);
+        if (ia != ib) return ia < ib;
+    }
+    return a < b;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void embedding_float_ids_sort_init(
+    int* __restrict__ links, int numIndices, int sortSize)
+{
+    int stride = (int)(gridDim.x * blockDim.x);
+    int* perm = links + 2 * (long long)numIndices;
+    for (int s = (int)(blockIdx.x * blockDim.x + threadIdx.x); s < sortSize; s += stride) perm[s] = s;
+}
+
+// One bitonic compare-exchange step (j, k); each pair is owned by its lower slot.
+extern ""C"" __global__ __launch_bounds__(256) void embedding_float_ids_sort_step(
+    const float* __restrict__ ids, int* __restrict__ links, int numIndices, int sortSize, int j, int k)
+{
+    int stride = (int)(gridDim.x * blockDim.x);
+    int* perm = links + 2 * (long long)numIndices;
+    for (int t = (int)(blockIdx.x * blockDim.x + threadIdx.x); t < sortSize; t += stride)
+    {
+        int partner = t ^ j;
+        if (partner <= t) continue;
+        int a = perm[t], b = perm[partner];
+        bool swap = (t & k) == 0 ? gli_sort_before(ids, b, a, numIndices) : gli_sort_before(ids, a, b, numIndices);
+        if (swap) { perm[t] = b; perm[partner] = a; }
+    }
+}
+
+// links[i] = next position with i's id (or -1); links[numIndices + i] = 1 when i is the id's first position.
+extern ""C"" __global__ __launch_bounds__(256) void embedding_float_ids_links_from_sorted(
     const float* __restrict__ ids, int* __restrict__ links, int numIndices)
 {
     int stride = (int)(gridDim.x * blockDim.x);
-    for (int i = (int)(blockIdx.x * blockDim.x + threadIdx.x); i < numIndices; i += stride)
+    const int* perm = links + 2 * (long long)numIndices;
+    for (int s = (int)(blockIdx.x * blockDim.x + threadIdx.x); s < numIndices; s += stride)
     {
+        int i = perm[s];
         int id = gli_float_to_id_unbounded(ids[i]);
-        int next = -1;
-        int first = 1;
-        for (int j = 0; j < numIndices; j++)
-        {
-            int other = gli_float_to_id_unbounded(ids[j]);
-            if (other != id) continue;
-            if (j < i) first = 0;
-            else if (j > i) { next = j; break; }
-        }
-        links[i] = next;
-        links[numIndices + i] = first;
+        links[i] = (s + 1 < numIndices && gli_float_to_id_unbounded(ids[perm[s + 1]]) == id) ? perm[s + 1] : -1;
+        links[numIndices + i] = (s == 0 || gli_float_to_id_unbounded(ids[perm[s - 1]]) != id) ? 1 : 0;
     }
 }
 
@@ -329,12 +363,14 @@ extern ""C"" __global__ __launch_bounds__(256) void embedding_backward_float_ids
         "softmax_xent_total",
         "softmax_xent_backward",
         "mse_loss_mean",
-        "mse_loss_backward",
+        "mse_loss_backward_fused",
         "gather_class_values",
         "scatter_class_grad",
         "embedding_forward_float_ids",
         "embedding_backward_float_ids",
-        "embedding_float_ids_links",
+        "embedding_float_ids_sort_init",
+        "embedding_float_ids_sort_step",
+        "embedding_float_ids_links_from_sorted",
         "embedding_backward_float_ids_det",
     };
 }

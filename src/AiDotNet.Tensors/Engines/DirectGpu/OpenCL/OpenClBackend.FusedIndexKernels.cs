@@ -81,7 +81,31 @@ public sealed partial class OpenClBackend : IFusedIndexKernels
             PortableFusedIndexKernels.EmbeddingBackwardFromFloatIds(this, gradOutput, ids, gradTable, numIndices, embeddingDim, vocabSize);
             return;
         }
-        var linkKernel = _kernelCache["embedding_float_ids_links"];
+        // Bitonic sort of positions by (id, position) into links[2N, 2N + P); the in-order queue runs the steps in
+        // sequence.
+        int sortSize = FloatIdEmbeddingLinks.SortSize(numIndices);
+        var initKernel = _kernelCache["embedding_float_ids_sort_init"];
+        initKernel.SetArg(0, BufferHandle(links));
+        initKernel.SetArg(1, numIndices);
+        initKernel.SetArg(2, sortSize);
+        initKernel.Execute1D(GeneralOpsGlobalSize1D(sortSize), OpenClGeneralLossAndIndexKernels.GroupSize);
+
+        var stepKernel = _kernelCache["embedding_float_ids_sort_step"];
+        stepKernel.SetArg(0, BufferHandle(ids));
+        stepKernel.SetArg(1, BufferHandle(links));
+        stepKernel.SetArg(2, numIndices);
+        stepKernel.SetArg(3, sortSize);
+        for (int k = 2; k <= sortSize; k <<= 1)
+        {
+            for (int j = k >> 1; j > 0; j >>= 1)
+            {
+                stepKernel.SetArg(4, j);
+                stepKernel.SetArg(5, k);
+                stepKernel.Execute1D(GeneralOpsGlobalSize1D(sortSize), OpenClGeneralLossAndIndexKernels.GroupSize);
+            }
+        }
+
+        var linkKernel = _kernelCache["embedding_float_ids_links_from_sorted"];
         linkKernel.SetArg(0, BufferHandle(ids));
         linkKernel.SetArg(1, BufferHandle(links));
         linkKernel.SetArg(2, numIndices);

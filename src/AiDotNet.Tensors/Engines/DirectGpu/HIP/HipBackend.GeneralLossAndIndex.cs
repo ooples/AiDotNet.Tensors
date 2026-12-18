@@ -28,6 +28,9 @@ public sealed partial class HipBackend : ISoftmaxCrossEntropyBackend, IFusedMseL
                         _generalLossAndIndexReady = false;
                         return false;
                     }
+                    // Bind this backend's device before the lazy load: a caller on a thread where another
+                    // device's context is current would otherwise load the module into the wrong context.
+                    ((IThreadContextBackend)this).EnsureContextCurrent();
                     var failure = CompileKernelModule(
                         HipGeneralLossAndIndexKernels.GetSource(), "general_loss_and_index",
                         ref _generalLossAndIndexModule, HipGeneralLossAndIndexKernels.GetKernelNames(), useFastMath: false);
@@ -114,7 +117,7 @@ public sealed partial class HipBackend : ISoftmaxCrossEntropyBackend, IFusedMseL
         int n = length, hasDy = gradTargets is not null ? 1 : 0;
         void** args = stackalloc void*[7];
         args[0] = &p; args[1] = &y; args[2] = &g; args[3] = &dp; args[4] = &dy; args[5] = &n; args[6] = &hasDy;
-        LaunchKernel(TunedKernel("mse_loss_backward"), GeneralOpsGrid1D(n), HipGeneralLossAndIndexKernels.GroupSize, args);
+        LaunchKernel(TunedKernel("mse_loss_backward_fused"), GeneralOpsGrid1D(n), HipGeneralLossAndIndexKernels.GroupSize, args);
         return true;
     }
 }

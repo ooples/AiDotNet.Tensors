@@ -62,7 +62,8 @@ void main() {
             memoryBarrierShared();
             barrier();
         }
-        float lse = rowMax + log(sm[baseSlot]);
+        float logS = log(sm[baseSlot]);
+        float invS = 1.0 / sm[baseSlot];
         memoryBarrierShared();
         barrier();
 
@@ -73,7 +74,7 @@ void main() {
             for (int c = int(lane); c < pm.cols; c += 32) {
                 float tv = t_buf[rowOff + uint(c)];
                 tsum += tv;
-                dotv += tv * (z_buf[rowOff + uint(c)] - lse);
+                dotv += tv * (z_buf[rowOff + uint(c)] - rowMax);
                 mass += abs(tv);
             }
         }
@@ -97,7 +98,7 @@ void main() {
             memoryBarrierShared();
             barrier();
         }
-        float rowDot = sm[baseSlot];
+        float rowDot = sm[baseSlot] - rowSum * logS;
         memoryBarrierShared();
         barrier();
 
@@ -116,8 +117,8 @@ void main() {
         if (isRowValid && lane == 0u) {
             uint ur = uint(row);
             uint urows = uint(pm.rows);
-            st_buf[ur] = lse;
-            st_buf[urows + ur] = rowSum;
+            st_buf[ur] = rowMax;
+            st_buf[urows + ur] = rowSum * invS;
             st_buf[2u * urows + ur] = rowDot;
             st_buf[3u * urows + ur] = rowMass > 0.0 ? 1.0 : 0.0;
         }
@@ -338,7 +339,67 @@ void main() {
 }
 ";
 
-    internal static readonly string EmbeddingFloatIdsLinks = @"#version 450
+    // Deterministic float-ID embedding backward, pass 1: bitonic-sort positions by (id, position) into
+    // perm = lnk_buf[2N, 2N + P) (P = next power of two >= N), then link each id's run. O(N log^2 N) rather than an
+    // all-pairs scan; positions are distinct, so the order is total and deterministic.
+    internal static readonly string EmbeddingFloatIdsSortInit = @"#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) buffer B0 { int lnk_buf[]; };
+layout(push_constant) uniform Params { int numIndices; int sortSize; } pm;
+void main() {
+    uint permBase = 2u * uint(pm.numIndices);
+    uint p = uint(pm.sortSize);
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint s = gl_GlobalInvocationID.x; s < p; s += stride) {
+        lnk_buf[permBase + s] = int(s);
+    }
+}
+";
+
+    // One bitonic compare-exchange step (j, k); each pair is owned by its lower slot. Padding slots (pos >= N) sort
+    // after every real slot.
+    internal static readonly string EmbeddingFloatIdsSortStep = @"#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer B0 { float ids_buf[]; };
+layout(std430, set = 0, binding = 1) buffer B1 { int lnk_buf[]; };
+layout(push_constant) uniform Params { int numIndices; int sortSize; int stepJ; int stepK; } pm;
+int gli_id(float f) {
+    if (isnan(f) || f < -0.5 || f >= 2147483520.0) return -1;
+    return int(roundEven(f));
+}
+bool sortBefore(int a, int b) {
+    bool padA = a >= pm.numIndices;
+    bool padB = b >= pm.numIndices;
+    if (padA != padB) return padB;
+    if (!padA) {
+        int ia = gli_id(ids_buf[uint(a)]);
+        int ib = gli_id(ids_buf[uint(b)]);
+        if (ia != ib) return ia < ib;
+    }
+    return a < b;
+}
+void main() {
+    uint permBase = 2u * uint(pm.numIndices);
+    uint p = uint(pm.sortSize);
+    uint uj = uint(pm.stepJ);
+    uint uk = uint(pm.stepK);
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint t = gl_GlobalInvocationID.x; t < p; t += stride) {
+        uint partner = t ^ uj;
+        if (partner <= t) continue;
+        int a = lnk_buf[permBase + t];
+        int b = lnk_buf[permBase + partner];
+        bool doSwap = (t & uk) == 0u ? sortBefore(b, a) : sortBefore(a, b);
+        if (doSwap) {
+            lnk_buf[permBase + t] = b;
+            lnk_buf[permBase + partner] = a;
+        }
+    }
+}
+";
+
+    // links[i] = next position with i's id (or -1); links[N + i] = 1 when i is the id's first position.
+    internal static readonly string EmbeddingFloatIdsLinksFromSorted = @"#version 450
 layout(local_size_x = 256) in;
 layout(std430, set = 0, binding = 0) readonly buffer B0 { float ids_buf[]; };
 layout(std430, set = 0, binding = 1) buffer B1 { int lnk_buf[]; };
@@ -349,17 +410,18 @@ int gli_id(float f) {
 }
 void main() {
     uint n = uint(pm.numIndices);
+    uint permBase = 2u * n;
     uint stride = gl_NumWorkGroups.x * 256u;
-    for (uint i = gl_GlobalInvocationID.x; i < n; i += stride) {
+    for (uint s = gl_GlobalInvocationID.x; s < n; s += stride) {
+        uint i = uint(lnk_buf[permBase + s]);
         int id = gli_id(ids_buf[i]);
         int nextPos = -1;
-        int firstFlag = 1;
-        for (uint j = 0u; j < n; j++) {
-            int other = gli_id(ids_buf[j]);
-            if (other != id) continue;
-            if (j < i) firstFlag = 0;
-            else if (j > i) { nextPos = int(j); break; }
+        if (s + 1u < n) {
+            int cand = lnk_buf[permBase + s + 1u];
+            if (gli_id(ids_buf[uint(cand)]) == id) nextPos = cand;
         }
+        int firstFlag = 1;
+        if (s > 0u && gli_id(ids_buf[uint(lnk_buf[permBase + s - 1u])]) == id) firstFlag = 0;
         lnk_buf[i] = nextPos;
         lnk_buf[n + i] = firstFlag;
     }
@@ -409,7 +471,9 @@ void main() {
         (ScatterClassGrad, 3, 2),
         (EmbeddingForwardFloatIds, 3, 3),
         (EmbeddingBackwardFloatIds, 3, 3),
-        (EmbeddingFloatIdsLinks, 2, 1),
+        (EmbeddingFloatIdsSortInit, 1, 2),
+        (EmbeddingFloatIdsSortStep, 2, 4),
+        (EmbeddingFloatIdsLinksFromSorted, 2, 1),
         (EmbeddingBackwardFloatIdsDet, 4, 3),
     };
 }

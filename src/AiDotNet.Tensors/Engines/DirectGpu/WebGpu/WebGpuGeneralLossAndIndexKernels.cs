@@ -88,7 +88,8 @@ fn softmax_xent_rows(
             if (lane < o) { sm[tid] = sm[tid] + sm[tid + o]; }
             workgroupBarrier();
         }
-        let lse = rowMax + log(sm[baseSlot]);
+        let logS = log(sm[baseSlot]);
+        let invS = 1.0 / sm[baseSlot];
         workgroupBarrier();
 
         var tsum = 0.0;
@@ -98,7 +99,7 @@ fn softmax_xent_rows(
             for (var c = i32(lane); c < cols; c = c + 32) {
                 let tv = t_buf[rowOff + u32(c)];
                 tsum = tsum + tv;
-                dotv = dotv + tv * (z_buf[rowOff + u32(c)] - lse);
+                dotv = dotv + tv * (z_buf[rowOff + u32(c)] - rowMax);
                 mass = mass + abs(tv);
             }
         }
@@ -117,7 +118,7 @@ fn softmax_xent_rows(
             if (lane < o) { sm[tid] = sm[tid] + sm[tid + o]; }
             workgroupBarrier();
         }
-        let rowDot = sm[baseSlot];
+        let rowDot = sm[baseSlot] - rowSum * logS;
         workgroupBarrier();
 
         sm[tid] = mass;
@@ -132,8 +133,8 @@ fn softmax_xent_rows(
         if (isRowValid && lane == 0u) {
             let ur = u32(row);
             let urows = u32(rows);
-            st_buf[ur] = lse;
-            st_buf[urows + ur] = rowSum;
+            st_buf[ur] = rowMax;
+            st_buf[urows + ur] = rowSum * invS;
             st_buf[2u * urows + ur] = rowDot;
             st_buf[3u * urows + ur] = select(0.0, 1.0, rowMass > 0.0);
         }
@@ -241,7 +242,7 @@ fn mse_loss_mean(@builtin(local_invocation_id) lidv: vec3<u32>) {
 " + ParamsDecl + @"
 @group(0) @binding(5) var<uniform> pm: Params;
 @compute @workgroup_size(256)
-fn mse_loss_backward(
+fn mse_loss_backward_fused(
     @builtin(global_invocation_id) gidv: vec3<u32>,
     @builtin(num_workgroups) nwgv: vec3<u32>) {
     let n = u32(pm.a);
@@ -364,27 +365,94 @@ fn embedding_backward_float_ids(
 }
 ";
 
-    private static readonly string EmbeddingFloatIdsLinksSource = @"
+    // Deterministic float-ID embedding backward, pass 1: bitonic-sort positions by (id, position) into
+    // perm = lnk_buf[2N, 2N + P) (P = next power of two >= N), then link each id's run. O(N log^2 N) rather than an
+    // all-pairs scan; positions are distinct, so the order is total and deterministic.
+    private static readonly string EmbeddingFloatIdsSortInitSource = @"
+@group(0) @binding(0) var<storage, read_write> lnk_buf: array<i32>;
+" + ParamsDecl + @"
+@group(0) @binding(1) var<uniform> pm: Params;
+@compute @workgroup_size(256)
+fn embedding_float_ids_sort_init(
+    @builtin(global_invocation_id) gidv: vec3<u32>,
+    @builtin(num_workgroups) nwgv: vec3<u32>) {
+    let permBase = 2u * u32(pm.a);
+    let p = u32(pm.b);
+    let stride = nwgv.x * 256u;
+    for (var s = gidv.x; s < p; s = s + stride) {
+        lnk_buf[permBase + s] = i32(s);
+    }
+}
+";
+
+    // One bitonic compare-exchange step (a = N, b = P, c = j, d = k); each pair is owned by its lower slot. Padding
+    // slots (pos >= N) sort after every real slot.
+    private static readonly string EmbeddingFloatIdsSortStepSource = @"
+@group(0) @binding(0) var<storage, read> ids_buf: array<f32>;
+@group(0) @binding(1) var<storage, read_write> lnk_buf: array<i32>;
+" + ParamsDecl + @"
+@group(0) @binding(2) var<uniform> pm: Params;
+" + IndexHelpers + @"
+fn sort_before(a: i32, b: i32) -> bool {
+    let padA = a >= pm.a;
+    let padB = b >= pm.a;
+    if (padA != padB) { return padB; }
+    if (!padA) {
+        let ia = gli_id(ids_buf[u32(a)]);
+        let ib = gli_id(ids_buf[u32(b)]);
+        if (ia != ib) { return ia < ib; }
+    }
+    return a < b;
+}
+@compute @workgroup_size(256)
+fn embedding_float_ids_sort_step(
+    @builtin(global_invocation_id) gidv: vec3<u32>,
+    @builtin(num_workgroups) nwgv: vec3<u32>) {
+    let permBase = 2u * u32(pm.a);
+    let p = u32(pm.b);
+    let uj = u32(pm.c);
+    let uk = u32(pm.d);
+    let stride = nwgv.x * 256u;
+    for (var t = gidv.x; t < p; t = t + stride) {
+        let partner = t ^ uj;
+        if (partner <= t) { continue; }
+        let a = lnk_buf[permBase + t];
+        let b = lnk_buf[permBase + partner];
+        var doSwap = false;
+        if ((t & uk) == 0u) { doSwap = sort_before(b, a); } else { doSwap = sort_before(a, b); }
+        if (doSwap) {
+            lnk_buf[permBase + t] = b;
+            lnk_buf[permBase + partner] = a;
+        }
+    }
+}
+";
+
+    // links[i] = next position with i's id (or -1); links[N + i] = 1 when i is the id's first position.
+    private static readonly string EmbeddingFloatIdsLinksFromSortedSource = @"
 @group(0) @binding(0) var<storage, read> ids_buf: array<f32>;
 @group(0) @binding(1) var<storage, read_write> lnk_buf: array<i32>;
 " + ParamsDecl + @"
 @group(0) @binding(2) var<uniform> pm: Params;
 " + IndexHelpers + @"
 @compute @workgroup_size(256)
-fn embedding_float_ids_links(
+fn embedding_float_ids_links_from_sorted(
     @builtin(global_invocation_id) gidv: vec3<u32>,
     @builtin(num_workgroups) nwgv: vec3<u32>) {
     let n = u32(pm.a);
+    let permBase = 2u * n;
     let stride = nwgv.x * 256u;
-    for (var i = gidv.x; i < n; i = i + stride) {
+    for (var s = gidv.x; s < n; s = s + stride) {
+        let i = u32(lnk_buf[permBase + s]);
         let id = gli_id(ids_buf[i]);
         var nextPos = -1;
+        if (s + 1u < n) {
+            let cand = lnk_buf[permBase + s + 1u];
+            if (gli_id(ids_buf[u32(cand)]) == id) { nextPos = cand; }
+        }
         var firstFlag = 1;
-        for (var j = 0u; j < n; j = j + 1u) {
-            let other = gli_id(ids_buf[j]);
-            if (other != id) { continue; }
-            if (j < i) { firstFlag = 0; }
-            else if (j > i) { nextPos = i32(j); break; }
+        if (s > 0u) {
+            if (gli_id(ids_buf[u32(lnk_buf[permBase + s - 1u])]) == id) { firstFlag = 0; }
         }
         lnk_buf[i] = nextPos;
         lnk_buf[n + i] = firstFlag;
@@ -431,12 +499,14 @@ fn embedding_backward_float_ids_det(
         "softmax_xent_total",
         "softmax_xent_backward",
         "mse_loss_mean",
-        "mse_loss_backward",
+        "mse_loss_backward_fused",
         "gather_class_values",
         "scatter_class_grad",
         "embedding_forward_float_ids",
         "embedding_backward_float_ids",
-        "embedding_float_ids_links",
+        "embedding_float_ids_sort_init",
+        "embedding_float_ids_sort_step",
+        "embedding_float_ids_links_from_sorted",
         "embedding_backward_float_ids_det",
     };
 
@@ -446,12 +516,14 @@ fn embedding_backward_float_ids_det(
         "softmax_xent_total" => SoftmaxXentTotalSource,
         "softmax_xent_backward" => SoftmaxXentBackwardSource,
         "mse_loss_mean" => MseLossMeanSource,
-        "mse_loss_backward" => MseLossBackwardSource,
+        "mse_loss_backward_fused" => MseLossBackwardSource,
         "gather_class_values" => GatherClassValuesSource,
         "scatter_class_grad" => ScatterClassGradSource,
         "embedding_forward_float_ids" => EmbeddingForwardFloatIdsSource,
         "embedding_backward_float_ids" => EmbeddingBackwardFloatIdsSource,
-        "embedding_float_ids_links" => EmbeddingFloatIdsLinksSource,
+        "embedding_float_ids_sort_init" => EmbeddingFloatIdsSortInitSource,
+        "embedding_float_ids_sort_step" => EmbeddingFloatIdsSortStepSource,
+        "embedding_float_ids_links_from_sorted" => EmbeddingFloatIdsLinksFromSortedSource,
         "embedding_backward_float_ids_det" => EmbeddingBackwardFloatIdsDetSource,
         _ => throw new System.Collections.Generic.KeyNotFoundException(name),
     };

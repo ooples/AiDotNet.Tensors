@@ -83,9 +83,21 @@ public sealed partial class HipBackend : IFusedIndexKernels
         ((IThreadContextBackend)this).EnsureContextCurrent();
         IntPtr go = gradOutput.Handle, id = ids.Handle, lnk = links.Handle, gt = gradTable.Handle;
         int n = numIndices, d = embeddingDim, v = vocabSize;
+        // Bitonic sort of positions by (id, position) into links[2N, 2N + P); launches on one stream run in order.
+        int p = FloatIdEmbeddingLinks.SortSize(numIndices), sj = 0, sk = 0;
+        void** initArgs = stackalloc void*[3];
+        initArgs[0] = &lnk; initArgs[1] = &n; initArgs[2] = &p;
+        LaunchKernel(TunedKernel("embedding_float_ids_sort_init"), GeneralOpsGrid1D(p), HipGeneralLossAndIndexKernels.GroupSize, initArgs);
+        var stepKernel = TunedKernel("embedding_float_ids_sort_step");
+        void** stepArgs = stackalloc void*[6];
+        stepArgs[0] = &id; stepArgs[1] = &lnk; stepArgs[2] = &n; stepArgs[3] = &p; stepArgs[4] = &sj; stepArgs[5] = &sk;
+        for (sk = 2; sk <= p; sk <<= 1)
+            for (sj = sk >> 1; sj > 0; sj >>= 1)
+                LaunchKernel(stepKernel, GeneralOpsGrid1D(p), HipGeneralLossAndIndexKernels.GroupSize, stepArgs);
+
         void** linkArgs = stackalloc void*[3];
         linkArgs[0] = &id; linkArgs[1] = &lnk; linkArgs[2] = &n;
-        LaunchKernel(TunedKernel("embedding_float_ids_links"), GeneralOpsGrid1D(numIndices), HipGeneralLossAndIndexKernels.GroupSize, linkArgs);
+        LaunchKernel(TunedKernel("embedding_float_ids_links_from_sorted"), GeneralOpsGrid1D(numIndices), HipGeneralLossAndIndexKernels.GroupSize, linkArgs);
 
         void** sumArgs = stackalloc void*[7];
         sumArgs[0] = &go; sumArgs[1] = &id; sumArgs[2] = &lnk; sumArgs[3] = &gt;

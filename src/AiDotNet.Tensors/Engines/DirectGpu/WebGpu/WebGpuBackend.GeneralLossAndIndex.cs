@@ -110,8 +110,11 @@ public sealed partial class WebGpuBackend : ISoftmaxCrossEntropyBackend, IFusedM
             || !GeneralLossAndIndexReady)
             return false;
 
-        DispatchWebGpuGeneralGroups("mse_loss_backward", WebGpuGeneralGroups1D(length),
-            new[] { predictions, targets, gradLoss, gradPredictions, gradTargets ?? gradPredictions },
+        // WebGPU rejects one buffer bound to two read-write storage slots, so an absent target gradient gets its own
+        // placeholder (never written: hasDy == 0) instead of aliasing gradPredictions.
+        using var placeholder = gradTargets is null ? AllocateBuffer(1) : null;
+        DispatchWebGpuGeneralGroups("mse_loss_backward_fused", WebGpuGeneralGroups1D(length),
+            new[] { predictions, targets, gradLoss, gradPredictions, gradTargets ?? placeholder! },
             length, gradTargets is not null ? 1 : 0);
         return true;
     }
