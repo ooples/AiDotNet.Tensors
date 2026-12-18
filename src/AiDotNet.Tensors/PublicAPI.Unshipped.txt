@@ -2608,3 +2608,4 @@ AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.LayerStatisticsCaptu
 AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.SampleFraction.get -> double?
 AiDotNet.Tensors.Engines.Autodiff.LinearLayerStatistics<T>.CaptureCount.get -> int
 static AiDotNet.Tensors.Engines.Autodiff.LayerStatisticsCapture<T>.RegisterAlias(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! copy, AiDotNet.Tensors.LinearAlgebra.Tensor<T>! original) -> void
+static AiDotNet.Tensors.LinearAlgebra.WeightRegistry.PromoteToWritableStore<T>(AiDotNet.Tensors.LinearAlgebra.Tensor<T>! weight) -> void

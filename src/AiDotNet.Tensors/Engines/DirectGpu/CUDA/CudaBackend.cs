@@ -11351,14 +11351,17 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (mask is not null && mask.Size < seqQ * seqK)
             throw new ArgumentException("The attention mask must contain at least seqQ * seqK elements.", nameof(mask));
         int maskMode = mask is null ? 0 : mask.Size >= weightsSize ? 2 : 1;
+        // #890 phase 4d: the declared program (two implicit GEMMs around a row softmax) unless the logits are soft-capped.
+        // It goes first, before the decode kernel too: #1529 builds a geometry's first length at once and a recurring
+        // length from its second call, so identical calls take one route. A decode loop's new lengths decline it and
+        // reach the decode kernel below, so decoding still compiles nothing per token.
+        if (TryDeclaredAttention(query, key, value, output, attentionWeights, mask, batch, numHeads, kvHeads, seqQ, seqK,
+                headDim, scale, isCausal, maskMode, softcap))
+            return;
         // Single-query autoregressive decode (S_q == 1): warp-parallel Flash-Decoding GQA with online softmax
         // and zero [B, H, 1, S_kv] score materialization (causal query position is seqK - 1, so all keys 0..seqK-1 attend).
         if (seqQ == 1 && attentionWeights is null && mask is null &&
             TryFlashDecodeGqa(query, key, value, output, batch, numHeads, kvHeads, seqK, headDim, scale, softcap))
-            return;
-        // #890 phase 4d: the declared program (two implicit GEMMs around a row softmax) unless the logits are soft-capped.
-        if (TryDeclaredAttention(query, key, value, output, attentionWeights, mask, batch, numHeads, kvHeads, seqQ, seqK,
-                headDim, scale, isCausal, maskMode, softcap))
             return;
         // The declared route declined: a shape's first sighting, or its scratch budget already spent by other programs
         // for the backend's lifetime. Where the call keeps no weights and has no mask, soft-cap or grouped K/V, the flash
@@ -11865,14 +11868,15 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         int batch, int numQHeads, int numKVHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal)
     {
         using var _ = PushContext();
+        // #1440: the declared attention program, which takes grouped key/value heads (h reads h / g), the same causal
+        // rule (a KV-cache offset) and stores the normalised weights when asked. It goes first, as in
+        // ScaledDotProductAttention, and the decode kernel below serves every call the declared route declines.
+        if (TryDeclaredAttention(query, key, value, output, attentionWeights, null, batch, numQHeads, numKVHeads, seqQ, seqK,
+                headDim, scale, isCausal, maskMode: 0, softcap: 0f))
+            return;
         // Single-query autoregressive decode (S_q == 1): warp-parallel Flash-Decoding GQA with online softmax.
         if (seqQ == 1 && attentionWeights is null &&
             TryFlashDecodeGqa(query, key, value, output, batch, numQHeads, numKVHeads, seqK, headDim, scale, 0.0f))
-            return;
-        // #1440: the declared attention program, which takes grouped key/value heads (h reads h / g), the same causal
-        // rule (a KV-cache offset) and stores the normalised weights when asked.
-        if (TryDeclaredAttention(query, key, value, output, attentionWeights, null, batch, numQHeads, numKVHeads, seqQ, seqK,
-                headDim, scale, isCausal, maskMode: 0, softcap: 0f))
             return;
         var kernel = _kernelCache["grouped_query_attention"];
         uint gridX = (uint)((seqQ + 31) / 32);

@@ -40,7 +40,7 @@ public partial class DirectGpuTensorEngine
             ig = GetOrAllocateBuffer(backend, iGate);
             fg = GetOrAllocateBuffer(backend, fGate);
             og = GetOrAllocateBuffer(backend, oGate);
-            state = AllocateTransientScratch(backend, checked(b * numHeads * (t + 1) * (d * d + d)), fullyWritten: true);
+            state = AllocateTransientScratch(backend, checked(b * numHeads * (t + 1) * (d * d + d + 1)), fullyWritten: true);
             y = AllocateFullyWrittenOutputBuffer(backend, qProj.Length);
             fused.StatefulLstmLauncher(BatchExecutionCudaKernels.XLstmTrainingForward, b * numHeads,
                 q.Buffer, k.Buffer, v.Buffer, ig.Buffer, fg.Buffer, og.Buffer, y.Buffer, state.Buffer, b, t, m, numHeads);
@@ -84,8 +84,8 @@ public partial class DirectGpuTensorEngine
             fg = GetOrAllocateBuffer(backend, inputs[4]);
             og = GetOrAllocateBuffer(backend, inputs[5]);
             dy = GetOrAllocateBuffer(backend, gradient);
-            state = AllocateTransientScratch(backend, checked(b * heads * (t + 1) * (d * d + d)), fullyWritten: true);
-            adjoint = AllocateTransientScratch(backend, checked(b * heads * (d * d + d)), fullyWritten: true);
+            state = AllocateTransientScratch(backend, checked(b * heads * (t + 1) * (d * d + d + 1)), fullyWritten: true);
+            adjoint = AllocateTransientScratch(backend, checked(b * heads * (d * d + d + 1)), fullyWritten: true);
             y = AllocateTransientScratch(backend, n, fullyWritten: true);
             g = AllocateFullyWrittenOutputBuffer(backend, checked(3 * n + 3 * ng));
             // Recompute on device from the current replay inputs rather than retaining stale forward caches.

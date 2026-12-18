@@ -341,13 +341,23 @@ public sealed class StreamingTensorPool : IDisposable
     /// under pressure. No-op for an unknown handle.
     /// </summary>
     public void ReplaceEntryData(long handleId, byte[] newData)
+        => ReplaceEntryData(handleId, newData, onInstalled: null);
+
+    /// <summary>
+    /// <see cref="ReplaceEntryData(long, byte[])"/>, running <paramref name="onInstalled"/> under the pool lock right
+    /// after the new bytes are installed and before the budget check pages other entries out. A caller that changes
+    /// how the entry's bytes are read (its encoding) publishes that change here, so it lands together with the bytes:
+    /// if paging out then throws, the entry and its description still match. Not run for an unknown handle, where
+    /// nothing is installed.
+    /// </summary>
+    internal void ReplaceEntryData(long handleId, byte[] newData, Action? onInstalled)
     {
         if (newData is null) throw new ArgumentNullException(nameof(newData));
         lock (_lock)
         {
             ThrowIfDisposed();
             if (!_entries.TryGetValue(handleId, out var entry)) return;
-            InstallEntryDataUnlocked(handleId, entry, newData, newData.Length);
+            InstallEntryDataUnlocked(handleId, entry, newData, newData.Length, onInstalled);
         }
     }
 
@@ -401,7 +411,7 @@ public sealed class StreamingTensorPool : IDisposable
     internal long WriteBackInPlaceCount { get { lock (_lock) return _writeBackInPlaceCount; } }
 
     /// <summary>Installs <paramref name="length"/> bytes of <paramref name="buffer"/> as the entry's content. Caller holds <see cref="_lock"/>.</summary>
-    private void InstallEntryDataUnlocked(long handleId, Entry entry, byte[] buffer, int length)
+    private void InstallEntryDataUnlocked(long handleId, Entry entry, byte[] buffer, int length, Action? onInstalled = null)
     {
         ReleasePinUnlocked(entry);
         long oldResident = entry.Data?.Length ?? 0;
@@ -442,6 +452,7 @@ public sealed class StreamingTensorPool : IDisposable
             _lruOrder.Remove(node);
             _lruOrder.AddFirst(node);
         }
+        onInstalled?.Invoke();
         EvictIfOverBudget();
     }
 
