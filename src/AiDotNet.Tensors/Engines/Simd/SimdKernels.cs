@@ -9714,20 +9714,25 @@ namespace AiDotNet.Tensors.Engines.Simd
         [MethodImpl(HotInline)]
         internal static unsafe double FixedTreeSum([ReadOnlyOperand] double* data, int length)
         {
-            double sum;
-#if NET5_0_OR_GREATER
-            if (Avx.IsSupported) sum = FixedTreeSumAvx(data, length);
-            else
-#endif
-            sum = FixedTreeSumScalar(data, length);
+            double sum = FixedTreeDouble(data, length);
             return double.IsNaN(sum) || double.IsInfinity(sum) ? OverflowSafeSum(data, length, sum) : sum;
         }
 
+        [MethodImpl(HotInline)]
+        private static unsafe double FixedTreeDouble([ReadOnlyOperand] double* data, int length)
+        {
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported) return FixedTreeSumAvx(data, length);
+#endif
+            return FixedTreeSumScalar(data, length);
+        }
+
         /// <summary>
-        /// The double counterpart of float row's overflow handling (a float row needs none: its double accumulation cannot overflow). Here. Wider precision is not
-        /// available, so the row is summed in index order in two parts that cannot overflow: the values of magnitude
-        /// at least 2^(s - 1022), scaled exactly by 2^-s with 2^s at least twice the length, and the smaller values
-        /// unscaled. Their total is 2^s times the first plus the second, which overflows only if the true sum does.
+        /// The tree adds like-signed partial sums first, so finite double rows that cancel can overflow to opposite
+        /// infinities and give NaN; when every input is finite the row is summed again. (A float row needs none of
+        /// this: its double accumulation cannot overflow.) Wider precision is not available, so the row is summed in
+        /// index order in two parts that cannot overflow: the values of magnitude at least 2^(s - 1022), scaled exactly
+        /// by 2^-s with 2^s at least twice the length, and the smaller values unscaled. Their total is 2^s times the first plus the second, which overflows only if the true sum does.
         /// </summary>
         private static unsafe double OverflowSafeSum([ReadOnlyOperand] double* data, int length, double treeSum)
         {
