@@ -9760,18 +9760,23 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// <summary>
         /// The tree adds like-signed partial sums first, so finite rows that cancel ([Max, -Max, 0, 0, Max, -Max, ...])
         /// can overflow to opposite infinities and give NaN. When the tree's sum is not finite and every input is,
-        /// the row is summed again in index order in double, which a float row cannot overflow. A row holding a NaN
-        /// or an infinity keeps the tree's result. The same on every path, so the bits still do not depend on the ISA.
+        /// the row is summed again in index order in double, which a float row cannot overflow. Infinities give the
+        /// true sum's sign (+inf, -inf, or NaN when both occur) instead of the NaN an overflowed partial makes against
+        /// them; a row holding a NaN keeps the tree's NaN. The same on every path, so the bits do not depend on the ISA.
         /// </summary>
         private static unsafe float OverflowSafeSum([ReadOnlyOperand] float* data, int length, float treeSum)
         {
             double sum = 0;
+            bool posInf = false, negInf = false;
             for (int i = 0; i < length; i++)
             {
                 float v = data[i];
-                if (float.IsNaN(v) || float.IsInfinity(v)) return treeSum;
-                sum += v;
+                if (float.IsNaN(v)) return treeSum;
+                if (float.IsPositiveInfinity(v)) posInf = true;
+                else if (float.IsNegativeInfinity(v)) negInf = true;
+                else sum += v;
             }
+            if (posInf || negInf) return posInf && negInf ? float.NaN : posInf ? float.PositiveInfinity : float.NegativeInfinity;
             return (float)sum;
         }
 
@@ -9807,13 +9812,17 @@ namespace AiDotNet.Tensors.Engines.Simd
             for (int k = 0; k < s; k++) { down *= 0.5; up *= 2.0; }
             double threshold = up * 2.2250738585072014E-308; // 2^(s - 1022): x * 2^-s stays normal, so exact
             double large = 0, small = 0;
+            bool posInf = false, negInf = false;
             for (int i = 0; i < length; i++)
             {
                 double v = data[i];
-                if (double.IsNaN(v) || double.IsInfinity(v)) return treeSum;
-                if (Math.Abs(v) >= threshold) large += v * down;
+                if (double.IsNaN(v)) return treeSum;
+                if (double.IsPositiveInfinity(v)) posInf = true;
+                else if (double.IsNegativeInfinity(v)) negInf = true;
+                else if (Math.Abs(v) >= threshold) large += v * down;
                 else small += v;
             }
+            if (posInf || negInf) return posInf && negInf ? double.NaN : posInf ? double.PositiveInfinity : double.NegativeInfinity;
             return large * up + small;
         }
 
@@ -10044,6 +10053,13 @@ namespace AiDotNet.Tensors.Engines.Simd
                 if (v > maxVal || (float.IsNaN(v) && !float.IsNaN(maxVal)))
                     maxVal = v;
             }
+            // Max does not order -0 and +0, so the vector lanes may keep either. The scalar contract keeps the first of
+            // equal maxima, so a zero maximum takes the bits of the row's first zero. (|x| < float.Epsilon holds only for ±0.)
+            if (Math.Abs(maxVal) < float.Epsilon)
+            {
+                for (int z = 0; z < length; z++)
+                    if (Math.Abs(src[z]) < float.Epsilon) return src[z];
+            }
             return maxVal;
         }
 
@@ -10088,7 +10104,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     if (mask != 0)
                     {
                         maxIdx = baseOffset + idx + System.Numerics.BitOperations.TrailingZeroCount((uint)mask);
-                        return maxVal;
+                        return src[maxIdx - baseOffset];
                     }
                 }
             }
@@ -10098,7 +10114,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 if (src[idx] == maxVal)
                 {
                     maxIdx = baseOffset + idx;
-                    return maxVal;
+                    return src[idx];
                 }
             }
             maxIdx = -1;
@@ -10169,6 +10185,13 @@ namespace AiDotNet.Tensors.Engines.Simd
                 if (v > maxVal || (double.IsNaN(v) && !double.IsNaN(maxVal)))
                     maxVal = v;
             }
+            // Max does not order -0 and +0, so the vector lanes may keep either. The scalar contract keeps the first of
+            // equal maxima, so a zero maximum takes the bits of the row's first zero. (|x| < double.Epsilon holds only for ±0.)
+            if (Math.Abs(maxVal) < double.Epsilon)
+            {
+                for (int z = 0; z < length; z++)
+                    if (Math.Abs(src[z]) < double.Epsilon) return src[z];
+            }
             return maxVal;
         }
 
@@ -10211,7 +10234,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     if (mask != 0)
                     {
                         maxIdx = baseOffset + idx + System.Numerics.BitOperations.TrailingZeroCount((uint)mask);
-                        return maxVal;
+                        return src[maxIdx - baseOffset];
                     }
                 }
             }
@@ -10221,7 +10244,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 if (src[idx] == maxVal)
                 {
                     maxIdx = baseOffset + idx;
-                    return maxVal;
+                    return src[idx];
                 }
             }
             maxIdx = -1;
