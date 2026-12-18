@@ -9785,6 +9785,7 @@ namespace AiDotNet.Tensors.Engines.Simd
             if (length >= 256)
             {
                 var d0 = Vector256<double>.Zero; var d1 = d0; var d2 = d0; var d3 = d0;
+                Vector256<double>* acc = stackalloc Vector256<double>[4]; // only for a group redone in double
                 int groups = length & ~255;
                 for (; i < groups; i += 256)
                 {
@@ -9808,7 +9809,9 @@ namespace AiDotNet.Tensors.Engines.Simd
                                             Avx.Or(Avx.Subtract(f6, f6), Avx.Subtract(f7, f7))));
                     if (Avx.MoveMask(Avx.Compare(bad, bad, FloatComparisonMode.UnorderedNonSignaling)) != 0)
                     {
-                        AddGroupInDouble(g, ref d0, ref d1, ref d2, ref d3);
+                        acc[0] = d0; acc[1] = d1; acc[2] = d2; acc[3] = d3;
+                        AddGroupInDouble(g, acc);
+                        d0 = acc[0]; d1 = acc[1]; d2 = acc[2]; d3 = acc[3];
                         continue;
                     }
                     // F_u starts at zero, so loading block 0 is the same as 0 + block 0. Widen: half h of F_u -> D[(2u+h)%4].
@@ -9848,8 +9851,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// then h, as the float path does. Genuine infinities and NaNs still propagate.
         /// </summary>
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static unsafe void AddGroupInDouble([ReadOnlyOperand] float* g, ref Vector256<double> d0,
-            ref Vector256<double> d1, ref Vector256<double> d2, ref Vector256<double> d3)
+        private static unsafe void AddGroupInDouble([ReadOnlyOperand] float* g, Vector256<double>* acc)
         {
             for (int u = 0; u < 8; u++)
                 for (int h = 0; h < 2; h++)
@@ -9857,13 +9859,8 @@ namespace AiDotNet.Tensors.Engines.Simd
                     int o = 8 * u + 4 * h;
                     var w = Avx.ConvertToVector256Double(Sse.LoadVector128(g + o));
                     for (int b = 64; b < 256; b += 64) w = Avx.Add(w, Avx.ConvertToVector256Double(Sse.LoadVector128(g + b + o)));
-                    switch ((2 * u + h) & 3)
-                    {
-                        case 0: d0 = Avx.Add(d0, w); break;
-                        case 1: d1 = Avx.Add(d1, w); break;
-                        case 2: d2 = Avx.Add(d2, w); break;
-                        default: d3 = Avx.Add(d3, w); break;
-                    }
+                    int k = (2 * u + h) & 3;
+                    acc[k] = Avx.Add(acc[k], w);
                 }
         }
 
@@ -9921,31 +9918,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     for (int k = 0; k < 64; k++) f[k] = data[i + k];
                     for (int b = 64; b < 256; b += 64)
                         for (int k = 0; k < 64; k++) f[k] += data[i + b + k];
-                    bool finite = true;
-                    for (int k = 0; k < 64; k++) finite &= !float.IsNaN(f[k] - f[k]);
-                    if (!finite)
-                    {
-                        // As the AVX path: the group redone in double from its inputs, in the same order.
-                        for (int u = 0; u < 8; u++)
-                            for (int h = 0; h < 2; h++)
-                            {
-                                int dk = ((2 * u + h) & 3) * 4;
-                                for (int l = 0; l < 4; l++)
-                                {
-                                    int o = 8 * u + 4 * h + l;
-                                    double w = data[i + o];
-                                    for (int b = 64; b < 256; b += 64) w += data[i + b + o];
-                                    d[dk + l] += w;
-                                }
-                            }
-                        continue;
-                    }
-                    for (int u = 0; u < 8; u++)
-                        for (int h = 0; h < 2; h++)
-                        {
-                            int dk = ((2 * u + h) & 3) * 4;
-                            for (int l = 0; l < 4; l++) d[dk + l] += f[8 * u + 4 * h + l];
-                        }
+                    AddGroupScalar(data + i, f, d);
                 }
                 for (int l = 0; l < 4; l++) v[l] = (d[l] + d[4 + l]) + (d[8 + l] + d[12 + l]);
                 sum += (v[0] + v[2]) + (v[1] + v[3]);
@@ -9960,6 +9933,31 @@ namespace AiDotNet.Tensors.Engines.Simd
             }
             for (; i < length; i++) sum += data[i];
             return sum;
+        }
+
+        /// <summary>
+        /// Adds one 256-element group's float partials <paramref name="f"/> to the double accumulators
+        /// <paramref name="d"/> (D[k] lane l at d[4k + l]) as the AVX path does: half h of F_u to D[(2u + h) mod 4]. If
+        /// any partial is not finite, the group is redone in double from its inputs <paramref name="g"/> in the same order.
+        /// </summary>
+        private static unsafe void AddGroupScalar([ReadOnlyOperand] float* g, float* f, double* d)
+        {
+            bool finite = true;
+            for (int k = 0; k < 64; k++) finite &= !float.IsNaN(f[k] - f[k]);
+            for (int u = 0; u < 8; u++)
+                for (int h = 0; h < 2; h++)
+                {
+                    int dk = ((2 * u + h) & 3) * 4;
+                    for (int l = 0; l < 4; l++)
+                        d[dk + l] += finite ? f[8 * u + 4 * h + l] : GroupLaneInDouble(g, 8 * u + 4 * h + l);
+                }
+        }
+
+        private static unsafe double GroupLaneInDouble([ReadOnlyOperand] float* g, int o)
+        {
+            double w = g[o];
+            for (int b = 64; b < 256; b += 64) w += g[b + o];
+            return w;
         }
 
         /// <summary>The fixed tree of <see cref="FixedTreeSum(double*, int)"/> in scalar adds, in the same order.</summary>
