@@ -365,4 +365,32 @@ public class CoreSaturationFanOutTests
                 }
         }
     }
+    // A rank-one mean is a last-axis mean, so it takes the same fixed tree on every instruction set: the tree pairs
+    // 2^30 with -2^30 before the 1 is added, so the sum is 1 (index order loses the 1 to 2^30's rounding and gives 0).
+    [Fact]
+    public void RankOneMean_UsesTheFixedTree_OnEveryInstructionSet()
+    {
+        var engine = new CpuEngine();
+        var xf = new Tensor<float>(new float[] { 1 << 30, 1, 0, 0, -(1 << 30), 0, 0, 0 }, new[] { 8 });
+        Assert.Equal(0.125f, engine.ReduceMean(xf, new[] { 0 }, keepDims: false).ToArray()[0]);
+        var xd = new Tensor<double>(new double[] { 1e300, 1, 0, 0, -1e300, 0, 0, 0 }, new[] { 8 });
+        Assert.Equal(0.125, engine.ReduceMean(xd, new[] { 0 }, keepDims: false).ToArray()[0]);
+    }
+
+    // The tree adds like-signed pairs first, so finite rows that cancel would overflow to +inf and -inf and give NaN;
+    // they must sum to their true total, 0, as a plain index-order sum does. A genuine infinity still propagates.
+    [Fact]
+    public void FiniteRowsThatCancel_DoNotOverflowToNaN()
+    {
+        var engine = new CpuEngine();
+        float m = float.MaxValue;
+        var xf = new Tensor<float>(new[] { m, -m, 0, 0, m, -m, 0, 0 }, new[] { 1, 8 });
+        Assert.Equal(0f, engine.ReduceSum(xf, new[] { 1 }).ToArray()[0]);
+        Assert.Equal(0f, engine.ReduceMean(xf, new[] { 1 }, keepDims: false).ToArray()[0]);
+        double d = double.MaxValue;
+        var xd = new Tensor<double>(new[] { d, -d, d, -d }, new[] { 1, 4 });
+        Assert.Equal(0.0, engine.ReduceSum(xd, new[] { 1 }).ToArray()[0]);
+        var inf = new Tensor<float>(new[] { m, -m, 0, 0, float.PositiveInfinity, -m, 0, 0 }, new[] { 1, 8 });
+        Assert.Equal(float.PositiveInfinity, engine.ReduceSum(inf, new[] { 1 }).ToArray()[0]);
+    }
 }

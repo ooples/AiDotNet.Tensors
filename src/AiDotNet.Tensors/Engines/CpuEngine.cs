@@ -37094,7 +37094,14 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 using var inputDataKeep32 = new KeepAliveScope(input);
                 var dSpan = AsDoubleReadOnlyMemory(input.ReadOnlyDataUnmarked).Span;
-                double dSum = SimdKernels.Sum(dSpan);
+                // A rank-one mean is a last-axis mean, so it is summed in the same fixed tree as the axis path and
+                // gives the same bits on every instruction set.
+                double dSum;
+                if (input.Rank == 1)
+                {
+                    unsafe { fixed (double* pd = dSpan) dSum = SimdKernels.FixedTreeSum(pd, input.Length); }
+                }
+                else dSum = SimdKernels.Sum(dSpan);
                 double dMean = dSum / input.Length;
                 var scalarResult = AutoTensorCache.RentOrAllocate<T>(FullReductionShape(input.Rank, keepDims));
                 ((double[])(object)scalarResult.GetDataArrayUnmarked())[0] = dMean;
@@ -37117,7 +37124,10 @@ public partial class CpuEngine : ITensorLevelEngine
                     using var inputDataKeep33 = new KeepAliveScope(input);
                     var mem = AsFloatReadOnlyMemory(input.ReadOnlyDataUnmarked);
                     using var pin = mem.Pin();
-                    float fSum = SimdKernels.SumUnsafe((float*)pin.Pointer, input.Length);
+                    // A rank-one mean is a last-axis mean: the fixed tree, as the axis path (see the double case).
+                    float fSum = input.Rank == 1
+                        ? SimdKernels.FixedTreeSum((float*)pin.Pointer, input.Length)
+                        : SimdKernels.SumUnsafe((float*)pin.Pointer, input.Length);
                     float fMean = fSum / input.Length;
                     var scalarResult = AutoTensorCache.RentOrAllocate<T>(FullReductionShape(input.Rank, keepDims));
                     ((float[])(object)scalarResult.GetDataArrayUnmarked())[0] = fMean;

@@ -3040,7 +3040,8 @@ namespace AiDotNet.Tensors.Engines.Simd
         [MethodImpl(HotInline)]
         internal static Vector512<float> FastExp512ForSoftmax(Vector512<float> x)
         {
-            var clampMin = Vector512.Create(-87.3365f);
+            // As FastExp256: below -104 exp rounds to zero; from -104 to -87.3 the split 2^n yields the subnormal.
+            var clampMin = Vector512.Create(-104.0f);
             var clampMax = Vector512.Create(88.7228f);
             x = Avx512F.Max(clampMin, Avx512F.Min(clampMax, x));
 
@@ -3064,11 +3065,13 @@ namespace AiDotNet.Tensors.Engines.Simd
             var hi = Avx512F.FusedMultiplyAdd(Vector512.Create(0.001388888888f), r2, p45);
             var poly = Avx512F.FusedMultiplyAdd(hi, r4, lo);
 
-            // 2^n via IEEE 754 exponent bits.
+            // 2^n = 2^h * 2^(n-h), h = n >> 1, as FastExp256, so the lanes match it bit for bit.
             var nInt = Avx512F.ConvertToVector512Int32(n);
-            var pow2n = Avx512F.Add(nInt, Vector512.Create(127));
-            pow2n = Avx512F.ShiftLeftLogical(pow2n, 23);
-            return Avx512F.Multiply(poly, pow2n.AsSingle());
+            var bias = Vector512.Create(127);
+            var nHalf = Avx512F.ShiftRightArithmetic(nInt, 1);
+            var scaleA = Avx512F.ShiftLeftLogical(Avx512F.Add(nHalf, bias), 23).AsSingle();
+            var scaleB = Avx512F.ShiftLeftLogical(Avx512F.Add(Avx512F.Subtract(nInt, nHalf), bias), 23).AsSingle();
+            return Avx512F.Multiply(Avx512F.Multiply(poly, scaleA), scaleB);
         }
 #endif
 
@@ -3089,8 +3092,10 @@ namespace AiDotNet.Tensors.Engines.Simd
         [MethodImpl(HotInline)]
         internal static Vector256<float> FastExp256(Vector256<float> x)
         {
-            // Clamp to avoid inf/nan (exp(-87.3) ~ 1e-38, exp(88.7) ~ 3.4e38)
-            var clampMin = Vector256.Create(-87.3365f);
+            // Clamp to avoid inf/nan. Below -104 exp rounds to zero (it is under half the smallest subnormal, 2^-150);
+            // from -104 to -87.3 the result is subnormal, which the split 2^n below produces instead of clamping it to
+            // the smallest normal (exp(88.7) ~ 3.4e38 at the top).
+            var clampMin = Vector256.Create(-104.0f);
             var clampMax = Vector256.Create(88.7228f);
             x = Avx.Max(clampMin, Avx.Min(clampMax, x));
 
@@ -3131,14 +3136,16 @@ namespace AiDotNet.Tensors.Engines.Simd
             // Level 3: final
             var poly = Fma.MultiplyAdd(hi, r4, lo);    // hi*r⁴ + lo
 
-            // Reconstruct: exp(x) = 2^n * exp(r)
-            // 2^n via IEEE 754: add n to the exponent bits of 1.0f (bias = 127)
+            // Reconstruct: exp(x) = 2^n * exp(r), with 2^n = 2^h * 2^(n-h), h = n >> 1, so both factors are normal
+            // for n in [-150, 128]. Scaling by a power of two is exact for a normal result, so only a subnormal result
+            // rounds, once, in the second product.
             var nInt = Avx.ConvertToVector256Int32(n);
-            var pow2n = Avx2.Add(nInt, Vector256.Create(127));
-            pow2n = Avx2.ShiftLeftLogical(pow2n, 23); // shift to exponent position
-            var scale = pow2n.AsSingle();
+            var bias = Vector256.Create(127);
+            var nHalf = Avx2.ShiftRightArithmetic(nInt, 1);
+            var scaleA = Avx2.ShiftLeftLogical(Avx2.Add(nHalf, bias), 23).AsSingle();
+            var scaleB = Avx2.ShiftLeftLogical(Avx2.Add(Avx2.Subtract(nInt, nHalf), bias), 23).AsSingle();
 
-            return Avx.Multiply(poly, scale);
+            return Avx.Multiply(Avx.Multiply(poly, scaleA), scaleB);
         }
 
         /// <summary>
@@ -9741,10 +9748,31 @@ namespace AiDotNet.Tensors.Engines.Simd
         [MethodImpl(HotInline)]
         internal static unsafe float FixedTreeSum([ReadOnlyOperand] float* data, int length)
         {
+            float sum;
 #if NET5_0_OR_GREATER
-            if (Avx.IsSupported) return FixedTreeSumAvx(data, length);
+            if (Avx.IsSupported) sum = FixedTreeSumAvx(data, length);
+            else
 #endif
-            return FixedTreeSumScalar(data, length);
+            sum = FixedTreeSumScalar(data, length);
+            return float.IsNaN(sum) || float.IsInfinity(sum) ? OverflowSafeSum(data, length, sum) : sum;
+        }
+
+        /// <summary>
+        /// The tree adds like-signed partial sums first, so finite rows that cancel ([Max, -Max, 0, 0, Max, -Max, ...])
+        /// can overflow to opposite infinities and give NaN. When the tree's sum is not finite and every input is,
+        /// the row is summed again in index order in double, which a float row cannot overflow. A row holding a NaN
+        /// or an infinity keeps the tree's result. The same on every path, so the bits still do not depend on the ISA.
+        /// </summary>
+        private static unsafe float OverflowSafeSum([ReadOnlyOperand] float* data, int length, float treeSum)
+        {
+            double sum = 0;
+            for (int i = 0; i < length; i++)
+            {
+                float v = data[i];
+                if (float.IsNaN(v) || float.IsInfinity(v)) return treeSum;
+                sum += v;
+            }
+            return (float)sum;
         }
 
         /// <summary>
@@ -9756,10 +9784,37 @@ namespace AiDotNet.Tensors.Engines.Simd
         [MethodImpl(HotInline)]
         internal static unsafe double FixedTreeSum([ReadOnlyOperand] double* data, int length)
         {
+            double sum;
 #if NET5_0_OR_GREATER
-            if (Avx.IsSupported) return FixedTreeSumAvx(data, length);
+            if (Avx.IsSupported) sum = FixedTreeSumAvx(data, length);
+            else
 #endif
-            return FixedTreeSumScalar(data, length);
+            sum = FixedTreeSumScalar(data, length);
+            return double.IsNaN(sum) || double.IsInfinity(sum) ? OverflowSafeSum(data, length, sum) : sum;
+        }
+
+        /// <summary>
+        /// The double counterpart of <see cref="OverflowSafeSum(float*, int, float)"/>. Wider precision is not
+        /// available, so the row is summed in index order in two parts that cannot overflow: the values of magnitude
+        /// at least 2^(s - 1022), scaled exactly by 2^-s with 2^s at least twice the length, and the smaller values
+        /// unscaled. Their total is 2^s times the first plus the second, which overflows only if the true sum does.
+        /// </summary>
+        private static unsafe double OverflowSafeSum([ReadOnlyOperand] double* data, int length, double treeSum)
+        {
+            int s = 1;
+            while ((1L << s) < 2L * length && s < 62) s++;
+            double down = 1.0, up = 1.0;
+            for (int k = 0; k < s; k++) { down *= 0.5; up *= 2.0; }
+            double threshold = up * 2.2250738585072014E-308; // 2^(s - 1022): x * 2^-s stays normal, so exact
+            double large = 0, small = 0;
+            for (int i = 0; i < length; i++)
+            {
+                double v = data[i];
+                if (double.IsNaN(v) || double.IsInfinity(v)) return treeSum;
+                if (Math.Abs(v) >= threshold) large += v * down;
+                else small += v;
+            }
+            return large * up + small;
         }
 
 #if NET5_0_OR_GREATER
