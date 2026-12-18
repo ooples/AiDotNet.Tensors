@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -110,38 +111,41 @@ public partial class CpuEngine
         // each step's inputs and the current selection bias. (Run eagerly at trace time instead, it froze into the
         // plan as a constant - the capture batch's output and loads every step, and no gradient to its inputs.) The
         // node's backward reads the intermediates its own forward kept that step, so it costs no second forward.
-        var slot = new MoeSavedSlot<T>();
-        if (TryRecordCompiledOp<T, Tensor<T>>("MoeSwiGlu", new[] { x, scores, bias, w1, w3, w2 },
-                eng =>
-                {
-                    var y = (eng.TryGet<CpuEngine>(out var replayEngine) ? replayEngine : this).MoeSwiGluForward(x, scores, bias, w1, w3, w2, topK, sequences,
-                        keepSaved: true, out slot.Loads, out slot.Saved);
-                    return (y, slot.Loads);
-                },
-                static (eng, fresh, held) => { },
-                out var recorded, out var tracedLoads,
-                backward: (gradOutput, inputs, output, savedState, engine, grads) =>
-                {
-                    if (slot.Saved is not { } replaySaved)
-                        throw new InvalidOperationException("Compiled MoeSwiGlu backward ran before its forward populated saved intermediates.");
-                    AccumulateMoeGradients(gradOutput, x, scores, w1, w3, w2, replaySaved, engine, grads);
-                },
-                // A decode plan replays it too: the loads node below reads each replay's loads, as in training.
-                inInferenceTrace: true)
-            && GraphMode.Current is { } scope)
+        if (GraphMode.IsActive)
         {
-            // The loads are a node of their own, downstream of the op: a consumer (the selection-bias update) then
-            // runs after each step's routing and reads that step's loads. As a bare tensor they had no producer in the
-            // graph, so nothing ordered their readers after the op.
-            loads = scope.RecordMaterializedUnary(LazyNodeType.Custom, "MoeSwiGluLoads", recorded,
-                (Tensor<T>)tracedLoads.CloneDeepCopy(),
-                (eng, output) =>
-                {
-                    if (slot.Loads is not { } replayLoads)
-                        throw new InvalidOperationException("Compiled MoeSwiGluLoads ran before MoeSwiGlu populated routing loads.");
-                    DirectGpuTensorEngine.CopyResultInto(eng, replayLoads, output);
-                });
-            return recorded;
+            var slot = new MoeSavedSlot<T>();
+            if (TryRecordCompiledOp<T, Tensor<T>>("MoeSwiGlu", new[] { x, scores, bias, w1, w3, w2 },
+                    eng =>
+                    {
+                        var y = (eng.TryGet<CpuEngine>(out var replayEngine) ? replayEngine : this).MoeSwiGluForward(x, scores, bias, w1, w3, w2, topK, sequences,
+                            keepSaved: true, out slot.Loads, out slot.Saved);
+                        return (y, slot.Loads);
+                    },
+                    static (eng, fresh, held) => { },
+                    out var recorded, out var tracedLoads,
+                    backward: (gradOutput, inputs, output, savedState, engine, grads) =>
+                    {
+                        if (slot.Saved is not { } replaySaved)
+                            throw new InvalidOperationException("Compiled MoeSwiGlu backward ran before its forward populated saved intermediates.");
+                        AccumulateMoeGradients(gradOutput, x, scores, w1, w3, w2, replaySaved, engine, grads);
+                    },
+                    // A decode plan replays it too: the loads node below reads each replay's loads, as in training.
+                    inInferenceTrace: true)
+                && GraphMode.Current is { } scope)
+            {
+                // The loads are a node of their own, downstream of the op: a consumer (the selection-bias update) then
+                // runs after each step's routing and reads that step's loads. As a bare tensor they had no producer in the
+                // graph, so nothing ordered their readers after the op.
+                loads = scope.RecordMaterializedUnary(LazyNodeType.Custom, "MoeSwiGluLoads", recorded,
+                    (Tensor<T>)tracedLoads.CloneDeepCopy(),
+                    (eng, output) =>
+                    {
+                        if (slot.Loads is not { } replayLoads)
+                            throw new InvalidOperationException("Compiled MoeSwiGluLoads ran before MoeSwiGlu populated routing loads.");
+                        DirectGpuTensorEngine.CopyResultInto(eng, replayLoads, output);
+                    });
+                return recorded;
+            }
         }
 
         var result = MoeSwiGluForward(x, scores, bias, w1, w3, w2, topK, sequences,
@@ -163,56 +167,109 @@ public partial class CpuEngine
     /// </summary>
     internal virtual Tensor<T> MoeSwiGluForward<T>(Tensor<T> x, Tensor<T> scores, Tensor<T>? bias, Tensor<T> w1, Tensor<T> w3,
         Tensor<T> w2, int topK, int sequences, bool keepSaved, out Tensor<T> loads, out MoeSaved? saved)
-    {
-        var output = MoeSwiGluHostForward(x, scores, bias, w1, w3, w2, topK, sequences, out loads, out var hostSaved);
-        saved = keepSaved ? hostSaved : null;
-        return output;
-    }
+        => MoeSwiGluHostForward(x, scores, bias, w1, w3, w2, topK, sequences, keepSaved, out loads, out saved);
 
     /// <summary>The host forward, also returning what it keeps for the backward.</summary>
     internal Tensor<T> MoeSwiGluHost<T>(Tensor<T> x, Tensor<T> scores, Tensor<T>? bias, Tensor<T> w1, Tensor<T> w3,
         Tensor<T> w2, int topK, int sequences, out Tensor<T> loads, out MoeSaved saved)
     {
-        var output = MoeSwiGluHostForward(x, scores, bias, w1, w3, w2, topK, sequences, out loads, out saved);
+        var output = MoeSwiGluHostForward(x, scores, bias, w1, w3, w2, topK, sequences, keepSaved: true, out loads, out var hostSaved);
+        if (hostSaved is null)
+            throw new InvalidOperationException("MoeSwiGluHostForward did not populate saved intermediates.");
+        saved = hostSaved;
         RecordMoe(output, x, scores, w1, w3, w2, saved);
         return output;
     }
 
     private Tensor<T> MoeSwiGluHostForward<T>(Tensor<T> x, Tensor<T> scores, Tensor<T>? bias, Tensor<T> w1, Tensor<T> w3,
-        Tensor<T> w2, int topK, int sequences, out Tensor<T> loads, out MoeSaved saved)
+        Tensor<T> w2, int topK, int sequences, bool keepSaved, out Tensor<T> loads, out MoeSaved? saved)
     {
         ValidateMoe(x, scores, bias, w1, w3, w2, topK, sequences, out int n, out int d, out int g, out int f);
         GraphMode.ThrowIfInferenceUnsupported(GraphCaptureLimitation.HeterogeneousOutput);
         var ops = MathHelper.GetNumericOperations<T>();
-        double[] X = MoeHost(x), S = MoeHost(scores), W1 = MoeHost(w1), W3 = MoeHost(w3), W2 = MoeHost(w2);
-        double[]? Bv = bias is null ? null : MoeHost(bias);
+        var dPool = ArrayPool<double>.Shared;
+        var iPool = ArrayPool<int>.Shared;
+        int nk = n * topK;
+        int loadLen = sequences * g;
+        int yLen = n * d;
 
-        RouteTokensHost(S, Bv, n, g, topK, out var ids, out var gates, out var ssum);
-        SortSlotsByExpertHost(ids, n * topK, g, sequences, out var ends, out var perm, out var pos, out var load);
-        ComputeSwiGluExpertProjectionsHost(X, W1, W3, W2, perm, ids, pos, gates, n, d, topK, f, out var h13, out var o, out var y);
-
-        saved = new MoeSaved(n, d, g, topK, f, sequences)
+        double[]? X = null, S = null, W1 = null, W3 = null, W2 = null, Bv = null;
+        int[]? ids = null, ends = null, perm = null, pos = null;
+        double[]? gates = null, ssum = null, load = null, o = null, y = null;
+        double[]? h13 = null;
+        try
         {
-            Ids = ids, Gates = gates, Ssum = ssum, Perm = perm, Pos = pos, Ends = ends, H13 = h13, O = o,
-        };
-        loads = MoeTensor(load, new[] { sequences, g }, ops);
-        return MoeTensor(y, new[] { n, d }, ops);
+            X = RentMoeHost(x, ops);
+            S = RentMoeHost(scores, ops);
+            W1 = RentMoeHost(w1, ops);
+            W3 = RentMoeHost(w3, ops);
+            W2 = RentMoeHost(w2, ops);
+            Bv = bias is null ? null : RentMoeHost(bias, ops);
+
+            ids = keepSaved ? new int[nk] : iPool.Rent(nk);
+            gates = keepSaved ? new double[nk] : dPool.Rent(nk);
+            ssum = keepSaved ? new double[n] : dPool.Rent(n);
+            RouteTokensHost(S, Bv, n, g, topK, ids, gates, ssum);
+
+            ends = keepSaved ? new int[g] : iPool.Rent(g);
+            perm = keepSaved ? new int[nk] : iPool.Rent(nk);
+            pos = keepSaved ? new int[nk] : iPool.Rent(nk);
+            load = dPool.Rent(loadLen);
+            SortSlotsByExpertHost(ids, nk, g, sequences, ends, perm, pos, load);
+
+            h13 = keepSaved ? new double[nk * 2 * f] : null;
+            o = keepSaved ? new double[nk * d] : dPool.Rent(nk * d);
+            y = dPool.Rent(yLen);
+            ComputeSwiGluExpertProjectionsHost(X, W1, W3, W2, perm, ids, pos, gates, n, d, topK, f, h13, o, y);
+
+            if (keepSaved)
+            {
+                saved = new MoeSaved(n, d, g, topK, f, sequences)
+                {
+                    Ids = ids, Gates = gates, Ssum = ssum, Perm = perm, Pos = pos, Ends = ends, H13 = h13, O = o,
+                };
+            }
+            else
+            {
+                saved = null;
+            }
+            loads = MoeTensor(load, loadLen, new[] { sequences, g }, ops);
+            return MoeTensor(y, yLen, new[] { n, d }, ops);
+        }
+        finally
+        {
+            if (X is not null) dPool.Return(X);
+            if (S is not null) dPool.Return(S);
+            if (W1 is not null) dPool.Return(W1);
+            if (W3 is not null) dPool.Return(W3);
+            if (W2 is not null) dPool.Return(W2);
+            if (Bv is not null) dPool.Return(Bv);
+            if (load is not null) dPool.Return(load);
+            if (y is not null) dPool.Return(y);
+            if (!keepSaved)
+            {
+                if (ids is not null) iPool.Return(ids);
+                if (gates is not null) dPool.Return(gates);
+                if (ssum is not null) dPool.Return(ssum);
+                if (ends is not null) iPool.Return(ends);
+                if (perm is not null) iPool.Return(perm);
+                if (pos is not null) iPool.Return(pos);
+                if (o is not null) dPool.Return(o);
+            }
+        }
     }
 
     private static void RouteTokensHost(double[] S, double[]? Bv, int n, int g, int topK,
-        out int[] ids, out double[] gates, out double[] ssum)
+        int[] ids, double[] gates, double[] ssum)
     {
-        ids = new int[n * topK];
-        gates = new double[n * topK];
-        ssum = new double[n];
-        var bv = new double[topK];
-        var bi = new int[topK];
+        Span<double> bv = stackalloc double[topK];
+        Span<int> bi = stackalloc int[topK];
         for (int t = 0; t < n; t++)
             RouteSingleTokenHost(S, Bv, t, g, topK, bv, bi, ids, gates, ssum);
     }
 
     private static void RouteSingleTokenHost(double[] S, double[]? Bv, int t, int g, int topK,
-        double[] bv, int[] bi, int[] ids, double[] gates, double[] ssum)
+        Span<double> bv, Span<int> bi, int[] ids, double[] gates, double[] ssum)
     {
         for (int j = 0; j < topK; j++) { bv[j] = double.NegativeInfinity; bi[j] = 0; }
         for (int e = 0; e < g; e++)
@@ -230,7 +287,7 @@ public partial class CpuEngine
     }
 
     private static void FinalizeTokenGatesHost(double[] S, int t, int g, int topK,
-        int[] bi, int[] ids, double[] gates, double[] ssum)
+        Span<int> bi, int[] ids, double[] gates, double[] ssum)
     {
         double s = 0;
         for (int j = 0; j < topK; j++) s += S[t * g + bi[j]];
@@ -243,46 +300,63 @@ public partial class CpuEngine
     }
 
     private static void SortSlotsByExpertHost(int[] ids, int nk, int g, int sequences,
-        out int[] ends, out int[] perm, out int[] pos, out double[] load)
+        int[] ends, int[] perm, int[] pos, double[] load)
     {
-        ends = new int[g];
-        perm = new int[nk];
-        pos = new int[nk];
-        load = new double[sequences * g];
-        foreach (int e in ids) ends[e]++;
+        Array.Clear(ends, 0, g);
+        Array.Clear(load, 0, sequences * g);
         int sps = nk / sequences;
-        for (int sl = 0; sl < nk; sl++) load[(sl / sps) * g + ids[sl]]++;
-        var next = new int[g];
-        for (int e = 1; e < g; e++)
+        for (int sl = 0; sl < nk; sl++)
         {
-            ends[e] += ends[e - 1];
-            next[e] = ends[e - 1];
+            int e = ids[sl];
+            ends[e]++;
+            load[(sl / sps) * g + e]++;
         }
-        for (int sl = 0; sl < nk; sl++) { int p = next[ids[sl]]++; perm[p] = sl; pos[sl] = p; }
+        int[]? rentedNext = g > 64 ? ArrayPool<int>.Shared.Rent(g) : null;
+        try
+        {
+            Span<int> next = rentedNext is not null ? rentedNext.AsSpan(0, g) : stackalloc int[g];
+            next[0] = 0;
+            for (int e = 1; e < g; e++)
+            {
+                ends[e] += ends[e - 1];
+                next[e] = ends[e - 1];
+            }
+            for (int sl = 0; sl < nk; sl++) { int p = next[ids[sl]]++; perm[p] = sl; pos[sl] = p; }
+        }
+        finally
+        {
+            if (rentedNext is not null) ArrayPool<int>.Shared.Return(rentedNext);
+        }
     }
 
     private static void ComputeSwiGluExpertProjectionsHost(double[] X, double[] W1, double[] W3, double[] W2,
         int[] perm, int[] ids, int[] pos, double[] gates, int n, int d, int topK, int f,
-        out double[] h13, out double[] o, out double[] y)
+        double[]? h13, double[] o, double[] y)
     {
-        int nk = n * topK, f2 = 2 * f;
-        h13 = new double[nk * f2];
-        o = new double[nk * d];
-        var act = new double[f];
-        for (int r = 0; r < nk; r++)
-            EvaluateSortedSlotHost(X, W1, W3, W2, perm[r] / topK, ids[perm[r]], r, d, f, act, h13, o);
+        int nk = n * topK;
+        var act = ArrayPool<double>.Shared.Rent(f);
+        try
+        {
+            for (int r = 0; r < nk; r++)
+                EvaluateSortedSlotHost(X, W1, W3, W2, perm[r] / topK, ids[perm[r]], r, d, f, act, h13, o);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(act);
+        }
 
-        y = new double[n * d];
+        Array.Clear(y, 0, n * d);
         for (int t = 0; t < n; t++)
             for (int j = 0; j < topK; j++)
             {
                 int sl = t * topK + j, p = pos[sl];
-                for (int c = 0; c < d; c++) y[t * d + c] += gates[sl] * o[p * d + c];
+                double gVal = gates[sl];
+                for (int c = 0; c < d; c++) y[t * d + c] += gVal * o[p * d + c];
             }
     }
 
     private static void EvaluateSortedSlotHost(double[] X, double[] W1, double[] W3, double[] W2,
-        int tok, int e, int r, int d, int f, double[] act, double[] h13, double[] o)
+        int tok, int e, int r, int d, int f, double[] act, double[]? h13, double[] o)
     {
         int f2 = 2 * f;
         for (int c = 0; c < f; c++)
@@ -294,8 +368,11 @@ public partial class CpuEngine
                 a1 += xv * W1[(e * d + q) * f + c];
                 a3 += xv * W3[(e * d + q) * f + c];
             }
-            h13[r * f2 + c] = a1;
-            h13[r * f2 + f + c] = a3;
+            if (h13 is not null)
+            {
+                h13[r * f2 + c] = a1;
+                h13[r * f2 + f + c] = a3;
+            }
             act[c] = Silu(a1) * a3;
         }
         for (int c = 0; c < d; c++)
@@ -371,75 +448,113 @@ public partial class CpuEngine
         var ops = MathHelper.GetNumericOperations<T>();
         var s = saved.Shape;
         int n = s.N, d = s.D, g = s.G, k = s.K, f = s.F, nk = s.NK, f2 = 2 * f;
-        if (saved.H13 is null) throw new InvalidOperationException("The fused MoE forward ran on a device; its gradients need that engine.");
-        double[] DY = MoeHost(dy), X = MoeHost(x), W1 = MoeHost(w1), W3 = MoeHost(w3), W2 = MoeHost(w2);
-        var ids = saved.Ids!; var gates = saved.Gates!; var ssum = saved.Ssum!; var perm = saved.Perm!; var pos = saved.Pos!;
-        var h13 = saved.H13; var o = saved.O!;
-
-        var ds = new double[n * g];
-        for (int t = 0; t < n; t++)
+        if (saved.H13 is null || saved.Ids is null || saved.Gates is null || saved.Ssum is null
+            || saved.Perm is null || saved.Pos is null || saved.O is null)
+            throw new InvalidOperationException("The fused MoE forward ran on a device or without saved host state; its gradients need host saved state.");
+        var ids = saved.Ids; var gates = saved.Gates; var ssum = saved.Ssum; var perm = saved.Perm; var pos = saved.Pos;
+        var h13 = saved.H13; var o = saved.O;
+        var dPool = ArrayPool<double>.Shared;
+        int dsLen = n * g, dxLen = n * d, wLen = g * d * f;
+        double[]? DY = null, X = null, W1 = null, W3 = null, W2 = null;
+        double[]? ds = null, dx = null, dw1 = null, dw3 = null, dw2 = null, dh1 = null, dh3 = null;
+        try
         {
-            var dg = new double[k]; double dot = 0;
-            for (int j = 0; j < k; j++)
-            {
-                int sl = t * k + j, p = pos[sl]; double a = 0;
-                for (int c = 0; c < d; c++) a += o[p * d + c] * DY[t * d + c];
-                dg[j] = a; dot += a * gates[sl];
-            }
-            for (int j = 0; j < k; j++) ds[t * g + ids[t * k + j]] = (dg[j] - dot) / ssum[t];
-        }
+            DY = RentMoeHost(dy, ops);
+            X = RentMoeHost(x, ops);
+            W1 = RentMoeHost(w1, ops);
+            W3 = RentMoeHost(w3, ops);
+            W2 = RentMoeHost(w2, ops);
+            ds = dPool.Rent(dsLen);
+            dx = dPool.Rent(dxLen);
+            dw1 = dPool.Rent(wLen);
+            dw3 = dPool.Rent(wLen);
+            dw2 = dPool.Rent(wLen);
+            dh1 = dPool.Rent(f);
+            dh3 = dPool.Rent(f);
+            Array.Clear(ds, 0, dsLen);
+            Array.Clear(dx, 0, dxLen);
+            Array.Clear(dw1, 0, wLen);
+            Array.Clear(dw3, 0, wLen);
+            Array.Clear(dw2, 0, wLen);
 
-        var dx = new double[n * d]; var dw1 = new double[g * d * f]; var dw3 = new double[g * d * f]; var dw2 = new double[g * f * d];
-        var dact = new double[f]; var dh1 = new double[f]; var dh3 = new double[f];
-        for (int r = 0; r < nk; r++)
-        {
-            int sl = perm[r], tok = sl / k, e = ids[sl];
-            double gate = gates[sl];
-            for (int c = 0; c < f; c++)
+            Span<double> dg = stackalloc double[k];
+            for (int t = 0; t < n; t++)
             {
-                double a = 0;
-                for (int q = 0; q < d; q++) a += gate * DY[tok * d + q] * W2[(e * f + c) * d + q];
-                dact[c] = a;
-                double h = h13[r * f2 + c], u = h13[r * f2 + f + c], sg = 1 / (1 + Math.Exp(-h));
-                dh1[c] = a * u * sg * (1 + h * (1 - sg));
-                dh3[c] = a * h * sg;
-                double act = h * sg * u;
-                for (int q = 0; q < d; q++) dw2[(e * f + c) * d + q] += act * gate * DY[tok * d + q];
+                double dot = 0;
+                for (int j = 0; j < k; j++)
+                {
+                    int sl = t * k + j, p = pos[sl]; double a = 0;
+                    for (int c = 0; c < d; c++) a += o[p * d + c] * DY[t * d + c];
+                    dg[j] = a; dot += a * gates[sl];
+                }
+                for (int j = 0; j < k; j++) ds[t * g + ids[t * k + j]] = (dg[j] - dot) / ssum[t];
             }
-            for (int q = 0; q < d; q++)
+
+            for (int r = 0; r < nk; r++)
             {
-                double a = 0, xv = X[tok * d + q];
+                int sl = perm[r], tok = sl / k, e = ids[sl];
+                double gate = gates[sl];
                 for (int c = 0; c < f; c++)
                 {
-                    a += dh1[c] * W1[(e * d + q) * f + c] + dh3[c] * W3[(e * d + q) * f + c];
-                    dw1[(e * d + q) * f + c] += xv * dh1[c];
-                    dw3[(e * d + q) * f + c] += xv * dh3[c];
+                    double a = 0;
+                    for (int q = 0; q < d; q++) a += gate * DY[tok * d + q] * W2[(e * f + c) * d + q];
+                    double h = h13[r * f2 + c], u = h13[r * f2 + f + c], sg = 1 / (1 + Math.Exp(-h));
+                    dh1[c] = a * u * sg * (1 + h * (1 - sg));
+                    dh3[c] = a * h * sg;
+                    double act = h * sg * u;
+                    for (int q = 0; q < d; q++) dw2[(e * f + c) * d + q] += act * gate * DY[tok * d + q];
                 }
-                dx[tok * d + q] += a;
+                for (int q = 0; q < d; q++)
+                {
+                    double a = 0, xv = X[tok * d + q];
+                    for (int c = 0; c < f; c++)
+                    {
+                        a += dh1[c] * W1[(e * d + q) * f + c] + dh3[c] * W3[(e * d + q) * f + c];
+                        dw1[(e * d + q) * f + c] += xv * dh1[c];
+                        dw3[(e * d + q) * f + c] += xv * dh3[c];
+                    }
+                    dx[tok * d + q] += a;
+                }
             }
+            return (MoeTensor(dx, dxLen, new[] { n, d }, ops), MoeTensor(ds, dsLen, new[] { n, g }, ops), MoeTensor(dw1, wLen, new[] { g, d, f }, ops),
+                MoeTensor(dw3, wLen, new[] { g, d, f }, ops), MoeTensor(dw2, wLen, new[] { g, f, d }, ops));
         }
-        return (MoeTensor(dx, new[] { n, d }, ops), MoeTensor(ds, new[] { n, g }, ops), MoeTensor(dw1, new[] { g, d, f }, ops),
-            MoeTensor(dw3, new[] { g, d, f }, ops), MoeTensor(dw2, new[] { g, f, d }, ops));
+        finally
+        {
+            if (DY is not null) dPool.Return(DY);
+            if (X is not null) dPool.Return(X);
+            if (W1 is not null) dPool.Return(W1);
+            if (W3 is not null) dPool.Return(W3);
+            if (W2 is not null) dPool.Return(W2);
+            if (ds is not null) dPool.Return(ds);
+            if (dx is not null) dPool.Return(dx);
+            if (dw1 is not null) dPool.Return(dw1);
+            if (dw3 is not null) dPool.Return(dw3);
+            if (dw2 is not null) dPool.Return(dw2);
+            if (dh1 is not null) dPool.Return(dh1);
+            if (dh3 is not null) dPool.Return(dh3);
+        }
     }
 
     private static double Silu(double h) => h / (1 + Math.Exp(-h));
 
     [ScalarKernel("The host reference computes in double; each element converts once on entry and once on exit.")]
-    private static double[] MoeHost<T>(Tensor<T> t)
+    private static double[] RentMoeHost<T>(Tensor<T> t, INumericOperations<T> ops)
     {
-        var ops = MathHelper.GetNumericOperations<T>();
-        var a = t.ToArray();
-        var r = new double[a.Length];
-        for (int i = 0; i < a.Length; i++) r[i] = ops.ToDouble(a[i]);
+        var contig = t.IsContiguous ? t : t.Contiguous();
+        using var lease = contig.Lease();
+        var span = lease.Span;
+        var r = ArrayPool<double>.Shared.Rent(span.Length);
+        for (int i = 0; i < span.Length; i++) r[i] = ops.ToDouble(span[i]);
         return r;
     }
 
     [ScalarKernel("The host reference computes in double; each element converts once on entry and once on exit.")]
-    private static Tensor<T> MoeTensor<T>(double[] v, int[] shape, INumericOperations<T> ops)
+    private static Tensor<T> MoeTensor<T>(double[] v, int length, int[] shape, INumericOperations<T> ops)
     {
         var r = new Tensor<T>(shape);
         var data = r.GetDataArray();
-        for (int i = 0; i < v.Length; i++) data[i] = ops.FromDouble(v[i]);
+        for (int i = 0; i < length; i++) data[i] = ops.FromDouble(v[i]);
         return r;
     }
 }

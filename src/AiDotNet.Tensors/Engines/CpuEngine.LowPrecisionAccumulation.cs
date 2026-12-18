@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines.Simd;
 using AiDotNet.Tensors.Helpers;
@@ -101,26 +102,26 @@ public partial class CpuEngine
         throw new NotSupportedException($"{typeof(T).Name} is not a 16-bit floating-point type.");
     }
 
-    /// <summary>Widens a whole contiguous run into a new float32 array.</summary>
-    private static float[] WidenRun<T>([ReadOnlyOperand] T[] source, int offset, int length)
-    {
-        var result = new float[length];
-        WidenInto(source, offset, result, 0, length);
-        return result;
-    }
-
     /// <summary>Sum of <paramref name="length"/> elements from <paramref name="offset"/>, accumulated in float32 blocks.</summary>
     internal static float LowPrecisionSum<T>(T[] data, int offset, int length)
     {
-        var block = new float[Math.Min(length, AccumulationBlock)];
-        double total = 0;
-        for (int start = 0; start < length; start += AccumulationBlock)
+        if (length == 0) return 0f;
+        var block = ArrayPool<float>.Shared.Rent(Math.Min(length, AccumulationBlock));
+        try
         {
-            int count = Math.Min(AccumulationBlock, length - start);
-            WidenInto(data, offset + start, block, 0, count);
-            total += SimdKernels.Sum(new ReadOnlySpan<float>(block, 0, count));
+            double total = 0;
+            for (int start = 0; start < length; start += AccumulationBlock)
+            {
+                int count = Math.Min(AccumulationBlock, length - start);
+                WidenInto(data, offset + start, block, 0, count);
+                total += SimdKernels.Sum(new ReadOnlySpan<float>(block, 0, count));
+            }
+            return (float)total;
         }
-        return (float)total;
+        finally
+        {
+            ArrayPool<float>.Shared.Return(block);
+        }
     }
 
     /// <summary>
@@ -129,18 +130,28 @@ public partial class CpuEngine
     /// </summary>
     internal static float LowPrecisionDot<T>([ReadOnlyOperand] T[] a, int aOffset, [ReadOnlyOperand] T[] b, int bOffset, int length)
     {
+        if (length == 0) return 0f;
         int blockLength = Math.Min(length, AccumulationBlock);
-        var aBlock = new float[blockLength];
-        var bBlock = ReferenceEquals(a, b) && aOffset == bOffset ? aBlock : new float[blockLength];
-        double total = 0;
-        for (int start = 0; start < length; start += AccumulationBlock)
+        bool same = ReferenceEquals(a, b) && aOffset == bOffset;
+        var aBlock = ArrayPool<float>.Shared.Rent(blockLength);
+        var bBlock = same ? aBlock : ArrayPool<float>.Shared.Rent(blockLength);
+        try
         {
-            int count = Math.Min(AccumulationBlock, length - start);
-            WidenInto(a, aOffset + start, aBlock, 0, count);
-            if (!ReferenceEquals(aBlock, bBlock)) WidenInto(b, bOffset + start, bBlock, 0, count);
-            total += SimdKernels.DotProduct(new ReadOnlySpan<float>(aBlock, 0, count), new ReadOnlySpan<float>(bBlock, 0, count));
+            double total = 0;
+            for (int start = 0; start < length; start += AccumulationBlock)
+            {
+                int count = Math.Min(AccumulationBlock, length - start);
+                WidenInto(a, aOffset + start, aBlock, 0, count);
+                if (!same) WidenInto(b, bOffset + start, bBlock, 0, count);
+                total += SimdKernels.DotProduct(new ReadOnlySpan<float>(aBlock, 0, count), new ReadOnlySpan<float>(bBlock, 0, count));
+            }
+            return (float)total;
         }
-        return (float)total;
+        finally
+        {
+            ArrayPool<float>.Shared.Return(aBlock);
+            if (!same) ArrayPool<float>.Shared.Return(bBlock);
+        }
     }
 
     /// <summary>
@@ -153,34 +164,29 @@ public partial class CpuEngine
     {
         int length = 1;
         foreach (int dim in shape) length *= dim;
-        var x = WidenRun(data, 0, length);
         var strideForDim = ReducedSlotStrides(shape, normalizedAxes, out _);
-        var acc = new float[outputSize];
-        AccumulateSlots(x, shape, strideForDim, acc, squares ? new float[outputSize] : null);
-        if (squareRoot)
+        var x = ArrayPool<float>.Shared.Rent(length);
+        var acc = ArrayPool<float>.Shared.Rent(outputSize);
+        float[]? centre = squares ? ArrayPool<float>.Shared.Rent(outputSize) : null;
+        try
         {
-            for (int o = 0; o < outputSize; o++) acc[o] = (float)Math.Sqrt(acc[o]);
-        }
-        var result = new T[outputSize];
-        NarrowInto(acc, 0, result, 0, outputSize);
-        return result;
-    }
-
-    // One odometer pass over a logical row-major array: visit(i, slot) for every element, slot being its reduced output.
-    private static void ForEachSlot(int[] shape, int[] strideForDim, int length, Action<int, int> visit)
-    {
-        int rank = shape.Length;
-        var coord = new int[rank];
-        int o = 0;
-        for (int i = 0; i < length; i++)
-        {
-            visit(i, o);
-            for (int d = rank - 1; d >= 0; d--)
+            WidenInto(data, 0, x, 0, length);
+            Array.Clear(acc, 0, outputSize);
+            if (centre is not null) Array.Clear(centre, 0, outputSize);
+            AccumulateSlots(x, length, shape, strideForDim, acc, outputSize, centre);
+            if (squareRoot)
             {
-                coord[d]++; o += strideForDim[d];
-                if (coord[d] < shape[d]) break;
-                coord[d] = 0; o -= strideForDim[d] * shape[d];
+                for (int o = 0; o < outputSize; o++) acc[o] = (float)Math.Sqrt(acc[o]);
             }
+            var result = new T[outputSize];
+            NarrowInto(acc, 0, result, 0, outputSize);
+            return result;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(x);
+            ArrayPool<float>.Shared.Return(acc);
+            if (centre is not null) ArrayPool<float>.Shared.Return(centre);
         }
     }
 
@@ -194,25 +200,53 @@ public partial class CpuEngine
     {
         int length = 1;
         foreach (int dim in shape) length *= dim;
-        var x = WidenRun(data, 0, length);
         var strideForDim = ReducedSlotStrides(shape, normalizedAxes, out _);
-        var sum = new float[outputSize];
-        var compensation = new float[outputSize];
-        var count = new int[outputSize];
-        ForEachSlot(shape, strideForDim, length, (i, o) =>
+        int rank = shape.Length;
+        var x = ArrayPool<float>.Shared.Rent(length);
+        var sum = ArrayPool<float>.Shared.Rent(outputSize);
+        var compensation = ArrayPool<float>.Shared.Rent(outputSize);
+        var count = ArrayPool<int>.Shared.Rent(outputSize);
+        int[]? rentedCoord = rank > 16 ? ArrayPool<int>.Shared.Rent(rank) : null;
+        try
         {
-            float v = x[i];
-            if (float.IsNaN(v)) return;
-            count[o]++;
-            float y = v - compensation[o];
-            float t = sum[o] + y;
-            compensation[o] = float.IsInfinity(t) ? 0f : (t - sum[o]) - y;
-            sum[o] = t;
-        });
-        for (int o = 0; o < outputSize; o++) sum[o] /= count[o];
-        var result = new T[outputSize];
-        NarrowInto(sum, 0, result, 0, outputSize);
-        return result;
+            WidenInto(data, 0, x, 0, length);
+            Array.Clear(sum, 0, outputSize);
+            Array.Clear(compensation, 0, outputSize);
+            Array.Clear(count, 0, outputSize);
+            Span<int> coord = rentedCoord is not null ? rentedCoord.AsSpan(0, rank) : stackalloc int[rank];
+            coord.Clear();
+            int o = 0;
+            for (int i = 0; i < length; i++)
+            {
+                float v = x[i];
+                if (!float.IsNaN(v))
+                {
+                    count[o]++;
+                    float y = v - compensation[o];
+                    float t = sum[o] + y;
+                    compensation[o] = float.IsInfinity(t) ? 0f : (t - sum[o]) - y;
+                    sum[o] = t;
+                }
+                for (int d = rank - 1; d >= 0; d--)
+                {
+                    coord[d]++; o += strideForDim[d];
+                    if (coord[d] < shape[d]) break;
+                    coord[d] = 0; o -= strideForDim[d] * shape[d];
+                }
+            }
+            for (int slot = 0; slot < outputSize; slot++) sum[slot] /= count[slot];
+            var result = new T[outputSize];
+            NarrowInto(sum, 0, result, 0, outputSize);
+            return result;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(x);
+            ArrayPool<float>.Shared.Return(sum);
+            ArrayPool<float>.Shared.Return(compensation);
+            ArrayPool<int>.Shared.Return(count);
+            if (rentedCoord is not null) ArrayPool<int>.Shared.Return(rentedCoord);
+        }
     }
 
     /// <summary>
@@ -223,18 +257,56 @@ public partial class CpuEngine
     {
         int length = 1;
         foreach (int dim in shape) length *= dim;
-        var x = WidenRun(input, 0, length);
         var strideForDim = ReducedSlotStrides(shape, normalizedAxes, out _);
-        int slots = 1;
-        foreach (int dim in LowPrecisionReducedShape(shape, normalizedAxes, keepDims: true)) slots *= dim;
-        var g = WidenRun(gradOutput, 0, slots);
-        var count = new int[slots];
-        ForEachSlot(shape, strideForDim, length, (i, o) => { if (!float.IsNaN(x[i])) count[o]++; });
-        var result = new float[length];
-        ForEachSlot(shape, strideForDim, length, (i, o) => result[i] = float.IsNaN(x[i]) ? 0f : g[o] / count[o]);
-        var narrowed = new T[length];
-        NarrowInto(result, 0, narrowed, 0, length);
-        return narrowed;
+        int slots = CountReducedSlots(shape, normalizedAxes);
+        int rank = shape.Length;
+        var x = ArrayPool<float>.Shared.Rent(length);
+        var g = ArrayPool<float>.Shared.Rent(slots);
+        var count = ArrayPool<int>.Shared.Rent(slots);
+        var result = ArrayPool<float>.Shared.Rent(length);
+        int[]? rentedCoord = rank > 16 ? ArrayPool<int>.Shared.Rent(rank) : null;
+        try
+        {
+            WidenInto(input, 0, x, 0, length);
+            WidenInto(gradOutput, 0, g, 0, slots);
+            Array.Clear(count, 0, slots);
+            Span<int> coord = rentedCoord is not null ? rentedCoord.AsSpan(0, rank) : stackalloc int[rank];
+            coord.Clear();
+            int o = 0;
+            for (int i = 0; i < length; i++)
+            {
+                if (!float.IsNaN(x[i])) count[o]++;
+                for (int d = rank - 1; d >= 0; d--)
+                {
+                    coord[d]++; o += strideForDim[d];
+                    if (coord[d] < shape[d]) break;
+                    coord[d] = 0; o -= strideForDim[d] * shape[d];
+                }
+            }
+            coord.Clear();
+            o = 0;
+            for (int i = 0; i < length; i++)
+            {
+                result[i] = float.IsNaN(x[i]) ? 0f : g[o] / count[o];
+                for (int d = rank - 1; d >= 0; d--)
+                {
+                    coord[d]++; o += strideForDim[d];
+                    if (coord[d] < shape[d]) break;
+                    coord[d] = 0; o -= strideForDim[d] * shape[d];
+                }
+            }
+            var narrowed = new T[length];
+            NarrowInto(result, 0, narrowed, 0, length);
+            return narrowed;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(x);
+            ArrayPool<float>.Shared.Return(g);
+            ArrayPool<int>.Shared.Return(count);
+            ArrayPool<float>.Shared.Return(result);
+            if (rentedCoord is not null) ArrayPool<int>.Shared.Return(rentedCoord);
+        }
     }
 
     /// <summary>
@@ -244,42 +316,51 @@ public partial class CpuEngine
     internal static T[] LowPrecisionSoftmax<T>([ReadOnlyOperand] T[] data, int outerSize, int axisSize, int innerSize, LowPrecisionSoftmaxForm form)
     {
         int length = outerSize * axisSize * innerSize;
-        var x = WidenRun(data, 0, length);
-        var y = new float[length];
-        CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)length, idx =>
+        var x = ArrayPool<float>.Shared.Rent(length);
+        var y = ArrayPool<float>.Shared.Rent(length);
+        try
         {
-            int outer = idx / innerSize;
-            int inner = idx % innerSize;
-            int baseIndex = outer * axisSize * innerSize + inner;
-            float max = float.NegativeInfinity;
-            for (int i = 0; i < axisSize; i++) max = Math.Max(max, x[baseIndex + i * innerSize]);
-            // An all -Inf row has no finite max; shifting by 0 keeps exp(-Inf) = 0 instead of exp(NaN).
-            if (float.IsNegativeInfinity(max)) max = 0f;
-            float sum = 0f;
-            for (int i = 0; i < axisSize; i++)
+            WidenInto(data, 0, x, 0, length);
+            CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)length, idx =>
             {
-                int at = baseIndex + i * innerSize;
-                float e = (float)Math.Exp(x[at] - max);
-                y[at] = e;
-                sum += e;
-            }
-            if (form == LowPrecisionSoftmaxForm.Softmax)
-            {
-                for (int i = 0; i < axisSize; i++) y[baseIndex + i * innerSize] /= sum;
-            }
-            else
-            {
-                float logSum = (float)Math.Log(sum);
+                int outer = idx / innerSize;
+                int inner = idx % innerSize;
+                int baseIndex = outer * axisSize * innerSize + inner;
+                float max = float.NegativeInfinity;
+                for (int i = 0; i < axisSize; i++) max = Math.Max(max, x[baseIndex + i * innerSize]);
+                // An all -Inf row has no finite max; shifting by 0 keeps exp(-Inf) = 0 instead of exp(NaN).
+                if (float.IsNegativeInfinity(max)) max = 0f;
+                float sum = 0f;
                 for (int i = 0; i < axisSize; i++)
                 {
                     int at = baseIndex + i * innerSize;
-                    y[at] = x[at] - max - logSum;
+                    float e = (float)Math.Exp(x[at] - max);
+                    y[at] = e;
+                    sum += e;
                 }
-            }
-        });
-        var result = new T[length];
-        NarrowInto(y, 0, result, 0, length);
-        return result;
+                if (form == LowPrecisionSoftmaxForm.Softmax)
+                {
+                    for (int i = 0; i < axisSize; i++) y[baseIndex + i * innerSize] /= sum;
+                }
+                else
+                {
+                    float logSum = (float)Math.Log(sum);
+                    for (int i = 0; i < axisSize; i++)
+                    {
+                        int at = baseIndex + i * innerSize;
+                        y[at] = x[at] - max - logSum;
+                    }
+                }
+            });
+            var result = new T[length];
+            NarrowInto(y, 0, result, 0, length);
+            return result;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(x);
+            ArrayPool<float>.Shared.Return(y);
+        }
     }
 
     /// <summary>
@@ -288,27 +369,38 @@ public partial class CpuEngine
     /// </summary>
     internal static T[] LowPrecisionLogSumExp<T>([ReadOnlyOperand] T[] data, int outerSize, int axisSize, int innerSize)
     {
-        var x = WidenRun(data, 0, outerSize * axisSize * innerSize);
-        var y = new float[outerSize * innerSize];
-        CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)x.Length, idx =>
+        int length = outerSize * axisSize * innerSize;
+        int outLength = outerSize * innerSize;
+        var x = ArrayPool<float>.Shared.Rent(length);
+        var y = ArrayPool<float>.Shared.Rent(outLength);
+        try
         {
-            int outer = idx / innerSize;
-            int inner = idx % innerSize;
-            int baseIndex = outer * axisSize * innerSize + inner;
-            float max = float.NegativeInfinity;
-            for (int i = 0; i < axisSize; i++) max = Math.Max(max, x[baseIndex + i * innerSize]);
-            if (float.IsInfinity(max))
+            WidenInto(data, 0, x, 0, length);
+            CpuParallelSettings.ParallelForOrSerial(0, outLength, (long)length, idx =>
             {
-                y[idx] = max;
-                return;
-            }
-            float sum = 0f;
-            for (int i = 0; i < axisSize; i++) sum += (float)Math.Exp(x[baseIndex + i * innerSize] - max);
-            y[idx] = max + (float)Math.Log(sum);
-        });
-        var result = new T[y.Length];
-        NarrowInto(y, 0, result, 0, y.Length);
-        return result;
+                int outer = idx / innerSize;
+                int inner = idx % innerSize;
+                int baseIndex = outer * axisSize * innerSize + inner;
+                float max = float.NegativeInfinity;
+                for (int i = 0; i < axisSize; i++) max = Math.Max(max, x[baseIndex + i * innerSize]);
+                if (float.IsInfinity(max))
+                {
+                    y[idx] = max;
+                    return;
+                }
+                float sum = 0f;
+                for (int i = 0; i < axisSize; i++) sum += (float)Math.Exp(x[baseIndex + i * innerSize] - max);
+                y[idx] = max + (float)Math.Log(sum);
+            });
+            var result = new T[outLength];
+            NarrowInto(y, 0, result, 0, outLength);
+            return result;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(x);
+            ArrayPool<float>.Shared.Return(y);
+        }
     }
 
     /// <summary>
@@ -318,23 +410,32 @@ public partial class CpuEngine
     internal static T[] LowPrecisionCumSum<T>([ReadOnlyOperand] T[] data, int outerSize, int axisSize, int innerSize)
     {
         int length = outerSize * axisSize * innerSize;
-        var x = WidenRun(data, 0, length);
-        var y = new float[length];
-        CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)length, idx =>
+        var x = ArrayPool<float>.Shared.Rent(length);
+        var y = ArrayPool<float>.Shared.Rent(length);
+        try
         {
-            int outer = idx / innerSize;
-            int inner = idx % innerSize;
-            int baseIndex = outer * axisSize * innerSize + inner;
-            float running = 0f;
-            for (int i = 0; i < axisSize; i++)
+            WidenInto(data, 0, x, 0, length);
+            CpuParallelSettings.ParallelForOrSerial(0, outerSize * innerSize, (long)length, idx =>
             {
-                int at = baseIndex + i * innerSize;
-                running += x[at];
-                y[at] = running;
-            }
-        });
-        var result = new T[length];
-        NarrowInto(y, 0, result, 0, length);
-        return result;
+                int outer = idx / innerSize;
+                int inner = idx % innerSize;
+                int baseIndex = outer * axisSize * innerSize + inner;
+                float running = 0f;
+                for (int i = 0; i < axisSize; i++)
+                {
+                    int at = baseIndex + i * innerSize;
+                    running += x[at];
+                    y[at] = running;
+                }
+            });
+            var result = new T[length];
+            NarrowInto(y, 0, result, 0, length);
+            return result;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(x);
+            ArrayPool<float>.Shared.Return(y);
+        }
     }
 }
