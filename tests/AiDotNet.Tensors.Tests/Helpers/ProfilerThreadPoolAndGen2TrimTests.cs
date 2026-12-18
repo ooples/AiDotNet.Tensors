@@ -91,6 +91,50 @@ public sealed class PersistentParallelExecutorLazySpawnAndParkTests
         }
     }
 
+    [SkippableFact]
+    public void AFailedWorkerStart_RunsNoChunk_AndIsRetriedByTheNextDispatch()
+    {
+        Skip.If(PoolDisabled, "AIDOTNET_COOP_POOL=0: dispatches never reach the persistent workers.");
+        int priorDop = CpuParallelSettings.MaxDegreeOfParallelism;
+        try
+        {
+            CpuParallelSettings.MaxDegreeOfParallelism = 5;
+            var pool = new PersistentParallelExecutor(4);
+            int failures = 0;
+            // Slot 2 fails to start once, as Thread.Start does when the OS refuses a thread.
+            pool.TestBeforeWorkerStart = slot =>
+            {
+                if (slot == 2 && Interlocked.Exchange(ref failures, 1) == 0)
+                    throw new OutOfMemoryException("simulated thread start failure");
+            };
+
+            // The failure surfaces before the dispatch is published: no chunk ran, so nothing still uses the caller's
+            // buffers when Execute throws, and the slot that failed holds no unstarted thread.
+            var hits = new int[16];
+            Assert.Throws<OutOfMemoryException>(() => pool.Execute(16, c => Interlocked.Increment(ref hits[c])));
+            Assert.All(hits, h => Assert.Equal(0, h));
+            Assert.Null(pool.PublishedJob);
+            Assert.Equal(2, pool.SpawnedWorkerCount);
+
+            // The next dispatches start the slot again and complete; the thread-local variant waits on every worker
+            // it wakes, so an unstarted thread left in the slot would hang it.
+            pool.Execute(16, c => Interlocked.Increment(ref hits[c]));
+            Assert.All(hits, h => Assert.Equal(1, h));
+            Assert.Equal(4, pool.SpawnedWorkerCount);
+
+            int total = 0;
+            var done = new Thread(() => pool.Execute(16, 0, () => 0, (c, local) => { }, _ => Interlocked.Increment(ref total)))
+                { IsBackground = true };
+            done.Start();
+            Assert.True(done.Join(TimeSpan.FromSeconds(30)), "the thread-local dispatch did not complete");
+            Assert.Equal(1, failures);
+        }
+        finally
+        {
+            CpuParallelSettings.MaxDegreeOfParallelism = priorDop;
+        }
+    }
+
     [Fact]
     public void DefaultWarmWindow_IsFiveMilliseconds()
     {
@@ -123,6 +167,8 @@ public sealed class PersistentParallelExecutorLazySpawnAndParkTests
     }
 }
 
+// ResultBufferTrackerCollection (and the tracker tests it serializes) is net-core-only, as is the zero-allocation check.
+#if NET5_0_OR_GREATER
 [Collection(ResultBufferTrackerCollection.Name)]
 public sealed class ResultBufferTrackerThrottleTests
 {
@@ -206,3 +252,4 @@ public sealed class ResultBufferTrackerThrottleTests
         }
     }
 }
+#endif

@@ -459,10 +459,10 @@ public sealed class GpuGeneralAndServingWave10Tests : IClassFixture<DirectGpuTen
                 AssertResident(y, "LstmSequenceTrain");
                 var loss = gpu.ReduceMean(gpu.TensorMultiply(y, proj), new[] { 0, 1, 2 }, keepDims: false);
                 var grads = tape.ComputeGradients(loss, new[] { x, wIh, wHh, bias });
-                Assert.All(grads[x].ToArray(), v => Assert.True(float.IsFinite(v), "Non-finite LSTM dx."));
-                Assert.All(grads[wIh].ToArray(), v => Assert.True(float.IsFinite(v), "Non-finite LSTM dwIh."));
-                Assert.All(grads[wHh].ToArray(), v => Assert.True(float.IsFinite(v), "Non-finite LSTM dwHh."));
-                Assert.All(grads[bias].ToArray(), v => Assert.True(float.IsFinite(v), "Non-finite LSTM dbias."));
+                Assert.All(grads[x].ToArray(), v => Assert.True(MathCompat.IsFinite(v), "Non-finite LSTM dx."));
+                Assert.All(grads[wIh].ToArray(), v => Assert.True(MathCompat.IsFinite(v), "Non-finite LSTM dwIh."));
+                Assert.All(grads[wHh].ToArray(), v => Assert.True(MathCompat.IsFinite(v), "Non-finite LSTM dwHh."));
+                Assert.All(grads[bias].ToArray(), v => Assert.True(MathCompat.IsFinite(v), "Non-finite LSTM dbias."));
             }
 
             if (hasGru)
@@ -498,7 +498,7 @@ public sealed class GpuGeneralAndServingWave10Tests : IClassFixture<DirectGpuTen
                 foreach (var src in sources)
                 {
                     Assert.NotNull(src.Grad);
-                    Assert.All(src.Grad.ToArray(), v => Assert.True(float.IsFinite(v), "Non-finite GRU grad."));
+                    Assert.All(src.Grad.ToArray(), v => Assert.True(MathCompat.IsFinite(v), "Non-finite GRU grad."));
                 }
             }
         }

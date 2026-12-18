@@ -7384,8 +7384,15 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             var kC = tensor.GetBackingArrayForCacheLookupUnsafe();
             if (kC is not null) return new OwnedBuffer(Fp16InputToFp32Stable(backend, tHalfC, tCountC, kC), ownsBuffer: false);
         }
-        if (tensor._gpuBuffer is not null && tensor._gpuBuffer.Handle != IntPtr.Zero
-            && ReferenceEquals(tensor._gpuBackend, backend))
+        // The tensor's own buffer is accepted only while it is current: inside a compiled step (pinned buffers are
+        // the live data), or when no host write has bumped the version since it was bound and it is still a buffer
+        // the tensor owns or a cache holds -- GetOrAllocateBuffer's fast-path rule. A host write through the indexer
+        // (IncrementVersion) keeps _gpuBuffer but leaves its bytes stale; GetOrAllocateBuffer then re-uploads, or
+        // refreshes a compiled plan's bound input in place.
+        if (tensor._gpuBuffer is not null && IsLiveDeviceBuffer(tensor._gpuBuffer)
+            && ReferenceEquals(tensor._gpuBackend, backend)
+            && (ResidentStepActive
+                || (tensor._gpuBufferVersion == tensor.GpuCacheVersion && IsCachedGpuBufferLive(tensor, backend))))
             return new OwnedBuffer(tensor._gpuBuffer, ownsBuffer: false);
 
         return GetOrAllocateBuffer(backend, tensor);

@@ -404,8 +404,18 @@ public partial class CpuEngine
         }
         else
         {
-            var ops = MathHelper.GetNumericOperations<T>();
-            for (int i = 0; i < len; i++) result[i] = ops.ToDouble(span[i]);
+            // ToDouble can throw (a Complex with a nonzero imaginary part, a non-scalar Octonion): hand the rental
+            // back before rethrowing, since the caller only takes ownership of a successfully filled buffer.
+            try
+            {
+                var ops = MathHelper.GetNumericOperations<T>();
+                for (int i = 0; i < len; i++) result[i] = ops.ToDouble(span[i]);
+            }
+            catch
+            {
+                ArrayPool<double>.Shared.Return(result);
+                throw;
+            }
         }
         return result;
     }

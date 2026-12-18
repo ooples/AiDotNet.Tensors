@@ -446,11 +446,7 @@ public partial class CpuEngine
         int hh = headDim * headDim;
         // Parallelize lock-free over the independent (b*numHeads) axis; see the double path.
         var pool = ArrayPool<T>.Shared;
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
-#else
-        bool clear = !typeof(T).IsValueType;
-#endif
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, (bhStart, bhCount) =>
         {
             var S = pool.Rent(hh);
@@ -501,11 +497,7 @@ public partial class CpuEngine
         int hh = headDim * headDim;
         // Parallelize lock-free over the independent (b*numHeads) axis with per-chunk scratch; see double path.
         var pool = ArrayPool<T>.Shared;
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
-#else
-        bool clear = !typeof(T).IsValueType;
-#endif
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         int trajLen = seqLen * hh;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, (bhStart, bhCount) =>
         {

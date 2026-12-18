@@ -468,4 +468,68 @@ public sealed class GpuGeneralAndServingWave14Tests : IClassFixture<DirectGpuTen
             DirectGpuEngineOptions.InferenceConvBiasResidualFusion = prevCbr;
         }
     }
+
+    /// <summary>
+    /// A GPU-resident operand written on the host through the indexer keeps its device buffer, but the write bumps its
+    /// version and leaves those bytes stale: the eager LoRA and DDIM routes must re-upload it rather than read the old
+    /// device values.
+    /// </summary>
+    [SkippableFact]
+    public void FusedLoRA_And_DDIM_ResidentOperandMutatedOnHost_UseHostValues_MatchCpu()
+    {
+        var gpu = RequireGpu();
+        using (gpu.EnterGpuOp())
+        {
+            Skip.If(gpu.GetBackend() is not IFusedAdvancedKernels, "Backend lacks IFusedAdvancedKernels.");
+        }
+
+        var rng = new Random(1402);
+        const int batch = 4, inFeat = 16, rank = 4, outFeat = 12;
+        var loraA = RandomTensor(rng, new[] { inFeat, rank }, -0.3f, 0.3f);
+        var loraB = RandomTensor(rng, new[] { rank, outFeat }, -0.3f, 0.3f);
+
+        // Every operand is produced on the device, so it carries a bound _gpuBuffer.
+        Tensor<float> MakeResident(int[] shape)
+        {
+            var t = new Tensor<float>(shape);
+            gpu.FusedDDIMStepInto(t, RandomTensor(rng, shape, -1f, 1f), RandomTensor(rng, shape, -0.5f, 0.5f), 0.6f, 0.8f);
+            AssertResident(t, "operand");
+            return t;
+        }
+        var input = MakeResident(new[] { batch, inFeat });
+        var baseOut = MakeResident(new[] { batch, outFeat });
+        var xT = MakeResident(new[] { 2, 4, 8 });
+        var eps = MakeResident(new[] { 2, 4, 8 });
+        var loraOut = new Tensor<float>(new[] { batch, outFeat });
+        var ddimOut = new Tensor<float>(new[] { 2, 4, 8 });
+
+        // A first pass reads the fresh device buffers.
+        gpu.FusedLoRAForwardInto(loraOut, input, baseOut, loraA, loraB, 0.5f);
+        gpu.FusedDDIMStepInto(ddimOut, xT, eps, 0.6f, 0.8f);
+
+        input[1, 3] = 4.5f;
+        baseOut[2, 5] = -3.25f;
+        xT[1, 2, 6] = 5.5f;
+        eps[0, 3, 1] = -4.75f;
+
+        var loraRef = new Tensor<float>(new[] { batch, outFeat });
+        var ddimRef = new Tensor<float>(new[] { 2, 4, 8 });
+        CpuFusedOperations.FusedLoRAForward(input, baseOut, loraA, loraB, 0.5f, loraRef);
+        CpuFusedOperations.FusedDDIMStep(xT, eps, 0.6f, 0.8f, ddimRef);
+
+        bool prevThrow = DirectGpuTensorEngine.ThrowOnGpuKernelFallback;
+        DirectGpuTensorEngine.ThrowOnGpuKernelFallback = true;
+        try
+        {
+            gpu.FusedLoRAForwardInto(loraOut, input, baseOut, loraA, loraB, 0.5f);
+            gpu.FusedDDIMStepInto(ddimOut, xT, eps, 0.6f, 0.8f);
+        }
+        finally
+        {
+            DirectGpuTensorEngine.ThrowOnGpuKernelFallback = prevThrow;
+        }
+
+        AssertClose(loraRef, loraOut, 1e-4f, "FusedLoRAForwardInto after host write");
+        AssertClose(ddimRef, ddimOut, 1e-4f, "FusedDDIMStepInto after host write");
+    }
 }

@@ -475,11 +475,7 @@ public partial class CpuEngine
         T negDecayScale = ops.FromDouble(-Rwkv7DecayScale);
         int hh = headDim * headDim;
         var pool = ArrayPool<T>.Shared;
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
-#else
-        bool clear = !typeof(T).IsValueType;
-#endif
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, (bhStart, bhCount) =>
         {
             var S = pool.Rent(hh);
@@ -563,11 +559,7 @@ public partial class CpuEngine
         T normEps = ops.FromDouble(Rwkv7NormEps);
         T negDecayScale = ops.FromDouble(-Rwkv7DecayScale);
         var pool = ArrayPool<T>.Shared;
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
-#else
-        bool clear = !typeof(T).IsValueType;
-#endif
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         int trajLen = seqLen * hh;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, (bhStart, bhCount) =>
         {

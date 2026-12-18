@@ -66,6 +66,38 @@ public class CpuGeneralAndServingWave18Tests
     }
 
     [Fact]
+    public void Float8Subnormals_DecodeAsOcpSubnormals_OnTheCpuTypeAndEveryBackendSource()
+    {
+        // Raw exponent-zero encodings are OCP subnormals: E4M3 m3 * 2^-9 and E5M2 m2 * 2^-16, signed. The CPU types
+        // and every backend's dequant decoder must agree (the GPU dequant tests compare against ToFloat()).
+        for (int sign = 0; sign <= 1; sign++)
+        {
+            for (int m3 = 1; m3 <= 7; m3++)
+            {
+                float expected = (sign == 1 ? -1f : 1f) * m3 * (1f / 512f);
+                Assert.Equal(expected, AiDotNet.Tensors.NumericOperations.Float8E4M3.FromRawValue((byte)((sign << 7) | m3)).ToFloat());
+            }
+            for (int m2 = 1; m2 <= 3; m2++)
+            {
+                float expected = (sign == 1 ? -1f : 1f) * m2 * (1f / 65536f);
+                Assert.Equal(expected, AiDotNet.Tensors.NumericOperations.Float8E5M2.FromRawValue((byte)((sign << 7) | m2)).ToFloat());
+            }
+        }
+
+        foreach (var src in new[]
+        {
+            CudaQuantGemmKernels.GetSource(),
+            AiDotNet.Tensors.Engines.DirectGpu.HIP.Kernels.HipQuantGemmKernels.GetSource(),
+            AiDotNet.Tensors.Engines.DirectGpu.OpenCL.Kernels.QuantGemmKernels.GetSource(),
+            AiDotNet.Tensors.Engines.DirectGpu.Vulkan.VulkanGlslKernels.DequantGemmFp8E4M3,
+        })
+        {
+            Assert.Contains("decode_e4m3", src);
+            Assert.Contains("0.001953125", src);
+        }
+    }
+
+    [Fact]
     public void SoftmaxCrossEntropy_InferenceMatchesTapedForward_AndHandlesZeroAndNaNRows()
     {
         var rng = new Random(1801);

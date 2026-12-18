@@ -365,11 +365,7 @@ public partial class CpuEngine
         T clamp = ops.FromDouble(XLstmIGateClamp);
         T one = ops.One;
         var pool = ArrayPool<T>.Shared;
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
-#else
-        bool clear = !typeof(T).IsValueType;
-#endif
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, (bhStart, bhCount) =>
         {
             var C = pool.Rent(hh);
@@ -433,11 +429,7 @@ public partial class CpuEngine
         T clamp = ops.FromDouble(XLstmIGateClamp);
         T one = ops.One, zero = ops.Zero;
         var pool = ArrayPool<T>.Shared;
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
-#else
-        bool clear = !typeof(T).IsValueType;
-#endif
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         int cTrajLen = seqLen * hh;
         int nTrajLen = seqLen * headDim;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, (bhStart, bhCount) =>

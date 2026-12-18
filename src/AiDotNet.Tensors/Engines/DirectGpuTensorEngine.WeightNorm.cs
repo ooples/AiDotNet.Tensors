@@ -88,12 +88,15 @@ public partial class DirectGpuTensorEngine
         using var sourceGain = new QueuedLease(backend, GetWeightNormInput(backend, gain));
         bool gainFollowsDirection = gradDirection is not null && gradGain is not null
             && (ReferenceEquals(gradDirection, gradGain) || gradDirection.SharesStorageWith(gradGain));
-        var oldDirection = gradDirection is not null && accumulateDirection
-            ? GetWeightNormInput(backend, gradDirection) : default;
-        var oldGain = gradGain is not null && accumulateGain && !gainFollowsDirection
-            ? GetWeightNormInput(backend, gradGain) : default;
+        // Both prior-gradient uploads are acquired inside the try, so a throw while acquiring the second still
+        // releases the first.
+        OwnedBuffer oldDirection = default, oldGain = default;
         try
         {
+            if (gradDirection is not null && accumulateDirection)
+                oldDirection = GetWeightNormInput(backend, gradDirection);
+            if (gradGain is not null && accumulateGain && !gainFollowsDirection)
+                oldGain = GetWeightNormInput(backend, gradGain);
             var targetDirection = gradDirection is null ? null : accumulateDirection ? oldDirection.Buffer
                 : GetOrCreateResidentBuffer(backend, gradDirection, gradDirection.Length, fullyWritten: true);
             var targetGain = gainFollowsDirection ? targetDirection : gradGain is null ? null : accumulateGain ? oldGain.Buffer

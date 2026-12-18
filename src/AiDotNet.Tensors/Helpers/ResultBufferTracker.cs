@@ -750,6 +750,9 @@ internal static class ResultBufferTracker
         if (!capLowered && !overDoubleCap && lastTicks != 0 && nowTicks - lastTicks < s_minGen2TrimIntervalTicks)
         {
             Interlocked.Increment(ref Gen2TrimFastSkips);
+            // A throttled collection must still be trimmed: an idle process may see no further gen-2 collection, and
+            // the excess free arrays would then stay reachable for good. Retry once the interval has passed.
+            ScheduleDeferredTrim(s_minGen2TrimIntervalTicks - (nowTicks - lastTicks));
             return false;
         }
         if (Interlocked.CompareExchange(ref s_trimInProgress, 1, 0) != 0)
@@ -778,6 +781,43 @@ internal static class ResultBufferTracker
         {
             Volatile.Write(ref s_trimInProgress, 0);
         }
+    }
+
+    // One-shot retry of a gen-2 trim the throttle skipped. Created on the first throttled trim; at most one pending.
+    private static Timer? s_deferredTrimTimer;
+    private static int s_deferredTrimScheduled;
+
+    private static void ScheduleDeferredTrim(long delayTicks)
+    {
+        if (Interlocked.Exchange(ref s_deferredTrimScheduled, 1) != 0) return;
+        try
+        {
+            long delayMs = delayTicks * 1000 / System.Diagnostics.Stopwatch.Frequency + 1;
+            int dueMs = (int)Math.Max(1, Math.Min(int.MaxValue, delayMs));
+            var timer = Volatile.Read(ref s_deferredTrimTimer);
+            if (timer is null)
+            {
+                // Detached: the timer must not keep the ExecutionContext of whichever thread first got throttled.
+                var created = DetachedContext.Run(
+                    () => new Timer(static _ => OnDeferredTrim(), null, Timeout.Infinite, Timeout.Infinite));
+                timer = Interlocked.CompareExchange(ref s_deferredTrimTimer, created, null);
+                if (timer is null) timer = created;
+                else created.Dispose();
+            }
+            timer.Change(dueMs, Timeout.Infinite);
+        }
+        catch
+        {
+            Volatile.Write(ref s_deferredTrimScheduled, 0);
+            throw;
+        }
+    }
+
+    private static void OnDeferredTrim()
+    {
+        // Cleared first, so a retry that is throttled again (another trim ran meanwhile) can schedule the next one.
+        Volatile.Write(ref s_deferredTrimScheduled, 0);
+        RunGen2Trim(OnGen2Collection);
     }
 
     private static void RemoveLocked(Entry entry)

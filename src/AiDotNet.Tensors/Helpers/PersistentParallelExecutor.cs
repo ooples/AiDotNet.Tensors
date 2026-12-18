@@ -328,11 +328,24 @@ internal sealed class PersistentParallelExecutor
         public void Run() => _executor.WorkerLoop(_slot);
     }
 
+    /// <summary>Tests only: runs on the dispatching thread just before worker <c>slot</c> of THIS executor is started,
+    /// so a test can make the start fail as <see cref="Thread.Start()"/> does when the OS refuses a thread.</summary>
+    internal Action<int>? TestBeforeWorkerStart;
+
+    /// <summary>
+    /// Starts the first <paramref name="count"/> worker threads. Called BEFORE a dispatch is published in
+    /// <see cref="_job"/>: a start that throws (out of memory, the OS refusing a thread) then leaves with no worker
+    /// running the dispatch's callback, so the caller's scratch buffers are not still in use when the exception
+    /// reaches it, and there is nothing to drain.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void EnsureWorkerStarted(int slot)
+    private void EnsureWorkersStarted(int count)
     {
-        if (_workers[slot] is null)
-            StartWorkerSlow(slot);
+        for (int i = 0; i < count; i++)
+        {
+            if (_workers[i] is null)
+                StartWorkerSlow(i);
+        }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -346,9 +359,27 @@ internal sealed class PersistentParallelExecutor
             IsBackground = true,
             Name = $"AiDotNet-Worker-{slot}"
         };
+        try
+        {
+            TestBeforeWorkerStart?.Invoke(slot);
+            DetachedContext.Start(thread);
+        }
+        catch
+        {
+            // Commit the slot only for a thread that is running: an unstarted thread left in the slot would make every
+            // later dispatch skip starting it, and a thread-local dispatch would then wait forever for its completion.
+            if ((thread.ThreadState & ThreadState.Unstarted) != 0)
+                throw;
+            CommitWorker(slot, thread);
+            throw;
+        }
+        CommitWorker(slot, thread);
+    }
+
+    private void CommitWorker(int slot, Thread thread)
+    {
         _workers[slot] = thread;
         Interlocked.Increment(ref _spawnedWorkers);
-        DetachedContext.Start(thread);
     }
 
     private ThreadInterruptedException? WakeWorkers(int count)
@@ -358,7 +389,6 @@ internal sealed class PersistentParallelExecutor
         {
             try
             {
-                EnsureWorkerStarted(i);
                 TestBeforeWake?.Invoke(i);
                 _workReady[i].Set();
             }
@@ -385,7 +415,7 @@ internal sealed class PersistentParallelExecutor
         // Reserve pool capacity to the machine width (cores-1, ceiling 32), NOT
         // CpuParallelSettings.WorkerPoolThreads, so a transient low MaxDoP on first dispatch
         // never permanently caps the pool. Worker OS threads are spawned LAZILY inside
-        // EnsureWorkerStarted when WakeWorkers first needs each slot, so a process configured
+        // EnsureWorkersStarted when a dispatch first needs each slot, so a process configured
         // with MaxDegreeOfParallelism = 8 never spawns or holds more than 7 worker threads
         // (and MaxDegreeOfParallelism = 1 spawns 0).
         _numWorkers = Math.Max(1, maxWorkers);
@@ -1230,7 +1260,10 @@ internal sealed class PersistentParallelExecutor
 
                 // Completion state, then publish the whole dispatch as ONE immutable Job. The
                 // _job volatile write (and the _workReady Set() release below) publishes _remaining
-                // too, so a woken worker reads a fully-consistent dispatch.
+                // too, so a woken worker reads a fully-consistent dispatch. Every worker this dispatch needs is
+                // started first: a failed start then throws with no worker running the callback and nothing armed
+                // (see EnsureWorkersStarted).
+                EnsureWorkersStarted(workersNeeded);
                 _workerException = null;
                 _allDone.Reset();
                 var job = _plainJob;
@@ -1368,6 +1401,8 @@ internal sealed class PersistentParallelExecutor
 
                 // Completion state, then publish the whole thread-local dispatch as ONE Job (the
                 // boxed TLocal lifecycle lives inside it), atomically, BEFORE waking any worker.
+                // Start every worker this dispatch needs BEFORE publishing it (see EnsureWorkersStarted).
+                EnsureWorkersStarted(workersNeeded);
                 _remaining = workersNeeded;
                 _workerException = null;
                 _allDone.Reset();

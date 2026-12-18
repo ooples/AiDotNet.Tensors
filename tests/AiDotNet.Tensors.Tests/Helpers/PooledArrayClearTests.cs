@@ -62,4 +62,30 @@ public class PooledArrayClearTests : IDisposable
         for (int i = 0; i < data.Length; i++)
             Assert.True(i >= 5 && i < data.Length - 5 ? data[i] is null : data[i] is int, $"index {i}");
     }
+
+    // A struct holding a reference keeps that object alive from a pooled array unless the array is cleared on
+    // return; the check used on net471/net462/netstandard2.0 used to see only !IsValueType and missed it.
+    [Fact]
+    public void ContainsReferences_ReflectionFallback_SeesReferencesInsideStructs()
+    {
+        var visiting = new System.Collections.Generic.HashSet<Type>();
+        Assert.True(PooledArrayReferences.Compute(typeof(LinearAlgebra.Octonion<LinearAlgebra.Multivector<double>>), visiting));
+        Assert.True(PooledArrayReferences.Compute(typeof(LinearAlgebra.Complex<LinearAlgebra.Multivector<double>>), visiting));
+        Assert.True(PooledArrayReferences.Compute(typeof(string), visiting));
+        Assert.False(PooledArrayReferences.Compute(typeof(double), visiting));
+        // Complex<T> and Octonion<T> hold their INumericOperations instance, so they contain references for every T.
+        Assert.True(PooledArrayReferences.Compute(typeof(LinearAlgebra.Complex<float>), visiting));
+        Assert.True(PooledArrayReferences.Compute(typeof(System.Collections.Generic.KeyValuePair<int, string>), visiting));
+        Assert.False(PooledArrayReferences.Compute(typeof(System.Collections.Generic.KeyValuePair<int, double>), visiting));
+        Assert.False(PooledArrayReferences.Compute(typeof(DateTime), visiting));
+    }
+
+    [Fact]
+    public void ContainsReferences_CachedPerType_MatchesReflectionFallback()
+    {
+        Assert.True(PooledArrayReferences<LinearAlgebra.Octonion<LinearAlgebra.Multivector<double>>>.ContainsReferences);
+        Assert.True(PooledArrayReferences<object>.ContainsReferences);
+        Assert.False(PooledArrayReferences<System.Collections.Generic.KeyValuePair<long, double>>.ContainsReferences);
+        Assert.False(PooledArrayReferences<float>.ContainsReferences);
+    }
 }

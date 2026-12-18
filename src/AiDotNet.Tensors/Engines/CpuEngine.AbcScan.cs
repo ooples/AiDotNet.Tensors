@@ -405,11 +405,7 @@ public partial class CpuEngine
         T init = ops.FromDouble(initScale);
         // Parallelize lock-free over the independent (b*numHeads) axis; see the double path.
         var pool = ArrayPool<T>.Shared;
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
-#else
-        bool clear = !typeof(T).IsValueType;
-#endif
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, AbcBhGrain, (bhStart, bhCount) =>
         {
             var slot = pool.Rent(sd);
@@ -507,11 +503,7 @@ public partial class CpuEngine
         T init = ops.FromDouble(initScale);
         // Parallelize over HEADS only; dSK[h] is shared across the batch. See the double path.
         var pool = ArrayPool<T>.Shared;
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
-#else
-        bool clear = !typeof(T).IsValueType;
-#endif
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         int slotTrajLen = seqLen * sd;
         int wrTrajLen = seqLen * numSlots;
         CpuParallelSettings.ParallelForChunks(numHeads, AbcBhGrain, (hStart, hCount) =>

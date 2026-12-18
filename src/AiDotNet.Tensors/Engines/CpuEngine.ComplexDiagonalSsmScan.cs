@@ -150,11 +150,7 @@ public partial class CpuEngine
     {
         var ops = MathHelper.GetNumericOperations<T>();
         var pool = ArrayPool<T>.Shared;
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
-#else
-        bool clear = !typeof(T).IsValueType;
-#endif
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         var hr = pool.Rent(state);
         var hi = pool.Rent(state);
         try
@@ -306,11 +302,7 @@ public partial class CpuEngine
     {
         var ops = MathHelper.GetNumericOperations<T>();
         var pool = ArrayPool<T>.Shared;
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
-#else
-        bool clear = !typeof(T).IsValueType;
-#endif
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         int statesLen = (time + 1) * state;
         var statesR = pool.Rent(statesLen);
         var statesI = pool.Rent(statesLen);

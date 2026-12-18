@@ -340,11 +340,7 @@ public partial class CpuEngine
     {
         var ops = MathHelper.GetNumericOperations<T>();
         var pool = ArrayPool<T>.Shared;
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
-#else
-        bool clear = !typeof(T).IsValueType;
-#endif
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         var negA = pool.Rent(numHeads);
         int hd = headDim * sd;
         try
@@ -411,11 +407,7 @@ public partial class CpuEngine
     {
         var ops = MathHelper.GetNumericOperations<T>();
         var pool = ArrayPool<T>.Shared;
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
-#else
-        bool clear = !typeof(T).IsValueType;
-#endif
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         var negA = pool.Rent(numHeads);
         int hd = headDim * sd;
         int seqSd = seqLen * sd;

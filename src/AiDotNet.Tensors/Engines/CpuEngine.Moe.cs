@@ -545,7 +545,16 @@ public partial class CpuEngine
         using var lease = contig.Lease();
         var span = lease.Span;
         var r = ArrayPool<double>.Shared.Rent(span.Length);
-        for (int i = 0; i < span.Length; i++) r[i] = ops.ToDouble(span[i]);
+        try
+        {
+            for (int i = 0; i < span.Length; i++) r[i] = ops.ToDouble(span[i]);
+        }
+        catch
+        {
+            // ToDouble throws for a non-scalar element; the caller owns the buffer only once it is filled.
+            ArrayPool<double>.Shared.Return(r);
+            throw;
+        }
         return r;
     }
 

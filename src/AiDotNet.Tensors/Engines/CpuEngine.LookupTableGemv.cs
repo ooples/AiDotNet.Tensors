@@ -88,12 +88,13 @@ public partial class CpuEngine
             int cbLen = cbLease.Span.Length;
             int scLen = scLease.Span.Length;
             var pool = ArrayPool<float>.Shared;
-            var inWide = pool.Rent(inLen);
-            var cbWide = pool.Rent(cbLen);
-            var scWide = pool.Rent(scLen);
-            var outWide = pool.Rent(outFeatures);
+            float[]? inWide = null, cbWide = null, scWide = null, outWide = null;
             try
             {
+                inWide = pool.Rent(inLen);
+                cbWide = pool.Rent(cbLen);
+                scWide = pool.Rent(scLen);
+                outWide = pool.Rent(outFeatures);
                 WidenSpanToFloat(inLease.Span, inWide);
                 WidenSpanToFloat(cbLease.Span, cbWide);
                 WidenSpanToFloat(scLease.Span, scWide);
@@ -103,10 +104,10 @@ public partial class CpuEngine
             }
             finally
             {
-                pool.Return(inWide);
-                pool.Return(cbWide);
-                pool.Return(scWide);
-                pool.Return(outWide);
+                if (inWide is not null) pool.Return(inWide);
+                if (cbWide is not null) pool.Return(cbWide);
+                if (scWide is not null) pool.Return(scWide);
+                if (outWide is not null) pool.Return(outWide);
             }
         }
         else
@@ -205,15 +206,16 @@ public partial class CpuEngine
         var ops = MathHelper.GetNumericOperations<T>();
         var pool = ArrayPool<double>.Shared;
         int cbLen = codebook.Length;
-        double[] x = RentAsDoubles(input, ops, out _);
-        double[] cb = RentAsDoubles(codebook, ops, out _);
-        double[] s = RentAsDoubles(rowScales, ops, out _);
-        double[] g = RentAsDoubles(gradOutput, ops, out _);
-        double[]? dx = needInput ? pool.Rent(inFeatures) : null;
-        double[]? dcb = needCodebook ? pool.Rent(cbLen) : null;
-        double[]? ds = needScales ? pool.Rent(outFeatures) : null;
+        double[]? x = null, cb = null, s = null, g = null, dx = null, dcb = null, ds = null;
         try
         {
+            x = RentAsDoubles(input, ops, out _);
+            cb = RentAsDoubles(codebook, ops, out _);
+            s = RentAsDoubles(rowScales, ops, out _);
+            g = RentAsDoubles(gradOutput, ops, out _);
+            if (needInput) dx = pool.Rent(inFeatures);
+            if (needCodebook) dcb = pool.Rent(cbLen);
+            if (needScales) ds = pool.Rent(outFeatures);
             if (dx is not null) Array.Clear(dx, 0, inFeatures);
             if (dcb is not null) Array.Clear(dcb, 0, cbLen);
             int fullGroups = inFeatures / vecDim;
@@ -262,10 +264,10 @@ public partial class CpuEngine
         }
         finally
         {
-            pool.Return(x);
-            pool.Return(cb);
-            pool.Return(s);
-            pool.Return(g);
+            if (x is not null) pool.Return(x);
+            if (cb is not null) pool.Return(cb);
+            if (s is not null) pool.Return(s);
+            if (g is not null) pool.Return(g);
             if (dx is not null) pool.Return(dx);
             if (dcb is not null) pool.Return(dcb);
             if (ds is not null) pool.Return(ds);
@@ -388,8 +390,18 @@ public partial class CpuEngine
         var span = lease.Span;
         length = span.Length;
         var values = ArrayPool<double>.Shared.Rent(length);
-        for (int i = 0; i < length; i++)
-            values[i] = ops.ToDouble(span[i]);
+        try
+        {
+            // ToDouble throws for a non-scalar element (OctonionOperations, Complex with an imaginary part): the
+            // caller owns the buffer only once it is filled, so hand it back here first.
+            for (int i = 0; i < length; i++)
+                values[i] = ops.ToDouble(span[i]);
+        }
+        catch
+        {
+            ArrayPool<double>.Shared.Return(values);
+            throw;
+        }
         return values;
     }
 
