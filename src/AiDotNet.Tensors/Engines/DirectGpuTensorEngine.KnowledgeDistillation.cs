@@ -1305,7 +1305,19 @@ public partial class DirectGpuTensorEngine
                 pBuf.RelinquishOwnership();
                 CopyResultInto(eng, pTensor, output);
             },
-            null,
+            // The fused kernel has no hand-written adjoint. A null backward made the compiled plan skip the node, so
+            // trainable logits silently got no gradient from TopProbs. Replay the differentiable decomposition under a
+            // tape instead, gathering at the indices the fused forward selected so ties route the gradient to the same
+            // classes the forward returned.
+            Autodiff.BackwardFunctions<T>.ReplayUnderTape(eng =>
+            {
+                int classAxis = logits.Rank - 1;
+                var numOps = Helpers.MathHelper.GetNumericOperations<T>();
+                var rowMax = eng.StopGradient(eng.ReduceMax(logits, new[] { classAxis }, keepDims: true));
+                var shifted = eng.TensorSubtract(logits, eng.TensorBroadcastTo(rowMax, (int[])logits._shape.Clone()));
+                var probsAll = eng.Softmax(eng.TensorMultiplyScalar(shifted, numOps.FromDouble(1.0 / temperature)), classAxis);
+                return eng.TensorTakeAlongDim(probsAll, indicesHolder, classAxis);
+            }),
             new object[] { temperature, k });
 
         scope.RegisterAuxiliaryOutput(indicesHolder, probs);

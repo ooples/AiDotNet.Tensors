@@ -292,11 +292,10 @@ public partial class DirectGpuTensorEngine
                     throw new GenericFftRecoveryException(device.BackendName, dispatchFailure, synchronizationFailure);
                 }
 
-                if (ownsSeparateStorage)
-                {
-                    imaginaryStorage.Dispose();
-                    realStorage.Dispose();
-                }
+                // Each storage token is released on its own: the real one may be allocated when the imaginary
+                // allocation then throws, before ownsSeparateStorage is set. An unset token is a no-op.
+                imaginaryStorage.Dispose();
+                realStorage.Dispose();
                 interleavedOutput.Dispose();
                 imaginaryFloat.Dispose();
                 realFloat.Dispose();
@@ -304,11 +303,8 @@ public partial class DirectGpuTensorEngine
             }
             else
             {
-                if (ownsSeparateStorage)
-                {
-                    imaginaryStorage.DisposeAfterQueuedUse(device);
-                    realStorage.DisposeAfterQueuedUse(device);
-                }
+                imaginaryStorage.DisposeAfterQueuedUse(device);
+                realStorage.DisposeAfterQueuedUse(device);
                 interleavedOutput.DisposeAfterQueuedUse(device);
                 imaginaryFloat.DisposeAfterQueuedUse(device);
                 realFloat.DisposeAfterQueuedUse(device);

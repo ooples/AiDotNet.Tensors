@@ -4228,7 +4228,13 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // Against the backend that dispatches the kernel, as GetOrAllocateBuffer does for activations.
         CrossBackendTensors.ResolveIfForeign(weights, backend);
         if (TryBf16StreamingWeight(backend, weights, out var bf16Weight)) return bf16Weight;
-        var resident = weights.TryGetGpuBuffer();
+        // A view's resident binding names its PARENT storage (a contiguous slice can start mid-buffer, and a strided or
+        // prefix view does not cover it element for element), so a kernel handed that buffer reads the parent's leading
+        // elements. Only a tensor spanning its whole storage may take the direct resident fast path; views fall through to
+        // the version-aware cache, whose TryResolveDeviceParameterView slices the device storage at the view's offset.
+        var resident = weights.IsContiguous && weights._storageOffset == 0 && !weights.IsPrefixView
+            ? weights.TryGetGpuBuffer()
+            : null;
         if (resident != null)
         {
             // Only trust the resident device buffer when it is CURRENT with the host tensor. A weight's
@@ -23685,6 +23691,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     public override Tensor<T> TensorBroadcastMultiply<T>(Tensor<T> a, Tensor<T> b)
     {
         using var __gpuOp = EnterGpuOp();
+        // Exact-T types (int above 2^24, double) keep their precision on the CPU base, as the other broadcast
+        // binaries do: the general path below uploads operands as float. TensorMultiply's broadcast branch lands here.
+        if (DirectGpuEngine.ShouldFallbackForPrecision<T>())
+            return base.TensorBroadcastMultiply(a, b);
         if (!TryGetBackend(out var backend))
         {
             GpuLaunchProbe.OnFallback("TensorBroadcastMultiply", null);
@@ -27663,21 +27673,29 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         {
             float minF = ToFloatScalar(min);
             float maxF = ToFloatScalar(max);
-            using var bufferA = GetOrAllocateBuffer(backend, tensor);
-            var bufferOut = AllocateFullyWrittenOutputBuffer(backend, tensor.Length);
+            var bufferA = GetOrAllocateBuffer(backend, tensor);
             try
             {
-                backend.Clamp(bufferA.Buffer, bufferOut.Buffer, minF, maxF, tensor.Length);
-                var result = DeferTensorResult<T>(backend, bufferOut.Buffer, tensor.Length, tensor.Shape.ToArray());
-                bufferOut.RelinquishOwnership();
-                var numOps = MathHelper.GetNumericOperations<T>();
-                Autodiff.DifferentiableOps.RecordUnary("Clamp", result, tensor,
-                    Autodiff.BackwardFunctions<T>.ClampBackward, new object[] { numOps.ToDouble(min), numOps.ToDouble(max) });
-                return result;
+                var bufferOut = AllocateFullyWrittenOutputBuffer(backend, tensor.Length);
+                try
+                {
+                    backend.Clamp(bufferA.Buffer, bufferOut.Buffer, minF, maxF, tensor.Length);
+                    var result = DeferTensorResult<T>(backend, bufferOut.Buffer, tensor.Length, tensor.Shape.ToArray());
+                    bufferOut.RelinquishOwnership();
+                    var numOps = MathHelper.GetNumericOperations<T>();
+                    Autodiff.DifferentiableOps.RecordUnary("Clamp", result, tensor,
+                        Autodiff.BackwardFunctions<T>.ClampBackward, new object[] { numOps.ToDouble(min), numOps.ToDouble(max) });
+                    return result;
+                }
+                finally
+                {
+                    bufferOut.DisposeAfterQueuedUse(backend);
+                }
             }
             finally
             {
-                bufferOut.DisposeAfterQueuedUse(backend);
+                // The queued kernel still reads the input: release it in stream order, never back to the pool early.
+                bufferA.DisposeAfterQueuedUse(backend);
             }
         }
         catch (NotSupportedException capabilityGap)
@@ -31737,6 +31755,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int axis,
         int index)
     {
+        // Privatize a CloneShared destination first: until then its device buffer is the peer's too, and the slice
+        // written into it below would show through the peer (the device-write contract, as TensorCopy does).
+        destination.PrepareForInPlaceWrite();
         var existingDst = ResolveResidentBufferNoUpload(
             backend, destination, destination.Length, includePersistentWeightCache: false);
         bool sourceOnDevice = source.IsGpuResident || source.HasPendingGpuData
@@ -34054,27 +34075,35 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         {
             try
             {
-                using var gi = GetOrAllocateBuffer(b, input);
-                // Pow fully overwrites its output. Reuse the compiled action's scratch just like other unary ops.
-                var outputLease = AllocateFullyWrittenOutputBuffer(b, input.Length);
+                var gi = GetOrAllocateBuffer(b, input);
                 try
                 {
-                    b.PowScalar(gi.Buffer, outputLease.Buffer, Convert.ToSingle(exponent), input.Length);
-                    var result = DeferTensorResult<T>(b, outputLease.Buffer, input.Length, input.Shape.ToArray());
-                    outputLease.RelinquishOwnership();
-                    if (IsTapeActive<T>())
+                    // Pow fully overwrites its output. Reuse the compiled action's scratch just like other unary ops.
+                    var outputLease = AllocateFullyWrittenOutputBuffer(b, input.Length);
+                    try
                     {
-                        object boxedExponent = exponent is not null
-                            ? (object)exponent
-                            : throw new InvalidOperationException("Exponent cannot be null");
-                        Autodiff.DifferentiableOps.RecordUnary("TensorPow", result, input,
-                            Autodiff.BackwardFunctions<T>.TensorPowBackward, new object[] { boxedExponent });
+                        b.PowScalar(gi.Buffer, outputLease.Buffer, Convert.ToSingle(exponent), input.Length);
+                        var result = DeferTensorResult<T>(b, outputLease.Buffer, input.Length, input.Shape.ToArray());
+                        outputLease.RelinquishOwnership();
+                        if (IsTapeActive<T>())
+                        {
+                            object boxedExponent = exponent is not null
+                                ? (object)exponent
+                                : throw new InvalidOperationException("Exponent cannot be null");
+                            Autodiff.DifferentiableOps.RecordUnary("TensorPow", result, input,
+                                Autodiff.BackwardFunctions<T>.TensorPowBackward, new object[] { boxedExponent });
+                        }
+                        return result;
                     }
-                    return result;
+                    finally
+                    {
+                        outputLease.DisposeAfterQueuedUse(b);
+                    }
                 }
                 finally
                 {
-                    outputLease.DisposeAfterQueuedUse(b);
+                    // The queued kernel still reads the input: release it in stream order, never back to the pool early.
+                    gi.DisposeAfterQueuedUse(b);
                 }
             }
             catch (Exception ex)
@@ -34095,20 +34124,28 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         {
             try
             {
-                using var gi = GetOrAllocateBuffer(b, input);
-                var outputLease = AllocateFullyWrittenOutputBuffer(b, input.Length);
+                var gi = GetOrAllocateBuffer(b, input);
                 try
                 {
-                    b.FracKernel(gi.Buffer, outputLease.Buffer, input.Length);
-                    var result = DeferTensorResult<T>(b, outputLease.Buffer, input.Length, input.Shape.ToArray());
-                    outputLease.RelinquishOwnership();
-                    Autodiff.DifferentiableOps.RecordUnary("TensorFrac", result, input,
-                        Autodiff.BackwardFunctions<T>.FracBackward);
-                    return result;
+                    var outputLease = AllocateFullyWrittenOutputBuffer(b, input.Length);
+                    try
+                    {
+                        b.FracKernel(gi.Buffer, outputLease.Buffer, input.Length);
+                        var result = DeferTensorResult<T>(b, outputLease.Buffer, input.Length, input.Shape.ToArray());
+                        outputLease.RelinquishOwnership();
+                        Autodiff.DifferentiableOps.RecordUnary("TensorFrac", result, input,
+                            Autodiff.BackwardFunctions<T>.FracBackward);
+                        return result;
+                    }
+                    finally
+                    {
+                        outputLease.DisposeAfterQueuedUse(b);
+                    }
                 }
                 finally
                 {
-                    outputLease.DisposeAfterQueuedUse(b);
+                    // The queued kernel still reads the input: release it in stream order, never back to the pool early.
+                    gi.DisposeAfterQueuedUse(b);
                 }
             }
             catch (Exception ex)

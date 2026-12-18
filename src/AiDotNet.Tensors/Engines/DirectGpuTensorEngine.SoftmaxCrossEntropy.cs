@@ -198,6 +198,26 @@ public partial class DirectGpuTensorEngine
                 engine.TensorBroadcastTo(engine.Reshape(scale, ones), (int[])inputs[0]._shape.Clone()));
             Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[1], dT, engine);
         }
+        // Under createGraph the logits' gradient must itself be differentiable in the logits (and the target), so it
+        // is composed from recorded engine ops: dL/dz = (g / count) * (rowMass * softmax(z) - t), rowMass = sum_c t.
+        // The fused kernel returns a detached tensor, which would drop every second-order term.
+        if (Autodiff.BackwardFunctions<T>.CreatesGraph)
+        {
+            if (Autodiff.DifferentiableOps.IsGradientRequired(inputs[0]))
+            {
+                int classAxis = inputs[0].Rank - 1;
+                var shape = (int[])inputs[0]._shape.Clone();
+                var ones = Enumerable.Repeat(1, inputs[0].Rank).ToArray();
+                var scale = engine.TensorDivide(engine.Reshape(gradOutput, new[] { 1 }), (Tensor<T>)(object)countTensor);
+                var rowMass = engine.ReduceSum(inputs[1], new[] { classAxis }, keepDims: true);
+                var weighted = engine.TensorMultiply(engine.TensorSoftmax(inputs[0], classAxis),
+                    engine.TensorBroadcastTo(rowMass, shape));
+                var dZ = engine.TensorMultiply(engine.TensorSubtract(weighted, inputs[1]),
+                    engine.TensorBroadcastTo(engine.Reshape(scale, ones), shape));
+                Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[0], dZ, engine);
+            }
+            return;
+        }
         using var z = gpu.GetOrAllocateBuffer(backend, inputs[0]);
         using var t = gpu.GetOrAllocateBuffer(backend, inputs[1]);
         using var g = gpu.GetOrAllocateBuffer(backend, gradOutput);
