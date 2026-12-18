@@ -111,13 +111,13 @@ public sealed class GpuGeneralAndServingWave8Tests : IClassFixture<DirectGpuTens
 
         // Measure Cholesky (readInfo: false, 128 KB), QR (128+128 KB = 256 KB), Eigh (4+128 KB = 132 KB) -> 516 KB prior host allocs.
         GpuLaunchProbe.Reset();
-        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        long allocBefore = ManagedAllocationCounter.CurrentThread();
         var sw = Stopwatch.StartNew();
         var chol = gpu.TryGpuCholesky(spdGpu, upper: false, readInfo: false);
         var qr = gpu.TryGpuQrReduced(rawGpu);
         var eigh = gpu.TryGpuEigh(spdGpu, upper: true);
         sw.Stop();
-        long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+        long allocBytes = ManagedAllocationCounter.CurrentThread() - allocBefore;
         long readbacks = GpuLaunchProbe.ReadbackBytes;
         string[] fallbacks = GpuLaunchProbe.Fallbacks;
 
@@ -204,9 +204,9 @@ public sealed class GpuGeneralAndServingWave8Tests : IClassFixture<DirectGpuTens
                 warmTri.Dispose();
                 backend.Synchronize();
                 GpuLaunchProbe.Reset();
-                long triBefore = GC.GetAllocatedBytesForCurrentThread();
+                long triBefore = ManagedAllocationCounter.CurrentThread();
                 using var tri = gpu.TryGpuTriangularSolveVector(m4Gpu, rhsGpu, upper: true, unitDiagonal: false);
-                long triAlloc = GC.GetAllocatedBytesForCurrentThread() - triBefore;
+                long triAlloc = ManagedAllocationCounter.CurrentThread() - triBefore;
                 Assert.NotNull(tri);
                 AssertResident(tri, "TryGpuTriangularSolveVector");
                 Assert.Equal(0, GpuLaunchProbe.ReadbackBytes);
@@ -216,7 +216,7 @@ public sealed class GpuGeneralAndServingWave8Tests : IClassFixture<DirectGpuTens
             }
         }
 
-        _output.WriteLine($"Linalg (Chol+QR+Eigh, 32x32x32): alloc={allocBytes} B (vs >=528384 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMicroseconds:F1} us");
+        _output.WriteLine($"Linalg (Chol+QR+Eigh, 32x32x32): alloc={allocBytes} B (vs >=528384 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMilliseconds * 1000.0:F1} us");
     }
 
     [SkippableFact]
@@ -251,7 +251,7 @@ public sealed class GpuGeneralAndServingWave8Tests : IClassFixture<DirectGpuTens
             backend.Synchronize();
 
             GpuLaunchProbe.Reset();
-            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            long allocBefore = ManagedAllocationCounter.CurrentThread();
             var sw = Stopwatch.StartNew();
             Tensor<float> yGpu;
             Tensor<float> dxGpu;
@@ -265,7 +265,7 @@ public sealed class GpuGeneralAndServingWave8Tests : IClassFixture<DirectGpuTens
                 dgGpu = grads[gridGpu];
             }
             sw.Stop();
-            long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            long allocBytes = ManagedAllocationCounter.CurrentThread() - allocBefore;
             long readbacks = GpuLaunchProbe.ReadbackBytes;
             string[] fallbacks = GpuLaunchProbe.Fallbacks;
 
@@ -294,7 +294,7 @@ public sealed class GpuGeneralAndServingWave8Tests : IClassFixture<DirectGpuTens
             AssertClose(dxCpu, dxGpu, 1e-4f, "GridSample3D dx");
             AssertClose(dgCpu, dgGpu, 1e-3f, "GridSample3D dg");
 
-            _output.WriteLine($"GridSample3D fwd+bwd (128+192 KB grads): alloc={allocBytes} B (vs >=327680 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMicroseconds:F1} us");
+            _output.WriteLine($"GridSample3D fwd+bwd (128+192 KB grads): alloc={allocBytes} B (vs >=327680 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMilliseconds * 1000.0:F1} us");
         }
         finally
         {
@@ -322,11 +322,11 @@ public sealed class GpuGeneralAndServingWave8Tests : IClassFixture<DirectGpuTens
         backend.Synchronize();
 
         GpuLaunchProbe.Reset();
-        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        long allocBefore = ManagedAllocationCounter.CurrentThread();
         var sw = Stopwatch.StartNew();
         using var res = gpu.TensorNonzeroStatic(staged, size, fillValue: -1);
         sw.Stop();
-        long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+        long allocBytes = ManagedAllocationCounter.CurrentThread() - allocBefore;
         long readbacks = GpuLaunchProbe.ReadbackBytes;
         string[] fallbacks = GpuLaunchProbe.Fallbacks;
 
@@ -342,7 +342,7 @@ public sealed class GpuGeneralAndServingWave8Tests : IClassFixture<DirectGpuTens
         for (int i = 0; i < expected.Length; i++)
             Assert.Equal(expected[i], actual[i]);
 
-        _output.WriteLine($"NonzeroStatic (32768x2 ints = 256 KB): alloc={allocBytes} B (vs >=262144 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMicroseconds:F1} us");
+        _output.WriteLine($"NonzeroStatic (32768x2 ints = 256 KB): alloc={allocBytes} B (vs >=262144 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMilliseconds * 1000.0:F1} us");
     }
 
     [SkippableFact]
@@ -465,14 +465,14 @@ public sealed class GpuGeneralAndServingWave8Tests : IClassFixture<DirectGpuTens
         backend.Synchronize();
 
         GpuLaunchProbe.Reset();
-        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        long allocBefore = ManagedAllocationCounter.CurrentThread();
         var sw = Stopwatch.StartNew();
         using var preds = gpu.CapsulePredictionsGpu(inGpu, wGpu);
         using var xform = gpu.CapsuleTransformGpu(inGpu, wtGpu);
         using var squashed = gpu.SquashGpu(preds);
         using var gradIn = gpu.SquashBackwardGpu(squashed, preds);
         sw.Stop();
-        long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+        long allocBytes = ManagedAllocationCounter.CurrentThread() - allocBefore;
         long readbacks = GpuLaunchProbe.ReadbackBytes;
         string[] fallbacks = GpuLaunchProbe.Fallbacks;
 
@@ -500,6 +500,6 @@ public sealed class GpuGeneralAndServingWave8Tests : IClassFixture<DirectGpuTens
         Assert.True(MathF.Abs(xformArr[0] - expectedXform0) < 1e-4f,
             $"CapsuleTransformGpu[0] mismatch: expected {expectedXform0}, actual {xformArr[0]}.");
 
-        _output.WriteLine($"Capsule (Predictions+Transform+Squash+SquashBwd, 2x128 KB weights): alloc={allocBytes} B (vs >=262144 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMicroseconds:F1} us");
+        _output.WriteLine($"Capsule (Predictions+Transform+Squash+SquashBwd, 2x128 KB weights): alloc={allocBytes} B (vs >=262144 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMilliseconds * 1000.0:F1} us");
     }
 }

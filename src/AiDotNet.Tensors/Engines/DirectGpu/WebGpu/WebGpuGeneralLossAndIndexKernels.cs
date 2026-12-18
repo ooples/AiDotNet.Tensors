@@ -52,7 +52,9 @@ fn softmax_xent_rows(
     let rows = pm.a;
     let cols = pm.b;
     let totalGroups = (rows + 7) >> 3;
-    let negInf = bitcast<f32>(0xff800000u);
+    // A constant -inf bitcast is a shader-creation error in Tint; route the bits through a var.
+    var negInfBits = 0xff800000u;
+    let negInf = bitcast<f32>(negInfBits);
 
     for (var g = i32(widv.x); g < totalGroups; g = g + i32(nwgv.x)) {
         let row = (g << 3) + i32(grp);

@@ -116,7 +116,7 @@ public sealed class GpuGeneralAndServingWave6Tests : IClassFixture<DirectGpuTens
             using (var tape = new GradientTape<float>())
             {
                 GpuLaunchProbe.Reset();
-                long beforeAlloc = GC.GetAllocatedBytesForCurrentThread();
+                long beforeAlloc = ManagedAllocationCounter.CurrentThread();
 
                 var u = gpu.TensorUniform<float>(new[] { 4096 }, -1.0, 1.0, seed: 3);
                 var rn = gpu.TensorRandnLike(x, seed: 5);
@@ -125,7 +125,7 @@ public sealed class GpuGeneralAndServingWave6Tests : IClassFixture<DirectGpuTens
                 var dropChan = gpu.TensorChannelDropout(x, 0.25, training: true, spatialDims: 2, seed: 17);
                 var dropFeat = gpu.TensorFeatureAlphaDropout(x, 0.25, training: true, seed: 19);
 
-                long allocBytes = GC.GetAllocatedBytesForCurrentThread() - beforeAlloc;
+                long allocBytes = ManagedAllocationCounter.CurrentThread() - beforeAlloc;
                 _output.WriteLine($"Random+Dropout alloc={allocBytes} bytes (single 1MB mask={hostArrayBytes} bytes), launches={GpuLaunchProbe.Count}, readback={GpuLaunchProbe.ReadbackBytes}");
 
                 Assert.True(GpuLaunchProbe.Count >= 6, $"Expected >= 6 GPU launches, got {GpuLaunchProbe.Count}.");
@@ -192,10 +192,10 @@ public sealed class GpuGeneralAndServingWave6Tests : IClassFixture<DirectGpuTens
 
             using var tape = new GradientTape<float>();
             GpuLaunchProbe.Reset();
-            long beforeAlloc = GC.GetAllocatedBytesForCurrentThread();
+            long beforeAlloc = ManagedAllocationCounter.CurrentThread();
             var y = gpu.TensorRrelu(x, 0.1, 0.3, training: true, seed: 2);
             var grads = tape.ComputeGradients(gpu.ReduceSum(y, null), new[] { x });
-            long allocBytes = GC.GetAllocatedBytesForCurrentThread() - beforeAlloc;
+            long allocBytes = ManagedAllocationCounter.CurrentThread() - beforeAlloc;
 
             _output.WriteLine($"RReLU fwd+bwd alloc={allocBytes} bytes (2x host fill would be {2 * hostArrayBytes}), readback={GpuLaunchProbe.ReadbackBytes}");
             Assert.Equal(0, GpuLaunchProbe.ReadbackBytes);

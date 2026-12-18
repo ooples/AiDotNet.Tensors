@@ -118,7 +118,7 @@ public sealed class GpuGeneralAndServingWave9Tests : IClassFixture<DirectGpuTens
         try
         {
             GpuLaunchProbe.Reset();
-            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            long allocBefore = ManagedAllocationCounter.CurrentThread();
             sw.Start();
             erfc = gpu.TensorErfc(aGpu);
             hypot = gpu.TensorHypot(aGpu, bGpu);
@@ -130,7 +130,7 @@ public sealed class GpuGeneralAndServingWave9Tests : IClassFixture<DirectGpuTens
             diag = gpu.TensorDiagEmbed(vGpu, 1);
             nanToNum = gpu.TensorNanToNum(sGpu, 0.5, 9.0, -9.0);
             sw.Stop();
-            allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            allocBytes = ManagedAllocationCounter.CurrentThread() - allocBefore;
             readbacks = GpuLaunchProbe.ReadbackBytes;
             fallbacks = GpuLaunchProbe.Fallbacks;
         }
@@ -192,7 +192,7 @@ public sealed class GpuGeneralAndServingWave9Tests : IClassFixture<DirectGpuTens
         backend.Synchronize();
 
         GpuLaunchProbe.Reset();
-        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        long allocBefore = ManagedAllocationCounter.CurrentThread();
         var sw = Stopwatch.StartNew();
         var db = gpu.AmplitudeToDB(ampGpu, 1e-10f, topDb: null);
         var enc = gpu.MuLawEncoding(waveGpu, 256);
@@ -201,7 +201,7 @@ public sealed class GpuGeneralAndServingWave9Tests : IClassFixture<DirectGpuTens
         var resampSame = gpu.Resample(waveGpu, 16000, 16000);
         var resampHalf = gpu.Resample(waveGpu, 16000, 8000);
         sw.Stop();
-        long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+        long allocBytes = ManagedAllocationCounter.CurrentThread() - allocBefore;
         long readbacks = GpuLaunchProbe.ReadbackBytes;
         string[] fallbacks = GpuLaunchProbe.Fallbacks;
 
@@ -250,11 +250,11 @@ public sealed class GpuGeneralAndServingWave9Tests : IClassFixture<DirectGpuTens
         try
         {
             GpuLaunchProbe.Reset();
-            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            long allocBefore = ManagedAllocationCounter.CurrentThread();
             sw.Start();
             y = gpu.TensorFastWalshHadamard(xGpu, blockSize: 64, axis: 1);
             sw.Stop();
-            allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            allocBytes = ManagedAllocationCounter.CurrentThread() - allocBefore;
             readbacks = GpuLaunchProbe.ReadbackBytes;
             fallbacks = GpuLaunchProbe.Fallbacks;
         }
@@ -329,7 +329,7 @@ public sealed class GpuGeneralAndServingWave9Tests : IClassFixture<DirectGpuTens
         {
             using var gpuTape = new GradientTape<float>();
             GpuLaunchProbe.Reset();
-            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            long allocBefore = ManagedAllocationCounter.CurrentThread();
             sw.Start();
             gpuSeq = gpu.GruSequenceForward(xGpu, null, wIhGpu, wHhGpu, null, null, out _, returnSequences: true, resetAfter: true);
             var loss = gpu.ReduceSum(gpuSeq, new[] { 0, 1, 2 }, keepDims: false);
@@ -338,7 +338,7 @@ public sealed class GpuGeneralAndServingWave9Tests : IClassFixture<DirectGpuTens
             gpuDwi = grads[wIhGpu];
             gpuDwh = grads[wHhGpu];
             sw.Stop();
-            allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            allocBytes = ManagedAllocationCounter.CurrentThread() - allocBefore;
             readbacks = GpuLaunchProbe.ReadbackBytes;
             fallbacks = GpuLaunchProbe.Fallbacks;
         }
@@ -406,20 +406,20 @@ public sealed class GpuGeneralAndServingWave9Tests : IClassFixture<DirectGpuTens
         try
         {
             GpuLaunchProbe.Reset();
-            long b1 = GC.GetAllocatedBytesForCurrentThread();
+            long b1 = ManagedAllocationCounter.CurrentThread();
             gpu.AssignStateInPlace(s0, n0);
             gpu.AssignStatesInPlace(states, nexts);
-            assignAlloc = GC.GetAllocatedBytesForCurrentThread() - b1;
+            assignAlloc = ManagedAllocationCounter.CurrentThread() - b1;
 
-            long b2 = GC.GetAllocatedBytesForCurrentThread();
+            long b2 = ManagedAllocationCounter.CurrentThread();
             gpu.TensorCopy(intSrc, intDstNumeric);
-            intCopyNumericAlloc = GC.GetAllocatedBytesForCurrentThread() - b2;
+            intCopyNumericAlloc = ManagedAllocationCounter.CurrentThread() - b2;
 
             if (intDstRaw is not null)
             {
-                long b3 = GC.GetAllocatedBytesForCurrentThread();
+                long b3 = ManagedAllocationCounter.CurrentThread();
                 gpu.TensorCopy(intSrc, intDstRaw);
-                intCopyRawAlloc = GC.GetAllocatedBytesForCurrentThread() - b3;
+                intCopyRawAlloc = ManagedAllocationCounter.CurrentThread() - b3;
             }
 
             readbacks = GpuLaunchProbe.ReadbackBytes;

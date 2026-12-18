@@ -4540,7 +4540,18 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (eng is not null && eng.ScratchPoolingActive)
             return new OwnedBuffer(eng.RentTransientScratch(backend, size, fullyWritten), ownsBuffer: false);
         return new OwnedBuffer(AllocateReclaiming(backend,
-            b => fullyWritten ? AllocateDeviceBufferUninitialized(b, size) : b.AllocateBuffer(size)), ownsBuffer: true);
+            b => fullyWritten ? AllocateDeviceBufferUninitialized(b, size) : AllocateZeroedScratch(b, size)), ownsBuffer: true);
+    }
+
+    // Not every backend's AllocateBuffer(int) zeroes a buffer it hands back from its pool (OpenCL reuses pooled
+    // memory as is), so a scratch the caller reads before writing (an absent LSTM state or bias, an accumulator) is
+    // zeroed explicitly. One fill either way: the uninitialized allocation skips the allocator's own memset.
+    internal static IGpuBuffer AllocateZeroedScratch(IDirectGpuBackend backend, int size)
+    {
+        var buffer = AllocateDeviceBufferUninitialized(backend, size);
+        if (backend is IDeviceZeroFill zero) zero.ZeroBuffer(buffer, size);
+        else backend.Fill(buffer, 0f, size);
+        return buffer;
     }
 
     // Synchronously download a GPU op's output and free its buffer. Used by the array/span-based

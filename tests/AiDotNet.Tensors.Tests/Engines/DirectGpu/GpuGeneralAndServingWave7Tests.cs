@@ -76,12 +76,12 @@ public sealed class GpuGeneralAndServingWave7Tests : IClassFixture<DirectGpuTens
         gpu.GetBackend()?.Synchronize();
 
         GpuLaunchProbe.Reset();
-        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        long allocBefore = ManagedAllocationCounter.CurrentThread();
         var sw = Stopwatch.StartNew();
         var freq = gpu.FftGeneric(staged, inverse: false, FftElementType.Float32);
         var back = gpu.FftGeneric(freq, inverse: true, FftElementType.Float32);
         sw.Stop();
-        long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+        long allocBytes = ManagedAllocationCounter.CurrentThread() - allocBefore;
         long readbacks = GpuLaunchProbe.ReadbackBytes;
         string[] fallbacks = GpuLaunchProbe.Fallbacks;
 
@@ -112,7 +112,7 @@ public sealed class GpuGeneralAndServingWave7Tests : IClassFixture<DirectGpuTens
         Assert.Empty(GpuLaunchProbe.Fallbacks);
         AssertClose(oddHost, oddBack, 1e-3f, "FftGeneric n=100 roundtrip");
 
-        _output.WriteLine($"FftGeneric [{batch},{n*2}] x2: alloc={allocBytes} B (payload={rawPayloadBytes} B), readbacks={readbacks}, host={sw.Elapsed.TotalMicroseconds:F1} us");
+        _output.WriteLine($"FftGeneric [{batch},{n*2}] x2: alloc={allocBytes} B (payload={rawPayloadBytes} B), readbacks={readbacks}, host={sw.Elapsed.TotalMilliseconds * 1000.0:F1} us");
     }
 
     [SkippableFact]
@@ -138,13 +138,13 @@ public sealed class GpuGeneralAndServingWave7Tests : IClassFixture<DirectGpuTens
         gpu.GetBackend()?.Synchronize();
 
         GpuLaunchProbe.Reset();
-        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        long allocBefore = ManagedAllocationCounter.CurrentThread();
         var sw = Stopwatch.StartNew();
         var reOut = gpu.TensorReal(complex);
         var imOut = gpu.TensorImag(complex);
         var viewOut = gpu.TensorViewAsReal(complex);
         sw.Stop();
-        long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+        long allocBytes = ManagedAllocationCounter.CurrentThread() - allocBefore;
         long readbacks = GpuLaunchProbe.ReadbackBytes;
         string[] fallbacks = GpuLaunchProbe.Fallbacks;
 
@@ -161,7 +161,7 @@ public sealed class GpuGeneralAndServingWave7Tests : IClassFixture<DirectGpuTens
         var complexCpu = cpu.TensorComplex(reHost, imHost);
         AssertClose(cpu.TensorViewAsReal(complexCpu), viewOut, 1e-6f, "TensorViewAsReal");
 
-        _output.WriteLine($"ComplexViews [128,128]: alloc={allocBytes} B, readbacks={readbacks}, host={sw.Elapsed.TotalMicroseconds:F1} us");
+        _output.WriteLine($"ComplexViews [128,128]: alloc={allocBytes} B, readbacks={readbacks}, host={sw.Elapsed.TotalMilliseconds * 1000.0:F1} us");
     }
 
     [SkippableFact]
@@ -211,7 +211,7 @@ public sealed class GpuGeneralAndServingWave7Tests : IClassFixture<DirectGpuTens
         gpu.GetBackend()?.Synchronize();
 
         GpuLaunchProbe.Reset();
-        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        long allocBefore = ManagedAllocationCounter.CurrentThread();
         var sw = Stopwatch.StartNew();
         var area = gpu.BoxArea(boxesAGpu);
         var converted = gpu.BoxConvert(boxesAGpu, BoxFormat.XYXY, BoxFormat.CXCYWH);
@@ -221,7 +221,7 @@ public sealed class GpuGeneralAndServingWave7Tests : IClassFixture<DirectGpuTens
         var ciou = gpu.CompleteBoxIou(boxesAGpu, boxesBGpu);
         var (gA, gB) = gpu.BoxIouBackward(gradOutGpu, boxesAGpu, boxesBGpu);
         sw.Stop();
-        long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+        long allocBytes = ManagedAllocationCounter.CurrentThread() - allocBefore;
         long readbacks = GpuLaunchProbe.ReadbackBytes;
         string[] fallbacks = GpuLaunchProbe.Fallbacks;
 
@@ -249,7 +249,7 @@ public sealed class GpuGeneralAndServingWave7Tests : IClassFixture<DirectGpuTens
         AssertClose(cpuGa, gA, 1e-3f, "BoxIouBackward.gradA");
         AssertClose(cpuGb, gB, 1e-3f, "BoxIouBackward.gradB");
 
-        _output.WriteLine($"Detection [256,4]x[256,4] (7 ops): alloc={allocBytes} B (vs >=1048576 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMicroseconds:F1} us");
+        _output.WriteLine($"Detection [256,4]x[256,4] (7 ops): alloc={allocBytes} B (vs >=1048576 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMilliseconds * 1000.0:F1} us");
     }
 
     [SkippableFact]
@@ -287,14 +287,14 @@ public sealed class GpuGeneralAndServingWave7Tests : IClassFixture<DirectGpuTens
         gpu.GetBackend()?.Synchronize();
 
         GpuLaunchProbe.Reset();
-        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        long allocBefore = ManagedAllocationCounter.CurrentThread();
         var sw = Stopwatch.StartNew();
         var roiAlign = gpu.RoIAlign(inputGpu, boxesGpu, 7, 7, 1.0f, 2, true);
         var roiPool = gpu.RoIPool(inputGpu, boxesGpu, 7, 7, 1.0f);
         var psAlign = gpu.PsRoIAlign(inputGpu, boxesGpu, oh, ow, psOutC, 1.0f, 2);
         var psPool = gpu.PsRoIPool(inputGpu, boxesGpu, oh, ow, psOutC, 1.0f);
         sw.Stop();
-        long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+        long allocBytes = ManagedAllocationCounter.CurrentThread() - allocBefore;
         long readbacks = GpuLaunchProbe.ReadbackBytes;
         string[] fallbacks = GpuLaunchProbe.Fallbacks;
 
@@ -319,7 +319,7 @@ public sealed class GpuGeneralAndServingWave7Tests : IClassFixture<DirectGpuTens
             Assert.NotNull(taped.GradFn);
         }
 
-        _output.WriteLine($"RoI (4 ops, 64x16x7x7): alloc={allocBytes} B (vs >=409600 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMicroseconds:F1} us");
+        _output.WriteLine($"RoI (4 ops, 64x16x7x7): alloc={allocBytes} B (vs >=409600 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMilliseconds * 1000.0:F1} us");
     }
 
     [SkippableFact]
@@ -349,13 +349,13 @@ public sealed class GpuGeneralAndServingWave7Tests : IClassFixture<DirectGpuTens
         gpu.GetBackend()?.Synchronize();
 
         GpuLaunchProbe.Reset();
-        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        long allocBefore = ManagedAllocationCounter.CurrentThread();
         var sw = Stopwatch.StartNew();
         var interp = gpu.Interpolate(imgGpu, new[] { 128, 128 }, InterpolateMode.Bilinear, alignCorners: false);
         var sampled = gpu.GridSample(imgGpu, gridGpu, GridSampleMode.Bilinear, GridSamplePadding.Zeros, alignCorners: false);
         var affine = gpu.AffineGrid3D(thetaGpu, 16, 32, 32, alignCorners: false);
         sw.Stop();
-        long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+        long allocBytes = ManagedAllocationCounter.CurrentThread() - allocBefore;
         long readbacks = GpuLaunchProbe.ReadbackBytes;
         string[] fallbacks = GpuLaunchProbe.Fallbacks;
 
@@ -371,6 +371,6 @@ public sealed class GpuGeneralAndServingWave7Tests : IClassFixture<DirectGpuTens
         AssertClose(cpu.GridSample(imgHost, gridHost, GridSampleMode.Bilinear, GridSamplePadding.Zeros, alignCorners: false), sampled, 1e-4f, "GridSample");
         AssertClose(cpu.AffineGrid3D(thetaHost, 16, 32, 32, alignCorners: false), affine, 1e-4f, "AffineGrid3D");
 
-        _output.WriteLine($"Geometry (3 ops, 256+256+192 KB): alloc={allocBytes} B (vs >=720896 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMicroseconds:F1} us");
+        _output.WriteLine($"Geometry (3 ops, 256+256+192 KB): alloc={allocBytes} B (vs >=720896 B prior), readbacks={readbacks}, host={sw.Elapsed.TotalMilliseconds * 1000.0:F1} us");
     }
 }
