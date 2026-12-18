@@ -141,11 +141,12 @@ public sealed class GpuResidencyReviewRegressionTests : IClassFixture<DirectGpuT
             var dst = gpu.TensorAddScalar(a, 1f);   // device-resident result
             var peer = (Tensor<float>)dst.CloneShared();
             var src = gpu.TensorAddScalar(new Tensor<float>(new[] { 3 }), 5f);
-            gpu.TensorSetSliceAxis(dst, src, 0, 1);
+            // Through IEngine: the GPU override is an explicit interface implementation.
+            ((IEngine)gpu).TensorSetSliceAxis(dst, src, 0, 1);
             var pv = peer.ToArray();
             foreach (var v in pv) Assert.Equal(1f, v);
             var dv = dst.ToArray();
-            Assert.Equal(6f, dv[3]);
+            Assert.Equal(5f, dv[3]);
             Assert.Equal(1f, dv[0]);
         }
         finally { AiDotNetEngine.Current = prev; }
