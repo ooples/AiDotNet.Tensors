@@ -74,6 +74,14 @@ public sealed class LicenseValidator
     }
 
     /// <summary>
+    /// Whether validation is deliberately kept off the network for this key: explicit offline-only mode
+    /// (<c>ServerUrl == ""</c>) or the process-wide <c>AIDOTNET_LICENSE_OFFLINE</c> switch. The key is then never
+    /// checked, so its ValidationPending result is a refusal, not an outage.
+    /// </summary>
+    internal static bool IsDeliberatelyOffline(AiDotNetTensorsLicenseKey key)
+        => (key.ServerUrl is not null && key.ServerUrl.Trim().Length == 0) || LicensingOfflineMode.IsEnabled;
+
+    /// <summary>
     /// Validates the configured license key. Uses the shared default
     /// server unless <see cref="AiDotNetTensorsLicenseKey.ServerUrl"/>
     /// is set. Caches the result for the configured offline grace
@@ -99,16 +107,11 @@ public sealed class LicenseValidator
                 capabilities: null));
         }
 
-        // Explicit offline-only mode (ServerUrl == ""), or the process-wide AIDOTNET_LICENSE_OFFLINE switch.
-        bool explicitOfflineOnly =
-            (_licenseKey.ServerUrl is not null && _licenseKey.ServerUrl.Trim().Length == 0)
-            || LicensingOfflineMode.IsEnabled;
-
-        if (explicitOfflineOnly)
+        if (IsDeliberatelyOffline(_licenseKey))
         {
             // No build key in the tensor layer → can't HMAC-verify
-            // signed keys offline. Surface as ValidationPending so the
-            // guard can decide based on its own policy (today: deny).
+            // signed keys offline. Surface as ValidationPending; PersistenceGuard denies it outright (no pending
+            // allowance), because the key was never checked and offline mode will not check it later.
             return Cache(new LicenseValidationResult(
                 LicenseKeyStatus.ValidationPending,
                 tier: null, expiresAt: null, validatedAt: DateTimeOffset.UtcNow,
