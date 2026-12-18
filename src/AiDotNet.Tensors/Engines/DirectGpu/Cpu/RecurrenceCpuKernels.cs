@@ -418,6 +418,8 @@ internal static class RecurrenceCpuKernels
     }
 
     private const float XLstmIGateClamp = 4.85e8f;
+    // See CpuEngine.XLstmScan: the official normalizer max(|n q|, 1) + eps * exp(m_t) on the unstabilized states.
+    private const float XLstmNormalizerEpsilon = 1e-6f;
 
     /// <summary>
     /// xLSTM (mLSTM) matrix-memory forward. q/k/v: [batch, seqLen, modelDim];
@@ -436,6 +438,7 @@ internal static class RecurrenceCpuKernels
             {
                 Array.Clear(c, 0, hh);
                 Array.Clear(n, 0, headDim);
+                float stab = 0.0f;
                 int hOff = h * headDim;
                 for (int t = 0; t < seqLen; t++)
                 {
@@ -443,6 +446,7 @@ internal static class RecurrenceCpuKernels
                     int gOff = (b * seqLen + t) * numHeads + h;
                     float iv = iGate[gOff]; if (iv > XLstmIGateClamp) iv = XLstmIGateClamp;
                     float f = fGate[gOff], o = oGate[gOff];
+                    stab = MathF.Max(f * stab, iv); // exp(m_t) of the official stabilized form
                     for (int di = 0; di < headDim; di++)
                     {
                         n[di] = f * n[di] + iv * (k[baseOff + di] * kappa);
@@ -454,6 +458,7 @@ internal static class RecurrenceCpuKernels
                     float nq = 0.0f;
                     for (int j = 0; j < headDim; j++) nq += n[j] * q[baseOff + j];
                     float nf = MathF.Abs(nq); if (nf < 1.0f) nf = 1.0f;
+                    nf += XLstmNormalizerEpsilon * stab;
                     for (int di = 0; di < headDim; di++)
                     {
                         int srow = di * headDim;
@@ -488,6 +493,7 @@ internal static class RecurrenceCpuKernels
         var dKS = new float[headDim];
         var dCp = new float[hh];
         var dNp = new float[headDim];
+        var etraj = new float[seqLen];
 
         for (int b = 0; b < batch; b++)
             for (int h = 0; h < numHeads; h++)
@@ -495,14 +501,17 @@ internal static class RecurrenceCpuKernels
                 int hOff = h * headDim;
 
                 Array.Clear(c, 0, hh); Array.Clear(n, 0, headDim);
+                float stab = 0.0f;
                 for (int t = 0; t < seqLen; t++)
                 {
                     Array.Copy(c, 0, ctraj, t * hh, hh);
                     Array.Copy(n, 0, ntraj, t * headDim, headDim);
+                    etraj[t] = stab;
                     int baseOff = (b * seqLen + t) * modelDim + hOff;
                     int gOff = (b * seqLen + t) * numHeads + h;
                     float iv = iGate[gOff]; if (iv > XLstmIGateClamp) iv = XLstmIGateClamp;
                     float f = fGate[gOff];
+                    stab = MathF.Max(f * stab, iv); // exp(m_t) of the official stabilized form
                     for (int di = 0; di < headDim; di++)
                     {
                         n[di] = f * n[di] + iv * (k[baseOff + di] * kappa);
@@ -514,6 +523,7 @@ internal static class RecurrenceCpuKernels
                 }
 
                 Array.Clear(dC, 0, hh); Array.Clear(dN, 0, headDim);
+                float gE = 0.0f;
                 for (int t = seqLen - 1; t >= 0; t--)
                 {
                     int baseOff = (b * seqLen + t) * modelDim + hOff;
@@ -538,6 +548,8 @@ internal static class RecurrenceCpuKernels
                     }
                     float absnq = MathF.Abs(nq);
                     float nf = absnq < 1.0f ? 1.0f : absnq;
+                    float ePrev = etraj[t];
+                    nf += XLstmNormalizerEpsilon * MathF.Max(f * ePrev, iv);
                     float dNfSign = absnq > 1.0f ? (nq > 0 ? 1.0f : -1.0f) : 0.0f;
 
                     float dO_acc = 0.0f, dnf = 0.0f;
@@ -567,6 +579,8 @@ internal static class RecurrenceCpuKernels
 
                     Array.Clear(dKS, 0, headDim);
                     float dF_acc = 0.0f, dI_acc = 0.0f;
+                    float gE_t = gE + XLstmNormalizerEpsilon * dnf; // d(loss)/d(exp(m_t)) through the eps * exp(m_t) normalizer term
+                    if (f * ePrev >= iv) { dF_acc += gE_t * ePrev; gE = gE_t * f; } else { dI_acc += gE_t; gE = 0.0f; }
                     for (int di = 0; di < headDim; di++)
                     {
                         int srow = di * headDim;

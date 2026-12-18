@@ -137,7 +137,7 @@ extern ""C"" __global__ __launch_bounds__(256) void lstm_p_gate_cell_bwd(const f
 
 extern ""C"" __global__ __launch_bounds__(256) void xlstm_train_forward(const float* Q, const float* K, const float* V, const float* I, const float* F, const float* O, float* Y, float* S, int B, int T, int M, int H) {
     int bh = bx_gid(); if (bh >= B * H) return;
-    int D = M / H; int W = D * D + D; int z = bh * (T + 1) * W;
+    int D = M / H; int W = D * D + D + 1; int z = bh * (T + 1) * W;
     float scale = 1.0f / sqrtf((float)D);
     for (int j = 0; j < W; j++) S[z + j] = 0.0f;
     for (int t = 0; t < T; t++) {
@@ -149,9 +149,10 @@ extern ""C"" __global__ __launch_bounds__(256) void xlstm_train_forward(const fl
             S[c + D * D + j] = f * S[a + D * D + j] + iv * K[x + j] * scale;
             for (int r = 0; r < D; r++) S[c + r * D + j] = f * S[a + r * D + j] + iv * V[x + r] * K[x + j] * scale;
         }
+        S[c + W - 1] = fmaxf(f * S[a + W - 1], iv);
         float nq = 0.0f;
         for (int j = 0; j < D; j++) nq += S[c + D * D + j] * Q[x + j];
-        float nf = fmaxf(fabsf(nq), 1.0f);
+        float nf = fmaxf(fabsf(nq), 1.0f) + 1e-6f * S[c + W - 1];
         for (int r = 0; r < D; r++) {
             float v = 0.0f;
             for (int j = 0; j < D; j++) v += S[c + r * D + j] * Q[x + j];
@@ -161,7 +162,7 @@ extern ""C"" __global__ __launch_bounds__(256) void xlstm_train_forward(const fl
 }
 extern ""C"" __global__ __launch_bounds__(256) void xlstm_train_backward(const float* Q, const float* K, const float* V, const float* I, const float* F, const float* O, const float* DY, const float* S, float* A, float* G, int B, int T, int M, int H) {
     int bh = bx_gid(); if (bh >= B * H) return;
-    int D = M / H; int W = D * D + D; int z = bh * (T + 1) * W; int az = bh * W;
+    int D = M / H; int W = D * D + D + 1; int z = bh * (T + 1) * W; int az = bh * W;
     int N = B * T * M; int NG = B * T * H;
     float scale = 1.0f / sqrtf((float)D);
     for (int j = 0; j < W; j++) A[az + j] = 0.0f;
@@ -172,7 +173,7 @@ extern ""C"" __global__ __launch_bounds__(256) void xlstm_train_backward(const f
         float iv = (I[g] > 4.85e8f ? 4.85e8f : I[g]); float f = F[g]; float o = O[g];
         float nq = 0.0f;
         for (int j = 0; j < D; j++) { nq += S[c + D * D + j] * Q[x + j]; G[x + j] = 0.0f; }
-        float nf = fmaxf(fabsf(nq), 1.0f); float dnf = 0.0f; float doGate = 0.0f;
+        float nf = fmaxf(fabsf(nq), 1.0f) + 1e-6f * S[c + W - 1]; float dnf = 0.0f; float doGate = 0.0f;
         for (int r = 0; r < D; r++) {
             float v = 0.0f;
             for (int j = 0; j < D; j++) v += S[c + r * D + j] * Q[x + j];
@@ -186,6 +187,8 @@ extern ""C"" __global__ __launch_bounds__(256) void xlstm_train_backward(const f
         }
         float dnq = fabsf(nq) > 1.0f ? dnf * (nq > 0.0f ? 1.0f : -1.0f) : 0.0f;
         float di = 0.0f; float df = 0.0f;
+        float gE = A[az + W - 1] + 1e-6f * dnf; float ePrev = S[a + W - 1];
+        if (f * ePrev >= iv) { df += gE * ePrev; A[az + W - 1] = gE; } else { di += gE; A[az + W - 1] = 0.0f; }
         for (int j = 0; j < D; j++) {
             A[az + D * D + j] += dnq * Q[x + j];
             G[x + j] += dnq * S[c + D * D + j];

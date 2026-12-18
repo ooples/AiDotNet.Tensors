@@ -14,6 +14,9 @@ namespace AiDotNet.Tensors.Engines;
 public partial class CpuEngine
 {
     private const double XLstmIGateClamp = 4.85e8; // exp(20) overflow guard on the exponential input gate.
+    // The official mLSTM normalizer max(|n~ q|, exp(-m)) + eps on the stabilized states; on the unstabilized
+    // states the scan carries, that is max(|n q|, 1) + eps * exp(m_t) with exp(m_t) = max(f_t exp(m_t-1), i_t).
+    private const double XLstmNormalizerEpsilon = 1e-6;
 
     /// <summary>
     /// Fused xLSTM (mLSTM) matrix-memory recurrence over a whole sequence in a SINGLE op
@@ -26,7 +29,8 @@ public partial class CpuEngine
     ///   n_t[di]    = f_t * n_{t-1}[di] + i_t * kS[di]
     ///   C_t[di,ki] = f_t * C_{t-1}[di,ki] + i_t * V_t[di] * kS[ki]
     ///   num[di]    = sum_ki C_t[di,ki] * Q_t[ki]
-    ///   nf         = max(|sum_j n_t[j] * Q_t[j]|, 1)
+    ///   E_t        = max(f_t * E_{t-1}, i_t)          (E = exp(m), the official stabilizer; E_{-1} = 0)
+    ///   nf         = max(|sum_j n_t[j] * Q_t[j]|, 1) + eps * E_t      (eps = 1e-6)
     ///   h_t[di]    = o_t * num[di] / nf
     /// </code>
     /// The gates are passed post-activation (i = exp(...), f/o = sigmoid(...)) as scalar-per-head
@@ -147,6 +151,7 @@ public partial class CpuEngine
                 int h = bh % numHeads;
                 Array.Clear(C, 0, hh);
                 Array.Clear(n, 0, headDim);
+                double stab = 0.0;
                 int hOff = h * headDim;
                 for (int t = 0; t < seqLen; t++)
                 {
@@ -154,6 +159,7 @@ public partial class CpuEngine
                     int gOff = (b * seqLen + t) * numHeads + h; // scalar-per-head gate offset
                     double iv = I[gOff]; if (iv > XLstmIGateClamp) iv = XLstmIGateClamp;
                     double f = F[gOff], o = O[gOff];
+                    stab = Math.Max(f * stab, iv); // exp(m_t) of the official stabilized form
                     for (int di = 0; di < headDim; di++)
                     {
                         double kSdi = K[baseOff + di] * kappa;
@@ -166,6 +172,7 @@ public partial class CpuEngine
                     double nq = 0.0;
                     for (int j = 0; j < headDim; j++) nq += n[j] * Q[baseOff + j];
                     double nf = Math.Abs(nq); if (nf < 1.0) nf = 1.0;
+                    nf += XLstmNormalizerEpsilon * stab;
                     for (int di = 0; di < headDim; di++)
                     {
                         int srow = di * headDim;
@@ -208,6 +215,7 @@ public partial class CpuEngine
             // Both dCp/dNp are fully overwritten each step before being read (per-step scratch).
             var dCp = pool.Rent(hh);
             var dNp = pool.Rent(headDim);
+            var etraj = pool.Rent(seqLen);   // stabilizer m_t entering step t
             try
             {
             int bhEnd = bhStart + bhCount;
@@ -219,14 +227,17 @@ public partial class CpuEngine
 
                 // Forward recompute, saving the pre-update C/n entering each step.
                 Array.Clear(C, 0, hh); Array.Clear(n, 0, headDim);
+                double stab = 0.0;
                 for (int t = 0; t < seqLen; t++)
                 {
                     Array.Copy(C, 0, Ctraj, t * hh, hh);
                     Array.Copy(n, 0, ntraj, t * headDim, headDim);
+                    etraj[t] = stab;
                     int baseOff = (b * seqLen + t) * modelDim + hOff;
                     int gOff = (b * seqLen + t) * numHeads + h;
                     double iv = I[gOff]; if (iv > XLstmIGateClamp) iv = XLstmIGateClamp;
                     double f = F[gOff];
+                    stab = Math.Max(f * stab, iv); // exp(m_t) of the official stabilized form
                     for (int di = 0; di < headDim; di++)
                     {
                         n[di] = f * n[di] + iv * (K[baseOff + di] * kappa);
@@ -239,6 +250,7 @@ public partial class CpuEngine
 
                 // Reverse sweep. dC/dN carry the adjoint of the POST-update state from t+1.
                 Array.Clear(dC, 0, hh); Array.Clear(dN, 0, headDim);
+                double gE = 0.0;
                 for (int t = seqLen - 1; t >= 0; t--)
                 {
                     int baseOff = (b * seqLen + t) * modelDim + hOff;
@@ -265,6 +277,8 @@ public partial class CpuEngine
                     }
                     double absnq = Math.Abs(nq);
                     double nf = absnq < 1.0 ? 1.0 : absnq;
+                    double ePrev = etraj[t];
+                    nf += XLstmNormalizerEpsilon * Math.Max(f * ePrev, iv);
                     double dNfSign = absnq > 1.0 ? (nq > 0 ? 1.0 : -1.0) : 0.0; // d(nf)/d(nq)
 
                     // Output backward: h[di] = o*num[di]/nf, num[di] = sum_ki C_t[di,ki]*Q[ki].
@@ -286,7 +300,7 @@ public partial class CpuEngine
                     }
                     dO[gOff] += dO_acc;
 
-                    // nf = max(|nq|,1); nq = sum_j n_t[j]*Q[j].
+                    // nf = max(|nq|,1) + eps * exp(m_t), whose eps term does not depend on nq; nq = sum_j n_t[j]*Q[j].
                     double dnq = dnf * dNfSign;
                     for (int j = 0; j < headDim; j++)
                     {
@@ -297,6 +311,8 @@ public partial class CpuEngine
                     // State-update backward. dC/dN now hold the full adjoint of C_t/n_t.
                     Array.Clear(dKS, 0, headDim);
                     double dF_acc = 0.0, dI_acc = 0.0;
+                    double gE_t = gE + XLstmNormalizerEpsilon * dnf; // d(loss)/d(exp(m_t)) through the eps * exp(m_t) normalizer term
+                    if (f * ePrev >= iv) { dF_acc += gE_t * ePrev; gE = gE_t * f; } else { dI_acc += gE_t; gE = 0.0; }
                     // C_t[di,ki] = f*Cp[di,ki] + iv*V[di]*kS[ki].
                     // dCp/dNp hoisted above; every element is written below before
                     // the Array.Copy carry, so no per-step clear is needed.
@@ -350,11 +366,13 @@ public partial class CpuEngine
                 pool.Return(dKS);
                 pool.Return(dCp);
                 pool.Return(dNp);
+                pool.Return(etraj);
             }
         });
     }
 
     // ── Generic-T path ───────────────────────────────────────────────────────────────────
+    [ScalarKernel("The xLSTM recurrence for element types without a specialized path: each step reads the state the previous step wrote, so it runs one (batch, head) scalar chain at a time.")]
     private static void XLstmForwardGeneric<T>(
         T[] Q, T[] K, T[] V, T[] I, T[] F, T[] O, T[] outp,
         int batch, int seqLen, int modelDim, int numHeads, int headDim)
@@ -363,6 +381,7 @@ public partial class CpuEngine
         int hh = headDim * headDim;
         T kappa = ops.FromDouble(1.0 / Math.Sqrt(headDim));
         T clamp = ops.FromDouble(XLstmIGateClamp);
+        T eps = ops.FromDouble(XLstmNormalizerEpsilon);
         T one = ops.One;
         var pool = ArrayPool<T>.Shared;
         bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
@@ -379,6 +398,7 @@ public partial class CpuEngine
                 int h = bh % numHeads;
                 for (int i = 0; i < hh; i++) C[i] = ops.Zero;
                 for (int di = 0; di < headDim; di++) n[di] = ops.Zero;
+                T stab = ops.Zero;
                 int hOff = h * headDim;
                 for (int t = 0; t < seqLen; t++)
                 {
@@ -386,6 +406,7 @@ public partial class CpuEngine
                     int gOff = (b * seqLen + t) * numHeads + h; // scalar-per-head gate offset
                     T iv = I[gOff]; if (ops.GreaterThan(iv, clamp)) iv = clamp;
                     T f = F[gOff], o = O[gOff];
+                    stab = ops.GreaterThan(iv, ops.Multiply(f, stab)) ? iv : ops.Multiply(f, stab); // exp(m_t) of the official stabilized form
                     for (int di = 0; di < headDim; di++)
                     {
                         T kSdi = ops.Multiply(K[baseOff + di], kappa);
@@ -400,6 +421,7 @@ public partial class CpuEngine
                     for (int j = 0; j < headDim; j++) nq = ops.Add(nq, ops.Multiply(n[j], Q[baseOff + j]));
                     T absnq = ops.Abs(nq);
                     T nf = ops.GreaterThan(absnq, one) ? absnq : one;
+                    nf = ops.Add(nf, ops.Multiply(eps, stab));
                     for (int di = 0; di < headDim; di++)
                     {
                         int srow = di * headDim;
@@ -418,6 +440,7 @@ public partial class CpuEngine
         });
     }
 
+    [ScalarKernel("The xLSTM recurrence for element types without a specialized path: each step reads the state the previous step wrote, so it runs one (batch, head) scalar chain at a time.")]
     private static void XLstmBackwardGeneric<T>(
         T[] dOut, T[] Q, T[] K, T[] V, T[] I, T[] F, T[] O,
         T[] dQ, T[] dK, T[] dV, T[] dI, T[] dF, T[] dO,
@@ -427,6 +450,7 @@ public partial class CpuEngine
         int hh = headDim * headDim;
         T kappa = ops.FromDouble(1.0 / Math.Sqrt(headDim));
         T clamp = ops.FromDouble(XLstmIGateClamp);
+        T eps = ops.FromDouble(XLstmNormalizerEpsilon);
         T one = ops.One, zero = ops.Zero;
         var pool = ArrayPool<T>.Shared;
         bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
@@ -443,6 +467,7 @@ public partial class CpuEngine
             var dKS = pool.Rent(headDim);
             var dCp = pool.Rent(hh);
             var dNp = pool.Rent(headDim);
+            var etraj = pool.Rent(seqLen);   // stabilizer m_t entering step t
             try
             {
             int bhEnd = bhStart + bhCount;
@@ -453,14 +478,17 @@ public partial class CpuEngine
                 int hOff = h * headDim;
                 for (int i = 0; i < hh; i++) C[i] = zero;
                 for (int di = 0; di < headDim; di++) n[di] = zero;
+                T stab = zero;
                 for (int t = 0; t < seqLen; t++)
                 {
                     Array.Copy(C, 0, Ctraj, t * hh, hh);
                     Array.Copy(n, 0, ntraj, t * headDim, headDim);
+                    etraj[t] = stab;
                     int baseOff = (b * seqLen + t) * modelDim + hOff;
                     int gOff = (b * seqLen + t) * numHeads + h;
                     T iv = I[gOff]; if (ops.GreaterThan(iv, clamp)) iv = clamp;
                     T f = F[gOff];
+                    stab = ops.GreaterThan(iv, ops.Multiply(f, stab)) ? iv : ops.Multiply(f, stab); // exp(m_t) of the official stabilized form
                     for (int di = 0; di < headDim; di++)
                     {
                         n[di] = ops.Add(ops.Multiply(f, n[di]), ops.Multiply(iv, ops.Multiply(K[baseOff + di], kappa)));
@@ -474,6 +502,7 @@ public partial class CpuEngine
 
                 for (int i = 0; i < hh; i++) dC[i] = zero;
                 for (int di = 0; di < headDim; di++) dN[di] = zero;
+                T gE = zero;
                 for (int t = seqLen - 1; t >= 0; t--)
                 {
                     int baseOff = (b * seqLen + t) * modelDim + hOff;
@@ -500,6 +529,8 @@ public partial class CpuEngine
                     T absnq = ops.Abs(nq);
                     bool over = ops.GreaterThan(absnq, one);
                     T nf = over ? absnq : one;
+                    T ePrev = etraj[t];
+                    nf = ops.Add(nf, ops.Multiply(eps, ops.GreaterThan(iv, ops.Multiply(f, ePrev)) ? iv : ops.Multiply(f, ePrev)));
                     T dNfSign = over ? (ops.GreaterThan(nq, zero) ? one : ops.FromDouble(-1.0)) : zero;
                     T invNf = ops.Divide(one, nf);
                     T negInvNf2 = ops.Negate(ops.Divide(one, ops.Multiply(nf, nf)));
@@ -533,6 +564,9 @@ public partial class CpuEngine
                     for (int i = 0; i < hh; i++) dCp[i] = zero;
                     for (int di = 0; di < headDim; di++) dNp[di] = zero;
                     T dF_acc = zero, dI_acc = zero;
+                    T gE_t = ops.Add(gE, ops.Multiply(eps, dnf)); // d(loss)/d(exp(m_t)) through the eps * exp(m_t) normalizer term
+                    if (!ops.GreaterThan(iv, ops.Multiply(f, ePrev))) { dF_acc = ops.Add(dF_acc, ops.Multiply(gE_t, ePrev)); gE = ops.Multiply(gE_t, f); }
+                    else { dI_acc = ops.Add(dI_acc, gE_t); gE = zero; }
                     for (int di = 0; di < headDim; di++)
                     {
                         int srow = di * headDim;
@@ -579,6 +613,7 @@ public partial class CpuEngine
                 pool.Return(dKS, clear);
                 pool.Return(dCp, clear);
                 pool.Return(dNp, clear);
+                pool.Return(etraj, clear);
             }
         });
     }
@@ -657,7 +692,8 @@ public partial class CpuEngine
             e => XLstmScanComposite(e, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], numHeads));
 
     // The mLSTM recurrence as recorded ops (see XLstmScanForward). The input gate's clamp and the normaliser's
-    // max(|n·q|, 1) select their branch through constant masks read from the values, as their derivatives do.
+    // max(|n·q|, 1) and the stabilizer's max(f E, i) select their branch through constant masks read from the values,
+    // as their derivatives do.
     private static Tensor<T> XLstmScanComposite<T>(IEngine e, Tensor<T> qProj, Tensor<T> kProj, Tensor<T> vProj,
         Tensor<T> iGate, Tensor<T> fGate, Tensor<T> oGate, int numHeads)
     {
@@ -665,6 +701,7 @@ public partial class CpuEngine
         double kappa = 1.0 / Math.Sqrt(headDim);
         Tensor<T> cell = RecordedOps<T>.Zeros(batch, numHeads, headDim, headDim);
         Tensor<T> norm = RecordedOps<T>.Zeros(batch, numHeads, headDim);
+        Tensor<T> stab = RecordedOps<T>.Zeros(batch, numHeads, 1);
         Tensor<T> Vec(Tensor<T> x, int t) => RecordedOps<T>.R(e, RecordedOps<T>.At(e, x, 1, t), batch, numHeads, headDim);
         Tensor<T> Gate(Tensor<T> x, int t) => RecordedOps<T>.R(e, RecordedOps<T>.At(e, x, 1, t), batch, numHeads, 1);
         var ys = new List<Tensor<T>>(seqLen);
@@ -678,6 +715,10 @@ public partial class CpuEngine
             var o = Gate(oGate, t);
             var kS = RecordedOps<T>.Scale(e, Vec(kProj, t), kappa);
             var q = Vec(qProj, t);
+            var decayed = RecordedOps<T>.Mul(e, f, stab);
+            var gap = RecordedOps<T>.Sub(e, decayed, i);
+            stab = e.TensorAdd(RecordedOps<T>.Mul(e, decayed, RecordedOps<T>.Constant(gap, v => v >= 0 ? 1.0 : 0.0)),
+                RecordedOps<T>.Mul(e, i, RecordedOps<T>.Constant(gap, v => v >= 0 ? 0.0 : 1.0)));
             norm = e.TensorAdd(RecordedOps<T>.Mul(e, f, norm), RecordedOps<T>.Mul(e, i, kS));
             var write = RecordedOps<T>.Mul(e,
                 RecordedOps<T>.R(e, Vec(vProj, t), batch, numHeads, headDim, 1), RecordedOps<T>.R(e, kS, batch, numHeads, 1, headDim));
@@ -687,7 +728,7 @@ public partial class CpuEngine
             var nq = RecordedOps<T>.Sum(e, e.TensorMultiply(norm, q), 2, keep: true);                     // [B, H, 1]
             var sign = RecordedOps<T>.Constant(nq, v => Math.Abs(v) >= 1.0 ? (v < 0 ? -1.0 : 1.0) : 0.0);
             var floor = RecordedOps<T>.Constant(nq, v => Math.Abs(v) >= 1.0 ? 0.0 : 1.0);
-            var nf = e.TensorAdd(e.TensorMultiply(nq, sign), floor);
+            var nf = e.TensorAdd(e.TensorAdd(e.TensorMultiply(nq, sign), floor), RecordedOps<T>.Scale(e, stab, XLstmNormalizerEpsilon));
             var num = RecordedOps<T>.Sum(e, RecordedOps<T>.Mul(e, cell, RecordedOps<T>.R(e, q, batch, numHeads, 1, headDim)), 3, keep: false);
             var h = RecordedOps<T>.Div(e, RecordedOps<T>.Mul(e, o, num), nf);
             ys.Add(RecordedOps<T>.R(e, h, batch, modelDim));

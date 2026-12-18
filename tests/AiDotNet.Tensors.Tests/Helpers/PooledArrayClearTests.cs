@@ -69,12 +69,12 @@ public class PooledArrayClearTests : IDisposable
     public void ContainsReferences_ReflectionFallback_SeesReferencesInsideStructs()
     {
         var visiting = new System.Collections.Generic.HashSet<Type>();
-        Assert.True(PooledArrayReferences.Compute(typeof(LinearAlgebra.Octonion<LinearAlgebra.Multivector<double>>), visiting));
-        Assert.True(PooledArrayReferences.Compute(typeof(LinearAlgebra.Complex<LinearAlgebra.Multivector<double>>), visiting));
+        Assert.True(PooledArrayReferences.Compute(typeof(global::AiDotNet.Tensors.LinearAlgebra.Octonion<global::AiDotNet.Tensors.LinearAlgebra.Multivector<double>>), visiting));
+        Assert.True(PooledArrayReferences.Compute(typeof(global::AiDotNet.Tensors.LinearAlgebra.Complex<global::AiDotNet.Tensors.LinearAlgebra.Multivector<double>>), visiting));
         Assert.True(PooledArrayReferences.Compute(typeof(string), visiting));
         Assert.False(PooledArrayReferences.Compute(typeof(double), visiting));
         // Complex<T> and Octonion<T> hold their INumericOperations instance, so they contain references for every T.
-        Assert.True(PooledArrayReferences.Compute(typeof(LinearAlgebra.Complex<float>), visiting));
+        Assert.True(PooledArrayReferences.Compute(typeof(global::AiDotNet.Tensors.LinearAlgebra.Complex<float>), visiting));
         Assert.True(PooledArrayReferences.Compute(typeof(System.Collections.Generic.KeyValuePair<int, string>), visiting));
         Assert.False(PooledArrayReferences.Compute(typeof(System.Collections.Generic.KeyValuePair<int, double>), visiting));
         Assert.False(PooledArrayReferences.Compute(typeof(DateTime), visiting));
@@ -83,7 +83,7 @@ public class PooledArrayClearTests : IDisposable
     [Fact]
     public void ContainsReferences_CachedPerType_MatchesReflectionFallback()
     {
-        Assert.True(PooledArrayReferences<LinearAlgebra.Octonion<LinearAlgebra.Multivector<double>>>.ContainsReferences);
+        Assert.True(PooledArrayReferences<global::AiDotNet.Tensors.LinearAlgebra.Octonion<global::AiDotNet.Tensors.LinearAlgebra.Multivector<double>>>.ContainsReferences);
         Assert.True(PooledArrayReferences<object>.ContainsReferences);
         Assert.False(PooledArrayReferences<System.Collections.Generic.KeyValuePair<long, double>>.ContainsReferences);
         Assert.False(PooledArrayReferences<float>.ContainsReferences);
