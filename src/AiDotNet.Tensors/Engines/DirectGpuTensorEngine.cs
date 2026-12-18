@@ -28563,17 +28563,39 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             }
             else
             {
-                // Eager/inference path (unchanged): permute on GPU, download directly into output's array.
+                // Eager/inference path: permute on GPU into the output's own device buffer when it already has one,
+                // else register the download on the output's live host array. A device-resident output has no live
+                // host array: LeaseArray handed back a ToArray snapshot, so the result was downloaded into that copy
+                // and the output kept its old values. Such an output takes the host strided copy instead.
+                bool deferredOutput = IsUnboundDeferredHostDestination(output, output.Length);
+                bool boundDeferredOutput = !deferredOutput && IsBoundDeferredHostDestination(output, output.Length, backend);
+                T[] dst = null!;
+                if (!deferredOutput && !boundDeferredOutput
+                    && !TryGetSimpleCpuDestinationArray(output, output.Length, out dst))
+                {
+                    base.TensorPermuteInto(output, tensor, axes);
+                    return;
+                }
                 using var bufIn = GetOrAllocateBuffer(backend, tensor);
+                if (boundDeferredOutput && !ReferenceEquals(bufIn.Buffer, output._gpuBuffer)
+                    && IsBoundDeferredHostDestination(output, output.Length, backend))
+                {
+                    backend.Permute(bufIn.Buffer, output._gpuBuffer!, tensor.Shape._dims, axes);
+                    RebindDeferredHostResult(backend, output);
+                    return;
+                }
+                if (boundDeferredOutput && !TryGetSimpleCpuDestinationArray(output, output.Length, out dst))
+                {
+                    base.TensorPermuteInto(output, tensor, axes);
+                    return;
+                }
                 var bufOut = AllocateOutputBuffer(backend, tensor.Length);
                 backend.Permute(bufIn.Buffer, bufOut.Buffer, tensor.Shape._dims, axes);
-                if (IsUnboundDeferredHostDestination(output, output.Length))
+                if (deferredOutput)
                 {
                     BindDeferredHostResult(backend, bufOut, output);
                     return;
                 }
-                using var dstLease = output.LeaseArray();
-                var dst = dstLease.Array;
                 DownloadGpuBufferInto(backend, bufOut, output, dst, output.Length);
             }
         }
