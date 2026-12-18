@@ -9086,11 +9086,25 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         // Chunks of rows, about four per thread: a delegate call per row cost more than a short row's sum. The loop
         // lives in a static method so its arrays are locals (a closure's captured fields kept the JIT from hoisting).
+        // Fewer long rows than threads: split each row into the tree's fixed segments across threads instead (the same
+        // bits, as the segments depend only on the length).
+        if (rows < CpuParallelSettings.MaxDegreeOfParallelism && cols >= 2 * Simd.SimdKernels.FixedTreeSegment)
+        {
+            SumLongRows(src, dst, rows, cols);
+            return;
+        }
         int chunks = WorkChunks(rows, (long)rows * cols);
         if (chunks <= 1) { SumRows(src, dst, cols, 0, rows); return; }
         int perChunk = (rows + chunks - 1) / chunks;
         CpuParallelSettings.ParallelForOrSerial(0, chunks, (long)rows * cols,
             chunk => SumRows(src, dst, cols, chunk * perChunk, Math.Min(rows, (chunk + 1) * perChunk)), deterministicSafe: true);
+    }
+
+    private static unsafe void SumLongRows(float[] src, float[] dst, int rows, int cols)
+    {
+        fixed (float* pSrc = src)
+            for (int r = 0; r < rows; r++)
+                dst[r] = Simd.SimdKernels.FixedTreeSumParallel(pSrc + (long)r * cols, cols);
     }
 
     private static unsafe void SumRows(float[] src, float[] dst, int cols, int r0, int r1)
