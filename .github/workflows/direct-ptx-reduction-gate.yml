@@ -32,6 +32,11 @@ env:
   NVDISASM_VERSION: '13.3.29'
   NVDISASM_SHA256: '95b7f617ea11bb983a7150827a14ff4488cba10f0171fa8ae2e845bd58823456'
 
+# Least privilege: these jobs only read the repository. When ci.yml calls this workflow its own
+# grant is already contents: read; this also covers a direct workflow_dispatch run.
+permissions:
+  contents: read
+
 jobs:
   offline-cubin-and-sass:
     runs-on: ubuntu-latest

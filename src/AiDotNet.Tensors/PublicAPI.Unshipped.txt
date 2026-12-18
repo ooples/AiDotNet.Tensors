@@ -2426,6 +2426,8 @@ static AiDotNet.Tensors.Licensing.LicensingOptions.LicenseKey.get -> string?
 static AiDotNet.Tensors.Licensing.LicensingOptions.LicenseKey.set -> void
 static AiDotNet.Tensors.Licensing.LicensingOptions.LicenseScope.get -> string?
 static AiDotNet.Tensors.Licensing.LicensingOptions.LicenseScope.set -> void
+static AiDotNet.Tensors.Licensing.LicensingOptions.OfflineOnly.get -> bool
+static AiDotNet.Tensors.Licensing.LicensingOptions.OfflineOnly.set -> void
 static AiDotNet.Tensors.Licensing.LicensingOptions.LicenseToken.get -> string?
 static AiDotNet.Tensors.Licensing.LicensingOptions.LicenseToken.set -> void
 AiDotNet.Tensors.Engines.DirectGpu.GpuGemmImplementation

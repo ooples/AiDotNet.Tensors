@@ -46,6 +46,11 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: true
   DOTNET_NOLOGO: true
 
+# Least privilege: these jobs only read the repository. When ci.yml calls this workflow its own
+# grant is already contents: read; this also covers a direct workflow_dispatch run.
+permissions:
+  contents: read
+
 jobs:
   gemm-bench:
     if: ${{ !startsWith(github.head_ref, 'release-please--') }}
