@@ -46,10 +46,15 @@ internal sealed class PersistentParallelExecutor
     private static readonly int _mresSpinCount = CpuParallelOptions.SpinCountOption.Consume("the CPU worker pool");
 
     private readonly int _numWorkers;
+    private int _spawnedWorkers;
 
-    /// <summary>Parked worker threads in the pool (a dispatch's participants are at most this plus the caller).</summary>
+    /// <summary>Maximum worker thread slots in the pool (a dispatch's participants are at most this plus the caller).</summary>
     internal int WorkerCount => _numWorkers;
-    private readonly Thread[] _workers;
+
+    /// <summary>Worker threads actually spawned so far (workers are created lazily up to the widest dispatch).</summary>
+    internal int SpawnedWorkerCount => Volatile.Read(ref _spawnedWorkers);
+
+    private readonly Thread?[] _workers;
 
     // Per-worker signaling: workers wait on these to receive work
     private readonly ManualResetEventSlim[] _workReady;
@@ -315,6 +320,37 @@ internal sealed class PersistentParallelExecutor
     /// dispatch's chunks, and their late completions would count against the next dispatch. So every worker is still
     /// woken, and the interrupt is returned for the caller to report once the dispatch has drained.
     /// </summary>
+    private sealed class WorkerStartState
+    {
+        private readonly PersistentParallelExecutor _executor;
+        private readonly int _slot;
+        public WorkerStartState(PersistentParallelExecutor executor, int slot) { _executor = executor; _slot = slot; }
+        public void Run() => _executor.WorkerLoop(_slot);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void EnsureWorkerStarted(int slot)
+    {
+        if (_workers[slot] is null)
+            StartWorkerSlow(slot);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void StartWorkerSlow(int slot)
+    {
+        if (_workers[slot] is not null)
+            return;
+        var start = new WorkerStartState(this, slot);
+        var thread = new Thread(start.Run)
+        {
+            IsBackground = true,
+            Name = $"AiDotNet-Worker-{slot}"
+        };
+        _workers[slot] = thread;
+        Interlocked.Increment(ref _spawnedWorkers);
+        DetachedContext.Start(thread);
+    }
+
     private ThreadInterruptedException? WakeWorkers(int count)
     {
         ThreadInterruptedException? interrupted = null;
@@ -322,6 +358,7 @@ internal sealed class PersistentParallelExecutor
         {
             try
             {
+                EnsureWorkerStarted(i);
                 TestBeforeWake?.Invoke(i);
                 _workReady[i].Set();
             }
@@ -339,40 +376,27 @@ internal sealed class PersistentParallelExecutor
 
     [MethodImpl(Hot)]
     private PersistentParallelExecutor()
+        : this(Math.Max(1, Math.Min(Environment.ProcessorCount - 1, 32)))
     {
-        // Size the parked pool to the MACHINE width (cores-1, ceiling 32), NOT
-        // CpuParallelSettings.WorkerPoolThreads. WorkerPoolThreads folds in the CURRENT
-        // MaxDegreeOfParallelism, and this pool initializes exactly once — so a transient
-        // low MaxDoP at the first dispatch (a DOP-pinned warmup/probe, or a consumer that
-        // lowers MaxDoP before its first parallel op) would PERMANENTLY cap the pool and
-        // kill many-core scaling for the process's life (a singleton-init pitfall we avoid
-        // by sizing to machine width here). Per-dispatch concurrency is bounded per call below
-        // (effWorkers honors the current MaxDegreeOfParallelism), so a machine-width parked
-        // pool honors MaxDoP per op without the permanent cap; parked workers cost no CPU.
-        const int ceiling = 32;
-        _numWorkers = Math.Max(1, Math.Min(Environment.ProcessorCount - 1, ceiling));
-        _workers = new Thread[_numWorkers];
+    }
+
+    internal PersistentParallelExecutor(int maxWorkers)
+    {
+        // Reserve pool capacity to the machine width (cores-1, ceiling 32), NOT
+        // CpuParallelSettings.WorkerPoolThreads, so a transient low MaxDoP on first dispatch
+        // never permanently caps the pool. Worker OS threads are spawned LAZILY inside
+        // EnsureWorkerStarted when WakeWorkers first needs each slot, so a process configured
+        // with MaxDegreeOfParallelism = 8 never spawns or holds more than 7 worker threads
+        // (and MaxDegreeOfParallelism = 1 spawns 0).
+        _numWorkers = Math.Max(1, maxWorkers);
+        _workers = new Thread?[_numWorkers];
         _workReady = new ManualResetEventSlim[_numWorkers];
         _parked = new int[_numWorkers];
 
         for (int i = 0; i < _numWorkers; i++)
         {
-            // spinCount 2047 (the ManualResetEventSlim max): keep workers busy-
-            // spinning before they park, so back-to-back small GEMMs (inference)
-            // find them already hot — no kernel wake per Execute. #475: the
-            // default low spin count made each dispatch pay ~µs wake latency per
-            // worker, which dominates sub-millisecond tile work (1.1-1.7× scaling).
-            // libtorch/OpenMP busy-wait for the same reason. Workers still PARK
-            // after the spin window when the workload truly ends.
             _workReady[i] = new ManualResetEventSlim(false, spinCount: _mresSpinCount);
             _parked[i] = 1;
-            int workerSlot = i;
-            _workers[i] = new Thread(() => WorkerLoop(workerSlot))
-            {
-                IsBackground = true,
-                Name = $"AiDotNet-Worker-{i}"
-            };
-            DetachedContext.Start(_workers[i]);
         }
     }
 
@@ -412,7 +436,11 @@ internal sealed class PersistentParallelExecutor
     // with 200 ms; a [32768, 64] LayerNorm 189-389 µs against 68-100 µs. (An earlier A/B ran inside a
     // process that also hosted libtorch, whose own 64 spinning OpenMP threads competed with ours and
     // made the long window look worse.) Workers yield their core periodically while spinning.
-    internal const long DefaultWarmWindowMicros = 200_000;
+    // Default 5 ms: still bridges 1-5 ms inter-op gaps without OS wake latency while cutting
+    // idle busy-spin burn by 40x vs the previous 200 ms window when a host mixes tensor ops with
+    // I/O or concurrent processes. Settable via CpuParallelSettings.WorkerSpinTime or
+    // AIDOTNET_PPE_WARMWINDOW_US.
+    internal const long DefaultWarmWindowMicros = 5_000;
 
     private static long _warmWindowTicks = ComputeWarmWindowTicks();
 
@@ -856,7 +884,8 @@ internal sealed class PersistentParallelExecutor
             // Only a slot the last dispatch actually used keeps warm: dispatches of a hot loop wake the same
             // first slots, and a slot outside them would spin for a wake-up that is not coming.
             int lastWorkers = System.Threading.Volatile.Read(ref _lastWorkersNeeded);
-            if (warm > 0 && slot < lastWorkers && TeamLeavesWarmRoom(lastWorkers) && !_workReady[slot].IsSet)
+            int allowedWorkers = Math.Max(0, CpuParallelSettings.MaxDegreeOfParallelism - 1);
+            if (warm > 0 && slot < lastWorkers && slot < allowedWorkers && TeamLeavesWarmRoom(lastWorkers) && !_workReady[slot].IsSet)
             {
                 int spins = 0;
                 // When this slot was first seen left out of the team (0 = it is in the team). The grace period runs
@@ -881,6 +910,8 @@ internal sealed class PersistentParallelExecutor
                         // costs a hot worker its responsiveness.
                         System.Threading.Thread.Yield();
                         if (System.Diagnostics.Stopwatch.GetTimestamp() - System.Threading.Volatile.Read(ref _lastDispatchTicks) >= warm)
+                            break;
+                        if (slot >= Math.Max(0, CpuParallelSettings.MaxDegreeOfParallelism - 1))
                             break;
                         // A stream of smaller dispatches keeps the pool recent but no longer wakes this slot (or no
                         // longer leaves the team room to spin): once that has lasted s_leftOutTicks, park rather than
@@ -1155,6 +1186,7 @@ internal sealed class PersistentParallelExecutor
         // their own chunks, retaining the nested-dispatch and exception behavior of a pool job.
         if (maxDop == 1 || CpuParallelSettings.MaxDegreeOfParallelism <= 1)
         {
+            System.Threading.Volatile.Write(ref _lastWorkersNeeded, 0);
             RunSerialChunksAsExecuting(numChunks, action);
             return;
         }

@@ -454,21 +454,29 @@ internal static class ResultBufferTracker
         int shift = GetBackoff(key);
         if (IssuedSinceCollect(bytes) < (CollectBudgetBytes << shift)) return null;
 
-        // Gen 1 when gen 0 cannot free what is pending: this size freed nothing last time, or a collection's worth of
-        // tracked owners already sit in gen 1. A collection runs inside an op, so the results still in flight (the op's
-        // inputs, the caller's partial results) survive it and are promoted, and a gen-0 collection never frees them
-        // even once they die. Counting them keeps them from piling up until a natural gen-2: with no other garbage, a
-        // five-op chain over 4 MB results held 700 MB tracked between gen-2s, a third of its results fresh. Never
-        // gen 2: a full collection costs too much in a large heap (an inference loop whose results all escaped paid
-        // 0.35 ms per call that way) and the GC runs gen 2 on its own schedule anyway.
-        GC.Collect(shift > 0 || PromotedOwnerBytes() >= CollectBudgetBytes ? 1 : 0, GCCollectionMode.Forced, blocking: true);
-        Interlocked.Increment(ref InducedCollections);
-        Volatile.Write(ref s_lastGen0, GC.CollectionCount(0));
-        Interlocked.Exchange(ref s_issuedSinceCollect, 0);
-        array = TakeFreeOnce<T>(length);
-        SetBackoff(key, array is not null ? 0 : Math.Min(5, shift + 1));
-        TrimFree();
-        return array;
+        if (Interlocked.CompareExchange(ref s_collectInProgress, 1, 0) != 0) return null;
+        try
+        {
+            // Gen 1 when gen 0 cannot free what is pending: this size freed nothing last time, or a collection's worth of
+            // tracked owners already sit in gen 1. A collection runs inside an op, so the results still in flight (the op's
+            // inputs, the caller's partial results) survive it and are promoted, and a gen-0 collection never frees them
+            // even once they die. Counting them keeps them from piling up until a natural gen-2: with no other garbage, a
+            // five-op chain over 4 MB results held 700 MB tracked between gen-2s, a third of its results fresh. Never
+            // gen 2: a full collection costs too much in a large heap (an inference loop whose results all escaped paid
+            // 0.35 ms per call that way) and the GC runs gen 2 on its own schedule anyway.
+            GC.Collect(shift > 0 || PromotedOwnerBytes() >= CollectBudgetBytes ? 1 : 0, GCCollectionMode.Forced, blocking: true);
+            Interlocked.Increment(ref InducedCollections);
+            Volatile.Write(ref s_lastGen0, GC.CollectionCount(0));
+            Interlocked.Exchange(ref s_issuedSinceCollect, 0);
+            array = TakeFreeOnce<T>(length);
+            SetBackoff(key, array is not null ? 0 : Math.Min(5, shift + 1));
+            TrimFree();
+            return array;
+        }
+        finally
+        {
+            Volatile.Write(ref s_collectInProgress, 0);
+        }
     }
 
     /// <summary>
@@ -559,6 +567,7 @@ internal static class ResultBufferTracker
     /// </summary>
     private static long TrimFree(long cap)
     {
+        if (Interlocked.Read(ref s_trackedBytes) <= cap) return 0;
         long released = 0;
         lock (s_lock)
         {
@@ -618,6 +627,19 @@ internal static class ResultBufferTracker
     /// found the lock busy is not counted; the next gen-2 collection trims instead.
     /// </summary>
     internal static long Gen2Trims;
+
+    /// <summary>
+    /// Gen-2 trim checks skipped on the lock-free fast path (nothing tracked, total tracked bytes within
+    /// <see cref="FreeCapBytes"/>, already trimmed for this gen-2 generation, or another trim already active).
+    /// </summary>
+    internal static long Gen2TrimFastSkips;
+
+    private static int s_collectInProgress;
+    private static int s_trimInProgress;
+    private static int s_lastTrimGen2 = -1;
+    private static long s_lastTrimTicks;
+    private static long s_lastTrimCapBytes = long.MaxValue;
+    private static readonly long s_minGen2TrimIntervalTicks = System.Diagnostics.Stopwatch.Frequency / 10; // 100 ms
 
     /// <summary>
     /// Drops every free tracked array (see <see cref="FreeBytes"/>), so the GC can reclaim it; arrays of live results
@@ -700,18 +722,62 @@ internal static class ResultBufferTracker
     /// </summary>
     internal static bool OnGen2Collection()
     {
-        if (Volatile.Read(ref s_count) == 0) return true;
-        if (!Monitor.TryEnter(s_lock)) return false;
+        if (Volatile.Read(ref s_count) == 0)
+        {
+            Interlocked.Increment(ref Gen2TrimFastSkips);
+            return true;
+        }
+        long cap = FreeCapBytes;
+        long tracked = Interlocked.Read(ref s_trackedBytes);
+        if (tracked <= cap)
+        {
+            Interlocked.Increment(ref Gen2TrimFastSkips);
+            return true;
+        }
+        int gen2 = GC.CollectionCount(2);
+        long lastCap = Interlocked.Read(ref s_lastTrimCapBytes);
+        if (gen2 == Volatile.Read(ref s_lastTrimGen2) && cap >= lastCap)
+        {
+            Interlocked.Increment(ref Gen2TrimFastSkips);
+            return true;
+        }
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        long lastTicks = Interlocked.Read(ref s_lastTrimTicks);
+        // Throttle rapid back-to-back gen-2 bursts unless FreeCapBytes was lowered or tracked bytes
+        // exceed 2x the cap (so explicit cap drops in tests and real memory spikes trim immediately).
+        bool capLowered = cap < lastCap;
+        bool overDoubleCap = cap <= long.MaxValue / 2 && tracked > cap * 2;
+        if (!capLowered && !overDoubleCap && lastTicks != 0 && nowTicks - lastTicks < s_minGen2TrimIntervalTicks)
+        {
+            Interlocked.Increment(ref Gen2TrimFastSkips);
+            return false;
+        }
+        if (Interlocked.CompareExchange(ref s_trimInProgress, 1, 0) != 0)
+        {
+            Interlocked.Increment(ref Gen2TrimFastSkips);
+            return false;
+        }
         try
         {
-            TrimFree(FreeCapBytes);
+            if (!Monitor.TryEnter(s_lock)) return false;
+            try
+            {
+                TrimFree(cap);
+            }
+            finally
+            {
+                Monitor.Exit(s_lock);
+            }
+            Volatile.Write(ref s_lastTrimGen2, gen2);
+            Interlocked.Exchange(ref s_lastTrimTicks, nowTicks);
+            Interlocked.Exchange(ref s_lastTrimCapBytes, cap);
+            Interlocked.Increment(ref Gen2Trims);
+            return true;
         }
         finally
         {
-            Monitor.Exit(s_lock);
+            Volatile.Write(ref s_trimInProgress, 0);
         }
-        Interlocked.Increment(ref Gen2Trims);
-        return true;
     }
 
     private static void RemoveLocked(Entry entry)
