@@ -113,10 +113,39 @@ internal static partial class SimdGemm
         Span<float> c,
         int m, int k, int n)
     {
-        float[] input = a.ToArray();
-        var output = new float[c.Length];
-        SgemmWithInt8RowScaledCachedB(input, bInt8, rowScales, output, m, k, n);
-        output.AsSpan().CopyTo(c);
+        if (bInt8 is null) throw new ArgumentNullException(nameof(bInt8));
+        if (m < 0) throw new ArgumentOutOfRangeException(nameof(m), m, "m must be non-negative.");
+        if (k < 0) throw new ArgumentOutOfRangeException(nameof(k), k, "k must be non-negative.");
+        if (n < 0) throw new ArgumentOutOfRangeException(nameof(n), n, "n must be non-negative.");
+        if (rowScales.Length < n)
+            throw new ArgumentException($"rowScales.Length ({rowScales.Length}) must be >= n ({n}).", nameof(rowScales));
+        if ((long)bInt8.Length < (long)n * k)
+            throw new ArgumentException($"bInt8.Length ({bInt8.Length}) must be >= n*k ({(long)n * k}) for the [n, k] layout.", nameof(bInt8));
+        if (m == 0 || n == 0 || k == 0) { c.Clear(); return; }
+        long mk = (long)m * k;
+        long mn = (long)m * n;
+        if (a.Length < mk)
+            throw new ArgumentException($"a.Length ({a.Length}) must be >= m*k ({mk}).", nameof(a));
+        if (c.Length < mn)
+            throw new ArgumentException($"c.Length ({c.Length}) must be >= m*n ({mn}).", nameof(c));
+
+        int aLen = checked((int)mk);
+        int cLen = checked((int)mn);
+        var pool = System.Buffers.ArrayPool<float>.Shared;
+        float[] input = pool.Rent(aLen);
+        float[] output = pool.Rent(cLen);
+        try
+        {
+            a.Slice(0, aLen).CopyTo(input);
+            SgemmWithInt8RowScaledCachedB(input, bInt8, rowScales, output, m, k, n);
+            output.AsSpan(0, cLen).CopyTo(c);
+            if (c.Length > cLen) c.Slice(cLen).Clear();
+        }
+        finally
+        {
+            pool.Return(input);
+            pool.Return(output);
+        }
     }
 
     /// <summary>
