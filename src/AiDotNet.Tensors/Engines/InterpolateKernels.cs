@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Buffers;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -65,6 +66,17 @@ internal static class InterpolateKernels
         public int[][] Lo = Array.Empty<int[]>();
         public int[][] Hi = Array.Empty<int[]>();
         public double[][] Frac = Array.Empty<double[]>();
+
+        public void Return()
+        {
+            for (int i = 0; i < Lo.Length; i++)
+            {
+                if (Lo[i].Length > 0) ArrayPool<int>.Shared.Return(Lo[i]);
+                if (Hi[i].Length > 0) ArrayPool<int>.Shared.Return(Hi[i]);
+            }
+            for (int i = 0; i < Frac.Length; i++)
+                if (Frac[i].Length > 0) ArrayPool<double>.Shared.Return(Frac[i]);
+        }
     }
 
     /// <summary>True for the modes these kernels cover.</summary>
@@ -80,11 +92,18 @@ internal static class InterpolateKernels
         if (src is null || dst is null) return false;
 
         var tables = Build(source._shape, output._shape, mode, alignCorners);
-        int planes = source._shape[0] * source._shape[1];
-        if (src is float[] fs && dst is float[] fd) Forward(fs, srcBase, fd, dstBase, planes, tables, default(FloatConverter));
-        else if (src is double[] ds && dst is double[] dd) Forward(ds, srcBase, dd, dstBase, planes, tables, default(DoubleConverter));
-        else Forward(src, srcBase, dst, dstBase, planes, tables, new GenericConverter<T>(MathHelper.GetNumericOperations<T>()));
-        return true;
+        try
+        {
+            int planes = source._shape[0] * source._shape[1];
+            if (src is float[] fs && dst is float[] fd) Forward(fs, srcBase, fd, dstBase, planes, tables, default(FloatConverter));
+            else if (src is double[] ds && dst is double[] dd) Forward(ds, srcBase, dd, dstBase, planes, tables, default(DoubleConverter));
+            else Forward(src, srcBase, dst, dstBase, planes, tables, new GenericConverter<T>(MathHelper.GetNumericOperations<T>()));
+            return true;
+        }
+        finally
+        {
+            tables.Return();
+        }
     }
 
     /// <summary>The gradient of <see cref="TryForward{T}"/> with respect to its input; null when either tensor has no CPU array.</summary>
@@ -97,30 +116,37 @@ internal static class InterpolateKernels
         if (gout is null || gin is null) return null;
 
         var tables = Build(input._shape, gradient._shape, mode, alignCorners);
-        int planes = input._shape[0] * input._shape[1];
-        if (gout is float[] fo && gin is float[] fi) Backward(fo, goutBase, fi, ginBase, planes, tables, default(FloatConverter));
-        else if (gout is double[] dout && gin is double[] din) Backward(dout, goutBase, din, ginBase, planes, tables, default(DoubleConverter));
-        else Backward(gout, goutBase, gin, ginBase, planes, tables, new GenericConverter<T>(MathHelper.GetNumericOperations<T>()));
-        return gradInput;
+        try
+        {
+            int planes = input._shape[0] * input._shape[1];
+            if (gout is float[] fo && gin is float[] fi) Backward(fo, goutBase, fi, ginBase, planes, tables, default(FloatConverter));
+            else if (gout is double[] dout && gin is double[] din) Backward(dout, goutBase, din, ginBase, planes, tables, default(DoubleConverter));
+            else Backward(gout, goutBase, gin, ginBase, planes, tables, new GenericConverter<T>(MathHelper.GetNumericOperations<T>()));
+            return gradInput;
+        }
+        finally
+        {
+            tables.Return();
+        }
     }
 
     private static Tables Build(int[] srcShape, int[] dstShape, InterpolateMode mode, bool alignCorners)
     {
         int spatial = srcShape.Length - 2;
+        bool nearest = mode == InterpolateMode.Nearest;
         var t = new Tables
         {
             Spatial = spatial,
             DstDims = new int[spatial],
             Lo = new int[spatial][],
             Hi = new int[spatial][],
-            Frac = new double[spatial][],
+            Frac = nearest ? Array.Empty<double[]>() : new double[spatial][],
             SrcPlane = 1,
             DstPlane = 1,
         };
-        var srcStride = new int[spatial];
+        Span<int> srcStride = stackalloc int[spatial];
         srcStride[spatial - 1] = 1;
         for (int i = spatial - 2; i >= 0; i--) srcStride[i] = srcStride[i + 1] * srcShape[3 + i];
-        bool nearest = mode == InterpolateMode.Nearest;
 
         for (int i = 0; i < spatial; i++)
         {
@@ -128,9 +154,9 @@ internal static class InterpolateKernels
             t.DstDims[i] = dst;
             t.SrcPlane *= src;
             t.DstPlane *= dst;
-            var lo = t.Lo[i] = new int[dst];
-            var hi = t.Hi[i] = new int[dst];
-            var frac = t.Frac[i] = new double[dst];
+            var lo = t.Lo[i] = ArrayPool<int>.Shared.Rent(dst);
+            var hi = t.Hi[i] = ArrayPool<int>.Shared.Rent(dst);
+            var frac = nearest ? Array.Empty<double>() : (t.Frac[i] = ArrayPool<double>.Shared.Rent(dst));
             for (int d = 0; d < dst; d++)
             {
                 if (nearest)
@@ -167,6 +193,53 @@ internal static class InterpolateKernels
         where TConv : struct, IConverter<T>
     {
         bool nearest = t.Frac.Length == 0;
+        if (t.Spatial == 2)
+        {
+            int outH = t.DstDims[0], outW = t.DstDims[1];
+            int[] yLo = t.Lo[0], xLo = t.Lo[1];
+            if (nearest)
+            {
+                CpuParallelSettings.ParallelForOrSerial(0, planes, (long)planes * t.DstPlane, plane =>
+                {
+                    int inBase = srcBase + (plane * t.SrcPlane);
+                    int outBase = dstBase + (plane * t.DstPlane);
+                    for (int y = 0; y < outH; y++)
+                    {
+                        int rowIn = inBase + yLo[y];
+                        int rowOut = outBase + y * outW;
+                        for (int x = 0; x < outW; x++)
+                            dst[rowOut + x] = src[rowIn + xLo[x]];
+                    }
+                }, deterministicSafe: true);
+                return;
+            }
+            int[] yHi = t.Hi[0], xHi = t.Hi[1];
+            double[] yF = t.Frac[0], xF = t.Frac[1];
+            CpuParallelSettings.ParallelForOrSerial(0, planes, (long)planes * t.DstPlane * 4L, plane =>
+            {
+                int inBase = srcBase + (plane * t.SrcPlane);
+                int outBase = dstBase + (plane * t.DstPlane);
+                for (int y = 0; y < outH; y++)
+                {
+                    int r0 = inBase + yLo[y];
+                    int r1 = inBase + yHi[y];
+                    double fy = yF[y], wy0 = 1.0 - fy;
+                    int rowOut = outBase + y * outW;
+                    for (int x = 0; x < outW; x++)
+                    {
+                        int xl = xLo[x], xh = xHi[x];
+                        double fx = xF[x], wx0 = 1.0 - fx;
+                        double acc =
+                            (wy0 * wx0) * conv.ToDouble(src[r0 + xl]) +
+                            (fy * wx0) * conv.ToDouble(src[r1 + xl]) +
+                            (wy0 * fx) * conv.ToDouble(src[r0 + xh]) +
+                            (fy * fx) * conv.ToDouble(src[r1 + xh]);
+                        dst[rowOut + x] = conv.FromDouble(acc);
+                    }
+                }
+            }, deterministicSafe: true);
+            return;
+        }
         int corners = 1 << t.Spatial;
         CpuParallelSettings.ParallelForOrSerial(0, planes, (long)planes * t.DstPlane * (nearest ? 1 : corners), plane =>
         {
@@ -211,6 +284,58 @@ internal static class InterpolateKernels
         where TConv : struct, IConverter<T>
     {
         bool nearest = t.Frac.Length == 0;
+        if (t.Spatial == 2)
+        {
+            int outH = t.DstDims[0], outW = t.DstDims[1];
+            int[] yLo = t.Lo[0], xLo = t.Lo[1];
+            if (nearest)
+            {
+                CpuParallelSettings.ParallelForOrSerial(0, planes, (long)planes * t.DstPlane, plane =>
+                {
+                    int inBase = ginBase + (plane * t.SrcPlane);
+                    int outBase = goutBase + (plane * t.DstPlane);
+                    for (int y = 0; y < outH; y++)
+                    {
+                        int rowIn = inBase + yLo[y];
+                        int rowOut = outBase + y * outW;
+                        for (int x = 0; x < outW; x++)
+                        {
+                            double g = conv.ToDouble(gout[rowOut + x]);
+                            if (g == 0.0) continue;
+                            int off = rowIn + xLo[x];
+                            gin[off] = conv.Add(gin[off], conv.FromDouble(g));
+                        }
+                    }
+                }, deterministicSafe: true);
+                return;
+            }
+            int[] yHi = t.Hi[0], xHi = t.Hi[1];
+            double[] yF = t.Frac[0], xF = t.Frac[1];
+            CpuParallelSettings.ParallelForOrSerial(0, planes, (long)planes * t.DstPlane * 4L, plane =>
+            {
+                int inBase = ginBase + (plane * t.SrcPlane);
+                int outBase = goutBase + (plane * t.DstPlane);
+                for (int y = 0; y < outH; y++)
+                {
+                    int r0 = inBase + yLo[y];
+                    int r1 = inBase + yHi[y];
+                    double fy = yF[y], wy0 = 1.0 - fy;
+                    int rowOut = outBase + y * outW;
+                    for (int x = 0; x < outW; x++)
+                    {
+                        double g = conv.ToDouble(gout[rowOut + x]);
+                        if (g == 0.0) continue;
+                        int xl = xLo[x], xh = xHi[x];
+                        double fx = xF[x], wx0 = 1.0 - fx;
+                        gin[r0 + xl] = conv.Add(gin[r0 + xl], conv.FromDouble(wy0 * wx0 * g));
+                        gin[r1 + xl] = conv.Add(gin[r1 + xl], conv.FromDouble(fy * wx0 * g));
+                        gin[r0 + xh] = conv.Add(gin[r0 + xh], conv.FromDouble(wy0 * fx * g));
+                        gin[r1 + xh] = conv.Add(gin[r1 + xh], conv.FromDouble(fy * fx * g));
+                    }
+                }
+            }, deterministicSafe: true);
+            return;
+        }
         int corners = 1 << t.Spatial;
         CpuParallelSettings.ParallelForOrSerial(0, planes, (long)planes * t.DstPlane * (nearest ? 1 : corners), plane =>
         {

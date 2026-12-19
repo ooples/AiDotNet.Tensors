@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -576,26 +577,29 @@ public static class FlashAttention<T> where T : unmanaged
     {
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
-        var scoreScratch = new float[checked(Br * Bc)];
+        int scoreLen = checked(Br * Bc);
+        var scoreScratch = ArrayPool<float>.Shared.Rent(scoreLen);
         // A strided bias is gathered one tile at a time so the SIMD path retains the same arithmetic.
-        var biasTile = bias is { IsContiguous: false } ? new float[scoreScratch.Length] : null;
-        var mRow = new float[Br];
-        var lRow = new float[Br];
+        var biasTile = bias is { IsContiguous: false } ? ArrayPool<float>.Shared.Rent(scoreLen) : null;
+        var mRow = ArrayPool<float>.Shared.Rent(Br);
+        var lRow = ArrayPool<float>.Shared.Rent(Br);
         // oBlock and sBlockPacked are sized Br × Dv and Br × Bc respectively.
         // sBlockPacked is the score buffer with row stride kLen at the
         // largest tile (Bc); when kLen < Bc we use a fresh per-call
         // packing — see the K-loop body. oBlock is Br × Dv contiguous;
         // when qLen < Br we use the prefix.
-        var oBlock = new float[Br * Dv];
+        var oBlock = ArrayPool<float>.Shared.Rent(checked(Br * Dv));
 
-        fixed (float* pQ = q)
-        fixed (float* pK = k)
-        fixed (float* pV = v)
-        fixed (float* pO = o)
-        fixed (float* pLse = lse)
-        fixed (float* pBias = biasTile is not null ? biasTile.AsSpan() : bias is null ? default(ReadOnlySpan<float>) : bias.ContiguousData.Span)
-        fixed (float* pOBlock = oBlock)
+        try
         {
+            fixed (float* pQ = q)
+            fixed (float* pK = k)
+            fixed (float* pV = v)
+            fixed (float* pO = o)
+            fixed (float* pLse = lse)
+            fixed (float* pBias = biasTile is not null ? biasTile.AsSpan(0, scoreLen) : bias is null ? default(ReadOnlySpan<float>) : bias.ContiguousData.Span)
+            fixed (float* pOBlock = oBlock)
+            {
             for (int b = 0; b < batchProduct; b++)
             {
                 int qBase = b * Sq * headDim;
@@ -764,6 +768,15 @@ public static class FlashAttention<T> where T : unmanaged
                     }
                 }
             }
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(scoreScratch);
+            if (biasTile is not null) ArrayPool<float>.Shared.Return(biasTile);
+            ArrayPool<float>.Shared.Return(mRow);
+            ArrayPool<float>.Shared.Return(lRow);
+            ArrayPool<float>.Shared.Return(oBlock);
         }
     }
 
@@ -850,30 +863,32 @@ public static class FlashAttention<T> where T : unmanaged
     {
         // D_i = row-wise sum(dO * O) across Dv — used in dS. Inner sum
         // is a SIMD dot product (same primitive as the forward Q·K^T).
-        var D = new float[batchProduct * Sq];
-        fixed (float* pdO_pre = dO)
-        fixed (float* pO_pre = o)
-        fixed (float* pD_pre = D)
-        {
-            for (int b = 0; b < batchProduct; b++)
-            {
-                int oBase = b * Sq * Dv;
-                int dBase = b * Sq;
-                for (int i = 0; i < Sq; i++)
-                {
-                    int oRow = oBase + i * Dv;
-                    pD_pre[dBase + i] = FlashAttentionFloatSimd.DotProduct(
-                        pdO_pre + oRow, pO_pre + oRow, Dv);
-                }
-            }
-        }
-
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
-        var sBlock = new float[Br * Bc];
-        var pBlock = new float[Br * Bc];
+        var D = ArrayPool<float>.Shared.Rent(checked(batchProduct * Sq));
+        var sBlock = ArrayPool<float>.Shared.Rent(checked(Br * Bc));
+        var pBlock = ArrayPool<float>.Shared.Rent(checked(Br * Bc));
 
-        fixed (float* pQ = q)
+        try
+        {
+            fixed (float* pdO_pre = dO)
+            fixed (float* pO_pre = o)
+            fixed (float* pD_pre = D)
+            {
+                for (int b = 0; b < batchProduct; b++)
+                {
+                    int oBase = b * Sq * Dv;
+                    int dBase = b * Sq;
+                    for (int i = 0; i < Sq; i++)
+                    {
+                        int oRow = oBase + i * Dv;
+                        pD_pre[dBase + i] = FlashAttentionFloatSimd.DotProduct(
+                            pdO_pre + oRow, pO_pre + oRow, Dv);
+                    }
+                }
+            }
+
+            fixed (float* pQ = q)
         fixed (float* pK = k)
         fixed (float* pV = v)
         fixed (float* pO = o)
@@ -1031,6 +1046,13 @@ public static class FlashAttention<T> where T : unmanaged
                     }
                 }
             }
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(D);
+            ArrayPool<float>.Shared.Return(sBlock);
+            ArrayPool<float>.Shared.Return(pBlock);
         }
     }
 
@@ -1094,10 +1116,12 @@ public static class FlashAttention<T> where T : unmanaged
         // as the original CPU double kernel parallelized over these heads too.
         CpuParallelSettings.ParallelForOrSerial(0, batchProduct, (long)batchProduct * Sq * Sk * headDim, b =>
         {
-            var mRow = new double[Br];
-            var lRow = new double[Br];
-            var oBlock = new double[Br * Dv];
-            var sBlock = new double[Br * Bc];
+            var mRow = ArrayPool<double>.Shared.Rent(Br);
+            var lRow = ArrayPool<double>.Shared.Rent(Br);
+            var oBlock = ArrayPool<double>.Shared.Rent(checked(Br * Dv));
+            var sBlock = ArrayPool<double>.Shared.Rent(checked(Br * Bc));
+            try
+            {
             int qBase = b * Sq * headDim;
             int kBase = b * Sk * headDim;
             int vBase = b * Sk * Dv;
@@ -1207,6 +1231,14 @@ public static class FlashAttention<T> where T : unmanaged
                             : wide[ii * Dv + d].Mean(lRow[ii], dropout.KeepScaleOrOne);
                     lse[lseBase + qStart + ii] = mRow[ii] + Math.Log(lRow[ii] == 0.0 ? 1e-300 : lRow[ii]);
                 }
+            }
+            }
+            finally
+            {
+                ArrayPool<double>.Shared.Return(mRow);
+                ArrayPool<double>.Shared.Return(lRow);
+                ArrayPool<double>.Shared.Return(oBlock);
+                ArrayPool<double>.Shared.Return(sBlock);
             }
         });
     }
@@ -1430,7 +1462,13 @@ public static class FlashAttention<T> where T : unmanaged
         int blockSizeQ, int blockSizeKV, double scale, bool isCausal, int queryOffset,
         int[] prefixShape, int[] biasPrefixStrides, AttentionDropout dropout)
     {
-        var D = new double[batchProduct * Sq];
+        int Br = Math.Min(blockSizeQ, Sq);
+        int Bc = Math.Min(blockSizeKV, Sk);
+        var D = ArrayPool<double>.Shared.Rent(checked(batchProduct * Sq));
+        var sBlock = ArrayPool<double>.Shared.Rent(checked(Br * Bc));
+        var pBlock = ArrayPool<double>.Shared.Rent(checked(Br * Bc));
+        try
+        {
         for (int b = 0; b < batchProduct; b++)
         {
             int oBase = b * Sq * Dv;
@@ -1443,11 +1481,6 @@ public static class FlashAttention<T> where T : unmanaged
                 D[dBase + i] = acc;
             }
         }
-
-        int Br = Math.Min(blockSizeQ, Sq);
-        int Bc = Math.Min(blockSizeKV, Sk);
-        var sBlock = new double[Br * Bc];
-        var pBlock = new double[Br * Bc];
 
         for (int b = 0; b < batchProduct; b++)
         {
@@ -1541,6 +1574,13 @@ public static class FlashAttention<T> where T : unmanaged
                     }
                 }
             }
+        }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(D);
+            ArrayPool<double>.Shared.Return(sBlock);
+            ArrayPool<double>.Shared.Return(pBlock);
         }
     }
 

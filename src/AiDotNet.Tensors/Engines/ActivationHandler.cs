@@ -1,7 +1,10 @@
 using System;
-using AiDotNet.Tensors.Helpers;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines;
@@ -464,6 +467,10 @@ internal static class FusedActivationBackwardMath
 {
     public static Tensor<T> Negate<T>(Tensor<T> t)
     {
+        if (typeof(T) == typeof(float))
+            return NegateFloat(t);
+        if (typeof(T) == typeof(double))
+            return NegateDouble(t);
         var ops = Helpers.MathHelper.GetNumericOperations<T>();
         var r = new Tensor<T>(t._shape);
         var s = t.AsSpan(); var d = r.AsWritableSpan();
@@ -471,8 +478,38 @@ internal static class FusedActivationBackwardMath
         return r;
     }
 
+    private static Tensor<T> NegateFloat<T>(Tensor<T> t)
+    {
+        var r = new Tensor<T>(t._shape);
+        var s = t.AsSpan(); var d = r.AsWritableSpan();
+        int n = s.Length;
+        if (n == 0) return r;
+        ref float src = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(s));
+        ref float dst = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(d));
+        for (int i = 0; i < n; i++)
+            Unsafe.Add(ref dst, i) = -Unsafe.Add(ref src, i);
+        return r;
+    }
+
+    private static Tensor<T> NegateDouble<T>(Tensor<T> t)
+    {
+        var r = new Tensor<T>(t._shape);
+        var s = t.AsSpan(); var d = r.AsWritableSpan();
+        int n = s.Length;
+        if (n == 0) return r;
+        ref double src = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(s));
+        ref double dst = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(d));
+        for (int i = 0; i < n; i++)
+            Unsafe.Add(ref dst, i) = -Unsafe.Add(ref src, i);
+        return r;
+    }
+
     public static Tensor<T> LogSoftmaxForward<T>(Tensor<T> input, bool negate)
     {
+        if (typeof(T) == typeof(float))
+            return LogSoftmaxForwardFloat(input, negate);
+        if (typeof(T) == typeof(double))
+            return LogSoftmaxForwardDouble(input, negate);
         var ops = Helpers.MathHelper.GetNumericOperations<T>();
         int m = input._shape[input._shape.Length - 1];
         int rows = m == 0 ? 0 : input.Length / m;
@@ -503,8 +540,80 @@ internal static class FusedActivationBackwardMath
         return r;
     }
 
+    private static Tensor<T> LogSoftmaxForwardFloat<T>(Tensor<T> input, bool negate)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref float xi = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref float ro = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        double sign = negate ? -1.0 : 1.0;
+        for (int row = 0; row < rows; row++)
+        {
+            int off = row * m;
+            double max = double.NegativeInfinity;
+            for (int j = 0; j < m; j++)
+            {
+                double u = Unsafe.Add(ref xi, off + j) * sign;
+                if (u > max) max = u;
+            }
+            double sum = 0.0;
+            for (int j = 0; j < m; j++)
+            {
+                double u = Unsafe.Add(ref xi, off + j) * sign;
+                sum += Math.Exp(u - max);
+            }
+            double lse = max + Math.Log(sum);
+            for (int j = 0; j < m; j++)
+            {
+                double u = Unsafe.Add(ref xi, off + j) * sign;
+                Unsafe.Add(ref ro, off + j) = (float)(u - lse);
+            }
+        }
+        return r;
+    }
+
+    private static Tensor<T> LogSoftmaxForwardDouble<T>(Tensor<T> input, bool negate)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref double xi = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref double ro = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        double sign = negate ? -1.0 : 1.0;
+        for (int row = 0; row < rows; row++)
+        {
+            int off = row * m;
+            double max = double.NegativeInfinity;
+            for (int j = 0; j < m; j++)
+            {
+                double u = Unsafe.Add(ref xi, off + j) * sign;
+                if (u > max) max = u;
+            }
+            double sum = 0.0;
+            for (int j = 0; j < m; j++)
+            {
+                double u = Unsafe.Add(ref xi, off + j) * sign;
+                sum += Math.Exp(u - max);
+            }
+            double lse = max + Math.Log(sum);
+            for (int j = 0; j < m; j++)
+            {
+                double u = Unsafe.Add(ref xi, off + j) * sign;
+                Unsafe.Add(ref ro, off + j) = u - lse;
+            }
+        }
+        return r;
+    }
+
     public static Tensor<T> LogSoftmaxBackward<T>(Tensor<T> gradOutput, Tensor<T> input, bool negate)
     {
+        if (typeof(T) == typeof(float))
+            return LogSoftmaxBackwardFloat(gradOutput, input, negate);
+        if (typeof(T) == typeof(double))
+            return LogSoftmaxBackwardDouble(gradOutput, input, negate);
         var ops = Helpers.MathHelper.GetNumericOperations<T>();
         int m = input._shape[input._shape.Length - 1];
         int rows = m == 0 ? 0 : input.Length / m;
@@ -537,9 +646,103 @@ internal static class FusedActivationBackwardMath
         return r;
     }
 
+    private static Tensor<T> LogSoftmaxBackwardFloat<T>(Tensor<T> gradOutput, Tensor<T> input, bool negate)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref float xi = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref float gi = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gradOutput.AsSpan()));
+        ref float ro = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        double sign = negate ? -1.0 : 1.0;
+        double[] exps = ArrayPool<double>.Shared.Rent(m);
+        try
+        {
+            for (int row = 0; row < rows; row++)
+            {
+                int off = row * m;
+                double max = double.NegativeInfinity;
+                for (int j = 0; j < m; j++)
+                {
+                    double u = Unsafe.Add(ref xi, off + j) * sign;
+                    if (u > max) max = u;
+                }
+                double z = 0.0, sg = 0.0;
+                for (int j = 0; j < m; j++)
+                {
+                    double e = Math.Exp(Unsafe.Add(ref xi, off + j) * sign - max);
+                    exps[j] = e;
+                    z += e;
+                    sg += Unsafe.Add(ref gi, off + j);
+                }
+                double sgOverZ = sg / z;
+                for (int j = 0; j < m; j++)
+                {
+                    double baseGrad = Unsafe.Add(ref gi, off + j) - exps[j] * sgOverZ;
+                    Unsafe.Add(ref ro, off + j) = (float)(baseGrad * sign);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(exps);
+        }
+        return r;
+    }
+
+    private static Tensor<T> LogSoftmaxBackwardDouble<T>(Tensor<T> gradOutput, Tensor<T> input, bool negate)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref double xi = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref double gi = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gradOutput.AsSpan()));
+        ref double ro = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        double sign = negate ? -1.0 : 1.0;
+        double[] exps = ArrayPool<double>.Shared.Rent(m);
+        try
+        {
+            for (int row = 0; row < rows; row++)
+            {
+                int off = row * m;
+                double max = double.NegativeInfinity;
+                for (int j = 0; j < m; j++)
+                {
+                    double u = Unsafe.Add(ref xi, off + j) * sign;
+                    if (u > max) max = u;
+                }
+                double z = 0.0, sg = 0.0;
+                for (int j = 0; j < m; j++)
+                {
+                    double e = Math.Exp(Unsafe.Add(ref xi, off + j) * sign - max);
+                    exps[j] = e;
+                    z += e;
+                    sg += Unsafe.Add(ref gi, off + j);
+                }
+                double sgOverZ = sg / z;
+                for (int j = 0; j < m; j++)
+                {
+                    double baseGrad = Unsafe.Add(ref gi, off + j) - exps[j] * sgOverZ;
+                    Unsafe.Add(ref ro, off + j) = baseGrad * sign;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(exps);
+        }
+        return r;
+    }
+
     // ---- Taylor softmax (2nd order): T(x)=1+x+x²/2, yᵢ=Tᵢ/ΣT ----
     public static Tensor<T> TaylorSoftmaxForward<T>(Tensor<T> input)
     {
+        if (typeof(T) == typeof(float))
+            return TaylorSoftmaxForwardFloat(input);
+        if (typeof(T) == typeof(double))
+            return TaylorSoftmaxForwardDouble(input);
         var ops = Helpers.MathHelper.GetNumericOperations<T>();
         int m = input._shape[input._shape.Length - 1];
         int rows = m == 0 ? 0 : input.Length / m;
@@ -555,8 +758,50 @@ internal static class FusedActivationBackwardMath
         return r;
     }
 
+    private static Tensor<T> TaylorSoftmaxForwardFloat<T>(Tensor<T> input)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref float xi = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref float ro = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        for (int row = 0; row < rows; row++)
+        {
+            int off = row * m;
+            double s = 0.0;
+            for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); s += 1.0 + x + 0.5 * x * x; }
+            double invS = 1.0 / s;
+            for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); Unsafe.Add(ref ro, off + j) = (float)((1.0 + x + 0.5 * x * x) * invS); }
+        }
+        return r;
+    }
+
+    private static Tensor<T> TaylorSoftmaxForwardDouble<T>(Tensor<T> input)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref double xi = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref double ro = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        for (int row = 0; row < rows; row++)
+        {
+            int off = row * m;
+            double s = 0.0;
+            for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); s += 1.0 + x + 0.5 * x * x; }
+            double invS = 1.0 / s;
+            for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); Unsafe.Add(ref ro, off + j) = (1.0 + x + 0.5 * x * x) * invS; }
+        }
+        return r;
+    }
+
     public static Tensor<T> TaylorSoftmaxBackward<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
+        if (typeof(T) == typeof(float))
+            return TaylorSoftmaxBackwardFloat(gradOutput, input);
+        if (typeof(T) == typeof(double))
+            return TaylorSoftmaxBackwardDouble(gradOutput, input);
         var ops = Helpers.MathHelper.GetNumericOperations<T>();
         int m = input._shape[input._shape.Length - 1];
         int rows = m == 0 ? 0 : input.Length / m;
@@ -583,9 +828,75 @@ internal static class FusedActivationBackwardMath
         return r;
     }
 
+    private static Tensor<T> TaylorSoftmaxBackwardFloat<T>(Tensor<T> gradOutput, Tensor<T> input)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref float xi = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref float gi = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gradOutput.AsSpan()));
+        ref float ro = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        for (int row = 0; row < rows; row++)
+        {
+            int off = row * m;
+            double s = 0.0, gt = 0.0;
+            for (int j = 0; j < m; j++)
+            {
+                double x = Unsafe.Add(ref xi, off + j);
+                double t = 1.0 + x + 0.5 * x * x;
+                s += t;
+                gt += Unsafe.Add(ref gi, off + j) * t;
+            }
+            double invS = 1.0 / s;
+            double gy = gt * invS;
+            for (int j = 0; j < m; j++)
+            {
+                double x = Unsafe.Add(ref xi, off + j);
+                Unsafe.Add(ref ro, off + j) = (float)(((1.0 + x) * invS) * (Unsafe.Add(ref gi, off + j) - gy));
+            }
+        }
+        return r;
+    }
+
+    private static Tensor<T> TaylorSoftmaxBackwardDouble<T>(Tensor<T> gradOutput, Tensor<T> input)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref double xi = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref double gi = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gradOutput.AsSpan()));
+        ref double ro = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        for (int row = 0; row < rows; row++)
+        {
+            int off = row * m;
+            double s = 0.0, gt = 0.0;
+            for (int j = 0; j < m; j++)
+            {
+                double x = Unsafe.Add(ref xi, off + j);
+                double t = 1.0 + x + 0.5 * x * x;
+                s += t;
+                gt += Unsafe.Add(ref gi, off + j) * t;
+            }
+            double invS = 1.0 / s;
+            double gy = gt * invS;
+            for (int j = 0; j < m; j++)
+            {
+                double x = Unsafe.Add(ref xi, off + j);
+                Unsafe.Add(ref ro, off + j) = ((1.0 + x) * invS) * (Unsafe.Add(ref gi, off + j) - gy);
+            }
+        }
+        return r;
+    }
+
     // ---- Spherical softmax: softmax(x/‖x‖₂) ----
     public static Tensor<T> SphericalSoftmaxForward<T>(Tensor<T> input)
     {
+        if (typeof(T) == typeof(float))
+            return SphericalSoftmaxForwardFloat(input);
+        if (typeof(T) == typeof(double))
+            return SphericalSoftmaxForwardDouble(input);
         var ops = Helpers.MathHelper.GetNumericOperations<T>();
         int m = input._shape[input._shape.Length - 1];
         int rows = m == 0 ? 0 : input.Length / m;
@@ -607,8 +918,100 @@ internal static class FusedActivationBackwardMath
         return r;
     }
 
+    private static Tensor<T> SphericalSoftmaxForwardFloat<T>(Tensor<T> input)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref float xi = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref float ro = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        double[] buf = ArrayPool<double>.Shared.Rent(m);
+        try
+        {
+            for (int row = 0; row < rows; row++)
+            {
+                int off = row * m;
+                double r2 = 0.0;
+                for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); r2 += x * x; }
+                double norm = Math.Sqrt(r2);
+                double invNorm = norm > 0.0 ? 1.0 / norm : 1.0;
+                double max = double.NegativeInfinity;
+                for (int j = 0; j < m; j++)
+                {
+                    double uj = Unsafe.Add(ref xi, off + j) * invNorm;
+                    buf[j] = uj;
+                    if (uj > max) max = uj;
+                }
+                double z = 0.0;
+                for (int j = 0; j < m; j++)
+                {
+                    double e = Math.Exp(buf[j] - max);
+                    buf[j] = e;
+                    z += e;
+                }
+                double invZ = 1.0 / z;
+                for (int j = 0; j < m; j++)
+                    Unsafe.Add(ref ro, off + j) = (float)(buf[j] * invZ);
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(buf);
+        }
+        return r;
+    }
+
+    private static Tensor<T> SphericalSoftmaxForwardDouble<T>(Tensor<T> input)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref double xi = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref double ro = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        double[] buf = ArrayPool<double>.Shared.Rent(m);
+        try
+        {
+            for (int row = 0; row < rows; row++)
+            {
+                int off = row * m;
+                double r2 = 0.0;
+                for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); r2 += x * x; }
+                double norm = Math.Sqrt(r2);
+                double invNorm = norm > 0.0 ? 1.0 / norm : 1.0;
+                double max = double.NegativeInfinity;
+                for (int j = 0; j < m; j++)
+                {
+                    double uj = Unsafe.Add(ref xi, off + j) * invNorm;
+                    buf[j] = uj;
+                    if (uj > max) max = uj;
+                }
+                double z = 0.0;
+                for (int j = 0; j < m; j++)
+                {
+                    double e = Math.Exp(buf[j] - max);
+                    buf[j] = e;
+                    z += e;
+                }
+                double invZ = 1.0 / z;
+                for (int j = 0; j < m; j++)
+                    Unsafe.Add(ref ro, off + j) = buf[j] * invZ;
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(buf);
+        }
+        return r;
+    }
+
     public static Tensor<T> SphericalSoftmaxBackward<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
+        if (typeof(T) == typeof(float))
+            return SphericalSoftmaxBackwardFloat(gradOutput, input);
+        if (typeof(T) == typeof(double))
+            return SphericalSoftmaxBackwardDouble(gradOutput, input);
         var ops = Helpers.MathHelper.GetNumericOperations<T>();
         int m = input._shape[input._shape.Length - 1];
         int rows = m == 0 ? 0 : input.Length / m;
@@ -642,9 +1045,133 @@ internal static class FusedActivationBackwardMath
         return r;
     }
 
+    private static Tensor<T> SphericalSoftmaxBackwardFloat<T>(Tensor<T> gradOutput, Tensor<T> input)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref float xi = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref float gi = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gradOutput.AsSpan()));
+        ref float ro = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        double[] p = ArrayPool<double>.Shared.Rent(m);
+        double[] gu = ArrayPool<double>.Shared.Rent(m);
+        try
+        {
+            for (int row = 0; row < rows; row++)
+            {
+                int off = row * m;
+                double r2 = 0.0;
+                for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); r2 += x * x; }
+                double norm = Math.Sqrt(r2);
+                double invNorm = norm > 0.0 ? 1.0 / norm : 1.0;
+                double max = double.NegativeInfinity;
+                for (int j = 0; j < m; j++)
+                {
+                    double uj = Unsafe.Add(ref xi, off + j) * invNorm;
+                    p[j] = uj;
+                    if (uj > max) max = uj;
+                }
+                double z = 0.0;
+                for (int j = 0; j < m; j++) { double e = Math.Exp(p[j] - max); p[j] = e; z += e; }
+                double invZ = 1.0 / z;
+                double sp = 0.0;
+                for (int j = 0; j < m; j++) { double pj = p[j] * invZ; p[j] = pj; sp += Unsafe.Add(ref gi, off + j) * pj; }
+                double gudotx = 0.0;
+                for (int j = 0; j < m; j++)
+                {
+                    double guj = p[j] * (Unsafe.Add(ref gi, off + j) - sp);
+                    gu[j] = guj;
+                    gudotx += guj * Unsafe.Add(ref xi, off + j);
+                }
+                if (norm > 0.0)
+                {
+                    double invR2Norm = gudotx / (r2 * norm);
+                    for (int j = 0; j < m; j++)
+                        Unsafe.Add(ref ro, off + j) = (float)(gu[j] * invNorm - Unsafe.Add(ref xi, off + j) * invR2Norm);
+                }
+                else
+                {
+                    for (int j = 0; j < m; j++)
+                        Unsafe.Add(ref ro, off + j) = (float)gu[j];
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(p);
+            ArrayPool<double>.Shared.Return(gu);
+        }
+        return r;
+    }
+
+    private static Tensor<T> SphericalSoftmaxBackwardDouble<T>(Tensor<T> gradOutput, Tensor<T> input)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref double xi = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref double gi = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gradOutput.AsSpan()));
+        ref double ro = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        double[] p = ArrayPool<double>.Shared.Rent(m);
+        double[] gu = ArrayPool<double>.Shared.Rent(m);
+        try
+        {
+            for (int row = 0; row < rows; row++)
+            {
+                int off = row * m;
+                double r2 = 0.0;
+                for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); r2 += x * x; }
+                double norm = Math.Sqrt(r2);
+                double invNorm = norm > 0.0 ? 1.0 / norm : 1.0;
+                double max = double.NegativeInfinity;
+                for (int j = 0; j < m; j++)
+                {
+                    double uj = Unsafe.Add(ref xi, off + j) * invNorm;
+                    p[j] = uj;
+                    if (uj > max) max = uj;
+                }
+                double z = 0.0;
+                for (int j = 0; j < m; j++) { double e = Math.Exp(p[j] - max); p[j] = e; z += e; }
+                double invZ = 1.0 / z;
+                double sp = 0.0;
+                for (int j = 0; j < m; j++) { double pj = p[j] * invZ; p[j] = pj; sp += Unsafe.Add(ref gi, off + j) * pj; }
+                double gudotx = 0.0;
+                for (int j = 0; j < m; j++)
+                {
+                    double guj = p[j] * (Unsafe.Add(ref gi, off + j) - sp);
+                    gu[j] = guj;
+                    gudotx += guj * Unsafe.Add(ref xi, off + j);
+                }
+                if (norm > 0.0)
+                {
+                    double invR2Norm = gudotx / (r2 * norm);
+                    for (int j = 0; j < m; j++)
+                        Unsafe.Add(ref ro, off + j) = gu[j] * invNorm - Unsafe.Add(ref xi, off + j) * invR2Norm;
+                }
+                else
+                {
+                    for (int j = 0; j < m; j++)
+                        Unsafe.Add(ref ro, off + j) = gu[j];
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(p);
+            ArrayPool<double>.Shared.Return(gu);
+        }
+        return r;
+    }
+
     // ---- Capsule squash: yᵢ = xᵢ·‖x‖/(1+‖x‖²) ----
     public static Tensor<T> SquashForward<T>(Tensor<T> input)
     {
+        if (typeof(T) == typeof(float))
+            return SquashForwardFloat(input);
+        if (typeof(T) == typeof(double))
+            return SquashForwardDouble(input);
         var ops = Helpers.MathHelper.GetNumericOperations<T>();
         int m = input._shape[input._shape.Length - 1];
         int rows = m == 0 ? 0 : input.Length / m;
@@ -662,8 +1189,54 @@ internal static class FusedActivationBackwardMath
         return r;
     }
 
+    private static Tensor<T> SquashForwardFloat<T>(Tensor<T> input)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref float xi = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref float ro = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        for (int row = 0; row < rows; row++)
+        {
+            int off = row * m;
+            double r2 = 0.0;
+            for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); r2 += x * x; }
+            double norm = Math.Sqrt(r2);
+            double a = norm > 0.0 ? norm / (1.0 + r2) : 0.0;
+            for (int j = 0; j < m; j++)
+                Unsafe.Add(ref ro, off + j) = (float)(a * Unsafe.Add(ref xi, off + j));
+        }
+        return r;
+    }
+
+    private static Tensor<T> SquashForwardDouble<T>(Tensor<T> input)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref double xi = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref double ro = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        for (int row = 0; row < rows; row++)
+        {
+            int off = row * m;
+            double r2 = 0.0;
+            for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); r2 += x * x; }
+            double norm = Math.Sqrt(r2);
+            double a = norm > 0.0 ? norm / (1.0 + r2) : 0.0;
+            for (int j = 0; j < m; j++)
+                Unsafe.Add(ref ro, off + j) = a * Unsafe.Add(ref xi, off + j);
+        }
+        return r;
+    }
+
     public static Tensor<T> SquashBackward<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
+        if (typeof(T) == typeof(float))
+            return SquashBackwardFloat(gradOutput, input);
+        if (typeof(T) == typeof(double))
+            return SquashBackwardDouble(gradOutput, input);
         var ops = Helpers.MathHelper.GetNumericOperations<T>();
         int m = input._shape[input._shape.Length - 1];
         int rows = m == 0 ? 0 : input.Length / m;
@@ -683,6 +1256,52 @@ internal static class FusedActivationBackwardMath
                 double dx = a * ops.ToDouble(gi[off + j]) + ops.ToDouble(xi[off + j]) * gdotx * coef;
                 ro[off + j] = ops.FromDouble(dx);
             }
+        }
+        return r;
+    }
+
+    private static Tensor<T> SquashBackwardFloat<T>(Tensor<T> gradOutput, Tensor<T> input)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref float xi = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref float gi = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gradOutput.AsSpan()));
+        ref float ro = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        for (int row = 0; row < rows; row++)
+        {
+            int off = row * m;
+            double r2 = 0.0, gdotx = 0.0;
+            for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); r2 += x * x; gdotx += Unsafe.Add(ref gi, off + j) * x; }
+            double norm = Math.Sqrt(r2);
+            double a = norm > 0.0 ? norm / (1.0 + r2) : 0.0;
+            double xCoef = norm > 0.0 ? gdotx * (1.0 - r2) / ((1.0 + r2) * (1.0 + r2) * norm) : 0.0;
+            for (int j = 0; j < m; j++)
+                Unsafe.Add(ref ro, off + j) = (float)(a * Unsafe.Add(ref gi, off + j) + Unsafe.Add(ref xi, off + j) * xCoef);
+        }
+        return r;
+    }
+
+    private static Tensor<T> SquashBackwardDouble<T>(Tensor<T> gradOutput, Tensor<T> input)
+    {
+        int m = input._shape[input._shape.Length - 1];
+        int rows = m == 0 ? 0 : input.Length / m;
+        var r = new Tensor<T>(input._shape);
+        if (rows == 0) return r;
+        ref double xi = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(input.AsSpan()));
+        ref double gi = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gradOutput.AsSpan()));
+        ref double ro = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(r.AsWritableSpan()));
+        for (int row = 0; row < rows; row++)
+        {
+            int off = row * m;
+            double r2 = 0.0, gdotx = 0.0;
+            for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); r2 += x * x; gdotx += Unsafe.Add(ref gi, off + j) * x; }
+            double norm = Math.Sqrt(r2);
+            double a = norm > 0.0 ? norm / (1.0 + r2) : 0.0;
+            double xCoef = norm > 0.0 ? gdotx * (1.0 - r2) / ((1.0 + r2) * (1.0 + r2) * norm) : 0.0;
+            for (int j = 0; j < m; j++)
+                Unsafe.Add(ref ro, off + j) = a * Unsafe.Add(ref gi, off + j) + Unsafe.Add(ref xi, off + j) * xCoef;
         }
         return r;
     }
