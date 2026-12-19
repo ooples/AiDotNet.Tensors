@@ -468,10 +468,17 @@ public partial class CpuEngine
                     xSpan.Slice((b * seqLen + t) * inFeatures, inFeatures).CopyTo(xt.AsSpan((t * batch + b) * inFeatures, inFeatures));
         }
 
+        // The weights and biases are borrowed through read leases held to the end of this block, past the last worker
+        // and GEMM that reads them: a lease keeps the tensor alive instead of marking its array escaped, so a large
+        // tracked array stays recyclable once the caller drops it. A strided view leases a logical-order copy.
+        using var wihLease = wIh.LeaseReadRealized();
+        using var whhLease = wHh.LeaseReadRealized();
+        using var biLease = bIh is not null ? bIh.LeaseReadRealized() : default;
+        using var bhLease = bHh is not null ? bHh.LeaseReadRealized() : default;
+
         float[] wihArr;
         int wihOff;
-        int wihBase = 0;
-        float[]? wihBacking = wIh.IsContiguous ? ReadOnlyKernelArray.Backing(wIh.ReadOnlyData, out wihBase) : null;
+        float[]? wihBacking = ReadOnlyKernelArray.Backing(wihLease.Memory, out int wihBase);
         if (wihBacking is not null)
         {
             wihArr = wihBacking;
@@ -480,8 +487,7 @@ public partial class CpuEngine
         else
         {
             rentedWih = pool.Rent(g3 * inFeatures);
-            using var wihLease = wIh.Lease();
-            wihLease.Span.CopyTo(rentedWih);
+            wihLease.Memory.Span.CopyTo(rentedWih);
             wihArr = rentedWih;
             wihOff = 0;
         }
@@ -490,8 +496,7 @@ public partial class CpuEngine
 
         float[] whh;
         int whhOff;
-        int whhBase = 0;
-        float[]? whhBacking = wHh.IsContiguous ? ReadOnlyKernelArray.Backing(wHh.ReadOnlyData, out whhBase) : null;
+        float[]? whhBacking = ReadOnlyKernelArray.Backing(whhLease.Memory, out int whhBase);
         if (whhBacking is not null)
         {
             whh = whhBacking;
@@ -500,8 +505,7 @@ public partial class CpuEngine
         else
         {
             rentedWhh = pool.Rent(g3 * hidden);
-            using var whhLease = wHh.Lease();
-            whhLease.Span.CopyTo(rentedWhh);
+            whhLease.Memory.Span.CopyTo(rentedWhh);
             whh = rentedWhh;
             whhOff = 0;
         }
@@ -523,10 +527,9 @@ public partial class CpuEngine
         float[] bi;
         if (bIh is not null)
         {
-            int biBase = 0;
-            float[]? biBacking = bIh.IsContiguous ? ReadOnlyKernelArray.Backing(bIh.ReadOnlyData, out biBase) : null;
+            float[]? biBacking = ReadOnlyKernelArray.Backing(biLease.Memory, out int biBase);
             if (biBacking is not null && biBase == 0) bi = biBacking;
-            else { rentedBi = pool.Rent(g3); using var l = bIh.Lease(); l.Span.CopyTo(rentedBi); bi = rentedBi; }
+            else { rentedBi = pool.Rent(g3); biLease.Memory.Span.CopyTo(rentedBi); bi = rentedBi; }
         }
         else
         {
@@ -538,10 +541,9 @@ public partial class CpuEngine
         float[] bh;
         if (bHh is not null)
         {
-            int bhBase = 0;
-            float[]? bhBacking = bHh.IsContiguous ? ReadOnlyKernelArray.Backing(bHh.ReadOnlyData, out bhBase) : null;
+            float[]? bhBacking = ReadOnlyKernelArray.Backing(bhLease.Memory, out int bhBase);
             if (bhBacking is not null && bhBase == 0) bh = bhBacking;
-            else { rentedBh = pool.Rent(g3); using var l = bHh.Lease(); l.Span.CopyTo(rentedBh); bh = rentedBh; }
+            else { rentedBh = pool.Rent(g3); bhLease.Memory.Span.CopyTo(rentedBh); bh = rentedBh; }
         }
         else
         {
@@ -739,23 +741,26 @@ public partial class CpuEngine
         var gxTimeMajor = pool.Rent(rows * inFeatures);
         try
         {
+        // Borrowed through read leases held to the end of this block, past the last worker and GEMM that reads them, so
+        // the tracked arrays are not marked escaped and stay recyclable. A strided view leases a logical-order copy.
+        using var gyLease = gyTensor.LeaseReadRealized();
+        using var whhLease = whhTensor.LeaseReadRealized();
+        using var wihLease = wihTensor.LeaseReadRealized();
+
         float[] gy;
-        int gyBase = 0;
-        float[]? gyBacking = gyTensor.IsContiguous ? ReadOnlyKernelArray.Backing(gyTensor.ReadOnlyData, out gyBase) : null;
+        float[]? gyBacking = ReadOnlyKernelArray.Backing(gyLease.Memory, out int gyBase);
         if (gyBacking is not null && gyBase == 0) gy = gyBacking;
-        else { rentedGy = pool.Rent(rows * hidden); using var l = gyTensor.Lease(); l.Span.CopyTo(rentedGy); gy = rentedGy; }
+        else { rentedGy = pool.Rent(rows * hidden); gyLease.Memory.Span.CopyTo(rentedGy); gy = rentedGy; }
 
         float[] whh;
-        int whhBase = 0;
-        float[]? whhBacking = whhTensor.IsContiguous ? ReadOnlyKernelArray.Backing(whhTensor.ReadOnlyData, out whhBase) : null;
+        float[]? whhBacking = ReadOnlyKernelArray.Backing(whhLease.Memory, out int whhBase);
         if (whhBacking is not null && whhBase == 0) whh = whhBacking;
-        else { rentedWhh = pool.Rent(g3 * hidden); using var l = whhTensor.Lease(); l.Span.CopyTo(rentedWhh); whh = rentedWhh; }
+        else { rentedWhh = pool.Rent(g3 * hidden); whhLease.Memory.Span.CopyTo(rentedWhh); whh = rentedWhh; }
 
         float[] wih;
-        int wihBase = 0;
-        float[]? wihBacking = wihTensor.IsContiguous ? ReadOnlyKernelArray.Backing(wihTensor.ReadOnlyData, out wihBase) : null;
+        float[]? wihBacking = ReadOnlyKernelArray.Backing(wihLease.Memory, out int wihBase);
         if (wihBacking is not null && wihBase == 0) wih = wihBacking;
-        else { rentedWih = pool.Rent(g3 * inFeatures); using var l = wihTensor.Lease(); l.Span.CopyTo(rentedWih); wih = rentedWih; }
+        else { rentedWih = pool.Rent(g3 * inFeatures); wihLease.Memory.Span.CopyTo(rentedWih); wih = rentedWih; }
 
         var dh = new float[batch * hidden];
         ForEachBatchChunk(batch, hidden, (b0, b1) =>

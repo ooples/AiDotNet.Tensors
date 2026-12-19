@@ -469,6 +469,7 @@ public partial class CpuEngine
         double[] areas = ArrayPool<double>.Shared.Rent(n);
         bool[] suppressed = ArrayPool<bool>.Shared.Rent(n);
         int[] keep = ArrayPool<int>.Shared.Rent(n);
+        bool nonNegativeThreshold = iouThreshold >= 0.0;
         try
         {
             Array.Clear(suppressed, 0, n);
@@ -507,10 +508,11 @@ public partial class CpuEngine
                         double jx1 = Unsafe.Add(ref bRef, jo), jy1 = Unsafe.Add(ref bRef, jo + 1);
                         double jx2 = Unsafe.Add(ref bRef, jo + 2), jy2 = Unsafe.Add(ref bRef, jo + 3);
                         double iw = Math.Min(ix2, jx2) - Math.Max(ix1, jx1);
-                        if (iw <= 0.0) continue;
                         double ih = Math.Min(iy2, jy2) - Math.Max(iy1, jy1);
-                        if (ih <= 0.0) continue;
-                        double inter = iw * ih;
+                        // Disjoint boxes have IoU 0, which exceeds only a negative threshold: skip them only when the
+                        // threshold is nonnegative, and otherwise compare as the generic path does.
+                        if ((iw <= 0.0 || ih <= 0.0) && nonNegativeThreshold) continue;
+                        double inter = Math.Max(0.0, iw) * Math.Max(0.0, ih);
                         double union = ai + areas[j] - inter;
                         if (union > 0.0 && inter / union > iouThreshold) suppressed[j] = true;
                     }
@@ -555,10 +557,11 @@ public partial class CpuEngine
                         double jx1 = Unsafe.Add(ref bRef, jo), jy1 = Unsafe.Add(ref bRef, jo + 1);
                         double jx2 = Unsafe.Add(ref bRef, jo + 2), jy2 = Unsafe.Add(ref bRef, jo + 3);
                         double iw = Math.Min(ix2, jx2) - Math.Max(ix1, jx1);
-                        if (iw <= 0.0) continue;
                         double ih = Math.Min(iy2, jy2) - Math.Max(iy1, jy1);
-                        if (ih <= 0.0) continue;
-                        double inter = iw * ih;
+                        // Disjoint boxes have IoU 0, which exceeds only a negative threshold: skip them only when the
+                        // threshold is nonnegative, and otherwise compare as the generic path does.
+                        if ((iw <= 0.0 || ih <= 0.0) && nonNegativeThreshold) continue;
+                        double inter = Math.Max(0.0, iw) * Math.Max(0.0, ih);
                         double union = ai + areas[j] - inter;
                         if (union > 0.0 && inter / union > iouThreshold) suppressed[j] = true;
                     }

@@ -53,7 +53,9 @@ public sealed class CpuSparseEngine : ISparseEngine
         {
             var rf = (float[])(object)result;
             var vf = (float[])(object)values;
-            var df = ((Vector<float>)(object)dense).AsSpan();
+            // A lease reads the vector without marking its array escaped, so a large result stays recyclable.
+            using var dLease = ((Vector<float>)(object)dense).Lease();
+            var df = dLease.Span;
             for (int row = 0; row < sparse.Rows; row++)
             {
                 float sum = 0f;
@@ -70,7 +72,8 @@ public sealed class CpuSparseEngine : ISparseEngine
         {
             var rd = (double[])(object)result;
             var vd = (double[])(object)values;
-            var dd = ((Vector<double>)(object)dense).AsSpan();
+            using var dLease = ((Vector<double>)(object)dense).Lease();
+            var dd = dLease.Span;
             for (int row = 0; row < sparse.Rows; row++)
             {
                 double sum = 0.0;
@@ -132,7 +135,8 @@ public sealed class CpuSparseEngine : ISparseEngine
         {
             var rf = (float[])(object)result;
             var vf = (float[])(object)values;
-            var dSpan = dense.AsSpan();
+            using var dLease = dense.Lease();
+            var dSpan = dLease.Span;
             if (dSpan.Length > 0)
             {
                 ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dSpan));
@@ -152,7 +156,8 @@ public sealed class CpuSparseEngine : ISparseEngine
         {
             var rd = (double[])(object)result;
             var vd = (double[])(object)values;
-            var dSpan = dense.AsSpan();
+            using var dLease = dense.Lease();
+            var dSpan = dLease.Span;
             if (dSpan.Length > 0)
             {
                 ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dSpan));
@@ -321,13 +326,16 @@ public sealed class CpuSparseEngine : ISparseEngine
             int[] marker = ArrayPool<int>.Shared.Rent(bCols);
             int[] touched = Array.Empty<int>();
             double[] spa = Array.Empty<double>();
+            float[] spaF = Array.Empty<float>();
             try
             {
                 touched = ArrayPool<int>.Shared.Rent(bCols);
-                spa = ArrayPool<double>.Shared.Rent(bCols);
                 marker.AsSpan(0, bCols).Fill(-1);
                 if (typeof(T) == typeof(float))
                 {
+                    // Float products accumulated in float, as the dictionary path past the width cutoff does: the cutoff
+                    // picks the workspace, never the arithmetic.
+                    spaF = ArrayPool<float>.Shared.Rent(bCols);
                     var av = (float[])(object)aValues;
                     var bv = (float[])(object)bValues;
                     for (int i = 0; i < a.Rows; i++)
@@ -338,29 +346,29 @@ public sealed class CpuSparseEngine : ISparseEngine
                         for (int aIdx = aStart; aIdx < aEnd; aIdx++)
                         {
                             int k = aColIndices[aIdx];
-                            double aVal = av[aIdx];
+                            float aVal = av[aIdx];
                             int bStart = bRowPtrs[k];
                             int bEnd = bRowPtrs[k + 1];
                             for (int bIdx = bStart; bIdx < bEnd; bIdx++)
                             {
                                 int j = bColIndices[bIdx];
-                                double prod = aVal * bv[bIdx];
+                                float prod = aVal * bv[bIdx];
                                 if (marker[j] != i)
                                 {
                                     marker[j] = i;
                                     touched[touchedCount++] = j;
-                                    spa[j] = prod;
+                                    spaF[j] = prod;
                                 }
                                 else
                                 {
-                                    spa[j] += prod;
+                                    spaF[j] += prod;
                                 }
                             }
                         }
                         for (int ti = 0; ti < touchedCount; ti++)
                         {
                             int j = touched[ti];
-                            float fv = (float)spa[j];
+                            float fv = spaF[j];
                             if (fv != 0f)
                             {
                                 rList.Add(i);
@@ -372,6 +380,7 @@ public sealed class CpuSparseEngine : ISparseEngine
                 }
                 else
                 {
+                    spa = ArrayPool<double>.Shared.Rent(bCols);
                     var av = (double[])(object)aValues;
                     var bv = (double[])(object)bValues;
                     for (int i = 0; i < a.Rows; i++)
@@ -418,6 +427,7 @@ public sealed class CpuSparseEngine : ISparseEngine
             finally
             {
                 if (spa.Length > 0) ArrayPool<double>.Shared.Return(spa);
+                if (spaF.Length > 0) ArrayPool<float>.Shared.Return(spaF);
                 if (touched.Length > 0) ArrayPool<int>.Shared.Return(touched);
                 ArrayPool<int>.Shared.Return(marker);
             }

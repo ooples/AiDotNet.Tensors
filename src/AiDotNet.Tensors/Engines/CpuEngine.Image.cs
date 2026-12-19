@@ -185,6 +185,10 @@ internal static class PngCodec
             }
         }
 
+        // The inflate loop already rejects excess output, so anything but the exact size is a short raster: reject it
+        // before allocating the output or renting the scanline rows.
+        if (rawLen != expectedRaw) throw new InvalidDataException("PNG: truncated raster.");
+
         int bpp = channels;  // bytes per pixel at 8-bit
         int stride = width * bpp;
         var outBytes = new byte[width * height * (colorType == 3 ? 3 : channels)];

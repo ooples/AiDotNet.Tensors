@@ -461,7 +461,8 @@ public partial class CpuEngine
         int count = extent == 0 ? 0 : 1 + (extent - 1) / size;
         var sizes = new int[count];
         int idx = 0;
-        for (int start = 0; start < extent; start += size) sizes[idx++] = Math.Min(size, extent - start);
+        // Advance by the size just written: it reaches extent exactly, where start + size could pass int.MaxValue and wrap.
+        for (int start = 0; start < extent; start += sizes[idx++]) sizes[idx] = Math.Min(size, extent - start);
         return TensorSplitWithSizes(tensor, sizes, d);
     }
 
