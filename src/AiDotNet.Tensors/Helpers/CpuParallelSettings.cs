@@ -704,14 +704,22 @@ public static class CpuParallelSettings
         // `chunks` of them wake per dispatch.
         const long workPerChunk = 8 * 1024;
         int byWork = (int)Math.Min(count, Math.Max(1, totalWork / workPerChunk));
-        chunks = Math.Min(maxDegree, byWork);
-        // The pool hands chunks out round-robin with no stealing, so chunks beyond its participants (workers + the
-        // caller) only add per-chunk overhead and an uneven tail: on 128 logical CPUs (32 workers) a 256-head
-        // attention forward split 128 ways took 84-90 us vs 50 us split 33 ways. AIDOTNET_PFOS_CHUNK_CAP=0 disables.
+        // Up to ChunksPerParticipant chunks a thread, so a participant that runs slower (an efficiency core, a
+        // hyper-thread sharing its core, a thread another process preempts) leaves chunks the others take: a
+        // participant done with its own set takes the unstarted chunks of the rest. One chunk a thread gave nothing to
+        // take, and the slowest thread set the time (a [4096, 4096] row sum 0.72 ms at 28 threads, 0.49 ms with four).
+        // The number of threads woken is unchanged: it is still the chunk count capped at maxDegree.
+        chunks = (int)Math.Min((long)maxDegree * ChunksPerParticipant, byWork);
+        // Chunks beyond that only add per-chunk overhead and an uneven tail: on 128 logical CPUs (32 workers) a
+        // 256-head attention forward split 128 ways took 84-90 us vs 50 us split 33 ways, before participants took
+        // each other's chunks. AIDOTNET_PFOS_CHUNK_CAP=0 disables the cap.
         if (s_capChunksAtParticipants)
-            chunks = Math.Min(chunks, PersistentParallelExecutor.Instance.WorkerCount + 1);
+            chunks = Math.Min(chunks, (PersistentParallelExecutor.Instance.WorkerCount + 1) * ChunksPerParticipant);
         return true;
     }
+
+    // Chunks per participant of a ParallelForOrSerial dispatch (see TryPlanIndependentDispatch).
+    private const int ChunksPerParticipant = 4;
 
     // The pool dispatch, apart from the serial path above so a serial call does not allocate the closure.
     private static void DispatchChunks(int from, int count, int chunks, int maxDegree, Action<int> body)

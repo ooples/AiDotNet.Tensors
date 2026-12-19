@@ -28,8 +28,11 @@ public partial class DirectGpuTensorEngine
         // broadcasts against; dropping the axis is a recorded reshape, as on the CPU engine.
         if (TryLogSumExpKeptOnDevice(tensor, normalizedAxis) is { } kept)
         {
-            DifferentiableOps.RecordUnary("LogSumExp", kept, tensor, LogSumExpDeviceBackward<T>,
-                new object[] { normalizedAxis });
+            if (DifferentiableOps.IsRecording<T>())
+            {
+                DifferentiableOps.RecordUnary("LogSumExp", kept, tensor, LogSumExpDeviceBackward<T>,
+                    new object[] { normalizedAxis });
+            }
             if (keepDims) return kept;
             var outShape = new int[rank - 1];
             for (int i = 0, j = 0; i < rank; i++) if (i != normalizedAxis) outShape[j++] = tensor._shape[i];
@@ -69,7 +72,7 @@ public partial class DirectGpuTensorEngine
         try
         {
             var rows = LogSumExpRows(tensor, axis);
-            using var input = GetOrAllocateBuffer(backend, rows);
+            using var input = new QueuedLease(backend, GetOrAllocateBuffer(backend, rows));
             return DispatchDeferredGpuOp<T>(backend, outer, kept,
                 output => batch.LogSumExpAxis(input.Buffer, output, outer, reduce), fullyWritten: true);
         }
@@ -108,9 +111,9 @@ public partial class DirectGpuTensorEngine
         try
         {
             var rows = LogSumExpRows(input, axis);
-            using var x = GetOrAllocateBuffer(backend, rows);
-            using var dy = GetOrAllocateBuffer(backend, gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous());
-            using var l = GetOrAllocateBuffer(backend, lse.IsContiguous ? lse : lse.Contiguous());
+            using var x = new QueuedLease(backend, GetOrAllocateBuffer(backend, rows));
+            using var dy = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous()));
+            using var l = new QueuedLease(backend, GetOrAllocateBuffer(backend, lse.IsContiguous ? lse : lse.Contiguous()));
             var dx = DispatchDeferredGpuOp<T>(backend, rows.Length, (int[])rows._shape.Clone(),
                 output => backend.LogSumExpBackward(dy.Buffer, x.Buffer, l.Buffer, output, outer, reduce), fullyWritten: true);
             if (axis == rank - 1) return dx;

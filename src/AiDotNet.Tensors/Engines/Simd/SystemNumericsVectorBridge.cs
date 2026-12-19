@@ -210,11 +210,21 @@ internal static class SystemNumericsVectorBridge
         if (a.Length != result.Length)
             throw new ArgumentException("Input and output spans must have the same length.");
 
+        // True division, correctly rounded (Vector<T> division is IEEE per lane). A reciprocal multiply is up to
+        // 1 ulp off and disagreed with the SIMD paths and with scalar a[i] / scalar.
         int length = result.Length;
-        // Pre-multiply by the reciprocal — matches the SimdKernels scalar fallback
-        // for inv-scalar broadcast (preserves IEEE semantics within ulp ≤ 1).
-        float inv = 1f / scalar;
-        MultiplyScalar(a, inv, result);
+        int lanes = Vector<float>.Count;
+        int simdElements = length - (length % lanes);
+        var sVec = new Vector<float>(scalar);
+
+        var aVecs = MemoryMarshal.Cast<float, Vector<float>>(a.Slice(0, simdElements));
+        var rVecs = MemoryMarshal.Cast<float, Vector<float>>(result.Slice(0, simdElements));
+
+        for (int v = 0; v < aVecs.Length; v++)
+            rVecs[v] = aVecs[v] / sVec;
+
+        for (int i = simdElements; i < length; i++)
+            result[i] = a[i] / scalar;
     }
 
     /// <summary>r[i] = a[i] + scalar * b[i] — SAXPY-style fused mul-add.</summary>
@@ -713,8 +723,20 @@ internal static class SystemNumericsVectorBridge
         if (a.Length != result.Length)
             throw new ArgumentException("Input and output spans must have the same length.");
 
-        double inv = 1.0 / scalar;
-        MultiplyScalar(a, inv, result);
+        // True division, correctly rounded (see the float overload).
+        int length = result.Length;
+        int lanes = Vector<double>.Count;
+        int simdElements = length - (length % lanes);
+        var sVec = new Vector<double>(scalar);
+
+        var aVecs = MemoryMarshal.Cast<double, Vector<double>>(a.Slice(0, simdElements));
+        var rVecs = MemoryMarshal.Cast<double, Vector<double>>(result.Slice(0, simdElements));
+
+        for (int v = 0; v < aVecs.Length; v++)
+            rVecs[v] = aVecs[v] / sVec;
+
+        for (int i = simdElements; i < length; i++)
+            result[i] = a[i] / scalar;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]

@@ -92,10 +92,10 @@ public partial class DirectGpuTensorEngine
             int rows = transformed.Length / (heads * features);
             int batch = rows / nodes;
             var dg = DeviceGraph(backend, graph);
-            using var whBuf = GetOrAllocateBuffer(backend, transformed);
-            using var aBuf = GetOrAllocateBuffer(backend, attention);
-            using var selfBuf = AllocateTransientScratch(backend, checked(rows * heads * 2), fullyWritten: true);
-            using var neighBuf = AllocateTransientScratch(backend, checked(rows * heads * 2), fullyWritten: true);
+            using var whBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, transformed));
+            using var aBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, attention));
+            using var selfBuf = new QueuedLease(backend, AllocateTransientScratch(backend, checked(rows * heads * 2), fullyWritten: true));
+            using var neighBuf = new QueuedLease(backend, AllocateTransientScratch(backend, checked(rows * heads * 2), fullyWritten: true));
             float keep = rate > 0 ? (float)(1.0 / (1.0 - rate)) : 1f;
             return DispatchDeferredGpuOp<T>(backend, transformed.Length, (int[])transformed._shape.Clone(), output =>
             {
@@ -132,15 +132,15 @@ public partial class DirectGpuTensorEngine
             int batch = rows / nodes;
             int edgeSlots = checked(batch * Math.Max(edges, 1) * heads);
             var dg = DeviceGraph(backend, graph);
-            using var whBuf = GetOrAllocateBuffer(backend, transformed);
-            using var aBuf = GetOrAllocateBuffer(backend, attention);
-            using var goBuf = GetOrAllocateBuffer(backend, gradOutput);
-            using var selfBuf = AllocateTransientScratch(backend, checked(rows * heads * 2), fullyWritten: true);
-            using var neighBuf = AllocateTransientScratch(backend, checked(rows * heads * 2), fullyWritten: true);
-            using var gSelfBuf = AllocateTransientScratch(backend, rows * heads, fullyWritten: true);
-            using var gNeighBuf = AllocateTransientScratch(backend, rows * heads, fullyWritten: true);
-            using var gzBuf = AllocateTransientScratch(backend, edgeSlots, fullyWritten: true);
-            using var cpBuf = AllocateTransientScratch(backend, edgeSlots, fullyWritten: true);
+            using var whBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, transformed));
+            using var aBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, attention));
+            using var goBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput));
+            using var selfBuf = new QueuedLease(backend, AllocateTransientScratch(backend, checked(rows * heads * 2), fullyWritten: true));
+            using var neighBuf = new QueuedLease(backend, AllocateTransientScratch(backend, checked(rows * heads * 2), fullyWritten: true));
+            using var gSelfBuf = new QueuedLease(backend, AllocateTransientScratch(backend, rows * heads, fullyWritten: true));
+            using var gNeighBuf = new QueuedLease(backend, AllocateTransientScratch(backend, rows * heads, fullyWritten: true));
+            using var gzBuf = new QueuedLease(backend, AllocateTransientScratch(backend, edgeSlots, fullyWritten: true));
+            using var cpBuf = new QueuedLease(backend, AllocateTransientScratch(backend, edgeSlots, fullyWritten: true));
             float keep = rate > 0 ? (float)(1.0 / (1.0 - rate)) : 1f;
             var gWh = DispatchDeferredGpuOp<T>(backend, transformed.Length, (int[])transformed._shape.Clone(), output =>
             {

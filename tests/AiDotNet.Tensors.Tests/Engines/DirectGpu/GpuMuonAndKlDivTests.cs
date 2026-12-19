@@ -11,7 +11,7 @@ using Xunit.Abstractions;
 
 namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 
-[Collection("GPU")]
+[Collection("EngineCurrentGlobalState")]
 public sealed class GpuMuonAndKlDivTests
 {
     private readonly ITestOutputHelper _output;

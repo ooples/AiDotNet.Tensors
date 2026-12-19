@@ -32,30 +32,41 @@ public partial class DirectGpuTensorEngine
         Tensor<T>? activation = null;
         try
         {
-            using var source = GetOrAllocateBuffer(backend, input);
-            using var biases = GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
-            using var carry = GetOrAllocateBuffer(backend, residual);
-            using var destination = AllocateFullyWrittenOutputBuffer(backend, input.Length);
-            using var activatedDestination = writeActivation ? AllocateFullyWrittenOutputBuffer(backend, input.Length) : default;
-            int spatial = input.Length / checked(batch * channels);
-            if (!fused.TryChannelBiasResidual(source.Buffer, biases.Buffer, carry.Buffer, destination.Buffer,
-                writeActivation ? activatedDestination.Buffer : destination.Buffer, batch, channels, spatial, slope, writeActivation))
-                return false;
-            sum = DeferTensorResult<T>(backend, destination.Buffer, input.Length, input.Shape.ToArray());
-            destination.RelinquishOwnership();
-            if (writeActivation)
+            using var source = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+            using var biases = new QueuedLease(backend, GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases));
+            using var carry = new QueuedLease(backend, GetOrAllocateBuffer(backend, residual));
+            var destination = AllocateFullyWrittenOutputBuffer(backend, input.Length);
+            var activatedDestination = default(OwnedBuffer);
+            try
             {
-                activation = DeferTensorResult<T>(backend, activatedDestination.Buffer, input.Length, input.Shape.ToArray());
-                activatedDestination.RelinquishOwnership();
+                if (writeActivation)
+                    activatedDestination = AllocateFullyWrittenOutputBuffer(backend, input.Length);
+                int spatial = input.Length / checked(batch * channels);
+                if (!fused.TryChannelBiasResidual(source.Buffer, biases.Buffer, carry.Buffer, destination.Buffer,
+                    writeActivation ? activatedDestination.Buffer : destination.Buffer, batch, channels, spatial, slope, writeActivation))
+                    return false;
+                sum = DeferTensorResult<T>(backend, destination.Buffer, input.Length, input.Shape.ToArray());
+                destination.RelinquishOwnership();
+                if (writeActivation)
+                {
+                    activation = DeferTensorResult<T>(backend, activatedDestination.Buffer, input.Length, input.Shape.ToArray());
+                    activatedDestination.RelinquishOwnership();
+                }
+                output = sum;
+                activated = activation;
+                sum = null;
+                activation = null;
+                return true;
             }
-            output = sum;
-            activated = activation;
-            sum = null;
-            activation = null;
-            return true;
+            finally
+            {
+                activatedDestination.DisposeAfterQueuedUse(backend);
+                destination.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("ChannelBiasResidualInference", capabilityGap);
             return false;
         }

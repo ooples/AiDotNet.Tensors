@@ -6597,6 +6597,7 @@ fn decode_e4m3(raw: u32) -> f32 {
     let sign = (r & 0x80u) >> 7u;
     let exp4 = (r & 0x78u) >> 3u;
     let m3 = r & 0x07u;
+    if (exp4 == 0u) { let v = f32(m3) * 0.001953125; if (sign == 1u) { return -v; } return v; }
     let exp32 = i32(exp4) - 7 + 127;
     let bits = (sign << 31u) | (u32(exp32 & 0xFF) << 23u) | (m3 << 20u);
     return bitcast<f32>(bits);

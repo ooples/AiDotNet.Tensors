@@ -4491,6 +4491,15 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     }
 
     /// <summary>
+    /// A buffer a recorded node keeps across steps (an attention node's log-sum-exp, which the backward reads after the
+    /// forward). Never the compiled step's action scratch: <see cref="AllocateFullyWrittenOutputBuffer"/> rents from
+    /// that pool inside a step, and the pool reissues and frees its buffers, so a node that kept one read (and wrote)
+    /// memory another op or a later step owned.
+    /// </summary>
+    internal static OwnedBuffer AllocateNodeStateBuffer(IDirectGpuBackend backend, int size) =>
+        new OwnedBuffer(AllocateReclaiming(backend, b => b.AllocateBuffer(size)), ownsBuffer: true);
+
+    /// <summary>
     /// A raw device buffer the caller's next kernel writes in full: not zero-filled where the backend supports it
     /// (see <see cref="IUninitializedGpuAllocation"/> for what must never use this).
     /// </summary>
@@ -7384,8 +7393,15 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             var kC = tensor.GetBackingArrayForCacheLookupUnsafe();
             if (kC is not null) return new OwnedBuffer(Fp16InputToFp32Stable(backend, tHalfC, tCountC, kC), ownsBuffer: false);
         }
-        if (tensor._gpuBuffer is not null && tensor._gpuBuffer.Handle != IntPtr.Zero
-            && ReferenceEquals(tensor._gpuBackend, backend))
+        // The tensor's own buffer is accepted only while it is current: inside a compiled step (pinned buffers are
+        // the live data), or when no host write has bumped the version since it was bound and it is still a buffer
+        // the tensor owns or a cache holds -- GetOrAllocateBuffer's fast-path rule. A host write through the indexer
+        // (IncrementVersion) keeps _gpuBuffer but leaves its bytes stale; GetOrAllocateBuffer then re-uploads, or
+        // refreshes a compiled plan's bound input in place.
+        if (tensor._gpuBuffer is not null && IsLiveDeviceBuffer(tensor._gpuBuffer)
+            && ReferenceEquals(tensor._gpuBackend, backend)
+            && (ResidentStepActive
+                || (tensor._gpuBufferVersion == tensor.GpuCacheVersion && IsCachedGpuBufferLive(tensor, backend))))
             return new OwnedBuffer(tensor._gpuBuffer, ownsBuffer: false);
 
         return GetOrAllocateBuffer(backend, tensor);

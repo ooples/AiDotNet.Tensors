@@ -42,6 +42,10 @@ public sealed class TunedKernelSlot<TArgs> : ITunedKernelSlotInfo where TArgs : 
     private const double MinimumSpeedup = 1.02;
     private const double TargetSampleMilliseconds = 0.25;
     private const int MaximumRepetitions = 64;
+    // A candidate whose single warm-up run takes more than this many reference runs is not timed further. Its pairs run
+    // it at the reference's repetitions (up to 64, twice per sample in a captured graph), so a candidate a thousand
+    // times slower than a microsecond reference cost minutes of device time before the three-pair abandonment.
+    internal const double WarmUpAbandonSlowdown = 8.0;
 
     private readonly ITunedKernelHarness<TArgs> _harness;
     private readonly Func<bool> _requireDeterministic;
@@ -250,6 +254,7 @@ public sealed class TunedKernelSlot<TArgs> : ITunedKernelSlotInfo where TArgs : 
             }
 
             long start = Stopwatch.GetTimestamp();
+            _measurementStart = start;
             _uncharged = 0;
             TunedKernelRegistry.BeginMeasurement();
             try
@@ -258,7 +263,7 @@ public sealed class TunedKernelSlot<TArgs> : ITunedKernelSlotInfo where TArgs : 
                 var lost = new HashSet<string>(StringComparer.Ordinal);
                 var (chosen, decision) = Gate(shape, args, reference, applicable, rejected, lost);
                 // An inconclusive measurement (noise, not a loss) gets one fresh measurement before it is accepted.
-                if (decision?.Reason == TunedKernelDecisionReason.Inconclusive)
+                if (decision?.Reason == TunedKernelDecisionReason.Inconclusive && !_budgetCut)
                 {
                     var retryRejected = new List<string>(rejected.Count);
                     (chosen, decision) = Gate(shape, args, reference, applicable, retryRejected, lost);
@@ -269,7 +274,7 @@ public sealed class TunedKernelSlot<TArgs> : ITunedKernelSlotInfo where TArgs : 
                 // Still inconclusive: the slot's shape-aware default for this process when it has one that matches the
                 // reference and did not measure slower than it here (the default encodes measured evidence; the reference
                 // is often the slowest route), else the reference.
-                if (decision.Reason == TunedKernelDecisionReason.Inconclusive
+                if (decision.Reason == TunedKernelDecisionReason.Inconclusive && ReferenceEquals(chosen, reference)
                     && TryUntunedDefault(shape, args, reference, applicable, rejected, lost) is { } fallback)
                 {
                     chosen = fallback;
@@ -358,6 +363,15 @@ public sealed class TunedKernelSlot<TArgs> : ITunedKernelSlotInfo where TArgs : 
     // lost, when given, collects the candidates whose median timing was slower than the reference's.
     // Stopwatch ticks of the current measurement not charged to the tuning budget (first runs); guarded by _sync.
     private long _uncharged;
+    // When the current measurement started, and whether its gate stopped early because the budget ran out; guarded by _sync.
+    private long _measurementStart;
+    private bool _budgetCut;
+
+    private bool MeasurementSpentBudget()
+    {
+        double charged = Math.Max(0, Stopwatch.GetTimestamp() - _measurementStart - _uncharged) * 1000.0 / Stopwatch.Frequency;
+        return TunedKernelPolicy.SpentMilliseconds + charged >= TunedKernelPolicy.BudgetMilliseconds;
+    }
 
     private (ITunedKernelCandidate<TArgs> Chosen, TunedKernelDecision? Decision) Gate(in TunedShape shape, in TArgs args,
         ITunedKernelCandidate<TArgs> reference, List<ITunedKernelCandidate<TArgs>> applicable, List<string> rejected,
@@ -399,9 +413,20 @@ public sealed class TunedKernelSlot<TArgs> : ITunedKernelSlotInfo where TArgs : 
         KernelTuningPairedEvidence? bestEvidence = null;
         bool inconclusive = false;
         double bestError = 0;
+        _budgetCut = false;
         for (int k = 1; k < applicable.Count; k++)
         {
             var c = applicable[k];
+            // The process budget is checked before a shape is measured; a gate that started inside it stops here once
+            // its timing has spent it, so one shape cannot run the budget over by minutes. Not a loss: unmeasured.
+            if (MeasurementSpentBudget())
+            {
+                _budgetCut = true;
+                inconclusive = true;
+                for (int r = k; r < applicable.Count; r++)
+                    rejected.Add($"{applicable[r].Id}: not measured, the tuning budget ran out during this shape");
+                break;
+            }
             double error;
             try
             {
@@ -429,7 +454,19 @@ public sealed class TunedKernelSlot<TArgs> : ITunedKernelSlotInfo where TArgs : 
         measure:
             try
             {
-                if (!remeasured) _harness.MeasureMilliseconds(c, args, reps); // warm caches, module loads and workspaces
+                if (!remeasured)
+                {
+                    // Warm caches, module loads and workspaces with one run, which also bounds a pathological candidate:
+                    // far slower than the reference here, it cannot win, and timing its pairs at the reference's
+                    // repetitions is unbounded device time.
+                    double warm = _harness.MeasureMilliseconds(c, args, 1);
+                    if (one > 0 && warm > WarmUpAbandonSlowdown * one)
+                    {
+                        lost?.Add(c.Id);
+                        rejected.Add($"{c.Id}: abandoned after its warm-up run, {warm / one:F1}x the reference's");
+                        continue;
+                    }
+                }
                 var pairs = new List<KernelTuningPairedSample>(CandidatePairs);
                 bool abandoned = false;
                 for (int i = 0; i < CandidatePairs; i++)
@@ -507,7 +544,10 @@ public sealed class TunedKernelSlot<TArgs> : ITunedKernelSlotInfo where TArgs : 
                 inconclusive ? TunedKernelDecisionReason.Inconclusive : TunedKernelDecisionReason.ReferenceWon,
                 reference.Id, noiseRatio: noise, rejected: rejected.ToArray()));
 
-        return (best, new TunedKernelDecision(Op, Device, shape, best.Id, best.Origin, TunedKernelDecisionReason.Tuned,
+        // Stopped by the budget with a winner among the candidates measured: served for this process, but inconclusive
+        // (never persisted), since a candidate left unmeasured may be faster; a later process with budget measures all.
+        return (best, new TunedKernelDecision(Op, Device, shape, best.Id, best.Origin,
+            _budgetCut ? TunedKernelDecisionReason.Inconclusive : TunedKernelDecisionReason.Tuned,
             reference.Id,
             referenceMs: bestEvidence.IncumbentTiming.Median.TotalMilliseconds / reps,
             candidateMs: bestEvidence.CandidateTiming.Median.TotalMilliseconds / reps,

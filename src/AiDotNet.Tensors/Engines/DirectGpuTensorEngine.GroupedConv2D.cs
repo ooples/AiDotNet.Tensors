@@ -39,11 +39,11 @@ public partial class DirectGpuTensorEngine
     private void ExecuteGroupedConv2D<T>(Tensor<T> output, Tensor<T> input, Tensor<T> kernel,
         in GroupedConv2DGeometry g, IDirectGpuBackend backend, IGroupedConv2DBackend native, bool callerOwned)
     {
-        using var sourceInput = GetResidentOrPersistentInputBuffer(backend, input);
-        using var sourceKernel = GetResidentOrPersistentInputBuffer(backend, kernel);
+        using var sourceInput = new QueuedLease(backend, GetResidentOrPersistentInputBuffer(backend, input));
+        using var sourceKernel = new QueuedLease(backend, GetResidentOrPersistentInputBuffer(backend, kernel));
         var target = GetOrCreateResidentBuffer(backend, output, output.Length, fullyWritten: true);
-        using var readInput = SnapshotWeightNormAlias(backend, sourceInput.Buffer, input.Length, target);
-        using var readKernel = SnapshotWeightNormAlias(backend, sourceKernel.Buffer, kernel.Length, target);
+        using var readInput = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceInput.Buffer, input.Length, target));
+        using var readKernel = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceKernel.Buffer, kernel.Length, target));
         if (!native.TryGroupedConv2D(readInput.Buffer, readKernel.Buffer, target, g))
             throw new NotSupportedException("Native grouped convolution declined valid canonical buffers.");
         ResidentSyncCheck("GroupedConv2D");
@@ -71,15 +71,15 @@ public partial class DirectGpuTensorEngine
         bool tied = gradInput is not null && ReferenceEquals(gradInput, gradKernel);
         gradInput?.PrepareForInPlaceWrite();
         if (!tied) gradKernel?.PrepareForInPlaceWrite();
-        using var sourceOutput = GetResidentOrPersistentInputBuffer(backend, gradOutput);
-        using var sourceInput = gradKernel is not null ? GetResidentOrPersistentInputBuffer(backend, input) : default;
-        using var sourceKernel = gradInput is not null ? GetResidentOrPersistentInputBuffer(backend, kernel) : default;
+        using var sourceOutput = new QueuedLease(backend, GetResidentOrPersistentInputBuffer(backend, gradOutput));
+        using var sourceInput = new QueuedLease(backend, gradKernel is not null ? GetResidentOrPersistentInputBuffer(backend, input) : default);
+        using var sourceKernel = new QueuedLease(backend, gradInput is not null ? GetResidentOrPersistentInputBuffer(backend, kernel) : default);
         var dx = gradInput is null ? null : GroupedGradientDestination(backend, gradInput, accumulateInput);
         var dw = tied ? dx : gradKernel is null ? null : GroupedGradientDestination(backend, gradKernel, accumulateKernel);
         // Resolve all primal aliases before either pass writes a destination.
-        using var readOutput = SnapshotWeightNormAlias(backend, sourceOutput.Buffer, gradOutput.Length, dx, dw);
-        using var readInput = dw is not null ? SnapshotWeightNormAlias(backend, sourceInput.Buffer, input.Length, dx, dw) : default;
-        using var readKernel = dx is not null ? SnapshotWeightNormAlias(backend, sourceKernel.Buffer, kernel.Length, dx, dw) : default;
+        using var readOutput = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceOutput.Buffer, gradOutput.Length, dx, dw));
+        using var readInput = new QueuedLease(backend, dw is not null ? SnapshotWeightNormAlias(backend, sourceInput.Buffer, input.Length, dx, dw) : default);
+        using var readKernel = new QueuedLease(backend, dx is not null ? SnapshotWeightNormAlias(backend, sourceKernel.Buffer, kernel.Length, dx, dw) : default);
         if (dx is not null && gradInput is not null)
         {
             if (!native.TryGroupedConv2DBackwardInput(readOutput.Buffer, readKernel.Buffer, dx, g, accumulateInput))
@@ -98,21 +98,27 @@ public partial class DirectGpuTensorEngine
     private IGpuBuffer GroupedGradientDestination<T>(IDirectGpuBackend backend, Tensor<T> gradient, bool accumulate)
     {
         if (!accumulate) return GetOrCreateResidentBuffer(backend, gradient, gradient.Length, fullyWritten: true);
-        using var previous = GetResidentOrPersistentInputBuffer(backend, gradient);
-        if (!previous.OwnsBuffer) return previous.Buffer;
-
-        // Eager accumulation can start with a host-only gradient. Transfer its upload to the activation cache
-        // before either backward kernel runs, so later reads and a failure of the other kernel retain an owner.
-        object key = (object?)gradient.GetBackingArrayForCacheLookupUnsafe() ?? gradient.DataVector;
-        if (CacheActivation(key, previous.Buffer, gradient._shape, backend, hostVersion: gradient.GpuCacheVersion))
+        var previous = GetResidentOrPersistentInputBuffer(backend, gradient);
+        try
         {
-            previous.RelinquishOwnership();
-            return previous.Buffer;
-        }
+            if (!previous.OwnsBuffer) return previous.Buffer;
 
-        var destination = GetOrCreateResidentBuffer(backend, gradient, gradient.Length, fullyWritten: true);
-        backend.Copy(previous.Buffer, 0, destination, 0, gradient.Length);
-        previous.DisposeAfterQueuedUse(backend);
-        return destination;
+            // Eager accumulation can start with a host-only gradient. Transfer its upload to the activation cache
+            // before either backward kernel runs, so later reads and a failure of the other kernel retain an owner.
+            object key = (object?)gradient.GetBackingArrayForCacheLookupUnsafe() ?? gradient.DataVector;
+            if (CacheActivation(key, previous.Buffer, gradient._shape, backend, hostVersion: gradient.GpuCacheVersion))
+            {
+                previous.RelinquishOwnership();
+                return previous.Buffer;
+            }
+
+            var destination = GetOrCreateResidentBuffer(backend, gradient, gradient.Length, fullyWritten: true);
+            backend.Copy(previous.Buffer, 0, destination, 0, gradient.Length);
+            return destination;
+        }
+        finally
+        {
+            previous.DisposeAfterQueuedUse(backend);
+        }
     }
 }
