@@ -28,6 +28,8 @@
 // norms.
 
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
 
@@ -133,6 +135,58 @@ internal static class FftAutograd
         int last = packed.Shape[packed.Rank - 1];
         int batch = packed.Length / last;
         bool evenN = n % 2 == 0;
+        int interiorEnd = evenN ? K - 1 : K;
+
+        if (typeof(T) == typeof(float))
+        {
+            ref float srcRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcLease.Memory.Span));
+            ref float dstRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst.AsSpan()));
+            float fScale = (float)scale;
+            for (int b = 0; b < batch; b++)
+            {
+                int off = b * last;
+                Unsafe.Add(ref dstRef, off) = Unsafe.Add(ref srcRef, off);
+                Unsafe.Add(ref dstRef, off + 1) = Unsafe.Add(ref srcRef, off + 1);
+                for (int k = 1; k < interiorEnd; k++)
+                {
+                    int idx = off + 2 * k;
+                    Unsafe.Add(ref dstRef, idx) = Unsafe.Add(ref srcRef, idx) * fScale;
+                    Unsafe.Add(ref dstRef, idx + 1) = Unsafe.Add(ref srcRef, idx + 1) * fScale;
+                }
+                if (evenN && K >= 2)
+                {
+                    int nyq = off + 2 * (K - 1);
+                    Unsafe.Add(ref dstRef, nyq) = Unsafe.Add(ref srcRef, nyq);
+                    Unsafe.Add(ref dstRef, nyq + 1) = Unsafe.Add(ref srcRef, nyq + 1);
+                }
+            }
+            return result;
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            ref double srcRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcLease.Memory.Span));
+            ref double dstRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst.AsSpan()));
+            for (int b = 0; b < batch; b++)
+            {
+                int off = b * last;
+                Unsafe.Add(ref dstRef, off) = Unsafe.Add(ref srcRef, off);
+                Unsafe.Add(ref dstRef, off + 1) = Unsafe.Add(ref srcRef, off + 1);
+                for (int k = 1; k < interiorEnd; k++)
+                {
+                    int idx = off + 2 * k;
+                    Unsafe.Add(ref dstRef, idx) = Unsafe.Add(ref srcRef, idx) * scale;
+                    Unsafe.Add(ref dstRef, idx + 1) = Unsafe.Add(ref srcRef, idx + 1) * scale;
+                }
+                if (evenN && K >= 2)
+                {
+                    int nyq = off + 2 * (K - 1);
+                    Unsafe.Add(ref dstRef, nyq) = Unsafe.Add(ref srcRef, nyq);
+                    Unsafe.Add(ref dstRef, nyq + 1) = Unsafe.Add(ref srcRef, nyq + 1);
+                }
+            }
+            return result;
+        }
 
         for (int b = 0; b < batch; b++)
         {
@@ -141,7 +195,6 @@ internal static class FftAutograd
             dst[off] = src[off];
             dst[off + 1] = src[off + 1];
             // Interior bins k = 1 .. K-2 (or K-1 when N is odd) → scaled.
-            int interiorEnd = evenN ? K - 1 : K;
             for (int k = 1; k < interiorEnd; k++)
             {
                 dst[off + 2 * k] = ops.FromDouble(scale * ops.ToDouble(src[off + 2 * k]));
@@ -169,7 +222,7 @@ internal static class FftAutograd
         // doesn't change the backward pass parameters.
         int outRank = output.Rank;
         int[] savedAxes = axes is null ? DefaultTrailingAxes(outRank, axesCount) : (int[])axes.Clone();
-        int[] savedS = s is null ? new int[] { } : (int[])s.Clone();
+        int[] savedS = s is null ? Array.Empty<int>() : (int[])s.Clone();
         string name = inverse ? "Fft.IFftN" : "Fft.FftN";
         DifferentiableOps.RecordUnary(name, output, input, static (gradOut, inputs, _, saved, engine, grads) =>
         {
@@ -191,7 +244,7 @@ internal static class FftAutograd
         if (!DifferentiableOps.AnyTapeActive()) return;
         int outRank = output.Rank;
         int[] savedAxes = axes is null ? DefaultTrailingAxes(outRank, axesCount) : (int[])axes.Clone();
-        int[] savedS = s is null ? new int[] { } : (int[])s.Clone();
+        int[] savedS = s is null ? Array.Empty<int>() : (int[])s.Clone();
         string name = inverse ? "Fft.IRFftN" : "Fft.RFftN";
         DifferentiableOps.RecordUnary(name, output, input, static (gradOut, inputs, _, saved, engine, grads) =>
         {
@@ -241,7 +294,7 @@ internal static class FftAutograd
         if (!DifferentiableOps.AnyTapeActive()) return;
         int inRank = input.Rank;
         int[] savedAxes = axes is null ? DefaultTrailingAxes(inRank, axesCount) : (int[])axes.Clone();
-        int[] savedS = s is null ? new int[] { } : (int[])s.Clone();
+        int[] savedS = s is null ? Array.Empty<int>() : (int[])s.Clone();
         DifferentiableOps.RecordUnary("Fft.HFftN", output, input, static (gradOut, inputs, _, saved, engine, grads) =>
         {
             int[] ss = (int[])saved[0];
@@ -262,7 +315,7 @@ internal static class FftAutograd
         if (!DifferentiableOps.AnyTapeActive()) return;
         int inRank = input.Rank;
         int[] savedAxes = axes is null ? DefaultTrailingAxes(inRank, axesCount) : (int[])axes.Clone();
-        int[] savedS = s is null ? new int[] { } : (int[])s.Clone();
+        int[] savedS = s is null ? Array.Empty<int>() : (int[])s.Clone();
         DifferentiableOps.RecordUnary("Fft.IHFftN", output, input, static (gradOut, inputs, _, saved, engine, grads) =>
         {
             int[] ss = (int[])saved[0];
@@ -328,6 +381,30 @@ internal static class FftAutograd
         var dst = dstLease.Array;
         int last = packed.Shape[packed.Rank - 1];
         int batch = packed.Length / last;
+        if (typeof(T) == typeof(float))
+        {
+            ref float srcRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcLease.Memory.Span));
+            ref float dstRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst.AsSpan()));
+            int total = batch * last;
+            for (int i = 0; i < total; i += 2)
+            {
+                Unsafe.Add(ref dstRef, i) = Unsafe.Add(ref srcRef, i);
+                Unsafe.Add(ref dstRef, i + 1) = -Unsafe.Add(ref srcRef, i + 1);
+            }
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ref double srcRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcLease.Memory.Span));
+            ref double dstRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst.AsSpan()));
+            int total = batch * last;
+            for (int i = 0; i < total; i += 2)
+            {
+                Unsafe.Add(ref dstRef, i) = Unsafe.Add(ref srcRef, i);
+                Unsafe.Add(ref dstRef, i + 1) = -Unsafe.Add(ref srcRef, i + 1);
+            }
+            return result;
+        }
         for (int b = 0; b < batch; b++)
         {
             int off = b * last;
