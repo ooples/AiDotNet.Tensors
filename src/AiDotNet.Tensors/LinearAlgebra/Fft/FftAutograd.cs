@@ -108,15 +108,26 @@ internal static class FftAutograd
         }, new object[] { n, norm });
     }
 
+    // -1 (the default) names the trailing axis; any other negative axis counts back from the end, as the forward
+    // transform resolved it, so -2 on a rank-2 spectrum is axis 0 and not the trailing axis.
+    private static bool IsTrailingPackAxis<T>(Tensor<T> packed, int packAxis)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        int rank = packed.Rank;
+        if (packAxis < -rank || packAxis >= rank)
+            throw new ArgumentOutOfRangeException(nameof(packAxis), $"Axis {packAxis} is out of range for rank {rank}.");
+        return (packAxis < 0 ? packAxis + rank : packAxis) == rank - 1;
+    }
+
     private static Tensor<T> HalveInteriorBins<T>(Tensor<T> packed, int n, int packAxis = -1)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => packAxis < 0 || packAxis == packed.Rank - 1
+        => IsTrailingPackAxis(packed, packAxis)
             ? ScaleInteriorBins(packed, n, scale: 0.5)
             : ScaleInteriorBinsAxis(packed, n, scale: 0.5, packAxis);
 
     private static Tensor<T> DoubleInteriorBins<T>(Tensor<T> packed, int n, int packAxis = -1)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => packAxis < 0 || packAxis == packed.Rank - 1
+        => IsTrailingPackAxis(packed, packAxis)
             ? ScaleInteriorBins(packed, n, scale: 2.0)
             : ScaleInteriorBinsAxis(packed, n, scale: 2.0, packAxis);
 

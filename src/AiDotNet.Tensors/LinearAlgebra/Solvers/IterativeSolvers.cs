@@ -127,9 +127,6 @@ internal static class IterativeSolvers
             w = ArrayPool<double>.Shared.Rent(n);
             int vCapVecs = Math.Min(maxM + 1, 2);
             vFlat = ArrayPool<double>.Shared.Rent(vCapVecs * n);
-            hFlat = ArrayPool<double>.Shared.Rent((maxM + 1) * maxM);
-            g = ArrayPool<double>.Shared.Rent(maxM + 1);
-            y = ArrayPool<double>.Shared.Rent(maxM);
             Array.Clear(x, 0, n);
 
             int total = 0;
@@ -147,8 +144,15 @@ internal static class IterativeSolvers
                 double beta = Math.Sqrt(Dot(r, r, n));
                 if (beta / rrNorm0 < tol) break;
 
-                // Arnoldi iteration up to `restart`.
+                // Arnoldi iteration up to `restart`. The Hessenberg workspace is sized only once a cycle needs it, so a
+                // start that already meets the tolerance returns without it however large restart is.
                 int m = Math.Min(restart, maxIter - total);
+                if (hFlat.Length == 0)
+                {
+                    hFlat = ArrayPool<double>.Shared.Rent(checked((maxM + 1) * maxM));
+                    g = ArrayPool<double>.Shared.Rent(checked(maxM + 1));
+                    y = ArrayPool<double>.Shared.Rent(maxM);
+                }
                 for (int i = 0; i < n; i++) vFlat[i] = r[i] / beta;
                 Array.Clear(hFlat, 0, (m + 1) * m);
 
@@ -174,7 +178,7 @@ internal static class IterativeSolvers
                     if (j + 1 >= vCapVecs)
                     {
                         int newCap = Math.Min(maxM + 1, Math.Max(j + 2, vCapVecs * 2));
-                        double[] grown = ArrayPool<double>.Shared.Rent(newCap * n);
+                        double[] grown = ArrayPool<double>.Shared.Rent(checked(newCap * n));
                         Array.Copy(vFlat, grown, (j + 1) * n);
                         ArrayPool<double>.Shared.Return(vFlat);
                         vFlat = grown;

@@ -57,6 +57,9 @@ public static class SparseOps
         var csr = a.Format == SparseStorageFormat.Csr ? a : a.ToCsr();
         var rowPtr = csr.RowPointers;
         var colIdx = csr.ColumnIndices;
+        // Every tier below forms colIdx[p] * n offsets into B, some of them into pooled or device copies larger than
+        // B, so a bad coordinate must fail before any of them runs rather than read memory B does not own.
+        ValidateCsr(rowPtr, colIdx, csr.DataVector.Length, rows, k);
 
         // SIMD fast path for the common float / double cases — the inner
         // column loop vectorises 4–16 wide depending on hardware. Scalar
@@ -120,7 +123,7 @@ public static class SparseOps
                 if (CsrDenseSimd.IsHardwareAccelerated)
                 {
                     var dstFloat = (float[])(object)output.GetDataArray();
-                    CsrDenseSimd.Multiply(rowPtr, colIdx, rentedVals, rentedB, dstFloat, rows, n);
+                    CsrDenseSimd.Multiply(rowPtr, colIdx, rentedVals.AsSpan(0, vLen), rentedB.AsSpan(0, bLen), dstFloat.AsSpan(0, rows * n), rows, n);
                     _ = k;
                     return output;
                 }
@@ -178,7 +181,7 @@ public static class SparseOps
                 if (System.Numerics.Vector.IsHardwareAccelerated)
                 {
                     var dstDouble = (double[])(object)output.GetDataArray();
-                    CsrDenseSimd.MultiplyDouble(rowPtr, colIdx, rentedVals, rentedB, dstDouble, rows, n);
+                    CsrDenseSimd.MultiplyDouble(rowPtr, colIdx, rentedVals.AsSpan(0, vLen), rentedB.AsSpan(0, bLen), dstDouble.AsSpan(0, rows * n), rows, n);
                     _ = k;
                     return output;
                 }
@@ -211,6 +214,28 @@ public static class SparseOps
         return output;
     }
 
+    /// <summary>
+    /// Checks a CSR structure against its logical bounds: row pointers start at 0, never decrease and end at or before
+    /// <paramref name="nnz"/>, and every referenced column lies in <c>[0, columns)</c>. <see cref="SparseTensor{T}.FromCsr"/>
+    /// checks only array lengths, so these coordinates are external input here.
+    /// </summary>
+    private static void ValidateCsr(int[] rowPtr, int[] colIdx, int nnz, int rows, int columns)
+    {
+        if (rowPtr.Length != rows + 1)
+            throw new ArgumentException($"CSR row pointers length {rowPtr.Length} must be rows + 1 ({rows + 1}).");
+        if (rowPtr[0] != 0)
+            throw new ArgumentException($"CSR row pointers must start at 0, not {rowPtr[0]}.");
+        for (int r = 0; r < rows; r++)
+            if (rowPtr[r + 1] < rowPtr[r])
+                throw new ArgumentException($"CSR row pointers decrease at row {r} ({rowPtr[r]} > {rowPtr[r + 1]}).");
+        int end = rowPtr[rows];
+        if (end > nnz || end > colIdx.Length)
+            throw new ArgumentException($"CSR row pointers end at {end}, past the {Math.Min(nnz, colIdx.Length)} stored entries.");
+        for (int p = 0; p < end; p++)
+            if ((uint)colIdx[p] >= (uint)columns)
+                throw new ArgumentOutOfRangeException(nameof(colIdx), $"CSR column index {colIdx[p]} at position {p} is outside [0, {columns}).");
+    }
+
     /// <summary>Sparse · dense matvec. Mirrors <c>torch.sparse.mv</c>.</summary>
     public static Tensor<T> SparseSpMV<T>(SparseTensor<T> a, Tensor<T> x)
     {
@@ -224,12 +249,11 @@ public static class SparseOps
         var rowPtr = csr.RowPointers;
         var colIdx = csr.ColumnIndices;
         var vals = csr.DataVector;
-        using var xSpanLease = x.Lease();
-        var xSpan = xSpanLease.Span;
+        ValidateCsr(rowPtr, colIdx, vals.Length, a.Rows, a.Columns);
         var output = new Tensor<T>(new[] { a.Rows });
-        using var outSpanLease = output.LeaseWritable();
-        var outSpan = outSpanLease.Span;
 
+        // Each typed branch leases x itself; the generic lease below them is taken only when no branch returned, so
+        // a non-contiguous x is copied into logical order once.
         if (typeof(T) == typeof(float))
         {
             using var vLease = ((Vector<float>)(object)vals).Lease();
@@ -269,6 +293,10 @@ public static class SparseOps
             return output;
         }
 
+        using var xSpanLease = x.Lease();
+        var xSpan = xSpanLease.Span;
+        using var outSpanLease = output.LeaseWritable();
+        var outSpan = outSpanLease.Span;
         for (int r = 0; r < a.Rows; r++)
         {
             int rs = rowPtr[r], re = rowPtr[r + 1];
