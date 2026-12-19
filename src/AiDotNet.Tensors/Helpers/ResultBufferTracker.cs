@@ -798,11 +798,22 @@ internal static class ResultBufferTracker
             if (timer is null)
             {
                 // Detached: the timer must not keep the ExecutionContext of whichever thread first got throttled.
-                var created = DetachedContext.Run(
+                Timer? created = DetachedContext.Run(
                     () => new Timer(static _ => OnDeferredTrim(), null, Timeout.Infinite, Timeout.Infinite));
-                timer = Interlocked.CompareExchange(ref s_deferredTrimTimer, created, null);
-                if (timer is null) timer = created;
-                else created.Dispose();
+                try
+                {
+                    timer = Interlocked.CompareExchange(ref s_deferredTrimTimer, created, null);
+                    if (timer is null)
+                    {
+                        timer = created;
+                        created = null;   // published: owned by s_deferredTrimTimer now
+                    }
+                }
+                finally
+                {
+                    // Lost the race (or the publish threw): this timer was never published, so it is ours to dispose.
+                    created?.Dispose();
+                }
             }
             timer.Change(dueMs, Timeout.Infinite);
         }
