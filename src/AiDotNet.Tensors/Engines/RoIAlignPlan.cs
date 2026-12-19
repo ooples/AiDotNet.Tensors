@@ -42,6 +42,13 @@ internal sealed class RoIAlignPlan
     /// </summary>
     internal const long TapBudget = 1L << 22;
 
+    /// <summary>
+    /// The most taps a table plan rents up front, whatever the caller's run budget. A run's tap bound counts samples
+    /// outside the image, which add no taps, so a run with a larger bound (an unlimited budget, or a large sampling
+    /// ratio on a RoI off the image) grows its lists on demand instead of renting the whole bound before sampling.
+    /// </summary>
+    internal const long MaxEagerTapRental = 1L << 22;
+
     private RoIAlignPlan(int firstRoi, int rois, int bins, int[] batch, int[] tapStart, int[] offsets, double[] weights, int tapCount = -1, bool pooled = false)
     {
         FirstRoi = firstRoi;
@@ -401,7 +408,7 @@ internal sealed class RoIAlignPlan
         var batch = new int[rois];
         var tapStart = new int[(rois * bins) + 1];
         // The bound counts samples outside the image, which add no taps, so it sizes the lists only up to the budget.
-        int capacity = (int)Math.Min(tapBound, TapBudget);
+        int capacity = (int)Math.Min(tapBound, MaxEagerTapRental);
         var offsets = new System.Collections.Generic.List<int>(capacity);
         var weights = new System.Collections.Generic.List<double>(capacity);
 
@@ -439,8 +446,8 @@ internal sealed class RoIAlignPlan
     private static RoIAlignPlan BuildPooled(double[] boxes, int firstRoi, int rois, long tapBound, int images, int height,
         int width, int outputHeight, int outputWidth, float spatialScale, int samplingRatio, bool aligned)
     {
-        const int MaxPooledTaps = 0x3FFFFFC7; // max single-array element count safely rentable from ArrayPool
-        if (tapBound > MaxPooledTaps)
+        // The caller's budget only partitions RoIs into runs; the eager rental is bounded on its own.
+        if (tapBound > MaxEagerTapRental)
             return Build(boxes, firstRoi, rois, tapBound, images, height, width, outputHeight, outputWidth, spatialScale, samplingRatio, aligned);
 
         int bins = outputHeight * outputWidth;
@@ -605,21 +612,29 @@ internal sealed class RoIAlignPlan
         }
 
         int imageSlotLen = maxImage + 1;
-        int[] imageSlots = ArrayPool<int>.Shared.Rent(imageSlotLen);
+        // A dense image -> slot array costs the image-index range per run; a run that references few images of a large
+        // batch (one RoI on image 999,999) maps them through a dictionary sized by the run instead.
+        bool denseSlots = imageSlotLen <= DenseSlotRange(Rois);
+        int[]? imageSlots = denseSlots ? ArrayPool<int>.Shared.Rent(imageSlotLen) : null;
+        var sparseSlots = denseSlots ? null : new System.Collections.Generic.Dictionary<int, int>();
         int[] uniqueImages = ArrayPool<int>.Shared.Rent(Math.Min(Rois, imageSlotLen));
         int[] scratchBase = ArrayPool<int>.Shared.Rent(Rois);
         try
         {
-            imageSlots.AsSpan(0, imageSlotLen).Fill(-1);
+            if (imageSlots is not null) imageSlots.AsSpan(0, imageSlotLen).Fill(-1);
             int imageCount = 0;
             for (int r = 0; r < Rois; r++)
             {
                 int img = Batch[r];
-                int slot = imageSlots[img];
-                if (slot < 0)
+                int slot;
+                bool found = imageSlots is not null
+                    ? (slot = imageSlots[img]) >= 0
+                    : sparseSlots!.TryGetValue(img, out slot);
+                if (!found)
                 {
                     slot = imageCount++;
-                    imageSlots[img] = slot;
+                    if (imageSlots is not null) imageSlots[img] = slot;
+                    else sparseSlots![img] = slot;
                     uniqueImages[slot] = img;
                 }
 
@@ -684,11 +699,17 @@ internal sealed class RoIAlignPlan
         }
         finally
         {
-            ArrayPool<int>.Shared.Return(imageSlots);
+            if (imageSlots is not null) ArrayPool<int>.Shared.Return(imageSlots);
             ArrayPool<int>.Shared.Return(uniqueImages);
             ArrayPool<int>.Shared.Return(scratchBase);
         }
     }
+
+    /// <summary>
+    /// The largest image-index range a run of <paramref name="rois"/> RoIs maps through a dense slot array: a small
+    /// multiple of the run size (plus a floor for tiny runs), so the array's clear stays proportional to the run.
+    /// </summary>
+    internal static long DenseSlotRange(int rois) => (4L * rois) + 64;
 
     // The work per (RoI, channel, bin), in multiply-adds, for the parallel cut-off: a direct plan computes its samples' four
     // taps (plus their positions), a table plan reads its average taps per bin.

@@ -21,8 +21,8 @@ internal static class QuantDequantValidation
         if (numElements == 0) return false;
 
         long requiredPackedBytes = ((long)numElements + 1) / 2;
-        long requiredScaleBytes = (((long)numElements + groupSize - 1) / groupSize) * sizeof(float);
-        long requiredOutBytes = (long)numElements * sizeof(float);
+        long requiredScaleBytes = ByteCount(((long)numElements + groupSize - 1) / groupSize, sizeof(float), "scale");
+        long requiredOutBytes = ByteCount(numElements, sizeof(float), "output");
         if (weightsInt4Packed.SizeInBytes < requiredPackedBytes)
             throw new ArgumentException($"weightsInt4Packed buffer too small: {weightsInt4Packed.SizeInBytes} < {requiredPackedBytes} bytes.", nameof(weightsInt4Packed));
         if (scalesFp32.SizeInBytes < requiredScaleBytes)
@@ -49,13 +49,13 @@ internal static class QuantDequantValidation
         if (cols < 0) throw new ArgumentOutOfRangeException(nameof(cols), "cols must be non-negative.");
         if (blockRows <= 0) throw new ArgumentOutOfRangeException(nameof(blockRows), "blockRows must be positive.");
         if (blockCols <= 0) throw new ArgumentOutOfRangeException(nameof(blockCols), "blockCols must be positive.");
-        total = (long)rows * cols;
+        total = (long)rows * cols; // two non-negative ints: at most (2^31-1)^2, fits in long
         if (total == 0) return false;
 
         long scaleRows = ((long)rows + blockRows - 1) / blockRows;
         long scaleCols = ((long)cols + blockCols - 1) / blockCols;
-        long requiredScaleBytes = scaleRows * scaleCols * sizeof(float);
-        long requiredOutBytes = total * sizeof(float);
+        long requiredScaleBytes = ByteCount(scaleRows * scaleCols, sizeof(float), "scale");
+        long requiredOutBytes = ByteCount(total, sizeof(float), "output");
         if (weightsFp8.SizeInBytes < total)
             throw new ArgumentException($"weightsFp8 buffer too small: {weightsFp8.SizeInBytes} < {total} bytes.", nameof(weightsFp8));
         if (scales2DFp32.SizeInBytes < requiredScaleBytes)
@@ -82,11 +82,11 @@ internal static class QuantDequantValidation
         if (seqLen < 0) throw new ArgumentOutOfRangeException(nameof(seqLen), "seqLen must be non-negative.");
         if (channels < 0) throw new ArgumentOutOfRangeException(nameof(channels), "channels must be non-negative.");
         if (kernelSize <= 0) throw new ArgumentOutOfRangeException(nameof(kernelSize), "kernelSize must be positive.");
-        total = checked((long)batch * seqLen * channels);
+        total = ElementCount(ElementCount(batch, seqLen, "batch*seqLen"), channels, "batch*seqLen*channels");
         if (total == 0) return false;
 
-        long requiredIoBytes = total * sizeof(float);
-        long requiredWeightBytes = (long)channels * kernelSize * sizeof(float);
+        long requiredIoBytes = ByteCount(total, sizeof(float), "input/output");
+        long requiredWeightBytes = ByteCount((long)channels * kernelSize, sizeof(float), "weight");
         if (input.SizeInBytes < requiredIoBytes)
             throw new ArgumentException($"input buffer too small: {input.SizeInBytes} < {requiredIoBytes} bytes.", nameof(input));
         if (weight.SizeInBytes < requiredWeightBytes)
@@ -94,5 +94,29 @@ internal static class QuantDequantValidation
         if (output.SizeInBytes < requiredIoBytes)
             throw new ArgumentException($"output buffer too small: {output.SizeInBytes} < {requiredIoBytes} bytes.", nameof(output));
         return true;
+    }
+
+    /// <summary>Element count <paramref name="count"/> * <paramref name="factor"/>, rejecting a product that leaves long.</summary>
+    private static long ElementCount(long count, long factor, string what)
+    {
+        try { return checked(count * factor); }
+        catch (OverflowException)
+        {
+            throw new ArgumentOutOfRangeException(what, $"Element count {what} overflows a 64-bit integer.");
+        }
+    }
+
+    /// <summary>
+    /// Byte size of <paramref name="elements"/> items of <paramref name="elementSize"/> bytes. An unchecked product
+    /// can wrap to a small (or zero) value that every buffer satisfies, after which the kernel's grid-stride loop
+    /// writes far past the buffers, so an overflow is rejected here instead.
+    /// </summary>
+    private static long ByteCount(long elements, int elementSize, string what)
+    {
+        try { return checked(elements * elementSize); }
+        catch (OverflowException)
+        {
+            throw new ArgumentOutOfRangeException(what, $"Byte size of the {what} buffer ({elements} x {elementSize} bytes) overflows a 64-bit integer.");
+        }
     }
 }

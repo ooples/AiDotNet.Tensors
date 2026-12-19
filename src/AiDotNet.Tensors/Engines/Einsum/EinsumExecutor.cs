@@ -84,7 +84,10 @@ public static class EinsumExecutor
         if (liveTensors.Count == 1)
         {
             var single = NormalizeSingle(liveTensors[0], liveLabels[0], outputLabels, binding.LabelSizes, binding.BatchDims);
-            return ReferenceEquals(single, operands[0]) ? single.Clone() : single;
+            // NormalizeSingle returns its source unchanged for an identity mapping. That source is either the caller's
+            // operand or (for an ellipsis operand) a storage-sharing view ExpandOperand made of it, so compare with the
+            // expanded tensor: either way the result would alias the input and a write to it would change the input.
+            return ReferenceEquals(single, liveTensors[0]) ? single.Clone() : single;
         }
 
         // 3. Multi-operand: walk path steps.
@@ -332,8 +335,9 @@ public static class EinsumExecutor
         }
         if (missingTarget) return result;
 
-        // Fast span path for float/double (no per-element indexer or numOps dispatch).
-        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+        // Fast span path for dense float/double (no per-element indexer or numOps dispatch). A sparse source has no
+        // dense storage to lease (Contiguous() throws on it), so it stays on the generic indexer loop below.
+        if ((typeof(T) == typeof(float) || typeof(T) == typeof(double)) && !source.IsSparse)
         {
             var srcContig = source.IsContiguous ? source : source.Contiguous();
             using var sLease = srcContig.Lease();

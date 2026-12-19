@@ -92,17 +92,16 @@ public static class InstantNGPOperations
         if (typeof(T) == typeof(float))
         {
             var posF = (Tensor<float>)(object)positions;
-            var posCont = posF.IsContiguous ? posF : posF.Contiguous();
-            ReadOnlyMemory<float> posMem = posCont.ReadOnlyDataUnmarked;
+            var posCont = posF;   // kept alive below while posMem (possibly its live storage) is read
+            ReadOnlyMemory<float> posMem = ReadLogicalUntracked(posF);
             var tableConts = new Tensor<float>[numLevels];
             var tableMems = new ReadOnlyMemory<float>[numLevels];
             var tableSizesF = new int[numLevels];
             for (int level = 0; level < numLevels; level++)
             {
                 var tblF = (Tensor<float>)(object)hashTables[level];
-                var tblCont = tblF.IsContiguous ? tblF : tblF.Contiguous();
-                tableConts[level] = tblCont;
-                tableMems[level] = tblCont.ReadOnlyDataUnmarked;
+                tableConts[level] = tblF;
+                tableMems[level] = ReadLogicalUntracked(tblF);
                 tableSizesF[level] = tblF._shape[0];
             }
 
@@ -134,11 +133,11 @@ public static class InstantNGPOperations
         if (typeof(T) == typeof(double))
         {
             var posD = (Tensor<double>)(object)positions;
-            var posCont = posD.IsContiguous ? posD : posD.Contiguous();
+            var posCont = posD;   // kept alive while posSpan (possibly its live storage) is read
             float[] coords = ArrayPool<float>.Shared.Rent(posD.Length);
             try
             {
-                var posSpan = posCont.ReadOnlyDataUnmarked.Span;
+                var posSpan = ReadLogicalUntracked(posD).Span;
                 for (int i = 0; i < posSpan.Length; i++) coords[i] = (float)posSpan[i];
                 GC.KeepAlive(posCont);
                 var tableConts = new Tensor<double>[numLevels];
@@ -147,9 +146,8 @@ public static class InstantNGPOperations
                 for (int level = 0; level < numLevels; level++)
                 {
                     var tblD = (Tensor<double>)(object)hashTables[level];
-                    var tblCont = tblD.IsContiguous ? tblD : tblD.Contiguous();
-                    tableConts[level] = tblCont;
-                    tableMems[level] = tblCont.ReadOnlyDataUnmarked;
+                    tableConts[level] = tblD;
+                    tableMems[level] = ReadLogicalUntracked(tblD);
                     tableSizesD[level] = tblD._shape[0];
                 }
                 var outD = new double[checked(numPoints * totalFeatures)];
@@ -246,10 +244,10 @@ public static class InstantNGPOperations
         {
             var posF = (Tensor<float>)(object)positions;
             var gradF = (Tensor<float>)(object)outputGradient;
-            var posCont = posF.IsContiguous ? posF : posF.Contiguous();
-            var gradCont = gradF.IsContiguous ? gradF : gradF.Contiguous();
-            ReadOnlyMemory<float> posMem = posCont.ReadOnlyDataUnmarked;
-            ReadOnlyMemory<float> gradMem = gradCont.ReadOnlyDataUnmarked;
+            var posCont = posF;     // kept alive below while posMem / gradMem (possibly their live storage) are read
+            var gradCont = gradF;
+            ReadOnlyMemory<float> posMem = ReadLogicalUntracked(posF);
+            ReadOnlyMemory<float> gradMem = ReadLogicalUntracked(gradF);
             var tableSizesF = new int[numLevels];
             for (int level = 0; level < numLevels; level++)
                 tableSizesF[level] = hashTables[level]._shape[0];
@@ -524,6 +522,18 @@ public static class InstantNGPOperations
 
     // The positions as fp32, the precision of the grid arithmetic. float and double are converted directly, other
     // element types through the vectorized float conversion, so no per-element INumericOperations call is made.
+    /// <summary>
+    /// The tensor's elements in logical row-major order for a raw read: the live storage when contiguous, a gathered
+    /// copy for a strided view. Unlike <c>Contiguous()</c> it records nothing on an active gradient tape -- the hash-grid
+    /// kernels only read raw memory, so a recorded copy edge would never connect to the returned encoding or
+    /// gradient. The caller keeps <paramref name="tensor"/> alive (GC.KeepAlive) while it reads the memory.
+    /// </summary>
+    private static ReadOnlyMemory<TE> ReadLogicalUntracked<TE>(Tensor<TE> tensor)
+    {
+        tensor.RealizeLazySource();
+        return tensor.ReadFlattenedUnmarked();
+    }
+
     private static float[] ReadPositions<T>(Tensor<T> positions, INumericOperations<T> numOps)
     {
         T[] data = positions.ToArray();
