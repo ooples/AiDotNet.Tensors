@@ -143,13 +143,13 @@ public partial class CpuEngine
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorFmax<T>(Tensor<T> a, Tensor<T> b)
-        => SpecialBinary("TensorFmax", a, b, (x, y) => double.IsNaN(x) ? y : double.IsNaN(y) ? x : Math.Max(x, y),
+        => SpecialBinary("TensorFmax", a, b, (x, y) => AiDotNet.Tensors.Helpers.IeeeMinMax.MaxNumber(x, y),
             (x, y, _) => x >= y || double.IsNaN(y) ? 1 : 0, (x, y, _) => x >= y || double.IsNaN(y) ? 0 : 1,
             e => e.TensorFmax(a, b), FminFmaxRecorded<T>(max: true));
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorFmin<T>(Tensor<T> a, Tensor<T> b)
-        => SpecialBinary("TensorFmin", a, b, (x, y) => double.IsNaN(x) ? y : double.IsNaN(y) ? x : Math.Min(x, y),
+        => SpecialBinary("TensorFmin", a, b, (x, y) => AiDotNet.Tensors.Helpers.IeeeMinMax.MinNumber(x, y),
             (x, y, _) => x <= y || double.IsNaN(y) ? 1 : 0, (x, y, _) => x <= y || double.IsNaN(y) ? 0 : 1,
             e => e.TensorFmin(a, b), FminFmaxRecorded<T>(max: false));
 
