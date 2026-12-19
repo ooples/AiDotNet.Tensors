@@ -125,7 +125,8 @@ internal static class IterativeSolvers
             r = ArrayPool<double>.Shared.Rent(n);
             ax = ArrayPool<double>.Shared.Rent(n);
             w = ArrayPool<double>.Shared.Rent(n);
-            vFlat = ArrayPool<double>.Shared.Rent((maxM + 1) * n);
+            int vCapVecs = Math.Min(maxM + 1, 2);
+            vFlat = ArrayPool<double>.Shared.Rent(vCapVecs * n);
             hFlat = ArrayPool<double>.Shared.Rent((maxM + 1) * maxM);
             g = ArrayPool<double>.Shared.Rent(maxM + 1);
             y = ArrayPool<double>.Shared.Rent(maxM);
@@ -170,6 +171,15 @@ internal static class IterativeSolvers
                     double hNext = Math.Sqrt(Dot(w, w, n));
                     hFlat[(j + 1) * m + j] = hNext;
                     if (hNext < 1e-14) { actual = j + 1; break; }
+                    if (j + 1 >= vCapVecs)
+                    {
+                        int newCap = Math.Min(maxM + 1, Math.Max(j + 2, vCapVecs * 2));
+                        double[] grown = ArrayPool<double>.Shared.Rent(newCap * n);
+                        Array.Copy(vFlat, grown, (j + 1) * n);
+                        ArrayPool<double>.Shared.Return(vFlat);
+                        vFlat = grown;
+                        vCapVecs = newCap;
+                    }
                     int vNextOff = (j + 1) * n;
                     double invH = 1.0 / hNext;
                     for (int k = 0; k < n; k++) vFlat[vNextOff + k] = w[k] * invH;

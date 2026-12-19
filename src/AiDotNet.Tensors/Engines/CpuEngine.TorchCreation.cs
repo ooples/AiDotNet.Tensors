@@ -357,7 +357,7 @@ public partial class CpuEngine
                         long v = Unsafe.Add(ref sRef, i);
                         if (v < -total || v >= total)
                             throw new ArgumentOutOfRangeException(nameof(indices), $"index {v} is out of range for shape [{string.Join(", ", shape)}].");
-                        flat[i] = (v + total) % total;
+                        flat[i] = v < 0 ? v + total : v;
                     }
                 }
                 else if (typeof(T) == typeof(long))
@@ -368,7 +368,7 @@ public partial class CpuEngine
                         long v = Unsafe.Add(ref sRef, i);
                         if (v < -total || v >= total)
                             throw new ArgumentOutOfRangeException(nameof(indices), $"index {v} is out of range for shape [{string.Join(", ", shape)}].");
-                        flat[i] = (v + total) % total;
+                        flat[i] = v < 0 ? v + total : v;
                     }
                 }
                 else
@@ -380,7 +380,8 @@ public partial class CpuEngine
                         double t = Math.Truncate(ops.ToDouble(src[i]));
                         if (double.IsNaN(t) || t < -total || t >= total)
                             throw new ArgumentOutOfRangeException(nameof(indices), $"index {t} is out of range for shape [{string.Join(", ", shape)}].");
-                        flat[i] = ((long)t + total) % total;
+                        long lv = (long)t;
+                        flat[i] = lv < 0 ? lv + total : lv;
                     }
                 }
             }
@@ -456,8 +457,8 @@ public partial class CpuEngine
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (chunks <= 0) throw new ArgumentOutOfRangeException(nameof(chunks), "chunks must be positive.");
         int d = NormalizeDim(dim, tensor.Rank), extent = tensor._shape[d];
-        int size = Math.Max(1, (extent + chunks - 1) / chunks);
-        int count = extent == 0 ? 0 : (extent + size - 1) / size;
+        int size = extent == 0 ? 1 : 1 + (extent - 1) / chunks;
+        int count = extent == 0 ? 0 : 1 + (extent - 1) / size;
         var sizes = new int[count];
         int idx = 0;
         for (int start = 0; start < extent; start += size) sizes[idx++] = Math.Min(size, extent - start);
@@ -470,8 +471,13 @@ public partial class CpuEngine
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (sizes == null) throw new ArgumentNullException(nameof(sizes));
         int d = NormalizeDim(dim, tensor.Rank);
-        int sum = 0;
-        for (int i = 0; i < sizes.Length; i++) sum += sizes[i];
+        long sum = 0;
+        for (int i = 0; i < sizes.Length; i++)
+        {
+            if (sizes[i] < 0)
+                throw new ArgumentOutOfRangeException(nameof(sizes), $"split size at index {i} cannot be negative ({sizes[i]}).");
+            sum += sizes[i];
+        }
         if (sum != tensor._shape[d])
             throw new ArgumentException($"sizes sum to {sum} but dim {d} has {tensor._shape[d]} elements.", nameof(sizes));
         var pieces = new Tensor<T>[sizes.Length];

@@ -645,6 +645,17 @@ public static class FusedAttention<T>
         int B, int H, int Sq, int Sk, int headDim, int Dv, double scaleVal, int tileBk,
         bool isCausal, int queryOffset, Tensor<T>? attentionBias)
     {
+        if (typeof(T) == typeof(float))
+        {
+            return BackwardTiledFloat(engine, query, key, value, gradOutput,
+                B, H, Sq, Sk, headDim, Dv, (float)scaleVal, tileBk, isCausal, queryOffset, attentionBias);
+        }
+        if (typeof(T) == typeof(double))
+        {
+            return BackwardTiledDouble(engine, query, key, value, gradOutput,
+                B, H, Sq, Sk, headDim, Dv, scaleVal, tileBk, isCausal, queryOffset, attentionBias);
+        }
+
         int BH = B * H;
         T scaleT = numOps.FromDouble(scaleVal);
         // Causal: key kg is visible to query i iff kg <= queryOffset + i (matches ApplyCausalMask).
@@ -658,16 +669,6 @@ public static class FusedAttention<T>
         var dof = engine.Reshape(gradOutput, new[] { BH, Sq, Dv });      // [BH, Sq, Dv]
 
         int totalRows = BH * Sq;
-        if (typeof(T) == typeof(float))
-        {
-            return BackwardTiledFloat(engine, query, key, value, gradOutput,
-                B, H, Sq, Sk, headDim, Dv, (float)scaleVal, tileBk, isCausal, queryOffset, attentionBias);
-        }
-        if (typeof(T) == typeof(double))
-        {
-            return BackwardTiledDouble(engine, query, key, value, gradOutput,
-                B, H, Sq, Sk, headDim, Dv, scaleVal, tileBk, isCausal, queryOffset, attentionBias);
-        }
 
         var m = new T[totalRows];
         var l = new T[BH * Sq];

@@ -53,19 +53,15 @@ public sealed class CpuSparseEngine : ISparseEngine
         {
             var rf = (float[])(object)result;
             var vf = (float[])(object)values;
-            var dSpan = dense.AsSpan();
-            if (dSpan.Length > 0)
+            var df = ((Vector<float>)(object)dense).AsSpan();
+            for (int row = 0; row < sparse.Rows; row++)
             {
-                ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dSpan));
-                for (int row = 0; row < sparse.Rows; row++)
-                {
-                    float sum = 0f;
-                    int start = rowPtrs[row];
-                    int end = rowPtrs[row + 1];
-                    for (int idx = start; idx < end; idx++)
-                        sum += vf[idx] * Unsafe.Add(ref dRef, colIndices[idx]);
-                    rf[row] = sum;
-                }
+                float sum = 0f;
+                int start = rowPtrs[row];
+                int end = rowPtrs[row + 1];
+                for (int idx = start; idx < end; idx++)
+                    sum += vf[idx] * df[colIndices[idx]];
+                rf[row] = sum;
             }
             return new Vector<T>(result);
         }
@@ -74,19 +70,15 @@ public sealed class CpuSparseEngine : ISparseEngine
         {
             var rd = (double[])(object)result;
             var vd = (double[])(object)values;
-            var dSpan = dense.AsSpan();
-            if (dSpan.Length > 0)
+            var dd = ((Vector<double>)(object)dense).AsSpan();
+            for (int row = 0; row < sparse.Rows; row++)
             {
-                ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dSpan));
-                for (int row = 0; row < sparse.Rows; row++)
-                {
-                    double sum = 0.0;
-                    int start = rowPtrs[row];
-                    int end = rowPtrs[row + 1];
-                    for (int idx = start; idx < end; idx++)
-                        sum += vd[idx] * Unsafe.Add(ref dRef, colIndices[idx]);
-                    rd[row] = sum;
-                }
+                double sum = 0.0;
+                int start = rowPtrs[row];
+                int end = rowPtrs[row + 1];
+                for (int idx = start; idx < end; idx++)
+                    sum += vd[idx] * dd[colIndices[idx]];
+                rd[row] = sum;
             }
             return new Vector<T>(result);
         }
@@ -318,8 +310,10 @@ public sealed class CpuSparseEngine : ISparseEngine
         var bValues = bCsr.Values;
 
         // Sparse accumulator (SPA) workspace for float/double: O(nnz) with zero per-row Dictionary allocations.
+        // Bound the width so ultra-wide, low-density products fall back to the sparse Dictionary below.
+        const int MaxSpaWidth = 65536;
         int bCols = b.Columns;
-        if ((typeof(T) == typeof(float) || typeof(T) == typeof(double)) && bCols > 0)
+        if ((typeof(T) == typeof(float) || typeof(T) == typeof(double)) && bCols > 0 && bCols <= MaxSpaWidth)
         {
             var rList = new List<int>();
             var cList = new List<int>();

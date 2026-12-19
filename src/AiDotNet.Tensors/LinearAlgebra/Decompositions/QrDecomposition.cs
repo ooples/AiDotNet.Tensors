@@ -50,6 +50,7 @@ internal static class QrDecomposition
         int rStride = qCols * n;
 
         bool computeQ = mode != "r";
+        if (batch == 0) return (Q, R);
         if (typeof(T) != typeof(float) && typeof(T) != typeof(double))
         {
             for (int b = 0; b < batch; b++)

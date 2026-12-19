@@ -239,7 +239,9 @@ public partial class CpuEngine
                 int o = i * 4;
                 float w = Unsafe.Add(ref sRef, o + 2) - Unsafe.Add(ref sRef, o);
                 float h = Unsafe.Add(ref sRef, o + 3) - Unsafe.Add(ref sRef, o + 1);
-                Unsafe.Add(ref dRef, i) = (w > 0f && h > 0f) ? w * h : 0f;
+                if (w < 0f) w = 0f;
+                if (h < 0f) h = 0f;
+                Unsafe.Add(ref dRef, i) = w * h;
             }
             return result;
         }
@@ -252,7 +254,9 @@ public partial class CpuEngine
                 int o = i * 4;
                 double w = Unsafe.Add(ref sRef, o + 2) - Unsafe.Add(ref sRef, o);
                 double h = Unsafe.Add(ref sRef, o + 3) - Unsafe.Add(ref sRef, o + 1);
-                Unsafe.Add(ref dRef, i) = (w > 0.0 && h > 0.0) ? w * h : 0.0;
+                if (w < 0.0) w = 0.0;
+                if (h < 0.0) h = 0.0;
+                Unsafe.Add(ref dRef, i) = w * h;
             }
             return result;
         }
@@ -476,13 +480,13 @@ public partial class CpuEngine
                 ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(s));
                 for (int i = 0; i < n; i++)
                 {
-                    scoreCopy[i] = -Unsafe.Add(ref sRef, i); // negative for ascending sort == descending score
+                    scoreCopy[i] = Unsafe.Add(ref sRef, i);
                     int o = i * 4;
-                    double w = Unsafe.Add(ref bRef, o + 2) - Unsafe.Add(ref bRef, o);
-                    double h = Unsafe.Add(ref bRef, o + 3) - Unsafe.Add(ref bRef, o + 1);
+                    double w = (double)Unsafe.Add(ref bRef, o + 2) - (double)Unsafe.Add(ref bRef, o);
+                    double h = (double)Unsafe.Add(ref bRef, o + 3) - (double)Unsafe.Add(ref bRef, o + 1);
                     areas[i] = (w > 0.0 && h > 0.0) ? w * h : 0.0;
                 }
-                Array.Sort(scoreCopy, order, 0, n);
+                Array.Sort(order, 0, n, Comparer<int>.Create((a, bIdx) => scoreCopy[bIdx].CompareTo(scoreCopy[a])));
 
                 int keepCount = 0;
                 for (int oi = 0; oi < n; oi++)
@@ -524,13 +528,13 @@ public partial class CpuEngine
                 ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(s));
                 for (int i = 0; i < n; i++)
                 {
-                    scoreCopy[i] = -Unsafe.Add(ref sRef, i);
+                    scoreCopy[i] = Unsafe.Add(ref sRef, i);
                     int o = i * 4;
                     double w = Unsafe.Add(ref bRef, o + 2) - Unsafe.Add(ref bRef, o);
                     double h = Unsafe.Add(ref bRef, o + 3) - Unsafe.Add(ref bRef, o + 1);
                     areas[i] = (w > 0.0 && h > 0.0) ? w * h : 0.0;
                 }
-                Array.Sort(scoreCopy, order, 0, n);
+                Array.Sort(order, 0, n, Comparer<int>.Create((a, bIdx) => scoreCopy[bIdx].CompareTo(scoreCopy[a])));
 
                 int keepCount = 0;
                 for (int oi = 0; oi < n; oi++)
@@ -566,8 +570,8 @@ public partial class CpuEngine
                 return resultD;
             }
 
-            for (int i = 0; i < n; i++) scoreCopy[i] = -ops.ToDouble(s[i]);
-            Array.Sort(scoreCopy, order, 0, n);
+            for (int i = 0; i < n; i++) scoreCopy[i] = ops.ToDouble(s[i]);
+            Array.Sort(order, 0, n, Comparer<int>.Create((a, bIdx) => scoreCopy[bIdx].CompareTo(scoreCopy[a])));
 
             // Pre-compute areas so we avoid repeating the subtraction in the
             // inner loop.

@@ -528,9 +528,12 @@ public sealed class CpuHyperbolicManifoldEngine : IHyperbolicManifoldEngine
             double[] outRow = pool.Rent(cols);
             try
             {
-                var bpSpan = basePoints.AsSpan();
-                var tvSpan = tangentVectors.AsSpan();
-                var resSpan = result.AsWritableSpan();
+                using var bpLease = basePoints.Lease();
+                using var tvLease = tangentVectors.Lease();
+                using var resLease = result.LeaseWritable();
+                var bpSpan = bpLease.Span;
+                var tvSpan = tvLease.Span;
+                var resSpan = resLease.Span;
                 if (typeof(T) == typeof(float))
                 {
                     ref float bpRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bpSpan));
@@ -634,8 +637,10 @@ public sealed class CpuHyperbolicManifoldEngine : IHyperbolicManifoldEngine
             double[] diff = pool.Rent(cols);
             try
             {
-                var xSpan = x.AsSpan();
-                var ySpan = y.AsSpan();
+                using var xLease = x.Lease();
+                using var yLease = y.Lease();
+                var xSpan = xLease.Span;
+                var ySpan = yLease.Span;
                 if (typeof(T) == typeof(float))
                 {
                     ref float xRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(xSpan));

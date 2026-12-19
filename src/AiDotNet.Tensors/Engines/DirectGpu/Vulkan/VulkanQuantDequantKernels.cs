@@ -41,9 +41,9 @@ layout(push_constant) uniform Params { int rows; int cols; int blockRows; int bl
 
 float decode_ocp_fp8_e4m3_exact(uint r) {
     uint mag = r & 0x7Fu;
-    if (mag == 0x7Fu) return uintBitsToFloat(0x7FC00000u);
-    if (mag == 0u) return 0.0f;
     uint sign = (r >> 7u) & 1u;
+    if (mag == 0x7Fu) return uintBitsToFloat(0x7FC00000u);
+    if (mag == 0u) return uintBitsToFloat(sign << 31u);
     uint exp4 = (r >> 3u) & 0xFu;
     uint m3 = r & 0x7u;
     if (exp4 == 0u) {
@@ -63,7 +63,7 @@ void main() {
     uint br = uint(pm.blockRows);
     uint bc = uint(pm.blockCols);
     uint total = rows * cols;
-    uint scaleCols = (cols + bc - 1u) / bc;
+    uint scaleCols = 1u + (cols - 1u) / bc;
     for (uint idx = gid; idx < total; idx += stride) {
         uint r = idx / cols;
         uint c = idx - r * cols;
@@ -104,7 +104,9 @@ void main() {
                 acc += in_buf[(bBase + uint(srcT)) * channels + c] * w_buf[wBase + uint(k)];
             }
         }
-        out_buf[idx] = acc / (1.0f + exp(-acc));
+        out_buf[idx] = (acc >= 0.0f)
+            ? (acc / (1.0f + exp(-acc)))
+            : (acc * exp(acc) / (1.0f + exp(acc)));
     }
 }
 ";

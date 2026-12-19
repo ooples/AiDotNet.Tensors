@@ -61,9 +61,9 @@ fn dequant_int4_to_fp32(
 
 fn decode_ocp_fp8_e4m3_exact(r: u32) -> f32 {
     let mag = r & 0x7Fu;
-    if (mag == 0x7Fu) { return bitcast<f32>(0x7FC00000u); }
-    if (mag == 0u) { return 0.0f; }
     let sign = (r >> 7u) & 1u;
+    if (mag == 0x7Fu) { return bitcast<f32>(select(0u, 0x7FC00000u, mag == 0x7Fu)); }
+    if (mag == 0u) { return bitcast<f32>(sign << 31u); }
     let exp4 = (r >> 3u) & 0xFu;
     let m3 = r & 0x7u;
     if (exp4 == 0u) {
@@ -84,7 +84,7 @@ fn dequant_fp8_e4m3_scaled2d_to_fp32(
     let br = u32(pm.c);
     let bc = u32(pm.d);
     let total = rows * cols;
-    let scaleCols = (cols + bc - 1u) / bc;
+    let scaleCols = 1u + (cols - 1u) / bc;
     let stride = nwgv.x * 256u;
     var idx = gidv.x;
     loop {
@@ -136,7 +136,12 @@ fn causal_depthwise_conv1d_silu(
             }
             k = k + 1;
         }
-        out_buf[idx] = acc / (1.0f + exp(-acc));
+        if (acc >= 0.0f) {
+            out_buf[idx] = acc / (1.0f + exp(-acc));
+        } else {
+            let e = exp(acc);
+            out_buf[idx] = acc * e / (1.0f + e);
+        }
         idx = idx + stride;
     }
 }

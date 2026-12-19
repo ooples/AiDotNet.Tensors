@@ -676,7 +676,6 @@ internal static class LinalgBackward
             for (int l = 0; l < k; l++)
             {
                 double ail = a[aRow + l];
-                if (ail == 0.0) continue;
                 int bRow = l * n;
                 for (int j = 0; j < n; j++)
                     dst[iRow + j] += ail * b[bRow + j];

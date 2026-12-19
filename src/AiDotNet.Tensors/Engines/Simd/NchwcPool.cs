@@ -35,12 +35,18 @@ internal static class NchwcPool
         int kH, int kW, int sH, int sW, int padH, int padW)
     {
         int cg = C / CBlock;
-        int inStrideN = cg * H * W * CBlock;
-        int inStrideCg = H * W * CBlock;
-        int inStrideH = W * CBlock;
-        int outStrideN = cg * oH * oW * CBlock;
-        int outStrideCg = oH * oW * CBlock;
-        int outStrideH = oW * CBlock;
+        int inStrideN = checked(cg * H * W * CBlock);
+        int inStrideCg = checked(H * W * CBlock);
+        int inStrideH = checked(W * CBlock);
+        int outStrideN = checked(cg * oH * oW * CBlock);
+        int outStrideCg = checked(oH * oW * CBlock);
+        int outStrideH = checked(oW * CBlock);
+        int requiredIn = checked(N * inStrideN);
+        int requiredOut = checked(N * outStrideN);
+        if (input is null || input.Length < requiredIn)
+            throw new ArgumentException($"Input buffer length ({input?.Length ?? 0}) is smaller than required NCHWc8 extent ({requiredIn}).", nameof(input));
+        if (output is null || output.Length < requiredOut)
+            throw new ArgumentException($"Output buffer length ({output?.Length ?? 0}) is smaller than required NCHWc8 extent ({requiredOut}).", nameof(output));
 
         // Closure captures the caller's arrays directly — no ToArray()
         // copies, no allocation of a temporary output buffer.
@@ -169,13 +175,19 @@ internal static class NchwcPool
         bool countIncludePad)
     {
         int cg = C / CBlock;
-        int inStrideN = cg * H * W * CBlock;
-        int inStrideCg = H * W * CBlock;
-        int inStrideH = W * CBlock;
-        int outStrideN = cg * oH * oW * CBlock;
-        int outStrideCg = oH * oW * CBlock;
-        int outStrideH = oW * CBlock;
-        int kernelArea = kH * kW;
+        int inStrideN = checked(cg * H * W * CBlock);
+        int inStrideCg = checked(H * W * CBlock);
+        int inStrideH = checked(W * CBlock);
+        int outStrideN = checked(cg * oH * oW * CBlock);
+        int outStrideCg = checked(oH * oW * CBlock);
+        int outStrideH = checked(oW * CBlock);
+        int kernelArea = checked(kH * kW);
+        int requiredIn = checked(N * inStrideN);
+        int requiredOut = checked(N * outStrideN);
+        if (input is null || input.Length < requiredIn)
+            throw new ArgumentException($"Input buffer length ({input?.Length ?? 0}) is smaller than required NCHWc8 extent ({requiredIn}).", nameof(input));
+        if (output is null || output.Length < requiredOut)
+            throw new ArgumentException($"Output buffer length ({output?.Length ?? 0}) is smaller than required NCHWc8 extent ({requiredOut}).", nameof(output));
 
         var inArr = input;
         var outArr = output;
@@ -295,9 +307,15 @@ internal static class NchwcPool
         int N, int C, int H, int W)
     {
         int cg = C / CBlock;
-        int spatial = H * W;
-        int inStrideN = cg * spatial * CBlock;
-        int inStrideCg = spatial * CBlock;
+        int spatial = checked(H * W);
+        int inStrideN = checked(cg * spatial * CBlock);
+        int inStrideCg = checked(spatial * CBlock);
+        int requiredIn = checked(N * inStrideN);
+        int requiredOut = checked(N * C);
+        if (input is null || input.Length < requiredIn)
+            throw new ArgumentException($"Input buffer length ({input?.Length ?? 0}) is smaller than required NCHWc8 extent ({requiredIn}).", nameof(input));
+        if (output is null || output.Length < requiredOut)
+            throw new ArgumentException($"Output buffer length ({output?.Length ?? 0}) is smaller than required NCHWc8 extent ({requiredOut}).", nameof(output));
         float inv = 1f / spatial;
 
         var inArr = input;

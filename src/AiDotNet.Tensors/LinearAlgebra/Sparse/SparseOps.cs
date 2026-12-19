@@ -87,20 +87,25 @@ public static class SparseOps
                 // Tier 0 — GPU dispatch gated by host availability + a size
                 // threshold; small problems pay more in upload/download than
                 // they save in compute.
-                if (rows * (long)n >= GpuDispatchThreshold)
+                if (rows * (long)n >= GpuDispatchThreshold
+                    && (CudaSparseBackend.IsAvailable || HipCustomSparseBackend.IsAvailable
+                        || MpsSparseBackend.IsAvailable || MetalSparseBackend.IsAvailable
+                        || OpenClSparseBackend.IsAvailable || VulkanSparseBackend.IsAvailable))
                 {
+                    float[] gpuVals = rentedVals.Length == vLen ? rentedVals : rentedVals.AsSpan(0, vLen).ToArray();
+                    float[] gpuB = rentedB.Length == bLen ? rentedB : rentedB.AsSpan(0, bLen).ToArray();
                     if (CudaSparseBackend.IsAvailable)
-                        outArr = CudaSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                        outArr = CudaSparseBackend.SpMM(rowPtr, colIdx, gpuVals, gpuB, rows, k, n);
                     else if (HipCustomSparseBackend.IsAvailable)
-                        outArr = HipCustomSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                        outArr = HipCustomSparseBackend.SpMM(rowPtr, colIdx, gpuVals, gpuB, rows, k, n);
                     else if (MpsSparseBackend.IsAvailable)
-                        outArr = MpsSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                        outArr = MpsSparseBackend.SpMM(rowPtr, colIdx, gpuVals, gpuB, rows, k, n);
                     else if (MetalSparseBackend.IsAvailable)
-                        outArr = MetalSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                        outArr = MetalSparseBackend.SpMM(rowPtr, colIdx, gpuVals, gpuB, rows, k, n);
                     else if (OpenClSparseBackend.IsAvailable)
-                        outArr = OpenClSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                        outArr = OpenClSparseBackend.SpMM(rowPtr, colIdx, gpuVals, gpuB, rows, k, n);
                     else if (VulkanSparseBackend.IsAvailable)
-                        outArr = VulkanSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                        outArr = VulkanSparseBackend.SpMM(rowPtr, colIdx, gpuVals, gpuB, rows, k, n);
                 }
 
                 if (outArr is not null)
@@ -150,12 +155,15 @@ public static class SparseOps
 
                 double[]? outArr = null;
 
-                if (rows * (long)n >= GpuDispatchThreshold)
+                if (rows * (long)n >= GpuDispatchThreshold
+                    && (CudaSparseBackend.IsAvailable || HipCustomSparseBackend.IsAvailable))
                 {
+                    double[] gpuVals = rentedVals.Length == vLen ? rentedVals : rentedVals.AsSpan(0, vLen).ToArray();
+                    double[] gpuB = rentedB.Length == bLen ? rentedB : rentedB.AsSpan(0, bLen).ToArray();
                     if (CudaSparseBackend.IsAvailable)
-                        outArr = CudaSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                        outArr = CudaSparseBackend.SpMM(rowPtr, colIdx, gpuVals, gpuB, rows, k, n);
                     else if (HipCustomSparseBackend.IsAvailable)
-                        outArr = HipCustomSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                        outArr = HipCustomSparseBackend.SpMM(rowPtr, colIdx, gpuVals, gpuB, rows, k, n);
                 }
 
                 if (outArr is not null)
@@ -224,35 +232,39 @@ public static class SparseOps
 
         if (typeof(T) == typeof(float))
         {
-            using var vLease = vals.Lease();
-            ref float vRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(vLease.Span));
-            ref float xRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(xSpan));
-            ref float oRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outSpan));
+            using var vLease = ((Vector<float>)(object)vals).Lease();
+            using var xfLease = ((Tensor<float>)(object)x).Lease();
+            using var ofLease = ((Tensor<float>)(object)output).LeaseWritable();
+            var vf = vLease.Span;
+            var xf = xfLease.Span;
+            var of = ofLease.Span;
             int nRows = a.Rows;
             for (int r = 0; r < nRows; r++)
             {
                 int rs = rowPtr[r], re = rowPtr[r + 1];
                 float acc = 0f;
                 for (int p = rs; p < re; p++)
-                    acc += Unsafe.Add(ref vRef, p) * Unsafe.Add(ref xRef, colIdx[p]);
-                Unsafe.Add(ref oRef, r) = acc;
+                    acc += vf[p] * xf[colIdx[p]];
+                of[r] = acc;
             }
             return output;
         }
         if (typeof(T) == typeof(double))
         {
-            using var vLease = vals.Lease();
-            ref double vRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(vLease.Span));
-            ref double xRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(xSpan));
-            ref double oRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outSpan));
+            using var vLease = ((Vector<double>)(object)vals).Lease();
+            using var xdLease = ((Tensor<double>)(object)x).Lease();
+            using var odLease = ((Tensor<double>)(object)output).LeaseWritable();
+            var vd = vLease.Span;
+            var xd = xdLease.Span;
+            var od = odLease.Span;
             int nRows = a.Rows;
             for (int r = 0; r < nRows; r++)
             {
                 int rs = rowPtr[r], re = rowPtr[r + 1];
                 double acc = 0.0;
                 for (int p = rs; p < re; p++)
-                    acc += Unsafe.Add(ref vRef, p) * Unsafe.Add(ref xRef, colIdx[p]);
-                Unsafe.Add(ref oRef, r) = acc;
+                    acc += vd[p] * xd[colIdx[p]];
+                od[r] = acc;
             }
             return output;
         }
@@ -401,20 +413,24 @@ public static class SparseOps
             var s = sLease.Span;
             if (typeof(T) == typeof(float))
             {
-                ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(s));
-                ref float vRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(cooVals));
+                using var sfLease = ((Tensor<float>)(object)sums).LeaseWritable();
+                using var vfLease = ((Vector<float>)(object)coo.DataVector).Lease();
+                var sf = sfLease.Span;
+                var vf = vfLease.Span;
                 var cols = coo.ColumnIndices;
-                for (int k = 0; k < cooVals.Length; k++)
-                    Unsafe.Add(ref sRef, cols[k]) += Unsafe.Add(ref vRef, k);
+                for (int k = 0; k < vf.Length; k++)
+                    sf[cols[k]] += vf[k];
                 return sums;
             }
             if (typeof(T) == typeof(double))
             {
-                ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(s));
-                ref double vRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(cooVals));
+                using var sdLease = ((Tensor<double>)(object)sums).LeaseWritable();
+                using var vdLease = ((Vector<double>)(object)coo.DataVector).Lease();
+                var sd = sdLease.Span;
+                var vd = vdLease.Span;
                 var cols = coo.ColumnIndices;
-                for (int k = 0; k < cooVals.Length; k++)
-                    Unsafe.Add(ref sRef, cols[k]) += Unsafe.Add(ref vRef, k);
+                for (int k = 0; k < vd.Length; k++)
+                    sd[cols[k]] += vd[k];
                 return sums;
             }
             for (int i = 0; i < s.Length; i++) s[i] = ops.Zero;
@@ -429,20 +445,24 @@ public static class SparseOps
             var s = sLease.Span;
             if (typeof(T) == typeof(float))
             {
-                ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(s));
-                ref float vRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(cooVals));
+                using var sfLease = ((Tensor<float>)(object)sums).LeaseWritable();
+                using var vfLease = ((Vector<float>)(object)coo.DataVector).Lease();
+                var sf = sfLease.Span;
+                var vf = vfLease.Span;
                 var rowsIdx = coo.RowIndices;
-                for (int k = 0; k < cooVals.Length; k++)
-                    Unsafe.Add(ref sRef, rowsIdx[k]) += Unsafe.Add(ref vRef, k);
+                for (int k = 0; k < vf.Length; k++)
+                    sf[rowsIdx[k]] += vf[k];
                 return sums;
             }
             if (typeof(T) == typeof(double))
             {
-                ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(s));
-                ref double vRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(cooVals));
+                using var sdLease = ((Tensor<double>)(object)sums).LeaseWritable();
+                using var vdLease = ((Vector<double>)(object)coo.DataVector).Lease();
+                var sd = sdLease.Span;
+                var vd = vdLease.Span;
                 var rowsIdx = coo.RowIndices;
-                for (int k = 0; k < cooVals.Length; k++)
-                    Unsafe.Add(ref sRef, rowsIdx[k]) += Unsafe.Add(ref vRef, k);
+                for (int k = 0; k < vd.Length; k++)
+                    sd[rowsIdx[k]] += vd[k];
                 return sums;
             }
             for (int i = 0; i < s.Length; i++) s[i] = ops.Zero;
@@ -505,22 +525,23 @@ public static class SparseOps
         {
             if (typeof(T) == typeof(float))
             {
-                ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src));
-                ref float oRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outVals.AsSpan()));
+                using var sfLease = ((Vector<float>)(object)csr.DataVector).Lease();
+                var sf = sfLease.Span;
+                var of = ((float[])(object)outVals).AsSpan();
                 for (int r = 0; r < a.Rows; r++)
                 {
                     int rs = rowPtr[r], re = rowPtr[r + 1];
                     if (re == rs) continue;
-                    float max = Unsafe.Add(ref sRef, rs);
+                    float max = sf[rs];
                     for (int p = rs + 1; p < re; p++)
                     {
-                        float v = Unsafe.Add(ref sRef, p);
+                        float v = sf[p];
                         if (v > max) max = v;
                     }
                     double sumExp = 0;
                     for (int p = rs; p < re; p++)
                     {
-                        double e = Math.Exp(Unsafe.Add(ref sRef, p) - max);
+                        double e = Math.Exp(sf[p] - max);
                         if (expBuf is not null) expBuf[p - rs] = e;
                         sumExp += e;
                     }
@@ -528,13 +549,13 @@ public static class SparseOps
                     {
                         double logSum = Math.Log(sumExp);
                         for (int p = rs; p < re; p++)
-                            Unsafe.Add(ref oRef, p) = (float)((Unsafe.Add(ref sRef, p) - max) - logSum);
+                            of[p] = (float)((sf[p] - max) - logSum);
                     }
                     else
                     {
                         double invSum = 1.0 / sumExp;
                         for (int p = rs; p < re; p++)
-                            Unsafe.Add(ref oRef, p) = (float)((expBuf is not null ? expBuf[p - rs] : 0.0) * invSum);
+                            of[p] = (float)((expBuf is not null ? expBuf[p - rs] : 0.0) * invSum);
                     }
                 }
                 return SparseTensor<T>.FromCsr(a.Rows, a.Columns, (int[])rowPtr.Clone(), (int[])colIdx.Clone(), outVals);
@@ -542,22 +563,23 @@ public static class SparseOps
 
             if (typeof(T) == typeof(double))
             {
-                ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src));
-                ref double oRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outVals.AsSpan()));
+                using var sdLease = ((Vector<double>)(object)csr.DataVector).Lease();
+                var sd = sdLease.Span;
+                var od = ((double[])(object)outVals).AsSpan();
                 for (int r = 0; r < a.Rows; r++)
                 {
                     int rs = rowPtr[r], re = rowPtr[r + 1];
                     if (re == rs) continue;
-                    double max = Unsafe.Add(ref sRef, rs);
+                    double max = sd[rs];
                     for (int p = rs + 1; p < re; p++)
                     {
-                        double v = Unsafe.Add(ref sRef, p);
+                        double v = sd[p];
                         if (v > max) max = v;
                     }
                     double sumExp = 0;
                     for (int p = rs; p < re; p++)
                     {
-                        double e = Math.Exp(Unsafe.Add(ref sRef, p) - max);
+                        double e = Math.Exp(sd[p] - max);
                         if (expBuf is not null) expBuf[p - rs] = e;
                         sumExp += e;
                     }
@@ -565,13 +587,13 @@ public static class SparseOps
                     {
                         double logSum = Math.Log(sumExp);
                         for (int p = rs; p < re; p++)
-                            Unsafe.Add(ref oRef, p) = (Unsafe.Add(ref sRef, p) - max) - logSum;
+                            od[p] = (sd[p] - max) - logSum;
                     }
                     else
                     {
                         double invSum = 1.0 / sumExp;
                         for (int p = rs; p < re; p++)
-                            Unsafe.Add(ref oRef, p) = (expBuf is not null ? expBuf[p - rs] : 0.0) * invSum;
+                            od[p] = (expBuf is not null ? expBuf[p - rs] : 0.0) * invSum;
                     }
                 }
                 return SparseTensor<T>.FromCsr(a.Rows, a.Columns, (int[])rowPtr.Clone(), (int[])colIdx.Clone(), outVals);
@@ -734,33 +756,49 @@ public static class SparseOps
             var ySpan = ySpanLease.Span;
             if (typeof(T) == typeof(float))
             {
-                ref float xRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(xSpan));
-                ref float yRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(ySpan));
-                ref float oRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outVals.AsSpan()));
+                using var xfLease = ((Tensor<float>)(object)x).Lease();
+                using var yfLease = ((Tensor<float>)(object)y).Lease();
+                var xf = xfLease.Span;
+                var yf = yfLease.Span;
+                var of = ((float[])(object)outVals).AsSpan();
+                int xRows = x.Shape[0], yRows = y.Shape[0];
                 for (int p = 0; p < nnz; p++)
                 {
-                    int xOff = rowIndices[p] * innerK;
-                    int yOff = colIndices[p] * innerK;
+                    int i = rowIndices[p], j = colIndices[p];
+                    if ((uint)i >= (uint)xRows)
+                        throw new ArgumentOutOfRangeException(nameof(rowIndices), $"Row coordinate {i} is out of range for x with {xRows} rows.");
+                    if ((uint)j >= (uint)yRows)
+                        throw new ArgumentOutOfRangeException(nameof(colIndices), $"Column coordinate {j} is out of range for y with {yRows} rows.");
+                    var xRow = xf.Slice(i * innerK, innerK);
+                    var yRow = yf.Slice(j * innerK, innerK);
                     float sum = 0f;
                     for (int k = 0; k < innerK; k++)
-                        sum += Unsafe.Add(ref xRef, xOff + k) * Unsafe.Add(ref yRef, yOff + k);
-                    Unsafe.Add(ref oRef, p) = sum;
+                        sum += xRow[k] * yRow[k];
+                    of[p] = sum;
                 }
                 return outVals;
             }
             if (typeof(T) == typeof(double))
             {
-                ref double xRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(xSpan));
-                ref double yRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(ySpan));
-                ref double oRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outVals.AsSpan()));
+                using var xdLease = ((Tensor<double>)(object)x).Lease();
+                using var ydLease = ((Tensor<double>)(object)y).Lease();
+                var xd = xdLease.Span;
+                var yd = ydLease.Span;
+                var od = ((double[])(object)outVals).AsSpan();
+                int xRows = x.Shape[0], yRows = y.Shape[0];
                 for (int p = 0; p < nnz; p++)
                 {
-                    int xOff = rowIndices[p] * innerK;
-                    int yOff = colIndices[p] * innerK;
+                    int i = rowIndices[p], j = colIndices[p];
+                    if ((uint)i >= (uint)xRows)
+                        throw new ArgumentOutOfRangeException(nameof(rowIndices), $"Row coordinate {i} is out of range for x with {xRows} rows.");
+                    if ((uint)j >= (uint)yRows)
+                        throw new ArgumentOutOfRangeException(nameof(colIndices), $"Column coordinate {j} is out of range for y with {yRows} rows.");
+                    var xRow = xd.Slice(i * innerK, innerK);
+                    var yRow = yd.Slice(j * innerK, innerK);
                     double sum = 0.0;
                     for (int k = 0; k < innerK; k++)
-                        sum += Unsafe.Add(ref xRef, xOff + k) * Unsafe.Add(ref yRef, yOff + k);
-                    Unsafe.Add(ref oRef, p) = sum;
+                        sum += xRow[k] * yRow[k];
+                    od[p] = sum;
                 }
                 return outVals;
             }

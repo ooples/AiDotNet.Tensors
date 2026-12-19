@@ -531,8 +531,8 @@ public partial class CpuEngine
                 for (int x = 0; x < width; x++)
                 {
                     int sourcePixel = y * width + x;
-                    double destinationX = x + Unsafe.Add(ref flowRef, flowBatchOffset + sourcePixel);
-                    double destinationY = y + Unsafe.Add(ref flowRef, flowBatchOffset + spatial + sourcePixel);
+                    double destinationX = x + (double)Unsafe.Add(ref flowRef, flowBatchOffset + sourcePixel);
+                    double destinationY = y + (double)Unsafe.Add(ref flowRef, flowBatchOffset + spatial + sourcePixel);
                     int x0 = (int)Math.Floor(destinationX);
                     int y0 = (int)Math.Floor(destinationY);
                     double fx = destinationX - x0;
@@ -561,8 +561,8 @@ public partial class CpuEngine
                 for (int x = 0; x < width; x++)
                 {
                     int sourcePixel = y * width + x;
-                    double destinationX = x + Unsafe.Add(ref flowRef, flowBatchOffset + sourcePixel);
-                    double destinationY = y + Unsafe.Add(ref flowRef, flowBatchOffset + spatial + sourcePixel);
+                    double destinationX = x + (double)Unsafe.Add(ref flowRef, flowBatchOffset + sourcePixel);
+                    double destinationY = y + (double)Unsafe.Add(ref flowRef, flowBatchOffset + spatial + sourcePixel);
                     int x0 = (int)Math.Floor(destinationX);
                     int y0 = (int)Math.Floor(destinationY);
                     double fx = destinationX - x0;
@@ -617,8 +617,8 @@ public partial class CpuEngine
             for (int x = 0; x < width; x++)
             {
                 int sourcePixel = y * width + x;
-                double destinationX = x + flowValues[flowBatchOffset + sourcePixel];
-                double destinationY = y + flowValues[flowBatchOffset + spatial + sourcePixel];
+                double destinationX = x + (double)flowValues[flowBatchOffset + sourcePixel];
+                double destinationY = y + (double)flowValues[flowBatchOffset + spatial + sourcePixel];
                 int x0 = (int)Math.Floor(destinationX);
                 int y0 = (int)Math.Floor(destinationY);
                 double fractionX = destinationX - x0;
@@ -681,8 +681,8 @@ public partial class CpuEngine
             for (int x = 0; x < width; x++)
             {
                 int sourcePixel = y * width + x;
-                double destinationX = x + flowValues[flowBatchOffset + sourcePixel];
-                double destinationY = y + flowValues[flowBatchOffset + spatial + sourcePixel];
+                double destinationX = x + (double)flowValues[flowBatchOffset + sourcePixel];
+                double destinationY = y + (double)flowValues[flowBatchOffset + spatial + sourcePixel];
                 int x0 = (int)Math.Floor(destinationX);
                 int y0 = (int)Math.Floor(destinationY);
                 double fractionX = destinationX - x0;
@@ -752,8 +752,8 @@ public partial class CpuEngine
             for (int x = 0; x < width; x++)
             {
                 int srcPixel = y * width + x;
-                double destinationX = x + flowSpan[flowBatchOffset + srcPixel];
-                double destinationY = y + flowSpan[flowBatchOffset + spatial + srcPixel];
+                double destinationX = x + (double)flowSpan[flowBatchOffset + srcPixel];
+                double destinationY = y + (double)flowSpan[flowBatchOffset + spatial + srcPixel];
                 int x0 = (int)Math.Floor(destinationX);
                 int y0 = (int)Math.Floor(destinationY);
                 double fx = destinationX - x0;
@@ -816,8 +816,8 @@ public partial class CpuEngine
             for (int x = 0; x < width; x++)
             {
                 int srcPixel = y * width + x;
-                double destinationX = x + flowSpan[flowBatchOffset + srcPixel];
-                double destinationY = y + flowSpan[flowBatchOffset + spatial + srcPixel];
+                double destinationX = x + (double)flowSpan[flowBatchOffset + srcPixel];
+                double destinationY = y + (double)flowSpan[flowBatchOffset + spatial + srcPixel];
                 int x0 = (int)Math.Floor(destinationX);
                 int y0 = (int)Math.Floor(destinationY);
                 double fx = destinationX - x0;
@@ -886,8 +886,8 @@ public partial class CpuEngine
             for (int x = 0; x < width; x++)
             {
                 int srcPixel = y * width + x;
-                double destinationX = x + flowSpan[flowBatchOffset + srcPixel];
-                double destinationY = y + flowSpan[flowBatchOffset + spatial + srcPixel];
+                double destinationX = x + (double)flowSpan[flowBatchOffset + srcPixel];
+                double destinationY = y + (double)flowSpan[flowBatchOffset + spatial + srcPixel];
                 int x0 = (int)Math.Floor(destinationX);
                 int y0 = (int)Math.Floor(destinationY);
                 double fx = destinationX - x0;
@@ -963,8 +963,8 @@ public partial class CpuEngine
             for (int x = 0; x < width; x++)
             {
                 int srcPixel = y * width + x;
-                double destinationX = x + flowSpan[flowBatchOffset + srcPixel];
-                double destinationY = y + flowSpan[flowBatchOffset + spatial + srcPixel];
+                double destinationX = x + (double)flowSpan[flowBatchOffset + srcPixel];
+                double destinationY = y + (double)flowSpan[flowBatchOffset + spatial + srcPixel];
                 int x0 = (int)Math.Floor(destinationX);
                 int y0 = (int)Math.Floor(destinationY);
                 double fx = destinationX - x0;

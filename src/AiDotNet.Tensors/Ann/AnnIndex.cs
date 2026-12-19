@@ -284,15 +284,26 @@ namespace AiDotNet.Tensors.Ann
                         }
                     }
 
-                    // L2: ADC on residual space, table computed per probed list.
+                    // L2: ADC on residual space, table computed per non-empty probed list.
                     int tableSize = _m * _ksub;
                     var listTableSlots = ArrayPool<int>.Shared.Rent(_nlist);
-                    var tablesBuf = ArrayPool<float>.Shared.Rent(_nprobe * tableSize);
+                    float[] tablesBuf = Array.Empty<float>();
                     var qres = ArrayPool<float>.Shared.Rent(_dim);
                     var singleTbl = ArrayPool<float>.Shared.Rent(tableSize);
                     try
                     {
                         listTableSlots.AsSpan(0, _nlist).Fill(-1);
+                        int distinctLists = 0;
+                        for (int c = 0; c < candCount; c++)
+                        {
+                            int list = _listOf[cand[c]];
+                            if (listTableSlots[list] == -1)
+                            {
+                                listTableSlots[list] = -2;
+                                distinctLists++;
+                            }
+                        }
+                        tablesBuf = ArrayPool<float>.Shared.Rent(distinctLists * tableSize);
                         int nextSlot = 0;
                         for (int c = 0; c < candCount; c++)
                         {
@@ -318,7 +329,7 @@ namespace AiDotNet.Tensors.Ann
                     finally
                     {
                         ArrayPool<int>.Shared.Return(listTableSlots);
-                        ArrayPool<float>.Shared.Return(tablesBuf);
+                        if (tablesBuf.Length > 0) ArrayPool<float>.Shared.Return(tablesBuf);
                         ArrayPool<float>.Shared.Return(qres);
                         ArrayPool<float>.Shared.Return(singleTbl);
                     }
@@ -345,13 +356,14 @@ namespace AiDotNet.Tensors.Ann
             {
                 if (_metric == AnnPrimitives.MetricInnerProduct)
                 {
-                    for (int i = 0; i < count; i++) { keys[i] = -dist[i]; idx[i] = i; }
+                    for (int i = 0; i < count; i++) idx[i] = i;
+                    Array.Sort(idx, 0, count, Comparer<int>.Create((a, b) => dist[b].CompareTo(dist[a])));
                 }
                 else
                 {
                     for (int i = 0; i < count; i++) { keys[i] = dist[i]; idx[i] = i; }
+                    Array.Sort(keys, idx, 0, count);
                 }
-                Array.Sort(keys, idx, 0, count);
                 var ids = new long[k];
                 var ds = new float[k];
                 for (int i = 0; i < k; i++)
@@ -377,13 +389,14 @@ namespace AiDotNet.Tensors.Ann
             {
                 if (_metric == AnnPrimitives.MetricInnerProduct)
                 {
-                    for (int i = 0; i < count; i++) { keys[i] = -dist[i]; idx[i] = i; }
+                    for (int i = 0; i < count; i++) idx[i] = i;
+                    Array.Sort(idx, 0, count, Comparer<int>.Create((a, b) => dist[b].CompareTo(dist[a])));
                 }
                 else
                 {
                     for (int i = 0; i < count; i++) { keys[i] = dist[i]; idx[i] = i; }
+                    Array.Sort(keys, idx, 0, count);
                 }
-                Array.Sort(keys, idx, 0, count);
                 var ids = new long[k];
                 var ds = new float[k];
                 for (int i = 0; i < k; i++)
@@ -420,13 +433,14 @@ namespace AiDotNet.Tensors.Ann
                 Array.Clear(mask, 0, _nlist);
                 if (_metric == AnnPrimitives.MetricInnerProduct)
                 {
-                    for (int i = 0; i < _nlist; i++) { keys[i] = -dist[i]; order[i] = i; }
+                    for (int i = 0; i < _nlist; i++) order[i] = i;
+                    Array.Sort(order, 0, _nlist, Comparer<int>.Create((a, b) => dist[b].CompareTo(dist[a])));
                 }
                 else
                 {
                     for (int i = 0; i < _nlist; i++) { keys[i] = dist[i]; order[i] = i; }
+                    Array.Sort(keys, order, 0, _nlist);
                 }
-                Array.Sort(keys, order, 0, _nlist);
                 int take = Math.Min(nprobe, _nlist);
                 for (int i = 0; i < take; i++) mask[order[i]] = true;
             }

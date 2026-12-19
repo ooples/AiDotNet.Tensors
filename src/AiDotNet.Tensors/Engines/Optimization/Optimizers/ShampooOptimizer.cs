@@ -126,10 +126,11 @@ public sealed class ShampooOptimizer : OptimizerBase
                         try
                         {
                             Array.Clear(dense, 0, p.Length);
-                            for (int k = 0; k < sNnz; k++) dense[sIdx[k]] += sVal[k];
-                            if (wd != 0f) for (int i = 0; i < p.Length; i++) dense[i] += wd * p[i];
+                            var denseSpan = dense.AsSpan(0, p.Length);
+                            for (int k = 0; k < sNnz; k++) denseSpan[sIdx[k]] += sVal[k];
+                            if (wd != 0f) for (int i = 0; i < p.Length; i++) denseSpan[i] += wd * p[i];
                             EnsureFullState(slot, shape.d1, shape.d2);
-                            UpdateFull(slot, dense.AsSpan(0, p.Length), p, shape.d1, shape.d2, step, lr, momentum, preFreq, eps);
+                            UpdateFull(slot, denseSpan, p, shape.d1, shape.d2, step, lr, momentum, preFreq, eps);
                         }
                         finally
                         {

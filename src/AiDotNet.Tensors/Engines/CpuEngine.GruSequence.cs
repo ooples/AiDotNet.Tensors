@@ -470,8 +470,9 @@ public partial class CpuEngine
 
         float[] wihArr;
         int wihOff;
-        var wihBacking = ReadOnlyKernelArray.Backing(wIh.ReadOnlyData, out int wihBase);
-        if (wihBacking is not null && wIh.IsContiguous)
+        int wihBase = 0;
+        float[]? wihBacking = wIh.IsContiguous ? ReadOnlyKernelArray.Backing(wIh.ReadOnlyData, out wihBase) : null;
+        if (wihBacking is not null)
         {
             wihArr = wihBacking;
             wihOff = wihBase;
@@ -489,8 +490,9 @@ public partial class CpuEngine
 
         float[] whh;
         int whhOff;
-        var whhBacking = ReadOnlyKernelArray.Backing(wHh.ReadOnlyData, out int whhBase);
-        if (whhBacking is not null && wHh.IsContiguous)
+        int whhBase = 0;
+        float[]? whhBacking = wHh.IsContiguous ? ReadOnlyKernelArray.Backing(wHh.ReadOnlyData, out whhBase) : null;
+        if (whhBacking is not null)
         {
             whh = whhBacking;
             whhOff = whhBase;
@@ -521,8 +523,9 @@ public partial class CpuEngine
         float[] bi;
         if (bIh is not null)
         {
-            var biBacking = ReadOnlyKernelArray.Backing(bIh.ReadOnlyData, out int biBase);
-            if (biBacking is not null && biBase == 0 && bIh.IsContiguous) bi = biBacking;
+            int biBase = 0;
+            float[]? biBacking = bIh.IsContiguous ? ReadOnlyKernelArray.Backing(bIh.ReadOnlyData, out biBase) : null;
+            if (biBacking is not null && biBase == 0) bi = biBacking;
             else { rentedBi = pool.Rent(g3); using var l = bIh.Lease(); l.Span.CopyTo(rentedBi); bi = rentedBi; }
         }
         else
@@ -535,8 +538,9 @@ public partial class CpuEngine
         float[] bh;
         if (bHh is not null)
         {
-            var bhBacking = ReadOnlyKernelArray.Backing(bHh.ReadOnlyData, out int bhBase);
-            if (bhBacking is not null && bhBase == 0 && bHh.IsContiguous) bh = bhBacking;
+            int bhBase = 0;
+            float[]? bhBacking = bHh.IsContiguous ? ReadOnlyKernelArray.Backing(bHh.ReadOnlyData, out bhBase) : null;
+            if (bhBacking is not null && bhBase == 0) bh = bhBacking;
             else { rentedBh = pool.Rent(g3); using var l = bHh.Lease(); l.Span.CopyTo(rentedBh); bh = rentedBh; }
         }
         else
@@ -736,18 +740,21 @@ public partial class CpuEngine
         try
         {
         float[] gy;
-        var gyBacking = ReadOnlyKernelArray.Backing(gyTensor.ReadOnlyData, out int gyBase);
-        if (gyBacking is not null && gyBase == 0 && gyTensor.IsContiguous) gy = gyBacking;
+        int gyBase = 0;
+        float[]? gyBacking = gyTensor.IsContiguous ? ReadOnlyKernelArray.Backing(gyTensor.ReadOnlyData, out gyBase) : null;
+        if (gyBacking is not null && gyBase == 0) gy = gyBacking;
         else { rentedGy = pool.Rent(rows * hidden); using var l = gyTensor.Lease(); l.Span.CopyTo(rentedGy); gy = rentedGy; }
 
         float[] whh;
-        var whhBacking = ReadOnlyKernelArray.Backing(whhTensor.ReadOnlyData, out int whhBase);
-        if (whhBacking is not null && whhBase == 0 && whhTensor.IsContiguous) whh = whhBacking;
+        int whhBase = 0;
+        float[]? whhBacking = whhTensor.IsContiguous ? ReadOnlyKernelArray.Backing(whhTensor.ReadOnlyData, out whhBase) : null;
+        if (whhBacking is not null && whhBase == 0) whh = whhBacking;
         else { rentedWhh = pool.Rent(g3 * hidden); using var l = whhTensor.Lease(); l.Span.CopyTo(rentedWhh); whh = rentedWhh; }
 
         float[] wih;
-        var wihBacking = ReadOnlyKernelArray.Backing(wihTensor.ReadOnlyData, out int wihBase);
-        if (wihBacking is not null && wihBase == 0 && wihTensor.IsContiguous) wih = wihBacking;
+        int wihBase = 0;
+        float[]? wihBacking = wihTensor.IsContiguous ? ReadOnlyKernelArray.Backing(wihTensor.ReadOnlyData, out wihBase) : null;
+        if (wihBacking is not null && wihBase == 0) wih = wihBacking;
         else { rentedWih = pool.Rent(g3 * inFeatures); using var l = wihTensor.Lease(); l.Span.CopyTo(rentedWih); wih = rentedWih; }
 
         var dh = new float[batch * hidden];

@@ -429,7 +429,17 @@ public class CpuGeneralAndServingWave25Tests
         using var aMgr = new NonArrayMemoryManager<float>(a2);
         using var bMgr = new NonArrayMemoryManager<float>(b2);
         using var cMgr = new NonArrayMemoryManager<float>(c2);
-        bool used = MatrixMultiplyHelper.TryGemm<float>(aMgr.Memory, 0, bMgr.Memory, 0, cMgr.Memory, 0, m2, k2, n2);
+        long? priorThreshold = CpuEngineOptions.MatMulBlasThreshold;
+        bool used;
+        try
+        {
+            CpuEngineOptions.MatMulBlasThreshold = 1L;
+            used = MatrixMultiplyHelper.TryGemm<float>(aMgr.Memory, 0, bMgr.Memory, 0, cMgr.Memory, 0, m2, k2, n2);
+        }
+        finally
+        {
+            CpuEngineOptions.MatMulBlasThreshold = priorThreshold;
+        }
         Assert.True(used);
         for (int i = 0; i < m2; i++)
         for (int j = 0; j < n2; j++)

@@ -145,7 +145,11 @@ public static class Stft
                     frame = ArrayPool<double>.Shared.Rent(2 * nFft);
                     int srcOff = b * sigLen;
                     int dstStart = center ? padAmt : 0;
-                    if (center && padMode == PadMode.Constant)
+                    if (sigLen == 0)
+                    {
+                        Array.Clear(padded, 0, paddedLen);
+                    }
+                    else if (center && padMode == PadMode.Constant)
                     {
                         Array.Clear(padded, 0, padAmt);
                         Array.Clear(padded, padAmt + sigLen, padAmt);
@@ -174,7 +178,7 @@ public static class Stft
                     {
                         for (int i = 0; i < sigLen; i++) padded[i] = ops.ToDouble(inD[srcOff + i]);
                     }
-                    if (center) FillPad(padded, padAmt, sigLen, padMode);
+                    if (center && sigLen > 0) FillPad(padded, padAmt, sigLen, padMode);
 
                     int batchOutBase = b * nFreqs * 2 * nFrames;
                     int freqStride = 2 * nFrames;

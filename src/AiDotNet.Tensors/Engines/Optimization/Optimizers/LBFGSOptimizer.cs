@@ -288,7 +288,7 @@ public sealed class LBFGSOptimizer
         Array.Copy(grad, q, _flatLen);
         int m = _oldS.Count;
         if (_scratchAlpha == null || _scratchAlpha.Length < m)
-            _scratchAlpha = new float[Math.Max(m, HistorySize)];
+            _scratchAlpha = new float[m];
         float[] alpha = _scratchAlpha;
         for (int i = m - 1; i >= 0; i--)
         {
