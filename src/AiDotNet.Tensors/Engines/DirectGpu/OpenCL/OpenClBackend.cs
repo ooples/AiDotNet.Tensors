@@ -1036,6 +1036,23 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                     System.Diagnostics.Debug.WriteLine($"OpenCL Parity-210 compilation failed: {ex.Message}");
                 }
 
+                // The FP32-only parity kernels (fmax, fmin, heaviside, greater_equal, less_equal): no double and no 64-bit
+                // atomics, so they build on devices the module below does not (an Intel Xe iGPU has no cl_khr_fp64). Strict
+                // math, committed together, like the module below.
+                try
+                {
+                    var parityFloatProgram = CompileOrLoadCached(OpenClTorchParityElementwiseKernels.GetFloatSource(), OpenClBuildOptions.StrictMathFlags, "Torch parity FP32 kernels");
+                    var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
+                    foreach (var name in OpenClTorchParityElementwiseKernels.GetFloatKernelNames())
+                        built.Add((name, new DirectOpenClKernel(_context, parityFloatProgram, name)));
+                    _programs.Add(parityFloatProgram);
+                    foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"OpenCL torch parity FP32 compilation failed: {ex.Message}");
+                }
+
                 // PyTorch-parity elementwise kernels (#1126), built with strict IEEE math: they reproduce the CPU reference
                 // on NaN, infinity and -0 inputs, which the relaxed flags let the compiler assume away. Optional: they need
                 // cl_khr_fp64 and 64-bit atomics; on a device without them the module fails to build, the kernels stay
