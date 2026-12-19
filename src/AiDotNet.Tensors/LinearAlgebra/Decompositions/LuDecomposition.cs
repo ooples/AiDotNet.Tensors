@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
@@ -175,6 +176,16 @@ internal static class LuDecomposition
         }
 
         // Managed reference.
+        if (a is float[] af)
+        {
+            FactorSingleFloat(af, offA, piv, offPiv, m, n, k);
+            return;
+        }
+        if (a is double[] ad)
+        {
+            FactorSingleDouble(ad, offA, piv, offPiv, m, n, k);
+            return;
+        }
         for (int j = 0; j < k; j++)
         {
             // Find pivot row in column j, starting at row j.
@@ -212,6 +223,78 @@ internal static class LuDecomposition
                     double updated = ToDouble(a[offA + i * n + c]) - factor * ToDouble(a[offA + j * n + c]);
                     a[offA + i * n + c] = FromDouble<T>(updated);
                 }
+            }
+        }
+    }
+
+    private static void FactorSingleFloat(float[] a, int offA, int[] piv, int offPiv, int m, int n, int k)
+    {
+        for (int j = 0; j < k; j++)
+        {
+            int pivRow = j;
+            float maxAbs = Math.Abs(a[offA + j * n + j]);
+            for (int i = j + 1; i < m; i++)
+            {
+                float v = Math.Abs(a[offA + i * n + j]);
+                if (v > maxAbs) { maxAbs = v; pivRow = i; }
+            }
+            piv[offPiv + j] = pivRow;
+
+            int rowJ = offA + j * n;
+            if (pivRow != j)
+            {
+                int rowP = offA + pivRow * n;
+                for (int c = 0; c < n; c++)
+                    (a[rowP + c], a[rowJ + c]) = (a[rowJ + c], a[rowP + c]);
+            }
+
+            double pivVal = a[rowJ + j];
+            if (pivVal == 0.0) continue;
+            double invPiv = 1.0 / pivVal;
+
+            for (int i = j + 1; i < m; i++)
+            {
+                int rowI = offA + i * n;
+                double factor = a[rowI + j] * invPiv;
+                a[rowI + j] = (float)factor;
+                for (int c = j + 1; c < n; c++)
+                    a[rowI + c] = (float)(a[rowI + c] - factor * a[rowJ + c]);
+            }
+        }
+    }
+
+    private static void FactorSingleDouble(double[] a, int offA, int[] piv, int offPiv, int m, int n, int k)
+    {
+        for (int j = 0; j < k; j++)
+        {
+            int pivRow = j;
+            double maxAbs = Math.Abs(a[offA + j * n + j]);
+            for (int i = j + 1; i < m; i++)
+            {
+                double v = Math.Abs(a[offA + i * n + j]);
+                if (v > maxAbs) { maxAbs = v; pivRow = i; }
+            }
+            piv[offPiv + j] = pivRow;
+
+            int rowJ = offA + j * n;
+            if (pivRow != j)
+            {
+                int rowP = offA + pivRow * n;
+                for (int c = 0; c < n; c++)
+                    (a[rowP + c], a[rowJ + c]) = (a[rowJ + c], a[rowP + c]);
+            }
+
+            double pivVal = a[rowJ + j];
+            if (pivVal == 0.0) continue;
+            double invPiv = 1.0 / pivVal;
+
+            for (int i = j + 1; i < m; i++)
+            {
+                int rowI = offA + i * n;
+                double factor = a[rowI + j] * invPiv;
+                a[rowI + j] = factor;
+                for (int c = j + 1; c < n; c++)
+                    a[rowI + c] -= factor * a[rowJ + c];
             }
         }
     }
@@ -356,17 +439,23 @@ internal static class LuDecomposition
         return n;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double ToDouble<T>(T v)
     {
-        if (typeof(T) == typeof(float)) return (float)(object)v!;
-        if (typeof(T) == typeof(double)) return (double)(object)v!;
+        if (typeof(T) == typeof(float)) return Unsafe.As<T, float>(ref v);
+        if (typeof(T) == typeof(double)) return Unsafe.As<T, double>(ref v);
         throw new NotSupportedException($"Linalg ops require float or double, got {typeof(T).Name}.");
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T FromDouble<T>(double v)
     {
-        if (typeof(T) == typeof(float)) return (T)(object)(float)v;
-        if (typeof(T) == typeof(double)) return (T)(object)v;
+        if (typeof(T) == typeof(float))
+        {
+            float f = (float)v;
+            return Unsafe.As<float, T>(ref f);
+        }
+        if (typeof(T) == typeof(double)) return Unsafe.As<double, T>(ref v);
         throw new NotSupportedException($"Linalg ops require float or double, got {typeof(T).Name}.");
     }
 }

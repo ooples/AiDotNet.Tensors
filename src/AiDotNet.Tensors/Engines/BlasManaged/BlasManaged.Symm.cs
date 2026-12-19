@@ -87,11 +87,11 @@ public static partial class BlasManaged
         // C = α·result + β·C. float/double take a typed, JIT-vectorizable per-row AXPBY;
         // the generic INumericOperations path is per-element interface-dispatched + boxed.
         if (typeof(T) == typeof(float))
-            SymmEpilogueFloat(m, n, (float)(object)alpha, MemoryMarshal.Cast<T, float>(result),
-                (float)(object)beta, MemoryMarshal.Cast<T, float>(c), ldc);
+            SymmEpilogueFloat(m, n, Unsafe.As<T, float>(ref alpha), MemoryMarshal.Cast<T, float>(result),
+                Unsafe.As<T, float>(ref beta), MemoryMarshal.Cast<T, float>(c), ldc);
         else if (typeof(T) == typeof(double))
-            SymmEpilogueDouble(m, n, (double)(object)alpha, MemoryMarshal.Cast<T, double>(result),
-                (double)(object)beta, MemoryMarshal.Cast<T, double>(c), ldc);
+            SymmEpilogueDouble(m, n, Unsafe.As<T, double>(ref alpha), MemoryMarshal.Cast<T, double>(result),
+                Unsafe.As<T, double>(ref beta), MemoryMarshal.Cast<T, double>(c), ldc);
         else
             for (int i = 0; i < m; i++)
                 for (int j = 0; j < n; j++)
@@ -250,7 +250,26 @@ public static partial class BlasManaged
         {
             var r = result.Slice(i * n, n);
             var cc = c.Slice(i * ldc, n);
-            for (int j = 0; j < n; j++)
+            int j = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+            {
+                int w = System.Numerics.Vector<float>.Count;
+                var va = new System.Numerics.Vector<float>(alpha);
+                if (beta == 0f)
+                {
+                    for (; j <= n - w; j += w)
+                        (va * new System.Numerics.Vector<float>(r.Slice(j))).CopyTo(cc.Slice(j));
+                }
+                else
+                {
+                    var vb = new System.Numerics.Vector<float>(beta);
+                    for (; j <= n - w; j += w)
+                        (va * new System.Numerics.Vector<float>(r.Slice(j)) + vb * new System.Numerics.Vector<float>(cc.Slice(j))).CopyTo(cc.Slice(j));
+                }
+            }
+#endif
+            for (; j < n; j++)
                 cc[j] = alpha * r[j] + beta * cc[j];
         }
     }
@@ -263,7 +282,26 @@ public static partial class BlasManaged
         {
             var r = result.Slice(i * n, n);
             var cc = c.Slice(i * ldc, n);
-            for (int j = 0; j < n; j++)
+            int j = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+            {
+                int w = System.Numerics.Vector<double>.Count;
+                var va = new System.Numerics.Vector<double>(alpha);
+                if (beta == 0.0)
+                {
+                    for (; j <= n - w; j += w)
+                        (va * new System.Numerics.Vector<double>(r.Slice(j))).CopyTo(cc.Slice(j));
+                }
+                else
+                {
+                    var vb = new System.Numerics.Vector<double>(beta);
+                    for (; j <= n - w; j += w)
+                        (va * new System.Numerics.Vector<double>(r.Slice(j)) + vb * new System.Numerics.Vector<double>(cc.Slice(j))).CopyTo(cc.Slice(j));
+                }
+            }
+#endif
+            for (; j < n; j++)
                 cc[j] = alpha * r[j] + beta * cc[j];
         }
     }

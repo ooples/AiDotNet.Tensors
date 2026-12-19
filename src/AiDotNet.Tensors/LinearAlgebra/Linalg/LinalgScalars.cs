@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
 using AiDotNet.Tensors.Helpers;
 
@@ -269,17 +270,23 @@ internal static class LinalgScalars
         return result;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double ToDouble<T>(T v)
     {
-        if (typeof(T) == typeof(float)) return (float)(object)v!;
-        if (typeof(T) == typeof(double)) return (double)(object)v!;
+        if (typeof(T) == typeof(float)) return Unsafe.As<T, float>(ref v);
+        if (typeof(T) == typeof(double)) return Unsafe.As<T, double>(ref v);
         throw new NotSupportedException();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T FromDouble<T>(double v)
     {
-        if (typeof(T) == typeof(float)) return (T)(object)(float)v;
-        if (typeof(T) == typeof(double)) return (T)(object)v;
+        if (typeof(T) == typeof(float))
+        {
+            float f = (float)v;
+            return Unsafe.As<float, T>(ref f);
+        }
+        if (typeof(T) == typeof(double)) return Unsafe.As<double, T>(ref v);
         throw new NotSupportedException();
     }
 }

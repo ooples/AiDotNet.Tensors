@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
 using AiDotNet.Tensors.LinearAlgebra.Solvers;
 using AiDotNet.Tensors.Helpers;
@@ -66,29 +68,63 @@ internal static class LinalgInverses
         int vhStride = k * n;
         int pStride = n * m;
 
-        for (int b = 0; b < batch; b++)
+        if (batch > 0 && k > 0)
         {
-            // Find max singular value for relative threshold.
-            double maxS = 0;
-            for (int i = 0; i < k; i++) maxS = Math.Max(maxS, ToDouble(sData[b * sStride + i]));
-            double threshold = cutoff * maxS;
-
-            // Compute V·Σ⁺·Uᵀ.
-            for (int i = 0; i < n; i++)
+            var invSigma = ArrayPool<double>.Shared.Rent(k);
+            try
             {
-                for (int j = 0; j < m; j++)
+                for (int b = 0; b < batch; b++)
                 {
-                    double val = 0;
+                    int sBase = b * sStride;
+                    int uBase = b * uStride;
+                    int vhBase = b * vhStride;
+                    int pBase = b * pStride;
+
+                    // Find max singular value for relative threshold.
+                    double maxS = 0;
+                    for (int i = 0; i < k; i++) maxS = Math.Max(maxS, ToDouble(sData[sBase + i]));
+                    double threshold = cutoff * maxS;
+
+                    // Precompute reciprocal singular values once per batch instead of m * n times.
+                    int activeK = 0;
                     for (int r = 0; r < k; r++)
                     {
-                        double sigma = ToDouble(sData[b * sStride + r]);
-                        if (sigma <= threshold) continue;
-                        double vri = ToDouble(vhData[b * vhStride + r * n + i]);  // Vh[r,i] = V[i,r]
-                        double urj = ToDouble(uData[b * uStride + j * k + r]);    // U[j,r]
-                        val += vri * urj / sigma;
+                        double sigma = ToDouble(sData[sBase + r]);
+                        if (sigma > threshold)
+                        {
+                            invSigma[r] = 1.0 / sigma;
+                            activeK = r + 1;
+                        }
+                        else
+                        {
+                            invSigma[r] = 0.0;
+                        }
                     }
-                    pData[b * pStride + i * m + j] = FromDouble<T>(val);
+
+                    // Compute V·Σ⁺·Uᵀ.
+                    for (int i = 0; i < n; i++)
+                    {
+                        int pRow = pBase + i * m;
+                        for (int j = 0; j < m; j++)
+                        {
+                            int uRow = uBase + j * k;
+                            double val = 0;
+                            for (int r = 0; r < activeK; r++)
+                            {
+                                double invS = invSigma[r];
+                                if (invS == 0.0) continue;
+                                double vri = ToDouble(vhData[vhBase + r * n + i]);  // Vh[r,i] = V[i,r]
+                                double urj = ToDouble(uData[uRow + r]);              // U[j,r]
+                                val += vri * urj * invS;
+                            }
+                            pData[pRow + j] = FromDouble<T>(val);
+                        }
+                    }
                 }
+            }
+            finally
+            {
+                ArrayPool<double>.Shared.Return(invSigma);
             }
         }
 
@@ -114,17 +150,23 @@ internal static class LinalgInverses
         return eye;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double ToDouble<T>(T v)
     {
-        if (typeof(T) == typeof(float)) return (float)(object)v!;
-        if (typeof(T) == typeof(double)) return (double)(object)v!;
+        if (typeof(T) == typeof(float)) return Unsafe.As<T, float>(ref v);
+        if (typeof(T) == typeof(double)) return Unsafe.As<T, double>(ref v);
         throw new NotSupportedException();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T FromDouble<T>(double v)
     {
-        if (typeof(T) == typeof(float)) return (T)(object)(float)v;
-        if (typeof(T) == typeof(double)) return (T)(object)v;
+        if (typeof(T) == typeof(float))
+        {
+            float f = (float)v;
+            return Unsafe.As<float, T>(ref f);
+        }
+        if (typeof(T) == typeof(double)) return Unsafe.As<double, T>(ref v);
         throw new NotSupportedException();
     }
 }

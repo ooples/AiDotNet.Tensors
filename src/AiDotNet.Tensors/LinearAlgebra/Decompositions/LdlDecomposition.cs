@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
@@ -45,8 +47,19 @@ internal static class LdlDecomposition
         int matStride = n * n;
         int pivStride = n;
 
-        for (int b = 0; b < batch; b++)
-            FactorSingle(ldData, b * matStride, pivData, b * pivStride, n, upper);
+        if (batch > 0 && n > 0)
+        {
+            var mBuf = ArrayPool<double>.Shared.Rent(matStride);
+            try
+            {
+                for (int b = 0; b < batch; b++)
+                    FactorSingle(ldData, b * matStride, pivData, b * pivStride, n, upper, mBuf);
+            }
+            finally
+            {
+                ArrayPool<double>.Shared.Return(mBuf);
+            }
+        }
 
         return (ld, pivots);
     }
@@ -150,7 +163,7 @@ internal static class LdlDecomposition
         }
     }
 
-    private static void FactorSingle<T>(T[] a, int off, int[] piv, int offPiv, int n, bool upper)
+    private static void FactorSingle<T>(T[] a, int off, int[] piv, int offPiv, int n, bool upper, double[] m)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // Outer-product LDLᵀ with symmetric (diagonal) partial pivoting:
@@ -167,7 +180,6 @@ internal static class LdlDecomposition
         // is zero (e.g. [[0,1],[1,0]]) would need 2×2 block pivots; that is left as
         // a tracked follow-up and detected below (D=0 → Solve reports it rather
         // than silently dividing).
-        var m = new double[n * n];
         for (int i = 0; i < n; i++)
             for (int j = 0; j < n; j++)
                 m[i * n + j] = ToDouble(a[off + i * n + j]);
@@ -218,17 +230,23 @@ internal static class LdlDecomposition
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double ToDouble<T>(T v)
     {
-        if (typeof(T) == typeof(float)) return (float)(object)v!;
-        if (typeof(T) == typeof(double)) return (double)(object)v!;
+        if (typeof(T) == typeof(float)) return Unsafe.As<T, float>(ref v);
+        if (typeof(T) == typeof(double)) return Unsafe.As<T, double>(ref v);
         throw new NotSupportedException($"LDL requires float or double, got {typeof(T).Name}.");
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T FromDouble<T>(double v)
     {
-        if (typeof(T) == typeof(float)) return (T)(object)(float)v;
-        if (typeof(T) == typeof(double)) return (T)(object)v;
+        if (typeof(T) == typeof(float))
+        {
+            float f = (float)v;
+            return Unsafe.As<float, T>(ref f);
+        }
+        if (typeof(T) == typeof(double)) return Unsafe.As<double, T>(ref v);
         throw new NotSupportedException($"LDL requires float or double, got {typeof(T).Name}.");
     }
 }
