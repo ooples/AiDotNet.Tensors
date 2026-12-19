@@ -818,4 +818,95 @@ internal static partial class SimdGemm
         }
     }
 }
+#else
+using System;
+
+namespace AiDotNet.Tensors.Engines.Simd;
+
+internal static partial class SimdGemm
+{
+    /// <summary>
+    /// Down-level (pre-.NET 5) per-row-scaled INT8 weight-only GEMM: <c>C[m, n] = A[m, k] * (B[n, k] * rowScales[n])^T</c>.
+    /// The packed AVX2/AVX-512 kernels need System.Runtime.Intrinsics, so this target runs a scalar
+    /// no-upcast kernel with the same contract and validation as the .NET 5+ overloads: B stays int8,
+    /// each dot product accumulates in FP32 and the row scale is applied once per output.
+    /// </summary>
+    public static void SgemmWithInt8RowScaledCachedB(
+        ReadOnlySpan<float> a,
+        sbyte[] bInt8,
+        ReadOnlySpan<float> rowScales,
+        Span<float> c,
+        int m, int k, int n)
+    {
+        ValidateInt8RowScaledArgs(bInt8, rowScales, m, k, n);
+        if (m == 0 || n == 0 || k == 0) { c.Clear(); return; }
+        long mk = (long)m * k;
+        long mn = (long)m * n;
+        if (a.Length < mk)
+            throw new ArgumentException($"a.Length ({a.Length}) must be >= m*k ({mk}).", nameof(a));
+        if (c.Length < mn)
+            throw new ArgumentException($"c.Length ({c.Length}) must be >= m*n ({mn}).", nameof(c));
+
+        Int8RowScaledScalarKernel(a, bInt8, rowScales, c, m, k, n);
+        int cLen = checked((int)mn);
+        if (c.Length > cLen) c.Slice(cLen).Clear();
+    }
+
+    /// <summary>Array overload; same semantics as the .NET 5+ engine hot path.</summary>
+    public static void SgemmWithInt8RowScaledCachedB(
+        float[] a,
+        sbyte[] bInt8,
+        ReadOnlySpan<float> rowScales,
+        float[] c,
+        int m, int k, int n)
+    {
+        if (a is null) throw new ArgumentNullException(nameof(a));
+        if (c is null) throw new ArgumentNullException(nameof(c));
+        ValidateInt8RowScaledArgs(bInt8, rowScales, m, k, n);
+        if (m == 0 || n == 0 || k == 0) { Array.Clear(c, 0, c.Length); return; }
+        if ((long)a.Length < (long)m * k)
+            throw new ArgumentException($"a.Length ({a.Length}) must be >= m*k ({(long)m * k}).", nameof(a));
+        if ((long)c.Length < (long)m * n)
+            throw new ArgumentException($"c.Length ({c.Length}) must be >= m*n ({(long)m * n}).", nameof(c));
+
+        Int8RowScaledScalarKernel(a, bInt8, rowScales, c, m, k, n);
+    }
+
+    private static void ValidateInt8RowScaledArgs(sbyte[] bInt8, ReadOnlySpan<float> rowScales, int m, int k, int n)
+    {
+        if (bInt8 is null) throw new ArgumentNullException(nameof(bInt8));
+        if (m < 0) throw new ArgumentOutOfRangeException(nameof(m), m, "m must be non-negative.");
+        if (k < 0) throw new ArgumentOutOfRangeException(nameof(k), k, "k must be non-negative.");
+        if (n < 0) throw new ArgumentOutOfRangeException(nameof(n), n, "n must be non-negative.");
+        if (rowScales.Length < n)
+            throw new ArgumentException($"rowScales.Length ({rowScales.Length}) must be >= n ({n}).", nameof(rowScales));
+        if ((long)bInt8.Length < (long)n * k)
+            throw new ArgumentException($"bInt8.Length ({bInt8.Length}) must be >= n*k ({(long)n * k}) for the [n, k] layout.", nameof(bInt8));
+    }
+
+    private static void Int8RowScaledScalarKernel(
+        ReadOnlySpan<float> a, sbyte[] bInt8, ReadOnlySpan<float> rowScales, Span<float> c, int m, int k, int n)
+    {
+        for (int i = 0; i < m; i++)
+        {
+            var aRow = a.Slice(i * k, k);
+            int cRow = i * n;
+            for (int j = 0; j < n; j++)
+            {
+                int bRow = j * k;
+                float acc0 = 0f, acc1 = 0f, acc2 = 0f, acc3 = 0f;
+                int p = 0;
+                for (; p + 4 <= k; p += 4)
+                {
+                    acc0 += aRow[p] * bInt8[bRow + p];
+                    acc1 += aRow[p + 1] * bInt8[bRow + p + 1];
+                    acc2 += aRow[p + 2] * bInt8[bRow + p + 2];
+                    acc3 += aRow[p + 3] * bInt8[bRow + p + 3];
+                }
+                for (; p < k; p++) acc0 += aRow[p] * bInt8[bRow + p];
+                c[cRow + j] = ((acc0 + acc1) + (acc2 + acc3)) * rowScales[j];
+            }
+        }
+    }
+}
 #endif // NET5_0_OR_GREATER
