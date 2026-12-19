@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using AiDotNet.Tensors.Distributions.Constraints;
 using AiDotNet.Tensors.Distributions.Helpers;
 
@@ -47,18 +48,32 @@ public sealed class MultivariateNormalDistribution : DistributionBase
     public override float[] RSample(Random rng)
     {
         int batch = BatchSize;
-        var x = new float[batch * D];
-        var z = new float[D];
-        for (int b = 0; b < batch; b++)
+        int d = D;
+        int d2 = d * d;
+        var loc = Loc;
+        var chol = CholeskyL;
+        var x = new float[batch * d];
+        var z = ArrayPool<float>.Shared.Rent(d);
+        try
         {
-            for (int i = 0; i < D; i++) z[i] = (float)NormalDistribution.Gaussian(rng);
-            // x = L · z + μ
-            for (int i = 0; i < D; i++)
+            for (int b = 0; b < batch; b++)
             {
-                float acc = 0f;
-                for (int j = 0; j <= i; j++) acc += CholeskyL[b * D * D + i * D + j] * z[j];
-                x[b * D + i] = Loc[b * D + i] + acc;
+                int vecOff = b * d;
+                int matOff = b * d2;
+                for (int i = 0; i < d; i++) z[i] = (float)NormalDistribution.Gaussian(rng);
+                // x = L · z + μ
+                for (int i = 0; i < d; i++)
+                {
+                    int rowOff = matOff + i * d;
+                    float acc = 0f;
+                    for (int j = 0; j <= i; j++) acc += chol[rowOff + j] * z[j];
+                    x[vecOff + i] = loc[vecOff + i] + acc;
+                }
             }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(z);
         }
         return x;
     }
@@ -67,25 +82,39 @@ public sealed class MultivariateNormalDistribution : DistributionBase
     {
         EnsureValueShape(value);
         int batch = BatchSize;
+        int d = D;
+        int d2 = d * d;
+        var loc = Loc;
+        var chol = CholeskyL;
         var lp = new float[batch];
-        var diff = new float[D];
-        var sol = new float[D];
+        var sol = ArrayPool<float>.Shared.Rent(d);
         const float HalfLog2Pi = 0.91893853321f;
-        for (int b = 0; b < batch; b++)
+        try
         {
-            for (int i = 0; i < D; i++) diff[i] = value[b * D + i] - Loc[b * D + i];
-            // Solve L · sol = diff (forward substitution).
-            for (int i = 0; i < D; i++)
+            for (int b = 0; b < batch; b++)
             {
-                float s = diff[i];
-                for (int j = 0; j < i; j++) s -= CholeskyL[b * D * D + i * D + j] * sol[j];
-                sol[i] = s / CholeskyL[b * D * D + i * D + i];
+                int vecOff = b * d;
+                int matOff = b * d2;
+                // Solve L · sol = (value - loc) directly without allocating diff.
+                float quad = 0f;
+                float halfLogDet = 0f;
+                for (int i = 0; i < d; i++)
+                {
+                    int rowOff = matOff + i * d;
+                    float s = value[vecOff + i] - loc[vecOff + i];
+                    for (int j = 0; j < i; j++) s -= chol[rowOff + j] * sol[j];
+                    float diag = chol[rowOff + i];
+                    float si = s / diag;
+                    sol[i] = si;
+                    quad += si * si;
+                    halfLogDet += MathF.Log(diag);
+                }
+                lp[b] = -0.5f * quad - halfLogDet - d * HalfLog2Pi;
             }
-            float quad = 0f;
-            for (int i = 0; i < D; i++) quad += sol[i] * sol[i];
-            float halfLogDet = 0f;
-            for (int i = 0; i < D; i++) halfLogDet += MathF.Log(CholeskyL[b * D * D + i * D + i]);
-            lp[b] = -0.5f * quad - halfLogDet - D * HalfLog2Pi;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(sol);
         }
         return lp;
     }
@@ -295,20 +324,24 @@ public sealed class DirichletDistribution : DistributionBase
     public override float[] Entropy()
     {
         int batch = BatchSize;
+        int k = K;
+        var conc = Concentration;
         var h = new float[batch];
         for (int b = 0; b < batch; b++)
         {
+            int off = b * k;
             float a0 = 0f;
-            for (int i = 0; i < K; i++) a0 += Concentration[b * K + i];
-            float lnB = -SpecialFunctions.Lgamma(a0);
-            for (int i = 0; i < K; i++) lnB += SpecialFunctions.Lgamma(Concentration[b * K + i]);
-            float dgA0 = SpecialFunctions.Digamma(a0);
-            float term = (a0 - K) * dgA0;
-            for (int i = 0; i < K; i++)
+            float lnB = 0f;
+            float term = 0f;
+            for (int i = 0; i < k; i++)
             {
-                float a = Concentration[b * K + i];
+                float a = conc[off + i];
+                a0 += a;
+                lnB += SpecialFunctions.Lgamma(a);
                 term -= (a - 1f) * SpecialFunctions.Digamma(a);
             }
+            lnB -= SpecialFunctions.Lgamma(a0);
+            term += (a0 - k) * SpecialFunctions.Digamma(a0);
             h[b] = lnB + term;
         }
         return h;

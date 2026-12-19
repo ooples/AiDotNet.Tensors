@@ -1,4 +1,7 @@
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -25,7 +28,179 @@ public partial class CpuEngine
                 new[] { state, query, key, value, alpha, beta }, new[] { rows, dv }, state,
                 (eng, output) => DirectGpuTensorEngine.CopyResultInto(eng, eng.GatedDeltaNetStep(cs, cq, ck, cv, ca, cb, cr), output));
         }
+        if (this is not DirectGpuTensorEngine && !DifferentiableOps.IsRecording<T>())
+        {
+            if (typeof(T) == typeof(float))
+                return GatedDeltaNetStepFastFloat(state, query, key, value, alpha, beta, rule, rows, dv, dk);
+            if (typeof(T) == typeof(double))
+                return GatedDeltaNetStepFastDouble(state, query, key, value, alpha, beta, rule, rows, dv, dk);
+        }
         return GatedDeltaNetStepHost(state, query, key, value, alpha, beta, rule, rows, dv, dk);
+    }
+
+    private static Tensor<T> GatedDeltaNetStepFastFloat<T>(Tensor<T> state, Tensor<T> query, Tensor<T> key, Tensor<T> value,
+        Tensor<T> alpha, Tensor<T> beta, GatedDeltaRule rule, int rows, int dv, int dk)
+    {
+        var (keyScaleD, decayFirst) = GatedDeltaRuleTerms(rule, dk);
+        float keyScale = (float)keyScaleD;
+        bool scaleKeys = keyScale != 1f;
+
+        var qContig = query.IsContiguous ? query : query.Contiguous();
+        var kContig = key.IsContiguous ? key : key.Contiguous();
+        var vContig = value.IsContiguous ? value : value.Contiguous();
+        var aContig = alpha.IsContiguous ? alpha : alpha.Contiguous();
+        var bContig = beta.IsContiguous ? beta : beta.Contiguous();
+
+        var output = new Tensor<T>(new[] { rows, dv });
+        if (rows == 0 || dv == 0) return output;
+
+        var sSpan = state.AsWritableSpan();
+        var qSpan = qContig.AsSpan();
+        var kSpan = kContig.AsSpan();
+        var vSpan = vContig.AsSpan();
+        var aSpan = aContig.AsSpan();
+        var bSpan = bContig.AsSpan();
+        var oSpan = output.AsWritableSpan();
+
+        ref float pS = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(sSpan));
+        ref float pQ = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(qSpan));
+        ref float pK = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(kSpan));
+        ref float pV = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(vSpan));
+        ref float pA = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(aSpan));
+        ref float pB = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bSpan));
+        ref float pO = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(oSpan));
+
+        int stateStride = dv * dk;
+        for (int r = 0; r < rows; r++)
+        {
+            float aVal = Unsafe.Add(ref pA, r);
+            float bVal = Unsafe.Add(ref pB, r);
+            int kBase = r * dk;
+            int vBase = r * dv;
+            int sBase = r * stateStride;
+
+            for (int i = 0; i < dv; i++)
+            {
+                int rowOff = sBase + i * dk;
+                float pred = 0f;
+                if (scaleKeys)
+                {
+                    for (int j = 0; j < dk; j++)
+                        pred += Unsafe.Add(ref pS, rowOff + j) * (Unsafe.Add(ref pK, kBase + j) * keyScale);
+                }
+                else
+                {
+                    for (int j = 0; j < dk; j++)
+                        pred += Unsafe.Add(ref pS, rowOff + j) * Unsafe.Add(ref pK, kBase + j);
+                }
+                if (decayFirst) pred *= aVal;
+                float delta = (Unsafe.Add(ref pV, vBase + i) - pred) * bVal;
+
+                float oAcc = 0f;
+                if (scaleKeys)
+                {
+                    for (int j = 0; j < dk; j++)
+                    {
+                        float sNew = Unsafe.Add(ref pS, rowOff + j) * aVal + delta * (Unsafe.Add(ref pK, kBase + j) * keyScale);
+                        Unsafe.Add(ref pS, rowOff + j) = sNew;
+                        oAcc += sNew * Unsafe.Add(ref pQ, kBase + j);
+                    }
+                }
+                else
+                {
+                    for (int j = 0; j < dk; j++)
+                    {
+                        float sNew = Unsafe.Add(ref pS, rowOff + j) * aVal + delta * Unsafe.Add(ref pK, kBase + j);
+                        Unsafe.Add(ref pS, rowOff + j) = sNew;
+                        oAcc += sNew * Unsafe.Add(ref pQ, kBase + j);
+                    }
+                }
+                Unsafe.Add(ref pO, vBase + i) = oAcc;
+            }
+        }
+        return output;
+    }
+
+    private static Tensor<T> GatedDeltaNetStepFastDouble<T>(Tensor<T> state, Tensor<T> query, Tensor<T> key, Tensor<T> value,
+        Tensor<T> alpha, Tensor<T> beta, GatedDeltaRule rule, int rows, int dv, int dk)
+    {
+        var (keyScale, decayFirst) = GatedDeltaRuleTerms(rule, dk);
+        bool scaleKeys = keyScale != 1.0;
+
+        var qContig = query.IsContiguous ? query : query.Contiguous();
+        var kContig = key.IsContiguous ? key : key.Contiguous();
+        var vContig = value.IsContiguous ? value : value.Contiguous();
+        var aContig = alpha.IsContiguous ? alpha : alpha.Contiguous();
+        var bContig = beta.IsContiguous ? beta : beta.Contiguous();
+
+        var output = new Tensor<T>(new[] { rows, dv });
+        if (rows == 0 || dv == 0) return output;
+
+        var sSpan = state.AsWritableSpan();
+        var qSpan = qContig.AsSpan();
+        var kSpan = kContig.AsSpan();
+        var vSpan = vContig.AsSpan();
+        var aSpan = aContig.AsSpan();
+        var bSpan = bContig.AsSpan();
+        var oSpan = output.AsWritableSpan();
+
+        ref double pS = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(sSpan));
+        ref double pQ = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(qSpan));
+        ref double pK = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(kSpan));
+        ref double pV = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(vSpan));
+        ref double pA = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(aSpan));
+        ref double pB = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bSpan));
+        ref double pO = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(oSpan));
+
+        int stateStride = dv * dk;
+        for (int r = 0; r < rows; r++)
+        {
+            double aVal = Unsafe.Add(ref pA, r);
+            double bVal = Unsafe.Add(ref pB, r);
+            int kBase = r * dk;
+            int vBase = r * dv;
+            int sBase = r * stateStride;
+
+            for (int i = 0; i < dv; i++)
+            {
+                int rowOff = sBase + i * dk;
+                double pred = 0.0;
+                if (scaleKeys)
+                {
+                    for (int j = 0; j < dk; j++)
+                        pred += Unsafe.Add(ref pS, rowOff + j) * (Unsafe.Add(ref pK, kBase + j) * keyScale);
+                }
+                else
+                {
+                    for (int j = 0; j < dk; j++)
+                        pred += Unsafe.Add(ref pS, rowOff + j) * Unsafe.Add(ref pK, kBase + j);
+                }
+                if (decayFirst) pred *= aVal;
+                double delta = (Unsafe.Add(ref pV, vBase + i) - pred) * bVal;
+
+                double oAcc = 0.0;
+                if (scaleKeys)
+                {
+                    for (int j = 0; j < dk; j++)
+                    {
+                        double sNew = Unsafe.Add(ref pS, rowOff + j) * aVal + delta * (Unsafe.Add(ref pK, kBase + j) * keyScale);
+                        Unsafe.Add(ref pS, rowOff + j) = sNew;
+                        oAcc += sNew * Unsafe.Add(ref pQ, kBase + j);
+                    }
+                }
+                else
+                {
+                    for (int j = 0; j < dk; j++)
+                    {
+                        double sNew = Unsafe.Add(ref pS, rowOff + j) * aVal + delta * Unsafe.Add(ref pK, kBase + j);
+                        Unsafe.Add(ref pS, rowOff + j) = sNew;
+                        oAcc += sNew * Unsafe.Add(ref pQ, kBase + j);
+                    }
+                }
+                Unsafe.Add(ref pO, vBase + i) = oAcc;
+            }
+        }
+        return output;
     }
 
     /// <summary>
