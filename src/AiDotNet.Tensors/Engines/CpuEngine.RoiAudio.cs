@@ -7,11 +7,13 @@
 // where practical.
 
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 using AiDotNet.Tensors.Engines.Compilation;
-using System.Runtime.CompilerServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 
 namespace AiDotNet.Tensors.Engines;
@@ -506,6 +508,35 @@ public partial class CpuEngine
         using var dstLease = result.LeaseWritable();
         var dst = dstLease.Span;
         double mu = quantizationChannels - 1;
+        double invLogMu = 1.0 / Log1pFallback(mu);
+        if (typeof(T) == typeof(float))
+        {
+            ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src));
+            for (int i = 0; i < src.Length; i++)
+            {
+                double x = Unsafe.Add(ref sRef, i);
+                if (x > 1.0) x = 1.0; else if (x < -1.0) x = -1.0;
+                double y = Math.Sign(x) * Log1pFallback(mu * Math.Abs(x)) * invLogMu;
+                int q = (int)Math.Floor((y + 1.0) * 0.5 * mu + 0.5);
+                if (q < 0) q = 0; else if (q > mu) q = (int)mu;
+                dst[i] = q;
+            }
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src));
+            for (int i = 0; i < src.Length; i++)
+            {
+                double x = Unsafe.Add(ref sRef, i);
+                if (x > 1.0) x = 1.0; else if (x < -1.0) x = -1.0;
+                double y = Math.Sign(x) * Log1pFallback(mu * Math.Abs(x)) * invLogMu;
+                int q = (int)Math.Floor((y + 1.0) * 0.5 * mu + 0.5);
+                if (q < 0) q = 0; else if (q > mu) q = (int)mu;
+                dst[i] = q;
+            }
+            return result;
+        }
         double logMu = Log1pFallback(mu);
         for (int i = 0; i < src.Length; i++)
         {
@@ -533,6 +564,28 @@ public partial class CpuEngine
         using var dstLease = result.LeaseWritable();
         var dst = dstLease.Span;
         double mu = quantizationChannels - 1;
+        double invMu = 1.0 / mu;
+        double onePlusMu = 1.0 + mu;
+        if (typeof(T) == typeof(float))
+        {
+            ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < src.Length; i++)
+            {
+                double y = (src[i] * invMu) * 2.0 - 1.0;
+                Unsafe.Add(ref dRef, i) = (float)(Math.Sign(y) * (Math.Pow(onePlusMu, Math.Abs(y)) - 1.0) * invMu);
+            }
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < src.Length; i++)
+            {
+                double y = (src[i] * invMu) * 2.0 - 1.0;
+                Unsafe.Add(ref dRef, i) = Math.Sign(y) * (Math.Pow(onePlusMu, Math.Abs(y)) - 1.0) * invMu;
+            }
+            return result;
+        }
         for (int i = 0; i < src.Length; i++)
         {
             double q = src[i];
@@ -580,6 +633,51 @@ public partial class CpuEngine
         var src = srcLease.Span;
         using var dstLease = result.LeaseWritable();
         var dst = dstLease.Span;
+        double invDenom = 1.0 / denom;
+
+        if (typeof(T) == typeof(float))
+        {
+            ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src));
+            ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+            for (int row = 0; row < leading; row++)
+            {
+                int base_ = row * tLen;
+                for (int t = 0; t < tLen; t++)
+                {
+                    double acc = 0.0;
+                    for (int k = 1; k <= n; k++)
+                    {
+                        int left = t - k < 0 ? 0 : t - k;
+                        int right = t + k >= tLen ? tLen - 1 : t + k;
+                        acc += k * ((double)Unsafe.Add(ref sRef, base_ + right) - Unsafe.Add(ref sRef, base_ + left));
+                    }
+                    Unsafe.Add(ref dRef, base_ + t) = (float)(acc * invDenom);
+                }
+            }
+            return result;
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src));
+            ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+            for (int row = 0; row < leading; row++)
+            {
+                int base_ = row * tLen;
+                for (int t = 0; t < tLen; t++)
+                {
+                    double acc = 0.0;
+                    for (int k = 1; k <= n; k++)
+                    {
+                        int left = t - k < 0 ? 0 : t - k;
+                        int right = t + k >= tLen ? tLen - 1 : t + k;
+                        acc += k * (Unsafe.Add(ref sRef, base_ + right) - Unsafe.Add(ref sRef, base_ + left));
+                    }
+                    Unsafe.Add(ref dRef, base_ + t) = acc * invDenom;
+                }
+            }
+            return result;
+        }
 
         for (int row = 0; row < leading; row++)
         {
@@ -647,32 +745,98 @@ public partial class CpuEngine
         using var dstLease = result.LeaseWritable();
         var dst = dstLease.Span;
         int leading = waveform.Length / tIn;
-
-        for (int row = 0; row < leading; row++)
+        double[] hannTable = ArrayPool<double>.Shared.Rent(tapCount);
+        try
         {
-            int sBase = row * tIn, dBase = row * tOut;
-            for (int ot = 0; ot < tOut; ot++)
+            for (int k = -halfWidth; k <= halfWidth; k++)
+                hannTable[k + halfWidth] = Hann(k, halfWidth);
+
+            if (typeof(T) == typeof(float))
             {
-                // Exact position: ot*down/up as an integer centre and a fraction (the GPU kernels do the same), so a
-                // position just below an integer can never round up and shift the window by a sample.
-                long num = (long)ot * down;
-                int centre = (int)(num / up);
-                double frac = (double)(num % up) / up;
-                double acc = 0;
-                double weightSum = 0;
-                for (int k = -halfWidth; k <= halfWidth; k++)
+                ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src));
+                ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+                for (int row = 0; row < leading; row++)
                 {
-                    int idx = centre + k;
-                    if (idx < 0 || idx >= tIn) continue;
-                    double t = (k - frac) * cutoff;
-                    double w = Sinc(t) * Hann(k, halfWidth);
-                    acc += w * ops.ToDouble(src[sBase + idx]);
-                    weightSum += w;
+                    int sBase = row * tIn, dBase = row * tOut;
+                    for (int ot = 0; ot < tOut; ot++)
+                    {
+                        long num = (long)ot * down;
+                        int centre = (int)(num / up);
+                        double frac = (double)(num % up) / up;
+                        int kMin = Math.Max(-halfWidth, -centre);
+                        int kMax = Math.Min(halfWidth, tIn - 1 - centre);
+                        double acc = 0.0;
+                        double weightSum = 0.0;
+                        for (int k = kMin; k <= kMax; k++)
+                        {
+                            double w = Sinc((k - frac) * cutoff) * hannTable[k + halfWidth];
+                            acc += w * Unsafe.Add(ref sRef, sBase + centre + k);
+                            weightSum += w;
+                        }
+                        Unsafe.Add(ref dRef, dBase + ot) = (float)(weightSum > 0.0 ? acc / weightSum : 0.0);
+                    }
                 }
-                dst[dBase + ot] = ops.FromDouble(weightSum > 0 ? acc / weightSum : 0);
+                return result;
             }
+
+            if (typeof(T) == typeof(double))
+            {
+                ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src));
+                ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+                for (int row = 0; row < leading; row++)
+                {
+                    int sBase = row * tIn, dBase = row * tOut;
+                    for (int ot = 0; ot < tOut; ot++)
+                    {
+                        long num = (long)ot * down;
+                        int centre = (int)(num / up);
+                        double frac = (double)(num % up) / up;
+                        int kMin = Math.Max(-halfWidth, -centre);
+                        int kMax = Math.Min(halfWidth, tIn - 1 - centre);
+                        double acc = 0.0;
+                        double weightSum = 0.0;
+                        for (int k = kMin; k <= kMax; k++)
+                        {
+                            double w = Sinc((k - frac) * cutoff) * hannTable[k + halfWidth];
+                            acc += w * Unsafe.Add(ref sRef, sBase + centre + k);
+                            weightSum += w;
+                        }
+                        Unsafe.Add(ref dRef, dBase + ot) = weightSum > 0.0 ? acc / weightSum : 0.0;
+                    }
+                }
+                return result;
+            }
+
+            for (int row = 0; row < leading; row++)
+            {
+                int sBase = row * tIn, dBase = row * tOut;
+                for (int ot = 0; ot < tOut; ot++)
+                {
+                    // Exact position: ot*down/up as an integer centre and a fraction (the GPU kernels do the same), so a
+                    // position just below an integer can never round up and shift the window by a sample.
+                    long num = (long)ot * down;
+                    int centre = (int)(num / up);
+                    double frac = (double)(num % up) / up;
+                    double acc = 0;
+                    double weightSum = 0;
+                    for (int k = -halfWidth; k <= halfWidth; k++)
+                    {
+                        int idx = centre + k;
+                        if (idx < 0 || idx >= tIn) continue;
+                        double t = (k - frac) * cutoff;
+                        double w = Sinc(t) * hannTable[k + halfWidth];
+                        acc += w * ops.ToDouble(src[sBase + idx]);
+                        weightSum += w;
+                    }
+                    dst[dBase + ot] = ops.FromDouble(weightSum > 0 ? acc / weightSum : 0);
+                }
+            }
+            return result;
         }
-        return result;
+        finally
+        {
+            ArrayPool<double>.Shared.Return(hannTable);
+        }
     }
 
     /// <summary>net471 doesn't have Math.Log1p; fall back to ln(1+x).</summary>

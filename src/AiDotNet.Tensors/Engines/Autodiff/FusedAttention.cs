@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -654,7 +657,19 @@ public static class FusedAttention<T>
         var vf  = engine.Reshape(value,      new[] { BH, Sk, Dv });      // [BH, Sk, Dv]
         var dof = engine.Reshape(gradOutput, new[] { BH, Sq, Dv });      // [BH, Sq, Dv]
 
-        var m = new T[BH * Sq];
+        int totalRows = BH * Sq;
+        if (typeof(T) == typeof(float))
+        {
+            return BackwardTiledFloat(engine, query, key, value, gradOutput,
+                B, H, Sq, Sk, headDim, Dv, (float)scaleVal, tileBk, isCausal, queryOffset, attentionBias);
+        }
+        if (typeof(T) == typeof(double))
+        {
+            return BackwardTiledDouble(engine, query, key, value, gradOutput,
+                B, H, Sq, Sk, headDim, Dv, scaleVal, tileBk, isCausal, queryOffset, attentionBias);
+        }
+
+        var m = new T[totalRows];
         var l = new T[BH * Sq];
         for (int i = 0; i < m.Length; i++) { m[i] = numOps.MinValue; l[i] = numOps.Zero; }
 
@@ -774,6 +789,312 @@ public static class FusedAttention<T>
         return (gradQ, gradK, gradV);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float ExpF(float x)
+    {
+#if NETCOREAPP2_0_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        return MathF.Exp(x);
+#else
+        return (float)Math.Exp(x);
+#endif
+    }
+
+    private static (Tensor<T> GradQuery, Tensor<T> GradKey, Tensor<T> GradValue) BackwardTiledFloat(
+        IEngine engine, Tensor<T> query, Tensor<T> key, Tensor<T> value, Tensor<T> gradOutput,
+        int B, int H, int Sq, int Sk, int headDim, int Dv, float scaleVal, int tileBk,
+        bool isCausal, int queryOffset, Tensor<T>? attentionBias)
+    {
+        int BH = B * H;
+        int totalRows = BH * Sq;
+        T scaleT = Unsafe.As<float, T>(ref scaleVal);
+        bool TileFullyMasked(int j0) => isCausal && j0 > queryOffset + (Sq - 1);
+
+        var qf = engine.Reshape(query, new[] { BH, Sq, headDim });
+        var kf = engine.Reshape(key, new[] { BH, Sk, headDim });
+        var vf = engine.Reshape(value, new[] { BH, Sk, Dv });
+        var dof = engine.Reshape(gradOutput, new[] { BH, Sq, Dv });
+        var numOps = MathHelper.GetNumericOperations<T>();
+
+        var pool = ArrayPool<float>.Shared;
+        float[] m = pool.Rent(totalRows);
+        float[] l = pool.Rent(totalRows);
+        float[] D = pool.Rent(totalRows);
+        try
+        {
+            m.AsSpan(0, totalRows).Fill(float.MinValue);
+            Array.Clear(l, 0, totalRows);
+            Array.Clear(D, 0, totalRows);
+
+            for (int j0 = 0; j0 < Sk; j0 += tileBk)
+            {
+                if (TileFullyMasked(j0)) continue;
+                int bk = Math.Min(tileBk, Sk - j0);
+                var kt = SliceAxis1(numOps, kf, BH, Sk, headDim, j0, bk);
+                var sTile = ScoresTileWithBias(engine, qf, kt, scaleT, attentionBias, B, H, Sq, bk, j0);
+                using var sLease = sTile.Lease();
+                ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(sLease.Span));
+                for (int row = 0; row < totalRows; row++)
+                {
+                    int b0 = row * bk;
+                    int i = row % Sq;
+                    int jMax = isCausal ? Math.Min(bk, queryOffset + i - j0 + 1) : bk;
+                    if (jMax <= 0) continue;
+                    float tmax = float.MinValue;
+                    for (int j = 0; j < jMax; j++)
+                    {
+                        float sv = Unsafe.Add(ref sRef, b0 + j);
+                        if (sv > tmax) tmax = sv;
+                    }
+                    float mOld = m[row];
+                    float mNew = mOld > tmax ? mOld : tmax;
+                    float alpha = ExpF(mOld - mNew);
+                    float sumExp = 0f;
+                    for (int j = 0; j < jMax; j++)
+                        sumExp += ExpF(Unsafe.Add(ref sRef, b0 + j) - mNew);
+                    l[row] = l[row] * alpha + sumExp;
+                    m[row] = mNew;
+                }
+            }
+
+            for (int j0 = 0; j0 < Sk; j0 += tileBk)
+            {
+                if (TileFullyMasked(j0)) continue;
+                int bk = Math.Min(tileBk, Sk - j0);
+                var kt = SliceAxis1(numOps, kf, BH, Sk, headDim, j0, bk);
+                var vt = SliceAxis1(numOps, vf, BH, Sk, Dv, j0, bk);
+                var sTile = ScoresTileWithBias(engine, qf, kt, scaleT, attentionBias, B, H, Sq, bk, j0);
+                var dpTile = engine.TensorBatchMatMul(dof, vt.TransposeLast2D());
+                using var sLease = sTile.Lease();
+                using var dpLease = dpTile.Lease();
+                ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(sLease.Span));
+                ref float dpRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dpLease.Span));
+                for (int row = 0; row < totalRows; row++)
+                {
+                    int b0 = row * bk;
+                    int i = row % Sq;
+                    int jMax = isCausal ? Math.Min(bk, queryOffset + i - j0 + 1) : bk;
+                    float mRow = m[row];
+                    float invL = 1f / l[row];
+                    float dAcc = D[row];
+                    for (int j = 0; j < jMax; j++)
+                    {
+                        float p = ExpF(Unsafe.Add(ref sRef, b0 + j) - mRow) * invL;
+                        dAcc += p * Unsafe.Add(ref dpRef, b0 + j);
+                    }
+                    D[row] = dAcc;
+                }
+            }
+
+            var dQacc = new float[BH * Sq * headDim];
+            var dKfull = new T[BH * Sk * headDim];
+            var dVfull = new T[BH * Sk * Dv];
+            for (int j0 = 0; j0 < Sk; j0 += tileBk)
+            {
+                if (TileFullyMasked(j0)) continue;
+                int bk = Math.Min(tileBk, Sk - j0);
+                var kt = SliceAxis1(numOps, kf, BH, Sk, headDim, j0, bk);
+                var vt = SliceAxis1(numOps, vf, BH, Sk, Dv, j0, bk);
+                var sTile = ScoresTileWithBias(engine, qf, kt, scaleT, attentionBias, B, H, Sq, bk, j0);
+                var dpTile = engine.TensorBatchMatMul(dof, vt.TransposeLast2D());
+                var pData = new float[BH * Sq * bk];
+                var dsData = new float[BH * Sq * bk];
+                using (var sLease = sTile.Lease())
+                using (var dpLease = dpTile.Lease())
+                {
+                    ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(sLease.Span));
+                    ref float dpRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dpLease.Span));
+                    for (int row = 0; row < totalRows; row++)
+                    {
+                        int b0 = row * bk;
+                        int i = row % Sq;
+                        int jMax = isCausal ? Math.Min(bk, queryOffset + i - j0 + 1) : bk;
+                        float mRow = m[row];
+                        float invL = 1f / l[row];
+                        float dRow = D[row];
+                        for (int j = 0; j < jMax; j++)
+                        {
+                            float p = ExpF(Unsafe.Add(ref sRef, b0 + j) - mRow) * invL;
+                            pData[b0 + j] = p;
+                            dsData[b0 + j] = p * (Unsafe.Add(ref dpRef, b0 + j) - dRow);
+                        }
+                    }
+                }
+                var pTile = (Tensor<T>)(object)new Tensor<float>(pData, new[] { BH, Sq, bk });
+                var dsTile = (Tensor<T>)(object)new Tensor<float>(dsData, new[] { BH, Sq, bk });
+
+                var dVtile = engine.TensorBatchMatMul(pTile.TransposeLast2D(), dof);
+                using var dVtileKeep1 = new KeepAliveScope(dVtile);
+                CopyTileIntoAxis1(dVfull, dVtile.AsSpanUnmarked(), BH, Sk, Dv, j0, bk);
+                var dKtile = engine.TensorMultiplyScalar(engine.TensorBatchMatMul(dsTile.TransposeLast2D(), qf), scaleT);
+                using var dKtileKeep1 = new KeepAliveScope(dKtile);
+                CopyTileIntoAxis1(dKfull, dKtile.AsSpanUnmarked(), BH, Sk, headDim, j0, bk);
+                var dQtile = engine.TensorMultiplyScalar(engine.TensorBatchMatMul(dsTile, kt), scaleT);
+                using var dqLease = dQtile.Lease();
+                ref float dqRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dqLease.Span));
+                for (int idx = 0; idx < dQacc.Length; idx++) dQacc[idx] += Unsafe.Add(ref dqRef, idx);
+            }
+
+            var gradQ = engine.Reshape((Tensor<T>)(object)new Tensor<float>(dQacc, new[] { BH, Sq, headDim }), new[] { B, H, Sq, headDim });
+            var gradK = engine.Reshape(new Tensor<T>(dKfull, new[] { BH, Sk, headDim }), new[] { B, H, Sk, headDim });
+            var gradV = engine.Reshape(new Tensor<T>(dVfull, new[] { BH, Sk, Dv }), new[] { B, H, Sk, Dv });
+            return (gradQ, gradK, gradV);
+        }
+        finally
+        {
+            pool.Return(m);
+            pool.Return(l);
+            pool.Return(D);
+        }
+    }
+
+    private static (Tensor<T> GradQuery, Tensor<T> GradKey, Tensor<T> GradValue) BackwardTiledDouble(
+        IEngine engine, Tensor<T> query, Tensor<T> key, Tensor<T> value, Tensor<T> gradOutput,
+        int B, int H, int Sq, int Sk, int headDim, int Dv, double scaleVal, int tileBk,
+        bool isCausal, int queryOffset, Tensor<T>? attentionBias)
+    {
+        int BH = B * H;
+        int totalRows = BH * Sq;
+        T scaleT = Unsafe.As<double, T>(ref scaleVal);
+        bool TileFullyMasked(int j0) => isCausal && j0 > queryOffset + (Sq - 1);
+
+        var qf = engine.Reshape(query, new[] { BH, Sq, headDim });
+        var kf = engine.Reshape(key, new[] { BH, Sk, headDim });
+        var vf = engine.Reshape(value, new[] { BH, Sk, Dv });
+        var dof = engine.Reshape(gradOutput, new[] { BH, Sq, Dv });
+        var numOps = MathHelper.GetNumericOperations<T>();
+
+        var pool = ArrayPool<double>.Shared;
+        double[] m = pool.Rent(totalRows);
+        double[] l = pool.Rent(totalRows);
+        double[] D = pool.Rent(totalRows);
+        try
+        {
+            m.AsSpan(0, totalRows).Fill(double.MinValue);
+            Array.Clear(l, 0, totalRows);
+            Array.Clear(D, 0, totalRows);
+
+            for (int j0 = 0; j0 < Sk; j0 += tileBk)
+            {
+                if (TileFullyMasked(j0)) continue;
+                int bk = Math.Min(tileBk, Sk - j0);
+                var kt = SliceAxis1(numOps, kf, BH, Sk, headDim, j0, bk);
+                var sTile = ScoresTileWithBias(engine, qf, kt, scaleT, attentionBias, B, H, Sq, bk, j0);
+                using var sLease = sTile.Lease();
+                ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(sLease.Span));
+                for (int row = 0; row < totalRows; row++)
+                {
+                    int b0 = row * bk;
+                    int i = row % Sq;
+                    int jMax = isCausal ? Math.Min(bk, queryOffset + i - j0 + 1) : bk;
+                    if (jMax <= 0) continue;
+                    double tmax = double.MinValue;
+                    for (int j = 0; j < jMax; j++)
+                    {
+                        double sv = Unsafe.Add(ref sRef, b0 + j);
+                        if (sv > tmax) tmax = sv;
+                    }
+                    double mOld = m[row];
+                    double mNew = mOld > tmax ? mOld : tmax;
+                    double alpha = Math.Exp(mOld - mNew);
+                    double sumExp = 0.0;
+                    for (int j = 0; j < jMax; j++)
+                        sumExp += Math.Exp(Unsafe.Add(ref sRef, b0 + j) - mNew);
+                    l[row] = l[row] * alpha + sumExp;
+                    m[row] = mNew;
+                }
+            }
+
+            for (int j0 = 0; j0 < Sk; j0 += tileBk)
+            {
+                if (TileFullyMasked(j0)) continue;
+                int bk = Math.Min(tileBk, Sk - j0);
+                var kt = SliceAxis1(numOps, kf, BH, Sk, headDim, j0, bk);
+                var vt = SliceAxis1(numOps, vf, BH, Sk, Dv, j0, bk);
+                var sTile = ScoresTileWithBias(engine, qf, kt, scaleT, attentionBias, B, H, Sq, bk, j0);
+                var dpTile = engine.TensorBatchMatMul(dof, vt.TransposeLast2D());
+                using var sLease = sTile.Lease();
+                using var dpLease = dpTile.Lease();
+                ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(sLease.Span));
+                ref double dpRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dpLease.Span));
+                for (int row = 0; row < totalRows; row++)
+                {
+                    int b0 = row * bk;
+                    int i = row % Sq;
+                    int jMax = isCausal ? Math.Min(bk, queryOffset + i - j0 + 1) : bk;
+                    double mRow = m[row];
+                    double invL = 1.0 / l[row];
+                    double dAcc = D[row];
+                    for (int j = 0; j < jMax; j++)
+                    {
+                        double p = Math.Exp(Unsafe.Add(ref sRef, b0 + j) - mRow) * invL;
+                        dAcc += p * Unsafe.Add(ref dpRef, b0 + j);
+                    }
+                    D[row] = dAcc;
+                }
+            }
+
+            var dQacc = new double[BH * Sq * headDim];
+            var dKfull = new T[BH * Sk * headDim];
+            var dVfull = new T[BH * Sk * Dv];
+            for (int j0 = 0; j0 < Sk; j0 += tileBk)
+            {
+                if (TileFullyMasked(j0)) continue;
+                int bk = Math.Min(tileBk, Sk - j0);
+                var kt = SliceAxis1(numOps, kf, BH, Sk, headDim, j0, bk);
+                var vt = SliceAxis1(numOps, vf, BH, Sk, Dv, j0, bk);
+                var sTile = ScoresTileWithBias(engine, qf, kt, scaleT, attentionBias, B, H, Sq, bk, j0);
+                var dpTile = engine.TensorBatchMatMul(dof, vt.TransposeLast2D());
+                var pData = new double[BH * Sq * bk];
+                var dsData = new double[BH * Sq * bk];
+                using (var sLease = sTile.Lease())
+                using (var dpLease = dpTile.Lease())
+                {
+                    ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(sLease.Span));
+                    ref double dpRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dpLease.Span));
+                    for (int row = 0; row < totalRows; row++)
+                    {
+                        int b0 = row * bk;
+                        int i = row % Sq;
+                        int jMax = isCausal ? Math.Min(bk, queryOffset + i - j0 + 1) : bk;
+                        double mRow = m[row];
+                        double invL = 1.0 / l[row];
+                        double dRow = D[row];
+                        for (int j = 0; j < jMax; j++)
+                        {
+                            double p = Math.Exp(Unsafe.Add(ref sRef, b0 + j) - mRow) * invL;
+                            pData[b0 + j] = p;
+                            dsData[b0 + j] = p * (Unsafe.Add(ref dpRef, b0 + j) - dRow);
+                        }
+                    }
+                }
+                var pTile = (Tensor<T>)(object)new Tensor<double>(pData, new[] { BH, Sq, bk });
+                var dsTile = (Tensor<T>)(object)new Tensor<double>(dsData, new[] { BH, Sq, bk });
+
+                var dVtile = engine.TensorBatchMatMul(pTile.TransposeLast2D(), dof);
+                using var dVtileKeep1 = new KeepAliveScope(dVtile);
+                CopyTileIntoAxis1(dVfull, dVtile.AsSpanUnmarked(), BH, Sk, Dv, j0, bk);
+                var dKtile = engine.TensorMultiplyScalar(engine.TensorBatchMatMul(dsTile.TransposeLast2D(), qf), scaleT);
+                using var dKtileKeep1 = new KeepAliveScope(dKtile);
+                CopyTileIntoAxis1(dKfull, dKtile.AsSpanUnmarked(), BH, Sk, headDim, j0, bk);
+                var dQtile = engine.TensorMultiplyScalar(engine.TensorBatchMatMul(dsTile, kt), scaleT);
+                using var dqLease = dQtile.Lease();
+                ref double dqRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dqLease.Span));
+                for (int idx = 0; idx < dQacc.Length; idx++) dQacc[idx] += Unsafe.Add(ref dqRef, idx);
+            }
+
+            var gradQ = engine.Reshape((Tensor<T>)(object)new Tensor<double>(dQacc, new[] { BH, Sq, headDim }), new[] { B, H, Sq, headDim });
+            var gradK = engine.Reshape(new Tensor<T>(dKfull, new[] { BH, Sk, headDim }), new[] { B, H, Sk, headDim });
+            var gradV = engine.Reshape(new Tensor<T>(dVfull, new[] { BH, Sk, Dv }), new[] { B, H, Sk, Dv });
+            return (gradQ, gradK, gradV);
+        }
+        finally
+        {
+            pool.Return(m);
+            pool.Return(l);
+            pool.Return(D);
+        }
+    }
+
     /// <summary>Scaled scores for one key tile: <c>scale · (Q @ Kt^T)</c> as [BH, Sq, bk], plus
     /// the additive attention bias sliced to the tile's key columns when present. The bias slice
     /// preserves the bias's broadcast shape (last axis Sk → [j0, j0+bk)); TensorAdd then
@@ -834,6 +1155,39 @@ public static class FusedAttention<T>
         using var dpDataLease = dP.Lease();
         var dpData = dpDataLease.Span;
         var dsData = new T[pData.Length];
+        int totalRows = b * h * sq;
+        if (typeof(T) == typeof(float))
+        {
+            ref float pRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(pData));
+            ref float dpRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dpData));
+            ref float dsRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dsData.AsSpan()));
+            for (int row = 0; row < totalRows; row++)
+            {
+                int rowBase = row * sk;
+                float rowSum = 0f;
+                for (int k = 0; k < sk; k++)
+                    rowSum += Unsafe.Add(ref dpRef, rowBase + k) * Unsafe.Add(ref pRef, rowBase + k);
+                for (int k = 0; k < sk; k++)
+                    Unsafe.Add(ref dsRef, rowBase + k) = Unsafe.Add(ref pRef, rowBase + k) * (Unsafe.Add(ref dpRef, rowBase + k) - rowSum);
+            }
+            return new Tensor<T>(dsData, shape);
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ref double pRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(pData));
+            ref double dpRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dpData));
+            ref double dsRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dsData.AsSpan()));
+            for (int row = 0; row < totalRows; row++)
+            {
+                int rowBase = row * sk;
+                double rowSum = 0.0;
+                for (int k = 0; k < sk; k++)
+                    rowSum += Unsafe.Add(ref dpRef, rowBase + k) * Unsafe.Add(ref pRef, rowBase + k);
+                for (int k = 0; k < sk; k++)
+                    Unsafe.Add(ref dsRef, rowBase + k) = Unsafe.Add(ref pRef, rowBase + k) * (Unsafe.Add(ref dpRef, rowBase + k) - rowSum);
+            }
+            return new Tensor<T>(dsData, shape);
+        }
         for (int i = 0; i < b; i++)
         {
             for (int j = 0; j < h; j++)
