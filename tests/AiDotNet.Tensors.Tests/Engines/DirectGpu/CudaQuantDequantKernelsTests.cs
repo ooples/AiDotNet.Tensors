@@ -221,6 +221,23 @@ public sealed class QuantDequantBackendParityTests
         return a;
     }
 
+    // A lane that provides a device (AIDOTNET_REQUIRE_GPU_TESTS=1 on POCL, AIDOTNET_EXPECT_GPU_BACKEND naming the
+    // backend) must fail with the initialization diagnostic instead of reporting the parity checks as skipped; without
+    // either flag a machine without the device skips.
+    internal static bool IsDeviceRequired(string backend, Func<string, string?> environment)
+        => environment("AIDOTNET_REQUIRE_GPU_TESTS") == "1"
+            || string.Equals(environment("AIDOTNET_EXPECT_GPU_BACKEND"), backend, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsDeviceRequired(string backend) => IsDeviceRequired(backend, Environment.GetEnvironmentVariable);
+
+    private static void RequireOrSkip(bool available, string backend, string? diagnostic)
+    {
+        bool required = IsDeviceRequired(backend);
+        string message = $"{backend} is not available." + (string.IsNullOrEmpty(diagnostic) ? "" : " " + diagnostic);
+        if (required) Assert.True(available, "A device was required for this lane, but " + message);
+        Skip.IfNot(available, message);
+    }
+
     private static void AssertBitsEqual(float[] expected, float[] actual, int count, string what)
     {
         for (int i = 0; i < count; i++)
@@ -304,11 +321,23 @@ public sealed class QuantDequantBackendParityTests
         }
     }
 
+    [Fact]
+    public void DeviceRequirement_FollowsTheLaneFlags()
+    {
+        Func<string, string?> none = _ => null;
+        Assert.False(IsDeviceRequired("OpenCL", none));
+        Assert.True(IsDeviceRequired("OpenCL", k => k == "AIDOTNET_REQUIRE_GPU_TESTS" ? "1" : null));
+        Assert.True(IsDeviceRequired("Metal", k => k == "AIDOTNET_REQUIRE_GPU_TESTS" ? "1" : null));
+        Assert.False(IsDeviceRequired("OpenCL", k => k == "AIDOTNET_REQUIRE_GPU_TESTS" ? "0" : null));
+        Assert.True(IsDeviceRequired("CUDA", k => k == "AIDOTNET_EXPECT_GPU_BACKEND" ? "cuda" : null));
+        Assert.False(IsDeviceRequired("OpenCL", k => k == "AIDOTNET_EXPECT_GPU_BACKEND" ? "CUDA" : null));
+    }
+
     [SkippableFact]
     public void OpenCl_QuantDequantKernels_MatchCpu_OnDevice()
     {
         using var backend = new OpenClBackend();
-        Skip.IfNot(backend.IsAvailable, "OpenCL is not available.");
+        RequireOrSkip(backend.IsAvailable, "OpenCL", backend.InitializationError);
         Check(backend);
     }
 
@@ -316,7 +345,7 @@ public sealed class QuantDequantBackendParityTests
     public void Vulkan_QuantDequantKernels_MatchCpu_OnDevice()
     {
         var backend = VulkanBackend.Instance;
-        Skip.IfNot(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan with a GLSL compiler is not available.");
+        RequireOrSkip(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan", "A Vulkan device and GLSL compiler are needed.");
         Check(backend);
     }
 
@@ -324,7 +353,7 @@ public sealed class QuantDequantBackendParityTests
     public void Cuda_QuantDequantKernels_MatchCpu_OnDevice()
     {
         using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
+        RequireOrSkip(backend.IsAvailable, "CUDA", null);
         Check(backend);
     }
 
@@ -332,7 +361,7 @@ public sealed class QuantDequantBackendParityTests
     public void Hip_QuantDequantKernels_MatchCpu_OnDevice()
     {
         using var backend = new HipBackend();
-        Skip.IfNot(backend.IsAvailable, "HIP is not available.");
+        RequireOrSkip(backend.IsAvailable, "HIP", null);
         Check(backend);
     }
 
@@ -341,7 +370,7 @@ public sealed class QuantDequantBackendParityTests
     {
         Skip.IfNot(RuntimeInformation.IsOSPlatform(OSPlatform.OSX), "Metal is only available on macOS.");
         using var backend = new MetalBackend();
-        Skip.IfNot(backend.IsAvailable, "Metal is not available.");
+        RequireOrSkip(backend.IsAvailable, "Metal", null);
         Check(backend);
     }
 
@@ -349,7 +378,16 @@ public sealed class QuantDequantBackendParityTests
     [SkippableFact]
     public void WebGpu_QuantDequantKernels_MatchCpu_OnDevice()
     {
-        var backend = DawnHostedWebGpu.BackendOrSkip();   // shared Dawn-hosted backend; not disposed
+        WebGpuBackend backend;
+        try
+        {
+            backend = DawnHostedWebGpu.BackendOrSkip();   // shared Dawn-hosted backend; not disposed
+        }
+        catch (SkipException skip) when (IsDeviceRequired("WebGPU"))
+        {
+            Assert.True(false, "A device was required for this lane, but WebGPU (Dawn) is not available. " + skip.Message);
+            throw;
+        }
         Check(backend);
     }
 #endif
