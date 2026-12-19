@@ -1,6 +1,9 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -46,12 +49,20 @@ internal static partial class BackwardFunctions<T>
                 engine, grads))
             return;
 
-        var windowGradient = new double[nFft];
-        var result = StftAnalysisAdjoint(
-            gradOutput, magnitude: null, phase, StftAdjointTarget.Magnitude,
-            nFft, hopLength, window, origLength, waveform._shape, center, waveform, windowGradient);
-        if (DifferentiableOps.IsGradientRequired(waveform)) DifferentiableOps.AccumulateGrad(grads, waveform, result, engine);
-        if (DifferentiableOps.IsGradientRequired(window)) DifferentiableOps.AccumulateGrad(grads, window, DoublesAsTensor(windowGradient, window._shape), engine);
+        var windowGradient = ArrayPool<double>.Shared.Rent(nFft);
+        try
+        {
+            Array.Clear(windowGradient, 0, nFft);
+            var result = StftAnalysisAdjoint(
+                gradOutput, magnitude: null, phase, StftAdjointTarget.Magnitude,
+                nFft, hopLength, window, origLength, waveform._shape, center, waveform, windowGradient);
+            if (DifferentiableOps.IsGradientRequired(waveform)) DifferentiableOps.AccumulateGrad(grads, waveform, result, engine);
+            if (DifferentiableOps.IsGradientRequired(window)) DifferentiableOps.AccumulateGrad(grads, window, DoublesAsTensor(windowGradient, nFft, window._shape), engine);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(windowGradient);
+        }
     }
 
     private static bool StftMagnitudeBackwardCreateGraph(
@@ -98,12 +109,20 @@ internal static partial class BackwardFunctions<T>
                 engine, grads))
             return;
 
-        var windowGradient = new double[nFft];
-        var result = StftAnalysisAdjoint(
-            gradOutput, magnitude, savedPhase, StftAdjointTarget.Phase,
-            nFft, hopLength, window, origLength, waveform._shape, center, waveform, windowGradient);
-        if (DifferentiableOps.IsGradientRequired(waveform)) DifferentiableOps.AccumulateGrad(grads, waveform, result, engine);
-        if (DifferentiableOps.IsGradientRequired(window)) DifferentiableOps.AccumulateGrad(grads, window, DoublesAsTensor(windowGradient, window._shape), engine);
+        var windowGradient = ArrayPool<double>.Shared.Rent(nFft);
+        try
+        {
+            Array.Clear(windowGradient, 0, nFft);
+            var result = StftAnalysisAdjoint(
+                gradOutput, magnitude, savedPhase, StftAdjointTarget.Phase,
+                nFft, hopLength, window, origLength, waveform._shape, center, waveform, windowGradient);
+            if (DifferentiableOps.IsGradientRequired(waveform)) DifferentiableOps.AccumulateGrad(grads, waveform, result, engine);
+            if (DifferentiableOps.IsGradientRequired(window)) DifferentiableOps.AccumulateGrad(grads, window, DoublesAsTensor(windowGradient, nFft, window._shape), engine);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(windowGradient);
+        }
     }
 
     private static bool StftPhaseOutputBackwardCreateGraph(
@@ -362,10 +381,24 @@ internal static partial class BackwardFunctions<T>
     [ScalarKernel("Reads a host waveform into doubles for the STFT window adjoint.")]
     private static double[] SignalAsDoubles(Tensor<T> waveform)
     {
-        var ops = MathHelper.GetNumericOperations<T>();
         var data = waveform.ReadFlattened().Span;
-        var result = new double[data.Length];
-        for (int i = 0; i < data.Length; i++) result[i] = ops.ToDouble(data[i]);
+        int n = data.Length;
+        var result = new double[n];
+        if (n == 0) return result;
+        if (typeof(T) == typeof(float))
+        {
+            ref float src = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(data));
+            for (int i = 0; i < n; i++) result[i] = Unsafe.Add(ref src, i);
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ref double src = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(data));
+            for (int i = 0; i < n; i++) result[i] = Unsafe.Add(ref src, i);
+            return result;
+        }
+        var ops = MathHelper.GetNumericOperations<T>();
+        for (int i = 0; i < n; i++) result[i] = ops.ToDouble(data[i]);
         return result;
     }
 
@@ -382,11 +415,26 @@ internal static partial class BackwardFunctions<T>
     }
 
     [ScalarKernel("Wraps a host gradient accumulated in doubles as a tensor.")]
-    private static Tensor<T> DoublesAsTensor(double[] values, int[] shape)
+    private static Tensor<T> DoublesAsTensor(double[] values, int count, int[] shape)
     {
-        var ops = MathHelper.GetNumericOperations<T>();
-        var data = new T[values.Length];
-        for (int i = 0; i < values.Length; i++) data[i] = ops.FromDouble(values[i]);
+        var data = new T[count];
+        if (count > 0)
+        {
+            if (typeof(T) == typeof(float))
+            {
+                ref float dst = ref Unsafe.As<T, float>(ref data[0]);
+                for (int i = 0; i < count; i++) Unsafe.Add(ref dst, i) = (float)values[i];
+                return new Tensor<T>(data, (int[])shape.Clone());
+            }
+            if (typeof(T) == typeof(double))
+            {
+                ref double dst = ref Unsafe.As<T, double>(ref data[0]);
+                for (int i = 0; i < count; i++) Unsafe.Add(ref dst, i) = values[i];
+                return new Tensor<T>(data, (int[])shape.Clone());
+            }
+            var ops = MathHelper.GetNumericOperations<T>();
+            for (int i = 0; i < count; i++) data[i] = ops.FromDouble(values[i]);
+        }
         return new Tensor<T>(data, (int[])shape.Clone());
     }
 }

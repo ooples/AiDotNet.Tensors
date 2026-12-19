@@ -1,6 +1,8 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 using AiDotNet.Tensors.Helpers;
 
@@ -76,6 +78,9 @@ public sealed class SparseSemiStructured<T>
         if (cols % M != 0)
             throw new ArgumentException($"Columns {cols} must be divisible by {M} for 2:{M} sparsity.", nameof(dense));
 
+        if (typeof(T) == typeof(float)) return FromDenseFloat(dense, rows, cols);
+        if (typeof(T) == typeof(double)) return FromDenseDouble(dense, rows, cols);
+
         var ops = MathHelper.GetNumericOperations<T>();
         int groups = cols / M;
         var packed = new T[rows * groups * N];
@@ -106,6 +111,80 @@ public sealed class SparseSemiStructured<T>
                 packed[packedBase + 0] = src[gOff + i0];
                 packed[packedBase + 1] = src[gOff + i1];
                 meta[r * groups + g] = (byte)((i0 & 0x3) | ((i1 & 0x3) << 2));
+            }
+        }
+        return new SparseSemiStructured<T>(rows, cols, packed, meta);
+    }
+
+    private static SparseSemiStructured<T> FromDenseFloat(Tensor<T> dense, int rows, int cols)
+    {
+        int groups = cols / M;
+        var packed = new T[rows * groups * N];
+        var meta = new byte[rows * groups];
+        if (rows == 0 || groups == 0) return new SparseSemiStructured<T>(rows, cols, packed, meta);
+        using var srcLease = dense.Lease();
+        ref float src = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcLease.Span));
+        ref float dst = ref Unsafe.As<T, float>(ref packed[0]);
+
+        for (int r = 0; r < rows; r++)
+        {
+            int rOff = r * cols;
+            int rgBase = r * groups;
+            for (int g = 0; g < groups; g++)
+            {
+                int gOff = rOff + g * M;
+                float v0 = Unsafe.Add(ref src, gOff);
+                float v1 = Unsafe.Add(ref src, gOff + 1);
+                float v2 = Unsafe.Add(ref src, gOff + 2);
+                float v3 = Unsafe.Add(ref src, gOff + 3);
+                float m0 = Math.Abs(v0), m1 = Math.Abs(v1), m2 = Math.Abs(v2), m3 = Math.Abs(v3);
+                int i0 = 0, i1 = 1;
+                if (m1 > m0) { i0 = 1; i1 = 0; float t = m0; m0 = m1; m1 = t; }
+                if (m2 > m0) { i1 = i0; m1 = m0; i0 = 2; m0 = m2; } else if (m2 > m1) { i1 = 2; m1 = m2; }
+                if (m3 > m0) { i1 = i0; i0 = 3; } else if (m3 > m1) { i1 = 3; }
+                if (i0 > i1) { int t = i0; i0 = i1; i1 = t; }
+
+                int packedBase = (rgBase + g) * N;
+                Unsafe.Add(ref dst, packedBase) = Unsafe.Add(ref src, gOff + i0);
+                Unsafe.Add(ref dst, packedBase + 1) = Unsafe.Add(ref src, gOff + i1);
+                meta[rgBase + g] = (byte)((i0 & 0x3) | ((i1 & 0x3) << 2));
+            }
+        }
+        return new SparseSemiStructured<T>(rows, cols, packed, meta);
+    }
+
+    private static SparseSemiStructured<T> FromDenseDouble(Tensor<T> dense, int rows, int cols)
+    {
+        int groups = cols / M;
+        var packed = new T[rows * groups * N];
+        var meta = new byte[rows * groups];
+        if (rows == 0 || groups == 0) return new SparseSemiStructured<T>(rows, cols, packed, meta);
+        using var srcLease = dense.Lease();
+        ref double src = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcLease.Span));
+        ref double dst = ref Unsafe.As<T, double>(ref packed[0]);
+
+        for (int r = 0; r < rows; r++)
+        {
+            int rOff = r * cols;
+            int rgBase = r * groups;
+            for (int g = 0; g < groups; g++)
+            {
+                int gOff = rOff + g * M;
+                double v0 = Unsafe.Add(ref src, gOff);
+                double v1 = Unsafe.Add(ref src, gOff + 1);
+                double v2 = Unsafe.Add(ref src, gOff + 2);
+                double v3 = Unsafe.Add(ref src, gOff + 3);
+                double m0 = Math.Abs(v0), m1 = Math.Abs(v1), m2 = Math.Abs(v2), m3 = Math.Abs(v3);
+                int i0 = 0, i1 = 1;
+                if (m1 > m0) { i0 = 1; i1 = 0; double t = m0; m0 = m1; m1 = t; }
+                if (m2 > m0) { i1 = i0; m1 = m0; i0 = 2; m0 = m2; } else if (m2 > m1) { i1 = 2; m1 = m2; }
+                if (m3 > m0) { i1 = i0; i0 = 3; } else if (m3 > m1) { i1 = 3; }
+                if (i0 > i1) { int t = i0; i0 = i1; i1 = t; }
+
+                int packedBase = (rgBase + g) * N;
+                Unsafe.Add(ref dst, packedBase) = Unsafe.Add(ref src, gOff + i0);
+                Unsafe.Add(ref dst, packedBase + 1) = Unsafe.Add(ref src, gOff + i1);
+                meta[rgBase + g] = (byte)((i0 & 0x3) | ((i1 & 0x3) << 2));
             }
         }
         return new SparseSemiStructured<T>(rows, cols, packed, meta);
@@ -181,6 +260,9 @@ public sealed class SparseSemiStructured<T>
             }
         }
 
+        if (typeof(T) == typeof(float)) return MatMulFloat(dense);
+        if (typeof(T) == typeof(double)) return MatMulDouble(dense);
+
         var ops = MathHelper.GetNumericOperations<T>();
         int n = dense._shape[1];
         int groups = Columns / M;
@@ -206,6 +288,118 @@ public sealed class SparseSemiStructured<T>
                     acc = ops.Add(acc, ops.Multiply(PackedValues[packedBase + 1], bSpan[(colBase + i1) * n + j]));
                 }
                 outSpan[r * n + j] = acc;
+            }
+        }
+        return output;
+    }
+
+    private Tensor<T> MatMulFloat(Tensor<T> dense)
+    {
+        int n = dense._shape[1];
+        int groups = Columns / M;
+        var output = new Tensor<T>(new[] { Rows, n });
+        if (Rows == 0 || n == 0 || groups == 0) return output;
+
+        using var bSpanLease = dense.Lease();
+        var bSpan = bSpanLease.Span;
+        using var outSpanLease = output.LeaseWritable();
+        var outSpan = outSpanLease.Span;
+
+        var packedF = (float[])(object)PackedValues;
+        var meta = Metadata;
+        ref float bBase = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bSpan));
+        ref float oBase = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outSpan));
+        int vw = System.Numerics.Vector<float>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= vw;
+
+        for (int r = 0; r < Rows; r++)
+        {
+            int oRowOff = r * n;
+            int rgBase = r * groups;
+            for (int g = 0; g < groups; g++)
+            {
+                byte mask = meta[rgBase + g];
+                int i0 = mask & 0x3;
+                int i1 = (mask >> 2) & 0x3;
+                int packedBase = (rgBase + g) * N;
+                float a0 = packedF[packedBase];
+                float a1 = packedF[packedBase + 1];
+                int bRow0 = (g * M + i0) * n;
+                int bRow1 = (g * M + i1) * n;
+                int j = 0;
+#if NET5_0_OR_GREATER
+                if (useSimd)
+                {
+                    var va0 = new System.Numerics.Vector<float>(a0);
+                    var va1 = new System.Numerics.Vector<float>(a1);
+                    for (; j <= n - vw; j += vw)
+                    {
+                        var oVec = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref oBase, oRowOff + j)));
+                        var b0Vec = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref bBase, bRow0 + j)));
+                        var b1Vec = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref bBase, bRow1 + j)));
+                        oVec += va0 * b0Vec + va1 * b1Vec;
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref oBase, oRowOff + j)), oVec);
+                    }
+                }
+#endif
+                for (; j < n; j++)
+                    Unsafe.Add(ref oBase, oRowOff + j) += a0 * Unsafe.Add(ref bBase, bRow0 + j) + a1 * Unsafe.Add(ref bBase, bRow1 + j);
+            }
+        }
+        return output;
+    }
+
+    private Tensor<T> MatMulDouble(Tensor<T> dense)
+    {
+        int n = dense._shape[1];
+        int groups = Columns / M;
+        var output = new Tensor<T>(new[] { Rows, n });
+        if (Rows == 0 || n == 0 || groups == 0) return output;
+
+        using var bSpanLease = dense.Lease();
+        var bSpan = bSpanLease.Span;
+        using var outSpanLease = output.LeaseWritable();
+        var outSpan = outSpanLease.Span;
+
+        var packedD = (double[])(object)PackedValues;
+        var meta = Metadata;
+        ref double bBase = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bSpan));
+        ref double oBase = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outSpan));
+        int vw = System.Numerics.Vector<double>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= vw;
+
+        for (int r = 0; r < Rows; r++)
+        {
+            int oRowOff = r * n;
+            int rgBase = r * groups;
+            for (int g = 0; g < groups; g++)
+            {
+                byte mask = meta[rgBase + g];
+                int i0 = mask & 0x3;
+                int i1 = (mask >> 2) & 0x3;
+                int packedBase = (rgBase + g) * N;
+                double a0 = packedD[packedBase];
+                double a1 = packedD[packedBase + 1];
+                int bRow0 = (g * M + i0) * n;
+                int bRow1 = (g * M + i1) * n;
+                int j = 0;
+#if NET5_0_OR_GREATER
+                if (useSimd)
+                {
+                    var va0 = new System.Numerics.Vector<double>(a0);
+                    var va1 = new System.Numerics.Vector<double>(a1);
+                    for (; j <= n - vw; j += vw)
+                    {
+                        var oVec = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref oBase, oRowOff + j)));
+                        var b0Vec = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref bBase, bRow0 + j)));
+                        var b1Vec = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref bBase, bRow1 + j)));
+                        oVec += va0 * b0Vec + va1 * b1Vec;
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref oBase, oRowOff + j)), oVec);
+                    }
+                }
+#endif
+                for (; j < n; j++)
+                    Unsafe.Add(ref oBase, oRowOff + j) += a0 * Unsafe.Add(ref bBase, bRow0 + j) + a1 * Unsafe.Add(ref bBase, bRow1 + j);
             }
         }
         return output;

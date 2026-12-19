@@ -28,9 +28,9 @@ public static partial class BlasManaged
         // Scale B by alpha (BLAS semantics: solve against alpha·B). float/double take a
         // typed, JIT-vectorizable per-row scale; the generic path is per-element boxed.
         if (typeof(T) == typeof(float))
-            TrsmScaleFloat(m, n, ldb, (float)(object)alpha, MemoryMarshal.Cast<T, float>(b));
+            TrsmScaleFloat(m, n, ldb, Unsafe.As<T, float>(ref alpha), MemoryMarshal.Cast<T, float>(b));
         else if (typeof(T) == typeof(double))
-            TrsmScaleDouble(m, n, ldb, (double)(object)alpha, MemoryMarshal.Cast<T, double>(b));
+            TrsmScaleDouble(m, n, ldb, Unsafe.As<T, double>(ref alpha), MemoryMarshal.Cast<T, double>(b));
         else
             for (int i = 0; i < m; i++)
                 for (int j = 0; j < n; j++)
@@ -57,7 +57,17 @@ public static partial class BlasManaged
         for (int i = 0; i < m; i++)
         {
             var row = b.Slice(i * ldb, n);
-            for (int j = 0; j < n; j++) row[j] *= alpha;
+            int j = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+            {
+                int w = System.Numerics.Vector<float>.Count;
+                var va = new System.Numerics.Vector<float>(alpha);
+                for (; j <= n - w; j += w)
+                    (new System.Numerics.Vector<float>(row.Slice(j)) * va).CopyTo(row.Slice(j));
+            }
+#endif
+            for (; j < n; j++) row[j] *= alpha;
         }
     }
 
@@ -68,7 +78,17 @@ public static partial class BlasManaged
         for (int i = 0; i < m; i++)
         {
             var row = b.Slice(i * ldb, n);
-            for (int j = 0; j < n; j++) row[j] *= alpha;
+            int j = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+            {
+                int w = System.Numerics.Vector<double>.Count;
+                var va = new System.Numerics.Vector<double>(alpha);
+                for (; j <= n - w; j += w)
+                    (new System.Numerics.Vector<double>(row.Slice(j)) * va).CopyTo(row.Slice(j));
+            }
+#endif
+            for (; j < n; j++) row[j] *= alpha;
         }
     }
 
@@ -242,6 +262,38 @@ public static partial class BlasManaged
     }
 
     [MethodImpl(Hot)]
+    private static void TrsmRowSubFloat(Span<float> bi, ReadOnlySpan<float> bk, float coef, int n)
+    {
+        int j = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+        {
+            int w = System.Numerics.Vector<float>.Count;
+            var vc = new System.Numerics.Vector<float>(coef);
+            for (; j <= n - w; j += w)
+                (new System.Numerics.Vector<float>(bi.Slice(j)) - vc * new System.Numerics.Vector<float>(bk.Slice(j))).CopyTo(bi.Slice(j));
+        }
+#endif
+        for (; j < n; j++) bi[j] -= coef * bk[j];
+    }
+
+    [MethodImpl(Hot)]
+    private static void TrsmRowSubDouble(Span<double> bi, ReadOnlySpan<double> bk, double coef, int n)
+    {
+        int j = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+        {
+            int w = System.Numerics.Vector<double>.Count;
+            var vc = new System.Numerics.Vector<double>(coef);
+            for (; j <= n - w; j += w)
+                (new System.Numerics.Vector<double>(bi.Slice(j)) - vc * new System.Numerics.Vector<double>(bk.Slice(j))).CopyTo(bi.Slice(j));
+        }
+#endif
+        for (; j < n; j++) bi[j] -= coef * bk[j];
+    }
+
+    [MethodImpl(Hot)]
     private static void TrsmLeftScalarFloat(
         Uplo uplo, bool transA, Diag diag, int m, int n,
         ReadOnlySpan<float> a, int lda, Span<float> b, int ldb)
@@ -255,13 +307,22 @@ public static partial class BlasManaged
                 for (int kk = 0; kk < i; kk++)
                 {
                     float coef = transA ? a[kk * lda + i] : a[i * lda + kk];
-                    var bk = b.Slice(kk * ldb, n);
-                    for (int j = 0; j < n; j++) bi[j] -= coef * bk[j];
+                    if (coef != 0f) TrsmRowSubFloat(bi, b.Slice(kk * ldb, n), coef, n);
                 }
                 if (diag != Diag.Unit)
                 {
-                    float d = a[i * lda + i];
-                    for (int j = 0; j < n; j++) bi[j] /= d;
+                    float invD = 1f / a[i * lda + i];
+                    int j = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+                    {
+                        int w = System.Numerics.Vector<float>.Count;
+                        var vd = new System.Numerics.Vector<float>(invD);
+                        for (; j <= n - w; j += w)
+                            (new System.Numerics.Vector<float>(bi.Slice(j)) * vd).CopyTo(bi.Slice(j));
+                    }
+#endif
+                    for (; j < n; j++) bi[j] *= invD;
                 }
             }
         }
@@ -273,13 +334,22 @@ public static partial class BlasManaged
                 for (int kk = i + 1; kk < m; kk++)
                 {
                     float coef = transA ? a[kk * lda + i] : a[i * lda + kk];
-                    var bk = b.Slice(kk * ldb, n);
-                    for (int j = 0; j < n; j++) bi[j] -= coef * bk[j];
+                    if (coef != 0f) TrsmRowSubFloat(bi, b.Slice(kk * ldb, n), coef, n);
                 }
                 if (diag != Diag.Unit)
                 {
-                    float d = a[i * lda + i];
-                    for (int j = 0; j < n; j++) bi[j] /= d;
+                    float invD = 1f / a[i * lda + i];
+                    int j = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+                    {
+                        int w = System.Numerics.Vector<float>.Count;
+                        var vd = new System.Numerics.Vector<float>(invD);
+                        for (; j <= n - w; j += w)
+                            (new System.Numerics.Vector<float>(bi.Slice(j)) * vd).CopyTo(bi.Slice(j));
+                    }
+#endif
+                    for (; j < n; j++) bi[j] *= invD;
                 }
             }
         }
@@ -299,13 +369,22 @@ public static partial class BlasManaged
                 for (int kk = 0; kk < i; kk++)
                 {
                     double coef = transA ? a[kk * lda + i] : a[i * lda + kk];
-                    var bk = b.Slice(kk * ldb, n);
-                    for (int j = 0; j < n; j++) bi[j] -= coef * bk[j];
+                    if (coef != 0.0) TrsmRowSubDouble(bi, b.Slice(kk * ldb, n), coef, n);
                 }
                 if (diag != Diag.Unit)
                 {
-                    double d = a[i * lda + i];
-                    for (int j = 0; j < n; j++) bi[j] /= d;
+                    double invD = 1.0 / a[i * lda + i];
+                    int j = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+                    {
+                        int w = System.Numerics.Vector<double>.Count;
+                        var vd = new System.Numerics.Vector<double>(invD);
+                        for (; j <= n - w; j += w)
+                            (new System.Numerics.Vector<double>(bi.Slice(j)) * vd).CopyTo(bi.Slice(j));
+                    }
+#endif
+                    for (; j < n; j++) bi[j] *= invD;
                 }
             }
         }
@@ -317,13 +396,22 @@ public static partial class BlasManaged
                 for (int kk = i + 1; kk < m; kk++)
                 {
                     double coef = transA ? a[kk * lda + i] : a[i * lda + kk];
-                    var bk = b.Slice(kk * ldb, n);
-                    for (int j = 0; j < n; j++) bi[j] -= coef * bk[j];
+                    if (coef != 0.0) TrsmRowSubDouble(bi, b.Slice(kk * ldb, n), coef, n);
                 }
                 if (diag != Diag.Unit)
                 {
-                    double d = a[i * lda + i];
-                    for (int j = 0; j < n; j++) bi[j] /= d;
+                    double invD = 1.0 / a[i * lda + i];
+                    int j = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+                    {
+                        int w = System.Numerics.Vector<double>.Count;
+                        var vd = new System.Numerics.Vector<double>(invD);
+                        for (; j <= n - w; j += w)
+                            (new System.Numerics.Vector<double>(bi.Slice(j)) * vd).CopyTo(bi.Slice(j));
+                    }
+#endif
+                    for (; j < n; j++) bi[j] *= invD;
                 }
             }
         }
