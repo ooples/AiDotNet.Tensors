@@ -25,29 +25,40 @@ public partial class DirectGpuTensorEngine
         Tensor<T>? sum = null, activation = null;
         try
         {
-            using var source = GetOrAllocateBuffer(backend, input);
-            using var weights = GetWeightBufferPreferResident(backend, kernel, PersistentTensorRole.Weights);
-            using var biases = GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
-            using var carry = GetOrAllocateBuffer(backend, residual);
-            using var destination = AllocateFullyWrittenOutputBuffer(backend, residual.Length);
-            using var activatedDestination = writeActivation ? AllocateFullyWrittenOutputBuffer(backend, residual.Length) : default;
-            var args = new ConvBiasResidualArgs(source.Buffer, weights.Buffer, biases.Buffer, carry.Buffer, destination.Buffer,
-                writeActivation ? activatedDestination.Buffer : destination.Buffer, input.Shape[0], input.Shape[1], input.Shape[2], input.Shape[3],
-                kernel.Shape[0], residual.Shape[2], residual.Shape[3], kernel.Shape[2], kernel.Shape[3],
-                strideH, strideW, padH, padW, dilationH, dilationW, ToFloatScalar(alpha), writeActivation);
-            if (!composition.TryConvBiasResidual(args)) return false;
-            sum = DeferTensorResult<T>(backend, destination.Buffer, residual.Length, residual.Shape.ToArray());
-            destination.RelinquishOwnership();
-            if (writeActivation)
+            using var source = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+            using var weights = new QueuedLease(backend, GetWeightBufferPreferResident(backend, kernel, PersistentTensorRole.Weights));
+            using var biases = new QueuedLease(backend, GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases));
+            using var carry = new QueuedLease(backend, GetOrAllocateBuffer(backend, residual));
+            var destination = AllocateFullyWrittenOutputBuffer(backend, residual.Length);
+            var activatedDestination = default(OwnedBuffer);
+            try
             {
-                activation = DeferTensorResult<T>(backend, activatedDestination.Buffer, residual.Length, residual.Shape.ToArray());
-                activatedDestination.RelinquishOwnership();
+                if (writeActivation)
+                    activatedDestination = AllocateFullyWrittenOutputBuffer(backend, residual.Length);
+                var args = new ConvBiasResidualArgs(source.Buffer, weights.Buffer, biases.Buffer, carry.Buffer, destination.Buffer,
+                    writeActivation ? activatedDestination.Buffer : destination.Buffer, input.Shape[0], input.Shape[1], input.Shape[2], input.Shape[3],
+                    kernel.Shape[0], residual.Shape[2], residual.Shape[3], kernel.Shape[2], kernel.Shape[3],
+                    strideH, strideW, padH, padW, dilationH, dilationW, ToFloatScalar(alpha), writeActivation);
+                if (!composition.TryConvBiasResidual(args)) return false;
+                sum = DeferTensorResult<T>(backend, destination.Buffer, residual.Length, residual.Shape.ToArray());
+                destination.RelinquishOwnership();
+                if (writeActivation)
+                {
+                    activation = DeferTensorResult<T>(backend, activatedDestination.Buffer, residual.Length, residual.Shape.ToArray());
+                    activatedDestination.RelinquishOwnership();
+                }
+                output = sum; activated = activation; sum = null; activation = null;
+                return true;
             }
-            output = sum; activated = activation; sum = null; activation = null;
-            return true;
+            finally
+            {
+                activatedDestination.DisposeAfterQueuedUse(backend);
+                destination.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("ConvBiasResidualInference", capabilityGap);
             return false;
         }

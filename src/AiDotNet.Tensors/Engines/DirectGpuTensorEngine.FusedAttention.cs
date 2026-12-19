@@ -108,11 +108,23 @@ public partial class DirectGpuTensorEngine
                 using var __gpuOp = gpu.EnterGpuOp();
                 var backend = gpu.GetBackend() ?? throw new InvalidOperationException("No GPU backend.");
                 var attention = (IFusedAttentionBackend)backend;
-                node.Lse ??= Tensor<float>.FromGpuBuffer(backend, backend.AllocateBuffer(rows), new[] { rows },
-                    Gpu.GpuTensorRole.Intermediate, ownsBuffer: true);
-                using var q = gpu.GetOrAllocateBuffer(backend, query);
-                using var k = gpu.GetOrAllocateBuffer(backend, key);
-                using var v = gpu.GetOrAllocateBuffer(backend, value);
+                if (node.Lse is null)
+                {
+                    var lseOwned = AllocateNodeStateBuffer(backend, rows);
+                    try
+                    {
+                        node.Lse = Tensor<float>.FromGpuBuffer(backend, lseOwned.Buffer, new[] { rows },
+                            Gpu.GpuTensorRole.Intermediate, ownsBuffer: true);
+                        lseOwned.RelinquishOwnership();
+                    }
+                    finally
+                    {
+                        lseOwned.DisposeAfterQueuedUse(backend);
+                    }
+                }
+                using var q = new QueuedLease(backend, gpu.GetOrAllocateBuffer(backend, query));
+                using var k = new QueuedLease(backend, gpu.GetOrAllocateBuffer(backend, key));
+                using var v = new QueuedLease(backend, gpu.GetOrAllocateBuffer(backend, value));
                 var lseBuf = node.Lse._gpuBuffer ?? throw new InvalidOperationException("The attention node lost its log-sum-exp buffer.");
                 if (IsCanonicalDenseAllocation(output))
                 {
@@ -130,11 +142,18 @@ public partial class DirectGpuTensorEngine
                         return;
                     }
                 }
-                using var result = AllocateFullyWrittenOutputBuffer(backend, outLength);
-                attention.FusedAttentionForward(q.Buffer, k.Buffer, v.Buffer, result.Buffer, lseBuf, null, p, headDim);
-                var tensor = gpu.DeferTensorResult<T>(backend, result.Buffer, outLength, outputShape);
-                result.RelinquishOwnership();
-                CopyResultInto(eng, tensor, output);
+                var result = AllocateFullyWrittenOutputBuffer(backend, outLength);
+                try
+                {
+                    attention.FusedAttentionForward(q.Buffer, k.Buffer, v.Buffer, result.Buffer, lseBuf, null, p, headDim);
+                    var tensor = gpu.DeferTensorResult<T>(backend, result.Buffer, outLength, outputShape);
+                    result.RelinquishOwnership();
+                    CopyResultInto(eng, tensor, output);
+                }
+                finally
+                {
+                    result.DisposeAfterQueuedUse(backend);
+                }
             },
             (gradOutput, inputs, output, savedState, engine, grads) =>
             {
@@ -227,9 +246,21 @@ public partial class DirectGpuTensorEngine
                 using var __gpuOp = gpu.EnterGpuOp();
                 var backend = gpu.GetBackend() ?? throw new InvalidOperationException("No GPU backend.");
                 var fused = (IFusedAttentionBackend)backend;
-                node.Lse ??= Tensor<float>.FromGpuBuffer(backend, backend.AllocateBuffer(rows), new[] { rows },
-                    Gpu.GpuTensorRole.Intermediate, ownsBuffer: true);
-                using var x = gpu.GetOrAllocateBuffer(backend, packed);
+                if (node.Lse is null)
+                {
+                    var lseOwned = AllocateNodeStateBuffer(backend, rows);
+                    try
+                    {
+                        node.Lse = Tensor<float>.FromGpuBuffer(backend, lseOwned.Buffer, new[] { rows },
+                            Gpu.GpuTensorRole.Intermediate, ownsBuffer: true);
+                        lseOwned.RelinquishOwnership();
+                    }
+                    finally
+                    {
+                        lseOwned.DisposeAfterQueuedUse(backend);
+                    }
+                }
+                using var x = new QueuedLease(backend, gpu.GetOrAllocateBuffer(backend, packed));
                 var (q, k, v) = Blocks(backend, x.Buffer);
                 using var qView = q;
                 using var kView = k;
@@ -249,18 +280,16 @@ public partial class DirectGpuTensorEngine
                     }
                 }
                 var result = AllocateFullyWrittenOutputBuffer(backend, outLength);
-                bool ownsResult = true;
                 try
                 {
                     fused.FusedAttentionForward(q, k, v, result.Buffer, lseBuf, null, p, headDim);
                     var tensor = gpu.DeferTensorResult<float>(backend, result.Buffer, outLength, outputShape);
                     result.RelinquishOwnership();
-                    ownsResult = false;
                     CopyResultInto(eng, tensor, output);
                 }
                 finally
                 {
-                    if (ownsResult) result.Dispose();
+                    result.DisposeAfterQueuedUse(backend);
                 }
             },
             (gradOutput, inputs, output, savedState, engine, grads) =>
@@ -291,17 +320,16 @@ public partial class DirectGpuTensorEngine
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend) || backend is not IFusedAttentionBackend fused)
             throw new InvalidOperationException("The GPU backend that recorded a packed attention node is no longer available.");
-        using var x = GetOrAllocateBuffer(backend, packed);
-        using var o = GetOrAllocateBuffer(backend, output);
-        using var dO = GetOrAllocateBuffer(backend, gradOutput);
-        using var l = GetOrAllocateBuffer(backend, lse);
+        using var x = new QueuedLease(backend, GetOrAllocateBuffer(backend, packed));
+        using var o = new QueuedLease(backend, GetOrAllocateBuffer(backend, output));
+        using var dO = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput));
+        using var l = new QueuedLease(backend, GetOrAllocateBuffer(backend, lse));
         var target = ResolveDirectGradTarget(backend, into, packed.Length, x.Buffer, o.Buffer, dO.Buffer);
         if (target is not null && target.Handle == l.Buffer.Handle) target = null;
         OwnedBuffer fresh = default;
-        bool ownsFresh = false;
         try
         {
-            if (target is null) { fresh = AllocateFullyWrittenOutputBuffer(backend, packed.Length); ownsFresh = true; }
+            if (target is null) fresh = AllocateFullyWrittenOutputBuffer(backend, packed.Length);
             var gradBuffer = target ?? fresh.Buffer;
             var (q, k, v) = blocks(backend, x.Buffer);
             using var qView = q;
@@ -320,12 +348,11 @@ public partial class DirectGpuTensorEngine
             }
             var result = DeferTensorResult<float>(backend, fresh.Buffer, packed.Length, (int[])packed._shape.Clone());
             fresh.RelinquishOwnership();
-            ownsFresh = false;
             return result;
         }
         finally
         {
-            if (ownsFresh) fresh.Dispose();
+            fresh.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -347,14 +374,13 @@ public partial class DirectGpuTensorEngine
         if (mask is not null && !TryMaskStrides(mask, batch, heads, seqQ, seqK, out _)) return null;
 
         OwnedBuffer output = default, lse = default;
-        bool ownsOutput = false, ownsLse = false;
         try
         {
             var p = FusedParams(batch, heads, seqQ, seqK, headDim, interleaved, scale, softcap, causal, causalOffset);
             Tensor<int>? maskDevice = mask is null ? null : UploadAttentionMask(backend, mask, batch, heads, seqQ, seqK, ref p);
-            using var q = GetOrAllocateBuffer(backend, query);
-            using var k = GetOrAllocateBuffer(backend, key);
-            using var v = GetOrAllocateBuffer(backend, value);
+            using var q = new QueuedLease(backend, GetOrAllocateBuffer(backend, query));
+            using var k = new QueuedLease(backend, GetOrAllocateBuffer(backend, key));
+            using var v = new QueuedLease(backend, GetOrAllocateBuffer(backend, value));
             // The kernels stage Q, K and V with float4 loads: a view starting off a 16-byte boundary, or rows
             // that are not whole float4s apart, takes the unfused path instead.
             if (!FusedOperandAligned(q.Buffer, p.Qb, p.Qh, p.Qr) || !FusedOperandAligned(k.Buffer, p.Kb, p.Kh, p.Kr)
@@ -362,18 +388,17 @@ public partial class DirectGpuTensorEngine
                 return null;
             int outLength = batch * heads * seqQ * headDim, rows = batch * heads * seqQ;
             output = AllocateFullyWrittenOutputBuffer(backend, outLength);
-            ownsOutput = true;
             lse = AllocateFullyWrittenOutputBuffer(backend, rows);
-            ownsLse = true;
             fused.FusedAttentionForward(q.Buffer, k.Buffer, v.Buffer, output.Buffer, lse.Buffer, maskDevice?._gpuBuffer, p, headDim);
             var result = DeferTensorResult<T>(backend, output.Buffer, outLength, outputShape);
             output.RelinquishOwnership();
-            ownsOutput = false;
-            var lseTensor = DeferTensorResult<float>(backend, lse.Buffer, rows, new[] { rows });
-            lse.RelinquishOwnership();
-            ownsLse = false;
-            Autodiff.DifferentiableOps.RecordIfActive(opName, result, new[] { query, key, value }, FusedAttentionDeviceBackward<T>,
-                new object[] { p, headDim, lseTensor, (object?)maskDevice ?? NoAttentionMask });
+            if (Autodiff.DifferentiableOps.IsRecording<T>())
+            {
+                var lseTensor = DeferTensorResult<float>(backend, lse.Buffer, rows, new[] { rows });
+                lse.RelinquishOwnership();
+                Autodiff.DifferentiableOps.RecordIfActive(opName, result, new[] { query, key, value }, FusedAttentionDeviceBackward<T>,
+                    new object[] { p, headDim, lseTensor, (object?)maskDevice ?? NoAttentionMask });
+            }
             return result;
         }
         catch (Exception ex)
@@ -384,8 +409,8 @@ public partial class DirectGpuTensorEngine
         }
         finally
         {
-            if (ownsOutput) output.Dispose();
-            if (ownsLse) lse.Dispose();
+            output.DisposeAfterQueuedUse(backend);
+            lse.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -415,13 +440,13 @@ public partial class DirectGpuTensorEngine
             || (long)batch * seqK * heads * headDim > int.MaxValue)
             return null;
         int outLength = batch * seqQ * heads * headDim;
-        // Disposed unless handed to the result (RelinquishOwnership makes the dispose a no-op).
-        using var output = AllocateFullyWrittenOutputBuffer(backend, outLength);
+        // Disposed after queued work unless handed to the result (RelinquishOwnership makes it a no-op).
+        var output = AllocateFullyWrittenOutputBuffer(backend, outLength);
         try
         {
-            using var q = GetOrAllocateBuffer(backend, query);
-            using var k = GetOrAllocateBuffer(backend, key);
-            using var v = GetOrAllocateBuffer(backend, value);
+            using var q = new QueuedLease(backend, GetOrAllocateBuffer(backend, query));
+            using var k = new QueuedLease(backend, GetOrAllocateBuffer(backend, key));
+            using var v = new QueuedLease(backend, GetOrAllocateBuffer(backend, value));
             if (!shortAttention.TryShortAttentionForward(q.Buffer, k.Buffer, v.Buffer, output.Buffer, batch, heads, seqQ, seqK,
                     headDim, (float)scale, causal, causalOffset))
                 return null;
@@ -434,6 +459,10 @@ public partial class DirectGpuTensorEngine
             GpuLaunchProbe.OnFallback("ShortAttentionForward", ex);
             if (ThrowOnGpuKernelFallback) throw;
             return null;
+        }
+        finally
+        {
+            output.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -513,18 +542,25 @@ public partial class DirectGpuTensorEngine
         {
             var fusedWeight = FusedQkvWeight<T>.Get(this, qWeight, kWeight, vWeight);                    // [D, 3D]
             int outLength = rows * width;
-            using var output = AllocateFullyWrittenOutputBuffer(backend, outLength);
-            using var x = GetOrAllocateBuffer(backend, input2d);
-            using var w = GetWeightBufferPreferResident(backend, fusedWeight, PersistentTensorRole.Weights);
+            using var x = new QueuedLease(backend, GetOrAllocateBuffer(backend, input2d));
+            using var w = new QueuedLease(backend, GetWeightBufferPreferResident(backend, fusedWeight, PersistentTensorRole.Weights));
             // The packed projections live only for this call, in a buffer it owns.
-            using var packed = AllocateFullyWrittenOutputBuffer(backend, rows * 3 * width);
+            using var packed = new QueuedLease(backend, AllocateFullyWrittenOutputBuffer(backend, rows * 3 * width));
             backend.Gemm(x.Buffer, w.Buffer, packed.Buffer, rows, 3 * width, width);                     // [B*S, 3D]
-            if (!shortAttention.TryShortAttentionForwardPacked(packed.Buffer, output.Buffer, batch, heads, seq, headDim,
-                    (float)scale))
-                return null;
-            var result = DeferTensorResult<T>(backend, output.Buffer, outLength, new[] { batch, seq, width });
-            output.RelinquishOwnership();
-            return result;
+            var output = AllocateFullyWrittenOutputBuffer(backend, outLength);
+            try
+            {
+                if (!shortAttention.TryShortAttentionForwardPacked(packed.Buffer, output.Buffer, batch, heads, seq, headDim,
+                        (float)scale))
+                    return null;
+                var result = DeferTensorResult<T>(backend, output.Buffer, outLength, new[] { batch, seq, width });
+                output.RelinquishOwnership();
+                return result;
+            }
+            finally
+            {
+                output.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -558,9 +594,9 @@ public partial class DirectGpuTensorEngine
         {
             var fusedWeight = FusedQkvWeight<T>.Get(this, qWeight, kWeight, vWeight);                    // [D, 3D]
             int packedLength = rows * 3 * width, outLength = rows * width;
-            using var x = GetOrAllocateBuffer(backend, input2d);
-            using var w = GetWeightBufferPreferResident(backend, fusedWeight, PersistentTensorRole.Weights);
-            using var packed = AllocateFullyWrittenOutputBuffer(backend, packedLength);
+            using var x = new QueuedLease(backend, GetOrAllocateBuffer(backend, input2d));
+            using var w = new QueuedLease(backend, GetWeightBufferPreferResident(backend, fusedWeight, PersistentTensorRole.Weights));
+            using var packed = new QueuedLease(backend, AllocateFullyWrittenOutputBuffer(backend, packedLength));
             backend.Gemm(x.Buffer, w.Buffer, packed.Buffer, rows, 3 * width, width);                     // [B*S, 3D]
             using var q = views.TryCreateView(packed.Buffer, 0, packedLength);
             using var k = views.TryCreateView(packed.Buffer, width, packedLength - width);
@@ -570,12 +606,19 @@ public partial class DirectGpuTensorEngine
             long packedRow = 3L * width;
             p.Qr = p.Kr = p.Vr = packedRow;
             p.Qb = p.Kb = p.Vb = seq * packedRow;
-            using var output = AllocateFullyWrittenOutputBuffer(backend, outLength);
-            using var lse = AllocateFullyWrittenOutputBuffer(backend, batch * heads * seq);              // unused (no backward)
-            fused.FusedAttentionForward(q, k, v, output.Buffer, lse.Buffer, null, p, headDim);
-            var result = DeferTensorResult<T>(backend, output.Buffer, outLength, new[] { batch, seq, width });
-            output.RelinquishOwnership();
-            return result;
+            using var lse = new QueuedLease(backend, AllocateFullyWrittenOutputBuffer(backend, batch * heads * seq)); // unused (no backward)
+            var output = AllocateFullyWrittenOutputBuffer(backend, outLength);
+            try
+            {
+                fused.FusedAttentionForward(q, k, v, output.Buffer, lse.Buffer, null, p, headDim);
+                var result = DeferTensorResult<T>(backend, output.Buffer, outLength, new[] { batch, seq, width });
+                output.RelinquishOwnership();
+                return result;
+            }
+            finally
+            {
+                output.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -650,11 +693,11 @@ public partial class DirectGpuTensorEngine
         {
             output.EnsureOwnedForDeviceWrite();
             var fusedWeight = FusedQkvWeight<T>.Get(this, qWeight, kWeight, vWeight);
-            using var x = ResidentStepActive
+            using var x = new QueuedLease(backend, ResidentStepActive
                 ? GetResidentOrPersistentInputBuffer(backend, input)
-                : GetOrAllocateContiguousInputBuffer(backend, input);
-            using var wQkv = GetWeightBufferPreferResident(backend, fusedWeight, PersistentTensorRole.Weights);
-            using var wOut = GetWeightBufferPreferResident(backend, outWeight, PersistentTensorRole.Weights);
+                : GetOrAllocateContiguousInputBuffer(backend, input));
+            using var wQkv = new QueuedLease(backend, GetWeightBufferPreferResident(backend, fusedWeight, PersistentTensorRole.Weights));
+            using var wOut = new QueuedLease(backend, GetWeightBufferPreferResident(backend, outWeight, PersistentTensorRole.Weights));
             var outBuf = GetOrCreateResidentBuffer(backend, output, outLength, fullyWritten: true);
             if (x.Buffer.Handle == IntPtr.Zero || wQkv.Buffer.Handle == IntPtr.Zero
                 || wOut.Buffer.Handle == IntPtr.Zero || outBuf.Handle == IntPtr.Zero || outBuf.Size < outLength)
@@ -662,8 +705,8 @@ public partial class DirectGpuTensorEngine
                 return false;
             }
 
-            using var packed = AllocateTransientScratch(backend, packedLength, fullyWritten: true);
-            using var attnHeads = AllocateTransientScratch(backend, outLength, fullyWritten: true);
+            using var packed = new QueuedLease(backend, AllocateTransientScratch(backend, packedLength, fullyWritten: true));
+            using var attnHeads = new QueuedLease(backend, AllocateTransientScratch(backend, outLength, fullyWritten: true));
             if (outBuf.Handle == attnHeads.Buffer.Handle || outBuf.Handle == wOut.Buffer.Handle)
                 return false;
 
@@ -684,24 +727,18 @@ public partial class DirectGpuTensorEngine
                     return false;
                 if (!canShort)
                     backend.Gemm(x.Buffer, wQkv.Buffer, packed.Buffer, rows, 3 * width, width);
-                using var lseScratch = AllocateTransientScratch(backend, batch * numHeads * seq, fullyWritten: true);
+                using var lseScratch = new QueuedLease(backend, AllocateTransientScratch(backend, batch * numHeads * seq, fullyWritten: true));
                 var p = FusedParams(batch, numHeads, seq, seq, headDim, interleaved: true, scaleD, 0.0, causal: false, causalOffset: 0);
                 long packedRow = 3L * width;
                 p.Qr = p.Kr = p.Vr = packedRow;
                 p.Qb = p.Kb = p.Vb = seq * packedRow;
                 fused.FusedAttentionForward(qView, kView, vView, attnHeads.Buffer, lseScratch.Buffer, null, p, headDim);
-                lseScratch.DisposeAfterQueuedUse(backend);
                 attended = true;
             }
             if (!attended)
                 return false;
 
             backend.Gemm(attnHeads.Buffer, wOut.Buffer, outBuf, rows, width, width);
-            x.DisposeAfterQueuedUse(backend);
-            wQkv.DisposeAfterQueuedUse(backend);
-            wOut.DisposeAfterQueuedUse(backend);
-            packed.DisposeAfterQueuedUse(backend);
-            attnHeads.DisposeAfterQueuedUse(backend);
             ResidentSyncCheck("MultiHeadAttentionForwardInto");
             output.IncrementVersion();
             BindResidentBuffer(output, outBuf, backend);
@@ -732,12 +769,13 @@ public partial class DirectGpuTensorEngine
             (eng, output) =>
             {
                 var gpu = eng.Cast<DirectGpuTensorEngine>();
+                using var __gpuOp = gpu.EnterGpuOp();
                 var backend = gpu.GetBackend() ?? throw new InvalidOperationException("No GPU backend.");
                 var kernel = backend as IShortAttentionForwardBackend
                     ?? throw new InvalidOperationException("The recorded short attention's backend lost the kernel.");
-                using var q = gpu.GetOrAllocateBuffer(backend, query);
-                using var k = gpu.GetOrAllocateBuffer(backend, key);
-                using var v = gpu.GetOrAllocateBuffer(backend, value);
+                using var q = new QueuedLease(backend, gpu.GetOrAllocateBuffer(backend, query));
+                using var k = new QueuedLease(backend, gpu.GetOrAllocateBuffer(backend, key));
+                using var v = new QueuedLease(backend, gpu.GetOrAllocateBuffer(backend, value));
                 if (IsCanonicalDenseAllocation(output))
                 {
                     output.EnsureOwnedForDeviceWrite();
@@ -756,14 +794,21 @@ public partial class DirectGpuTensorEngine
                         return;
                     }
                 }
-                // Disposed unless handed to the result (RelinquishOwnership makes the dispose a no-op).
-                using var result = AllocateFullyWrittenOutputBuffer(backend, outLength);
-                if (!kernel.TryShortAttentionForward(q.Buffer, k.Buffer, v.Buffer, result.Buffer, batch, heads, seqQ, seqK,
-                        headDim, (float)scale, causal, causalOffset))
-                    throw new InvalidOperationException("The recorded short attention declined at replay.");
-                var tensor = gpu.DeferTensorResult<T>(backend, result.Buffer, outLength, outputShape);
-                result.RelinquishOwnership();
-                CopyResultInto(eng, tensor, output);
+                // Disposed after queued work unless handed to the result (RelinquishOwnership makes it a no-op).
+                var result = AllocateFullyWrittenOutputBuffer(backend, outLength);
+                try
+                {
+                    if (!kernel.TryShortAttentionForward(q.Buffer, k.Buffer, v.Buffer, result.Buffer, batch, heads, seqQ, seqK,
+                            headDim, (float)scale, causal, causalOffset))
+                        throw new InvalidOperationException("The recorded short attention declined at replay.");
+                    var tensor = gpu.DeferTensorResult<T>(backend, result.Buffer, outLength, outputShape);
+                    result.RelinquishOwnership();
+                    CopyResultInto(eng, tensor, output);
+                }
+                finally
+                {
+                    result.DisposeAfterQueuedUse(backend);
+                }
             },
             null, null);
     }
@@ -864,7 +909,7 @@ public partial class DirectGpuTensorEngine
         }
         catch
         {
-            copy.Dispose();
+            copy.DisposeAfterQueuedUse(backend);
             throw;
         }
         return copy;
@@ -907,19 +952,19 @@ public partial class DirectGpuTensorEngine
         if (!TryGetBackend(out var backend) || backend is not IFusedAttentionBackend fused)
             throw new InvalidOperationException("The GPU backend that recorded a fused attention node is no longer available.");
         OwnedBuffer dq = default, dk = default, dv = default;
-        bool ownsQ = false, ownsK = false, ownsV = false;
         try
         {
-            using var q = GetOrAllocateBuffer(backend, query);
-            using var k = GetOrAllocateBuffer(backend, key);
-            using var v = GetOrAllocateBuffer(backend, value);
-            using var o = GetOrAllocateBuffer(backend, output);
-            using var dOSource = GetOrAllocateBuffer(backend, gradOutput);
+            using var q = new QueuedLease(backend, GetOrAllocateBuffer(backend, query));
+            using var k = new QueuedLease(backend, GetOrAllocateBuffer(backend, key));
+            using var v = new QueuedLease(backend, GetOrAllocateBuffer(backend, value));
+            using var o = new QueuedLease(backend, GetOrAllocateBuffer(backend, output));
+            using var dOSource = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput));
             // dO is read with the output's float4 staging; an incoming gradient that is an unaligned view is copied
             // into a fresh (aligned) buffer first.
-            using var dO = FusedOperandAligned(dOSource.Buffer, 4, 4, 4) ? default(OwnedBuffer?) : CopyToAligned(backend, dOSource.Buffer, gradOutput.Length);
+            OwnedBuffer? dOCopy = FusedOperandAligned(dOSource.Buffer, 4, 4, 4) ? null : CopyToAligned(backend, dOSource.Buffer, gradOutput.Length);
+            using var dO = dOCopy is { } alignedCopy ? new QueuedLease(backend, alignedCopy) : (QueuedLease?)null;
             var dOBuffer = dO?.Buffer ?? dOSource.Buffer;
-            using var l = GetOrAllocateBuffer(backend, lse);
+            using var l = new QueuedLease(backend, GetOrAllocateBuffer(backend, lse));
             // A target must differ from every buffer the kernel reads and from the other targets.
             var targetQ = ResolveDirectGradTarget(backend, intoQ, query.Length, q.Buffer, k.Buffer, v.Buffer);
             var targetK = ResolveDirectGradTarget(backend, intoK, key.Length, q.Buffer, k.Buffer, v.Buffer);
@@ -931,12 +976,12 @@ public partial class DirectGpuTensorEngine
             if (targetV is not null && (Array.Exists(otherReads, r => r.Handle == targetV.Handle)
                 || (targetQ is not null && targetV.Handle == targetQ.Handle)
                 || (targetK is not null && targetV.Handle == targetK.Handle))) targetV = null;
-            if (targetQ is null) { dq = AllocateFullyWrittenOutputBuffer(backend, query.Length); ownsQ = true; }
-            if (targetK is null) { dk = AllocateFullyWrittenOutputBuffer(backend, key.Length); ownsK = true; }
-            if (targetV is null) { dv = AllocateFullyWrittenOutputBuffer(backend, value.Length); ownsV = true; }
+            if (targetQ is null) dq = AllocateFullyWrittenOutputBuffer(backend, query.Length);
+            if (targetK is null) dk = AllocateFullyWrittenOutputBuffer(backend, key.Length);
+            if (targetV is null) dv = AllocateFullyWrittenOutputBuffer(backend, value.Length);
             fused.FusedAttentionBackward(q.Buffer, k.Buffer, v.Buffer, o.Buffer, dOBuffer, l.Buffer, mask?._gpuBuffer,
                 targetQ ?? dq.Buffer, targetK ?? dk.Buffer, targetV ?? dv.Buffer, p, headDim);
-            Tensor<T> Written(Tensor<T>? into, IGpuBuffer? target, ref OwnedBuffer owned, ref bool owns, Tensor<T> input)
+            Tensor<T> Written(Tensor<T>? into, IGpuBuffer? target, ref OwnedBuffer owned, Tensor<T> input)
             {
                 if (into is not null && target is not null)
                 {
@@ -946,19 +991,18 @@ public partial class DirectGpuTensorEngine
                 }
                 var result = DeferTensorResult<T>(backend, owned.Buffer, input.Length, (int[])input._shape.Clone());
                 owned.RelinquishOwnership();
-                owns = false;
                 return result;
             }
-            var gq = Written(intoQ, targetQ, ref dq, ref ownsQ, query);
-            var gk = Written(intoK, targetK, ref dk, ref ownsK, key);
-            var gv = Written(intoV, targetV, ref dv, ref ownsV, value);
+            var gq = Written(intoQ, targetQ, ref dq, query);
+            var gk = Written(intoK, targetK, ref dk, key);
+            var gv = Written(intoV, targetV, ref dv, value);
             return (gq, gk, gv);
         }
         finally
         {
-            if (ownsQ) dq.Dispose();
-            if (ownsK) dk.Dispose();
-            if (ownsV) dv.Dispose();
+            dq.DisposeAfterQueuedUse(backend);
+            dk.DisposeAfterQueuedUse(backend);
+            dv.DisposeAfterQueuedUse(backend);
         }
     }
 }

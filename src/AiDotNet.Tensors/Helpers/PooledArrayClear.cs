@@ -47,3 +47,38 @@ internal static class PooledArrayClear
         t_lastChunks = ran;
     }
 }
+
+/// <summary>
+/// Whether <typeparamref name="T"/> is a reference type or a struct that holds references (for example
+/// <c>Octonion&lt;Multivector&lt;double&gt;&gt;</c>), so a pooled <typeparamref name="T"/>[] must be cleared on return
+/// to avoid keeping those objects alive. Computed once per type.
+/// </summary>
+internal static class PooledArrayReferences<T>
+{
+    internal static readonly bool ContainsReferences =
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        System.Runtime.CompilerServices.RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        PooledArrayReferences.Compute(typeof(T), new System.Collections.Generic.HashSet<Type>());
+#endif
+}
+
+internal static class PooledArrayReferences
+{
+    /// <summary>Reflection fallback for targets without <c>RuntimeHelpers.IsReferenceOrContainsReferences</c>.</summary>
+    internal static bool Compute(Type type, System.Collections.Generic.HashSet<Type> visiting)
+    {
+        if (!type.IsValueType) return !type.IsPointer;
+        if (type.IsPrimitive || type.IsEnum) return false;
+        // A struct cannot contain itself by value; the guard only stops pathological recursion.
+        if (!visiting.Add(type)) return false;
+        const System.Reflection.BindingFlags Fields =
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+        foreach (var field in type.GetFields(Fields))
+        {
+            if (Compute(field.FieldType, visiting)) return true;
+        }
+        visiting.Remove(type);
+        return false;
+    }
+}

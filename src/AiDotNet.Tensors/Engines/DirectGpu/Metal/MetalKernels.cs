@@ -5863,6 +5863,7 @@ inline float decode_e4m3(uint raw){
     if ((r & 0x7Fu) == 0x7Fu) return as_type<float>(0x7FC00000u);
     if ((r & 0x7Fu) == 0u) return 0.0f;
     uint sign=(r&0x80u)>>7, exp4=(r&0x78u)>>3, m3=(r&0x07u);
+    if (exp4 == 0u) { float v = float(m3) * 0.001953125f; return sign ? -v : v; }
     int exp32=int(exp4)-7+127;
     uint bits=(sign<<31)|(uint(exp32 & 0xFF)<<23)|(m3<<20);
     return as_type<float>(bits);

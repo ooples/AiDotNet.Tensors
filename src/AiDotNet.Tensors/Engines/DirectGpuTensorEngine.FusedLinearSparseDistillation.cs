@@ -133,14 +133,14 @@ public partial class DirectGpuTensorEngine
                 _wB = weight._storageOffset == 0
                     ? engine.GetWeightBufferPreferResident(backend, weight, PersistentTensorRole.Weights)
                     : engine.GetOrAllocateBuffer(backend, weight);
-                _dHidden = AllocateOutputBuffer(backend, checked(n * d));
+                _dHidden = AllocateFullyWrittenOutputBuffer(backend, checked(n * d));
                 if (computeReadoutGrads)
                 {
-                    _dWeight = AllocateOutputBuffer(backend, checked(d * vocab));
+                    _dWeight = AllocateFullyWrittenOutputBuffer(backend, checked(d * vocab));
                     _hChunk = AllocateStreamOrderedScratch(backend, checked(rowsPerChunk * d));
                     if (_hasBias)
                     {
-                        _dBias = AllocateOutputBuffer(backend, vocab);
+                        _dBias = AllocateFullyWrittenOutputBuffer(backend, vocab);
                         _ones = AllocateStreamOrderedScratch(backend, rowsPerChunk);
                         backend.Fill(_ones, 1f, rowsPerChunk);
                     }
@@ -163,7 +163,7 @@ public partial class DirectGpuTensorEngine
 
             using var lease = _engine.EnterGpuOp();
             var dzContig = dz.IsContiguous ? dz : dz.Contiguous();
-            using var dzB = _engine.GetOrAllocateBuffer(_backend, dzContig);
+            using var dzB = new QueuedLease(_backend, _engine.GetOrAllocateBuffer(_backend, dzContig));
             float beta = _hasAccumulated ? 1f : 0f;
 
             using (_engine.EnterAutocastGemmCast("MatMul", out _))
@@ -195,6 +195,14 @@ public partial class DirectGpuTensorEngine
                 throw new ObjectDisposedException(nameof(GpuFusedSparseDistillationChunkAccumulator<T>));
 
             using var lease = _engine.EnterGpuOp();
+            if (!_hasAccumulated)
+            {
+                _backend.Fill(_dHidden.Buffer, 0f, checked(_n * _d));
+                if (_computeReadoutGrads)
+                    _backend.Fill(_dWeight.Buffer, 0f, checked(_d * _vocab));
+                if (_hasBias)
+                    _backend.Fill(_dBias.Buffer, 0f, _vocab);
+            }
             var gradHidden = _engine.DeferTensorResult<T>(_backend, _dHidden.Buffer, checked(_n * _d), new[] { _n, _d });
             _dHidden.RelinquishOwnership();
 
@@ -226,17 +234,26 @@ public partial class DirectGpuTensorEngine
                 return;
             _disposed = true;
 
-            _ones?.Dispose();
-            _ones = null;
-            _dhChunk?.Dispose();
-            _dhChunk = null;
-            _hChunk?.Dispose();
-            _hChunk = null;
-            _dBias.Dispose();
-            _dWeight.Dispose();
-            _dHidden.Dispose();
-            _wB.Dispose();
-            _hB.Dispose();
+            if (_ones is not null)
+            {
+                DisposeBufferAfterQueuedUse(_backend, _ones);
+                _ones = null;
+            }
+            if (_dhChunk is not null)
+            {
+                DisposeBufferAfterQueuedUse(_backend, _dhChunk);
+                _dhChunk = null;
+            }
+            if (_hChunk is not null)
+            {
+                DisposeBufferAfterQueuedUse(_backend, _hChunk);
+                _hChunk = null;
+            }
+            _dBias.DisposeAfterQueuedUse(_backend);
+            _dWeight.DisposeAfterQueuedUse(_backend);
+            _dHidden.DisposeAfterQueuedUse(_backend);
+            _wB.DisposeAfterQueuedUse(_backend);
+            _hB.DisposeAfterQueuedUse(_backend);
         }
     }
 }

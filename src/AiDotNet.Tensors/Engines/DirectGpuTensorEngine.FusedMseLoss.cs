@@ -19,15 +19,21 @@ public partial class DirectGpuTensorEngine
             || predictions.Length != targets.Length || predictions.Length == 0
             || !predictions.IsContiguous || !targets.IsContiguous)
             return null;
-        using var bufP = GetOrAllocateBuffer(backend, predictions);
-        using var bufY = GetOrAllocateBuffer(backend, targets);
+        using var bufP = new QueuedLease(backend, GetOrAllocateBuffer(backend, predictions));
+        using var bufY = new QueuedLease(backend, GetOrAllocateBuffer(backend, targets));
         var bufLoss = AllocateFullyWrittenOutputBuffer(backend, 1);
-        if (!mse.TryMseLoss(bufP.Buffer, bufY.Buffer, bufLoss.Buffer, predictions.Length))
+        try
         {
-            bufLoss.Dispose();
-            return null;
+            if (!mse.TryMseLoss(bufP.Buffer, bufY.Buffer, bufLoss.Buffer, predictions.Length))
+                return null;
+            var result = DeferTensorResult<T>(backend, bufLoss.Buffer, 1, (int[])outputShape.Clone());
+            bufLoss.RelinquishOwnership();
+            return result;
         }
-        return DeferTensorResult<T>(backend, bufLoss.Buffer, 1, (int[])outputShape.Clone());
+        finally
+        {
+            bufLoss.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>
@@ -44,20 +50,31 @@ public partial class DirectGpuTensorEngine
             || !predictions.IsContiguous || !targets.IsContiguous || !gradLoss.IsContiguous)
             return null;
         int n = predictions.Length;
-        using var bufP = GetOrAllocateBuffer(backend, predictions);
-        using var bufY = GetOrAllocateBuffer(backend, targets);
-        using var bufG = GetOrAllocateBuffer(backend, gradLoss);
+        using var bufP = new QueuedLease(backend, GetOrAllocateBuffer(backend, predictions));
+        using var bufY = new QueuedLease(backend, GetOrAllocateBuffer(backend, targets));
+        using var bufG = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradLoss));
         var bufDp = AllocateFullyWrittenOutputBuffer(backend, n);
-        var bufDy = targetGradient ? AllocateFullyWrittenOutputBuffer(backend, n) : default;
-        if (!mse.TryMseLossBackward(bufP.Buffer, bufY.Buffer, bufG.Buffer, bufDp.Buffer,
-                targetGradient ? bufDy.Buffer : null, n))
+        OwnedBuffer bufDy = default;
+        try
         {
-            bufDp.Dispose();
-            bufDy.Dispose();
-            return null;
+            if (targetGradient) bufDy = AllocateFullyWrittenOutputBuffer(backend, n);
+            if (!mse.TryMseLossBackward(bufP.Buffer, bufY.Buffer, bufG.Buffer, bufDp.Buffer,
+                    targetGradient ? bufDy.Buffer : null, n))
+                return null;
+            if (targetGradient)
+            {
+                gradTargets = DeferTensorResult<T>(backend, bufDy.Buffer, n, targets.Shape.ToArray());
+                bufDy.RelinquishOwnership();
+            }
+            var result = DeferTensorResult<T>(backend, bufDp.Buffer, n, predictions.Shape.ToArray());
+            bufDp.RelinquishOwnership();
+            return result;
         }
-        if (targetGradient) gradTargets = DeferTensorResult<T>(backend, bufDy.Buffer, n, targets.Shape.ToArray());
-        return DeferTensorResult<T>(backend, bufDp.Buffer, n, predictions.Shape.ToArray());
+        finally
+        {
+            bufDp.DisposeAfterQueuedUse(backend);
+            bufDy.DisposeAfterQueuedUse(backend);
+        }
     }
 
     // x [m, k], w [k, n], b [n] or none, y m * n elements, all contiguous: the fused head's shapes.
@@ -95,18 +112,24 @@ public partial class DirectGpuTensorEngine
         if (typeof(T) != typeof(float) || MatMulAutocastActive || !TryGetBackend(out var backend)
             || backend is not IFusedLinearMseLossBackend head || !TryGetLinearMseShape(x, w, b, y, out int m, out int k, out int n))
             return null;
-        using var bufX = GetOrAllocateBuffer(backend, x);
-        using var bufW = GetOrAllocateBuffer(backend, w);
-        using var bufB = b is not null ? GetOrAllocateBuffer(backend, b) : default;
-        using var bufY = GetOrAllocateBuffer(backend, y);
+        using var bufX = new QueuedLease(backend, GetOrAllocateBuffer(backend, x));
+        using var bufW = new QueuedLease(backend, GetOrAllocateBuffer(backend, w));
+        using var bufB = new QueuedLease(backend, b is not null ? GetOrAllocateBuffer(backend, b) : default);
+        using var bufY = new QueuedLease(backend, GetOrAllocateBuffer(backend, y));
         var bufLoss = AllocateFullyWrittenOutputBuffer(backend, 1);
-        if (!head.TryLinearMseLoss(bufX.Buffer, bufW.Buffer, b is not null ? bufB.Buffer : null, bufY.Buffer,
-                bufLoss.Buffer, m, k, n))
+        try
         {
-            bufLoss.Dispose();
-            return null;
+            if (!head.TryLinearMseLoss(bufX.Buffer, bufW.Buffer, b is not null ? bufB.Buffer : null, bufY.Buffer,
+                    bufLoss.Buffer, m, k, n))
+                return null;
+            var result = DeferTensorResult<T>(backend, bufLoss.Buffer, 1, (int[])outputShape.Clone());
+            bufLoss.RelinquishOwnership();
+            return result;
         }
-        return DeferTensorResult<T>(backend, bufLoss.Buffer, 1, (int[])outputShape.Clone());
+        finally
+        {
+            bufLoss.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>
@@ -122,25 +145,36 @@ public partial class DirectGpuTensorEngine
         if (typeof(T) != typeof(float) || !TryGetBackend(out var backend) || backend is not IFusedLinearMseLossBackend head
             || gradLoss.Length < 1 || !gradLoss.IsContiguous || !TryGetLinearMseShape(x, w, b, y, out int m, out int k, out int n))
             return false;
-        using var bufX = GetOrAllocateBuffer(backend, x);
-        using var bufW = GetOrAllocateBuffer(backend, w);
-        using var bufB = b is not null ? GetOrAllocateBuffer(backend, b) : default;
-        using var bufY = GetOrAllocateBuffer(backend, y);
-        using var bufG = GetOrAllocateBuffer(backend, gradLoss);
+        using var bufX = new QueuedLease(backend, GetOrAllocateBuffer(backend, x));
+        using var bufW = new QueuedLease(backend, GetOrAllocateBuffer(backend, w));
+        using var bufB = new QueuedLease(backend, b is not null ? GetOrAllocateBuffer(backend, b) : default);
+        using var bufY = new QueuedLease(backend, GetOrAllocateBuffer(backend, y));
+        using var bufG = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradLoss));
         var bufDx = AllocateFullyWrittenOutputBuffer(backend, m * k);
-        var bufDw = AllocateFullyWrittenOutputBuffer(backend, k * n);
-        var bufDb = b is not null ? AllocateFullyWrittenOutputBuffer(backend, n) : default;
-        if (!head.TryLinearMseLossBackward(bufX.Buffer, bufW.Buffer, b is not null ? bufB.Buffer : null, bufY.Buffer,
-                bufG.Buffer, bufDx.Buffer, bufDw.Buffer, b is not null ? bufDb.Buffer : null, m, k, n))
+        OwnedBuffer bufDw = default, bufDb = default;
+        try
         {
-            bufDx.Dispose();
-            bufDw.Dispose();
-            bufDb.Dispose();
-            return false;
+            bufDw = AllocateFullyWrittenOutputBuffer(backend, k * n);
+            if (b is not null) bufDb = AllocateFullyWrittenOutputBuffer(backend, n);
+            if (!head.TryLinearMseLossBackward(bufX.Buffer, bufW.Buffer, b is not null ? bufB.Buffer : null, bufY.Buffer,
+                    bufG.Buffer, bufDx.Buffer, bufDw.Buffer, b is not null ? bufDb.Buffer : null, m, k, n))
+                return false;
+            gradX = DeferTensorResult<T>(backend, bufDx.Buffer, m * k, x.Shape.ToArray());
+            bufDx.RelinquishOwnership();
+            gradW = DeferTensorResult<T>(backend, bufDw.Buffer, k * n, w.Shape.ToArray());
+            bufDw.RelinquishOwnership();
+            if (b is not null)
+            {
+                gradB = DeferTensorResult<T>(backend, bufDb.Buffer, n, b.Shape.ToArray());
+                bufDb.RelinquishOwnership();
+            }
+            return true;
         }
-        gradX = DeferTensorResult<T>(backend, bufDx.Buffer, m * k, x.Shape.ToArray());
-        gradW = DeferTensorResult<T>(backend, bufDw.Buffer, k * n, w.Shape.ToArray());
-        if (b is not null) gradB = DeferTensorResult<T>(backend, bufDb.Buffer, n, b.Shape.ToArray());
-        return true;
+        finally
+        {
+            bufDx.DisposeAfterQueuedUse(backend);
+            bufDw.DisposeAfterQueuedUse(backend);
+            bufDb.DisposeAfterQueuedUse(backend);
+        }
     }
 }

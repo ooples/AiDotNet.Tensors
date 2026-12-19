@@ -54,10 +54,10 @@ public partial class DirectGpuTensorEngine : IConvShortcutPairEngine
         int k3 = kernel3._shape[0], k1 = kernel1._shape[0], outH = gradOutput3._shape[2], outW = gradOutput3._shape[3];
         try
         {
-            using var dy3 = GetOrAllocateBuffer(backend, gradOutput3);
-            using var w3 = GetOrAllocateBuffer(backend, kernel3);
-            using var dy1 = GetOrAllocateBuffer(backend, gradOutput1);
-            using var w1 = GetOrAllocateBuffer(backend, kernel1);
+            using var dy3 = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput3));
+            using var w3 = new QueuedLease(backend, GetOrAllocateBuffer(backend, kernel3));
+            using var dy1 = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput1));
+            using var w1 = new QueuedLease(backend, GetOrAllocateBuffer(backend, kernel1));
             return DispatchDeferredGpuOp<float>(backend, batch * inC * inH * inW, inputShape, output =>
             {
                 if (!pair.TryConv2DBackwardInputShortcutPair(dy3.Buffer, w3.Buffer, dy1.Buffer, w1.Buffer, output, batch, inC,
@@ -68,6 +68,7 @@ public partial class DirectGpuTensorEngine : IConvShortcutPairEngine
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("Conv2DBackwardInputShortcutPair", capabilityGap);
             return null;
         }

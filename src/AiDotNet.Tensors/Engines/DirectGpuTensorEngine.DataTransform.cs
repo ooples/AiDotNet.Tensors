@@ -36,7 +36,18 @@ public partial class DirectGpuTensorEngine
 
     /// <summary>A float32 host result uploaded once and returned device-resident.</summary>
     private Tensor<T> UploadResult<T>(IDirectGpuBackend backend, float[] values, int[] shape)
-        => DeferTensorResult<T>(backend, backend.AllocateBuffer(values), values.Length, (int[])shape.Clone());
+    {
+        var buffer = backend.AllocateBuffer(values);
+        try
+        {
+            return DeferTensorResult<T>(backend, buffer, values.Length, (int[])shape.Clone());
+        }
+        catch
+        {
+            DisposeBufferAfterQueuedUse(backend, buffer);
+            throw;
+        }
+    }
 
     private static float[] ToSingles(double[] values)
     {
@@ -104,10 +115,10 @@ public partial class DirectGpuTensorEngine
             return base.TensorTruncatedNormalFromRng<T>(generator, shape, variant, mean, stdDev, low, high);
 
         var pairs = DrawBoxMullerUniforms(generator, variant, count);
-        var uv = new OwnedBuffer(backend.AllocateBuffer(BoxMullerRadii(pairs)), ownsBuffer: true);
+        using var uv = new QueuedLease(backend, new OwnedBuffer(backend.AllocateBuffer(BoxMullerRadii(pairs)), ownsBuffer: true));
+        var output = AllocateFullyWrittenOutputBuffer(backend, count);
         try
         {
-            using var output = AllocateFullyWrittenOutputBuffer(backend, count);
             bool clamp = !(double.IsNegativeInfinity(low) && double.IsPositiveInfinity(high));
             if (!transforms.TryBoxMuller(uv.Buffer, output.Buffer, count, variant.Branch, (float)mean, (float)stdDev, clamp,
                     (float)low, (float)high))
@@ -121,7 +132,7 @@ public partial class DirectGpuTensorEngine
         }
         finally
         {
-            uv.DisposeAfterQueuedUse(backend);
+            output.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -206,10 +217,10 @@ public partial class DirectGpuTensorEngine
         IGpuBuffer? thresholds, float threshold, bool above, float onSuccess, float otherwise, int[] shape)
     {
         int count = draws.Length;
-        var uv = new OwnedBuffer(backend.AllocateBuffer(SplitDraws(draws)), ownsBuffer: true);
+        using var uv = new QueuedLease(backend, new OwnedBuffer(backend.AllocateBuffer(SplitDraws(draws)), ownsBuffer: true));
+        var output = AllocateFullyWrittenOutputBuffer(backend, count);
         try
         {
-            using var output = AllocateFullyWrittenOutputBuffer(backend, count);
             if (!transforms.TryUniformThreshold(uv.Buffer, thresholds, output.Buffer, count, above, threshold, onSuccess, otherwise))
                 return null;
             var result = DeferTensorResult<T>(backend, output.Buffer, count, (int[])shape.Clone());
@@ -218,7 +229,7 @@ public partial class DirectGpuTensorEngine
         }
         finally
         {
-            uv.DisposeAfterQueuedUse(backend);
+            output.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -353,10 +364,10 @@ public partial class DirectGpuTensorEngine
 
         int count = ids.Length * rowSize;
         using var tableBuffer = new QueuedLease(backend, GetOrAllocateBuffer(backend, table));
-        var idBuffer = new OwnedBuffer(backend.AllocateBuffer(deviceIds), ownsBuffer: true);
+        using var idBuffer = new QueuedLease(backend, new OwnedBuffer(backend.AllocateBuffer(deviceIds), ownsBuffer: true));
+        var output = AllocateFullyWrittenOutputBuffer(backend, count);
         try
         {
-            using var output = AllocateFullyWrittenOutputBuffer(backend, count);
             if (!transforms.TryGatherRows(tableBuffer.Buffer, idBuffer.Buffer, output.Buffer, ids.Length, rowSize))
             {
                 GpuLaunchProbe.OnFallback("GatherRows", null);
@@ -369,7 +380,7 @@ public partial class DirectGpuTensorEngine
         }
         finally
         {
-            idBuffer.DisposeAfterQueuedUse(backend);
+            output.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -455,20 +466,32 @@ public partial class DirectGpuTensorEngine
         using var xB = new QueuedLease(backend, GetOrAllocateBuffer(backend, x));
         using var bB = new QueuedLease(backend, GetOrAllocateBuffer(backend, b));
         using var aB = new QueuedLease(backend, GetOrAllocateBuffer(backend, a));
-        using var ziB = zi is not null && order > 1 ? GetOrAllocateBuffer(backend, zi) : (OwnedBuffer?)null;
-        using var work = new QueuedLease(backend, AllocateTransientScratch(backend, Math.Max(1, signals * (order - 1)), fullyWritten: true));
-        using var yB = AllocateFullyWrittenOutputBuffer(backend, signals * length);
-        float bound = double.IsPositiveInfinity(maxAbs) ? float.PositiveInfinity : (float)maxAbs;
-        if (!transforms.TryLinearFilter(xB.Buffer, bB.Buffer, aB.Buffer, ziB?.Buffer, yB.Buffer, work.Buffer, signals, length,
-                b.Length, a.Length, guard, bound))
+        bool hasZi = false;
+        var ziOwned = default(OwnedBuffer);
+        if (zi is not null && order > 1)
         {
-            GpuLaunchProbe.OnFallback("LinearFilter", null);
-            return null;
+            ziOwned = GetOrAllocateBuffer(backend, zi);
+            hasZi = true;
         }
-        var result = DeferTensorResult<T>(backend, yB.Buffer, signals * length, (int[])x._shape.Clone());
-        yB.RelinquishOwnership();
-        // The optional zi upload is read by the queued filter too: released in queue order.
-        ziB?.DisposeAfterQueuedUse(backend);
-        return result;
+        using var ziB = new QueuedLease(backend, ziOwned);
+        using var work = new QueuedLease(backend, AllocateTransientScratch(backend, Math.Max(1, signals * (order - 1)), fullyWritten: true));
+        var yB = AllocateFullyWrittenOutputBuffer(backend, signals * length);
+        try
+        {
+            float bound = double.IsPositiveInfinity(maxAbs) ? float.PositiveInfinity : (float)maxAbs;
+            if (!transforms.TryLinearFilter(xB.Buffer, bB.Buffer, aB.Buffer, hasZi ? ziB.Buffer : null, yB.Buffer, work.Buffer, signals, length,
+                    b.Length, a.Length, guard, bound))
+            {
+                GpuLaunchProbe.OnFallback("LinearFilter", null);
+                return null;
+            }
+            var result = DeferTensorResult<T>(backend, yB.Buffer, signals * length, (int[])x._shape.Clone());
+            yB.RelinquishOwnership();
+            return result;
+        }
+        finally
+        {
+            yB.DisposeAfterQueuedUse(backend);
+        }
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -101,11 +102,14 @@ public partial class CpuEngine
                 decay.GetDataArray()!, output.GetDataArray()!, batch, seqLen, recDim);
         }
 
-        DifferentiableOps.RecordIfActive<T>(
-            "RgLruScan", output,
-            new[] { value, recGate, inpGate, decay },
-            RgLruScanBackward<T>,
-            savedState: null);
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            DifferentiableOps.RecordIfActive<T>(
+                "RgLruScan", output,
+                new[] { value, recGate, inpGate, decay },
+                RgLruScanBackward<T>,
+                savedState: null);
+        }
 
         return output;
     }
@@ -119,7 +123,10 @@ public partial class CpuEngine
         double[] V, double[] R, double[] I, double[] decay, double[] outp,
         int batch, int seqLen, int recDim)
     {
-        var baseDecay = new double[recDim];
+        var pool = ArrayPool<double>.Shared;
+        var baseDecay = pool.Rent(recDim);
+        try
+        {
         for (int c = 0; c < recDim; c++) baseDecay[c] = SigD(-decay[c]);
 
         // Each recurrent channel c evolves an independent scalar state, so c is parallelizable; keep b
@@ -147,6 +154,11 @@ public partial class CpuEngine
                 }
             });
         }
+        }
+        finally
+        {
+            pool.Return(baseDecay);
+        }
     }
 
     /// <summary>
@@ -161,10 +173,13 @@ public partial class CpuEngine
         double[] dV, double[] dR, double[] dI, double[] dDecay,
         int batch, int seqLen, int recDim)
     {
-        var baseDecay = new double[recDim];
+        var pool = ArrayPool<double>.Shared;
+        var baseDecay = pool.Rent(recDim);
+        var dBase = pool.Rent(recDim); // [recDim], one slot per channel — disjoint across c-threads
+        try
+        {
         for (int c = 0; c < recDim; c++) baseDecay[c] = SigD(-decay[c]);
-
-        var dBase = new double[recDim]; // [recDim], one slot per channel — disjoint across c-threads
+        Array.Clear(dBase, 0, recDim);
 
         // Parallelize over channel c (independent scalar recurrence); keep b outer so dBase accumulates
         // across batch serially. Each c owns a private scalar state + a private seqLen trajectory.
@@ -173,7 +188,9 @@ public partial class CpuEngine
             int bb = b;
             CpuParallelSettings.ParallelForChunks(recDim, RgLruChannelGrain, [MethodImpl(Hot)] (cStart, cCount) =>
             {
-                var hTrajC = new double[seqLen]; // this channel's post-update state over time
+                var hTrajC = pool.Rent(seqLen); // this channel's post-update state over time
+                try
+                {
                 int cEnd = cStart + cCount;
                 for (int c = cStart; c < cEnd; c++)
                 {
@@ -239,12 +256,23 @@ public partial class CpuEngine
                         dHc = dh * a;
                     }
                 }
+                }
+                finally
+                {
+                    pool.Return(hTrajC);
+                }
             });
         }
 
         // base = sigmoid(-decay): d(base)/d(decay) = -base*(1-base).
         for (int c = 0; c < recDim; c++)
             dDecay[c] += dBase[c] * (-baseDecay[c] * (1.0 - baseDecay[c]));
+        }
+        finally
+        {
+            pool.Return(baseDecay);
+            pool.Return(dBase);
+        }
     }
 
     // ── Generic-T path ───────────────────────────────────────────────────────────────────
@@ -252,8 +280,12 @@ public partial class CpuEngine
         T[] V, T[] R, T[] I, T[] decay, T[] outp, int batch, int seqLen, int recDim)
     {
         var ops = MathHelper.GetNumericOperations<T>();
+        var pool = ArrayPool<T>.Shared;
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         T one = ops.One, zero = ops.Zero;
-        var baseDecay = new T[recDim];
+        var baseDecay = pool.Rent(recDim);
+        try
+        {
         for (int c = 0; c < recDim; c++) baseDecay[c] = SigGeneric(ops, ops.Negate(decay[c]));
 
         // Channel-parallel with b outer; per-channel local scalar state. See RgLruForwardDouble.
@@ -279,6 +311,11 @@ public partial class CpuEngine
                 }
             });
         }
+        }
+        finally
+        {
+            pool.Return(baseDecay, clear);
+        }
     }
 
     private static void RgLruBackwardGeneric<T>(
@@ -288,12 +325,15 @@ public partial class CpuEngine
         var ops = MathHelper.GetNumericOperations<T>();
         T one = ops.One, zero = ops.Zero;
         T tiny = ops.FromDouble(1e-12);
+        var pool = ArrayPool<T>.Shared;
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         T clipHi = ops.FromDouble(SqrtDerivativeClip);
         T clipLo = ops.FromDouble(-SqrtDerivativeClip);
-        var baseDecay = new T[recDim];
+        var baseDecay = pool.Rent(recDim);
+        var dBase = pool.Rent(recDim);
+        try
+        {
         for (int c = 0; c < recDim; c++) baseDecay[c] = SigGeneric(ops, ops.Negate(decay[c]));
-
-        var dBase = new T[recDim];
         for (int c = 0; c < recDim; c++) dBase[c] = zero;
 
         // Channel-parallel with b outer; per-channel local scalar state + private trajectory. See double.
@@ -302,7 +342,9 @@ public partial class CpuEngine
             int bb = b;
             CpuParallelSettings.ParallelForChunks(recDim, RgLruChannelGrain, (cStart, cCount) =>
             {
-                var hTrajC = new T[seqLen];
+                var hTrajC = pool.Rent(seqLen);
+                try
+                {
                 int cEnd = cStart + cCount;
                 for (int c = cStart; c < cEnd; c++)
                 {
@@ -351,12 +393,23 @@ public partial class CpuEngine
                         dHc = ops.Multiply(dh, a);
                     }
                 }
+                }
+                finally
+                {
+                    pool.Return(hTrajC, clear);
+                }
             });
         }
 
         for (int c = 0; c < recDim; c++)
             dDecay[c] = ops.Add(dDecay[c],
                 ops.Multiply(dBase[c], ops.Negate(ops.Multiply(baseDecay[c], ops.Subtract(one, baseDecay[c])))));
+        }
+        finally
+        {
+            pool.Return(baseDecay, clear);
+            pool.Return(dBase, clear);
+        }
     }
 
     private static void RgLruScanBackward<T>(

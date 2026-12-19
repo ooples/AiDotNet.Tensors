@@ -1,3 +1,4 @@
+using System;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -19,19 +20,28 @@ public partial class DirectGpuTensorEngine
             || backend is not IGroupedGemmBackend grouped || m == 0 || n == 0 || k == 0)
             return base.GroupedRowsMatMul(a, b, ends, transposeB, bias);
 
-        using var aB = GetOrAllocateBuffer(backend, a);
-        using var bB = GetWeightBufferPreferResident(backend, b, PersistentTensorRole.Weights);
-        using var biasB = bias is null ? (OwnedBuffer?)null : GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
-        using var yB = AllocateFullyWrittenOutputBuffer(backend, m * n);
-        if (!grouped.TryGroupedRowsGemm(aB.Buffer, bB.Buffer, yB.Buffer, ends, m, n, k, transposeB, biasB?.Buffer, bias?.Rank == 2))
+        using var aB = new QueuedLease(backend, GetOrAllocateBuffer(backend, a));
+        using var bB = new QueuedLease(backend, GetWeightBufferPreferResident(backend, b, PersistentTensorRole.Weights));
+        using var biasB = new QueuedLease(backend, bias is null ? default : GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases));
+        var yB = AllocateFullyWrittenOutputBuffer(backend, m * n);
+        try
         {
-            GpuLaunchProbe.OnFallback("GroupedRowsMatMul", null);
-            return base.GroupedRowsMatMul(a, b, ends, transposeB, bias);
+            if (!grouped.TryGroupedRowsGemm(aB.Buffer, bB.Buffer, yB.Buffer, ends, m, n, k, transposeB, bias is null ? null : biasB.Buffer, bias?.Rank == 2))
+            {
+                GpuLaunchProbe.OnFallback("GroupedRowsMatMul", null);
+                if (ThrowOnGpuKernelFallback)
+                    throw new NotSupportedException("GroupedRowsMatMul");
+                return base.GroupedRowsMatMul(a, b, ends, transposeB, bias);
+            }
+            var result = DeferTensorResult<T>(backend, yB.Buffer, m * n, new[] { m, n });
+            yB.RelinquishOwnership();
+            RecordGroupedRows(result, a, b, bias, ends, transposeB);
+            return result;
         }
-        var result = DeferTensorResult<T>(backend, yB.Buffer, m * n, new[] { m, n });
-        yB.RelinquishOwnership();
-        RecordGroupedRows(result, a, b, bias, ends, transposeB);
-        return result;
+        finally
+        {
+            yB.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>The per-group weight gradient on the device; falls back to the CPU op (and logs it) only if the backend refuses the shape.</summary>
@@ -43,17 +53,26 @@ public partial class DirectGpuTensorEngine
             || g == 0 || m == 0 || k == 0 || n == 0)
             return base.GroupedRowsWeightGrad(a, c, ends);
 
-        using var aB = GetOrAllocateBuffer(backend, a);
-        using var cB = GetOrAllocateBuffer(backend, c);
-        using var wB = AllocateFullyWrittenOutputBuffer(backend, g * k * n);
-        if (!grouped.TryGroupedRowsWeightGrad(aB.Buffer, cB.Buffer, wB.Buffer, ends, m, k, n))
+        using var aB = new QueuedLease(backend, GetOrAllocateBuffer(backend, a));
+        using var cB = new QueuedLease(backend, GetOrAllocateBuffer(backend, c));
+        var wB = AllocateFullyWrittenOutputBuffer(backend, g * k * n);
+        try
         {
-            GpuLaunchProbe.OnFallback("GroupedRowsWeightGrad", null);
-            return base.GroupedRowsWeightGrad(a, c, ends);
+            if (!grouped.TryGroupedRowsWeightGrad(aB.Buffer, cB.Buffer, wB.Buffer, ends, m, k, n))
+            {
+                GpuLaunchProbe.OnFallback("GroupedRowsWeightGrad", null);
+                if (ThrowOnGpuKernelFallback)
+                    throw new NotSupportedException("GroupedRowsWeightGrad");
+                return base.GroupedRowsWeightGrad(a, c, ends);
+            }
+            var result = DeferTensorResult<T>(backend, wB.Buffer, g * k * n, new[] { g, k, n });
+            wB.RelinquishOwnership();
+            RecordGroupedWeightGrad(result, a, c, ends);
+            return result;
         }
-        var result = DeferTensorResult<T>(backend, wB.Buffer, g * k * n, new[] { g, k, n });
-        wB.RelinquishOwnership();
-        RecordGroupedWeightGrad(result, a, c, ends);
-        return result;
+        finally
+        {
+            wB.DisposeAfterQueuedUse(backend);
+        }
     }
 }

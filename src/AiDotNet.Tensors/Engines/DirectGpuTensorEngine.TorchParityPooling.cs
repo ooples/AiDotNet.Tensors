@@ -57,15 +57,25 @@ public partial class DirectGpuTensorEngine
         // The zero pad contributes 0^p, which is 0 only for p > 0; other powers (and invalid arguments) take the CPU path.
         if (input is not null && power > 0 && !double.IsInfinity(power) && kernelSize is { Length: > 0 }
             && (stride is null || stride.Length == kernelSize.Length)
-            && kernelSize.All(k => k > 0) && (stride ?? kernelSize).All(s => s > 0)
             && input.Rank >= kernelSize.Length + 1)
         {
             int dims = kernelSize.Length;
             var steps = stride ?? kernelSize;
-            var spatial = input._shape.Skip(input.Rank - dims).ToArray();
-            if (Enumerable.Range(0, dims).All(d => kernelSize[d] <= spatial[d]))
+            int prefix = input.Rank - dims;
+            bool valid = true;
+            for (int d = 0; d < dims; d++)
             {
-                var outSize = spatial.Select((n, d) => (n - kernelSize[d]) / steps[d] + 1).ToArray();
+                if (kernelSize[d] <= 0 || steps[d] <= 0 || kernelSize[d] > input._shape[prefix + d])
+                {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid)
+            {
+                var outSize = new int[dims];
+                for (int d = 0; d < dims; d++)
+                    outSize[d] = (input._shape[prefix + d] - kernelSize[d]) / steps[d] + 1;
                 var plan = new PoolPlan(outSize, (_, d, o) => new PoolWindow(o * steps[d], kernelSize[d]));
                 if (WindowSumOnDevice(input, plan, "TensorLpPool", power) is { } onDevice) return onDevice;
             }
@@ -104,39 +114,57 @@ public partial class DirectGpuTensorEngine
         try
         {
             var table = WindowTapTable(x, plan, out int planeSize);
-            int dims = plan.OutputSize.Length, n = table.Length, width = 0;
-            int outPlane = plan.OutputSize.Aggregate(1, (a, b) => a * b);
+            int dims = plan.OutputSize.Length, n = table.Length, width = 0, minWidth = int.MaxValue;
+            int outPlane = 1;
+            for (int d = 0; d < dims; d++) outPlane *= plan.OutputSize[d];
             foreach (var taps in table)
             {
                 if (taps.Count == 0) return null;
-                width = Math.Max(width, taps.Count);
+                if (taps.Count > width) width = taps.Count;
+                if (taps.Count < minWidth) minWidth = taps.Count;
             }
+            bool uniformWidth = minWidth == width;
             int zero = x.Length;
             var flat = new int[n * width];
-            var inverseCount = new T[n];
             var ops = MathHelper.GetNumericOperations<T>();
+            bool needPerWindowInverse = !power.HasValue && !uniformWidth;
+            var inverseCount = needPerWindowInverse ? new T[n] : null;
             for (int o = 0; o < n; o++)
             {
                 int planeBase = o / outPlane * planeSize;
                 var taps = table[o];
-                for (int j = 0; j < width; j++) flat[o * width + j] = j < taps.Count ? planeBase + taps[j] : zero;
-                inverseCount[o] = ops.FromDouble(1.0 / taps.Count);
+                int rowOffset = o * width;
+                int count = taps.Count;
+                for (int j = 0; j < count; j++) flat[rowOffset + j] = planeBase + taps[j];
+                for (int j = count; j < width; j++) flat[rowOffset + j] = zero;
+                if (inverseCount is not null) inverseCount[o] = ops.FromDouble(1.0 / count);
             }
-            var padded = TensorConcatenate(new[] { Reshape(x, new[] { x.Length }), new Tensor<T>(new[] { 1 }) }, 0);
-            var gathered = Reshape(TensorTake(padded, new Tensor<int>(flat, new[] { n * width })), new[] { n, width });
+            var flatInput = Reshape(x, new[] { x.Length });
+            var source = uniformWidth
+                ? flatInput
+                : TensorConcatenate(new[] { flatInput, new Tensor<T>(new[] { 1 }) }, 0);
+            var gathered = Reshape(TensorTake(source, new Tensor<int>(flat, new[] { n * width })), new[] { n, width });
             // TensorPow through IEngine: the device kernel is an explicit interface member; the class-level overload is
             // the host CpuEngine loop, which downloaded the gathered windows and the sums.
             IEngine engine = this;
             if (power is double p) gathered = engine.TensorPow(gathered, ops.FromDouble(p));
             var sums = ReduceSum(gathered, new[] { 1 }, keepDims: false);
-            var reduced = power is double q
-                ? engine.TensorPow(sums, ops.FromDouble(1.0 / q))
-                : TensorMultiply(sums, new Tensor<T>(inverseCount, new[] { n }));
-            var outShape = x._shape.Take(x.Rank - dims).Concat(plan.OutputSize).ToArray();
+            Tensor<T> reduced;
+            if (power is double q)
+                reduced = engine.TensorPow(sums, ops.FromDouble(1.0 / q));
+            else if (inverseCount is not null)
+                reduced = TensorMultiply(sums, new Tensor<T>(inverseCount, new[] { n }));
+            else
+                reduced = TensorMultiplyScalar(sums, ops.FromDouble(1.0 / width));
+            int prefix = x.Rank - dims;
+            var outShape = new int[prefix + dims];
+            Array.Copy(x._shape, 0, outShape, 0, prefix);
+            Array.Copy(plan.OutputSize, 0, outShape, prefix, dims);
             return Reshape(reduced, outShape);
         }
         catch (NotSupportedException ex) {
             GpuLaunchProbe.OnFallback(opName, ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
     }

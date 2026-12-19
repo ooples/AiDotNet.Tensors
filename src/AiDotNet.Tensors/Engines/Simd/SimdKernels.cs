@@ -2376,12 +2376,70 @@ namespace AiDotNet.Tensors.Engines.Simd
 #endif
         }
 
-        /// <summary>Divides each element by a scalar: result[i] = a[i] / scalar.</summary>
+        /// <summary>Divides each element by a scalar: result[i] = a[i] / scalar, correctly rounded.</summary>
+        /// <remarks>
+        /// True IEEE division on every path (as PyTorch's <c>div</c>). Multiplying by the rounded reciprocal
+        /// <c>1 / scalar</c> is up to 1 ulp off: 0.3f * (1 / 3f) is not 0.3f / 3f.
+        /// </remarks>
         [MethodImpl(HotInline)]
         public static void DivideScalar(ReadOnlySpan<float> a, float scalar, Span<float> result)
         {
-            // Multiply by reciprocal for better performance
-            MultiplyScalar(a, 1.0f / scalar, result);
+            if (a.Length != result.Length)
+            {
+                throw new ArgumentException("Input and output spans must have the same length.");
+            }
+
+#if NET5_0_OR_GREATER
+            int length = result.Length;
+            int i = 0;
+
+            if (Avx.IsSupported && length >= 32)
+            {
+                var vs = Vector256.Create(scalar);
+                int simdLength = length & ~31;
+                for (; i < simdLength; i += 32)
+                {
+                    WriteVector256(result, i, Avx.Divide(ReadVector256(a, i), vs));
+                    WriteVector256(result, i + 8, Avx.Divide(ReadVector256(a, i + 8), vs));
+                    WriteVector256(result, i + 16, Avx.Divide(ReadVector256(a, i + 16), vs));
+                    WriteVector256(result, i + 24, Avx.Divide(ReadVector256(a, i + 24), vs));
+                }
+            }
+            if (Avx.IsSupported && length - i >= 8)
+            {
+                var vs = Vector256.Create(scalar);
+                int simdLength = i + ((length - i) & ~7);
+                for (; i < simdLength; i += 8)
+                {
+                    WriteVector256(result, i, Avx.Divide(ReadVector256(a, i), vs));
+                }
+            }
+            else if (Sse.IsSupported && length - i >= 4)
+            {
+                var vs = Vector128.Create(scalar);
+                int simdLength = i + ((length - i) & ~3);
+                for (; i < simdLength; i += 4)
+                {
+                    WriteVector128(result, i, Sse.Divide(ReadVector128(a, i), vs));
+                }
+            }
+            else if (AdvSimd.Arm64.IsSupported && length - i >= 4)
+            {
+                var vs = Vector128.Create(scalar);
+                int simdLength = i + ((length - i) & ~3);
+                for (; i < simdLength; i += 4)
+                {
+                    WriteVector128(result, i, AdvSimd.Arm64.Divide(ReadVector128(a, i), vs));
+                }
+            }
+
+            for (; i < length; i++)
+            {
+                result[i] = a[i] / scalar;
+            }
+#else
+            SystemNumericsVectorBridge.DivideScalar(a, scalar, result);
+#endif
         }
 
         /// <summary>Subtracts a scalar from each element: result[i] = a[i] - scalar.</summary>
@@ -5868,11 +5926,64 @@ namespace AiDotNet.Tensors.Engines.Simd
             }
         }
 
-        /// <summary>Divides each double element by a scalar.</summary>
+        /// <summary>Divides each double element by a scalar, correctly rounded (true IEEE division on every path).</summary>
         [MethodImpl(HotInline)]
         public static void DivideScalar(ReadOnlySpan<double> a, double scalar, Span<double> result)
         {
-            MultiplyScalar(a, 1.0 / scalar, result);
+            if (a.Length != result.Length)
+                throw new ArgumentException("Input and output spans must have the same length.");
+
+#if NET5_0_OR_GREATER
+            int length = result.Length;
+            int i = 0;
+
+            if (Avx.IsSupported && length >= 16)
+            {
+                var vs = Vector256.Create(scalar);
+                int simdLength = length & ~15;
+                for (; i < simdLength; i += 16)
+                {
+                    WriteVector256Double(result, i, Avx.Divide(ReadVector256Double(a, i), vs));
+                    WriteVector256Double(result, i + 4, Avx.Divide(ReadVector256Double(a, i + 4), vs));
+                    WriteVector256Double(result, i + 8, Avx.Divide(ReadVector256Double(a, i + 8), vs));
+                    WriteVector256Double(result, i + 12, Avx.Divide(ReadVector256Double(a, i + 12), vs));
+                }
+            }
+            if (Avx.IsSupported && length - i >= 4)
+            {
+                var vs = Vector256.Create(scalar);
+                int simdLength = i + ((length - i) & ~3);
+                for (; i < simdLength; i += 4)
+                {
+                    WriteVector256Double(result, i, Avx.Divide(ReadVector256Double(a, i), vs));
+                }
+            }
+            else if (Sse2.IsSupported && length - i >= 2)
+            {
+                var vs = Vector128.Create(scalar);
+                int simdLength = i + ((length - i) & ~1);
+                for (; i < simdLength; i += 2)
+                {
+                    WriteVector128Double(result, i, Sse2.Divide(ReadVector128Double(a, i), vs));
+                }
+            }
+            else if (AdvSimd.Arm64.IsSupported && length - i >= 2)
+            {
+                var vs = Vector128.Create(scalar);
+                int simdLength = i + ((length - i) & ~1);
+                for (; i < simdLength; i += 2)
+                {
+                    WriteVector128Double(result, i, AdvSimd.Arm64.Divide(ReadVector128Double(a, i), vs));
+                }
+            }
+
+            for (; i < length; i++)
+            {
+                result[i] = a[i] / scalar;
+            }
+#else
+            SystemNumericsVectorBridge.DivideScalar(a, scalar, result);
+#endif
         }
 
         /// <summary>Subtracts a scalar from each double element.</summary>
@@ -9774,7 +9885,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         internal const int FixedTreeSegment = 1 << 16;
 
         [MethodImpl(HotInline)]
-        private static unsafe double FixedTreeBlock([ReadOnlyOperand] float* data, int length)
+        internal static unsafe double FixedTreeBlock([ReadOnlyOperand] float* data, int length)
         {
 #if NET5_0_OR_GREATER
             if (Avx.IsSupported) return FixedTreeBlockAvx(data, length);
