@@ -100,21 +100,34 @@ namespace AiDotNet.Tensors.Ann
             _trained = true;
         }
 
+        /// <summary>Test hook: makes the next <see cref="Add"/> fail after its storage work and before it commits.</summary>
+        internal bool FailNextAddBeforeCommitForTesting { get; set; }
+
         /// <summary>Adds one vector (must already be trained for IVF/PQ/IVFPQ).</summary>
+        /// <remarks>
+        /// Every fallible step (list-capacity reservation, storage growth, coarse assignment, PQ encoding)
+        /// runs before any metadata changes. Vector and code slots at index <c>Count</c> are invisible until
+        /// <c>_count</c> advances, so a failed add leaves ids, list assignments, storage and count consistent.
+        /// </remarks>
         public void Add(long id, float[] vector)
         {
+            if (vector is null) throw new ArgumentNullException(nameof(vector));
             if (vector.Length != _dim) throw new ArgumentException("dim mismatch", nameof(vector));
             if (!_trained) throw new InvalidOperationException("Index must be trained before Add.");
-            _ids.Add(id);
 
+            bool usesLists = _type == AnnIndexType.Ivf || _type == AnnIndexType.IvfPq;
+            ReserveOneMore(_ids);
+            if (usesLists) ReserveOneMore(_listOf);
+
+            int list = -1;
             if (_type == AnnIndexType.Flat)
             {
                 AppendFlatVector(vector);
             }
             else if (_type == AnnIndexType.Ivf)
             {
+                list = NearestCoarse(vector);
                 AppendFlatVector(vector);
-                _listOf.Add(NearestCoarse(vector));
             }
             else if (_type == AnnIndexType.Pq)
             {
@@ -122,8 +135,7 @@ namespace AiDotNet.Tensors.Ann
             }
             else // IVFPQ
             {
-                int list = NearestCoarse(vector);
-                _listOf.Add(list);
+                list = NearestCoarse(vector);
                 float[] coarse = _coarse ?? throw new InvalidOperationException("Coarse quantizer not initialized.");
                 var residual = ArrayPool<float>.Shared.Rent(_dim);
                 try
@@ -136,15 +148,33 @@ namespace AiDotNet.Tensors.Ann
                     ArrayPool<float>.Shared.Return(residual);
                 }
             }
+
+            if (FailNextAddBeforeCommitForTesting)
+            {
+                FailNextAddBeforeCommitForTesting = false;
+                throw new InvalidOperationException("Injected AnnIndex.Add failure before commit.");
+            }
+
+            // Commit: capacity was reserved above, so these cannot allocate or fail.
+            _ids.Add(id);
+            if (usesLists) _listOf.Add(list);
             _count++;
+        }
+
+        private static void ReserveOneMore<TItem>(List<TItem> list)
+        {
+            if (list.Count < list.Capacity) return;
+            int grown = list.Capacity == 0 ? 4 : (int)Math.Min(int.MaxValue - 64, (long)list.Capacity * 2);
+            list.Capacity = Math.Max(grown, checked(list.Count + 1));
         }
 
         private void AppendFlatVector(float[] vector)
         {
-            int required = (_count + 1) * _dim;
+            int required = checked((_count + 1) * _dim);
             if (_flatBuffer is null || _flatBuffer.Length < required)
             {
-                int newCap = Math.Max(required, Math.Max(_dim * 16, (_flatBuffer?.Length ?? 0) * 2));
+                long preferred = Math.Max((long)_dim * 16, (long)(_flatBuffer?.Length ?? 0) * 2);
+                int newCap = (int)Math.Max(required, Math.Min(preferred, int.MaxValue - 64));
                 var grown = new float[newCap];
                 if (_flatBuffer is not null) Array.Copy(_flatBuffer, grown, _count * _dim);
                 _flatBuffer = grown;
@@ -482,10 +512,10 @@ namespace AiDotNet.Tensors.Ann
         private void EncodeAndAppendPq(float[] vector)
         {
             float[] codebooks = _pqCodebooks ?? throw new InvalidOperationException("PQ codebooks not initialized.");
-            int newLen = (_count + 1) * _m;
+            int newLen = checked((_count + 1) * _m);
             if (_codes == null || _codes.Length < newLen)
             {
-                var grown = new byte[Math.Max(newLen, (_codes?.Length ?? 0) * 2)];
+                var grown = new byte[(int)Math.Max(newLen, Math.Min((long)(_codes?.Length ?? 0) * 2, int.MaxValue - 64))];
                 if (_codes != null) Array.Copy(_codes, grown, _count * _m);
                 _codes = grown;
             }

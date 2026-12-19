@@ -45,6 +45,18 @@ public static class EinsumExecutor
         if (operands.Length != binding.Equation.Operands.Count)
             throw new ArgumentException(
                 $"Expected {binding.Equation.Operands.Count} tensor(s), got {operands.Length}");
+        for (int i = 0; i < operands.Length; i++)
+        {
+            var operand = operands[i] ?? throw new ArgumentNullException(nameof(operands), $"Operand {i} is null.");
+            int[] bound = binding.OperandShapes[i];
+            int[] actual = operand._shape;
+            bool matches = bound.Length == actual.Length;
+            for (int d = 0; matches && d < actual.Length; d++) matches = bound[d] == actual[d];
+            if (!matches)
+                throw new ArgumentException(
+                    $"Operand {i} has shape [{string.Join(", ", actual)}] but the binding was computed for " +
+                    $"[{string.Join(", ", bound)}].", nameof(operands));
+        }
 
         // Half/BFloat16: contract in float32 and round each output once. The generic kernels below accumulate in T,
         // where a Half running sum stops growing at 2048 (PyTorch's einsum contracts half operands in float32 too).
@@ -344,7 +356,14 @@ public static class EinsumExecutor
             using var rLease = result.LeaseWritable();
             var srcStrides = new int[sourceLabels.Length];
             for (int i = 0; i < sourceLabels.Length; i++)
+            {
+                if (sourceShape[i] != 1 && sourceShape[i] != distinctSizes[srcLabelMap[i]])
+                    throw new ArgumentException(
+                        $"Einsum operand axis {i} has extent {sourceShape[i]} but label '{sourceLabels[i]}' is bound to {distinctSizes[srcLabelMap[i]]}.");
                 srcStrides[i] = sourceShape[i] == 1 ? 0 : srcContig._strides[i];
+            }
+            int sLen = sLease.Span.Length;
+            int rLen = rLease.Span.Length;
             var tgtStrides = result._strides;
             var iterFast = new int[distinctSizes.Length];
 
@@ -358,6 +377,8 @@ public static class EinsumExecutor
                     for (int i = 0; i < srcLabelMap.Length; i++) sFlat += iterFast[srcLabelMap[i]] * srcStrides[i];
                     int tFlat = 0;
                     for (int i = 0; i < tgtLabelMap.Length; i++) tFlat += iterFast[tgtLabelMap[i]] * tgtStrides[i];
+                    if ((uint)sFlat >= (uint)sLen || (uint)tFlat >= (uint)rLen)
+                        throw new IndexOutOfRangeException("Einsum index outside the operand or result storage.");
                     Unsafe.Add(ref rRef, tFlat) += Unsafe.Add(ref sRef, sFlat);
                     if (!AdvanceIndex(iterFast, distinctSizes)) break;
                 }
@@ -372,6 +393,8 @@ public static class EinsumExecutor
                     for (int i = 0; i < srcLabelMap.Length; i++) sFlat += iterFast[srcLabelMap[i]] * srcStrides[i];
                     int tFlat = 0;
                     for (int i = 0; i < tgtLabelMap.Length; i++) tFlat += iterFast[tgtLabelMap[i]] * tgtStrides[i];
+                    if ((uint)sFlat >= (uint)sLen || (uint)tFlat >= (uint)rLen)
+                        throw new IndexOutOfRangeException("Einsum index outside the operand or result storage.");
                     Unsafe.Add(ref rRef, tFlat) += Unsafe.Add(ref sRef, sFlat);
                     if (!AdvanceIndex(iterFast, distinctSizes)) break;
                 }
