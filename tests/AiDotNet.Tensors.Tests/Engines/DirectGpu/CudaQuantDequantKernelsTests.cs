@@ -5,6 +5,7 @@
 
 using System;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels;
@@ -177,7 +178,7 @@ public sealed class CudaQuantDequantKernelsTests
         Assert.True(parens == 0, $"Unclosed '(' in {label}.");
     }
 
-    private static float DecodeFp8E4M3(byte raw)
+    internal static float DecodeFp8E4M3(byte raw)
     {
         uint r = raw;
         uint mag = r & 0x7Fu;
@@ -195,4 +196,161 @@ public sealed class CudaQuantDequantKernelsTests
         uint bits = (sign << 31) | ((uint)exp32 << 23) | (m3 << 20);
         return TestHelpers.MathCompat.Int32BitsToSingle((int)bits);
     }
+}
+
+/// <summary>
+/// On-device parity for the quant/dequant and fused causal-conv+SiLU kernels: each backend compiles its own kernel
+/// source and must reproduce the CPU reference bit-for-bit (dequant) or to float tolerance (conv+SiLU). Every lane
+/// that owns a device runs its backend's method (POCL: OpenCl, lavapipe: Vulkan, Dawn: WebGpu, macOS: Metal, CUDA).
+/// </summary>
+[Collection("DirectGpuSerial")]
+public sealed class QuantDequantBackendParityTests
+{
+    private static byte[] RandomBytes(int n, int seed)
+    {
+        var b = new byte[n];
+        new Random(seed).NextBytes(b);
+        return b;
+    }
+
+    private static float[] RandomFloats(int n, int seed, float scale = 1f)
+    {
+        var rng = new Random(seed);
+        var a = new float[n];
+        for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1) * scale;
+        return a;
+    }
+
+    private static void AssertBitsEqual(float[] expected, float[] actual, int count, string what)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            bool bothNaN = float.IsNaN(expected[i]) && float.IsNaN(actual[i]);
+            if (!bothNaN && TestHelpers.MathCompat.SingleToInt32Bits(expected[i]) != TestHelpers.MathCompat.SingleToInt32Bits(actual[i]))
+                Assert.True(false, $"{what}[{i}]: expected {expected[i]:R}, got {actual[i]:R}");
+        }
+    }
+
+    private static void Check(IDirectGpuBackend backend)
+    {
+        // INT4: odd element count (last byte half used), groups that straddle bytes.
+        const int n4 = 77, group = 6;
+        byte[] packed = RandomBytes((n4 + 1) / 2, 41);
+        float[] scales4 = RandomFloats((n4 + group - 1) / group, 42, 0.25f);
+        var expected4 = new float[n4];
+        for (int i = 0; i < n4; i++)
+        {
+            byte b = packed[i >> 1];
+            int nib = (i & 1) != 0 ? (b >> 4) & 0xF : b & 0xF;
+            int q = (nib & 0x7) - (nib & 0x8);
+            expected4[i] = q * scales4[i / group];
+        }
+        using (var w = backend.AllocateByteBuffer(packed.Length))
+        using (var s = backend.AllocateBuffer(scales4))
+        using (var o = backend.AllocateBuffer(n4))
+        {
+            backend.UploadByteBuffer(w, packed);
+            backend.DequantInt4ToFp32(w, s, o, n4, group);
+            AssertBitsEqual(expected4, backend.DownloadBuffer(o), n4, "int4");
+        }
+
+        // FP8 E4M3: every byte value (subnormals, ±0, max, NaN) across partial 2D scale blocks.
+        const int rows = 16, cols = 19, blockRows = 5, blockCols = 7;
+        var fp8 = new byte[rows * cols];
+        for (int i = 0; i < fp8.Length; i++) fp8[i] = (byte)(i * 7 + 3);
+        int scaleCols = (cols + blockCols - 1) / blockCols;
+        float[] scales8 = RandomFloats(((rows + blockRows - 1) / blockRows) * scaleCols, 43, 2f);
+        var expected8 = new float[rows * cols];
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < cols; c++)
+                expected8[r * cols + c] = CudaQuantDequantKernelsTests.DecodeFp8E4M3(fp8[r * cols + c])
+                    * scales8[(r / blockRows) * scaleCols + c / blockCols];
+        using (var w = backend.AllocateByteBuffer(fp8.Length))
+        using (var s = backend.AllocateBuffer(scales8))
+        using (var o = backend.AllocateBuffer(rows * cols))
+        {
+            backend.UploadByteBuffer(w, fp8);
+            backend.DequantFp8E4M3Scaled2DToFp32(w, s, o, rows, cols, blockRows, blockCols);
+            AssertBitsEqual(expected8, backend.DownloadBuffer(o), rows * cols, "fp8");
+        }
+
+        // Causal depthwise conv1d + SiLU, weight [channels, kernelSize] with tap 0 oldest; kernelSize > seqLen
+        // in the second batch row exercises the left zero padding.
+        const int batch = 2, seqLen = 5, channels = 37, k = 4;
+        float[] x = RandomFloats(batch * seqLen * channels, 44, 3f);
+        float[] wt = RandomFloats(channels * k, 45);
+        var expectedC = new float[x.Length];
+        for (int bIdx = 0; bIdx < batch; bIdx++)
+            for (int t = 0; t < seqLen; t++)
+                for (int c = 0; c < channels; c++)
+                {
+                    double acc = 0;
+                    for (int tap = 0; tap < k; tap++)
+                    {
+                        int src = t - (k - 1 - tap);
+                        if (src >= 0) acc += (double)x[(bIdx * seqLen + src) * channels + c] * wt[c * k + tap];
+                    }
+                    expectedC[(bIdx * seqLen + t) * channels + c] = (float)(acc / (1 + Math.Exp(-acc)));
+                }
+        using (var xb = backend.AllocateBuffer(x))
+        using (var wb = backend.AllocateBuffer(wt))
+        using (var ob = backend.AllocateBuffer(x.Length))
+        {
+            backend.CausalDepthwiseConv1dSilu(xb, wb, ob, batch, seqLen, channels, k);
+            float[] got = backend.DownloadBuffer(ob);
+            for (int i = 0; i < x.Length; i++)
+                Assert.True(Math.Abs(got[i] - expectedC[i]) <= 1e-4f + 1e-4f * Math.Abs(expectedC[i]),
+                    $"conv+silu[{i}]: expected {expectedC[i]:R}, got {got[i]:R}");
+        }
+    }
+
+    [SkippableFact]
+    public void OpenCl_QuantDequantKernels_MatchCpu_OnDevice()
+    {
+        using var backend = new OpenClBackend();
+        Skip.IfNot(backend.IsAvailable, "OpenCL is not available.");
+        Check(backend);
+    }
+
+    [SkippableFact]
+    public void Vulkan_QuantDequantKernels_MatchCpu_OnDevice()
+    {
+        var backend = VulkanBackend.Instance;
+        Skip.IfNot(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan with a GLSL compiler is not available.");
+        Check(backend);
+    }
+
+    [SkippableFact]
+    public void Cuda_QuantDequantKernels_MatchCpu_OnDevice()
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
+        Check(backend);
+    }
+
+    [SkippableFact]
+    public void Hip_QuantDequantKernels_MatchCpu_OnDevice()
+    {
+        using var backend = new HipBackend();
+        Skip.IfNot(backend.IsAvailable, "HIP is not available.");
+        Check(backend);
+    }
+
+    [SkippableFact]
+    public void Metal_QuantDequantKernels_MatchCpu_OnDevice()
+    {
+        Skip.IfNot(RuntimeInformation.IsOSPlatform(OSPlatform.OSX), "Metal is only available on macOS.");
+        using var backend = new MetalBackend();
+        Skip.IfNot(backend.IsAvailable, "Metal is not available.");
+        Check(backend);
+    }
+
+#if NET7_0_OR_GREATER
+    [SkippableFact]
+    public void WebGpu_QuantDequantKernels_MatchCpu_OnDevice()
+    {
+        var backend = DawnHostedWebGpu.BackendOrSkip();   // shared Dawn-hosted backend; not disposed
+        Check(backend);
+    }
+#endif
 }

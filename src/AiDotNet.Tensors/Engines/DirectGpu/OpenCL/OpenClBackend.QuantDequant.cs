@@ -61,6 +61,12 @@ public sealed partial class OpenClBackend
         return Math.Max(1, Math.Min(OpenClQuantDequantKernels.GroupSize, size));
     }
 
+    // Packed INT4/FP8 weights arrive as byte buffers (AllocateByteBuffer), the scales and outputs as float buffers;
+    // resolve either kind and reject a buffer that belongs to another context.
+    private IntPtr QuantDequantHandle(IGpuBuffer buffer, string paramName)
+        => GetOpenClFusedBufferHandle(
+            _context ?? throw new GpuCapabilityUnavailableException("OpenCL context is not available."), buffer, paramName);
+
     private static int QuantDequantGlobalSize(long totalElements, int localSize)
     {
         long groups = Math.Min(QuantDequantMaxGroups, Math.Max(1L, (totalElements + localSize - 1) / localSize));
@@ -81,9 +87,9 @@ public sealed partial class OpenClBackend
         string name = OpenClQuantDequantKernels.DequantInt4KernelName;
         var kernel = GetQuantDequantKernel(name);
         int local = QuantDequantLocalSize(name);
-        kernel.SetArg(0, BufferHandle(weightsInt4Packed));
-        kernel.SetArg(1, BufferHandle(scalesFp32));
-        kernel.SetArg(2, BufferHandle(outFp32));
+        kernel.SetArg(0, QuantDequantHandle(weightsInt4Packed, nameof(weightsInt4Packed)));
+        kernel.SetArg(1, QuantDequantHandle(scalesFp32, nameof(scalesFp32)));
+        kernel.SetArg(2, QuantDequantHandle(outFp32, nameof(outFp32)));
         kernel.SetArg(3, numElements);
         kernel.SetArg(4, groupSize);
         kernel.Execute1D(QuantDequantGlobalSize(numElements, local), local);
@@ -105,9 +111,9 @@ public sealed partial class OpenClBackend
         string name = OpenClQuantDequantKernels.DequantFp8E4M3Scaled2DKernelName;
         var kernel = GetQuantDequantKernel(name);
         int local = QuantDequantLocalSize(name);
-        kernel.SetArg(0, BufferHandle(weightsFp8));
-        kernel.SetArg(1, BufferHandle(scales2DFp32));
-        kernel.SetArg(2, BufferHandle(outFp32));
+        kernel.SetArg(0, QuantDequantHandle(weightsFp8, nameof(weightsFp8)));
+        kernel.SetArg(1, QuantDequantHandle(scales2DFp32, nameof(scales2DFp32)));
+        kernel.SetArg(2, QuantDequantHandle(outFp32, nameof(outFp32)));
         kernel.SetArg(3, rows);
         kernel.SetArg(4, cols);
         kernel.SetArg(5, blockRows);
@@ -131,9 +137,9 @@ public sealed partial class OpenClBackend
         string name = OpenClQuantDequantKernels.CausalDepthwiseConv1dSiluKernelName;
         var kernel = GetQuantDequantKernel(name);
         int local = QuantDequantLocalSize(name);
-        kernel.SetArg(0, BufferHandle(input));
-        kernel.SetArg(1, BufferHandle(weight));
-        kernel.SetArg(2, BufferHandle(output));
+        kernel.SetArg(0, QuantDequantHandle(input, nameof(input)));
+        kernel.SetArg(1, QuantDequantHandle(weight, nameof(weight)));
+        kernel.SetArg(2, QuantDequantHandle(output, nameof(output)));
         kernel.SetArg(3, batch);
         kernel.SetArg(4, seqLen);
         kernel.SetArg(5, channels);

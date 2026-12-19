@@ -277,7 +277,9 @@ public static class EinsumExecutor
     {
         // Fast identity short-circuit: when labels already match in order with no duplicates and no broadcast needed,
         // return source directly without allocating or copying.
-        if (sourceLabels.Length == targetLabels.Length)
+        // Identity shortcut is dense-only: a sparse source cannot be cloned or made contiguous downstream, so it must
+        // be materialized through the generic indexer loop below.
+        if (sourceLabels.Length == targetLabels.Length && !source.IsSparse)
         {
             bool identical = true;
             for (int i = 0; i < sourceLabels.Length; i++)

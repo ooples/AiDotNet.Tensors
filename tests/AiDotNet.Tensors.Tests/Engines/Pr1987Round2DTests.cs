@@ -1,6 +1,9 @@
 using System;
 using AiDotNet.Tensors.Ann;
+using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Einsum;
+using AiDotNet.Tensors.Engines.Simd.Sparse;
+using AiDotNet.Tensors.LinearAlgebra.Sparse;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -69,5 +72,43 @@ public class Pr1987Round2DTests
         var r = EinsumExecutor.Execute(bind, path, new[] { x });
         Assert.Equal(6f, r[0]);
         Assert.Equal(15f, r[1]);
+    }
+    // Identity einsum over a sparse operand must materialize a dense result through the indexer, not return the
+    // sparse source (whose Clone()/Contiguous() throw).
+    [Fact]
+    public void Einsum_IdentityOverSparse_ReturnsDenseCopy()
+    {
+        var x = new SparseTensor<float>(2, 2, new[] { 0, 1 }, new[] { 1, 0 }, new Vector<float>(new[] { 3f, 4f }));
+        var r = new CpuEngine().TensorEinsum("ij->ij", x);
+        Assert.False(r.IsSparse);
+        Assert.Equal(new[] { 0f, 3f, 4f, 0f }, r.ToArray());
+    }
+
+    [Fact]
+    public void EinsumExecute_SparseTimesDense_ContractsThroughDenseNormalization()
+    {
+        var a = new SparseTensor<double>(2, 2, new[] { 0, 1 }, new[] { 0, 1 }, new Vector<double>(new[] { 2.0, 5.0 }));
+        var b = new Tensor<double>(new[] { 1.0, 2.0, 3.0, 4.0 }, new[] { 2, 2 });
+        var eq = EinsumEquation.Parse("ij,jk->ik");
+        var bind = EinsumShapeBinding.Bind(eq, new[] { new[] { 2, 2 }, new[] { 2, 2 } });
+        var path = EinsumPathOptimizer.Optimize(bind);
+        var c = EinsumExecutor.Execute(bind, path, new Tensor<double>[] { a, b });
+        Assert.Equal(new[] { 2.0, 4.0, 15.0, 20.0 }, c.ToArray());
+    }
+
+    // A zero-width product is valid and empty: the CSR column check must not reject it.
+    [Fact]
+    public void SparseMatMul_ZeroWidthDense_ReturnsEmptyProduct()
+    {
+        var af = SparseTensor<float>.FromCsr(1, 1, new[] { 0, 1 }, new[] { 0 }, new[] { 1f });
+        var cf = SparseOps.SparseMatMul(af, new Tensor<float>(new float[0], new[] { 1, 0 }));
+        Assert.Equal(new[] { 1, 0 }, cf.Shape.ToArray());
+        var ad = SparseTensor<double>.FromCsr(1, 1, new[] { 0, 1 }, new[] { 0 }, new[] { 1.0 });
+        var cd = SparseOps.SparseMatMul(ad, new Tensor<double>(new double[0], new[] { 1, 0 }));
+        Assert.Equal(new[] { 1, 0 }, cd.Shape.ToArray());
+
+        // The kernels themselves, which SparseMatMul only reaches on SIMD-capable hosts.
+        CsrDenseSimd.Multiply(new[] { 0, 1 }, new[] { 0 }, new[] { 1f }, ReadOnlySpan<float>.Empty, Span<float>.Empty, rows: 1, n: 0);
+        CsrDenseSimd.MultiplyDouble(new[] { 0, 1 }, new[] { 0 }, new[] { 1.0 }, ReadOnlySpan<double>.Empty, Span<double>.Empty, rows: 1, n: 0);
     }
 }

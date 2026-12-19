@@ -56,7 +56,9 @@ internal static class CsrDenseSimd
         var outSpan = output;
         // b holds b.Length / n logical rows; a column outside them would read past the operand (into whatever a
         // pooled buffer held before), so it fails here even if the caller skipped validation.
-        int bRows = n == 0 ? 0 : b.Length / n;
+        // A zero-width product is empty whatever the CSR columns are; there is nothing to read or write.
+        if (n == 0) return;
+        int bRows = b.Length / n;
 
         for (int r = 0; r < rows; r++)
         {
@@ -126,7 +128,9 @@ internal static class CsrDenseSimd
         var outSpan = output;
         // b holds b.Length / n logical rows; a column outside them would read past the operand (into whatever a
         // pooled buffer held before), so it fails here even if the caller skipped validation.
-        int bRows = n == 0 ? 0 : b.Length / n;
+        // A zero-width product is empty whatever the CSR columns are; there is nothing to read or write.
+        if (n == 0) return;
+        int bRows = b.Length / n;
 
         for (int r = 0; r < rows; r++)
         {
