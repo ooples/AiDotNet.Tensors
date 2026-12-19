@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
@@ -75,31 +77,39 @@ public static partial class Linalg
         var result = new Tensor<T>(factor.Shape.ToArray());
         using var resultLease = result.LeaseArray();
         var output = resultLease.Array;
-        var lower = upper ? new T[matrix] : null;
-        var inverse = new T[matrix];
-        for (int start = 0; start < factor.Length; start += matrix)
+        T[]? lower = upper ? ArrayPool<T>.Shared.Rent(matrix) : null;
+        T[] inverse = ArrayPool<T>.Shared.Rent(matrix);
+        try
         {
-            ReadOnlySpan<T> l;
-            if (lower is null)
+            for (int start = 0; start < factor.Length; start += matrix)
             {
-                l = new ReadOnlySpan<T>(source, start, matrix);
-            }
-            else
-            {
+                ReadOnlySpan<T> l;
+                if (lower is null)
+                {
+                    l = new ReadOnlySpan<T>(source, start, matrix);
+                }
+                else
+                {
+                    for (int i = 0; i < n; i++)
+                        for (int j = 0; j <= i; j++)
+                            lower[i * n + j] = source[start + j * n + i];
+                    l = new ReadOnlySpan<T>(lower, 0, matrix);
+                }
+                Array.Clear(inverse, 0, matrix);
+                InvertLowerTriangular(l, n, new Span<T>(inverse, 0, matrix), n, n);
+                var c = new Span<T>(output, start, matrix);
+                Engines.BlasManaged.BlasManaged.Syrk(Engines.BlasManaged.Uplo.Lower, true, n, n, one, new ReadOnlySpan<T>(inverse, 0, matrix), n, zero, c, n);
                 for (int i = 0; i < n; i++)
-                    for (int j = 0; j <= i; j++)
-                        lower[i * n + j] = source[start + j * n + i];
-                l = lower;
+                    for (int j = i + 1; j < n; j++)
+                        c[i * n + j] = c[j * n + i];
             }
-            Array.Clear(inverse, 0, matrix);
-            InvertLowerTriangular(l, n, inverse, n, n);
-            var c = new Span<T>(output, start, matrix);
-            Engines.BlasManaged.BlasManaged.Syrk(Engines.BlasManaged.Uplo.Lower, true, n, n, one, inverse, n, zero, c, n);
-            for (int i = 0; i < n; i++)
-                for (int j = i + 1; j < n; j++)
-                    c[i * n + j] = c[j * n + i];
+            return result;
         }
-        return result;
+        finally
+        {
+            if (lower is not null) ArrayPool<T>.Shared.Return(lower);
+            ArrayPool<T>.Shared.Return(inverse);
+        }
     }
 
     // M = L⁻¹ for an n×n lower-triangular L (row-major, leading dimensions ld / ldm); writes M's lower triangle and
@@ -119,16 +129,25 @@ public static partial class Linalg
         InvertLowerTriangular(l, ld, m, ldm, n1);
         InvertLowerTriangular(l.Slice(n1 * ld + n1), ld, m.Slice(n1 * ldm + n1), ldm, n2);
         // M21 = -M22·(L21·M11)
-        var product = new T[n2 * n1];
-        Engines.BlasManaged.BlasManaged.Gemm<T>(l.Slice(n1 * ld), ld, false, m, ldm, false, product, n1, n2, n1, n1);
-        var m21 = m.Slice(n1 * ldm);
-        Engines.BlasManaged.BlasManaged.Gemm<T>(m.Slice(n1 * ldm + n1), ldm, false, product, n1, false, m21, ldm, n2, n1, n2);
-        for (int i = 0; i < n2; i++)
+        int prodLen = n2 * n1;
+        T[] product = ArrayPool<T>.Shared.Rent(prodLen);
+        try
         {
-            if (typeof(T) == typeof(float))
-                Negate(MemoryMarshal.Cast<T, float>(m21.Slice(i * ldm, n1)));
-            else
-                Negate(MemoryMarshal.Cast<T, double>(m21.Slice(i * ldm, n1)));
+            var prodSpan = new Span<T>(product, 0, prodLen);
+            Engines.BlasManaged.BlasManaged.Gemm<T>(l.Slice(n1 * ld), ld, false, m, ldm, false, prodSpan, n1, n2, n1, n1);
+            var m21 = m.Slice(n1 * ldm);
+            Engines.BlasManaged.BlasManaged.Gemm<T>(m.Slice(n1 * ldm + n1), ldm, false, prodSpan, n1, false, m21, ldm, n2, n1, n2);
+            for (int i = 0; i < n2; i++)
+            {
+                if (typeof(T) == typeof(float))
+                    Negate(MemoryMarshal.Cast<T, float>(m21.Slice(i * ldm, n1)));
+                else
+                    Negate(MemoryMarshal.Cast<T, double>(m21.Slice(i * ldm, n1)));
+            }
+        }
+        finally
+        {
+            ArrayPool<T>.Shared.Return(product);
         }
     }
 
@@ -205,39 +224,68 @@ public static partial class Linalg
         var ops = MathHelper.GetNumericOperations<T>();
         int m = lu.Shape[lu.Rank - 2], n = lu.Shape[lu.Rank - 1], k = Math.Min(m, n);
         int batch = lu.Length / (m * n);
-        var lead = System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Take(lu.Shape.ToArray(), lu.Rank - 2));
-        var source = (lu.IsContiguous ? lu : lu.Contiguous()).AsSpan().ToArray();
-        var piv = (pivots.IsContiguous ? pivots : pivots.Contiguous()).AsSpan().ToArray();
-        var p = new Tensor<T>([.. lead, m, m]);
-        var l = new Tensor<T>([.. lead, m, k]);
-        var u = new Tensor<T>([.. lead, k, n]);
+        int leadRank = lu.Rank - 2;
+        var pShape = new int[lu.Rank];
+        var lShape = new int[lu.Rank];
+        var uShape = new int[lu.Rank];
+        for (int d = 0; d < leadRank; d++) { pShape[d] = lu._shape[d]; lShape[d] = lu._shape[d]; uShape[d] = lu._shape[d]; }
+        pShape[leadRank] = m; pShape[leadRank + 1] = m;
+        lShape[leadRank] = m; lShape[leadRank + 1] = k;
+        uShape[leadRank] = k; uShape[leadRank + 1] = n;
+
+        var luContig = lu.IsContiguous ? lu : lu.Contiguous();
+        var pivContig = pivots.IsContiguous ? pivots : pivots.Contiguous();
+        using var srcLease = luContig.Lease();
+        using var pivLease = pivContig.Lease();
+        var source = srcLease.Span;
+        var piv = pivLease.Span;
+        var p = new Tensor<T>(pShape);
+        var l = new Tensor<T>(lShape);
+        var u = new Tensor<T>(uShape);
         using var psLease = p.LeaseWritable();
         var ps = psLease.Span;
         using var lsLease = l.LeaseWritable();
         var ls = lsLease.Span;
         using var usLease = u.LeaseWritable();
         var us = usLease.Span;
-        for (int b = 0; b < batch; b++)
+        T one = ops.One;
+        int[] order = ArrayPool<int>.Shared.Rent(m);
+        try
         {
-            for (int i = 0; i < m; i++)
-                for (int j = 0; j < n; j++)
-                {
-                    var v = source[b * m * n + i * n + j];
-                    if (j < k && i > j) ls[b * m * k + i * k + j] = v;
-                    if (i < k && j >= i) us[b * k * n + i * n + j] = v;
-                }
-            for (int i = 0; i < k; i++) ls[b * m * k + i * k + i] = ops.One;
-            // Apply the row swaps to the identity, then P is its transpose (A = P·L·U).
-            var order = new int[m];
-            for (int i = 0; i < m; i++) order[i] = i;
-            for (int i = 0; i < k; i++)
+            for (int b = 0; b < batch; b++)
             {
-                int swap = piv[b * k + i];
-                (order[i], order[swap]) = (order[swap], order[i]);
+                int srcBase = b * m * n;
+                int lBase = b * m * k;
+                int uBase = b * k * n;
+                for (int i = 0; i < m; i++)
+                {
+                    int srcRow = srcBase + i * n;
+                    int lRow = lBase + i * k;
+                    int jLim = Math.Min(i, k);
+                    for (int j = 0; j < jLim; j++) ls[lRow + j] = source[srcRow + j];
+                    if (i < k)
+                    {
+                        ls[lRow + i] = one;
+                        int uRow = uBase + i * n;
+                        for (int j = i; j < n; j++) us[uRow + j] = source[srcRow + j];
+                    }
+                }
+                for (int i = 0; i < m; i++) order[i] = i;
+                int pivBase = b * k;
+                for (int i = 0; i < k; i++)
+                {
+                    int swap = piv[pivBase + i];
+                    (order[i], order[swap]) = (order[swap], order[i]);
+                }
+                int pBase = b * m * m;
+                for (int i = 0; i < m; i++) ps[pBase + order[i] * m + i] = one;
             }
-            for (int i = 0; i < m; i++) ps[b * m * m + order[i] * m + i] = ops.One;
+            return (p, l, u);
         }
-        return (p, l, u);
+        finally
+        {
+            ArrayPool<int>.Shared.Return(order);
+        }
     }
 
     /// <summary>
@@ -249,41 +297,53 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (input == null) throw new ArgumentNullException(nameof(input));
-        var ops = MathHelper.GetNumericOperations<T>();
         int m = input.Shape[input.Rank - 2], n = input.Shape[input.Rank - 1], k = Math.Min(m, n);
         int batch = input.Length / (m * n);
-        var a = ToDoubles(input);
-        var tau = new double[batch * k];
-        for (int b = 0; b < batch; b++)
+        int aLen = input.Length;
+        int tauLen = batch * k;
+        double[] a = ArrayPool<double>.Shared.Rent(aLen > 0 ? aLen : 1);
+        double[] tau = ArrayPool<double>.Shared.Rent(tauLen > 0 ? tauLen : 1);
+        try
         {
-            int o = b * m * n;
-            for (int j = 0; j < k; j++)
+            ToDoublesInto(input, a);
+            Array.Clear(tau, 0, tauLen);
+            for (int b = 0; b < batch; b++)
             {
-                double norm = 0;
-                for (int i = j; i < m; i++) norm += a[o + i * n + j] * a[o + i * n + j];
-                norm = Math.Sqrt(norm);
-                double alpha = a[o + j * n + j];
-                if (norm == 0) continue;
-                double beta = alpha >= 0 ? -norm : norm;
-                double scale = 1 / (alpha - beta);
-                for (int i = j + 1; i < m; i++) a[o + i * n + j] *= scale;
-                double t = (beta - alpha) / beta;
-                tau[b * k + j] = t;
-                a[o + j * n + j] = beta;
-                // A[j:, j+1:] -= τ·v·(vᵀ·A[j:, j+1:]), v = (1, a[j+1:, j]).
-                for (int c = j + 1; c < n; c++)
+                int o = b * m * n;
+                for (int j = 0; j < k; j++)
                 {
-                    double dot = a[o + j * n + c];
-                    for (int i = j + 1; i < m; i++) dot += a[o + i * n + j] * a[o + i * n + c];
-                    dot *= t;
-                    a[o + j * n + c] -= dot;
-                    for (int i = j + 1; i < m; i++) a[o + i * n + c] -= dot * a[o + i * n + j];
+                    double norm = 0;
+                    for (int i = j; i < m; i++) norm += a[o + i * n + j] * a[o + i * n + j];
+                    norm = Math.Sqrt(norm);
+                    double alpha = a[o + j * n + j];
+                    if (norm == 0) continue;
+                    double beta = alpha >= 0 ? -norm : norm;
+                    double scale = 1 / (alpha - beta);
+                    for (int i = j + 1; i < m; i++) a[o + i * n + j] *= scale;
+                    double t = (beta - alpha) / beta;
+                    tau[b * k + j] = t;
+                    a[o + j * n + j] = beta;
+                    for (int c = j + 1; c < n; c++)
+                    {
+                        double dot = a[o + j * n + c];
+                        for (int i = j + 1; i < m; i++) dot += a[o + i * n + j] * a[o + i * n + c];
+                        dot *= t;
+                        a[o + j * n + c] -= dot;
+                        for (int i = j + 1; i < m; i++) a[o + i * n + c] -= dot * a[o + i * n + j];
+                    }
                 }
             }
+            var shape = (int[])input._shape.Clone();
+            var tauShape = new int[input.Rank - 1];
+            for (int d = 0; d < input.Rank - 2; d++) tauShape[d] = input._shape[d];
+            tauShape[input.Rank - 2] = k;
+            return (FromDoublesCount<T>(a, aLen, shape), FromDoublesCount<T>(tau, tauLen, tauShape));
         }
-        var shape = input.Shape.ToArray();
-        var tauShape = System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Take(shape, input.Rank - 2));
-        return (FromDoubles<T>(a, shape), FromDoubles<T>(tau, [.. tauShape, k]));
+        finally
+        {
+            ArrayPool<double>.Shared.Return(a);
+            ArrayPool<double>.Shared.Return(tau);
+        }
     }
 
     /// <summary>
@@ -309,43 +369,56 @@ public static partial class Linalg
             throw new ArgumentException($"Q is {m}x{m}, but other's {(left ? "rows" : "columns")} number {(left ? rows : cols)}.", nameof(other));
         if (k > Math.Min(m, n)) throw new ArgumentException($"tau holds {k} reflectors, more than min(m, n) = {Math.Min(m, n)}.", nameof(tau));
         int batch = rows * cols == 0 ? 0 : other.Length / (rows * cols);
-        var av = ToDoubles(a);
-        var tv = ToDoubles(tau);
-        var c = ToDoubles(other);
-        for (int b = 0; b < batch; b++)
+        double[] av = ArrayPool<double>.Shared.Rent(a.Length > 0 ? a.Length : 1);
+        double[] tv = ArrayPool<double>.Shared.Rent(tau.Length > 0 ? tau.Length : 1);
+        double[] c = ArrayPool<double>.Shared.Rent(other.Length > 0 ? other.Length : 1);
+        try
         {
-            int ao = b * m * n, co = b * rows * cols;
-            // Q·C applies H_{k-1} first; Qᵀ·C applies H₀ first; on the right the orders flip.
+            ToDoublesInto(a, av);
+            ToDoublesInto(tau, tv);
+            ToDoublesInto(other, c);
             bool forward = left == transpose;
-            for (int step = 0; step < k; step++)
+            for (int b = 0; b < batch; b++)
             {
-                int j = forward ? step : k - 1 - step;
-                double t = tv[b * k + j];
-                if (t == 0) continue;
-                double V(int i) => i == j ? 1 : i > j ? av[ao + i * n + j] : 0;
-                if (left)
+                int ao = b * m * n, co = b * rows * cols;
+                for (int step = 0; step < k; step++)
                 {
-                    for (int col = 0; col < cols; col++)
+                    int j = forward ? step : k - 1 - step;
+                    double t = tv[b * k + j];
+                    if (t == 0) continue;
+                    if (left)
                     {
-                        double dot = 0;
-                        for (int i = j; i < rows; i++) dot += V(i) * c[co + i * cols + col];
-                        dot *= t;
-                        for (int i = j; i < rows; i++) c[co + i * cols + col] -= dot * V(i);
+                        for (int col = 0; col < cols; col++)
+                        {
+                            double dot = c[co + j * cols + col];
+                            for (int i = j + 1; i < rows; i++) dot += av[ao + i * n + j] * c[co + i * cols + col];
+                            dot *= t;
+                            c[co + j * cols + col] -= dot;
+                            for (int i = j + 1; i < rows; i++) c[co + i * cols + col] -= dot * av[ao + i * n + j];
+                        }
                     }
-                }
-                else
-                {
-                    for (int row = 0; row < rows; row++)
+                    else
                     {
-                        double dot = 0;
-                        for (int i = j; i < cols; i++) dot += c[co + row * cols + i] * V(i);
-                        dot *= t;
-                        for (int i = j; i < cols; i++) c[co + row * cols + i] -= dot * V(i);
+                        for (int row = 0; row < rows; row++)
+                        {
+                            int rOff = co + row * cols;
+                            double dot = c[rOff + j];
+                            for (int i = j + 1; i < cols; i++) dot += c[rOff + i] * av[ao + i * n + j];
+                            dot *= t;
+                            c[rOff + j] -= dot;
+                            for (int i = j + 1; i < cols; i++) c[rOff + i] -= dot * av[ao + i * n + j];
+                        }
                     }
                 }
             }
+            return FromDoublesCount<T>(c, other.Length, (int[])other._shape.Clone());
         }
-        return FromDoubles<T>(c, other.Shape.ToArray());
+        finally
+        {
+            ArrayPool<double>.Shared.Return(av);
+            ArrayPool<double>.Shared.Return(tv);
+            ArrayPool<double>.Shared.Return(c);
+        }
     }
 
     private static double[] ToDoubles<T>(Tensor<T> t)
@@ -365,5 +438,58 @@ public static partial class Linalg
         var span = spanLease.Span;
         for (int i = 0; i < values.Length; i++) span[i] = ops.FromDouble(values[i]);
         return result;
+    }
+
+    private static void ToDoublesInto<T>(Tensor<T> t, double[] dst) where T : unmanaged
+    {
+        var srcTensor = t.IsContiguous ? t : t.Contiguous();
+        using var lease = srcTensor.Lease();
+        var span = lease.Span;
+        if (typeof(T) == typeof(float))
+        {
+            var fs = MemoryMarshal.Cast<T, float>(span);
+            for (int i = 0; i < fs.Length; i++) dst[i] = fs[i];
+            return;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            MemoryMarshal.Cast<T, double>(span).CopyTo(dst);
+            return;
+        }
+        ToDoublesGeneric(span, dst);
+    }
+
+    [ScalarKernel("Generic element types convert to double via INumericOperations.")]
+    private static void ToDoublesGeneric<T>(ReadOnlySpan<T> span, double[] dst)
+    {
+        var ops = MathHelper.GetNumericOperations<T>();
+        for (int i = 0; i < span.Length; i++) dst[i] = ops.ToDouble(span[i]);
+    }
+
+    private static Tensor<T> FromDoublesCount<T>(double[] values, int count, int[] shape) where T : unmanaged
+    {
+        var result = new Tensor<T>(shape);
+        using var lease = result.LeaseWritable();
+        var span = lease.Span;
+        if (typeof(T) == typeof(float))
+        {
+            var fs = MemoryMarshal.Cast<T, float>(span);
+            for (int i = 0; i < count; i++) fs[i] = (float)values[i];
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            values.AsSpan(0, count).CopyTo(MemoryMarshal.Cast<T, double>(span));
+            return result;
+        }
+        FromDoublesGeneric(values, count, span);
+        return result;
+    }
+
+    [ScalarKernel("Generic element types convert from double via INumericOperations.")]
+    private static void FromDoublesGeneric<T>(double[] values, int count, Span<T> dst)
+    {
+        var ops = MathHelper.GetNumericOperations<T>();
+        for (int i = 0; i < count; i++) dst[i] = ops.FromDouble(values[i]);
     }
 }

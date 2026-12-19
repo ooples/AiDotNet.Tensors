@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
@@ -123,6 +126,11 @@ public partial class CpuEngine
 
         double qMin = symmetric ? -(1L << (numBits - 1)) : 0;
         double qMax = symmetric ? (1L << (numBits - 1)) - 1 : (1L << numBits) - 1;
+        if (typeof(T) == typeof(float))
+            return TensorFakeQuantizeFloat(tensor, qMin, qMax, scale, zeroPoint, symmetric);
+        if (typeof(T) == typeof(double))
+            return TensorFakeQuantizeDouble(tensor, qMin, qMax, scale, zeroPoint, symmetric);
+
         var x = RoIAlignPlan.ToDoubles(tensor);
         double step;
         double zp;
@@ -179,6 +187,11 @@ public partial class CpuEngine
         if (TryCaptureModelOpInference("TensorTopKSoftmax", new Tensor<T>?[] { scores }, e => e.TensorTopKSoftmax(scores, k), out var captured)) return captured;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
 
+        if (typeof(T) == typeof(float))
+            return TensorTopKSoftmaxFloat(scores, k, width);
+        if (typeof(T) == typeof(double))
+            return TensorTopKSoftmaxDouble(scores, k, width);
+
         var x = RoIAlignPlan.ToDoubles(scores);
         var y = new double[x.Length];
         int rows = width == 0 ? 0 : x.Length / width;
@@ -226,6 +239,11 @@ public partial class CpuEngine
         int batch = timesteps._shape[0];
         int half = embeddingDim / 2;
         double logTimescale = Math.Log(10000.0) / Math.Max(half - 1, 1);
+        if (typeof(T) == typeof(float))
+            return TensorSinusoidalTimeEmbeddingFloat(timesteps, batch, embeddingDim, half, logTimescale);
+        if (typeof(T) == typeof(double))
+            return TensorSinusoidalTimeEmbeddingDouble(timesteps, batch, embeddingDim, half, logTimescale);
+
         var freq = new double[half];
         for (int i = 0; i < half; i++) freq[i] = Math.Exp(-logTimescale * i);
         var t = RoIAlignPlan.ToDoubles(timesteps);
@@ -301,6 +319,14 @@ public partial class CpuEngine
             return compiledNode;
         if (TryCaptureModelOpInference("TensorCrfForward", new Tensor<T>?[] { emissions, transitions, startScores, endScores }, e => e.TensorCrfForward(emissions, transitions, startScores, endScores), out var captured)) return captured;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
+
+        if (!DifferentiableOps.IsRecording<T>())
+        {
+            if (typeof(T) == typeof(float))
+                return TensorCrfForwardInferenceFloat(emissions, transitions, startScores, endScores, batch, seqLen, numTags, batched);
+            if (typeof(T) == typeof(double))
+                return TensorCrfForwardInferenceDouble(emissions, transitions, startScores, endScores, batch, seqLen, numTags, batched);
+        }
 
         var state = new BackwardFunctions<T>.CrfForwardState
         {
@@ -535,6 +561,464 @@ public partial class CpuEngine
         var weights = TensorExp(TensorLogSoftmax(TensorMultiplyScalar(squaredDistance, ops.FromDouble(-1.0 / temperature)), 1));
         var result = TensorMatMul(weights, Reshape(labels, new[] { n, outputs }));             // [batch, outputs]
         return input.Rank == 1 ? Reshape(result, new[] { outputs }) : result;
+    }
+
+    #endregion
+
+    #region Typed Fast Paths
+
+    private static Tensor<T> TensorFakeQuantizeFloat<T>(Tensor<T> tensor, double qMin, double qMax, double? scale, int? zeroPoint, bool symmetric)
+    {
+        int len = tensor.Length;
+        using var xLease = tensor.Lease();
+        ref float xRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(xLease.Span));
+        double step, zp;
+        if (scale is { } fixedScale && fixedScale != 0.0)
+        {
+            step = fixedScale;
+            zp = zeroPoint ?? 0;
+        }
+        else
+        {
+            double min = 0.0, max = 0.0;
+            if (len > 0)
+            {
+                min = double.PositiveInfinity;
+                max = double.NegativeInfinity;
+                for (int i = 0; i < len; i++)
+                {
+                    double v = Unsafe.Add(ref xRef, i);
+                    if (v < min) min = v;
+                    if (v > max) max = v;
+                }
+            }
+            step = symmetric ? Math.Max(Math.Abs(min), Math.Abs(max)) / qMax : (max - min) / (qMax - qMin);
+            if (step == 0.0 || double.IsNaN(step) || double.IsInfinity(step)) step = 1.0;
+            zp = zeroPoint ?? (symmetric ? 0.0 : Math.Min(Math.Max(Math.Round(qMin - min / step), qMin), qMax));
+        }
+
+        double invStep = 1.0 / step;
+        var shape = (int[])tensor._shape.Clone();
+        var result = new Tensor<T>(shape);
+        using var yLease = result.LeaseWritable();
+        ref float yRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(yLease.Span));
+
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            var passTensor = new Tensor<T>((int[])shape.Clone());
+            using var pLease = passTensor.LeaseWritable();
+            ref float pRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(pLease.Span));
+            for (int i = 0; i < len; i++)
+            {
+                double q = Math.Round((double)Unsafe.Add(ref xRef, i) * invStep) + zp;
+                Unsafe.Add(ref pRef, i) = (q >= qMin && q <= qMax) ? 1f : 0f;
+                double clamped = q < qMin ? qMin : q > qMax ? qMax : q;
+                Unsafe.Add(ref yRef, i) = (float)((clamped - zp) * step);
+            }
+            DifferentiableOps.RecordUnary("TensorFakeQuantize", result, tensor, BackwardFunctions<T>.MaskedPassThroughBackward,
+                new object[] { passTensor });
+        }
+        else
+        {
+            for (int i = 0; i < len; i++)
+            {
+                double q = Math.Round((double)Unsafe.Add(ref xRef, i) * invStep) + zp;
+                double clamped = q < qMin ? qMin : q > qMax ? qMax : q;
+                Unsafe.Add(ref yRef, i) = (float)((clamped - zp) * step);
+            }
+        }
+        return result;
+    }
+
+    private static Tensor<T> TensorFakeQuantizeDouble<T>(Tensor<T> tensor, double qMin, double qMax, double? scale, int? zeroPoint, bool symmetric)
+    {
+        int len = tensor.Length;
+        using var xLease = tensor.Lease();
+        ref double xRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(xLease.Span));
+        double step, zp;
+        if (scale is { } fixedScale && fixedScale != 0.0)
+        {
+            step = fixedScale;
+            zp = zeroPoint ?? 0;
+        }
+        else
+        {
+            double min = 0.0, max = 0.0;
+            if (len > 0)
+            {
+                min = double.PositiveInfinity;
+                max = double.NegativeInfinity;
+                for (int i = 0; i < len; i++)
+                {
+                    double v = Unsafe.Add(ref xRef, i);
+                    if (v < min) min = v;
+                    if (v > max) max = v;
+                }
+            }
+            step = symmetric ? Math.Max(Math.Abs(min), Math.Abs(max)) / qMax : (max - min) / (qMax - qMin);
+            if (step == 0.0 || double.IsNaN(step) || double.IsInfinity(step)) step = 1.0;
+            zp = zeroPoint ?? (symmetric ? 0.0 : Math.Min(Math.Max(Math.Round(qMin - min / step), qMin), qMax));
+        }
+
+        double invStep = 1.0 / step;
+        var shape = (int[])tensor._shape.Clone();
+        var result = new Tensor<T>(shape);
+        using var yLease = result.LeaseWritable();
+        ref double yRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(yLease.Span));
+
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            var passTensor = new Tensor<T>((int[])shape.Clone());
+            using var pLease = passTensor.LeaseWritable();
+            ref double pRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(pLease.Span));
+            for (int i = 0; i < len; i++)
+            {
+                double q = Math.Round(Unsafe.Add(ref xRef, i) * invStep) + zp;
+                Unsafe.Add(ref pRef, i) = (q >= qMin && q <= qMax) ? 1.0 : 0.0;
+                double clamped = q < qMin ? qMin : q > qMax ? qMax : q;
+                Unsafe.Add(ref yRef, i) = (clamped - zp) * step;
+            }
+            DifferentiableOps.RecordUnary("TensorFakeQuantize", result, tensor, BackwardFunctions<T>.MaskedPassThroughBackward,
+                new object[] { passTensor });
+        }
+        else
+        {
+            for (int i = 0; i < len; i++)
+            {
+                double q = Math.Round(Unsafe.Add(ref xRef, i) * invStep) + zp;
+                double clamped = q < qMin ? qMin : q > qMax ? qMax : q;
+                Unsafe.Add(ref yRef, i) = (clamped - zp) * step;
+            }
+        }
+        return result;
+    }
+
+    private static Tensor<T> TensorTopKSoftmaxFloat<T>(Tensor<T> scores, int k, int width)
+    {
+        int total = scores.Length;
+        int rows = width == 0 ? 0 : total / width;
+        var result = new Tensor<T>((int[])scores._shape.Clone());
+        using var xLease = scores.Lease();
+        using var yLease = result.LeaseWritable();
+        ref float xRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(xLease.Span));
+        ref float yRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(yLease.Span));
+
+        int[] topIdx = ArrayPool<int>.Shared.Rent(k);
+        double[] topVal = ArrayPool<double>.Shared.Rent(k);
+        double[] exps = ArrayPool<double>.Shared.Rent(k);
+        try
+        {
+            for (int r = 0; r < rows; r++)
+            {
+                int offset = r * width;
+                int count = 0;
+                for (int i = 0; i < width; i++)
+                {
+                    double v = Unsafe.Add(ref xRef, offset + i);
+                    if (count < k)
+                    {
+                        int pos = count++;
+                        while (pos > 0 && (v > topVal[pos - 1] || (v == topVal[pos - 1] && i < topIdx[pos - 1])))
+                        {
+                            topVal[pos] = topVal[pos - 1];
+                            topIdx[pos] = topIdx[pos - 1];
+                            pos--;
+                        }
+                        topVal[pos] = v;
+                        topIdx[pos] = i;
+                    }
+                    else if (v > topVal[k - 1])
+                    {
+                        int pos = k - 1;
+                        while (pos > 0 && (v > topVal[pos - 1] || (v == topVal[pos - 1] && i < topIdx[pos - 1])))
+                        {
+                            topVal[pos] = topVal[pos - 1];
+                            topIdx[pos] = topIdx[pos - 1];
+                            pos--;
+                        }
+                        topVal[pos] = v;
+                        topIdx[pos] = i;
+                    }
+                }
+                double max = topVal[0];
+                double sum = 0.0;
+                for (int i = 0; i < k; i++)
+                {
+                    double e = Math.Exp(topVal[i] - max);
+                    exps[i] = e;
+                    sum += e;
+                }
+                double invSum = 1.0 / sum;
+                for (int i = 0; i < k; i++)
+                    Unsafe.Add(ref yRef, offset + topIdx[i]) = (float)(exps[i] * invSum);
+            }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(topIdx);
+            ArrayPool<double>.Shared.Return(topVal);
+            ArrayPool<double>.Shared.Return(exps);
+        }
+        DifferentiableOps.RecordUnary("TensorTopKSoftmax", result, scores, BackwardFunctions<T>.TopKSoftmaxBackward);
+        return result;
+    }
+
+    private static Tensor<T> TensorTopKSoftmaxDouble<T>(Tensor<T> scores, int k, int width)
+    {
+        int total = scores.Length;
+        int rows = width == 0 ? 0 : total / width;
+        var result = new Tensor<T>((int[])scores._shape.Clone());
+        using var xLease = scores.Lease();
+        using var yLease = result.LeaseWritable();
+        ref double xRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(xLease.Span));
+        ref double yRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(yLease.Span));
+
+        int[] topIdx = ArrayPool<int>.Shared.Rent(k);
+        double[] topVal = ArrayPool<double>.Shared.Rent(k);
+        double[] exps = ArrayPool<double>.Shared.Rent(k);
+        try
+        {
+            for (int r = 0; r < rows; r++)
+            {
+                int offset = r * width;
+                int count = 0;
+                for (int i = 0; i < width; i++)
+                {
+                    double v = Unsafe.Add(ref xRef, offset + i);
+                    if (count < k)
+                    {
+                        int pos = count++;
+                        while (pos > 0 && (v > topVal[pos - 1] || (v == topVal[pos - 1] && i < topIdx[pos - 1])))
+                        {
+                            topVal[pos] = topVal[pos - 1];
+                            topIdx[pos] = topIdx[pos - 1];
+                            pos--;
+                        }
+                        topVal[pos] = v;
+                        topIdx[pos] = i;
+                    }
+                    else if (v > topVal[k - 1])
+                    {
+                        int pos = k - 1;
+                        while (pos > 0 && (v > topVal[pos - 1] || (v == topVal[pos - 1] && i < topIdx[pos - 1])))
+                        {
+                            topVal[pos] = topVal[pos - 1];
+                            topIdx[pos] = topIdx[pos - 1];
+                            pos--;
+                        }
+                        topVal[pos] = v;
+                        topIdx[pos] = i;
+                    }
+                }
+                double max = topVal[0];
+                double sum = 0.0;
+                for (int i = 0; i < k; i++)
+                {
+                    double e = Math.Exp(topVal[i] - max);
+                    exps[i] = e;
+                    sum += e;
+                }
+                double invSum = 1.0 / sum;
+                for (int i = 0; i < k; i++)
+                    Unsafe.Add(ref yRef, offset + topIdx[i]) = exps[i] * invSum;
+            }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(topIdx);
+            ArrayPool<double>.Shared.Return(topVal);
+            ArrayPool<double>.Shared.Return(exps);
+        }
+        DifferentiableOps.RecordUnary("TensorTopKSoftmax", result, scores, BackwardFunctions<T>.TopKSoftmaxBackward);
+        return result;
+    }
+
+    private static Tensor<T> TensorSinusoidalTimeEmbeddingFloat<T>(Tensor<T> timesteps, int batch, int embeddingDim, int half, double logTimescale)
+    {
+        bool recording = DifferentiableOps.IsRecording<T>();
+        double[] freq = recording ? new double[half] : (half > 0 ? ArrayPool<double>.Shared.Rent(half) : Array.Empty<double>());
+        try
+        {
+            for (int i = 0; i < half; i++) freq[i] = Math.Exp(-logTimescale * i);
+            var result = new Tensor<T>(new[] { batch, embeddingDim });
+            using var tLease = timesteps.Lease();
+            using var yLease = result.LeaseWritable();
+            ref float tRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(tLease.Span));
+            ref float yRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(yLease.Span));
+            for (int b = 0; b < batch; b++)
+            {
+                double tb = Unsafe.Add(ref tRef, b);
+                int row = b * embeddingDim;
+                for (int i = 0; i < half; i++)
+                {
+                    double angle = tb * freq[i];
+                    Unsafe.Add(ref yRef, row + i) = (float)Math.Sin(angle);
+                    Unsafe.Add(ref yRef, row + i + half) = (float)Math.Cos(angle);
+                }
+            }
+            if (recording)
+                DifferentiableOps.RecordUnary("TensorSinusoidalTimeEmbedding", result, timesteps,
+                    BackwardFunctions<T>.SinusoidalTimeEmbeddingBackwardWithSecondOrder, new object[] { freq, embeddingDim });
+            return result;
+        }
+        finally
+        {
+            if (!recording && half > 0) ArrayPool<double>.Shared.Return(freq);
+        }
+    }
+
+    private static Tensor<T> TensorSinusoidalTimeEmbeddingDouble<T>(Tensor<T> timesteps, int batch, int embeddingDim, int half, double logTimescale)
+    {
+        bool recording = DifferentiableOps.IsRecording<T>();
+        double[] freq = recording ? new double[half] : (half > 0 ? ArrayPool<double>.Shared.Rent(half) : Array.Empty<double>());
+        try
+        {
+            for (int i = 0; i < half; i++) freq[i] = Math.Exp(-logTimescale * i);
+            var result = new Tensor<T>(new[] { batch, embeddingDim });
+            using var tLease = timesteps.Lease();
+            using var yLease = result.LeaseWritable();
+            ref double tRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(tLease.Span));
+            ref double yRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(yLease.Span));
+            for (int b = 0; b < batch; b++)
+            {
+                double tb = Unsafe.Add(ref tRef, b);
+                int row = b * embeddingDim;
+                for (int i = 0; i < half; i++)
+                {
+                    double angle = tb * freq[i];
+                    Unsafe.Add(ref yRef, row + i) = Math.Sin(angle);
+                    Unsafe.Add(ref yRef, row + i + half) = Math.Cos(angle);
+                }
+            }
+            if (recording)
+                DifferentiableOps.RecordUnary("TensorSinusoidalTimeEmbedding", result, timesteps,
+                    BackwardFunctions<T>.SinusoidalTimeEmbeddingBackwardWithSecondOrder, new object[] { freq, embeddingDim });
+            return result;
+        }
+        finally
+        {
+            if (!recording && half > 0) ArrayPool<double>.Shared.Return(freq);
+        }
+    }
+
+    private static double LogSumExpSpan(double[] terms, int count)
+    {
+        double max = double.NegativeInfinity;
+        for (int i = 0; i < count; i++) if (terms[i] > max) max = terms[i];
+        if (double.IsNegativeInfinity(max)) return double.NegativeInfinity;
+        double sum = 0.0;
+        for (int i = 0; i < count; i++) sum += Math.Exp(terms[i] - max);
+        return max + Math.Log(sum);
+    }
+
+    private static Tensor<T> TensorCrfForwardInferenceFloat<T>(
+        Tensor<T> emissions, Tensor<T> transitions, Tensor<T>? startScores, Tensor<T>? endScores,
+        int batch, int seqLen, int numTags, bool batched)
+    {
+        var result = new Tensor<T>(new[] { batched ? batch : 1 });
+        using var eLease = emissions.Lease();
+        using var tLease = transitions.Lease();
+        using var sKeep = new KeepAliveScope(startScores);
+        using var endKeep = new KeepAliveScope(endScores);
+        using var rLease = result.LeaseWritable();
+        ref float eRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(eLease.Span));
+        ref float tRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(tLease.Span));
+        var sSpan = startScores is null ? ReadOnlySpan<T>.Empty : startScores.AsSpanUnmarked();
+        var endSpan = endScores is null ? ReadOnlySpan<T>.Empty : endScores.AsSpanUnmarked();
+        ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(sSpan));
+        ref float endRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(endSpan));
+        ref float rRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(rLease.Span));
+        bool hasStart = startScores is not null;
+        bool hasEnd = endScores is not null;
+
+        double[] prev = ArrayPool<double>.Shared.Rent(numTags);
+        double[] cur = ArrayPool<double>.Shared.Rent(numTags);
+        double[] terms = ArrayPool<double>.Shared.Rent(numTags);
+        try
+        {
+            for (int b = 0; b < batch; b++)
+            {
+                int baseOff = b * seqLen * numTags;
+                for (int j = 0; j < numTags; j++)
+                    prev[j] = (hasStart ? Unsafe.Add(ref sRef, j) : 0.0) + Unsafe.Add(ref eRef, baseOff + j);
+                for (int step = 1; step < seqLen; step++)
+                {
+                    int stepOff = baseOff + step * numTags;
+                    for (int j = 0; j < numTags; j++)
+                    {
+                        for (int i = 0; i < numTags; i++)
+                            terms[i] = prev[i] + Unsafe.Add(ref tRef, i * numTags + j);
+                        cur[j] = Unsafe.Add(ref eRef, stepOff + j) + LogSumExpSpan(terms, numTags);
+                    }
+                    var swap = prev; prev = cur; cur = swap;
+                }
+                for (int j = 0; j < numTags; j++)
+                    terms[j] = prev[j] + (hasEnd ? Unsafe.Add(ref endRef, j) : 0.0);
+                Unsafe.Add(ref rRef, b) = (float)LogSumExpSpan(terms, numTags);
+            }
+            return result;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(prev);
+            ArrayPool<double>.Shared.Return(cur);
+            ArrayPool<double>.Shared.Return(terms);
+        }
+    }
+
+    private static Tensor<T> TensorCrfForwardInferenceDouble<T>(
+        Tensor<T> emissions, Tensor<T> transitions, Tensor<T>? startScores, Tensor<T>? endScores,
+        int batch, int seqLen, int numTags, bool batched)
+    {
+        var result = new Tensor<T>(new[] { batched ? batch : 1 });
+        using var eLease = emissions.Lease();
+        using var tLease = transitions.Lease();
+        using var sKeep = new KeepAliveScope(startScores);
+        using var endKeep = new KeepAliveScope(endScores);
+        using var rLease = result.LeaseWritable();
+        ref double eRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(eLease.Span));
+        ref double tRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(tLease.Span));
+        var sSpan = startScores is null ? ReadOnlySpan<T>.Empty : startScores.AsSpanUnmarked();
+        var endSpan = endScores is null ? ReadOnlySpan<T>.Empty : endScores.AsSpanUnmarked();
+        ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(sSpan));
+        ref double endRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(endSpan));
+        ref double rRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(rLease.Span));
+        bool hasStart = startScores is not null;
+        bool hasEnd = endScores is not null;
+
+        double[] prev = ArrayPool<double>.Shared.Rent(numTags);
+        double[] cur = ArrayPool<double>.Shared.Rent(numTags);
+        double[] terms = ArrayPool<double>.Shared.Rent(numTags);
+        try
+        {
+            for (int b = 0; b < batch; b++)
+            {
+                int baseOff = b * seqLen * numTags;
+                for (int j = 0; j < numTags; j++)
+                    prev[j] = (hasStart ? Unsafe.Add(ref sRef, j) : 0.0) + Unsafe.Add(ref eRef, baseOff + j);
+                for (int step = 1; step < seqLen; step++)
+                {
+                    int stepOff = baseOff + step * numTags;
+                    for (int j = 0; j < numTags; j++)
+                    {
+                        for (int i = 0; i < numTags; i++)
+                            terms[i] = prev[i] + Unsafe.Add(ref tRef, i * numTags + j);
+                        cur[j] = Unsafe.Add(ref eRef, stepOff + j) + LogSumExpSpan(terms, numTags);
+                    }
+                    var swap = prev; prev = cur; cur = swap;
+                }
+                for (int j = 0; j < numTags; j++)
+                    terms[j] = prev[j] + (hasEnd ? Unsafe.Add(ref endRef, j) : 0.0);
+                Unsafe.Add(ref rRef, b) = LogSumExpSpan(terms, numTags);
+            }
+            return result;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(prev);
+            ArrayPool<double>.Shared.Return(cur);
+            ArrayPool<double>.Shared.Return(terms);
+        }
     }
 
     #endregion

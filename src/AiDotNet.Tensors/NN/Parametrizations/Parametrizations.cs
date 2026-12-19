@@ -1,6 +1,9 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -134,6 +137,9 @@ public sealed class WeightNorm<T> : IParametrization<T>
         if (outer != G.Length)
             throw new InvalidOperationException(
                 $"WeightNorm: G length {G.Length} doesn't match raw axis {Dim} length {outer}.");
+        if (typeof(T) == typeof(float)) return ForwardFloat(raw, outer, inner);
+        if (typeof(T) == typeof(double)) return ForwardDouble(raw, outer, inner);
+
         var output = new Tensor<T>((int[])raw._shape.Clone());
         using var srcLease = raw.Lease();
         var src = srcLease.Span;
@@ -156,6 +162,72 @@ public sealed class WeightNorm<T> : IParametrization<T>
             {
                 int idx = Dim == 0 ? o * inner + i : i * outer + o;
                 dst[idx] = ops.FromDouble(ops.ToDouble(src[idx]) * normInv * g);
+            }
+        }
+        return output;
+    }
+
+    private Tensor<T> ForwardFloat(Tensor<T> raw, int outer, int inner)
+    {
+        var output = new Tensor<T>((int[])raw._shape.Clone());
+        using var srcLease = raw.Lease();
+        using var dstLease = output.LeaseWritable();
+        using var gLease = G.Lease();
+        ref float src = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcLease.Span));
+        ref float dst = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstLease.Span));
+        ref float gRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gLease.Span));
+        if (Dim == 0)
+        {
+            for (int o = 0; o < outer; o++)
+            {
+                int row = o * inner;
+                double n = 0.0;
+                for (int i = 0; i < inner; i++) { double v = Unsafe.Add(ref src, row + i); n += v * v; }
+                double scale = Unsafe.Add(ref gRef, o) / Math.Max(1e-12, Math.Sqrt(n));
+                for (int i = 0; i < inner; i++) Unsafe.Add(ref dst, row + i) = (float)(Unsafe.Add(ref src, row + i) * scale);
+            }
+        }
+        else
+        {
+            for (int o = 0; o < outer; o++)
+            {
+                double n = 0.0;
+                for (int i = 0; i < inner; i++) { double v = Unsafe.Add(ref src, i * outer + o); n += v * v; }
+                double scale = Unsafe.Add(ref gRef, o) / Math.Max(1e-12, Math.Sqrt(n));
+                for (int i = 0; i < inner; i++) Unsafe.Add(ref dst, i * outer + o) = (float)(Unsafe.Add(ref src, i * outer + o) * scale);
+            }
+        }
+        return output;
+    }
+
+    private Tensor<T> ForwardDouble(Tensor<T> raw, int outer, int inner)
+    {
+        var output = new Tensor<T>((int[])raw._shape.Clone());
+        using var srcLease = raw.Lease();
+        using var dstLease = output.LeaseWritable();
+        using var gLease = G.Lease();
+        ref double src = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcLease.Span));
+        ref double dst = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstLease.Span));
+        ref double gRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gLease.Span));
+        if (Dim == 0)
+        {
+            for (int o = 0; o < outer; o++)
+            {
+                int row = o * inner;
+                double n = 0.0;
+                for (int i = 0; i < inner; i++) { double v = Unsafe.Add(ref src, row + i); n += v * v; }
+                double scale = Unsafe.Add(ref gRef, o) / Math.Max(1e-12, Math.Sqrt(n));
+                for (int i = 0; i < inner; i++) Unsafe.Add(ref dst, row + i) = Unsafe.Add(ref src, row + i) * scale;
+            }
+        }
+        else
+        {
+            for (int o = 0; o < outer; o++)
+            {
+                double n = 0.0;
+                for (int i = 0; i < inner; i++) { double v = Unsafe.Add(ref src, i * outer + o); n += v * v; }
+                double scale = Unsafe.Add(ref gRef, o) / Math.Max(1e-12, Math.Sqrt(n));
+                for (int i = 0; i < inner; i++) Unsafe.Add(ref dst, i * outer + o) = Unsafe.Add(ref src, i * outer + o) * scale;
             }
         }
         return output;
@@ -203,6 +275,9 @@ public sealed class SpectralNorm<T> : IParametrization<T>
             throw new InvalidOperationException(
                 $"SpectralNorm was initialised with outFeatures={_u.Length} but received a raw matrix " +
                 $"with {outF} rows. Construct a fresh SpectralNorm per parameter shape.");
+
+        if (typeof(T) == typeof(float)) return ForwardFloat(raw, outF, inF);
+        if (typeof(T) == typeof(double)) return ForwardDouble(raw, outF, inF);
 
         var u = _u;
         Tensor<T> v = new Tensor<T>(new[] { inF });
@@ -273,6 +348,144 @@ public sealed class SpectralNorm<T> : IParametrization<T>
         for (int i = 0; i < span.Length; i++)
             span[i] = ops.FromDouble(ops.ToDouble(span[i]) / n);
     }
+
+    private Tensor<T> ForwardFloat(Tensor<T> raw, int outF, int inF)
+    {
+        using var rawLease = raw.Lease();
+        ref float rawRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(rawLease.Span));
+        double[] uBuf = ArrayPool<double>.Shared.Rent(outF);
+        double[] vBuf = ArrayPool<double>.Shared.Rent(inF);
+        try
+        {
+            using (var uRead = _u.Lease())
+            {
+                ref float uR = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(uRead.Span));
+                for (int o = 0; o < outF; o++) uBuf[o] = Unsafe.Add(ref uR, o);
+            }
+            for (int iter = 0; iter < _iters; iter++)
+            {
+                Array.Clear(vBuf, 0, inF);
+                for (int o = 0; o < outF; o++)
+                {
+                    double uo = uBuf[o];
+                    int row = o * inF;
+                    for (int i = 0; i < inF; i++) vBuf[i] += Unsafe.Add(ref rawRef, row + i) * uo;
+                }
+                double vn = 0.0;
+                for (int i = 0; i < inF; i++) vn += vBuf[i] * vBuf[i];
+                double invVn = 1.0 / Math.Max(1e-12, Math.Sqrt(vn));
+                for (int i = 0; i < inF; i++) vBuf[i] *= invVn;
+
+                double un = 0.0;
+                for (int o = 0; o < outF; o++)
+                {
+                    double acc = 0.0;
+                    int row = o * inF;
+                    for (int i = 0; i < inF; i++) acc += Unsafe.Add(ref rawRef, row + i) * vBuf[i];
+                    uBuf[o] = acc;
+                    un += acc * acc;
+                }
+                double invUn = 1.0 / Math.Max(1e-12, Math.Sqrt(un));
+                for (int o = 0; o < outF; o++) uBuf[o] *= invUn;
+            }
+            using (var uWrite = _u.LeaseWritable())
+            {
+                ref float uW = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(uWrite.Span));
+                for (int o = 0; o < outF; o++) Unsafe.Add(ref uW, o) = (float)uBuf[o];
+            }
+            double sigma = 0.0;
+            for (int o = 0; o < outF; o++)
+            {
+                double uo = uBuf[o];
+                int row = o * inF;
+                double dot = 0.0;
+                for (int i = 0; i < inF; i++) dot += Unsafe.Add(ref rawRef, row + i) * vBuf[i];
+                sigma += uo * dot;
+            }
+            if (sigma < 1e-12) sigma = 1.0;
+            double invSigma = 1.0 / sigma;
+            var output = new Tensor<T>((int[])raw._shape.Clone());
+            using var dstLease = output.LeaseWritable();
+            ref float dstRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstLease.Span));
+            int len = outF * inF;
+            for (int i = 0; i < len; i++) Unsafe.Add(ref dstRef, i) = (float)(Unsafe.Add(ref rawRef, i) * invSigma);
+            return output;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(uBuf);
+            ArrayPool<double>.Shared.Return(vBuf);
+        }
+    }
+
+    private Tensor<T> ForwardDouble(Tensor<T> raw, int outF, int inF)
+    {
+        using var rawLease = raw.Lease();
+        ref double rawRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(rawLease.Span));
+        double[] uBuf = ArrayPool<double>.Shared.Rent(outF);
+        double[] vBuf = ArrayPool<double>.Shared.Rent(inF);
+        try
+        {
+            using (var uRead = _u.Lease())
+            {
+                ref double uR = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(uRead.Span));
+                for (int o = 0; o < outF; o++) uBuf[o] = Unsafe.Add(ref uR, o);
+            }
+            for (int iter = 0; iter < _iters; iter++)
+            {
+                Array.Clear(vBuf, 0, inF);
+                for (int o = 0; o < outF; o++)
+                {
+                    double uo = uBuf[o];
+                    int row = o * inF;
+                    for (int i = 0; i < inF; i++) vBuf[i] += Unsafe.Add(ref rawRef, row + i) * uo;
+                }
+                double vn = 0.0;
+                for (int i = 0; i < inF; i++) vn += vBuf[i] * vBuf[i];
+                double invVn = 1.0 / Math.Max(1e-12, Math.Sqrt(vn));
+                for (int i = 0; i < inF; i++) vBuf[i] *= invVn;
+
+                double un = 0.0;
+                for (int o = 0; o < outF; o++)
+                {
+                    double acc = 0.0;
+                    int row = o * inF;
+                    for (int i = 0; i < inF; i++) acc += Unsafe.Add(ref rawRef, row + i) * vBuf[i];
+                    uBuf[o] = acc;
+                    un += acc * acc;
+                }
+                double invUn = 1.0 / Math.Max(1e-12, Math.Sqrt(un));
+                for (int o = 0; o < outF; o++) uBuf[o] *= invUn;
+            }
+            using (var uWrite = _u.LeaseWritable())
+            {
+                ref double uW = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(uWrite.Span));
+                for (int o = 0; o < outF; o++) Unsafe.Add(ref uW, o) = uBuf[o];
+            }
+            double sigma = 0.0;
+            for (int o = 0; o < outF; o++)
+            {
+                double uo = uBuf[o];
+                int row = o * inF;
+                double dot = 0.0;
+                for (int i = 0; i < inF; i++) dot += Unsafe.Add(ref rawRef, row + i) * vBuf[i];
+                sigma += uo * dot;
+            }
+            if (sigma < 1e-12) sigma = 1.0;
+            double invSigma = 1.0 / sigma;
+            var output = new Tensor<T>((int[])raw._shape.Clone());
+            using var dstLease = output.LeaseWritable();
+            ref double dstRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstLease.Span));
+            int len = outF * inF;
+            for (int i = 0; i < len; i++) Unsafe.Add(ref dstRef, i) = Unsafe.Add(ref rawRef, i) * invSigma;
+            return output;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(uBuf);
+            ArrayPool<double>.Shared.Return(vBuf);
+        }
+    }
 }
 
 /// <summary>Orthogonal parametrization via the Cayley transform —
@@ -289,6 +502,8 @@ public sealed class OrthogonalParametrization<T> : IParametrization<T>
         if (raw.Rank != 2 || raw._shape[0] != raw._shape[1])
             throw new InvalidOperationException("OrthogonalParametrization requires a square matrix.");
         int n = raw._shape[0];
+        if (typeof(T) == typeof(float)) return ForwardFloat(raw, n);
+        if (typeof(T) == typeof(double)) return ForwardDouble(raw, n);
 
         // Skew-symmetrize: A = (raw − rawᵀ) / 2.
         var A = new Tensor<T>(new[] { n, n });
@@ -374,5 +589,124 @@ public sealed class OrthogonalParametrization<T> : IParametrization<T>
             for (int c = 0; c < n; c++)
                 result[r * n + c] = aug[r * (2 * n) + n + c];
         return result;
+    }
+
+    private static void GaussJordanInPlace(double[] aug, int n)
+    {
+        int stride = 2 * n;
+        for (int p = 0; p < n; p++)
+        {
+            int pivot = p;
+            double pivotMag = Math.Abs(aug[p * stride + p]);
+            for (int r = p + 1; r < n; r++)
+            {
+                double m = Math.Abs(aug[r * stride + p]);
+                if (m > pivotMag) { pivotMag = m; pivot = r; }
+            }
+            if (pivotMag < 1e-12)
+                throw new InvalidOperationException("OrthogonalParametrization: (I + A) is singular.");
+            int pRow = p * stride;
+            if (pivot != p)
+            {
+                int pivRow = pivot * stride;
+                for (int c = p; c < stride; c++)
+                {
+                    double tmp = aug[pRow + c];
+                    aug[pRow + c] = aug[pivRow + c];
+                    aug[pivRow + c] = tmp;
+                }
+            }
+            double inv = 1.0 / aug[pRow + p];
+            aug[pRow + p] = 1.0;
+            for (int c = p + 1; c < stride; c++) aug[pRow + c] *= inv;
+            for (int r = 0; r < n; r++)
+            {
+                if (r == p) continue;
+                int rRow = r * stride;
+                double factor = aug[rRow + p];
+                if (factor == 0.0) continue;
+                aug[rRow + p] = 0.0;
+                for (int c = p + 1; c < stride; c++)
+                    aug[rRow + c] -= factor * aug[pRow + c];
+            }
+        }
+    }
+
+    private static Tensor<T> ForwardFloat(Tensor<T> raw, int n)
+    {
+        int stride = 2 * n;
+        double[] aug = ArrayPool<double>.Shared.Rent(n * stride);
+        try
+        {
+            using (var srcLease = raw.Lease())
+            {
+                ref float src = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcLease.Span));
+                for (int r = 0; r < n; r++)
+                {
+                    int aRow = r * stride;
+                    for (int c = 0; c < n; c++)
+                    {
+                        double a = ((double)Unsafe.Add(ref src, r * n + c) - (double)Unsafe.Add(ref src, c * n + r)) * 0.5;
+                        double diag = r == c ? 1.0 : 0.0;
+                        aug[aRow + c] = diag + a;
+                        aug[aRow + n + c] = diag - a;
+                    }
+                }
+            }
+            GaussJordanInPlace(aug, n);
+            var output = new Tensor<T>(new[] { n, n });
+            using var dstLease = output.LeaseWritable();
+            ref float dst = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstLease.Span));
+            for (int r = 0; r < n; r++)
+            {
+                int aRow = r * stride + n;
+                int dRow = r * n;
+                for (int c = 0; c < n; c++) Unsafe.Add(ref dst, dRow + c) = (float)aug[aRow + c];
+            }
+            return output;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(aug);
+        }
+    }
+
+    private static Tensor<T> ForwardDouble(Tensor<T> raw, int n)
+    {
+        int stride = 2 * n;
+        double[] aug = ArrayPool<double>.Shared.Rent(n * stride);
+        try
+        {
+            using (var srcLease = raw.Lease())
+            {
+                ref double src = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcLease.Span));
+                for (int r = 0; r < n; r++)
+                {
+                    int aRow = r * stride;
+                    for (int c = 0; c < n; c++)
+                    {
+                        double a = (Unsafe.Add(ref src, r * n + c) - Unsafe.Add(ref src, c * n + r)) * 0.5;
+                        double diag = r == c ? 1.0 : 0.0;
+                        aug[aRow + c] = diag + a;
+                        aug[aRow + n + c] = diag - a;
+                    }
+                }
+            }
+            GaussJordanInPlace(aug, n);
+            var output = new Tensor<T>(new[] { n, n });
+            using var dstLease = output.LeaseWritable();
+            ref double dst = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstLease.Span));
+            for (int r = 0; r < n; r++)
+            {
+                int aRow = r * stride + n;
+                int dRow = r * n;
+                for (int c = 0; c < n; c++) Unsafe.Add(ref dst, dRow + c) = aug[aRow + c];
+            }
+            return output;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(aug);
+        }
     }
 }

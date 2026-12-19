@@ -19,7 +19,10 @@
 // via transpose/permute to put each axis on the fastest stride).
 
 using System;
+using System.Buffers;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Helpers;
@@ -398,6 +401,16 @@ public static class Fft
         {
             return result;
         }
+        if (typeof(T) == typeof(float))
+        {
+            TransformComplex1DFloat(input, result, batch, nIn, n, inStride, outStride, inverse, norm);
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            TransformComplex1DDouble(input, result, batch, nIn, n, inStride, outStride, inverse, norm);
+            return result;
+        }
 
         var ops = MathHelper.GetNumericOperations<T>();
         AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batch,
@@ -456,6 +469,17 @@ public static class Fft
         var rD = rDLease.Array;
         int inStride = last;
         int outStride = outShape[rank - 1];
+
+        if (typeof(T) == typeof(float))
+        {
+            RealTransform1DFloat(input, result, batch, last, n, numFreqs, inStride, outStride, inverse, norm);
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            RealTransform1DDouble(input, result, batch, last, n, numFreqs, inStride, outStride, inverse, norm);
+            return result;
+        }
 
         var ops = MathHelper.GetNumericOperations<T>();
         if (!inverse)
@@ -594,6 +618,20 @@ public static class Fft
         int outRowStride = 2 * innerComplex;
         int inMatStride = targetLen * inRowStride;
         int outMatStride = n * outRowStride;
+        if (typeof(T) == typeof(float))
+        {
+            TransformComplexAlongAxisFloat(prm, outTensor, prefix, innerComplex, targetLen, n, inRowStride, outRowStride, inMatStride, outMatStride, inverse, norm);
+            var invPermF = new int[rank];
+            for (int i = 0; i < rank; i++) invPermF[perm[i]] = i;
+            return outTensor.Transpose(invPermF).Contiguous();
+        }
+        if (typeof(T) == typeof(double))
+        {
+            TransformComplexAlongAxisDouble(prm, outTensor, prefix, innerComplex, targetLen, n, inRowStride, outRowStride, inMatStride, outMatStride, inverse, norm);
+            var invPermD = new int[rank];
+            for (int i = 0; i < rank; i++) invPermD[perm[i]] = i;
+            return outTensor.Transpose(invPermD).Contiguous();
+        }
         var ops = MathHelper.GetNumericOperations<T>();
 
         AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, prefix * innerComplex,
@@ -831,4 +869,260 @@ public static class Fft
     private static T FromDouble<T>(double v)
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => MathHelper.GetNumericOperations<T>().FromDouble(v);
+
+    private static void TransformComplex1DFloat<T>(Tensor<T> input, Tensor<T> result,
+        int batch, int nIn, int n, int inStride, int outStride, bool inverse, FftNorm norm)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        using var inLease = input.Lease();
+        using var rLease = result.LeaseWritable();
+        var inSpan = MemoryMarshal.Cast<T, float>(inLease.Span);
+        var rSpan = MemoryMarshal.Cast<T, float>(rLease.Span);
+        int copy = Math.Min(nIn, n);
+        double[] buf = ArrayPool<double>.Shared.Rent(2 * n);
+        try
+        {
+            for (int b = 0; b < batch; b++)
+            {
+                int inOff = b * inStride;
+                int outOff = b * outStride;
+                for (int i = 0; i < copy; i++)
+                {
+                    buf[2 * i] = inSpan[inOff + 2 * i];
+                    buf[2 * i + 1] = inSpan[inOff + 2 * i + 1];
+                }
+                if (copy < n) Array.Clear(buf, 2 * copy, 2 * (n - copy));
+                FftKernels.Transform1D(buf, n, inverse, norm);
+                for (int i = 0; i < n; i++)
+                {
+                    rSpan[outOff + 2 * i] = (float)buf[2 * i];
+                    rSpan[outOff + 2 * i + 1] = (float)buf[2 * i + 1];
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(buf);
+        }
+    }
+
+    private static void TransformComplex1DDouble<T>(Tensor<T> input, Tensor<T> result,
+        int batch, int nIn, int n, int inStride, int outStride, bool inverse, FftNorm norm)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        using var inLease = input.Lease();
+        using var rLease = result.LeaseWritable();
+        var inSpan = MemoryMarshal.Cast<T, double>(inLease.Span);
+        var rSpan = MemoryMarshal.Cast<T, double>(rLease.Span);
+        int copy = Math.Min(nIn, n);
+        double[] buf = ArrayPool<double>.Shared.Rent(2 * n);
+        try
+        {
+            for (int b = 0; b < batch; b++)
+            {
+                inSpan.Slice(b * inStride, 2 * copy).CopyTo(buf.AsSpan(0, 2 * copy));
+                if (copy < n) Array.Clear(buf, 2 * copy, 2 * (n - copy));
+                FftKernels.Transform1D(buf, n, inverse, norm);
+                buf.AsSpan(0, 2 * n).CopyTo(rSpan.Slice(b * outStride, 2 * n));
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(buf);
+        }
+    }
+
+    private static void RealTransform1DFloat<T>(Tensor<T> input, Tensor<T> result,
+        int batch, int last, int n, int numFreqs, int inStride, int outStride, bool inverse, FftNorm norm)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        using var inLease = input.Lease();
+        using var rLease = result.LeaseWritable();
+        var inSpan = MemoryMarshal.Cast<T, float>(inLease.Span);
+        var rSpan = MemoryMarshal.Cast<T, float>(rLease.Span);
+        double[] buf = ArrayPool<double>.Shared.Rent(2 * n);
+        try
+        {
+            if (!inverse)
+            {
+                int copyR = Math.Min(last, n);
+                for (int b = 0; b < batch; b++)
+                {
+                    Array.Clear(buf, 0, 2 * n);
+                    int inOff = b * inStride;
+                    for (int i = 0; i < copyR; i++) buf[2 * i] = inSpan[inOff + i];
+                    FftKernels.Transform1D(buf, n, inverse: false, norm);
+                    int outOff = b * outStride;
+                    for (int k = 0; k < numFreqs; k++)
+                    {
+                        rSpan[outOff + 2 * k] = (float)buf[2 * k];
+                        rSpan[outOff + 2 * k + 1] = (float)buf[2 * k + 1];
+                    }
+                }
+            }
+            else
+            {
+                int kIn = last / 2;
+                int copyK = Math.Min(kIn, numFreqs);
+                int mirrorLimit = numFreqs - (n % 2 == 0 ? 1 : 0);
+                for (int b = 0; b < batch; b++)
+                {
+                    Array.Clear(buf, 0, 2 * n);
+                    int inOff = b * inStride;
+                    for (int k = 0; k < copyK; k++)
+                    {
+                        buf[2 * k] = inSpan[inOff + 2 * k];
+                        buf[2 * k + 1] = inSpan[inOff + 2 * k + 1];
+                    }
+                    for (int k = 1; k < mirrorLimit; k++)
+                    {
+                        buf[2 * (n - k)] = buf[2 * k];
+                        buf[2 * (n - k) + 1] = -buf[2 * k + 1];
+                    }
+                    FftKernels.Transform1D(buf, n, inverse: true, norm);
+                    int outOff = b * outStride;
+                    for (int i = 0; i < n; i++) rSpan[outOff + i] = (float)buf[2 * i];
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(buf);
+        }
+    }
+
+    private static void RealTransform1DDouble<T>(Tensor<T> input, Tensor<T> result,
+        int batch, int last, int n, int numFreqs, int inStride, int outStride, bool inverse, FftNorm norm)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        using var inLease = input.Lease();
+        using var rLease = result.LeaseWritable();
+        var inSpan = MemoryMarshal.Cast<T, double>(inLease.Span);
+        var rSpan = MemoryMarshal.Cast<T, double>(rLease.Span);
+        double[] buf = ArrayPool<double>.Shared.Rent(2 * n);
+        try
+        {
+            if (!inverse)
+            {
+                int copyR = Math.Min(last, n);
+                for (int b = 0; b < batch; b++)
+                {
+                    Array.Clear(buf, 0, 2 * n);
+                    int inOff = b * inStride;
+                    for (int i = 0; i < copyR; i++) buf[2 * i] = inSpan[inOff + i];
+                    FftKernels.Transform1D(buf, n, inverse: false, norm);
+                    buf.AsSpan(0, 2 * numFreqs).CopyTo(rSpan.Slice(b * outStride, 2 * numFreqs));
+                }
+            }
+            else
+            {
+                int kIn = last / 2;
+                int copyK = Math.Min(kIn, numFreqs);
+                int mirrorLimit = numFreqs - (n % 2 == 0 ? 1 : 0);
+                for (int b = 0; b < batch; b++)
+                {
+                    Array.Clear(buf, 0, 2 * n);
+                    inSpan.Slice(b * inStride, 2 * copyK).CopyTo(buf.AsSpan(0, 2 * copyK));
+                    for (int k = 1; k < mirrorLimit; k++)
+                    {
+                        buf[2 * (n - k)] = buf[2 * k];
+                        buf[2 * (n - k) + 1] = -buf[2 * k + 1];
+                    }
+                    FftKernels.Transform1D(buf, n, inverse: true, norm);
+                    int outOff = b * outStride;
+                    for (int i = 0; i < n; i++) rSpan[outOff + i] = buf[2 * i];
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(buf);
+        }
+    }
+
+    private static void TransformComplexAlongAxisFloat<T>(Tensor<T> prm, Tensor<T> outTensor,
+        int prefix, int innerComplex, int targetLen, int n, int inRowStride, int outRowStride, int inMatStride, int outMatStride,
+        bool inverse, FftNorm norm)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        using var inLease = prm.Lease();
+        using var outLease = outTensor.LeaseWritable();
+        var inSpan = MemoryMarshal.Cast<T, float>(inLease.Span);
+        var outSpan = MemoryMarshal.Cast<T, float>(outLease.Span);
+        int copy = Math.Min(targetLen, n);
+        double[] buf = ArrayPool<double>.Shared.Rent(2 * n);
+        try
+        {
+            for (int p = 0; p < prefix; p++)
+            {
+                int inMat = p * inMatStride;
+                int outMat = p * outMatStride;
+                for (int c = 0; c < innerComplex; c++)
+                {
+                    int c2 = 2 * c;
+                    for (int t = 0; t < copy; t++)
+                    {
+                        int srcOff = inMat + t * inRowStride + c2;
+                        buf[2 * t] = inSpan[srcOff];
+                        buf[2 * t + 1] = inSpan[srcOff + 1];
+                    }
+                    if (copy < n) Array.Clear(buf, 2 * copy, 2 * (n - copy));
+                    FftKernels.Transform1D(buf, n, inverse, norm);
+                    for (int t = 0; t < n; t++)
+                    {
+                        int dstOff = outMat + t * outRowStride + c2;
+                        outSpan[dstOff] = (float)buf[2 * t];
+                        outSpan[dstOff + 1] = (float)buf[2 * t + 1];
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(buf);
+        }
+    }
+
+    private static void TransformComplexAlongAxisDouble<T>(Tensor<T> prm, Tensor<T> outTensor,
+        int prefix, int innerComplex, int targetLen, int n, int inRowStride, int outRowStride, int inMatStride, int outMatStride,
+        bool inverse, FftNorm norm)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        using var inLease = prm.Lease();
+        using var outLease = outTensor.LeaseWritable();
+        var inSpan = MemoryMarshal.Cast<T, double>(inLease.Span);
+        var outSpan = MemoryMarshal.Cast<T, double>(outLease.Span);
+        int copy = Math.Min(targetLen, n);
+        double[] buf = ArrayPool<double>.Shared.Rent(2 * n);
+        try
+        {
+            for (int p = 0; p < prefix; p++)
+            {
+                int inMat = p * inMatStride;
+                int outMat = p * outMatStride;
+                for (int c = 0; c < innerComplex; c++)
+                {
+                    int c2 = 2 * c;
+                    for (int t = 0; t < copy; t++)
+                    {
+                        int srcOff = inMat + t * inRowStride + c2;
+                        buf[2 * t] = inSpan[srcOff];
+                        buf[2 * t + 1] = inSpan[srcOff + 1];
+                    }
+                    if (copy < n) Array.Clear(buf, 2 * copy, 2 * (n - copy));
+                    FftKernels.Transform1D(buf, n, inverse, norm);
+                    for (int t = 0; t < n; t++)
+                    {
+                        int dstOff = outMat + t * outRowStride + c2;
+                        outSpan[dstOff] = buf[2 * t];
+                        outSpan[dstOff + 1] = buf[2 * t + 1];
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(buf);
+        }
+    }
 }
