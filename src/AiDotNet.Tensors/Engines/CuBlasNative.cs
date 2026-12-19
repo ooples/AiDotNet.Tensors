@@ -555,8 +555,15 @@ public static class CuBlasNative
     /// Gives a cuBLAS handle a caller-owned workspace. Without one, cuBLAS allocates internally, which a CUDA stream
     /// capture forbids (strided-batched GEMM then fails with an internal error inside capture).
     /// </summary>
+#if !NETCOREAPP
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate CublasStatus D_cublasSetWorkspace(IntPtr handle, IntPtr workspace, UIntPtr workspaceSizeInBytes);
+    public static CublasStatus cublasSetWorkspace(IntPtr handle, IntPtr workspace, UIntPtr workspaceSizeInBytes)
+        => Net471Cublas.Get<D_cublasSetWorkspace>("cublasSetWorkspace_v2")(handle, workspace, workspaceSizeInBytes);
+#else
     [DllImport(CublasLibrary, EntryPoint = "cublasSetWorkspace_v2")]
     public static extern CublasStatus cublasSetWorkspace(IntPtr handle, IntPtr workspace, UIntPtr workspaceSizeInBytes);
+#endif
 
     /// <summary>
     /// Sets the cuBLAS stream.
