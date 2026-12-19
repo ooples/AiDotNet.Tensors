@@ -1,4 +1,7 @@
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -108,31 +111,34 @@ public static class AutotuneCache
     {
         // Stat-validated memo (see _memo): one FileInfo stat replaces the per-call read+parse on a
         // cache hit, while re-reading whenever the on-disk file changes (or disappears).
-        string path = ResolvePath(kernelId, shape);
+        string key = CacheKey(kernelId, shape);
+        string path = ResolvePath(key);
         try
         {
             var fi = new FileInfo(path);
             if (!fi.Exists)
             {
                 _memo.TryRemove(path, out _);
-                return null;
+                // A long key used to be stored under its full stem; runtimes without a path-length limit may still
+                // hold that entry, so read it (verified against the key) instead of forcing a re-tune.
+                return IsHashedFileName(path) ? LookupFromDisk(LegacyPath(key), key) : null;
             }
             DateTime writeUtc = fi.LastWriteTimeUtc;   // reuses the stat FileInfo.Exists already did
             if (_memo.TryGetValue(path, out var e) && e.WriteUtc == writeUtc)
                 return e.Choice;                        // hit: skip the read + JSON parse
 
-            KernelChoice? result = LookupFromDisk(path);
+            KernelChoice? result = LookupFromDisk(path, key);
             _memo[path] = (writeUtc, result);
             return result;
         }
         catch
         {
             // Stat failure (permissions, race) — fall back to a direct disk read, don't memoize.
-            return LookupFromDisk(path);
+            return LookupFromDisk(path, key);
         }
     }
 
-    private static KernelChoice? LookupFromDisk(string path)
+    private static KernelChoice? LookupFromDisk(string path, string key)
     {
         try
         {
@@ -140,6 +146,11 @@ public static class AutotuneCache
 
             string json = File.ReadAllText(path);
             if (string.IsNullOrWhiteSpace(json)) return null;
+
+            // The file must belong to this key. A hashed file name carries only a digest, so its entry is accepted
+            // only when the full key stored inside matches; a full-stem file written before keys were stored has
+            // none, and its name is already the key.
+            if (!StoredKeyMatches(json, key, required: IsHashedFileName(path))) return null;
 
             var choice = JsonSerializer.Deserialize<KernelChoice>(json, _jsonOptions);
             if (choice is null) return null;
@@ -252,9 +263,10 @@ public static class AutotuneCache
         };
 
         // Serialize outside the lock so we don't hold it across JSON work.
-        string json = JsonSerializer.Serialize(persisted, _jsonOptions);
+        string key = CacheKey(kernelId, shape);
+        string json = WithStoredKey(JsonSerializer.Serialize(persisted, _jsonOptions), key);
 
-        string finalPath = ResolvePath(kernelId, shape);
+        string finalPath = ResolvePath(key);
         string directory = Path.GetDirectoryName(finalPath)
             ?? throw new InvalidOperationException($"Cannot resolve directory from path '{finalPath}'");
         Directory.CreateDirectory(directory);
@@ -555,12 +567,93 @@ public static class AutotuneCache
     }
 
     /// <summary>
-    /// Resolves the full filesystem path for a given kernel/shape cache entry.
-    /// Path shape: <c>{DefaultCachePath}/{fingerprint}/{kernelStem}__{shapeStem}.json</c>.
+    /// Longest canonical key stored under its own file name. Longer keys (typed-evolution identities embed a 64-hex
+    /// hash and long shapes) are stored as a readable prefix plus a SHA-256 digest, which bounds the file name so a
+    /// cache path stays inside .NET Framework's 260-character MAX_PATH under any ordinary root.
     /// </summary>
-    private static string ResolvePath(KernelId kernelId, ShapeProfile shape)
+    internal const int MaxDirectKeyLength = 96;
+    private const int HashedPrefixLength = 40;
+    private const char HashSeparator = '~';   // never produced by KernelId/ShapeProfile stems, so no aliasing
+    private const string StoredKeyProperty = "CacheKey";
+    // Longest file name Store writes next to the entry: ".autotune-" + 32 hex + ".tmp".
+    private const int TempFileNameLength = 46;
+    // Win32 MAX_PATH (260, including the terminator) bounds a file path; a directory must leave room for an 8.3 name.
+    private const int LegacyMaxFilePath = 259;
+    private const int LegacyMaxDirectory = 247;
+
+    private static readonly bool _legacyPathLimits =
+        RuntimeInformation.IsOSPlatform(OSPlatform.Windows) &&
+        RuntimeInformation.FrameworkDescription.StartsWith(".NET Framework", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Canonical cache key <c>{kernelStem}__{shapeStem}</c>; stored inside every entry.</summary>
+    internal static string CacheKey(KernelId kernelId, ShapeProfile shape)
+        => $"{kernelId.ToFileStem()}__{shape.ToFileStem()}";
+
+    /// <summary>File name for <paramref name="key"/>: the key itself when short, else prefix~digest.</summary>
+    internal static string FileNameFor(string key)
     {
-        string fileName = $"{kernelId.ToFileStem()}__{shape.ToFileStem()}.json";
-        return Path.Combine(DefaultCachePath, CurrentHardwareFingerprint, fileName);
+        if (key.Length <= MaxDirectKeyLength) return key + ".json";
+        byte[] digest;
+        using (var sha = SHA256.Create()) digest = sha.ComputeHash(Encoding.UTF8.GetBytes(key));
+        var sb = new StringBuilder(HashedPrefixLength + 1 + 32 + 5);
+        sb.Append(key, 0, HashedPrefixLength).Append(HashSeparator);
+        for (int i = 0; i < 16; i++) sb.Append(digest[i].ToString("x2", System.Globalization.CultureInfo.InvariantCulture));
+        return sb.Append(".json").ToString();
+    }
+
+    private static bool IsHashedFileName(string path) => Path.GetFileName(path).IndexOf(HashSeparator) >= 0;
+
+    /// <summary>
+    /// Resolves the full filesystem path for a cache entry:
+    /// <c>{DefaultCachePath}/{fingerprint}/{FileNameFor(key)}</c>. On .NET Framework a path that would still exceed
+    /// MAX_PATH (a deep cache root) gets the <c>\\?\</c> extended-length prefix, which .NET Framework 4.6.2+
+    /// honours; other runtimes have no such limit.
+    /// </summary>
+    private static string ResolvePath(string key)
+        => ExtendedLengthIfNeeded(Path.Combine(DefaultCachePath, CurrentHardwareFingerprint, FileNameFor(key)));
+
+    /// <summary>Where a key was stored before long keys were hashed (its full stem as the file name).</summary>
+    private static string LegacyPath(string key)
+        => ExtendedLengthIfNeeded(Path.Combine(DefaultCachePath, CurrentHardwareFingerprint, key + ".json"));
+
+    internal static string ExtendedLengthIfNeeded(string path) => ExtendedLengthIfNeeded(path, _legacyPathLimits);
+
+    internal static string ExtendedLengthIfNeeded(string path, bool legacyPathLimits)
+    {
+        if (!legacyPathLimits || path.StartsWith(@"\\?\", StringComparison.Ordinal)) return path;
+        string full;
+        try { full = Path.GetFullPath(path); }
+        catch { return path; }   // a host on legacy path handling: leave the path; the I/O reports the failure
+        string? directory = Path.GetDirectoryName(full);
+        int longestFile = directory is null ? full.Length
+            : directory.Length + 1 + Math.Max(Path.GetFileName(full).Length, TempFileNameLength);
+        if (longestFile <= LegacyMaxFilePath && (directory is null || directory.Length <= LegacyMaxDirectory))
+            return path;
+        if (full.StartsWith(@"\\", StringComparison.Ordinal)) return @"\\?\UNC\" + full.Substring(2);
+        return @"\\?\" + full;
+    }
+
+    /// <summary>Returns <paramref name="json"/> (a serialized <see cref="KernelChoice"/>) with the key prepended.</summary>
+    private static string WithStoredKey(string json, string key)
+    {
+        using var doc = JsonDocument.Parse(json);
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true }))
+        {
+            writer.WriteStartObject();
+            writer.WriteString(StoredKeyProperty, key);
+            foreach (JsonProperty property in doc.RootElement.EnumerateObject())
+                if (!property.NameEquals(StoredKeyProperty)) property.WriteTo(writer);
+            writer.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(stream.ToArray());
+    }
+
+    private static bool StoredKeyMatches(string json, string key, bool required)
+    {
+        using var doc = JsonDocument.Parse(json);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object) return false;
+        if (!doc.RootElement.TryGetProperty(StoredKeyProperty, out JsonElement stored)) return !required;
+        return stored.ValueKind == JsonValueKind.String && string.Equals(stored.GetString(), key, StringComparison.Ordinal);
     }
 }
