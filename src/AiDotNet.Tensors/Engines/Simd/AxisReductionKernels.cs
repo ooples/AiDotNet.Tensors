@@ -197,7 +197,7 @@ internal static class AxisReductionKernels
         }
         // No NaN: only a zero maximum can differ from the rule (which of -0 and +0 came first).
         for (int j = 0; j < vecLen; j++)
-            if (dst[j] == 0) MaxColumnsExact(src + j, stride, count, dst + j, 1, seed);
+            if ((*(uint*)(dst + j) & 0x7FFF_FFFFu) == 0) MaxColumnsExact(src + j, stride, count, dst + j, 1, seed);
         if (vecLen < length) MaxColumnsExact(src + vecLen, stride, count, dst + vecLen, length - vecLen, seed);
     }
 
@@ -299,7 +299,7 @@ internal static class AxisReductionKernels
         }
         // No NaN: only a zero maximum can differ from the rule (which of -0 and +0 came first).
         for (int j = 0; j < vecLen; j++)
-            if (dst[j] == 0) MaxColumnsExact(src + j, stride, count, dst + j, 1, seed);
+            if ((*(ulong*)(dst + j) & 0x7FFF_FFFF_FFFF_FFFFul) == 0) MaxColumnsExact(src + j, stride, count, dst + j, 1, seed);
         if (vecLen < length) MaxColumnsExact(src + vecLen, stride, count, dst + vecLen, length - vecLen, seed);
     }
 

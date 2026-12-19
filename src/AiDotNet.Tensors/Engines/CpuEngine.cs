@@ -36673,6 +36673,9 @@ public partial class CpuEngine : ITensorLevelEngine
     // so the values are the indexed path's bit for bit, at any thread count.
     private static void ReduceMaxValuesDense<T>([ReadOnlyOperand] T[] data, T[] outData, int[] shape, int axis)
     {
+        // The reinterpreting casts below are only valid for these two element types (folded away by the JIT).
+        if (typeof(T) != typeof(float) && typeof(T) != typeof(double))
+            throw new NotSupportedException($"Values-only maximum supports float and double, not {typeof(T).Name}.");
         int outer = 1, inner = 1, axisSize = shape[axis];
         for (int d = 0; d < axis; d++) outer *= shape[d];
         for (int d = axis + 1; d < shape.Length; d++) inner *= shape[d];
@@ -36685,7 +36688,7 @@ public partial class CpuEngine : ITensorLevelEngine
         long perChunk = (units + chunks - 1) / chunks;
         if (typeof(T) == typeof(float))
         {
-            var src = (float[])(object)data; var dst = (float[])(object)outData;
+            var src = Unsafe.As<float[]>(data); var dst = Unsafe.As<float[]>(outData);
             if (chunks <= 1) { MaxUnits(src, dst, inner, axisSize, blocks, block, 0, units); return; }
             CpuParallelSettings.ParallelForOrSerial(0, chunks, work, chunk =>
                 MaxUnits(src, dst, inner, axisSize, blocks, block, chunk * perChunk, Math.Min(units, (chunk + 1) * perChunk)),
@@ -36693,7 +36696,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         else
         {
-            var src = (double[])(object)data; var dst = (double[])(object)outData;
+            var src = Unsafe.As<double[]>(data); var dst = Unsafe.As<double[]>(outData);
             if (chunks <= 1) { MaxUnits(src, dst, inner, axisSize, blocks, block, 0, units); return; }
             CpuParallelSettings.ParallelForOrSerial(0, chunks, work, chunk =>
                 MaxUnits(src, dst, inner, axisSize, blocks, block, chunk * perChunk, Math.Min(units, (chunk + 1) * perChunk)),
@@ -36913,10 +36916,13 @@ public partial class CpuEngine : ITensorLevelEngine
 
     private static unsafe void ReduceMaxLastAxisValuesOnly<T>([ReadOnlyOperand] T[] data, T[] outData, int outer, int axisSize)
     {
+        // The reinterpreting casts below are only valid for these two element types (folded away by the JIT).
+        if (typeof(T) != typeof(float) && typeof(T) != typeof(double))
+            throw new NotSupportedException($"Values-only maximum supports float and double, not {typeof(T).Name}.");
         if (axisSize > Simd.SimdKernels.FixedTreeSegment)
         {
-            if (typeof(T) == typeof(float)) MaxLongRows((float[])(object)data, (float[])(object)outData, outer, axisSize);
-            else MaxLongRows((double[])(object)data, (double[])(object)outData, outer, axisSize);
+            if (typeof(T) == typeof(float)) MaxLongRows(Unsafe.As<float[]>(data), Unsafe.As<float[]>(outData), outer, axisSize);
+            else MaxLongRows(Unsafe.As<double[]>(data), Unsafe.As<double[]>(outData), outer, axisSize);
             return;
         }
         long work = (long)outer * axisSize;

@@ -251,5 +251,47 @@ public sealed class ResultBufferTrackerThrottleTests
             ResultBufferTracker.FreeCapBytes = savedCap;
         }
     }
+
+    [Fact]
+    public void DeferredTrim_ThatDidNothing_ReArmsUntilOneSucceeds_AndStopsAfterTheRetryBound()
+    {
+        // An hour out, so the armed timer cannot fire (and clear what this test checks) while it runs.
+        long savedRetry = Interlocked.Exchange(ref ResultBufferTracker.DeferredTrimRetryTicks, Stopwatch.Frequency * 3600);
+        try
+        {
+            AssertDeferredTrimRetries();
+        }
+        finally
+        {
+            Interlocked.Exchange(ref ResultBufferTracker.DeferredTrimRetryTicks, savedRetry);
+        }
+    }
+
+    private static void AssertDeferredTrimRetries()
+    {
+        // A failed attempt (busy lock, or a throw) arms the next one.
+        Assert.False(ResultBufferTracker.OnDeferredTrim(() => false));
+        Assert.True(ResultBufferTracker.DeferredTrimPending);
+        Assert.False(ResultBufferTracker.OnDeferredTrim(() => throw new InvalidOperationException("contained")));
+        Assert.True(ResultBufferTracker.DeferredTrimPending);
+
+        // A successful attempt arms nothing.
+        Assert.True(ResultBufferTracker.OnDeferredTrim(() => true));
+        Assert.False(ResultBufferTracker.DeferredTrimPending);
+
+        // Bounded: after MaxDeferredTrimRetries consecutive failures no retry is armed.
+        for (int i = 1; i < ResultBufferTracker.MaxDeferredTrimRetries; i++)
+        {
+            Assert.False(ResultBufferTracker.OnDeferredTrim(() => false));
+            Assert.True(ResultBufferTracker.DeferredTrimPending);
+        }
+        Assert.False(ResultBufferTracker.OnDeferredTrim(() => false));
+        Assert.False(ResultBufferTracker.DeferredTrimPending);
+
+        // The count restarts: the next failure is retried again.
+        Assert.False(ResultBufferTracker.OnDeferredTrim(() => false));
+        Assert.True(ResultBufferTracker.DeferredTrimPending);
+        Assert.True(ResultBufferTracker.OnDeferredTrim(() => true));
+    }
 }
 #endif

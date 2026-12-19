@@ -116,9 +116,13 @@ public readonly struct Float8E4M3 : IEquatable<Float8E4M3>, IComparable<Float8E4
                 return sign == 0 ? MaxFinite : MinFinite;
         }
 
-        // Underflow to zero — anything below the smallest normal collapses.
+        // Below the smallest normal: an OCP subnormal m3 * 2^-9, rounded to nearest-even from the exact value (x * 512 is
+        // exact in double). m3 == 8 carries into exponent field 1, which is 2^-6, the smallest normal; 0 keeps the sign.
         if (exp <= 0)
-            return sign == 0 ? Zero : new Float8E4M3((byte)SignMask);
+        {
+            int m = (int)Math.Round(Math.Abs((double)value) * 512.0, MidpointRounding.ToEven);
+            return new Float8E4M3((byte)((sign << 7) | (uint)m));
+        }
 
         byte raw = (byte)((sign << 7) | ((uint)(exp & 0xF) << 3) | (mantissa3 & 0x7));
         return new Float8E4M3(raw);
@@ -245,8 +249,13 @@ public readonly struct Float8E5M2 : IEquatable<Float8E5M2>, IComparable<Float8E5
 
         if (exp >= 0b11111)
             return sign == 0 ? PositiveInfinity : NegativeInfinity;
+        // Below the smallest normal: an OCP subnormal m2 * 2^-16, rounded to nearest-even from the exact value (x * 65536
+        // is exact in double). m2 == 4 carries into exponent field 1, which is 2^-14, the smallest normal; 0 keeps the sign.
         if (exp <= 0)
-            return sign == 0 ? Zero : new Float8E5M2((byte)SignMask);
+        {
+            int m = (int)Math.Round(Math.Abs((double)value) * 65536.0, MidpointRounding.ToEven);
+            return new Float8E5M2((byte)((sign << 7) | (uint)m));
+        }
 
         byte raw = (byte)((sign << 7) | ((uint)(exp & 0x1F) << 2) | (mantissa2 & 0x3));
         return new Float8E5M2(raw);

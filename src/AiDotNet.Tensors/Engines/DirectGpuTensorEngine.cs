@@ -4491,6 +4491,15 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     }
 
     /// <summary>
+    /// A buffer a recorded node keeps across steps (an attention node's log-sum-exp, which the backward reads after the
+    /// forward). Never the compiled step's action scratch: <see cref="AllocateFullyWrittenOutputBuffer"/> rents from
+    /// that pool inside a step, and the pool reissues and frees its buffers, so a node that kept one read (and wrote)
+    /// memory another op or a later step owned.
+    /// </summary>
+    internal static OwnedBuffer AllocateNodeStateBuffer(IDirectGpuBackend backend, int size) =>
+        new OwnedBuffer(AllocateReclaiming(backend, b => b.AllocateBuffer(size)), ownsBuffer: true);
+
+    /// <summary>
     /// A raw device buffer the caller's next kernel writes in full: not zero-filled where the backend supports it
     /// (see <see cref="IUninitializedGpuAllocation"/> for what must never use this).
     /// </summary>

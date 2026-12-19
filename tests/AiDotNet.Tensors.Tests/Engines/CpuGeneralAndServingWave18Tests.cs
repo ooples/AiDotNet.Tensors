@@ -66,6 +66,33 @@ public class CpuGeneralAndServingWave18Tests
     }
 
     [Fact]
+    public void Float8_EveryFiniteEncoding_RoundTripsThroughFloat_AndSubnormalsRoundToNearestEven()
+    {
+        // FromFloat used to flush every value below the smallest normal to zero, so a decoded subnormal re-encoded as 0.
+        for (int raw = 0; raw < 256; raw++)
+        {
+            var e4 = AiDotNet.Tensors.NumericOperations.Float8E4M3.FromRawValue((byte)raw);
+            if (!e4.IsNaN)
+                Assert.Equal((byte)raw, AiDotNet.Tensors.NumericOperations.Float8E4M3.FromFloat(e4.ToFloat()).RawValue);
+            var e5 = AiDotNet.Tensors.NumericOperations.Float8E5M2.FromRawValue((byte)raw);
+            if (!e5.IsNaN)
+                Assert.Equal((byte)raw, AiDotNet.Tensors.NumericOperations.Float8E5M2.FromFloat(e5.ToFloat()).RawValue);
+        }
+
+        const float u4 = 1f / 512f, u5 = 1f / 65536f;   // one subnormal step of each format
+        Assert.Equal(0x00, AiDotNet.Tensors.NumericOperations.Float8E4M3.FromFloat(0.5f * u4).RawValue);    // tie -> even 0
+        Assert.Equal(0x80, AiDotNet.Tensors.NumericOperations.Float8E4M3.FromFloat(-0.5f * u4).RawValue);   // keeps the sign
+        Assert.Equal(0x01, AiDotNet.Tensors.NumericOperations.Float8E4M3.FromFloat(0.75f * u4).RawValue);
+        Assert.Equal(0x02, AiDotNet.Tensors.NumericOperations.Float8E4M3.FromFloat(1.5f * u4).RawValue);    // tie -> even 2
+        Assert.Equal(0x86, AiDotNet.Tensors.NumericOperations.Float8E4M3.FromFloat(-6.25f * u4).RawValue);
+        Assert.Equal(0x08, AiDotNet.Tensors.NumericOperations.Float8E4M3.FromFloat(7.5f * u4).RawValue);    // carries to 2^-6
+        Assert.Equal(0x00, AiDotNet.Tensors.NumericOperations.Float8E5M2.FromFloat(0.5f * u5).RawValue);
+        Assert.Equal(0x01, AiDotNet.Tensors.NumericOperations.Float8E5M2.FromFloat(0.75f * u5).RawValue);
+        Assert.Equal(0x82, AiDotNet.Tensors.NumericOperations.Float8E5M2.FromFloat(-2.5f * u5).RawValue);   // tie -> even 2
+        Assert.Equal(0x04, AiDotNet.Tensors.NumericOperations.Float8E5M2.FromFloat(3.5f * u5).RawValue);    // carries to 2^-14
+    }
+
+    [Fact]
     public void Float8Subnormals_DecodeAsOcpSubnormals_OnTheCpuTypeAndEveryBackendSource()
     {
         // Raw exponent-zero encodings are OCP subnormals: E4M3 m3 * 2^-9 and E5M2 m2 * 2^-16, signed. The CPU types

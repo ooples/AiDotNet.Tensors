@@ -110,7 +110,7 @@ public partial class DirectGpuTensorEngine
                 var attention = (IFusedAttentionBackend)backend;
                 if (node.Lse is null)
                 {
-                    var lseOwned = AllocateFullyWrittenOutputBuffer(backend, rows);
+                    var lseOwned = AllocateNodeStateBuffer(backend, rows);
                     try
                     {
                         node.Lse = Tensor<float>.FromGpuBuffer(backend, lseOwned.Buffer, new[] { rows },
@@ -248,7 +248,7 @@ public partial class DirectGpuTensorEngine
                 var fused = (IFusedAttentionBackend)backend;
                 if (node.Lse is null)
                 {
-                    var lseOwned = AllocateFullyWrittenOutputBuffer(backend, rows);
+                    var lseOwned = AllocateNodeStateBuffer(backend, rows);
                     try
                     {
                         node.Lse = Tensor<float>.FromGpuBuffer(backend, lseOwned.Buffer, new[] { rows },
