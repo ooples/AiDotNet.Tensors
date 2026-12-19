@@ -39564,8 +39564,11 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 #endif
 
+        // AsSpan needs contiguous storage: a transpose, permute, strided narrow or slice is materialised first, as
+        // ReadFlattened does on the SIMD path (without this, net471 threw on every non-contiguous view).
+        var dense = tensor.IsContiguous ? tensor : tensor.Contiguous();
         var numOps = MathHelper.GetNumericOperations<T>();
-        return numOps.Dot(tensor.AsSpan(), tensor.AsSpan());
+        return numOps.Dot(dense.AsSpan(), dense.AsSpan());
     }
 
 #if NET5_0_OR_GREATER
