@@ -62,13 +62,13 @@ internal static class LinalgNorms
             else if (double.IsPositiveInfinity(ord))
             {
                 double maxAbs = 0;
-                for (int i = 0; i < len; i++) { double av = Math.Abs(ToDouble(data[i])); if (av > maxAbs) maxAbs = av; }
+                for (int i = 0; i < len; i++) maxAbs = Math.Max(maxAbs, Math.Abs(ToDouble(data[i])));
                 normVal = maxAbs;
             }
             else if (double.IsNegativeInfinity(ord))
             {
                 double minAbs = double.PositiveInfinity;
-                for (int i = 0; i < len; i++) { double av = Math.Abs(ToDouble(data[i])); if (av < minAbs) minAbs = av; }
+                for (int i = 0; i < len; i++) minAbs = Math.Min(minAbs, Math.Abs(ToDouble(data[i])));
                 normVal = minAbs;
             }
             else if (ord == 0.0)
@@ -337,8 +337,8 @@ internal static class LinalgNorms
                 {
                     case 0: acc += v * v; break;
                     case 1: acc += Math.Abs(v); break;
-                    case 2: { double av = Math.Abs(v); if (av > acc) acc = av; break; }
-                    case 3: { double av = Math.Abs(v); if (av < acc) acc = av; break; }
+                    case 2: acc = Math.Max(acc, Math.Abs(v)); break;
+                    case 3: acc = Math.Min(acc, Math.Abs(v)); break;
                     case 4: if (v != 0.0) acc += 1.0; break;
                     default: acc += Math.Pow(Math.Abs(v), ord); break;
                 }

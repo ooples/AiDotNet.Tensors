@@ -183,17 +183,19 @@ public partial class SparseTensor<T>
         {
             var pf = (float[])(object)product;
             var evf = (float[])(object)ev;
-            ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(ds));
+            var df = ((Tensor<float>)(object)d).AsSpan();
             int ordinal = -1, previous = -1;
             for (int e = 0; e < er.Length; e++)
             {
                 if (er[e] != previous) { ordinal++; previous = er[e]; }
                 int k = ec[e];
+                if ((uint)k >= (uint)sparse.Columns)
+                    throw new IndexOutOfRangeException($"Sparse column index {k} is out of range for matrix width {sparse.Columns}.");
                 float a = evf[e];
-                int pBase = ordinal * n;
-                int dBase = k * n;
+                var pRow = pf.AsSpan(ordinal * n, n);
+                var dRow = df.Slice(k * n, n);
                 for (int j = 0; j < n; j++)
-                    pf[pBase + j] += a * Unsafe.Add(ref dRef, dBase + j);
+                    pRow[j] += a * dRow[j];
             }
             return (rows, product);
         }
@@ -202,17 +204,19 @@ public partial class SparseTensor<T>
         {
             var pd = (double[])(object)product;
             var evd = (double[])(object)ev;
-            ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(ds));
+            var dd = ((Tensor<double>)(object)d).AsSpan();
             int ordinal = -1, previous = -1;
             for (int e = 0; e < er.Length; e++)
             {
                 if (er[e] != previous) { ordinal++; previous = er[e]; }
                 int k = ec[e];
+                if ((uint)k >= (uint)sparse.Columns)
+                    throw new IndexOutOfRangeException($"Sparse column index {k} is out of range for matrix width {sparse.Columns}.");
                 double a = evd[e];
-                int pBase = ordinal * n;
-                int dBase = k * n;
+                var pRow = pd.AsSpan(ordinal * n, n);
+                var dRow = dd.Slice(k * n, n);
                 for (int j = 0; j < n; j++)
-                    pd[pBase + j] += a * Unsafe.Add(ref dRef, dBase + j);
+                    pRow[j] += a * dRow[j];
             }
             return (rows, product);
         }

@@ -93,14 +93,16 @@ public static class InstantNGPOperations
         {
             var posF = (Tensor<float>)(object)positions;
             var posCont = posF.IsContiguous ? posF : posF.Contiguous();
-            ReadOnlyMemory<float> posMem = posCont.ReadOnlyData;
+            ReadOnlyMemory<float> posMem = posCont.ReadOnlyDataUnmarked;
+            var tableConts = new Tensor<float>[numLevels];
             var tableMems = new ReadOnlyMemory<float>[numLevels];
             var tableSizesF = new int[numLevels];
             for (int level = 0; level < numLevels; level++)
             {
                 var tblF = (Tensor<float>)(object)hashTables[level];
                 var tblCont = tblF.IsContiguous ? tblF : tblF.Contiguous();
-                tableMems[level] = tblCont.ReadOnlyData;
+                tableConts[level] = tblCont;
+                tableMems[level] = tblCont.ReadOnlyDataUnmarked;
                 tableSizesF[level] = tblF._shape[0];
             }
 
@@ -124,6 +126,8 @@ public static class InstantNGPOperations
                     }
                 }
             });
+            GC.KeepAlive(posCont);
+            GC.KeepAlive(tableConts);
             return (Tensor<T>)(object)new Tensor<float>(outF, new[] { numPoints, totalFeatures });
         }
 
@@ -134,15 +138,18 @@ public static class InstantNGPOperations
             float[] coords = ArrayPool<float>.Shared.Rent(posD.Length);
             try
             {
-                var posSpan = posCont.ReadOnlyData.Span;
+                var posSpan = posCont.ReadOnlyDataUnmarked.Span;
                 for (int i = 0; i < posSpan.Length; i++) coords[i] = (float)posSpan[i];
+                GC.KeepAlive(posCont);
+                var tableConts = new Tensor<double>[numLevels];
                 var tableMems = new ReadOnlyMemory<double>[numLevels];
                 var tableSizesD = new int[numLevels];
                 for (int level = 0; level < numLevels; level++)
                 {
                     var tblD = (Tensor<double>)(object)hashTables[level];
                     var tblCont = tblD.IsContiguous ? tblD : tblD.Contiguous();
-                    tableMems[level] = tblCont.ReadOnlyData;
+                    tableConts[level] = tblCont;
+                    tableMems[level] = tblCont.ReadOnlyDataUnmarked;
                     tableSizesD[level] = tblD._shape[0];
                 }
                 var outD = new double[checked(numPoints * totalFeatures)];
@@ -164,6 +171,7 @@ public static class InstantNGPOperations
                         }
                     }
                 });
+                GC.KeepAlive(tableConts);
                 return (Tensor<T>)(object)new Tensor<double>(outD, new[] { numPoints, totalFeatures });
             }
             finally
@@ -240,8 +248,8 @@ public static class InstantNGPOperations
             var gradF = (Tensor<float>)(object)outputGradient;
             var posCont = posF.IsContiguous ? posF : posF.Contiguous();
             var gradCont = gradF.IsContiguous ? gradF : gradF.Contiguous();
-            ReadOnlyMemory<float> posMem = posCont.ReadOnlyData;
-            ReadOnlyMemory<float> gradMem = gradCont.ReadOnlyData;
+            ReadOnlyMemory<float> posMem = posCont.ReadOnlyDataUnmarked;
+            ReadOnlyMemory<float> gradMem = gradCont.ReadOnlyDataUnmarked;
             var tableSizesF = new int[numLevels];
             for (int level = 0; level < numLevels; level++)
                 tableSizesF[level] = hashTables[level]._shape[0];
@@ -279,6 +287,8 @@ public static class InstantNGPOperations
                     ArrayPool<double>.Shared.Return(accumulated);
                 }
             });
+            GC.KeepAlive(posCont);
+            GC.KeepAlive(gradCont);
             return hashGradientsF;
         }
 

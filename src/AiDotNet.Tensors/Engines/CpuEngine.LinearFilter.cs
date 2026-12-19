@@ -98,8 +98,8 @@ public partial class CpuEngine
         length = t.Length;
         if (length == 0) return Array.Empty<double>();
         double[] buffer = ArrayPool<double>.Shared.Rent(length);
-        var src = t.IsContiguous ? t : t.Contiguous();
-        ReadOnlySpan<T> span = src.AsSpan();
+        using var lease = t.Lease();
+        ReadOnlySpan<T> span = lease.Span;
         if (typeof(T) == typeof(double))
         {
             ref double srcRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(span));

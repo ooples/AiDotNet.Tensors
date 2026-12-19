@@ -42,10 +42,10 @@ inline float decode_ocp_fp8_e4m3_exact(uchar raw)
 {
     uint r = (uint)raw;
     uint mag = r & 0x7Fu;
-    if (mag == 0x7Fu) return as_float(0x7FC00000u);
-    if (mag == 0u) return 0.0f;
-
     uint sign = (r >> 7) & 1u;
+    if (mag == 0x7Fu) return as_float(0x7FC00000u);
+    if (mag == 0u) return as_float(sign << 31);
+
     uint exp4 = (r >> 3) & 0xFu;
     uint m3 = r & 0x7u;
     if (exp4 == 0u)
@@ -71,7 +71,7 @@ __kernel void dequant_fp8_e4m3_scaled2d_to_fp32(
     long gid = (long)get_global_id(0);
     long stride = (long)get_global_size(0);
     long total = (long)rows * (long)cols;
-    int scaleCols = (cols + blockCols - 1) / blockCols;
+    int scaleCols = 1 + (cols - 1) / blockCols;
     for (long idx = gid; idx < total; idx += stride)
     {
         int r = (int)(idx / cols);
@@ -108,7 +108,9 @@ __kernel void causal_depthwise_conv1d_silu(
             if (srcT >= 0)
                 acc += input[(bBase + srcT) * (long)channels + c] * weight[wBase + k];
         }
-        output[idx] = acc / (1.0f + exp(-acc));
+        output[idx] = (acc >= 0.0f)
+            ? (acc / (1.0f + exp(-acc)))
+            : (acc * exp(acc) / (1.0f + exp(acc)));
     }
 }
 ";

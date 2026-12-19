@@ -30,6 +30,7 @@ public class CpuGeneralAndServingWave20Tests
         return a;
     }
 
+#if NET5_0_OR_GREATER
     [Fact]
     public void Int8RowScaledSpanAdapter_MatchesArrayOverloadAndValidatesLengths()
     {
@@ -60,6 +61,7 @@ public class CpuGeneralAndServingWave20Tests
         Assert.Throws<ArgumentException>(() =>
             SimdGemm.SgemmWithInt8RowScaledCachedB((ReadOnlySpan<float>)a, b, scales, new Span<float>(cSpan1, 0, m * n - 1), m, k, n));
     }
+#endif
 
     [Fact]
     public void Int8QuantizerRoundTripError_PooledReuse_IsDeterministicAndZeroAlloc()

@@ -44,10 +44,10 @@ __device__ __forceinline__ float decode_ocp_fp8_e4m3_exact(unsigned char raw)
 {
     unsigned int r = (unsigned int)raw;
     unsigned int mag = r & 0x7Fu;
-    if (mag == 0x7Fu) return __uint_as_float(0x7FC00000u);
-    if (mag == 0u) return 0.0f;
-
     unsigned int sign = (r >> 7) & 1u;
+    if (mag == 0x7Fu) return __uint_as_float(0x7FC00000u);
+    if (mag == 0u) return __uint_as_float(sign << 31);
+
     unsigned int exp4 = (r >> 3) & 0xFu;
     unsigned int m3 = r & 0x7u;
     if (exp4 == 0u)
@@ -73,7 +73,7 @@ extern ""C"" __global__ void dequant_fp8_e4m3_scaled2d_to_fp32(
     long long gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
     long long total = (long long)rows * (long long)cols;
-    int scaleCols = (cols + blockCols - 1) / blockCols;
+    int scaleCols = 1 + (cols - 1) / blockCols;
     for (long long idx = gid; idx < total; idx += stride)
     {
         int r = (int)(idx / cols);
@@ -110,7 +110,9 @@ extern ""C"" __global__ void causal_depthwise_conv1d_silu(
             if (srcT >= 0)
                 acc += input[(bBase + srcT) * (long long)channels + c] * weight[wBase + k];
         }
-        output[idx] = acc / (1.0f + expf(-acc));
+        output[idx] = (acc >= 0.0f)
+            ? (acc / (1.0f + expf(-acc)))
+            : (acc * expf(acc) / (1.0f + expf(acc)));
     }
 }
 ";

@@ -131,6 +131,8 @@ public static class FftConv
         int Kh = weight.Shape[2];
         int Kw = weight.Shape[3];
         if (CinW != Cin) throw new ArgumentException($"weight in-channels ({CinW}) must match input channels ({Cin}).");
+        if (Kh <= 0 || Kw <= 0)
+            throw new ArgumentOutOfRangeException(nameof(weight), $"Kernel spatial dimensions must be positive (got {Kh}x{Kw}).");
 
         // FFT spatial size: next dimensions that fit the full linear convolution.
         int Lh = H + Kh - 1;

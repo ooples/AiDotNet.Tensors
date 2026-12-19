@@ -439,10 +439,14 @@ internal sealed class RoIAlignPlan
     private static RoIAlignPlan BuildPooled(double[] boxes, int firstRoi, int rois, long tapBound, int images, int height,
         int width, int outputHeight, int outputWidth, float spatialScale, int samplingRatio, bool aligned)
     {
+        const int MaxPooledTaps = 0x3FFFFFC7; // max single-array element count safely rentable from ArrayPool
+        if (tapBound > MaxPooledTaps)
+            return Build(boxes, firstRoi, rois, tapBound, images, height, width, outputHeight, outputWidth, spatialScale, samplingRatio, aligned);
+
         int bins = outputHeight * outputWidth;
         var batch = ArrayPool<int>.Shared.Rent(rois);
         var tapStart = ArrayPool<int>.Shared.Rent((rois * bins) + 1);
-        int capacity = (int)Math.Min(tapBound, TapBudget);
+        int capacity = (int)tapBound;
         var offsets = capacity > 0 ? ArrayPool<int>.Shared.Rent(capacity) : Array.Empty<int>();
         var weights = capacity > 0 ? ArrayPool<double>.Shared.Rent(capacity) : Array.Empty<double>();
         int tapCount = 0;

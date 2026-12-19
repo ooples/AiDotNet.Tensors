@@ -15,6 +15,7 @@ public sealed partial class WebGpuBackend
     {
         if (!IsAvailable)
             throw new GpuCapabilityUnavailableException("WebGPU backend is not available.");
+        RequireSynchronousRoute();
 
         if (_quantDequantReady)
             return;

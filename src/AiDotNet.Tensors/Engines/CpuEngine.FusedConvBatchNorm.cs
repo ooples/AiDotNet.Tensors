@@ -148,25 +148,25 @@ public partial class CpuEngine
         {
             int outChannels = kernel.Shape[0];
             int perChannel = kernel.Length / outChannels;
-            var wSpan = kernel.ReadFlattened().Span;
-            var gSpan = gamma.ReadFlattened().Span;
-            var bSpan = beta.ReadFlattened().Span;
-            var mSpan = mean.ReadFlattened().Span;
-            var vSpan = variance.ReadFlattened().Span;
-            var cSpan = bias is null ? ReadOnlySpan<T>.Empty : bias.ReadFlattened().Span;
-            var foldedW = new T[wSpan.Length];
+            var foldedW = new T[kernel.Length];
             var foldedB = new T[outChannels];
 
             if (typeof(T) == typeof(float))
             {
                 var wf = (float[])(object)foldedW;
                 var bf = (float[])(object)foldedB;
-                var wSrc = ((Tensor<float>)(object)kernel).ReadFlattened().Span;
-                var gSrc = ((Tensor<float>)(object)gamma).ReadFlattened().Span;
-                var bSrc = ((Tensor<float>)(object)beta).ReadFlattened().Span;
-                var mSrc = ((Tensor<float>)(object)mean).ReadFlattened().Span;
-                var vSrc = ((Tensor<float>)(object)variance).ReadFlattened().Span;
-                var cSrc = bias is null ? ReadOnlySpan<float>.Empty : ((Tensor<float>)(object)bias).ReadFlattened().Span;
+                using var wLease = ((Tensor<float>)(object)kernel).Lease();
+                using var gLease = ((Tensor<float>)(object)gamma).Lease();
+                using var bLease = ((Tensor<float>)(object)beta).Lease();
+                using var mLease = ((Tensor<float>)(object)mean).Lease();
+                using var vLease = ((Tensor<float>)(object)variance).Lease();
+                using var cLease = bias is null ? default : ((Tensor<float>)(object)bias).Lease();
+                var wSrc = wLease.Span;
+                var gSrc = gLease.Span;
+                var bSrc = bLease.Span;
+                var mSrc = mLease.Span;
+                var vSrc = vLease.Span;
+                var cSrc = bias is null ? ReadOnlySpan<float>.Empty : cLease.Span;
                 for (int o = 0; o < outChannels; o++)
                 {
                     double s = gSrc[o] / Math.Sqrt(vSrc[o] + epsilon);
@@ -184,12 +184,18 @@ public partial class CpuEngine
             {
                 var wd = (double[])(object)foldedW;
                 var bd = (double[])(object)foldedB;
-                var wSrc = ((Tensor<double>)(object)kernel).ReadFlattened().Span;
-                var gSrc = ((Tensor<double>)(object)gamma).ReadFlattened().Span;
-                var bSrc = ((Tensor<double>)(object)beta).ReadFlattened().Span;
-                var mSrc = ((Tensor<double>)(object)mean).ReadFlattened().Span;
-                var vSrc = ((Tensor<double>)(object)variance).ReadFlattened().Span;
-                var cSrc = bias is null ? ReadOnlySpan<double>.Empty : ((Tensor<double>)(object)bias).ReadFlattened().Span;
+                using var wLease = ((Tensor<double>)(object)kernel).Lease();
+                using var gLease = ((Tensor<double>)(object)gamma).Lease();
+                using var bLease = ((Tensor<double>)(object)beta).Lease();
+                using var mLease = ((Tensor<double>)(object)mean).Lease();
+                using var vLease = ((Tensor<double>)(object)variance).Lease();
+                using var cLease = bias is null ? default : ((Tensor<double>)(object)bias).Lease();
+                var wSrc = wLease.Span;
+                var gSrc = gLease.Span;
+                var bSrc = bLease.Span;
+                var mSrc = mLease.Span;
+                var vSrc = vLease.Span;
+                var cSrc = bias is null ? ReadOnlySpan<double>.Empty : cLease.Span;
                 for (int o = 0; o < outChannels; o++)
                 {
                     double s = gSrc[o] / Math.Sqrt(vSrc[o] + epsilon);
@@ -203,6 +209,18 @@ public partial class CpuEngine
                 return (new Tensor<T>(foldedW, kernel.Shape.ToArray()), new Tensor<T>(foldedB, new[] { outChannels }));
             }
 
+            using var wGenLease = kernel.Lease();
+            using var gGenLease = gamma.Lease();
+            using var bGenLease = beta.Lease();
+            using var mGenLease = mean.Lease();
+            using var vGenLease = variance.Lease();
+            using var cGenLease = bias is null ? default : bias.Lease();
+            var wSpan = wGenLease.Span;
+            var gSpan = gGenLease.Span;
+            var bSpan = bGenLease.Span;
+            var mSpan = mGenLease.Span;
+            var vSpan = vGenLease.Span;
+            var cSpan = bias is null ? ReadOnlySpan<T>.Empty : cGenLease.Span;
             var ops = MathHelper.GetNumericOperations<T>();
             for (int o = 0; o < outChannels; o++)
             {

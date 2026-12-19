@@ -83,7 +83,8 @@ public static class EinsumExecutor
         // 2. Single-operand case: normalise to the output directly.
         if (liveTensors.Count == 1)
         {
-            return NormalizeSingle(liveTensors[0], liveLabels[0], outputLabels, binding.LabelSizes, binding.BatchDims);
+            var single = NormalizeSingle(liveTensors[0], liveLabels[0], outputLabels, binding.LabelSizes, binding.BatchDims);
+            return ReferenceEquals(single, operands[0]) ? single.Clone() : single;
         }
 
         // 3. Multi-operand: walk path steps.

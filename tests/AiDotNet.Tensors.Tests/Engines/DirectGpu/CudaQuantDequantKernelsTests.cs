@@ -94,8 +94,8 @@ public sealed class CudaQuantDequantKernelsTests
     [Fact]
     public void ReferenceMath_OcpFp8E4M3_ExactSubnormalsNormalsZerosAndNaN()
     {
-        Assert.Equal(0.0f, DecodeFp8E4M3(0x00));
-        Assert.Equal(0.0f, DecodeFp8E4M3(0x80));
+        Assert.Equal(0, TestHelpers.MathCompat.SingleToInt32Bits(DecodeFp8E4M3(0x00)));
+        Assert.Equal(unchecked((int)0x80000000u), TestHelpers.MathCompat.SingleToInt32Bits(DecodeFp8E4M3(0x80)));
         Assert.True(float.IsNaN(DecodeFp8E4M3(0x7F)));
         Assert.True(float.IsNaN(DecodeFp8E4M3(0xFF)));
 
@@ -149,13 +149,15 @@ public sealed class CudaQuantDequantKernelsTests
                     int srcT = t - (kSize - 1 - k);
                     if (srcT >= 0) acc += x[srcT * ch + c] * w[c * kSize + k];
                 }
-                y[t * ch + c] = acc / (1f + MathF.Exp(-acc));
+                y[t * ch + c] = acc >= 0f
+                    ? acc / (1f + (float)Math.Exp(-acc))
+                    : acc * (float)Math.Exp(acc) / (1f + (float)Math.Exp(acc));
             }
         }
 
-        Assert.Equal(1.0f / (1f + MathF.Exp(-1f)), y[0], precision: 6);
-        Assert.Equal(3.5f / (1f + MathF.Exp(-3.5f)), y[2], precision: 6);
-        Assert.Equal(4.0f / (1f + MathF.Exp(-4f)), y[1], precision: 6);
+        Assert.Equal(1.0f / (1f + (float)Math.Exp(-1f)), y[0], precision: 6);
+        Assert.Equal(3.5f / (1f + (float)Math.Exp(-3.5f)), y[2], precision: 6);
+        Assert.Equal(4.0f / (1f + (float)Math.Exp(-4f)), y[1], precision: 6);
     }
 
     private static void AssertBalanced(string label, string source)
@@ -179,9 +181,9 @@ public sealed class CudaQuantDequantKernelsTests
     {
         uint r = raw;
         uint mag = r & 0x7Fu;
-        if (mag == 0x7Fu) return float.NaN;
-        if (mag == 0u) return 0.0f;
         uint sign = (r >> 7) & 1u;
+        if (mag == 0x7Fu) return float.NaN;
+        if (mag == 0u) return TestHelpers.MathCompat.Int32BitsToSingle((int)(sign << 31));
         uint exp4 = (r >> 3) & 0xFu;
         uint m3 = r & 0x7u;
         if (exp4 == 0u)
@@ -191,6 +193,6 @@ public sealed class CudaQuantDequantKernelsTests
         }
         int exp32 = (int)exp4 - 7 + 127;
         uint bits = (sign << 31) | ((uint)exp32 << 23) | (m3 << 20);
-        return BitConverter.Int32BitsToSingle((int)bits);
+        return TestHelpers.MathCompat.Int32BitsToSingle((int)bits);
     }
 }

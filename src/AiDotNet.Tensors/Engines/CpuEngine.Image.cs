@@ -148,11 +148,31 @@ internal static class PngCodec
         byte[] zlibBuf = hasIdatBuf && idatSeg.Array is not null ? idatSeg.Array : idat.ToArray();
         int zlibOff = hasIdatBuf ? idatSeg.Offset + skip : skip;
         int zlibCount = (hasIdatBuf ? idatSeg.Count : zlibBuf.Length) - skip;
-        int expectedRaw = height * (1 + width * channels);
-        using (var inflated = new MemoryStream(expectedRaw))
+        long expectedRawLong = (long)height * (1L + (long)width * channels);
+        if (expectedRawLong < 0 || expectedRawLong > int.MaxValue)
+            throw new InvalidDataException("PNG: image dimensions exceed supported buffer size.");
+        int expectedRaw = (int)expectedRawLong;
+        int initialCap = Math.Min(expectedRaw, 4096);
+        using (var inflated = new MemoryStream(initialCap))
         using (var infl = new DeflateStream(new MemoryStream(zlibBuf, zlibOff, zlibCount), CompressionMode.Decompress))
         {
-            infl.CopyTo(inflated);
+            byte[] chunk = ArrayPool<byte>.Shared.Rent(8192);
+            try
+            {
+                long totalRead = 0;
+                int nRead;
+                while ((nRead = infl.Read(chunk, 0, chunk.Length)) > 0)
+                {
+                    totalRead += nRead;
+                    if (totalRead > expectedRaw)
+                        throw new InvalidDataException("PNG: decompressed raster exceeds expected size.");
+                    inflated.Write(chunk, 0, nRead);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(chunk);
+            }
             if (inflated.TryGetBuffer(out var rawSeg) && rawSeg.Array is not null)
             {
                 raw = rawSeg.Array;
@@ -179,7 +199,7 @@ internal static class PngCodec
             Array.Clear(prevRow, 0, stride);
             for (int y = 0; y < height; y++)
             {
-                if (src >= rawLen) throw new InvalidDataException("PNG: truncated raster.");
+                if (rawLen - src < 1 + stride) throw new InvalidDataException("PNG: truncated raster.");
                 byte filter = raw[src++];
                 Array.Copy(raw, src, row, 0, stride);
                 src += stride;
@@ -358,11 +378,11 @@ internal static class PngCodec
     {
         uint a = 1, b = 0;
         const uint mod = 65521;
+        const int AdlerBlockSize = 5552; // standard zlib NMAX between modulo reductions
         int i = 0;
-        // Batch up to 5552 bytes between modulo operations (standard zlib NMAX).
         while (i < length)
         {
-            int end = Math.Min(i + 5552, length);
+            int end = i + Math.Min(length - i, AdlerBlockSize);
             for (; i < end; i++)
             {
                 a += data[i];
