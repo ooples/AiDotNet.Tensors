@@ -8,6 +8,8 @@
 // measurement telemetry.
 
 using System;
+using System.Buffers;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 #if NET5_0_OR_GREATER
@@ -41,16 +43,20 @@ internal static class SortKernels
             BitonicSort8(data);
             return;
         }
+        data.Sort();
+#else
+        var buf = ArrayPool<float>.Shared.Rent(data.Length);
+        try
+        {
+            data.CopyTo(buf);
+            Array.Sort(buf, 0, data.Length);
+            buf.AsSpan(0, data.Length).CopyTo(data);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(buf);
+        }
 #endif
-        // Fallback: intro-sort via Array.Sort. We copy into an array only
-        // when necessary — if the span is already backed by an array we can
-        // sort in place.
-        // MemoryMarshal.CreateSpan pattern not helpful here; copy-sort-copy
-        // is still O(n) overhead and avoids the "cannot use ref local in
-        // a lambda" restriction.
-        var buf = data.ToArray();
-        Array.Sort(buf);
-        buf.AsSpan().CopyTo(data);
     }
 
     /// <summary>
@@ -67,11 +73,26 @@ internal static class SortKernels
             throw new ArgumentException("values and indices must have the same length");
         if (values.Length <= 1) return;
 
-        var v = values.ToArray();
-        var i = indices.ToArray();
-        Array.Sort(v, i);
-        v.AsSpan().CopyTo(values);
-        i.AsSpan().CopyTo(indices);
+#if NET5_0_OR_GREATER
+        values.Sort(indices);
+#else
+        int len = values.Length;
+        var v = ArrayPool<float>.Shared.Rent(len);
+        var idx = ArrayPool<int>.Shared.Rent(len);
+        try
+        {
+            values.CopyTo(v);
+            indices.CopyTo(idx);
+            Array.Sort(v, idx, 0, len);
+            v.AsSpan(0, len).CopyTo(values);
+            idx.AsSpan(0, len).CopyTo(indices);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(v);
+            ArrayPool<int>.Shared.Return(idx);
+        }
+#endif
     }
 
     /// <summary>
@@ -155,20 +176,38 @@ internal static class SortKernels
                     SiftDownMin(heapV, heapI, 0);
                 }
             }
-            // Sort the k elements descending.
-            var pairs = new (float v, int idx)[k];
-            for (int i = 0; i < k; i++) pairs[i] = (heapV[i], heapI[i]);
-            Array.Sort(pairs, (a, b) => b.v.CompareTo(a.v));
-            for (int i = 0; i < k; i++) { topValues[i] = pairs[i].v; topIndices[i] = pairs[i].idx; }
+            // Sort the k elements descending in-place (zero allocation).
+            SortFloatWithIndicesAscending(heapV, heapI);
+            heapV.Reverse();
+            heapI.Reverse();
             return;
         }
 
-        // Full argsort and slice the top-k.
-        var valsCopy = values.ToArray();
-        var idxCopy = new int[values.Length];
-        for (int i = 0; i < idxCopy.Length; i++) idxCopy[i] = i;
-        Array.Sort(valsCopy, idxCopy, Comparer<float>.Create((a, b) => b.CompareTo(a)));
-        for (int i = 0; i < k; i++) { topValues[i] = valsCopy[i]; topIndices[i] = idxCopy[i]; }
+        // Full argsort into pooled buffers and copy the top-k descending.
+        int n = values.Length;
+        var valsCopy = ArrayPool<float>.Shared.Rent(n);
+        var idxCopy = ArrayPool<int>.Shared.Rent(n);
+        try
+        {
+            values.CopyTo(valsCopy);
+            for (int i = 0; i < n; i++) idxCopy[i] = i;
+#if NET5_0_OR_GREATER
+            valsCopy.AsSpan(0, n).Sort(idxCopy.AsSpan(0, n));
+#else
+            Array.Sort(valsCopy, idxCopy, 0, n);
+#endif
+            for (int i = 0; i < k; i++)
+            {
+                int srcIdx = n - 1 - i;
+                topValues[i] = valsCopy[srcIdx];
+                topIndices[i] = idxCopy[srcIdx];
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(valsCopy);
+            ArrayPool<int>.Shared.Return(idxCopy);
+        }
     }
 
     // ===================================================================

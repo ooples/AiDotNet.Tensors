@@ -1,6 +1,8 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Helpers;
 
@@ -35,8 +37,25 @@ public static class NestedOps
         using var biasSpanLease = bias.Lease();
         var biasSpan = biasSpanLease.Span;
         var dst = values.AsWritableSpan();
-        for (int i = 0; i < src.Length; i++)
-            dst[i] = ops.Add(src[i], biasSpan[i % x.FeatureSize]);
+        if (typeof(T) == typeof(float))
+        {
+            if (src.Length > 0)
+                AddBiasRowsFloat(ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src)),
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(biasSpan)),
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst)), src.Length, x.FeatureSize);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            if (src.Length > 0)
+                AddBiasRowsDouble(ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src)),
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(biasSpan)),
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst)), src.Length, x.FeatureSize);
+        }
+        else
+        {
+            for (int i = 0; i < src.Length; i++)
+                dst[i] = ops.Add(src[i], biasSpan[i % x.FeatureSize]);
+        }
 
         return NestedTensor<T>.FromValuesOffsets(values, (int[])x.Offsets.Clone(), x.FeatureSize, x.Layout);
     }
@@ -75,8 +94,23 @@ public static class NestedOps
             using var biasSpanLease = bias.Lease();
             var biasSpan = biasSpanLease.Span;
             var span = values.AsWritableSpan();
-            for (int i = 0; i < span.Length; i++)
-                span[i] = ops.Add(span[i], biasSpan[i % outFeatures]);
+            if (typeof(T) == typeof(float))
+            {
+                if (span.Length > 0)
+                    AddBiasRowsInPlaceFloat(ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(span)),
+                        ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(biasSpan)), span.Length, outFeatures);
+            }
+            else if (typeof(T) == typeof(double))
+            {
+                if (span.Length > 0)
+                    AddBiasRowsInPlaceDouble(ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(span)),
+                        ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(biasSpan)), span.Length, outFeatures);
+            }
+            else
+            {
+                for (int i = 0; i < span.Length; i++)
+                    span[i] = ops.Add(span[i], biasSpan[i % outFeatures]);
+            }
         }
         return NestedTensor<T>.FromValuesOffsets(values, (int[])x.Offsets.Clone(), outFeatures, x.Layout);
     }
@@ -125,8 +159,37 @@ public static class NestedOps
         var values = new Tensor<T>(new[] { sm.Values.Length });
         var src = sm.Values.AsSpan();
         var dst = values.AsWritableSpan();
-        for (int i = 0; i < src.Length; i++)
-            dst[i] = ops.FromDouble(Math.Log(Math.Max(1e-30, ops.ToDouble(src[i]))));
+        if (typeof(T) == typeof(float))
+        {
+            if (src.Length > 0)
+            {
+                ref float sF = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src));
+                ref float dF = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+                for (int i = 0; i < src.Length; i++)
+                {
+                    double v = Unsafe.Add(ref sF, i);
+                    Unsafe.Add(ref dF, i) = (float)Math.Log(v > 1e-30 ? v : 1e-30);
+                }
+            }
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            if (src.Length > 0)
+            {
+                ref double sD = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src));
+                ref double dD = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+                for (int i = 0; i < src.Length; i++)
+                {
+                    double v = Unsafe.Add(ref sD, i);
+                    Unsafe.Add(ref dD, i) = Math.Log(v > 1e-30 ? v : 1e-30);
+                }
+            }
+        }
+        else
+        {
+            for (int i = 0; i < src.Length; i++)
+                dst[i] = ops.FromDouble(Math.Log(Math.Max(1e-30, ops.ToDouble(src[i]))));
+        }
         return NestedTensor<T>.FromValuesOffsets(values, (int[])x.Offsets.Clone(), x.FeatureSize, x.Layout);
     }
 
@@ -154,11 +217,42 @@ public static class NestedOps
         var src = x.Values.AsSpan();
         var dst = values.AsWritableSpan();
         const double C = 0.7978845608028654; // sqrt(2/pi)
-        for (int i = 0; i < src.Length; i++)
+        if (typeof(T) == typeof(float))
         {
-            double v = ops.ToDouble(src[i]);
-            double inner = C * (v + 0.044715 * v * v * v);
-            dst[i] = ops.FromDouble(0.5 * v * (1.0 + Math.Tanh(inner)));
+            if (src.Length > 0)
+            {
+                ref float sF = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src));
+                ref float dF = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+                for (int i = 0; i < src.Length; i++)
+                {
+                    double v = Unsafe.Add(ref sF, i);
+                    double inner = C * (v + 0.044715 * v * v * v);
+                    Unsafe.Add(ref dF, i) = (float)(0.5 * v * (1.0 + Math.Tanh(inner)));
+                }
+            }
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            if (src.Length > 0)
+            {
+                ref double sD = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src));
+                ref double dD = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+                for (int i = 0; i < src.Length; i++)
+                {
+                    double v = Unsafe.Add(ref sD, i);
+                    double inner = C * (v + 0.044715 * v * v * v);
+                    Unsafe.Add(ref dD, i) = 0.5 * v * (1.0 + Math.Tanh(inner));
+                }
+            }
+        }
+        else
+        {
+            for (int i = 0; i < src.Length; i++)
+            {
+                double v = ops.ToDouble(src[i]);
+                double inner = C * (v + 0.044715 * v * v * v);
+                dst[i] = ops.FromDouble(0.5 * v * (1.0 + Math.Tanh(inner)));
+            }
         }
         return NestedTensor<T>.FromValuesOffsets(values, (int[])x.Offsets.Clone(), x.FeatureSize, x.Layout);
     }
@@ -170,10 +264,39 @@ public static class NestedOps
         var values = new Tensor<T>(new[] { x.Values.Length });
         var src = x.Values.AsSpan();
         var dst = values.AsWritableSpan();
-        for (int i = 0; i < src.Length; i++)
+        if (typeof(T) == typeof(float))
         {
-            double v = ops.ToDouble(src[i]);
-            dst[i] = ops.FromDouble(v / (1.0 + Math.Exp(-v)));
+            if (src.Length > 0)
+            {
+                ref float sF = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src));
+                ref float dF = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+                for (int i = 0; i < src.Length; i++)
+                {
+                    double v = Unsafe.Add(ref sF, i);
+                    Unsafe.Add(ref dF, i) = (float)(v / (1.0 + Math.Exp(-v)));
+                }
+            }
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            if (src.Length > 0)
+            {
+                ref double sD = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src));
+                ref double dD = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+                for (int i = 0; i < src.Length; i++)
+                {
+                    double v = Unsafe.Add(ref sD, i);
+                    Unsafe.Add(ref dD, i) = v / (1.0 + Math.Exp(-v));
+                }
+            }
+        }
+        else
+        {
+            for (int i = 0; i < src.Length; i++)
+            {
+                double v = ops.ToDouble(src[i]);
+                dst[i] = ops.FromDouble(v / (1.0 + Math.Exp(-v)));
+            }
         }
         return NestedTensor<T>.FromValuesOffsets(values, (int[])x.Offsets.Clone(), x.FeatureSize, x.Layout);
     }
@@ -343,6 +466,106 @@ public static class NestedOps
         using var tKeep1 = new KeepAliveScope(t);
         x.Values.AsSpan().CopyTo(t.AsWritableSpanUnmarked());
         return t;
+    }
+
+    private static void AddBiasRowsFloat([ReadOnlyOperand] ref float sRef, [ReadOnlyOperand] ref float bRef, ref float dRef, int length, int features)
+    {
+        int rows = length / features;
+        int w = System.Numerics.Vector<float>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && features >= w;
+        for (int r = 0; r < rows; r++)
+        {
+            int off = r * features;
+            int f = 0;
+#if NET5_0_OR_GREATER
+            if (useSimd)
+            {
+                for (; f <= features - w; f += w)
+                {
+                    var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, off + f)));
+                    var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref bRef, f)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, off + f)), vs + vb);
+                }
+            }
+#endif
+            for (; f < features; f++)
+                Unsafe.Add(ref dRef, off + f) = Unsafe.Add(ref sRef, off + f) + Unsafe.Add(ref bRef, f);
+        }
+    }
+
+    private static void AddBiasRowsDouble([ReadOnlyOperand] ref double sRef, [ReadOnlyOperand] ref double bRef, ref double dRef, int length, int features)
+    {
+        int rows = length / features;
+        int w = System.Numerics.Vector<double>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && features >= w;
+        for (int r = 0; r < rows; r++)
+        {
+            int off = r * features;
+            int f = 0;
+#if NET5_0_OR_GREATER
+            if (useSimd)
+            {
+                for (; f <= features - w; f += w)
+                {
+                    var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref sRef, off + f)));
+                    var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref bRef, f)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, off + f)), vs + vb);
+                }
+            }
+#endif
+            for (; f < features; f++)
+                Unsafe.Add(ref dRef, off + f) = Unsafe.Add(ref sRef, off + f) + Unsafe.Add(ref bRef, f);
+        }
+    }
+
+    private static void AddBiasRowsInPlaceFloat(ref float dRef, [ReadOnlyOperand] ref float bRef, int length, int features)
+    {
+        int rows = length / features;
+        int w = System.Numerics.Vector<float>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && features >= w;
+        for (int r = 0; r < rows; r++)
+        {
+            int off = r * features;
+            int f = 0;
+#if NET5_0_OR_GREATER
+            if (useSimd)
+            {
+                for (; f <= features - w; f += w)
+                {
+                    var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, off + f)));
+                    var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref bRef, f)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, off + f)), vd + vb);
+                }
+            }
+#endif
+            for (; f < features; f++)
+                Unsafe.Add(ref dRef, off + f) += Unsafe.Add(ref bRef, f);
+        }
+    }
+
+    private static void AddBiasRowsInPlaceDouble(ref double dRef, [ReadOnlyOperand] ref double bRef, int length, int features)
+    {
+        int rows = length / features;
+        int w = System.Numerics.Vector<double>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && features >= w;
+        for (int r = 0; r < rows; r++)
+        {
+            int off = r * features;
+            int f = 0;
+#if NET5_0_OR_GREATER
+            if (useSimd)
+            {
+                for (; f <= features - w; f += w)
+                {
+                    var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, off + f)));
+                    var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref bRef, f)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, off + f)), vd + vb);
+                }
+            }
+#endif
+            for (; f < features; f++)
+                Unsafe.Add(ref dRef, off + f) += Unsafe.Add(ref bRef, f);
+        }
     }
 
     private static string ShapeStr(int[] shape) => $"[{string.Join(", ", shape)}]";

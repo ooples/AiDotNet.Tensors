@@ -1,6 +1,9 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -42,25 +45,218 @@ public static class Functional
         using var dstLease = output.LeaseWritable();
         var dst = dstLease.Span;
 
-        for (int o = 0; o < outer; o++)
+        if (typeof(T) == typeof(float))
         {
-            for (int i = 0; i < inner; i++)
+            if (src.Length > 0)
+                NormalizeFloat(
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src)),
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst)),
+                    outer, axisLen, inner, p, eps);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            if (src.Length > 0)
+                NormalizeDouble(
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src)),
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst)),
+                    outer, axisLen, inner, p, eps);
+        }
+        else
+        {
+            for (int o = 0; o < outer; o++)
             {
-                double normP = 0;
-                for (int a = 0; a < axisLen; a++)
+                for (int i = 0; i < inner; i++)
                 {
-                    double v = ops.ToDouble(src[(o * axisLen + a) * inner + i]);
-                    normP += Math.Pow(Math.Abs(v), p);
-                }
-                double norm = Math.Max(eps, Math.Pow(normP, 1.0 / p));
-                for (int a = 0; a < axisLen; a++)
-                {
-                    int idx = (o * axisLen + a) * inner + i;
-                    dst[idx] = ops.FromDouble(ops.ToDouble(src[idx]) / norm);
+                    double normP = 0;
+                    for (int a = 0; a < axisLen; a++)
+                    {
+                        double v = ops.ToDouble(src[(o * axisLen + a) * inner + i]);
+                        normP += Math.Pow(Math.Abs(v), p);
+                    }
+                    double norm = Math.Max(eps, Math.Pow(normP, 1.0 / p));
+                    for (int a = 0; a < axisLen; a++)
+                    {
+                        int idx = (o * axisLen + a) * inner + i;
+                        dst[idx] = ops.FromDouble(ops.ToDouble(src[idx]) / norm);
+                    }
                 }
             }
         }
         return output;
+    }
+
+    private static void NormalizeFloat(
+        [ReadOnlyOperand] ref float sRef, ref float dRef,
+        int outer, int axisLen, int inner, double p, double eps)
+    {
+        if (inner == 1 && p == 2.0)
+        {
+            int w = System.Numerics.Vector<float>.Count;
+            bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && axisLen >= w;
+            for (int o = 0; o < outer; o++)
+            {
+                int rowOff = o * axisLen;
+                double sumSq = 0.0;
+                int a = 0;
+#if NET5_0_OR_GREATER
+                if (useSimd)
+                {
+                    var vSum = System.Numerics.Vector<float>.Zero;
+                    for (; a <= axisLen - w; a += w)
+                    {
+                        var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, rowOff + a)));
+                        vSum += v * v;
+                    }
+                    sumSq = System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<float>.One);
+                }
+#endif
+                for (; a < axisLen; a++)
+                {
+                    double v = Unsafe.Add(ref sRef, rowOff + a);
+                    sumSq += v * v;
+                }
+                float invNorm = (float)(1.0 / Math.Max(eps, Math.Sqrt(sumSq)));
+                a = 0;
+#if NET5_0_OR_GREATER
+                if (useSimd)
+                {
+                    var vInv = new System.Numerics.Vector<float>(invNorm);
+                    for (; a <= axisLen - w; a += w)
+                    {
+                        var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, rowOff + a)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, rowOff + a)), v * vInv);
+                    }
+                }
+#endif
+                for (; a < axisLen; a++)
+                    Unsafe.Add(ref dRef, rowOff + a) = Unsafe.Add(ref sRef, rowOff + a) * invNorm;
+            }
+            return;
+        }
+
+        double invP = 1.0 / p;
+        for (int o = 0; o < outer; o++)
+        {
+            for (int i = 0; i < inner; i++)
+            {
+                double normP = 0.0;
+                if (p == 2.0)
+                {
+                    for (int a = 0; a < axisLen; a++)
+                    {
+                        double v = Unsafe.Add(ref sRef, (o * axisLen + a) * inner + i);
+                        normP += v * v;
+                    }
+                    double invNorm = 1.0 / Math.Max(eps, Math.Sqrt(normP));
+                    for (int a = 0; a < axisLen; a++)
+                    {
+                        int idx = (o * axisLen + a) * inner + i;
+                        Unsafe.Add(ref dRef, idx) = (float)(Unsafe.Add(ref sRef, idx) * invNorm);
+                    }
+                }
+                else
+                {
+                    for (int a = 0; a < axisLen; a++)
+                    {
+                        double v = Unsafe.Add(ref sRef, (o * axisLen + a) * inner + i);
+                        normP += Math.Pow(Math.Abs(v), p);
+                    }
+                    double invNorm = 1.0 / Math.Max(eps, Math.Pow(normP, invP));
+                    for (int a = 0; a < axisLen; a++)
+                    {
+                        int idx = (o * axisLen + a) * inner + i;
+                        Unsafe.Add(ref dRef, idx) = (float)(Unsafe.Add(ref sRef, idx) * invNorm);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void NormalizeDouble(
+        [ReadOnlyOperand] ref double sRef, ref double dRef,
+        int outer, int axisLen, int inner, double p, double eps)
+    {
+        if (inner == 1 && p == 2.0)
+        {
+            int w = System.Numerics.Vector<double>.Count;
+            bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && axisLen >= w;
+            for (int o = 0; o < outer; o++)
+            {
+                int rowOff = o * axisLen;
+                double sumSq = 0.0;
+                int a = 0;
+#if NET5_0_OR_GREATER
+                if (useSimd)
+                {
+                    var vSum = System.Numerics.Vector<double>.Zero;
+                    for (; a <= axisLen - w; a += w)
+                    {
+                        var v = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref sRef, rowOff + a)));
+                        vSum += v * v;
+                    }
+                    sumSq = System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<double>.One);
+                }
+#endif
+                for (; a < axisLen; a++)
+                {
+                    double v = Unsafe.Add(ref sRef, rowOff + a);
+                    sumSq += v * v;
+                }
+                double invNorm = 1.0 / Math.Max(eps, Math.Sqrt(sumSq));
+                a = 0;
+#if NET5_0_OR_GREATER
+                if (useSimd)
+                {
+                    var vInv = new System.Numerics.Vector<double>(invNorm);
+                    for (; a <= axisLen - w; a += w)
+                    {
+                        var v = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref sRef, rowOff + a)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, rowOff + a)), v * vInv);
+                    }
+                }
+#endif
+                for (; a < axisLen; a++)
+                    Unsafe.Add(ref dRef, rowOff + a) = Unsafe.Add(ref sRef, rowOff + a) * invNorm;
+            }
+            return;
+        }
+
+        double invP = 1.0 / p;
+        for (int o = 0; o < outer; o++)
+        {
+            for (int i = 0; i < inner; i++)
+            {
+                double normP = 0.0;
+                if (p == 2.0)
+                {
+                    for (int a = 0; a < axisLen; a++)
+                    {
+                        double v = Unsafe.Add(ref sRef, (o * axisLen + a) * inner + i);
+                        normP += v * v;
+                    }
+                    double invNorm = 1.0 / Math.Max(eps, Math.Sqrt(normP));
+                    for (int a = 0; a < axisLen; a++)
+                    {
+                        int idx = (o * axisLen + a) * inner + i;
+                        Unsafe.Add(ref dRef, idx) = Unsafe.Add(ref sRef, idx) * invNorm;
+                    }
+                }
+                else
+                {
+                    for (int a = 0; a < axisLen; a++)
+                    {
+                        double v = Unsafe.Add(ref sRef, (o * axisLen + a) * inner + i);
+                        normP += Math.Pow(Math.Abs(v), p);
+                    }
+                    double invNorm = 1.0 / Math.Max(eps, Math.Pow(normP, invP));
+                    for (int a = 0; a < axisLen; a++)
+                    {
+                        int idx = (o * axisLen + a) * inner + i;
+                        Unsafe.Add(ref dRef, idx) = Unsafe.Add(ref sRef, idx) * invNorm;
+                    }
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -116,17 +312,143 @@ public static class Functional
         var s2 = s2Lease.Span;
         using var dstLease = output.LeaseWritable();
         var dst = dstLease.Span;
-        for (int b = 0; b < batch; b++)
+        if (typeof(T) == typeof(float))
         {
-            double accum = 0;
-            for (int f = 0; f < features; f++)
+            if (batch > 0)
+                PairwiseDistanceFloat(
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(s1)),
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(s2)),
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst)),
+                    batch, features, p, eps);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            if (batch > 0)
+                PairwiseDistanceDouble(
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(s1)),
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(s2)),
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst)),
+                    batch, features, p, eps);
+        }
+        else
+        {
+            for (int b = 0; b < batch; b++)
             {
-                double diff = ops.ToDouble(s1[b * features + f]) - ops.ToDouble(s2[b * features + f]) + eps;
-                accum += Math.Pow(Math.Abs(diff), p);
+                double accum = 0;
+                for (int f = 0; f < features; f++)
+                {
+                    double diff = ops.ToDouble(s1[b * features + f]) - ops.ToDouble(s2[b * features + f]) + eps;
+                    accum += Math.Pow(Math.Abs(diff), p);
+                }
+                dst[b] = ops.FromDouble(Math.Pow(accum, 1.0 / p));
             }
-            dst[b] = ops.FromDouble(Math.Pow(accum, 1.0 / p));
         }
         return output;
+    }
+
+    private static void PairwiseDistanceFloat(
+        [ReadOnlyOperand] ref float r1, [ReadOnlyOperand] ref float r2, ref float dst,
+        int batch, int features, double p, double eps)
+    {
+        if (p == 2.0)
+        {
+            int w = System.Numerics.Vector<float>.Count;
+            bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && features >= w;
+            float epsF = (float)eps;
+            var vEps = new System.Numerics.Vector<float>(epsF);
+            for (int b = 0; b < batch; b++)
+            {
+                int off = b * features;
+                double accum = 0.0;
+                int f = 0;
+#if NET5_0_OR_GREATER
+                if (useSimd)
+                {
+                    var vSum = System.Numerics.Vector<float>.Zero;
+                    for (; f <= features - w; f += w)
+                    {
+                        var v1 = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref r1, off + f)));
+                        var v2 = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref r2, off + f)));
+                        var d = (v1 - v2) + vEps;
+                        vSum += d * d;
+                    }
+                    accum = System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<float>.One);
+                }
+#endif
+                for (; f < features; f++)
+                {
+                    double d = (double)Unsafe.Add(ref r1, off + f) - Unsafe.Add(ref r2, off + f) + eps;
+                    accum += d * d;
+                }
+                Unsafe.Add(ref dst, b) = (float)Math.Sqrt(accum);
+            }
+            return;
+        }
+
+        double invP = 1.0 / p;
+        for (int b = 0; b < batch; b++)
+        {
+            int off = b * features;
+            double accum = 0.0;
+            for (int f = 0; f < features; f++)
+            {
+                double diff = (double)Unsafe.Add(ref r1, off + f) - Unsafe.Add(ref r2, off + f) + eps;
+                accum += Math.Pow(Math.Abs(diff), p);
+            }
+            Unsafe.Add(ref dst, b) = (float)Math.Pow(accum, invP);
+        }
+    }
+
+    private static void PairwiseDistanceDouble(
+        [ReadOnlyOperand] ref double r1, [ReadOnlyOperand] ref double r2, ref double dst,
+        int batch, int features, double p, double eps)
+    {
+        if (p == 2.0)
+        {
+            int w = System.Numerics.Vector<double>.Count;
+            bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && features >= w;
+            var vEps = new System.Numerics.Vector<double>(eps);
+            for (int b = 0; b < batch; b++)
+            {
+                int off = b * features;
+                double accum = 0.0;
+                int f = 0;
+#if NET5_0_OR_GREATER
+                if (useSimd)
+                {
+                    var vSum = System.Numerics.Vector<double>.Zero;
+                    for (; f <= features - w; f += w)
+                    {
+                        var v1 = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref r1, off + f)));
+                        var v2 = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref r2, off + f)));
+                        var d = (v1 - v2) + vEps;
+                        vSum += d * d;
+                    }
+                    accum = System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<double>.One);
+                }
+#endif
+                for (; f < features; f++)
+                {
+                    double d = Unsafe.Add(ref r1, off + f) - Unsafe.Add(ref r2, off + f) + eps;
+                    accum += d * d;
+                }
+                Unsafe.Add(ref dst, b) = Math.Sqrt(accum);
+            }
+            return;
+        }
+
+        double invP = 1.0 / p;
+        for (int b = 0; b < batch; b++)
+        {
+            int off = b * features;
+            double accum = 0.0;
+            for (int f = 0; f < features; f++)
+            {
+                double diff = Unsafe.Add(ref r1, off + f) - Unsafe.Add(ref r2, off + f) + eps;
+                accum += Math.Pow(Math.Abs(diff), p);
+            }
+            Unsafe.Add(ref dst, b) = Math.Pow(accum, invP);
+        }
     }
 
     /// <summary>
@@ -217,11 +539,10 @@ public static class Functional
                 throw new ArgumentException($"Index {row} out of range [0, {numEmb}).", nameof(input));
             if (paddingIdx.HasValue && row == paddingIdx.Value)
             {
-                for (int e = 0; e < embDim; e++) outSpan[i * embDim + e] = ops.Zero;
+                outSpan.Slice(i * embDim, embDim).Clear();
                 continue;
             }
-            for (int e = 0; e < embDim; e++)
-                outSpan[i * embDim + e] = weightSpan[row * embDim + e];
+            weightSpan.Slice(row * embDim, embDim).CopyTo(outSpan.Slice(i * embDim, embDim));
         }
         _ = scaleGradByFreq; // takes effect during backward; forward path is unchanged.
         return output;
@@ -285,6 +606,25 @@ public static class Functional
             previous = off;
         }
 
+        if (typeof(T) == typeof(float))
+        {
+            if (bagCount > 0 && embDim > 0)
+                EmbeddingBagFloat(inSpan,
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(weightSpan)),
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst)),
+                    offsets, bagCount, numEmb, embDim, mode);
+            return output;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            if (bagCount > 0 && embDim > 0)
+                EmbeddingBagDouble(inSpan,
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(weightSpan)),
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst)),
+                    offsets, bagCount, numEmb, embDim, mode);
+            return output;
+        }
+
         for (int b = 0; b < bagCount; b++)
         {
             int start = offsets[b];
@@ -331,5 +671,187 @@ public static class Functional
             }
         }
         return output;
+    }
+
+    private static void EmbeddingBagFloat(
+        ReadOnlySpan<int> inSpan, [ReadOnlyOperand] ref float wRef, ref float dRef,
+        int[] offsets, int bagCount, int numEmb, int embDim, EmbeddingBagMode mode)
+    {
+        int w = System.Numerics.Vector<float>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && embDim >= w;
+        for (int b = 0; b < bagCount; b++)
+        {
+            int start = offsets[b];
+            int end = b + 1 < bagCount ? offsets[b + 1] : inSpan.Length;
+            int count = end - start;
+            int dOff = b * embDim;
+            for (int e = 0; e < embDim; e++) Unsafe.Add(ref dRef, dOff + e) = 0f;
+            if (count == 0) continue;
+
+            if (mode == EmbeddingBagMode.Max)
+            {
+                int firstRow = inSpan[start];
+                if ((uint)firstRow >= (uint)numEmb)
+                    throw new ArgumentException($"Index {firstRow} out of range [0, {numEmb}).");
+                int fOff = firstRow * embDim;
+                for (int e = 0; e < embDim; e++) Unsafe.Add(ref dRef, dOff + e) = Unsafe.Add(ref wRef, fOff + e);
+                for (int k = start + 1; k < end; k++)
+                {
+                    int row = inSpan[k];
+                    if ((uint)row >= (uint)numEmb)
+                        throw new ArgumentException($"Index {row} out of range [0, {numEmb}).");
+                    int wOff = row * embDim;
+                    int e = 0;
+#if NET5_0_OR_GREATER
+                    if (useSimd)
+                    {
+                        for (; e <= embDim - w; e += w)
+                        {
+                            var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, dOff + e)));
+                            var vw = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref wRef, wOff + e)));
+                            Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, dOff + e)), System.Numerics.Vector.Max(vd, vw));
+                        }
+                    }
+#endif
+                    for (; e < embDim; e++)
+                    {
+                        float v = Unsafe.Add(ref wRef, wOff + e);
+                        if (v > Unsafe.Add(ref dRef, dOff + e)) Unsafe.Add(ref dRef, dOff + e) = v;
+                    }
+                }
+            }
+            else
+            {
+                for (int k = start; k < end; k++)
+                {
+                    int row = inSpan[k];
+                    if ((uint)row >= (uint)numEmb)
+                        throw new ArgumentException($"Index {row} out of range [0, {numEmb}).");
+                    int wOff = row * embDim;
+                    int e = 0;
+#if NET5_0_OR_GREATER
+                    if (useSimd)
+                    {
+                        for (; e <= embDim - w; e += w)
+                        {
+                            var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, dOff + e)));
+                            var vw = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref wRef, wOff + e)));
+                            Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, dOff + e)), vd + vw);
+                        }
+                    }
+#endif
+                    for (; e < embDim; e++)
+                        Unsafe.Add(ref dRef, dOff + e) += Unsafe.Add(ref wRef, wOff + e);
+                }
+                if (mode == EmbeddingBagMode.Mean)
+                {
+                    float inv = 1f / count;
+                    int e = 0;
+#if NET5_0_OR_GREATER
+                    if (useSimd)
+                    {
+                        var vInv = new System.Numerics.Vector<float>(inv);
+                        for (; e <= embDim - w; e += w)
+                        {
+                            var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, dOff + e)));
+                            Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, dOff + e)), vd * vInv);
+                        }
+                    }
+#endif
+                    for (; e < embDim; e++) Unsafe.Add(ref dRef, dOff + e) *= inv;
+                }
+            }
+        }
+    }
+
+    private static void EmbeddingBagDouble(
+        ReadOnlySpan<int> inSpan, [ReadOnlyOperand] ref double wRef, ref double dRef,
+        int[] offsets, int bagCount, int numEmb, int embDim, EmbeddingBagMode mode)
+    {
+        int w = System.Numerics.Vector<double>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && embDim >= w;
+        for (int b = 0; b < bagCount; b++)
+        {
+            int start = offsets[b];
+            int end = b + 1 < bagCount ? offsets[b + 1] : inSpan.Length;
+            int count = end - start;
+            int dOff = b * embDim;
+            for (int e = 0; e < embDim; e++) Unsafe.Add(ref dRef, dOff + e) = 0.0;
+            if (count == 0) continue;
+
+            if (mode == EmbeddingBagMode.Max)
+            {
+                int firstRow = inSpan[start];
+                if ((uint)firstRow >= (uint)numEmb)
+                    throw new ArgumentException($"Index {firstRow} out of range [0, {numEmb}).");
+                int fOff = firstRow * embDim;
+                for (int e = 0; e < embDim; e++) Unsafe.Add(ref dRef, dOff + e) = Unsafe.Add(ref wRef, fOff + e);
+                for (int k = start + 1; k < end; k++)
+                {
+                    int row = inSpan[k];
+                    if ((uint)row >= (uint)numEmb)
+                        throw new ArgumentException($"Index {row} out of range [0, {numEmb}).");
+                    int wOff = row * embDim;
+                    int e = 0;
+#if NET5_0_OR_GREATER
+                    if (useSimd)
+                    {
+                        for (; e <= embDim - w; e += w)
+                        {
+                            var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, dOff + e)));
+                            var vw = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref wRef, wOff + e)));
+                            Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, dOff + e)), System.Numerics.Vector.Max(vd, vw));
+                        }
+                    }
+#endif
+                    for (; e < embDim; e++)
+                    {
+                        double v = Unsafe.Add(ref wRef, wOff + e);
+                        if (v > Unsafe.Add(ref dRef, dOff + e)) Unsafe.Add(ref dRef, dOff + e) = v;
+                    }
+                }
+            }
+            else
+            {
+                for (int k = start; k < end; k++)
+                {
+                    int row = inSpan[k];
+                    if ((uint)row >= (uint)numEmb)
+                        throw new ArgumentException($"Index {row} out of range [0, {numEmb}).");
+                    int wOff = row * embDim;
+                    int e = 0;
+#if NET5_0_OR_GREATER
+                    if (useSimd)
+                    {
+                        for (; e <= embDim - w; e += w)
+                        {
+                            var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, dOff + e)));
+                            var vw = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref wRef, wOff + e)));
+                            Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, dOff + e)), vd + vw);
+                        }
+                    }
+#endif
+                    for (; e < embDim; e++)
+                        Unsafe.Add(ref dRef, dOff + e) += Unsafe.Add(ref wRef, wOff + e);
+                }
+                if (mode == EmbeddingBagMode.Mean)
+                {
+                    double inv = 1.0 / count;
+                    int e = 0;
+#if NET5_0_OR_GREATER
+                    if (useSimd)
+                    {
+                        var vInv = new System.Numerics.Vector<double>(inv);
+                        for (; e <= embDim - w; e += w)
+                        {
+                            var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, dOff + e)));
+                            Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, dOff + e)), vd * vInv);
+                        }
+                    }
+#endif
+                    for (; e < embDim; e++) Unsafe.Add(ref dRef, dOff + e) *= inv;
+                }
+            }
+        }
     }
 }

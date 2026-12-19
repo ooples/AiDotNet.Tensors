@@ -1,6 +1,8 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Masked;
@@ -19,12 +21,26 @@ public static class MaskedOps
     public static Tensor<T> Sum<T>(MaskedTensor<T> a)
     {
         var ops = MathHelper.GetNumericOperations<T>();
-        T acc = ops.Zero;
         var src = a.Values.AsSpan();
         var mask = a.PackedMask;
-        for (int i = 0; i < src.Length; i++)
-            if ((mask[i >> 3] & (1 << (i & 7))) != 0)
-                acc = ops.Add(acc, src[i]);
+        T acc;
+        if (typeof(T) == typeof(float))
+        {
+            float s = src.Length == 0 ? 0f : SumFloat(ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src)), src.Length, mask);
+            acc = Unsafe.As<float, T>(ref s);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            double s = src.Length == 0 ? 0.0 : SumDouble(ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src)), src.Length, mask);
+            acc = Unsafe.As<double, T>(ref s);
+        }
+        else
+        {
+            acc = ops.Zero;
+            for (int i = 0; i < src.Length; i++)
+                if ((mask[i >> 3] & (1 << (i & 7))) != 0)
+                    acc = ops.Add(acc, src[i]);
+        }
         var result = new Tensor<T>(new[] { 1 });
         using var resultKeep1 = new KeepAliveScope(result);
         result.AsWritableSpanUnmarked()[0] = acc;
@@ -56,14 +72,30 @@ public static class MaskedOps
             throw new InvalidOperationException("Var of an all-masked tensor is undefined.");
         var ops = MathHelper.GetNumericOperations<T>();
         var mean = Mean(a).AsSpan()[0];
-        T sumSq = ops.Zero;
         var src = a.Values.AsSpan();
         var mask = a.PackedMask;
-        for (int i = 0; i < src.Length; i++)
+        T sumSq;
+        if (typeof(T) == typeof(float))
         {
-            if ((mask[i >> 3] & (1 << (i & 7))) == 0) continue;
-            T diff = ops.Subtract(src[i], mean);
-            sumSq = ops.Add(sumSq, ops.Multiply(diff, diff));
+            float mVal = Unsafe.As<T, float>(ref mean);
+            float ss = src.Length == 0 ? 0f : VarSumSqFloat(ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src)), src.Length, mask, mVal);
+            sumSq = Unsafe.As<float, T>(ref ss);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            double mVal = Unsafe.As<T, double>(ref mean);
+            double ss = src.Length == 0 ? 0.0 : VarSumSqDouble(ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src)), src.Length, mask, mVal);
+            sumSq = Unsafe.As<double, T>(ref ss);
+        }
+        else
+        {
+            sumSq = ops.Zero;
+            for (int i = 0; i < src.Length; i++)
+            {
+                if ((mask[i >> 3] & (1 << (i & 7))) == 0) continue;
+                T diff = ops.Subtract(src[i], mean);
+                sumSq = ops.Add(sumSq, ops.Multiply(diff, diff));
+            }
         }
         T scale = ops.Divide(ops.One, ops.FromDouble(a.ValidCount));
         var result = new Tensor<T>(new[] { 1 });
@@ -196,15 +228,34 @@ public static class MaskedOps
         var maskB = b.PackedMask;
         var mask = new byte[(a.Length + 7) >> 3];
         int valid = 0;
-        for (int i = 0; i < a.Length; i++)
+        if (typeof(T) == typeof(float))
         {
-            bool ok = (maskA[i >> 3] & (1 << (i & 7))) != 0
-                   && (maskB[i >> 3] & (1 << (i & 7))) != 0;
-            dst[i] = ok ? ops.Add(src1[i], src2[i]) : default!;
-            if (ok)
+            valid = a.Length == 0 ? 0 : MaskedBinaryFloat(
+                ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src1)),
+                ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src2)),
+                ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst)),
+                a.Length, maskA, maskB, mask, multiply: false);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            valid = a.Length == 0 ? 0 : MaskedBinaryDouble(
+                ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src1)),
+                ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src2)),
+                ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst)),
+                a.Length, maskA, maskB, mask, multiply: false);
+        }
+        else
+        {
+            for (int i = 0; i < a.Length; i++)
             {
-                mask[i >> 3] |= (byte)(1 << (i & 7));
-                valid++;
+                bool ok = (maskA[i >> 3] & (1 << (i & 7))) != 0
+                       && (maskB[i >> 3] & (1 << (i & 7))) != 0;
+                dst[i] = ok ? ops.Add(src1[i], src2[i]) : ops.Zero;
+                if (ok)
+                {
+                    mask[i >> 3] |= (byte)(1 << (i & 7));
+                    valid++;
+                }
             }
         }
         return new MaskedTensor<T>(values, mask, valid);
@@ -224,18 +275,261 @@ public static class MaskedOps
         var maskB = b.PackedMask;
         var mask = new byte[(a.Length + 7) >> 3];
         int valid = 0;
-        for (int i = 0; i < a.Length; i++)
+        if (typeof(T) == typeof(float))
         {
-            bool ok = (maskA[i >> 3] & (1 << (i & 7))) != 0
-                   && (maskB[i >> 3] & (1 << (i & 7))) != 0;
-            dst[i] = ok ? ops.Multiply(src1[i], src2[i]) : default!;
-            if (ok)
+            valid = a.Length == 0 ? 0 : MaskedBinaryFloat(
+                ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src1)),
+                ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src2)),
+                ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst)),
+                a.Length, maskA, maskB, mask, multiply: true);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            valid = a.Length == 0 ? 0 : MaskedBinaryDouble(
+                ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src1)),
+                ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src2)),
+                ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst)),
+                a.Length, maskA, maskB, mask, multiply: true);
+        }
+        else
+        {
+            for (int i = 0; i < a.Length; i++)
             {
-                mask[i >> 3] |= (byte)(1 << (i & 7));
-                valid++;
+                bool ok = (maskA[i >> 3] & (1 << (i & 7))) != 0
+                       && (maskB[i >> 3] & (1 << (i & 7))) != 0;
+                dst[i] = ok ? ops.Multiply(src1[i], src2[i]) : ops.Zero;
+                if (ok)
+                {
+                    mask[i >> 3] |= (byte)(1 << (i & 7));
+                    valid++;
+                }
             }
         }
         return new MaskedTensor<T>(values, mask, valid);
+    }
+
+    private static float SumFloat([ReadOnlyOperand] ref float sRef, int n, ReadOnlySpan<byte> mask)
+    {
+        int fullBytes = n >> 3;
+        float acc = 0f;
+        for (int b = 0; b < fullBytes; b++)
+        {
+            byte mb = mask[b];
+            if (mb == 0) continue;
+            int baseIdx = b << 3;
+            if (mb == 0xFF)
+            {
+                acc += Unsafe.Add(ref sRef, baseIdx) + Unsafe.Add(ref sRef, baseIdx + 1)
+                     + Unsafe.Add(ref sRef, baseIdx + 2) + Unsafe.Add(ref sRef, baseIdx + 3)
+                     + Unsafe.Add(ref sRef, baseIdx + 4) + Unsafe.Add(ref sRef, baseIdx + 5)
+                     + Unsafe.Add(ref sRef, baseIdx + 6) + Unsafe.Add(ref sRef, baseIdx + 7);
+            }
+            else
+            {
+                for (int bit = 0; bit < 8; bit++)
+                    if ((mb & (1 << bit)) != 0) acc += Unsafe.Add(ref sRef, baseIdx + bit);
+            }
+        }
+        for (int i = fullBytes << 3; i < n; i++)
+            if ((mask[i >> 3] & (1 << (i & 7))) != 0) acc += Unsafe.Add(ref sRef, i);
+        return acc;
+    }
+
+    private static double SumDouble([ReadOnlyOperand] ref double sRef, int n, ReadOnlySpan<byte> mask)
+    {
+        int fullBytes = n >> 3;
+        double acc = 0.0;
+        for (int b = 0; b < fullBytes; b++)
+        {
+            byte mb = mask[b];
+            if (mb == 0) continue;
+            int baseIdx = b << 3;
+            if (mb == 0xFF)
+            {
+                acc += Unsafe.Add(ref sRef, baseIdx) + Unsafe.Add(ref sRef, baseIdx + 1)
+                     + Unsafe.Add(ref sRef, baseIdx + 2) + Unsafe.Add(ref sRef, baseIdx + 3)
+                     + Unsafe.Add(ref sRef, baseIdx + 4) + Unsafe.Add(ref sRef, baseIdx + 5)
+                     + Unsafe.Add(ref sRef, baseIdx + 6) + Unsafe.Add(ref sRef, baseIdx + 7);
+            }
+            else
+            {
+                for (int bit = 0; bit < 8; bit++)
+                    if ((mb & (1 << bit)) != 0) acc += Unsafe.Add(ref sRef, baseIdx + bit);
+            }
+        }
+        for (int i = fullBytes << 3; i < n; i++)
+            if ((mask[i >> 3] & (1 << (i & 7))) != 0) acc += Unsafe.Add(ref sRef, i);
+        return acc;
+    }
+
+    private static float VarSumSqFloat([ReadOnlyOperand] ref float sRef, int n, ReadOnlySpan<byte> mask, float mean)
+    {
+        int fullBytes = n >> 3;
+        float acc = 0f;
+        for (int b = 0; b < fullBytes; b++)
+        {
+            byte mb = mask[b];
+            if (mb == 0) continue;
+            int baseIdx = b << 3;
+            if (mb == 0xFF)
+            {
+                for (int bit = 0; bit < 8; bit++)
+                {
+                    float d = Unsafe.Add(ref sRef, baseIdx + bit) - mean;
+                    acc += d * d;
+                }
+            }
+            else
+            {
+                for (int bit = 0; bit < 8; bit++)
+                    if ((mb & (1 << bit)) != 0)
+                    {
+                        float d = Unsafe.Add(ref sRef, baseIdx + bit) - mean;
+                        acc += d * d;
+                    }
+            }
+        }
+        for (int i = fullBytes << 3; i < n; i++)
+            if ((mask[i >> 3] & (1 << (i & 7))) != 0) { float d = Unsafe.Add(ref sRef, i) - mean; acc += d * d; }
+        return acc;
+    }
+
+    private static double VarSumSqDouble([ReadOnlyOperand] ref double sRef, int n, ReadOnlySpan<byte> mask, double mean)
+    {
+        int fullBytes = n >> 3;
+        double acc = 0.0;
+        for (int b = 0; b < fullBytes; b++)
+        {
+            byte mb = mask[b];
+            if (mb == 0) continue;
+            int baseIdx = b << 3;
+            if (mb == 0xFF)
+            {
+                for (int bit = 0; bit < 8; bit++)
+                {
+                    double d = Unsafe.Add(ref sRef, baseIdx + bit) - mean;
+                    acc += d * d;
+                }
+            }
+            else
+            {
+                for (int bit = 0; bit < 8; bit++)
+                    if ((mb & (1 << bit)) != 0)
+                    {
+                        double d = Unsafe.Add(ref sRef, baseIdx + bit) - mean;
+                        acc += d * d;
+                    }
+            }
+        }
+        for (int i = fullBytes << 3; i < n; i++)
+            if ((mask[i >> 3] & (1 << (i & 7))) != 0) { double d = Unsafe.Add(ref sRef, i) - mean; acc += d * d; }
+        return acc;
+    }
+
+    private static int MaskedBinaryFloat(
+        [ReadOnlyOperand] ref float r1, [ReadOnlyOperand] ref float r2, ref float rd, int n,
+        ReadOnlySpan<byte> maskA, ReadOnlySpan<byte> maskB, byte[] outMask, bool multiply)
+    {
+        int fullBytes = n >> 3;
+        int valid = 0;
+        for (int b = 0; b < fullBytes; b++)
+        {
+            byte mb = (byte)(maskA[b] & maskB[b]);
+            outMask[b] = mb;
+            if (mb == 0) continue;
+            int baseIdx = b << 3;
+            if (mb == 0xFF)
+            {
+                valid += 8;
+                if (multiply)
+                {
+                    for (int bit = 0; bit < 8; bit++)
+                        Unsafe.Add(ref rd, baseIdx + bit) = Unsafe.Add(ref r1, baseIdx + bit) * Unsafe.Add(ref r2, baseIdx + bit);
+                }
+                else
+                {
+                    for (int bit = 0; bit < 8; bit++)
+                        Unsafe.Add(ref rd, baseIdx + bit) = Unsafe.Add(ref r1, baseIdx + bit) + Unsafe.Add(ref r2, baseIdx + bit);
+                }
+            }
+            else
+            {
+                for (int bit = 0; bit < 8; bit++)
+                {
+                    if ((mb & (1 << bit)) != 0)
+                    {
+                        valid++;
+                        Unsafe.Add(ref rd, baseIdx + bit) = multiply
+                            ? Unsafe.Add(ref r1, baseIdx + bit) * Unsafe.Add(ref r2, baseIdx + bit)
+                            : Unsafe.Add(ref r1, baseIdx + bit) + Unsafe.Add(ref r2, baseIdx + bit);
+                    }
+                }
+            }
+        }
+        for (int i = fullBytes << 3; i < n; i++)
+        {
+            bool ok = ((maskA[i >> 3] & maskB[i >> 3]) & (1 << (i & 7))) != 0;
+            if (ok)
+            {
+                Unsafe.Add(ref rd, i) = multiply ? Unsafe.Add(ref r1, i) * Unsafe.Add(ref r2, i) : Unsafe.Add(ref r1, i) + Unsafe.Add(ref r2, i);
+                outMask[i >> 3] |= (byte)(1 << (i & 7));
+                valid++;
+            }
+        }
+        return valid;
+    }
+
+    private static int MaskedBinaryDouble(
+        [ReadOnlyOperand] ref double r1, [ReadOnlyOperand] ref double r2, ref double rd, int n,
+        ReadOnlySpan<byte> maskA, ReadOnlySpan<byte> maskB, byte[] outMask, bool multiply)
+    {
+        int fullBytes = n >> 3;
+        int valid = 0;
+        for (int b = 0; b < fullBytes; b++)
+        {
+            byte mb = (byte)(maskA[b] & maskB[b]);
+            outMask[b] = mb;
+            if (mb == 0) continue;
+            int baseIdx = b << 3;
+            if (mb == 0xFF)
+            {
+                valid += 8;
+                if (multiply)
+                {
+                    for (int bit = 0; bit < 8; bit++)
+                        Unsafe.Add(ref rd, baseIdx + bit) = Unsafe.Add(ref r1, baseIdx + bit) * Unsafe.Add(ref r2, baseIdx + bit);
+                }
+                else
+                {
+                    for (int bit = 0; bit < 8; bit++)
+                        Unsafe.Add(ref rd, baseIdx + bit) = Unsafe.Add(ref r1, baseIdx + bit) + Unsafe.Add(ref r2, baseIdx + bit);
+                }
+            }
+            else
+            {
+                for (int bit = 0; bit < 8; bit++)
+                {
+                    if ((mb & (1 << bit)) != 0)
+                    {
+                        valid++;
+                        Unsafe.Add(ref rd, baseIdx + bit) = multiply
+                            ? Unsafe.Add(ref r1, baseIdx + bit) * Unsafe.Add(ref r2, baseIdx + bit)
+                            : Unsafe.Add(ref r1, baseIdx + bit) + Unsafe.Add(ref r2, baseIdx + bit);
+                    }
+                }
+            }
+        }
+        for (int i = fullBytes << 3; i < n; i++)
+        {
+            bool ok = ((maskA[i >> 3] & maskB[i >> 3]) & (1 << (i & 7))) != 0;
+            if (ok)
+            {
+                Unsafe.Add(ref rd, i) = multiply ? Unsafe.Add(ref r1, i) * Unsafe.Add(ref r2, i) : Unsafe.Add(ref r1, i) + Unsafe.Add(ref r2, i);
+                outMask[i >> 3] |= (byte)(1 << (i & 7));
+                valid++;
+            }
+        }
+        return valid;
     }
 
     private static void EnsureSameShape<T>(MaskedTensor<T> a, MaskedTensor<T> b)
