@@ -139,6 +139,11 @@
     <InternalsVisibleTo Include="AiDotNet.Tensors.Onnx.Tests" />
     <InternalsVisibleTo Include="Ooples.Internal" />
     <InternalsVisibleTo Include="Ooples.Internal.Tests" />
+    <!-- System.Reflection.DispatchProxy emits its proxies into a dynamic assembly named "ProxyBuilder". On .NET
+         Framework the runtime ignores the IgnoresAccessChecksTo attribute the generator relies on, so test mocks that
+         proxy an internal backend interface (IGpuBufferViews, IKnowledgeDistillationBackend, ...) only load there if
+         that assembly is a friend. .NET (Core) honours IgnoresAccessChecksTo and does not need this. -->
+    <InternalsVisibleTo Include="ProxyBuilder" />
   </ItemGroup>
 
   <ItemGroup>
