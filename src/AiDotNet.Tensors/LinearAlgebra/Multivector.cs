@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 
@@ -87,6 +90,8 @@ public sealed class Multivector<T> : IEquatable<Multivector<T>>
     {
         get
         {
+            if (typeof(T) == typeof(float)) return MagnitudeFloat();
+            if (typeof(T) == typeof(double)) return MagnitudeDouble();
             T sum = _ops.Zero;
             for (int i = 0; i < _coefficients.Length; i++)
                 sum = _ops.Add(sum, _ops.Square(_coefficients[i]));
@@ -94,20 +99,76 @@ public sealed class Multivector<T> : IEquatable<Multivector<T>>
         }
     }
 
+    private T MagnitudeFloat()
+    {
+        var arr = (float[])(object)_coefficients;
+        float sum = 0f;
+        for (int i = 0; i < arr.Length; i++) { float v = arr[i]; sum += v * v; }
+        float mag = (float)Math.Sqrt(sum);
+        return Unsafe.As<float, T>(ref mag);
+    }
+
+    private T MagnitudeDouble()
+    {
+        var arr = (double[])(object)_coefficients;
+        double sum = 0.0;
+        for (int i = 0; i < arr.Length; i++) { double v = arr[i]; sum += v * v; }
+        double mag = Math.Sqrt(sum);
+        return Unsafe.As<double, T>(ref mag);
+    }
+
     public Multivector<T> Negate()
     {
+        if (typeof(T) == typeof(float)) return NegateFloat();
+        if (typeof(T) == typeof(double)) return NegateDouble();
         var result = new T[_coefficients.Length];
         for (int i = 0; i < _coefficients.Length; i++)
             result[i] = _ops.Negate(_coefficients[i]);
         return new Multivector<T>(Algebra, _ops, result);
     }
 
+    private Multivector<T> NegateFloat()
+    {
+        var s = (float[])(object)_coefficients;
+        var d = new float[s.Length];
+        for (int i = 0; i < s.Length; i++) d[i] = -s[i];
+        return new Multivector<T>(Algebra, _ops, (T[])(object)d);
+    }
+
+    private Multivector<T> NegateDouble()
+    {
+        var s = (double[])(object)_coefficients;
+        var d = new double[s.Length];
+        for (int i = 0; i < s.Length; i++) d[i] = -s[i];
+        return new Multivector<T>(Algebra, _ops, (T[])(object)d);
+    }
+
     public Multivector<T> Scale(T scalar)
     {
+        if (typeof(T) == typeof(float)) return ScaleFloat(scalar);
+        if (typeof(T) == typeof(double)) return ScaleDouble(scalar);
         var result = new T[_coefficients.Length];
         for (int i = 0; i < _coefficients.Length; i++)
             result[i] = _ops.Multiply(_coefficients[i], scalar);
         return new Multivector<T>(Algebra, _ops, result);
+    }
+
+    private Multivector<T> ScaleFloat(T scalar)
+    {
+        var s = (float[])(object)_coefficients;
+        var d = new float[s.Length];
+        float k = Unsafe.As<T, float>(ref scalar);
+        for (int i = 0; i < s.Length; i++) d[i] = s[i] * k;
+        return new Multivector<T>(Algebra, _ops, (T[])(object)d);
+    }
+
+    private Multivector<T> ScaleDouble(T scalar)
+    {
+        var s = (double[])(object)_coefficients;
+        var d = new double[s.Length];
+        double k = Unsafe.As<T, double>(ref scalar);
+        for (int i = 0; i < s.Length; i++) d[i] = s[i] * k;
+        return new Multivector<T>(Algebra, _ops, (T[])(object)d);
     }
 
     public Multivector<T> Reverse()
@@ -125,6 +186,8 @@ public sealed class Multivector<T> : IEquatable<Multivector<T>>
     public Multivector<T> GeometricProduct(Multivector<T> other)
     {
         EnsureSameAlgebra(other);
+        if (typeof(T) == typeof(float)) return GeometricProductFloat(other);
+        if (typeof(T) == typeof(double)) return GeometricProductDouble(other);
 
         var result = CreateZeroCoefficients(Algebra, _ops);
         for (int i = 0; i < _coefficients.Length; i++)
@@ -151,9 +214,119 @@ public sealed class Multivector<T> : IEquatable<Multivector<T>>
         return new Multivector<T>(Algebra, _ops, result);
     }
 
+    private static readonly ConcurrentDictionary<CliffordAlgebra, sbyte[]> s_signTables = new();
+
+    private static sbyte[]? GetSignTable(CliffordAlgebra alg)
+    {
+        int n = alg.BasisCount;
+        if (n > 64) return null;
+        if (s_signTables.TryGetValue(alg, out var table)) return table;
+        var built = new sbyte[n * n];
+        for (int i = 0; i < n; i++)
+        {
+            int row = i * n;
+            for (int j = 0; j < n; j++)
+            {
+                if (alg.TryMultiplyBlades(i, j, out _, out int sign))
+                    built[row + j] = (sbyte)sign;
+            }
+        }
+        return s_signTables.GetOrAdd(alg, built);
+    }
+
+    private Multivector<T> GeometricProductFloat(Multivector<T> other)
+    {
+        var a = (float[])(object)_coefficients;
+        var b = (float[])(object)other._coefficients;
+        int n = a.Length;
+        var r = new float[n];
+        var alg = Algebra;
+        var table = GetSignTable(alg);
+        if (table is not null)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                float ai = a[i];
+                if (ai == 0f) continue;
+                int row = i * n;
+                for (int j = 0; j < n; j++)
+                {
+                    int sign = table[row + j];
+                    if (sign == 0) continue;
+                    float bj = b[j];
+                    if (bj == 0f) continue;
+                    r[i ^ j] += sign < 0 ? -(ai * bj) : (ai * bj);
+                }
+            }
+        }
+        else
+        {
+            for (int i = 0; i < n; i++)
+            {
+                float ai = a[i];
+                if (ai == 0f) continue;
+                for (int j = 0; j < n; j++)
+                {
+                    float bj = b[j];
+                    if (bj == 0f) continue;
+                    if (!alg.TryMultiplyBlades(i, j, out int blade, out int sign)) continue;
+                    float term = ai * bj;
+                    r[blade] += sign < 0 ? -term : term;
+                }
+            }
+        }
+        return new Multivector<T>(alg, _ops, (T[])(object)r);
+    }
+
+    private Multivector<T> GeometricProductDouble(Multivector<T> other)
+    {
+        var a = (double[])(object)_coefficients;
+        var b = (double[])(object)other._coefficients;
+        int n = a.Length;
+        var r = new double[n];
+        var alg = Algebra;
+        var table = GetSignTable(alg);
+        if (table is not null)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                double ai = a[i];
+                if (ai == 0.0) continue;
+                int row = i * n;
+                for (int j = 0; j < n; j++)
+                {
+                    int sign = table[row + j];
+                    if (sign == 0) continue;
+                    double bj = b[j];
+                    if (bj == 0.0) continue;
+                    r[i ^ j] += sign < 0 ? -(ai * bj) : (ai * bj);
+                }
+            }
+        }
+        else
+        {
+            for (int i = 0; i < n; i++)
+            {
+                double ai = a[i];
+                if (ai == 0.0) continue;
+                for (int j = 0; j < n; j++)
+                {
+                    double bj = b[j];
+                    if (bj == 0.0) continue;
+                    if (!alg.TryMultiplyBlades(i, j, out int blade, out int sign)) continue;
+                    double term = ai * bj;
+                    r[blade] += sign < 0 ? -term : term;
+                }
+            }
+        }
+        return new Multivector<T>(alg, _ops, (T[])(object)r);
+    }
+
     public Multivector<T> OuterProduct(Multivector<T> other)
     {
         EnsureSameAlgebra(other);
+        if (typeof(T) == typeof(float)) return OuterProductFloat(other);
+        if (typeof(T) == typeof(double)) return OuterProductDouble(other);
 
         var result = CreateZeroCoefficients(Algebra, _ops);
         for (int i = 0; i < _coefficients.Length; i++)
@@ -181,9 +354,59 @@ public sealed class Multivector<T> : IEquatable<Multivector<T>>
         return new Multivector<T>(Algebra, _ops, result);
     }
 
+    private Multivector<T> OuterProductFloat(Multivector<T> other)
+    {
+        var a = (float[])(object)_coefficients;
+        var b = (float[])(object)other._coefficients;
+        int n = a.Length;
+        var r = new float[n];
+        var alg = Algebra;
+        for (int i = 0; i < n; i++)
+        {
+            float ai = a[i];
+            if (ai == 0f) continue;
+            for (int j = 0; j < n; j++)
+            {
+                if ((i & j) != 0) continue;
+                float bj = b[j];
+                if (bj == 0f) continue;
+                int sign = alg.ReorderingSign(i, j);
+                float term = ai * bj;
+                r[i ^ j] += sign < 0 ? -term : term;
+            }
+        }
+        return new Multivector<T>(Algebra, _ops, (T[])(object)r);
+    }
+
+    private Multivector<T> OuterProductDouble(Multivector<T> other)
+    {
+        var a = (double[])(object)_coefficients;
+        var b = (double[])(object)other._coefficients;
+        int n = a.Length;
+        var r = new double[n];
+        var alg = Algebra;
+        for (int i = 0; i < n; i++)
+        {
+            double ai = a[i];
+            if (ai == 0.0) continue;
+            for (int j = 0; j < n; j++)
+            {
+                if ((i & j) != 0) continue;
+                double bj = b[j];
+                if (bj == 0.0) continue;
+                int sign = alg.ReorderingSign(i, j);
+                double term = ai * bj;
+                r[i ^ j] += sign < 0 ? -term : term;
+            }
+        }
+        return new Multivector<T>(Algebra, _ops, (T[])(object)r);
+    }
+
     public Multivector<T> InnerProduct(Multivector<T> other)
     {
         EnsureSameAlgebra(other);
+        if (typeof(T) == typeof(float)) return InnerProductFloat(other);
+        if (typeof(T) == typeof(double)) return InnerProductDouble(other);
 
         var result = CreateZeroCoefficients(Algebra, _ops);
         for (int i = 0; i < _coefficients.Length; i++)
@@ -219,6 +442,60 @@ public sealed class Multivector<T> : IEquatable<Multivector<T>>
         return new Multivector<T>(Algebra, _ops, result);
     }
 
+    private Multivector<T> InnerProductFloat(Multivector<T> other)
+    {
+        var a = (float[])(object)_coefficients;
+        var b = (float[])(object)other._coefficients;
+        int n = a.Length;
+        var r = new float[n];
+        var alg = Algebra;
+        for (int i = 0; i < n; i++)
+        {
+            float ai = a[i];
+            if (ai == 0f) continue;
+            int gradeA = alg.GetGrade(i);
+            for (int j = 0; j < n; j++)
+            {
+                float bj = b[j];
+                if (bj == 0f) continue;
+                int gradeB = alg.GetGrade(j);
+                if (gradeA > gradeB) continue;
+                if (!alg.TryMultiplyBlades(i, j, out int blade, out int sign)) continue;
+                if (alg.GetGrade(blade) != gradeB - gradeA) continue;
+                float term = ai * bj;
+                r[blade] += sign < 0 ? -term : term;
+            }
+        }
+        return new Multivector<T>(Algebra, _ops, (T[])(object)r);
+    }
+
+    private Multivector<T> InnerProductDouble(Multivector<T> other)
+    {
+        var a = (double[])(object)_coefficients;
+        var b = (double[])(object)other._coefficients;
+        int n = a.Length;
+        var r = new double[n];
+        var alg = Algebra;
+        for (int i = 0; i < n; i++)
+        {
+            double ai = a[i];
+            if (ai == 0.0) continue;
+            int gradeA = alg.GetGrade(i);
+            for (int j = 0; j < n; j++)
+            {
+                double bj = b[j];
+                if (bj == 0.0) continue;
+                int gradeB = alg.GetGrade(j);
+                if (gradeA > gradeB) continue;
+                if (!alg.TryMultiplyBlades(i, j, out int blade, out int sign)) continue;
+                if (alg.GetGrade(blade) != gradeB - gradeA) continue;
+                double term = ai * bj;
+                r[blade] += sign < 0 ? -term : term;
+            }
+        }
+        return new Multivector<T>(Algebra, _ops, (T[])(object)r);
+    }
+
     public Multivector<T> Inverse()
     {
         var reverse = Reverse();
@@ -245,19 +522,59 @@ public sealed class Multivector<T> : IEquatable<Multivector<T>>
     public static Multivector<T> operator +(Multivector<T> left, Multivector<T> right)
     {
         left.EnsureSameAlgebra(right);
+        if (typeof(T) == typeof(float)) return AddFloat(left, right);
+        if (typeof(T) == typeof(double)) return AddDouble(left, right);
         var result = new T[left._coefficients.Length];
         for (int i = 0; i < result.Length; i++)
             result[i] = left._ops.Add(left._coefficients[i], right._coefficients[i]);
         return new Multivector<T>(left.Algebra, left._ops, result);
     }
 
+    private static Multivector<T> AddFloat(Multivector<T> left, Multivector<T> right)
+    {
+        var a = (float[])(object)left._coefficients;
+        var b = (float[])(object)right._coefficients;
+        var d = new float[a.Length];
+        for (int i = 0; i < a.Length; i++) d[i] = a[i] + b[i];
+        return new Multivector<T>(left.Algebra, left._ops, (T[])(object)d);
+    }
+
+    private static Multivector<T> AddDouble(Multivector<T> left, Multivector<T> right)
+    {
+        var a = (double[])(object)left._coefficients;
+        var b = (double[])(object)right._coefficients;
+        var d = new double[a.Length];
+        for (int i = 0; i < a.Length; i++) d[i] = a[i] + b[i];
+        return new Multivector<T>(left.Algebra, left._ops, (T[])(object)d);
+    }
+
     public static Multivector<T> operator -(Multivector<T> left, Multivector<T> right)
     {
         left.EnsureSameAlgebra(right);
+        if (typeof(T) == typeof(float)) return SubFloat(left, right);
+        if (typeof(T) == typeof(double)) return SubDouble(left, right);
         var result = new T[left._coefficients.Length];
         for (int i = 0; i < result.Length; i++)
             result[i] = left._ops.Subtract(left._coefficients[i], right._coefficients[i]);
         return new Multivector<T>(left.Algebra, left._ops, result);
+    }
+
+    private static Multivector<T> SubFloat(Multivector<T> left, Multivector<T> right)
+    {
+        var a = (float[])(object)left._coefficients;
+        var b = (float[])(object)right._coefficients;
+        var d = new float[a.Length];
+        for (int i = 0; i < a.Length; i++) d[i] = a[i] - b[i];
+        return new Multivector<T>(left.Algebra, left._ops, (T[])(object)d);
+    }
+
+    private static Multivector<T> SubDouble(Multivector<T> left, Multivector<T> right)
+    {
+        var a = (double[])(object)left._coefficients;
+        var b = (double[])(object)right._coefficients;
+        var d = new double[a.Length];
+        for (int i = 0; i < a.Length; i++) d[i] = a[i] - b[i];
+        return new Multivector<T>(left.Algebra, left._ops, (T[])(object)d);
     }
 
     public static Multivector<T> operator *(Multivector<T> left, Multivector<T> right)

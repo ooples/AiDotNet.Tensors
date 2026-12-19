@@ -27,7 +27,14 @@ public partial class Tensor<T>
     public IReadOnlyList<string?> Names => Array.AsReadOnly(_names ?? new string?[Rank]);
 
     /// <summary>True when any dimension has a name (torch <c>has_names</c>).</summary>
-    public bool HasNames() => _names is not null && _names.Any(n => n is not null);
+    public bool HasNames()
+    {
+        var names = _names;
+        if (names is null) return false;
+        for (int i = 0; i < names.Length; i++)
+            if (names[i] is not null) return true;
+        return false;
+    }
 
     /// <summary>
     /// A view of this tensor with its dimensions named <paramref name="names"/> (torch <c>rename</c>); no names, or a
@@ -68,11 +75,18 @@ public partial class Tensor<T>
     /// </summary>
     public Tensor<T> RefineNames(params string[] names)
     {
-        var current = Names;
-        var refined = ExpandEllipsis(names.Cast<string?>().ToArray(), current.ToArray());
-        for (int d = 0; d < Rank; d++)
-            if (current[d] is not null && current[d] != refined[d])
-                throw new InvalidOperationException($"Cannot refine dimension {d} from '{current[d]}' to '{refined[d]}': a named dimension keeps its name.");
+        int rank = Rank;
+        var current = _names;
+        var inputNullable = new string?[names.Length];
+        for (int i = 0; i < names.Length; i++) inputNullable[i] = names[i];
+        var currentArr = current ?? new string?[rank];
+        var refined = ExpandEllipsis(inputNullable, currentArr);
+        if (current is not null)
+        {
+            for (int d = 0; d < rank; d++)
+                if (current[d] is not null && current[d] != refined[d])
+                    throw new InvalidOperationException($"Cannot refine dimension {d} from '{current[d]}' to '{refined[d]}': a named dimension keeps its name.");
+        }
         var alias = NamedAlias();
         alias._names = CheckNames(refined);
         return alias;
@@ -85,33 +99,98 @@ public partial class Tensor<T>
     public Tensor<T> AlignTo(params string[] names)
     {
         if (names is null) throw new ArgumentNullException(nameof(names));
-        // Validate before building the order: null / empty names would become dimensions that later name checks
-        // reject, and a second "..." could slip through when the first expands to nothing.
-        if (names.Any(n => n is null || n.Length == 0))
-            throw new ArgumentException("align_to names must be non-null and non-empty.", nameof(names));
-        if (names.Count(n => n == Ellipsis) > 1)
-            throw new ArgumentException("At most one \"...\" per name list.", nameof(names));
-        var current = Names;
-        if (current.Any(n => n is null)) throw new InvalidOperationException("align_to needs every dimension of the tensor named.");
-        // "..." covers the tensor's dimensions not listed, in their order.
-        var listed = new HashSet<string>(names.Where(n => n != Ellipsis));
-        var order = new List<string>();
-        foreach (var n in names)
+        int ellipsisIdx = -1;
+        for (int i = 0; i < names.Length; i++)
         {
-            if (n == Ellipsis) order.AddRange(current.Where(c => !listed.Contains(c!)).Select(c => c!));
-            else order.Add(n);
+            var n = names[i];
+            if (n is null || n.Length == 0)
+                throw new ArgumentException("align_to names must be non-null and non-empty.", nameof(names));
+            if (n == Ellipsis)
+            {
+                if (ellipsisIdx >= 0)
+                    throw new ArgumentException("At most one \"...\" per name list.", nameof(names));
+                ellipsisIdx = i;
+            }
         }
-        foreach (var c in current)
-            if (!order.Contains(c!)) throw new InvalidOperationException($"align_to would drop dimension '{c}'; list it or use \"...\".");
-        if (order.Distinct().Count() != order.Count) throw new ArgumentException("align_to names must be distinct.", nameof(names));
+        int rank = Rank;
+        var current = _names;
+        if (current is null)
+            throw new InvalidOperationException("align_to needs every dimension of the tensor named.");
+        for (int d = 0; d < rank; d++)
+            if (current[d] is null)
+                throw new InvalidOperationException("align_to needs every dimension of the tensor named.");
 
-        var currentList = current.ToList();
-        var present = order.Where(n => currentList.Contains(n)).ToList();
-        var perm = present.Select(n => currentList.IndexOf(n)).ToArray();
-        if (perm.SequenceEqual(Enumerable.Range(0, Rank)) && order.Count == Rank)
+        // Expand "..." into the tensor's dimensions not explicitly listed, in their order.
+        int orderLen;
+        string?[] order;
+        if (ellipsisIdx < 0)
+        {
+            orderLen = names.Length;
+            order = new string?[orderLen];
+            for (int i = 0; i < orderLen; i++) order[i] = names[i];
+        }
+        else
+        {
+            int extraCount = 0;
+            for (int d = 0; d < rank; d++)
+            {
+                var c = current[d];
+                if (c is not null && Array.IndexOf(names, c) < 0) extraCount++;
+            }
+            orderLen = names.Length - 1 + extraCount;
+            order = new string?[orderLen];
+            int pos = 0;
+            for (int i = 0; i < names.Length; i++)
+            {
+                if (i == ellipsisIdx)
+                {
+                    for (int d = 0; d < rank; d++)
+                    {
+                        var c = current[d];
+                        if (c is not null && Array.IndexOf(names, c) < 0)
+                            order[pos++] = c;
+                    }
+                }
+                else
+                {
+                    order[pos++] = names[i];
+                }
+            }
+        }
+
+        // Verify no current dimension was dropped.
+        for (int d = 0; d < rank; d++)
+        {
+            var c = current[d];
+            if (Array.IndexOf(order, c) < 0)
+                throw new InvalidOperationException($"align_to would drop dimension '{c}'; list it or use \"...\".");
+        }
+        // Verify distinctness (typical tensor rank <= 8: O(R^2) beats HashSet alloc).
+        for (int i = 0; i < orderLen; i++)
+        {
+            var oi = order[i];
+            for (int j = i + 1; j < orderLen; j++)
+                if (oi == order[j])
+                    throw new ArgumentException("align_to names must be distinct.", nameof(names));
+        }
+
+        var perm = new int[rank];
+        int permPos = 0;
+        bool isIdentityPerm = orderLen == rank;
+        for (int i = 0; i < orderLen; i++)
+        {
+            int src = Array.IndexOf(current, order[i]);
+            if (src >= 0)
+            {
+                if (src != permPos) isIdentityPerm = false;
+                perm[permPos++] = src;
+            }
+        }
+
+        if (isIdentityPerm)
         {
             var same = NamedAlias();
-            same._names = order.Cast<string?>().ToArray();
+            same._names = order;
             return same;
         }
         if (IsSparse)
@@ -119,27 +198,40 @@ public partial class Tensor<T>
             // A sparse tensor has no strided storage to view: permute and reshape through the engine (recorded ops).
             IEngine engine = AiDotNetEngine.Current;
             var permuted = engine.TensorPermute(this, perm);
-            var sparseShape = order.Select(n => currentList.Contains(n) ? _shape[currentList.IndexOf(n)] : 1).ToArray();
-            var sparseAligned = sparseShape.SequenceEqual(permuted._shape) ? permuted : engine.Reshape(permuted, sparseShape);
-            sparseAligned._names = order.Cast<string?>().ToArray();
+            var sparseShape = new int[orderLen];
+            bool shapeMatches = orderLen == permuted._shape.Length;
+            for (int i = 0; i < orderLen; i++)
+            {
+                int src = Array.IndexOf(current, order[i]);
+                int dim = src >= 0 ? _shape[src] : 1;
+                sparseShape[i] = dim;
+                if (shapeMatches && permuted._shape[i] != dim) shapeMatches = false;
+            }
+            var sparseAligned = shapeMatches ? permuted : engine.Reshape(permuted, sparseShape);
+            sparseAligned._names = order;
             return sparseAligned;
         }
 
         // One strided view over the same storage (host and device): each listed dimension keeps its stride, each
         // inserted size-1 dimension takes stride 0. A permute followed by a reshape would materialize the
         // non-contiguous permutation, so writes through the result would not reach this tensor.
-        var shape = new int[order.Count];
-        var strides = new int[order.Count];
-        for (int i = 0; i < order.Count; i++)
+        var shape = new int[orderLen];
+        var strides = new int[orderLen];
+        for (int i = 0; i < orderLen; i++)
         {
-            int source = currentList.IndexOf(order[i]);
+            int source = Array.IndexOf(current, order[i]);
             shape[i] = source >= 0 ? _shape[source] : 1;
             strides[i] = source >= 0 ? _strides[source] : 0;
         }
         var result = CreateStorageView(shape, strides, _storageOffset);
-        DifferentiableOps.RecordUnary("AlignTo", result, this, AlignToBackward,
-            new object[] { perm, perm.Select(d => _shape[d]).ToArray() });
-        result._names = order.Cast<string?>().ToArray();
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            var permutedShape = new int[rank];
+            for (int i = 0; i < rank; i++) permutedShape[i] = _shape[perm[i]];
+            DifferentiableOps.RecordUnary("AlignTo", result, this, AlignToBackward,
+                new object[] { perm, permutedShape });
+        }
+        result._names = order;
         return result;
     }
 
@@ -160,8 +252,18 @@ public partial class Tensor<T>
     public Tensor<T> AlignAs(Tensor<T> other)
     {
         if (other is null) throw new ArgumentNullException(nameof(other));
-        if (other.Names.Any(n => n is null)) throw new InvalidOperationException("align_as needs every dimension of the other tensor named.");
-        return AlignTo(other.Names.Select(n => n!).ToArray());
+        var otherNames = other._names;
+        if (otherNames is null)
+            throw new InvalidOperationException("align_as needs every dimension of the other tensor named.");
+        var order = new string[otherNames.Length];
+        for (int i = 0; i < otherNames.Length; i++)
+        {
+            var n = otherNames[i];
+            if (n is null)
+                throw new InvalidOperationException("align_as needs every dimension of the other tensor named.");
+            order[i] = n;
+        }
+        return AlignTo(order);
     }
 
     /// <summary>
@@ -171,10 +273,24 @@ public partial class Tensor<T>
     public static Tensor<T>[] AlignTensors(params Tensor<T>[] tensors)
     {
         if (tensors is null || tensors.Length == 0) throw new ArgumentException("align_tensors needs at least one tensor.", nameof(tensors));
-        var widest = tensors.OrderByDescending(t => t.Rank).First();
-        if (widest.Names.Any(n => n is null)) throw new InvalidOperationException("align_tensors needs every dimension named.");
-        var order = widest.Names.Select(n => n!).ToArray();
-        return tensors.Select(t => t.AlignTo(order)).ToArray();
+        var widest = tensors[0];
+        for (int i = 1; i < tensors.Length; i++)
+            if (tensors[i].Rank > widest.Rank) widest = tensors[i];
+        var widestNames = widest._names;
+        if (widestNames is null)
+            throw new InvalidOperationException("align_tensors needs every dimension named.");
+        var order = new string[widestNames.Length];
+        for (int i = 0; i < widestNames.Length; i++)
+        {
+            var n = widestNames[i];
+            if (n is null)
+                throw new InvalidOperationException("align_tensors needs every dimension named.");
+            order[i] = n;
+        }
+        var aligned = new Tensor<T>[tensors.Length];
+        for (int i = 0; i < tensors.Length; i++)
+            aligned[i] = tensors[i].AlignTo(order);
+        return aligned;
     }
 
     // A tape-tracked view over the same storage, the result of every naming operation. Dense tensors -- contiguous or
@@ -185,23 +301,30 @@ public partial class Tensor<T>
         var alias = IsSparse
             ? (Tensor<T>)Clone()
             : CreateStorageView((int[])_shape.Clone(), (int[])_strides.Clone(), _storageOffset);
-        DifferentiableOps.RecordUnary("Rename", alias, this, BackwardFunctions<T>.InPlaceAssignBackward);
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordUnary("Rename", alias, this, BackwardFunctions<T>.InPlaceAssignBackward);
         return alias;
     }
 
     private string?[]? ResolveRename(string?[]? names)
     {
         if (names is null || names.Length == 0 || names.Length == 1 && names[0] is null && Rank != 1) return null;
-        return CheckNames(ExpandEllipsis(names, Names.ToArray()));
+        return CheckNames(ExpandEllipsis(names, _names ?? new string?[Rank]));
     }
 
     private string?[] ResolveMapping(IReadOnlyDictionary<string, string> mapping)
     {
         if (mapping is null) throw new ArgumentNullException(nameof(mapping));
-        var current = Names.ToArray();
+        var current = _names ?? new string?[Rank];
         foreach (var key in mapping.Keys)
-            if (!current.Contains(key)) throw new ArgumentException($"No dimension is named '{key}'.", nameof(mapping));
-        return CheckNames(current.Select(n => n is not null && mapping.TryGetValue(n, out var to) ? to : n).ToArray());
+            if (Array.IndexOf(current, key) < 0) throw new ArgumentException($"No dimension is named '{key}'.", nameof(mapping));
+        var mapped = new string?[current.Length];
+        for (int i = 0; i < current.Length; i++)
+        {
+            var n = current[i];
+            mapped[i] = n is not null && mapping.TryGetValue(n, out var to) ? to : n;
+        }
+        return CheckNames(mapped);
     }
 
     // Expands "..." to the dimensions it stands for, keeping their current names.
@@ -226,13 +349,19 @@ public partial class Tensor<T>
     // Validates names and returns the tensor's own copy of them.
     private static string?[] CheckNames(string?[] names)
     {
-        var seen = new HashSet<string>();
-        foreach (var n in names)
+        int len = names.Length;
+        var copy = new string?[len];
+        for (int i = 0; i < len; i++)
         {
-            if (n is null) continue;
-            if (n.Length == 0 || n == Ellipsis) throw new ArgumentException($"'{n}' is not a dimension name.");
-            if (!seen.Add(n)) throw new ArgumentException($"The name '{n}' is used for two dimensions.");
+            var n = names[i];
+            if (n is not null)
+            {
+                if (n.Length == 0 || n == Ellipsis) throw new ArgumentException($"'{n}' is not a dimension name.");
+                for (int j = 0; j < i; j++)
+                    if (names[j] == n) throw new ArgumentException($"The name '{n}' is used for two dimensions.");
+            }
+            copy[i] = n;
         }
-        return (string?[])names.Clone();
+        return copy;
     }
 }
