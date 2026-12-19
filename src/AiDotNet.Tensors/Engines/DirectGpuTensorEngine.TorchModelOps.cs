@@ -34,17 +34,21 @@ public partial class DirectGpuTensorEngine
         {
             var source = input.IsContiguous ? input : input.Contiguous();
             int n = source.Length;
-            using var x = GetOrAllocateBuffer(backend, source);
+            using var x = new QueuedLease(backend, GetOrAllocateBuffer(backend, source));
             result = DispatchDeferredGpuOp<T>(backend, n, (int[])input._shape.Clone(),
                 output => kernels.TorchParityUnary(op, x.Buffer, output, n, p0, p1), fullyWritten: true);
         }
         catch (NotSupportedException ex)
         {
             GpuLaunchProbe.OnFallback(opName, ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
-        DifferentiableOps.RecordUnary(opName, result, input, ModelActivationDeviceBackward<T>,
-            new object[] { TorchModelOpsCodes.ActivationCode(op), p0, p1, hostDerivative, opName });
+        if (DifferentiableOps.IsTapeActiveForThread<T>())
+        {
+            DifferentiableOps.RecordUnary(opName, result, input, ModelActivationDeviceBackward<T>,
+                new object[] { TorchModelOpsCodes.ActivationCode(op), p0, p1, hostDerivative, opName });
+        }
         return result;
     }
 
@@ -54,13 +58,18 @@ public partial class DirectGpuTensorEngine
     {
         int code = (int)savedState[0];
         float p0 = (float)savedState[1], p1 = (float)savedState[2];
-        if (engine.TryGet<DirectGpuTensorEngine>(out var gpu)
-            && gpu.TryModelActivationBackwardOnDevice(gradOutput, inputs[0], code, p0, p1) is { } onDevice)
+        if (engine.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], onDevice, engine);
-            return;
+            using var __gpuOp = gpu.EnterGpuOp();
+            if (gpu.TryModelActivationBackwardOnDevice(gradOutput, inputs[0], code, p0, p1) is { } onDevice)
+            {
+                DifferentiableOps.AccumulateGrad(grads, inputs[0], onDevice, engine);
+                return;
+            }
+            string opLabel = (string)savedState[4] + " backward: host derivative";
+            GpuLaunchProbe.OnFallback(opLabel, null);
+            if (ThrowOnGpuKernelFallback) throw new NotSupportedException(opLabel);
         }
-        if (engine.Is<DirectGpuTensorEngine>()) GpuLaunchProbe.OnFallback((string)savedState[4] + " backward: host derivative", null);
         var derivative = (Func<double, double>)savedState[3];
         var xs = RoIAlignPlan.ToDoubles(inputs[0]);
         var gs = RoIAlignPlan.ToDoubles(gradOutput);
@@ -78,14 +87,15 @@ public partial class DirectGpuTensorEngine
         try
         {
             int n = input.Length;
-            using var x = GetOrAllocateBuffer(backend, input.IsContiguous ? input : input.Contiguous());
-            using var dy = GetOrAllocateBuffer(backend, gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous());
+            using var x = new QueuedLease(backend, GetOrAllocateBuffer(backend, input.IsContiguous ? input : input.Contiguous()));
+            using var dy = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous()));
             return DispatchDeferredGpuOp<T>(backend, n, (int[])input._shape.Clone(),
                 output => models.ModelActivationBackward(code, dy.Buffer, x.Buffer, output, n, p0, p1), fullyWritten: true);
         }
         catch (NotSupportedException ex)
         {
             GpuLaunchProbe.OnFallback("model activation backward", ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
     }
@@ -107,40 +117,40 @@ public partial class DirectGpuTensorEngine
         double step = scale ?? 0;
         int n = tensor.Length;
         var shape = (int[])tensor._shape.Clone();
+        bool record = DifferentiableOps.IsTapeActiveForThread<T>();
         OwnedBuffer y = default, mask = default;
-        bool ownsY = false, ownsMask = false;
         try
         {
-            using var x = GetOrAllocateBuffer(backend, tensor.IsContiguous ? tensor : tensor.Contiguous());
+            using var x = new QueuedLease(backend, GetOrAllocateBuffer(backend, tensor.IsContiguous ? tensor : tensor.Contiguous()));
             int slots = Math.Min(n, TorchModelOpsCodes.MinMaxSlots);
-            using var partial = AllocateTransientScratch(backend, 2 * slots, fullyWritten: true);
-            using var minMax = AllocateTransientScratch(backend, 2, fullyWritten: true);
+            using var partial = new QueuedLease(backend, AllocateTransientScratch(backend, 2 * slots, fullyWritten: true));
+            using var minMax = new QueuedLease(backend, AllocateTransientScratch(backend, 2, fullyWritten: true));
             y = AllocateFullyWrittenOutputBuffer(backend, n);
-            ownsY = true;
-            mask = AllocateFullyWrittenOutputBuffer(backend, n);
-            ownsMask = true;
+            mask = record ? AllocateFullyWrittenOutputBuffer(backend, n) : AllocateTransientScratch(backend, n, fullyWritten: true);
             models.ModelFakeQuantize(x.Buffer, partial.Buffer, minMax.Buffer, y.Buffer, mask.Buffer, n, numBits, symmetric,
                 step, zeroPoint);
             var result = DeferTensorResult<T>(backend, y.Buffer, n, shape);
             y.RelinquishOwnership();
-            ownsY = false;
-            var passMask = DeferTensorResult<T>(backend, mask.Buffer, n, (int[])shape.Clone());
-            mask.RelinquishOwnership();
-            ownsMask = false;
-            // The CPU's node and saved state: the backward multiplies by the (device-resident) pass-through mask.
-            DifferentiableOps.RecordUnary("TensorFakeQuantize", result, tensor, BackwardFunctions<T>.MaskedPassThroughBackward,
-                new object[] { passMask });
+            if (record)
+            {
+                var passMask = DeferTensorResult<T>(backend, mask.Buffer, n, (int[])shape.Clone());
+                mask.RelinquishOwnership();
+                // The CPU's node and saved state: the backward multiplies by the (device-resident) pass-through mask.
+                DifferentiableOps.RecordUnary("TensorFakeQuantize", result, tensor, BackwardFunctions<T>.MaskedPassThroughBackward,
+                    new object[] { passMask });
+            }
             return result;
         }
         catch (NotSupportedException ex)
         {
             GpuLaunchProbe.OnFallback("TensorFakeQuantize", ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
         finally
         {
-            if (ownsY) y.Dispose();
-            if (ownsMask) mask.Dispose();
+            y.DisposeAfterQueuedUse(backend);
+            mask.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -158,12 +168,12 @@ public partial class DirectGpuTensorEngine
         try
         {
             int n = scores.Length, rows = n / width;
-            using var x = GetOrAllocateBuffer(backend, scores.IsContiguous ? scores : scores.Contiguous());
+            using var x = new QueuedLease(backend, GetOrAllocateBuffer(backend, scores.IsContiguous ? scores : scores.Contiguous()));
             var plan = TorchModelOpsCodes.PlanTopK(rows, width, k);
             // Direct reads only the values scratch, row groups only the (int) counts and the weights, chunked all three.
-            using var values = AllocateTransientScratch(backend, plan.UsesValues ? plan.ScratchLength : 1, fullyWritten: true);
-            using var indices = AllocateTransientScratch(backend, plan.UsesIndicesAndWeights ? plan.ScratchLength : 1, fullyWritten: true);
-            using var weights = AllocateTransientScratch(backend, plan.UsesIndicesAndWeights ? plan.ScratchLength : 1, fullyWritten: true);
+            using var values = new QueuedLease(backend, AllocateTransientScratch(backend, plan.UsesValues ? plan.ScratchLength : 1, fullyWritten: true));
+            using var indices = new QueuedLease(backend, AllocateTransientScratch(backend, plan.UsesIndicesAndWeights ? plan.ScratchLength : 1, fullyWritten: true));
+            using var weights = new QueuedLease(backend, AllocateTransientScratch(backend, plan.UsesIndicesAndWeights ? plan.ScratchLength : 1, fullyWritten: true));
             result = DispatchDeferredGpuOp<T>(backend, n, (int[])scores._shape.Clone(),
                 output => models.ModelTopKSoftmax(x.Buffer, values.Buffer, indices.Buffer, weights.Buffer, output, rows, width, k),
                 fullyWritten: true);
@@ -171,25 +181,28 @@ public partial class DirectGpuTensorEngine
         catch (NotSupportedException ex)
         {
             GpuLaunchProbe.OnFallback("TensorTopKSoftmax", ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
         // The CPU's backward: y (dy - sum(dy y)), engine ops that run on the device.
-        DifferentiableOps.RecordUnary("TensorTopKSoftmax", result, scores, BackwardFunctions<T>.TopKSoftmaxBackward);
+        if (DifferentiableOps.IsTapeActiveForThread<T>())
+            DifferentiableOps.RecordUnary("TensorTopKSoftmax", result, scores, BackwardFunctions<T>.TopKSoftmaxBackward);
         return result;
     }
 
     // ---- sinusoidal time embedding ----
 
     // The CPU's frequencies (double) and their three-float device split.
-    private static (double[] Frequencies, float[] Split) TimeEmbeddingFrequencies(int half)
+    private static (double[]? Frequencies, float[] Split) TimeEmbeddingFrequencies(int half, bool includeFrequencies)
     {
         double logTimescale = Math.Log(10000.0) / Math.Max(half - 1, 1);
-        var freq = new double[half];
+        var freq = includeFrequencies ? new double[half] : null;
         var split = new float[Math.Max(3, 3 * half)];
         for (int i = 0; i < half; i++)
         {
-            freq[i] = Math.Exp(-logTimescale * i);
-            TorchModelOpsCodes.SplitFrequency(freq[i], split, 3 * i);
+            double value = Math.Exp(-logTimescale * i);
+            if (freq is not null) freq[i] = value;
+            TorchModelOpsCodes.SplitFrequency(value, split, 3 * i);
         }
         return (freq, split);
     }
@@ -203,37 +216,47 @@ public partial class DirectGpuTensorEngine
             || DirectGpuEngine.ShouldFallbackForPrecision<T>())
             return null;
         int batch = timesteps._shape[0], half = embeddingDim / 2;
-        var (freq, split) = TimeEmbeddingFrequencies(half);
+        bool record = DifferentiableOps.IsTapeActiveForThread<T>();
+        var (freq, split) = TimeEmbeddingFrequencies(half, record);
         Tensor<T> result;
         try
         {
-            using var t = GetOrAllocateBuffer(backend, timesteps.IsContiguous ? timesteps : timesteps.Contiguous());
-            using var f = new OwnedBuffer(backend.AllocateBuffer(split), ownsBuffer: true);
+            using var t = new QueuedLease(backend, GetOrAllocateBuffer(backend, timesteps.IsContiguous ? timesteps : timesteps.Contiguous()));
+            using var f = new QueuedLease(backend, new OwnedBuffer(backend.AllocateBuffer(split), ownsBuffer: true));
             result = DispatchDeferredGpuOp<T>(backend, batch * embeddingDim, new[] { batch, embeddingDim },
                 output => models.ModelTimeEmbedding(t.Buffer, f.Buffer, output, batch, half, embeddingDim), fullyWritten: true);
         }
         catch (NotSupportedException ex)
         {
             GpuLaunchProbe.OnFallback("TensorSinusoidalTimeEmbedding", ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
         // The CPU's saved state (frequencies, dim) plus the device split, read by the device backward.
-        DifferentiableOps.RecordUnary("TensorSinusoidalTimeEmbedding", result, timesteps, SinusoidalTimeEmbeddingDeviceBackward<T>,
-            new object[] { freq, embeddingDim, split });
+        if (record && freq is not null)
+        {
+            DifferentiableOps.RecordUnary("TensorSinusoidalTimeEmbedding", result, timesteps, SinusoidalTimeEmbeddingDeviceBackward<T>,
+                new object[] { freq, embeddingDim, split });
+        }
         return result;
     }
 
     private static void SinusoidalTimeEmbeddingDeviceBackward<T>(Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
-        if (engine.TryGet<DirectGpuTensorEngine>(out var gpu)
-            && gpu.TrySinusoidalTimeEmbeddingBackwardOnDevice(gradOutput, inputs[0], ((double[])savedState[0]).Length,
-                (int)savedState[1], (float[])savedState[2]) is { } onDevice)
+        if (engine.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], onDevice, engine);
-            return;
+            using var __gpuOp = gpu.EnterGpuOp();
+            if (gpu.TrySinusoidalTimeEmbeddingBackwardOnDevice(gradOutput, inputs[0], ((double[])savedState[0]).Length,
+                    (int)savedState[1], (float[])savedState[2]) is { } onDevice)
+            {
+                DifferentiableOps.AccumulateGrad(grads, inputs[0], onDevice, engine);
+                return;
+            }
+            GpuLaunchProbe.OnFallback("TensorSinusoidalTimeEmbedding backward: host sum", null);
+            if (ThrowOnGpuKernelFallback)
+                throw new NotSupportedException("TensorSinusoidalTimeEmbedding backward: host sum");
         }
-        if (engine.Is<DirectGpuTensorEngine>()) GpuLaunchProbe.OnFallback("TensorSinusoidalTimeEmbedding backward: host sum", null);
         BackwardFunctions<T>.SinusoidalTimeEmbeddingBackward(gradOutput, inputs, output, savedState, engine, grads);
     }
 
@@ -247,15 +270,16 @@ public partial class DirectGpuTensorEngine
             return null;
         try
         {
-            using var t = GetOrAllocateBuffer(backend, timesteps.IsContiguous ? timesteps : timesteps.Contiguous());
-            using var dy = GetOrAllocateBuffer(backend, gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous());
-            using var f = new OwnedBuffer(backend.AllocateBuffer(split), ownsBuffer: true);
+            using var t = new QueuedLease(backend, GetOrAllocateBuffer(backend, timesteps.IsContiguous ? timesteps : timesteps.Contiguous()));
+            using var dy = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous()));
+            using var f = new QueuedLease(backend, new OwnedBuffer(backend.AllocateBuffer(split), ownsBuffer: true));
             return DispatchDeferredGpuOp<T>(backend, batch, (int[])timesteps._shape.Clone(),
                 output => models.ModelTimeEmbeddingBackward(t.Buffer, f.Buffer, dy.Buffer, output, batch, half, dim), fullyWritten: true);
         }
         catch (NotSupportedException ex)
         {
             GpuLaunchProbe.OnFallback("TensorSinusoidalTimeEmbedding backward", ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
     }
@@ -282,22 +306,19 @@ public partial class DirectGpuTensorEngine
         int alphaLength = PortableTorchModelOps.CrfAlphaLength(batch, seqLen, tags);
         bool record = DifferentiableOps.IsTapeActiveForThread<T>();
         OwnedBuffer alpha = default;
-        bool ownsAlpha = false;
         try
         {
-            using var e = GetOrAllocateBuffer(backend, emissions.IsContiguous ? emissions : emissions.Contiguous());
-            using var tr = GetOrAllocateBuffer(backend, transitions.IsContiguous ? transitions : transitions.Contiguous());
-            using var start = CrfScoresBuffer(backend, startScores, tags);
-            using var end = CrfScoresBuffer(backend, endScores, tags);
+            using var e = new QueuedLease(backend, GetOrAllocateBuffer(backend, emissions.IsContiguous ? emissions : emissions.Contiguous()));
+            using var tr = new QueuedLease(backend, GetOrAllocateBuffer(backend, transitions.IsContiguous ? transitions : transitions.Contiguous()));
+            using var start = new QueuedLease(backend, CrfScoresBuffer(backend, startScores, tags));
+            using var end = new QueuedLease(backend, CrfScoresBuffer(backend, endScores, tags));
             alpha = record ? AllocateFullyWrittenOutputBuffer(backend, alphaLength) : AllocateTransientScratch(backend, alphaLength, fullyWritten: true);
-            ownsAlpha = true;
             var result = DispatchDeferredGpuOp<T>(backend, batch, new[] { batched ? batch : 1 },
                 logZ => models.ModelCrfForward(e.Buffer, tr.Buffer, start.Buffer, end.Buffer, alpha.Buffer, logZ, batch, seqLen, tags),
                 fullyWritten: true);
             if (!record) return result;
             var alphaTensor = DeferTensorResult<T>(backend, alpha.Buffer, alphaLength, new[] { alphaLength });
             alpha.RelinquishOwnership();
-            ownsAlpha = false;
             var inputs = new List<Tensor<T>>(4) { emissions, transitions };
             if (startScores is not null) inputs.Add(startScores);
             if (endScores is not null) inputs.Add(endScores);
@@ -308,11 +329,12 @@ public partial class DirectGpuTensorEngine
         catch (NotSupportedException ex)
         {
             GpuLaunchProbe.OnFallback("TensorCrfForward", ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
         finally
         {
-            if (ownsAlpha) alpha.Dispose();
+            alpha.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -333,17 +355,22 @@ public partial class DirectGpuTensorEngine
         bool hasStart = (bool)savedState[1], hasEnd = (bool)savedState[2];
         int batch = (int)savedState[3], seqLen = (int)savedState[4], tags = (int)savedState[5];
         Tensor<T>? endScores = hasEnd ? inputs[hasStart ? 3 : 2] : null;
-        if (engine.TryGet<DirectGpuTensorEngine>(out var gpu)
-            && gpu.TryCrfBackwardOnDevice(gradOutput, inputs[0], inputs[1], endScores, alpha, output, batch, seqLen, tags) is { } g)
+        if (engine.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], g.Emissions, engine);
-            DifferentiableOps.AccumulateGrad(grads, inputs[1], g.Transitions, engine);
-            int next = 2;
-            if (hasStart) DifferentiableOps.AccumulateGrad(grads, inputs[next++], engine.Reshape(g.Start, (int[])inputs[2]._shape.Clone()), engine);
-            if (hasEnd) DifferentiableOps.AccumulateGrad(grads, inputs[next], engine.Reshape(g.End, (int[])inputs[next]._shape.Clone()), engine);
-            return;
+            using var __gpuOp = gpu.EnterGpuOp();
+            if (gpu.TryCrfBackwardOnDevice(gradOutput, inputs[0], inputs[1], endScores, alpha, output, batch, seqLen, tags) is { } g)
+            {
+                DifferentiableOps.AccumulateGrad(grads, inputs[0], g.Emissions, engine);
+                DifferentiableOps.AccumulateGrad(grads, inputs[1], g.Transitions, engine);
+                int next = 2;
+                if (hasStart) DifferentiableOps.AccumulateGrad(grads, inputs[next++], engine.Reshape(g.Start, (int[])inputs[2]._shape.Clone()), engine);
+                if (hasEnd) DifferentiableOps.AccumulateGrad(grads, inputs[next], engine.Reshape(g.End, (int[])inputs[next]._shape.Clone()), engine);
+                return;
+            }
+            GpuLaunchProbe.OnFallback("TensorCrfForward backward: host forward-backward", null);
+            if (ThrowOnGpuKernelFallback)
+                throw new NotSupportedException("TensorCrfForward backward: host forward-backward");
         }
-        if (engine.Is<DirectGpuTensorEngine>()) GpuLaunchProbe.OnFallback("TensorCrfForward backward: host forward-backward", null);
         // The CPU's state rebuilt from the inputs and the saved forward variables.
         var state = new BackwardFunctions<T>.CrfForwardState
         {
@@ -388,50 +415,42 @@ public partial class DirectGpuTensorEngine
             return null;
         int volume = batch * seqLen * tags;
         OwnedBuffer dEmit = default, dTrans = default, dStart = default, dEnd = default;
-        bool ownsEmit = false, ownsTrans = false, ownsStart = false, ownsEnd = false;
         try
         {
-            using var e = GetOrAllocateBuffer(backend, emissions.IsContiguous ? emissions : emissions.Contiguous());
-            using var tr = GetOrAllocateBuffer(backend, transitions.IsContiguous ? transitions : transitions.Contiguous());
-            using var end = CrfScoresBuffer(backend, endScores, tags);
-            using var a = GetOrAllocateBuffer(backend, alpha);
-            using var dz = GetOrAllocateBuffer(backend, gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous());
-            using var beta = AllocateTransientScratch(backend, PortableTorchModelOps.CrfBetaLength(batch, seqLen, tags), fullyWritten: true);
+            using var e = new QueuedLease(backend, GetOrAllocateBuffer(backend, emissions.IsContiguous ? emissions : emissions.Contiguous()));
+            using var tr = new QueuedLease(backend, GetOrAllocateBuffer(backend, transitions.IsContiguous ? transitions : transitions.Contiguous()));
+            using var end = new QueuedLease(backend, CrfScoresBuffer(backend, endScores, tags));
+            using var a = new QueuedLease(backend, GetOrAllocateBuffer(backend, alpha));
+            using var dz = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous()));
+            using var beta = new QueuedLease(backend, AllocateTransientScratch(backend, PortableTorchModelOps.CrfBetaLength(batch, seqLen, tags), fullyWritten: true));
             dEmit = AllocateFullyWrittenOutputBuffer(backend, volume);
-            ownsEmit = true;
             dTrans = AllocateFullyWrittenOutputBuffer(backend, tags * tags);
-            ownsTrans = true;
             dStart = AllocateFullyWrittenOutputBuffer(backend, tags);
-            ownsStart = true;
             dEnd = AllocateFullyWrittenOutputBuffer(backend, tags);
-            ownsEnd = true;
             models.ModelCrfBackward(e.Buffer, tr.Buffer, end.Buffer, a.Buffer, dz.Buffer, beta.Buffer, dEmit.Buffer,
                 dTrans.Buffer, dStart.Buffer, dEnd.Buffer, batch, seqLen, tags);
             var gEmit = DeferTensorResult<T>(backend, dEmit.Buffer, volume, (int[])emissions._shape.Clone());
             dEmit.RelinquishOwnership();
-            ownsEmit = false;
             var gTrans = DeferTensorResult<T>(backend, dTrans.Buffer, tags * tags, (int[])transitions._shape.Clone());
             dTrans.RelinquishOwnership();
-            ownsTrans = false;
             var gStart = DeferTensorResult<T>(backend, dStart.Buffer, tags, new[] { tags });
             dStart.RelinquishOwnership();
-            ownsStart = false;
             var gEnd = DeferTensorResult<T>(backend, dEnd.Buffer, tags, new[] { tags });
             dEnd.RelinquishOwnership();
-            ownsEnd = false;
             return (gEmit, gTrans, gStart, gEnd);
         }
         catch (NotSupportedException ex)
         {
             GpuLaunchProbe.OnFallback("TensorCrfForward backward", ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
         finally
         {
-            if (ownsEmit) dEmit.Dispose();
-            if (ownsTrans) dTrans.Dispose();
-            if (ownsStart) dStart.Dispose();
-            if (ownsEnd) dEnd.Dispose();
+            dEmit.DisposeAfterQueuedUse(backend);
+            dTrans.DisposeAfterQueuedUse(backend);
+            dStart.DisposeAfterQueuedUse(backend);
+            dEnd.DisposeAfterQueuedUse(backend);
         }
     }
 }

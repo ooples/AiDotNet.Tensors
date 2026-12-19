@@ -38,36 +38,33 @@ public partial class DirectGpuTensorEngine
         long length = 1;
         foreach (int d in outputShape) length *= d;
         if (length <= 0 || length > int.MaxValue) return null;
-        using var bufA = pass == 1
+        using var bufA = new QueuedLease(backend, pass == 1
             ? GetWeightBufferPreferResident(backend, a, PersistentTensorRole.Weights)
-            : GetOrAllocateBuffer(backend, a);
-        using var bufB = pass == 0
+            : GetOrAllocateBuffer(backend, a));
+        using var bufB = new QueuedLease(backend, pass == 0
             ? GetWeightBufferPreferResident(backend, b, PersistentTensorRole.Weights)
-            : GetOrAllocateBuffer(backend, b);
+            : GetOrAllocateBuffer(backend, b));
         var bufC = AllocateFullyWrittenOutputBuffer(backend, (int)length);
         // Under autocast the pass runs in 16 bits, its activations cast in their layout (no transpose for a
         // channels-last one); a pass the 16-bit route declines runs the FP32 channels-last pass below.
-        bool ran;
         try
         {
             if (TryAutocastConvolutionChannelsLast(backend, pass, bufA.Buffer, bufB.Buffer, bufC.Buffer, g, inputNhwc,
-                    outputNhwc))
-                return DeferTensorResult<float>(backend, bufC.Buffer, (int)length, outputShape);
-            ran = channelsLast.TryConvolutionChannelsLast(pass, bufA.Buffer, bufB.Buffer, bufC.Buffer, g.Batch, g.Channels,
-                g.Height, g.Width, g.OutChannels, g.KernelH, g.KernelW, g.OutHeight, g.OutWidth, g.PadH, g.PadW, g.StrideH,
-                g.StrideW, g.DilationH, g.DilationW, inputNhwc, outputNhwc);
-        }
-        catch
-        {
-            bufC.Dispose();   // a launch that threw leaves its outputs to no one
-            throw;
-        }
-        if (!ran)
-        {
-            bufC.Dispose();
+                    outputNhwc)
+                || channelsLast.TryConvolutionChannelsLast(pass, bufA.Buffer, bufB.Buffer, bufC.Buffer, g.Batch, g.Channels,
+                    g.Height, g.Width, g.OutChannels, g.KernelH, g.KernelW, g.OutHeight, g.OutWidth, g.PadH, g.PadW, g.StrideH,
+                    g.StrideW, g.DilationH, g.DilationW, inputNhwc, outputNhwc))
+            {
+                var result = DeferTensorResult<float>(backend, bufC.Buffer, (int)length, outputShape);
+                bufC.RelinquishOwnership();
+                return result;
+            }
             return null;
         }
-        return DeferTensorResult<float>(backend, bufC.Buffer, (int)length, outputShape);
+        finally
+        {
+            bufC.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>
@@ -84,31 +81,34 @@ public partial class DirectGpuTensorEngine
             || !input.IsContiguous || gamma.Length != input.Shape._dims[1] || beta.Length != gamma.Length)
             return null;
         int channels = input.Shape._dims[1], rows = input.Length / channels;
-        using var bufX = GetOrAllocateBuffer(backend, input);
-        using var bufG = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams);
-        using var bufB = GetWeightBufferPreferResident(backend, beta, PersistentTensorRole.NormalizationParams);
-        var bufY = AllocateFullyWrittenOutputBuffer(backend, input.Length);
-        var bufM = AllocateFullyWrittenOutputBuffer(backend, channels);
-        var bufV = AllocateFullyWrittenOutputBuffer(backend, channels);
-        bool ran;
+        using var bufX = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+        using var bufG = new QueuedLease(backend, GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams));
+        using var bufB = new QueuedLease(backend, GetWeightBufferPreferResident(backend, beta, PersistentTensorRole.NormalizationParams));
+        OwnedBuffer bufY = default;
+        OwnedBuffer bufM = default;
+        OwnedBuffer bufV = default;
         try
         {
-            ran = channelsLast.TryBatchNormChannelsLast(bufX.Buffer, bufY.Buffer, bufG.Buffer, bufB.Buffer, bufM.Buffer,
-                bufV.Buffer, rows, channels, (float)epsilon, act, slope);
+            bufY = AllocateFullyWrittenOutputBuffer(backend, input.Length);
+            bufM = AllocateFullyWrittenOutputBuffer(backend, channels);
+            bufV = AllocateFullyWrittenOutputBuffer(backend, channels);
+            if (!channelsLast.TryBatchNormChannelsLast(bufX.Buffer, bufY.Buffer, bufG.Buffer, bufB.Buffer, bufM.Buffer,
+                bufV.Buffer, rows, channels, (float)epsilon, act, slope))
+                return null;
+            mean = DeferTensorResult<float>(backend, bufM.Buffer, channels, new[] { channels });
+            bufM.RelinquishOwnership();
+            variance = DeferTensorResult<float>(backend, bufV.Buffer, channels, new[] { channels });
+            bufV.RelinquishOwnership();
+            var result = DeferTensorResult<float>(backend, bufY.Buffer, input.Length, input.Shape.ToArray());
+            bufY.RelinquishOwnership();
+            return result;
         }
-        catch
+        finally
         {
-            bufY.Dispose(); bufM.Dispose(); bufV.Dispose();   // a launch that threw leaves its outputs to no one
-            throw;
+            bufY.DisposeAfterQueuedUse(backend);
+            bufM.DisposeAfterQueuedUse(backend);
+            bufV.DisposeAfterQueuedUse(backend);
         }
-        if (!ran)
-        {
-            bufY.Dispose(); bufM.Dispose(); bufV.Dispose();
-            return null;
-        }
-        mean = DeferTensorResult<float>(backend, bufM.Buffer, channels, new[] { channels });
-        variance = DeferTensorResult<float>(backend, bufV.Buffer, channels, new[] { channels });
-        return DeferTensorResult<float>(backend, bufY.Buffer, input.Length, input.Shape.ToArray());
     }
 
     /// <summary>
@@ -126,35 +126,38 @@ public partial class DirectGpuTensorEngine
             || gradOutput.Length != input.Length || (act != 0 && (activationOutput is null || activationOutput.Length != input.Length)))
             return null;
         int channels = input.Shape._dims[1], rows = input.Length / channels;
-        using var bufDy = GetOrAllocateBuffer(backend, gradOutput);
-        using var bufY = act != 0 ? GetOrAllocateBuffer(backend, activationOutput!) : default;
-        using var bufX = GetOrAllocateBuffer(backend, input);
-        using var bufG = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams);
-        using var bufM = GetOrAllocateBuffer(backend, mean);
-        using var bufV = GetOrAllocateBuffer(backend, variance);
-        var bufDx = AllocateFullyWrittenOutputBuffer(backend, input.Length);
-        var bufDg = AllocateFullyWrittenOutputBuffer(backend, channels);
-        var bufDb = AllocateFullyWrittenOutputBuffer(backend, channels);
-        bool ran;
+        using var bufDy = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput));
+        using var bufY = new QueuedLease(backend, act != 0 && activationOutput is not null ? GetOrAllocateBuffer(backend, activationOutput) : default);
+        using var bufX = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+        using var bufG = new QueuedLease(backend, GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.NormalizationParams));
+        using var bufM = new QueuedLease(backend, GetOrAllocateBuffer(backend, mean));
+        using var bufV = new QueuedLease(backend, GetOrAllocateBuffer(backend, variance));
+        OwnedBuffer bufDx = default;
+        OwnedBuffer bufDg = default;
+        OwnedBuffer bufDb = default;
         try
         {
-            ran = channelsLast.TryBatchNormChannelsLastBackward(bufDy.Buffer, act != 0 ? bufY.Buffer : null, null, bufX.Buffer,
+            bufDx = AllocateFullyWrittenOutputBuffer(backend, input.Length);
+            bufDg = AllocateFullyWrittenOutputBuffer(backend, channels);
+            bufDb = AllocateFullyWrittenOutputBuffer(backend, channels);
+            if (!channelsLast.TryBatchNormChannelsLastBackward(bufDy.Buffer, act != 0 ? bufY.Buffer : null, null, bufX.Buffer,
                 bufG.Buffer, bufM.Buffer, bufV.Buffer, bufDx.Buffer, bufDg.Buffer, bufDb.Buffer, rows, channels,
-                (float)epsilon, act != 0 ? 1 : 0, act, slope, accumulate: false);
+                (float)epsilon, act != 0 ? 1 : 0, act, slope, accumulate: false))
+                return null;
+            gradGamma = DeferTensorResult<float>(backend, bufDg.Buffer, channels, gamma.Shape.ToArray());
+            bufDg.RelinquishOwnership();
+            gradBeta = DeferTensorResult<float>(backend, bufDb.Buffer, channels, gamma.Shape.ToArray());
+            bufDb.RelinquishOwnership();
+            var result = DeferTensorResult<float>(backend, bufDx.Buffer, input.Length, input.Shape.ToArray());
+            bufDx.RelinquishOwnership();
+            return result;
         }
-        catch
+        finally
         {
-            bufDx.Dispose(); bufDg.Dispose(); bufDb.Dispose();   // a launch that threw leaves its outputs to no one
-            throw;
+            bufDx.DisposeAfterQueuedUse(backend);
+            bufDg.DisposeAfterQueuedUse(backend);
+            bufDb.DisposeAfterQueuedUse(backend);
         }
-        if (!ran)
-        {
-            bufDx.Dispose(); bufDg.Dispose(); bufDb.Dispose();
-            return null;
-        }
-        gradGamma = DeferTensorResult<float>(backend, bufDg.Buffer, channels, gamma.Shape.ToArray());
-        gradBeta = DeferTensorResult<float>(backend, bufDb.Buffer, channels, gamma.Shape.ToArray());
-        return DeferTensorResult<float>(backend, bufDx.Buffer, input.Length, input.Shape.ToArray());
     }
 
     /// <summary>
@@ -168,24 +171,20 @@ public partial class DirectGpuTensorEngine
             || !input.IsContiguous)
             return null;
         var d = input.Shape._dims;
-        using var bufX = GetOrAllocateBuffer(backend, input);
+        using var bufX = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
         var bufY = AllocateFullyWrittenOutputBuffer(backend, input.Length);
-        bool ran;
         try
         {
-            ran = channelsLast.TryChangeLayout(bufX.Buffer, bufY.Buffer, d[0], d[1], d[2] * d[3], toChannelsLast);
+            if (!channelsLast.TryChangeLayout(bufX.Buffer, bufY.Buffer, d[0], d[1], d[2] * d[3], toChannelsLast))
+                return null;
+            var result = DeferTensorResult<float>(backend, bufY.Buffer, input.Length, input.Shape.ToArray());
+            bufY.RelinquishOwnership();
+            return result;
         }
-        catch
+        finally
         {
-            bufY.Dispose();   // a launch that threw leaves its outputs to no one
-            throw;
+            bufY.DisposeAfterQueuedUse(backend);
         }
-        if (!ran)
-        {
-            bufY.Dispose();
-            return null;
-        }
-        return DeferTensorResult<float>(backend, bufY.Buffer, input.Length, input.Shape.ToArray());
     }
 }
 

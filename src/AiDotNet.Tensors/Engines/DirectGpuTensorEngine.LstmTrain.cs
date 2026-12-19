@@ -220,26 +220,26 @@ public partial class DirectGpuTensorEngine
         using var __gpuOp = EnterGpuOp();
         var backend = GetBackend() ?? throw new InvalidOperationException("No GPU backend.");
         var inputC = input.IsContiguous ? input : input.Contiguous();
-        using var bufInput = GetOrAllocateBuffer(backend, inputC);
-        using var bufWih = GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
-        using var bufWhh = GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
-        using var bufBias = GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
-        using var bufBias2 = secondBias is null ? default : GetWeightBufferPreferResident(backend, secondBias, PersistentTensorRole.Biases);
+        using var bufInput = new QueuedLease(backend, GetOrAllocateBuffer(backend, inputC));
+        using var bufWih = new QueuedLease(backend, GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights));
+        using var bufWhh = new QueuedLease(backend, GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights));
+        using var bufBias = new QueuedLease(backend, GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases));
+        using var bufBias2 = new QueuedLease(backend, secondBias is null ? default : GetWeightBufferPreferResident(backend, secondBias, PersistentTensorRole.Biases));
         int n = lastStepOnly ? c.B * c.H : c.B * c.T * c.H;
-        if (lastStepOnly) c.SequenceScratch ??= backend.AllocateBuffer(c.B * c.T * c.H);
+        IGpuBuffer? seqScratch = lastStepOnly ? (c.SequenceScratch ??= backend.AllocateBuffer(c.B * c.T * c.H)) : null;
         // The forward writes every output element.
         var output = AllocateFullyWrittenOutputBuffer(backend, n);
         try
         {
             backend.LstmForwardSequence(bufInput.Buffer, c.H0, c.C0, bufWih.Buffer, bufWhh.Buffer, bufBias.Buffer,
                 secondBias is null ? c.ZeroBias : bufBias2.Buffer,
-                lastStepOnly ? c.SequenceScratch! : output.Buffer, lastStepOnly ? output.Buffer : c.FinalH, c.FinalC,
+                seqScratch ?? output.Buffer, lastStepOnly ? output.Buffer : c.FinalH, c.FinalC,
                 c.AllH, c.AllC, c.Gates, c.T, c.B, c.In, c.H);
             var result = DeferTensorResult<T>(backend, output.Buffer, n, lastStepOnly ? new[] { c.B, c.H } : new[] { c.B, c.T, c.H });
             output.RelinquishOwnership();
             return result;
         }
-        catch { output.Dispose(); throw; }
+        finally { output.DisposeAfterQueuedUse(backend); }
     }
 
     private static void LstmSequenceTrainBackward<T>(
@@ -262,57 +262,67 @@ public partial class DirectGpuTensorEngine
         var input = inputs[0]; var wIh = inputs[1]; var wHh = inputs[2];
 
         var gradOutC = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
-        using var bufGradOut = gpu.GetOrAllocateBuffer(backend, gradOutC);
+        using var bufGradOut = new QueuedLease(backend, gpu.GetOrAllocateBuffer(backend, gradOutC));
         var inputC = input.IsContiguous ? input : input.Contiguous();
-        using var bufInput = gpu.GetOrAllocateBuffer(backend, inputC);
-        using var bufWih = gpu.GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
-        using var bufWhh = gpu.GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
+        using var bufInput = new QueuedLease(backend, gpu.GetOrAllocateBuffer(backend, inputC));
+        using var bufWih = new QueuedLease(backend, gpu.GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights));
+        using var bufWhh = new QueuedLease(backend, gpu.GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights));
 
         int nIn = c.B * c.T * c.In, nWih = 4 * c.H * c.In, nWhh = 4 * c.H * c.H, nBias = 4 * c.H;
-        // A backward that writes its gradients needs neither zero-filled buffers nor ZeroLstmGradient's memsets.
-        bool overwrites = backend is IFusedLstmSequenceTraining { LstmBackwardOverwritesGradients: true };
-        OwnedBuffer Gradient(int length) =>
-            overwrites ? AllocateFullyWrittenOutputBuffer(backend, length) : AllocateOutputBuffer(backend, length);
-        var gIn = Gradient(nIn);
-        var gWih = Gradient(nWih);
-        var gWhh = Gradient(nWhh);
-        var gBias = Gradient(nBias);
-        // A recorded node may carry the hidden-hidden bias as a fifth input; it receives the backend's gradBiasHh.
+        // Allocate uninitialized: an overwriting backward needs no zero-fill, and an accumulating backward is
+        // zeroed once below by ZeroLstmGradient (avoiding a double zero-fill on AllocateOutputBuffer).
         bool secondBias = inputs.Length > 4;
-        var gBiasHh = secondBias ? Gradient(nBias) : default;
-        var biasHhTarget = secondBias ? gBiasHh.Buffer : c.GradBiasHh;
-        // Zeroed first unless the backend's backward writes them (ZeroLstmGradient).
-        ZeroLstmGradient(backend, gIn.Buffer, nIn);
-        ZeroLstmGradient(backend, gWih.Buffer, nWih);
-        ZeroLstmGradient(backend, gWhh.Buffer, nWhh);
-        ZeroLstmGradient(backend, gBias.Buffer, nBias);
-        ZeroLstmGradient(backend, biasHhTarget, nBias);
-
-        if (lastStepOnly)
-            ((ILstmLastStepTraining)backend).LstmBackwardLastStep(bufGradOut.Buffer, c.AllH, c.AllC, c.Gates, c.H0, c.C0,
-                bufWih.Buffer, bufWhh.Buffer, bufInput.Buffer,
-                gIn.Buffer, c.GradH0, c.GradC0, gWih.Buffer, gWhh.Buffer, gBias.Buffer, biasHhTarget,
-                c.T, c.B, c.In, c.H);
-        else
-            backend.LstmBackwardSequence(bufGradOut.Buffer, c.AllH, c.AllC, c.Gates, c.H0, c.C0,
-                bufWih.Buffer, bufWhh.Buffer, bufInput.Buffer,
-                gIn.Buffer, c.GradH0, c.GradC0, gWih.Buffer, gWhh.Buffer, gBias.Buffer, biasHhTarget,
-                c.T, c.B, c.In, c.H);
-
-        var gradInput = gpu.DeferTensorResult<T>(backend, gIn.Buffer, nIn, new[] { c.B, c.T, c.In }); gIn.RelinquishOwnership();
-        var gradWih = gpu.DeferTensorResult<T>(backend, gWih.Buffer, nWih, new[] { 4 * c.H, c.In }); gWih.RelinquishOwnership();
-        var gradWhh = gpu.DeferTensorResult<T>(backend, gWhh.Buffer, nWhh, new[] { 4 * c.H, c.H }); gWhh.RelinquishOwnership();
-        var gradBias = gpu.DeferTensorResult<T>(backend, gBias.Buffer, nBias, new[] { 4 * c.H }); gBias.RelinquishOwnership();
-
-        Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
-        Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[1], gradWih, engine);
-        Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[2], gradWhh, engine);
-        Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[3], gradBias, engine);
-        if (secondBias)
+        OwnedBuffer gIn = default, gWih = default, gWhh = default, gBias = default, gBiasHh = default;
+        try
         {
-            var gradBiasHh = gpu.DeferTensorResult<T>(backend, gBiasHh.Buffer, nBias, new[] { 4 * c.H });
-            gBiasHh.RelinquishOwnership();
-            Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[4], gradBiasHh, engine);
+            gIn = AllocateFullyWrittenOutputBuffer(backend, nIn);
+            gWih = AllocateFullyWrittenOutputBuffer(backend, nWih);
+            gWhh = AllocateFullyWrittenOutputBuffer(backend, nWhh);
+            gBias = AllocateFullyWrittenOutputBuffer(backend, nBias);
+            // A recorded node may carry the hidden-hidden bias as a fifth input; it receives the backend's gradBiasHh.
+            if (secondBias) gBiasHh = AllocateFullyWrittenOutputBuffer(backend, nBias);
+            var biasHhTarget = secondBias ? gBiasHh.Buffer : c.GradBiasHh;
+            // Zeroed first unless the backend's backward writes them (ZeroLstmGradient).
+            ZeroLstmGradient(backend, gIn.Buffer, nIn);
+            ZeroLstmGradient(backend, gWih.Buffer, nWih);
+            ZeroLstmGradient(backend, gWhh.Buffer, nWhh);
+            ZeroLstmGradient(backend, gBias.Buffer, nBias);
+            ZeroLstmGradient(backend, biasHhTarget, nBias);
+
+            if (lastStepOnly)
+                ((ILstmLastStepTraining)backend).LstmBackwardLastStep(bufGradOut.Buffer, c.AllH, c.AllC, c.Gates, c.H0, c.C0,
+                    bufWih.Buffer, bufWhh.Buffer, bufInput.Buffer,
+                    gIn.Buffer, c.GradH0, c.GradC0, gWih.Buffer, gWhh.Buffer, gBias.Buffer, biasHhTarget,
+                    c.T, c.B, c.In, c.H);
+            else
+                backend.LstmBackwardSequence(bufGradOut.Buffer, c.AllH, c.AllC, c.Gates, c.H0, c.C0,
+                    bufWih.Buffer, bufWhh.Buffer, bufInput.Buffer,
+                    gIn.Buffer, c.GradH0, c.GradC0, gWih.Buffer, gWhh.Buffer, gBias.Buffer, biasHhTarget,
+                    c.T, c.B, c.In, c.H);
+
+            var gradInput = gpu.DeferTensorResult<T>(backend, gIn.Buffer, nIn, new[] { c.B, c.T, c.In }); gIn.RelinquishOwnership();
+            var gradWih = gpu.DeferTensorResult<T>(backend, gWih.Buffer, nWih, new[] { 4 * c.H, c.In }); gWih.RelinquishOwnership();
+            var gradWhh = gpu.DeferTensorResult<T>(backend, gWhh.Buffer, nWhh, new[] { 4 * c.H, c.H }); gWhh.RelinquishOwnership();
+            var gradBias = gpu.DeferTensorResult<T>(backend, gBias.Buffer, nBias, new[] { 4 * c.H }); gBias.RelinquishOwnership();
+
+            Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
+            Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[1], gradWih, engine);
+            Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[2], gradWhh, engine);
+            Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[3], gradBias, engine);
+            if (secondBias)
+            {
+                var gradBiasHh = gpu.DeferTensorResult<T>(backend, gBiasHh.Buffer, nBias, new[] { 4 * c.H });
+                gBiasHh.RelinquishOwnership();
+                Autodiff.DifferentiableOps.AccumulateGrad(grads, inputs[4], gradBiasHh, engine);
+            }
+        }
+        finally
+        {
+            gBiasHh.DisposeAfterQueuedUse(backend);
+            gBias.DisposeAfterQueuedUse(backend);
+            gWhh.DisposeAfterQueuedUse(backend);
+            gWih.DisposeAfterQueuedUse(backend);
+            gIn.DisposeAfterQueuedUse(backend);
         }
     }
 }

@@ -14,7 +14,7 @@ using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
 
-[Collection("GPU")]
+[Collection("EngineCurrentGlobalState")]
 public sealed class AutocastKdAndZeroReadbackMuonTests
 {
     [Theory]

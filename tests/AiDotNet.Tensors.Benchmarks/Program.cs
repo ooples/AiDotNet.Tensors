@@ -1346,6 +1346,13 @@ class Program
             return;
         }
 
+        // SimdKernels.DivideScalar: true division vs the reciprocal multiply it replaced.
+        if (args[0] == "--divide-scalar")
+        {
+            BenchmarkRunner.Run<DivideScalarBenchmarks>(BenchConfig);
+            return;
+        }
+
         // Run full BenchmarkDotNet suite if requested
         if (args[0] == "--full")
         {
