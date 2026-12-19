@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
@@ -57,6 +60,96 @@ public partial class CpuEngine
         var src = srcLease.Span;
         using var dstLease = result.LeaseWritable();
         var dst = dstLease.Span;
+        if (typeof(T) == typeof(float))
+        {
+            ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src));
+            ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < n; i++)
+            {
+                int o = i * 4;
+                float x1, y1, x2, y2;
+                switch (from)
+                {
+                    case BoxFormat.XYXY:
+                        x1 = Unsafe.Add(ref sRef, o); y1 = Unsafe.Add(ref sRef, o + 1);
+                        x2 = Unsafe.Add(ref sRef, o + 2); y2 = Unsafe.Add(ref sRef, o + 3);
+                        break;
+                    case BoxFormat.XYWH:
+                        x1 = Unsafe.Add(ref sRef, o); y1 = Unsafe.Add(ref sRef, o + 1);
+                        x2 = x1 + Unsafe.Add(ref sRef, o + 2); y2 = y1 + Unsafe.Add(ref sRef, o + 3);
+                        break;
+                    case BoxFormat.CXCYWH:
+                        float cx = Unsafe.Add(ref sRef, o), cy = Unsafe.Add(ref sRef, o + 1);
+                        float hw = Unsafe.Add(ref sRef, o + 2) * 0.5f, hh = Unsafe.Add(ref sRef, o + 3) * 0.5f;
+                        x1 = cx - hw; y1 = cy - hh; x2 = cx + hw; y2 = cy + hh;
+                        break;
+                    default: throw new ArgumentOutOfRangeException(nameof(from));
+                }
+                switch (to)
+                {
+                    case BoxFormat.XYXY:
+                        Unsafe.Add(ref dRef, o) = x1; Unsafe.Add(ref dRef, o + 1) = y1;
+                        Unsafe.Add(ref dRef, o + 2) = x2; Unsafe.Add(ref dRef, o + 3) = y2;
+                        break;
+                    case BoxFormat.XYWH:
+                        Unsafe.Add(ref dRef, o) = x1; Unsafe.Add(ref dRef, o + 1) = y1;
+                        Unsafe.Add(ref dRef, o + 2) = x2 - x1; Unsafe.Add(ref dRef, o + 3) = y2 - y1;
+                        break;
+                    case BoxFormat.CXCYWH:
+                        float wOut = x2 - x1, hOut = y2 - y1;
+                        Unsafe.Add(ref dRef, o) = x1 + wOut * 0.5f; Unsafe.Add(ref dRef, o + 1) = y1 + hOut * 0.5f;
+                        Unsafe.Add(ref dRef, o + 2) = wOut; Unsafe.Add(ref dRef, o + 3) = hOut;
+                        break;
+                    default: throw new ArgumentOutOfRangeException(nameof(to));
+                }
+            }
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src));
+            ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < n; i++)
+            {
+                int o = i * 4;
+                double x1, y1, x2, y2;
+                switch (from)
+                {
+                    case BoxFormat.XYXY:
+                        x1 = Unsafe.Add(ref sRef, o); y1 = Unsafe.Add(ref sRef, o + 1);
+                        x2 = Unsafe.Add(ref sRef, o + 2); y2 = Unsafe.Add(ref sRef, o + 3);
+                        break;
+                    case BoxFormat.XYWH:
+                        x1 = Unsafe.Add(ref sRef, o); y1 = Unsafe.Add(ref sRef, o + 1);
+                        x2 = x1 + Unsafe.Add(ref sRef, o + 2); y2 = y1 + Unsafe.Add(ref sRef, o + 3);
+                        break;
+                    case BoxFormat.CXCYWH:
+                        double cx = Unsafe.Add(ref sRef, o), cy = Unsafe.Add(ref sRef, o + 1);
+                        double hw = Unsafe.Add(ref sRef, o + 2) * 0.5, hh = Unsafe.Add(ref sRef, o + 3) * 0.5;
+                        x1 = cx - hw; y1 = cy - hh; x2 = cx + hw; y2 = cy + hh;
+                        break;
+                    default: throw new ArgumentOutOfRangeException(nameof(from));
+                }
+                switch (to)
+                {
+                    case BoxFormat.XYXY:
+                        Unsafe.Add(ref dRef, o) = x1; Unsafe.Add(ref dRef, o + 1) = y1;
+                        Unsafe.Add(ref dRef, o + 2) = x2; Unsafe.Add(ref dRef, o + 3) = y2;
+                        break;
+                    case BoxFormat.XYWH:
+                        Unsafe.Add(ref dRef, o) = x1; Unsafe.Add(ref dRef, o + 1) = y1;
+                        Unsafe.Add(ref dRef, o + 2) = x2 - x1; Unsafe.Add(ref dRef, o + 3) = y2 - y1;
+                        break;
+                    case BoxFormat.CXCYWH:
+                        double wOut = x2 - x1, hOut = y2 - y1;
+                        Unsafe.Add(ref dRef, o) = x1 + wOut * 0.5; Unsafe.Add(ref dRef, o + 1) = y1 + hOut * 0.5;
+                        Unsafe.Add(ref dRef, o + 2) = wOut; Unsafe.Add(ref dRef, o + 3) = hOut;
+                        break;
+                    default: throw new ArgumentOutOfRangeException(nameof(to));
+                }
+            }
+            return result;
+        }
         T half = ops.Divide(ops.One, ops.FromDouble(2.0));
 
         for (int i = 0; i < n; i++)
@@ -121,13 +214,48 @@ public partial class CpuEngine
         var ops = MathHelper.GetNumericOperations<T>();
         int n = boxes.Length / 4;
         // Output shape is the input shape minus the trailing 4.
-        var outShape = boxes._shape.Take(boxes.Rank - 1).ToArray();
-        if (outShape.Length == 0) outShape = new[] { 1 };
+        int outRank = boxes.Rank - 1;
+        int[] outShape;
+        if (outRank == 0)
+        {
+            outShape = new[] { 1 };
+        }
+        else
+        {
+            outShape = new int[outRank];
+            Array.Copy(boxes._shape, outShape, outRank);
+        }
         var result = new Tensor<T>(outShape);
         using var srcLease = boxes.Lease();
         var src = srcLease.Span;
         using var dstLease = result.LeaseWritable();
         var dst = dstLease.Span;
+        if (typeof(T) == typeof(float))
+        {
+            ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src));
+            ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < n; i++)
+            {
+                int o = i * 4;
+                float w = Unsafe.Add(ref sRef, o + 2) - Unsafe.Add(ref sRef, o);
+                float h = Unsafe.Add(ref sRef, o + 3) - Unsafe.Add(ref sRef, o + 1);
+                Unsafe.Add(ref dRef, i) = (w > 0f && h > 0f) ? w * h : 0f;
+            }
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src));
+            ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < n; i++)
+            {
+                int o = i * 4;
+                double w = Unsafe.Add(ref sRef, o + 2) - Unsafe.Add(ref sRef, o);
+                double h = Unsafe.Add(ref sRef, o + 3) - Unsafe.Add(ref sRef, o + 1);
+                Unsafe.Add(ref dRef, i) = (w > 0.0 && h > 0.0) ? w * h : 0.0;
+            }
+            return result;
+        }
         T zero = ops.Zero;
         for (int i = 0; i < n; i++)
         {
@@ -184,6 +312,76 @@ public partial class CpuEngine
         var iouSpan = iouSpanLease.Span;
         using var unionSpanLease = union.Lease();
         var unionSpan = unionSpanLease.Span;
+        if (typeof(T) == typeof(float))
+        {
+            ref float aRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(a));
+            ref float bRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(b));
+            ref float iouRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(iouSpan));
+            ref float uRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(unionSpan));
+            for (int i = 0; i < N; i++)
+            {
+                int ai = i * 4;
+                float ax1 = Unsafe.Add(ref aRef, ai), ay1 = Unsafe.Add(ref aRef, ai + 1);
+                float ax2 = Unsafe.Add(ref aRef, ai + 2), ay2 = Unsafe.Add(ref aRef, ai + 3);
+                int rowOff = i * M;
+                for (int j = 0; j < M; j++)
+                {
+                    int bj = j * 4;
+                    float bx1 = Unsafe.Add(ref bRef, bj), by1 = Unsafe.Add(ref bRef, bj + 1);
+                    float bx2 = Unsafe.Add(ref bRef, bj + 2), by2 = Unsafe.Add(ref bRef, bj + 3);
+                    float ex1 = ax1 < bx1 ? ax1 : bx1;
+                    float ey1 = ay1 < by1 ? ay1 : by1;
+                    float ex2 = ax2 < bx2 ? bx2 : ax2;
+                    float ey2 = ay2 < by2 ? by2 : ay2;
+                    float enclose = (ex2 - ex1) * (ey2 - ey1);
+                    int idx = rowOff + j;
+                    if (enclose > 0f)
+                    {
+                        float u = Unsafe.Add(ref uRef, idx);
+                        Unsafe.Add(ref iouRef, idx) -= (enclose - u) / enclose;
+                    }
+                }
+            }
+            if (DifferentiableOps.IsRecording<T>())
+                DifferentiableOps.RecordBinary("GeneralizedBoxIou", iou, boxesA, boxesB,
+                    BackwardFunctions<T>.GeneralizedBoxIouBackward);
+            return iou;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ref double aRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(a));
+            ref double bRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(b));
+            ref double iouRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(iouSpan));
+            ref double uRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(unionSpan));
+            for (int i = 0; i < N; i++)
+            {
+                int ai = i * 4;
+                double ax1 = Unsafe.Add(ref aRef, ai), ay1 = Unsafe.Add(ref aRef, ai + 1);
+                double ax2 = Unsafe.Add(ref aRef, ai + 2), ay2 = Unsafe.Add(ref aRef, ai + 3);
+                int rowOff = i * M;
+                for (int j = 0; j < M; j++)
+                {
+                    int bj = j * 4;
+                    double bx1 = Unsafe.Add(ref bRef, bj), by1 = Unsafe.Add(ref bRef, bj + 1);
+                    double bx2 = Unsafe.Add(ref bRef, bj + 2), by2 = Unsafe.Add(ref bRef, bj + 3);
+                    double ex1 = ax1 < bx1 ? ax1 : bx1;
+                    double ey1 = ay1 < by1 ? ay1 : by1;
+                    double ex2 = ax2 < bx2 ? bx2 : ax2;
+                    double ey2 = ay2 < by2 ? by2 : ay2;
+                    double enclose = (ex2 - ex1) * (ey2 - ey1);
+                    int idx = rowOff + j;
+                    if (enclose > 0.0)
+                    {
+                        double u = Unsafe.Add(ref uRef, idx);
+                        Unsafe.Add(ref iouRef, idx) -= (enclose - u) / enclose;
+                    }
+                }
+            }
+            if (DifferentiableOps.IsRecording<T>())
+                DifferentiableOps.RecordBinary("GeneralizedBoxIou", iou, boxesA, boxesB,
+                    BackwardFunctions<T>.GeneralizedBoxIouBackward);
+            return iou;
+        }
         for (int i = 0; i < N; i++)
         {
             T ax1 = a[i * 4], ay1 = a[i * 4 + 1], ax2 = a[i * 4 + 2], ay2 = a[i * 4 + 3];
@@ -262,54 +460,161 @@ public partial class CpuEngine
         using var sLease = scores.Lease();
         var s = sLease.Span;
 
-        // Sort indices by score descending — Array.Sort with custom comparer
-        // is allocation-free for int[] keys.
-        var order = new int[n];
-        for (int i = 0; i < n; i++) order[i] = i;
-        var scoreCopy = new double[n];
-        for (int i = 0; i < n; i++) scoreCopy[i] = ops.ToDouble(s[i]);
-        Array.Sort(order, (x, y) => scoreCopy[y].CompareTo(scoreCopy[x]));
-
-        // Pre-compute areas so we avoid repeating the subtraction in the
-        // inner loop.
-        var areas = new double[n];
-        for (int i = 0; i < n; i++)
+        int[] order = ArrayPool<int>.Shared.Rent(n);
+        double[] scoreCopy = ArrayPool<double>.Shared.Rent(n);
+        double[] areas = ArrayPool<double>.Shared.Rent(n);
+        bool[] suppressed = ArrayPool<bool>.Shared.Rent(n);
+        int[] keep = ArrayPool<int>.Shared.Rent(n);
+        try
         {
-            double w = ops.ToDouble(b[i * 4 + 2]) - ops.ToDouble(b[i * 4]);
-            double h = ops.ToDouble(b[i * 4 + 3]) - ops.ToDouble(b[i * 4 + 1]);
-            areas[i] = (w > 0 && h > 0) ? w * h : 0;
-        }
+            Array.Clear(suppressed, 0, n);
+            for (int i = 0; i < n; i++) order[i] = i;
 
-        var keep = new System.Collections.Generic.List<int>(n);
-        var suppressed = new bool[n];
-        for (int oi = 0; oi < n; oi++)
-        {
-            int i = order[oi];
-            if (suppressed[i]) continue;
-            keep.Add(i);
-            double ix1 = ops.ToDouble(b[i * 4]), iy1 = ops.ToDouble(b[i * 4 + 1]);
-            double ix2 = ops.ToDouble(b[i * 4 + 2]), iy2 = ops.ToDouble(b[i * 4 + 3]);
-            double ai = areas[i];
-
-            for (int oj = oi + 1; oj < n; oj++)
+            if (typeof(T) == typeof(float))
             {
-                int j = order[oj];
-                if (suppressed[j]) continue;
-                double jx1 = ops.ToDouble(b[j * 4]), jy1 = ops.ToDouble(b[j * 4 + 1]);
-                double jx2 = ops.ToDouble(b[j * 4 + 2]), jy2 = ops.ToDouble(b[j * 4 + 3]);
-                double iw = Math.Max(0, Math.Min(ix2, jx2) - Math.Max(ix1, jx1));
-                double ih = Math.Max(0, Math.Min(iy2, jy2) - Math.Max(iy1, jy1));
-                double inter = iw * ih;
-                double union = ai + areas[j] - inter;
-                if (union > 0 && inter / union > iouThreshold) suppressed[j] = true;
-            }
-        }
+                ref float bRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(b));
+                ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(s));
+                for (int i = 0; i < n; i++)
+                {
+                    scoreCopy[i] = -Unsafe.Add(ref sRef, i); // negative for ascending sort == descending score
+                    int o = i * 4;
+                    double w = Unsafe.Add(ref bRef, o + 2) - Unsafe.Add(ref bRef, o);
+                    double h = Unsafe.Add(ref bRef, o + 3) - Unsafe.Add(ref bRef, o + 1);
+                    areas[i] = (w > 0.0 && h > 0.0) ? w * h : 0.0;
+                }
+                Array.Sort(scoreCopy, order, 0, n);
 
-        var result = new Tensor<int>(new[] { keep.Count });
-        using var rsLease = result.LeaseWritable();
-        var rs = rsLease.Span;
-        for (int i = 0; i < keep.Count; i++) rs[i] = keep[i];
-        return result;
+                int keepCount = 0;
+                for (int oi = 0; oi < n; oi++)
+                {
+                    int i = order[oi];
+                    if (suppressed[i]) continue;
+                    keep[keepCount++] = i;
+                    int io = i * 4;
+                    double ix1 = Unsafe.Add(ref bRef, io), iy1 = Unsafe.Add(ref bRef, io + 1);
+                    double ix2 = Unsafe.Add(ref bRef, io + 2), iy2 = Unsafe.Add(ref bRef, io + 3);
+                    double ai = areas[i];
+
+                    for (int oj = oi + 1; oj < n; oj++)
+                    {
+                        int j = order[oj];
+                        if (suppressed[j]) continue;
+                        int jo = j * 4;
+                        double jx1 = Unsafe.Add(ref bRef, jo), jy1 = Unsafe.Add(ref bRef, jo + 1);
+                        double jx2 = Unsafe.Add(ref bRef, jo + 2), jy2 = Unsafe.Add(ref bRef, jo + 3);
+                        double iw = Math.Min(ix2, jx2) - Math.Max(ix1, jx1);
+                        if (iw <= 0.0) continue;
+                        double ih = Math.Min(iy2, jy2) - Math.Max(iy1, jy1);
+                        if (ih <= 0.0) continue;
+                        double inter = iw * ih;
+                        double union = ai + areas[j] - inter;
+                        if (union > 0.0 && inter / union > iouThreshold) suppressed[j] = true;
+                    }
+                }
+
+                var resultF = new Tensor<int>(new[] { keepCount });
+                using var rsFLease = resultF.LeaseWritable();
+                keep.AsSpan(0, keepCount).CopyTo(rsFLease.Span);
+                return resultF;
+            }
+
+            if (typeof(T) == typeof(double))
+            {
+                ref double bRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(b));
+                ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(s));
+                for (int i = 0; i < n; i++)
+                {
+                    scoreCopy[i] = -Unsafe.Add(ref sRef, i);
+                    int o = i * 4;
+                    double w = Unsafe.Add(ref bRef, o + 2) - Unsafe.Add(ref bRef, o);
+                    double h = Unsafe.Add(ref bRef, o + 3) - Unsafe.Add(ref bRef, o + 1);
+                    areas[i] = (w > 0.0 && h > 0.0) ? w * h : 0.0;
+                }
+                Array.Sort(scoreCopy, order, 0, n);
+
+                int keepCount = 0;
+                for (int oi = 0; oi < n; oi++)
+                {
+                    int i = order[oi];
+                    if (suppressed[i]) continue;
+                    keep[keepCount++] = i;
+                    int io = i * 4;
+                    double ix1 = Unsafe.Add(ref bRef, io), iy1 = Unsafe.Add(ref bRef, io + 1);
+                    double ix2 = Unsafe.Add(ref bRef, io + 2), iy2 = Unsafe.Add(ref bRef, io + 3);
+                    double ai = areas[i];
+
+                    for (int oj = oi + 1; oj < n; oj++)
+                    {
+                        int j = order[oj];
+                        if (suppressed[j]) continue;
+                        int jo = j * 4;
+                        double jx1 = Unsafe.Add(ref bRef, jo), jy1 = Unsafe.Add(ref bRef, jo + 1);
+                        double jx2 = Unsafe.Add(ref bRef, jo + 2), jy2 = Unsafe.Add(ref bRef, jo + 3);
+                        double iw = Math.Min(ix2, jx2) - Math.Max(ix1, jx1);
+                        if (iw <= 0.0) continue;
+                        double ih = Math.Min(iy2, jy2) - Math.Max(iy1, jy1);
+                        if (ih <= 0.0) continue;
+                        double inter = iw * ih;
+                        double union = ai + areas[j] - inter;
+                        if (union > 0.0 && inter / union > iouThreshold) suppressed[j] = true;
+                    }
+                }
+
+                var resultD = new Tensor<int>(new[] { keepCount });
+                using var rsDLease = resultD.LeaseWritable();
+                keep.AsSpan(0, keepCount).CopyTo(rsDLease.Span);
+                return resultD;
+            }
+
+            for (int i = 0; i < n; i++) scoreCopy[i] = -ops.ToDouble(s[i]);
+            Array.Sort(scoreCopy, order, 0, n);
+
+            // Pre-compute areas so we avoid repeating the subtraction in the
+            // inner loop.
+            for (int i = 0; i < n; i++)
+            {
+                double w = ops.ToDouble(b[i * 4 + 2]) - ops.ToDouble(b[i * 4]);
+                double h = ops.ToDouble(b[i * 4 + 3]) - ops.ToDouble(b[i * 4 + 1]);
+                areas[i] = (w > 0 && h > 0) ? w * h : 0;
+            }
+
+            int keepCountGeneric = 0;
+            for (int oi = 0; oi < n; oi++)
+            {
+                int i = order[oi];
+                if (suppressed[i]) continue;
+                keep[keepCountGeneric++] = i;
+                double ix1 = ops.ToDouble(b[i * 4]), iy1 = ops.ToDouble(b[i * 4 + 1]);
+                double ix2 = ops.ToDouble(b[i * 4 + 2]), iy2 = ops.ToDouble(b[i * 4 + 3]);
+                double ai = areas[i];
+
+                for (int oj = oi + 1; oj < n; oj++)
+                {
+                    int j = order[oj];
+                    if (suppressed[j]) continue;
+                    double jx1 = ops.ToDouble(b[j * 4]), jy1 = ops.ToDouble(b[j * 4 + 1]);
+                    double jx2 = ops.ToDouble(b[j * 4 + 2]), jy2 = ops.ToDouble(b[j * 4 + 3]);
+                    double iw = Math.Max(0, Math.Min(ix2, jx2) - Math.Max(ix1, jx1));
+                    double ih = Math.Max(0, Math.Min(iy2, jy2) - Math.Max(iy1, jy1));
+                    double inter = iw * ih;
+                    double union = ai + areas[j] - inter;
+                    if (union > 0 && inter / union > iouThreshold) suppressed[j] = true;
+                }
+            }
+
+            var result = new Tensor<int>(new[] { keepCountGeneric });
+            using var rsLease = result.LeaseWritable();
+            keep.AsSpan(0, keepCountGeneric).CopyTo(rsLease.Span);
+            return result;
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(order);
+            ArrayPool<double>.Shared.Return(scoreCopy);
+            ArrayPool<double>.Shared.Return(areas);
+            ArrayPool<bool>.Shared.Return(suppressed);
+            ArrayPool<int>.Shared.Return(keep);
+        }
     }
 
     /// <inheritdoc/>
@@ -437,6 +742,76 @@ public partial class CpuEngine
         var iouSpan = iouSpanLease.Span;
         using var uSpanLease = union.LeaseWritable();
         var uSpan = uSpanLease.Span;
+        if (typeof(T) == typeof(float))
+        {
+            ref float aRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(aSpan));
+            ref float bRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bSpan));
+            ref float aaRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(aaSpan));
+            ref float abRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(abSpan));
+            ref float iouRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(iouSpan));
+            ref float uRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(uSpan));
+            for (int i = 0; i < N; i++)
+            {
+                int ai = i * 4;
+                float ax1 = Unsafe.Add(ref aRef, ai), ay1 = Unsafe.Add(ref aRef, ai + 1);
+                float ax2 = Unsafe.Add(ref aRef, ai + 2), ay2 = Unsafe.Add(ref aRef, ai + 3);
+                float areaAi = Unsafe.Add(ref aaRef, i);
+                int rowOff = i * M;
+                for (int j = 0; j < M; j++)
+                {
+                    int bj = j * 4;
+                    float bx1 = Unsafe.Add(ref bRef, bj), by1 = Unsafe.Add(ref bRef, bj + 1);
+                    float bx2 = Unsafe.Add(ref bRef, bj + 2), by2 = Unsafe.Add(ref bRef, bj + 3);
+                    float ix1 = ax1 > bx1 ? ax1 : bx1;
+                    float iy1 = ay1 > by1 ? ay1 : by1;
+                    float ix2 = ax2 < bx2 ? ax2 : bx2;
+                    float iy2 = ay2 < by2 ? ay2 : by2;
+                    float iw = ix2 - ix1; if (iw < 0f) iw = 0f;
+                    float ih = iy2 - iy1; if (ih < 0f) ih = 0f;
+                    float inter = iw * ih;
+                    float u = (areaAi + Unsafe.Add(ref abRef, j)) - inter;
+                    int idx = rowOff + j;
+                    Unsafe.Add(ref uRef, idx) = u;
+                    Unsafe.Add(ref iouRef, idx) = u > 0f ? inter / u : 0f;
+                }
+            }
+            return (iou, union, areaA, areaB);
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ref double aRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(aSpan));
+            ref double bRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bSpan));
+            ref double aaRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(aaSpan));
+            ref double abRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(abSpan));
+            ref double iouRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(iouSpan));
+            ref double uRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(uSpan));
+            for (int i = 0; i < N; i++)
+            {
+                int ai = i * 4;
+                double ax1 = Unsafe.Add(ref aRef, ai), ay1 = Unsafe.Add(ref aRef, ai + 1);
+                double ax2 = Unsafe.Add(ref aRef, ai + 2), ay2 = Unsafe.Add(ref aRef, ai + 3);
+                double areaAi = Unsafe.Add(ref aaRef, i);
+                int rowOff = i * M;
+                for (int j = 0; j < M; j++)
+                {
+                    int bj = j * 4;
+                    double bx1 = Unsafe.Add(ref bRef, bj), by1 = Unsafe.Add(ref bRef, bj + 1);
+                    double bx2 = Unsafe.Add(ref bRef, bj + 2), by2 = Unsafe.Add(ref bRef, bj + 3);
+                    double ix1 = ax1 > bx1 ? ax1 : bx1;
+                    double iy1 = ay1 > by1 ? ay1 : by1;
+                    double ix2 = ax2 < bx2 ? ax2 : bx2;
+                    double iy2 = ay2 < by2 ? ay2 : by2;
+                    double iw = ix2 - ix1; if (iw < 0.0) iw = 0.0;
+                    double ih = iy2 - iy1; if (ih < 0.0) ih = 0.0;
+                    double inter = iw * ih;
+                    double u = (areaAi + Unsafe.Add(ref abRef, j)) - inter;
+                    int idx = rowOff + j;
+                    Unsafe.Add(ref uRef, idx) = u;
+                    Unsafe.Add(ref iouRef, idx) = u > 0.0 ? inter / u : 0.0;
+                }
+            }
+            return (iou, union, areaA, areaB);
+        }
         T zero = ops.Zero;
         for (int i = 0; i < N; i++)
         {

@@ -1,6 +1,9 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
@@ -174,15 +177,38 @@ public partial class CpuEngine
 
     private static double[] ToDoubles<T>(Tensor<T> t)
     {
+        var d = new double[t.Length];
+        using var lease = t.Lease();
+        var span = lease.Span;
+        if (typeof(T) == typeof(double))
+        {
+            ref double src = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(span));
+            for (int i = 0; i < d.Length; i++) d[i] = Unsafe.Add(ref src, i);
+            return d;
+        }
+        if (typeof(T) == typeof(float))
+        {
+            ref float src = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(span));
+            for (int i = 0; i < d.Length; i++) d[i] = Unsafe.Add(ref src, i);
+            return d;
+        }
         var ops = MathHelper.GetNumericOperations<T>();
-        var a = t.ToArray();
-        var d = new double[a.Length];
-        for (int i = 0; i < a.Length; i++) d[i] = ops.ToDouble(a[i]);
+        for (int i = 0; i < span.Length; i++) d[i] = ops.ToDouble(span[i]);
         return d;
     }
 
     private static Tensor<T> FromDoubles<T>(double[] d, int[] shape)
     {
+        if (typeof(T) == typeof(double))
+        {
+            return (Tensor<T>)(object)new Tensor<double>(d, shape);
+        }
+        if (typeof(T) == typeof(float))
+        {
+            var f = new float[d.Length];
+            for (int i = 0; i < d.Length; i++) f[i] = (float)d[i];
+            return (Tensor<T>)(object)new Tensor<float>(f, shape);
+        }
         var ops = MathHelper.GetNumericOperations<T>();
         var a = new T[d.Length];
         for (int i = 0; i < d.Length; i++) a[i] = ops.FromDouble(d[i]);
@@ -415,71 +441,156 @@ public partial class CpuEngine
         // Without a tape nothing outlives the call but the output: the scratch (about 11 MB at B=128, T=32, H=64) comes
         // from the pool instead of fresh, zeroed large-object allocations, which cost more than the recurrence itself.
         // A taped call keeps its arrays as the backward's cache.
-        var rented = keepCache ? null : new List<float[]>();
+        var pool = ArrayPool<float>.Shared;
+        var rented = keepCache ? null : new List<float[]>(6);
         float[] Scratch(int length)
         {
             if (rented is null) return new float[length];
-            var array = System.Buffers.ArrayPool<float>.Shared.Rent(length);
+            var array = pool.Rent(length);
             rented.Add(array);
             return array;
         }
+        float[]? rentedWihT = null;
+        float[]? rentedWhT = null;
+        float[]? rentedWnT = null;
+        float[]? rentedBi = null;
+        float[]? rentedBh = null;
+        float[]? rentedWih = null;
+        float[]? rentedWhh = null;
         try
         {
-        var x = input.ToArray();
         var xt = Scratch(rows * inFeatures);
-        for (int b = 0; b < batch; b++)
-            for (int t = 0; t < seqLen; t++)
-                Array.Copy(x, (b * seqLen + t) * inFeatures, xt, (t * batch + b) * inFeatures, inFeatures);
-        var wihT = new float[inFeatures * g3];
-        Simd.SimdGemm.Transpose(wIh.ToArray(), 0, inFeatures, wihT, 0, g3, g3, inFeatures);
-        var whh = wHh.ToArray();
+        using (var xLease = input.Lease())
+        {
+            var xSpan = xLease.Span;
+            for (int b = 0; b < batch; b++)
+                for (int t = 0; t < seqLen; t++)
+                    xSpan.Slice((b * seqLen + t) * inFeatures, inFeatures).CopyTo(xt.AsSpan((t * batch + b) * inFeatures, inFeatures));
+        }
+
+        float[] wihArr;
+        int wihOff;
+        var wihBacking = ReadOnlyKernelArray.Backing(wIh.ReadOnlyData, out int wihBase);
+        if (wihBacking is not null && wIh.IsContiguous)
+        {
+            wihArr = wihBacking;
+            wihOff = wihBase;
+        }
+        else
+        {
+            rentedWih = pool.Rent(g3 * inFeatures);
+            using var wihLease = wIh.Lease();
+            wihLease.Span.CopyTo(rentedWih);
+            wihArr = rentedWih;
+            wihOff = 0;
+        }
+        rentedWihT = pool.Rent(inFeatures * g3);
+        Simd.SimdGemm.Transpose(wihArr, wihOff, inFeatures, rentedWihT, 0, g3, g3, inFeatures);
+
+        float[] whh;
+        int whhOff;
+        var whhBacking = ReadOnlyKernelArray.Backing(wHh.ReadOnlyData, out int whhBase);
+        if (whhBacking is not null && wHh.IsContiguous)
+        {
+            whh = whhBacking;
+            whhOff = whhBase;
+        }
+        else
+        {
+            rentedWhh = pool.Rent(g3 * hidden);
+            using var whhLease = wHh.Lease();
+            whhLease.Span.CopyTo(rentedWhh);
+            whh = rentedWhh;
+            whhOff = 0;
+        }
+
         // h's recurrent weights transposed to [H, hRows], and with r before, the candidate's to [H, H].
         int hRows = resetAfter ? g3 : 2 * hidden;
-        var whT = new float[hidden * hRows];
-        Simd.SimdGemm.Transpose(whh, 0, hidden, whT, 0, hRows, hRows, hidden);
+        rentedWhT = pool.Rent(hidden * hRows);
+        Simd.SimdGemm.Transpose(whh, whhOff, hidden, rentedWhT, 0, hRows, hRows, hidden);
         float[] wnT = Array.Empty<float>();
         if (!resetAfter)
         {
-            wnT = new float[hidden * hidden];
-            Simd.SimdGemm.Transpose(whh, 2 * hidden * hidden, hidden, wnT, 0, hidden, hidden, hidden);
+            rentedWnT = pool.Rent(hidden * hidden);
+            Simd.SimdGemm.Transpose(whh, whhOff + 2 * hidden * hidden, hidden, rentedWnT, 0, hidden, hidden, hidden);
+            wnT = rentedWnT;
         }
         var gi = Scratch(rows * g3);
-        Simd.SimdGemm.Sgemm(xt, inFeatures, false, wihT, g3, false, gi, rows, inFeatures, g3);
-        var bi = bIh?.ToArray() ?? new float[g3];
-        var bh = bHh?.ToArray() ?? new float[g3];
+        Simd.SimdGemm.Sgemm(xt, inFeatures, false, rentedWihT, g3, false, gi, rows, inFeatures, g3);
+
+        float[] bi;
+        if (bIh is not null)
+        {
+            var biBacking = ReadOnlyKernelArray.Backing(bIh.ReadOnlyData, out int biBase);
+            if (biBacking is not null && biBase == 0 && bIh.IsContiguous) bi = biBacking;
+            else { rentedBi = pool.Rent(g3); using var l = bIh.Lease(); l.Span.CopyTo(rentedBi); bi = rentedBi; }
+        }
+        else
+        {
+            rentedBi = pool.Rent(g3);
+            Array.Clear(rentedBi, 0, g3);
+            bi = rentedBi;
+        }
+
+        float[] bh;
+        if (bHh is not null)
+        {
+            var bhBacking = ReadOnlyKernelArray.Backing(bHh.ReadOnlyData, out int bhBase);
+            if (bhBacking is not null && bhBase == 0 && bHh.IsContiguous) bh = bhBacking;
+            else { rentedBh = pool.Rent(g3); using var l = bHh.Lease(); l.Span.CopyTo(rentedBh); bh = rentedBh; }
+        }
+        else
+        {
+            rentedBh = pool.Rent(g3);
+            Array.Clear(rentedBh, 0, g3);
+            bh = rentedBh;
+        }
 
         var allH = Scratch((seqLen + 1) * batch * hidden);
-        if (h0 is not null) Array.Copy(h0.ToArray(), allH, batch * hidden);
+        if (h0 is not null)
+        {
+            using var h0Lease = h0.Lease();
+            h0Lease.Span.CopyTo(allH.AsSpan(0, batch * hidden));
+        }
         else Array.Clear(allH, 0, batch * hidden);   // a rented array is not zeroed
         var gates = Scratch(rows * g3);
         var ghn = Scratch(rows * hidden);
         var rh = resetAfter ? Array.Empty<float>() : Scratch(rows * hidden);
         var y = new float[batch * seqLen * hidden];
+        float[] whTLocal = rentedWhT;
         // Batch rows never interact, so each chunk of them runs the whole recurrence on its own thread.
         ForEachBatchChunk(batch, hidden, (b0, b1) =>
         {
             int chunk = b1 - b0;
-            var gh = new float[chunk * hRows];
-            var gn = resetAfter ? Array.Empty<float>() : new float[chunk * hidden];
-            for (int t = 0; t < seqLen; t++)
+            var gh = pool.Rent(chunk * hRows);
+            var gn = resetAfter ? Array.Empty<float>() : pool.Rent(chunk * hidden);
+            try
             {
-                Simd.SimdGemm.SgemmSequential(allH.AsSpan((t * batch + b0) * hidden, chunk * hidden), whT, gh, chunk, hidden, hRows);
-                if (!resetAfter)
+                for (int t = 0; t < seqLen; t++)
                 {
+                    Simd.SimdGemm.SgemmSequential(allH.AsSpan((t * batch + b0) * hidden, chunk * hidden), whTLocal.AsSpan(0, hidden * hRows), gh.AsSpan(0, chunk * hRows), chunk, hidden, hRows);
+                    if (!resetAfter)
+                    {
+                        for (int b = b0; b < b1; b++)
+                        {
+                            int iRow = (t * batch + b) * g3, hRow = (b - b0) * hRows, prev = (t * batch + b) * hidden;
+                            GruResetRow(gi, iRow, bi, gh, hRow, bh, allH, prev, gates, rh, hidden);
+                        }
+                        Simd.SimdGemm.SgemmSequential(rh.AsSpan((t * batch + b0) * hidden, chunk * hidden), wnT.AsSpan(0, hidden * hidden), gn.AsSpan(0, chunk * hidden), chunk, hidden, hidden);
+                    }
                     for (int b = b0; b < b1; b++)
                     {
                         int iRow = (t * batch + b) * g3, hRow = (b - b0) * hRows, prev = (t * batch + b) * hidden;
-                        GruResetRow(gi, iRow, bi, gh, hRow, bh, allH, prev, gates, rh, hidden);
+                        int next = ((t + 1) * batch + b) * hidden, outRow = (b * seqLen + t) * hidden;
+                        GruCellRow(gi, iRow, bi, gh, hRow, bh, resetAfter ? gh : gn, resetAfter ? hRow + 2 * hidden : (b - b0) * hidden,
+                            resetAfter, allH, prev, next, gates, ghn, y, outRow, hidden);
                     }
-                    Simd.SimdGemm.SgemmSequential(rh.AsSpan((t * batch + b0) * hidden, chunk * hidden), wnT, gn, chunk, hidden, hidden);
                 }
-                for (int b = b0; b < b1; b++)
-                {
-                    int iRow = (t * batch + b) * g3, hRow = (b - b0) * hRows, prev = (t * batch + b) * hidden;
-                    int next = ((t + 1) * batch + b) * hidden, outRow = (b * seqLen + t) * hidden;
-                    GruCellRow(gi, iRow, bi, gh, hRow, bh, resetAfter ? gh : gn, resetAfter ? hRow + 2 * hidden : (b - b0) * hidden,
-                        resetAfter, allH, prev, next, gates, ghn, y, outRow, hidden);
-                }
+            }
+            finally
+            {
+                pool.Return(gh);
+                if (!resetAfter) pool.Return(gn);
             }
         });
 
@@ -494,14 +605,21 @@ public partial class CpuEngine
         }
         finally
         {
+            if (rentedWihT is not null) pool.Return(rentedWihT);
+            if (rentedWhT is not null) pool.Return(rentedWhT);
+            if (rentedWnT is not null) pool.Return(rentedWnT);
+            if (rentedBi is not null) pool.Return(rentedBi);
+            if (rentedBh is not null) pool.Return(rentedBh);
+            if (rentedWih is not null) pool.Return(rentedWih);
+            if (rentedWhh is not null) pool.Return(rentedWhh);
             if (rented is not null)
-                foreach (var array in rented) System.Buffers.ArrayPool<float>.Shared.Return(array);
+                foreach (var array in rented) pool.Return(array);
         }
     }
 
     // r = sigmoid(input sum + recurrent sum) for one row, and r * h for the candidate's recurrent product (the reset-before
     // form); eight units at a time in AVX registers where available, as the LSTM path computes its gates.
-    private static unsafe void GruResetRow(float[] gi, int iRow, float[] bi, float[] gh, int hRow, float[] bh,
+    private static unsafe void GruResetRow(float[] gi, int iRow, [ReadOnlyOperand] float[] bi, float[] gh, int hRow, [ReadOnlyOperand] float[] bh,
         float[] allH, int prev, float[] gates, float[] rh, int hidden)
     {
         int j = 0;
@@ -534,7 +652,7 @@ public partial class CpuEngine
 
     // One row of the cell: r (reset-after form; the reset-before form already stored it), z, the candidate n from its
     // recurrent sum hnSrc[hnRow + j] + bhn, and h' = (1 - z) n + z h; eight units at a time in AVX registers where available.
-    private static unsafe void GruCellRow(float[] gi, int iRow, float[] bi, float[] gh, int hRow, float[] bh, float[] hnSrc,
+    private static unsafe void GruCellRow(float[] gi, int iRow, [ReadOnlyOperand] float[] bi, float[] gh, int hRow, [ReadOnlyOperand] float[] bh, float[] hnSrc,
         int hnRow, bool resetAfter, float[] allH, int prev, int next, float[] gates, float[] ghn, float[] y, int outRow, int hidden)
     {
         int j = 0;
@@ -548,7 +666,7 @@ public partial class CpuEngine
             {
                 for (; j + 8 <= hidden; j += 8)
                 {
-                    System.Runtime.Intrinsics.Vector256<float> Sum(float* a, int ai, float* b, int bi2)
+                    System.Runtime.Intrinsics.Vector256<float> Sum([ReadOnlyOperand] float* a, int ai, [ReadOnlyOperand] float* b, int bi2)
                         => System.Runtime.Intrinsics.X86.Avx.Add(System.Runtime.Intrinsics.X86.Avx.LoadVector256(a + ai), System.Runtime.Intrinsics.X86.Avx.LoadVector256(b + bi2));
                     var r = resetAfter
                         ? Simd.SimdKernels.FastSigmoid256(System.Runtime.Intrinsics.X86.Avx.Add(Sum(giP, iRow + j, biP, j), Sum(ghP, hRow + j, bhP, j)))
@@ -603,53 +721,84 @@ public partial class CpuEngine
         int g3 = 3 * hidden, rows = seqLen * batch;
         bool resetAfter = cache.ResetAfter;
         int hRows = resetAfter ? g3 : 2 * hidden;
-        var gy = ((Tensor<float>)(object)gradOutput).ToArray();
-        var whh = ((Tensor<float>)(object)wHh).ToArray();
-        var wih = ((Tensor<float>)(object)wIh).ToArray();
+        var pool = ArrayPool<float>.Shared;
+        float[]? rentedGy = null;
+        float[]? rentedWhh = null;
+        float[]? rentedWih = null;
+        var gyTensor = (Tensor<float>)(object)gradOutput;
+        var whhTensor = (Tensor<float>)(object)wHh;
+        var wihTensor = (Tensor<float>)(object)wIh;
         // dgi / dgh and the time-major input gradient are this call's scratch: pooled, as every element is written before
         // it is read. The gradients handed to the tape are fresh arrays.
-        var pool = System.Buffers.ArrayPool<float>.Shared;
         var dgi = pool.Rent(rows * g3);
         var dgh = pool.Rent(rows * g3);
         var gxTimeMajor = pool.Rent(rows * inFeatures);
         try
         {
+        float[] gy;
+        var gyBacking = ReadOnlyKernelArray.Backing(gyTensor.ReadOnlyData, out int gyBase);
+        if (gyBacking is not null && gyBase == 0 && gyTensor.IsContiguous) gy = gyBacking;
+        else { rentedGy = pool.Rent(rows * hidden); using var l = gyTensor.Lease(); l.Span.CopyTo(rentedGy); gy = rentedGy; }
+
+        float[] whh;
+        var whhBacking = ReadOnlyKernelArray.Backing(whhTensor.ReadOnlyData, out int whhBase);
+        if (whhBacking is not null && whhBase == 0 && whhTensor.IsContiguous) whh = whhBacking;
+        else { rentedWhh = pool.Rent(g3 * hidden); using var l = whhTensor.Lease(); l.Span.CopyTo(rentedWhh); whh = rentedWhh; }
+
+        float[] wih;
+        var wihBacking = ReadOnlyKernelArray.Backing(wihTensor.ReadOnlyData, out int wihBase);
+        if (wihBacking is not null && wihBase == 0 && wihTensor.IsContiguous) wih = wihBacking;
+        else { rentedWih = pool.Rent(g3 * inFeatures); using var l = wihTensor.Lease(); l.Span.CopyTo(rentedWih); wih = rentedWih; }
+
         var dh = new float[batch * hidden];
         ForEachBatchChunk(batch, hidden, (b0, b1) =>
         {
             int chunk = b1 - b0;
-            var rec = new float[chunk * hidden];
+            var rec = pool.Rent(chunk * hidden);
             // The gradients of the sums whose recurrent input is h, contiguous per row for the GEMM into dh.
-            var hSums = new float[chunk * hRows];
-            var dn = resetAfter ? Array.Empty<float>() : new float[chunk * hidden];
-            var drh = resetAfter ? Array.Empty<float>() : new float[chunk * hidden];
-            for (int t = seqLen - 1; t >= 0; t--)
+            var hSums = pool.Rent(chunk * hRows);
+            var dn = resetAfter ? Array.Empty<float>() : pool.Rent(chunk * hidden);
+            var drh = resetAfter ? Array.Empty<float>() : pool.Rent(chunk * hidden);
+            try
             {
-                for (int b = b0; b < b1; b++)
+                for (int t = seqLen - 1; t >= 0; t--)
                 {
-                    int gRow = (t * batch + b) * g3, sRow = (t * batch + b) * hidden, c = (b - b0);
-                    GruBackwardRow(cache.Gates, gRow, cache.AllH, cache.Ghn, sRow, gy, (b * seqLen + t) * hidden, dh, b * hidden,
-                        dgi, dgh, hSums, c * hRows, dn, c * hidden, hidden, resetAfter);
-                }
-                if (!resetAfter)
-                {
-                    // d(r * h) = dn Whn ([chunk, H] x [H, H]: Whn is rows 2H..3H of wHh), then r's gradient.
-                    Simd.SimdGemm.SgemmSequential(dn, whh.AsSpan(2 * hidden * hidden, hidden * hidden), drh, chunk, hidden, hidden);
                     for (int b = b0; b < b1; b++)
                     {
                         int gRow = (t * batch + b) * g3, sRow = (t * batch + b) * hidden, c = (b - b0);
-                        for (int k = 0; k < hidden; k++)
+                        GruBackwardRow(cache.Gates, gRow, cache.AllH, cache.Ghn, sRow, gy, (b * seqLen + t) * hidden, dh, b * hidden,
+                            dgi, dgh, hSums, c * hRows, dn, c * hidden, hidden, resetAfter);
+                    }
+                    if (!resetAfter)
+                    {
+                        // d(r * h) = dn Whn ([chunk, H] x [H, H]: Whn is rows 2H..3H of wHh), then r's gradient.
+                        Simd.SimdGemm.SgemmSequential(dn.AsSpan(0, chunk * hidden), whh.AsSpan(2 * hidden * hidden, hidden * hidden), drh.AsSpan(0, chunk * hidden), chunk, hidden, hidden);
+                        for (int b = b0; b < b1; b++)
                         {
-                            float r = cache.Gates[gRow + k];
-                            float d = drh[c * hidden + k];
-                            float drp = d * cache.AllH[sRow + k] * r * (1f - r);
-                            dgi[gRow + k] = drp; dgh[gRow + k] = drp; hSums[c * hRows + k] = drp;
-                            dh[b * hidden + k] += d * r;
+                            int gRow = (t * batch + b) * g3, sRow = (t * batch + b) * hidden, c = (b - b0);
+                            for (int k = 0; k < hidden; k++)
+                            {
+                                float r = cache.Gates[gRow + k];
+                                float d = drh[c * hidden + k];
+                                float drp = d * cache.AllH[sRow + k] * r * (1f - r);
+                                dgi[gRow + k] = drp; dgh[gRow + k] = drp; hSums[c * hRows + k] = drp;
+                                dh[b * hidden + k] += d * r;
+                            }
                         }
                     }
+                    Simd.SimdGemm.SgemmSequential(hSums.AsSpan(0, chunk * hRows), whh.AsSpan(0, hRows * hidden), rec.AsSpan(0, chunk * hidden), chunk, hRows, hidden);
+                    AddInto(dh, b0 * hidden, rec, chunk * hidden);
                 }
-                Simd.SimdGemm.SgemmSequential(hSums, whh.AsSpan(0, hRows * hidden), rec, chunk, hRows, hidden);
-                AddInto(dh, b0 * hidden, rec, rec.Length);
+            }
+            finally
+            {
+                pool.Return(rec);
+                pool.Return(hSums);
+                if (!resetAfter)
+                {
+                    pool.Return(dn);
+                    pool.Return(drh);
+                }
             }
         });
 
@@ -688,6 +837,9 @@ public partial class CpuEngine
         }
         finally
         {
+            if (rentedGy is not null) pool.Return(rentedGy);
+            if (rentedWhh is not null) pool.Return(rentedWhh);
+            if (rentedWih is not null) pool.Return(rentedWih);
             pool.Return(dgi);
             pool.Return(dgh);
             pool.Return(gxTimeMajor);
@@ -715,7 +867,7 @@ public partial class CpuEngine
     /// element's arithmetic is the scalar form's, in the same order, so the results are unchanged. dh enters as the
     /// row's carried gradient and leaves as its direct term dhv * z.
     /// </summary>
-    private static void GruBackwardRow(float[] gates, int gRow, float[] allH, float[] ghn, int sRow, float[] gy, int yRow,
+    private static void GruBackwardRow(float[] gates, int gRow, float[] allH, float[] ghn, int sRow, [ReadOnlyOperand] float[] gy, int yRow,
         float[] dh, int dhRow, float[] dgi, float[] dgh, float[] hSums, int hRow, float[] dn, int dnRow, int hidden, bool resetAfter)
     {
         int j = 0;

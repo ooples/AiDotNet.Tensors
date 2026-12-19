@@ -1,6 +1,9 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 using AiDotNet.Tensors.Engines.DirectGpu.HIP;
 using AiDotNet.Tensors.Engines.DirectGpu.Metal;
@@ -60,94 +63,122 @@ public static class SparseOps
         // tier still serves the full generic surface (other numeric T).
         if (typeof(T) == typeof(float))
         {
-            var valsArr = (float[])(object)csr.DataVector.ToArray();
-            var bArr = (float[])(object)b.ToArray();
-            float[]? outArr = null;
-
-            // Tier 0 — GPU dispatch gated by host availability + a size
-            // threshold; small problems pay more in upload/download than
-            // they save in compute.
-            if (rows * (long)n >= GpuDispatchThreshold)
+            var dataVec = csr.DataVector;
+            int vLen = dataVec.Length;
+            int bLen = b.Length;
+            float[] rentedVals = ArrayPool<float>.Shared.Rent(vLen);
+            float[] rentedB = ArrayPool<float>.Shared.Rent(bLen);
+            try
             {
-                // #515: AiDotNet's own managed CSR-SpMM kernels are the GPU path on NVIDIA and AMD. They need only the
-                // CUDA driver or the HIP runtime: cuSPARSE was removed after the managed kernels beat it on every catalog
-                // shape (SpecializedPerfBar.GpuSpMM*), and rocSPARSE after its binding was found never to have run (a
-                // wrong index-type value made every descriptor fail) while the managed HIP kernels passed every check.
-                // MPS stays as an availability fallback.
-                if (CudaSparseBackend.IsAvailable)
-                    outArr = CudaSparseBackend.SpMM(rowPtr, colIdx, valsArr, bArr, rows, k, n);
-                // The managed HIP kernels, same role on AMD. IsAvailable is kernel-load strict: it builds the shared HIP
-                // backend once and requires the SpMM kernels to have compiled, so a HIP runtime whose toolchain cannot
-                // build for its arch falls through to the Metal / OpenCL / Vulkan / CPU tiers instead of failing here.
-                else if (HipCustomSparseBackend.IsAvailable)
-                    outArr = HipCustomSparseBackend.SpMM(rowPtr, colIdx, valsArr, bArr, rows, k, n);
-                else if (MpsSparseBackend.IsAvailable)
-                    outArr = MpsSparseBackend.SpMM(rowPtr, colIdx, valsArr, bArr, rows, k, n);
-                // Metal-native compute (MSL sparse_csr_spmm) — Apple hosts where MPS sparse
-                // isn't wired. Runs the AiDotNet-owned MSL kernel through the same pipeline
-                // path as every other Metal op, no vendor library needed.
-                else if (MetalSparseBackend.IsAvailable)
-                    outArr = MetalSparseBackend.SpMM(rowPtr, colIdx, valsArr, bArr, rows, k, n);
-                // OpenCL (AMD/Intel GPUs) via the managed csr_spmm kernel — vendor libraries
-                // win when present. float-only (the OpenCL csr_spmm kernel is fp32).
-                else if (OpenClSparseBackend.IsAvailable)
-                    outArr = OpenClSparseBackend.SpMM(rowPtr, colIdx, valsArr, bArr, rows, k, n);
-                // Vulkan compute (mobile / cross-vendor / MoltenVK-on-Apple) — last GPU tier
-                // since it's the portable-everywhere fallback for devices without a vendor sparse
-                // library. Uses the managed csr_spmm GLSL kernel via VulkanSparseBackend.
-                else if (VulkanSparseBackend.IsAvailable)
-                    outArr = VulkanSparseBackend.SpMM(rowPtr, colIdx, valsArr, bArr, rows, k, n);
+                using (var vLease = dataVec.Lease())
+                {
+                    ref float vSrc = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(vLease.Span));
+                    for (int i = 0; i < vLen; i++) rentedVals[i] = Unsafe.Add(ref vSrc, i);
+                }
+
+                using (var bFLease = b.Lease())
+                {
+                    ref float bSrc = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bFLease.Span));
+                    for (int i = 0; i < bLen; i++) rentedB[i] = Unsafe.Add(ref bSrc, i);
+                }
+
+                float[]? outArr = null;
+
+                // Tier 0 — GPU dispatch gated by host availability + a size
+                // threshold; small problems pay more in upload/download than
+                // they save in compute.
+                if (rows * (long)n >= GpuDispatchThreshold)
+                {
+                    if (CudaSparseBackend.IsAvailable)
+                        outArr = CudaSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                    else if (HipCustomSparseBackend.IsAvailable)
+                        outArr = HipCustomSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                    else if (MpsSparseBackend.IsAvailable)
+                        outArr = MpsSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                    else if (MetalSparseBackend.IsAvailable)
+                        outArr = MetalSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                    else if (OpenClSparseBackend.IsAvailable)
+                        outArr = OpenClSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                    else if (VulkanSparseBackend.IsAvailable)
+                        outArr = VulkanSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                }
+
+                if (outArr is not null)
+                {
+                    var dstFloat = (float[])(object)output.GetDataArray();
+                    outArr.AsSpan(0, rows * n).CopyTo(dstFloat);
+                    _ = k;
+                    return output;
+                }
+
+                // Tier 1 — CPU SIMD on hardware-accelerated Vector<T>, writing directly into output backing array.
+                if (CsrDenseSimd.IsHardwareAccelerated)
+                {
+                    var dstFloat = (float[])(object)output.GetDataArray();
+                    CsrDenseSimd.Multiply(rowPtr, colIdx, rentedVals, rentedB, dstFloat, rows, n);
+                    _ = k;
+                    return output;
+                }
             }
-
-            // Tier 1 — CPU SIMD on hardware-accelerated Vector<T>.
-            if (outArr is null && CsrDenseSimd.IsHardwareAccelerated)
+            finally
             {
-                outArr = new float[rows * n];
-                CsrDenseSimd.Multiply(rowPtr, colIdx, valsArr, bArr, outArr, rows, n);
-            }
-
-            if (outArr is not null)
-            {
-                using var outSpanFloatLease = output.LeaseWritable();
-                var outSpanFloat = outSpanFloatLease.Span;
-                for (int i = 0; i < outSpanFloat.Length; i++) outSpanFloat[i] = (T)(object)outArr[i];
-                _ = k;
-                return output;
+                ArrayPool<float>.Shared.Return(rentedVals);
+                ArrayPool<float>.Shared.Return(rentedB);
             }
             // else fall through to scalar tier below.
         }
         if (typeof(T) == typeof(double))
         {
-            var valsArr = (double[])(object)csr.DataVector.ToArray();
-            var bArr = (double[])(object)b.ToArray();
-            double[]? outArr = null;
-
-            // Tier 0 — GPU dispatch via the managed FP64 CSR kernel (#515). The
-            // vendor host-array paths (cuSPARSE/rocSPARSE) aren't wired for FP64, so
-            // the managed CUDA and HIP kernels are the only GPU double paths; previously
-            // double had no GPU tier at all and went straight to CPU.
-            if (rows * (long)n >= GpuDispatchThreshold)
+            var dataVec = csr.DataVector;
+            int vLen = dataVec.Length;
+            int bLen = b.Length;
+            double[] rentedVals = ArrayPool<double>.Shared.Rent(vLen);
+            double[] rentedB = ArrayPool<double>.Shared.Rent(bLen);
+            try
             {
-                if (CudaSparseBackend.IsAvailable)
-                    outArr = CudaSparseBackend.SpMM(rowPtr, colIdx, valsArr, bArr, rows, k, n);
-                else if (HipCustomSparseBackend.IsAvailable)
-                    outArr = HipCustomSparseBackend.SpMM(rowPtr, colIdx, valsArr, bArr, rows, k, n);
+                using (var vLease = dataVec.Lease())
+                {
+                    ref double vSrc = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(vLease.Span));
+                    for (int i = 0; i < vLen; i++) rentedVals[i] = Unsafe.Add(ref vSrc, i);
+                }
+
+                using (var bDLease = b.Lease())
+                {
+                    ref double bSrc = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bDLease.Span));
+                    for (int i = 0; i < bLen; i++) rentedB[i] = Unsafe.Add(ref bSrc, i);
+                }
+
+                double[]? outArr = null;
+
+                if (rows * (long)n >= GpuDispatchThreshold)
+                {
+                    if (CudaSparseBackend.IsAvailable)
+                        outArr = CudaSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                    else if (HipCustomSparseBackend.IsAvailable)
+                        outArr = HipCustomSparseBackend.SpMM(rowPtr, colIdx, rentedVals, rentedB, rows, k, n);
+                }
+
+                if (outArr is not null)
+                {
+                    var dstDouble = (double[])(object)output.GetDataArray();
+                    outArr.AsSpan(0, rows * n).CopyTo(dstDouble);
+                    _ = k;
+                    return output;
+                }
+
+                // Tier 1 — CPU SIMD on hardware-accelerated Vector<T>, writing directly into output backing array.
+                if (System.Numerics.Vector.IsHardwareAccelerated)
+                {
+                    var dstDouble = (double[])(object)output.GetDataArray();
+                    CsrDenseSimd.MultiplyDouble(rowPtr, colIdx, rentedVals, rentedB, dstDouble, rows, n);
+                    _ = k;
+                    return output;
+                }
             }
-
-            // Tier 1 — CPU SIMD on hardware-accelerated Vector<T>.
-            if (outArr is null && System.Numerics.Vector.IsHardwareAccelerated)
+            finally
             {
-                outArr = new double[rows * n];
-                CsrDenseSimd.MultiplyDouble(rowPtr, colIdx, valsArr, bArr, outArr, rows, n);
-            }
-
-            if (outArr is not null)
-            {
-                using var outSpanDoubleLease = output.LeaseWritable();
-                var outSpanDouble = outSpanDoubleLease.Span;
-                for (int i = 0; i < outSpanDouble.Length; i++) outSpanDouble[i] = (T)(object)outArr[i];
-                _ = k;
-                return output;
+                ArrayPool<double>.Shared.Return(rentedVals);
+                ArrayPool<double>.Shared.Return(rentedB);
             }
             // else fall through to the generic scalar tier below.
         }
@@ -191,6 +222,41 @@ public static class SparseOps
         using var outSpanLease = output.LeaseWritable();
         var outSpan = outSpanLease.Span;
 
+        if (typeof(T) == typeof(float))
+        {
+            using var vLease = vals.Lease();
+            ref float vRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(vLease.Span));
+            ref float xRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(xSpan));
+            ref float oRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outSpan));
+            int nRows = a.Rows;
+            for (int r = 0; r < nRows; r++)
+            {
+                int rs = rowPtr[r], re = rowPtr[r + 1];
+                float acc = 0f;
+                for (int p = rs; p < re; p++)
+                    acc += Unsafe.Add(ref vRef, p) * Unsafe.Add(ref xRef, colIdx[p]);
+                Unsafe.Add(ref oRef, r) = acc;
+            }
+            return output;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            using var vLease = vals.Lease();
+            ref double vRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(vLease.Span));
+            ref double xRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(xSpan));
+            ref double oRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outSpan));
+            int nRows = a.Rows;
+            for (int r = 0; r < nRows; r++)
+            {
+                int rs = rowPtr[r], re = rowPtr[r + 1];
+                double acc = 0.0;
+                for (int p = rs; p < re; p++)
+                    acc += Unsafe.Add(ref vRef, p) * Unsafe.Add(ref xRef, colIdx[p]);
+                Unsafe.Add(ref oRef, r) = acc;
+            }
+            return output;
+        }
+
         for (int r = 0; r < a.Rows; r++)
         {
             int rs = rowPtr[r], re = rowPtr[r + 1];
@@ -227,6 +293,28 @@ public static class SparseOps
         var cSpan = cSpanLease.Span;
         using var oSpanLease = output.LeaseWritable();
         var oSpan = oSpanLease.Span;
+        if (typeof(T) == typeof(float))
+        {
+            float fa = Unsafe.As<T, float>(ref alpha);
+            float fb = Unsafe.As<T, float>(ref beta);
+            ref float pRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(pSpan));
+            ref float cRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(cSpan));
+            ref float oRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(oSpan));
+            for (int i = 0; i < oSpan.Length; i++)
+                Unsafe.Add(ref oRef, i) = fa * Unsafe.Add(ref pRef, i) + fb * Unsafe.Add(ref cRef, i);
+            return output;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            double da = Unsafe.As<T, double>(ref alpha);
+            double db = Unsafe.As<T, double>(ref beta);
+            ref double pRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(pSpan));
+            ref double cRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(cSpan));
+            ref double oRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(oSpan));
+            for (int i = 0; i < oSpan.Length; i++)
+                Unsafe.Add(ref oRef, i) = da * Unsafe.Add(ref pRef, i) + db * Unsafe.Add(ref cRef, i);
+            return output;
+        }
         for (int i = 0; i < oSpan.Length; i++)
             oSpan[i] = ops.Add(ops.Multiply(alpha, pSpan[i]), ops.Multiply(beta, cSpan[i]));
         return output;
@@ -304,12 +392,31 @@ public static class SparseOps
         }
         // Axis-aware sum: dense the answer (PyTorch returns dense for axis-reduced sparse sums).
         var coo = a.ToCoo();
-        var cooVals = coo.DataVector.ToArray();
+        using var cooValsLease = coo.DataVector.Lease();
+        var cooVals = cooValsLease.Span;
         if (axis.Value == 0)
         {
             var sums = new Tensor<T>(new[] { a.Columns });
             using var sLease = sums.LeaseWritable();
             var s = sLease.Span;
+            if (typeof(T) == typeof(float))
+            {
+                ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(s));
+                ref float vRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(cooVals));
+                var cols = coo.ColumnIndices;
+                for (int k = 0; k < cooVals.Length; k++)
+                    Unsafe.Add(ref sRef, cols[k]) += Unsafe.Add(ref vRef, k);
+                return sums;
+            }
+            if (typeof(T) == typeof(double))
+            {
+                ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(s));
+                ref double vRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(cooVals));
+                var cols = coo.ColumnIndices;
+                for (int k = 0; k < cooVals.Length; k++)
+                    Unsafe.Add(ref sRef, cols[k]) += Unsafe.Add(ref vRef, k);
+                return sums;
+            }
             for (int i = 0; i < s.Length; i++) s[i] = ops.Zero;
             for (int k = 0; k < cooVals.Length; k++)
                 s[coo.ColumnIndices[k]] = ops.Add(s[coo.ColumnIndices[k]], cooVals[k]);
@@ -320,6 +427,24 @@ public static class SparseOps
             var sums = new Tensor<T>(new[] { a.Rows });
             using var sLease = sums.LeaseWritable();
             var s = sLease.Span;
+            if (typeof(T) == typeof(float))
+            {
+                ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(s));
+                ref float vRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(cooVals));
+                var rowsIdx = coo.RowIndices;
+                for (int k = 0; k < cooVals.Length; k++)
+                    Unsafe.Add(ref sRef, rowsIdx[k]) += Unsafe.Add(ref vRef, k);
+                return sums;
+            }
+            if (typeof(T) == typeof(double))
+            {
+                ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(s));
+                ref double vRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(cooVals));
+                var rowsIdx = coo.RowIndices;
+                for (int k = 0; k < cooVals.Length; k++)
+                    Unsafe.Add(ref sRef, rowsIdx[k]) += Unsafe.Add(ref vRef, k);
+                return sums;
+            }
             for (int i = 0; i < s.Length; i++) s[i] = ops.Zero;
             for (int k = 0; k < cooVals.Length; k++)
                 s[coo.RowIndices[k]] = ops.Add(s[coo.RowIndices[k]], cooVals[k]);
@@ -363,37 +488,126 @@ public static class SparseOps
         var csr = a.Format == SparseStorageFormat.Csr ? a : a.ToCsr();
         var rowPtr = csr.RowPointers;
         var colIdx = csr.ColumnIndices;
-        var src = csr.DataVector.ToArray();
+        using var srcLease = csr.DataVector.Lease();
+        var src = srcLease.Span;
         var ops = MathHelper.GetNumericOperations<T>();
 
         var outVals = new T[src.Length];
+        int maxRowLen = 0;
         for (int r = 0; r < a.Rows; r++)
         {
-            int rs = rowPtr[r], re = rowPtr[r + 1];
-            if (re == rs) continue;
-            // Subtract the per-row max for numerical stability before exp.
-            T max = src[rs];
-            for (int p = rs + 1; p < re; p++)
-                if (ops.GreaterThan(src[p], max)) max = src[p];
-
-            double sumExp = 0;
-            var expBuf = new double[re - rs];
-            for (int p = rs; p < re; p++)
-            {
-                double e = Math.Exp(ops.ToDouble(ops.Subtract(src[p], max)));
-                expBuf[p - rs] = e;
-                sumExp += e;
-            }
-            double logSum = Math.Log(sumExp);
-            for (int p = rs; p < re; p++)
-            {
-                if (takeLog)
-                    outVals[p] = ops.FromDouble(ops.ToDouble(ops.Subtract(src[p], max)) - logSum);
-                else
-                    outVals[p] = ops.FromDouble(expBuf[p - rs] / sumExp);
-            }
+            int len = rowPtr[r + 1] - rowPtr[r];
+            if (len > maxRowLen) maxRowLen = len;
         }
-        return SparseTensor<T>.FromCsr(a.Rows, a.Columns, (int[])rowPtr.Clone(), (int[])colIdx.Clone(), outVals);
+
+        double[]? expBuf = maxRowLen > 0 ? ArrayPool<double>.Shared.Rent(maxRowLen) : null;
+        try
+        {
+            if (typeof(T) == typeof(float))
+            {
+                ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src));
+                ref float oRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outVals.AsSpan()));
+                for (int r = 0; r < a.Rows; r++)
+                {
+                    int rs = rowPtr[r], re = rowPtr[r + 1];
+                    if (re == rs) continue;
+                    float max = Unsafe.Add(ref sRef, rs);
+                    for (int p = rs + 1; p < re; p++)
+                    {
+                        float v = Unsafe.Add(ref sRef, p);
+                        if (v > max) max = v;
+                    }
+                    double sumExp = 0;
+                    for (int p = rs; p < re; p++)
+                    {
+                        double e = Math.Exp(Unsafe.Add(ref sRef, p) - max);
+                        if (expBuf is not null) expBuf[p - rs] = e;
+                        sumExp += e;
+                    }
+                    if (takeLog)
+                    {
+                        double logSum = Math.Log(sumExp);
+                        for (int p = rs; p < re; p++)
+                            Unsafe.Add(ref oRef, p) = (float)((Unsafe.Add(ref sRef, p) - max) - logSum);
+                    }
+                    else
+                    {
+                        double invSum = 1.0 / sumExp;
+                        for (int p = rs; p < re; p++)
+                            Unsafe.Add(ref oRef, p) = (float)((expBuf is not null ? expBuf[p - rs] : 0.0) * invSum);
+                    }
+                }
+                return SparseTensor<T>.FromCsr(a.Rows, a.Columns, (int[])rowPtr.Clone(), (int[])colIdx.Clone(), outVals);
+            }
+
+            if (typeof(T) == typeof(double))
+            {
+                ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src));
+                ref double oRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outVals.AsSpan()));
+                for (int r = 0; r < a.Rows; r++)
+                {
+                    int rs = rowPtr[r], re = rowPtr[r + 1];
+                    if (re == rs) continue;
+                    double max = Unsafe.Add(ref sRef, rs);
+                    for (int p = rs + 1; p < re; p++)
+                    {
+                        double v = Unsafe.Add(ref sRef, p);
+                        if (v > max) max = v;
+                    }
+                    double sumExp = 0;
+                    for (int p = rs; p < re; p++)
+                    {
+                        double e = Math.Exp(Unsafe.Add(ref sRef, p) - max);
+                        if (expBuf is not null) expBuf[p - rs] = e;
+                        sumExp += e;
+                    }
+                    if (takeLog)
+                    {
+                        double logSum = Math.Log(sumExp);
+                        for (int p = rs; p < re; p++)
+                            Unsafe.Add(ref oRef, p) = (Unsafe.Add(ref sRef, p) - max) - logSum;
+                    }
+                    else
+                    {
+                        double invSum = 1.0 / sumExp;
+                        for (int p = rs; p < re; p++)
+                            Unsafe.Add(ref oRef, p) = (expBuf is not null ? expBuf[p - rs] : 0.0) * invSum;
+                    }
+                }
+                return SparseTensor<T>.FromCsr(a.Rows, a.Columns, (int[])rowPtr.Clone(), (int[])colIdx.Clone(), outVals);
+            }
+
+            for (int r = 0; r < a.Rows; r++)
+            {
+                int rs = rowPtr[r], re = rowPtr[r + 1];
+                if (re == rs) continue;
+                // Subtract the per-row max for numerical stability before exp.
+                T max = src[rs];
+                for (int p = rs + 1; p < re; p++)
+                    if (ops.GreaterThan(src[p], max)) max = src[p];
+
+                double sumExp = 0;
+                for (int p = rs; p < re; p++)
+                {
+                    double e = Math.Exp(ops.ToDouble(ops.Subtract(src[p], max)));
+                    if (expBuf is not null) expBuf[p - rs] = e;
+                    sumExp += e;
+                }
+                double logSum = Math.Log(sumExp);
+                for (int p = rs; p < re; p++)
+                {
+                    if (takeLog)
+                        outVals[p] = ops.FromDouble(ops.ToDouble(ops.Subtract(src[p], max)) - logSum);
+                    else
+                        outVals[p] = ops.FromDouble((expBuf is not null ? expBuf[p - rs] : 0.0) / sumExp);
+                }
+            }
+            return SparseTensor<T>.FromCsr(a.Rows, a.Columns, (int[])rowPtr.Clone(), (int[])colIdx.Clone(), outVals);
+        }
+        finally
+        {
+            if (expBuf is not null) ArrayPool<double>.Shared.Return(expBuf);
+        }
     }
 
     /// <summary>Filters <paramref name="dense"/> down to the non-zero
@@ -518,6 +732,38 @@ public static class SparseOps
             var xSpan = xSpanLease.Span;
             using var ySpanLease = y.Lease();
             var ySpan = ySpanLease.Span;
+            if (typeof(T) == typeof(float))
+            {
+                ref float xRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(xSpan));
+                ref float yRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(ySpan));
+                ref float oRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outVals.AsSpan()));
+                for (int p = 0; p < nnz; p++)
+                {
+                    int xOff = rowIndices[p] * innerK;
+                    int yOff = colIndices[p] * innerK;
+                    float sum = 0f;
+                    for (int k = 0; k < innerK; k++)
+                        sum += Unsafe.Add(ref xRef, xOff + k) * Unsafe.Add(ref yRef, yOff + k);
+                    Unsafe.Add(ref oRef, p) = sum;
+                }
+                return outVals;
+            }
+            if (typeof(T) == typeof(double))
+            {
+                ref double xRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(xSpan));
+                ref double yRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(ySpan));
+                ref double oRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outVals.AsSpan()));
+                for (int p = 0; p < nnz; p++)
+                {
+                    int xOff = rowIndices[p] * innerK;
+                    int yOff = colIndices[p] * innerK;
+                    double sum = 0.0;
+                    for (int k = 0; k < innerK; k++)
+                        sum += Unsafe.Add(ref xRef, xOff + k) * Unsafe.Add(ref yRef, yOff + k);
+                    Unsafe.Add(ref oRef, p) = sum;
+                }
+                return outVals;
+            }
             for (int p = 0; p < nnz; p++)
             {
                 int i = rowIndices[p], j = colIndices[p];
@@ -616,24 +862,27 @@ public static class SparseOps
                         : contribution;
                 }
             }
-            var keys = new int[rowAcc.Count];
-            rowAcc.Keys.CopyTo(keys, 0);
-            Array.Sort(keys);
-            // Filter exact-zero accumulators before emitting the row.
-            // SpGEMM accumulates contributions from every (a_col, b_col)
-            // path; cancellations (e.g. +x and -x into the same output
-            // column) yield ops.Zero. Storing those as explicit non-zeros
-            // breaks sparse invariants — NonZeroCount overstates the true
-            // pattern, mask/pattern ops keep zero structural entries, and
-            // sparse softmax mixes zero rows into its denominator. Output
-            // dense values stay correct either way; this just keeps the
-            // CSR pattern consistent with the mathematical sparsity.
-            foreach (var c in keys)
+            int keyCount = rowAcc.Count;
+            if (keyCount > 0)
             {
-                var v = rowAcc[c];
-                if (ops.Equals(v, ops.Zero)) continue;
-                values.Add(v);
-                colIdx.Add(c);
+                int[] keys = ArrayPool<int>.Shared.Rent(keyCount);
+                try
+                {
+                    rowAcc.Keys.CopyTo(keys, 0);
+                    Array.Sort(keys, 0, keyCount);
+                    for (int ki = 0; ki < keyCount; ki++)
+                    {
+                        int c = keys[ki];
+                        var v = rowAcc[c];
+                        if (ops.Equals(v, ops.Zero)) continue;
+                        values.Add(v);
+                        colIdx.Add(c);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<int>.Shared.Return(keys);
+                }
             }
             rowPtr[r + 1] = values.Count;
         }

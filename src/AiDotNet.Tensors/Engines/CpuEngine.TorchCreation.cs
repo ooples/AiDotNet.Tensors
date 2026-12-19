@@ -1,7 +1,10 @@
 using AiDotNet.Tensors.Engines.Compilation;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -22,7 +25,12 @@ public partial class CpuEngine
         return d;
     }
 
-    private static int[] AllAxes(int rank) => Enumerable.Range(0, rank).ToArray();
+    private static int[] AllAxes(int rank)
+    {
+        var axes = new int[rank];
+        for (int i = 0; i < rank; i++) axes[i] = i;
+        return axes;
+    }
 
     private static Random RandomSource(int? seed)
         => seed.HasValue ? RandomHelper.CreateSeededRandom(seed.Value) : RandomHelper.CreateSecureRandom();
@@ -33,6 +41,24 @@ public partial class CpuEngine
         var result = new Tensor<T>(shape);
         using var dstLease = result.LeaseWritable();
         var dst = dstLease.Span;
+        if (typeof(T) == typeof(float))
+        {
+            ref float dstRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < dst.Length; i++) Unsafe.Add(ref dstRef, i) = (float)value(i);
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ref double dstRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < dst.Length; i++) Unsafe.Add(ref dstRef, i) = value(i);
+            return result;
+        }
+        if (typeof(T) == typeof(int))
+        {
+            ref int dstRef = ref Unsafe.As<T, int>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < dst.Length; i++) Unsafe.Add(ref dstRef, i) = (int)value(i);
+            return result;
+        }
         for (int i = 0; i < dst.Length; i++) dst[i] = ops.FromDouble(value(i));
         return result;
     }
@@ -61,18 +87,64 @@ public partial class CpuEngine
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         var ops = MathHelper.GetNumericOperations<T>();
         var source = tensor.IsContiguous ? tensor : tensor.Contiguous();
-        using var sourceKeep1 = new KeepAliveScope(source);
-        var values = source.AsSpanUnmarked().ToArray();
-        var indicator = FromDoubles<T>((int[])source._shape.Clone(), i => ops.Equals(values[i], ops.Zero) ? 0 : 1);
+        var indicator = new Tensor<T>((int[])source._shape.Clone());
+        using (var srcLease = source.Lease())
+        using (var dstLease = indicator.LeaseWritable())
+        {
+            var src = srcLease.Span;
+            var dst = dstLease.Span;
+            if (typeof(T) == typeof(float))
+            {
+                ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src));
+                ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+                for (int i = 0; i < src.Length; i++) Unsafe.Add(ref dRef, i) = Unsafe.Add(ref sRef, i) == 0f ? 0f : 1f;
+            }
+            else if (typeof(T) == typeof(double))
+            {
+                ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src));
+                ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+                for (int i = 0; i < src.Length; i++) Unsafe.Add(ref dRef, i) = Unsafe.Add(ref sRef, i) == 0.0 ? 0.0 : 1.0;
+            }
+            else
+            {
+                FillTruthinessGeneric(src, dst, ops);
+            }
+        }
         var reduceAxes = axes ?? AllAxes(tensor.Rank);
         using (new NoGradScope<T>())
             return all ? TensorAmin(indicator, reduceAxes, keepDims) : ReduceMax(indicator, reduceAxes, keepDims);
+    }
+
+    [ScalarKernel("Generic fallback for non-float/double element types in Truthiness.")]
+    private static void FillTruthinessGeneric<T>(ReadOnlySpan<T> src, Span<T> dst, Interfaces.INumericOperations<T> ops)
+    {
+        T zero = ops.Zero;
+        T one = ops.One;
+        for (int i = 0; i < src.Length; i++) dst[i] = ops.Equals(src[i], zero) ? zero : one;
     }
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorArange<T>(double start, double end, double step = 1)
     {
         int count = RangeCount(start, end, step, Math.Ceiling((end - start) / step));
+        if (typeof(T) == typeof(float))
+        {
+            var arr = new float[count];
+            for (int i = 0; i < count; i++) arr[i] = (float)(start + i * step);
+            return (Tensor<T>)(object)new Tensor<float>(arr, new[] { count });
+        }
+        if (typeof(T) == typeof(double))
+        {
+            var arr = new double[count];
+            for (int i = 0; i < count; i++) arr[i] = start + i * step;
+            return (Tensor<T>)(object)new Tensor<double>(arr, new[] { count });
+        }
+        if (typeof(T) == typeof(int))
+        {
+            var arr = new int[count];
+            for (int i = 0; i < count; i++) arr[i] = (int)(start + i * step);
+            return (Tensor<T>)(object)new Tensor<int>(arr, new[] { count });
+        }
         return FromDoubles<T>(new[] { count }, i => start + i * step);
     }
 
@@ -163,13 +235,44 @@ public partial class CpuEngine
     {
         if (n < 0) throw new ArgumentOutOfRangeException(nameof(n));
         var rng = RandomSource(seed);
-        var order = Enumerable.Range(0, n).ToArray();
-        for (int i = n - 1; i > 0; i--)
+        if (typeof(T) == typeof(int))
         {
-            int j = rng.Next(i + 1);
-            (order[i], order[j]) = (order[j], order[i]);
+            var arr = new int[n];
+            for (int i = 0; i < n; i++) arr[i] = i;
+            for (int i = n - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                (arr[i], arr[j]) = (arr[j], arr[i]);
+            }
+            return (Tensor<T>)(object)new Tensor<int>(arr, new[] { n });
         }
-        return FromDoubles<T>(new[] { n }, i => order[i]);
+        int[] order = ArrayPool<int>.Shared.Rent(n);
+        try
+        {
+            for (int i = 0; i < n; i++) order[i] = i;
+            for (int i = n - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                (order[i], order[j]) = (order[j], order[i]);
+            }
+            if (typeof(T) == typeof(float))
+            {
+                var arr = new float[n];
+                for (int i = 0; i < n; i++) arr[i] = order[i];
+                return (Tensor<T>)(object)new Tensor<float>(arr, new[] { n });
+            }
+            if (typeof(T) == typeof(double))
+            {
+                var arr = new double[n];
+                for (int i = 0; i < n; i++) arr[i] = order[i];
+                return (Tensor<T>)(object)new Tensor<double>(arr, new[] { n });
+            }
+            return FromDoubles<T>(new[] { n }, i => order[i]);
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(order);
+        }
     }
 
     // A symmetric window of M points, or its periodic form (the symmetric one of N + 1 points, last point dropped).
@@ -236,24 +339,93 @@ public partial class CpuEngine
         if (indices == null) throw new ArgumentNullException(nameof(indices));
         if (shape == null) throw new ArgumentNullException(nameof(shape));
         var ops = MathHelper.GetNumericOperations<T>();
-        long total = shape.Aggregate(1L, (a, d) => a * d);
+        long total = 1L;
+        for (int i = 0; i < shape.Length; i++) total *= shape[i];
         var source = indices.IsContiguous ? indices : indices.Contiguous();
-        // Truncate toward zero and range-check the truncated value. NaN and infinities are rejected explicitly: a bare
-        // (long) cast is runtime-dependent (.NET Framework gives long.MinValue, .NET 9+ saturates NaN to 0).
-        var truncated = source.AsSpan().ToArray().Select(v => Math.Truncate(ops.ToDouble(v))).ToArray();
-        foreach (var t in truncated)
-            if (double.IsNaN(t) || t < -total || t >= total)
-                throw new ArgumentOutOfRangeException(nameof(indices), $"index {t} is out of range for shape [{string.Join(", ", shape)}].");
-        var flat = truncated.Select(t => (long)t).ToArray();
-        var result = new Tensor<T>[shape.Length];
-        long stride = 1;
-        for (int d = shape.Length - 1; d >= 0; d--)
+        int len = source.Length;
+        long[] flat = ArrayPool<long>.Shared.Rent(len);
+        try
         {
-            long s = stride, extent = shape[d];
-            result[d] = FromDoubles<T>((int[])source._shape.Clone(), i => ((flat[i] + total) % total) / s % extent);
-            stride *= shape[d];
+            using (var srcLease = source.Lease())
+            {
+                var src = srcLease.Span;
+                if (typeof(T) == typeof(int))
+                {
+                    ref int sRef = ref Unsafe.As<T, int>(ref MemoryMarshal.GetReference(src));
+                    for (int i = 0; i < len; i++)
+                    {
+                        long v = Unsafe.Add(ref sRef, i);
+                        if (v < -total || v >= total)
+                            throw new ArgumentOutOfRangeException(nameof(indices), $"index {v} is out of range for shape [{string.Join(", ", shape)}].");
+                        flat[i] = (v + total) % total;
+                    }
+                }
+                else if (typeof(T) == typeof(long))
+                {
+                    ref long sRef = ref Unsafe.As<T, long>(ref MemoryMarshal.GetReference(src));
+                    for (int i = 0; i < len; i++)
+                    {
+                        long v = Unsafe.Add(ref sRef, i);
+                        if (v < -total || v >= total)
+                            throw new ArgumentOutOfRangeException(nameof(indices), $"index {v} is out of range for shape [{string.Join(", ", shape)}].");
+                        flat[i] = (v + total) % total;
+                    }
+                }
+                else
+                {
+                    // Truncate toward zero and range-check the truncated value. NaN and infinities are rejected explicitly: a bare
+                    // (long) cast is runtime-dependent (.NET Framework gives long.MinValue, .NET 9+ saturates NaN to 0).
+                    for (int i = 0; i < len; i++)
+                    {
+                        double t = Math.Truncate(ops.ToDouble(src[i]));
+                        if (double.IsNaN(t) || t < -total || t >= total)
+                            throw new ArgumentOutOfRangeException(nameof(indices), $"index {t} is out of range for shape [{string.Join(", ", shape)}].");
+                        flat[i] = ((long)t + total) % total;
+                    }
+                }
+            }
+
+            var result = new Tensor<T>[shape.Length];
+            long stride = 1;
+            for (int d = shape.Length - 1; d >= 0; d--)
+            {
+                long s = stride, extent = shape[d];
+                if (typeof(T) == typeof(int))
+                {
+                    var arr = new int[len];
+                    for (int i = 0; i < len; i++) arr[i] = (int)(flat[i] / s % extent);
+                    result[d] = (Tensor<T>)(object)new Tensor<int>(arr, (int[])source._shape.Clone());
+                }
+                else if (typeof(T) == typeof(long))
+                {
+                    var arr = new long[len];
+                    for (int i = 0; i < len; i++) arr[i] = flat[i] / s % extent;
+                    result[d] = (Tensor<T>)(object)new Tensor<long>(arr, (int[])source._shape.Clone());
+                }
+                else if (typeof(T) == typeof(float))
+                {
+                    var arr = new float[len];
+                    for (int i = 0; i < len; i++) arr[i] = flat[i] / s % extent;
+                    result[d] = (Tensor<T>)(object)new Tensor<float>(arr, (int[])source._shape.Clone());
+                }
+                else if (typeof(T) == typeof(double))
+                {
+                    var arr = new double[len];
+                    for (int i = 0; i < len; i++) arr[i] = flat[i] / s % extent;
+                    result[d] = (Tensor<T>)(object)new Tensor<double>(arr, (int[])source._shape.Clone());
+                }
+                else
+                {
+                    result[d] = FromDoubles<T>((int[])source._shape.Clone(), i => flat[i] / s % extent);
+                }
+                stride *= shape[d];
+            }
+            return result;
         }
-        return result;
+        finally
+        {
+            ArrayPool<long>.Shared.Return(flat);
+        }
     }
 
     /// <inheritdoc/>
@@ -285,9 +457,11 @@ public partial class CpuEngine
         if (chunks <= 0) throw new ArgumentOutOfRangeException(nameof(chunks), "chunks must be positive.");
         int d = NormalizeDim(dim, tensor.Rank), extent = tensor._shape[d];
         int size = Math.Max(1, (extent + chunks - 1) / chunks);
-        var sizes = new List<int>();
-        for (int start = 0; start < extent; start += size) sizes.Add(Math.Min(size, extent - start));
-        return TensorSplitWithSizes(tensor, sizes.ToArray(), d);
+        int count = extent == 0 ? 0 : (extent + size - 1) / size;
+        var sizes = new int[count];
+        int idx = 0;
+        for (int start = 0; start < extent; start += size) sizes[idx++] = Math.Min(size, extent - start);
+        return TensorSplitWithSizes(tensor, sizes, d);
     }
 
     /// <inheritdoc/>
@@ -296,8 +470,10 @@ public partial class CpuEngine
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (sizes == null) throw new ArgumentNullException(nameof(sizes));
         int d = NormalizeDim(dim, tensor.Rank);
-        if (sizes.Sum() != tensor._shape[d])
-            throw new ArgumentException($"sizes sum to {sizes.Sum()} but dim {d} has {tensor._shape[d]} elements.", nameof(sizes));
+        int sum = 0;
+        for (int i = 0; i < sizes.Length; i++) sum += sizes[i];
+        if (sum != tensor._shape[d])
+            throw new ArgumentException($"sizes sum to {sum} but dim {d} has {tensor._shape[d]} elements.", nameof(sizes));
         var pieces = new Tensor<T>[sizes.Length];
         int start = 0;
         for (int i = 0; i < sizes.Length; i++) { pieces[i] = TensorNarrow(tensor, d, start, sizes[i]); start += sizes[i]; }
