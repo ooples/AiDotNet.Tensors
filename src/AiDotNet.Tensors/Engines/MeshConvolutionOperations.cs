@@ -1,4 +1,8 @@
 #nullable disable
+using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -53,6 +57,11 @@ public static class MeshConvolutionOperations
         Tensor<T> weights,
         Tensor<T> biases)
     {
+        if (typeof(T) == typeof(float))
+            return SpiralConvFloat(vertexFeatures, spiralIndices, weights, biases);
+        if (typeof(T) == typeof(double))
+            return SpiralConvDouble(vertexFeatures, spiralIndices, weights, biases);
+
         var numOps = MathHelper.GetNumericOperations<T>();
         int numVertices = vertexFeatures._shape[0];
         int inputChannels = vertexFeatures._shape[1];
@@ -169,6 +178,11 @@ public static class MeshConvolutionOperations
         Tensor<T> weights,
         int inputChannels)
     {
+        if (typeof(T) == typeof(float))
+            return SpiralConvBackwardInputFloat(outputGradient, spiralIndices, weights, inputChannels);
+        if (typeof(T) == typeof(double))
+            return SpiralConvBackwardInputDouble(outputGradient, spiralIndices, weights, inputChannels);
+
         var numOps = MathHelper.GetNumericOperations<T>();
         int numVertices = outputGradient._shape[0];
         int outputChannels = outputGradient._shape[1];
@@ -275,6 +289,11 @@ public static class MeshConvolutionOperations
         Tensor<T> vertexFeatures,
         Tensor<int> spiralIndices)
     {
+        if (typeof(T) == typeof(float))
+            return SpiralConvBackwardWeightsFloat(outputGradient, vertexFeatures, spiralIndices);
+        if (typeof(T) == typeof(double))
+            return SpiralConvBackwardWeightsDouble(outputGradient, vertexFeatures, spiralIndices);
+
         var numOps = MathHelper.GetNumericOperations<T>();
         int numVertices = outputGradient._shape[0];
         int outputChannels = outputGradient._shape[1];
@@ -374,6 +393,11 @@ public static class MeshConvolutionOperations
     /// <returns>Gradient with respect to biases [outputChannels].</returns>
     public static Tensor<T> SpiralConvBackwardBias<T>(Tensor<T> outputGradient)
     {
+        if (typeof(T) == typeof(float))
+            return SpiralConvBackwardBiasFloat(outputGradient);
+        if (typeof(T) == typeof(double))
+            return SpiralConvBackwardBiasDouble(outputGradient);
+
         var numOps = MathHelper.GetNumericOperations<T>();
         int numVertices = outputGradient._shape[0];
         int outputChannels = outputGradient._shape[1];
@@ -470,6 +494,11 @@ public static class MeshConvolutionOperations
         int outputChannels = weights._shape[0];
         if (biases.Rank != 1 || biases._shape[0] != outputChannels)
             throw new ArgumentException("Biases must have shape [outputChannels].", nameof(biases));
+
+        if (typeof(T) == typeof(float))
+            return DiffusionConvFloat(vertexFeatures, laplacian, weights, biases, Unsafe.As<T, float>(ref diffusionTime));
+        if (typeof(T) == typeof(double))
+            return DiffusionConvDouble(vertexFeatures, laplacian, weights, biases, Unsafe.As<T, double>(ref diffusionTime));
 
         var numOps = MathHelper.GetNumericOperations<T>();
 
@@ -644,6 +673,11 @@ public static class MeshConvolutionOperations
             throw new ArgumentException("Laplacian must have shape [numVertices, numVertices].", nameof(laplacian));
         if (weights.Rank != 2 || weights._shape[0] != outputChannels || weights._shape[1] != inputChannels)
             throw new ArgumentException("Weights must have shape [outputChannels, inputChannels].", nameof(weights));
+
+        if (typeof(T) == typeof(float))
+            return DiffusionConvBackwardFloat(outputGradient, vertexFeatures, laplacian, weights, Unsafe.As<T, float>(ref diffusionTime));
+        if (typeof(T) == typeof(double))
+            return DiffusionConvBackwardDouble(outputGradient, vertexFeatures, laplacian, weights, Unsafe.As<T, double>(ref diffusionTime));
 
         var numOps = MathHelper.GetNumericOperations<T>();
         int numVertices = featureVertices;
@@ -1074,6 +1108,902 @@ public static class MeshConvolutionOperations
         }
 
         return spiral;
+    }
+
+    #endregion
+
+    #region Typed Fast Paths
+
+    private static Tensor<T> SpiralConvFloat<T>(
+        Tensor<T> vertexFeatures, Tensor<int> spiralIndices, Tensor<T> weights, Tensor<T> biases)
+    {
+        int numVertices = vertexFeatures._shape[0];
+        int inputChannels = vertexFeatures._shape[1];
+        int spiralLength = spiralIndices._shape[1];
+        int outputChannels = weights._shape[0];
+        int gatheredSize = inputChannels * spiralLength;
+
+        var output = new Tensor<T>(new[] { numVertices, outputChannels });
+        using var vLease = vertexFeatures.Lease();
+        using var iLease = spiralIndices.Lease();
+        using var wLease = weights.Lease();
+        using var bLease = biases.Lease();
+        using var oLease = output.LeaseWritable();
+
+        ref float vRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(vLease.Span));
+        ref int iRef = ref MemoryMarshal.GetReference(iLease.Span);
+        ref float wRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wLease.Span));
+        ref float bRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bLease.Span));
+        ref float oRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(oLease.Span));
+
+        float[] gathered = ArrayPool<float>.Shared.Rent(gatheredSize);
+        try
+        {
+            int vw = System.Numerics.Vector<float>.Count;
+            for (int v = 0; v < numVertices; v++)
+            {
+                int idxBase = v * spiralLength;
+                for (int s = 0; s < spiralLength; s++)
+                {
+                    int neighborIdx = Unsafe.Add(ref iRef, idxBase + s);
+                    int gatherOffset = s * inputChannels;
+                    if ((uint)neighborIdx < (uint)numVertices)
+                    {
+                        int nBase = neighborIdx * inputChannels;
+                        for (int c = 0; c < inputChannels; c++)
+                            gathered[gatherOffset + c] = Unsafe.Add(ref vRef, nBase + c);
+                    }
+                    else
+                    {
+                        Array.Clear(gathered, gatherOffset, inputChannels);
+                    }
+                }
+
+                int outBase = v * outputChannels;
+                for (int oc = 0; oc < outputChannels; oc++)
+                {
+                    float sum = Unsafe.Add(ref bRef, oc);
+                    int wBase = oc * gatheredSize;
+                    int i = 0;
+                    if (System.Numerics.Vector.IsHardwareAccelerated && gatheredSize >= vw)
+                    {
+                        var sumVec = System.Numerics.Vector<float>.Zero;
+                        for (; i <= gatheredSize - vw; i += vw)
+                        {
+                            var gVec = new System.Numerics.Vector<float>(gathered, i);
+                            var wVec = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(
+                                ref Unsafe.As<float, byte>(ref Unsafe.Add(ref wRef, wBase + i)));
+                            sumVec += gVec * wVec;
+                        }
+                        sum += System.Numerics.Vector.Dot(sumVec, System.Numerics.Vector<float>.One);
+                    }
+                    for (; i < gatheredSize; i++)
+                        sum += gathered[i] * Unsafe.Add(ref wRef, wBase + i);
+                    Unsafe.Add(ref oRef, outBase + oc) = sum;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(gathered);
+        }
+        return output;
+    }
+
+    private static Tensor<T> SpiralConvDouble<T>(
+        Tensor<T> vertexFeatures, Tensor<int> spiralIndices, Tensor<T> weights, Tensor<T> biases)
+    {
+        int numVertices = vertexFeatures._shape[0];
+        int inputChannels = vertexFeatures._shape[1];
+        int spiralLength = spiralIndices._shape[1];
+        int outputChannels = weights._shape[0];
+        int gatheredSize = inputChannels * spiralLength;
+
+        var output = new Tensor<T>(new[] { numVertices, outputChannels });
+        using var vLease = vertexFeatures.Lease();
+        using var iLease = spiralIndices.Lease();
+        using var wLease = weights.Lease();
+        using var bLease = biases.Lease();
+        using var oLease = output.LeaseWritable();
+
+        ref double vRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(vLease.Span));
+        ref int iRef = ref MemoryMarshal.GetReference(iLease.Span);
+        ref double wRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wLease.Span));
+        ref double bRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bLease.Span));
+        ref double oRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(oLease.Span));
+
+        double[] gathered = ArrayPool<double>.Shared.Rent(gatheredSize);
+        try
+        {
+            int vw = System.Numerics.Vector<double>.Count;
+            for (int v = 0; v < numVertices; v++)
+            {
+                int idxBase = v * spiralLength;
+                for (int s = 0; s < spiralLength; s++)
+                {
+                    int neighborIdx = Unsafe.Add(ref iRef, idxBase + s);
+                    int gatherOffset = s * inputChannels;
+                    if ((uint)neighborIdx < (uint)numVertices)
+                    {
+                        int nBase = neighborIdx * inputChannels;
+                        for (int c = 0; c < inputChannels; c++)
+                            gathered[gatherOffset + c] = Unsafe.Add(ref vRef, nBase + c);
+                    }
+                    else
+                    {
+                        Array.Clear(gathered, gatherOffset, inputChannels);
+                    }
+                }
+
+                int outBase = v * outputChannels;
+                for (int oc = 0; oc < outputChannels; oc++)
+                {
+                    double sum = Unsafe.Add(ref bRef, oc);
+                    int wBase = oc * gatheredSize;
+                    int i = 0;
+                    if (System.Numerics.Vector.IsHardwareAccelerated && gatheredSize >= vw)
+                    {
+                        var sumVec = System.Numerics.Vector<double>.Zero;
+                        for (; i <= gatheredSize - vw; i += vw)
+                        {
+                            var gVec = new System.Numerics.Vector<double>(gathered, i);
+                            var wVec = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(
+                                ref Unsafe.As<double, byte>(ref Unsafe.Add(ref wRef, wBase + i)));
+                            sumVec += gVec * wVec;
+                        }
+                        sum += System.Numerics.Vector.Dot(sumVec, System.Numerics.Vector<double>.One);
+                    }
+                    for (; i < gatheredSize; i++)
+                        sum += gathered[i] * Unsafe.Add(ref wRef, wBase + i);
+                    Unsafe.Add(ref oRef, outBase + oc) = sum;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(gathered);
+        }
+        return output;
+    }
+
+    private static Tensor<T> SpiralConvBackwardInputFloat<T>(
+        Tensor<T> outputGradient, Tensor<int> spiralIndices, Tensor<T> weights, int inputChannels)
+    {
+        int numVertices = outputGradient._shape[0];
+        int outputChannels = outputGradient._shape[1];
+        int spiralLength = spiralIndices._shape[1];
+        int gatheredSize = inputChannels * spiralLength;
+
+        var inputGrad = new Tensor<T>(new[] { numVertices, inputChannels });
+        using var gLease = outputGradient.Lease();
+        using var iLease = spiralIndices.Lease();
+        using var wLease = weights.Lease();
+        using var igLease = inputGrad.LeaseWritable();
+
+        ref float gRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gLease.Span));
+        ref int iRef = ref MemoryMarshal.GetReference(iLease.Span);
+        ref float wRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wLease.Span));
+        ref float igRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(igLease.Span));
+
+        float[] gatheredGrad = ArrayPool<float>.Shared.Rent(gatheredSize);
+        try
+        {
+            int vw = System.Numerics.Vector<float>.Count;
+            for (int v = 0; v < numVertices; v++)
+            {
+                Array.Clear(gatheredGrad, 0, gatheredSize);
+                int gBase = v * outputChannels;
+                for (int oc = 0; oc < outputChannels; oc++)
+                {
+                    float grad = Unsafe.Add(ref gRef, gBase + oc);
+                    if (grad == 0f) continue;
+                    int wBase = oc * gatheredSize;
+                    int i = 0;
+                    if (System.Numerics.Vector.IsHardwareAccelerated && gatheredSize >= vw)
+                    {
+                        var gv = new System.Numerics.Vector<float>(grad);
+                        for (; i <= gatheredSize - vw; i += vw)
+                        {
+                            var wv = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(
+                                ref Unsafe.As<float, byte>(ref Unsafe.Add(ref wRef, wBase + i)));
+                            var ev = new System.Numerics.Vector<float>(gatheredGrad, i);
+                            (ev + gv * wv).CopyTo(gatheredGrad, i);
+                        }
+                    }
+                    for (; i < gatheredSize; i++)
+                        gatheredGrad[i] += grad * Unsafe.Add(ref wRef, wBase + i);
+                }
+
+                int idxBase = v * spiralLength;
+                for (int s = 0; s < spiralLength; s++)
+                {
+                    int neighborIdx = Unsafe.Add(ref iRef, idxBase + s);
+                    if ((uint)neighborIdx < (uint)numVertices)
+                    {
+                        int gatherOffset = s * inputChannels;
+                        int inBase = neighborIdx * inputChannels;
+                        for (int c = 0; c < inputChannels; c++)
+                            Unsafe.Add(ref igRef, inBase + c) += gatheredGrad[gatherOffset + c];
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(gatheredGrad);
+        }
+        return inputGrad;
+    }
+
+    private static Tensor<T> SpiralConvBackwardInputDouble<T>(
+        Tensor<T> outputGradient, Tensor<int> spiralIndices, Tensor<T> weights, int inputChannels)
+    {
+        int numVertices = outputGradient._shape[0];
+        int outputChannels = outputGradient._shape[1];
+        int spiralLength = spiralIndices._shape[1];
+        int gatheredSize = inputChannels * spiralLength;
+
+        var inputGrad = new Tensor<T>(new[] { numVertices, inputChannels });
+        using var gLease = outputGradient.Lease();
+        using var iLease = spiralIndices.Lease();
+        using var wLease = weights.Lease();
+        using var igLease = inputGrad.LeaseWritable();
+
+        ref double gRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gLease.Span));
+        ref int iRef = ref MemoryMarshal.GetReference(iLease.Span);
+        ref double wRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wLease.Span));
+        ref double igRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(igLease.Span));
+
+        double[] gatheredGrad = ArrayPool<double>.Shared.Rent(gatheredSize);
+        try
+        {
+            int vw = System.Numerics.Vector<double>.Count;
+            for (int v = 0; v < numVertices; v++)
+            {
+                Array.Clear(gatheredGrad, 0, gatheredSize);
+                int gBase = v * outputChannels;
+                for (int oc = 0; oc < outputChannels; oc++)
+                {
+                    double grad = Unsafe.Add(ref gRef, gBase + oc);
+                    if (grad == 0.0) continue;
+                    int wBase = oc * gatheredSize;
+                    int i = 0;
+                    if (System.Numerics.Vector.IsHardwareAccelerated && gatheredSize >= vw)
+                    {
+                        var gv = new System.Numerics.Vector<double>(grad);
+                        for (; i <= gatheredSize - vw; i += vw)
+                        {
+                            var wv = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(
+                                ref Unsafe.As<double, byte>(ref Unsafe.Add(ref wRef, wBase + i)));
+                            var ev = new System.Numerics.Vector<double>(gatheredGrad, i);
+                            (ev + gv * wv).CopyTo(gatheredGrad, i);
+                        }
+                    }
+                    for (; i < gatheredSize; i++)
+                        gatheredGrad[i] += grad * Unsafe.Add(ref wRef, wBase + i);
+                }
+
+                int idxBase = v * spiralLength;
+                for (int s = 0; s < spiralLength; s++)
+                {
+                    int neighborIdx = Unsafe.Add(ref iRef, idxBase + s);
+                    if ((uint)neighborIdx < (uint)numVertices)
+                    {
+                        int gatherOffset = s * inputChannels;
+                        int inBase = neighborIdx * inputChannels;
+                        for (int c = 0; c < inputChannels; c++)
+                            Unsafe.Add(ref igRef, inBase + c) += gatheredGrad[gatherOffset + c];
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(gatheredGrad);
+        }
+        return inputGrad;
+    }
+
+    private static Tensor<T> SpiralConvBackwardWeightsFloat<T>(
+        Tensor<T> outputGradient, Tensor<T> vertexFeatures, Tensor<int> spiralIndices)
+    {
+        int numVertices = outputGradient._shape[0];
+        int outputChannels = outputGradient._shape[1];
+        int inputChannels = vertexFeatures._shape[1];
+        int spiralLength = spiralIndices._shape[1];
+        int gatheredSize = inputChannels * spiralLength;
+
+        var weightGrad = new Tensor<T>(new[] { outputChannels, gatheredSize });
+        using var gLease = outputGradient.Lease();
+        using var vLease = vertexFeatures.Lease();
+        using var iLease = spiralIndices.Lease();
+        using var wgLease = weightGrad.LeaseWritable();
+
+        ref float gRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gLease.Span));
+        ref float vRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(vLease.Span));
+        ref int iRef = ref MemoryMarshal.GetReference(iLease.Span);
+        ref float wgRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wgLease.Span));
+
+        float[] gathered = ArrayPool<float>.Shared.Rent(gatheredSize);
+        try
+        {
+            int vw = System.Numerics.Vector<float>.Count;
+            for (int v = 0; v < numVertices; v++)
+            {
+                int idxBase = v * spiralLength;
+                for (int s = 0; s < spiralLength; s++)
+                {
+                    int neighborIdx = Unsafe.Add(ref iRef, idxBase + s);
+                    int gatherOffset = s * inputChannels;
+                    if ((uint)neighborIdx < (uint)numVertices)
+                    {
+                        int nBase = neighborIdx * inputChannels;
+                        for (int c = 0; c < inputChannels; c++)
+                            gathered[gatherOffset + c] = Unsafe.Add(ref vRef, nBase + c);
+                    }
+                    else
+                    {
+                        Array.Clear(gathered, gatherOffset, inputChannels);
+                    }
+                }
+
+                int gBase = v * outputChannels;
+                for (int oc = 0; oc < outputChannels; oc++)
+                {
+                    float grad = Unsafe.Add(ref gRef, gBase + oc);
+                    if (grad == 0f) continue;
+                    int wBase = oc * gatheredSize;
+                    int i = 0;
+                    if (System.Numerics.Vector.IsHardwareAccelerated && gatheredSize >= vw)
+                    {
+                        var gv = new System.Numerics.Vector<float>(grad);
+                        for (; i <= gatheredSize - vw; i += vw)
+                        {
+                            var fv = new System.Numerics.Vector<float>(gathered, i);
+                            ref byte dstB = ref Unsafe.As<float, byte>(ref Unsafe.Add(ref wgRef, wBase + i));
+                            var ev = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref dstB);
+                            Unsafe.WriteUnaligned(ref dstB, ev + gv * fv);
+                        }
+                    }
+                    for (; i < gatheredSize; i++)
+                        Unsafe.Add(ref wgRef, wBase + i) += grad * gathered[i];
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(gathered);
+        }
+        return weightGrad;
+    }
+
+    private static Tensor<T> SpiralConvBackwardWeightsDouble<T>(
+        Tensor<T> outputGradient, Tensor<T> vertexFeatures, Tensor<int> spiralIndices)
+    {
+        int numVertices = outputGradient._shape[0];
+        int outputChannels = outputGradient._shape[1];
+        int inputChannels = vertexFeatures._shape[1];
+        int spiralLength = spiralIndices._shape[1];
+        int gatheredSize = inputChannels * spiralLength;
+
+        var weightGrad = new Tensor<T>(new[] { outputChannels, gatheredSize });
+        using var gLease = outputGradient.Lease();
+        using var vLease = vertexFeatures.Lease();
+        using var iLease = spiralIndices.Lease();
+        using var wgLease = weightGrad.LeaseWritable();
+
+        ref double gRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gLease.Span));
+        ref double vRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(vLease.Span));
+        ref int iRef = ref MemoryMarshal.GetReference(iLease.Span);
+        ref double wgRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wgLease.Span));
+
+        double[] gathered = ArrayPool<double>.Shared.Rent(gatheredSize);
+        try
+        {
+            int vw = System.Numerics.Vector<double>.Count;
+            for (int v = 0; v < numVertices; v++)
+            {
+                int idxBase = v * spiralLength;
+                for (int s = 0; s < spiralLength; s++)
+                {
+                    int neighborIdx = Unsafe.Add(ref iRef, idxBase + s);
+                    int gatherOffset = s * inputChannels;
+                    if ((uint)neighborIdx < (uint)numVertices)
+                    {
+                        int nBase = neighborIdx * inputChannels;
+                        for (int c = 0; c < inputChannels; c++)
+                            gathered[gatherOffset + c] = Unsafe.Add(ref vRef, nBase + c);
+                    }
+                    else
+                    {
+                        Array.Clear(gathered, gatherOffset, inputChannels);
+                    }
+                }
+
+                int gBase = v * outputChannels;
+                for (int oc = 0; oc < outputChannels; oc++)
+                {
+                    double grad = Unsafe.Add(ref gRef, gBase + oc);
+                    if (grad == 0.0) continue;
+                    int wBase = oc * gatheredSize;
+                    int i = 0;
+                    if (System.Numerics.Vector.IsHardwareAccelerated && gatheredSize >= vw)
+                    {
+                        var gv = new System.Numerics.Vector<double>(grad);
+                        for (; i <= gatheredSize - vw; i += vw)
+                        {
+                            var fv = new System.Numerics.Vector<double>(gathered, i);
+                            ref byte dstB = ref Unsafe.As<double, byte>(ref Unsafe.Add(ref wgRef, wBase + i));
+                            var ev = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref dstB);
+                            Unsafe.WriteUnaligned(ref dstB, ev + gv * fv);
+                        }
+                    }
+                    for (; i < gatheredSize; i++)
+                        Unsafe.Add(ref wgRef, wBase + i) += grad * gathered[i];
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(gathered);
+        }
+        return weightGrad;
+    }
+
+    private static Tensor<T> SpiralConvBackwardBiasFloat<T>(Tensor<T> outputGradient)
+    {
+        int numVertices = outputGradient._shape[0];
+        int outputChannels = outputGradient._shape[1];
+        var biasGrad = new Tensor<T>(new[] { outputChannels });
+        using var gLease = outputGradient.Lease();
+        using var bLease = biasGrad.LeaseWritable();
+        ref float gRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gLease.Span));
+        ref float bRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bLease.Span));
+        int vw = System.Numerics.Vector<float>.Count;
+        for (int v = 0; v < numVertices; v++)
+        {
+            int rowBase = v * outputChannels;
+            int oc = 0;
+            if (System.Numerics.Vector.IsHardwareAccelerated && outputChannels >= vw)
+            {
+                for (; oc <= outputChannels - vw; oc += vw)
+                {
+                    ref byte dstB = ref Unsafe.As<float, byte>(ref Unsafe.Add(ref bRef, oc));
+                    var bv = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref dstB);
+                    var gv = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref gRef, rowBase + oc)));
+                    Unsafe.WriteUnaligned(ref dstB, bv + gv);
+                }
+            }
+            for (; oc < outputChannels; oc++)
+                Unsafe.Add(ref bRef, oc) += Unsafe.Add(ref gRef, rowBase + oc);
+        }
+        return biasGrad;
+    }
+
+    private static Tensor<T> SpiralConvBackwardBiasDouble<T>(Tensor<T> outputGradient)
+    {
+        int numVertices = outputGradient._shape[0];
+        int outputChannels = outputGradient._shape[1];
+        var biasGrad = new Tensor<T>(new[] { outputChannels });
+        using var gLease = outputGradient.Lease();
+        using var bLease = biasGrad.LeaseWritable();
+        ref double gRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gLease.Span));
+        ref double bRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bLease.Span));
+        int vw = System.Numerics.Vector<double>.Count;
+        for (int v = 0; v < numVertices; v++)
+        {
+            int rowBase = v * outputChannels;
+            int oc = 0;
+            if (System.Numerics.Vector.IsHardwareAccelerated && outputChannels >= vw)
+            {
+                for (; oc <= outputChannels - vw; oc += vw)
+                {
+                    ref byte dstB = ref Unsafe.As<double, byte>(ref Unsafe.Add(ref bRef, oc));
+                    var bv = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref dstB);
+                    var gv = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(
+                        ref Unsafe.As<double, byte>(ref Unsafe.Add(ref gRef, rowBase + oc)));
+                    Unsafe.WriteUnaligned(ref dstB, bv + gv);
+                }
+            }
+            for (; oc < outputChannels; oc++)
+                Unsafe.Add(ref bRef, oc) += Unsafe.Add(ref gRef, rowBase + oc);
+        }
+        return biasGrad;
+    }
+
+    private static void BuildLaplacianCsrFloat<T>(
+        ReadOnlySpan<T> lapSpan, int numVertices,
+        out int[] rowOffsets, out int[] colIndices, out double[] values)
+    {
+        ref float lap = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(lapSpan));
+        rowOffsets = ArrayPool<int>.Shared.Rent(numVertices + 1);
+        int nnz = 0;
+        for (int v = 0; v < numVertices; v++)
+        {
+            rowOffsets[v] = nnz;
+            int rowBase = v * numVertices;
+            for (int j = 0; j < numVertices; j++)
+            {
+                double w = Unsafe.Add(ref lap, rowBase + j);
+                if (Math.Abs(w) > 1e-15) nnz++;
+            }
+        }
+        rowOffsets[numVertices] = nnz;
+        colIndices = ArrayPool<int>.Shared.Rent(nnz > 0 ? nnz : 1);
+        values = ArrayPool<double>.Shared.Rent(nnz > 0 ? nnz : 1);
+        int pos = 0;
+        for (int v = 0; v < numVertices; v++)
+        {
+            int rowBase = v * numVertices;
+            for (int j = 0; j < numVertices; j++)
+            {
+                double w = Unsafe.Add(ref lap, rowBase + j);
+                if (Math.Abs(w) > 1e-15)
+                {
+                    colIndices[pos] = j;
+                    values[pos] = w;
+                    pos++;
+                }
+            }
+        }
+    }
+
+    private static void BuildLaplacianCsrDouble<T>(
+        ReadOnlySpan<T> lapSpan, int numVertices,
+        out int[] rowOffsets, out int[] colIndices, out double[] values)
+    {
+        ref double lap = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(lapSpan));
+        rowOffsets = ArrayPool<int>.Shared.Rent(numVertices + 1);
+        int nnz = 0;
+        for (int v = 0; v < numVertices; v++)
+        {
+            rowOffsets[v] = nnz;
+            int rowBase = v * numVertices;
+            for (int j = 0; j < numVertices; j++)
+            {
+                double w = Unsafe.Add(ref lap, rowBase + j);
+                if (Math.Abs(w) > 1e-15) nnz++;
+            }
+        }
+        rowOffsets[numVertices] = nnz;
+        colIndices = ArrayPool<int>.Shared.Rent(nnz > 0 ? nnz : 1);
+        values = ArrayPool<double>.Shared.Rent(nnz > 0 ? nnz : 1);
+        int pos = 0;
+        for (int v = 0; v < numVertices; v++)
+        {
+            int rowBase = v * numVertices;
+            for (int j = 0; j < numVertices; j++)
+            {
+                double w = Unsafe.Add(ref lap, rowBase + j);
+                if (Math.Abs(w) > 1e-15)
+                {
+                    colIndices[pos] = j;
+                    values[pos] = w;
+                    pos++;
+                }
+            }
+        }
+    }
+
+    private static void SpMmCsrDouble(
+        int[] rowOffsets, int[] colIndices, double[] values,
+        double[] src, double[] dst, int numVertices, int channels)
+    {
+        Array.Clear(dst, 0, numVertices * channels);
+        for (int v = 0; v < numVertices; v++)
+        {
+            int start = rowOffsets[v], end = rowOffsets[v + 1];
+            int dstBase = v * channels;
+            for (int e = start; e < end; e++)
+            {
+                int j = colIndices[e];
+                double w = values[e];
+                int srcBase = j * channels;
+                for (int c = 0; c < channels; c++)
+                    dst[dstBase + c] += w * src[srcBase + c];
+            }
+        }
+    }
+
+    private static void ApplyTaylorDiffusionDouble(
+        int[] rowOffsets, int[] colIndices, double[] values,
+        double[] src, double[] diffused, double[] bufA, double[] bufB,
+        int numVertices, int channels, double t)
+    {
+        int total = numVertices * channels;
+        double t2 = t * t / 2.0;
+        double t3 = t * t * t / 6.0;
+        double t4 = t * t * t * t / 24.0;
+        Array.Copy(src, diffused, total);
+
+        SpMmCsrDouble(rowOffsets, colIndices, values, src, bufA, numVertices, channels);
+        for (int i = 0; i < total; i++) diffused[i] -= t * bufA[i];
+
+        SpMmCsrDouble(rowOffsets, colIndices, values, bufA, bufB, numVertices, channels);
+        for (int i = 0; i < total; i++) diffused[i] += t2 * bufB[i];
+
+        SpMmCsrDouble(rowOffsets, colIndices, values, bufB, bufA, numVertices, channels);
+        for (int i = 0; i < total; i++) diffused[i] -= t3 * bufA[i];
+
+        SpMmCsrDouble(rowOffsets, colIndices, values, bufA, bufB, numVertices, channels);
+        for (int i = 0; i < total; i++) diffused[i] += t4 * bufB[i];
+    }
+
+    private static Tensor<T> DiffusionConvFloat<T>(
+        Tensor<T> vertexFeatures, Tensor<T> laplacian, Tensor<T> weights, Tensor<T> biases, float t)
+    {
+        int numVertices = vertexFeatures._shape[0];
+        int inputChannels = vertexFeatures._shape[1];
+        int outputChannels = weights._shape[0];
+        int totalIn = numVertices * inputChannels;
+
+        using var vLease = vertexFeatures.Lease();
+        using var lLease = laplacian.Lease();
+        using var wLease = weights.Lease();
+        using var bLease = biases.Lease();
+
+        ref float vRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(vLease.Span));
+        ref float wRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wLease.Span));
+        ref float bRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bLease.Span));
+
+        BuildLaplacianCsrFloat(lLease.Span, numVertices, out var rowOff, out var colIdx, out var vals);
+        double[] srcD = ArrayPool<double>.Shared.Rent(totalIn);
+        double[] diffusedD = ArrayPool<double>.Shared.Rent(totalIn);
+        double[] bufA = ArrayPool<double>.Shared.Rent(totalIn);
+        double[] bufB = ArrayPool<double>.Shared.Rent(totalIn);
+        try
+        {
+            for (int i = 0; i < totalIn; i++) srcD[i] = Unsafe.Add(ref vRef, i);
+            ApplyTaylorDiffusionDouble(rowOff, colIdx, vals, srcD, diffusedD, bufA, bufB, numVertices, inputChannels, t);
+
+            var output = new Tensor<T>(new[] { numVertices, outputChannels });
+            using var oLease = output.LeaseWritable();
+            ref float oRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(oLease.Span));
+            for (int v = 0; v < numVertices; v++)
+            {
+                int dBase = v * inputChannels;
+                int oBase = v * outputChannels;
+                for (int oc = 0; oc < outputChannels; oc++)
+                {
+                    float sum = Unsafe.Add(ref bRef, oc);
+                    int wBase = oc * inputChannels;
+                    for (int ic = 0; ic < inputChannels; ic++)
+                        sum += (float)diffusedD[dBase + ic] * Unsafe.Add(ref wRef, wBase + ic);
+                    Unsafe.Add(ref oRef, oBase + oc) = sum;
+                }
+            }
+            return output;
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(rowOff);
+            ArrayPool<int>.Shared.Return(colIdx);
+            ArrayPool<double>.Shared.Return(vals);
+            ArrayPool<double>.Shared.Return(srcD);
+            ArrayPool<double>.Shared.Return(diffusedD);
+            ArrayPool<double>.Shared.Return(bufA);
+            ArrayPool<double>.Shared.Return(bufB);
+        }
+    }
+
+    private static Tensor<T> DiffusionConvDouble<T>(
+        Tensor<T> vertexFeatures, Tensor<T> laplacian, Tensor<T> weights, Tensor<T> biases, double t)
+    {
+        int numVertices = vertexFeatures._shape[0];
+        int inputChannels = vertexFeatures._shape[1];
+        int outputChannels = weights._shape[0];
+        int totalIn = numVertices * inputChannels;
+
+        using var vLease = vertexFeatures.Lease();
+        using var lLease = laplacian.Lease();
+        using var wLease = weights.Lease();
+        using var bLease = biases.Lease();
+
+        ref double vRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(vLease.Span));
+        ref double wRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wLease.Span));
+        ref double bRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bLease.Span));
+
+        BuildLaplacianCsrDouble(lLease.Span, numVertices, out var rowOff, out var colIdx, out var vals);
+        double[] srcD = ArrayPool<double>.Shared.Rent(totalIn);
+        double[] diffusedD = ArrayPool<double>.Shared.Rent(totalIn);
+        double[] bufA = ArrayPool<double>.Shared.Rent(totalIn);
+        double[] bufB = ArrayPool<double>.Shared.Rent(totalIn);
+        try
+        {
+            for (int i = 0; i < totalIn; i++) srcD[i] = Unsafe.Add(ref vRef, i);
+            ApplyTaylorDiffusionDouble(rowOff, colIdx, vals, srcD, diffusedD, bufA, bufB, numVertices, inputChannels, t);
+
+            var output = new Tensor<T>(new[] { numVertices, outputChannels });
+            using var oLease = output.LeaseWritable();
+            ref double oRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(oLease.Span));
+            for (int v = 0; v < numVertices; v++)
+            {
+                int dBase = v * inputChannels;
+                int oBase = v * outputChannels;
+                for (int oc = 0; oc < outputChannels; oc++)
+                {
+                    double sum = Unsafe.Add(ref bRef, oc);
+                    int wBase = oc * inputChannels;
+                    for (int ic = 0; ic < inputChannels; ic++)
+                        sum += diffusedD[dBase + ic] * Unsafe.Add(ref wRef, wBase + ic);
+                    Unsafe.Add(ref oRef, oBase + oc) = sum;
+                }
+            }
+            return output;
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(rowOff);
+            ArrayPool<int>.Shared.Return(colIdx);
+            ArrayPool<double>.Shared.Return(vals);
+            ArrayPool<double>.Shared.Return(srcD);
+            ArrayPool<double>.Shared.Return(diffusedD);
+            ArrayPool<double>.Shared.Return(bufA);
+            ArrayPool<double>.Shared.Return(bufB);
+        }
+    }
+
+    private static (Tensor<T> inputGrad, Tensor<T> weightGrad, Tensor<T> biasGrad) DiffusionConvBackwardFloat<T>(
+        Tensor<T> outputGradient, Tensor<T> vertexFeatures, Tensor<T> laplacian, Tensor<T> weights, float t)
+    {
+        int numVertices = vertexFeatures._shape[0];
+        int inputChannels = vertexFeatures._shape[1];
+        int outputChannels = outputGradient._shape[1];
+        int totalIn = numVertices * inputChannels;
+
+        using var gLease = outputGradient.Lease();
+        using var vLease = vertexFeatures.Lease();
+        using var lLease = laplacian.Lease();
+        using var wLease = weights.Lease();
+
+        ref float gRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gLease.Span));
+        ref float vRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(vLease.Span));
+        ref float wRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wLease.Span));
+
+        BuildLaplacianCsrFloat(lLease.Span, numVertices, out var rowOff, out var colIdx, out var vals);
+        double[] srcD = ArrayPool<double>.Shared.Rent(totalIn);
+        double[] diffusedD = ArrayPool<double>.Shared.Rent(totalIn);
+        double[] bufA = ArrayPool<double>.Shared.Rent(totalIn);
+        double[] bufB = ArrayPool<double>.Shared.Rent(totalIn);
+        try
+        {
+            for (int i = 0; i < totalIn; i++) srcD[i] = Unsafe.Add(ref vRef, i);
+            ApplyTaylorDiffusionDouble(rowOff, colIdx, vals, srcD, diffusedD, bufA, bufB, numVertices, inputChannels, t);
+
+            var biasGrad = new Tensor<T>(new[] { outputChannels });
+            var weightGrad = new Tensor<T>(new[] { outputChannels, inputChannels });
+            var inputGrad = new Tensor<T>(new[] { numVertices, inputChannels });
+            using var bgLease = biasGrad.LeaseWritable();
+            using var wgLease = weightGrad.LeaseWritable();
+            using var igLease = inputGrad.LeaseWritable();
+            ref float bgRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bgLease.Span));
+            ref float wgRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wgLease.Span));
+            ref float igRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(igLease.Span));
+
+            for (int v = 0; v < numVertices; v++)
+            {
+                int gBase = v * outputChannels;
+                int dBase = v * inputChannels;
+                for (int oc = 0; oc < outputChannels; oc++)
+                {
+                    float g = Unsafe.Add(ref gRef, gBase + oc);
+                    Unsafe.Add(ref bgRef, oc) += g;
+                    int wgBase = oc * inputChannels;
+                    for (int ic = 0; ic < inputChannels; ic++)
+                        Unsafe.Add(ref wgRef, wgBase + ic) += g * (float)diffusedD[dBase + ic];
+                }
+            }
+
+            Array.Clear(srcD, 0, totalIn);
+            for (int v = 0; v < numVertices; v++)
+            {
+                int gBase = v * outputChannels;
+                int lBase = v * inputChannels;
+                for (int oc = 0; oc < outputChannels; oc++)
+                {
+                    double g = Unsafe.Add(ref gRef, gBase + oc);
+                    int wBase = oc * inputChannels;
+                    for (int ic = 0; ic < inputChannels; ic++)
+                        srcD[lBase + ic] += g * Unsafe.Add(ref wRef, wBase + ic);
+                }
+            }
+
+            ApplyTaylorDiffusionDouble(rowOff, colIdx, vals, srcD, diffusedD, bufA, bufB, numVertices, inputChannels, t);
+            for (int i = 0; i < totalIn; i++) Unsafe.Add(ref igRef, i) = (float)diffusedD[i];
+            return (inputGrad, weightGrad, biasGrad);
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(rowOff);
+            ArrayPool<int>.Shared.Return(colIdx);
+            ArrayPool<double>.Shared.Return(vals);
+            ArrayPool<double>.Shared.Return(srcD);
+            ArrayPool<double>.Shared.Return(diffusedD);
+            ArrayPool<double>.Shared.Return(bufA);
+            ArrayPool<double>.Shared.Return(bufB);
+        }
+    }
+
+    private static (Tensor<T> inputGrad, Tensor<T> weightGrad, Tensor<T> biasGrad) DiffusionConvBackwardDouble<T>(
+        Tensor<T> outputGradient, Tensor<T> vertexFeatures, Tensor<T> laplacian, Tensor<T> weights, double t)
+    {
+        int numVertices = vertexFeatures._shape[0];
+        int inputChannels = vertexFeatures._shape[1];
+        int outputChannels = outputGradient._shape[1];
+        int totalIn = numVertices * inputChannels;
+
+        using var gLease = outputGradient.Lease();
+        using var vLease = vertexFeatures.Lease();
+        using var lLease = laplacian.Lease();
+        using var wLease = weights.Lease();
+
+        ref double gRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gLease.Span));
+        ref double vRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(vLease.Span));
+        ref double wRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wLease.Span));
+
+        BuildLaplacianCsrDouble(lLease.Span, numVertices, out var rowOff, out var colIdx, out var vals);
+        double[] srcD = ArrayPool<double>.Shared.Rent(totalIn);
+        double[] diffusedD = ArrayPool<double>.Shared.Rent(totalIn);
+        double[] bufA = ArrayPool<double>.Shared.Rent(totalIn);
+        double[] bufB = ArrayPool<double>.Shared.Rent(totalIn);
+        try
+        {
+            for (int i = 0; i < totalIn; i++) srcD[i] = Unsafe.Add(ref vRef, i);
+            ApplyTaylorDiffusionDouble(rowOff, colIdx, vals, srcD, diffusedD, bufA, bufB, numVertices, inputChannels, t);
+
+            var biasGrad = new Tensor<T>(new[] { outputChannels });
+            var weightGrad = new Tensor<T>(new[] { outputChannels, inputChannels });
+            var inputGrad = new Tensor<T>(new[] { numVertices, inputChannels });
+            using var bgLease = biasGrad.LeaseWritable();
+            using var wgLease = weightGrad.LeaseWritable();
+            using var igLease = inputGrad.LeaseWritable();
+            ref double bgRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bgLease.Span));
+            ref double wgRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wgLease.Span));
+            ref double igRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(igLease.Span));
+
+            for (int v = 0; v < numVertices; v++)
+            {
+                int gBase = v * outputChannels;
+                int dBase = v * inputChannels;
+                for (int oc = 0; oc < outputChannels; oc++)
+                {
+                    double g = Unsafe.Add(ref gRef, gBase + oc);
+                    Unsafe.Add(ref bgRef, oc) += g;
+                    int wgBase = oc * inputChannels;
+                    for (int ic = 0; ic < inputChannels; ic++)
+                        Unsafe.Add(ref wgRef, wgBase + ic) += g * diffusedD[dBase + ic];
+                }
+            }
+
+            Array.Clear(srcD, 0, totalIn);
+            for (int v = 0; v < numVertices; v++)
+            {
+                int gBase = v * outputChannels;
+                int lBase = v * inputChannels;
+                for (int oc = 0; oc < outputChannels; oc++)
+                {
+                    double g = Unsafe.Add(ref gRef, gBase + oc);
+                    int wBase = oc * inputChannels;
+                    for (int ic = 0; ic < inputChannels; ic++)
+                        srcD[lBase + ic] += g * Unsafe.Add(ref wRef, wBase + ic);
+                }
+            }
+
+            ApplyTaylorDiffusionDouble(rowOff, colIdx, vals, srcD, diffusedD, bufA, bufB, numVertices, inputChannels, t);
+            for (int i = 0; i < totalIn; i++) Unsafe.Add(ref igRef, i) = diffusedD[i];
+            return (inputGrad, weightGrad, biasGrad);
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(rowOff);
+            ArrayPool<int>.Shared.Return(colIdx);
+            ArrayPool<double>.Shared.Return(vals);
+            ArrayPool<double>.Shared.Return(srcD);
+            ArrayPool<double>.Shared.Return(diffusedD);
+            ArrayPool<double>.Shared.Return(bufA);
+            ArrayPool<double>.Shared.Return(bufB);
+        }
     }
 
     #endregion

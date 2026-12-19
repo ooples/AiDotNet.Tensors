@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
@@ -370,6 +373,11 @@ public partial class SparseTensor<T> : Tensor<T>
         if (dense.Rank != 2)
             throw new ArgumentException("SparseTensor only supports rank-2 tensors.", nameof(dense));
 
+        if (typeof(T) == typeof(float))
+            return FromDenseFloat(dense, Unsafe.As<T, float>(ref tolerance));
+        if (typeof(T) == typeof(double))
+            return FromDenseDouble(dense, Unsafe.As<T, double>(ref tolerance));
+
         var ops = MathHelper.GetNumericOperations<T>();
         var rowIndices = new List<int>();
         var colIndices = new List<int>();
@@ -631,7 +639,7 @@ public partial class SparseTensor<T> : Tensor<T>
             return this;
 
         var coo = ToCoo().Coalesce();
-        var cooValues = coo.DataVector.ToArray();
+        var cooValues = coo.DataVector.AsSpan();
         int nnz = cooValues.Length;
         var rowPointers = new int[Rows + 1];
         for (int i = 0; i < nnz; i++)
@@ -641,13 +649,21 @@ public partial class SparseTensor<T> : Tensor<T>
 
         var columnIndices = new int[nnz];
         var values = new T[nnz];
-        var offsets = (int[])rowPointers.Clone();
-        for (int i = 0; i < nnz; i++)
+        int[] offsets = ArrayPool<int>.Shared.Rent(Rows + 1);
+        try
         {
-            int row = coo.RowIndices[i];
-            int dest = offsets[row]++;
-            columnIndices[dest] = coo.ColumnIndices[i];
-            values[dest] = cooValues[i];
+            Array.Copy(rowPointers, offsets, Rows + 1);
+            for (int i = 0; i < nnz; i++)
+            {
+                int row = coo.RowIndices[i];
+                int dest = offsets[row]++;
+                columnIndices[dest] = coo.ColumnIndices[i];
+                values[dest] = cooValues[i];
+            }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(offsets);
         }
 
         return FromCsr(Rows, Columns, rowPointers, columnIndices, values);
@@ -662,7 +678,7 @@ public partial class SparseTensor<T> : Tensor<T>
             return this;
 
         var coo = ToCoo().Coalesce();
-        var cooValues = coo.DataVector.ToArray();
+        var cooValues = coo.DataVector.AsSpan();
         int nnz = cooValues.Length;
         var columnPointers = new int[Columns + 1];
         for (int i = 0; i < nnz; i++)
@@ -672,13 +688,21 @@ public partial class SparseTensor<T> : Tensor<T>
 
         var rowIndices = new int[nnz];
         var values = new T[nnz];
-        var offsets = (int[])columnPointers.Clone();
-        for (int i = 0; i < nnz; i++)
+        int[] offsets = ArrayPool<int>.Shared.Rent(Columns + 1);
+        try
         {
-            int col = coo.ColumnIndices[i];
-            int dest = offsets[col]++;
-            rowIndices[dest] = coo.RowIndices[i];
-            values[dest] = cooValues[i];
+            Array.Copy(columnPointers, offsets, Columns + 1);
+            for (int i = 0; i < nnz; i++)
+            {
+                int col = coo.ColumnIndices[i];
+                int dest = offsets[col]++;
+                rowIndices[dest] = coo.RowIndices[i];
+                values[dest] = cooValues[i];
+            }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(offsets);
         }
 
         return FromCsc(Rows, Columns, columnPointers, rowIndices, values);
@@ -689,6 +713,9 @@ public partial class SparseTensor<T> : Tensor<T>
     /// </summary>
     public SparseTensor<T> Coalesce()
     {
+        if (typeof(T) == typeof(float)) return CoalesceFloat();
+        if (typeof(T) == typeof(double)) return CoalesceDouble();
+
         var coo = ToCoo();
         var cooValues = coo.DataVector.ToArray();
         int nnz = cooValues.Length;
@@ -773,9 +800,12 @@ public partial class SparseTensor<T> : Tensor<T>
     /// </summary>
     public Tensor<T> ToDense()
     {
-        var ops = MathHelper.GetNumericOperations<T>();
         var dense = new Tensor<T>(new[] { Rows, Columns });
         if (NonZeroCount == 0) return dense;
+        if (typeof(T) == typeof(float)) { ToDenseFloat(dense); return dense; }
+        if (typeof(T) == typeof(double)) { ToDenseDouble(dense); return dense; }
+
+        var ops = MathHelper.GetNumericOperations<T>();
 
         if (Format == SparseStorageFormat.Bsr)
         {
@@ -916,4 +946,373 @@ public partial class SparseTensor<T> : Tensor<T>
     /// <inheritdoc />
     protected override TensorBase<TResult> CreateInstance<TResult>(params int[] shape) =>
         new Tensor<TResult>(shape);
+
+    private static SparseTensor<T> FromDenseFloat(Tensor<T> dense, float tolerance)
+    {
+        int rows = dense._shape[0], cols = dense._shape[1];
+        using var lease = dense.Lease();
+        ref float src = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(lease.Span));
+        int nnz = 0;
+        int total = rows * cols;
+        for (int idx = 0; idx < total; idx++)
+        {
+            float v = Unsafe.Add(ref src, idx);
+            if (Math.Abs(v) > tolerance) nnz++;
+        }
+        var rowIndices = new int[nnz];
+        var colIndices = new int[nnz];
+        var values = new float[nnz];
+        int pos = 0;
+        for (int i = 0; i < rows; i++)
+        {
+            int rowBase = i * cols;
+            for (int j = 0; j < cols; j++)
+            {
+                float v = Unsafe.Add(ref src, rowBase + j);
+                if (Math.Abs(v) > tolerance)
+                {
+                    rowIndices[pos] = i;
+                    colIndices[pos] = j;
+                    values[pos] = v;
+                    pos++;
+                }
+            }
+        }
+        return new SparseTensor<T>(rows, cols, rowIndices, colIndices, (T[])(object)values);
+    }
+
+    private static SparseTensor<T> FromDenseDouble(Tensor<T> dense, double tolerance)
+    {
+        int rows = dense._shape[0], cols = dense._shape[1];
+        using var lease = dense.Lease();
+        ref double src = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(lease.Span));
+        int nnz = 0;
+        int total = rows * cols;
+        for (int idx = 0; idx < total; idx++)
+        {
+            double v = Unsafe.Add(ref src, idx);
+            if (Math.Abs(v) > tolerance) nnz++;
+        }
+        var rowIndices = new int[nnz];
+        var colIndices = new int[nnz];
+        var values = new double[nnz];
+        int pos = 0;
+        for (int i = 0; i < rows; i++)
+        {
+            int rowBase = i * cols;
+            for (int j = 0; j < cols; j++)
+            {
+                double v = Unsafe.Add(ref src, rowBase + j);
+                if (Math.Abs(v) > tolerance)
+                {
+                    rowIndices[pos] = i;
+                    colIndices[pos] = j;
+                    values[pos] = v;
+                    pos++;
+                }
+            }
+        }
+        return new SparseTensor<T>(rows, cols, rowIndices, colIndices, (T[])(object)values);
+    }
+
+    private SparseTensor<T> CoalesceFloat()
+    {
+        var coo = ToCoo();
+        var srcSpan = coo.DataVector.AsSpan();
+        int nnz = srcSpan.Length;
+        if (nnz == 0) return coo;
+        ref float srcRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcSpan));
+
+        long[] keys = ArrayPool<long>.Shared.Rent(nnz);
+        int[] perm = ArrayPool<int>.Shared.Rent(nnz);
+        try
+        {
+            for (int i = 0; i < nnz; i++)
+            {
+                keys[i] = ((long)coo.RowIndices[i] << 32) | (uint)coo.ColumnIndices[i];
+                perm[i] = i;
+            }
+            Array.Sort(keys, perm, 0, nnz);
+
+            // Pass 1: count unique non-zero entries
+            int outCount = 0;
+            long curKey = keys[0];
+            float curVal = Unsafe.Add(ref srcRef, perm[0]);
+            for (int i = 1; i < nnz; i++)
+            {
+                long k = keys[i];
+                float v = Unsafe.Add(ref srcRef, perm[i]);
+                if (k == curKey) curVal += v;
+                else
+                {
+                    if (curVal != 0f) outCount++;
+                    curKey = k;
+                    curVal = v;
+                }
+            }
+            if (curVal != 0f) outCount++;
+
+            var rowIdx = new int[outCount];
+            var colIdx = new int[outCount];
+            var vals = new float[outCount];
+            int pos = 0;
+            curKey = keys[0];
+            curVal = Unsafe.Add(ref srcRef, perm[0]);
+            for (int i = 1; i < nnz; i++)
+            {
+                long k = keys[i];
+                float v = Unsafe.Add(ref srcRef, perm[i]);
+                if (k == curKey) curVal += v;
+                else
+                {
+                    if (curVal != 0f)
+                    {
+                        rowIdx[pos] = (int)(curKey >> 32);
+                        colIdx[pos] = (int)(uint)curKey;
+                        vals[pos] = curVal;
+                        pos++;
+                    }
+                    curKey = k;
+                    curVal = v;
+                }
+            }
+            if (curVal != 0f)
+            {
+                rowIdx[pos] = (int)(curKey >> 32);
+                colIdx[pos] = (int)(uint)curKey;
+                vals[pos] = curVal;
+            }
+            return new SparseTensor<T>(Rows, Columns, rowIdx, colIdx, (T[])(object)vals);
+        }
+        finally
+        {
+            ArrayPool<long>.Shared.Return(keys);
+            ArrayPool<int>.Shared.Return(perm);
+        }
+    }
+
+    private SparseTensor<T> CoalesceDouble()
+    {
+        var coo = ToCoo();
+        var srcSpan = coo.DataVector.AsSpan();
+        int nnz = srcSpan.Length;
+        if (nnz == 0) return coo;
+        ref double srcRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcSpan));
+
+        long[] keys = ArrayPool<long>.Shared.Rent(nnz);
+        int[] perm = ArrayPool<int>.Shared.Rent(nnz);
+        try
+        {
+            for (int i = 0; i < nnz; i++)
+            {
+                keys[i] = ((long)coo.RowIndices[i] << 32) | (uint)coo.ColumnIndices[i];
+                perm[i] = i;
+            }
+            Array.Sort(keys, perm, 0, nnz);
+
+            int outCount = 0;
+            long curKey = keys[0];
+            double curVal = Unsafe.Add(ref srcRef, perm[0]);
+            for (int i = 1; i < nnz; i++)
+            {
+                long k = keys[i];
+                double v = Unsafe.Add(ref srcRef, perm[i]);
+                if (k == curKey) curVal += v;
+                else
+                {
+                    if (curVal != 0.0) outCount++;
+                    curKey = k;
+                    curVal = v;
+                }
+            }
+            if (curVal != 0.0) outCount++;
+
+            var rowIdx = new int[outCount];
+            var colIdx = new int[outCount];
+            var vals = new double[outCount];
+            int pos = 0;
+            curKey = keys[0];
+            curVal = Unsafe.Add(ref srcRef, perm[0]);
+            for (int i = 1; i < nnz; i++)
+            {
+                long k = keys[i];
+                double v = Unsafe.Add(ref srcRef, perm[i]);
+                if (k == curKey) curVal += v;
+                else
+                {
+                    if (curVal != 0.0)
+                    {
+                        rowIdx[pos] = (int)(curKey >> 32);
+                        colIdx[pos] = (int)(uint)curKey;
+                        vals[pos] = curVal;
+                        pos++;
+                    }
+                    curKey = k;
+                    curVal = v;
+                }
+            }
+            if (curVal != 0.0)
+            {
+                rowIdx[pos] = (int)(curKey >> 32);
+                colIdx[pos] = (int)(uint)curKey;
+                vals[pos] = curVal;
+            }
+            return new SparseTensor<T>(Rows, Columns, rowIdx, colIdx, (T[])(object)vals);
+        }
+        finally
+        {
+            ArrayPool<long>.Shared.Return(keys);
+            ArrayPool<int>.Shared.Return(perm);
+        }
+    }
+
+    private void ToDenseFloat(Tensor<T> dense)
+    {
+        using var dstLease = dense.LeaseWritable();
+        ref float dst = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstLease.Span));
+        var srcSpan = DataVector.AsSpan();
+        ref float src = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcSpan));
+        int cols = Columns;
+
+        if (Format == SparseStorageFormat.Csr)
+        {
+            for (int r = 0; r < Rows; r++)
+            {
+                int rowBase = r * cols;
+                int start = RowPointers[r], end = RowPointers[r + 1];
+                for (int p = start; p < end; p++)
+                    Unsafe.Add(ref dst, rowBase + ColumnIndices[p]) += Unsafe.Add(ref src, p);
+            }
+            return;
+        }
+        if (Format == SparseStorageFormat.Csc)
+        {
+            for (int c = 0; c < cols; c++)
+            {
+                int start = ColumnPointers[c], end = ColumnPointers[c + 1];
+                for (int p = start; p < end; p++)
+                    Unsafe.Add(ref dst, RowIndices[p] * cols + c) += Unsafe.Add(ref src, p);
+            }
+            return;
+        }
+        if (Format == SparseStorageFormat.Coo)
+        {
+            int nnz = srcSpan.Length;
+            for (int i = 0; i < nnz; i++)
+                Unsafe.Add(ref dst, RowIndices[i] * cols + ColumnIndices[i]) += Unsafe.Add(ref src, i);
+            return;
+        }
+        if (Format == SparseStorageFormat.Bsr)
+        {
+            int br = BlockRowSize, bc = BlockColSize, blockSize = br * bc;
+            int blockRows = Rows / br;
+            for (int br_i = 0; br_i < blockRows; br_i++)
+                for (int p = RowPointers[br_i]; p < RowPointers[br_i + 1]; p++)
+                {
+                    int cBase = ColumnIndices[p] * bc;
+                    int valOff = p * blockSize;
+                    for (int i = 0; i < br; i++)
+                    {
+                        int dstRow = (br_i * br + i) * cols + cBase;
+                        int srcRow = valOff + i * bc;
+                        for (int j = 0; j < bc; j++)
+                            Unsafe.Add(ref dst, dstRow + j) += Unsafe.Add(ref src, srcRow + j);
+                    }
+                }
+            return;
+        }
+        if (Format == SparseStorageFormat.Bsc)
+        {
+            int br = BlockRowSize, bc = BlockColSize, blockSize = br * bc;
+            int blockCols = cols / bc;
+            for (int bc_j = 0; bc_j < blockCols; bc_j++)
+                for (int p = ColumnPointers[bc_j]; p < ColumnPointers[bc_j + 1]; p++)
+                {
+                    int rBase = RowIndices[p] * br;
+                    int valOff = p * blockSize;
+                    for (int i = 0; i < br; i++)
+                    {
+                        int dstRow = (rBase + i) * cols + bc_j * bc;
+                        int srcRow = valOff + i * bc;
+                        for (int j = 0; j < bc; j++)
+                            Unsafe.Add(ref dst, dstRow + j) += Unsafe.Add(ref src, srcRow + j);
+                    }
+                }
+        }
+    }
+
+    private void ToDenseDouble(Tensor<T> dense)
+    {
+        using var dstLease = dense.LeaseWritable();
+        ref double dst = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstLease.Span));
+        var srcSpan = DataVector.AsSpan();
+        ref double src = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcSpan));
+        int cols = Columns;
+
+        if (Format == SparseStorageFormat.Csr)
+        {
+            for (int r = 0; r < Rows; r++)
+            {
+                int rowBase = r * cols;
+                int start = RowPointers[r], end = RowPointers[r + 1];
+                for (int p = start; p < end; p++)
+                    Unsafe.Add(ref dst, rowBase + ColumnIndices[p]) += Unsafe.Add(ref src, p);
+            }
+            return;
+        }
+        if (Format == SparseStorageFormat.Csc)
+        {
+            for (int c = 0; c < cols; c++)
+            {
+                int start = ColumnPointers[c], end = ColumnPointers[c + 1];
+                for (int p = start; p < end; p++)
+                    Unsafe.Add(ref dst, RowIndices[p] * cols + c) += Unsafe.Add(ref src, p);
+            }
+            return;
+        }
+        if (Format == SparseStorageFormat.Coo)
+        {
+            int nnz = srcSpan.Length;
+            for (int i = 0; i < nnz; i++)
+                Unsafe.Add(ref dst, RowIndices[i] * cols + ColumnIndices[i]) += Unsafe.Add(ref src, i);
+            return;
+        }
+        if (Format == SparseStorageFormat.Bsr)
+        {
+            int br = BlockRowSize, bc = BlockColSize, blockSize = br * bc;
+            int blockRows = Rows / br;
+            for (int br_i = 0; br_i < blockRows; br_i++)
+                for (int p = RowPointers[br_i]; p < RowPointers[br_i + 1]; p++)
+                {
+                    int cBase = ColumnIndices[p] * bc;
+                    int valOff = p * blockSize;
+                    for (int i = 0; i < br; i++)
+                    {
+                        int dstRow = (br_i * br + i) * cols + cBase;
+                        int srcRow = valOff + i * bc;
+                        for (int j = 0; j < bc; j++)
+                            Unsafe.Add(ref dst, dstRow + j) += Unsafe.Add(ref src, srcRow + j);
+                    }
+                }
+            return;
+        }
+        if (Format == SparseStorageFormat.Bsc)
+        {
+            int br = BlockRowSize, bc = BlockColSize, blockSize = br * bc;
+            int blockCols = cols / bc;
+            for (int bc_j = 0; bc_j < blockCols; bc_j++)
+                for (int p = ColumnPointers[bc_j]; p < ColumnPointers[bc_j + 1]; p++)
+                {
+                    int rBase = RowIndices[p] * br;
+                    int valOff = p * blockSize;
+                    for (int i = 0; i < br; i++)
+                    {
+                        int dstRow = (rBase + i) * cols + bc_j * bc;
+                        int srcRow = valOff + i * bc;
+                        for (int j = 0; j < bc; j++)
+                            Unsafe.Add(ref dst, dstRow + j) += Unsafe.Add(ref src, srcRow + j);
+                    }
+                }
+        }
+    }
 }

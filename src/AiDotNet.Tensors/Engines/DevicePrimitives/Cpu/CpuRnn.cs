@@ -1,6 +1,9 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -546,6 +549,22 @@ public sealed class CpuRnn : IDeviceRnn
         T[]? gatesCache, int gateOff,
         T[]? rawCellCache, int rawOff)
     {
+        if (typeof(T) == typeof(float))
+        {
+            StepLstmFloat(input, inOff, (float[])(object)hPrev, (float[])(object)cPrev,
+                wIh, wHh, bIh, bHh, wHr, B, H, P, inputFeat,
+                (float[])(object)output, t, gatesCache is null ? null : (float[])(object)gatesCache, gateOff,
+                rawCellCache is null ? null : (float[])(object)rawCellCache, rawOff);
+            return;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            StepLstmDouble(input, inOff, (double[])(object)hPrev, (double[])(object)cPrev,
+                wIh, wHh, bIh, bHh, wHr, B, H, P, inputFeat,
+                (double[])(object)output, t, gatesCache is null ? null : (double[])(object)gatesCache, gateOff,
+                rawCellCache is null ? null : (double[])(object)rawCellCache, rawOff);
+            return;
+        }
         var ops = MathHelper.GetNumericOperations<T>();
         const int G = 4;
         int F = P > 0 ? P : H;
@@ -621,6 +640,20 @@ public sealed class CpuRnn : IDeviceRnn
         T[] output, int t,
         T[]? gatesCache, int gateOff)
     {
+        if (typeof(T) == typeof(float))
+        {
+            StepGruFloat(input, inOff, (float[])(object)hPrev, wIh, wHh, bIh, bHh,
+                B, H, inputFeat, (float[])(object)output, t,
+                gatesCache is null ? null : (float[])(object)gatesCache, gateOff);
+            return;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            StepGruDouble(input, inOff, (double[])(object)hPrev, wIh, wHh, bIh, bHh,
+                B, H, inputFeat, (double[])(object)output, t,
+                gatesCache is null ? null : (double[])(object)gatesCache, gateOff);
+            return;
+        }
         var ops = MathHelper.GetNumericOperations<T>();
         const int G = 3;
         var hNew = new T[B * H];
@@ -682,6 +715,20 @@ public sealed class CpuRnn : IDeviceRnn
         T[] output, int t, bool useTanh,
         T[]? gatesCache, int gateOff)
     {
+        if (typeof(T) == typeof(float))
+        {
+            StepPlainFloat(input, inOff, (float[])(object)hPrev, wIh, wHh, bIh, bHh,
+                B, H, inputFeat, (float[])(object)output, t, useTanh,
+                gatesCache is null ? null : (float[])(object)gatesCache, gateOff);
+            return;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            StepPlainDouble(input, inOff, (double[])(object)hPrev, wIh, wHh, bIh, bHh,
+                B, H, inputFeat, (double[])(object)output, t, useTanh,
+                gatesCache is null ? null : (double[])(object)gatesCache, gateOff);
+            return;
+        }
         var ops = MathHelper.GetNumericOperations<T>();
         var hNew = new T[B * H];
         for (int b = 0; b < B; b++)
@@ -908,6 +955,26 @@ public sealed class CpuRnn : IDeviceRnn
         Span<T> dWIh, Span<T> dWHh, Span<T> dBIh, Span<T> dBHh, Span<T> dWHr,
         T[] dInputAccum)
     {
+        if (typeof(T) == typeof(float))
+        {
+            StepLstmBackwardFloat((float[])(object)layerInput, t, inputFeat,
+                (float[])(object)allH, hPrevOff, (float[])(object)allC, cPrevOff, cCurOff,
+                (float[])(object)gates, gateOff, rawCellOutputs is null ? null : (float[])(object)rawCellOutputs, rawOff,
+                wIh, wHh, wHr, B, H, P, F,
+                (float[])(object)dH, (float[])(object)dC,
+                dWIh, dWHh, dBIh, dBHh, dWHr, (float[])(object)dInputAccum);
+            return;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            StepLstmBackwardDouble((double[])(object)layerInput, t, inputFeat,
+                (double[])(object)allH, hPrevOff, (double[])(object)allC, cPrevOff, cCurOff,
+                (double[])(object)gates, gateOff, rawCellOutputs is null ? null : (double[])(object)rawCellOutputs, rawOff,
+                wIh, wHh, wHr, B, H, P, F,
+                (double[])(object)dH, (double[])(object)dC,
+                dWIh, dWHh, dBIh, dBHh, dWHr, (double[])(object)dInputAccum);
+            return;
+        }
         var ops = MathHelper.GetNumericOperations<T>();
         const int G = 4;
 
@@ -1014,6 +1081,22 @@ public sealed class CpuRnn : IDeviceRnn
         Span<T> dWIh, Span<T> dWHh, Span<T> dBIh, Span<T> dBHh,
         T[] dInputAccum)
     {
+        if (typeof(T) == typeof(float))
+        {
+            StepGruBackwardFloat((float[])(object)layerInput, t, inputFeat,
+                (float[])(object)allH, hPrevOff, (float[])(object)gates, gateOff,
+                wIh, wHh, bHh, B, H, (float[])(object)dH,
+                dWIh, dWHh, dBIh, dBHh, (float[])(object)dInputAccum);
+            return;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            StepGruBackwardDouble((double[])(object)layerInput, t, inputFeat,
+                (double[])(object)allH, hPrevOff, (double[])(object)gates, gateOff,
+                wIh, wHh, bHh, B, H, (double[])(object)dH,
+                dWIh, dWHh, dBIh, dBHh, (double[])(object)dInputAccum);
+            return;
+        }
         var ops = MathHelper.GetNumericOperations<T>();
         const int G = 3;
         var dHPrev = new double[B * H];
@@ -1142,5 +1225,782 @@ public sealed class CpuRnn : IDeviceRnn
             }
         }
         for (int i = 0; i < dH.Length; i++) dH[i] = ops.FromDouble(dHPrev[i]);
+    }
+
+    private static void StepLstmFloat<T>(
+        ReadOnlySpan<T> input, int inOff, float[] hPrev, float[] cPrev,
+        ReadOnlySpan<T> wIh, ReadOnlySpan<T> wHh, ReadOnlySpan<T> bIh, ReadOnlySpan<T> bHh, ReadOnlySpan<T> wHr,
+        int B, int H, int P, int inputFeat,
+        float[] output, int t, float[]? gatesCache, int gateOff, float[]? rawCellCache, int rawOff)
+    {
+        const int G = 4;
+        int F = P > 0 ? P : H;
+        ref float inRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(input));
+        ref float wIhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wIh));
+        ref float wHhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wHh));
+        ref float bIhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bIh));
+        ref float bHhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bHh));
+        ref float wHrRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wHr));
+
+        double[] preAct = ArrayPool<double>.Shared.Rent(B * G * H);
+        double[] hFull = ArrayPool<double>.Shared.Rent(B * H);
+        try
+        {
+            for (int b = 0; b < B; b++)
+            {
+                int xBase = inOff + b * inputFeat;
+                int hBase = b * F;
+                for (int g = 0; g < G; g++)
+                {
+                    for (int j = 0; j < H; j++)
+                    {
+                        int gj = g * H + j;
+                        double acc = (double)Unsafe.Add(ref bIhRef, gj) + (double)Unsafe.Add(ref bHhRef, gj);
+                        int ihRow = gj * inputFeat;
+                        for (int i = 0; i < inputFeat; i++)
+                            acc += (double)Unsafe.Add(ref wIhRef, ihRow + i) * Unsafe.Add(ref inRef, xBase + i);
+                        int hhRow = gj * F;
+                        for (int i = 0; i < F; i++)
+                            acc += (double)Unsafe.Add(ref wHhRef, hhRow + i) * hPrev[hBase + i];
+                        preAct[(b * G + g) * H + j] = acc;
+                    }
+                }
+                for (int j = 0; j < H; j++)
+                {
+                    double iG = Sigmoid(preAct[(b * G + 0) * H + j]);
+                    double fG = Sigmoid(preAct[(b * G + 1) * H + j]);
+                    double gG = Math.Tanh(preAct[(b * G + 2) * H + j]);
+                    double oG = Sigmoid(preAct[(b * G + 3) * H + j]);
+                    double c = fG * cPrev[b * H + j] + iG * gG;
+                    double h = oG * Math.Tanh(c);
+                    cPrev[b * H + j] = (float)c;
+                    hFull[b * H + j] = h;
+                }
+                if (P > 0)
+                {
+                    int outBase = (t * B + b) * P;
+                    for (int p = 0; p < P; p++)
+                    {
+                        double acc = 0.0;
+                        int row = p * H;
+                        for (int i = 0; i < H; i++) acc += Unsafe.Add(ref wHrRef, row + i) * hFull[b * H + i];
+                        float v = (float)acc;
+                        hPrev[b * P + p] = v;
+                        output[outBase + p] = v;
+                    }
+                }
+                else
+                {
+                    int outBase = (t * B + b) * H;
+                    for (int j = 0; j < H; j++)
+                    {
+                        float v = (float)hFull[b * H + j];
+                        hPrev[b * H + j] = v;
+                        output[outBase + j] = v;
+                    }
+                }
+            }
+            if (gatesCache is not null)
+                for (int i = 0; i < B * G * H; i++) gatesCache[gateOff + i] = (float)preAct[i];
+            if (rawCellCache is not null)
+                for (int i = 0; i < B * H; i++) rawCellCache[rawOff + i] = (float)hFull[i];
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(preAct);
+            ArrayPool<double>.Shared.Return(hFull);
+        }
+    }
+
+    private static void StepLstmDouble<T>(
+        ReadOnlySpan<T> input, int inOff, double[] hPrev, double[] cPrev,
+        ReadOnlySpan<T> wIh, ReadOnlySpan<T> wHh, ReadOnlySpan<T> bIh, ReadOnlySpan<T> bHh, ReadOnlySpan<T> wHr,
+        int B, int H, int P, int inputFeat,
+        double[] output, int t, double[]? gatesCache, int gateOff, double[]? rawCellCache, int rawOff)
+    {
+        const int G = 4;
+        int F = P > 0 ? P : H;
+        ref double inRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(input));
+        ref double wIhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wIh));
+        ref double wHhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wHh));
+        ref double bIhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bIh));
+        ref double bHhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bHh));
+        ref double wHrRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wHr));
+
+        double[] preAct = ArrayPool<double>.Shared.Rent(B * G * H);
+        double[] hFull = ArrayPool<double>.Shared.Rent(B * H);
+        try
+        {
+            for (int b = 0; b < B; b++)
+            {
+                int xBase = inOff + b * inputFeat;
+                int hBase = b * F;
+                for (int g = 0; g < G; g++)
+                {
+                    for (int j = 0; j < H; j++)
+                    {
+                        int gj = g * H + j;
+                        double acc = Unsafe.Add(ref bIhRef, gj) + Unsafe.Add(ref bHhRef, gj);
+                        int ihRow = gj * inputFeat;
+                        for (int i = 0; i < inputFeat; i++)
+                            acc += Unsafe.Add(ref wIhRef, ihRow + i) * Unsafe.Add(ref inRef, xBase + i);
+                        int hhRow = gj * F;
+                        for (int i = 0; i < F; i++)
+                            acc += Unsafe.Add(ref wHhRef, hhRow + i) * hPrev[hBase + i];
+                        preAct[(b * G + g) * H + j] = acc;
+                    }
+                }
+                for (int j = 0; j < H; j++)
+                {
+                    double iG = Sigmoid(preAct[(b * G + 0) * H + j]);
+                    double fG = Sigmoid(preAct[(b * G + 1) * H + j]);
+                    double gG = Math.Tanh(preAct[(b * G + 2) * H + j]);
+                    double oG = Sigmoid(preAct[(b * G + 3) * H + j]);
+                    double c = fG * cPrev[b * H + j] + iG * gG;
+                    double h = oG * Math.Tanh(c);
+                    cPrev[b * H + j] = c;
+                    hFull[b * H + j] = h;
+                }
+                if (P > 0)
+                {
+                    int outBase = (t * B + b) * P;
+                    for (int p = 0; p < P; p++)
+                    {
+                        double acc = 0.0;
+                        int row = p * H;
+                        for (int i = 0; i < H; i++) acc += Unsafe.Add(ref wHrRef, row + i) * hFull[b * H + i];
+                        hPrev[b * P + p] = acc;
+                        output[outBase + p] = acc;
+                    }
+                }
+                else
+                {
+                    int outBase = (t * B + b) * H;
+                    for (int j = 0; j < H; j++)
+                    {
+                        double v = hFull[b * H + j];
+                        hPrev[b * H + j] = v;
+                        output[outBase + j] = v;
+                    }
+                }
+            }
+            if (gatesCache is not null)
+                Array.Copy(preAct, 0, gatesCache, gateOff, B * G * H);
+            if (rawCellCache is not null)
+                Array.Copy(hFull, 0, rawCellCache, rawOff, B * H);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(preAct);
+            ArrayPool<double>.Shared.Return(hFull);
+        }
+    }
+
+    private static void StepGruFloat<T>(
+        ReadOnlySpan<T> input, int inOff, float[] hPrev,
+        ReadOnlySpan<T> wIh, ReadOnlySpan<T> wHh, ReadOnlySpan<T> bIh, ReadOnlySpan<T> bHh,
+        int B, int H, int inputFeat, float[] output, int t, float[]? gatesCache, int gateOff)
+    {
+        const int G = 3;
+        ref float inRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(input));
+        ref float wIhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wIh));
+        ref float wHhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wHh));
+        ref float bIhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bIh));
+        ref float bHhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bHh));
+        float[] hNew = ArrayPool<float>.Shared.Rent(B * H);
+        try
+        {
+            for (int b = 0; b < B; b++)
+            {
+                int xBase = inOff + b * inputFeat;
+                int hBase = b * H;
+                int outBase = (t * B + b) * H;
+                for (int j = 0; j < H; j++)
+                {
+                    double accR_ih = Unsafe.Add(ref bIhRef, j);
+                    double accZ_ih = Unsafe.Add(ref bIhRef, H + j);
+                    double accN_ih = Unsafe.Add(ref bIhRef, 2 * H + j);
+                    int ihRowR = j * inputFeat;
+                    int ihRowZ = (H + j) * inputFeat;
+                    int ihRowN = (2 * H + j) * inputFeat;
+                    for (int i = 0; i < inputFeat; i++)
+                    {
+                        double xv = Unsafe.Add(ref inRef, xBase + i);
+                        accR_ih += Unsafe.Add(ref wIhRef, ihRowR + i) * xv;
+                        accZ_ih += Unsafe.Add(ref wIhRef, ihRowZ + i) * xv;
+                        accN_ih += Unsafe.Add(ref wIhRef, ihRowN + i) * xv;
+                    }
+                    double accR_hh = Unsafe.Add(ref bHhRef, j);
+                    double accZ_hh = Unsafe.Add(ref bHhRef, H + j);
+                    double accN_hh = Unsafe.Add(ref bHhRef, 2 * H + j);
+                    int hhRowR = j * H;
+                    int hhRowZ = (H + j) * H;
+                    int hhRowN = (2 * H + j) * H;
+                    for (int i = 0; i < H; i++)
+                    {
+                        double hv = hPrev[hBase + i];
+                        accR_hh += Unsafe.Add(ref wHhRef, hhRowR + i) * hv;
+                        accZ_hh += Unsafe.Add(ref wHhRef, hhRowZ + i) * hv;
+                        accN_hh += Unsafe.Add(ref wHhRef, hhRowN + i) * hv;
+                    }
+                    double r = Sigmoid(accR_ih + accR_hh);
+                    double z = Sigmoid(accZ_ih + accZ_hh);
+                    double n = Math.Tanh(accN_ih + r * accN_hh);
+                    float h = (float)((1.0 - z) * n + z * hPrev[hBase + j]);
+                    hNew[hBase + j] = h;
+                    output[outBase + j] = h;
+                    if (gatesCache is not null)
+                    {
+                        gatesCache[gateOff + (b * G + 0) * H + j] = (float)r;
+                        gatesCache[gateOff + (b * G + 1) * H + j] = (float)z;
+                        gatesCache[gateOff + (b * G + 2) * H + j] = (float)n;
+                    }
+                }
+            }
+            Array.Copy(hNew, 0, hPrev, 0, B * H);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(hNew);
+        }
+    }
+
+    private static void StepGruDouble<T>(
+        ReadOnlySpan<T> input, int inOff, double[] hPrev,
+        ReadOnlySpan<T> wIh, ReadOnlySpan<T> wHh, ReadOnlySpan<T> bIh, ReadOnlySpan<T> bHh,
+        int B, int H, int inputFeat, double[] output, int t, double[]? gatesCache, int gateOff)
+    {
+        const int G = 3;
+        ref double inRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(input));
+        ref double wIhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wIh));
+        ref double wHhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wHh));
+        ref double bIhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bIh));
+        ref double bHhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bHh));
+        double[] hNew = ArrayPool<double>.Shared.Rent(B * H);
+        try
+        {
+            for (int b = 0; b < B; b++)
+            {
+                int xBase = inOff + b * inputFeat;
+                int hBase = b * H;
+                int outBase = (t * B + b) * H;
+                for (int j = 0; j < H; j++)
+                {
+                    double accR_ih = Unsafe.Add(ref bIhRef, j);
+                    double accZ_ih = Unsafe.Add(ref bIhRef, H + j);
+                    double accN_ih = Unsafe.Add(ref bIhRef, 2 * H + j);
+                    int ihRowR = j * inputFeat;
+                    int ihRowZ = (H + j) * inputFeat;
+                    int ihRowN = (2 * H + j) * inputFeat;
+                    for (int i = 0; i < inputFeat; i++)
+                    {
+                        double xv = Unsafe.Add(ref inRef, xBase + i);
+                        accR_ih += Unsafe.Add(ref wIhRef, ihRowR + i) * xv;
+                        accZ_ih += Unsafe.Add(ref wIhRef, ihRowZ + i) * xv;
+                        accN_ih += Unsafe.Add(ref wIhRef, ihRowN + i) * xv;
+                    }
+                    double accR_hh = Unsafe.Add(ref bHhRef, j);
+                    double accZ_hh = Unsafe.Add(ref bHhRef, H + j);
+                    double accN_hh = Unsafe.Add(ref bHhRef, 2 * H + j);
+                    int hhRowR = j * H;
+                    int hhRowZ = (H + j) * H;
+                    int hhRowN = (2 * H + j) * H;
+                    for (int i = 0; i < H; i++)
+                    {
+                        double hv = hPrev[hBase + i];
+                        accR_hh += Unsafe.Add(ref wHhRef, hhRowR + i) * hv;
+                        accZ_hh += Unsafe.Add(ref wHhRef, hhRowZ + i) * hv;
+                        accN_hh += Unsafe.Add(ref wHhRef, hhRowN + i) * hv;
+                    }
+                    double r = Sigmoid(accR_ih + accR_hh);
+                    double z = Sigmoid(accZ_ih + accZ_hh);
+                    double n = Math.Tanh(accN_ih + r * accN_hh);
+                    double h = (1.0 - z) * n + z * hPrev[hBase + j];
+                    hNew[hBase + j] = h;
+                    output[outBase + j] = h;
+                    if (gatesCache is not null)
+                    {
+                        gatesCache[gateOff + (b * G + 0) * H + j] = r;
+                        gatesCache[gateOff + (b * G + 1) * H + j] = z;
+                        gatesCache[gateOff + (b * G + 2) * H + j] = n;
+                    }
+                }
+            }
+            Array.Copy(hNew, 0, hPrev, 0, B * H);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(hNew);
+        }
+    }
+
+    private static void StepPlainFloat<T>(
+        ReadOnlySpan<T> input, int inOff, float[] hPrev,
+        ReadOnlySpan<T> wIh, ReadOnlySpan<T> wHh, ReadOnlySpan<T> bIh, ReadOnlySpan<T> bHh,
+        int B, int H, int inputFeat, float[] output, int t, bool useTanh, float[]? gatesCache, int gateOff)
+    {
+        ref float inRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(input));
+        ref float wIhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wIh));
+        ref float wHhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wHh));
+        ref float bIhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bIh));
+        ref float bHhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bHh));
+        float[] hNew = ArrayPool<float>.Shared.Rent(B * H);
+        try
+        {
+            for (int b = 0; b < B; b++)
+            {
+                int xBase = inOff + b * inputFeat;
+                int hBase = b * H;
+                int outBase = (t * B + b) * H;
+                for (int j = 0; j < H; j++)
+                {
+                    float acc = Unsafe.Add(ref bIhRef, j) + Unsafe.Add(ref bHhRef, j);
+                    int ihRow = j * inputFeat;
+                    for (int i = 0; i < inputFeat; i++)
+                        acc += Unsafe.Add(ref wIhRef, ihRow + i) * Unsafe.Add(ref inRef, xBase + i);
+                    int hhRow = j * H;
+                    for (int i = 0; i < H; i++)
+                        acc += Unsafe.Add(ref wHhRef, hhRow + i) * hPrev[hBase + i];
+                    if (gatesCache is not null) gatesCache[gateOff + hBase + j] = acc;
+                    float act = useTanh ? (float)Math.Tanh(acc) : (acc > 0f ? acc : 0f);
+                    hNew[hBase + j] = act;
+                    output[outBase + j] = act;
+                }
+            }
+            Array.Copy(hNew, 0, hPrev, 0, B * H);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(hNew);
+        }
+    }
+
+    private static void StepPlainDouble<T>(
+        ReadOnlySpan<T> input, int inOff, double[] hPrev,
+        ReadOnlySpan<T> wIh, ReadOnlySpan<T> wHh, ReadOnlySpan<T> bIh, ReadOnlySpan<T> bHh,
+        int B, int H, int inputFeat, double[] output, int t, bool useTanh, double[]? gatesCache, int gateOff)
+    {
+        ref double inRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(input));
+        ref double wIhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wIh));
+        ref double wHhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wHh));
+        ref double bIhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bIh));
+        ref double bHhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bHh));
+        double[] hNew = ArrayPool<double>.Shared.Rent(B * H);
+        try
+        {
+            for (int b = 0; b < B; b++)
+            {
+                int xBase = inOff + b * inputFeat;
+                int hBase = b * H;
+                int outBase = (t * B + b) * H;
+                for (int j = 0; j < H; j++)
+                {
+                    double acc = Unsafe.Add(ref bIhRef, j) + Unsafe.Add(ref bHhRef, j);
+                    int ihRow = j * inputFeat;
+                    for (int i = 0; i < inputFeat; i++)
+                        acc += Unsafe.Add(ref wIhRef, ihRow + i) * Unsafe.Add(ref inRef, xBase + i);
+                    int hhRow = j * H;
+                    for (int i = 0; i < H; i++)
+                        acc += Unsafe.Add(ref wHhRef, hhRow + i) * hPrev[hBase + i];
+                    if (gatesCache is not null) gatesCache[gateOff + hBase + j] = acc;
+                    double act = useTanh ? Math.Tanh(acc) : (acc > 0.0 ? acc : 0.0);
+                    hNew[hBase + j] = act;
+                    output[outBase + j] = act;
+                }
+            }
+            Array.Copy(hNew, 0, hPrev, 0, B * H);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(hNew);
+        }
+    }
+
+    private static void StepLstmBackwardFloat<T>(
+        float[] layerInput, int t, int inputFeat,
+        float[] allH, int hPrevOff, float[] allC, int cPrevOff, int cCurOff,
+        float[] gates, int gateOff, float[]? rawCellOutputs, int rawOff,
+        ReadOnlySpan<T> wIh, ReadOnlySpan<T> wHh, ReadOnlySpan<T> wHr,
+        int B, int H, int P, int F,
+        float[] dH, float[] dC,
+        Span<T> dWIh, Span<T> dWHh, Span<T> dBIh, Span<T> dBHh, Span<T> dWHr,
+        float[] dInputAccum)
+    {
+        const int G = 4;
+        ref float wIhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wIh));
+        ref float wHhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wHh));
+        ref float wHrRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wHr));
+        ref float dWIhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dWIh));
+        ref float dWHhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dWHh));
+        ref float dBIhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dBIh));
+        ref float dBHhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dBHh));
+        ref float dWHrRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dWHr));
+
+        double[] dHFull = ArrayPool<double>.Shared.Rent(B * H);
+        double[] dPre = ArrayPool<double>.Shared.Rent(B * G * H);
+        double[] dHPrev = ArrayPool<double>.Shared.Rent(B * F);
+        try
+        {
+            Array.Clear(dHFull, 0, B * H);
+            Array.Clear(dHPrev, 0, B * F);
+            if (P > 0 && rawCellOutputs is not null)
+            {
+                for (int b = 0; b < B; b++)
+                    for (int p = 0; p < P; p++)
+                    {
+                        double dhp = dH[b * P + p];
+                        int row = p * H;
+                        for (int i = 0; i < H; i++)
+                        {
+                            Unsafe.Add(ref dWHrRef, row + i) += (float)(dhp * rawCellOutputs[rawOff + b * H + i]);
+                            dHFull[b * H + i] += Unsafe.Add(ref wHrRef, row + i) * dhp;
+                        }
+                    }
+            }
+            else
+            {
+                for (int i = 0; i < dH.Length; i++) dHFull[i] = dH[i];
+            }
+
+            for (int b = 0; b < B; b++)
+            {
+                for (int j = 0; j < H; j++)
+                {
+                    double iG = Sigmoid(gates[gateOff + (b * G + 0) * H + j]);
+                    double fG = Sigmoid(gates[gateOff + (b * G + 1) * H + j]);
+                    double gG = Math.Tanh(gates[gateOff + (b * G + 2) * H + j]);
+                    double oG = Sigmoid(gates[gateOff + (b * G + 3) * H + j]);
+                    double cCur = allC[cCurOff + b * H + j];
+                    double cPrevV = allC[cPrevOff + b * H + j];
+                    double tanhC = Math.Tanh(cCur);
+                    double dh = dHFull[b * H + j];
+                    double dc = dC[b * H + j] + dh * oG * (1.0 - tanhC * tanhC);
+                    dPre[(b * G + 0) * H + j] = dc * gG * iG * (1.0 - iG);
+                    dPre[(b * G + 1) * H + j] = dc * cPrevV * fG * (1.0 - fG);
+                    dPre[(b * G + 2) * H + j] = dc * iG * (1.0 - gG * gG);
+                    dPre[(b * G + 3) * H + j] = dh * tanhC * oG * (1.0 - oG);
+                    dC[b * H + j] = (float)(dc * fG);
+                }
+            }
+
+            for (int b = 0; b < B; b++)
+            {
+                int inBase = (t * B + b) * inputFeat;
+                int hpBase = hPrevOff + b * F;
+                int dhpBase = b * F;
+                for (int g = 0; g < G; g++)
+                {
+                    for (int j = 0; j < H; j++)
+                    {
+                        double dp = dPre[(b * G + g) * H + j];
+                        int gj = g * H + j;
+                        Unsafe.Add(ref dBIhRef, gj) += (float)dp;
+                        Unsafe.Add(ref dBHhRef, gj) += (float)dp;
+                        int ihRow = gj * inputFeat;
+                        int hhRow = gj * F;
+                        for (int i = 0; i < inputFeat; i++)
+                        {
+                            Unsafe.Add(ref dWIhRef, ihRow + i) += (float)(dp * layerInput[inBase + i]);
+                            dInputAccum[inBase + i] += (float)(dp * Unsafe.Add(ref wIhRef, ihRow + i));
+                        }
+                        for (int k = 0; k < F; k++)
+                        {
+                            Unsafe.Add(ref dWHhRef, hhRow + k) += (float)(dp * allH[hpBase + k]);
+                            dHPrev[dhpBase + k] += dp * Unsafe.Add(ref wHhRef, hhRow + k);
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < dH.Length; i++) dH[i] = (float)dHPrev[i];
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(dHFull);
+            ArrayPool<double>.Shared.Return(dPre);
+            ArrayPool<double>.Shared.Return(dHPrev);
+        }
+    }
+
+    private static void StepLstmBackwardDouble<T>(
+        double[] layerInput, int t, int inputFeat,
+        double[] allH, int hPrevOff, double[] allC, int cPrevOff, int cCurOff,
+        double[] gates, int gateOff, double[]? rawCellOutputs, int rawOff,
+        ReadOnlySpan<T> wIh, ReadOnlySpan<T> wHh, ReadOnlySpan<T> wHr,
+        int B, int H, int P, int F,
+        double[] dH, double[] dC,
+        Span<T> dWIh, Span<T> dWHh, Span<T> dBIh, Span<T> dBHh, Span<T> dWHr,
+        double[] dInputAccum)
+    {
+        const int G = 4;
+        ref double wIhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wIh));
+        ref double wHhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wHh));
+        ref double wHrRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wHr));
+        ref double dWIhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dWIh));
+        ref double dWHhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dWHh));
+        ref double dBIhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dBIh));
+        ref double dBHhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dBHh));
+        ref double dWHrRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dWHr));
+
+        double[] dHFull = ArrayPool<double>.Shared.Rent(B * H);
+        double[] dPre = ArrayPool<double>.Shared.Rent(B * G * H);
+        double[] dHPrev = ArrayPool<double>.Shared.Rent(B * F);
+        try
+        {
+            Array.Clear(dHFull, 0, B * H);
+            Array.Clear(dHPrev, 0, B * F);
+            if (P > 0 && rawCellOutputs is not null)
+            {
+                for (int b = 0; b < B; b++)
+                    for (int p = 0; p < P; p++)
+                    {
+                        double dhp = dH[b * P + p];
+                        int row = p * H;
+                        for (int i = 0; i < H; i++)
+                        {
+                            Unsafe.Add(ref dWHrRef, row + i) += dhp * rawCellOutputs[rawOff + b * H + i];
+                            dHFull[b * H + i] += Unsafe.Add(ref wHrRef, row + i) * dhp;
+                        }
+                    }
+            }
+            else
+            {
+                Array.Copy(dH, 0, dHFull, 0, dH.Length);
+            }
+
+            for (int b = 0; b < B; b++)
+            {
+                for (int j = 0; j < H; j++)
+                {
+                    double iG = Sigmoid(gates[gateOff + (b * G + 0) * H + j]);
+                    double fG = Sigmoid(gates[gateOff + (b * G + 1) * H + j]);
+                    double gG = Math.Tanh(gates[gateOff + (b * G + 2) * H + j]);
+                    double oG = Sigmoid(gates[gateOff + (b * G + 3) * H + j]);
+                    double cCur = allC[cCurOff + b * H + j];
+                    double cPrevV = allC[cPrevOff + b * H + j];
+                    double tanhC = Math.Tanh(cCur);
+                    double dh = dHFull[b * H + j];
+                    double dc = dC[b * H + j] + dh * oG * (1.0 - tanhC * tanhC);
+                    dPre[(b * G + 0) * H + j] = dc * gG * iG * (1.0 - iG);
+                    dPre[(b * G + 1) * H + j] = dc * cPrevV * fG * (1.0 - fG);
+                    dPre[(b * G + 2) * H + j] = dc * iG * (1.0 - gG * gG);
+                    dPre[(b * G + 3) * H + j] = dh * tanhC * oG * (1.0 - oG);
+                    dC[b * H + j] = dc * fG;
+                }
+            }
+
+            for (int b = 0; b < B; b++)
+            {
+                int inBase = (t * B + b) * inputFeat;
+                int hpBase = hPrevOff + b * F;
+                int dhpBase = b * F;
+                for (int g = 0; g < G; g++)
+                {
+                    for (int j = 0; j < H; j++)
+                    {
+                        double dp = dPre[(b * G + g) * H + j];
+                        int gj = g * H + j;
+                        Unsafe.Add(ref dBIhRef, gj) += dp;
+                        Unsafe.Add(ref dBHhRef, gj) += dp;
+                        int ihRow = gj * inputFeat;
+                        int hhRow = gj * F;
+                        for (int i = 0; i < inputFeat; i++)
+                        {
+                            Unsafe.Add(ref dWIhRef, ihRow + i) += dp * layerInput[inBase + i];
+                            dInputAccum[inBase + i] += dp * Unsafe.Add(ref wIhRef, ihRow + i);
+                        }
+                        for (int k = 0; k < F; k++)
+                        {
+                            Unsafe.Add(ref dWHhRef, hhRow + k) += dp * allH[hpBase + k];
+                            dHPrev[dhpBase + k] += dp * Unsafe.Add(ref wHhRef, hhRow + k);
+                        }
+                    }
+                }
+            }
+            Array.Copy(dHPrev, 0, dH, 0, dH.Length);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(dHFull);
+            ArrayPool<double>.Shared.Return(dPre);
+            ArrayPool<double>.Shared.Return(dHPrev);
+        }
+    }
+
+    private static void StepGruBackwardFloat<T>(
+        float[] layerInput, int t, int inputFeat,
+        float[] allH, int hPrevOff, float[] gates, int gateOff,
+        ReadOnlySpan<T> wIh, ReadOnlySpan<T> wHh, ReadOnlySpan<T> bHh,
+        int B, int H, float[] dH,
+        Span<T> dWIh, Span<T> dWHh, Span<T> dBIh, Span<T> dBHh,
+        float[] dInputAccum)
+    {
+        const int G = 3;
+        ref float wIhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wIh));
+        ref float wHhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wHh));
+        ref float bHhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bHh));
+        ref float dWIhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dWIh));
+        ref float dWHhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dWHh));
+        ref float dBIhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dBIh));
+        ref float dBHhRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dBHh));
+
+        double[] dHPrev = ArrayPool<double>.Shared.Rent(B * H);
+        try
+        {
+            Array.Clear(dHPrev, 0, B * H);
+            for (int b = 0; b < B; b++)
+            {
+                int inBase = (t * B + b) * inputFeat;
+                int hpBase = hPrevOff + b * H;
+                int dhBase = b * H;
+                for (int j = 0; j < H; j++)
+                {
+                    double r = gates[gateOff + (b * G + 0) * H + j];
+                    double z = gates[gateOff + (b * G + 1) * H + j];
+                    double n = gates[gateOff + (b * G + 2) * H + j];
+                    double hPrevJ = allH[hpBase + j];
+                    double dh = dH[dhBase + j];
+
+                    double dn = dh * (1.0 - z);
+                    double dz = dh * (hPrevJ - n);
+                    dHPrev[dhBase + j] += dh * z;
+                    double dnPre = dn * (1.0 - n * n);
+
+                    double accN_hh = Unsafe.Add(ref bHhRef, 2 * H + j);
+                    int hhRowN = (2 * H + j) * H;
+                    for (int i = 0; i < H; i++)
+                        accN_hh += Unsafe.Add(ref wHhRef, hhRowN + i) * allH[hpBase + i];
+
+                    double dr = (dnPre * accN_hh) * r * (1.0 - r);
+                    double dz_pre = dz * z * (1.0 - z);
+                    double dAccN_hh = dnPre * r;
+
+                    Unsafe.Add(ref dBIhRef, j) += (float)dr;
+                    Unsafe.Add(ref dBIhRef, H + j) += (float)dz_pre;
+                    Unsafe.Add(ref dBIhRef, 2 * H + j) += (float)dnPre;
+                    Unsafe.Add(ref dBHhRef, j) += (float)dr;
+                    Unsafe.Add(ref dBHhRef, H + j) += (float)dz_pre;
+                    Unsafe.Add(ref dBHhRef, 2 * H + j) += (float)dAccN_hh;
+
+                    int ihRowR = j * inputFeat, ihRowZ = (H + j) * inputFeat, ihRowN = (2 * H + j) * inputFeat;
+                    int hhRowR = j * H, hhRowZ = (H + j) * H;
+                    for (int i = 0; i < inputFeat; i++)
+                    {
+                        double xv = layerInput[inBase + i];
+                        Unsafe.Add(ref dWIhRef, ihRowR + i) += (float)(dr * xv);
+                        Unsafe.Add(ref dWIhRef, ihRowZ + i) += (float)(dz_pre * xv);
+                        Unsafe.Add(ref dWIhRef, ihRowN + i) += (float)(dnPre * xv);
+                        dInputAccum[inBase + i] += (float)(
+                            dr * Unsafe.Add(ref wIhRef, ihRowR + i)
+                          + dz_pre * Unsafe.Add(ref wIhRef, ihRowZ + i)
+                          + dnPre * Unsafe.Add(ref wIhRef, ihRowN + i));
+                    }
+                    for (int k = 0; k < H; k++)
+                    {
+                        double hv = allH[hpBase + k];
+                        Unsafe.Add(ref dWHhRef, hhRowR + k) += (float)(dr * hv);
+                        Unsafe.Add(ref dWHhRef, hhRowZ + k) += (float)(dz_pre * hv);
+                        Unsafe.Add(ref dWHhRef, hhRowN + k) += (float)(dAccN_hh * hv);
+                        dHPrev[dhBase + k] +=
+                            dr * Unsafe.Add(ref wHhRef, hhRowR + k)
+                          + dz_pre * Unsafe.Add(ref wHhRef, hhRowZ + k)
+                          + dAccN_hh * Unsafe.Add(ref wHhRef, hhRowN + k);
+                    }
+                }
+            }
+            for (int i = 0; i < dH.Length; i++) dH[i] = (float)dHPrev[i];
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(dHPrev);
+        }
+    }
+
+    private static void StepGruBackwardDouble<T>(
+        double[] layerInput, int t, int inputFeat,
+        double[] allH, int hPrevOff, double[] gates, int gateOff,
+        ReadOnlySpan<T> wIh, ReadOnlySpan<T> wHh, ReadOnlySpan<T> bHh,
+        int B, int H, double[] dH,
+        Span<T> dWIh, Span<T> dWHh, Span<T> dBIh, Span<T> dBHh,
+        double[] dInputAccum)
+    {
+        const int G = 3;
+        ref double wIhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wIh));
+        ref double wHhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wHh));
+        ref double bHhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bHh));
+        ref double dWIhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dWIh));
+        ref double dWHhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dWHh));
+        ref double dBIhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dBIh));
+        ref double dBHhRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dBHh));
+
+        double[] dHPrev = ArrayPool<double>.Shared.Rent(B * H);
+        try
+        {
+            Array.Clear(dHPrev, 0, B * H);
+            for (int b = 0; b < B; b++)
+            {
+                int inBase = (t * B + b) * inputFeat;
+                int hpBase = hPrevOff + b * H;
+                int dhBase = b * H;
+                for (int j = 0; j < H; j++)
+                {
+                    double r = gates[gateOff + (b * G + 0) * H + j];
+                    double z = gates[gateOff + (b * G + 1) * H + j];
+                    double n = gates[gateOff + (b * G + 2) * H + j];
+                    double hPrevJ = allH[hpBase + j];
+                    double dh = dH[dhBase + j];
+
+                    double dn = dh * (1.0 - z);
+                    double dz = dh * (hPrevJ - n);
+                    dHPrev[dhBase + j] += dh * z;
+                    double dnPre = dn * (1.0 - n * n);
+
+                    double accN_hh = Unsafe.Add(ref bHhRef, 2 * H + j);
+                    int hhRowN = (2 * H + j) * H;
+                    for (int i = 0; i < H; i++)
+                        accN_hh += Unsafe.Add(ref wHhRef, hhRowN + i) * allH[hpBase + i];
+
+                    double dr = (dnPre * accN_hh) * r * (1.0 - r);
+                    double dz_pre = dz * z * (1.0 - z);
+                    double dAccN_hh = dnPre * r;
+
+                    Unsafe.Add(ref dBIhRef, j) += dr;
+                    Unsafe.Add(ref dBIhRef, H + j) += dz_pre;
+                    Unsafe.Add(ref dBIhRef, 2 * H + j) += dnPre;
+                    Unsafe.Add(ref dBHhRef, j) += dr;
+                    Unsafe.Add(ref dBHhRef, H + j) += dz_pre;
+                    Unsafe.Add(ref dBHhRef, 2 * H + j) += dAccN_hh;
+
+                    int ihRowR = j * inputFeat, ihRowZ = (H + j) * inputFeat, ihRowN = (2 * H + j) * inputFeat;
+                    int hhRowR = j * H, hhRowZ = (H + j) * H;
+                    for (int i = 0; i < inputFeat; i++)
+                    {
+                        double xv = layerInput[inBase + i];
+                        Unsafe.Add(ref dWIhRef, ihRowR + i) += dr * xv;
+                        Unsafe.Add(ref dWIhRef, ihRowZ + i) += dz_pre * xv;
+                        Unsafe.Add(ref dWIhRef, ihRowN + i) += dnPre * xv;
+                        dInputAccum[inBase + i] +=
+                            dr * Unsafe.Add(ref wIhRef, ihRowR + i)
+                          + dz_pre * Unsafe.Add(ref wIhRef, ihRowZ + i)
+                          + dnPre * Unsafe.Add(ref wIhRef, ihRowN + i);
+                    }
+                    for (int k = 0; k < H; k++)
+                    {
+                        double hv = allH[hpBase + k];
+                        Unsafe.Add(ref dWHhRef, hhRowR + k) += dr * hv;
+                        Unsafe.Add(ref dWHhRef, hhRowZ + k) += dz_pre * hv;
+                        Unsafe.Add(ref dWHhRef, hhRowN + k) += dAccN_hh * hv;
+                        dHPrev[dhBase + k] +=
+                            dr * Unsafe.Add(ref wHhRef, hhRowR + k)
+                          + dz_pre * Unsafe.Add(ref wHhRef, hhRowZ + k)
+                          + dAccN_hh * Unsafe.Add(ref wHhRef, hhRowN + k);
+                    }
+                }
+            }
+            Array.Copy(dHPrev, 0, dH, 0, dH.Length);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(dHPrev);
+        }
     }
 }

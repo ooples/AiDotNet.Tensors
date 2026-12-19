@@ -1,6 +1,8 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -46,6 +48,11 @@ public static class Losses
             throw new ArgumentOutOfRangeException(nameof(beta), $"beta must be non-negative; got {beta}.");
 
         EnsureSameShape(input, target);
+        if (typeof(T) == typeof(float))
+            return SmoothL1LossFloat(input, target, (float)beta, reduction);
+        if (typeof(T) == typeof(double))
+            return SmoothL1LossDouble(input, target, beta, reduction);
+
         var ops = MathHelper.GetNumericOperations<T>();
         var output = new Tensor<T>((int[])input._shape.Clone());
         using var inSpanLease = input.Lease();
@@ -145,6 +152,11 @@ public static class Losses
         LossReduction reduction = LossReduction.Mean)
     {
         EnsureSameShape(input, target);
+        if (typeof(T) == typeof(float))
+            return PoissonNllLossFloat(input, target, logInput, full, eps, reduction);
+        if (typeof(T) == typeof(double))
+            return PoissonNllLossDouble(input, target, logInput, full, eps, reduction);
+
         var ops = MathHelper.GetNumericOperations<T>();
         var output = new Tensor<T>((int[])input._shape.Clone());
         using var inSpanLease = input.Lease();
@@ -184,6 +196,11 @@ public static class Losses
 
         EnsureSameShape(input, target);
         EnsureSameShape(input, variance);
+        if (typeof(T) == typeof(float))
+            return GaussianNllLossFloat(input, target, variance, full, eps, reduction);
+        if (typeof(T) == typeof(double))
+            return GaussianNllLossDouble(input, target, variance, full, eps, reduction);
+
         var ops = MathHelper.GetNumericOperations<T>();
         var output = new Tensor<T>((int[])input._shape.Clone());
         using var inSpanLease = input.Lease();
@@ -355,6 +372,11 @@ public static class Losses
         Tensor<T>? weight = null, LossReduction reduction = LossReduction.Mean)
     {
         EnsureSameShape(input, target);
+        if (typeof(T) == typeof(float))
+            return MultiLabelSoftMarginLossFloat(input, target, weight, reduction);
+        if (typeof(T) == typeof(double))
+            return MultiLabelSoftMarginLossDouble(input, target, weight, reduction);
+
         var ops = MathHelper.GetNumericOperations<T>();
         int classes = input._shape[input.Rank - 1];
         var output = new Tensor<T>(DropLastDim(input._shape));
@@ -399,6 +421,11 @@ public static class Losses
         EnsureSameShape(anchor, negative);
         if (p <= 0)
             throw new ArgumentOutOfRangeException(nameof(p), "p must be > 0.");
+        if (typeof(T) == typeof(float))
+            return TripletMarginLossFloat(anchor, positive, negative, margin, p, eps, reduction);
+        if (typeof(T) == typeof(double))
+            return TripletMarginLossDouble(anchor, positive, negative, margin, p, eps, reduction);
+
         var ops = MathHelper.GetNumericOperations<T>();
         int last = anchor._shape[anchor.Rank - 1];
         int rows = anchor.Length / last;
@@ -489,6 +516,11 @@ public static class Losses
     {
         EnsureSameShape(input1, input2);
         EnsureSameShape(input1, y);
+        if (typeof(T) == typeof(float))
+            return MarginRankingLossFloat(input1, input2, y, margin, reduction);
+        if (typeof(T) == typeof(double))
+            return MarginRankingLossDouble(input1, input2, y, margin, reduction);
+
         var ops = MathHelper.GetNumericOperations<T>();
         var output = new Tensor<T>((int[])input1._shape.Clone());
         using var s1Lease = input1.Lease();
@@ -523,6 +555,11 @@ public static class Losses
         if (y.Rank != 1 || y.Length != batch)
             throw new ArgumentException(
                 "y must be rank-1 with one label per input row.", nameof(y));
+        if (typeof(T) == typeof(float))
+            return CosineEmbeddingLossFloat(x1, x2, y, margin, reduction);
+        if (typeof(T) == typeof(double))
+            return CosineEmbeddingLossDouble(x1, x2, y, margin, reduction);
+
         var output = new Tensor<T>(new[] { batch });
         using var s1Lease = x1.Lease();
         var s1 = s1Lease.Span;
@@ -561,6 +598,11 @@ public static class Losses
     {
         if (input.Length != y.Length)
             throw new ArgumentException("input and y must have the same length.");
+        if (typeof(T) == typeof(float))
+            return HingeEmbeddingLossFloat(input, y, margin, reduction);
+        if (typeof(T) == typeof(double))
+            return HingeEmbeddingLossDouble(input, y, margin, reduction);
+
         var ops = MathHelper.GetNumericOperations<T>();
         var output = new Tensor<T>((int[])input._shape.Clone());
         using var srcLease = input.Lease();
@@ -585,6 +627,11 @@ public static class Losses
         bool logTarget = false, LossReduction reduction = LossReduction.Mean)
     {
         EnsureSameShape(input, target);
+        if (typeof(T) == typeof(float))
+            return KLDivFloat(input, target, logTarget, reduction);
+        if (typeof(T) == typeof(double))
+            return KLDivDouble(input, target, logTarget, reduction);
+
         var ops = MathHelper.GetNumericOperations<T>();
         var output = new Tensor<T>((int[])input._shape.Clone());
         using var srcLease = input.Lease();
@@ -636,5 +683,836 @@ public static class Losses
         for (int i = 0; i < a.Rank; i++)
             if (a._shape[i] != b._shape[i])
                 throw new ArgumentException($"Shape mismatch on axis {i}: {a._shape[i]} vs {b._shape[i]}.");
+    }
+
+    private static Tensor<T> MakeScalarFloat<T>(float value)
+    {
+        var result = new Tensor<T>(new[] { 1 });
+        using var lease = result.LeaseWritable();
+        lease.Span[0] = Unsafe.As<float, T>(ref value);
+        return result;
+    }
+
+    private static Tensor<T> MakeScalarDouble<T>(double value)
+    {
+        var result = new Tensor<T>(new[] { 1 });
+        using var lease = result.LeaseWritable();
+        lease.Span[0] = Unsafe.As<double, T>(ref value);
+        return result;
+    }
+
+    private static Tensor<T> SmoothL1LossFloat<T>(Tensor<T> input, Tensor<T> target, float beta, LossReduction reduction)
+    {
+        using var inLease = input.Lease();
+        using var tgtLease = target.Lease();
+        int n = inLease.Span.Length;
+        ref float inRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(inLease.Span));
+        ref float tgtRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(tgtLease.Span));
+        bool isPlainL1 = beta == 0f;
+        float halfBeta = 0.5f * beta;
+        float invBeta = isPlainL1 ? 0f : 1f / beta;
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>((int[])input._shape.Clone());
+            using var outLease = output.LeaseWritable();
+            ref float outRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outLease.Span));
+            if (isPlainL1)
+            {
+                for (int i = 0; i < n; i++)
+                    Unsafe.Add(ref outRef, i) = Math.Abs(Unsafe.Add(ref inRef, i) - Unsafe.Add(ref tgtRef, i));
+            }
+            else
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    float diff = Unsafe.Add(ref inRef, i) - Unsafe.Add(ref tgtRef, i);
+                    float absDiff = Math.Abs(diff);
+                    Unsafe.Add(ref outRef, i) = absDiff < beta ? 0.5f * diff * diff * invBeta : absDiff - halfBeta;
+                }
+            }
+            return output;
+        }
+        float acc = 0f;
+        if (isPlainL1)
+        {
+            for (int i = 0; i < n; i++)
+                acc += Math.Abs(Unsafe.Add(ref inRef, i) - Unsafe.Add(ref tgtRef, i));
+        }
+        else
+        {
+            for (int i = 0; i < n; i++)
+            {
+                float diff = Unsafe.Add(ref inRef, i) - Unsafe.Add(ref tgtRef, i);
+                float absDiff = Math.Abs(diff);
+                acc += absDiff < beta ? 0.5f * diff * diff * invBeta : absDiff - halfBeta;
+            }
+        }
+        return MakeScalarFloat<T>(reduction == LossReduction.Mean ? acc / n : acc);
+    }
+
+    private static Tensor<T> SmoothL1LossDouble<T>(Tensor<T> input, Tensor<T> target, double beta, LossReduction reduction)
+    {
+        using var inLease = input.Lease();
+        using var tgtLease = target.Lease();
+        int n = inLease.Span.Length;
+        ref double inRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(inLease.Span));
+        ref double tgtRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(tgtLease.Span));
+        bool isPlainL1 = beta == 0.0;
+        double halfBeta = 0.5 * beta;
+        double invBeta = isPlainL1 ? 0.0 : 1.0 / beta;
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>((int[])input._shape.Clone());
+            using var outLease = output.LeaseWritable();
+            ref double outRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outLease.Span));
+            if (isPlainL1)
+            {
+                for (int i = 0; i < n; i++)
+                    Unsafe.Add(ref outRef, i) = Math.Abs(Unsafe.Add(ref inRef, i) - Unsafe.Add(ref tgtRef, i));
+            }
+            else
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    double diff = Unsafe.Add(ref inRef, i) - Unsafe.Add(ref tgtRef, i);
+                    double absDiff = Math.Abs(diff);
+                    Unsafe.Add(ref outRef, i) = absDiff < beta ? 0.5 * diff * diff * invBeta : absDiff - halfBeta;
+                }
+            }
+            return output;
+        }
+        double acc = 0.0;
+        if (isPlainL1)
+        {
+            for (int i = 0; i < n; i++)
+                acc += Math.Abs(Unsafe.Add(ref inRef, i) - Unsafe.Add(ref tgtRef, i));
+        }
+        else
+        {
+            for (int i = 0; i < n; i++)
+            {
+                double diff = Unsafe.Add(ref inRef, i) - Unsafe.Add(ref tgtRef, i);
+                double absDiff = Math.Abs(diff);
+                acc += absDiff < beta ? 0.5 * diff * diff * invBeta : absDiff - halfBeta;
+            }
+        }
+        return MakeScalarDouble<T>(reduction == LossReduction.Mean ? acc / n : acc);
+    }
+
+    private static Tensor<T> PoissonNllLossFloat<T>(Tensor<T> input, Tensor<T> target, bool logInput, bool full, double eps, LossReduction reduction)
+    {
+        using var inLease = input.Lease();
+        using var tgtLease = target.Lease();
+        int n = inLease.Span.Length;
+        ref float inRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(inLease.Span));
+        ref float tgtRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(tgtLease.Span));
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>((int[])input._shape.Clone());
+            using var outLease = output.LeaseWritable();
+            ref float outRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outLease.Span));
+            for (int i = 0; i < n; i++)
+            {
+                double xi = Unsafe.Add(ref inRef, i);
+                double ti = Unsafe.Add(ref tgtRef, i);
+                double loss = logInput ? Math.Exp(xi) - ti * xi : xi - ti * Math.Log(xi + eps);
+                if (full && ti > 1.0) loss += ti * Math.Log(ti) - ti + 0.5 * Math.Log(2.0 * Math.PI * ti);
+                Unsafe.Add(ref outRef, i) = (float)loss;
+            }
+            return output;
+        }
+        float acc = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            double xi = Unsafe.Add(ref inRef, i);
+            double ti = Unsafe.Add(ref tgtRef, i);
+            double loss = logInput ? Math.Exp(xi) - ti * xi : xi - ti * Math.Log(xi + eps);
+            if (full && ti > 1.0) loss += ti * Math.Log(ti) - ti + 0.5 * Math.Log(2.0 * Math.PI * ti);
+            acc += (float)loss;
+        }
+        return MakeScalarFloat<T>(reduction == LossReduction.Mean ? acc / n : acc);
+    }
+
+    private static Tensor<T> PoissonNllLossDouble<T>(Tensor<T> input, Tensor<T> target, bool logInput, bool full, double eps, LossReduction reduction)
+    {
+        using var inLease = input.Lease();
+        using var tgtLease = target.Lease();
+        int n = inLease.Span.Length;
+        ref double inRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(inLease.Span));
+        ref double tgtRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(tgtLease.Span));
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>((int[])input._shape.Clone());
+            using var outLease = output.LeaseWritable();
+            ref double outRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outLease.Span));
+            for (int i = 0; i < n; i++)
+            {
+                double xi = Unsafe.Add(ref inRef, i);
+                double ti = Unsafe.Add(ref tgtRef, i);
+                double loss = logInput ? Math.Exp(xi) - ti * xi : xi - ti * Math.Log(xi + eps);
+                if (full && ti > 1.0) loss += ti * Math.Log(ti) - ti + 0.5 * Math.Log(2.0 * Math.PI * ti);
+                Unsafe.Add(ref outRef, i) = loss;
+            }
+            return output;
+        }
+        double acc = 0.0;
+        for (int i = 0; i < n; i++)
+        {
+            double xi = Unsafe.Add(ref inRef, i);
+            double ti = Unsafe.Add(ref tgtRef, i);
+            double loss = logInput ? Math.Exp(xi) - ti * xi : xi - ti * Math.Log(xi + eps);
+            if (full && ti > 1.0) loss += ti * Math.Log(ti) - ti + 0.5 * Math.Log(2.0 * Math.PI * ti);
+            acc += loss;
+        }
+        return MakeScalarDouble<T>(reduction == LossReduction.Mean ? acc / n : acc);
+    }
+
+    private static Tensor<T> GaussianNllLossFloat<T>(Tensor<T> input, Tensor<T> target, Tensor<T> variance, bool full, double eps, LossReduction reduction)
+    {
+        using var inLease = input.Lease();
+        using var tgtLease = target.Lease();
+        using var varLease = variance.Lease();
+        int n = inLease.Span.Length;
+        ref float inRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(inLease.Span));
+        ref float tgtRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(tgtLease.Span));
+        ref float varRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(varLease.Span));
+        float epsF = (float)eps;
+        float constTermF = full ? (float)(0.5 * Math.Log(2.0 * Math.PI)) : 0f;
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>((int[])input._shape.Clone());
+            using var outLease = output.LeaseWritable();
+            ref float outRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outLease.Span));
+            for (int i = 0; i < n; i++)
+            {
+                float xi = Unsafe.Add(ref inRef, i);
+                float ti = Unsafe.Add(ref tgtRef, i);
+                float vi = Unsafe.Add(ref varRef, i);
+                if (vi < epsF) vi = epsF;
+                float diff = ti - xi;
+                Unsafe.Add(ref outRef, i) = 0.5f * ((float)Math.Log(vi) + diff * diff / vi) + constTermF;
+            }
+            return output;
+        }
+        float acc = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float xi = Unsafe.Add(ref inRef, i);
+            float ti = Unsafe.Add(ref tgtRef, i);
+            float vi = Unsafe.Add(ref varRef, i);
+            if (vi < epsF) vi = epsF;
+            float diff = ti - xi;
+            acc += 0.5f * ((float)Math.Log(vi) + diff * diff / vi) + constTermF;
+        }
+        return MakeScalarFloat<T>(reduction == LossReduction.Mean ? acc / n : acc);
+    }
+
+    private static Tensor<T> GaussianNllLossDouble<T>(Tensor<T> input, Tensor<T> target, Tensor<T> variance, bool full, double eps, LossReduction reduction)
+    {
+        using var inLease = input.Lease();
+        using var tgtLease = target.Lease();
+        using var varLease = variance.Lease();
+        int n = inLease.Span.Length;
+        ref double inRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(inLease.Span));
+        ref double tgtRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(tgtLease.Span));
+        ref double varRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(varLease.Span));
+        double constTerm = full ? 0.5 * Math.Log(2.0 * Math.PI) : 0.0;
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>((int[])input._shape.Clone());
+            using var outLease = output.LeaseWritable();
+            ref double outRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outLease.Span));
+            for (int i = 0; i < n; i++)
+            {
+                double xi = Unsafe.Add(ref inRef, i);
+                double ti = Unsafe.Add(ref tgtRef, i);
+                double vi = Unsafe.Add(ref varRef, i);
+                if (vi < eps) vi = eps;
+                double diff = ti - xi;
+                Unsafe.Add(ref outRef, i) = 0.5 * (Math.Log(vi) + diff * diff / vi) + constTerm;
+            }
+            return output;
+        }
+        double acc = 0.0;
+        for (int i = 0; i < n; i++)
+        {
+            double xi = Unsafe.Add(ref inRef, i);
+            double ti = Unsafe.Add(ref tgtRef, i);
+            double vi = Unsafe.Add(ref varRef, i);
+            if (vi < eps) vi = eps;
+            double diff = ti - xi;
+            acc += 0.5 * (Math.Log(vi) + diff * diff / vi) + constTerm;
+        }
+        return MakeScalarDouble<T>(reduction == LossReduction.Mean ? acc / n : acc);
+    }
+
+    private static Tensor<T> MultiLabelSoftMarginLossFloat<T>(Tensor<T> input, Tensor<T> target, Tensor<T>? weight, LossReduction reduction)
+    {
+        int classes = input._shape[input.Rank - 1];
+        int rows = input.Length / classes;
+        using var inLease = input.Lease();
+        using var tLease = target.Lease();
+        using var wKeep = new KeepAliveScope(weight);
+        var wSpan = weight is null ? ReadOnlySpan<T>.Empty : weight.AsSpanUnmarked();
+        ref float inRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(inLease.Span));
+        ref float tRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(tLease.Span));
+        bool hasWeight = weight is not null;
+        ref float wRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(wSpan));
+        double invClasses = 1.0 / classes;
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>(DropLastDim(input._shape));
+            using var outLease = output.LeaseWritable();
+            ref float outRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outLease.Span));
+            for (int r = 0; r < rows; r++)
+            {
+                double rowLoss = 0.0;
+                int baseIdx = r * classes;
+                for (int c = 0; c < classes; c++)
+                {
+                    double xi = Unsafe.Add(ref inRef, baseIdx + c);
+                    double ti = Unsafe.Add(ref tRef, baseIdx + c);
+                    double sp = xi >= 0.0 ? xi + Math.Log(1.0 + Math.Exp(-xi)) : Math.Log(1.0 + Math.Exp(xi));
+                    double term = ti * (xi - sp) + (1.0 - ti) * (-sp);
+                    if (hasWeight) term *= Unsafe.Add(ref wRef, c);
+                    rowLoss -= term;
+                }
+                Unsafe.Add(ref outRef, r) = (float)(rowLoss * invClasses);
+            }
+            return output;
+        }
+        float acc = 0f;
+        for (int r = 0; r < rows; r++)
+        {
+            double rowLoss = 0.0;
+            int baseIdx = r * classes;
+            for (int c = 0; c < classes; c++)
+            {
+                double xi = Unsafe.Add(ref inRef, baseIdx + c);
+                double ti = Unsafe.Add(ref tRef, baseIdx + c);
+                double sp = xi >= 0.0 ? xi + Math.Log(1.0 + Math.Exp(-xi)) : Math.Log(1.0 + Math.Exp(xi));
+                double term = ti * (xi - sp) + (1.0 - ti) * (-sp);
+                if (hasWeight) term *= Unsafe.Add(ref wRef, c);
+                rowLoss -= term;
+            }
+            acc += (float)(rowLoss * invClasses);
+        }
+        return MakeScalarFloat<T>(reduction == LossReduction.Mean ? acc / rows : acc);
+    }
+
+    private static Tensor<T> MultiLabelSoftMarginLossDouble<T>(Tensor<T> input, Tensor<T> target, Tensor<T>? weight, LossReduction reduction)
+    {
+        int classes = input._shape[input.Rank - 1];
+        int rows = input.Length / classes;
+        using var inLease = input.Lease();
+        using var tLease = target.Lease();
+        using var wKeep = new KeepAliveScope(weight);
+        var wSpan = weight is null ? ReadOnlySpan<T>.Empty : weight.AsSpanUnmarked();
+        ref double inRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(inLease.Span));
+        ref double tRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(tLease.Span));
+        bool hasWeight = weight is not null;
+        ref double wRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(wSpan));
+        double invClasses = 1.0 / classes;
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>(DropLastDim(input._shape));
+            using var outLease = output.LeaseWritable();
+            ref double outRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outLease.Span));
+            for (int r = 0; r < rows; r++)
+            {
+                double rowLoss = 0.0;
+                int baseIdx = r * classes;
+                for (int c = 0; c < classes; c++)
+                {
+                    double xi = Unsafe.Add(ref inRef, baseIdx + c);
+                    double ti = Unsafe.Add(ref tRef, baseIdx + c);
+                    double sp = xi >= 0.0 ? xi + Math.Log(1.0 + Math.Exp(-xi)) : Math.Log(1.0 + Math.Exp(xi));
+                    double term = ti * (xi - sp) + (1.0 - ti) * (-sp);
+                    if (hasWeight) term *= Unsafe.Add(ref wRef, c);
+                    rowLoss -= term;
+                }
+                Unsafe.Add(ref outRef, r) = rowLoss * invClasses;
+            }
+            return output;
+        }
+        double acc = 0.0;
+        for (int r = 0; r < rows; r++)
+        {
+            double rowLoss = 0.0;
+            int baseIdx = r * classes;
+            for (int c = 0; c < classes; c++)
+            {
+                double xi = Unsafe.Add(ref inRef, baseIdx + c);
+                double ti = Unsafe.Add(ref tRef, baseIdx + c);
+                double sp = xi >= 0.0 ? xi + Math.Log(1.0 + Math.Exp(-xi)) : Math.Log(1.0 + Math.Exp(xi));
+                double term = ti * (xi - sp) + (1.0 - ti) * (-sp);
+                if (hasWeight) term *= Unsafe.Add(ref wRef, c);
+                rowLoss -= term;
+            }
+            acc += rowLoss * invClasses;
+        }
+        return MakeScalarDouble<T>(reduction == LossReduction.Mean ? acc / rows : acc);
+    }
+
+    private static Tensor<T> TripletMarginLossFloat<T>(Tensor<T> anchor, Tensor<T> positive, Tensor<T> negative, double margin, double p, double eps, LossReduction reduction)
+    {
+        int last = anchor._shape[anchor.Rank - 1];
+        int rows = anchor.Length / last;
+        using var aLease = anchor.Lease();
+        using var pLease = positive.Lease();
+        using var nLease = negative.Lease();
+        ref float aRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(aLease.Span));
+        ref float pRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(pLease.Span));
+        ref float nRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(nLease.Span));
+        bool isL2 = p == 2.0;
+        double invP = 1.0 / p;
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>(DropLastDim(anchor._shape));
+            using var outLease = output.LeaseWritable();
+            ref float outRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outLease.Span));
+            for (int r = 0; r < rows; r++)
+            {
+                int baseIdx = r * last;
+                double dPos = 0.0, dNeg = 0.0;
+                if (isL2)
+                {
+                    for (int c = 0; c < last; c++)
+                    {
+                        double a = Unsafe.Add(ref aRef, baseIdx + c);
+                        double dp = a - Unsafe.Add(ref pRef, baseIdx + c);
+                        double dn = a - Unsafe.Add(ref nRef, baseIdx + c);
+                        dPos += dp * dp;
+                        dNeg += dn * dn;
+                    }
+                    double loss = Math.Sqrt(dPos + eps) - Math.Sqrt(dNeg + eps) + margin;
+                    Unsafe.Add(ref outRef, r) = loss > 0.0 ? (float)loss : 0f;
+                }
+                else
+                {
+                    for (int c = 0; c < last; c++)
+                    {
+                        double a = Unsafe.Add(ref aRef, baseIdx + c);
+                        dPos += Math.Pow(Math.Abs(a - Unsafe.Add(ref pRef, baseIdx + c)), p);
+                        dNeg += Math.Pow(Math.Abs(a - Unsafe.Add(ref nRef, baseIdx + c)), p);
+                    }
+                    double loss = Math.Pow(dPos + eps, invP) - Math.Pow(dNeg + eps, invP) + margin;
+                    Unsafe.Add(ref outRef, r) = loss > 0.0 ? (float)loss : 0f;
+                }
+            }
+            return output;
+        }
+        float acc = 0f;
+        for (int r = 0; r < rows; r++)
+        {
+            int baseIdx = r * last;
+            double dPos = 0.0, dNeg = 0.0;
+            if (isL2)
+            {
+                for (int c = 0; c < last; c++)
+                {
+                    double a = Unsafe.Add(ref aRef, baseIdx + c);
+                    double dp = a - Unsafe.Add(ref pRef, baseIdx + c);
+                    double dn = a - Unsafe.Add(ref nRef, baseIdx + c);
+                    dPos += dp * dp;
+                    dNeg += dn * dn;
+                }
+                double loss = Math.Sqrt(dPos + eps) - Math.Sqrt(dNeg + eps) + margin;
+                if (loss > 0.0) acc += (float)loss;
+            }
+            else
+            {
+                for (int c = 0; c < last; c++)
+                {
+                    double a = Unsafe.Add(ref aRef, baseIdx + c);
+                    dPos += Math.Pow(Math.Abs(a - Unsafe.Add(ref pRef, baseIdx + c)), p);
+                    dNeg += Math.Pow(Math.Abs(a - Unsafe.Add(ref nRef, baseIdx + c)), p);
+                }
+                double loss = Math.Pow(dPos + eps, invP) - Math.Pow(dNeg + eps, invP) + margin;
+                if (loss > 0.0) acc += (float)loss;
+            }
+        }
+        return MakeScalarFloat<T>(reduction == LossReduction.Mean ? acc / rows : acc);
+    }
+
+    private static Tensor<T> TripletMarginLossDouble<T>(Tensor<T> anchor, Tensor<T> positive, Tensor<T> negative, double margin, double p, double eps, LossReduction reduction)
+    {
+        int last = anchor._shape[anchor.Rank - 1];
+        int rows = anchor.Length / last;
+        using var aLease = anchor.Lease();
+        using var pLease = positive.Lease();
+        using var nLease = negative.Lease();
+        ref double aRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(aLease.Span));
+        ref double pRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(pLease.Span));
+        ref double nRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(nLease.Span));
+        bool isL2 = p == 2.0;
+        double invP = 1.0 / p;
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>(DropLastDim(anchor._shape));
+            using var outLease = output.LeaseWritable();
+            ref double outRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outLease.Span));
+            for (int r = 0; r < rows; r++)
+            {
+                int baseIdx = r * last;
+                double dPos = 0.0, dNeg = 0.0;
+                if (isL2)
+                {
+                    for (int c = 0; c < last; c++)
+                    {
+                        double a = Unsafe.Add(ref aRef, baseIdx + c);
+                        double dp = a - Unsafe.Add(ref pRef, baseIdx + c);
+                        double dn = a - Unsafe.Add(ref nRef, baseIdx + c);
+                        dPos += dp * dp;
+                        dNeg += dn * dn;
+                    }
+                    double loss = Math.Sqrt(dPos + eps) - Math.Sqrt(dNeg + eps) + margin;
+                    Unsafe.Add(ref outRef, r) = loss > 0.0 ? loss : 0.0;
+                }
+                else
+                {
+                    for (int c = 0; c < last; c++)
+                    {
+                        double a = Unsafe.Add(ref aRef, baseIdx + c);
+                        dPos += Math.Pow(Math.Abs(a - Unsafe.Add(ref pRef, baseIdx + c)), p);
+                        dNeg += Math.Pow(Math.Abs(a - Unsafe.Add(ref nRef, baseIdx + c)), p);
+                    }
+                    double loss = Math.Pow(dPos + eps, invP) - Math.Pow(dNeg + eps, invP) + margin;
+                    Unsafe.Add(ref outRef, r) = loss > 0.0 ? loss : 0.0;
+                }
+            }
+            return output;
+        }
+        double acc = 0.0;
+        for (int r = 0; r < rows; r++)
+        {
+            int baseIdx = r * last;
+            double dPos = 0.0, dNeg = 0.0;
+            if (isL2)
+            {
+                for (int c = 0; c < last; c++)
+                {
+                    double a = Unsafe.Add(ref aRef, baseIdx + c);
+                    double dp = a - Unsafe.Add(ref pRef, baseIdx + c);
+                    double dn = a - Unsafe.Add(ref nRef, baseIdx + c);
+                    dPos += dp * dp;
+                    dNeg += dn * dn;
+                }
+                double loss = Math.Sqrt(dPos + eps) - Math.Sqrt(dNeg + eps) + margin;
+                if (loss > 0.0) acc += loss;
+            }
+            else
+            {
+                for (int c = 0; c < last; c++)
+                {
+                    double a = Unsafe.Add(ref aRef, baseIdx + c);
+                    dPos += Math.Pow(Math.Abs(a - Unsafe.Add(ref pRef, baseIdx + c)), p);
+                    dNeg += Math.Pow(Math.Abs(a - Unsafe.Add(ref nRef, baseIdx + c)), p);
+                }
+                double loss = Math.Pow(dPos + eps, invP) - Math.Pow(dNeg + eps, invP) + margin;
+                if (loss > 0.0) acc += loss;
+            }
+        }
+        return MakeScalarDouble<T>(reduction == LossReduction.Mean ? acc / rows : acc);
+    }
+
+    private static Tensor<T> MarginRankingLossFloat<T>(Tensor<T> input1, Tensor<T> input2, Tensor<T> y, double margin, LossReduction reduction)
+    {
+        using var s1Lease = input1.Lease();
+        using var s2Lease = input2.Lease();
+        using var syLease = y.Lease();
+        int n = s1Lease.Span.Length;
+        ref float r1 = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(s1Lease.Span));
+        ref float r2 = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(s2Lease.Span));
+        ref float ry = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(syLease.Span));
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>((int[])input1._shape.Clone());
+            using var dstLease = output.LeaseWritable();
+            ref float rd = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstLease.Span));
+            for (int i = 0; i < n; i++)
+            {
+                double v = -(double)Unsafe.Add(ref ry, i) * ((double)Unsafe.Add(ref r1, i) - (double)Unsafe.Add(ref r2, i)) + margin;
+                Unsafe.Add(ref rd, i) = v > 0.0 ? (float)v : 0f;
+            }
+            return output;
+        }
+        float acc = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            double v = -(double)Unsafe.Add(ref ry, i) * ((double)Unsafe.Add(ref r1, i) - (double)Unsafe.Add(ref r2, i)) + margin;
+            if (v > 0.0) acc += (float)v;
+        }
+        return MakeScalarFloat<T>(reduction == LossReduction.Mean ? acc / n : acc);
+    }
+
+    private static Tensor<T> MarginRankingLossDouble<T>(Tensor<T> input1, Tensor<T> input2, Tensor<T> y, double margin, LossReduction reduction)
+    {
+        using var s1Lease = input1.Lease();
+        using var s2Lease = input2.Lease();
+        using var syLease = y.Lease();
+        int n = s1Lease.Span.Length;
+        ref double r1 = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(s1Lease.Span));
+        ref double r2 = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(s2Lease.Span));
+        ref double ry = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(syLease.Span));
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>((int[])input1._shape.Clone());
+            using var dstLease = output.LeaseWritable();
+            ref double rd = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstLease.Span));
+            for (int i = 0; i < n; i++)
+            {
+                double v = -Unsafe.Add(ref ry, i) * (Unsafe.Add(ref r1, i) - Unsafe.Add(ref r2, i)) + margin;
+                Unsafe.Add(ref rd, i) = v > 0.0 ? v : 0.0;
+            }
+            return output;
+        }
+        double acc = 0.0;
+        for (int i = 0; i < n; i++)
+        {
+            double v = -Unsafe.Add(ref ry, i) * (Unsafe.Add(ref r1, i) - Unsafe.Add(ref r2, i)) + margin;
+            if (v > 0.0) acc += v;
+        }
+        return MakeScalarDouble<T>(reduction == LossReduction.Mean ? acc / n : acc);
+    }
+
+    private static Tensor<T> CosineEmbeddingLossFloat<T>(Tensor<T> x1, Tensor<T> x2, Tensor<int> y, double margin, LossReduction reduction)
+    {
+        int batch = x1._shape[0], features = x1._shape[1];
+        using var s1Lease = x1.Lease();
+        using var s2Lease = x2.Lease();
+        using var yLease = y.Lease();
+        var ySpan = yLease.Span;
+        ref float r1 = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(s1Lease.Span));
+        ref float r2 = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(s2Lease.Span));
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>(new[] { batch });
+            using var dstLease = output.LeaseWritable();
+            ref float rd = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstLease.Span));
+            for (int b = 0; b < batch; b++)
+            {
+                int yi = ySpan[b];
+                if (yi != 1 && yi != -1)
+                    throw new ArgumentException($"y values must be +1 or -1; got {yi} at index {b}.", nameof(y));
+                double dot = 0.0, n1 = 0.0, n2 = 0.0;
+                int baseIdx = b * features;
+                for (int f = 0; f < features; f++)
+                {
+                    double a = Unsafe.Add(ref r1, baseIdx + f);
+                    double bb = Unsafe.Add(ref r2, baseIdx + f);
+                    dot += a * bb;
+                    n1 += a * a;
+                    n2 += bb * bb;
+                }
+                double cos = dot / Math.Max(1e-12, Math.Sqrt(n1 * n2));
+                Unsafe.Add(ref rd, b) = (float)(yi == 1 ? 1.0 - cos : Math.Max(0.0, cos - margin));
+            }
+            return output;
+        }
+        float acc = 0f;
+        for (int b = 0; b < batch; b++)
+        {
+            int yi = ySpan[b];
+            if (yi != 1 && yi != -1)
+                throw new ArgumentException($"y values must be +1 or -1; got {yi} at index {b}.", nameof(y));
+            double dot = 0.0, n1 = 0.0, n2 = 0.0;
+            int baseIdx = b * features;
+            for (int f = 0; f < features; f++)
+            {
+                double a = Unsafe.Add(ref r1, baseIdx + f);
+                double bb = Unsafe.Add(ref r2, baseIdx + f);
+                dot += a * bb;
+                n1 += a * a;
+                n2 += bb * bb;
+            }
+            double cos = dot / Math.Max(1e-12, Math.Sqrt(n1 * n2));
+            acc += (float)(yi == 1 ? 1.0 - cos : Math.Max(0.0, cos - margin));
+        }
+        return MakeScalarFloat<T>(reduction == LossReduction.Mean ? acc / batch : acc);
+    }
+
+    private static Tensor<T> CosineEmbeddingLossDouble<T>(Tensor<T> x1, Tensor<T> x2, Tensor<int> y, double margin, LossReduction reduction)
+    {
+        int batch = x1._shape[0], features = x1._shape[1];
+        using var s1Lease = x1.Lease();
+        using var s2Lease = x2.Lease();
+        using var yLease = y.Lease();
+        var ySpan = yLease.Span;
+        ref double r1 = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(s1Lease.Span));
+        ref double r2 = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(s2Lease.Span));
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>(new[] { batch });
+            using var dstLease = output.LeaseWritable();
+            ref double rd = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstLease.Span));
+            for (int b = 0; b < batch; b++)
+            {
+                int yi = ySpan[b];
+                if (yi != 1 && yi != -1)
+                    throw new ArgumentException($"y values must be +1 or -1; got {yi} at index {b}.", nameof(y));
+                double dot = 0.0, n1 = 0.0, n2 = 0.0;
+                int baseIdx = b * features;
+                for (int f = 0; f < features; f++)
+                {
+                    double a = Unsafe.Add(ref r1, baseIdx + f);
+                    double bb = Unsafe.Add(ref r2, baseIdx + f);
+                    dot += a * bb;
+                    n1 += a * a;
+                    n2 += bb * bb;
+                }
+                double cos = dot / Math.Max(1e-12, Math.Sqrt(n1 * n2));
+                Unsafe.Add(ref rd, b) = yi == 1 ? 1.0 - cos : Math.Max(0.0, cos - margin);
+            }
+            return output;
+        }
+        double acc = 0.0;
+        for (int b = 0; b < batch; b++)
+        {
+            int yi = ySpan[b];
+            if (yi != 1 && yi != -1)
+                throw new ArgumentException($"y values must be +1 or -1; got {yi} at index {b}.", nameof(y));
+            double dot = 0.0, n1 = 0.0, n2 = 0.0;
+            int baseIdx = b * features;
+            for (int f = 0; f < features; f++)
+            {
+                double a = Unsafe.Add(ref r1, baseIdx + f);
+                double bb = Unsafe.Add(ref r2, baseIdx + f);
+                dot += a * bb;
+                n1 += a * a;
+                n2 += bb * bb;
+            }
+            double cos = dot / Math.Max(1e-12, Math.Sqrt(n1 * n2));
+            acc += yi == 1 ? 1.0 - cos : Math.Max(0.0, cos - margin);
+        }
+        return MakeScalarDouble<T>(reduction == LossReduction.Mean ? acc / batch : acc);
+    }
+
+    private static Tensor<T> HingeEmbeddingLossFloat<T>(Tensor<T> input, Tensor<int> y, double margin, LossReduction reduction)
+    {
+        using var srcLease = input.Lease();
+        using var yLease = y.Lease();
+        int n = srcLease.Span.Length;
+        var ySpan = yLease.Span;
+        ref float rSrc = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcLease.Span));
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>((int[])input._shape.Clone());
+            using var dstLease = output.LeaseWritable();
+            ref float rDst = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstLease.Span));
+            for (int i = 0; i < n; i++)
+            {
+                double xi = Unsafe.Add(ref rSrc, i);
+                Unsafe.Add(ref rDst, i) = (float)(ySpan[i] == 1 ? xi : Math.Max(0.0, margin - xi));
+            }
+            return output;
+        }
+        float acc = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            double xi = Unsafe.Add(ref rSrc, i);
+            acc += (float)(ySpan[i] == 1 ? xi : Math.Max(0.0, margin - xi));
+        }
+        return MakeScalarFloat<T>(reduction == LossReduction.Mean ? acc / n : acc);
+    }
+
+    private static Tensor<T> HingeEmbeddingLossDouble<T>(Tensor<T> input, Tensor<int> y, double margin, LossReduction reduction)
+    {
+        using var srcLease = input.Lease();
+        using var yLease = y.Lease();
+        int n = srcLease.Span.Length;
+        var ySpan = yLease.Span;
+        ref double rSrc = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcLease.Span));
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>((int[])input._shape.Clone());
+            using var dstLease = output.LeaseWritable();
+            ref double rDst = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstLease.Span));
+            for (int i = 0; i < n; i++)
+            {
+                double xi = Unsafe.Add(ref rSrc, i);
+                Unsafe.Add(ref rDst, i) = ySpan[i] == 1 ? xi : Math.Max(0.0, margin - xi);
+            }
+            return output;
+        }
+        double acc = 0.0;
+        for (int i = 0; i < n; i++)
+        {
+            double xi = Unsafe.Add(ref rSrc, i);
+            acc += ySpan[i] == 1 ? xi : Math.Max(0.0, margin - xi);
+        }
+        return MakeScalarDouble<T>(reduction == LossReduction.Mean ? acc / n : acc);
+    }
+
+    private static Tensor<T> KLDivFloat<T>(Tensor<T> input, Tensor<T> target, bool logTarget, LossReduction reduction)
+    {
+        using var srcLease = input.Lease();
+        using var tgtLease = target.Lease();
+        int n = srcLease.Span.Length;
+        ref float rSrc = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcLease.Span));
+        ref float rTgt = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(tgtLease.Span));
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>((int[])input._shape.Clone());
+            using var dstLease = output.LeaseWritable();
+            ref float rDst = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstLease.Span));
+            for (int i = 0; i < n; i++)
+            {
+                double inputI = Unsafe.Add(ref rSrc, i);
+                double targetI = Unsafe.Add(ref rTgt, i);
+                double term = logTarget
+                    ? Math.Exp(targetI) * (targetI - inputI)
+                    : targetI * (Math.Log(targetI > 1e-30 ? targetI : 1e-30) - inputI);
+                Unsafe.Add(ref rDst, i) = (float)term;
+            }
+            return output;
+        }
+        float acc = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            double inputI = Unsafe.Add(ref rSrc, i);
+            double targetI = Unsafe.Add(ref rTgt, i);
+            double term = logTarget
+                ? Math.Exp(targetI) * (targetI - inputI)
+                : targetI * (Math.Log(targetI > 1e-30 ? targetI : 1e-30) - inputI);
+            acc += (float)term;
+        }
+        return MakeScalarFloat<T>(reduction == LossReduction.Mean ? acc / n : acc);
+    }
+
+    private static Tensor<T> KLDivDouble<T>(Tensor<T> input, Tensor<T> target, bool logTarget, LossReduction reduction)
+    {
+        using var srcLease = input.Lease();
+        using var tgtLease = target.Lease();
+        int n = srcLease.Span.Length;
+        ref double rSrc = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcLease.Span));
+        ref double rTgt = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(tgtLease.Span));
+        if (reduction == LossReduction.None)
+        {
+            var output = new Tensor<T>((int[])input._shape.Clone());
+            using var dstLease = output.LeaseWritable();
+            ref double rDst = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstLease.Span));
+            for (int i = 0; i < n; i++)
+            {
+                double inputI = Unsafe.Add(ref rSrc, i);
+                double targetI = Unsafe.Add(ref rTgt, i);
+                double term = logTarget
+                    ? Math.Exp(targetI) * (targetI - inputI)
+                    : targetI * (Math.Log(targetI > 1e-30 ? targetI : 1e-30) - inputI);
+                Unsafe.Add(ref rDst, i) = term;
+            }
+            return output;
+        }
+        double acc = 0.0;
+        for (int i = 0; i < n; i++)
+        {
+            double inputI = Unsafe.Add(ref rSrc, i);
+            double targetI = Unsafe.Add(ref rTgt, i);
+            double term = logTarget
+                ? Math.Exp(targetI) * (targetI - inputI)
+                : targetI * (Math.Log(targetI > 1e-30 ? targetI : 1e-30) - inputI);
+            acc += term;
+        }
+        return MakeScalarDouble<T>(reduction == LossReduction.Mean ? acc / n : acc);
     }
 }
