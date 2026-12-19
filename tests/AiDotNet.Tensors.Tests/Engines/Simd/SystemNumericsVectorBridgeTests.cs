@@ -224,12 +224,11 @@ public class SystemNumericsVectorBridgeTests
     {
         var rng = RandomHelper.CreateSeededRandom(61);
         var a = NextRandomArray(rng, length);
-        const float scalar = 4f;
-        // DivideScalar multiplies by the reciprocal (a * (1/scalar)); mirror that
-        // exactly so the bit-identical assertion holds.
-        float inv = 1f / scalar;
+        // 3 has no exact reciprocal, so a reciprocal multiply would differ from true division here.
+        const float scalar = 3f;
+        // DivideScalar is true, correctly rounded division: bit-identical to scalar a[i] / scalar.
         var expected = new float[length];
-        for (int i = 0; i < length; i++) expected[i] = a[i] * inv;
+        for (int i = 0; i < length; i++) expected[i] = a[i] / scalar;
         var actual = new float[length];
         SystemNumericsVectorBridge.DivideScalar(a, scalar, actual);
         AssertBitIdentical(expected, actual);
