@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
 using AiDotNet.Tensors.Helpers;
 
@@ -39,49 +40,55 @@ internal static class LinalgNorms
         var outShape = BuildReducedShape(input._shape, normAxes, keepDim);
         var result = new Tensor<T>(outShape);
 
-        if (outShape.Length == 1 && outShape[0] == 1) {
-            // Global reduction fast path.
-            double acc = 0;
-            double maxAbs = 0;
-            double minAbs = double.PositiveInfinity;
+        if (outShape.Length == 1 && outShape[0] == 1)
+        {
+            // Global reduction fast path without unnecessary Math.Pow for common norms.
             using var dataLease = input.LeaseReadMemory();
             var data = ReadOnlyKernelArray.Of(dataLease.Memory);
-            for (int i = 0; i < input.Length; i++)
-            {
-                double av = Math.Abs(ToDouble(data[i]));
-                maxAbs = Math.Max(maxAbs, av);
-                minAbs = Math.Min(minAbs, av);
-                acc += Math.Pow(av, ord);
-            }
+            int len = input.Length;
             double normVal;
-            if (double.IsPositiveInfinity(ord)) normVal = maxAbs;
-            else if (double.IsNegativeInfinity(ord)) normVal = minAbs;
-            else if (ord == 0) { normVal = 0; for (int i = 0; i < input.Length; i++) if (ToDouble(data[i]) != 0) normVal++; }
-            else normVal = Math.Pow(acc, 1.0 / ord);
+            if (ord == 2.0)
+            {
+                double acc = 0;
+                for (int i = 0; i < len; i++) { double v = ToDouble(data[i]); acc += v * v; }
+                normVal = Math.Sqrt(acc);
+            }
+            else if (ord == 1.0)
+            {
+                double acc = 0;
+                for (int i = 0; i < len; i++) acc += Math.Abs(ToDouble(data[i]));
+                normVal = acc;
+            }
+            else if (double.IsPositiveInfinity(ord))
+            {
+                double maxAbs = 0;
+                for (int i = 0; i < len; i++) { double av = Math.Abs(ToDouble(data[i])); if (av > maxAbs) maxAbs = av; }
+                normVal = maxAbs;
+            }
+            else if (double.IsNegativeInfinity(ord))
+            {
+                double minAbs = double.PositiveInfinity;
+                for (int i = 0; i < len; i++) { double av = Math.Abs(ToDouble(data[i])); if (av < minAbs) minAbs = av; }
+                normVal = minAbs;
+            }
+            else if (ord == 0.0)
+            {
+                double nz = 0;
+                for (int i = 0; i < len; i++) if (ToDouble(data[i]) != 0.0) nz++;
+                normVal = nz;
+            }
+            else
+            {
+                double acc = 0;
+                for (int i = 0; i < len; i++) acc += Math.Pow(Math.Abs(ToDouble(data[i])), ord);
+                normVal = Math.Pow(acc, 1.0 / ord);
+            }
             result.GetDataArray()[0] = FromDouble<T>(normVal);
             return result;
         }
 
-        // General reduction along specified axes.
-        ReduceAlongAxes(input, result, normAxes, keepDim, (vals) =>
-        {
-            double acc = 0;
-            double maxAbs = 0;
-            double minAbs = double.PositiveInfinity;
-            int nz = 0;
-            for (int i = 0; i < vals.Count; i++)
-            {
-                double av = Math.Abs(vals[i]);
-                if (av != 0) nz++;
-                maxAbs = Math.Max(maxAbs, av);
-                minAbs = Math.Min(minAbs, av);
-                acc += Math.Pow(av, ord);
-            }
-            if (double.IsPositiveInfinity(ord)) return maxAbs;
-            if (double.IsNegativeInfinity(ord)) return minAbs;
-            if (ord == 0) return nz;
-            return Math.Pow(acc, 1.0 / ord);
-        });
+        // General reduction along specified axes — streaming accumulator (zero per-element List/array allocations).
+        ReduceVectorNormAlongAxes(input, result, normAxes, keepDim, ord);
 
         return result;
     }
@@ -254,15 +261,15 @@ internal static class LinalgNorms
         return result;
     }
 
-    private static void ReduceAlongAxes<T>(Tensor<T> input, Tensor<T> result, int[] axes, bool keepDim,
-        Func<System.Collections.Generic.List<double>, double> reducer)
+    private static void ReduceVectorNormAlongAxes<T>(Tensor<T> input, Tensor<T> result, int[] axes, bool keepDim, double ord)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // For each output position, walk all source positions where the non-reduced
-        // coordinates match. Uses an "odometer" counter over the reduced axes to
-        // avoid any recursive enumeration helper.
-        var reduced = new bool[input.Rank];
-        foreach (int a in axes) reduced[a] = true;
+        // coordinates match using a single hoisted odometer without per-output allocations.
+        int rank = input.Rank;
+        Span<bool> reduced = rank <= 16 ? stackalloc bool[rank] : new bool[rank];
+        reduced.Clear();
+        for (int i = 0; i < axes.Length; i++) reduced[axes[i]] = true;
 
         using var outDataLease = result.LeaseArray();
         var outData = outDataLease.Array;
@@ -273,17 +280,30 @@ internal static class LinalgNorms
         var inStrides = input._strides;
 
         int totalOut = result.Length;
-        var outCoord = new int[outShape.Length];
+        Span<int> outCoord = outShape.Length <= 16 ? stackalloc int[outShape.Length] : new int[outShape.Length];
+        Span<int> inCoord = rank <= 16 ? stackalloc int[rank] : new int[rank];
 
-        // Determine the set of reduced axis indices (in input space).
-        var redAxes = new System.Collections.Generic.List<int>();
-        for (int i = 0; i < input.Rank; i++) if (reduced[i]) redAxes.Add(i);
+        Span<int> redAxes = rank <= 16 ? stackalloc int[rank] : new int[rank];
+        int redCount = 0;
         long redTotal = 1;
-        foreach (int a in redAxes) redTotal *= inShape[a];
+        for (int i = 0; i < rank; i++)
+        {
+            if (reduced[i])
+            {
+                redAxes[redCount++] = i;
+                redTotal *= inShape[i];
+            }
+        }
+
+        int mode = ord == 2.0 ? 0
+            : ord == 1.0 ? 1
+            : double.IsPositiveInfinity(ord) ? 2
+            : double.IsNegativeInfinity(ord) ? 3
+            : ord == 0.0 ? 4
+            : 5;
 
         for (int outIdx = 0; outIdx < totalOut; outIdx++)
         {
-            // Unravel outIdx into outCoord (row-major).
             int tmp = outIdx;
             for (int i = outShape.Length - 1; i >= 0; i--)
             {
@@ -291,39 +311,53 @@ internal static class LinalgNorms
                 if (outShape[i] > 0) tmp /= outShape[i];
             }
 
-            // Build input coord with non-reduced positions filled from outCoord.
-            var inCoord = new int[input.Rank];
+            int baseOff = 0;
             int oi = 0;
-            for (int i = 0; i < input.Rank; i++)
+            for (int i = 0; i < rank; i++)
             {
                 if (!reduced[i])
                 {
                     int srcOutAxis = keepDim ? i : oi++;
-                    inCoord[i] = outShape[srcOutAxis] > 0 ? outCoord[srcOutAxis] : 0;
+                    int c = outShape[srcOutAxis] > 0 ? outCoord[srcOutAxis] : 0;
+                    inCoord[i] = c;
+                    baseOff += c * inStrides[i];
                 }
-                else inCoord[i] = 0;
+                else
+                {
+                    inCoord[i] = 0;
+                }
             }
 
-            // Walk the reduced axes via an odometer; collect values.
-            var vals = new System.Collections.Generic.List<double>((int)redTotal);
-            long step;
-            for (step = 0; step < redTotal; step++)
+            double acc = mode == 3 ? double.PositiveInfinity : 0.0;
+            int redOff = 0;
+            for (long step = 0; step < redTotal; step++)
             {
-                int off = 0;
-                for (int i = 0; i < input.Rank; i++) off += inCoord[i] * inStrides[i];
-                vals.Add(ToDouble(inData[off]));
+                double v = ToDouble(inData[baseOff + redOff]);
+                switch (mode)
+                {
+                    case 0: acc += v * v; break;
+                    case 1: acc += Math.Abs(v); break;
+                    case 2: { double av = Math.Abs(v); if (av > acc) acc = av; break; }
+                    case 3: { double av = Math.Abs(v); if (av < acc) acc = av; break; }
+                    case 4: if (v != 0.0) acc += 1.0; break;
+                    default: acc += Math.Pow(Math.Abs(v), ord); break;
+                }
 
-                // Increment odometer over reduced axes.
-                for (int ai = redAxes.Count - 1; ai >= 0; ai--)
+                for (int ai = redCount - 1; ai >= 0; ai--)
                 {
                     int a = redAxes[ai];
                     inCoord[a]++;
+                    redOff += inStrides[a];
                     if (inCoord[a] < inShape[a]) break;
+                    redOff -= inCoord[a] * inStrides[a];
                     inCoord[a] = 0;
                 }
             }
 
-            outData[outIdx] = FromDouble<T>(reducer(vals));
+            double finalVal = mode == 0 ? Math.Sqrt(acc)
+                : mode == 5 ? Math.Pow(acc, 1.0 / ord)
+                : acc;
+            outData[outIdx] = FromDouble<T>(finalVal);
         }
     }
 
@@ -341,17 +375,23 @@ internal static class LinalgNorms
         throw new ArgumentException($"Unsupported ord: {ord}.");
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double ToDouble<T>(T v)
     {
-        if (typeof(T) == typeof(float)) return (float)(object)v!;
-        if (typeof(T) == typeof(double)) return (double)(object)v!;
+        if (typeof(T) == typeof(float)) return Unsafe.As<T, float>(ref v);
+        if (typeof(T) == typeof(double)) return Unsafe.As<T, double>(ref v);
         throw new NotSupportedException();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T FromDouble<T>(double v)
     {
-        if (typeof(T) == typeof(float)) return (T)(object)(float)v;
-        if (typeof(T) == typeof(double)) return (T)(object)v;
+        if (typeof(T) == typeof(float))
+        {
+            float f = (float)v;
+            return Unsafe.As<float, T>(ref f);
+        }
+        if (typeof(T) == typeof(double)) return Unsafe.As<double, T>(ref v);
         throw new NotSupportedException();
     }
 }

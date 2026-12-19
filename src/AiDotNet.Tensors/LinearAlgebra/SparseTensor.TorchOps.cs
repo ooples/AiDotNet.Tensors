@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
@@ -33,20 +36,57 @@ public partial class SparseTensor<T>
     {
         var coo = tensor.ToCoo();
         int n = coo.NonZeroCount;
+        if (n == 0) return (Array.Empty<int>(), Array.Empty<int>(), Array.Empty<T>());
         var vals = coo.DataVector.AsSpan();
-        var order = new int[n];
-        for (int i = 0; i < n; i++) order[i] = i;
         var r = coo.RowIndices; var c = coo.ColumnIndices;
-        Array.Sort(order, (x, y) => r[x] != r[y] ? r[x].CompareTo(r[y]) : c[x] != c[y] ? c[x].CompareTo(c[y]) : x.CompareTo(y));
-        var ops = MathHelper.GetNumericOperations<T>();
-        var rows = new List<int>(n); var cols = new List<int>(n); var values = new List<T>(n);
-        foreach (int i in order)
+        int[] order = ArrayPool<int>.Shared.Rent(n);
+        int[] rOut = Array.Empty<int>();
+        int[] cOut = Array.Empty<int>();
+        T[] vOut = Array.Empty<T>();
+        try
         {
-            int last = rows.Count - 1;
-            if (last >= 0 && rows[last] == r[i] && cols[last] == c[i]) values[last] = ops.Add(values[last], vals[i]);
-            else { rows.Add(r[i]); cols.Add(c[i]); values.Add(vals[i]); }
+            rOut = ArrayPool<int>.Shared.Rent(n);
+            cOut = ArrayPool<int>.Shared.Rent(n);
+            vOut = ArrayPool<T>.Shared.Rent(n);
+            for (int i = 0; i < n; i++) order[i] = i;
+            Array.Sort(order, 0, n, Comparer<int>.Create((x, y) => r[x] != r[y] ? r[x].CompareTo(r[y]) : c[x] != c[y] ? c[x].CompareTo(c[y]) : x.CompareTo(y)));
+            var ops = MathHelper.GetNumericOperations<T>();
+            int count = 0;
+            for (int idx = 0; idx < n; idx++)
+            {
+                int i = order[idx];
+                if (count > 0 && rOut[count - 1] == r[i] && cOut[count - 1] == c[i])
+                    vOut[count - 1] = ops.Add(vOut[count - 1], vals[i]);
+                else
+                {
+                    rOut[count] = r[i];
+                    cOut[count] = c[i];
+                    vOut[count] = vals[i];
+                    count++;
+                }
+            }
+            var finalR = new int[count];
+            var finalC = new int[count];
+            var finalV = new T[count];
+            Array.Copy(rOut, finalR, count);
+            Array.Copy(cOut, finalC, count);
+            Array.Copy(vOut, finalV, count);
+            return (finalR, finalC, finalV);
         }
-        return (rows.ToArray(), cols.ToArray(), values.ToArray());
+        finally
+        {
+            if (vOut.Length > 0)
+            {
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+                ArrayPool<T>.Shared.Return(vOut, RuntimeHelpers.IsReferenceOrContainsReferences<T>());
+#else
+                ArrayPool<T>.Shared.Return(vOut, !typeof(T).IsValueType);
+#endif
+            }
+            if (cOut.Length > 0) ArrayPool<int>.Shared.Return(cOut);
+            if (rOut.Length > 0) ArrayPool<int>.Shared.Return(rOut);
+            ArrayPool<int>.Shared.Return(order);
+        }
     }
 
     /// <summary>
@@ -137,15 +177,55 @@ public partial class SparseTensor<T>
         for (int e = 0; e < er.Length; e++)
             if (rows.Count == 0 || rows[rows.Count - 1] != er[e]) rows.Add(er[e]);   // coalesced: rows ascend
         var product = new T[rows.Count * n];
+        if (product.Length == 0) return (rows, product);
+
+        if (typeof(T) == typeof(float))
+        {
+            var pf = (float[])(object)product;
+            var evf = (float[])(object)ev;
+            ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(ds));
+            int ordinal = -1, previous = -1;
+            for (int e = 0; e < er.Length; e++)
+            {
+                if (er[e] != previous) { ordinal++; previous = er[e]; }
+                int k = ec[e];
+                float a = evf[e];
+                int pBase = ordinal * n;
+                int dBase = k * n;
+                for (int j = 0; j < n; j++)
+                    pf[pBase + j] += a * Unsafe.Add(ref dRef, dBase + j);
+            }
+            return (rows, product);
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            var pd = (double[])(object)product;
+            var evd = (double[])(object)ev;
+            ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(ds));
+            int ordinal = -1, previous = -1;
+            for (int e = 0; e < er.Length; e++)
+            {
+                if (er[e] != previous) { ordinal++; previous = er[e]; }
+                int k = ec[e];
+                double a = evd[e];
+                int pBase = ordinal * n;
+                int dBase = k * n;
+                for (int j = 0; j < n; j++)
+                    pd[pBase + j] += a * Unsafe.Add(ref dRef, dBase + j);
+            }
+            return (rows, product);
+        }
+
         for (int i = 0; i < product.Length; i++) product[i] = ops.Zero;
-        int ordinal = -1, previous = -1;
+        int ord = -1, prev = -1;
         for (int e = 0; e < er.Length; e++)
         {
-            if (er[e] != previous) { ordinal++; previous = er[e]; }
+            if (er[e] != prev) { ord++; prev = er[e]; }
             int k = ec[e];
             T a = ev[e];
             for (int j = 0; j < n; j++)
-                product[ordinal * n + j] = ops.Add(product[ordinal * n + j], ops.Multiply(a, ds[k * n + j]));
+                product[ord * n + j] = ops.Add(product[ord * n + j], ops.Multiply(a, ds[k * n + j]));
         }
         return (rows, product);
     }
