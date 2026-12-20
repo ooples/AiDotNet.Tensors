@@ -1,6 +1,8 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -25,12 +27,67 @@ public static class Activations
         var src = srcLease.Span;
         using var dstLease = output.LeaseWritable();
         var dst = dstLease.Span;
-        for (int i = 0; i < src.Length; i++)
+        if (typeof(T) == typeof(float))
         {
-            double v = ops.ToDouble(src[i]);
-            dst[i] = Math.Abs(v) > lambda ? src[i] : ops.Zero;
+            if (src.Length > 0)
+                HardshrinkFloat(ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src)),
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst)), src.Length, (float)lambda);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            if (src.Length > 0)
+                HardshrinkDouble(ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src)),
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst)), src.Length, lambda);
+        }
+        else
+        {
+            for (int i = 0; i < src.Length; i++)
+            {
+                double v = ops.ToDouble(src[i]);
+                dst[i] = Math.Abs(v) > lambda ? src[i] : ops.Zero;
+            }
         }
         return output;
+    }
+
+    private static void HardshrinkFloat([ReadOnlyOperand] ref float sRef, ref float dRef, int n, float lambda)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+        {
+            int w = System.Numerics.Vector<float>.Count;
+            var vLam = new System.Numerics.Vector<float>(lambda);
+            var vZero = System.Numerics.Vector<float>.Zero;
+            for (; i <= n - w; i += w)
+            {
+                var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, i)));
+                var mask = System.Numerics.Vector.GreaterThan(System.Numerics.Vector.Abs(v), vLam);
+                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, i)), System.Numerics.Vector.ConditionalSelect(mask, v, vZero));
+            }
+        }
+#endif
+        for (; i < n; i++) { float v = Unsafe.Add(ref sRef, i); Unsafe.Add(ref dRef, i) = Math.Abs(v) > lambda ? v : 0f; }
+    }
+
+    private static void HardshrinkDouble([ReadOnlyOperand] ref double sRef, ref double dRef, int n, double lambda)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+        {
+            int w = System.Numerics.Vector<double>.Count;
+            var vLam = new System.Numerics.Vector<double>(lambda);
+            var vZero = System.Numerics.Vector<double>.Zero;
+            for (; i <= n - w; i += w)
+            {
+                var v = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref sRef, i)));
+                var mask = System.Numerics.Vector.GreaterThan(System.Numerics.Vector.Abs(v), vLam);
+                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, i)), System.Numerics.Vector.ConditionalSelect(mask, v, vZero));
+            }
+        }
+#endif
+        for (; i < n; i++) { double v = Unsafe.Add(ref sRef, i); Unsafe.Add(ref dRef, i) = Math.Abs(v) > lambda ? v : 0.0; }
     }
 
     /// <summary>Soft shrinkage: <c>x − sign(x) · lambda</c> when
@@ -73,12 +130,67 @@ public static class Activations
         using var dstLease = output.LeaseWritable();
         var dst = dstLease.Span;
         T fill = ops.FromDouble(value);
-        for (int i = 0; i < src.Length; i++)
+        if (typeof(T) == typeof(float))
         {
-            double v = ops.ToDouble(src[i]);
-            dst[i] = v > threshold ? src[i] : fill;
+            if (src.Length > 0)
+                ThresholdFloat(ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src)),
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst)), src.Length, (float)threshold, (float)value);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            if (src.Length > 0)
+                ThresholdDouble(ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src)),
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst)), src.Length, threshold, value);
+        }
+        else
+        {
+            for (int i = 0; i < src.Length; i++)
+            {
+                double v = ops.ToDouble(src[i]);
+                dst[i] = v > threshold ? src[i] : fill;
+            }
         }
         return output;
+    }
+
+    private static void ThresholdFloat([ReadOnlyOperand] ref float sRef, ref float dRef, int n, float threshold, float value)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+        {
+            int w = System.Numerics.Vector<float>.Count;
+            var vT = new System.Numerics.Vector<float>(threshold);
+            var vFill = new System.Numerics.Vector<float>(value);
+            for (; i <= n - w; i += w)
+            {
+                var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, i)));
+                var mask = System.Numerics.Vector.GreaterThan(v, vT);
+                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, i)), System.Numerics.Vector.ConditionalSelect(mask, v, vFill));
+            }
+        }
+#endif
+        for (; i < n; i++) { float v = Unsafe.Add(ref sRef, i); Unsafe.Add(ref dRef, i) = v > threshold ? v : value; }
+    }
+
+    private static void ThresholdDouble([ReadOnlyOperand] ref double sRef, ref double dRef, int n, double threshold, double value)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+        {
+            int w = System.Numerics.Vector<double>.Count;
+            var vT = new System.Numerics.Vector<double>(threshold);
+            var vFill = new System.Numerics.Vector<double>(value);
+            for (; i <= n - w; i += w)
+            {
+                var v = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref sRef, i)));
+                var mask = System.Numerics.Vector.GreaterThan(v, vT);
+                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, i)), System.Numerics.Vector.ConditionalSelect(mask, v, vFill));
+            }
+        }
+#endif
+        for (; i < n; i++) { double v = Unsafe.Add(ref sRef, i); Unsafe.Add(ref dRef, i) = v > threshold ? v : value; }
     }
 
     /// <summary>Quick GELU — <c>x · sigmoid(1.702 · x)</c>. Cheaper
@@ -164,22 +276,151 @@ public static class Activations
         using var dstLease = output.LeaseWritable();
         var dst = dstLease.Span;
 
-        for (int o = 0; o < outer; o++)
+        if (typeof(T) == typeof(float))
         {
-            for (int j = 0; j < half; j++)
+            if (outer > 0 && half > 0)
+                GluFamilyFloat(ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src)),
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst)), outer, last, half, kind);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            if (outer > 0 && half > 0)
+                GluFamilyDouble(ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src)),
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst)), outer, last, half, kind);
+        }
+        else
+        {
+            for (int o = 0; o < outer; o++)
             {
-                double a = ops.ToDouble(src[o * last + j]);
-                double b = ops.ToDouble(src[o * last + half + j]);
-                double act = kind switch
+                for (int j = 0; j < half; j++)
                 {
-                    GLUKind.SwiGLU => a / (1.0 + Math.Exp(-a)),
-                    GLUKind.GEGLU => 0.5 * a * (1.0 + Math.Tanh(0.7978845608028654 * (a + 0.044715 * a * a * a))),
-                    GLUKind.ReGLU => Math.Max(0, a),
-                    _ => a,
-                };
-                dst[o * half + j] = ops.FromDouble(act * b);
+                    double a = ops.ToDouble(src[o * last + j]);
+                    double b = ops.ToDouble(src[o * last + half + j]);
+                    double act = kind switch
+                    {
+                        GLUKind.SwiGLU => a / (1.0 + Math.Exp(-a)),
+                        GLUKind.GEGLU => 0.5 * a * (1.0 + Math.Tanh(0.7978845608028654 * (a + 0.044715 * a * a * a))),
+                        GLUKind.ReGLU => Math.Max(0, a),
+                        _ => a,
+                    };
+                    dst[o * half + j] = ops.FromDouble(act * b);
+                }
             }
         }
         return output;
+    }
+
+    private static void GluFamilyFloat([ReadOnlyOperand] ref float sRef, ref float dRef, int outer, int last, int half, GLUKind kind)
+    {
+        if (kind == GLUKind.ReGLU)
+        {
+            int w = System.Numerics.Vector<float>.Count;
+            bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && half >= w;
+            var vZero = System.Numerics.Vector<float>.Zero;
+            for (int o = 0; o < outer; o++)
+            {
+                int aOff = o * last;
+                int bOff = aOff + half;
+                int dOff = o * half;
+                int j = 0;
+#if NET5_0_OR_GREATER
+                if (useSimd)
+                {
+                    for (; j <= half - w; j += w)
+                    {
+                        var va = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, aOff + j)));
+                        var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, bOff + j)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, dOff + j)), System.Numerics.Vector.Max(va, vZero) * vb);
+                    }
+                }
+#endif
+                for (; j < half; j++)
+                {
+                    float a = Unsafe.Add(ref sRef, aOff + j);
+                    Unsafe.Add(ref dRef, dOff + j) = (a > 0f ? a : 0f) * Unsafe.Add(ref sRef, bOff + j);
+                }
+            }
+            return;
+        }
+        if (kind == GLUKind.SwiGLU)
+        {
+            for (int o = 0; o < outer; o++)
+            {
+                int aOff = o * last, bOff = aOff + half, dOff = o * half;
+                for (int j = 0; j < half; j++)
+                {
+                    double a = Unsafe.Add(ref sRef, aOff + j);
+                    Unsafe.Add(ref dRef, dOff + j) = (float)((a / (1.0 + Math.Exp(-a))) * Unsafe.Add(ref sRef, bOff + j));
+                }
+            }
+            return;
+        }
+        for (int o = 0; o < outer; o++)
+        {
+            int aOff = o * last, bOff = aOff + half, dOff = o * half;
+            for (int j = 0; j < half; j++)
+            {
+                double a = Unsafe.Add(ref sRef, aOff + j);
+                double act = 0.5 * a * (1.0 + Math.Tanh(0.7978845608028654 * (a + 0.044715 * a * a * a)));
+                Unsafe.Add(ref dRef, dOff + j) = (float)(act * Unsafe.Add(ref sRef, bOff + j));
+            }
+        }
+    }
+
+    private static void GluFamilyDouble([ReadOnlyOperand] ref double sRef, ref double dRef, int outer, int last, int half, GLUKind kind)
+    {
+        if (kind == GLUKind.ReGLU)
+        {
+            int w = System.Numerics.Vector<double>.Count;
+            bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && half >= w;
+            var vZero = System.Numerics.Vector<double>.Zero;
+            for (int o = 0; o < outer; o++)
+            {
+                int aOff = o * last;
+                int bOff = aOff + half;
+                int dOff = o * half;
+                int j = 0;
+#if NET5_0_OR_GREATER
+                if (useSimd)
+                {
+                    for (; j <= half - w; j += w)
+                    {
+                        var va = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref sRef, aOff + j)));
+                        var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref sRef, bOff + j)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, dOff + j)), System.Numerics.Vector.Max(va, vZero) * vb);
+                    }
+                }
+#endif
+                for (; j < half; j++)
+                {
+                    double a = Unsafe.Add(ref sRef, aOff + j);
+                    Unsafe.Add(ref dRef, dOff + j) = (a > 0.0 ? a : 0.0) * Unsafe.Add(ref sRef, bOff + j);
+                }
+            }
+            return;
+        }
+        if (kind == GLUKind.SwiGLU)
+        {
+            for (int o = 0; o < outer; o++)
+            {
+                int aOff = o * last, bOff = aOff + half, dOff = o * half;
+                for (int j = 0; j < half; j++)
+                {
+                    double a = Unsafe.Add(ref sRef, aOff + j);
+                    Unsafe.Add(ref dRef, dOff + j) = (a / (1.0 + Math.Exp(-a))) * Unsafe.Add(ref sRef, bOff + j);
+                }
+            }
+            return;
+        }
+        for (int o = 0; o < outer; o++)
+        {
+            int aOff = o * last, bOff = aOff + half, dOff = o * half;
+            for (int j = 0; j < half; j++)
+            {
+                double a = Unsafe.Add(ref sRef, aOff + j);
+                double act = 0.5 * a * (1.0 + Math.Tanh(0.7978845608028654 * (a + 0.044715 * a * a * a)));
+                Unsafe.Add(ref dRef, dOff + j) = act * Unsafe.Add(ref sRef, bOff + j);
+            }
+        }
     }
 }

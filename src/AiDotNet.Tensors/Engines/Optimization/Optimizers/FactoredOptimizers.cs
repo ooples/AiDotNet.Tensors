@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Optimization.Optimizers;
@@ -73,10 +76,27 @@ public abstract class ShapedOptimizerBase : OptimizerBase
         return copy;
     }
 
-    private protected static double Norm(float[] v)
+    private protected static double Norm(float[] v) => Norm(v, v.Length);
+
+    private protected static double Norm(float[] v, int n)
     {
         double s = 0;
-        for (int i = 0; i < v.Length; i++) s += (double)v[i] * v[i];
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+        {
+            int w = System.Numerics.Vector<float>.Count;
+            var vSum = System.Numerics.Vector<float>.Zero;
+            ref float r = ref MemoryMarshal.GetArrayDataReference(v);
+            for (; i <= n - w; i += w)
+            {
+                var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref r, i)));
+                vSum += vx * vx;
+            }
+            s = System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<float>.One);
+        }
+#endif
+        for (; i < n; i++) s += (double)v[i] * v[i];
         return Math.Sqrt(s);
     }
 }
@@ -145,67 +165,115 @@ public sealed class AdafactorOptimizer : ShapedOptimizerBase
                     if (wd != 0)
                     {
                         float keep = (float)(1 - lr * wd);
-                        for (int i = 0; i < n; i++) p[i] *= keep;
+                        int kIdx = 0;
+#if NET5_0_OR_GREATER
+                        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+                        {
+                            int wv = System.Numerics.Vector<float>.Count;
+                            var vKeep = new System.Numerics.Vector<float>(keep);
+                            ref float pRef = ref MemoryMarshal.GetArrayDataReference(p);
+                            for (; kIdx <= n - wv; kIdx += wv)
+                            {
+                                var vp = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref pRef, kIdx)));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref pRef, kIdx)), vp * vKeep);
+                            }
+                        }
+#endif
+                        for (; kIdx < n; kIdx++) p[kIdx] *= keep;
                     }
 
-                    var update = new float[n];
-                    if (shape.Length > 1)
+                    var update = ArrayPool<float>.Shared.Rent(n);
+                    try
                     {
-                        int cols = shape[shape.Length - 1], rows = shape[shape.Length - 2];
-                        int batch = n / (rows * cols);
-                        var rowVar = StateBuffer(slot, "row_var", batch * rows);
-                        var colVar = StateBuffer(slot, "col_var", batch * cols);
-                        var colSum = new double[cols];
-                        for (int b = 0; b < batch; b++)
+                        if (shape.Length > 1)
                         {
-                            int baseIdx = b * rows * cols;
-                            Array.Clear(colSum, 0, cols);
-                            for (int r = 0; r < rows; r++)
+                            int cols = shape[shape.Length - 1], rows = shape[shape.Length - 2];
+                            int batch = n / (rows * cols);
+                            var rowVar = StateBuffer(slot, "row_var", batch * rows);
+                            var colVar = StateBuffer(slot, "col_var", batch * cols);
+                            var colSum = ArrayPool<double>.Shared.Rent(cols);
+                            try
                             {
-                                double rowSum = 0;
-                                int rowBase = baseIdx + r * cols;
-                                for (int c = 0; c < cols; c++)
+                                for (int b = 0; b < batch; b++)
                                 {
-                                    double sq = (double)grad[rowBase + c] * grad[rowBase + c];
-                                    rowSum += sq;
-                                    colSum[c] += sq;
+                                    int baseIdx = b * rows * cols;
+                                    Array.Clear(colSum, 0, cols);
+                                    for (int r = 0; r < rows; r++)
+                                    {
+                                        double rowSum = 0;
+                                        int rowBase = baseIdx + r * cols;
+                                        for (int c = 0; c < cols; c++)
+                                        {
+                                            double sq = (double)grad[rowBase + c] * grad[rowBase + c];
+                                            rowSum += sq;
+                                            colSum[c] += sq;
+                                        }
+                                        ref float rv = ref rowVar[b * rows + r];
+                                        rv += (float)(w * (rowSum / cols - rv));
+                                    }
+                                    for (int c = 0; c < cols; c++)
+                                    {
+                                        ref float cv = ref colVar[b * cols + c];
+                                        cv += (float)(w * (colSum[c] / rows - cv));
+                                    }
+                                    double rowMean = 0;
+                                    for (int r = 0; r < rows; r++) rowMean += rowVar[b * rows + r];
+                                    rowMean = Math.Max(rowMean / rows, eps1);
+                                    double eps1Sq = eps1 * eps1;
+                                    double invRowMean = 1.0 / rowMean;
+                                    for (int r = 0; r < rows; r++)
+                                    {
+                                        double rvScaled = rowVar[b * rows + r] * invRowMean;
+                                        int rowBase = baseIdx + r * cols;
+                                        for (int c = 0; c < cols; c++)
+                                        {
+                                            double estimate = rvScaled * colVar[b * cols + c];
+                                            update[rowBase + c] = (float)(grad[rowBase + c] / Math.Sqrt(estimate > eps1Sq ? estimate : eps1Sq));
+                                        }
+                                    }
                                 }
-                                ref float rv = ref rowVar[b * rows + r];
-                                rv += (float)(w * (rowSum / cols - rv));
                             }
-                            for (int c = 0; c < cols; c++)
+                            finally
                             {
-                                ref float cv = ref colVar[b * cols + c];
-                                cv += (float)(w * (colSum[c] / rows - cv));
-                            }
-                            double rowMean = 0;
-                            for (int r = 0; r < rows; r++) rowMean += rowVar[b * rows + r];
-                            rowMean = Math.Max(rowMean / rows, eps1);
-                            for (int r = 0; r < rows; r++)
-                            {
-                                double rv = rowVar[b * rows + r];
-                                int rowBase = baseIdx + r * cols;
-                                for (int c = 0; c < cols; c++)
-                                {
-                                    double estimate = rv * colVar[b * cols + c] / rowMean;
-                                    update[rowBase + c] = (float)(grad[rowBase + c] / Math.Sqrt(Math.Max(estimate, eps1 * eps1)));
-                                }
+                                ArrayPool<double>.Shared.Return(colSum);
                             }
                         }
-                    }
-                    else
-                    {
-                        var variance = StateBuffer(slot, "variance", n);
-                        for (int i = 0; i < n; i++)
+                        else
                         {
-                            double sq = (double)grad[i] * grad[i];
-                            variance[i] += (float)(w * (sq - variance[i]));
-                            update[i] = (float)(grad[i] / Math.Sqrt(Math.Max(variance[i], eps1 * eps1)));
+                            var variance = StateBuffer(slot, "variance", n);
+                            double eps1Sq = eps1 * eps1;
+                            for (int i = 0; i < n; i++)
+                            {
+                                double sq = (double)grad[i] * grad[i];
+                                variance[i] += (float)(w * (sq - variance[i]));
+                                double est = variance[i];
+                                update[i] = (float)(grad[i] / Math.Sqrt(est > eps1Sq ? est : eps1Sq));
+                            }
                         }
+                        double denom = Math.Max(1.0, Norm(update, n) / (Math.Sqrt(n) * d));
+                        float scale = (float)(alpha / denom);
+                        int uIdx = 0;
+#if NET5_0_OR_GREATER
+                        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+                        {
+                            int wv = System.Numerics.Vector<float>.Count;
+                            var vScale = new System.Numerics.Vector<float>(scale);
+                            ref float pRef = ref MemoryMarshal.GetArrayDataReference(p);
+                            ref float uRef = ref MemoryMarshal.GetArrayDataReference(update);
+                            for (; uIdx <= n - wv; uIdx += wv)
+                            {
+                                var vp = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref pRef, uIdx)));
+                                var vu = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref uRef, uIdx)));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref pRef, uIdx)), vp - vScale * vu);
+                            }
+                        }
+#endif
+                        for (; uIdx < n; uIdx++) p[uIdx] -= scale * update[uIdx];
                     }
-                    double denom = Math.Max(1.0, Norm(update) / (Math.Sqrt(n) * d));
-                    float scale = (float)(alpha / denom);
-                    for (int i = 0; i < n; i++) p[i] -= scale * update[i];
+                    finally
+                    {
+                        ArrayPool<float>.Shared.Return(update);
+                    }
                 }
             }
         }
@@ -318,19 +386,66 @@ public sealed class MuonOptimizer : ShapedOptimizerBase
                     slot["step"].IntValue = (slot["step"].IntValue ?? 0) + 1;
                     var grad = GradientArray(gi, pi, p);
                     var buf = StateBuffer(slot, "momentum_buffer", p.Length);
-                    var update = new float[p.Length];
-                    for (int i = 0; i < p.Length; i++)
+                    int pLen = p.Length;
+                    var update = ArrayPool<float>.Shared.Rent(pLen);
+                    try
                     {
-                        buf[i] += (1 - momentum) * (grad[i] - buf[i]);
-                        update[i] = nesterov ? grad[i] + momentum * (buf[i] - grad[i]) : buf[i];
+                        float oneMinusMom = 1f - momentum;
+                        int mIdx = 0;
+#if NET5_0_OR_GREATER
+                        if (System.Numerics.Vector.IsHardwareAccelerated && pLen >= System.Numerics.Vector<float>.Count)
+                        {
+                            int wv = System.Numerics.Vector<float>.Count;
+                            var vOneMinus = new System.Numerics.Vector<float>(oneMinusMom);
+                            var vMom = new System.Numerics.Vector<float>(momentum);
+                            ref float bRef = ref MemoryMarshal.GetArrayDataReference(buf);
+                            ref float gRef = ref MemoryMarshal.GetArrayDataReference(grad);
+                            ref float uRef = ref MemoryMarshal.GetArrayDataReference(update);
+                            for (; mIdx <= pLen - wv; mIdx += wv)
+                            {
+                                var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref bRef, mIdx)));
+                                var vg = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref gRef, mIdx)));
+                                vb += vOneMinus * (vg - vb);
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref bRef, mIdx)), vb);
+                                var vu = nesterov ? vg + vMom * (vb - vg) : vb;
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref uRef, mIdx)), vu);
+                            }
+                        }
+#endif
+                        for (; mIdx < pLen; mIdx++)
+                        {
+                            buf[mIdx] += oneMinusMom * (grad[mIdx] - buf[mIdx]);
+                            update[mIdx] = nesterov ? grad[mIdx] + momentum * (buf[mIdx] - grad[mIdx]) : buf[mIdx];
+                        }
+                        NewtonSchulzInPlace(update, shape[0], shape[1], a, b, c, nsSteps, eps);
+                        double adjusted = adjust == 0
+                            ? lr * Math.Sqrt(Math.Max(1.0, (double)shape[0] / shape[1]))
+                            : lr * 0.2 * Math.Sqrt(Math.Max(shape[0], shape[1]));
+                        float keep = (float)(1 - lr * wd);
+                        float step = (float)adjusted;
+                        int pIdx = 0;
+#if NET5_0_OR_GREATER
+                        if (System.Numerics.Vector.IsHardwareAccelerated && pLen >= System.Numerics.Vector<float>.Count)
+                        {
+                            int wv = System.Numerics.Vector<float>.Count;
+                            var vKeep = new System.Numerics.Vector<float>(keep);
+                            var vStep = new System.Numerics.Vector<float>(step);
+                            ref float pRef = ref MemoryMarshal.GetArrayDataReference(p);
+                            ref float uRef = ref MemoryMarshal.GetArrayDataReference(update);
+                            for (; pIdx <= pLen - wv; pIdx += wv)
+                            {
+                                var vp = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref pRef, pIdx)));
+                                var vu = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref uRef, pIdx)));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref pRef, pIdx)), vp * vKeep - vStep * vu);
+                            }
+                        }
+#endif
+                        for (; pIdx < pLen; pIdx++) p[pIdx] = p[pIdx] * keep - step * update[pIdx];
                     }
-                    var ortho = NewtonSchulz(update, shape[0], shape[1], a, b, c, nsSteps, eps);
-                    double adjusted = adjust == 0
-                        ? lr * Math.Sqrt(Math.Max(1.0, (double)shape[0] / shape[1]))
-                        : lr * 0.2 * Math.Sqrt(Math.Max(shape[0], shape[1]));
-                    float keep = (float)(1 - lr * wd);
-                    float step = (float)adjusted;
-                    for (int i = 0; i < p.Length; i++) p[i] = p[i] * keep - step * ortho[i];
+                    finally
+                    {
+                        ArrayPool<float>.Shared.Return(update);
+                    }
                 }
             }
         }
@@ -339,16 +454,17 @@ public sealed class MuonOptimizer : ShapedOptimizerBase
 
     /// <summary>
     /// The quintic Newton-Schulz orthogonalization of torch.optim.Muon: X = G / max(||G||_F, eps) (transposed so it is
-    /// wide), then k times X = a X + (b A + c A^2) X with A = X X^T.
+    /// wide), then k times X = a X + (b A + c A^2) X with A = X X^T. Writes the orthogonalized matrix back into <paramref name="g"/>.
     /// </summary>
-    private float[] NewtonSchulz(float[] g, int rows, int cols, double a, double b, double c, int steps, double eps)
+    private void NewtonSchulzInPlace(float[] g, int rows, int cols, double a, double b, double c, int steps, double eps)
     {
         bool tall = rows > cols;
         int r = tall ? cols : rows, k = tall ? rows : cols;
+        int len = rows * cols;
         var x = new Tensor<float>(new[] { r, k });
         var xs = x.AsWritableSpan();
         if (tall) for (int i = 0; i < rows; i++) for (int j = 0; j < cols; j++) xs[j * rows + i] = g[i * cols + j];
-        else g.AsSpan().CopyTo(xs);
+        else g.AsSpan(0, len).CopyTo(xs);
         double norm = 0;
         for (int i = 0; i < xs.Length; i++) norm += (double)xs[i] * xs[i];
         float inv = (float)(1.0 / Math.Max(Math.Sqrt(norm), eps));
@@ -364,11 +480,9 @@ public sealed class MuonOptimizer : ShapedOptimizerBase
             x = _engine.TensorAdd(_engine.TensorMultiplyScalar(x, fa), _engine.TensorMatMul(poly, x));
         }
 
-        var result = new float[rows * cols];
         var xr = x.IsContiguous ? x : x.Contiguous();
         var o = xr.AsSpan();
-        if (tall) for (int i = 0; i < rows; i++) for (int j = 0; j < cols; j++) result[i * cols + j] = o[j * rows + i];
-        else o.CopyTo(result);
-        return result;
+        if (tall) for (int i = 0; i < rows; i++) for (int j = 0; j < cols; j++) g[i * cols + j] = o[j * rows + i];
+        else o.CopyTo(g.AsSpan(0, len));
     }
 }
