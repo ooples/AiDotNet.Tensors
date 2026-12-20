@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Distributions.Constraints;
 
 namespace AiDotNet.Tensors.Distributions.Transforms;
@@ -27,6 +29,9 @@ public sealed class PlanarFlowTransform : ITransform
     /// <summary>Event dimension D.</summary>
     public int D => W.Length;
 
+    private readonly float[] _correctedU;
+    private readonly float _wTu;
+
     /// <summary>Build a planar flow.</summary>
     public PlanarFlowTransform(float[] u, float[] w, float b)
     {
@@ -35,11 +40,22 @@ public sealed class PlanarFlowTransform : ITransform
         if (u.Length != w.Length) throw new ArgumentException("u and w must have the same length.");
         if (w.Length == 0) throw new ArgumentException("w must be non-empty.", nameof(w));
         // Reject the degenerate w = 0 case — CorrectedU's w² normaliser would divide by 0.
-        float w2 = 0f;
-        for (int i = 0; i < w.Length; i++) w2 += w[i] * w[i];
+        float w2 = 0f, rawWTu = 0f;
+        for (int i = 0; i < w.Length; i++) { w2 += w[i] * w[i]; rawWTu += w[i] * u[i]; }
         if (!(w2 > 0f))
             throw new ArgumentException("w must have non-zero norm (the planar flow is undefined when w == 0).", nameof(w));
         U = (float[])u.Clone(); W = (float[])w.Clone(); B = b;
+        float m = -1f + (float)Math.Log(1.0 + Math.Exp(rawWTu)) - rawWTu;
+        float invW2 = m / w2;
+        _correctedU = new float[w.Length];
+        float cWTu = 0f;
+        for (int i = 0; i < w.Length; i++)
+        {
+            float ui = U[i] + invW2 * W[i];
+            _correctedU[i] = ui;
+            cWTu += W[i] * ui;
+        }
+        _wTu = cWTu;
     }
 
     /// <inheritdoc />
@@ -51,17 +67,6 @@ public sealed class PlanarFlowTransform : ITransform
     /// <inheritdoc />
     public bool IsDimensionPreserving => true;
 
-    private float[] CorrectedU()
-    {
-        // Enforce wᵀu ≥ -1 to guarantee invertibility (Rezende & Mohamed Appendix A.1).
-        float wTu = 0f, w2 = 0f;
-        for (int i = 0; i < D; i++) { wTu += W[i] * U[i]; w2 += W[i] * W[i]; }
-        float m = -1f + (float)Math.Log(1.0 + Math.Exp(wTu)) - wTu;
-        var u = new float[D];
-        for (int i = 0; i < D; i++) u[i] = U[i] + m * W[i] / w2;
-        return u;
-    }
-
     /// <inheritdoc />
     public float[] Forward(float[] x)
     {
@@ -70,14 +75,50 @@ public sealed class PlanarFlowTransform : ITransform
             throw new ArgumentException(
                 $"x.Length ({x.Length}) must be a multiple of D ({D}).", nameof(x));
         int batch = x.Length / D;
-        var u = CorrectedU();
+        var u = _correctedU;
         var y = new float[x.Length];
+        int dim = D;
+        int wv = System.Numerics.Vector<float>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && dim >= wv;
         for (int b = 0; b < batch; b++)
         {
+            int off = b * dim;
             float pre = B;
-            for (int i = 0; i < D; i++) pre += W[i] * x[b * D + i];
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (useSimd)
+            {
+                var vPre = System.Numerics.Vector<float>.Zero;
+                ref float wRef = ref MemoryMarshal.GetArrayDataReference(W);
+                ref float xRef = ref MemoryMarshal.GetArrayDataReference(x);
+                for (; i <= dim - wv; i += wv)
+                {
+                    var vw = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref wRef, i)));
+                    var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, off + i)));
+                    vPre += vw * vx;
+                }
+                pre += System.Numerics.Vector.Dot(vPre, System.Numerics.Vector<float>.One);
+            }
+#endif
+            for (; i < dim; i++) pre += W[i] * x[off + i];
             float h = MathF.Tanh(pre);
-            for (int i = 0; i < D; i++) y[b * D + i] = x[b * D + i] + u[i] * h;
+            i = 0;
+#if NET5_0_OR_GREATER
+            if (useSimd)
+            {
+                var vh = new System.Numerics.Vector<float>(h);
+                ref float uRef = ref MemoryMarshal.GetArrayDataReference(u);
+                ref float xRef = ref MemoryMarshal.GetArrayDataReference(x);
+                ref float yRef = ref MemoryMarshal.GetArrayDataReference(y);
+                for (; i <= dim - wv; i += wv)
+                {
+                    var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, off + i)));
+                    var vu = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref uRef, i)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref yRef, off + i)), vx + vu * vh);
+                }
+            }
+#endif
+            for (; i < dim; i++) y[off + i] = x[off + i] + u[i] * h;
         }
         return y;
     }
@@ -94,17 +135,37 @@ public sealed class PlanarFlowTransform : ITransform
             throw new ArgumentException(
                 $"x.Length ({x.Length}) must be a multiple of D ({D}).", nameof(x));
         int batch = x.Length / D;
-        var u = CorrectedU();
         var ldj = new float[x.Length];
+        int dim = D;
+        float invD = 1f / dim;
+        float wTu = _wTu;
+        int wv = System.Numerics.Vector<float>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && dim >= wv;
         for (int b = 0; b < batch; b++)
         {
+            int off = b * dim;
             float pre = B;
-            for (int i = 0; i < D; i++) pre += W[i] * x[b * D + i];
-            float dh = 1f - MathF.Tanh(pre) * MathF.Tanh(pre); // sech²
-            float wTu = 0f;
-            for (int i = 0; i < D; i++) wTu += W[i] * u[i];
-            float perBatch = MathF.Log(MathF.Abs(1f + wTu * dh));
-            for (int i = 0; i < D; i++) ldj[b * D + i] = perBatch / D; // distribute equally per dim
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (useSimd)
+            {
+                var vPre = System.Numerics.Vector<float>.Zero;
+                ref float wRef = ref MemoryMarshal.GetArrayDataReference(W);
+                ref float xRef = ref MemoryMarshal.GetArrayDataReference(x);
+                for (; i <= dim - wv; i += wv)
+                {
+                    var vw = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref wRef, i)));
+                    var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, off + i)));
+                    vPre += vw * vx;
+                }
+                pre += System.Numerics.Vector.Dot(vPre, System.Numerics.Vector<float>.One);
+            }
+#endif
+            for (; i < dim; i++) pre += W[i] * x[off + i];
+            float th = MathF.Tanh(pre);
+            float dh = 1f - th * th; // sech²
+            float share = MathF.Log(MathF.Abs(1f + wTu * dh)) * invD;
+            for (int j = 0; j < dim; j++) ldj[off + j] = share;
         }
         return ldj;
     }
@@ -124,14 +185,35 @@ public sealed class PlanarFlowTransform : ITransform
         int batch = z.Length / D;
         if (logProbBase.Length != batch)
             throw new ArgumentException($"logProbBase.Length ({logProbBase.Length}) must equal batch ({batch}).", nameof(logProbBase));
-        var y = Forward(z);
-        var ldj = LogAbsDetJacobian(z, y);
+        int dim = D;
+        float wTu = _wTu;
         var lp = new float[batch];
+        int wv = System.Numerics.Vector<float>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && dim >= wv;
         for (int b = 0; b < batch; b++)
         {
-            float acc = logProbBase[b];
-            for (int i = 0; i < D; i++) acc -= ldj[b * D + i];
-            lp[b] = acc;
+            int off = b * dim;
+            float pre = B;
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (useSimd)
+            {
+                var vPre = System.Numerics.Vector<float>.Zero;
+                ref float wRef = ref MemoryMarshal.GetArrayDataReference(W);
+                ref float zRef = ref MemoryMarshal.GetArrayDataReference(z);
+                for (; i <= dim - wv; i += wv)
+                {
+                    var vw = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref wRef, i)));
+                    var vz = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref zRef, off + i)));
+                    vPre += vw * vz;
+                }
+                pre += System.Numerics.Vector.Dot(vPre, System.Numerics.Vector<float>.One);
+            }
+#endif
+            for (; i < dim; i++) pre += W[i] * z[off + i];
+            float th = MathF.Tanh(pre);
+            float dh = 1f - th * th;
+            lp[b] = logProbBase[b] - MathF.Log(MathF.Abs(1f + wTu * dh));
         }
         return lp;
     }

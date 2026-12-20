@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Distributions.Constraints;
 
 namespace AiDotNet.Tensors.Distributions.Transforms;
@@ -35,14 +37,42 @@ public sealed class SoftmaxTransform : ITransform
         if (x.Length % K != 0) throw new ArgumentException("x.Length must be a multiple of K.");
         int batch = x.Length / K;
         var y = new float[x.Length];
+        int k = K;
+        int wv = System.Numerics.Vector<float>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && k >= wv;
         for (int b = 0; b < batch; b++)
         {
+            int off = b * k;
             float maxV = float.NegativeInfinity;
-            for (int i = 0; i < K; i++) if (x[b * K + i] > maxV) maxV = x[b * K + i];
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (useSimd)
+            {
+                var vMax = new System.Numerics.Vector<float>(float.NegativeInfinity);
+                ref float xRef = ref MemoryMarshal.GetArrayDataReference(x);
+                for (; i <= k - wv; i += wv)
+                    vMax = System.Numerics.Vector.Max(vMax, Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, off + i))));
+                for (int lane = 0; lane < wv; lane++) if (vMax[lane] > maxV) maxV = vMax[lane];
+            }
+#endif
+            for (; i < k; i++) if (x[off + i] > maxV) maxV = x[off + i];
             double sum = 0;
-            for (int i = 0; i < K; i++) { y[b * K + i] = MathF.Exp(x[b * K + i] - maxV); sum += y[b * K + i]; }
+            for (i = 0; i < k; i++) { float e = MathF.Exp(x[off + i] - maxV); y[off + i] = e; sum += e; }
             float inv = (float)(1.0 / sum);
-            for (int i = 0; i < K; i++) y[b * K + i] *= inv;
+            i = 0;
+#if NET5_0_OR_GREATER
+            if (useSimd)
+            {
+                var vInv = new System.Numerics.Vector<float>(inv);
+                ref float yRef = ref MemoryMarshal.GetArrayDataReference(y);
+                for (; i <= k - wv; i += wv)
+                {
+                    var vy = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref yRef, off + i)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref yRef, off + i)), vy * vInv);
+                }
+            }
+#endif
+            for (; i < k; i++) y[off + i] *= inv;
         }
         return y;
     }
@@ -84,12 +114,15 @@ public sealed class StickBreakingTransform : ITransform
 {
     /// <summary>Event dimension of the simplex (length of the output).</summary>
     public int K { get; }
+    private readonly float[] _shifts;
 
     /// <summary>Build a stick-breaking transform; input dim is K-1, output dim is K.</summary>
     public StickBreakingTransform(int k)
     {
         if (k < 2) throw new ArgumentOutOfRangeException(nameof(k));
         K = k;
+        _shifts = new float[k - 1];
+        for (int i = 0; i < k - 1; i++) _shifts[i] = MathF.Log(1f / (k - i - 1));
     }
 
     /// <inheritdoc />
@@ -114,8 +147,7 @@ public sealed class StickBreakingTransform : ITransform
             float remaining = 1f;
             for (int i = 0; i < inDim; i++)
             {
-                float shift = MathF.Log(1f / (K - i - 1));
-                float v = 1f / (1f + MathF.Exp(-(x[b * inDim + i] + shift)));
+                float v = 1f / (1f + MathF.Exp(-(x[b * inDim + i] + _shifts[i])));
                 y[b * K + i] = v * remaining;
                 remaining *= (1f - v);
             }
@@ -137,8 +169,7 @@ public sealed class StickBreakingTransform : ITransform
             for (int i = 0; i < outDim; i++)
             {
                 float v = y[b * K + i] / MathF.Max(remaining, 1e-30f);
-                float shift = MathF.Log(1f / (K - i - 1));
-                x[b * outDim + i] = MathF.Log(v / (1f - v)) - shift;
+                x[b * outDim + i] = MathF.Log(v / (1f - v)) - _shifts[i];
                 remaining *= (1f - v);
             }
         }
@@ -186,8 +217,23 @@ public sealed class AbsTransform : ITransform
     /// <inheritdoc />
     public float[] Forward(float[] x)
     {
-        var y = new float[x.Length];
-        for (int i = 0; i < x.Length; i++) y[i] = MathF.Abs(x[i]);
+        int n = x.Length;
+        var y = new float[n];
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+        {
+            int wv = System.Numerics.Vector<float>.Count;
+            ref float xRef = ref MemoryMarshal.GetArrayDataReference(x);
+            ref float yRef = ref MemoryMarshal.GetArrayDataReference(y);
+            for (; i <= n - wv; i += wv)
+            {
+                var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, i)));
+                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref yRef, i)), System.Numerics.Vector.Abs(vx));
+            }
+        }
+#endif
+        for (; i < n; i++) y[i] = MathF.Abs(x[i]);
         return y;
     }
     /// <inheritdoc />
